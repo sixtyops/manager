@@ -3192,10 +3192,11 @@
                             <input type="text" id="drawerZipCode" name="drawerZipCode" placeholder="Auto" maxlength="10" class="u-w-56" data-min-role-disable="operator">
                         </div>
                         <div class="toggle-sm-row">
-                            <label class="toggle-sm-label toggle-sm-label-fixed" for="drawerCanaryHoldDays" title="Newly released firmware waits this many days before the fleet auto-updates to it. The hold clears early once a device is confirmed working on it (update one yourself to test). Manual updates always skip the hold.">Firmware Hold</label>
-                            <input type="number" id="drawerCanaryHoldDays" name="drawerCanaryHoldDays" value="6" min="6" max="90" class="u-w-48" data-min-role-disable="operator">
+                            <label class="toggle-sm-label toggle-sm-label-fixed" for="drawerCanaryHoldDays">Firmware Hold</label>
+                            <input type="number" id="drawerCanaryHoldDays" name="drawerCanaryHoldDays" value="6" min="6" max="90" class="u-w-48" aria-describedby="drawerHoldHelp" data-min-role-disable="operator">
                             <span class="u-text-xxs-dim">days</span>
                         </div>
+                        <div class="u-text-xs-muted" id="drawerHoldHelp">The hold starts on the release date in the firmware filename. If the filename has no release date, it starts on the download date. Legacy files with no recorded download date clear the hold. A confirmed device clears the hold early. Manual updates skip the hold.</div>
                         <div class="toggle-sm-row">
                             <label class="toggle-sm-label toggle-sm-label-fixed" for="drawerCooldownDays" title="Prevents rapidly re-updating a device after a firmware update. Device will skip auto-updates if it was updated within this window.">Update Cooldown</label>
                             <input type="number" id="drawerCooldownDays" name="drawerCooldownDays" value="30" min="0" max="365" class="u-w-48" data-min-role-disable="operator">
