@@ -33,6 +33,8 @@ the product does today.
 - **`--info` (blue `#3b82f6`)**: the fourth semantic state color — *scheduled or
   in progress*. Status pills, device-update spinners, the active phase in the
   rollout stepper, info toasts and banners.
+- Signal health uses stop-light colors and shape cues: green circle, yellow
+  triangle, red square. Keep the white ring on chart marks.
 - Never color a control blue; never use teal to express state. An operator must
   be able to tell "this is a control" from "this is happening" by hue alone.
 
@@ -53,7 +55,8 @@ Status surfaces use five color-blind-safe tones. Neutral uses `--state-neutral-b
 (`#B45309`). Critical uses solid `--danger-fill` (`#B91C1C`) with
 `--danger-fill-text` (`#FFFFFF`). Selected controls use solid `--primary-fill`
 (`#0F766E`) with white text. Use an icon and a text label for every state.
-Keep `--success*` for the brand mark. Do not use green for state.
+Use green for healthy signal state with the circle shape. Use yellow with a
+triangle for caution and red with a square for poor signal health.
 
 Use the same state labels and icons with these colors. Status text must meet
 4.5:1 contrast. Selected controls use a solid fill; off controls use an outline.
