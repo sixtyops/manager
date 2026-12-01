@@ -55,7 +55,7 @@ class TestCSVExport:
 # ---------------------------------------------------------------------------
 
 class TestRetiredReportAPI:
-    """Test removed reports and retained protected routes."""
+    """Test removed reports and the retained device export."""
 
     @pytest.mark.parametrize("client_fixture", ["authed_client", "viewer_client"])
     @pytest.mark.parametrize("endpoint", ["update-summary", "fleet-status"])
@@ -69,46 +69,17 @@ class TestRetiredReportAPI:
         assert client.get(f"/api/reports/{endpoint}").status_code == 404
 
     @pytest.mark.parametrize("client_fixture", ["authed_client", "viewer_client"])
-    @pytest.mark.parametrize("path", [
-        "/api/reports/export/jobs", "/api/reports/export/devices",
-        "/api/uptime/fleet", "/api/fleet-status",
-    ])
+    @pytest.mark.parametrize("path", ["/api/reports/export/devices"])
     def test_retained_routes_accessible(self, request, client_fixture, path):
         client = request.getfixturevalue(client_fixture)
         assert client.get(path).status_code == 200
 
-    @pytest.mark.parametrize("path", [
-        "/api/reports/export/jobs", "/api/reports/export/devices",
-        "/api/uptime/fleet", "/api/fleet-status",
-    ])
+    @pytest.mark.parametrize("path", ["/api/reports/export/devices"])
     def test_retained_routes_require_auth(self, client, path):
         assert client.get(path, follow_redirects=False).status_code == 401
 
 
 class TestReportingAPI:
-    def test_export_jobs_csv_empty(self, authed_client):
-        resp = authed_client.get("/api/reports/export/jobs")
-        assert resp.status_code == 200
-        assert "text/csv" in resp.headers["content-type"]
-        assert "No data" in resp.text
-
-    def test_export_jobs_csv_with_data(self, authed_client, mock_db):
-        now = datetime.now().isoformat()
-        mock_db.execute(
-            "INSERT INTO job_history (job_id, started_at, completed_at, duration, "
-            "bank_mode, success_count, failed_count, skipped_count, cancelled_count, "
-            "devices_json, ap_cpe_map_json, device_roles_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("j1", now, now, 90.0, "both", 3, 0, 0, 0, "[]", "{}", "{}"),
-        )
-        mock_db.commit()
-
-        resp = authed_client.get("/api/reports/export/jobs")
-        assert resp.status_code == 200
-        assert "text/csv" in resp.headers["content-type"]
-        assert "job_id" in resp.text
-        assert "j1" in resp.text
-
     def test_export_devices_csv_empty(self, authed_client):
         resp = authed_client.get("/api/reports/export/devices")
         assert resp.status_code == 200
@@ -128,7 +99,3 @@ class TestReportingAPI:
         assert resp.status_code == 200
         assert "10.0.0.1" in resp.text
         assert "content-disposition" in resp.headers
-
-    def test_export_invalid_days(self, authed_client):
-        resp = authed_client.get("/api/reports/export/jobs?days=0")
-        assert resp.status_code == 400

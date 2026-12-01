@@ -35,7 +35,7 @@ def test_device_portal_surfaces_ap_switch_and_cpe(session, test_ap, test_switch,
         assert password
 
 
-def test_reporting_and_uptime_endpoints(session, test_ap, request_with_retry):
+def test_history_and_device_export_endpoints(session, test_ap, request_with_retry):
     ip = test_ap["ip"]
 
     history_resp = request_with_retry("GET", "/api/device-history", params={"ip": ip})
@@ -47,14 +47,6 @@ def test_reporting_and_uptime_endpoints(session, test_ap, request_with_retry):
     assert jobs_resp.status_code == 200
     assert "jobs" in jobs_resp.json()
 
-    jobs_csv = request_with_retry("GET", "/api/reports/export/jobs")
-    assert jobs_csv.status_code == 200
-    assert "csv" in jobs_csv.headers.get("content-type", "").lower()
-
     devices_csv = request_with_retry("GET", "/api/reports/export/devices")
     assert devices_csv.status_code == 200
     assert "csv" in devices_csv.headers.get("content-type", "").lower()
-
-    uptime_fleet = request_with_retry("GET", "/api/uptime/fleet", params={"device_type": "ap", "days": 30})
-    assert uptime_fleet.status_code == 200
-    assert "devices" in uptime_fleet.json()

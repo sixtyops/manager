@@ -117,59 +117,7 @@ class TestPollerUptimeTransition:
 
 
 class TestUptimeAPI:
-    """Test uptime API endpoints."""
-
-    def test_fleet_uptime_endpoint(self, authed_client):
-        resp = authed_client.get("/api/uptime/fleet?days=30")
-        assert resp.status_code == 200
-        assert "devices" in resp.json()
-
-    def test_fleet_uptime_filter_type(self, authed_client):
-        resp = authed_client.get("/api/uptime/fleet?device_type=ap&days=30")
-        assert resp.status_code == 200
-
-    def test_fleet_uptime_invalid_type(self, authed_client):
-        resp = authed_client.get("/api/uptime/fleet?device_type=invalid")
-        assert resp.status_code == 400
-
-    def test_uptime_invalid_days(self, authed_client):
-        resp = authed_client.get("/api/uptime/fleet?days=0")
-        assert resp.status_code == 400
-
-    def test_uptime_days_too_high(self, authed_client):
-        resp = authed_client.get("/api/uptime/fleet?days=999")
-        assert resp.status_code == 400
-
-    def test_viewer_can_read_uptime(self, viewer_client):
-        resp = viewer_client.get("/api/uptime/fleet?days=30")
-        assert resp.status_code == 200
-
-
     @pytest.mark.parametrize("client_fixture", ["client", "authed_client", "viewer_client"])
-    @pytest.mark.parametrize("path", [
-        "/api/uptime/device?ip=10.0.0.1&days=30",
-        "/api/uptime/events?ip=10.0.0.1&days=30&limit=25",
-    ])
-    def test_retired_uptime_route_returns_404(self, request, client_fixture, path):
+    def test_fleet_uptime_route_returns_404(self, request, client_fixture):
         client = request.getfixturevalue(client_fixture)
-        assert client.get(path, follow_redirects=False).status_code == 404
-
-    def test_fleet_requires_auth(self, client):
-        assert client.get("/api/uptime/fleet", follow_redirects=False).status_code == 401
-
-    @pytest.mark.parametrize("client_fixture", ["authed_client", "viewer_client"])
-    def test_fleet_filter_reads_retained_events(self, request, client_fixture, mock_db):
-        from updater.database import record_uptime_event
-
-        record_uptime_event("10.0.0.1", "ap", "up")
-        record_uptime_event("10.0.0.2", "switch", "up")
-        client = request.getfixturevalue(client_fixture)
-        all_devices = client.get("/api/uptime/fleet?days=30")
-        assert all_devices.status_code == 200
-        assert {row["ip"] for row in all_devices.json()["devices"]} == {"10.0.0.1", "10.0.0.2"}
-        filtered = client.get("/api/uptime/fleet?device_type=ap&days=30")
-        assert filtered.status_code == 200
-        assert filtered.json()["devices"] == [{
-            "ip": "10.0.0.1", "device_type": "ap", "availability_pct": 100.0,
-            "downtime_seconds": 0, "events": 1, "window_days": 30,
-        }]
+        assert client.get("/api/uptime/fleet", follow_redirects=False).status_code == 404

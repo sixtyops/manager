@@ -137,7 +137,7 @@ class TestAnalyticsSummaryDB:
 
 
 class TestRetiredAnalyticsAPI:
-    """Retired analytics routes stay absent for both read roles."""
+    """Retired analytics and uptime routes stay absent."""
 
     @pytest.mark.parametrize("client_fixture", ["authed_client", "viewer_client"])
     @pytest.mark.parametrize("endpoint", ["summary", "trends", "models", "errors", "reliability"])
@@ -150,5 +150,4 @@ class TestRetiredAnalyticsAPI:
     def test_retired_route_absent_without_auth(self, client):
         resp = client.get("/api/analytics/summary", follow_redirects=False)
         assert resp.status_code == 404
-        retained = client.get("/api/uptime/fleet", follow_redirects=False)
-        assert retained.status_code == 401
+        assert client.get("/api/uptime/fleet", follow_redirects=False).status_code == 404

@@ -796,20 +796,7 @@ Send a test email to verify SMTP configuration. Requires admin role.
 
 - **Response**: `{ "success", "message" }`
 
-## Uptime
-
-### `GET /api/uptime/fleet`
-Get fleet-wide availability stats, worst performers first.
-
-- **Query**: `device_type` (optional, `"ap"` or `"switch"`), `days` (1–365, default 30)
-- **Response**: `{ "devices": [...] }`
-
 ## Reports
-
-### `GET /api/reports/export/jobs`
-Export job history as CSV download.
-
-- **Query**: `days` (1–365, default 30)
 
 ### `GET /api/reports/export/devices`
 Export device history as CSV download.

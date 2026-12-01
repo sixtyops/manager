@@ -847,7 +847,6 @@ app = FastAPI(
         {"name": "firmware", "description": "Firmware file management and updates"},
         {"name": "jobs", "description": "Update job execution and monitoring"},
         {"name": "settings", "description": "Application configuration"},
-        {"name": "analytics", "description": "Update analytics and trends"},
         {"name": "notifications", "description": "Slack and SNMP notification configuration"},
         {"name": "auth", "description": "Authentication, sessions, and user management"},
         {"name": "features", "description": "Feature info and stability classification"},
@@ -7640,21 +7639,6 @@ async def cancel_job(job_id: str, session: dict = Depends(require_role("admin", 
     }
 
 
-# ============================================================================
-# Uptime API
-# ============================================================================
-
-@app.get("/api/uptime/fleet", tags=["analytics"])
-async def get_fleet_uptime(device_type: str = None, days: int = 30, session: dict = Depends(require_auth)):
-    """Get fleet-wide availability stats, worst performers first."""
-    if days < 1 or days > 365:
-        raise HTTPException(400, "days must be between 1 and 365")
-    if device_type and device_type not in ("ap", "switch"):
-        raise HTTPException(400, "device_type must be 'ap' or 'switch'")
-    devices = db.get_fleet_availability(device_type, days)
-    return {"devices": devices}
-
-
 @app.get("/api/device-history", tags=["config"])
 async def get_device_history_api(
     ip: str = None, action: str = None, status: str = None,
@@ -9030,35 +9014,6 @@ async def _rollback_device_config_locked(
 # ---------------------------------------------------------------------------
 # Reporting API
 # ---------------------------------------------------------------------------
-
-@app.get("/api/reports/export/jobs", tags=["reports"])
-async def export_jobs_csv(days: int = 30,
-                          session: dict = Depends(require_auth)):
-    import csv
-    import io
-
-    if days < 1 or days > 365:
-        raise HTTPException(status_code=400, detail="days must be 1-365")
-
-    rows = db.get_job_history_csv_rows(days)
-    if not rows:
-        return StreamingResponse(
-            iter(["No data for the selected period\n"]),
-            media_type="text/csv",
-            headers={"Content-Disposition": "attachment; filename=job_history.csv"},
-        )
-
-    output = io.StringIO()
-    writer = csv.DictWriter(output, fieldnames=rows[0].keys())
-    writer.writeheader()
-    writer.writerows(rows)
-
-    return StreamingResponse(
-        iter([output.getvalue()]),
-        media_type="text/csv",
-        headers={"Content-Disposition": "attachment; filename=job_history.csv"},
-    )
-
 
 @app.get("/api/reports/export/devices", tags=["reports"])
 async def export_devices_csv(days: int = 30,

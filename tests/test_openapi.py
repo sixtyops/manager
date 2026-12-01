@@ -46,7 +46,6 @@ class TestOpenAPISchema:
         assert "firmware" in tag_names
         assert "jobs" in tag_names
         assert "settings" in tag_names
-        assert "analytics" in tag_names
         assert "auth" in tag_names
 
     def test_openapi_paths_have_tags(self, authed_client):
@@ -58,32 +57,21 @@ class TestOpenAPISchema:
         if "get" in ap_path:
             assert "devices" in ap_path["get"].get("tags", [])
 
-        assert "analytics" in paths["/api/uptime/fleet"]["get"]["tags"]
+    @pytest.mark.parametrize("path", [
+        "/api/analytics/summary", "/api/analytics/trends",
+        "/api/analytics/models", "/api/analytics/errors",
+        "/api/analytics/reliability", "/api/uptime/fleet",
+        "/api/reports/export/jobs", "/api/reports/update-summary",
+        "/api/reports/fleet-status", "/api/quick-add",
+    ])
+    def test_retired_routes_return_404_and_are_absent(self, authed_client, path):
+        assert authed_client.get(path, follow_redirects=False).status_code == 404
+        schema = authed_client.get("/openapi.json")
+        assert schema.status_code == 200
+        assert path not in schema.json()["paths"]
 
-    @pytest.mark.parametrize("endpoint", ["summary", "trends", "models", "errors", "reliability"])
-    def test_retired_analytics_paths_absent(self, authed_client, endpoint):
-        resp = authed_client.get("/openapi.json")
-        assert resp.status_code == 200
-        assert f"/api/analytics/{endpoint}" not in resp.json()["paths"]
-
-    @pytest.mark.parametrize("endpoint", ["update-summary", "fleet-status"])
-    def test_retired_report_paths_absent(self, authed_client, endpoint):
-        resp = authed_client.get("/openapi.json")
-        assert resp.status_code == 200
-        assert f"/api/reports/{endpoint}" not in resp.json()["paths"]
-        for path in (
-            "/api/reports/export/jobs", "/api/reports/export/devices",
-            "/api/uptime/fleet", "/api/fleet-status",
-        ):
-            assert "get" in resp.json()["paths"][path]
-
-    @pytest.mark.parametrize("path", ["/api/uptime/device", "/api/uptime/events"])
-    def test_retired_uptime_paths_absent(self, authed_client, path):
-        response = authed_client.get("/openapi.json")
-        assert response.status_code == 200
-        paths = response.json()["paths"]
-        assert path not in paths
-        assert "get" in paths["/api/uptime/fleet"]
+    def test_device_export_is_retained(self, authed_client):
+        assert authed_client.get("/api/reports/export/devices").status_code == 200
 
     def test_quick_add_absent_and_registration_paths_present(self, authed_client):
         resp = authed_client.get("/openapi.json")
