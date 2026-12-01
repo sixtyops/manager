@@ -32,10 +32,13 @@ def test_mobile_header_fits_and_dialog_is_centered():
     header = source.split('<div class="header">', 1)[1].split(
         '\n    <div class="connection-status"', 1
     )[0]
+    settings = source.split('    <!-- App Settings Modal -->', 1)[1].split(
+        '            <!-- System Panel -->', 1
+    )[0]
     html = (
         "<style>" + style + "</style><div class=header>" + header
         + '\n    <div class="connection-status" id="connectionStatus">Connected</div>'
-        + '<div class="backup-overlay open"><div class="backup-modal" id="mobileDialog">Dialog</div></div>'
+        + settings + '</div></div>'
     )
     script = r'''
 const assert=require('node:assert/strict');
@@ -45,15 +48,31 @@ const [modulePath,executablePath,html]=JSON.parse(require('node:fs').readFileSyn
  try {
   const page=await browser.newPage({viewport:{width:390,height:844}});
   await page.setContent(html);
+  await page.evaluate(()=>{
+   document.querySelector('#currentTime').textContent='12:45 PM';
+   document.querySelector('#currentTz').textContent='GMT+13';
+   document.querySelector('#currentDate').textContent='Dec 31';
+   document.querySelector('#headerTemp').textContent=' · 105°F';
+   document.querySelector('#userRoleBadge').textContent='operator';
+   window.openAppSettingsModal=()=>document.querySelector('#appSettingsOverlay').classList.add('open');
+  });
+  await page.locator('#settingsMenuTrigger').click();
+  await page.locator('.dropdown-item').first().click();
   const geometry=await page.evaluate(()=>{
    const header=document.querySelector('.header').getBoundingClientRect();
-   const dialog=document.querySelector('#mobileDialog').getBoundingClientRect();
+   const controls=[...document.querySelectorAll('.header-right > *, .header-right .user-menu')];
+   const dialog=document.querySelector('#appSettingsDialog').getBoundingClientRect();
    return {viewport:innerWidth,scrollWidth:document.documentElement.scrollWidth,
-    headerRight:header.right,dialogCenter:dialog.left+dialog.width/2};
+    headerRight:header.right,controlRects:controls.map(el=>{const r=el.getBoundingClientRect();return {left:r.left,right:r.right};}),
+    dialog:{left:dialog.left,right:dialog.right,top:dialog.top,bottom:dialog.bottom,width:dialog.width,height:dialog.height},
+    viewportHeight:innerHeight};
   });
   assert.equal(geometry.scrollWidth,geometry.viewport,JSON.stringify(geometry));
   assert.ok(geometry.headerRight<=geometry.viewport,JSON.stringify(geometry));
-  assert.ok(Math.abs(geometry.dialogCenter-geometry.viewport/2)<=1,JSON.stringify(geometry));
+  assert.ok(geometry.controlRects.every(r=>r.left>=0&&r.right<=geometry.viewport),JSON.stringify(geometry));
+  assert.ok(geometry.dialog.left>=0&&geometry.dialog.right<=geometry.viewport,JSON.stringify(geometry));
+  assert.ok(Math.abs((geometry.dialog.left+geometry.dialog.right)/2-geometry.viewport/2)<=1,JSON.stringify(geometry));
+  assert.ok(Math.abs((geometry.dialog.top+geometry.dialog.bottom)/2-geometry.viewportHeight/2)<=1,JSON.stringify(geometry));
  } finally {await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});
 '''
