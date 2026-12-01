@@ -443,31 +443,6 @@ def build_schema(db: sqlite3.Connection) -> None:
             created_at TEXT DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
-        CREATE TABLE IF NOT EXISTS radius_rollouts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            config_template_id INTEGER,
-            phase TEXT NOT NULL DEFAULT 'canary',
-            status TEXT NOT NULL DEFAULT 'active',
-            pause_reason TEXT,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            last_phase_completed_at TEXT,
-            completed_at TEXT,
-            service_username TEXT,
-            target_ips_json TEXT
-        );
-        CREATE TABLE IF NOT EXISTS radius_rollout_devices (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            rollout_id INTEGER NOT NULL,
-            ip TEXT NOT NULL,
-            device_type TEXT NOT NULL,
-            phase_assigned TEXT,
-            status TEXT DEFAULT 'pending',
-            error TEXT,
-            updated_at TEXT,
-            FOREIGN KEY (rollout_id) REFERENCES radius_rollouts(id),
-            UNIQUE(rollout_id, ip)
-        );
         CREATE INDEX IF NOT EXISTS idx_radius_auth_occurred ON radius_auth_log(occurred_at DESC);
         CREATE INDEX IF NOT EXISTS idx_radius_auth_client_ip ON radius_auth_log(client_ip);
         CREATE INDEX IF NOT EXISTS idx_radius_auth_username ON radius_auth_log(username);

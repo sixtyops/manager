@@ -69,6 +69,29 @@ def test_schema_leaves_legacy_firmware_holds_inert_and_does_not_create_them():
     )
 
 
+def test_retired_radius_rollout_tables_are_absent_after_schema_setup():
+    fresh_db = sqlite3.connect(":memory:")
+    build_schema(fresh_db)
+    db._migrate(fresh_db)
+
+    old_db = sqlite3.connect(":memory:")
+    old_db.executescript("""
+        CREATE TABLE radius_rollouts (id INTEGER PRIMARY KEY);
+        CREATE TABLE radius_rollout_devices (id INTEGER PRIMARY KEY, rollout_id INTEGER);
+    """)
+    build_schema(old_db)
+    db._migrate(old_db)
+
+    for conn in (fresh_db, old_db):
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+        assert "radius_rollouts" not in tables
+        assert "radius_rollout_devices" not in tables
+        assert "device_groups" in tables
+        conn.close()
+
+
 class TestTowerSites:
     def test_create_and_get(self, mock_db):
         site_id = db.create_tower_site("Site A", "Location A", 40.0, -90.0)
