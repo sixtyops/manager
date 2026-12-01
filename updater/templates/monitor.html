@@ -3909,7 +3909,6 @@
                     <div style="display:flex;gap:6px;align-items:center;margin-top:10px;flex-wrap:wrap;">
                         <button class="backup-btn" style="background:var(--primary-fill);color:#fff;font-weight:500;" onclick="saveRadiusConfig()">Save</button>
                         <button class="backup-btn u-bg-muted-cta" onclick="testRadiusConfig()">Test</button>
-                        <button class="backup-btn u-bg-muted-cta" onclick="pushRadiusToDevices()">Push to Devices</button>
                         <span style="flex:1;"></span>
                         <button class="backup-btn backup-btn-sm u-bg-muted-cta" onclick="restartRadiusServer()">Restart</button>
                         <button class="backup-btn backup-btn-sm u-bg-muted-cta" onclick="refreshRadiusData()">Refresh</button>
@@ -4305,7 +4304,6 @@
         }
         let builtinRadiusSummary = null;
         let currentRadiusRollout = null;
-        let radiusRolloutRepairTarget = null;
 
         function extractDetail(detail) {
             if (!detail) return 'Unknown error';
@@ -4596,22 +4594,8 @@
                     if (historyLoaded) loadHistory();
                 } else if (message.type === 'config_enforce_status') {
                     handleConfigEnforceStatus(message);
-                } else if (message.type === 'radius_rollout_status') {
-                    renderRadiusRollout(message.rollout || null);
                 } else if (message.type === 'radius_status') {
                     updateRadiusStatusBadge(message.running, message.error);
-                } else if (message.type === 'radius_push_complete') {
-                    const el = document.getElementById('radiusStatus');
-                    if (el) {
-                        if (message.failed > 0) {
-                            el.textContent = `Push complete: ${message.succeeded} succeeded, ${message.failed} failed out of ${message.total}`;
-                            setStatusTone(el, 'msg-warn');
-                        } else {
-                            el.textContent = `Push complete: ${message.succeeded}/${message.total} devices updated`;
-                            setStatusTone(el, 'var(--state-neutral-text)');
-                        }
-                    }
-                    refreshRadiusData();
                 } else if (message.type === 'device_update') {
                     handleDeviceUpdate(message);
                 }
@@ -7952,106 +7936,6 @@
             `).join('');
         }
 
-        function renderRadiusRollout(rollout) {
-            const summaryEl = document.getElementById('radiusRolloutSummary');
-            const statusEl = document.getElementById('radiusRolloutStatus');
-            const devicesEl = document.getElementById('radiusRolloutDevices');
-            if (!summaryEl || !statusEl || !devicesEl) return;
-            currentRadiusRollout = rollout;
-
-            const startBtn = document.getElementById('radiusRolloutStartBtn');
-            const resumeBtn = document.getElementById('radiusRolloutResumeBtn');
-            const cancelBtn = document.getElementById('radiusRolloutCancelBtn');
-
-            if (!rollout) {
-                radiusRolloutRepairTarget = null;
-                summaryEl.textContent = 'No Radius rollout started.';
-                statusEl.textContent = '';
-                devicesEl.innerHTML = '';
-                if (startBtn) startBtn.style.display = 'inline-block';
-                if (resumeBtn) resumeBtn.style.display = 'none';
-                if (cancelBtn) cancelBtn.style.display = 'none';
-                return;
-            }
-
-            if (!rollout.status || rollout.status === 'completed' || rollout.status === 'cancelled') {
-                if (startBtn) startBtn.style.display = 'inline-block';
-                if (resumeBtn) resumeBtn.style.display = 'none';
-                if (cancelBtn) cancelBtn.style.display = 'none';
-            } else if (rollout.status === 'paused') {
-                if (startBtn) startBtn.style.display = 'none';
-                if (resumeBtn) resumeBtn.style.display = 'inline-block';
-                if (cancelBtn) cancelBtn.style.display = 'inline-block';
-            } else {
-                if (startBtn) startBtn.style.display = 'none';
-                if (resumeBtn) resumeBtn.style.display = 'none';
-                if (cancelBtn) cancelBtn.style.display = 'inline-block';
-            }
-
-            const progress = rollout.progress || {};
-            summaryEl.textContent = `Phase ${rollout.phase} • ${rollout.status} • ${progress.updated || 0}/${progress.total || 0} updated${rollout.pause_reason ? ` • ${rollout.pause_reason}` : ''}`;
-            statusEl.textContent = `Service account: ${escapeHtml(rollout.service_username || 'unknown')}`;
-            setStatusTone(statusEl, rollout.status === 'paused' ? 'var(--warning-text)' : (rollout.status === 'completed' ? 'var(--state-neutral-text)' : 'var(--state-neutral-text)'));
-
-            const devices = rollout.devices || [];
-            if (!devices.length) {
-                devicesEl.innerHTML = '';
-                return;
-            }
-
-            const sortedDevices = [...devices].sort((a, b) => {
-                const order = { failed: 0, pending: 1, updated: 2, skipped: 3 };
-                return (order[a.status] ?? 4) - (order[b.status] ?? 4);
-            });
-            devicesEl.innerHTML = sortedDevices.map(device => {
-                const repairTarget = device.repair_target_ip || device.parent_ap_ip || '';
-                const repairKey = repairTarget.replace(/[^a-zA-Z0-9_-]/g, '-');
-                const canRepair = device.status === 'failed' && device.device_type === 'cpe' && repairTarget;
-                const repairOpen = canRepair && radiusRolloutRepairTarget === repairTarget;
-                return `
-                    <div style="padding:8px 10px;border:1px solid #e5e7eb;border-radius:8px;background:#fff;">
-                        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;">
-                            <div style="font-size:0.78rem;color:#111827;flex:1 1 auto;">
-                                <strong>${escapeHtml(device.ip)}</strong>
-                                <span style="color:var(--state-neutral-text);"> • ${escapeHtml(device.device_type || 'device')} • ${escapeHtml(device.phase_assigned || 'pending')}</span>
-                                ${device.parent_ap_ip ? `<div style="font-size:0.72rem;color:var(--state-neutral-text);margin-top:4px;">Parent AP: <span class="font-mono">${escapeHtml(device.parent_ap_ip)}</span></div>` : ''}
-                            </div>
-                            <div style="display:flex;align-items:flex-end;flex-direction:column;gap:6px;">
-                                <div style="font-size:0.72rem;color:${device.status === 'updated' ? 'var(--state-neutral-text)' : (device.status === 'failed' ? '#991b1b' : 'var(--state-neutral-text)')};text-align:right;">
-                                    ${escapeHtml(device.status || 'pending')}
-                                    ${device.error ? `<div style="margin-top:4px;max-width:280px;white-space:normal;">${escapeHtml(device.error)}</div>` : ''}
-                                </div>
-                                ${canRepair ? `<button class="backup-btn" style="padding:6px 8px;background:#6b7280;color:#fff;" onclick='toggleRadiusRolloutRepair(${repairOpen ? "null" : JSON.stringify(repairTarget)})'>${repairOpen ? 'Close Repair' : 'Fix Parent AP'}</button>` : ''}
-                            </div>
-                        </div>
-                        ${repairOpen ? `
-                            <div style="margin-top:8px;padding-top:8px;border-top:1px dashed #d1d5db;">
-                                <div style="font-size:0.72rem;color:var(--state-neutral-text);margin-bottom:6px;">Update AP ${escapeHtml(repairTarget)} credentials and reprobe attached CPEs before resuming the rollout.</div>
-                                <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:6px;align-items:end;">
-                                    <div>
-                                        <label style="font-size:0.68rem;color:var(--state-neutral-text);">Username</label>
-                                        <input id="radiusRepairUser-${repairKey}" type="text" placeholder="root" class="u-input-compact">
-                                    </div>
-                                    <div>
-                                        <label style="font-size:0.68rem;color:var(--state-neutral-text);">Password</label>
-                                        <input id="radiusRepairPass-${repairKey}" type="password" placeholder="Enter password" class="u-input-compact">
-                                    </div>
-                                    <div>
-                                        <button class="backup-btn" onclick='repairRadiusRolloutParentAp(${JSON.stringify(repairTarget)})'>Save AP Credentials</button>
-                                    </div>
-                                </div>
-                            </div>
-                        ` : ''}
-                    </div>
-                `;
-            }).join('');
-        }
-
-        function toggleRadiusRolloutRepair(targetIp) {
-            radiusRolloutRepairTarget = targetIp;
-            renderRadiusRollout(currentRadiusRollout);
-        }
-
         async function loadRadiusUsers() {
             const resp = await fetch('/api/auth/radius/users');
             if (!resp.ok) throw new Error('Failed to load users');
@@ -8101,13 +7985,6 @@
             }
         }
 
-        async function loadRadiusRollout() {
-            const resp = await fetch('/api/auth/radius/rollout');
-            if (!resp.ok) throw new Error('Failed to load Radius rollout');
-            const data = await resp.json();
-            renderRadiusRollout(data.rollout || null);
-        }
-
         async function refreshRadiusData() {
             // Show a loading state on the content areas so their empty-state messages
             // ("No manual client overrides configured.", etc.) only appear after the
@@ -8120,7 +7997,7 @@
             if (clientsEl) clientsEl.innerHTML = loadingHtml;
             if (loginsEl) loginsEl.innerHTML = loadingHtml;
             try {
-                await Promise.all([loadRadiusUsers(), loadRadiusClients(), loadRadiusStats(), loadRadiusRollout()]);
+                await Promise.all([loadRadiusUsers(), loadRadiusClients(), loadRadiusStats()]);
             } catch (e) {
                 const statusEl = document.getElementById('radiusStatus');
                 if (statusEl) { statusEl.textContent = e.message || 'Failed to refresh RADIUS data'; setStatusTone(statusEl, 'var(--danger-fill)'); }
@@ -8165,32 +8042,6 @@
                 const data = await resp.json();
                 statusEl.textContent = data.success ? data.message : (data.error || 'Test failed');
                 setStatusTone(statusEl, data.success ? 'var(--state-neutral-text)' : 'var(--danger-fill)');
-            } catch (e) {
-                statusEl.textContent = 'Error: ' + e.message;
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        async function pushRadiusToDevices() {
-            const statusEl = document.getElementById('radiusStatus');
-            const addr = document.getElementById('authRadiusHost').value.trim();
-            if (!addr) { statusEl.textContent = 'Enter an advertised address first'; setStatusTone(statusEl, 'msg-warn'); return; }
-            statusEl.textContent = 'Pushing RADIUS config to devices...';
-            setStatusTone(statusEl, 'var(--state-neutral-text)');
-            try {
-                const resp = await fetch('/api/auth/radius/push-to-devices', {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({}),
-                });
-                if (resp.ok) {
-                    const data = await resp.json();
-                    statusEl.textContent = data.message;
-                    setStatusTone(statusEl, 'var(--state-neutral-text)');
-                } else {
-                    const err = await resp.json();
-                    statusEl.textContent = extractDetail(err.detail);
-                    setStatusTone(statusEl, 'var(--danger-fill)');
-                }
             } catch (e) {
                 statusEl.textContent = 'Error: ' + e.message;
                 setStatusTone(statusEl, 'var(--danger-fill)');
@@ -8298,90 +8149,6 @@
                 await refreshRadiusData();
             } catch (e) {
                 statusEl.textContent = e.message || 'Failed to mark secret reviewed';
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        async function startRadiusRollout() {
-            if (!confirm('Start RADIUS rollout? This will push RADIUS configuration to all eligible devices in phases.')) return;
-            const statusEl = document.getElementById('radiusRolloutStatus');
-            try {
-                const resp = await fetch('/api/auth/radius/rollout/start', { method: 'POST' });
-                const data = await resp.json();
-                if (!resp.ok) throw new Error(data.detail || 'Failed to start Radius rollout');
-                statusEl.textContent = 'Radius rollout started';
-                setStatusTone(statusEl, 'var(--state-neutral-text)');
-                await refreshRadiusData();
-            } catch (e) {
-                statusEl.textContent = e.message || 'Failed to start Radius rollout';
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        async function resumeRadiusRollout() {
-            if (!confirm('Resume the RADIUS rollout? Remaining devices will continue to be configured.')) return;
-            const statusEl = document.getElementById('radiusRolloutStatus');
-            try {
-                const current = await fetch('/api/auth/radius/rollout').then(r => r.json());
-                const rollout = current.rollout;
-                if (!rollout) throw new Error('No Radius rollout found');
-                const resp = await fetch(`/api/auth/radius/rollout/${rollout.id}/resume`, { method: 'POST' });
-                const data = await resp.json();
-                if (!resp.ok) throw new Error(data.detail || 'Failed to resume Radius rollout');
-                statusEl.textContent = 'Radius rollout resumed';
-                setStatusTone(statusEl, 'var(--state-neutral-text)');
-                await refreshRadiusData();
-            } catch (e) {
-                statusEl.textContent = e.message || 'Failed to resume Radius rollout';
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        async function cancelRadiusRollout() {
-            if (!confirm('Cancel this RADIUS rollout? Devices not yet configured will remain unchanged.')) return;
-            const statusEl = document.getElementById('radiusRolloutStatus');
-            try {
-                const current = await fetch('/api/auth/radius/rollout').then(r => r.json());
-                const rollout = current.rollout;
-                if (!rollout) throw new Error('No Radius rollout found');
-                const resp = await fetch(`/api/auth/radius/rollout/${rollout.id}/cancel`, { method: 'POST' });
-                const data = await resp.json();
-                if (!resp.ok) throw new Error(data.detail || 'Failed to cancel Radius rollout');
-                statusEl.textContent = 'Radius rollout cancelled';
-                setStatusTone(statusEl, 'var(--state-neutral-text)');
-                await refreshRadiusData();
-            } catch (e) {
-                statusEl.textContent = e.message || 'Failed to cancel Radius rollout';
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        async function repairRadiusRolloutParentAp(ip) {
-            const statusEl = document.getElementById('radiusRolloutStatus');
-            const key = (ip || '').replace(/[^a-zA-Z0-9_-]/g, '-');
-            const username = document.getElementById(`radiusRepairUser-${key}`)?.value.trim();
-            const password = document.getElementById(`radiusRepairPass-${key}`)?.value || '';
-            if (!username || !password) {
-                statusEl.textContent = 'Enter both AP username and password to repair inherited CPE credentials.';
-                setStatusTone(statusEl, 'var(--warning-text)');
-                return;
-            }
-            try {
-                const formData = new FormData();
-                formData.set('username', username);
-                formData.set('password', password);
-                const resp = await fetch(`/api/aps/${encodeURIComponent(ip)}`, {
-                    method: 'PUT',
-                    body: formData,
-                });
-                const data = await resp.json();
-                if (!resp.ok) throw new Error(data.detail || 'Failed to update AP credentials');
-                radiusRolloutRepairTarget = null;
-                statusEl.textContent = `AP ${ip} credentials updated and reprobed`;
-                setStatusTone(statusEl, 'var(--state-neutral-text)');
-                await refreshRadiusData();
-            } catch (e) {
-                statusEl.textContent = e.message || 'Failed to update AP credentials';
                 setStatusTone(statusEl, 'var(--danger-fill)');
             }
         }
