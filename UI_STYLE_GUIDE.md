@@ -33,6 +33,9 @@ the product does today.
 - **`--info` (blue `#3b82f6`)**: the fourth semantic state color — *scheduled or
   in progress*. Status pills, device-update spinners, the active phase in the
   rollout stepper, info toasts and banners.
+- Signal-health charts use `--info-strong` blue for the "Survives local storms"
+  state. This is a specific chart exception to the info-only rule above. Keep
+  its white ring and circle shape so the state stays distinct.
 - Never color a control blue; never use teal to express state. An operator must
   be able to tell "this is a control" from "this is happening" by hue alone.
 
