@@ -8229,6 +8229,8 @@ async def preview_config_merge(request: Request, session: dict = Depends(require
         t = db.get_config_template(tid)
         if not t:
             raise HTTPException(404, f"Template {tid} not found")
+        if t.get("category") == "radius":
+            raise HTTPException(400, f"Template '{t['name']}' uses the unsupported radius category")
         fragment = json.loads(t["config_fragment"]) if isinstance(t["config_fragment"], str) else t["config_fragment"]
         try:
             _validate_fragment_safety(fragment)
@@ -8238,6 +8240,7 @@ async def preview_config_merge(request: Request, session: dict = Depends(require
         templates.append({
             "id": t["id"],
             "name": t["name"],
+            "category": t.get("category"),
             "fragment": fragment,
             "device_types": t.get("device_types"),
         })
@@ -8326,6 +8329,8 @@ async def push_config_templates(request: Request, session: dict = Depends(requir
         t = db.get_config_template(tid)
         if not t:
             raise HTTPException(404, f"Template {tid} not found")
+        if t.get("category") == "radius":
+            raise HTTPException(400, f"Template '{t['name']}' uses the unsupported radius category")
         fragment = json.loads(t["config_fragment"]) if isinstance(t["config_fragment"], str) else t["config_fragment"]
         # Safety net: re-validate even though creation should have caught this
         try:
@@ -8336,6 +8341,7 @@ async def push_config_templates(request: Request, session: dict = Depends(requir
         templates.append({
             "id": t["id"],
             "name": t["name"],
+            "category": t.get("category"),
             "fragment": fragment,
             "device_types": t.get("device_types"),
         })
@@ -8416,7 +8422,11 @@ async def _run_config_push(job_id: str, device_list: list, templates: list, job_
 
         # Filter templates by this device's type so an "AP-only" template
         # doesn't get merged into a switch config (and vice versa).
-        applicable, excluded = _filter_templates_by_device_type(templates, device.get("role"))
+        radius_templates = [t for t in templates if t.get("category") == "radius"]
+        for t in radius_templates:
+            logger.warning("Config push: skipped radius template '%s' for %s", t.get("name"), ip)
+        safe_templates = [t for t in templates if t.get("category") != "radius"]
+        applicable, excluded = _filter_templates_by_device_type(safe_templates, device.get("role"))
         if not applicable:
             skipped_count += 1
             excluded_names = ", ".join(t["name"] for t in excluded) or "all"

@@ -96,6 +96,33 @@ async def test_manual_push_applies_to_selected_devices(push_db, device_client, c
     assert sum(not call.kwargs.get("dry_run", False) for call in device_client.apply_config.await_args_list) == count
 
 
+@pytest.mark.asyncio
+async def test_manual_push_skips_legacy_radius_template(push_db, device_client):
+    device = targets()
+    radius = [{
+        "id": 9, "name": "Legacy RADIUS", "category": "radius",
+        "fragment": {"system": {"auth": {"radius": {"secret": "stored"}}}},
+    }]
+    job = {"cancelled": False, "success": 0, "failed": 0, "skipped": 0, "total": 1, "done": False}
+    await app_module._run_config_push("manual-radius", device, radius, job)
+    assert job["skipped"] == 1
+    device_client.apply_config.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_auto_enforce_skips_legacy_radius_template(push_db, device_client):
+    poller = NetworkPoller()
+    radius = [{
+        "id": 9, "name": "Legacy RADIUS", "category": "radius",
+        "config_fragment": {"system": {"auth": {"radius": {"secret": "stored"}}}},
+    }]
+    result = await poller._enforce_device(
+        "10.0.0.1", "ap", radius, "canary", asyncio.Semaphore(1)
+    )
+    assert result[0] is True
+    device_client.apply_config.assert_not_awaited()
+
+
 def test_manual_push_route_still_accepts(operator_client, push_db, device_client):
     tid = _create_template(push_db, "Manual SNMP", {"services": {"snmp": {"community": "new"}}})
     response = operator_client.post("/api/config-push", json={"template_ids": [tid], "targets": [{"type": "ap", "ip": "10.0.0.1"}]})
