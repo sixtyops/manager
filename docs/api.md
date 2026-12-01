@@ -490,7 +490,7 @@ Get audit log entries. Requires admin role.
 
 ## User Management
 
-Local management-UI accounts (distinct from the built-in Radius users above).
+Local accounts for management UI login.
 
 ### `GET /api/users/me`
 Get the current authenticated user.
@@ -633,7 +633,7 @@ Get config enforcement log entries.
 ### `GET /api/config-prefill/{category}`
 Get pre-fill data for a config category by analyzing fleet configs.
 
-- **Supported categories**: `snmp`, `ntp`, `radius`, `users`, `syslog`, `watchdog`, `discovery`
+- **Supported categories**: `snmp`, `ntp`, `users`, `syslog`, `watchdog`, `discovery`
 - **Response**: `{ "prefilled", "data", "reason", "device_count", "match_count" }`
 
 ## Config Push

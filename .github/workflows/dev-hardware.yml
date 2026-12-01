@@ -24,7 +24,6 @@ jobs:
       SIXTYOPS_TEST_SWITCH_IP: ${{ vars.SIXTYOPS_TEST_SWITCH_IP || secrets.SIXTYOPS_TEST_SWITCH_IP }}
       SIXTYOPS_TEST_FIRMWARE_AP_IP: ${{ vars.SIXTYOPS_TEST_FIRMWARE_AP_IP || secrets.SIXTYOPS_TEST_FIRMWARE_AP_IP }}
       SIXTYOPS_TEST_CONFIG_AP_IP: ${{ vars.SIXTYOPS_TEST_CONFIG_AP_IP || secrets.SIXTYOPS_TEST_CONFIG_AP_IP }}
-      SIXTYOPS_TEST_RADIUS_AP_IP: ${{ vars.SIXTYOPS_TEST_RADIUS_AP_IP || secrets.SIXTYOPS_TEST_RADIUS_AP_IP }}
     steps:
       - uses: actions/checkout@v4
 
@@ -39,8 +38,7 @@ jobs:
             SIXTYOPS_TEST_AP_IP \
             SIXTYOPS_TEST_SWITCH_IP \
             SIXTYOPS_TEST_FIRMWARE_AP_IP \
-            SIXTYOPS_TEST_CONFIG_AP_IP \
-            SIXTYOPS_TEST_RADIUS_AP_IP
+            SIXTYOPS_TEST_CONFIG_AP_IP
           do
             if [ -z "${!name}" ]; then
               missing+=("$name")

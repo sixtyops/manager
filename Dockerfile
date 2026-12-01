@@ -37,7 +37,7 @@ RUN mkdir -p /app/firmware /app/data /app/backups /app/.ssh /app/nginx-conf \
     && chmod 700 /app/data /app/.ssh
 
 # Expose ports
-EXPOSE 8000 1812/udp
+EXPOSE 8000
 
 # Entrypoint matches Docker socket GID then drops to appuser via gosu
 ENTRYPOINT ["/entrypoint.sh"]

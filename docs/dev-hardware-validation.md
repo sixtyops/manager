@@ -16,8 +16,7 @@ This repo now has two live-dev validation lanes:
 
 - `dev_blocking`: merge-gating validation against the shared dev host and dedicated lab devices
 - `dev_sso`: separate non-blocking SSO/OIDC validation lane
-- `dev_nonblocking`: live tests that do not gate a merge. The RADIUS rollout
-  test uses this marker while RADIUS remains scheduled for removal.
+- `dev_nonblocking`: live tests that do not gate a merge.
 
 Set `SIXTYOPS_TEST_URL` to the authorized dev host URL for the authorized dev
 validation lane. Use this lane only with its authorized test devices.
@@ -182,8 +181,8 @@ through the owner's integration runner. The runner reads the private lab access
 file, exports the required `SIXTYOPS_TEST_*` variables for pytest only, and
 prints no variable value. The runner lives in the owner's private state folder.
 
-The lab has one access point (AP). Use it for the AP, firmware AP, config AP,
-and RADIUS AP roles. Run write tests on this lab one at a time. Before each
+The lab has one access point (AP). Use it for the AP, firmware AP, and config
+AP roles. Run write tests on this lab one at a time. Before each
 write run, confirm that the lab AP and switch are enabled in the dev host
 inventory, keep autoupdate and schedule settings off,
 and verify a full private backup.
@@ -198,7 +197,6 @@ SIXTYOPS_TEST_AP_IP=<ap-with-cpes> \
 SIXTYOPS_TEST_SWITCH_IP=<dedicated-switch> \
 SIXTYOPS_TEST_FIRMWARE_AP_IP=<firmware-test-ap> \
 SIXTYOPS_TEST_CONFIG_AP_IP=<config-test-ap> \
-SIXTYOPS_TEST_RADIUS_AP_IP=<radius-test-ap> \
 pytest -m "integration and dev_blocking" -v --tb=no -rN --timeout=900
 ```
 
@@ -215,9 +213,6 @@ SIXTYOPS_TEST_OIDC_REDIRECT_URI=<redirect-uri> \
 pytest -m "integration and dev_sso" -v --tb=no -rN
 ```
 
-The RADIUS rollout test is excluded from `dev_blocking`. Select it explicitly
-with `pytest -m "integration and dev_nonblocking"` when you need to run it.
-It is not part of the merge-gating hardware workflow.
 
 These options print each test name with its `PASSED`, `FAILED`, or `SKIPPED`
 status without printing tracebacks or a short summary that could include
@@ -243,13 +238,11 @@ with real Tachyon devices. They are skipped when `SIXTYOPS_TEST_URL` is unset.
 | `test_cpe_lifecycle.py` | Dedicated AP CPE signal/auth coverage |
 | `test_system_surface.py` | Dashboard, portal, device history, reports, analytics |
 | `test_live_crud.py` | Tower-site, device-group, and bulk-device CRUD with cleanup |
-| `test_radius_live.py` | RADIUS CRUD, defaults, targeted rollout, and restore |
 | `test_sso_live.py` | Separate non-blocking OIDC config and login affordance checks |
 
 **Safety:** The blocking lane mutates only dedicated lab devices named by env
 vars. Firmware tests restore the original version. Config restore tests push
-back the same config. The RADIUS rollout lane is explicitly targetable so it
-does not walk the whole enabled fleet.
+back the same config.
 
 **Environment variables:**
 
@@ -262,7 +255,6 @@ does not walk the whole enabled fleet.
 | `SIXTYOPS_TEST_SWITCH_IP` | *(required for `dev_blocking`)* | Dedicated switch |
 | `SIXTYOPS_TEST_FIRMWARE_AP_IP` | *(required for `dev_blocking`)* | Dedicated firmware test AP |
 | `SIXTYOPS_TEST_CONFIG_AP_IP` | *(required for `dev_blocking`)* | Dedicated config test AP |
-| `SIXTYOPS_TEST_RADIUS_AP_IP` | *(required for `dev_blocking`)* | Dedicated RADIUS rollout AP |
 
 ## Workflow Contracts
 
@@ -380,8 +372,8 @@ Modes:
   and runs the commit's poller for the set duration. The summary gives, per
   CPE, the count of `login()` calls, the count of reused sessions, and the
   time of each new login. It runs the poller only, not the web app, so it
-  does not download firmware, check for self-updates, or open the RADIUS
-  port. The proof logs out only sessions that its own login instrumentation
+  does not download firmware or check for self-updates. The proof logs out
+  only sessions that its own login instrumentation
   opened.
 
 For session-sensitive changes, run the exact-head session proof for at least
@@ -501,11 +493,11 @@ not establish access that was not verified.
   to `main`) and creates `sixtyops.service` systemd unit that runs compose up/down.
 - Standard deployment command uses both compose files:
   `docker compose -f docker-compose.yml -f docker-compose.standalone.yml up -d --build`.
-- Base compose publishes `8000/tcp` and `1812/udp`; standalone overlay adds
+- Base compose publishes `8000/tcp`; standalone overlay adds
   nginx ports `80/443` and certbot renewal loop (12h). The base publishes
   are env-overridable: set `BIND_IP=<host-ip>`, `HOST_PORT=<port>`, and/or
-  `RADIUS_HOST_PORT=<port>` to bind to a specific host IP / different host
-  port without editing `docker-compose.yml` (which would leave the tree
+  to bind to a specific host IP / different host port without editing
+  `docker-compose.yml` (which would leave the tree
   dirty and break the in-app self-update path). Set them in a `.env` file
   next to `docker-compose.yml` or export them in the shell that runs
   `docker compose up`: these are *Compose substitution* vars, not the

@@ -148,8 +148,8 @@ distinguish a credentials issue from a network-reachability issue.
   *Scheduled Automatic Updates* section and
   [docs/gradual-rollout.md](gradual-rollout.md) for how the 4-night
   rollout works.
-- **Deployment options** — HTTPS / Let's Encrypt detail, env vars,
-  reverse-proxy configurations, and RADIUS are in
+- **Deployment options** — HTTPS / Let's Encrypt detail, env vars, and
+  reverse-proxy configurations are in
   [docs/deployment.md](deployment.md).
 - **If something breaks** — start with
   [docs/troubleshooting.md](troubleshooting.md); if it's not there, email

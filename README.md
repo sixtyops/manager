@@ -62,7 +62,6 @@ You can also trigger immediate updates on any single AP, CPE, or switch from the
 The following features involve untested or high-impact operations — use with care:
 
 - **Configuration backup and restore** — Device configuration snapshots and CSV import/export
-- **Authentication** — Built-in RADIUS server and SSO / OIDC integration for AP and switch admin credentials
 
 These are marked **DANGEROUS** in the UI and should only be used after testing in a lab environment.
 
@@ -146,8 +145,7 @@ Background polling keeps data current. Check here before scheduling updates to u
 
 - **[Quickstart](docs/quickstart.md)** — Install to first device polled in ~10 minutes
 - **[Post-Deploy Checklist](docs/post-deploy-checklist.md)** — 5-minute smoke test after install
-- **[Deployment Guide](docs/deployment.md)** — HTTPS, RADIUS, environment variables
-- **[RADIUS Guide](docs/radius.md)** — Built-in RADIUS setup, client overrides, and device rollout workflow
+- **[Deployment Guide](docs/deployment.md)** — HTTPS and environment variables
 - **[Gradual Rollout](docs/gradual-rollout.md)** — How the 4-night rollout works
 - **[Release System](docs/release-system.md)** — Release channels, versioning, and self-update behavior
 - **[API Reference](docs/api.md)** — REST endpoints and WebSocket protocol

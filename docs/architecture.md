@@ -4,13 +4,13 @@
 > cut back to the firmware core (North Star v2, epic
 > [#316](https://github.com/sixtyops/manager/issues/316)). The target module layout is
 > in [rearchitecture.md](rearchitecture.md#target-layout). Modules marked
-> **(being removed)** below are deleted by that plan: RADIUS, SNMP traps,
-> webhooks, syslog forwarding, SFTP backup, the self-update apply path, the vendor
+> **(being removed)** below are deleted by that plan: SNMP traps, webhooks,
+> syslog forwarding, SFTP backup, the self-update apply path, the vendor
 > abstraction, feature gating, and the removed dummy poller.
 
 ## Overview
 
-SixtyOps Manager is a FastAPI application with an async-first architecture. The backend is Python, the frontend is server-rendered HTML with vanilla JavaScript, and real-time updates flow over WebSocket. Device-admin RADIUS authentication is provided by a built-in pyrad-based RADIUS server.
+SixtyOps Manager is a FastAPI application with an async-first architecture. The backend is Python, the frontend is server-rendered HTML with vanilla JavaScript, and real-time updates flow over WebSocket.
 
 ## Code Promotion Flow
 
@@ -47,11 +47,10 @@ feature branch  →  PR (CI + dev-hardware lane)  →  main  →  dev tag (vX.Y.
 Lambda Webhook│          │
        ┌──────▼──────────▼──┐
        │  SQLite (database) │
-       └──────┬─────────────┘
-              │               HTTPS/curl
-              ▼               ▼
-      RADIUS Server (pyrad)  Network Devices
-          (UDP 1812)
+       └────────────────────┘
+                              HTTPS/curl
+                                   ▼
+                            Network Devices
 ```
 
 ## Modules
@@ -64,8 +63,6 @@ Key responsibilities:
 - 30+ REST endpoints for sites, APs, CPEs, firmware, updates, settings, rollouts
 - WebSocket broadcast to all connected clients
 - Update job orchestration with serial CPE, AP, then switch ordering
-- App lifespan management (starts/stops poller, scheduler, release checks, and Radius log sync)
-- Manages the in-process pyrad RADIUS server for built-in device-admin authentication
 
 ### `tachyon.py` - Device Communication
 
@@ -117,22 +114,11 @@ Background task that polls all APs every 60 seconds. Discovers connected CPEs, c
 
 ### `database.py` - Data Layer
 
-SQLite database with schema creation, migrations, and CRUD helpers for inventory, jobs, auth, config backups, and Radius state. Radius-related tables include `radius_users`, `radius_auth_log`, and `radius_client_overrides`.
+SQLite database with schema creation, migrations, and CRUD helpers for inventory, jobs, auth, and config backups.
 
 ### `auth.py` - Authentication
 
 Web login authentication for the management UI. Supports local username/password and optional OIDC SSO. Sessions are stored in SQLite with a 24-hour TTL and validated for both HTTP and WebSocket requests.
-
-### `builtin_radius.py` - Device Admin RADIUS Control Plane (being removed)
-
-Application-side management for the built-in pyrad RADIUS server used by APs, switches, and other managed devices.
-
-Key responsibilities:
-- Stores built-in RADIUS users, auth history, and manual client overrides in SQLite
-- Reads configuration directly from the database — no config file generation
-- Manages the in-process pyrad server lifecycle (start/stop/restart on config changes)
-- Logs authentication results directly to SQLite for stats and audit history
-- Enforces reserved usernames (`admin` and `root`) for device-admin RADIUS accounts
 
 ### `models.py` - Data Models
 
@@ -151,8 +137,8 @@ Sends rich webhook notifications on job completion with success/failure counts, 
 Defines the `Feature` enum and classifies features as stable or dangerous. All features are always enabled — there is no license gating or remote validation.
 
 Key concepts:
-- **Feature enum**: All 15 features (firmware updates, config management, notifications, auth, etc.)
-- **Dangerous classification**: 6 features that make sweeping network changes are labeled "dangerous" in the UI: `CONFIG_BACKUP`, `CONFIG_TEMPLATES`, `CONFIG_COMPLIANCE`, `CONFIG_PUSH`, `RADIUS_AUTH`, `SSO_OIDC`
+- **Feature enum**: 14 features (firmware updates, config management, notifications, auth, etc.)
+- **Dangerous classification**: 5 features that make sweeping network changes are labeled "dangerous" in the UI: `CONFIG_BACKUP`, `CONFIG_TEMPLATES`, `CONFIG_COMPLIANCE`, `CONFIG_PUSH`, `SSO_OIDC`
 - **No-op dependencies**: `require_feature()` and `require_pro()` remain in 60+ endpoint signatures but do nothing — kept for minimal diff and future extensibility
 - **Backward compatibility**: `license.py` re-exports everything from `features.py` so existing imports continue to work
 
@@ -164,7 +150,7 @@ Respects appliance version compatibility: if a release's notes contain `<!-- min
 
 ## Feature Classification
 
-All 15 features are always enabled. Six features that make sweeping changes to network devices or authentication infrastructure are classified as "dangerous" and shown with an amber badge in the UI:
+All 14 features are always enabled. Five features that make sweeping changes to network devices or authentication infrastructure are classified as "dangerous" and shown with an amber badge in the UI:
 
 | Dangerous Feature | Why |
 |-------------------|-----|
@@ -172,7 +158,6 @@ All 15 features are always enabled. Six features that make sweeping changes to n
 | `CONFIG_TEMPLATES` | Templates push config patterns fleet-wide |
 | `CONFIG_COMPLIANCE` | Auto-enforces config drift corrections across all devices |
 | `CONFIG_PUSH` | Pushes configuration changes to live production devices |
-| `RADIUS_AUTH` | Changes authentication infrastructure for all managed devices |
 | `SSO_OIDC` | Changes login/authentication for the management UI |
 
 The remaining 9 features (firmware updates, Slack, SNMP, webhooks, device portal, history, sites, beta firmware, firmware holds) are stable and have no special label.
