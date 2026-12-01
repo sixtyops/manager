@@ -11058,6 +11058,11 @@
                 }
                 const data = await resp.json();
                 configCompliance = data.devices || {};
+                const cfgResp = await fetch('/api/configs');
+                if (cfgResp.ok) {
+                    const cfgData = await cfgResp.json();
+                    configSummary = cfgData.configs || {};
+                }
                 if (activeColumnMode === 'config') renderTable();
                 updateConfigStats();
 
