@@ -7656,12 +7656,45 @@ async def get_device_history_api(
 
 @app.get("/api/job-history", tags=["config"])
 async def get_job_history_api(
-    page: int = 1, per_page: int = 50,
+    page: int = 1, per_page: int = 50, offset: int = None,
+    status: str = None, from_date: str = None, to_date: str = None,
     session: dict = Depends(require_auth),
 ):
-    """Get paginated job history summaries."""
-    items, total = db.get_job_history_paginated(page=page, per_page=per_page)
-    return {"jobs": items, "total": total, "page": page, "per_page": per_page}
+    """Get filtered and paginated job history summaries."""
+    per_page = max(1, min(per_page, 500))
+    offset = max(0, offset if offset is not None else (max(1, page) - 1) * per_page)
+    if not status and not from_date and not to_date:
+        page = offset // per_page + 1
+        items, total = db.get_job_history_paginated(page=page, per_page=per_page)
+        return {"jobs": items, "total": total, "page": page, "per_page": per_page, "offset": offset}
+    matches = []
+    scan_page = 1
+    while True:
+        batch, total_rows = db.get_job_history_paginated(page=scan_page, per_page=500)
+        for job in batch:
+            completed_at = job.get("completed_at") or ""
+            if from_date and completed_at < from_date:
+                continue
+            if to_date and completed_at > to_date:
+                continue
+            if status:
+                if status == "failed" and not job.get("failed_count"):
+                    continue
+                if status == "success" and (not job.get("success_count") or job.get("failed_count")):
+                    continue
+                if status == "skipped" and not job.get("skipped_count"):
+                    continue
+                if status == "cancelled" and not job.get("cancelled_count"):
+                    continue
+                if status not in {"failed", "success", "skipped", "cancelled"}:
+                    continue
+            matches.append(job)
+        if not batch or scan_page * 500 >= total_rows:
+            break
+        scan_page += 1
+    filtered_total = len(matches)
+    items = matches[offset:offset + per_page]
+    return {"jobs": items, "total": filtered_total, "page": page, "per_page": per_page, "offset": offset}
 
 
 @app.get("/api/job-history/{job_id}/devices", tags=["config"])
