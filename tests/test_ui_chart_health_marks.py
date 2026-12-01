@@ -36,7 +36,7 @@ def test_both_chart_views_render_agreed_health_marks(tmp_path):
 
     source = TEMPLATE.read_text(encoding="utf-8")
     code = "\n".join(_function(source, name) for name in (
-        "shBuildRainChart", "shBuildDistanceChart", "shRenderLegend"
+        "shBuildRainChart", "shBuildDistanceChart", "shRenderLegend", "shHealthMark"
     ))
     # Include the actual template's chart helpers and state constants.
     start = source.index("        const SH_CLIMATES = {")
@@ -50,7 +50,7 @@ const [modulePath, executablePath, code, helpers, colors, chartPath, screenshots
  const browser=await require(modulePath).chromium.launch({executablePath});
  try {
   const page=await browser.newPage({viewport:{width:1440,height:900},deviceScaleFactor:1});
-  await page.setContent('<style>:root{--info-text:#1D4ED8;--text-dim:#6B7280}body{font:14px Arial;margin:24px;color:#1f2937}.chart{width:1392px;height:560px}canvas{width:100%;height:100%}</style><h1 id="title"></h1><div class="chart"><canvas id="plot"></canvas></div><div id="chartLegend"></div>');
+  await page.setContent('<style>:root{--info-text:#1D4ED8;--text-dim:#6B7280;--text:#374151}.signal-good{color:var(--text)}body{font:14px Arial;margin:24px;color:#1f2937}.chart{width:1392px;height:560px}canvas{width:100%;height:100%}</style><span class="signal-good" id="signal-reading">-55 dBm</span><h1 id="title"></h1><div class="chart"><canvas id="plot"></canvas></div><div id="chartLegend"></div><div id="tooltip-marks"></div>');
   await page.addScriptTag({path:chartPath});
   const result=await page.evaluate(({code,helpers,colors,screenshots})=>{
    const data=[
@@ -65,8 +65,12 @@ const [modulePath, executablePath, code, helpers, colors, chartPath, screenshots
     shCollectCpes:()=>({cpes:data,offlineAps:offline}), shActiveClimate:()=>({r999:12,r9999:42}),
     shExternalTooltip:()=>{}, shMarginLinesPlugin:{id:'margin'}, shHoveredCpe:null,
     shSetHoveredCpe:()=>{}, selectCPE:()=>{}, shView:'rain'};
-   const setup=new Function('ctx',`const Chart=ctx.Chart, document=ctx.document, HEALTH_LABEL=ctx.HEALTH_LABEL;\nconst shCollectCpes=ctx.shCollectCpes, shActiveClimate=ctx.shActiveClimate, shExternalTooltip=ctx.shExternalTooltip, shMarginLinesPlugin=ctx.shMarginLinesPlugin, shSetHoveredCpe=ctx.shSetHoveredCpe, selectCPE=ctx.selectCPE; let chart=null;\n${helpers}\n${colors}\n${code}\nreturn {shBuildRainChart,shBuildDistanceChart,shRenderLegend,shColorFor,shBorderFor,shPointStyleFor,setView:v=>shView=v};`);
+   const setup=new Function('ctx',`const Chart=ctx.Chart, document=ctx.document, HEALTH_LABEL=ctx.HEALTH_LABEL;\nconst shCollectCpes=ctx.shCollectCpes, shActiveClimate=ctx.shActiveClimate, shExternalTooltip=ctx.shExternalTooltip, shMarginLinesPlugin=ctx.shMarginLinesPlugin, shSetHoveredCpe=ctx.shSetHoveredCpe, selectCPE=ctx.selectCPE; let chart=null;\n${helpers}\n${colors}\n${code}\nreturn {shBuildRainChart,shBuildDistanceChart,shRenderLegend,shHealthMark,shColorFor,shBorderFor,shPointStyleFor,setView:v=>shView=v};`);
    const build=setup(context);
+   const tooltipMarks=['green','yellow','red'].map(h=>build.shHealthMark(h));
+   document.querySelector('#tooltip-marks').innerHTML=tooltipMarks.join('');
+   if(!tooltipMarks[0].includes('<circle') || !tooltipMarks[1].includes('<path') || !tooltipMarks[2].includes('<rect')) throw new Error('tooltip state marks must use circle, triangle, and square');
+   if(getComputedStyle(document.querySelector('#signal-reading')).color!=='rgb(55, 65, 81)') throw new Error('healthy signal reading text must stay neutral');
    const states=['green','yellow','red','signal','offline'];
    const expected={green:['#10b981','#FFFFFF','circle'],yellow:['#f59e0b','#FFFFFF','triangle'],red:['#dc2626','#FFFFFF','rect'],signal:['#6b7280','#FFFFFF','circle'],offline:['#FFFFFF','#374151','rect']};
    window.chartHealthDraw=(name)=>{

@@ -1260,7 +1260,7 @@
         }
 
         /* Signal colors */
-        .signal-good { color: var(--success-text); }
+        .signal-good { color: var(--text); }
         .signal-low { color: var(--warning-text); }
         .signal-critical { color: var(--danger-fill); }
         .sh-sig-margin {
@@ -6213,6 +6213,18 @@
             };
         }
 
+        function shHealthMark(h) {
+            return '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">'
+                + (h === 'red'
+                    ? '<rect x="1.5" y="1.5" width="9" height="9" fill="#dc2626" stroke="#FFFFFF" stroke-width="1.5"/>'
+                    : h === 'yellow'
+                    ? '<path d="M6 1 11 11H1Z" fill="#f59e0b" stroke="#FFFFFF" stroke-width="1.5"/>'
+                    : h === 'offline'
+                    ? '<rect x="1.5" y="1.5" width="9" height="9" fill="#FFFFFF" stroke="#374151" stroke-width="2"/>'
+                    : '<circle cx="6" cy="6" r="4.5" fill="#10b981" stroke="#FFFFFF" stroke-width="1.5"/>')
+                + '</svg>';
+        }
+
         function shFillCpop(cpe) {
             const maxR = cpe.max_rain_mm_hr;
             const hRain = shHealthFromRain(maxR);
@@ -6236,6 +6248,8 @@
             const tgtPct = tgt != null ? shClamp01((tgt - SH_SIG_MIN) / (SH_SIG_MAX - SH_SIG_MIN)) * 100 : null;
             const dm = (sig != null && tgt != null) ? Math.round(sig - tgt) : null;
             const sigBucket = dm == null ? h : (dm >= 0 ? 'green' : dm >= -5 ? 'yellow' : 'red');
+            document.getElementById('cpopSignalMark').innerHTML = shHealthMark(sigBucket);
+            document.getElementById('cpopRainMark').innerHTML = shHealthMark(h);
             const sigFill = document.getElementById('cpopSignalFill');
             sigFill.style.width = sigPct + '%';
             sigFill.className = 'cpop-bar-fill ' + sigBucket;
@@ -6521,23 +6535,14 @@
                 const h = shHealthFromRain(c.max_rain_mm_hr);
                 if (h && cnt[h] != null) cnt[h]++;
             }
-            const mark = (h) => '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">'
-                + (h === 'red'
-                    ? '<rect x="1.5" y="1.5" width="9" height="9" fill="#dc2626" stroke="#FFFFFF" stroke-width="1.5"/>'
-                    : h === 'yellow'
-                    ? '<path d="M6 1 11 11H1Z" fill="#f59e0b" stroke="#FFFFFF" stroke-width="1.5"/>'
-                    : h === 'offline'
-                    ? '<rect x="1.5" y="1.5" width="9" height="9" fill="#FFFFFF" stroke="#374151" stroke-width="2"/>'
-                    : '<circle cx="6" cy="6" r="4.5" fill="#10b981" stroke="#FFFFFF" stroke-width="1.5"/>')
-                + '</svg>';
             const stat = (h, n, label) =>
-                '<span class="item">' + mark(h) + '<strong>' + n + '</strong> ' + label + '</span>';
+                '<span class="item">' + shHealthMark(h) + '<strong>' + n + '</strong> ' + label + '</span>';
             el.innerHTML =
                 stat('green', cnt.green, HEALTH_LABEL.green)
               + stat('yellow', cnt.yellow, HEALTH_LABEL.yellow)
               + stat('red', cnt.red, HEALTH_LABEL.red)
               + (cnt.signal ? '<span class="item signal-only"><span class="dot" style="background:var(--text-dim)"></span><strong>' + cnt.signal + '</strong> ' + HEALTH_LABEL.signal + '</span>' : '')
-              + '<span class="item">' + mark('offline') + 'Offline AP</span>';
+              + '<span class="item">' + shHealthMark('offline') + 'Offline AP</span>';
         }
 
         function shApplyTopologyClimate(topo) {
@@ -11442,14 +11447,14 @@
             <div class="cpop-meta" id="cpopMeta"></div>
         </div>
         <div class="cpop-gauge">
-            <div class="cpop-gauge-label"><span class="lbl">Signal</span><span class="val" id="cpopSignalVal"></span></div>
+            <div class="cpop-gauge-label"><span class="lbl"><span id="cpopSignalMark" aria-hidden="true"></span>Signal</span><span class="val" id="cpopSignalVal"></span></div>
             <div class="cpop-bar">
                 <div class="cpop-bar-fill" id="cpopSignalFill"></div>
                 <div class="cpop-bar-tick" id="cpopSignalTarget"></div>
             </div>
         </div>
         <div class="cpop-gauge">
-            <div class="cpop-gauge-label"><span class="lbl">Rain tolerance</span><span class="val" id="cpopRainVal"></span></div>
+            <div class="cpop-gauge-label"><span class="lbl"><span id="cpopRainMark" aria-hidden="true"></span>Rain tolerance</span><span class="val" id="cpopRainVal"></span></div>
             <div class="cpop-bar">
                 <div class="cpop-bar-fill" id="cpopRainFill"></div>
                 <div class="cpop-bar-tick muted" id="cpopRain999"></div>
