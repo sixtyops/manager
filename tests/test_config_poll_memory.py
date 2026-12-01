@@ -2,6 +2,7 @@ import asyncio
 import gc
 import hashlib
 import json
+import os
 import tracemalloc
 from pathlib import Path
 
@@ -12,6 +13,62 @@ from updater.poller import NetworkPoller
 from updater.vendors import init_vendors
 from updater.vendors.tachyon import TachyonDriver
 from updater.vendors.tachyon.client import TachyonClient
+
+
+def _rss_bytes():
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith("VmRSS:"):
+            return int(line.split()[1]) * 1024
+    raise RuntimeError("VmRSS is missing from /proc/self/status")
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix" or not Path("/proc/self/status").exists(), reason="RSS gate requires Linux")
+async def test_daily_config_poll_rss_growth_stays_below_limit(monkeypatch, mock_db):
+    fixture_dir = Path(__file__).parent / "fixtures" / "tachyon"
+    config = json.loads((fixture_dir / "management_zone_static.json").read_text())
+    interfaces = json.loads((fixture_dir / "ap_interfaces.json").read_text())["interfaces"]
+    config["network"]["interfaces"] = {
+        name: {"enabled": True, "mtu": 1500, "macaddr": "02:00:00:00:00:02"}
+        for name in interfaces
+    }
+
+    def device_config(ip):
+        return json.dumps(
+            {**config, "system": {"name": ip, "location": "Offline lab"}},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    async def connect(self):
+        return True
+
+    async def curl(self, method, path):
+        assert (method, path) == ("GET", "/cgi.lua/config")
+        await asyncio.sleep(0)
+        return 200, device_config(self.ip)
+
+    init_vendors()
+    monkeypatch.setattr(TachyonDriver, "connect", connect)
+    monkeypatch.setattr(TachyonClient, "_curl", curl)
+    monkeypatch.setattr(logging_filter, "_secrets", set())
+    monkeypatch.setattr(logging_filter, "_device_tokens", {})
+    monkeypatch.setattr(logging_filter, "_pattern", None)
+    ips = [f"192.0.2.{i}" for i in range(1, 201)]
+    for ip in ips:
+        db.upsert_access_point(ip, "offline", "offline-fixture")
+    db.get_setting("config_poll_enabled")
+    poller = NetworkPoller()
+
+    gc.collect()
+    before = _rss_bytes()
+    await poller.poll_all_configs()
+    await poller.poll_all_configs()
+    gc.collect()
+    growth = _rss_bytes() - before
+    growth_mib = growth / (1024 ** 2)
+    print(f"Two 200-config polls grew RSS by {growth_mib:.3f} MiB")
+    assert growth <= 256 * 1024 ** 2, f"RSS grew by {growth_mib:.3f} MiB; limit is 256 MiB"
 
 
 @pytest.mark.asyncio
