@@ -1228,9 +1228,10 @@
             width: 14px;
             height: 14px;
         }
-        .device-icon.cpe.green { background: var(--success); color: var(--text); }
-        .device-icon.cpe.yellow { background: var(--warning-bg); color: var(--warning-text); }
-        .device-icon.cpe.red { background: var(--danger-fill); color: var(--danger-fill-text); }
+        .device-icon.cpe.green { background: var(--success); color: var(--text); border-radius: 50%; }
+        .device-icon.cpe.yellow { background: var(--warning); color: transparent; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+        .device-icon.cpe.red { background: var(--danger); color: var(--danger-fill-text); border-radius: 0; }
+        .device-icon.cpe.offline { background: transparent; color: transparent; border: 1px solid var(--text-dim); border-radius: 0; box-sizing: border-box; }
 
         .tree-badge {
             font-size: var(--text-sm);
@@ -5605,7 +5606,7 @@
             const sortedCPEs = [...cpes].sort(deviceComparator());
             for (const cpe of sortedCPEs) {
                 const parentOffline = isOffline;
-                const health = parentOffline ? 'red' : (cpe.signal_health || 'red');
+                const health = parentOffline ? 'offline' : (cpe.signal_health || 'red');
                 const cpeName = cpe.system_name || cpe.mac || 'Unknown';
                 const cpeIp = cpe.ip || '';
                 const signalVal = cpe.primary_signal;
@@ -6370,7 +6371,7 @@
                 mark9999: {
                     type: 'line', yMin: z.r9999, yMax: z.r9999,
                     borderColor: '#10b981', borderWidth: 1.5, borderDash: [6,3],
-                    label: { display: true, content: '99.99% storm: ' + z.r9999 + ' mm/hr', color: 'var(--state-neutral-text)',
+                    label: { display: true, content: '99.99% storm: ' + z.r9999 + ' mm/hr', color: '#374151',
                              position: 'end', backgroundColor: 'rgba(255,255,255,.92)', font: { size: 10 }, padding: 4, yAdjust: 8 },
                 },
             };
@@ -6405,11 +6406,11 @@
                     },
                     scales: {
                         x: { type: 'linear', min: 0,
-                             title: { display: true, text: 'Distance (m)', color: 'var(--state-neutral-text)', font: { size: 11 } },
+                             title: { display: true, text: 'Distance (m)', color: '#374151', font: { size: 11 } },
                              grid: { color: '#eef0f3' }, ticks: { color: '#6b7280', font: { size: 11 }, stepSize: 5 } },
                         y: { type: 'linear', min: 0, max: SH_Y_MAX_RAIN,
                              afterFit: s => { s.width = SH_Y_AXIS_W; },
-                             title: { display: true, text: 'Survives rain up to (mm/hr)', color: 'var(--state-neutral-text)', font: { size: 11 } },
+                             title: { display: true, text: 'Survives rain up to (mm/hr)', color: '#374151', font: { size: 11 } },
                              grid: { color: '#eef0f3' }, ticks: { color: '#6b7280', font: { size: 11 }, stepSize: 5 } },
                     },
                     plugins: {
@@ -6469,11 +6470,11 @@
                     },
                     scales: {
                         x: { type: 'linear', min: 0,
-                             title: { display: true, text: 'Distance (m)', color: 'var(--state-neutral-text)', font: { size: 11 } },
+                             title: { display: true, text: 'Distance (m)', color: '#374151', font: { size: 11 } },
                              grid: { color: '#eef0f3' }, ticks: { color: '#6b7280', font: { size: 11 }, stepSize: 5 } },
                         y: { min: SH_SIG_MIN, max: SH_SIG_MAX,
                              afterFit: s => { s.width = SH_Y_AXIS_W; },
-                             title: { display: true, text: 'Signal (dBm)', color: 'var(--state-neutral-text)', font: { size: 11 } },
+                             title: { display: true, text: 'Signal (dBm)', color: '#374151', font: { size: 11 } },
                              grid: { color: '#eef0f3' }, ticks: { color: '#6b7280', font: { size: 11 }, stepSize: 5 } },
                     },
                     plugins: {
@@ -6483,7 +6484,7 @@
                                 floor: {
                                     type: 'line', yMin: SH_MCS1_FLOOR, yMax: SH_MCS1_FLOOR,
                                     borderColor: '#9ca3af', borderWidth: 1.5, borderDash: [4,4],
-                                    label: { display: true, content: 'MCS1 floor', color: 'var(--state-neutral-text)', position: 'start',
+                                    label: { display: true, content: 'MCS1 floor', color: '#374151', position: 'start',
                                              backgroundColor: 'rgba(255,255,255,.9)', font: { size: 10 }, padding: 4 },
                                 },
                             },

@@ -84,6 +84,10 @@ const [modulePath, executablePath, code, helpers, colors, chartPath, screenshots
      if(h==='offline' && dataset.borderWidth!==2) throw new Error(`${name} offline ring is not 2px`);
     }
     if(window.currentHealthChart) window.currentHealthChart.destroy();
+    const neutralColor='#374151';
+    const axes=cfg.options.scales;
+    for(const axis of Object.values(axes)) if(axis.title.color!==neutralColor) throw new Error(`${name} axis title must use neutral text`);
+    if(name==='signal' && cfg.options.plugins.annotation.annotations.floor.label.color!==neutralColor) throw new Error('MCS1 floor label must use neutral text');
     window.currentHealthChart=new Chart(document.querySelector('#plot').getContext('2d'),cfg);
     document.querySelector('#title').textContent=name==='rain'?'Rain Fade':'Distance / Signal';
     build.shRenderLegend();
@@ -135,3 +139,11 @@ const [modulePath, executablePath, code, helpers, colors, chartPath, screenshots
         assert re.search(
             re.escape(selector).replace(r"\ ", r"\s+") + rf"\s*\{{[^}}]*var\({re.escape(token)}\)", source, re.S
         ), f"{selector} must use the healthy green token"
+
+
+def test_chart_neutral_labels_use_a_canvas_colour():
+    source = TEMPLATE.read_text(encoding="utf-8")
+    for label in ("Distance (m)", "Survives rain up to (mm/hr)", "Signal (dBm)", "MCS1 floor", "99.99% storm:"):
+        match = re.search(r"(?:text: |content: )'" + re.escape(label) + r"[^']*'[^\n]*color: '([^']+)'", source)
+        assert match, f"missing neutral colour for {label}"
+        assert match.group(1) == "#374151", f"{label} must use the neutral canvas colour"

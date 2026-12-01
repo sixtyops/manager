@@ -146,6 +146,51 @@ def test_aggregate_health_dots_have_distinct_shapes(state, shape_rule):
     assert re.search(shape_rule, rule.group(1)), f"{state} status-dot has no shape cue"
 
 
+@pytest.mark.parametrize(("state", "shape_rule"), [
+    ("green", r"border-radius:\s*50%"),
+    ("yellow", r"clip-path:\s*polygon\("),
+    ("red", r"border-radius:\s*0"),
+    ("offline", r"border-radius:\s*0"),
+])
+def test_cpe_table_marks_match_chart_state_shapes(state, shape_rule):
+    html = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
+    rule = re.search(rf"\.device-icon\.cpe\.{state}\s*\{{([^}}]*)\}}", html)
+    assert rule, f"missing {state} CPE status-mark class"
+    assert re.search(shape_rule, rule.group(1)), f"{state} CPE mark has no matching shape"
+    cpe_health = re.search(r"const health = ([^;]+);", html)
+    assert cpe_health and "parentOffline ? 'offline'" in cpe_health.group(1)
+
+
+def test_cpe_table_marks_render_chart_shapes_in_chromium():
+    node = shutil.which("node")
+    module = os.environ.get("SIXTYOPS_UI_PLAYWRIGHT_MODULE", "playwright")
+    executable = os.environ.get("SIXTYOPS_UI_CHROMIUM_EXECUTABLE")
+    if not node or not executable or not Path(executable).is_file():
+        pytest.skip("Node, Playwright, and cached Chromium are required")
+    source = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
+    style = re.search(r"<style>(.*?)</style>", source, re.S).group(1)
+    script = r'''
+const assert=require('node:assert/strict');
+const [modulePath,executablePath,style]=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+(async()=>{
+ const browser=await require(modulePath).chromium.launch({executablePath});
+ try {
+  const page=await browser.newPage();
+  await page.setContent(`<style>${style}</style><div class="device-icon cpe green"></div><div class="device-icon cpe yellow"></div><div class="device-icon cpe red"></div><div class="device-icon cpe offline"></div>`);
+  const shapes=await page.locator('.device-icon.cpe').evaluateAll(nodes=>nodes.map(node=>{const s=getComputedStyle(node);return {radius:s.borderRadius,clip:s.clipPath,background:s.backgroundColor,border:s.borderColor}}));
+  assert.equal(shapes[0].radius,'50%');
+  assert.notEqual(shapes[1].clip,'none');
+  assert.equal(shapes[2].radius,'0px');
+  assert.equal(shapes[3].radius,'0px');
+  assert.equal(shapes[3].background,'rgba(0, 0, 0, 0)');
+ } finally {await browser.close();}
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+    result = subprocess.run([node, "-e", script], input=json.dumps([module, executable, style]),
+                            text=True, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
 def test_aggregate_health_dots_expose_accessible_names_in_browser():
     node = shutil.which("node")
     module = os.environ.get("SIXTYOPS_UI_PLAYWRIGHT_MODULE", "playwright")
