@@ -477,8 +477,8 @@
         }
         .settings-subtab:hover { color: #374151; }
         .settings-subtab.active { color: var(--primary); border-bottom-color: var(--primary); }
-        .system-subpanel, .notif-subpanel, .access-subpanel, .radius-subpanel { display: none; }
-        .system-subpanel.active, .notif-subpanel.active, .access-subpanel.active, .radius-subpanel.active {
+        .system-subpanel, .notif-subpanel, .access-subpanel { display: none; }
+        .system-subpanel.active, .notif-subpanel.active, .access-subpanel.active {
             display: block;
             flex: 1;
             min-height: 0;
@@ -3341,7 +3341,6 @@
                                     <div><label for="cfgRadiusSecret">Secret</label><input type="password" id="cfgRadiusSecret" name="cfgRadiusSecret" placeholder="shared secret" autocomplete="off" data-1p-ignore style="width:100%;"></div>
                                 </div>
                                 <div style="margin-top:6px;font-size:var(--text-xs);color:var(--state-neutral-text);">
-                                    <a class="action-link" onclick="prefillBuiltinRadiusConfig();event.stopPropagation();">Use this appliance's RADIUS</a>
                                 </div>
                             </div>
                         </div>
@@ -3409,7 +3408,6 @@
                 <button class="settings-tab active" data-tab="system" onclick="switchSettingsTab('system')">System</button>
                 <button class="settings-tab" data-tab="notifications" onclick="switchSettingsTab('notifications')">Notifications</button>
                 <button class="settings-tab" data-tab="access" data-min-role="admin" onclick="switchSettingsTab('access')">Access</button>
-                <button class="settings-tab" data-tab="radius" onclick="switchSettingsTab('radius')">RADIUS</button>
                 <button class="settings-tab" data-tab="about" onclick="switchSettingsTab('about')">About</button>
             </div>
 
@@ -3838,146 +3836,6 @@
             </div>
 
             <!-- Radius Panel -->
-            <div class="settings-panel" id="settingsPanel-radius">
-                <p class="u-note-inline">Built-in RADIUS for downstream device and admin authentication, plus client allowlists and logs.</p>
-                <div class="settings-subtabs" id="radiusSubtabs">
-                    <button class="settings-subtab active" data-subtab="server" onclick="switchRadiusSubtab('server')">Server</button>
-                    <button class="settings-subtab" data-subtab="clients" onclick="switchRadiusSubtab('clients')">Clients & Logs</button>
-                </div>
-
-                <div class="radius-subpanel active" id="radiusSub-server" data-min-role-disable-tree="operator">
-                    <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
-                        <label class="settings-section-title" style="margin:0;">Built-in RADIUS Server</label>
-                        <span id="authRadiusBadge" class="auth-status-badge">Inactive</span>
-                        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;margin-left:auto;font-size:0.72rem;color:var(--text-muted);">
-                            <input type="checkbox" id="authRadiusEnabled" name="authRadiusEnabled" onchange="toggleRadiusFields()">
-                            Enabled
-                        </label>
-                    </div>
-                    <div id="radiusFields">
-                        <div style="display:grid;grid-template-columns:1fr 1fr 100px 130px;gap:6px;">
-                            <div>
-                                <label class="u-label-xs" for="authRadiusHost">Address</label>
-                                <input type="text" id="authRadiusHost" name="authRadiusHost" placeholder="e.g. 10.0.0.50" class="u-input-compact">
-                            </div>
-                            <div>
-                                <label class="u-label-xs" for="authRadiusSecret">Shared Secret</label>
-                                <div style="position:relative;">
-                                    <input type="password" id="authRadiusSecret" name="authRadiusSecret" placeholder="Enter secret" class="u-input-compact" style="padding-right:28px;">
-                                    <button type="button" onclick="const i=document.getElementById('authRadiusSecret');i.type=i.type==='password'?'text':'password';this.textContent=i.type==='password'?'\u{1F441}':'\u{1F648}';" style="position:absolute;right:4px;top:50%;transform:translateY(-50%);background:none;border:none;cursor:pointer;font-size:0.7rem;padding:2px;line-height:1;color:var(--state-neutral-text);">&#x1F441;</button>
-                                </div>
-                            </div>
-                            <div>
-                                <label class="u-label-xs" for="authRadiusPort">Port</label>
-                                <input type="number" id="authRadiusPort" name="authRadiusPort" min="1" max="65535" value="1812" class="u-input-compact">
-                            </div>
-                            <div>
-                                <label class="u-label-xs" for="authRadiusAuthMode">Auth Mode</label>
-                                <select id="authRadiusAuthMode" name="authRadiusAuthMode" onchange="toggleRadiusAuthMode()" class="u-input-compact">
-                                    <option value="local">Local Users</option>
-                                    <option value="ldap">LDAP / AD</option>
-                                </select>
-                            </div>
-                        </div>
-
-                        <!-- LDAP Config (hidden by default) -->
-                        <div id="radiusLdapSection" class="hidden" style="margin-top:8px;">
-                            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
-                                <div style="grid-column:span 2;">
-                                    <label class="u-label-xs" for="radiusLdapUrl">LDAP URL</label>
-                                    <input type="text" id="radiusLdapUrl" name="radiusLdapUrl" placeholder="ldaps://ad.example.com" class="u-input-compact">
-                                </div>
-                                <div>
-                                    <label class="u-label-xs" for="radiusLdapBindDn">Bind DN</label>
-                                    <input type="text" id="radiusLdapBindDn" name="radiusLdapBindDn" placeholder="CN=svc_radius,OU=..." class="u-input-compact">
-                                </div>
-                                <div>
-                                    <label class="u-label-xs" for="radiusLdapPassword">Bind Password</label>
-                                    <input type="password" id="radiusLdapPassword" name="radiusLdapPassword" placeholder="Enter password" class="u-input-compact">
-                                </div>
-                                <div style="grid-column:span 2;">
-                                    <label class="u-label-xs" for="radiusLdapBaseDn">Base DN</label>
-                                    <input type="text" id="radiusLdapBaseDn" name="radiusLdapBaseDn" placeholder="DC=example,DC=com" class="u-input-compact">
-                                </div>
-                                <div style="grid-column:span 2;">
-                                    <label class="u-label-xs" for="radiusLdapUserFilter">User Filter</label>
-                                    <input type="text" id="radiusLdapUserFilter" name="radiusLdapUserFilter" placeholder="(&(objectClass=user)(sAMAccountName={username}))" class="u-input-compact">
-                                </div>
-                            </div>
-                            <div style="display:flex;gap:6px;align-items:center;margin-top:6px;">
-                                <button class="backup-btn u-bg-muted-cta" onclick="testRadiusLdap()">Test LDAP</button>
-                                <span id="radiusLdapStatus" class="u-text-xs-muted"></span>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- Client acceptance mode -->
-                    <div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border-light);">
-                        <div style="display:flex;align-items:center;gap:8px;">
-                            <label class="u-label-xs" style="margin:0;white-space:nowrap;" for="radiusClientMode">Client Policy</label>
-                            <select id="radiusClientMode" name="radiusClientMode" class="u-input-compact" style="width:auto;max-width:260px;">
-                                <option value="open">Accept any device with correct secret</option>
-                                <option value="restricted">Restrict to inventory + manual overrides</option>
-                            </select>
-                            <span class="u-text-xxs-muted">IPs are spoofable. The shared secret is the real gate.</span>
-                        </div>
-                    </div>
-
-                    <div style="display:flex;gap:6px;align-items:center;margin-top:10px;flex-wrap:wrap;">
-                        <button class="backup-btn" style="background:var(--primary-fill);color:#fff;font-weight:500;" onclick="saveRadiusConfig()">Save</button>
-                        <button class="backup-btn u-bg-muted-cta" onclick="testRadiusConfig()">Test</button>
-                        <span style="flex:1;"></span>
-                        <button class="backup-btn backup-btn-sm u-bg-muted-cta" onclick="restartRadiusServer()">Restart</button>
-                        <button class="backup-btn backup-btn-sm u-bg-muted-cta" onclick="refreshRadiusData()">Refresh</button>
-                        <span id="radiusStatus" class="u-text-xs-muted"></span>
-                    </div>
-
-                    <div id="radiusSecretReminder" style="display:none;margin-top:8px;padding:8px 10px;border-radius:6px;border:1px solid #fcd34d;background:#fffbeb;color:#92400e;font-size:0.72rem;">
-                        <div id="radiusSecretReminderText"></div>
-                        <button id="radiusSecretReviewButton" class="backup-btn" onclick="markRadiusSecretReviewed()" style="display:none;margin-top:6px;background:#92400e;color:#fff;">Mark Reviewed</button>
-                    </div>
-
-                    <p class="u-note-inline" style="margin-top:10px;">Reserved usernames <code>admin</code> and <code>root</code> are blocked from RADIUS authentication.</p>
-                </div>
-
-                <div class="radius-subpanel" id="radiusSub-clients" data-min-role-disable-tree="operator">
-                    <div style="margin-bottom:16px;">
-                        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:4px;">
-                            <h5 class="settings-section-title" style="margin:0;">Manual Client Overrides</h5>
-                        </div>
-                        <p class="u-note-inline" style="margin:0 0 8px 0;">Allow RADIUS requests from devices not tracked in inventory (e.g. a whole subnet). By default, any device presenting the correct shared secret is accepted. Overrides are only needed when <em>Client Policy</em> is set to restricted.</p>
-                        <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 80px auto;gap:8px;align-items:end;">
-                            <div>
-                                <label class="u-label-compact" for="radiusClientSpec">IP or CIDR</label>
-                                <input type="text" id="radiusClientSpec" name="radiusClientSpec" placeholder="10.0.0.5 or 10.0.0.0/24" class="u-input-compact">
-                            </div>
-                            <div>
-                                <label class="u-label-compact" for="radiusClientShortname">Short Name</label>
-                                <input type="text" id="radiusClientShortname" name="radiusClientShortname" placeholder="tower-subnet" class="u-input-compact">
-                            </div>
-                            <label class="u-text-xs-muted" style="display:flex;align-items:center;gap:6px;padding-bottom:8px;">
-                                <input type="checkbox" id="radiusClientEnabled" name="radiusClientEnabled" checked>
-                                Enabled
-                            </label>
-                            <button class="backup-btn" onclick="createRadiusClient()">Add</button>
-                        </div>
-                        <div id="radiusClientsStatus" class="u-status-line" style="margin-top:8px;"></div>
-                        <div id="radiusClientsList" style="margin-top:10px;display:flex;flex-direction:column;gap:6px;"></div>
-                    </div>
-
-                    <hr class="u-hr">
-
-                    <div>
-                        <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
-                            <h5 class="settings-section-title" style="margin:0;">Recent Authentication Activity</h5>
-                            <button class="backup-btn backup-btn-sm u-bg-muted-cta" onclick="refreshRadiusData()" style="margin-left:auto;">Refresh</button>
-                        </div>
-                        <p class="u-note-inline" style="margin:0 0 8px 0;">The latest admin RADIUS auth attempts (accept/reject) against this server. Use this to verify devices are reaching the RADIUS service with a valid secret.</p>
-                        <div id="radiusRecentLogins" style="display:flex;flex-direction:column;gap:6px;"></div>
-                    </div>
-                </div>
-            </div>
-
             <!-- About Panel -->
             <div class="settings-panel" id="settingsPanel-about">
                 <div class="about-header">
@@ -4319,7 +4177,6 @@
         function dismissDeviceNagBanner() {
             setHidden('deviceNagBanner', true);
         }
-        let builtinRadiusSummary = null;
         let currentRadiusRollout = null;
 
         function extractDetail(detail) {
@@ -7313,7 +7170,6 @@
                 users: { tab: 'access', subtab: 'users' },
                 oidc: { tab: 'access', subtab: 'sso' },
                 devices: { tab: 'access', subtab: 'devices' },
-                radius: { tab: 'radius', subtab: 'server' },
                 audit: { tab: 'access', subtab: 'audit' },
             };
             const target = aliases[tab] ? { ...aliases[tab] } : { tab, subtab };
@@ -7321,7 +7177,6 @@
                 if (target.tab === 'system') target.subtab = 'updates';
                 if (target.tab === 'notifications') target.subtab = 'slack';
                 if (target.tab === 'access') target.subtab = currentUserRole === 'admin' ? 'users' : 'sso';
-                if (target.tab === 'radius') target.subtab = 'server';
             }
             return target;
         }
@@ -7414,7 +7269,7 @@
             document.getElementById('appSettingsOverlay').classList.remove('open');
             document.getElementById('settingsMenuTrigger').focus();
             // Clear status messages
-            const statusEls = ['backupStatus', 'notifStatus', 'oidcStatus', 'deviceStatus', 'appUpdateStatus', 'radiusConfigStatus', 'radiusPushStatus', 'radiusLdapStatus', 'sslStatus'];
+            const statusEls = ['backupStatus', 'notifStatus', 'oidcStatus', 'deviceStatus', 'appUpdateStatus', 'sslStatus'];
             statusEls.forEach(id => {
                 const el = document.getElementById(id);
                 if (el) el.textContent = '';
@@ -7442,10 +7297,6 @@
             if (activeName === 'audit') loadAuditLog();
         }
 
-        function switchRadiusSubtab(name) {
-            activateScopedSubtab('radiusSubtabs', '.radius-subpanel', 'radiusSub-', name, 'server');
-        }
-
         function switchSettingsTab(tabName, subtabName = null) {
             const target = resolveSettingsTarget(tabName, subtabName);
             // Update tab buttons
@@ -7461,7 +7312,6 @@
             if (target.tab === 'system') switchSystemSubtab(target.subtab);
             if (target.tab === 'notifications') switchNotifSubtab(target.subtab);
             if (target.tab === 'access') switchAccessSubtab(target.subtab);
-            if (target.tab === 'radius') switchRadiusSubtab(target.subtab);
             if (target.tab === 'about') loadAboutPanel();
         }
 
@@ -7509,41 +7359,6 @@
                 const resp = await fetch('/api/auth/config');
                 const data = await resp.json();
 
-                // Built-in RADIUS
-                builtinRadiusSummary = data.radius || null;
-                const radiusEnabled = data.radius?.enabled || false;
-                document.getElementById('authRadiusEnabled').checked = radiusEnabled;
-                const radiusAddr = data.radius?.advertised_address || data.radius?.host || '';
-                const radiusHostEl = document.getElementById('authRadiusHost');
-                radiusHostEl.value = radiusAddr;
-                if (!radiusAddr && data.radius?.detected_ip) {
-                    radiusHostEl.placeholder = data.radius.detected_ip;
-                    radiusHostEl.value = data.radius.detected_ip;
-                }
-                document.getElementById('authRadiusPort').value = data.radius?.auth_port || data.radius?.port || 1812;
-                const radiusSecretEl = document.getElementById('authRadiusSecret');
-                radiusSecretEl.value = '';
-                radiusSecretEl.placeholder = (data.radius?.secret_set || data.radius?.has_secret)
-                    ? '(unchanged)'
-                    : 'Enter shared secret';
-                document.getElementById('authRadiusAuthMode').value = data.radius?.auth_mode || 'local';
-                document.getElementById('radiusClientMode').value = data.radius?.client_mode || 'open';
-                // LDAP fields
-                const ldapUrlEl = document.getElementById('radiusLdapUrl');
-                if (ldapUrlEl) ldapUrlEl.value = data.radius?.ldap_url || '';
-                const ldapBindDnEl = document.getElementById('radiusLdapBindDn');
-                if (ldapBindDnEl) ldapBindDnEl.value = data.radius?.ldap_bind_dn || '';
-                const ldapPwEl = document.getElementById('radiusLdapPassword');
-                if (ldapPwEl) { ldapPwEl.value = ''; ldapPwEl.placeholder = data.radius?.ldap_has_password ? '(unchanged)' : 'Enter password'; }
-                const ldapBaseDnEl = document.getElementById('radiusLdapBaseDn');
-                if (ldapBaseDnEl) ldapBaseDnEl.value = data.radius?.ldap_base_dn || '';
-                const ldapFilterEl = document.getElementById('radiusLdapUserFilter');
-                if (ldapFilterEl) ldapFilterEl.value = data.radius?.ldap_user_filter || '';
-                setRadiusBadge(data.radius);
-                renderRadiusSecretHealth(data.radius || {});
-                toggleRadiusFields();
-                toggleRadiusAuthMode();
-
                 // OIDC/SSO
                 const oidcEnabled = data.oidc?.enabled || false;
                 document.getElementById('authOidcEnabled').checked = oidcEnabled;
@@ -7566,19 +7381,11 @@
                 pwEl.placeholder = data.device_defaults?.has_password ? '(unchanged)' : 'Enter password';
                 toggleDeviceFields();
 
-                // RADIUS server data (users, clients, stats, auth log)
-                refreshRadiusData();
             } catch (e) {
                 document.getElementById('oidcStatus').textContent = 'Failed to load config';
                 setStatusTone(document.getElementById('oidcStatus'), 'var(--danger-fill)');
             }
 
-            try {
-                await refreshRadiusData();
-            } catch (e) {
-                document.getElementById('radiusStatus').textContent = 'Failed to load built-in RADIUS data';
-                setStatusTone(document.getElementById('radiusStatus'), 'var(--danger-fill)');
-            }
         }
         async function saveSlackWebhook() {
             const url = document.getElementById('notifSlackWebhook').value.trim();
@@ -7819,69 +7626,6 @@
             }
         }
 
-        function setRadiusBadge(radius) {
-            const badge = document.getElementById('authRadiusBadge');
-            if (!badge) return;
-            if (radius?.running && radius?.healthy !== false) {
-                badge.textContent = 'Active';
-                badge.style.background = 'var(--state-neutral-bg)';
-                badge.style.color = 'var(--state-neutral-text)';
-            } else if (radius?.running) {
-                badge.textContent = 'Degraded';
-                badge.style.background = '#fee2e2';
-                badge.style.color = '#991b1b';
-            } else if (radius?.enabled && !radius?.secret_set) {
-                badge.textContent = 'Needs Secret';
-                badge.style.background = '#fee2e2';
-                badge.style.color = '#991b1b';
-            } else if (radius?.enabled) {
-                badge.textContent = 'Configured';
-                badge.style.background = '#fef3c7';
-                badge.style.color = '#92400e';
-            } else {
-                badge.textContent = 'Inactive';
-                badge.style.background = '#e5e7eb';
-                badge.style.color = '#4b5563';
-            }
-        }
-
-        function renderRadiusSecretHealth(radius) {
-            const reminderEl = document.getElementById('radiusSecretReminder');
-            const reminderTextEl = document.getElementById('radiusSecretReminderText');
-            const reviewButtonEl = document.getElementById('radiusSecretReviewButton');
-            if (!reminderEl || !reminderTextEl || !reviewButtonEl) return;
-
-            reminderEl.style.display = 'none';
-            reviewButtonEl.style.display = 'none';
-
-            if (!radius?.secret_set) return;
-
-            if (radius.rotation_status === 'unknown') {
-                reminderTextEl.textContent = 'This shared secret predates rotation tracking. Review it manually, then mark it as reviewed today if you want the yearly reminder to start now.';
-                reminderEl.style.display = 'block';
-                reviewButtonEl.style.display = 'inline-flex';
-                return;
-            }
-
-            if (radius.rotation_status === 'due') {
-                reminderTextEl.textContent = `Radius shared secret review recommended. It was last rotated ${radius.secret_age_days} days ago. Rotation remains manual and should be coordinated with downstream devices.`;
-                reminderEl.style.display = 'block';
-            }
-        }
-
-        function toggleRadiusFields() {
-            const enabled = document.getElementById('authRadiusEnabled').checked;
-            const fields = document.getElementById('radiusFields');
-            fields.style.opacity = enabled ? '1' : '0.5';
-            fields.querySelectorAll('input, select, button').forEach(el => el.disabled = !enabled);
-        }
-
-        function toggleRadiusAuthMode() {
-            const mode = document.getElementById('authRadiusAuthMode').value;
-            const ldapSection = document.getElementById('radiusLdapSection');
-            if (ldapSection) ldapSection.classList.toggle('hidden', mode !== 'ldap');
-        }
-
         function toggleOidcFields() {
             const enabled = document.getElementById('authOidcEnabled').checked;
             const fields = document.getElementById('oidcFields');
@@ -7894,472 +7638,6 @@
             const fields = document.getElementById('deviceFields');
             fields.style.opacity = enabled ? '1' : '0.5';
             fields.querySelectorAll('input').forEach(el => el.disabled = !enabled);
-        }
-
-        function formatDateTime(value) {
-            if (!value) return 'Never';
-            const d = new Date(value);
-            return isNaN(d.getTime()) ? value : d.toLocaleString();
-        }
-
-        function renderRadiusUsers(users) {
-            const container = document.getElementById('radiusUsersList');
-            if (!container) return;
-            if (!users || users.length === 0) {
-                container.innerHTML = '<div style="font-size:0.75rem;color:var(--state-neutral-text);padding:10px;border:1px dashed #d1d5db;border-radius:8px;">No RADIUS admin accounts configured.</div>';
-                return;
-            }
-
-            container.innerHTML = users.map(user => `
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid #e5e7eb;border-radius:8px;background:#fff;">
-                    <div>
-                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                            <strong style="font-size:0.82rem;">${escapeHtml(user.username)}</strong>
-                            <span style="font-size:0.68rem;font-weight:600;padding:2px 8px;border-radius:999px;background:${user.enabled ? 'var(--state-neutral-bg)' : '#fee2e2'};color:${user.enabled ? 'var(--state-neutral-text)' : '#991b1b'};">
-                                ${user.enabled ? 'Enabled' : 'Disabled'}
-                            </span>
-                        </div>
-                        <div style="font-size:0.72rem;color:var(--state-neutral-text);margin-top:4px;">
-                            Last auth: ${user.last_auth_at ? escapeHtml(formatDateTime(user.last_auth_at)) : 'Never'}
-                        </div>
-                    </div>
-                    <div style="display:flex;gap:6px;align-items:center;">
-                        <button class="backup-btn" onclick='editRadiusUser(${user.id}, ${JSON.stringify(user.username)}, ${user.enabled ? "true" : "false"})' style="background:#6b7280;color:#fff;">Edit</button>
-                        <button class="backup-btn" onclick='deleteRadiusUser(${user.id}, ${JSON.stringify(user.username)})' style="background:#dc2626;color:#fff;">Delete</button>
-                    </div>
-                </div>
-            `).join('');
-        }
-
-        function renderRadiusClients(clients) {
-            const container = document.getElementById('radiusClientsList');
-            if (!container) return;
-            if (!clients || clients.length === 0) {
-                container.innerHTML = '<div style="font-size:0.75rem;color:var(--state-neutral-text);padding:10px;border:1px dashed #d1d5db;border-radius:8px;">No manual client overrides configured.</div>';
-                return;
-            }
-
-            container.innerHTML = clients.map(client => `
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid #e5e7eb;border-radius:8px;background:#fff;">
-                    <div>
-                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                            <strong style="font-size:0.82rem;">${escapeHtml(client.client_spec)}</strong>
-                            <span style="font-size:0.68rem;font-weight:600;padding:2px 8px;border-radius:999px;background:${client.enabled ? 'var(--state-neutral-bg)' : '#fee2e2'};color:${client.enabled ? 'var(--state-neutral-text)' : '#991b1b'};">
-                                ${client.enabled ? 'Enabled' : 'Disabled'}
-                            </span>
-                        </div>
-                        <div style="font-size:0.72rem;color:var(--state-neutral-text);margin-top:4px;">
-                            Short name: ${escapeHtml(client.shortname || '(auto)')}
-                        </div>
-                    </div>
-                    <div style="display:flex;gap:6px;align-items:center;">
-                        <button class="backup-btn" onclick='editRadiusClient(${client.id}, ${JSON.stringify(client.client_spec)}, ${JSON.stringify(client.shortname || "")}, ${client.enabled ? "true" : "false"})' style="background:#6b7280;color:#fff;">Edit</button>
-                        <button class="backup-btn" onclick='deleteRadiusClient(${client.id}, ${JSON.stringify(client.client_spec)})' style="background:#dc2626;color:#fff;">Delete</button>
-                    </div>
-                </div>
-            `).join('');
-        }
-
-        function renderRadiusRecentLogins(entries) {
-            const container = document.getElementById('radiusRecentLogins');
-            if (!entries || entries.length === 0) {
-                container.innerHTML = '<div style="font-size:0.75rem;color:var(--state-neutral-text);padding:10px;border:1px dashed #d1d5db;border-radius:8px;">No admin login activity yet.</div>';
-                return;
-            }
-
-            container.innerHTML = entries.map(entry => `
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid #e5e7eb;border-radius:8px;background:#fff;">
-                    <div>
-                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                            <strong style="font-size:0.82rem;">${escapeHtml(entry.username || '(unknown)')}</strong>
-                            <span style="font-size:0.68rem;font-weight:600;padding:2px 8px;border-radius:999px;background:${entry.outcome === 'accept' ? 'var(--state-neutral-bg)' : '#fee2e2'};color:${entry.outcome === 'accept' ? 'var(--state-neutral-text)' : '#991b1b'};">
-                                ${entry.outcome === 'accept' ? 'Accept' : 'Reject'}
-                            </span>
-                        </div>
-                        <div style="font-size:0.72rem;color:var(--state-neutral-text);margin-top:4px;">
-                            ${escapeHtml(entry.client_name || entry.client_ip || 'Unknown device')}
-                            ${entry.client_model ? ` · <span class="font-mono">${escapeHtml(entry.client_model)}</span>` : ''}
-                            ${entry.reason ? ` · ${escapeHtml(entry.reason)}` : ''}
-                        </div>
-                    </div>
-                    <div style="font-size:0.72rem;color:var(--state-neutral-text);text-align:right;white-space:nowrap;">
-                        ${entry.client_ip ? escapeHtml(entry.client_ip) + '<br>' : ''}
-                        ${escapeHtml(formatDateTime(entry.occurred_at))}
-                    </div>
-                </div>
-            `).join('');
-        }
-
-        async function loadRadiusUsers() {
-            const resp = await fetch('/api/auth/radius/users');
-            if (!resp.ok) throw new Error('Failed to load users');
-            const data = await resp.json();
-            renderRadiusUsers(data.users || []);
-        }
-
-        async function loadRadiusClients() {
-            const resp = await fetch('/api/auth/radius/clients');
-            if (!resp.ok) throw new Error('Failed to load client overrides');
-            const data = await resp.json();
-            renderRadiusClients(data.clients || []);
-        }
-
-        async function loadRadiusStats() {
-            const resp = await fetch('/api/auth/radius/stats');
-            if (!resp.ok) throw new Error('Failed to load stats');
-            const data = await resp.json();
-            builtinRadiusSummary = data;
-            setRadiusBadge(data);
-            renderRadiusSecretHealth(data);
-            renderRadiusRecentLogins(data.recent_logins || []);
-            if (data.enabled && data.last_error) {
-                document.getElementById('radiusStatus').textContent = data.last_error;
-                setStatusTone(document.getElementById('radiusStatus'), 'var(--danger-fill)');
-            } else if (data.enabled && data.running && data.healthy === false) {
-                document.getElementById('radiusStatus').textContent = `RADIUS container is unhealthy (${data.health_status || 'unknown'})`;
-                setStatusTone(document.getElementById('radiusStatus'), 'var(--danger-fill)');
-            } else if (data.enabled && data.running) {
-                document.getElementById('radiusStatus').textContent = `RADIUS listening on UDP ${data.port}`;
-                setStatusTone(document.getElementById('radiusStatus'), 'var(--state-neutral-text)');
-            }
-        }
-
-        function updateRadiusStatusBadge(running, error) {
-            const el = document.getElementById('radiusStatus');
-            if (!el) return;
-            if (error) {
-                el.textContent = error;
-                setStatusTone(el, 'var(--danger-fill)');
-            } else if (running) {
-                el.textContent = 'RADIUS running';
-                setStatusTone(el, 'var(--state-neutral-text)');
-            } else {
-                el.textContent = 'RADIUS stopped';
-                setStatusTone(el, 'var(--danger-fill)');
-            }
-        }
-
-        async function refreshRadiusData() {
-            // Show a loading state on the content areas so their empty-state messages
-            // ("No manual client overrides configured.", etc.) only appear after the
-            // fetch resolves. radiusStatus is intentionally left alone — it's a status
-            // line the loaders/badge own, and loadRadiusStats() doesn't write it when
-            // RADIUS is disabled, so a "Loading…" there would never clear.
-            const loadingHtml = '<div class="u-text-xs-muted" style="padding:10px;">Loading…</div>';
-            const clientsEl = document.getElementById('radiusClientsList');
-            const loginsEl = document.getElementById('radiusRecentLogins');
-            if (clientsEl) clientsEl.innerHTML = loadingHtml;
-            if (loginsEl) loginsEl.innerHTML = loadingHtml;
-            try {
-                await Promise.all([loadRadiusUsers(), loadRadiusClients(), loadRadiusStats()]);
-            } catch (e) {
-                const statusEl = document.getElementById('radiusStatus');
-                if (statusEl) { statusEl.textContent = e.message || 'Failed to refresh RADIUS data'; setStatusTone(statusEl, 'var(--danger-fill)'); }
-                // Don't leave a content area stuck on the loading placeholder if a
-                // loader threw before it could render.
-                for (const el of [clientsEl, loginsEl]) {
-                    if (el && el.textContent.trim() === 'Loading…') {
-                        el.innerHTML = '<div class="u-text-xs-muted" style="padding:10px;">Could not load.</div>';
-                    }
-                }
-            }
-        }
-
-        async function restartRadiusServer() {
-            const statusEl = document.getElementById('radiusStatus');
-            statusEl.textContent = 'Restarting...';
-            setStatusTone(statusEl, 'var(--state-neutral-text)');
-            try {
-                await fetch('/api/auth/radius/restart', { method: 'POST' });
-                statusEl.textContent = 'Restart triggered';
-                setStatusTone(statusEl, 'var(--state-neutral-text)');
-            } catch (e) {
-                statusEl.textContent = 'Restart failed';
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        async function testRadiusLdap() {
-            const statusEl = document.getElementById('radiusLdapStatus');
-            statusEl.textContent = 'Testing LDAP connection...';
-            setStatusTone(statusEl, 'var(--state-neutral-text)');
-            try {
-                const resp = await fetch('/api/auth/radius/test-ldap', {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        ldap_url: document.getElementById('radiusLdapUrl').value.trim(),
-                        ldap_bind_dn: document.getElementById('radiusLdapBindDn').value.trim(),
-                        ldap_bind_password: document.getElementById('radiusLdapPassword').value,
-                        ldap_base_dn: document.getElementById('radiusLdapBaseDn').value.trim(),
-                    }),
-                });
-                const data = await resp.json();
-                statusEl.textContent = data.success ? data.message : (data.error || 'Test failed');
-                setStatusTone(statusEl, data.success ? 'var(--state-neutral-text)' : 'var(--danger-fill)');
-            } catch (e) {
-                statusEl.textContent = 'Error: ' + e.message;
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        function prefillBuiltinRadiusConfig() {
-            if (!builtinRadiusSummary || !builtinRadiusSummary.enabled) {
-                showToast('Built-in RADIUS is not enabled. Opening settings\u2026');
-                openAppSettingsModal('radius', 'server');
-                return;
-            }
-
-            document.getElementById('cfgRadiusMethod').value = 'radius';
-            const hostFallback = ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname) ? '' : window.location.hostname;
-            document.getElementById('cfgRadiusServer').value = builtinRadiusSummary.advertised_address || builtinRadiusSummary.host || hostFallback;
-            document.getElementById('cfgRadiusPort').value = builtinRadiusSummary.auth_port || builtinRadiusSummary.port || 1812;
-            const statusEl = document.getElementById('cfgStatus-radius');
-            if (statusEl) {
-                statusEl.textContent = 'Server and port filled from this appliance. Enter the shared secret.';
-                setStatusTone(statusEl, 'var(--info-text)');
-            }
-        }
-
-        async function testRadiusConfig() {
-            const statusEl = document.getElementById('radiusStatus');
-            statusEl.innerHTML = '<span class="spinner-inline"></span> Testing...';
-            setStatusTone(statusEl, 'var(--state-neutral-text)');
-            try {
-                const resp = await fetch('/api/auth/radius/test', { method: 'POST' });
-                const data = await resp.json();
-                statusEl.textContent = data.message || (data.success ? 'RADIUS server is healthy' : 'RADIUS test failed');
-                setStatusTone(statusEl, data.success ? 'var(--state-neutral-text)' : 'var(--danger-fill)');
-            } catch (e) {
-                statusEl.textContent = 'Test failed: ' + e.message;
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        async function saveRadiusConfig() {
-            const statusEl = document.getElementById('radiusStatus');
-            const enabled = document.getElementById('authRadiusEnabled').checked;
-            const host = document.getElementById('authRadiusHost').value.trim();
-            const port = document.getElementById('authRadiusPort').value.trim() || '1812';
-            const secretEl = document.getElementById('authRadiusSecret');
-            const secret = secretEl.value;
-            const secretAlreadySet = secretEl.placeholder === '(unchanged)';
-            const authMode = document.getElementById('authRadiusAuthMode').value;
-
-            if (enabled && !secret && !secretAlreadySet) {
-                statusEl.textContent = 'Shared secret required when RADIUS is enabled';
-                setStatusTone(statusEl, 'msg-warn');
-                return;
-            }
-
-            const clientMode = document.getElementById('radiusClientMode').value;
-            const body = { enabled, host, port, auth_mode: authMode, client_mode: clientMode };
-            if (secret) body.secret = secret;
-
-            // LDAP fields
-            const ldapUrl = document.getElementById('radiusLdapUrl');
-            if (ldapUrl) body.ldap_url = ldapUrl.value.trim();
-            const ldapBindDn = document.getElementById('radiusLdapBindDn');
-            if (ldapBindDn) body.ldap_bind_dn = ldapBindDn.value.trim();
-            const ldapPw = document.getElementById('radiusLdapPassword');
-            if (ldapPw && ldapPw.value) body.ldap_bind_password = ldapPw.value;
-            const ldapBaseDn = document.getElementById('radiusLdapBaseDn');
-            if (ldapBaseDn) body.ldap_base_dn = ldapBaseDn.value.trim();
-            const ldapFilter = document.getElementById('radiusLdapUserFilter');
-            if (ldapFilter) body.ldap_user_filter = ldapFilter.value.trim();
-
-            try {
-                const resp = await fetch('/api/auth/radius', {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(body),
-                });
-                const data = await resp.json();
-                if (!resp.ok) throw new Error(data.detail || 'Failed to save');
-                if (ldapPw) { ldapPw.value = ''; ldapPw.placeholder = '(unchanged)'; }
-                statusEl.textContent = 'RADIUS config saved';
-                setStatusTone(statusEl, 'var(--state-neutral-text)');
-                await loadAuthSettings();
-                await refreshRadiusData();
-            } catch (e) {
-                statusEl.textContent = e.message || 'Failed to save RADIUS config';
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        async function markRadiusSecretReviewed() {
-            const statusEl = document.getElementById('radiusStatus');
-            try {
-                const resp = await fetch('/api/auth/radius/secret-review', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                });
-                const data = await resp.json();
-                if (!resp.ok) throw new Error(data.detail || 'Failed to mark secret reviewed');
-                builtinRadiusSummary = { ...(builtinRadiusSummary || {}), ...data };
-                renderRadiusSecretHealth(builtinRadiusSummary);
-                setRadiusBadge(builtinRadiusSummary);
-                statusEl.textContent = 'Secret review date recorded';
-                setStatusTone(statusEl, 'var(--state-neutral-text)');
-                await refreshRadiusData();
-            } catch (e) {
-                statusEl.textContent = e.message || 'Failed to mark secret reviewed';
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        async function createRadiusUser() {
-            const statusEl = document.getElementById('radiusUsersStatus');
-            const username = document.getElementById('radiusNewUsername').value.trim();
-            const password = document.getElementById('radiusNewPassword').value;
-            const enabled = document.getElementById('radiusNewEnabled').checked;
-
-            if (!username || !password) {
-                statusEl.textContent = 'Username and password are required';
-                setStatusTone(statusEl, 'msg-warn');
-                return;
-            }
-            if (password.length < 12) {
-                statusEl.textContent = 'Password must be at least 12 characters';
-                setStatusTone(statusEl, 'msg-warn');
-                return;
-            }
-
-            try {
-                const resp = await fetch('/api/auth/radius/users', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ username, password, enabled }),
-                });
-                const data = await resp.json();
-                if (!resp.ok) throw new Error(data.detail || 'Failed to create user');
-                document.getElementById('radiusNewUsername').value = '';
-                document.getElementById('radiusNewPassword').value = '';
-                document.getElementById('radiusNewEnabled').checked = true;
-                statusEl.textContent = `Added ${data.username}`;
-                setStatusTone(statusEl, 'var(--state-neutral-text)');
-                await refreshRadiusData();
-            } catch (e) {
-                statusEl.textContent = e.message || 'Failed to create user';
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        async function createRadiusClient() {
-            const statusEl = document.getElementById('radiusClientsStatus');
-            const client_spec = document.getElementById('radiusClientSpec').value.trim();
-            const shortname = document.getElementById('radiusClientShortname').value.trim();
-            const enabled = document.getElementById('radiusClientEnabled').checked;
-
-            if (!client_spec) {
-                statusEl.textContent = 'Client IP or CIDR is required';
-                setStatusTone(statusEl, 'msg-warn');
-                return;
-            }
-
-            try {
-                const resp = await fetch('/api/auth/radius/clients', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ client_spec, shortname, enabled }),
-                });
-                const data = await resp.json();
-                if (!resp.ok) throw new Error(data.detail || 'Failed to create client override');
-                document.getElementById('radiusClientSpec').value = '';
-                document.getElementById('radiusClientShortname').value = '';
-                document.getElementById('radiusClientEnabled').checked = true;
-                statusEl.textContent = `Added ${data.client_spec}`;
-                setStatusTone(statusEl, 'var(--state-neutral-text)');
-                await refreshRadiusData();
-            } catch (e) {
-                statusEl.textContent = e.message || 'Failed to create client override';
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        async function editRadiusUser(userId, currentUsername, currentEnabled) {
-            const username = prompt('Username', currentUsername);
-            if (username === null) return;
-            const password = prompt('New password (leave blank to keep current)');
-            if (password === null) return;
-            const enabledPrompt = prompt('Enabled? Type yes or no', currentEnabled ? 'yes' : 'no');
-            if (enabledPrompt === null) return;
-            const enabled = !['no', 'false', '0', 'disabled'].includes(enabledPrompt.trim().toLowerCase());
-            const statusEl = document.getElementById('radiusUsersStatus');
-
-            try {
-                const resp = await fetch(`/api/auth/radius/users/${userId}`, {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ username, password, enabled }),
-                });
-                const data = await resp.json();
-                if (!resp.ok) throw new Error(data.detail || 'Failed to update user');
-                statusEl.textContent = `Updated ${data.username}`;
-                setStatusTone(statusEl, 'var(--state-neutral-text)');
-                await refreshRadiusData();
-            } catch (e) {
-                statusEl.textContent = e.message || 'Failed to update user';
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        async function editRadiusClient(clientId, currentSpec, currentShortname, currentEnabled) {
-            const client_spec = prompt('Client IP or CIDR', currentSpec);
-            if (client_spec === null) return;
-            const shortname = prompt('Short name', currentShortname || '');
-            if (shortname === null) return;
-            const enabledPrompt = prompt('Enabled? Type yes or no', currentEnabled ? 'yes' : 'no');
-            if (enabledPrompt === null) return;
-            const enabled = !['no', 'false', '0', 'disabled'].includes(enabledPrompt.trim().toLowerCase());
-            const statusEl = document.getElementById('radiusClientsStatus');
-
-            try {
-                const resp = await fetch(`/api/auth/radius/clients/${clientId}`, {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ client_spec, shortname, enabled }),
-                });
-                const data = await resp.json();
-                if (!resp.ok) throw new Error(data.detail || 'Failed to update client override');
-                statusEl.textContent = `Updated ${data.client_spec}`;
-                setStatusTone(statusEl, 'var(--state-neutral-text)');
-                await refreshRadiusData();
-            } catch (e) {
-                statusEl.textContent = e.message || 'Failed to update client override';
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        async function deleteRadiusUser(userId, username) {
-            const statusEl = document.getElementById('radiusUsersStatus');
-            if (!confirm(`Delete RADIUS user ${username}?`)) return;
-            try {
-                const resp = await fetch(`/api/auth/radius/users/${userId}`, { method: 'DELETE' });
-                const data = await resp.json();
-                if (!resp.ok) throw new Error(data.detail || 'Failed to delete user');
-                statusEl.textContent = `Deleted ${username}`;
-                setStatusTone(statusEl, 'var(--state-neutral-text)');
-                await refreshRadiusData();
-            } catch (e) {
-                statusEl.textContent = e.message || 'Failed to delete user';
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
-        }
-
-        async function deleteRadiusClient(clientId, clientSpec) {
-            const statusEl = document.getElementById('radiusClientsStatus');
-            if (!confirm(`Delete RADIUS client override ${clientSpec}?`)) return;
-            try {
-                const resp = await fetch(`/api/auth/radius/clients/${clientId}`, { method: 'DELETE' });
-                const data = await resp.json();
-                if (!resp.ok) throw new Error(data.detail || 'Failed to delete client override');
-                statusEl.textContent = `Deleted ${clientSpec}`;
-                setStatusTone(statusEl, 'var(--state-neutral-text)');
-                await refreshRadiusData();
-            } catch (e) {
-                statusEl.textContent = e.message || 'Failed to delete client override';
-                setStatusTone(statusEl, 'var(--danger-fill)');
-            }
         }
 
         async function saveOidcConfig() {
@@ -10594,21 +9872,12 @@
 
                 let summary = 'Devices: ' + (parts.join(', ') || 'no changes');
 
-                const ru = result.radius_users || {};
-                const ruParts = [];
-                if (ru.added) ruParts.push(ru.added + ' added');
-                if (ru.updated) ruParts.push(ru.updated + ' updated');
-                if (ru.skipped) ruParts.push(ru.skipped + ' skipped');
-                if (ru.failed) ruParts.push(ru.failed + ' failed');
-                if (ruParts.length) summary += ' · RADIUS users: ' + ruParts.join(', ');
-
-                const errors = [...(d.errors || []), ...(ru.errors || [])];
+                const errors = d.errors || [];
                 if (errors.length) {
                     summary += '\n' + errors.slice(0, 5).join('; ');
                 }
-                const totalFailures = failures + (ru.failed || 0);
                 status.textContent = summary;
-                setStatusTone(status, totalFailures ? 'var(--danger-fill)' : 'var(--state-neutral-text)');
+                setStatusTone(status, failures ? 'var(--danger-fill)' : 'var(--state-neutral-text)');
 
                 document.getElementById('importPassphrase').value = '';
                 fileInput.value = '';

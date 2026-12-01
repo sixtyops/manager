@@ -104,7 +104,6 @@ async def run_first_cycle(monkeypatch, tmp_path):
         monkeypatch.setattr(app_module, name, lambda *a, _service=service, **kw: _service)
     monkeypatch.setattr(app_module, 'ensure_admin_user', lambda: None)
     monkeypatch.setattr(app_module, 'verify_update_on_startup', AsyncMock())
-    monkeypatch.setattr(app_module, 'init_radius_service', MagicMock())
     monkeypatch.setattr(app_module, '_supervised_task', AsyncMock())
     monkeypatch.setattr(app_module.syslog_forwarder, 'reload_config', lambda: None)
     monkeypatch.setattr(app_module, '_shutting_down', False)

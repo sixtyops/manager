@@ -20,7 +20,6 @@ MONITOR_IDS = (
     "settingsPanel-system",
     "settingsPanel-notifications",
     "settingsPanel-access",
-    "settingsPanel-radius",
     "settingsPanel-about",
 )
 

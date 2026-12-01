@@ -40,13 +40,6 @@ def memory_db():
         "notification_consecutive_failures": "0",
         "config_poll_enabled": "true",
         "config_poll_interval_hours": "24",
-        "builtin_radius_enabled": "true",
-        "builtin_radius_host": "",
-        "builtin_radius_port": "1812",
-        "builtin_radius_secret": "",
-        "builtin_radius_secret_updated_at": "",
-        "builtin_radius_secret_review_acknowledged_at": "",
-        "builtin_radius_mgmt_password": "",
         "rollout_canary_aps": "",
         "rollout_canary_switches": "",
         # License defaults
@@ -58,17 +51,6 @@ def memory_db():
         "license_grace_until": "",
         "license_device_limit": "0",
         "license_error": "",
-        # Built-in RADIUS server
-        "radius_server_enabled": "false",
-        "radius_server_port": "1812",
-        "radius_server_secret": "",
-        "radius_server_auth_mode": "local",
-        "radius_server_advertised_address": "",
-        "radius_server_ldap_url": "",
-        "radius_server_ldap_bind_dn": "",
-        "radius_server_ldap_bind_password": "",
-        "radius_server_ldap_base_dn": "",
-        "radius_server_ldap_user_filter": "(&(objectClass=user)(sAMAccountName={username}))",
         # Poller concurrency
         "poller_concurrency": "10",
         # Device alerts
@@ -171,10 +153,6 @@ def client(mock_db):
     mock_scheduler = MagicMock()
     mock_scheduler.start = AsyncMock()
     mock_scheduler.stop = AsyncMock()
-    mock_radius_svc = MagicMock()
-    mock_radius_svc.run_forever = AsyncMock()
-    # FreeRADIUS runtime removed — pyrad runs in-process
-
     async def _noop_supervised_task(name, coro_func, *args, **kwargs):
         """No-op replacement so supervised background loops don't spin."""
         pass
@@ -186,7 +164,6 @@ def client(mock_db):
          patch("updater.app.init_checker", return_value=mock_checker), \
          patch("updater.app.get_checker", return_value=mock_checker), \
          patch("updater.app.init_scheduler", return_value=mock_scheduler), \
-         patch("updater.app.init_radius_service", return_value=mock_radius_svc), \
          patch("updater.app.ensure_admin_user"), \
          patch("updater.app._recover_crashed_device_jobs"), \
          patch("updater.app._supervised_task", side_effect=_noop_supervised_task), \

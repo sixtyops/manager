@@ -3,14 +3,6 @@
     "require_auth",
     "require_role:admin,operator"
   ],
-  "DELETE /api/auth/radius/clients/{override_id}": [
-    "require_auth",
-    "require_role:admin,operator"
-  ],
-  "DELETE /api/auth/radius/users/{user_id}": [
-    "require_auth",
-    "require_role:admin,operator"
-  ],
   "DELETE /api/config-templates/{template_id}": [
     "require_auth",
     "require_role:admin,operator"
@@ -57,24 +49,6 @@
     "require_auth"
   ],
   "GET /api/auth/oidc": [
-    "require_auth"
-  ],
-  "GET /api/auth/radius": [
-    "require_auth"
-  ],
-  "GET /api/auth/radius/auth-log": [
-    "require_auth"
-  ],
-  "GET /api/auth/radius/clients": [
-    "require_auth"
-  ],
-  "GET /api/auth/radius/stats": [
-    "require_auth"
-  ],
-  "GET /api/auth/radius/status": [
-    "require_auth"
-  ],
-  "GET /api/auth/radius/users": [
     "require_auth"
   ],
   "GET /api/config-compliance": [
@@ -242,30 +216,6 @@
     "require_role:admin,operator"
   ],
   "POST /api/aps/{ip}/poll": [
-    "require_auth",
-    "require_role:admin,operator"
-  ],
-  "POST /api/auth/radius/clients": [
-    "require_auth",
-    "require_role:admin,operator"
-  ],
-  "POST /api/auth/radius/restart": [
-    "require_auth",
-    "require_role:admin"
-  ],
-  "POST /api/auth/radius/secret-review": [
-    "require_auth",
-    "require_role:admin,operator"
-  ],
-  "POST /api/auth/radius/test": [
-    "require_auth",
-    "require_role:admin"
-  ],
-  "POST /api/auth/radius/test-ldap": [
-    "require_auth",
-    "require_role:admin"
-  ],
-  "POST /api/auth/radius/users": [
     "require_auth",
     "require_role:admin,operator"
   ],
@@ -458,18 +408,6 @@
   "PUT /api/auth/oidc": [
     "require_auth",
     "require_role:admin"
-  ],
-  "PUT /api/auth/radius": [
-    "require_auth",
-    "require_role:admin"
-  ],
-  "PUT /api/auth/radius/clients/{override_id}": [
-    "require_auth",
-    "require_role:admin,operator"
-  ],
-  "PUT /api/auth/radius/users/{user_id}": [
-    "require_auth",
-    "require_role:admin,operator"
   ],
   "PUT /api/config-templates/{template_id}": [
     "require_auth",

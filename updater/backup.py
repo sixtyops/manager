@@ -30,8 +30,6 @@ EXPORT_COLUMNS = [
     "system_name", "model", "mac", "firmware_version", "location", "enabled",
 ]
 
-RADIUS_EXPORT_COLUMNS = ["username", "password", "enabled"]
-
 # Snapshot rows are written under `# section=device_configs`.
 # config_json is Fernet-encrypted with the same key as device passwords so
 # RADIUS shared secrets / WPA PSKs / SNMP communities never sit in the
@@ -133,24 +131,6 @@ def build_csv_export(passphrase: str) -> tuple[str, str]:
             "enabled": "1" if sw.get("enabled", 1) else "0",
         })
 
-    # RADIUS users section
-    try:
-        from . import radius_users as ru
-        all_users = ru.get_radius_users_for_backup()
-        if all_users:
-            buf.write("# section=radius_users\n")
-            radius_writer = csv.DictWriter(buf, fieldnames=RADIUS_EXPORT_COLUMNS)
-            radius_writer.writeheader()
-            for user in all_users:
-                # Export the password (bcrypt hash or legacy) Fernet-wrapped for transport
-                radius_writer.writerow({
-                    "username": user["username"],
-                    "password": fernet.encrypt(user["password"].encode()).decode(),
-                    "enabled": "1" if user.get("enabled", 1) else "0",
-                })
-    except Exception:
-        logger.debug("Could not export RADIUS users", exc_info=True)
-
     # Device config snapshots (live + recycle-bin) section
     try:
         with db.get_db() as conn:
@@ -200,32 +180,26 @@ def process_csv_import(csv_content: str, passphrase: str, conflict_mode: str = "
     register_secret(passphrase)
     results = {
         "devices": {"added": 0, "updated": 0, "skipped": 0, "failed": 0, "errors": []},
-        "radius_users": {"added": 0, "updated": 0, "skipped": 0, "failed": 0, "errors": []},
         "device_configs": {"added": 0, "skipped": 0, "failed": 0, "errors": []},
     }
 
     lines = csv_content.splitlines(keepends=True)
 
-    # Extract salt from comment header; split into device, RADIUS, and config sections
+    # Extract salt from comment header; split into device and config sections.
     salt_b64 = None
     csv_lines = []
-    radius_lines = []
     config_lines = []
     section = "devices"
     for line in lines:
         stripped = line.strip()
         if stripped.startswith("# salt="):
             salt_b64 = stripped.split("=", 1)[1]
-        elif stripped == "# section=radius_users":
-            section = "radius_users"
-        elif stripped == "# section=device_configs":
-            section = "device_configs"
+        elif stripped.startswith("# section="):
+            section = stripped.split("=", 1)[1]
         elif not stripped.startswith("#"):
-            if section == "radius_users":
-                radius_lines.append(line)
-            elif section == "device_configs":
+            if section == "device_configs":
                 config_lines.append(line)
-            else:
+            elif section == "devices":
                 csv_lines.append(line)
 
     if not salt_b64:
@@ -291,61 +265,6 @@ def process_csv_import(csv_content: str, passphrase: str, conflict_mode: str = "
         except Exception as e:
             results["devices"]["failed"] += 1
             results["devices"]["errors"].append(f"{ip}: {e}")
-
-    # Import RADIUS users if present
-    if radius_lines:
-        try:
-            from . import radius_users as ru
-            radius_reader = csv.DictReader(io.StringIO("".join(radius_lines)))
-            for row in radius_reader:
-                username = (row.get("username") or "").strip()
-                if not username:
-                    continue
-                try:
-                    password = fernet.decrypt(row["password"].encode()).decode()
-                except (InvalidToken, Exception) as e:
-                    results["radius_users"]["failed"] += 1
-                    results["radius_users"]["errors"].append(f"{username}: wrong passphrase or corrupted")
-                    continue
-
-                enabled = row.get("enabled", "1") == "1"
-                existing = ru.get_radius_user_by_name(username)
-                try:
-                    if existing and conflict_mode == "skip":
-                        results["radius_users"]["skipped"] += 1
-                    elif existing:
-                        # Password may be a bcrypt hash (from backup) or plaintext (legacy)
-                        update_kwargs = {"enabled": enabled}
-                        if not ru._is_bcrypt_hash(password):
-                            update_kwargs["password"] = password
-                        else:
-                            # Direct hash import: write bcrypt hash directly
-                            with db.get_db() as conn:
-                                conn.execute(
-                                    "UPDATE radius_users SET password = ?, enabled = ?, updated_at = ? WHERE id = ?",
-                                    (password, enabled, datetime.now().isoformat(), existing["id"]),
-                                )
-                        results["radius_users"]["updated"] += 1
-                    else:
-                        if ru._is_bcrypt_hash(password):
-                            # Direct hash import
-                            with db.get_db() as conn:
-                                conn.execute(
-                                    "INSERT INTO radius_users (username, password, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                                    (username, password, enabled, datetime.now().isoformat(), datetime.now().isoformat()),
-                                )
-                        else:
-                            ru.create_radius_user(username, password)
-                            if not enabled:
-                                user = ru.get_radius_user_by_name(username)
-                                if user:
-                                    ru.update_radius_user(user["id"], enabled=False)
-                        results["radius_users"]["added"] += 1
-                except Exception as e:
-                    results["radius_users"]["failed"] += 1
-                    results["radius_users"]["errors"].append(f"{username}: {e}")
-        except Exception:
-            logger.debug("Could not import RADIUS users", exc_info=True)
 
     # Skip repeated imports with the same IP, timestamp, and kind. Distinct
     # kinds at the same timestamp must retain their safety tags.
