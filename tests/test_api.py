@@ -1990,6 +1990,26 @@ class TestFragmentMatches:
 class TestProtectedConfigKeys:
     """Tests for protected config key validation."""
 
+    def test_apply_to_device_preview_rejects_legacy_radius_template(self, authed_client, mock_db):
+        mock_db.execute(
+            "INSERT INTO config_templates (name, category, config_fragment, enabled) VALUES (?, ?, ?, 1)",
+            ("Legacy RADIUS", "radius", json.dumps({"system": {"auth": {
+                "method": "radius", "radius": {"auth_server1": "192.0.2.10", "auth_port": 1812}
+            }}})),
+        )
+        template_id = mock_db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        client = MagicMock()
+        client.apply_config = AsyncMock()
+
+        with patch("updater.app.TachyonClient", return_value=client):
+            resp = authed_client.post("/api/config-push/preview", json={
+                "ip": "192.0.2.1", "template_ids": [template_id],
+            })
+
+        assert resp.status_code == 400
+        assert "radius" in resp.json()["detail"].lower()
+        client.apply_config.assert_not_awaited()
+
     def test_create_radius_template_category_rejected(self, authed_client, mock_db):
         resp = authed_client.post("/api/config-templates", json={
             "name": "Unsupported RADIUS",
