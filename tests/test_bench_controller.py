@@ -76,14 +76,14 @@ elif key == "container/inspect":
     print(json.dumps(matches))
 elif key == "stop":
     assert saved.is_file()
-    containers[args[-1]]["State"]["Running"] = False
+    if not service.get("stop_deferred"):
+        containers[args[-1]]["State"]["Running"] = False
     status = service.get("stop_status", 0)
 elif key == "wait":
-    status = service.get("wait_status", 0)
     assert saved.is_file()
-    if not status:
-        containers[args[-1]]["State"]["Running"] = False
-        print(137)
+    if containers[args[-1]]["State"]["Running"]:
+        sys.exit(1)
+    print(137)
 elif key == "rename":
     assert saved.is_file()
     containers[args[1]]["Name"] = "/" + args[2]
@@ -399,29 +399,70 @@ def test_stop_timeout_after_docker_stopped_original_restores_service(host, monke
     assert not host.state.exists()
 
 
+def test_recovery_stops_original_when_first_stop_never_reaches_docker(host, monkeypatch):
+    record = controller.record_state
+
+    def interrupt_after_recording(state):
+        record(state)
+        raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(controller, "record_state", interrupt_after_recording)
+        with pytest.raises(InterruptedError):
+            controller.run_candidate(REQUEST)
+
+    assert json.loads(host.state.read_text())["stop_pending"]
+    assert not any(call[0] == "stop" for call in commands(host))
+    controller.restore()
+    calls = commands(host)
+    assert calls.index(["stop", "--time", "20", ORIGINAL]) < calls.index(["start", ORIGINAL])
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()
+
+
+def test_boot_recovery_stops_original_that_docker_restarted(host, monkeypatch):
+    setup_docker(host, stop_status=1)
+    with pytest.raises(controller.BenchError, match="Docker stop failed"):
+        controller.run_candidate(REQUEST)
+    assert json.loads(host.state.read_text())["stop_pending"]
+    assert not json.loads(host.db.read_text())["containers"][ORIGINAL]["State"]["Running"]
+
+    setup_docker(host, containers={ORIGINAL: BASELINE}, stop_status=0)
+    host.log.write_text("")
+    monkeypatch.setattr(sys, "argv", ["controller", "--recover"])
+    assert controller.main() == 0
+    calls = commands(host)
+    assert calls.index(["stop", "--time", "20", ORIGINAL]) < calls.index(["start", ORIGINAL])
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()
+
+
 def test_recovery_waits_for_stop_that_outlives_client(host, monkeypatch):
     run = subprocess.run
 
     def timeout_before_stop_finishes(args, **kwargs):
+        result = run(args, **kwargs)
         if args[0] == controller.DOCKER and args[1] == "stop":
             raise subprocess.TimeoutExpired(args, kwargs["timeout"])
-        return run(args, **kwargs)
+        return result
 
-    monkeypatch.setattr(controller.subprocess, "run", timeout_before_stop_finishes)
-    with pytest.raises(controller.BenchError, match="Docker stop failed"):
-        controller.run_candidate(REQUEST)
+    setup_docker(host, stop_deferred=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(controller.subprocess, "run", timeout_before_stop_finishes)
+        with pytest.raises(controller.BenchError, match="Docker stop failed"):
+            controller.run_candidate(REQUEST)
     assert json.loads(host.db.read_text())["containers"][ORIGINAL]["State"]["Running"]
 
-    setup_docker(host, wait_status=1)
     with pytest.raises(controller.BenchError, match="Docker wait failed"):
         controller.restore()
     assert json.loads(host.state.read_text())["stop_pending"]
     assert not any(call[0] in ("exec", "start") for call in commands(host))
 
-    setup_docker(host, wait_status=0)
+    setup_docker(host, stop_deferred=False)
     controller.restore()
     calls = commands(host)
-    assert calls.index(["wait", ORIGINAL]) < calls.index(["start", ORIGINAL])
+    start = calls.index(["start", ORIGINAL])
+    assert calls[start - 2:start] == [["wait", ORIGINAL], ["container", "inspect", ORIGINAL]]
     assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
     assert not host.state.exists()
 

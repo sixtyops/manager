@@ -217,6 +217,7 @@ def restore():
 
     if state.get("stop_pending"):
         if original["State"]["Running"]:
+            budget.docker("stop", "--time", "20", original_id, timeout=35)
             budget.docker("wait", original_id, timeout=35)
             original = inspect(budget, original_id)
             if original["State"]["Running"]:
