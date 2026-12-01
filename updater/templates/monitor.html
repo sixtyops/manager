@@ -1079,6 +1079,11 @@
             min-width: 13rem;
         }
 
+        @media (max-width: 30rem) {
+            #deviceTable { min-width: max-content; }
+            #deviceTable th:first-child { width: auto; }
+        }
+
         .device-name-group {
             flex: 1;
             contain: inline-size;
