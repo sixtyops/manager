@@ -134,6 +134,33 @@ If a later release stage fails after validation passes, check Actions and the
 GitHub Release and GHCR state before retrying. Fix forward with the next
 version; do not assume that all publication steps completed together.
 
+## Hosted build provenance dry run
+
+Dispatch **Build provenance** from protected `main` with an existing signed
+development tag. Record the pushed candidate image digest from the successful
+run. In a trusted local clone, verify the tag with the release key and resolve
+the same tag object to its commit.
+
+Set `TAG` to the verified tag name, `SHA` to its full commit SHA, and
+`DIGEST` to the candidate image digest (including `sha256:`). Verify the
+signed source predicate for that exact digest.
+
+```bash
+set -o pipefail
+gh attestation verify "oci://ghcr.io/sixtyops/manager@${DIGEST}" \
+  --repo sixtyops/manager \
+  --cert-identity https://github.com/sixtyops/manager/.github/workflows/build-provenance.yml@refs/heads/main \
+  --deny-self-hosted-runners \
+  --predicate-type https://github.com/sixtyops/manager/attestations/verified-source/v1 \
+  --format json |
+  jq -e --arg tag "$TAG" --arg sha "$SHA" \
+    'any(.[].verificationResult.statement.predicate; .tag == $tag and .sha == $sha)'
+```
+
+The check passes when the signed predicate matches both the tag and the commit.
+Use the verified-source predicate for this check because the default SLSA
+predicate identifies the workflow run's source.
+
 ## Version conventions
 
 - **App version (Dev)**: `X.Y.Z-devN` in code, `vX.Y.Z-devN` in tags
