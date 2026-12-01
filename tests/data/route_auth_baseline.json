@@ -179,9 +179,6 @@
   "GET /api/reports/export/devices": [
     "require_auth"
   ],
-  "GET /api/reports/export/jobs": [
-    "require_auth"
-  ],
   "GET /api/scheduler/preview": [
     "require_auth"
   ],
@@ -218,9 +215,6 @@
     "require_inventory_read"
   ],
   "GET /api/updates": [
-    "require_auth"
-  ],
-  "GET /api/uptime/fleet": [
     "require_auth"
   ],
   "GET /api/users": [
