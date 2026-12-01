@@ -64,46 +64,7 @@ an update job reports `unreachable`.
 
 ---
 
-## 2. RADIUS auth failing
-
-### Symptom
-Wireless clients see "auth reject" from APs configured against this
-Manager's RADIUS server, or **Auth > Recent logins** in the UI shows
-failed attempts (or nothing at all).
-
-### Diagnose
-1. **Shared secret**: open **Settings > RADIUS** and confirm the secret
-   matches what each AP / client has configured. If `sixtyops-mgmt` logs
-   show `Failed to decrypt RADIUS shared secret`
-   (`updater/radius_server.py:82`), the encrypted value can't be read —
-   typically because the encryption key changed (e.g., the DB was restored
-   without the matching key). The server falls back to an auto-generated
-   secret at startup (`updater/radius_server.py:89`), which won't match
-   any configured client.
-2. **LDAP backend**: in **Settings > RADIUS**, click **Test LDAP**
-   (`POST /api/auth/radius/test-ldap` — `updater/app.py:2753`). The
-   response reports the bind result and how many users the search
-   returned. If logs contain
-   `RADIUS: LDAP server unreachable` (`updater/radius_server.py:381`),
-   the LDAP host is down or blocked by a firewall.
-3. **URL scheme**: the configured LDAP URL must start with `ldap://` or
-   `ldaps://`. The Settings form rejects anything else; if you suspect
-   the validation is being bypassed, check the value in the DB.
-
-### Recover
-- **Secret mismatch**: regenerate the shared secret in **Settings >
-  RADIUS** and copy it to each AP/client. See
-  [docs/radius-secret-rotation-reminder.md](radius-secret-rotation-reminder.md)
-  for the full rotation flow.
-- **LDAP unreachable**: confirm DNS, port, and firewall to the LDAP host;
-  re-run **Test LDAP** until it returns green.
-- **Verify success**: use the Recent logins panel
-  ([docs/radius.md](radius.md)) — it updates in near-real-time and is the
-  fastest "did it work this time?" check.
-
----
-
-## 3. Update job hung
+## 2. Update job hung
 
 ### Symptom
 A job on the **Jobs** page is stuck in `running` with no progress for

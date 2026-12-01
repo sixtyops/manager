@@ -10,7 +10,6 @@ Examples:
       SIXTYOPS_TEST_SWITCH_IP=10.0.0.20 \
       SIXTYOPS_TEST_FIRMWARE_AP_IP=10.0.0.11 \
       SIXTYOPS_TEST_CONFIG_AP_IP=10.0.0.12 \
-      SIXTYOPS_TEST_RADIUS_AP_IP=10.0.0.13 \
       pytest -m "integration and dev_blocking" -v
 
     SIXTYOPS_TEST_URL=https://<your-dev-host> \
@@ -45,7 +44,6 @@ _DEVICE_ENV_VARS = {
     "test_switch_ip": "SIXTYOPS_TEST_SWITCH_IP",
     "firmware_ap_ip": "SIXTYOPS_TEST_FIRMWARE_AP_IP",
     "config_ap_ip": "SIXTYOPS_TEST_CONFIG_AP_IP",
-    "radius_ap_ip": "SIXTYOPS_TEST_RADIUS_AP_IP",
 }
 
 _OIDC_ENV_VARS = {
@@ -234,16 +232,6 @@ def config_ap(topology, device_env):
     ap = _find_ap(topology, ip)
     if not ap:
         pytest.skip(f"SIXTYOPS_TEST_CONFIG_AP_IP={ip} was not found in live topology")
-    return ap
-
-
-@pytest.fixture(scope="session")
-def radius_ap(topology, device_env):
-    """Dedicated AP for targeted RADIUS rollout coverage."""
-    ip = device_env["radius_ap_ip"] or _require_env("SIXTYOPS_TEST_RADIUS_AP_IP")
-    ap = _find_ap(topology, ip)
-    if not ap:
-        pytest.skip(f"SIXTYOPS_TEST_RADIUS_AP_IP={ip} was not found in live topology")
     return ap
 
 

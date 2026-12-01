@@ -35,7 +35,7 @@ cd manager
 ./deploy.sh
 ```
 
-`deploy.sh` creates the required directories, builds the Docker images, and starts all services in standalone mode (app + built-in RADIUS + nginx + certbot).
+`deploy.sh` creates the required directories, builds the Docker images, and starts all services in standalone mode (app + nginx + certbot).
 
 ### Docker image (you manage updates manually)
 
@@ -110,7 +110,7 @@ The project ships two compose files:
 
 | File | Purpose |
 |------|---------|
-| `docker-compose.yml` | Base: app on port 8000 (with built-in RADIUS on UDP 1812) and bundled nginx with no published ports. Use behind your own reverse proxy. |
+| `docker-compose.yml` | Base: app on port 8000 and bundled nginx with no published ports. Use behind your own reverse proxy. |
 | `docker-compose.standalone.yml` | Overlay: publishes nginx on 80/443 and adds certbot. Use for standalone deployments. |
 
 ### Behind your own proxy
@@ -119,9 +119,7 @@ The project ships two compose files:
 docker compose up -d --build
 ```
 
-Starts the application on port 8000 (with built-in RADIUS on UDP 1812) and the bundled nginx (with no published ports). Your reverse proxy forwards to `localhost:8000` and handles TLS.
-
-For internet-facing deployments, only publish the web UI through your reverse proxy. Do not publicly forward UDP `1812` unless you intentionally need internet-routable RADIUS clients and have strict source-IP filtering in front of the host.
+Starts the application on port 8000 and the bundled nginx (with no published ports). Your reverse proxy forwards to `localhost:8000` and handles TLS.
 
 If you prefer to route through the bundled nginx on custom ports (e.g., so the app's SSL management UI still works), create a `docker-compose.override.yml`:
 
@@ -145,7 +143,7 @@ Starts three services:
 
 | Service | Image | Purpose |
 |---------|-------|---------|
-| `sixtyops-mgmt` | Built from `Dockerfile` | The application (FastAPI on port 8000, built-in RADIUS on UDP 1812) |
+| `sixtyops-mgmt` | Built from `Dockerfile` | The application (FastAPI on port 8000) |
 | `nginx` | `nginx:1.31.9-alpine` | Reverse proxy, HTTPS termination, WebSocket upgrade |
 | `certbot` | `certbot/certbot` | Let's Encrypt certificate auto-renewal (every 12h) |
 
@@ -207,26 +205,6 @@ python -c "from passlib.hash import bcrypt; print(bcrypt.hash('yourpassword'))"
 | `GITHUB_REPO` | `sixtyops/manager` | GitHub repo for auto-update checks |
 | `AUTOUPDATE_CHECK_INTERVAL` | `604800` (7 days) | Seconds between release checks |
 
-Built-in Radius settings are managed in the web UI under `Settings > Authentication`, not by environment variables. New installs default the feature to enabled, but it will not authenticate devices until you set a shared secret and add Radius users.
-
-## Built-in Radius
-
-The system includes a built-in RADIUS server for device-admin authentication. This runs in-process alongside the FastAPI app using pyrad — no separate container is needed. This is separate from management UI login:
-
-- Web login uses local username/password and optional OIDC SSO
-- Device-admin RADIUS is for APs, switches, and other managed devices authenticating to this system
-- Reserved usernames `admin` and `root` are rejected for built-in RADIUS accounts
-
-Operational notes:
-
-- RADIUS listens on UDP `1812` (exposed by the `sixtyops-mgmt` container)
-- Users, settings, client overrides, and auth history are stored in SQLite — the server reads config directly from the database
-- The app recommends a manual RADIUS shared-secret review every 365 days; this is advisory only and never changes the secret automatically
-- Allowed RADIUS clients come from enabled inventory IPs plus any manual client overrides configured in the Authentication tab
-- If you add devices with manual credentials first and later migrate them to RADIUS, save a RADIUS config template and use the staged RADIUS rollout in `Settings > Authentication`
-- The shared secret is not returned by the API after initial save, so you should record it when configuring downstream devices
-- If the server is internet-facing, keep UDP `1812` behind private routing, VPN, or upstream firewall allowlists whenever possible; publishing it broadly to the public internet is not recommended
-
 ## Reverse Proxy
 
 ### Standalone nginx (bundled)
@@ -258,8 +236,6 @@ The app listens on `localhost:8000`. Configure your proxy to forward to it with 
 | Max body size | 500 MB | Firmware file uploads |
 | Host header | `$http_host` (not `$host`) | Preserves the client's host **and port** so the CSRF Origin check matches on custom-port publishes (e.g. `8443:443`) |
 | Forwarded headers | `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto` | IP-based rate limiting, HTTPS detection |
-
-If you want devices to authenticate against the built-in Radius service through the same host, allow UDP `1812` only from trusted device networks or explicit source-IP allowlists. For most public deployments, NAT or port-forward only `80/443` from the internet and keep RADIUS reachable through private connectivity or filtered network rules instead of broad public exposure.
 
 **Caddy example** (`Caddyfile`):
 
@@ -315,7 +291,7 @@ docker compose up -d --build
 # Access on http://your-server:8000
 ```
 
-This works but has no TLS for the web UI. A reverse proxy with HTTPS is recommended for any production or internet-facing deployment. If you are also using built-in Radius, devices will still reach the Radius service directly on UDP `1812`.
+This works but has no TLS for the web UI. A reverse proxy with HTTPS is recommended for any production or internet-facing deployment.
 
 ## SSL/TLS
 
@@ -380,8 +356,8 @@ database. Before you install it, export a bridge archive:
 3. Keep the downloaded `.bridge` file and the passphrase in a safe place.
 
 The archive holds devices, credentials, users, settings, firmware history, job
-history, and the credential encryption key. It does not hold RADIUS users, API
-tokens, or telemetry. [bridge-format.md](bridge-format.md) defines the format.
+history, and the credential encryption key. It does not hold API tokens or
+telemetry. [bridge-format.md](bridge-format.md) defines the format.
 
 ## Network Requirements
 
