@@ -57,6 +57,14 @@ if tool == "gh":
         print(json.dumps(service["attestations"]))
     sys.exit(0)
 if tool == "timeout":
+    print(json.dumps({
+        "digest": "sha256:" + "a" * 64,
+        "version": "v1.4.1-dev10",
+        "health": "healthy",
+        "integration": {"passed": 3, "failed": 0, "skipped": 1},
+        "memory_100": {"retained_rss_mb": 10, "peak_rss_mb": 12},
+        "memory_200": {"retained_rss_mb": 20, "peak_rss_mb": 25},
+    }))
     sys.exit(service.get("hook_status", 0))
 
 containers = service["containers"]
@@ -142,6 +150,7 @@ def host(tmp_path, monkeypatch):
     spool.chmod(0o1730)
     (spool / ".claim").mkdir(mode=0o700)
     monkeypatch.setattr(controller, "ROOT", root)
+    monkeypatch.setattr(controller, "PENDING_RESULT", root / "result-pending.json")
     monkeypatch.setattr(controller, "SPOOL", spool)
     monkeypatch.setattr(controller, "ROOT_UID", os.getuid())
     monkeypatch.setattr(controller.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=os.getuid()))
