@@ -3095,7 +3095,7 @@
             <div class="drawer-handle-half" id="drawerHandleRight">
                 <div class="status-bar-section">
                     <span class="status-bar-label">Config Policies</span>
-                    <span class="status-badge status-bar-badge" id="configTemplateBadge">0 enforced</span>
+                    <span class="status-badge status-bar-badge" id="configTemplateBadge">0 enabled</span>
                 </div>
                 <div class="status-bar-section">
                     <button class="toggle" id="configAutoEnforceToggle" type="button" disabled
@@ -11041,7 +11041,7 @@
         function loadConfigTemplateUI() {
             const badge = document.getElementById('configTemplateBadge');
             const enabled = configTemplates.filter(t => t.enabled);
-            badge.textContent = `${enabled.length} enforced`;
+            badge.textContent = `${enabled.length} enabled`;
 
             for (const cat of CONFIG_CATEGORIES) {
                 const statusEl = document.getElementById(`cfgStatus-${cat}`);
@@ -11063,7 +11063,7 @@
                 const statusEl = document.getElementById(`cfgStatus-${t.category}`);
                 if (statusEl) {
                     if (t.enabled) {
-                        statusEl.textContent = 'Enforced';
+                        statusEl.textContent = 'Enabled';
                         statusEl.className = 'config-section-status enforced';
                     } else {
                         statusEl.textContent = '';
@@ -11074,7 +11074,7 @@
                 const toggle = document.getElementById(`cfgToggle-${t.category}`);
                 if (toggle) {
                     toggle.classList.remove('not-saved');
-                    toggle.title = t.enabled ? 'Click to stop enforcing' : 'Click to enforce this policy';
+                    toggle.title = t.enabled ? 'Click to disable this policy' : 'Click to enable this policy';
                     setToggleActive(toggle, !!t.enabled);
                 }
                 // Section accent
@@ -11585,7 +11585,7 @@
                     if (!template) { showToast('Failed to save policy'); return; }
                     // Auto-saved, now continue to enable it
                 } else {
-                    showToast('Fill in this section first, then toggle to enforce');
+                    showToast('Fill in this section first, then enable the policy');
                     return;
                 }
             }
@@ -11601,13 +11601,13 @@
                     template.enabled = newEnabled ? 1 : 0;
                     const badge = document.getElementById('configTemplateBadge');
                     const enabled = configTemplates.filter(t => t.enabled);
-                    badge.textContent = `${enabled.length} enforced`;
+                    badge.textContent = `${enabled.length} enabled`;
                     // Update section accent and status badge
                     const section = document.getElementById(`cfgSection-${cat}`);
                     if (section) section.classList.toggle('enforced', newEnabled);
                     const statusEl = document.getElementById(`cfgStatus-${cat}`);
                     if (statusEl) {
-                        statusEl.textContent = newEnabled ? 'Enforced' : 'Saved';
+                        statusEl.textContent = newEnabled ? 'Enabled' : 'Saved';
                         statusEl.className = 'config-section-status ' + (newEnabled ? 'enforced' : 'saved');
                     }
                 } else {
