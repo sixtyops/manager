@@ -1,0 +1,25 @@
+[Unit]
+Description=Run one isolated Manager bench cycle
+After=docker.service network-online.target systemd-tmpfiles-setup.service sixtyops-bench-recover.service
+Requires=docker.service
+Wants=sixtyops-bench-recover.service
+RequiresMountsFor=/var/spool/sixtyops-bench
+ConditionPathExists=/var/spool/sixtyops-bench/request.json
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/local/sbin/sixtyops-bench-controller /var/spool/sixtyops-bench/request.json
+ExecStopPost=/usr/local/sbin/sixtyops-bench-controller --recover
+TimeoutStartSec=35min
+TimeoutStopSec=5min
+KillMode=control-group
+Restart=no
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/sixtyops-bench /var/spool/sixtyops-bench
+PrivateTmp=yes
+Environment=GH_CONFIG_DIR=/var/lib/sixtyops-bench/gh
+Environment=DOCKER_CONFIG=/var/lib/sixtyops-bench/docker

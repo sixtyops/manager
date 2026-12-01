@@ -1,0 +1,660 @@
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+from types import SimpleNamespace
+
+import pytest
+
+BENCH = Path(__file__).parents[1] / "dev-host/bench-controller"
+SPEC = importlib.util.spec_from_file_location("bench_controller", BENCH / "controller.py")
+controller = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(controller)
+SUBMIT_SPEC = importlib.util.spec_from_file_location("bench_submit", BENCH / "submit.py")
+submit = importlib.util.module_from_spec(SUBMIT_SPEC)
+SUBMIT_SPEC.loader.exec_module(submit)
+
+REQUEST = {"digest": "sha256:" + "a" * 64, "sha": "b" * 40, "tag": "v1.4.1-dev10"}
+ORIGINAL = "1" * 64
+CANDIDATE = "2" * 64
+STALE = "3" * 64
+IMAGE_ID = "sha256:" + "4" * 64
+CANDIDATE_IMAGE = "sha256:" + "5" * 64
+BASELINE = {
+    "Id": ORIGINAL, "Image": IMAGE_ID, "Name": "/sixtyops-dev",
+    "State": {"Running": True},
+    "Config": {"Image": controller.IMAGE + ":" + REQUEST["tag"], "Env": ["PORT=8000"]},
+    "HostConfig": {"PortBindings": {"8000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8002"}]}},
+}
+
+FAKE_CLI = r"""
+import json
+import sys
+from pathlib import Path
+
+base = Path(sys.argv[0]).parent
+db = base / "docker.json"
+saved = base / "state/previous.json"
+service = json.loads(db.read_text())
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+key = args[0]
+if key in ("container", "image", "volume"):
+    key += "/" + args[1]
+with (base / "commands.log").open("a") as log:
+    log.write(json.dumps([tool, *args]) + "\n")
+
+if tool == "gh":
+    if "--help" in args:
+        print("--signer-digest")
+    elif service.get("gh_fail"):
+        sys.exit(1)
+    elif "--format" in args:
+        print(json.dumps(service["attestations"]))
+    sys.exit(0)
+if tool == "timeout":
+    sys.exit(service.get("hook_status", 0))
+
+containers = service["containers"]
+volumes = service["volumes"]
+status = 0
+if key == "info":
+    print(json.dumps(service["security"]))
+elif key == "image/inspect":
+    print(service["candidate_image"])
+elif key == "container/ls":
+    name = args[-1].removeprefix("name=^").removesuffix("$")
+    print("\n".join(cid for cid, data in containers.items() if data["Name"] == name))
+elif key == "container/inspect":
+    matches = [data for cid, data in containers.items() if args[2] in (cid, data["Name"][1:])]
+    if not matches or service.get("fail_inspect") == args[2]:
+        sys.exit(1)
+    print(json.dumps(matches))
+elif key == "stop":
+    assert saved.is_file()
+    if not service.get("stop_deferred"):
+        containers[args[-1]]["State"]["Running"] = False
+    status = service.get("stop_status", 0)
+elif key == "wait":
+    assert saved.is_file()
+    if containers[args[-1]]["State"]["Running"]:
+        sys.exit(1)
+    print(137)
+elif key == "rename":
+    assert saved.is_file()
+    containers[args[1]]["Name"] = "/" + args[2]
+    if args[2] == "sixtyops-dev-rollback":
+        status = service.get("rename_status", 0)
+elif key == "start":
+    status = service.get("start_status", 0)
+    containers[args[1]]["State"]["Running"] = not status
+elif key == "rm":
+    del containers[args[-1]]
+elif key == "exec":
+    assert containers[args[1]]["State"]["Running"]
+elif key == "volume/create":
+    assert args[-1] in json.loads(saved.read_text())["volumes"]
+    volumes.setdefault(args[-1], args[args.index("--label") + 1])
+elif key == "volume/inspect":
+    label = volumes[args[-1]].split("=", 1)
+    print(json.dumps(dict([label])))
+elif key == "volume/ls":
+    print("\n".join(vol for vol, label in volumes.items() if label == args[-1].removeprefix("label=")))
+elif key == "volume/rm":
+    if args[-1] == service.get("keep_volume"):
+        status = 1
+    else:
+        del volumes[args[-1]]
+elif key == "run":
+    cid = service["candidate_id"]
+    label = args[args.index("--label") + 1].split("=", 1)
+    containers[cid] = {
+        "Id": cid, "Image": service["candidate_image"], "Name": "/sixtyops-dev",
+        "State": {"Running": True}, "Config": {"Labels": dict([label])},
+    }
+    print(cid)
+elif key != "pull":
+    raise AssertionError(args)
+db.write_text(json.dumps(service))
+sys.exit(status)
+"""
+
+
+def verified_source(**changes):
+    return {"verificationResult": {"statement": {
+        "predicateType": controller.SOURCE_PREDICATE,
+        "predicate": {"tag": REQUEST["tag"], "sha": REQUEST["sha"]},
+        "subject": [{"name": controller.IMAGE, "digest": {"sha256": REQUEST["digest"][7:]}}],
+        **changes,
+    }}}
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch):
+    root = tmp_path / "state"
+    spool = tmp_path / "spool"
+    root.mkdir(mode=0o700)
+    spool.mkdir()
+    spool.chmod(0o1730)
+    (spool / ".claim").mkdir(mode=0o700)
+    monkeypatch.setattr(controller, "ROOT", root)
+    monkeypatch.setattr(controller, "SPOOL", spool)
+    monkeypatch.setattr(controller, "ROOT_UID", os.getuid())
+    monkeypatch.setattr(controller.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=os.getuid()))
+    monkeypatch.setattr(controller, "check_hook", lambda: None)
+    for tool in ("docker", "gh", "timeout"):
+        executable = tmp_path / tool
+        executable.write_text(f"#!{sys.executable}\n" + FAKE_CLI)
+        executable.chmod(0o755)
+        monkeypatch.setattr(controller, tool.upper(), str(executable))
+    db = tmp_path / "docker.json"
+    db.write_text(json.dumps({
+        "containers": {ORIGINAL: BASELINE}, "volumes": {}, "candidate_id": CANDIDATE,
+        "candidate_image": CANDIDATE_IMAGE, "security": ["name=seccomp,profile=builtin", "name=userns"],
+        "attestations": [verified_source()],
+    }))
+    log = tmp_path / "commands.log"
+    log.touch()
+    return SimpleNamespace(db=db, log=log, state=root / "previous.json", request=spool / "request.json")
+
+
+def setup_docker(host, **changes):
+    host.db.write_text(json.dumps({**json.loads(host.db.read_text()), **changes}))
+
+
+def commands(host, tool="docker"):
+    return [entry[1:] for line in host.log.read_text().splitlines()
+            if (entry := json.loads(line))[0] == tool]
+
+
+def interrupt_run(host, *, running_candidate=True):
+    run_id = "f" * 32
+    volumes = [f"bench-{run_id}-{i}" for i in range(3)]
+    controller.record_state({
+        "container_id": ORIGINAL, "image_id": IMAGE_ID, "candidate_image_id": CANDIDATE_IMAGE,
+        "run_id": run_id, "volumes": volumes,
+    })
+    containers = {
+        ORIGINAL: {**BASELINE, "Name": "/sixtyops-dev-rollback", "State": {"Running": False}},
+    }
+    if running_candidate:
+        containers[CANDIDATE] = {
+            "Id": CANDIDATE, "Image": CANDIDATE_IMAGE, "Name": "/sixtyops-dev",
+            "State": {"Running": True}, "Config": {"Labels": {controller.RUN_LABEL: run_id}},
+        }
+    setup_docker(host, containers=containers, volumes={v: f"{controller.RUN_LABEL}={run_id}" for v in volumes})
+    return volumes
+
+
+def test_request_validation_is_strict():
+    assert controller.validate_request(REQUEST) == REQUEST
+    for bad in ({"command": "id"}, {"digest": "sha256:" + "A" * 64}, {"sha": "b" * 39}, {"tag": "latest"}):
+        with pytest.raises(ValueError):
+            controller.validate_request({**REQUEST, **bad})
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "directory", "hardlink", "wrong_owner", "large", "duplicate"])
+def test_invalid_request_is_retired(host, kind, monkeypatch, capsys):
+    path = host.request
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "symlink":
+        path.symlink_to(host.db)
+    elif kind == "directory":
+        path.mkdir()
+        (path / "nested").touch()
+    elif kind == "hardlink":
+        path.hardlink_to(host.db)
+    elif kind == "wrong_owner":
+        path.write_text(json.dumps(REQUEST))
+        monkeypatch.setattr(controller.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=os.getuid() + 1))
+    elif kind == "large":
+        path.write_text(" " * (controller.REQUEST_LIMIT + 1))
+    else:
+        path.write_text(json.dumps(REQUEST)[:-1] + ', "tag": "v1.4.1-dev10"}')
+    controller.process_request(path)
+    assert "invalid request" in capsys.readouterr().err
+    assert not path.exists() and not path.is_symlink()
+    assert not list((controller.SPOOL / ".claim").iterdir())
+    assert commands(host) == []
+
+
+def test_claim_preserves_concurrent_submission(host, monkeypatch):
+    (controller.SPOOL / ".claim" / "request.json").write_text("interrupted claim")
+    host.request.write_text(json.dumps(REQUEST))
+    read = controller.read_request
+    handled = []
+
+    def submit_again(claimed):
+        next_file = host.request.with_suffix(".next")
+        next_file.write_text("next submission")
+        next_file.rename(host.request)
+        return read(claimed)
+
+    monkeypatch.setattr(controller, "read_request", submit_again)
+    monkeypatch.setattr(controller, "run_candidate", handled.append)
+    controller.process_request(host.request)
+    assert handled == [REQUEST]
+    assert host.request.read_text() == "next submission"
+
+
+def test_concurrent_publish_reports_busy_and_preserves_winner(host, monkeypatch, capsys):
+    monkeypatch.setattr(submit, "SPOOL", host.request.parent)
+    if sys.platform == "darwin":
+        libc = submit.ctypes.CDLL(None, use_errno=True)
+
+        def renameat2(old_fd, old, new_fd, new, flags):
+            assert (old_fd, new_fd, flags) == (-100, -100, 1)
+            return libc.renamex_np(old, new, 0x00000004)
+
+        monkeypatch.setattr(submit.ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(renameat2=renameat2))
+    sources = [host.request.with_suffix(f".staged-{index}") for index in range(2)]
+    for source in sources:
+        source.write_text(source.name)
+    ready = Barrier(2)
+
+    def publish(source):
+        ready.wait(timeout=5)
+        return submit.publish(source)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(publish, sources))
+    assert sorted(results) == [False, True]
+    winner, loser = sorted(sources, key=Path.exists)
+    assert host.request.read_text() == winner.name
+    assert host.request.stat().st_nlink == 1
+    assert loser.read_text() == loser.name
+    monkeypatch.setattr(sys, "argv", ["sixtyops-bench-submit", str(loser)])
+    assert submit.main() == 1
+    assert "bench request slot is busy" in capsys.readouterr().err
+    assert host.request.read_text() == winner.name
+
+
+def test_busy_request_is_retired_and_lock_inode_is_kept(host, monkeypatch, capsys):
+    host.state.write_text("{}")
+    host.request.write_text(json.dumps(REQUEST))
+    monkeypatch.setattr(sys, "argv", ["controller", str(host.request)])
+    assert controller.main() == 0
+    assert "recovery is incomplete" in capsys.readouterr().err
+    assert not host.request.exists()
+    lock = controller.ROOT / "controller.lock"
+    info = lock.stat()
+    assert info.st_mode & 0o777 == 0o600
+    assert controller.main() == 0
+    assert lock.stat().st_ino == info.st_ino
+
+
+def test_lock_does_not_follow_links(host, monkeypatch):
+    (controller.ROOT / "controller.lock").symlink_to(host.db)
+    monkeypatch.setattr(sys, "argv", ["controller", "--recover"])
+    with pytest.raises(OSError):
+        controller.main()
+    assert json.loads(host.db.read_text())["containers"][ORIGINAL] == BASELINE
+
+
+def test_candidate_from_tagged_image_restores_original(host, monkeypatch):
+    record = controller.record_state
+    states = []
+
+    def capture_durable_state(state):
+        record(state)
+        assert host.state.stat().st_mode & 0o777 == 0o600
+        states.append(json.loads(host.state.read_text()))
+
+    monkeypatch.setattr(controller, "record_state", capture_durable_state)
+    controller.run_candidate(REQUEST)
+    assert [state["stop_pending"] for state in states] == [True, False]
+    controller.restore()
+    assert (states[0]["container_id"], states[0]["image_id"]) == (ORIGINAL, IMAGE_ID)
+    assert states[0]["image"] == BASELINE["Config"]["Image"]
+    assert states[0]["config"] == BASELINE["Config"]
+    assert states[0]["host_config"] == BASELINE["HostConfig"]
+    logs = [json.loads(line) for line in host.log.read_text().splitlines()]
+    image = controller.IMAGE + "@" + REQUEST["digest"]
+    pull = logs.index(["docker", "pull", image])
+    attestations = [call for call in logs[:pull] if call[0] == "gh"]
+    assert len(attestations) == 2
+    for call in attestations:
+        assert call[1:4] == ["attestation", "verify", "oci://" + image]
+        assert call[call.index("--signer-workflow") + 1] == controller.WORKFLOW
+        assert call[call.index("--signer-digest") + 1] == controller.SIGNER_SHA
+        assert "--deny-self-hosted-runners" in call
+    assert "--predicate-type" in attestations[1]
+    args = next(call for call in commands(host) if call[0] == "run")
+    for option, value in (
+        ("--user", "1500:1500"), ("--entrypoint", "python"), ("--cgroupns", "private"),
+        ("--cap-drop", "ALL"), ("--log-driver", "local"), ("--network", "none"),
+        ("--security-opt", "no-new-privileges"), ("--pull", "never"),
+    ):
+        assert args[args.index(option) + 1] == value
+    assert "--read-only" in args and "max-size=10m" in args and "max-file=2" in args
+    assert args[-3:] == [image, "-m", "updater.app"]
+    assert all("volume-nocopy" in args[i + 1] for i, item in enumerate(args) if item == "--mount")
+    volume_creates = [call for call in commands(host) if call[:2] == ["volume", "create"]]
+    assert len(volume_creates) == 3
+    for call, (_, size) in zip(volume_creates, controller.DATA_MOUNTS):
+        assert "type=tmpfs" in call and f"o=size={size},mode=1777,nosuid,nodev,noexec" in call
+    execs = [call for call in commands(host) if call[0] == "exec"]
+    assert execs[0][1] == CANDIDATE and "TemporaryFile" in execs[0][-1] and "uid_map" in execs[0][-1]
+    assert [call[1] for call in execs[1:]] == [CANDIDATE, ORIGINAL]
+    hook = commands(host, "timeout")
+    assert len(hook) == 1 and hook[0][-1] == str(controller.HOOK)
+    assert len(hook[0]) == 4
+    assert 0 < int(hook[0][-2]) < controller.RUN_LIMIT
+    docker = json.loads(host.db.read_text())
+    assert docker["containers"] == {ORIGINAL: BASELINE}
+    assert docker["volumes"] == {}
+    assert not host.state.exists()
+
+
+@pytest.mark.parametrize("failure", ["verify", "sha", "tag", "digest", "namespace", "collision"])
+def test_predeployment_checks_refuse_before_stop(host, failure):
+    changes = {
+        "verify": {"gh_fail": True},
+        "sha": {"attestations": [verified_source(predicate={"tag": REQUEST["tag"], "sha": "1" * 40})]},
+        "tag": {"attestations": [verified_source(predicate={"tag": "v9.9.9-dev9", "sha": REQUEST["sha"]})]},
+        "digest": {"attestations": [verified_source(subject=[{"name": controller.IMAGE, "digest": {"sha256": "0" * 64}}])]},
+        "namespace": {"security": ["name=seccomp,profile=builtin"]},
+        "collision": {"containers": {ORIGINAL: BASELINE, STALE: {**BASELINE, "Name": "/sixtyops-dev-rollback"}}},
+    }
+    setup_docker(host, **changes[failure])
+    with pytest.raises(controller.BenchError):
+        controller.run_candidate(REQUEST)
+    calls = commands(host)
+    if failure != "collision":
+        assert not any(call[0] == "pull" for call in calls)
+    assert not any(call[0] in ("stop", "rename", "run") for call in calls)
+    assert not host.state.exists()
+
+
+@pytest.mark.parametrize("failed", ["stop", "rename", "hook"])
+def test_post_record_failure_restores_service(host, failed):
+    setup_docker(host, **{f"{failed}_status": 1})
+    with pytest.raises(controller.BenchError, match=failed):
+        controller.run_candidate(REQUEST)
+    assert host.state.exists()
+    controller.restore()
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()
+
+
+def test_stop_timeout_after_docker_stopped_original_restores_service(host, monkeypatch):
+    run = subprocess.run
+
+    def time_out_after_stop(args, **kwargs):
+        result = run(args, **kwargs)
+        if args[0] == controller.DOCKER and args[1] == "stop":
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return result
+
+    monkeypatch.setattr(controller.subprocess, "run", time_out_after_stop)
+    with pytest.raises(controller.BenchError, match="Docker stop failed"):
+        controller.run_candidate(REQUEST)
+    controller.restore()
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()
+
+
+def test_recovery_stops_original_when_first_stop_never_reaches_docker(host, monkeypatch):
+    record = controller.record_state
+
+    def interrupt_after_recording(state):
+        record(state)
+        raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(controller, "record_state", interrupt_after_recording)
+        with pytest.raises(InterruptedError):
+            controller.run_candidate(REQUEST)
+
+    assert json.loads(host.state.read_text())["stop_pending"]
+    assert not any(call[0] == "stop" for call in commands(host))
+    controller.restore()
+    calls = commands(host)
+    assert calls.index(["stop", "--time", "20", ORIGINAL]) < calls.index(["start", ORIGINAL])
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()
+
+
+def test_boot_recovery_stops_original_that_docker_restarted(host, monkeypatch):
+    setup_docker(host, stop_status=1)
+    with pytest.raises(controller.BenchError, match="Docker stop failed"):
+        controller.run_candidate(REQUEST)
+    assert json.loads(host.state.read_text())["stop_pending"]
+    assert not json.loads(host.db.read_text())["containers"][ORIGINAL]["State"]["Running"]
+
+    setup_docker(host, containers={ORIGINAL: BASELINE}, stop_status=0)
+    host.log.write_text("")
+    monkeypatch.setattr(sys, "argv", ["controller", "--recover"])
+    assert controller.main() == 0
+    calls = commands(host)
+    assert calls.index(["stop", "--time", "20", ORIGINAL]) < calls.index(["start", ORIGINAL])
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()
+
+
+def test_recovery_waits_for_stop_that_outlives_client(host, monkeypatch):
+    run = subprocess.run
+
+    def timeout_before_stop_finishes(args, **kwargs):
+        result = run(args, **kwargs)
+        if args[0] == controller.DOCKER and args[1] == "stop":
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return result
+
+    setup_docker(host, stop_deferred=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(controller.subprocess, "run", timeout_before_stop_finishes)
+        with pytest.raises(controller.BenchError, match="Docker stop failed"):
+            controller.run_candidate(REQUEST)
+    assert json.loads(host.db.read_text())["containers"][ORIGINAL]["State"]["Running"]
+
+    with pytest.raises(controller.BenchError, match="Docker wait failed"):
+        controller.restore()
+    assert json.loads(host.state.read_text())["stop_pending"]
+    assert not any(call[0] in ("exec", "start") for call in commands(host))
+
+    setup_docker(host, stop_deferred=False)
+    controller.restore()
+    calls = commands(host)
+    start = calls.index(["start", ORIGINAL])
+    assert calls[start - 2:start] == [["wait", ORIGINAL], ["container", "inspect", ORIGINAL]]
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()
+
+
+def test_hook_surviving_term_leaves_restore_to_post_stop(host, monkeypatch):
+    run = subprocess.run
+    with subprocess.Popen([sys.executable, "-c", """
+import signal
+signal.signal(signal.SIGTERM, lambda *args: print('term', flush=True))
+print('ready', flush=True)
+while True:
+    signal.pause()
+"""], stdout=subprocess.PIPE, text=True) as hook:
+        try:
+            assert hook.stdout.readline() == "ready\n"
+
+            def timeout_with_hook_still_active(args, **kwargs):
+                if args[0] == controller.TIMEOUT:
+                    hook.terminate()
+                    assert hook.stdout.readline() == "term\n"
+                    raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+                return run(args, **kwargs)
+
+            monkeypatch.setattr(controller.subprocess, "run", timeout_with_hook_still_active)
+            with pytest.raises(controller.BenchError, match="trusted bench hook failed"):
+                controller.run_candidate(REQUEST)
+            assert hook.poll() is None and host.state.exists()
+            assert not any(call[0] in ("rm", "start") for call in commands(host))
+        finally:
+            hook.kill()
+            hook.wait(timeout=5)
+
+    controller.restore()
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()
+
+
+def test_container_exec_discards_both_output_streams(host, monkeypatch):
+    run = subprocess.run
+    execs = []
+
+    def check_exec_output(args, **kwargs):
+        if args[:2] == [controller.DOCKER, "exec"]:
+            assert kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+            execs.append(args[2])
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(controller.subprocess, "run", check_exec_output)
+    controller.run_candidate(REQUEST)
+    assert execs == [CANDIDATE, CANDIDATE]
+
+
+def test_recovery_removes_only_owned_objects_and_retries_failed_cleanup(host, monkeypatch):
+    volumes = interrupt_run(host)
+    docker = json.loads(host.db.read_text())
+    setup_docker(host, keep_volume=volumes[0], volumes={
+        **docker["volumes"], volumes[2]: "foreign=run",
+        "outside-persisted-list": docker["volumes"][volumes[0]],
+    })
+    monkeypatch.setattr(sys, "argv", ["controller", "--recover"])
+    with pytest.raises(controller.BenchError, match="failed to remove disposable volumes"):
+        controller.main()
+    assert host.state.exists()
+    docker = json.loads(host.db.read_text())
+    assert docker["containers"] == {ORIGINAL: BASELINE}
+    assert set(docker["volumes"]) == {volumes[0], volumes[2], "outside-persisted-list"}
+    setup_docker(host, keep_volume=None)
+    assert controller.main() == 0
+    assert not host.state.exists()
+    assert set(json.loads(host.db.read_text())["volumes"]) == {volumes[2], "outside-persisted-list"}
+
+
+@pytest.mark.parametrize("failure", ["missing_original", "inspect_error", "wrong_image", "foreign_candidate"])
+def test_recovery_preserves_state_and_foreign_containers(host, failure):
+    interrupt_run(host)
+    containers = json.loads(host.db.read_text())["containers"]
+    if failure == "missing_original":
+        del containers[ORIGINAL]
+    elif failure == "wrong_image":
+        containers[ORIGINAL]["Image"] = CANDIDATE_IMAGE
+    elif failure == "foreign_candidate":
+        containers[CANDIDATE]["Config"]["Labels"] = {}
+    setup_docker(host, containers=containers, fail_inspect=ORIGINAL if failure == "inspect_error" else None)
+    with pytest.raises(controller.BenchError):
+        controller.restore()
+    assert host.state.exists()
+    assert not any(call[0] in ("rm", "rename", "start") for call in commands(host))
+
+
+def test_recovery_retains_state_on_failed_start_or_health(host, monkeypatch):
+    interrupt_run(host, running_candidate=False)
+    setup_docker(host, start_status=17)
+    with pytest.raises(controller.BenchError, match="Docker start"):
+        controller.restore()
+    assert host.state.exists()
+    setup_docker(host, start_status=0)
+
+    def unhealthy(*args):
+        raise controller.BenchError("container health check failed")
+
+    monkeypatch.setattr(controller, "wait_health", unhealthy)
+    with pytest.raises(controller.BenchError, match="health check"):
+        controller.restore()
+    assert host.state.exists()
+
+
+def test_full_run_budget_bounds_each_command(monkeypatch):
+    now = 100
+    monkeypatch.setattr(controller.time, "monotonic", lambda: now)
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(kwargs["timeout"])
+        return SimpleNamespace(stdout="ok")
+
+    monkeypatch.setattr(controller.subprocess, "run", run)
+    budget = controller.Budget(30)
+    budget.docker("pull", "image", timeout=300)
+    now = 125
+    budget.docker("start", ORIGINAL, timeout=60)
+    now = 130
+    with pytest.raises(controller.BenchError, match="time budget expired"):
+        budget.docker("exec", ORIGINAL)
+    assert calls == [30, 5]
+
+
+def test_service_exit_and_boot_recovery_get_separate_budgets():
+    service = (BENCH / "sixtyops-bench.service").read_text()
+    boot = (BENCH / "sixtyops-bench-recover.service").read_text()
+    assert "ExecStopPost=/usr/local/sbin/sixtyops-bench-controller --recover" in service
+    assert "KillMode=control-group" in service
+    assert "TimeoutStartSec=35min" in service and controller.RUN_LIMIT + controller.RECOVERY_LIMIT < 35 * 60
+    assert "TimeoutStopSec=5min" in service and "TimeoutStartSec=5min" in boot
+    assert controller.RECOVERY_LIMIT < 5 * 60
+
+
+def test_request_service_waits_for_recovery_without_ordering_the_watcher():
+    service = (BENCH / "sixtyops-bench.service").read_text()
+    boot = (BENCH / "sixtyops-bench-recover.service").read_text()
+    watcher = (BENCH / "sixtyops-bench.path").read_text()
+    assert "sixtyops-bench-recover.service" not in watcher
+    assert "sixtyops-bench.path" not in boot
+    after = next(line.removeprefix("After=").split() for line in service.splitlines() if line.startswith("After="))
+    assert {"docker.service", "sixtyops-bench-recover.service"} <= set(after)
+    assert "Wants=sixtyops-bench-recover.service" in service
+    assert "After=docker.service" in boot
+    assert "Requires=docker.service" in service and "Requires=docker.service" in boot
+
+
+def test_hook_check_rejects_writable_hook_or_parent(monkeypatch, tmp_path):
+    hook = tmp_path / "libexec/sixtyops-bench-hook"
+    hook.parent.mkdir()
+    hook.touch(mode=0o750)
+    monkeypatch.setattr(controller, "HOOK", hook)
+    monkeypatch.setattr(controller, "ROOT_UID", os.getuid())
+    real_check = controller.trusted_path
+
+    def check(path, *args):
+        if path in (hook, hook.parent):
+            return real_check(path, *args)
+        return None
+
+    monkeypatch.setattr(controller, "trusted_path", check)
+    controller.check_hook()
+    hook.chmod(0o770)
+    with pytest.raises(controller.BenchError, match="sixtyops-bench-hook"):
+        controller.check_hook()
+    hook.chmod(0o750)
+    hook.parent.chmod(0o777)
+    with pytest.raises(controller.BenchError, match="libexec"):
+        controller.check_hook()
+
+
+def test_spool_must_be_bounded_for_preflight(host, monkeypatch):
+    mount_info = "1 2 0:1 / " + str(controller.SPOOL) + " rw - tmpfs tmpfs rw"
+    read_text = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda path, *args, **kwargs:
+                        mount_info if path == Path("/proc/self/mountinfo") else read_text(path, *args, **kwargs))
+    size = SimpleNamespace(f_blocks=256, f_frsize=4096, f_files=64)
+    monkeypatch.setattr(controller.os, "statvfs", lambda path: size)
+    controller.preflight()
+    size.f_files = 65
+    with pytest.raises(controller.BenchError, match="request spool must be a tmpfs"):
+        controller.preflight()
+
+
+def test_install_checks_hook_and_runner_before_enabling_pickup():
+    mount = (BENCH / r"var-spool-sixtyops\x2dbench.mount").read_text()
+    assert "Options=size=1M,nr_inodes=64,mode=1700,nodev,nosuid,noexec" in mount
+    install = (BENCH / "INSTALL.md").read_text()
+    pickup = install.index("systemctl enable --now sixtyops-bench.path")
+    for check in ("/root/sixtyops-bench-hook /usr/local/libexec/sixtyops-bench-hook",
+                  "sudo -l -U gh-runner-bench", "runuser -u gh-runner-bench",
+                  "/usr/local/sbin/sixtyops-bench-controller --preflight"):
+        assert install.index(check) < pickup

@@ -1,0 +1,20 @@
+[Unit]
+Description=Restore Manager after an interrupted bench
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/local/sbin/sixtyops-bench-controller --recover
+TimeoutStartSec=5min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/sixtyops-bench
+PrivateTmp=yes
+Environment=DOCKER_CONFIG=/var/lib/sixtyops-bench/docker
+
+[Install]
+WantedBy=multi-user.target
