@@ -1,7 +1,11 @@
 """Check that the Manager pages render with seeded data and key elements."""
 
+import json
+import os
 import re
 from pathlib import Path
+import shutil
+import subprocess
 
 import pytest
 
@@ -79,6 +83,58 @@ def test_device_name_shows_full_text_on_keyboard_focus():
     assert '<span class="device-name" tabindex="0">${safe}</span>' in html
     assert '<span class="name-static device-name" tabindex="0" data-ip="${ip}">${safe}</span>' in html
     assert '<a href="/api/device-portal/${ip}" target="_blank" class="name-link device-name"' in html
+
+
+def test_device_name_column_keeps_phone_width_and_scrolls_at_390px():
+    node = shutil.which("node")
+    module = os.environ.get("SIXTYOPS_UI_PLAYWRIGHT_MODULE", "playwright")
+    executable = os.environ.get("SIXTYOPS_UI_CHROMIUM_EXECUTABLE")
+    if not node or not executable:
+        pytest.skip("An existing Node/Playwright package and cached Chromium are required")
+    source = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
+    style = source.split("<style>", 1)[1].split("</style>", 1)[0]
+    html = """<style>{}</style><div id="deviceTableScroll"><table id="deviceTable" class="tree-table">
+        <thead><tr><th>Name</th><th>Model</th><th>Firmware</th><th>Status</th></tr></thead>
+        <tbody><tr><td class="name-cell"><div class="device-name-group">
+        <span class="device-name" tabindex="0">Tower-Alpha-Long-Site-Name</span>
+        </div></td><td>Model</td><td>1.0.0</td><td>Online</td></tr></tbody>
+        </table></div>""".format(style)
+    script = r'''
+const assert=require('node:assert/strict');
+const [modulePath, executablePath, html]=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+(async()=>{
+ const browser=await require(modulePath).chromium.launch({executablePath});
+ try {
+  const page=await browser.newPage({viewport:{width:390,height:844}});
+  await page.setContent(html);
+  const before=await page.evaluate(()=>({
+   cell:document.querySelector('.name-cell').getBoundingClientRect().width,
+   scroll:document.querySelector('#deviceTableScroll').scrollWidth,
+   client:document.querySelector('#deviceTableScroll').clientWidth,
+   overflow:getComputedStyle(document.querySelector('.device-name')).textOverflow
+  }));
+  assert.ok(before.cell>=208,JSON.stringify(before));
+  assert.ok(before.scroll>before.client,JSON.stringify(before));
+  assert.equal(before.overflow,'ellipsis');
+  const name=page.locator('.device-name'); await name.focus();
+  const focused=await name.evaluate(el=>({
+   overflow:getComputedStyle(el).overflow,
+   whiteSpace:getComputedStyle(el).whiteSpace
+  }));
+  assert.equal(focused.overflow,'visible',JSON.stringify(focused));
+  assert.equal(focused.whiteSpace,'normal',JSON.stringify(focused));
+  assert.match(await name.textContent(),/Tower-Alpha-Long-Site-Name/);
+ } finally {await browser.close();}
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+    result = subprocess.run(
+        [node, "-e", script],
+        input=json.dumps([module, executable, html]),
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize(("width", "class_name"), [(80, "device-notes"), (75, "device-date")])
