@@ -66,7 +66,7 @@ const [modulePath, executablePath, functions]=JSON.parse(require('node:fs').read
     assert result.returncode == 0, result.stderr
 
 
-def test_compliance_refresh_updates_last_checked_from_config_summary():
+def test_compliance_refresh_keeps_last_successful_check_after_failure():
     node = shutil.which("node")
     module = os.environ.get("SIXTYOPS_UI_PLAYWRIGHT_MODULE", "playwright")
     executable = os.environ.get("SIXTYOPS_UI_CHROMIUM_EXECUTABLE")
@@ -95,20 +95,29 @@ const [modulePath, executablePath, functions]=JSON.parse(require('node:fs').read
   await page.setContent('<button id="checkComplianceBtn">Check Compliance</button>');
   await page.evaluate(source=>{
    window.configLoaded=true; window.configLoadFailed=false;
-   window.configSummary={'10.0.0.1':{last_polled_at:'2026-01-02T00:00:00'}};
+   window.configSummary={'10.0.0.1':{last_polled_at:'2026-01-02T00:00:00',last_poll_status:'ok'}};
    window.configCompliance={}; window.activeColumnMode='config';
    window.renderTable=()=>{}; window.updateConfigStats=()=>{}; window.showToast=()=>{};
+   let pollNumber=0;
    window.fetch=async url=>url.includes('refresh=true')
-    ? {ok:true,json:async()=>({devices:{'10.0.0.1':{compliant:true}}})}
-    : {ok:true,json:async()=>({configs:{'10.0.0.1':{last_polled_at:'2026-01-03T00:00:00'}}})};
+    ? {ok:true,json:async()=>({devices:{'10.0.0.1':{compliant:null}}})}
+    : {ok:true,json:async()=>({configs:{'10.0.0.1':pollNumber++ === 0
+      ? {last_polled_at:'2026-01-03T00:00:00',last_poll_status:'timeout',last_poll_error:'Timed out'}
+      : {last_polled_at:'2026-01-04T00:00:00',last_poll_status:'ok'}}})};
    window.checkCompliance=new Function(`${source}; return checkCompliance;`)();
    window.configLastCheckedCell=new Function(`${source}; return configLastCheckedCell;`)();
   },functions);
   const before=await page.evaluate(()=>window.configLastCheckedCell('10.0.0.1'));
   await page.evaluate(()=>window.checkCompliance());
-  const after=await page.evaluate(()=>window.configLastCheckedCell('10.0.0.1'));
+  const afterFailure=await page.evaluate(()=>window.configLastCheckedCell('10.0.0.1'));
+  await page.evaluate(()=>window.checkCompliance());
+  const afterSuccess=await page.evaluate(()=>window.configLastCheckedCell('10.0.0.1'));
   assert.match(before,/01\/02\/26/);
-  assert.match(after,/01\/03\/26/);
+  assert.match(afterFailure,/01\/02\/26/);
+  assert.match(afterFailure,/Poll failed/);
+  assert.doesNotMatch(afterFailure,/01\/03\/26/);
+  assert.match(afterSuccess,/01\/04\/26/);
+  assert.doesNotMatch(afterSuccess,/Poll failed/);
  } finally {await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});
 '''

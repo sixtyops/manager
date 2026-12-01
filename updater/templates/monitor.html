@@ -10784,29 +10784,36 @@
             if (!configLoaded && !configLoadFailed) return '<span class="spinner-inline" title="Loading…"></span>';
             const cfg = configSummary[ip];
             if (!cfg) return '<span class="u-text-dim">&#8212;</span>';
-            const primary = cfg.last_polled_at || cfg.fetched_at;
-            if (!primary) return '<span class="u-text-dim">&#8212;</span>';
+            const pollFailed = cfg.last_poll_status && cfg.last_poll_status !== 'ok';
+            const primary = pollFailed
+                ? cfg.last_successful_polled_at
+                : (cfg.last_successful_polled_at || cfg.last_polled_at || cfg.fetched_at);
+            if (!primary) {
+                return pollFailed
+                    ? '<span class="u-text-dim">&#8212;</span> <span class="config-compliance-unknown">Poll failed</span>'
+                    : '<span class="u-text-dim">&#8212;</span>';
+            }
             const d = new Date(primary);
             if (isNaN(d.getTime())) return '<span class="u-text-dim">&#8212;</span>';
             const mm = String(d.getMonth() + 1).padStart(2, '0');
             const dd = String(d.getDate()).padStart(2, '0');
             const yy = String(d.getFullYear()).slice(-2);
             const tooltipLines = [];
-            if (cfg.last_polled_at) {
-                tooltipLines.push('Last successful config poll: ' + new Date(cfg.last_polled_at).toLocaleString());
+            if (primary) {
+                tooltipLines.push('Last successful config poll: ' + new Date(primary).toLocaleString());
             }
             if (cfg.fetched_at) {
                 tooltipLines.push('Last config change: ' + new Date(cfg.fetched_at).toLocaleString());
             }
             const status = cfg.last_poll_status;
-            const showWarn = status && status !== 'ok';
+            const showWarn = pollFailed;
             if (showWarn) {
                 const errLine = cfg.last_poll_error ? ('Last poll error (' + status + '): ' + cfg.last_poll_error) : ('Last poll status: ' + status);
                 tooltipLines.unshift(errLine);
             }
             const title = tooltipLines.join('\n') || d.toLocaleString();
             const titleAttr = title.replace(/"/g, '&quot;');
-            const warnGlyph = showWarn ? ' <span class="config-compliance-warn">&#9888;</span>' : '';
+            const warnGlyph = showWarn ? ' <span class="config-compliance-unknown">Poll failed</span>' : '';
             return `<span title="${titleAttr}">${mm}/${dd}/${yy}${warnGlyph}</span>`;
         }
 
@@ -11061,7 +11068,16 @@
                 const cfgResp = await fetch('/api/configs');
                 if (cfgResp.ok) {
                     const cfgData = await cfgResp.json();
-                    configSummary = cfgData.configs || {};
+                    const refreshedSummary = cfgData.configs || {};
+                    for (const [ip, cfg] of Object.entries(refreshedSummary)) {
+                        const previous = configSummary[ip] || {};
+                        const lastSuccessfulPoll = previous.last_successful_polled_at
+                            || (previous.last_poll_status !== 'ok' ? null : previous.last_polled_at);
+                        cfg.last_successful_polled_at = cfg.last_poll_status === 'ok'
+                            ? cfg.last_polled_at
+                            : lastSuccessfulPoll;
+                    }
+                    configSummary = refreshedSummary;
                 }
                 if (activeColumnMode === 'config') renderTable();
                 updateConfigStats();
