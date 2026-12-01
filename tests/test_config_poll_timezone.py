@@ -70,6 +70,58 @@ async def test_timezone_resolution_failure_skips_poll_and_keeps_timestamp(monkey
     assert db.get_setting("last_config_poll_at") == "unchanged"
 
 
+@pytest.mark.parametrize("resolved_zone", ["Not/A_Real_Zone", ""])
+@pytest.mark.parametrize("catch_up", [False, True], ids=["daily", "catch-up"])
+@pytest.mark.asyncio
+async def test_invalid_resolved_timezone_skips_due_poll_and_keeps_timestamp(
+    monkeypatch, mock_db, resolved_zone, catch_up
+):
+    db.set_setting("timezone", "auto")
+    db.set_setting("config_enforce_hour", "9")
+    last_poll = "2026-01-01T07:00:00" if catch_up else "2026-01-01T09:00:00"
+    db.set_setting("last_config_poll_at", last_poll)
+    monkeypatch.setattr(poller_module, "datetime", FixedDateTime)
+    monkeypatch.setattr(
+        poller_module.services,
+        "get_timezone",
+        AsyncMock(return_value=resolved_zone),
+    )
+    poller = NetworkPoller()
+    poller.poll_all_configs = AsyncMock()
+
+    await poller._maybe_poll_configs()
+
+    poller.poll_all_configs.assert_not_awaited()
+    assert db.get_setting("last_config_poll_at") == last_poll
+
+
+@pytest.mark.asyncio
+async def test_timezone_resolution_recovers_on_next_due_poll(monkeypatch, mock_db):
+    db.set_setting("timezone", "auto")
+    db.set_setting("config_enforce_hour", "12")
+    last_poll = "2026-01-01T09:00:00"
+    db.set_setting("last_config_poll_at", last_poll)
+    monkeypatch.setattr(poller_module, "datetime", FixedDateTime)
+    resolve = AsyncMock(side_effect=["Not/A_Real_Zone", "UTC"])
+    monkeypatch.setattr(poller_module.services, "get_timezone", resolve)
+    poller = NetworkPoller()
+
+    async def record_poll():
+        poller._record_last_config_poll()
+
+    poller.poll_all_configs = AsyncMock(side_effect=record_poll)
+
+    await poller._maybe_poll_configs()
+    assert db.get_setting("last_config_poll_at") == last_poll
+    poller.poll_all_configs.assert_not_awaited()
+
+    await poller._maybe_poll_configs()
+
+    assert resolve.await_count == 2
+    poller.poll_all_configs.assert_awaited_once()
+    assert db.get_setting("last_config_poll_at") != last_poll
+
+
 @pytest.mark.asyncio
 async def test_stale_catch_up_runs_outside_daily_hour(monkeypatch, mock_db):
     db.set_setting("timezone", "UTC")
