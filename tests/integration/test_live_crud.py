@@ -21,13 +21,12 @@ def _find_device(rows: list[dict], ip: str) -> dict | None:
     return None
 
 
-def test_tower_site_device_group_and_bulk_device_flows(session, unique_name):
+def test_tower_site_and_bulk_device_flows(session, unique_name):
     site_name = unique_name("live-site")
-    group_name = unique_name("live-group")
     seed = int(uuid.uuid4().hex[:4], 16)
     ap_ip = _pick_loopback_ip(seed)
     switch_ip = _pick_loopback_ip(seed + 1)
-    cleanup = {"site_id": None, "group_id": None}
+    cleanup = {"site_id": None}
 
     try:
         create_site = session.post("/api/sites", data={"name": site_name, "location": "Live integration site"})
@@ -79,23 +78,7 @@ def test_tower_site_device_group_and_bulk_device_flows(session, unique_name):
         assert move_ap.status_code == 200
         assert move_switch.status_code == 200
 
-        create_group = session.post("/api/device-groups", json={
-            "name": group_name,
-            "description": "Live CRUD integration group",
-            "filter_json": {"device_type": "ap", "site_ids": [site_id]},
-        })
-        assert create_group.status_code == 201
-        group_id = create_group.json()["id"]
-        cleanup["group_id"] = group_id
-
-        resolve_group = session.get(f"/api/device-groups/{group_id}/resolve")
-        assert resolve_group.status_code == 200
-        resolved = resolve_group.json()
-        assert ap_ip in resolved["device_ips"]
-        assert resolved["count"] >= 1
     finally:
-        if cleanup["group_id"]:
-            session.delete(f"/api/device-groups/{cleanup['group_id']}")
         session.delete(f"/api/aps/{ap_ip}")
         session.delete(f"/api/switches/{switch_ip}")
         if cleanup["site_id"]:

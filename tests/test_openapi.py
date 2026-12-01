@@ -30,6 +30,21 @@ class TestOpenAPISchema:
         assert not any(path.startswith("/api/auth/radius/rollout") for path in paths)
         assert "/api/auth/radius/push-to-devices" not in paths
 
+    @pytest.mark.parametrize(("method", "path"), [
+        ("GET", "/api/device-groups"),
+        ("POST", "/api/device-groups"),
+        ("GET", "/api/device-groups/1"),
+        ("PUT", "/api/device-groups/1"),
+        ("DELETE", "/api/device-groups/1"),
+        ("GET", "/api/device-groups/1/resolve"),
+    ])
+    def test_removed_device_group_routes_return_404(self, authed_client, method, path):
+        assert authed_client.request(method, path).status_code == 404
+
+    def test_removed_device_group_routes_are_absent_from_openapi(self, authed_client):
+        paths = authed_client.get("/openapi.json").json()["paths"]
+        assert not any(path.startswith("/api/device-groups") for path in paths)
+
     def test_openapi_json_accessible(self, authed_client):
         resp = authed_client.get("/openapi.json")
         assert resp.status_code == 200
