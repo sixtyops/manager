@@ -29,7 +29,7 @@ def test_settings_tabs_fit_and_remain_reachable(width, height, long_labels, redu
     style = source.split('<style>', 1)[1].split('</style>', 1)[0]
     modal = source.split('    <!-- App Settings Modal -->', 1)[1].split('            <!-- System Panel -->', 1)[0]
     panels = ''.join(f'<div class="settings-panel" id="settingsPanel-{name}">{name}</div>'
-                     for name in ('system', 'notifications', 'access', 'radius', 'about'))
+                     for name in ('system', 'notifications', 'access', 'about'))
     html = '<style>' + style + '</style><button id="settingsMenuTrigger">Menu</button>' + modal + panels + '</div></div>'
     functions = []
     for name in ('resolveSettingsTarget', 'switchSettingsTab', 'handleAppSettingsKeydown', 'closeAppSettingsModal'):
@@ -47,13 +47,13 @@ const [modulePath, executablePath, html, functions, width, height, longLabels, r
         const requests=[]; await page.route('**/*', route => {requests.push(route.request().url());return route.abort();});
         await page.setContent(html);
         await page.addScriptTag({content: `let currentUserRole='admin';
-            for(const name of ['switchSystemSubtab','switchNotifSubtab','switchAccessSubtab','switchRadiusSubtab','loadAboutPanel']) window[name]=()=>{};
+            for(const name of ['switchSystemSubtab','switchNotifSubtab','switchAccessSubtab','loadAboutPanel']) window[name]=()=>{};
             ${functions}
             document.addEventListener('keydown',handleAppSettingsKeydown);
             document.body.classList.add('role-resolved');
             document.getElementById('appSettingsOverlay').classList.add('open');`});
         if(longLabels) await page.locator('.settings-tab').evaluateAll(tabs => {
-            const labels=['System maintenance','Notification delivery','Access and accounts','RADIUS server','About Manager'];
+            const labels=['System maintenance','Notification delivery','Access and accounts','About Manager'];
             tabs.forEach((tab,i)=>tab.textContent=labels[i]);
         });
         const geometry = await page.evaluate(() => {
@@ -64,17 +64,17 @@ const [modulePath, executablePath, html, functions, width, height, longLabels, r
             return {dialog:{x:dialog.x,right:dialog.right,bottom:dialog.bottom},tabs,
                 scrollWidth:document.documentElement.scrollWidth,viewport:innerWidth};
         });
-        assert.equal(geometry.tabs.length,5);
+        assert.equal(geometry.tabs.length,4);
         assert.ok(geometry.tabs.every(b=>b.x>=geometry.dialog.x && b.right<=geometry.dialog.right && b.bottom<=geometry.dialog.bottom), JSON.stringify(geometry));
         assert.ok(geometry.scrollWidth<=geometry.viewport,JSON.stringify(geometry));
         if(width===1440&&!longLabels) assert.equal(new Set(geometry.tabs.map(b=>b.y)).size,1);
         if(width===390) assert.ok(new Set(geometry.tabs.map(b=>b.y)).size>1);
-        for(const name of ['system','notifications','access','radius','about']) {
+        for(const name of ['system','notifications','access','about']) {
             await page.locator(`.settings-tab[data-tab="${name}"]`).click();
             assert.equal(await page.locator(`#settingsPanel-${name}`).evaluate(el=>el.classList.contains('active')),true);
         }
         await page.locator('#appSettingsClose').focus();
-        for(const name of ['system','notifications','access','radius','about']) {
+        for(const name of ['system','notifications','access','about']) {
             await page.keyboard.press('Tab');
             assert.equal(await page.evaluate(()=>document.activeElement.dataset.tab),name);
             assert.ok(await page.evaluate(()=>document.activeElement.matches(':focus-visible')));

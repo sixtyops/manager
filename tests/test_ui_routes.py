@@ -202,7 +202,7 @@ def test_ui_api_requests_match_openapi(authed_client: TestClient):
     assert page.status_code == 200
     source_requests = _ui_requests(TEMPLATE.read_text())
     rendered_requests = _ui_requests(page.text)
-    assert len(source_requests) == 85
+    assert not any("/api/auth/radius" in path for _, path in source_requests)
     assert ("GET", "/api/firmware-window-stops") in source_requests
     assert ("POST", "/api/firmware-window-stops/{}/resolve") in source_requests
     assert rendered_requests == source_requests

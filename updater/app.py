@@ -77,16 +77,8 @@ from . import webhooks
 from . import syslog_forwarder
 from . import email_notifier
 from . import ssl_manager
-from . import radius_config
-from . import radius_auth
 from .device import credentials
 from . import oidc_config
-from .radius_server import (
-    init_radius_service, get_radius_service,
-    get_radius_server_config, set_radius_server_config,
-    RadiusServerConfig,
-)
-from . import radius_users
 logger = logging.getLogger(__name__)
 
 # Paths
@@ -434,7 +426,6 @@ async def _periodic_cleanup():
             db.cleanup_old_device_configs(max_per_device=50)
             _cleanup_completed_jobs(max_age_seconds=3600)
             _cleanup_oidc_states()
-            db.cleanup_old_radius_auth_log(max_age_days=90)
             db.cleanup_old_uptime_events(max_age_days=180)
             db.cleanup_old_config_enforce_log(max_age_days=90)
             _run_daily_data_housekeeping()
@@ -790,10 +781,6 @@ async def lifespan(app: FastAPI):
     await verify_update_on_startup(broadcast)
     await _recover_crashed_device_jobs()
     syslog_forwarder.reload_config()
-    radius_svc = init_radius_service(broadcast)
-    radius_task = asyncio.create_task(
-        _supervised_task("radius_server", radius_svc.run_forever)
-    )
     cleanup_task = asyncio.create_task(
         _supervised_task("periodic_cleanup", _periodic_cleanup)
     )
@@ -2400,7 +2387,6 @@ async def device_portal(ip: str, session: dict = Depends(require_role("admin", "
 _SETTINGS_SENSITIVE = {
     "admin_password_hash", "oidc_client_secret",
     "device_default_password",
-    "radius_server_secret", "radius_server_ldap_bind_password",
     "email_smtp_password", "webhook_secret", "slack_webhook_url",
 }
 
@@ -2905,327 +2891,20 @@ async def apply_app_update(session: dict = Depends(require_role("admin"))):
 @app.get("/api/auth/config", tags=["auth"])
 async def get_auth_config(session: dict = Depends(require_auth)):
     """Get authentication configuration (secrets masked)."""
-    return radius_config.get_auth_config_summary()
-
-
-@app.get("/api/auth/radius", tags=["auth"])
-async def get_radius_config_api(session: dict = Depends(require_auth)):
-    """Get RADIUS server configuration, status, and stats."""
-    config = get_radius_server_config()
-    svc = get_radius_service()
+    oidc = oidc_config.get_oidc_config()
     return {
-        "enabled": config.enabled,
-        "auth_port": config.auth_port,
-        "has_secret": bool(config.shared_secret),
-        "secret_set": bool(config.shared_secret),
-        "configured": bool(config.shared_secret),
-        "auth_mode": config.auth_mode,
-        "advertised_address": config.advertised_address,
-        "client_mode": config.client_mode,
-        "detected_ip": radius_config._detect_host_ip(),
-        "ldap_url": config.ldap_url,
-        "ldap_bind_dn": config.ldap_bind_dn,
-        "ldap_has_password": bool(config.ldap_bind_password),
-        "ldap_base_dn": config.ldap_base_dn,
-        "ldap_user_filter": config.ldap_user_filter,
-        "running": svc.is_running if svc else False,
-        "error": svc.last_error if svc else "",
-        "stats": radius_auth.get_auth_stats(limit=5),
-        **radius_auth.get_secret_rotation_summary(),
+        "oidc": {
+            "enabled": oidc.enabled,
+            "provider_url": oidc.provider_url,
+            "client_id": oidc.client_id,
+            "client_secret_set": bool(oidc.client_secret),
+            "redirect_uri": oidc.redirect_uri,
+            "allowed_group": oidc.allowed_group,
+            "scopes": oidc.scopes,
+            "configured": oidc_config.is_oidc_enabled(),
+        },
+        "device_defaults": credentials.get_device_auth_summary(),
     }
-
-
-@app.post("/api/auth/radius/test", tags=["auth"])
-async def test_radius_api(session: dict = Depends(require_role("admin"))):
-    """Test RADIUS server health."""
-    svc = get_radius_service()
-    if not svc:
-        return {"success": False, "message": "RADIUS service not initialized"}
-    return {"success": svc.is_running, "message": "Running" if svc.is_running else (svc.last_error or "Not running")}
-
-
-@app.put("/api/auth/radius", tags=["auth"])
-async def update_radius_config_api(request: Request, session: dict = Depends(require_role("admin"))):
-    """Update RADIUS server configuration."""
-    data = await request.json()
-    config = get_radius_server_config()
-
-    if "enabled" in data:
-        config.enabled = bool(data["enabled"])
-        if config.enabled and config.auth_mode != "ldap":
-            # Require at least one non-reserved RADIUS user for local mode
-            users = radius_users.get_radius_users()
-            valid_users = [u for u in users if u["username"] not in ("admin", "root") and u.get("enabled", True)]
-            if not valid_users:
-                raise HTTPException(400, "Add at least one RADIUS user (besides admin/root) before enabling the server")
-    if "auth_port" in data or "port" in data:
-        port = int(data.get("auth_port", data.get("port", config.auth_port)) or config.auth_port)
-        if not (1024 <= port <= 65535):
-            raise HTTPException(400, "Port must be 1024-65535")
-        config.auth_port = port
-    if "shared_secret" in data and data["shared_secret"]:
-        secret = data["shared_secret"]
-        if len(secret) < 8:
-            raise HTTPException(400, "Shared secret must be at least 8 characters")
-        config.shared_secret = secret
-    elif "secret" in data and data["secret"]:
-        secret = data["secret"]
-        if len(secret) < 8:
-            raise HTTPException(400, "Shared secret must be at least 8 characters")
-        config.shared_secret = secret
-    if "auth_mode" in data:
-        if data["auth_mode"] not in ("local", "ldap"):
-            raise HTTPException(400, "auth_mode must be 'local' or 'ldap'")
-        config.auth_mode = data["auth_mode"]
-    if "advertised_address" in data or "host" in data:
-        config.advertised_address = (data.get("advertised_address", data.get("host", "")) or "").strip()
-    if "client_mode" in data:
-        if data["client_mode"] not in ("open", "restricted"):
-            raise HTTPException(400, "client_mode must be 'open' or 'restricted'")
-        config.client_mode = data["client_mode"]
-    if "ldap_url" in data:
-        url = data["ldap_url"].strip()
-        if url and not (url.startswith("ldaps://") or url.startswith("ldap://")):
-            raise HTTPException(400, "LDAP URL must start with ldaps:// or ldap://")
-        config.ldap_url = url
-    if "ldap_bind_dn" in data:
-        config.ldap_bind_dn = data["ldap_bind_dn"].strip()
-    if "ldap_bind_password" in data and data["ldap_bind_password"]:
-        config.ldap_bind_password = data["ldap_bind_password"]
-    if "ldap_base_dn" in data:
-        config.ldap_base_dn = data["ldap_base_dn"].strip()
-    if "ldap_user_filter" in data:
-        config.ldap_user_filter = data["ldap_user_filter"].strip()
-
-    set_radius_server_config(config)
-
-    # Restart pyrad service so new config applies
-    svc = get_radius_service()
-    if svc:
-        await svc.restart()
-
-    return {"status": "ok"}
-
-
-@app.post("/api/auth/radius/restart", tags=["auth"])
-async def restart_radius_api(session: dict = Depends(require_role("admin"))):
-    """Restart the RADIUS server."""
-    svc = get_radius_service()
-    if not svc:
-        raise HTTPException(500, "RADIUS service not initialized")
-    await svc.restart()
-    return {"status": "ok"}
-
-
-@app.get("/api/auth/radius/status", tags=["auth"])
-async def get_radius_status_api(session: dict = Depends(require_auth)):
-    """Get RADIUS server running status and stats."""
-    svc = get_radius_service()
-    if not svc:
-        return {"running": False, "error": "Not initialized", "stats": {}}
-    return svc.get_status()
-
-
-@app.get("/api/auth/radius/users", tags=["auth"])
-async def list_radius_users_api(session: dict = Depends(require_auth)):
-    """List RADIUS users."""
-    return {"users": radius_users.get_radius_users()}
-
-
-@app.post("/api/auth/radius/users", tags=["auth"])
-async def create_radius_user_api(request: Request, session: dict = Depends(require_role("admin", "operator"))):
-    """Create a RADIUS user."""
-    data = await request.json()
-    username = data.get("username", "").strip()
-    password = data.get("password", "")
-    description = data.get("description", "")
-    try:
-        user_id = radius_users.create_radius_user(username, password, description)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-    except Exception as e:
-        if "UNIQUE constraint" in str(e):
-            raise HTTPException(409, f"Username '{username}' already exists")
-        raise
-    svc = get_radius_service()
-    if svc:
-        svc.refresh_clients()
-    return {"id": user_id, "username": username}
-
-
-@app.put("/api/auth/radius/users/{user_id}", tags=["auth"])
-async def update_radius_user_api(user_id: int, request: Request, session: dict = Depends(require_role("admin", "operator"))):
-    """Update a RADIUS user."""
-    data = await request.json()
-    try:
-        updated = radius_users.update_radius_user(user_id, **data)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-    except Exception as e:
-        if "UNIQUE constraint" in str(e):
-            raise HTTPException(409, "Username already exists")
-        raise
-    if not updated:
-        raise HTTPException(404, "User not found")
-    return {"status": "ok"}
-
-
-@app.delete("/api/auth/radius/users/{user_id}", tags=["auth"])
-async def delete_radius_user_api(user_id: int, session: dict = Depends(require_role("admin", "operator"))):
-    """Delete a RADIUS user."""
-    if not radius_users.delete_radius_user(user_id):
-        raise HTTPException(404, "User not found")
-    return {"success": True}
-
-
-@app.get("/api/auth/radius/clients", tags=["auth"])
-async def list_radius_clients_api(session: dict = Depends(require_auth)):
-    """List manual RADIUS client overrides."""
-    return {"clients": radius_auth.list_client_overrides()}
-
-
-@app.post("/api/auth/radius/clients", tags=["auth"])
-async def create_radius_client_api(request: Request, session: dict = Depends(require_role("admin", "operator"))):
-    """Create a manual RADIUS client override."""
-    data = await request.json()
-    try:
-        client = radius_auth.create_client_override(
-            client_spec=data.get("client_spec", ""),
-            shortname=data.get("shortname", ""),
-            enabled=bool(data.get("enabled", True)),
-        )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    svc = get_radius_service()
-    if svc:
-        svc.refresh_clients()
-    return client
-
-
-@app.put("/api/auth/radius/clients/{override_id}", tags=["auth"])
-async def update_radius_client_api(override_id: int, request: Request, session: dict = Depends(require_role("admin", "operator"))):
-    """Update a manual RADIUS client override."""
-    data = await request.json()
-    try:
-        client = radius_auth.update_client_override(
-            override_id=override_id,
-            client_spec=data.get("client_spec", ""),
-            shortname=data.get("shortname", ""),
-            enabled=bool(data.get("enabled", True)),
-        )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    svc = get_radius_service()
-    if svc:
-        svc.refresh_clients()
-    return client
-
-
-@app.delete("/api/auth/radius/clients/{override_id}", tags=["auth"])
-async def delete_radius_client_api(override_id: int, session: dict = Depends(require_role("admin", "operator"))):
-    """Delete a manual RADIUS client override."""
-    deleted = radius_auth.delete_client_override(override_id)
-    if not deleted:
-        raise HTTPException(404, "Client override not found")
-    svc = get_radius_service()
-    if svc:
-        svc.refresh_clients()
-    return {"success": True}
-
-
-@app.get("/api/auth/radius/stats", tags=["auth"])
-async def get_radius_stats_api(session: dict = Depends(require_auth)):
-    """Get RADIUS server stats and recent auth events."""
-    svc = get_radius_service()
-    stats = radius_auth.get_auth_stats()
-    stats["running"] = svc.is_running if svc else False
-    stats["error"] = svc.last_error if svc else ""
-    stats.update(radius_auth.get_secret_rotation_summary())
-    return stats
-
-
-@app.get("/api/auth/radius/auth-log", tags=["auth"])
-async def get_radius_auth_log_api(
-    limit: int = 50,
-    offset: int = 0,
-    session: dict = Depends(require_auth),
-):
-    """Get recent RADIUS authentication attempts."""
-    with db.get_db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM radius_auth_log ORDER BY occurred_at DESC LIMIT ? OFFSET ?",
-            (min(limit, 200), offset),
-        ).fetchall()
-        total = conn.execute("SELECT COUNT(*) FROM radius_auth_log").fetchone()[0]
-    return {"entries": [dict(r) for r in rows], "total": total}
-
-
-@app.post("/api/auth/radius/secret-review", tags=["auth"])
-async def mark_radius_secret_reviewed(session: dict = Depends(require_role("admin", "operator"))):
-    """Mark a legacy RADIUS secret as reviewed today without changing it."""
-    try:
-        radius_auth.mark_secret_reviewed()
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    return {"status": "ok", **radius_auth.get_secret_rotation_summary()}
-
-
-@app.post("/api/auth/radius/test-ldap", tags=["auth"])
-async def test_ldap_connection_api(
-    request: Request,
-    session: dict = Depends(require_role("admin")),
-):
-    """Test LDAP connectivity with current configuration."""
-    data = await request.json()
-    test_username = data.get("test_username", "testuser")
-
-    config = get_radius_server_config()
-    if data.get("ldap_url"):
-        config.ldap_url = data["ldap_url"]
-    if data.get("ldap_bind_dn"):
-        config.ldap_bind_dn = data["ldap_bind_dn"]
-    if data.get("ldap_bind_password"):
-        config.ldap_bind_password = data["ldap_bind_password"]
-    if data.get("ldap_base_dn"):
-        config.ldap_base_dn = data["ldap_base_dn"]
-
-    try:
-        import ldap3
-        from ldap3.utils.conv import escape_filter_chars
-    except ImportError:
-        return {"success": False, "error": "ldap3 library not installed"}
-
-    if not config.ldap_url:
-        return {"success": False, "error": "LDAP URL not configured"}
-
-    try:
-        url = config.ldap_url.strip()
-        if url.startswith("ldaps://"):
-            srv = ldap3.Server(url, use_ssl=True, connect_timeout=10)
-        else:
-            tls = ldap3.Tls(validate=2)
-            srv = ldap3.Server(url, use_ssl=False, tls=tls, connect_timeout=10)
-
-        conn = ldap3.Connection(
-            srv, user=config.ldap_bind_dn,
-            password=config.ldap_bind_password,
-            auto_bind=True, receive_timeout=5,
-        )
-        if url.startswith("ldap://"):
-            conn.start_tls()
-
-        safe_username = escape_filter_chars(test_username)
-        search_filter = config.ldap_user_filter.replace("{username}", safe_username)
-        conn.search(config.ldap_base_dn, search_filter, attributes=["dn"])
-        found = len(conn.entries)
-        conn.unbind()
-
-        return {
-            "success": True,
-            "message": f"LDAP connection successful. Search for '{test_username}' found {found} result(s).",
-        }
-    except Exception as e:
-        return {"success": False, "error": str(e)}
 
 
 @app.put("/api/auth/device-defaults", tags=["auth"])

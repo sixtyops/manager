@@ -16,6 +16,23 @@ class TestOpenAPISchema:
         assert not {"/api/license", "/api/license/instance-id", "/api/features"} & paths.keys()
 
     @pytest.mark.parametrize(("method", "path"), [
+        ("GET", "/api/auth/radius"),
+        ("PUT", "/api/auth/radius"),
+        ("POST", "/api/auth/radius/test"),
+        ("POST", "/api/auth/radius/restart"),
+        ("GET", "/api/auth/radius/status"),
+        ("GET", "/api/auth/radius/users"),
+        ("POST", "/api/auth/radius/users"),
+        ("PUT", "/api/auth/radius/users/1"),
+        ("DELETE", "/api/auth/radius/users/1"),
+        ("GET", "/api/auth/radius/clients"),
+        ("POST", "/api/auth/radius/clients"),
+        ("PUT", "/api/auth/radius/clients/1"),
+        ("DELETE", "/api/auth/radius/clients/1"),
+        ("GET", "/api/auth/radius/stats"),
+        ("GET", "/api/auth/radius/auth-log"),
+        ("POST", "/api/auth/radius/secret-review"),
+        ("POST", "/api/auth/radius/test-ldap"),
         ("GET", "/api/auth/radius/rollout"),
         ("POST", "/api/auth/radius/rollout/start"),
         ("POST", "/api/auth/radius/rollout/1/resume"),
@@ -27,8 +44,14 @@ class TestOpenAPISchema:
 
     def test_removed_radius_routes_are_absent_from_openapi(self, authed_client):
         paths = authed_client.get("/openapi.json").json()["paths"]
-        assert not any(path.startswith("/api/auth/radius/rollout") for path in paths)
-        assert "/api/auth/radius/push-to-devices" not in paths
+        assert not any(path.startswith("/api/auth/radius") for path in paths)
+
+    def test_pyrad_is_not_imported_by_updater(self):
+        from pathlib import Path
+        import updater
+
+        package = Path(updater.__file__).parent
+        assert all("pyrad" not in path.read_text() for path in package.glob("*.py"))
 
     @pytest.mark.parametrize(("method", "path"), [
         ("GET", "/api/device-groups"),

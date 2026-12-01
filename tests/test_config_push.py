@@ -9,9 +9,12 @@ from updater.config_utils import filter_templates_by_device_type
 
 
 @pytest.fixture
-def push_db(mock_db):
+def push_db(mock_db, monkeypatch):
     """In-memory DB seeded with a tower-site, an AP, and a switch, plus stored
     configs so the preview endpoint has something to merge against."""
+    from updater import app as app_module
+
+    monkeypatch.setattr(app_module, "get_poller", lambda: None)
     mock_db.execute("INSERT INTO tower_sites (id, name) VALUES (1, 'Tower-A')")
     mock_db.execute(
         "INSERT INTO access_points (ip, tower_site_id, username, password, enabled) "
