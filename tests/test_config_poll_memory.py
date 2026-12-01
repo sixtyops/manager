@@ -2,7 +2,7 @@ import asyncio
 import gc
 import hashlib
 import json
-import os
+import sys
 import tracemalloc
 from pathlib import Path
 
@@ -23,8 +23,11 @@ def _rss_bytes():
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(os.name != "posix" or not Path("/proc/self/status").exists(), reason="RSS gate requires Linux")
-async def test_daily_config_poll_rss_growth_stays_below_limit(monkeypatch, mock_db):
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or not Path("/proc/self/status").exists(),
+    reason="RSS gate requires Linux and /proc/self/status",
+)
+async def test_daily_config_poll_rss_growth_stays_below_limit(monkeypatch, mock_db, capsys):
     fixture_dir = Path(__file__).parent / "fixtures" / "tachyon"
     config = json.loads((fixture_dir / "management_zone_static.json").read_text())
     interfaces = json.loads((fixture_dir / "ap_interfaces.json").read_text())["interfaces"]
@@ -43,9 +46,12 @@ async def test_daily_config_poll_rss_growth_stays_below_limit(monkeypatch, mock_
     async def connect(self):
         return True
 
+    fetched_ips = []
+
     async def curl(self, method, path):
         assert (method, path) == ("GET", "/cgi.lua/config")
         await asyncio.sleep(0)
+        fetched_ips.append(self.ip)
         return 200, device_config(self.ip)
 
     init_vendors()
@@ -63,12 +69,20 @@ async def test_daily_config_poll_rss_growth_stays_below_limit(monkeypatch, mock_
     gc.collect()
     before = _rss_bytes()
     await poller.poll_all_configs()
+    first_poll_ips, fetched_ips = fetched_ips, []
     await poller.poll_all_configs()
     gc.collect()
     growth = _rss_bytes() - before
     growth_mib = growth / (1024 ** 2)
-    print(f"Two 200-config polls grew RSS by {growth_mib:.3f} MiB")
-    assert growth <= 256 * 1024 ** 2, f"RSS grew by {growth_mib:.3f} MiB; limit is 256 MiB"
+    rss_result = f"RSS grew by {growth_mib:.3f} MiB (limit 256 MiB)"
+    with capsys.disabled():
+        print(rss_result)
+    expected_ips = sorted(ips)
+    assert sorted(first_poll_ips) == expected_ips
+    assert sorted(fetched_ips) == expected_ips
+    rows = mock_db.execute("SELECT ip FROM device_configs WHERE deleted_at IS NULL").fetchall()
+    assert sorted(row["ip"] for row in rows) == expected_ips
+    assert growth <= 256 * 1024 ** 2, rss_result
 
 
 @pytest.mark.asyncio
