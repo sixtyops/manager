@@ -36,7 +36,8 @@ def test_mobile_header_fits_and_dialog_is_centered():
         '            <!-- System Panel -->', 1
     )[0]
     html = (
-        "<style>" + style + "</style><div class=header>" + header
+        '<style>' + style + '</style><div class="drawer-handle" id="drawerHandle">'
+        '<div>Auto-Update</div><div>Config Policies</div></div><div class=header>' + header
         + '\n    <div class="connection-status" id="connectionStatus">Connected</div>'
         + settings + '</div></div>'
     )
@@ -73,6 +74,9 @@ const [modulePath,executablePath,html]=JSON.parse(require('node:fs').readFileSyn
   assert.ok(geometry.dialog.left>=0&&geometry.dialog.right<=geometry.viewport,JSON.stringify(geometry));
   assert.ok(Math.abs((geometry.dialog.left+geometry.dialog.right)/2-geometry.viewport/2)<=1,JSON.stringify(geometry));
   assert.ok(Math.abs((geometry.dialog.top+geometry.dialog.bottom)/2-geometry.viewportHeight/2)<=1,JSON.stringify(geometry));
+  await page.setViewportSize({width:700,height:844});
+  const drawerWrap=await page.locator('#drawerHandle').evaluate(el=>getComputedStyle(el).flexWrap);
+  assert.equal(drawerWrap,'wrap','The drawer handle must wrap at 700 px');
  } finally {await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});
 '''
