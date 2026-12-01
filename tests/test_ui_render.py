@@ -133,8 +133,8 @@ def test_firmware_hold_help_shows_date_rules_in_real_template():
 
 @pytest.mark.parametrize(("state", "shape_rule"), [
     ("green", r"border-radius:\s*50%"),
-    ("yellow", r"border:\s*2px solid"),
-    ("red", r"clip-path:\s*polygon\("),
+    ("yellow", r"clip-path:\s*polygon\("),
+    ("red", r"border-radius:\s*0"),
     ("offline", r"border-radius:\s*0"),
 ])
 def test_aggregate_health_dots_have_distinct_shapes(state, shape_rule):

@@ -67,8 +67,8 @@ const [modulePath, executablePath, code, helpers, colors, chartPath, screenshots
     shSetHoveredCpe:()=>{}, selectCPE:()=>{}, shView:'rain'};
    const setup=new Function('ctx',`const Chart=ctx.Chart, document=ctx.document, HEALTH_LABEL=ctx.HEALTH_LABEL;\nconst shCollectCpes=ctx.shCollectCpes, shActiveClimate=ctx.shActiveClimate, shExternalTooltip=ctx.shExternalTooltip, shMarginLinesPlugin=ctx.shMarginLinesPlugin, shSetHoveredCpe=ctx.shSetHoveredCpe, selectCPE=ctx.selectCPE; let chart=null;\n${helpers}\n${colors}\n${code}\nreturn {shBuildRainChart,shBuildDistanceChart,shRenderLegend,shColorFor,shBorderFor,shPointStyleFor,setView:v=>shView=v};`);
    const build=setup(context);
-   const states=['green','yellow','red','offline'];
-   const expected={green:['#1D4ED8','#FFFFFF','circle'],yellow:['#FFFFFF','#B45309','circle'],red:['#B91C1C','#FFFFFF','triangle'],offline:['#FFFFFF','#374151','rect']};
+   const states=['green','yellow','red','signal','offline'];
+   const expected={green:['#10b981','#FFFFFF','circle'],yellow:['#f59e0b','#FFFFFF','triangle'],red:['#dc2626','#FFFFFF','rect'],signal:['#6b7280','#FFFFFF','circle'],offline:['#FFFFFF','#374151','rect']};
    window.chartHealthDraw=(name)=>{
     build.setView(name==='rain'?'rain':'distance');
     const make=name==='rain'?build.shBuildRainChart:build.shBuildDistanceChart;
@@ -80,15 +80,23 @@ const [modulePath, executablePath, code, helpers, colors, chartPath, screenshots
       typeof dataset.borderColor==='function'?dataset.borderColor({raw}):dataset.borderColor,
       typeof dataset.pointStyle==='function'?dataset.pointStyle({raw}):dataset.pointStyle];
      if(JSON.stringify(actual)!==JSON.stringify(expected[h])) throw new Error(`${name} ${h}: ${JSON.stringify(actual)}`);
-     if(h==='yellow' && dataset.borderWidth({raw})!==2) throw new Error(`${name} yellow ring is not 2px`);
+     if(h!=='offline' && dataset.borderWidth!==1.5) throw new Error(`${name} ${h} ring is not 1.5px`);
+     if(h==='offline' && dataset.borderWidth!==2) throw new Error(`${name} offline ring is not 2px`);
     }
     if(window.currentHealthChart) window.currentHealthChart.destroy();
     window.currentHealthChart=new Chart(document.querySelector('#plot').getContext('2d'),cfg);
     document.querySelector('#title').textContent=name==='rain'?'Rain Fade':'Distance / Signal';
     build.shRenderLegend();
     const marks=[...document.querySelectorAll('#chartLegend svg')].map(svg=>svg.innerHTML);
-    for(const fragment of ['var(--info-text)','#B45309','#B91C1C','#374151'])
+    for(const fragment of ['#10b981','#f59e0b','#dc2626','#374151'])
      if(!marks.some(mark=>mark.includes(fragment))) throw new Error(`${name} legend missing ${fragment}`);
+    const legendMarkup=marks.join('');
+    const expectedLegend=[['#10b981','<circle'],['#f59e0b','<path'],['#dc2626','<rect']];
+    for(const [color,shape] of expectedLegend){
+     const mark=marks.find(mark=>mark.includes(color));
+     if(!mark || !mark.includes(shape) || !mark.includes('stroke="#FFFFFF"') || !mark.includes('stroke-width="1.5"'))
+      throw new Error(`${name} legend ${color} must have the correct shape and 1.5px white ring`);
+    }
     if(name==='signal'){
      const grayDots=[...document.querySelectorAll('#chartLegend .dot')];
      if(grayDots.length!==1 || !grayDots[0].parentElement.classList.contains('signal-only')) throw new Error('grey legend dot must mark only Signal only');
@@ -97,7 +105,8 @@ const [modulePath, executablePath, code, helpers, colors, chartPath, screenshots
     if(name==='rain'){
      const a=cfg.options.plugins.annotation.annotations;
      if(a.mark99.borderDash.join(',')===a.mark9999.borderDash.join(',')) throw new Error('rain thresholds must use different dash patterns');
-     if(a.bandGreen.backgroundColor!=='rgba(219,234,254,0.35)' || a.bandYellow.backgroundColor!=='rgba(254,243,199,0.35)' || a.bandRed.backgroundColor!=='rgba(254,226,226,0.35)') throw new Error('rain bands must use the agreed faint colors');
+     if(a.bandGreen.backgroundColor!=='rgba(209,250,229,0.35)' || a.bandYellow.backgroundColor!=='rgba(254,243,199,0.35)' || a.bandRed.backgroundColor!=='rgba(254,226,226,0.35)') throw new Error('rain bands must use the agreed faint colors');
+     if(a.mark99.borderColor!=='#d97706' || a.mark9999.borderColor!=='#10b981') throw new Error('rain threshold lines must use yellow and green');
     }
    };
    window.chartHealthDraw('rain');
@@ -116,8 +125,13 @@ const [modulePath, executablePath, code, helpers, colors, chartPath, screenshots
                             text=True, capture_output=True, timeout=60)
     assert result.returncode == 0, result.stderr
 
-    for selector in (".row-status-dot.green", ".cpop.h-green .cpop-badge",
-                     ".cpop-bar-fill.green", ".device-icon.cpe.green"):
+    healthy_tokens = {
+        ".row-status-dot.green": "--success",
+        ".cpop.h-green .cpop-badge": "--success-bg",
+        ".cpop-bar-fill.green": "--success",
+        ".device-icon.cpe.green": "--success",
+    }
+    for selector, token in healthy_tokens.items():
         assert re.search(
-            re.escape(selector).replace(r"\ ", r"\s+") + r"\s*\{[^}]*var\(--info-text\)", source, re.S
-        ), f"{selector} must use the healthy blue token"
+            re.escape(selector).replace(r"\ ", r"\s+") + rf"\s*\{{[^}}]*var\({re.escape(token)}\)", source, re.S
+        ), f"{selector} must use the healthy green token"

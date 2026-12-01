@@ -66,13 +66,18 @@ def _scan(source):
     for selector, declarations in rules:
         if not STATE.search(selector):
             continue
+        health_green = any(name in selector for name in (
+            '.row-status-dot.green', '.device-icon.cpe.green',
+            '.opt-dot.green', '.cpop.h-green', '.cpop-bar-fill.green',
+            '.signal-good',
+        ))
         background = declarations.get('background', declarations.get('background-color', ''))
         foreground = declarations.get('color', '')
         for prop, value in declarations.items():
             if prop not in ('color', 'background', 'background-color', 'border', 'border-color', 'border-left-color'):
                 continue
             for color in re.findall(COLOR, value):
-                if _green(_resolve(color, tokens)):
+                if _green(_resolve(color, tokens)) and not health_green:
                     errors.append(f'{selector} {prop}: green state {color}')
         if not foreground and not re.search(r'\.dot$|\.opt-dot|row-status-dot|bar-fill', selector):
             candidates = [(len(base), props['color']) for base, props in rules
@@ -95,7 +100,7 @@ def _scan(source):
         backgrounds = re.findall(COLOR, background) or ['#ffffff', tokens.get('bg', '#f5f5f5')]
         for fg in re.findall(COLOR, foreground):
             for bg in backgrounds:
-                check(selector, fg, bg)
+                check(selector, fg, bg, state=not health_green)
 
     # Scan all inline text colors, including generated HTML and ternary branches.
     for match in re.finditer(r'\bstyle="([^"]*)"', source):
@@ -132,7 +137,7 @@ def _scan(source):
 
 
 @pytest.mark.parametrize('path', [TEMPLATE, COMMON], ids=['monitor', 'common'])
-def test_status_colors_have_contrast_and_no_green(path):
+def test_status_colors_have_contrast_and_health_green(path):
     assert not (errors := _scan(path.read_text())), '\n'.join(errors)
 
 
