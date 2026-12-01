@@ -1615,6 +1615,13 @@ class TestConfigComplianceAPI:
         )
         mock_db.commit()
 
+    def _mark_config_fresh(self, mock_db, ip):
+        mock_db.execute(
+            "UPDATE device_configs SET fetched_at = ? WHERE ip = ?",
+            (datetime.now().isoformat(), ip),
+        )
+        mock_db.commit()
+
     def test_compliance_no_data(self, authed_client):
         resp = authed_client.get("/api/config-compliance")
         assert resp.status_code == 200
@@ -1623,6 +1630,7 @@ class TestConfigComplianceAPI:
     def test_compliance_no_templates(self, authed_client, mock_db):
         """Without templates, all devices are compliant."""
         self._seed_config(mock_db, "10.0.0.1", {"services": {"snmp": {"enabled": True}}})
+        self._mark_config_fresh(mock_db, "10.0.0.1")
         resp = authed_client.get("/api/config-compliance")
         assert resp.status_code == 200
         assert resp.json()["devices"]["10.0.0.1"]["compliant"] is True
@@ -1631,6 +1639,7 @@ class TestConfigComplianceAPI:
         """Device config matches the template fragment."""
         config = {"services": {"snmp": {"enabled": True, "v2_ro_community": "public"}}}
         self._seed_config(mock_db, "10.0.0.1", config)
+        self._mark_config_fresh(mock_db, "10.0.0.1")
         self._seed_template(mock_db, "SNMP", "snmp", {"services": {"snmp": {"v2_ro_community": "public"}}})
         resp = authed_client.get("/api/config-compliance")
         assert resp.json()["devices"]["10.0.0.1"]["compliant"] is True
@@ -1639,9 +1648,48 @@ class TestConfigComplianceAPI:
         """Device config does NOT match the template fragment."""
         config = {"services": {"snmp": {"enabled": True, "v2_ro_community": "private"}}}
         self._seed_config(mock_db, "10.0.0.1", config)
+        self._mark_config_fresh(mock_db, "10.0.0.1")
         self._seed_template(mock_db, "SNMP", "snmp", {"services": {"snmp": {"v2_ro_community": "public"}}})
         resp = authed_client.get("/api/config-compliance")
         assert resp.json()["devices"]["10.0.0.1"]["compliant"] is False
+
+    def test_refresh_poll_failure_returns_stored_config_as_unknown(self, authed_client, mock_db):
+        from unittest.mock import patch
+
+        ip = "10.0.0.1"
+        self._seed_config(mock_db, ip, {"services": {"snmp": {"enabled": True}}})
+        self._seed_template(mock_db, "SNMP", "snmp", {"services": {"snmp": {"enabled": True}}})
+        mock_db.execute(
+            "INSERT INTO access_points (ip, tower_site_id, username, password, enabled) "
+            "VALUES (?, NULL, 'admin', 'pw', 1)", (ip,),
+        )
+        mock_db.execute(
+            "UPDATE devices SET last_config_poll_at = ?, last_config_poll_status = 'ok' "
+            "WHERE ip = ?", (datetime.now().isoformat(), ip),
+        )
+        mock_db.commit()
+
+        class FailedPoller:
+            async def poll_configs_for_ips(self, ips):
+                assert ips == [ip]
+                mock_db.execute(
+                    "UPDATE devices SET last_config_poll_at = ?, last_config_poll_status = 'timeout' "
+                    "WHERE ip = ?", (datetime.now().isoformat(), ip),
+                )
+                mock_db.commit()
+
+        poller = FailedPoller()
+
+        with patch("updater.app.get_poller", return_value=poller):
+            resp = authed_client.get("/api/config-compliance?refresh=true")
+
+        assert resp.status_code == 200
+        device = resp.json()["devices"][ip]
+        assert resp.json()["polled"] == 1
+        assert device["compliant"] is None
+        assert device["poll_status"] == "timeout"
+        assert device["stale"] is False
+        assert device["evidence_age_seconds"] <= 1
 
     def test_compliance_require_auth(self, client):
         resp = client.get("/api/config-compliance", follow_redirects=False)
