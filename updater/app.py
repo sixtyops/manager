@@ -9015,15 +9015,30 @@ async def _rollback_device_config_locked(
 # ---------------------------------------------------------------------------
 
 @app.get("/api/reports/export/devices", tags=["reports"])
-async def export_devices_csv(days: int = 30,
+async def export_devices_csv(days: int = 30, ip: str = None,
+                             action: str = None, status: str = None,
+                             from_date: str = None, to_date: str = None,
                              session: dict = Depends(require_auth)):
     import csv
     import io
+    from datetime import date, timedelta
 
     if days < 1 or days > 365:
         raise HTTPException(status_code=400, detail="days must be 1-365")
 
     rows = db.get_device_history_csv_rows(days)
+    if ip:
+        rows = [row for row in rows if row.get("ip") == ip]
+    if action:
+        rows = [row for row in rows if row.get("action") == action]
+    if status:
+        rows = [row for row in rows if row.get("status") == status]
+    if from_date:
+        rows = [row for row in rows if row.get("completed_at", "") >= from_date]
+    if to_date:
+        # Accept both date-only values and the UI's YYYY-MM-DDT23:59:59 value.
+        exclusive_end = (date.fromisoformat(to_date[:10]) + timedelta(days=1)).isoformat()
+        rows = [row for row in rows if row.get("completed_at", "") < exclusive_end]
     if not rows:
         return StreamingResponse(
             iter(["No data for the selected period\n"]),

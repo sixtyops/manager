@@ -2,6 +2,8 @@
 
 from datetime import datetime
 
+from pathlib import Path
+
 import pytest
 
 from updater import database as db
@@ -80,6 +82,59 @@ class TestRetiredReportAPI:
 
 
 class TestReportingAPI:
+    def test_device_history_export_uses_selected_view_filters(self, authed_client, mock_db):
+        mock_db.executemany(
+            "INSERT INTO device_update_history (job_id, ip, role, action, status, completed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("j1", "10.0.0.1", "ap", "firmware_update", "failed", "2026-04-02T12:00:00"),
+                ("j2", "10.0.0.1", "ap", "firmware_update", "success", "2026-04-02T12:00:00"),
+                ("j3", "10.0.0.2", "ap", "firmware_update", "failed", "2026-04-02T12:00:00"),
+            ],
+        )
+        mock_db.commit()
+
+        response = authed_client.get(
+            "/api/reports/export/devices?days=365&ip=10.0.0.1&status=failed"
+        )
+
+        assert response.status_code == 200
+        assert "10.0.0.1" in response.text
+        assert "failed" in response.text
+        assert "10.0.0.2" not in response.text
+        assert "success" not in response.text
+
+    @pytest.mark.parametrize("to_date", ["2026-04-02", "2026-04-02T23:59:59"])
+    def test_device_history_export_includes_full_to_date(self, authed_client, mock_db, to_date):
+        mock_db.executemany(
+            "INSERT INTO device_update_history (job_id, ip, role, action, status, completed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("j1", "10.0.0.1", "ap", "firmware_update", "success", "2026-04-02T23:59:59.500000"),
+                ("j2", "10.0.0.2", "ap", "firmware_update", "success", "2026-04-03T00:00:00"),
+            ],
+        )
+        mock_db.commit()
+
+        response = authed_client.get(
+            f"/api/reports/export/devices?days=365&to_date={to_date}"
+        )
+
+        assert response.status_code == 200
+        assert "10.0.0.1" in response.text
+        assert "10.0.0.2" not in response.text
+
+    def test_history_export_ui_uses_device_view_and_active_filters(self):
+        template = (Path(__file__).parents[1] / "updater/templates/monitor.html").read_text()
+        export_function = template.split("function exportHistoryCsv() {", 1)[1].split("\n        }", 1)[0]
+        assert "historyExportButton" in template
+        assert "setHidden('historyExportButton', true)" in template
+        assert "setHidden('historyExportButton', false)" in template
+        for field in ("ip", "status", "action", "from_date", "to_date"):
+            assert f"params.set('{field}'" in export_function
+        assert "exportLink.search = params.toString()" in export_function
+        assert "window.location.href = exportLink.href" in export_function
+
     def test_export_devices_csv_empty(self, authed_client):
         resp = authed_client.get("/api/reports/export/devices")
         assert resp.status_code == 200
