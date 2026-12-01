@@ -1,0 +1,11 @@
+[Unit]
+Description=Bound storage for Manager bench requests
+
+[Mount]
+What=tmpfs
+Where=/var/spool/sixtyops-bench
+Type=tmpfs
+Options=size=1M,nr_inodes=64,mode=1700,nodev,nosuid,noexec
+
+[Install]
+WantedBy=local-fs.target
