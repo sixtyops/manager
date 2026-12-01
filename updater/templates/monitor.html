@@ -9326,7 +9326,8 @@
                             <input type="date" id="historyFilterTo">
                         </div>
                         <button class="backup-btn" onclick="loadHistory()">Apply</button>
-                        <button class="backup-btn u-bg-muted-cta" onclick="exportHistoryCsv()">Export CSV</button>
+                        <button class="backup-btn u-bg-muted-cta" id="historyExportButton" onclick="exportHistoryCsv()">Export filtered device history</button>
+                        <a id="historyExportLink" href="/api/reports/export/devices" hidden></a>
                     </div>
                     <div class="history-table-wrap">
                         <div id="historyDevicesView">
@@ -9440,7 +9441,20 @@
         }
 
         function exportHistoryCsv() {
-            window.location.href = '/api/reports/export/devices?days=365';
+            const params = new URLSearchParams({days: '365'});
+            const ip = document.getElementById('historyFilterIp').value.trim();
+            const status = document.getElementById('historyFilterStatus').value;
+            const action = document.getElementById('historyFilterAction').value;
+            const fromDate = document.getElementById('historyFilterFrom').value;
+            const toDate = document.getElementById('historyFilterTo').value;
+            if (ip) params.set('ip', ip);
+            if (status) params.set('status', status);
+            if (action) params.set('action', action);
+            if (fromDate) params.set('from_date', fromDate);
+            if (toDate) params.set('to_date', toDate + 'T23:59:59');
+            const exportLink = document.getElementById('historyExportLink');
+            exportLink.search = params.toString();
+            window.location.href = exportLink.href;
         }
 
         let jobHistoryLoaded = false;
@@ -9455,12 +9469,14 @@
                 jobBtn.classList.add('active');
                 setHidden(devView, true);
                 setHidden(jobView, false);
+                setHidden('historyExportButton', true);
                 if (!jobHistoryLoaded) loadJobHistory();
             } else {
                 jobBtn.classList.remove('active');
                 devBtn.classList.add('active');
                 setHidden(jobView, true);
                 setHidden(devView, false);
+                setHidden('historyExportButton', false);
             }
         }
 
