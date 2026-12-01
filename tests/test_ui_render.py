@@ -117,7 +117,12 @@ const [modulePath, executablePath, html]=JSON.parse(require('node:fs').readFileS
   assert.ok(before.scroll>before.client,JSON.stringify(before));
   assert.equal(before.overflow,'ellipsis');
   const name=page.locator('.device-name'); await name.focus();
-  assert.equal(await name.evaluate(el=>el.scrollHeight>el.clientHeight),true);
+  const focused=await name.evaluate(el=>({
+   overflow:getComputedStyle(el).overflow,
+   whiteSpace:getComputedStyle(el).whiteSpace
+  }));
+  assert.equal(focused.overflow,'visible',JSON.stringify(focused));
+  assert.equal(focused.whiteSpace,'normal',JSON.stringify(focused));
   assert.match(await name.textContent(),/Tower-Alpha-Long-Site-Name/);
  } finally {await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});
