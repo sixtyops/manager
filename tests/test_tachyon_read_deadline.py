@@ -34,8 +34,8 @@ async def test_twenty_second_reads_share_one_deadline_without_aggregate_probe_li
     assert info.serial == "ap-serial"
     assert info.model == "TNA-301"
     assert elapsed == 45
-    assert timeouts == [30, 30, 10]
-    assert client.read_deadline == started + 50
+    assert timeouts == pytest.approx([30, 30, 10], abs=1e-6)
+    assert client.read_deadline == pytest.approx(started + 50, abs=1e-6)
     assert client.timeout == 7
 
 
@@ -79,7 +79,7 @@ async def test_management_subrequests_also_share_the_read_deadline(monkeypatch):
     monkeypatch.setattr(transport, "_run_curl", request)
     await client.get_device_info(include_management=True)
     assert timeouts == pytest.approx([30, 30, 30, 20, 10])
-    assert client.read_deadline == started + 50
+    assert client.read_deadline == pytest.approx(started + 50, abs=1e-6)
 
 
 @pytest.mark.asyncio
@@ -97,7 +97,7 @@ async def test_login_and_reads_use_positive_fractional_remaining_time(monkeypatc
     else:
         await client._curl("GET", "/cgi.lua/status?type=system")
     args = request.await_args.args[0]
-    assert float(args[args.index("-m") + 1]) == 0.125
+    assert float(args[args.index("-m") + 1]) == pytest.approx(0.125, abs=1e-6)
 
 
 @pytest.mark.asyncio
