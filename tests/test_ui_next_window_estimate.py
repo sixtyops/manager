@@ -40,7 +40,10 @@ const [modulePath, executablePath, functions] = JSON.parse(require('node:fs').re
   const cases = [
    {name:'estimate', info:{next_attempt_iso:'2026-12-08T03:00:00'}, expected:['Next window estimate:', 'Admission status unavailable']},
    {name:'blocked estimate', info:{next_attempt_iso:'2026-12-08T03:00:00',next_attempt_reason:'Waiting for the firmware hold to clear'}, expected:['Next window estimate:', 'Blocked: Waiting for the firmware hold to clear']},
-   {name:'schedule off', info:{next_attempt_iso:null,next_attempt_reason:'Auto-update is off'}, expected:[]},
+   {name:'schedule off', info:{next_attempt_iso:null,next_attempt_reason:'Auto-update is off'}, expected:['Next window: unavailable', 'Auto-update is off']},
+   {name:'invalid timezone', info:{next_attempt_iso:null,next_attempt_reason:'Invalid timezone'}, expected:['Next window: unavailable', 'Invalid timezone']},
+   {name:'no window', info:{next_attempt_iso:null,next_attempt_reason:'No maintenance window is set'}, expected:['Next window: unavailable', 'No maintenance window is set']},
+   {name:'missing next window', info:{next_attempt_iso:null,next_attempt_reason:null}, expected:['Next window: unavailable']},
    {name:'missing blocker result', info:{next_attempt_iso:'2026-12-08T03:00:00',next_attempt_reason:null}, expected:['Next window estimate:', 'Admission status unavailable']},
   ];
   for (const test of cases) {
@@ -50,7 +53,7 @@ const [modulePath, executablePath, functions] = JSON.parse(require('node:fs').re
    }, {functions, info:test.info});
    const text = [output.estimate, output.state].filter(Boolean).join(' · ');
    for (const expected of test.expected) assert.ok(text.includes(expected), `${test.name}: ${text}`);
-   if (!test.expected.length) assert.equal(text, '', test.name);
+   assert.ok(text, `${test.name}: expected visible text`);
    await page.locator('#result').evaluate((element, value) => { element.textContent = value; }, text);
    assert.equal(await page.locator('#result').textContent(), text);
   }

@@ -4934,7 +4934,15 @@
         function nextAttemptPresentation(ip) {
             const info = fleetStatusMap.get(ip);
             if (!info) return { estimate: '', state: 'Admission status unavailable' };
-            if (!info.next_attempt_iso) return { estimate: '', state: '' };
+            if (!info.next_attempt_iso) {
+                const reason = info.next_attempt_reason;
+                return {
+                    estimate: '',
+                    state: reason
+                        ? `Next window: unavailable (${reason})`
+                        : 'Next window: unavailable',
+                };
+            }
             const when = formatWhen(info.next_attempt_iso);
             if (!when) return { estimate: '', state: 'Admission status unavailable' };
             return {
