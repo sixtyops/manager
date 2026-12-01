@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch for one sixtyops manager bench request
+After=sixtyops-bench-recover.service
+
+[Path]
+PathExists=/var/spool/sixtyops-bench/request.json
+Unit=sixtyops-bench.service
+
+[Install]
+WantedBy=multi-user.target
