@@ -8,9 +8,11 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
+from zoneinfo import ZoneInfo
 
 from . import config_write_guard
 from . import database as db
+from . import services
 from .device import credentials
 from .config_utils import (
     merge_template_config,
@@ -1297,16 +1299,18 @@ class NetworkPoller:
 
             self._hydrate_last_config_poll()
 
-            # Determine local time using timezone setting
-            import zoneinfo
+            # Resolve the configured zone before either daily polling or
+            # stale catch-up. Automatic polling must not use the host zone.
             tz_name = db.get_setting("timezone", "auto")
             try:
-                if tz_name and tz_name != "auto":
-                    tz = zoneinfo.ZoneInfo(tz_name)
-                else:
-                    tz = None  # fall back to system local time
-            except Exception:
-                tz = None
+                if not tz_name or tz_name == "auto":
+                    tz_name = await services.get_timezone()
+                if not tz_name:
+                    raise ValueError("Manager timezone resolution returned no zone")
+                tz = ZoneInfo(tz_name)
+            except Exception as e:
+                logger.error("Skipping automatic config poll: Manager timezone is unavailable: %s", e)
+                return
 
             now_local = datetime.now(tz)
             try:
@@ -1340,7 +1344,7 @@ class NetworkPoller:
             # Don't run again if we already polled today
             if self._last_config_poll:
                 last_local = self._last_config_poll
-                if tz and not last_local.tzinfo:
+                if not last_local.tzinfo:
                     last_local = last_local.replace(tzinfo=tz)
                 if last_local.date() == now_local.date():
                     return
