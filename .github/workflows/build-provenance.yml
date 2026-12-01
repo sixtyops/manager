@@ -1,0 +1,102 @@
+name: Build provenance
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Signed development tag to build
+        required: true
+        type: string
+    outputs:
+      sha:
+        description: Commit SHA for the tag
+        value: ${{ jobs.build.outputs.sha }}
+      tag:
+        description: Development tag
+        value: ${{ jobs.build.outputs.tag }}
+      digest:
+        description: Published image digest
+        value: ${{ jobs.build.outputs.digest }}
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Signed development tag to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      tag: ${{ steps.meta.outputs.tag }}
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      - name: Validate tag input
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]+$ ]]; then
+            echo "::error::A vX.Y.Z-devN tag is required."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Verify signed tag and main ancestry
+        id: meta
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch origin --force "refs/tags/${TAG}:refs/tags/${TAG}"
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          chmod 700 "$GNUPGHOME"
+          gpg --batch --quiet --import updater/trusted_keys/*.asc
+          if ! git -c gpg.format=openpgp verify-tag "$TAG"; then
+            echo "::error::Tag $TAG is not signed by a trusted release key."
+            exit 1
+          fi
+          SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "::error::Tag $TAG does not point to a commit on main."
+            exit 1
+          fi
+          {
+            echo "sha=$SHA"
+            echo "tag=$TAG"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push candidate image
+        id: image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/sixtyops/manager:candidate-${{ steps.meta.outputs.sha }}
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/sixtyops/manager
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
