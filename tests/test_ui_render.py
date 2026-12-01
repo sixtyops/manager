@@ -59,6 +59,75 @@ def test_device_table_keeps_values_on_one_line_and_scrolls_horizontally():
     assert re.search(r"\.device-name-group\s*\{[^}]*contain: inline-size;", html)
 
 
+@pytest.mark.parametrize(("state", "shape_rule"), [
+    ("green", r"border-radius:\s*50%"),
+    ("yellow", r"border:\s*2px solid"),
+    ("red", r"clip-path:\s*polygon\("),
+    ("offline", r"border-radius:\s*0"),
+])
+def test_aggregate_health_dots_have_distinct_shapes(state, shape_rule):
+    html = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
+    rule = re.search(
+        rf"\.row-status-dot\.{state}\s*\{{([^}}]*)\}}", html
+    )
+    assert rule, f"missing {state} status-dot class"
+    assert re.search(shape_rule, rule.group(1)), f"{state} status-dot has no shape cue"
+
+
+def test_aggregate_health_dots_expose_accessible_names_in_browser():
+    node = shutil.which("node")
+    module = os.environ.get("SIXTYOPS_UI_PLAYWRIGHT_MODULE", "playwright")
+    executable = os.environ.get("SIXTYOPS_UI_CHROMIUM_EXECUTABLE")
+    if not node or not executable:
+        pytest.skip("An existing Node/Playwright package and cached Chromium are required")
+
+    source = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
+    dot_templates = list(re.finditer(
+        r"`<span class=\"row-status-dot \$\{(apHealth|swHealth)\}\"[^`]*</span>`",
+        source,
+    ))
+    assert len(dot_templates) == 2, "AP and switch rows must render status dots"
+    assert {match.group(1) for match in dot_templates} == {"apHealth", "swHealth"}
+    templates = [match.group(0) for match in dot_templates]
+
+    script = r'''
+const assert=require('node:assert/strict');
+const [modulePath, executablePath, templates]=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+(async()=>{
+ const browser=await require(modulePath).chromium.launch({executablePath});
+ try {
+  const page=await browser.newPage();
+  await page.setContent('<div id="rows"></div>');
+  const labels={green:'Survives local storms',yellow:'Survives heavy rain',red:'May drop in heavy rain',offline:'Offline'};
+  const escapeHtml=text=>String(text??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  for (const template of templates) {
+   const health=template.includes('${apHealth}')?'apHealth':'swHealth';
+   const info=health==='apHealth'?'apInfo':'swInfo';
+   const render=new Function(health,info,'aggDotTitle','escapeHtml',`return ${template}`);
+   const classes=[];
+   for (const state of ['green','yellow','red','offline']) {
+    const name=labels[state];
+    const markup=render(state,{bucket:state,signalOnly:false},info=>labels[info.bucket],escapeHtml);
+    await page.locator('#rows').evaluate((el,html)=>{el.innerHTML=html},markup);
+    const dot=page.getByRole('img',{name,exact:true});
+    assert.equal(await dot.count(),1,`missing accessible image named ${name}`);
+    assert.equal(await dot.getAttribute('title'),name,`missing hover text for ${name}`);
+    const className=await dot.getAttribute('class');
+    assert.ok(className.includes(` ${state}`),`missing ${state} class`);
+    classes.push(className);
+   }
+   assert.equal(new Set(classes).size,4,'status dots must have distinct state classes');
+  }
+ } finally {await browser.close();}
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+    result = subprocess.run(
+        [node, "-e", script], input=json.dumps([module, executable, templates]),
+        text=True, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("name_call", [
     "deviceNameHtml(ap.ip, apName)",
     "deviceNameHtml(sw.ip, swName)",
