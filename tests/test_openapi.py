@@ -15,6 +15,21 @@ class TestOpenAPISchema:
         paths = authed_client.get("/openapi.json").json()["paths"]
         assert not {"/api/license", "/api/license/instance-id", "/api/features"} & paths.keys()
 
+    @pytest.mark.parametrize(("method", "path"), [
+        ("GET", "/api/auth/radius/rollout"),
+        ("POST", "/api/auth/radius/rollout/start"),
+        ("POST", "/api/auth/radius/rollout/1/resume"),
+        ("POST", "/api/auth/radius/rollout/1/cancel"),
+        ("POST", "/api/auth/radius/push-to-devices"),
+    ])
+    def test_removed_radius_routes_return_404(self, authed_client, method, path):
+        assert authed_client.request(method, path).status_code == 404
+
+    def test_removed_radius_routes_are_absent_from_openapi(self, authed_client):
+        paths = authed_client.get("/openapi.json").json()["paths"]
+        assert not any(path.startswith("/api/auth/radius/rollout") for path in paths)
+        assert "/api/auth/radius/push-to-devices" not in paths
+
     def test_openapi_json_accessible(self, authed_client):
         resp = authed_client.get("/openapi.json")
         assert resp.status_code == 200

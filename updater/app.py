@@ -78,8 +78,8 @@ from . import syslog_forwarder
 from . import email_notifier
 from . import ssl_manager
 from . import radius_config
+from . import radius_auth
 from .device import credentials
-from . import radius_rollout
 from . import oidc_config
 from .radius_server import (
     init_radius_service, get_radius_service,
@@ -2932,8 +2932,8 @@ async def get_radius_config_api(session: dict = Depends(require_auth)):
         "ldap_user_filter": config.ldap_user_filter,
         "running": svc.is_running if svc else False,
         "error": svc.last_error if svc else "",
-        "stats": radius_rollout.get_auth_stats(limit=5),
-        **radius_rollout.get_secret_rotation_summary(),
+        "stats": radius_auth.get_auth_stats(limit=5),
+        **radius_auth.get_secret_rotation_summary(),
     }
 
 
@@ -3083,7 +3083,7 @@ async def delete_radius_user_api(user_id: int, session: dict = Depends(require_r
 @app.get("/api/auth/radius/clients", tags=["auth"])
 async def list_radius_clients_api(session: dict = Depends(require_auth)):
     """List manual RADIUS client overrides."""
-    return {"clients": radius_rollout.list_client_overrides()}
+    return {"clients": radius_auth.list_client_overrides()}
 
 
 @app.post("/api/auth/radius/clients", tags=["auth"])
@@ -3091,7 +3091,7 @@ async def create_radius_client_api(request: Request, session: dict = Depends(req
     """Create a manual RADIUS client override."""
     data = await request.json()
     try:
-        client = radius_rollout.create_client_override(
+        client = radius_auth.create_client_override(
             client_spec=data.get("client_spec", ""),
             shortname=data.get("shortname", ""),
             enabled=bool(data.get("enabled", True)),
@@ -3109,7 +3109,7 @@ async def update_radius_client_api(override_id: int, request: Request, session: 
     """Update a manual RADIUS client override."""
     data = await request.json()
     try:
-        client = radius_rollout.update_client_override(
+        client = radius_auth.update_client_override(
             override_id=override_id,
             client_spec=data.get("client_spec", ""),
             shortname=data.get("shortname", ""),
@@ -3126,7 +3126,7 @@ async def update_radius_client_api(override_id: int, request: Request, session: 
 @app.delete("/api/auth/radius/clients/{override_id}", tags=["auth"])
 async def delete_radius_client_api(override_id: int, session: dict = Depends(require_role("admin", "operator"))):
     """Delete a manual RADIUS client override."""
-    deleted = radius_rollout.delete_client_override(override_id)
+    deleted = radius_auth.delete_client_override(override_id)
     if not deleted:
         raise HTTPException(404, "Client override not found")
     svc = get_radius_service()
@@ -3139,10 +3139,10 @@ async def delete_radius_client_api(override_id: int, session: dict = Depends(req
 async def get_radius_stats_api(session: dict = Depends(require_auth)):
     """Get RADIUS server stats and recent auth events."""
     svc = get_radius_service()
-    stats = radius_rollout.get_auth_stats()
+    stats = radius_auth.get_auth_stats()
     stats["running"] = svc.is_running if svc else False
     stats["error"] = svc.last_error if svc else ""
-    stats.update(radius_rollout.get_secret_rotation_summary())
+    stats.update(radius_auth.get_secret_rotation_summary())
     return stats
 
 
@@ -3166,10 +3166,10 @@ async def get_radius_auth_log_api(
 async def mark_radius_secret_reviewed(session: dict = Depends(require_role("admin", "operator"))):
     """Mark a legacy RADIUS secret as reviewed today without changing it."""
     try:
-        radius_rollout.mark_secret_reviewed()
+        radius_auth.mark_secret_reviewed()
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    return {"status": "ok", **radius_rollout.get_secret_rotation_summary()}
+    return {"status": "ok", **radius_auth.get_secret_rotation_summary()}
 
 
 @app.post("/api/auth/radius/test-ldap", tags=["auth"])
@@ -3228,167 +3228,6 @@ async def test_ldap_connection_api(
         }
     except Exception as e:
         return {"success": False, "error": str(e)}
-
-
-_radius_push_task: Optional[asyncio.Task] = None
-
-
-@app.post("/api/auth/radius/push-to-devices", tags=["auth"])
-async def push_radius_to_devices_api(
-    request: Request,
-    session: dict = Depends(require_role("admin", "operator")),
-):
-    """Push this RADIUS server's config to managed devices."""
-    global _radius_push_task
-
-    if radius_rollout.get_active_rollout():
-        raise HTTPException(409, "Cannot push while a RADIUS rollout is active")
-    if _radius_push_task and not _radius_push_task.done():
-        raise HTTPException(409, "A RADIUS push is already in progress")
-
-    config = get_radius_server_config()
-    if not config.advertised_address:
-        raise HTTPException(400, "Advertised address must be configured before pushing to devices")
-    if not config.shared_secret:
-        raise HTTPException(400, "Shared secret must be configured before pushing to devices")
-
-    data = await request.json() if request.headers.get("content-type") == "application/json" else {}
-    target_ips = data.get("target_ips")
-
-    config_fragment = {
-        "system": {
-            "auth": {
-                "method": "radius",
-                "radius": {
-                    "auth_server1": config.advertised_address,
-                    "auth_port": config.auth_port,
-                    "auth_secret": config.shared_secret,
-                },
-            }
-        }
-    }
-
-    with db.get_db() as conn:
-        if target_ips:
-            placeholders = ",".join("?" for _ in target_ips)
-            devices = conn.execute(
-                f"SELECT ip, username, password FROM devices WHERE enabled = 1 AND role IN ('ap', 'switch') AND ip IN ({placeholders})",
-                target_ips,
-            ).fetchall()
-        else:
-            devices = conn.execute(
-                "SELECT ip, username, password FROM devices WHERE enabled = 1 AND role IN ('ap', 'switch')"
-            ).fetchall()
-
-    if not devices:
-        raise HTTPException(404, "No target devices found")
-
-    device_list = []
-    for d in devices:
-        d = dict(d)
-        from .crypto import is_encrypted as _is_enc, decrypt_password as _dec_pw
-        if d.get("password") and _is_enc(d["password"]):
-            d["password"] = _dec_pw(d["password"])
-        device_list.append(d)
-
-    job_id = f"radius-push-{datetime.now().strftime('%Y%m%d%H%M%S')}"
-    _radius_push_task = asyncio.create_task(
-        _run_radius_push(job_id, device_list, config_fragment)
-    )
-
-    return {
-        "job_id": job_id,
-        "device_count": len(device_list),
-        "message": f"Pushing RADIUS config to {len(device_list)} device(s)",
-    }
-
-
-@app.get("/api/auth/radius/rollout", tags=["auth"])
-async def get_radius_rollout_api(session: dict = Depends(require_auth)):
-    """Get current RADIUS device migration rollout state."""
-    rollout = radius_rollout.get_current_rollout()
-    if not rollout:
-        return {"rollout": None}
-    return {
-        "rollout": {
-            **rollout,
-            "progress": radius_rollout.get_rollout_progress(rollout["id"]),
-            "devices": _serialize_radius_rollout_devices(rollout["id"]),
-        }
-    }
-
-
-@app.post("/api/auth/radius/rollout/start", tags=["auth"])
-async def start_radius_rollout_api(
-    request: Request,
-    session: dict = Depends(require_role("admin", "operator")),
-):
-    """Start staged RADIUS migration for managed devices."""
-    if radius_rollout.get_active_rollout():
-        raise HTTPException(400, "A RADIUS rollout is already active")
-
-    data = {}
-    body = await request.body()
-    if body.strip():
-        try:
-            data = await request.json()
-        except Exception:
-            raise HTTPException(400, "Invalid JSON body")
-    target_ips = _parse_radius_rollout_target_ips(data)
-    target_ip_set = set(target_ips) if target_ips else None
-
-    config = get_radius_server_config()
-    if not config.enabled or not config.shared_secret or not config.advertised_address:
-        raise HTTPException(400, "RADIUS must be enabled with an advertised address and shared secret before rollout")
-
-    try:
-        await _refresh_radius_rollout_inventory(target_ip_set)
-        template = _get_radius_rollout_template()
-        _validate_radius_rollout_template(template, config)
-        template["fragment"] = _apply_radius_settings_to_fragment(template["fragment"], config)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    devices = _radius_rollout_targets(target_ip_set)
-    if not devices:
-        raise HTTPException(400, "No enabled APs, switches, or verified CPEs available for RADIUS rollout")
-
-    service_username, _ = radius_rollout.get_management_service_credentials(create_if_missing=True)
-    svc = get_radius_service()
-    if svc:
-        svc.refresh_clients()
-    rollout_id = radius_rollout.create_rollout(template["id"], service_username, target_ips=target_ips)
-    _start_radius_rollout_task(rollout_id)
-    rollout = radius_rollout.get_rollout(rollout_id)
-    return {"rollout": rollout}
-
-
-@app.post("/api/auth/radius/rollout/{rollout_id}/resume", tags=["auth"])
-async def resume_radius_rollout_api(rollout_id: int, session: dict = Depends(require_role("admin", "operator"))):
-    """Resume a paused RADIUS migration rollout."""
-    rollout = radius_rollout.get_rollout(rollout_id)
-    if not rollout:
-        raise HTTPException(404, "RADIUS rollout not found")
-    if rollout["status"] != "paused":
-        raise HTTPException(400, "RADIUS rollout is not paused")
-
-    radius_rollout.update_rollout_status(rollout_id, "active")
-    _start_radius_rollout_task(rollout_id)
-    return {"rollout": radius_rollout.get_rollout(rollout_id)}
-
-
-@app.post("/api/auth/radius/rollout/{rollout_id}/cancel", tags=["auth"])
-async def cancel_radius_rollout_api(rollout_id: int, session: dict = Depends(require_role("admin", "operator"))):
-    """Cancel an active or paused RADIUS migration rollout."""
-    rollout = radius_rollout.get_rollout(rollout_id)
-    if not rollout:
-        raise HTTPException(404, "RADIUS rollout not found")
-    if rollout["status"] not in ("active", "paused"):
-        raise HTTPException(400, "RADIUS rollout cannot be cancelled")
-
-    radius_rollout.update_rollout_status(rollout_id, "cancelled")
-    if _radius_rollout_task and not _radius_rollout_task.done():
-        _radius_rollout_task.cancel()
-    return {"success": True}
 
 
 @app.put("/api/auth/device-defaults", tags=["auth"])
@@ -9186,452 +9025,6 @@ async def _rollback_device_config_locked(
         "rollback_verified": True,
         "config_hash": actual_hash,
     }
-
-
-# ---------------------------------------------------------------------------
-# RADIUS Push (non-rollout)
-# ============================================================================
-
-
-async def _run_radius_push(job_id: str, device_list: list[dict], config_fragment: dict):
-    """Push RADIUS config fragment to a list of devices."""
-    succeeded = 0
-    failed = 0
-    for device in device_list:
-        ip = device["ip"]
-        try:
-            client = TachyonClient(ip, device["username"], device["password"])
-            login_result = await client.login()
-            if login_result is not True:
-                raise RuntimeError(f"Login failed: {login_result}")
-            current_config = await client.get_config()
-            if current_config is None:
-                raise RuntimeError("Failed to fetch current config")
-            merged = deep_merge(current_config, config_fragment)
-            dry_result = await client.apply_config(merged, dry_run=True)
-            if not dry_result.get("success"):
-                raise RuntimeError(f"Dry run rejected: {dry_result.get('error', 'validation failed')}")
-            apply_result = await client.apply_config(merged)
-            if not apply_result.get("success"):
-                raise RuntimeError(f"Config apply failed: {apply_result.get('error', 'unknown')}")
-            succeeded += 1
-        except Exception as exc:
-            logger.warning("RADIUS push to %s failed: %s", ip, exc)
-            failed += 1
-    await broadcast({
-        "type": "radius_push_complete",
-        "job_id": job_id,
-        "succeeded": succeeded,
-        "failed": failed,
-        "total": len(device_list),
-    })
-    logger.info("RADIUS push %s complete: %d succeeded, %d failed out of %d",
-                job_id, succeeded, failed, len(device_list))
-
-
-# ============================================================================
-# RADIUS Rollout Helpers
-# ============================================================================
-
-
-_radius_rollout_task: Optional[asyncio.Task] = None
-_radius_rollout_lock = asyncio.Lock()
-
-
-def _parse_radius_rollout_target_ips(data: dict) -> Optional[list[str]]:
-    raw = data.get("target_ips")
-    if raw is None:
-        return None
-    if not isinstance(raw, list) or not raw:
-        raise HTTPException(400, "target_ips must be a non-empty list of IPs")
-
-    target_ips = []
-    seen = set()
-    for item in raw:
-        if not isinstance(item, str):
-            raise HTTPException(400, "target_ips must contain only string IPs")
-        ip = item.strip()
-        _validate_ip(ip)
-        if ip not in seen:
-            target_ips.append(ip)
-            seen.add(ip)
-    return target_ips
-
-
-def _radius_rollout_target_set(rollout: Optional[dict]) -> Optional[set[str]]:
-    if not rollout:
-        return None
-    raw = rollout.get("target_ips_json")
-    if not raw:
-        return None
-    try:
-        parsed = json.loads(raw)
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(parsed, list):
-        return None
-    return {str(item).strip() for item in parsed if isinstance(item, str) and str(item).strip()}
-
-
-def _radius_ap_in_target_scope(ap_ip: str, target_ips: Optional[set[str]]) -> bool:
-    if target_ips is None or ap_ip in target_ips:
-        return True
-    for cpe in db.get_cpes_for_ap(ap_ip):
-        cpe_ip = cpe.get("ip")
-        if cpe_ip and cpe_ip in target_ips:
-            return True
-    return False
-
-
-def _radius_rollout_targets(target_ips: Optional[set[str]] = None) -> list[dict]:
-    devices = []
-    seen_ips = set()
-    for ap in db.get_access_points(enabled_only=True):
-        ap_in_scope = _radius_ap_in_target_scope(ap["ip"], target_ips)
-        if target_ips is None or ap["ip"] in target_ips:
-            if ap["ip"] not in seen_ips:
-                devices.append({
-                    "ip": ap["ip"],
-                    "role": "ap",
-                    "username": ap["username"],
-                    "password": ap["password"],
-                })
-                seen_ips.add(ap["ip"])
-        if not ap_in_scope:
-            continue
-        for cpe in db.get_cpes_for_ap(ap["ip"]):
-            cpe_ip = cpe.get("ip")
-            if target_ips is not None and cpe_ip not in target_ips:
-                continue
-            if not cpe_ip or cpe.get("auth_status") != "ok" or cpe_ip in seen_ips:
-                continue
-            devices.append({
-                "ip": cpe_ip,
-                "role": "cpe",
-                "username": ap["username"],
-                "password": ap["password"],
-                "parent_ap_ip": ap["ip"],
-            })
-            seen_ips.add(cpe_ip)
-    for switch in db.get_switches(enabled_only=True):
-        if target_ips is not None and switch["ip"] not in target_ips:
-            continue
-        if switch["ip"] in seen_ips:
-            continue
-        devices.append({
-            "ip": switch["ip"],
-            "role": "switch",
-            "username": switch["username"],
-            "password": switch["password"],
-        })
-        seen_ips.add(switch["ip"])
-    devices.sort(key=lambda item: ipaddress.ip_address(item["ip"]))
-    return devices
-
-
-def _resolve_radius_rollout_device(ip: str, role: str) -> Optional[dict]:
-    if role == "ap":
-        ap = db.get_access_point(ip)
-        if not ap:
-            return None
-        return {
-            "ip": ap["ip"],
-            "role": "ap",
-            "username": ap["username"],
-            "password": ap["password"],
-        }
-    if role == "switch":
-        switch = db.get_switch(ip)
-        if not switch:
-            return None
-        return {
-            "ip": switch["ip"],
-            "role": "switch",
-            "username": switch["username"],
-            "password": switch["password"],
-        }
-    if role == "cpe":
-        cpe = db.get_cpe_by_ip(ip)
-        if not cpe:
-            return None
-        parent_ap = db.get_access_point(cpe["ap_ip"])
-        if not parent_ap:
-            return None
-        return {
-            "ip": cpe["ip"],
-            "role": "cpe",
-            "username": parent_ap["username"],
-            "password": parent_ap["password"],
-            "parent_ap_ip": parent_ap["ip"],
-        }
-    return None
-
-
-def _get_radius_rollout_template() -> dict:
-    template = db.get_config_template_by_category("radius")
-    if not template or not template.get("enabled"):
-        raise ValueError("Save and enable a Radius config template before starting rollout")
-
-    form_data = template.get("form_data")
-    if isinstance(form_data, str) and form_data:
-        form_data = json.loads(form_data)
-    form_data = form_data or {}
-
-    fragment = template.get("config_fragment")
-    if isinstance(fragment, str):
-        fragment = json.loads(fragment)
-
-    if form_data.get("method") != "radius":
-        raise ValueError("Radius rollout requires the saved Radius config template to use method=radius")
-    if not form_data.get("server") or not form_data.get("secret"):
-        raise ValueError("Radius rollout requires a saved server and shared secret in the Radius config template")
-
-    return {
-        "id": template["id"],
-        "name": template["name"],
-        "fragment": fragment,
-        "form_data": form_data,
-    }
-
-
-def _validate_radius_rollout_template(template: dict, config: "RadiusServerConfig"):
-    form_data = template.get("form_data") or {}
-    if not config.advertised_address:
-        raise ValueError("Set the RADIUS advertised address before starting rollout")
-    if (form_data.get("server") or "").strip() != config.advertised_address:
-        raise ValueError("Saved Radius config template server does not match the RADIUS advertised address")
-    try:
-        template_port = int(form_data.get("port", config.auth_port) or config.auth_port)
-    except (TypeError, ValueError):
-        raise ValueError("Saved Radius config template port is invalid")
-    if template_port != config.auth_port:
-        raise ValueError("Saved Radius config template port does not match the RADIUS auth port")
-    if (form_data.get("secret") or "") != config.shared_secret:
-        raise ValueError("Saved Radius config template secret does not match the RADIUS shared secret")
-
-
-def _apply_radius_settings_to_fragment(fragment: dict, config: "RadiusServerConfig") -> dict:
-    system = fragment.setdefault("system", {})
-    auth = system.setdefault("auth", {})
-    radius = auth.setdefault("radius", {})
-    auth["method"] = "radius"
-    radius["auth_server1"] = config.advertised_address
-    radius["auth_port"] = config.auth_port
-    radius["auth_secret"] = config.shared_secret
-    return fragment
-
-
-def _radius_rollout_batch_size(phase: str, candidate_count: int) -> int:
-    if phase == "canary":
-        return 1
-    if phase == "pct10":
-        return max(1, math.ceil(candidate_count * 0.1))
-    if phase == "pct50":
-        return max(1, math.ceil(candidate_count * 0.5))
-    return candidate_count
-
-
-def _resolve_radius_rollout_phase_devices(rollout: dict, devices: list[dict]) -> list[dict]:
-    existing = radius_rollout.get_rollout_devices(rollout["id"])
-    existing_by_ip = {row["ip"]: row for row in existing}
-    current_by_ip = {device["ip"]: device for device in devices}
-
-    current_phase_rows = [
-        row for row in existing
-        if row["phase_assigned"] == rollout["phase"] and row["status"] in ("pending", "failed")
-    ]
-    if current_phase_rows:
-        resolved = []
-        for row in current_phase_rows:
-            device = current_by_ip.get(row["ip"]) or _resolve_radius_rollout_device(row["ip"], row["device_type"])
-            if device:
-                resolved.append(device)
-            else:
-                radius_rollout.mark_rollout_device(
-                    rollout["id"],
-                    row["ip"],
-                    "skipped",
-                    "Device missing from inventory",
-                )
-        return resolved
-
-    unassigned = [device for device in devices if device["ip"] not in existing_by_ip]
-    if not unassigned:
-        return []
-
-    batch_size = _radius_rollout_batch_size(rollout["phase"], len(unassigned))
-    batch = unassigned[:batch_size]
-    for device in batch:
-        radius_rollout.assign_device_to_rollout(rollout["id"], device["ip"], device["role"], rollout["phase"])
-    return batch
-
-
-def _serialize_radius_rollout_devices(rollout_id: int) -> list[dict]:
-    rows = radius_rollout.get_rollout_devices(rollout_id)
-    serialized = []
-    for row in rows:
-        entry = dict(row)
-        if entry.get("device_type") == "cpe":
-            cpe = db.get_cpe_by_ip(entry["ip"])
-            if cpe:
-                entry["parent_ap_ip"] = cpe.get("ap_ip")
-                entry["repair_target_ip"] = cpe.get("ap_ip")
-        elif entry.get("device_type") == "ap":
-            entry["repair_target_ip"] = entry["ip"]
-        serialized.append(entry)
-    return serialized
-
-
-async def _refresh_radius_rollout_inventory(target_ips: Optional[set[str]] = None):
-    poller = get_poller()
-    if not poller:
-        raise ValueError("Poller not initialized")
-
-    failures = []
-    for ap in db.get_access_points(enabled_only=True):
-        if not _radius_ap_in_target_scope(ap["ip"], target_ips):
-            continue
-        ok = await poller.poll_ap_now(ap["ip"])
-        if ok:
-            continue
-        refreshed = db.get_access_point(ap["ip"]) or {}
-        failures.append(f"{ap['ip']} ({refreshed.get('last_error') or 'Immediate reprobe failed'})")
-
-    if failures:
-        raise ValueError(
-            "Radius rollout preflight failed for APs: "
-            + ", ".join(failures)
-            + ". Fix AP credentials or connectivity before starting rollout."
-        )
-
-
-async def _push_radius_to_device(rollout_id: int, device: dict, fragment: dict, service_username: str, service_password: str) -> tuple[bool, str]:
-    ip = device["ip"]
-    radius_rollout.mark_rollout_device(rollout_id, ip, "pending")
-    try:
-        client = TachyonClient(ip, device["username"], device["password"])
-        login_result = await client.login()
-        if login_result is not True:
-            if device["role"] == "cpe" and device.get("parent_ap_ip"):
-                raise RuntimeError(
-                    f"Inherited AP credentials from {device['parent_ap_ip']} failed. "
-                    "Update the AP credentials inline and resume rollout."
-                )
-            raise RuntimeError(f"Manual credential login failed: {login_result}")
-
-        current_config = await client.get_config()
-        if current_config is None:
-            raise RuntimeError("Failed to fetch current config")
-
-        merged = deep_merge(current_config, fragment)
-        dry_result = await client.apply_config(merged, dry_run=True)
-        if not dry_result.get("success"):
-            error_msg = dry_result.get("error", dry_result.get("raw_response", "Dry run validation failed"))
-            raise RuntimeError(f"Dry run rejected: {error_msg}")
-
-        apply_result = await client.apply_config(merged)
-        if not apply_result.get("success"):
-            error_msg = apply_result.get("error", apply_result.get("raw_response", "Config apply failed"))
-            raise RuntimeError(str(error_msg))
-
-        await asyncio.sleep(2)
-        verify_client = TachyonClient(ip, service_username, service_password)
-        verify_result = await verify_client.login()
-        if verify_result is not True:
-            raise RuntimeError(f"Radius verification failed: {verify_result}")
-
-        if device["role"] in ("ap", "switch"):
-            db.update_device_credentials(device["role"], ip, service_username, service_password)
-            if device["role"] == "ap":
-                poller = get_poller()
-                if poller:
-                    poller.invalidate_client(ip)
-        radius_rollout.mark_rollout_device(rollout_id, ip, "updated")
-        return True, ""
-    except Exception as exc:
-        radius_rollout.mark_rollout_device(rollout_id, ip, "failed", str(exc))
-        return False, str(exc)
-
-
-def _broadcast_radius_rollout_state():
-    rollout = radius_rollout.get_current_rollout()
-    payload = {"type": "radius_rollout_status", "rollout": None}
-    if rollout:
-        payload["rollout"] = {
-            **rollout,
-            "progress": radius_rollout.get_rollout_progress(rollout["id"]),
-            "devices": _serialize_radius_rollout_devices(rollout["id"]),
-        }
-    return broadcast(payload)
-
-
-async def _run_radius_rollout(rollout_id: int):
-    async with _radius_rollout_lock:
-        try:
-            template = _get_radius_rollout_template()
-            current_config = get_radius_server_config()
-            _validate_radius_rollout_template(template, current_config)
-            template["fragment"] = _apply_radius_settings_to_fragment(template["fragment"], current_config)
-            service_username, service_password = radius_rollout.get_management_service_credentials(create_if_missing=True)
-
-            radius_sem = asyncio.Semaphore(10)
-
-            while True:
-                rollout = radius_rollout.get_rollout(rollout_id)
-                if not rollout or rollout["status"] != "active":
-                    await _broadcast_radius_rollout_state()
-                    return
-
-                devices = _radius_rollout_targets(_radius_rollout_target_set(rollout))
-                phase_devices = _resolve_radius_rollout_phase_devices(rollout, devices)
-                if not phase_devices:
-                    radius_rollout.complete_rollout_phase(rollout_id)
-                    refreshed = radius_rollout.get_rollout(rollout_id)
-                    await _broadcast_radius_rollout_state()
-                    if not refreshed or refreshed["status"] == "completed":
-                        return
-                    continue
-
-                async def _limited_radius_push(dev):
-                    async with radius_sem:
-                        return await _push_radius_to_device(
-                            rollout_id,
-                            dev,
-                            template["fragment"],
-                            service_username,
-                            service_password,
-                        )
-
-                results = await asyncio.gather(*[
-                    _limited_radius_push(device)
-                    for device in phase_devices
-                ])
-                failures = [error for ok, error in results if not ok]
-                if failures:
-                    radius_rollout.update_rollout_status(
-                        rollout_id,
-                        "paused",
-                        f"{len(failures)} device(s) failed during {rollout['phase']} phase",
-                    )
-                    await _broadcast_radius_rollout_state()
-                    return
-
-                radius_rollout.complete_rollout_phase(rollout_id)
-                await _broadcast_radius_rollout_state()
-                refreshed = radius_rollout.get_rollout(rollout_id)
-                if not refreshed or refreshed["status"] == "completed":
-                    return
-        except Exception as exc:
-            logger.exception("Radius rollout %s failed", rollout_id)
-            radius_rollout.update_rollout_status(rollout_id, "paused", str(exc))
-            await _broadcast_radius_rollout_state()
-
-
-def _start_radius_rollout_task(rollout_id: int):
-    global _radius_rollout_task
-    if _radius_rollout_task and not _radius_rollout_task.done():
-        return
-    _radius_rollout_task = asyncio.create_task(_run_radius_rollout(rollout_id))
 
 
 # ---------------------------------------------------------------------------

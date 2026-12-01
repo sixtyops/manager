@@ -72,9 +72,6 @@
   "GET /api/auth/radius/clients": [
     "require_auth"
   ],
-  "GET /api/auth/radius/rollout": [
-    "require_auth"
-  ],
   "GET /api/auth/radius/stats": [
     "require_auth"
   ],
@@ -271,25 +268,9 @@
     "require_auth",
     "require_role:admin,operator"
   ],
-  "POST /api/auth/radius/push-to-devices": [
-    "require_auth",
-    "require_role:admin,operator"
-  ],
   "POST /api/auth/radius/restart": [
     "require_auth",
     "require_role:admin"
-  ],
-  "POST /api/auth/radius/rollout/start": [
-    "require_auth",
-    "require_role:admin,operator"
-  ],
-  "POST /api/auth/radius/rollout/{rollout_id}/cancel": [
-    "require_auth",
-    "require_role:admin,operator"
-  ],
-  "POST /api/auth/radius/rollout/{rollout_id}/resume": [
-    "require_auth",
-    "require_role:admin,operator"
   ],
   "POST /api/auth/radius/secret-review": [
     "require_auth",

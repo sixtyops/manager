@@ -171,40 +171,6 @@ Test LDAP/Active Directory connectivity with the current configuration. Requires
 
 - **Body** (JSON): `test_username` (optional, defaults to `testuser`)
 
-### `POST /api/auth/radius/push-to-devices`
-Push the built-in Radius server's config to managed devices. Requires admin or operator role. Classified as a dangerous feature.
-
-- **Behavior**: Runs as a background task
-- **Conflicts** (`409`): a Radius migration rollout is active, or a push is already running
-
-### `GET /api/auth/radius/rollout`
-Get the current staged Radius device-migration rollout, if any. Classified as a dangerous feature.
-
-- **Response**: `{ "rollout": null | { "id", "phase", "status", "pause_reason", "service_username", "created_at", "updated_at", "progress", "devices" } }`
-- **Notes**: Current scope is enabled APs, switches, and CPEs whose inherited parent-AP credentials currently work. CPE entries include `parent_ap_ip` when available.
-
-### `POST /api/auth/radius/rollout/start`
-Start a staged Radius migration rollout for enabled APs, switches, and manageable CPEs. Classified as a dangerous feature.
-
-- **Prerequisites**:
-  - Built-in Radius enabled with a device host and shared secret
-  - Saved and enabled Radius config template with `method=radius`
-  - Saved Radius config template server, port, and secret must match the built-in Radius host, port, and secret
-- **Behavior**:
-  - Forces a fresh AP poll before rollout so CPE inventory and inherited-auth state are current
-  - Uses the device's currently stored management credentials to push the Radius config
-  - For CPEs, reuses the parent AP credentials because CPE credentials are not stored separately
-  - Verifies the cutover by logging back into the device with the appliance's hidden Radius automation account
-  - If a CPE cannot log in with inherited AP credentials, the rollout pauses and the operator must correct the AP credentials before resuming
-  - Re-resolves remaining devices between phases so later CPE phases pick up updated parent AP credentials
-  - Pauses automatically on failure
-
-### `POST /api/auth/radius/rollout/{rollout_id}/resume`
-Resume a paused Radius migration rollout. Classified as a dangerous feature.
-
-### `POST /api/auth/radius/rollout/{rollout_id}/cancel`
-Cancel an active or paused Radius migration rollout. Classified as a dangerous feature.
-
 ### `PUT /api/auth/device-defaults`
 Update global default credentials used when talking to managed devices.
 

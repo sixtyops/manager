@@ -1,65 +1,17 @@
-"""RADIUS rollout workflow — phased device migration to RADIUS authentication.
-
-Extracted from builtin_radius.py. Pure database CRUD operations for managing
-the rollout lifecycle (canary → 10% → 50% → 100%).
-"""
+"""RADIUS authentication data helpers."""
 
 from __future__ import annotations
 
 import ipaddress
-import json
-import logging
-import secrets
 from datetime import datetime, timedelta
 from typing import Optional
 
 from . import database as db
-from .crypto import decrypt_password, encrypt_password, is_encrypted
-
-logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-
-MANAGEMENT_SERVICE_USERNAME = "sixtyops-radius-mgmt"
-RESERVED_USERNAMES = {"admin", "root", MANAGEMENT_SERVICE_USERNAME}
-ROLLOUT_PHASE_ORDER = ["canary", "pct10", "pct50", "pct100"]
 
 SETTING_RADIUS_SECRET = "radius_server_secret"
 SETTING_RADIUS_SECRET_UPDATED_AT = "builtin_radius_secret_updated_at"
 SETTING_RADIUS_SECRET_REVIEW_ACKNOWLEDGED_AT = "builtin_radius_secret_review_acknowledged_at"
-SETTING_RADIUS_MGMT_PASSWORD = "builtin_radius_mgmt_password"
-
 ROTATION_RECOMMEND_AFTER_DAYS = 365
-
-
-# ---------------------------------------------------------------------------
-# Management service account
-# ---------------------------------------------------------------------------
-
-def get_management_service_credentials(create_if_missing: bool = True) -> tuple[str, str]:
-    """Return the hidden RADIUS account used for automated device verification.
-
-    The password is stored with Fernet encryption (reversible) because it must
-    be sent as plaintext to devices during rollout verification.
-    """
-    stored = db.get_setting(SETTING_RADIUS_MGMT_PASSWORD, "")
-    if stored:
-        password = decrypt_password(stored) if is_encrypted(stored) else stored
-        return MANAGEMENT_SERVICE_USERNAME, password
-
-    if not create_if_missing:
-        return MANAGEMENT_SERVICE_USERNAME, ""
-
-    password = secrets.token_urlsafe(24)
-    db.set_setting(SETTING_RADIUS_MGMT_PASSWORD, encrypt_password(password))
-    return MANAGEMENT_SERVICE_USERNAME, password
-
-
-# ---------------------------------------------------------------------------
-# Secret rotation tracking
-# ---------------------------------------------------------------------------
 
 def _parse_datetime(value: str) -> Optional[datetime]:
     if not value:
@@ -120,147 +72,6 @@ def mark_secret_reviewed() -> dict:
     })
     return get_secret_rotation_summary()
 
-
-# ---------------------------------------------------------------------------
-# Rollout CRUD
-# ---------------------------------------------------------------------------
-
-def get_active_rollout() -> Optional[dict]:
-    with db.get_db() as conn:
-        row = conn.execute(
-            "SELECT * FROM radius_rollouts WHERE status IN ('active', 'paused') ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        return dict(row) if row else None
-
-
-def get_current_rollout() -> Optional[dict]:
-    with db.get_db() as conn:
-        row = conn.execute(
-            "SELECT * FROM radius_rollouts ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        return dict(row) if row else None
-
-
-def get_rollout(rollout_id: int) -> Optional[dict]:
-    with db.get_db() as conn:
-        row = conn.execute("SELECT * FROM radius_rollouts WHERE id = ?", (rollout_id,)).fetchone()
-        return dict(row) if row else None
-
-
-def create_rollout(config_template_id: int, service_username: str, target_ips: Optional[list[str]] = None) -> int:
-    now = datetime.now().isoformat()
-    target_ips_json = json.dumps(target_ips) if target_ips else None
-    with db.get_db() as conn:
-        cursor = conn.execute(
-            """
-            INSERT INTO radius_rollouts (
-                config_template_id, phase, status, created_at, updated_at, service_username, target_ips_json
-            )
-            VALUES (?, 'canary', 'active', ?, ?, ?, ?)
-            """,
-            (config_template_id, now, now, service_username, target_ips_json),
-        )
-        return cursor.lastrowid
-
-
-def update_rollout_status(rollout_id: int, status: str, pause_reason: str = ""):
-    now = datetime.now().isoformat()
-    completed_at = now if status == "completed" else None
-    with db.get_db() as conn:
-        conn.execute(
-            """
-            UPDATE radius_rollouts
-            SET status = ?, pause_reason = ?, updated_at = ?, completed_at = COALESCE(?, completed_at)
-            WHERE id = ?
-            """,
-            (status, pause_reason or None, now, completed_at, rollout_id),
-        )
-
-
-def complete_rollout_phase(rollout_id: int):
-    rollout = get_rollout(rollout_id)
-    if not rollout:
-        return
-    now = datetime.now().isoformat()
-    current = rollout["phase"]
-    if current in ROLLOUT_PHASE_ORDER:
-        idx = ROLLOUT_PHASE_ORDER.index(current)
-        if idx + 1 < len(ROLLOUT_PHASE_ORDER):
-            next_phase = ROLLOUT_PHASE_ORDER[idx + 1]
-            with db.get_db() as conn:
-                conn.execute(
-                    """
-                    UPDATE radius_rollouts
-                    SET phase = ?, last_phase_completed_at = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (next_phase, now, now, rollout_id),
-                )
-            return
-    update_rollout_status(rollout_id, "completed")
-    with db.get_db() as conn:
-        conn.execute(
-            "UPDATE radius_rollouts SET last_phase_completed_at = ?, updated_at = ? WHERE id = ?",
-            (now, now, rollout_id),
-        )
-
-
-def assign_device_to_rollout(rollout_id: int, ip: str, device_type: str, phase: str):
-    with db.get_db() as conn:
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO radius_rollout_devices (rollout_id, ip, device_type, phase_assigned, status)
-            VALUES (?, ?, ?, ?, 'pending')
-            """,
-            (rollout_id, ip, device_type, phase),
-        )
-
-
-def get_rollout_devices(rollout_id: int, phase: Optional[str] = None) -> list[dict]:
-    with db.get_db() as conn:
-        if phase:
-            rows = conn.execute(
-                "SELECT * FROM radius_rollout_devices WHERE rollout_id = ? AND phase_assigned = ? ORDER BY ip",
-                (rollout_id, phase),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM radius_rollout_devices WHERE rollout_id = ? ORDER BY ip",
-                (rollout_id,),
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-
-def mark_rollout_device(rollout_id: int, ip: str, status: str, error: str = ""):
-    with db.get_db() as conn:
-        conn.execute(
-            """
-            UPDATE radius_rollout_devices
-            SET status = ?, error = ?, updated_at = ?
-            WHERE rollout_id = ? AND ip = ?
-            """,
-            (status, error or None, datetime.now().isoformat(), rollout_id, ip),
-        )
-
-
-def get_rollout_progress(rollout_id: int) -> dict:
-    with db.get_db() as conn:
-        rows = conn.execute(
-            "SELECT status, COUNT(*) AS count FROM radius_rollout_devices WHERE rollout_id = ? GROUP BY status",
-            (rollout_id,),
-        ).fetchall()
-    result = {"total": 0, "pending": 0, "updated": 0, "failed": 0, "skipped": 0}
-    for row in rows:
-        status = row["status"] or "pending"
-        count = row["count"] or 0
-        result["total"] += count
-        result[status] = count
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Client override CRUD
-# ---------------------------------------------------------------------------
 
 def validate_client_spec(client_spec: str) -> str:
     """Validate an IP or CIDR allowed to query the RADIUS server."""
