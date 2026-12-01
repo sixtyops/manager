@@ -139,6 +139,22 @@ install -o root -g root -m 0750 /root/sixtyops-bench-hook /usr/local/libexec/six
 Expect: Root can execute the trusted hook. Its journal output contains only
 sanitized test results.
 
+Install the trusted bench programs and test copy:
+
+```bash
+install -d -o root -g root -m 0750 /usr/local/libexec/sixtyops-bench/trusted/trusted-source/tests/integration
+install -o root -g root -m 0640 /root/sixtyops-manager/scripts/bench/integration_runner.py /root/sixtyops-manager/scripts/bench/memory_probe.py /usr/local/libexec/sixtyops-bench/trusted/
+python3 -m venv /usr/local/libexec/sixtyops-bench/venv
+```
+
+Copy `tests/conftest.py`, `tests/integration/conftest.py`, and the five test
+files listed in `scripts/bench/integration_runner.py` from the reviewed `main`
+checkout under `trusted-source/tests`. Do not copy tests from the candidate
+tag. Install the trusted test requirements into the fixed virtual environment.
+Keep the Manager account and lab read-only account files under
+`/etc/sixtyops-bench`, root-owned with mode `0600`. Keep the dev CA at
+`/etc/sixtyops-bench/dev-ca.pem`. The memory probe receives no credentials.
+
 ```bash
 env GH_CONFIG_DIR=/var/lib/sixtyops-bench/gh gh auth login --hostname github.com --web
 ```
@@ -211,6 +227,12 @@ Expect: Exit status 0. The publisher renames the staging file to `request.json`
 in one operation. If a request is pending, the publisher reports a busy slot
 and exits with status 1. Retry with the same staging file after the slot clears.
 Do not edit a published file.
+
+After the controller restores and checks the previous Manager container, it
+writes the bounded result to `/var/spool/sixtyops-bench/<sha>.result.json`.
+The runner can read the result but cannot replace it. The result contains only
+the candidate digest and version, health, integration counts, and the two RSS
+measurements.
 
 The JSON contains exactly `digest`, `sha`, and `tag`. Use `sha256:` followed
 by 64 lowercase hex digits, a 40-digit lowercase hex commit SHA, and a

@@ -33,32 +33,37 @@ jobs:
           DIGEST: ${{ needs.build.outputs.digest }}
           SHA: ${{ needs.build.outputs.sha }}
           TAG: ${{ inputs.tag }}
-          RUN_ID: ${{ github.run_id }}
+          RUNNER_TEMP: ${{ runner.temp }}
         run: |
           set -euo pipefail
           test -n "$DIGEST"
           test -n "$SHA"
-          rm -f /var/spool/sixtyops-bench/result.json
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          path = Path('/var/spool/sixtyops-bench/request.json')
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          request_tmp=$(mktemp /var/spool/sixtyops-bench/.request.XXXXXX)
+          python3 - "$request_tmp" <<'PY'
+          import json, os, sys
+          path = sys.argv[1]
           data = {"digest": os.environ["DIGEST"], "sha": os.environ["SHA"], "tag": os.environ["TAG"]}
-          with path.open('x', encoding='utf-8') as stream:
+          with open(path, 'w', encoding='utf-8') as stream:
               json.dump(data, stream, separators=(',', ':'))
               stream.write('\n')
           PY
-          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          /usr/local/bin/sixtyops-bench-submit "$request_tmp" || {
+            rm -f "$request_tmp"
+            exit 1
+          }
+          touch "$RUNNER_TEMP/bench-request-published"
 
       - name: Wait for the controller result
         id: result
         env:
+          SHA: ${{ needs.build.outputs.sha }}
           RUNNER_TEMP: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          result=/var/spool/sixtyops-bench/result.json
+          result="/var/spool/sixtyops-bench/${SHA}.result.json"
           for _ in $(seq 1 240); do
-            if test -s "$result"; then
+            if test -s "$result" && test "$result" -nt "$RUNNER_TEMP/bench-request-published"; then
               cp "$result" "$RUNNER_TEMP/bench-result.json"
               exit 0
             fi

@@ -61,3 +61,10 @@ def test_dev_bench_is_manual_only_and_uses_provenance_and_environment():
     assert "uses: ./.github/workflows/build-provenance.yml" in content
     assert f"runs-on: [{BENCH_LABEL}]" in content
     assert "environment: dev-bench" in content
+
+
+def test_dev_bench_publishes_requests_with_the_controller_tool():
+    content = (WORKFLOWS / "dev-bench.yml").read_text(encoding="utf-8")
+    assert "mktemp /var/spool/sixtyops-bench/.request.XXXXXX" in content
+    assert "/usr/local/bin/sixtyops-bench-submit \"$request_tmp\"" in content
+    assert "request.json" not in content
