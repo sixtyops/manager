@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -49,7 +50,7 @@ const [modulePath, executablePath, code, helpers, colors, chartPath, screenshots
  const browser=await require(modulePath).chromium.launch({executablePath});
  try {
   const page=await browser.newPage({viewport:{width:1440,height:900},deviceScaleFactor:1});
-  await page.setContent('<style>body{font:14px Arial;margin:24px;color:#1f2937}.chart{width:1392px;height:560px}canvas{width:100%;height:100%}</style><h1 id="title"></h1><div class="chart"><canvas id="plot"></canvas></div><div id="chartLegend"></div>');
+  await page.setContent('<style>:root{--info-text:#1D4ED8;--text-dim:#6B7280}body{font:14px Arial;margin:24px;color:#1f2937}.chart{width:1392px;height:560px}canvas{width:100%;height:100%}</style><h1 id="title"></h1><div class="chart"><canvas id="plot"></canvas></div><div id="chartLegend"></div>');
   await page.addScriptTag({path:chartPath});
   const result=await page.evaluate(({code,helpers,colors,screenshots})=>{
    const data=[
@@ -64,11 +65,12 @@ const [modulePath, executablePath, code, helpers, colors, chartPath, screenshots
     shCollectCpes:()=>({cpes:data,offlineAps:offline}), shActiveClimate:()=>({r999:12,r9999:42}),
     shExternalTooltip:()=>{}, shMarginLinesPlugin:{id:'margin'}, shHoveredCpe:null,
     shSetHoveredCpe:()=>{}, selectCPE:()=>{}, shView:'rain'};
-   const setup=new Function('ctx',`const Chart=ctx.Chart, document=ctx.document, HEALTH_LABEL=ctx.HEALTH_LABEL;\nconst shCollectCpes=ctx.shCollectCpes, shActiveClimate=ctx.shActiveClimate, shExternalTooltip=ctx.shExternalTooltip, shMarginLinesPlugin=ctx.shMarginLinesPlugin, shSetHoveredCpe=ctx.shSetHoveredCpe, selectCPE=ctx.selectCPE; let chart=null;\n${helpers}\n${colors}\n${code}\nreturn {shBuildRainChart,shBuildDistanceChart,shRenderLegend,shColorFor,shBorderFor,shPointStyleFor};`);
+   const setup=new Function('ctx',`const Chart=ctx.Chart, document=ctx.document, HEALTH_LABEL=ctx.HEALTH_LABEL;\nconst shCollectCpes=ctx.shCollectCpes, shActiveClimate=ctx.shActiveClimate, shExternalTooltip=ctx.shExternalTooltip, shMarginLinesPlugin=ctx.shMarginLinesPlugin, shSetHoveredCpe=ctx.shSetHoveredCpe, selectCPE=ctx.selectCPE; let chart=null;\n${helpers}\n${colors}\n${code}\nreturn {shBuildRainChart,shBuildDistanceChart,shRenderLegend,shColorFor,shBorderFor,shPointStyleFor,setView:v=>shView=v};`);
    const build=setup(context);
    const states=['green','yellow','red','offline'];
-   const expected={green:['#2563EB','#FFFFFF','circle'],yellow:['#FFFFFF','#B45309','circle'],red:['#B91C1C','#FFFFFF','triangle'],offline:['#FFFFFF','#374151','rect']};
+   const expected={green:['#1D4ED8','#FFFFFF','circle'],yellow:['#FFFFFF','#B45309','circle'],red:['#B91C1C','#FFFFFF','triangle'],offline:['#FFFFFF','#374151','rect']};
    window.chartHealthDraw=(name)=>{
+    build.setView(name==='rain'?'rain':'distance');
     const make=name==='rain'?build.shBuildRainChart:build.shBuildDistanceChart;
     const cfg=make();
     for(const h of states){
@@ -78,14 +80,25 @@ const [modulePath, executablePath, code, helpers, colors, chartPath, screenshots
       typeof dataset.borderColor==='function'?dataset.borderColor({raw}):dataset.borderColor,
       typeof dataset.pointStyle==='function'?dataset.pointStyle({raw}):dataset.pointStyle];
      if(JSON.stringify(actual)!==JSON.stringify(expected[h])) throw new Error(`${name} ${h}: ${JSON.stringify(actual)}`);
+     if(h==='yellow' && dataset.borderWidth({raw})!==2) throw new Error(`${name} yellow ring is not 2px`);
     }
     if(window.currentHealthChart) window.currentHealthChart.destroy();
     window.currentHealthChart=new Chart(document.querySelector('#plot').getContext('2d'),cfg);
     document.querySelector('#title').textContent=name==='rain'?'Rain Fade':'Distance / Signal';
     build.shRenderLegend();
     const marks=[...document.querySelectorAll('#chartLegend svg')].map(svg=>svg.innerHTML);
-    for(const fragment of ['#2563EB','#B45309','#B91C1C','#374151'])
+    for(const fragment of ['var(--info-text)','#B45309','#B91C1C','#374151'])
      if(!marks.some(mark=>mark.includes(fragment))) throw new Error(`${name} legend missing ${fragment}`);
+    if(name==='signal'){
+     const grayDots=[...document.querySelectorAll('#chartLegend .dot')];
+     if(grayDots.length!==1 || !grayDots[0].parentElement.classList.contains('signal-only')) throw new Error('grey legend dot must mark only Signal only');
+     if(getComputedStyle(grayDots[0]).backgroundColor!=='rgb(107, 114, 128)') throw new Error('Signal only legend dot must be grey');
+    }
+    if(name==='rain'){
+     const a=cfg.options.plugins.annotation.annotations;
+     if(a.mark99.borderDash.join(',')===a.mark9999.borderDash.join(',')) throw new Error('rain thresholds must use different dash patterns');
+     if(a.bandGreen.backgroundColor!=='rgba(219,234,254,0.35)' || a.bandYellow.backgroundColor!=='rgba(254,243,199,0.35)' || a.bandRed.backgroundColor!=='rgba(254,226,226,0.35)') throw new Error('rain bands must use the agreed faint colors');
+    }
    };
    window.chartHealthDraw('rain');
    return {expected};
@@ -102,3 +115,9 @@ const [modulePath, executablePath, code, helpers, colors, chartPath, screenshots
     result = subprocess.run([node, "-e", script], input=json.dumps(payload),
                             text=True, capture_output=True, timeout=60)
     assert result.returncode == 0, result.stderr
+
+    for selector in (".row-status-dot.green", ".cpop.h-green .cpop-badge",
+                     ".cpop-bar-fill.green", ".device-icon.cpe.green"):
+        assert re.search(
+            re.escape(selector).replace(r"\ ", r"\s+") + r"\s*\{[^}]*var\(--info-text\)", source, re.S
+        ), f"{selector} must use the healthy blue token"

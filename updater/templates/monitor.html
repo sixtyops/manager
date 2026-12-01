@@ -1228,7 +1228,7 @@
             width: 14px;
             height: 14px;
         }
-        .device-icon.cpe.green { background: var(--state-neutral-text); }
+        .device-icon.cpe.green { background: var(--info-text); }
         .device-icon.cpe.yellow { background: var(--warning-bg); color: var(--warning-text); }
         .device-icon.cpe.red { background: var(--danger-fill); color: var(--danger-fill-text); }
 
@@ -1259,7 +1259,7 @@
         }
 
         /* Signal colors */
-        .signal-good { color: var(--state-neutral-text); }
+        .signal-good { color: var(--info-text); }
         .signal-low { color: var(--warning-text); }
         .signal-critical { color: var(--danger-fill); }
         .sh-sig-margin {
@@ -1288,7 +1288,7 @@
             display: inline-block; width: 9px; height: 9px; border-radius: 50%;
             margin-right: 6px; vertical-align: middle; flex: 0 0 auto;
         }
-        .row-status-dot.green   { background: var(--state-neutral-text); border-radius: 50%; }
+        .row-status-dot.green   { background: var(--info-text); border-radius: 50%; }
         .row-status-dot.yellow  { background: transparent; border: 2px solid var(--warning); box-sizing: border-box; }
         .row-status-dot.red     { background: var(--danger-bright); clip-path: polygon(50% 0, 100% 100%, 0 100%); }
         .row-status-dot.offline { background: transparent; border: 1px solid var(--text-dim); border-radius: 0; box-sizing: border-box; }
@@ -1306,7 +1306,7 @@
         .col-filter-dropdown label .opt-dot {
             width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto;
         }
-        .col-filter-dropdown label .opt-dot.green   { background: var(--state-neutral-text); }
+        .col-filter-dropdown label .opt-dot.green   { background: var(--info-text); }
         .col-filter-dropdown label .opt-dot.yellow  { background: var(--warning); }
         .col-filter-dropdown label .opt-dot.red     { background: var(--danger-bright); }
         .col-filter-dropdown label .opt-dot.signal  { background: var(--text-dim); }
@@ -2828,7 +2828,7 @@
             transition: opacity var(--tr-fast) ease; display: none;
         }
         .cpop.show { display: block; opacity: 1; }
-        .cpop.h-green  { border-color: var(--state-neutral-text); }
+        .cpop.h-green  { border-color: var(--info-text); }
         .cpop.h-yellow { border-color: var(--warning); }
         .cpop.h-red    { border-color: var(--danger-fill); }
         .cpop-badge {
@@ -2839,7 +2839,7 @@
             letter-spacing: .02em; line-height: 1.4;
             text-transform: uppercase; box-shadow: 0 1px 2px rgba(0,0,0,.08);
         }
-        .cpop.h-green  .cpop-badge { background: var(--state-neutral-bg); color: var(--state-neutral-text); }
+        .cpop.h-green  .cpop-badge { background: var(--info-bg); color: var(--info-text); }
         .cpop.h-yellow .cpop-badge { background: var(--warning-bg); color: var(--warning-text); }
         .cpop.h-red    .cpop-badge { background: var(--danger-fill); color: var(--danger-fill-text); }
         .cpop-head { margin-bottom: 10px; }
@@ -2874,7 +2874,7 @@
             position: absolute; left: 0; top: 0; bottom: 0;
             border-radius: var(--radius-sm); transition: width var(--tr-fast);
         }
-        .cpop-bar-fill.green  { background: var(--info-strong); }
+        .cpop-bar-fill.green  { background: var(--info-text); }
         .cpop-bar-fill.yellow { background: var(--warning-border); }
         .cpop-bar-fill.red    { background: var(--danger-fill); }
         .cpop-bar-tick {
@@ -6110,7 +6110,8 @@
         // Fixed y-axis box width so the rain and distance charts share the same
         // plot-area left edge — the graph doesn't shift when toggling views.
         const SH_Y_AXIS_W = 72;
-        const shColorFor  = h => h === 'green' ? '#2563EB' : h === 'yellow' || h === 'offline' ? '#FFFFFF' : '#B91C1C';
+        const shInfoColor = getComputedStyle(document.documentElement).getPropertyValue('--info-text').trim() || '#1D4ED8';
+        const shColorFor  = h => h === 'green' ? shInfoColor : h === 'yellow' || h === 'offline' ? '#FFFFFF' : '#B91C1C';
         const shBorderFor = h => h === 'yellow' ? '#B45309' : h === 'offline' ? '#374151' : '#FFFFFF';
         const shPointStyleFor = h => h === 'red' ? 'triangle' : h === 'offline' ? 'rect' : 'circle';
         const shClamp01 = v => Math.max(0, Math.min(1, v));
@@ -6363,13 +6364,13 @@
                 bandGreen:  { type: 'box', yMin: z.r9999,  yMax: SH_Y_MAX_RAIN, backgroundColor: 'rgba(219,234,254,0.35)', borderWidth: 0 },
                 mark99: {
                     type: 'line', yMin: z.r999, yMax: z.r999,
-                    borderColor: '#B45309', borderWidth: 1.5, borderDash: [3,3],
+                    borderColor: '#B45309', borderWidth: 1.5, borderDash: [2,2],
                     label: { display: true, content: '99.9%: ' + z.r999 + ' mm/hr', color: '#B45309',
                              position: 'end', backgroundColor: 'rgba(255,255,255,.92)', font: { size: 10 }, padding: 4, yAdjust: -8 },
                 },
                 mark9999: {
                     type: 'line', yMin: z.r9999, yMax: z.r9999,
-                    borderColor: '#2563EB', borderWidth: 1.5, borderDash: [3,3],
+                    borderColor: shInfoColor, borderWidth: 1.5, borderDash: [6,3],
                     label: { display: true, content: '99.99% storm: ' + z.r9999 + ' mm/hr', color: 'var(--state-neutral-text)',
                              position: 'end', backgroundColor: 'rgba(255,255,255,.92)', font: { size: 10 }, padding: 4, yAdjust: 8 },
                 },
@@ -6382,7 +6383,8 @@
                         backgroundColor: c => shColorFor(c.raw?.h),
                         borderColor:     c => shBorderFor(c.raw?.h),
                         pointStyle:      c => shPointStyleFor(c.raw?.h),
-                        borderWidth: 1.5, pointRadius: radius, pointHoverRadius: radius + 4, clip: false,
+                        borderWidth: c => c.raw?.h === 'yellow' ? 2 : 1.5,
+                        pointRadius: radius, pointHoverRadius: radius + 4, clip: false,
                     },
                     {
                         label: 'Offline APs', data: offlinePoints,
@@ -6445,7 +6447,8 @@
                         backgroundColor: c => shColorFor(c.raw?.h),
                         borderColor:     c => shBorderFor(c.raw?.h),
                         pointStyle:      c => shPointStyleFor(c.raw?.h),
-                        borderWidth: 1.5, pointRadius: radius, pointHoverRadius: radius + 4, clip: false,
+                        borderWidth: c => c.raw?.h === 'yellow' ? 2 : 1.5,
+                        pointRadius: radius, pointHoverRadius: radius + 4, clip: false,
                     },
                     {
                         label: 'Offline APs', data: offlinePoints,
@@ -6522,10 +6525,10 @@
                 + (h === 'red'
                     ? '<path d="M6 1 11 11H1Z" fill="#B91C1C" stroke="#FFFFFF" stroke-width="1.2"/>'
                     : h === 'yellow'
-                    ? '<circle cx="6" cy="6" r="4.5" fill="#FFFFFF" stroke="#B45309" stroke-width="1.5"/>'
+                    ? '<circle cx="6" cy="6" r="4.5" fill="#FFFFFF" stroke="#B45309" stroke-width="2"/>'
                     : h === 'offline'
-                    ? '<rect x="1.5" y="1.5" width="9" height="9" fill="#FFFFFF" stroke="#374151" stroke-width="1.5"/>'
-                    : '<circle cx="6" cy="6" r="4.5" fill="#2563EB" stroke="#FFFFFF" stroke-width="1.2"/>')
+                    ? '<rect x="1.5" y="1.5" width="9" height="9" fill="#FFFFFF" stroke="#374151" stroke-width="2"/>'
+                    : '<circle cx="6" cy="6" r="4.5" fill="var(--info-text)" stroke="#FFFFFF" stroke-width="1.2"/>')
                 + '</svg>';
             const stat = (h, n, label) =>
                 '<span class="item">' + mark(h) + '<strong>' + n + '</strong> ' + label + '</span>';
@@ -6533,7 +6536,7 @@
                 stat('green', cnt.green, HEALTH_LABEL.green)
               + stat('yellow', cnt.yellow, HEALTH_LABEL.yellow)
               + stat('red', cnt.red, HEALTH_LABEL.red)
-              + (cnt.signal ? '<span class="item"><span class="dot" style="background:var(--text-dim)"></span><strong>' + cnt.signal + '</strong> ' + HEALTH_LABEL.signal + '</span>' : '')
+              + (cnt.signal ? '<span class="item signal-only"><span class="dot" style="background:var(--text-dim)"></span><strong>' + cnt.signal + '</strong> ' + HEALTH_LABEL.signal + '</span>' : '')
               + '<span class="item">' + mark('offline') + 'Offline AP</span>';
         }
 
