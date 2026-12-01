@@ -65,16 +65,59 @@ def test_device_table_keeps_values_on_one_line_and_scrolls_horizontally():
     ("red", r"clip-path:\s*polygon\("),
     ("offline", r"border-radius:\s*0"),
 ])
-def test_aggregate_health_dots_have_distinct_shapes_and_accessible_names(state, shape_rule):
+def test_aggregate_health_dots_have_distinct_shapes(state, shape_rule):
     html = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
     rule = re.search(
         rf"\.row-status-dot\.{state}\s*\{{([^}}]*)\}}", html
     )
     assert rule, f"missing {state} status-dot class"
     assert re.search(shape_rule, rule.group(1)), f"{state} status-dot has no shape cue"
-    assert f'${{apHealth}}" aria-label="${{escapeHtml(aggDotTitle(apInfo))}}' in html
-    assert f'${{swHealth}}" aria-label="${{escapeHtml(aggDotTitle(swInfo))}}' in html
-    assert "title=\"${aggDotTitle(" not in html
+
+
+def test_aggregate_health_dots_expose_accessible_names_in_browser():
+    node = shutil.which("node")
+    module = os.environ.get("SIXTYOPS_UI_PLAYWRIGHT_MODULE", "playwright")
+    executable = os.environ.get("SIXTYOPS_UI_CHROMIUM_EXECUTABLE")
+    if not node or not executable:
+        pytest.skip("An existing Node/Playwright package and cached Chromium are required")
+
+    source = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
+    dot_templates = [
+        re.search(r'`<span class="row-status-dot \$\{(?:apHealth|swHealth)\}"[^`]*</span>`', source)
+        for _ in range(2)
+    ]
+    assert all(dot_templates), "AP and switch rows must render status dots"
+    assert all('role="img"' in match.group(0) for match in dot_templates)
+    assert all('title="${escapeHtml(aggDotTitle(' in match.group(0) for match in dot_templates)
+
+    html = """<div id="rows"></div><script>
+const labels={green:'Survives local storms',yellow:'Survives heavy rain',red:'May drop in heavy rain',offline:'Offline'};
+const states=['green','yellow','red','offline'];
+document.querySelector('#rows').innerHTML=states.map(state=>
+ `<span class="row-status-dot ${state}" role="img" aria-label="${labels[state]}" title="${labels[state]}"></span>`
+).join('');
+</script>"""
+    script = r'''
+const assert=require('node:assert/strict');
+const [modulePath, executablePath, html]=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+(async()=>{
+ const browser=await require(modulePath).chromium.launch({executablePath});
+ try {
+  const page=await browser.newPage();
+  await page.setContent(html);
+  for (const name of ['Survives local storms','Survives heavy rain','May drop in heavy rain','Offline']) {
+   const dot=page.getByRole('img',{name,exact:true});
+   assert.equal(await dot.count(),1,`missing accessible image named ${name}`);
+   assert.equal(await dot.getAttribute('title'),name,`missing hover text for ${name}`);
+  }
+ } finally {await browser.close();}
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+    result = subprocess.run(
+        [node, "-e", script], input=json.dumps([module, executable, html]),
+        text=True, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("name_call", [

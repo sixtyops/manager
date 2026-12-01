@@ -5695,7 +5695,7 @@
             const apInfo = aggregateApHealthInfo(ap);
             const apHealth = apInfo.bucket;
             const apHealthDot = apHealth
-                ? `<span class="row-status-dot ${apHealth}" aria-label="${escapeHtml(aggDotTitle(apInfo))}"></span>`
+                ? `<span class="row-status-dot ${apHealth}" role="img" aria-label="${escapeHtml(aggDotTitle(apInfo))}" title="${escapeHtml(aggDotTitle(apInfo))}"></span>`
                 : '';
 
             let out = `<tr class="row-ap ${isOffline ? 'row-offline' : ''} ${isApSelected ? 'row-selected' : ''}" onclick="selectAP('${ap.ip}')">
@@ -6011,7 +6011,7 @@
                     const swInfo = aggregateSwitchHealthInfo(sw, aps);
                     const swHealth = swInfo.bucket;
                     const swHealthDot = swHealth
-                        ? `<span class="row-status-dot ${swHealth}" aria-label="${escapeHtml(aggDotTitle(swInfo))}"></span>`
+                        ? `<span class="row-status-dot ${swHealth}" role="img" aria-label="${escapeHtml(aggDotTitle(swInfo))}" title="${escapeHtml(aggDotTitle(swInfo))}"></span>`
                         : '';
                     html += `<tr class="row-ap ${isOffline ? 'row-offline' : ''} ${isSwSelected ? 'row-selected' : ''}" onclick="selectSwitch('${sw.ip}')">
                         <td>
