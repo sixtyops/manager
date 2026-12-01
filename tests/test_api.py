@@ -333,6 +333,12 @@ class TestSettingsAPI:
         })
         assert resp.status_code == 400
 
+    def test_save_settings_rejects_smoke_test_strict(self, authed_client):
+        response = authed_client.post("/api/settings/save", json={
+            "smoke_test_strict": "false",
+        })
+        assert response.status_code == 400
+
     def test_save_settings_accepts_firmware_keys(self, authed_client):
         with patch("updater.app.get_fetcher", return_value=None), \
              patch("updater.app.get_scheduler", return_value=None):

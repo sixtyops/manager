@@ -13,27 +13,6 @@ from updater.vendors.tachyon.client import UpdateResult
 from tests.test_rollout_invariants import hold_clock
 
 
-class TestStrictSmokeSettings:
-    """smoke_test_strict persists and defaults off."""
-
-    def test_default_settings(self, mock_db):
-        from updater import database as db
-        assert db.get_setting("smoke_test_strict", "false") == "false"
-
-    def test_settings_writable(self, authed_client, mock_db):
-        resp = authed_client.post("/api/settings/save", json={
-            "smoke_test_strict": "true",
-        })
-        assert resp.status_code == 200
-
-        from updater import database as db
-        assert db.get_setting("smoke_test_strict") == "true"
-
-    def test_settings_readable_from_db(self, mock_db):
-        from updater import database as db
-        assert db.get_setting("smoke_test_strict", "false") == "false"
-
-
 class TestSmokeTestStrictMode:
     """Smoke warnings mark the result as failed."""
 
@@ -280,10 +259,9 @@ class TestSmokeConfirmationFirmwareHold:
     """Smoke proof, not observed version alone, can clear Firmware Hold."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("strict", ["false", "true"])
     @pytest.mark.parametrize("failure", [RuntimeError, TimeoutError])
     async def test_smoke_exception_keeps_hold(
-        self, mock_db, hold_clock, confirmation_cipher, strict, failure
+        self, mock_db, hold_clock, confirmation_cipher, failure
     ):
         from tests.fixtures.fleet import set_version, set_health
         from tests.test_rollout_invariants import (
@@ -291,7 +269,6 @@ class TestSmokeConfirmationFirmwareHold:
         )
 
         ip = "192.0.2.10"
-        db.set_setting("smoke_test_strict", strict)
         smoke = AsyncMock(side_effect=failure("Synthetic smoke failure"))
         with patch.object(_FakeClient, "run_smoke_tests", smoke):
             job = await _run_update(ip, smoke_passed=True, version=_HOLD_VERSION)

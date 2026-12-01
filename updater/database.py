@@ -795,9 +795,6 @@ def init_db():
             "autoupdate_release_notes": "",
             # Pre-update reboot
             "pre_update_reboot": "true",
-            # Smoke test strict mode: fail updates when smoke tests detect issues
-            # (a strict failure halts the whole rollout job — halt-on-first-failure)
-            "smoke_test_strict": "false",
             # Config polling
             "config_poll_enabled": "true",
             "config_poll_interval_hours": "24",

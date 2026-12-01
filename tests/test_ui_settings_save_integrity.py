@@ -10,6 +10,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_smoke_test_strict_is_absent_from_settings_ui():
+    source = (ROOT / "updater/templates/monitor.html").read_text()
+    assert "smoke_test_strict" not in source
+
+
 def test_settings_save_preserves_scope_and_zero_temperature():
     source = (ROOT / "updater/templates/monitor.html").read_text()
     drawer = source.split("async function saveDrawerSettings()", 1)[1].split("// ── Drawer Firmware", 1)[0]
