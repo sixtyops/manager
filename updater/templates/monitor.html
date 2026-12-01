@@ -9296,7 +9296,7 @@
                         <button class="history-view-tab" id="historyViewJobs" onclick="switchHistoryView('jobs')">By Job</button>
                     </div>
                     <div class="history-filters">
-                        <div>
+                        <div id="historyFilterIpGroup">
                             <label class="u-label-xs" for="historyFilterIp">Device IP</label>
                             <input type="text" id="historyFilterIp" placeholder="All devices">
                         </div>
@@ -9311,7 +9311,7 @@
                                 <option value="deferred">Deferred</option>
                             </select>
                         </div>
-                        <div>
+                        <div id="historyFilterActionGroup">
                             <label class="u-label-xs" for="historyFilterAction">Action</label>
                             <select id="historyFilterAction">
                                 <option value="">All</option>
@@ -9327,7 +9327,7 @@
                             <label class="u-label-xs" for="historyFilterTo">To</label>
                             <input type="date" id="historyFilterTo">
                         </div>
-                        <button class="backup-btn" onclick="loadHistory()">Apply</button>
+                        <button class="backup-btn" onclick="applyHistoryFilters()">Apply</button>
                         <button class="backup-btn u-bg-muted-cta" id="historyExportButton" onclick="exportHistoryCsv()">Export filtered device history</button>
                         <a id="historyExportLink" href="/api/reports/export/devices" hidden></a>
                     </div>
@@ -9356,6 +9356,9 @@
                                     <tr><td colspan="8" style="text-align:center;padding:16px;color:var(--state-neutral-text);font-size:0.75rem;">Loading&hellip;</td></tr>
                                 </tbody>
                             </table>
+                            <div id="jobHistoryLoadMore" class="hidden" style="text-align:center;padding:10px;">
+                                <button class="backup-btn u-bg-muted-cta" onclick="loadMoreJobHistory()">Load More</button>
+                            </div>
                         </div>
                     </div>
                 </div>`;
@@ -9460,6 +9463,8 @@
         }
 
         let jobHistoryLoaded = false;
+        let jobHistoryOffset = 0;
+        let jobHistoryTotal = 0;
 
         function switchHistoryView(view) {
             const devBtn = document.getElementById('historyViewDevices');
@@ -9471,22 +9476,46 @@
                 jobBtn.classList.add('active');
                 setHidden(devView, true);
                 setHidden(jobView, false);
+                setHidden('historyFilterIpGroup', true);
+                setHidden('historyFilterActionGroup', true);
                 setHidden('historyExportButton', true);
+                document.querySelector('#historyFilterStatus option[value="deferred"]').hidden = true;
                 if (!jobHistoryLoaded) loadJobHistory();
             } else {
                 jobBtn.classList.remove('active');
                 devBtn.classList.add('active');
                 setHidden(jobView, true);
                 setHidden(devView, false);
+                setHidden('historyFilterIpGroup', false);
+                setHidden('historyFilterActionGroup', false);
                 setHidden('historyExportButton', false);
+                document.querySelector('#historyFilterStatus option[value="deferred"]').hidden = false;
             }
         }
 
-        async function loadJobHistory() {
+        function applyHistoryFilters() {
+            if (document.getElementById('historyViewJobs').classList.contains('active')) {
+                jobHistoryOffset = 0;
+                loadJobHistory();
+            } else {
+                loadHistory();
+            }
+        }
+
+        function loadMoreJobHistory() { loadJobHistory(true); }
+
+        async function loadJobHistory(append = false) {
             const tbody = document.getElementById('jobHistoryTableBody');
-            tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Loading...</td></tr>';
+            if (!append) tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Loading...</td></tr>';
             try {
-                const resp = await fetch('/api/job-history?per_page=100');
+                const params = new URLSearchParams({per_page: '100', offset: String(jobHistoryOffset)});
+                const status = document.getElementById('historyFilterStatus').value;
+                const fromDate = document.getElementById('historyFilterFrom').value;
+                const toDate = document.getElementById('historyFilterTo').value;
+                if (status) params.set('status', status);
+                if (fromDate) params.set('from_date', fromDate);
+                if (toDate) params.set('to_date', toDate + 'T23:59:59');
+                const resp = await fetch(`/api/job-history?${params}`);
                 if (resp.status === 403) {
                     tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Job history requires a Pro subscription.</td></tr>';
                     return;
@@ -9494,11 +9523,13 @@
                 if (!resp.ok) throw new Error('Failed to load');
                 const data = await resp.json();
                 jobHistoryLoaded = true;
+                jobHistoryTotal = data.total || 0;
                 if (!data.jobs || data.jobs.length === 0) {
                     tbody.innerHTML = '<tr><td colspan="8" class="empty-state">No job history yet</td></tr>';
+                    setHidden('jobHistoryLoadMore', true);
                     return;
                 }
-                tbody.innerHTML = '';
+                if (!append) tbody.innerHTML = '';
                 for (const job of data.jobs) {
                     const row = document.createElement('tr');
                     row.className = 'u-history-row';
@@ -9518,6 +9549,8 @@
                     `;
                     tbody.appendChild(row);
                 }
+                jobHistoryOffset += data.jobs.length;
+                setHidden('jobHistoryLoadMore', jobHistoryOffset >= jobHistoryTotal);
             } catch (e) {
                 tbody.innerHTML = '<tr><td colspan="8" class="empty-state u-text-danger">Error loading job history</td></tr>';
             }
