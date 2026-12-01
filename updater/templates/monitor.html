@@ -9347,10 +9347,10 @@
                             <table class="history-table" id="jobHistoryTable">
                                 <thead><tr>
                                     <th>Time</th><th>Job ID</th><th>Duration</th>
-                                    <th>Success</th><th>Failed</th><th>Skipped</th><th>Bank Mode</th>
+                                    <th>Success</th><th>Failed</th><th>Skipped</th><th>Cancelled</th><th>Bank Mode</th>
                                 </tr></thead>
                                 <tbody id="jobHistoryTableBody">
-                                    <tr><td colspan="7" style="text-align:center;padding:16px;color:var(--state-neutral-text);font-size:0.75rem;">Loading&hellip;</td></tr>
+                                    <tr><td colspan="8" style="text-align:center;padding:16px;color:var(--state-neutral-text);font-size:0.75rem;">Loading&hellip;</td></tr>
                                 </tbody>
                             </table>
                         </div>
@@ -9466,18 +9466,18 @@
 
         async function loadJobHistory() {
             const tbody = document.getElementById('jobHistoryTableBody');
-            tbody.innerHTML = '<tr><td colspan="7" class="empty-state">Loading...</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Loading...</td></tr>';
             try {
                 const resp = await fetch('/api/job-history?per_page=100');
                 if (resp.status === 403) {
-                    tbody.innerHTML = '<tr><td colspan="7" class="empty-state">Job history requires a Pro subscription.</td></tr>';
+                    tbody.innerHTML = '<tr><td colspan="8" class="empty-state">Job history requires a Pro subscription.</td></tr>';
                     return;
                 }
                 if (!resp.ok) throw new Error('Failed to load');
                 const data = await resp.json();
                 jobHistoryLoaded = true;
                 if (!data.jobs || data.jobs.length === 0) {
-                    tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No job history yet</td></tr>';
+                    tbody.innerHTML = '<tr><td colspan="8" class="empty-state">No job history yet</td></tr>';
                     return;
                 }
                 tbody.innerHTML = '';
@@ -9495,12 +9495,13 @@
                         <td class="u-history-cell msg-ok">${job.success_count || 0}</td>
                         <td class="u-history-cell" style="color:${job.failed_count ? 'var(--danger-fill)' : 'inherit'};">${job.failed_count || 0}</td>
                         <td class="u-history-cell">${job.skipped_count || 0}</td>
+                        <td class="u-history-cell">${job.cancelled_count || 0}</td>
                         <td class="u-history-cell">${escapeHtml(job.bank_mode || '-')}</td>
                     `;
                     tbody.appendChild(row);
                 }
             } catch (e) {
-                tbody.innerHTML = '<tr><td colspan="7" class="empty-state u-text-danger">Error loading job history</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="8" class="empty-state u-text-danger">Error loading job history</td></tr>';
             }
         }
 
@@ -9513,18 +9514,18 @@
             row.closest('tbody').querySelectorAll('.history-detail-row').forEach(r => r.remove());
             const detailRow = document.createElement('tr');
             detailRow.className = 'history-detail-row';
-            detailRow.innerHTML = '<td colspan="7" class="u-history-detail-cell">Loading devices...</td>';
+            detailRow.innerHTML = '<td colspan="8" class="u-history-detail-cell">Loading devices...</td>';
             row.after(detailRow);
             try {
                 const resp = await fetch(`/api/job-history/${encodeURIComponent(job.job_id)}/devices`);
                 if (!resp.ok) throw new Error('Failed');
                 const data = await resp.json();
                 if (!data.devices || data.devices.length === 0) {
-                    detailRow.innerHTML = '<td colspan="7" class="u-history-detail-cell">No device records for this job</td>';
+                    detailRow.innerHTML = '<td colspan="8" class="u-history-detail-cell">No device records for this job</td>';
                     return;
                 }
                 const savedDevices = job.devices || {};
-                let html = '<td colspan="7" class="u-history-detail-cell"><div style="max-height:300px;overflow-y:auto;">';
+                let html = '<td colspan="8" class="u-history-detail-cell"><div style="max-height:300px;overflow-y:auto;">';
                 html += '<table style="width:100%;font-size:0.8rem;"><tr><th>Device</th><th>Role</th><th>Status</th><th>Version</th><th>Duration</th><th>Error</th></tr>';
                 for (const d of data.devices) {
                     const savedDevice = savedDevices[d.ip] || {};
@@ -9545,7 +9546,7 @@
                 html += '</table></div></td>';
                 detailRow.innerHTML = html;
             } catch (e) {
-                detailRow.innerHTML = '<td colspan="7" class="u-history-detail-cell u-text-danger">Failed to load device details</td>';
+                detailRow.innerHTML = '<td colspan="8" class="u-history-detail-cell u-text-danger">Failed to load device details</td>';
             }
         }
 
