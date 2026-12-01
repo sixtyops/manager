@@ -2439,7 +2439,6 @@ _SETTINGS_WRITABLE = {
     "snmp_trap_community", "snmp_trap_version",
     "autoupdate_enabled", "release_channel",
     "selected_firmware_30x", "selected_firmware_303l", "selected_firmware_tns100",
-    "smoke_test_strict",
     # Webhook settings
     "webhook_enabled", "webhook_url", "webhook_method",
     "webhook_headers", "webhook_secret", "webhook_events",

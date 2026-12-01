@@ -187,7 +187,6 @@ async def test_first_device_failure_stops_all_second_device_writes(
     monkeypatch.setattr(app_module, "broadcast", AsyncMock())
     monkeypatch.setattr(app_module.services, "get_timezone", AsyncMock(return_value="UTC"))
     monkeypatch.setattr(app_module.asyncio, "sleep", AsyncMock())
-    db.set_setting("smoke_test_strict", "true")
 
     job = app_module.UpdateJob(
         job_id=f"test-{failure}",
@@ -308,7 +307,6 @@ async def test_history_save_failure_withholds_firmware_confirmation(mock_db, mon
     monkeypatch.setattr(app_module, "broadcast", AsyncMock())
     monkeypatch.setattr(app_module.services, "get_timezone", AsyncMock(return_value="UTC"))
     monkeypatch.setattr(app_module.asyncio, "sleep", AsyncMock())
-    db.set_setting("smoke_test_strict", "true")
     ip = "192.0.2.1"
     job = app_module.UpdateJob(
         job_id="history-save-failure",
