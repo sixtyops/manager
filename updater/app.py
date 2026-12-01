@@ -8242,12 +8242,13 @@ async def delete_config_template_api(template_id: int, session: dict = Depends(r
 @app.get("/api/config-compliance", tags=["config"])
 async def get_config_compliance(
     refresh: bool = False,
+    ip: list[str] | None = Query(None),
     session: dict = Depends(require_auth),
 ):
     """Get per-device config compliance status using scoped templates.
 
-    When refresh=true, polls fresh configs from all APs and switches before
-    computing compliance. This can take a while on large fleets.
+    When refresh=true, polls fresh configs from APs and switches before
+    computing compliance. Repeated ip values limit the poll and response.
     """
     polled = 0
     if refresh:
@@ -8257,6 +8258,9 @@ async def get_config_compliance(
             ap_ips = list(db.get_all_access_points_dict(enabled_only=True).keys())
             sw_ips = list(db.get_all_switches_dict(enabled_only=True).keys())
             all_ips = ap_ips + sw_ips
+            if ip is not None:
+                selected = set(ip)
+                all_ips = [device_ip for device_ip in all_ips if device_ip in selected]
             if all_ips:
                 await poller.poll_configs_for_ips(all_ips)
                 polled = len(all_ips)
@@ -8268,8 +8272,11 @@ async def get_config_compliance(
     # fall back to global templates
     global_templates = None
 
+    selected_ips = set(ip) if ip is not None else None
     devices = {}
     for ip, cfg in all_configs.items():
+        if selected_ips is not None and ip not in selected_ips:
+            continue
         config_data = json.loads(cfg["config_json"]) if isinstance(cfg["config_json"], str) else cfg["config_json"]
         device_templates = effective.get(ip)
         if device_templates is None:
