@@ -7793,6 +7793,8 @@ async def create_config_template(request: Request, session: dict = Depends(requi
     config_fragment = data.get("config_fragment")
     if not name or not category or not config_fragment:
         raise HTTPException(400, "name, category, and config_fragment are required")
+    if category == "radius":
+        raise HTTPException(400, "The radius config-template category is not supported")
     form_data = _parse_template_form_data(data.get("form_data"))
 
     # Validate fragment is valid JSON and doesn't touch protected keys
@@ -7861,6 +7863,8 @@ async def update_config_template_api(template_id: int, request: Request, session
     data = await request.json()
     if not isinstance(data, dict):
         raise HTTPException(400, "Request body must be a JSON object")
+    if data.get("category") == "radius":
+        raise HTTPException(400, "The radius config-template category is not supported")
     form_data = _parse_template_form_data(data.get("form_data"))
     updates = {}
     if "name" in data:

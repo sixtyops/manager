@@ -1990,6 +1990,34 @@ class TestFragmentMatches:
 class TestProtectedConfigKeys:
     """Tests for protected config key validation."""
 
+    def test_create_radius_template_category_rejected(self, authed_client, mock_db):
+        resp = authed_client.post("/api/config-templates", json={
+            "name": "Unsupported RADIUS",
+            "category": "radius",
+            "config_fragment": {"system": {"auth": {"method": "radius"}}},
+        })
+        assert resp.status_code == 400
+        assert "radius" in resp.json()["detail"].lower()
+        assert not mock_db.execute(
+            "SELECT id FROM config_templates WHERE category = 'radius'"
+        ).fetchone()
+
+    def test_update_radius_template_category_rejected(self, authed_client, mock_db):
+        created = authed_client.post("/api/config-templates", json={
+            "name": "Editable policy",
+            "category": "snmp",
+            "config_fragment": {"services": {"snmp": {"enabled": True}}},
+        })
+        template_id = created.json()["id"]
+        resp = authed_client.put(f"/api/config-templates/{template_id}", json={
+            "category": "radius",
+        })
+        assert resp.status_code == 400
+        assert "radius" in resp.json()["detail"].lower()
+        assert mock_db.execute(
+            "SELECT category FROM config_templates WHERE id = ?", (template_id,)
+        ).fetchone()[0] == "snmp"
+
     def test_create_template_with_network_key_rejected(self, authed_client, mock_db):
         resp = authed_client.post("/api/config-templates", json={
             "name": "Bad Template",
