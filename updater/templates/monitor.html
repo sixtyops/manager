@@ -4869,11 +4869,11 @@
             for (const site of (topology?.sites || [])) {
                 for (const ap of walkSiteAPs(site)) {
                     const c = configCompliance[ap.ip];
-                    if (c && !c.compliant) nonCompliant++;
+                    if (c && c.compliant === false) nonCompliant++;
                     for (const cpe of (ap.cpes || [])) {
                         if (!cpe.ip) continue;
                         const cc = configCompliance[cpe.ip];
-                        if (cc && !cc.compliant) nonCompliant++;
+                        if (cc && cc.compliant === false) nonCompliant++;
                     }
                 }
                 for (const sw of (site.switches || [])) {
@@ -10706,6 +10706,7 @@
                     total++;
                     const c = configCompliance[ap.ip];
                     if (!c) unchecked++;
+                    else if (c.compliant === null) unchecked++;
                     else if (c.compliant) compliant++;
                     else nonCompliant++;
                     for (const cpe of (ap.cpes || [])) {
@@ -10713,6 +10714,7 @@
                         total++;
                         const cc = configCompliance[cpe.ip];
                         if (!cc) unchecked++;
+                        else if (cc.compliant === null) unchecked++;
                         else if (cc.compliant) compliant++;
                         else nonCompliant++;
                     }
@@ -10721,6 +10723,7 @@
                     total++;
                     const c = configCompliance[sw.ip];
                     if (!c) unchecked++;
+                    else if (c.compliant === null) unchecked++;
                     else if (c.compliant) compliant++;
                     else nonCompliant++;
                 }
@@ -10735,7 +10738,11 @@
         function configStatusCell(ip) {
             if (!configLoaded && !configLoadFailed) return '<span class="spinner-inline" title="Loading…"></span>';
             const c = configCompliance[ip];
-            if (!c) return '<span class="config-compliance-unknown" title="Config not yet checked">&#8212;</span>';
+            if (!c) return '<span class="config-compliance-unknown" title="Config not yet checked">&#8212; Unknown</span>';
+            if (c.compliant === null) {
+                const reason = c.stale ? 'Config evidence is stale' : `Config poll failed: ${c.poll_status || 'unknown'}`;
+                return `<span class="config-compliance-unknown" title="${escapeHtml(reason)}">&#8212; Unknown</span>`;
+            }
             if (c.compliant) return '<span class="config-compliance-ok" title="Compliant">&#10003;</span>';
             return '<span class="config-compliance-warn" title="Non-compliant">&#9888;</span>';
         }
@@ -11023,14 +11030,15 @@
 
                 const entries = Object.values(configCompliance);
                 const total = entries.length;
-                const ok = entries.filter(e => e.compliant).length;
-                const bad = total - ok;
+                const ok = entries.filter(e => e.compliant === true).length;
+                const bad = entries.filter(e => e.compliant === false).length;
+                const unknown = total - ok - bad;
                 const polled = data.polled || 0;
                 if (total === 0) {
                     showToast(`Polled ${polled} device(s) but no configs were returned. Check device reachability and credentials.`, 'warn', 5000);
                 } else {
                     const kind = bad === 0 ? 'success' : 'warn';
-                    showToast(`Compliance: ${ok} compliant, ${bad} non-compliant (${total} devices)`, kind, 4000);
+                    showToast(`Compliance: ${ok} compliant, ${bad} non-compliant, ${unknown} unknown (${total} devices)`, kind, 4000);
                 }
             } catch (e) {
                 showToast('Failed to check compliance: ' + e.message, 'error', 5000);

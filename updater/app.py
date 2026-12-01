@@ -8244,15 +8244,32 @@ async def get_config_compliance(
             if global_templates is None:
                 global_templates = db.get_config_templates_for_device(ip, site_id=None)
             device_templates = global_templates
-        compliant = _check_config_compliance(config_data, device_templates)
-        # Prefer the last successful poll timestamp (advances every poll
-        # cycle, even when the config doesn't drift) over the snapshot
-        # `fetched_at` (only advances when a new snapshot row is written).
-        # Fall back to `fetched_at` for legacy rows that predate the
-        # per-device poll-outcome columns.
+        checked_at = cfg.get("last_config_poll_at") or cfg["fetched_at"]
+        poll_status = cfg.get("last_config_poll_status")
+        try:
+            checked_datetime = datetime.fromisoformat(checked_at)
+            now = datetime.now(checked_datetime.tzinfo)
+            evidence_age_seconds = max(
+                0, int((now - checked_datetime).total_seconds())
+            )
+        except (TypeError, ValueError):
+            evidence_age_seconds = None
+        stale = evidence_age_seconds is None or evidence_age_seconds > 25 * 60 * 60
+        poll_failed = poll_status is not None and poll_status != "ok"
+        compliant = (
+            _check_config_compliance(config_data, device_templates)
+            if not stale and not poll_failed
+            else None
+        )
+        # Prefer the last poll timestamp over the snapshot `fetched_at`.
+        # The status and age above decide whether that evidence is current.
+        # Fall back to `fetched_at` for legacy rows without poll metadata.
         devices[ip] = {
             "compliant": compliant,
-            "checked_at": cfg.get("last_config_poll_at") or cfg["fetched_at"],
+            "checked_at": checked_at,
+            "poll_status": poll_status,
+            "evidence_age_seconds": evidence_age_seconds,
+            "stale": stale,
         }
 
     return {"devices": devices, "polled": polled}
