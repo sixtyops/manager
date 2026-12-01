@@ -3968,11 +3968,8 @@
                     <span class="about-chip">SixtyOps Manager</span>
                     <span class="about-version" id="aboutVersionText"></span>
                 </div>
-                <div class="about-meta">
-                    Instance ID: <code id="aboutInstanceId"></code>
-                </div>
                 <p class="about-blurb">
-                    Source-available firmware management for Tachyon wireless networks. All features are unlocked.
+                    Source-available firmware management for Tachyon wireless networks.
                     Features marked <span class="danger-badge">DANGEROUS</span> involve untested or high-impact operations. Use with care.
                 </p>
                 <div class="about-whats-new">
@@ -4167,8 +4164,6 @@
             }
         }
 
-        // License state (loaded on init, updated via WebSocket)
-        let licenseState = { tier: 'pro', status: 'active', features: {}, is_pro: true, should_nag: false, feature_info: {} };
         let _confirmResolve = null;
         let _confirmKeyHandler = null;
 
@@ -4312,15 +4307,6 @@
         let currentRadiusRollout = null;
         let radiusRolloutRepairTarget = null;
 
-        async function loadLicenseState() {
-            try {
-                const resp = await fetch('/api/license');
-                if (resp.ok) {
-                    licenseState = await resp.json();
-                }
-            } catch (e) { console.warn('Failed to load feature state:', e); }
-        }
-
         function extractDetail(detail) {
             if (!detail) return 'Unknown error';
             if (typeof detail === 'string') return detail;
@@ -4329,14 +4315,6 @@
         }
 
         async function loadAboutPanel() {
-            try {
-                const resp = await fetch('/api/license/instance-id');
-                if (resp.ok) {
-                    const data = await resp.json();
-                    const el = document.getElementById('aboutInstanceId');
-                    if (el) el.textContent = data.instance_id;
-                }
-            } catch (e) {}
             const verEl = document.getElementById('aboutVersionText');
             if (verEl) verEl.textContent = document.getElementById('appVersionDisplay')?.textContent || '';
 
@@ -4620,8 +4598,6 @@
                     handleConfigEnforceStatus(message);
                 } else if (message.type === 'radius_rollout_status') {
                     renderRadiusRollout(message.rollout || null);
-                } else if (message.type === 'license_state') {
-                    licenseState = message;
                 } else if (message.type === 'radius_status') {
                     updateRadiusStatusBadge(message.running, message.error);
                 } else if (message.type === 'radius_push_complete') {
@@ -10585,7 +10561,6 @@
         loadFleetStatus();
         loadDrawerFirmware();   // prefetch firmware list so it's ready before the drawer opens
         renderQueueStatus(null);
-        loadLicenseState();
         initRoleVisibility();
         // Refresh fleet status periodically
         setInterval(loadFleetStatus, 60000);

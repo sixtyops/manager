@@ -1570,15 +1570,6 @@ async def websocket_endpoint(websocket: WebSocket):
             "timezone": hist.get("timezone"),
         })
 
-    # Keep the feature status payload for the current UI.
-    await websocket.send_json({
-        "type": "license_state",
-        "tier": "pro", "status": "active", "is_pro": True,
-        "has_key": False, "customer_name": "",
-        "error": "", "should_nag": False, "billable_count": 0,
-        **_feature_status(),
-    })
-
     # Send scheduler status (includes rollout info)
     scheduler = get_scheduler()
     if scheduler:
@@ -2778,67 +2769,6 @@ async def test_email(session: dict = Depends(require_role("admin"))):
     """Send a test email to verify SMTP configuration."""
     success, message = email_notifier.send_test_email()
     return {"success": success, "message": message}
-
-
-# ============================================================================
-# Feature status compatibility API
-# ============================================================================
-
-_FEATURES = {
-    "update_single_device": ("Manual updates", False),
-    "sso_oidc": ("SSO / OIDC", True),
-    "radius_auth": ("RADIUS authentication", True),
-    "config_backup": ("Config backup", True),
-    "config_templates": ("Config templates", True),
-    "config_compliance": ("Config compliance", True),
-    "config_push": ("Config push", True),
-    "slack_notifications": ("Slack notifications", False),
-    "device_portal": ("Device portal", False),
-    "device_history": ("Update history", False),
-    "tower_sites": ("Tower sites", False),
-    "beta_firmware": ("Beta firmware", False),
-    "firmware_hold_custom": ("Custom firmware hold", False),
-    "snmp_traps": ("SNMP traps", False),
-    "webhooks": ("Webhooks", False),
-}
-
-
-def _feature_status():
-    return {
-        "features": {name: True for name in _FEATURES},
-        "feature_info": {
-            name: {"enabled": True, "dangerous": dangerous, "name": display_name}
-            for name, (display_name, dangerous) in _FEATURES.items()
-        },
-    }
-
-@app.get("/api/license", tags=["features"])
-async def get_license_status(session: dict = Depends(require_auth)):
-    """Get feature state. All features are unlocked (backward-compat shape)."""
-    return {
-        "tier": "pro", "status": "active", "is_pro": True,
-        "has_key": False, "customer_name": "",
-        "error": "", "should_nag": False, "billable_count": 0,
-        **_feature_status(),
-    }
-
-
-@app.get("/api/features", tags=["features"])
-async def get_features(session: dict = Depends(require_auth)):
-    """Get feature map with stability classification."""
-    return {
-        **_feature_status(),
-    }
-
-
-@app.get("/api/license/instance-id", tags=["features"])
-async def get_instance_id_api(session: dict = Depends(require_role("admin"))):
-    """Get the persistent instance ID."""
-    instance_id = db.get_setting("instance_id", "")
-    if not instance_id:
-        instance_id = str(uuid.uuid4())
-        db.set_setting("instance_id", instance_id)
-    return {"instance_id": instance_id}
 
 
 # ============================================================================

@@ -202,7 +202,7 @@ def test_ui_api_requests_match_openapi(authed_client: TestClient):
     assert page.status_code == 200
     source_requests = _ui_requests(TEMPLATE.read_text())
     rendered_requests = _ui_requests(page.text)
-    assert len(source_requests) == 92
+    assert len(source_requests) == 90
     assert ("GET", "/api/firmware-window-stops") in source_requests
     assert ("POST", "/api/firmware-window-stops/{}/resolve") in source_requests
     assert rendered_requests == source_requests
@@ -220,13 +220,13 @@ def test_ui_request_extractor_rejects_unknown_fetch_expression():
     ("before", "after", "message"),
     [
         (
-            "fetch('/api/license')",
-            "fetch('/api/license' + '/removed-test-route')",
+            "fetch('/api/auth/config')",
+            "fetch('/api/auth/config' + '/removed-test-route')",
             "Unknown fetch URL tail",
         ),
         (
-            "fetch('/api/license')",
-            "fetch('/api/license'.replace('license', 'removed-test-route'))",
+            "fetch('/api/auth/config')",
+            "fetch('/api/auth/config'.replace('config', 'removed-test-route'))",
             "Unknown fetch URL tail",
         ),
         (
@@ -235,53 +235,53 @@ def test_ui_request_extractor_rejects_unknown_fetch_expression():
             "Unknown window.open URL tail",
         ),
         (
-            "fetch('/api/license')",
-            "fetch('/api/license', { method: 'GET', method: 'POST' })",
+            "fetch('/api/auth/config')",
+            "fetch('/api/auth/config', { method: 'GET', method: 'POST' })",
             "duplicate method",
         ),
         (
-            "fetch('/api/license')",
-            "fetch('/api/license', { method /* reason */: 'POST' })",
+            "fetch('/api/auth/config')",
+            "fetch('/api/auth/config', { method /* reason */: 'POST' })",
             "unsupported or duplicate method",
         ),
         (
-            "fetch('/api/license')",
-            "fetch('/api/license', { method: 'GET', method /* reason */: 'POST' })",
+            "fetch('/api/auth/config')",
+            "fetch('/api/auth/config', { method: 'GET', method /* reason */: 'POST' })",
             "unsupported or duplicate method",
         ),
         (
-            "fetch('/api/license')",
-            "fetch('/api/license', { method // reason\n: 'POST' })",
+            "fetch('/api/auth/config')",
+            "fetch('/api/auth/config', { method // reason\n: 'POST' })",
             "unsupported or duplicate method",
         ),
         (
-            "fetch('/api/license')",
-            "fetch('/api/license', { 'method' /* reason */: 'POST' })",
+            "fetch('/api/auth/config')",
+            "fetch('/api/auth/config', { 'method' /* reason */: 'POST' })",
             "unsupported or duplicate method",
         ),
         (
-            "fetch('/api/license')",
-            "fetch('/api/license', { 'method' // reason\n: 'POST' })",
+            "fetch('/api/auth/config')",
+            "fetch('/api/auth/config', { 'method' // reason\n: 'POST' })",
             "unsupported or duplicate method",
         ),
         (
-            "fetch('/api/license')",
-            "fetch('/api/license', { method: 'GET', 'method' /* reason */: 'POST' })",
+            "fetch('/api/auth/config')",
+            "fetch('/api/auth/config', { method: 'GET', 'method' /* reason */: 'POST' })",
             "unsupported or duplicate method",
         ),
         (
-            "fetch('/api/license')",
-            "fetch('/api/license', { headers: {}, method: 'POST' })",
+            "fetch('/api/auth/config')",
+            "fetch('/api/auth/config', { headers: {}, method: 'POST' })",
             "unsupported or duplicate method",
         ),
         (
-            "fetch('/api/license')",
-            "fetch('/api/license', { method: 'GET', ...options })",
+            "fetch('/api/auth/config')",
+            "fetch('/api/auth/config', { method: 'GET', ...options })",
             "unsupported spread",
         ),
         (
-            "fetch('/api/license')",
-            "fetch('/api/license', { method: 'GET', ['method']: 'POST' })",
+            "fetch('/api/auth/config')",
+            "fetch('/api/auth/config', { method: 'GET', ['method']: 'POST' })",
             "unsupported or duplicate method",
         ),
     ],
@@ -307,14 +307,14 @@ def test_real_window_open_path_suffix_fails_route_check():
 def test_ui_route_contract_accepts_valid_and_rejects_stale_or_wrong_method():
     """Prove the same check catches a stale path and an invalid method."""
     routes = _openapi_routes(_schema_for_routes())
-    valid = ("GET", _api_route("/api/license"))
+    valid = ("GET", _api_route("/api/system/info"))
     assert valid in routes
     _assert_requests_match_routes({valid}, routes)
 
     with pytest.raises(AssertionError, match="UI requests missing from OpenAPI"):
         _assert_requests_match_routes({("GET", "/api/removed-test-route")}, routes)
     with pytest.raises(AssertionError, match="UI requests missing from OpenAPI"):
-        _assert_requests_match_routes({("POST", "/api/license")}, routes)
+        _assert_requests_match_routes({("POST", "/api/system/info")}, routes)
 
 
 def _schema_for_routes() -> dict:

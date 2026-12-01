@@ -618,23 +618,6 @@ Update network configuration (appliance mode only). Requires admin role.
 
 - **Body** (JSON): `mode` (`"dhcp"` or `"static"`), `address`, `netmask`, `gateway`, `dns`
 
-## Features
-
-### `GET /api/features`
-Get the feature map with stability classification. All features are always enabled.
-
-- **Response**: `{ "features": {...}, "feature_info": {...} }`
-
-### `GET /api/license`
-Get feature state. Backward-compatible shape — all features are unlocked.
-
-- **Response**: `{ "tier", "status", "is_pro", "has_key", "features", "feature_info" }`
-
-### `GET /api/license/instance-id`
-Get the persistent instance ID. Requires admin role.
-
-- **Response**: `{ "instance_id": "..." }`
-
 ## Audit Log
 
 ### `GET /api/audit-log`

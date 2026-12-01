@@ -1,0 +1,544 @@
+{
+  "DELETE /api/aps/{ip}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "DELETE /api/auth/radius/clients/{override_id}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "DELETE /api/auth/radius/users/{user_id}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "DELETE /api/config-templates/{template_id}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "DELETE /api/configs/recycle-bin/{ip}": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "DELETE /api/device-groups/{group_id}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "DELETE /api/firmware-files/{filename:path}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "DELETE /api/freeze-windows/{window_id}": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "DELETE /api/service-token": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "DELETE /api/sites/{site_id}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "DELETE /api/switches/{ip}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "DELETE /api/users/{user_id}": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "GET /": [
+    "require_auth"
+  ],
+  "GET /api/aps": [
+    "require_inventory_read"
+  ],
+  "GET /api/audit-log": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "GET /api/auth/config": [
+    "require_auth"
+  ],
+  "GET /api/auth/oidc": [
+    "require_auth"
+  ],
+  "GET /api/auth/radius": [
+    "require_auth"
+  ],
+  "GET /api/auth/radius/auth-log": [
+    "require_auth"
+  ],
+  "GET /api/auth/radius/clients": [
+    "require_auth"
+  ],
+  "GET /api/auth/radius/rollout": [
+    "require_auth"
+  ],
+  "GET /api/auth/radius/stats": [
+    "require_auth"
+  ],
+  "GET /api/auth/radius/status": [
+    "require_auth"
+  ],
+  "GET /api/auth/radius/users": [
+    "require_auth"
+  ],
+  "GET /api/config-compliance": [
+    "require_auth"
+  ],
+  "GET /api/config-enforce/log": [
+    "require_auth"
+  ],
+  "GET /api/config-enforce/status": [
+    "require_auth"
+  ],
+  "GET /api/config-prefill/{category}": [
+    "require_auth"
+  ],
+  "GET /api/config-push/jobs/{job_id}": [
+    "require_auth"
+  ],
+  "GET /api/config-templates": [
+    "require_auth"
+  ],
+  "GET /api/configs": [
+    "require_auth"
+  ],
+  "GET /api/configs/recycle-bin": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "GET /api/configs/recycle-bin/{ip}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "GET /api/configs/{ip}": [
+    "require_auth"
+  ],
+  "GET /api/configs/{ip}/diff": [
+    "require_auth"
+  ],
+  "GET /api/configs/{ip}/download/{config_id}": [
+    "require_auth"
+  ],
+  "GET /api/configs/{ip}/latest": [
+    "require_auth"
+  ],
+  "GET /api/configs/{ip}/snapshot/{config_id}": [
+    "require_auth"
+  ],
+  "GET /api/cpes": [
+    "require_inventory_read"
+  ],
+  "GET /api/device-groups": [
+    "require_auth"
+  ],
+  "GET /api/device-groups/{group_id}": [
+    "require_auth"
+  ],
+  "GET /api/device-groups/{group_id}/resolve": [
+    "require_auth"
+  ],
+  "GET /api/device-history": [
+    "require_auth"
+  ],
+  "GET /api/device-portal/{ip}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "GET /api/email/status": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "GET /api/firmware-fetch/status": [
+    "require_auth"
+  ],
+  "GET /api/firmware-files": [
+    "require_auth"
+  ],
+  "GET /api/firmware-window-stops": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "GET /api/fleet-status": [
+    "require_auth"
+  ],
+  "GET /api/freeze-windows": [
+    "require_auth"
+  ],
+  "GET /api/job-history": [
+    "require_auth"
+  ],
+  "GET /api/job-history/{job_id}/devices": [
+    "require_auth"
+  ],
+  "GET /api/job/{job_id}": [
+    "require_auth"
+  ],
+  "GET /api/location": [
+    "require_auth"
+  ],
+  "GET /api/reports/export/devices": [
+    "require_auth"
+  ],
+  "GET /api/reports/export/jobs": [
+    "require_auth"
+  ],
+  "GET /api/scheduler/preview": [
+    "require_auth"
+  ],
+  "GET /api/scheduler/status": [
+    "require_auth"
+  ],
+  "GET /api/service-token": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "GET /api/settings": [
+    "require_auth"
+  ],
+  "GET /api/sites": [
+    "require_auth"
+  ],
+  "GET /api/ssl/status": [
+    "require_auth"
+  ],
+  "GET /api/switches": [
+    "require_auth"
+  ],
+  "GET /api/syslog/status": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "GET /api/system/info": [
+    "require_auth"
+  ],
+  "GET /api/time": [
+    "require_auth"
+  ],
+  "GET /api/topology": [
+    "require_inventory_read"
+  ],
+  "GET /api/updates": [
+    "require_auth"
+  ],
+  "GET /api/uptime/fleet": [
+    "require_auth"
+  ],
+  "GET /api/users": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "GET /api/users/me": [
+    "require_auth"
+  ],
+  "GET /api/vendors": [
+    "require_auth"
+  ],
+  "GET /api/weather": [
+    "require_auth"
+  ],
+  "GET /auth/oidc/callback": [],
+  "GET /auth/oidc/login": [],
+  "GET /docs": [
+    "require_auth"
+  ],
+  "GET /healthz": [],
+  "GET /login": [],
+  "GET /openapi.json": [
+    "require_auth"
+  ],
+  "GET /redoc": [
+    "require_auth"
+  ],
+  "GET /setup": [],
+  "GET /setup-wizard": [
+    "require_auth"
+  ],
+  "GET /ssl-setup": [
+    "require_auth"
+  ],
+  "POST /api/aps": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/aps/{ip}/poll": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/auth/radius/clients": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/auth/radius/push-to-devices": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/auth/radius/restart": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/auth/radius/rollout/start": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/auth/radius/rollout/{rollout_id}/cancel": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/auth/radius/rollout/{rollout_id}/resume": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/auth/radius/secret-review": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/auth/radius/test": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/auth/radius/test-ldap": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/auth/radius/users": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/auth/test-oidc": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/backup/bridge": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/backup/export": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/backup/import": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/config-push": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/config-push/jobs/{job_id}/cancel": [
+    "require_auth"
+  ],
+  "POST /api/config-push/preview": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/config-push/rollback/{ip}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/config-templates": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/configs/poll": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/configs/recycle-bin/{ip}/restore": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/configs/{ip}/poll": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/device-groups": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/devices": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/devices/bulk-delete": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/devices/bulk-disable": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/devices/bulk-enable": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/devices/bulk-move": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/email/test": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/firmware-fetch": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/firmware-reselect": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/firmware-window-stops/{stop_id}/resolve": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/freeze-windows": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/job/{job_id}/cancel": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/rollout/{rollout_id}/cancel": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/service-token": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/settings/save": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/setup-wizard/complete": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/sites": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/slack/test": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/snmp/test": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/ssl/setup": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/start-update": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/switches": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/switches/{ip}/poll": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/syslog/test": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/system/network": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/topology/refresh": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/update-device": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/updates/apply": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/updates/check": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/upload-firmware": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/users": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /api/webhooks/test": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "POST /login": [],
+  "POST /logout": [],
+  "POST /setup": [],
+  "POST /ssl-setup": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "PUT /api/aps/{ip}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "PUT /api/auth/device-defaults": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "PUT /api/auth/oidc": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "PUT /api/auth/radius": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "PUT /api/auth/radius/clients/{override_id}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "PUT /api/auth/radius/users/{user_id}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "PUT /api/config-templates/{template_id}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "PUT /api/device-groups/{group_id}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "PUT /api/freeze-windows/{window_id}": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "PUT /api/settings": [
+    "require_auth",
+    "require_role:admin"
+  ],
+  "PUT /api/sites/{site_id}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "PUT /api/switches/{ip}": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "PUT /api/users/{user_id}": [
+    "require_auth",
+    "require_role:admin"
+  ]
+}
