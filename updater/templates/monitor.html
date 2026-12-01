@@ -7079,12 +7079,6 @@
                 return;
             }
 
-            const firmware = settings.selected_firmware_30x;
-            if (!firmware) {
-                showToast('No firmware selected. Go to Settings and select a firmware file.');
-                return;
-            }
-
             // Build confirmation message
             let targetName = id;
             let targetDetail = '';
@@ -7122,6 +7116,23 @@
                     targetName = site.name;
                     targetDetail = ` (${apCount} AP${apCount !== 1 ? 's' : ''}, ${cpeCount} CPE${cpeCount !== 1 ? 's' : ''})`;
                 }
+            }
+
+            const selectedFirmwareByFamily = {
+                'tna-30x': settings.selected_firmware_30x,
+                'tna-303l': settings.selected_firmware_303l,
+                'tns-100': settings.selected_firmware_tns100,
+            };
+            const targetFamilies = [...new Set(
+                ips.map(ip => fleetStatusMap.get(ip)?.target_version)
+                    .filter(Boolean).map(fwDetectType).filter(family => family in selectedFirmwareByFamily)
+            )];
+            const missingFirmware = targetFamilies.length
+                ? targetFamilies.some(family => !selectedFirmwareByFamily[family])
+                : !settings.selected_firmware_30x;
+            if (missingFirmware) {
+                showToast('No firmware selected. Go to Updates > Firmware and select a file for this device family.');
+                return;
             }
 
             // Name the firmware version(s) actually being flashed (#216) — read the
