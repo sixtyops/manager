@@ -6420,6 +6420,7 @@
                     },
                     onClick: (e, els) => {
                         if (els.length) { const r = els[0].element?.$context?.raw; if (r?.cpe) selectCPE(r.cpe.ip); }
+                        else if (selectedNode?.type === 'cpe') clearCPESelection();
                     },
                     scales: {
                         x: { type: 'linear', min: 0,
@@ -6482,6 +6483,7 @@
                     },
                     onClick: (e, els) => {
                         if (els.length) { const r = els[0].element?.$context?.raw; if (r?.cpe) selectCPE(r.cpe.ip); }
+                        else if (selectedNode?.type === 'cpe') clearCPESelection();
                     },
                     scales: {
                         x: { type: 'linear', min: 0,

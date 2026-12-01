@@ -58,7 +58,7 @@ const [modulePath, executablePath, selectFunctions, collectFunction, chartClick,
    window.selectCPE=api.selectCPE; window.clearCPESelection=api.clearCPESelection;
    window.shCollectCpes=api.shCollectCpes;
    const click=new Function(`return (${chartClick});`)();
-   window.clickChartPoint=ip=>click({},[{element:{$context:{raw:{cpe:{ip}}}}}]);
+   window.clickChartPoint=ip=>click({},ip ? [{element:{$context:{raw:{cpe:{ip}}}}}] : []);
        new Function(keyHandler)();
   },{selectFunctions,collectFunction,chartClick,keyHandler});
   await page.evaluate(()=>clickChartPoint('192.0.2.10'));
@@ -69,6 +69,10 @@ const [modulePath, executablePath, selectFunctions, collectFunction, chartClick,
   assert.equal(await page.locator('#cpeRows').textContent(),'192.0.2.10,192.0.2.11');
   assert.equal(await page.locator('#showAllCpesBtn').isVisible(),false);
   assert.equal(page.url(),beforeUrl);
+  await page.evaluate(()=>clickChartPoint('192.0.2.11'));
+  await page.evaluate(()=>clickChartPoint(null));
+  assert.equal(await page.locator('#cpeRows').textContent(),'192.0.2.10,192.0.2.11');
+  assert.equal(await page.locator('#showAllCpesBtn').isVisible(),false);
   await page.evaluate(()=>clickChartPoint('192.0.2.11'));
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('#cpeRows').textContent(),'192.0.2.10,192.0.2.11');
