@@ -49,6 +49,62 @@ def test_monitor_page_renders_with_seeded_data(authed_client, mock_db):
         assert f'id="{element_id}"' in html, f"missing element id {element_id}"
 
 
+def test_midnight_end_hour_loads_and_saves_in_browser():
+    node = shutil.which("node")
+    module = os.environ.get("SIXTYOPS_UI_PLAYWRIGHT_MODULE", "playwright")
+    executable = os.environ.get("SIXTYOPS_UI_CHROMIUM_EXECUTABLE")
+    if not node or not executable or not Path(executable).is_file():
+        pytest.skip("Node, Playwright, and cached Chromium are required")
+    resolved = subprocess.run(
+        [node, "-e", "require.resolve(process.argv[1])", module],
+        capture_output=True, text=True, timeout=10,
+    )
+    if resolved.returncode:
+        pytest.skip("Playwright is not installed")
+
+    source = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
+    loader = re.search(
+        r"document\.getElementById\('drawerEndHour'\)\.value = s\.schedule_end_hour \|\| '4';",
+        source,
+    )
+    saver = re.search(
+        r"schedule_end_hour: document\.getElementById\('drawerEndHour'\)\.value,",
+        source,
+    )
+    assert loader and saver, "the settings loader and save payload must use the end-hour control"
+    option = re.search(
+        r'<option value="0">12 AM</option>',
+        source[source.index('id="drawerEndHour"'):source.index('</select>', source.index('id="drawerEndHour"'))],
+    )
+    assert option, "the end-hour selector must offer midnight"
+
+    script = r'''
+const assert=require('node:assert/strict');
+const [modulePath, executablePath, loadCode, saveCode]=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+(async()=>{
+ const browser=await require(modulePath).chromium.launch({executablePath});
+ try {
+  const page=await browser.newPage();
+  await page.setContent('<select id="drawerEndHour"><option value="0">12 AM</option><option value="4">4 AM</option></select>');
+  const result=await page.evaluate(({loadCode,saveCode})=>{
+   const select=document.getElementById('drawerEndHour');
+   new Function('s',loadCode)({schedule_end_hour:'0'});
+   const payload=new Function('return ({'+saveCode+'})')();
+   return {value:select.value,payload};
+  },{loadCode,saveCode});
+  assert.equal(result.value,'0');
+  assert.equal(result.payload.schedule_end_hour,'0');
+ } finally {await browser.close();}
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+    result = subprocess.run(
+        [node, "-e", script],
+        input=json.dumps([module, executable, loader.group(0), saver.group(0)]),
+        text=True, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_device_table_keeps_values_on_one_line_and_scrolls_horizontally():
     html = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
     assert '<div class="u-overflow-x-auto" id="deviceTableScroll">' in html
