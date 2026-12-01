@@ -50,7 +50,7 @@ def test_monitor_page_renders_with_seeded_data(authed_client, mock_db):
 
 def test_config_help_describes_enabled_policy_push_from_real_template():
     html = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
-    help_text = re.search(r'<p[^>]*>Enabled policies replace the matching config section when pushed to a device\.</p>', html)
+    help_text = re.search(r'<p[^>]*>A config push applies enabled policies to matching settings on the device\.</p>', html)
 
     assert help_text, "Config help must describe what an enabled policy does on push"
     assert "Enforced policies" not in html
