@@ -34,19 +34,22 @@ def test_chart_cpe_selection_returns_to_all_cpes_without_reload():
     click_start = source.index("                    onClick: (e, els) => {", source.index("function shBuildRainChart"))
     click_end = source.index("\n                    },", click_start) + len("\n                    }")
     chart_click = source[click_start:click_end].strip().removeprefix("onClick: ")
+    pointer_start = source.index("canvas.onpointerdown = event =>", source.index("function updateChart()"))
+    pointer_end = source.index("\n", pointer_start)
+    pointer_handler = source[pointer_start:pointer_end].removeprefix("canvas.onpointerdown = ").removesuffix(";")
     key_start = source.index("        document.addEventListener('keydown', event => {", select_end - 200)
     key_end = source.index("\n        });", key_start) + len("\n        });")
     key_handler = source[key_start:key_end]
 
     script = r'''
 const assert=require('node:assert/strict');
-const [modulePath, executablePath, selectFunctions, collectFunction, chartClick, keyHandler]=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+const [modulePath, executablePath, selectFunctions, collectFunction, chartClick, pointerHandler, keyHandler]=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
 (async()=>{
  const browser=await require(modulePath).chromium.launch({executablePath});
  try {
   const page=await browser.newPage();
-  await page.setContent('<style>.hidden{display:none}</style><button id="showAllCpesBtn" class="hidden" type="button" onclick="clearCPESelection()">Show all CPEs</button><div id="cpeRows"></div>');
-  await page.evaluate(({selectFunctions,collectFunction,chartClick,keyHandler})=>{
+  await page.setContent('<style>.hidden{display:none}</style><button id="showAllCpesBtn" class="hidden" type="button" onclick="clearCPESelection()">Show all CPEs</button><canvas id="signalChart"></canvas><div id="cpeRows"></div>');
+  await page.evaluate(({selectFunctions,collectFunction,chartClick,pointerHandler,keyHandler})=>{
    const cpes=[{ip:'192.0.2.10',primary_signal:-50},{ip:'192.0.2.11',primary_signal:-60}];
    window.selectedNode={type:'all'};
    window.topology={sites:[{id:1,aps:[{ip:'192.0.2.1',cpes}]}]};
@@ -58,9 +61,13 @@ const [modulePath, executablePath, selectFunctions, collectFunction, chartClick,
    window.selectCPE=api.selectCPE; window.clearCPESelection=api.clearCPESelection;
    window.shCollectCpes=api.shCollectCpes;
    const click=new Function(`return (${chartClick});`)();
+   const canvas=document.querySelector('#signalChart');
+   window.shChartPointerDown=null;
+   canvas.onpointerdown=new Function(`return (${pointerHandler});`)();
+   canvas.addEventListener('click', event=>click({native:event},[]));
    window.clickChartPoint=ip=>click({},ip ? [{element:{$context:{raw:{cpe:{ip}}}}}] : []);
        new Function(keyHandler)();
-  },{selectFunctions,collectFunction,chartClick,keyHandler});
+  },{selectFunctions,collectFunction,chartClick,pointerHandler,keyHandler});
   await page.evaluate(()=>clickChartPoint('192.0.2.10'));
   assert.equal(await page.locator('#cpeRows').textContent(),'192.0.2.10');
   assert.equal(await page.locator('#showAllCpesBtn').isVisible(),true);
@@ -70,7 +77,20 @@ const [modulePath, executablePath, selectFunctions, collectFunction, chartClick,
   assert.equal(await page.locator('#showAllCpesBtn').isVisible(),false);
   assert.equal(page.url(),beforeUrl);
   await page.evaluate(()=>clickChartPoint('192.0.2.11'));
-  await page.evaluate(()=>clickChartPoint(null));
+  await page.evaluate(()=>{
+   const canvas=document.querySelector('#signalChart');
+   canvas.dispatchEvent(new PointerEvent('pointerdown',{clientX:10,clientY:10,bubbles:true}));
+   canvas.dispatchEvent(new PointerEvent('pointermove',{clientX:30,clientY:30,bubbles:true}));
+   canvas.dispatchEvent(new PointerEvent('pointerup',{clientX:30,clientY:30,bubbles:true}));
+   canvas.dispatchEvent(new MouseEvent('click',{clientX:30,clientY:30,bubbles:true}));
+  });
+  assert.equal(await page.locator('#cpeRows').textContent(),'192.0.2.11');
+  await page.evaluate(()=>{
+   const canvas=document.querySelector('#signalChart');
+   canvas.dispatchEvent(new PointerEvent('pointerdown',{clientX:30,clientY:30,bubbles:true}));
+   canvas.dispatchEvent(new PointerEvent('pointerup',{clientX:30,clientY:30,bubbles:true}));
+   canvas.dispatchEvent(new MouseEvent('click',{clientX:30,clientY:30,bubbles:true}));
+  });
   assert.equal(await page.locator('#cpeRows').textContent(),'192.0.2.10,192.0.2.11');
   assert.equal(await page.locator('#showAllCpesBtn').isVisible(),false);
   await page.evaluate(()=>clickChartPoint('192.0.2.11'));
@@ -84,7 +104,7 @@ const [modulePath, executablePath, selectFunctions, collectFunction, chartClick,
 '''
     result = subprocess.run(
         [node, "-e", script],
-        input=json.dumps([module, executable, select_functions, collect_function, chart_click, key_handler]),
+        input=json.dumps([module, executable, select_functions, collect_function, chart_click, pointer_handler, key_handler]),
         text=True, capture_output=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr

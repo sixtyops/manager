@@ -4236,6 +4236,7 @@
 
         let ws = null;
         let chart = null;
+        let shChartPointerDown = null;
         let topology = null;
         let selectedNode = { type: 'all' };
         let fleetStatusMap = new Map(); // ip -> { target_version, status }
@@ -6420,7 +6421,12 @@
                     },
                     onClick: (e, els) => {
                         if (els.length) { const r = els[0].element?.$context?.raw; if (r?.cpe) selectCPE(r.cpe.ip); }
-                        else if (selectedNode?.type === 'cpe') clearCPESelection();
+                        else {
+                            const point = e.native;
+                            const start = shChartPointerDown;
+                            shChartPointerDown = null;
+                            if (selectedNode?.type === 'cpe' && point && start && Math.hypot(point.clientX - start.x, point.clientY - start.y) < 5) clearCPESelection();
+                        }
                     },
                     scales: {
                         x: { type: 'linear', min: 0,
@@ -6624,7 +6630,9 @@
                 const { titleSuffix } = shCollectCpes();
                 tEl.textContent = shView === 'rain' ? 'Rain Fade Tolerance' : ('Signal vs Distance \u00b7 ' + titleSuffix);
                 const cfg = shView === 'rain' ? shBuildRainChart() : shBuildDistanceChart();
-                chart = new Chart(document.getElementById('signalChart').getContext('2d'), cfg);
+                const canvas = document.getElementById('signalChart');
+                canvas.onpointerdown = event => { shChartPointerDown = { x: event.clientX, y: event.clientY }; };
+                chart = new Chart(canvas.getContext('2d'), cfg);
                 if (shView === 'distance') {
                     const segs = chart.options.plugins.shMarginLines?.segments;
                     if (segs && segs.length) shDetachGrayHover = shAttachGrayHover(chart, segs);
