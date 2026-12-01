@@ -825,35 +825,6 @@ current database snapshot and does not start a device poll.
 Keep the token in the Ops worker secret `sixtyops_readonly_token`. Do not put
 it in a URL or log it.
 
-## Device Groups
-
-### `GET /api/device-groups`
-List all device groups.
-
-- **Response**: `{ "groups": [...] }`
-
-### `POST /api/device-groups`
-Create a device group. Requires admin or operator role.
-
-- **Body** (JSON): `name`, `description` (optional), `filter_json` (optional)
-- **Response**: `{ "id", "name" }` (201)
-
-### `GET /api/device-groups/{group_id}`
-Get a specific device group.
-
-### `PUT /api/device-groups/{group_id}`
-Update a device group. Requires admin or operator role.
-
-- **Body** (JSON): Any subset of `name`, `description`, `filter_json`
-
-### `DELETE /api/device-groups/{group_id}`
-Delete a device group. Requires admin or operator role.
-
-### `GET /api/device-groups/{group_id}/resolve`
-Resolve device group to list of matching IPs.
-
-- **Response**: `{ "group_id", "name", "device_ips", "count" }`
-
 ## Bulk Device Operations
 
 ### `POST /api/devices/bulk-enable`

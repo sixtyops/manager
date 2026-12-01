@@ -19,10 +19,6 @@
     "require_auth",
     "require_role:admin"
   ],
-  "DELETE /api/device-groups/{group_id}": [
-    "require_auth",
-    "require_role:admin,operator"
-  ],
   "DELETE /api/firmware-files/{filename:path}": [
     "require_auth",
     "require_role:admin,operator"
@@ -127,15 +123,6 @@
   ],
   "GET /api/cpes": [
     "require_inventory_read"
-  ],
-  "GET /api/device-groups": [
-    "require_auth"
-  ],
-  "GET /api/device-groups/{group_id}": [
-    "require_auth"
-  ],
-  "GET /api/device-groups/{group_id}/resolve": [
-    "require_auth"
   ],
   "GET /api/device-history": [
     "require_auth"
@@ -329,10 +316,6 @@
     "require_auth",
     "require_role:admin,operator"
   ],
-  "POST /api/device-groups": [
-    "require_auth",
-    "require_role:admin,operator"
-  ],
   "POST /api/devices": [
     "require_auth",
     "require_role:admin,operator"
@@ -489,10 +472,6 @@
     "require_role:admin,operator"
   ],
   "PUT /api/config-templates/{template_id}": [
-    "require_auth",
-    "require_role:admin,operator"
-  ],
-  "PUT /api/device-groups/{group_id}": [
     "require_auth",
     "require_role:admin,operator"
   ],
