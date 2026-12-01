@@ -82,39 +82,47 @@ def test_aggregate_health_dots_expose_accessible_names_in_browser():
         pytest.skip("An existing Node/Playwright package and cached Chromium are required")
 
     source = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
-    dot_templates = [
-        re.search(r'`<span class="row-status-dot \$\{(?:apHealth|swHealth)\}"[^`]*</span>`', source)
-        for _ in range(2)
-    ]
-    assert all(dot_templates), "AP and switch rows must render status dots"
-    assert all('role="img"' in match.group(0) for match in dot_templates)
-    assert all('title="${escapeHtml(aggDotTitle(' in match.group(0) for match in dot_templates)
+    dot_templates = list(re.finditer(
+        r"`<span class=\"row-status-dot \$\{(apHealth|swHealth)\}\"[^`]*</span>`",
+        source,
+    ))
+    assert len(dot_templates) == 2, "AP and switch rows must render status dots"
+    assert {match.group(1) for match in dot_templates} == {"apHealth", "swHealth"}
+    templates = [match.group(0) for match in dot_templates]
 
-    html = """<div id="rows"></div><script>
-const labels={green:'Survives local storms',yellow:'Survives heavy rain',red:'May drop in heavy rain',offline:'Offline'};
-const states=['green','yellow','red','offline'];
-document.querySelector('#rows').innerHTML=states.map(state=>
- `<span class="row-status-dot ${state}" role="img" aria-label="${labels[state]}" title="${labels[state]}"></span>`
-).join('');
-</script>"""
     script = r'''
 const assert=require('node:assert/strict');
-const [modulePath, executablePath, html]=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+const [modulePath, executablePath, templates]=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
 (async()=>{
  const browser=await require(modulePath).chromium.launch({executablePath});
  try {
   const page=await browser.newPage();
-  await page.setContent(html);
-  for (const name of ['Survives local storms','Survives heavy rain','May drop in heavy rain','Offline']) {
-   const dot=page.getByRole('img',{name,exact:true});
-   assert.equal(await dot.count(),1,`missing accessible image named ${name}`);
-   assert.equal(await dot.getAttribute('title'),name,`missing hover text for ${name}`);
+  await page.setContent('<div id="rows"></div>');
+  const labels={green:'Survives local storms',yellow:'Survives heavy rain',red:'May drop in heavy rain',offline:'Offline'};
+  const escapeHtml=text=>String(text??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  for (const template of templates) {
+   const health=template.includes('${apHealth}')?'apHealth':'swHealth';
+   const info=health==='apHealth'?'apInfo':'swInfo';
+   const render=new Function(health,info,'aggDotTitle','escapeHtml',`return ${template}`);
+   const classes=[];
+   for (const state of ['green','yellow','red','offline']) {
+    const name=labels[state];
+    const markup=render(state,{bucket:state,signalOnly:false},info=>labels[info.bucket],escapeHtml);
+    await page.locator('#rows').evaluate((el,html)=>{el.innerHTML=html},markup);
+    const dot=page.getByRole('img',{name,exact:true});
+    assert.equal(await dot.count(),1,`missing accessible image named ${name}`);
+    assert.equal(await dot.getAttribute('title'),name,`missing hover text for ${name}`);
+    const className=await dot.getAttribute('class');
+    assert.ok(className.includes(` ${state}`),`missing ${state} class`);
+    classes.push(className);
+   }
+   assert.equal(new Set(classes).size,4,'status dots must have distinct state classes');
   }
  } finally {await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});
 '''
     result = subprocess.run(
-        [node, "-e", script], input=json.dumps([module, executable, html]),
+        [node, "-e", script], input=json.dumps([module, executable, templates]),
         text=True, capture_output=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr
