@@ -48,6 +48,14 @@ def test_monitor_page_renders_with_seeded_data(authed_client, mock_db):
         assert f'id="{element_id}"' in html, f"missing element id {element_id}"
 
 
+def test_config_help_describes_enabled_policy_push_from_real_template():
+    html = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
+    help_text = re.search(r'<p[^>]*>Enabled policies replace the matching config section when pushed to a device\.</p>', html)
+
+    assert help_text, "Config help must describe what an enabled policy does on push"
+    assert "Enforced policies" not in html
+
+
 def test_midnight_end_hour_loads_and_saves_in_browser():
     node = shutil.which("node")
     module = os.environ.get("SIXTYOPS_UI_PLAYWRIGHT_MODULE", "playwright")
