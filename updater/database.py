@@ -2733,7 +2733,7 @@ def save_device_config(ip: str, config_json: str, config_hash: str,
     if kind not in ("poll", "pre_push", "post_push"):
         raise ValueError("Invalid snapshot kind")
     normalized_mac = mac.upper() if mac else None
-    encrypted_json = encrypt_config(config_json) if config_json else config_json
+    encrypted_json = encrypt_password(config_json) if config_json else config_json
     with get_db() as db:
         cursor = db.execute(
             """INSERT INTO device_configs (ip, config_json, config_hash, model, hardware_id, mac, fetched_at, kind)
