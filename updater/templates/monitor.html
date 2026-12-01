@@ -10118,20 +10118,24 @@
                     const isBeta = f.channel === 'beta';
                     const isActive = drawerFwSelected[type] === f.name;
                     const escapedName = f.name.replace(/'/g, "\\'");
-                    const inHold = !f.hold_cleared && f.hold_remaining_hours > 0;
+                    const effectiveHold = f.effective_hold || { held: true, available: false };
+                    const inHold = effectiveHold.held === true;
                     html += `<span class="drawer-fw-chip${isActive ? ' active' : ''}${isBeta ? ' beta' : ''}${inHold ? ' quarantine' : ''}" onclick="selectDrawerFw('${escapedName}','${type}')"`;
                     if (inHold) {
-                        const h = f.hold_remaining_hours;
-                        const qLabel = h > 24 ? `${(h / 24).toFixed(0)}d` : `${h.toFixed(0)}h`;
-                        html += ` title="Firmware Hold clears in ${qLabel}"`;
+                        const reason = effectiveHold.available
+                            ? (effectiveHold.clears_at ? `Held until ${effectiveHold.clears_at.slice(0, 10)}` : 'Firmware Hold is active')
+                            : 'Firmware Hold unavailable. Updates remain held.';
+                        html += ` title="${reason}"`;
                     }
                     html += `>`;
                     html += `${versionLabel}`;
                     if (isBeta) html += `<span class="drawer-fw-beta-label">beta</span>`;
                     if (inHold) {
-                        const h = f.hold_remaining_hours;
-                        const qLabel = h > 24 ? `${(h / 24).toFixed(0)}d` : `${h.toFixed(0)}h`;
-                        html += `<span class="drawer-fw-quarantine-label">${qLabel}</span>`;
+                        html += `<span class="drawer-fw-quarantine-label">${effectiveHold.available ? 'Held' : 'Hold unavailable'}</span>`;
+                    } else if (effectiveHold.available && effectiveHold.cleared_by_device) {
+                        html += `<span class="drawer-fw-quarantine-label">Cleared by confirmed device</span>`;
+                    } else if (effectiveHold.available && effectiveHold.clears_at) {
+                        html += `<span class="drawer-fw-quarantine-label">Cleared ${effectiveHold.clears_at.slice(0, 10)}</span>`;
                     }
                     if (f.incomplete) {
                         html += `<span class="drawer-fw-warn" title="Looks incomplete: much smaller than the other firmware for this model, likely a truncated download. Re-download or remove it.">&#9888; incomplete</span>`;

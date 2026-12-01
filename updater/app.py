@@ -4947,10 +4947,35 @@ async def list_firmware_files(session: dict = Depends(require_auth)):
         hold_days = 6
     registry = {r["filename"]: r for r in db.get_firmware_registry()}
 
+    # The scheduler owns the effective family hold. Keep the file's legacy date
+    # fields for supporting detail, but never use them as the badge state.
+    scheduler = get_scheduler()
+    effective_holds = {}
+    selected_files = {}
+    hold_state_available = False
+    if scheduler:
+        try:
+            settings = db.get_all_settings()
+            rollout = db.get_active_rollout()
+            if rollout and rollout.get("status") not in ("active", "paused"):
+                rollout = None
+            rollout_files = rollout or {}
+            selected_files = {
+                (rollout_files.get("firmware_file") or settings.get("selected_firmware_30x", "")): "tna-30x",
+                (rollout_files.get("firmware_file_303l") or settings.get("selected_firmware_303l", "")): "tna-303l",
+                (rollout_files.get("firmware_file_tns100") or settings.get("selected_firmware_tns100", "")): "tns-100",
+            }
+            _, effective_holds = scheduler._held_families(settings, rollout)
+            hold_state_available = True
+        except Exception:
+            logger.exception("Could not read effective Firmware Hold state")
+
     files = []
     for f in FIRMWARE_DIR.iterdir():
         if f.is_file() and f.suffix in {".bin", ".img", ".npk", ".tar", ".gz"}:
             info = db.get_firmware_hold_info(f.name, hold_days)
+            family = selected_files.get(f.name)
+            hold = effective_holds.get(family) if hold_state_available and family else None
             reg = registry.get(f.name)
             files.append({
                 "name": f.name,
@@ -4959,9 +4984,13 @@ async def list_firmware_files(session: dict = Depends(require_auth)):
                 "source": "auto" if f.name in auto_fetched else "manual",
                 "channel": channels.get(f.name, ""),
                 "added_at": reg["added_at"] if reg else None,
-                "hold_cleared": info["cleared"],
+                "hold_cleared": bool(hold is not None and not hold.get("held", True)),
                 "hold_clears_at": info.get("clears_at"),
                 "hold_remaining_hours": round(info.get("remaining_days", 0) * 24, 1),
+                "effective_hold": ({**hold, "available": True} if hold is not None else {
+                    "held": True, "available": False,
+                    "reason": "scheduler_unavailable" if not hold_state_available else "family_unselected",
+                }),
             })
 
     _annotate_firmware_health(files)  # tag each file incomplete/duplicate (#222)

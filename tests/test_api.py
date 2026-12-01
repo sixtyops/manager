@@ -607,6 +607,25 @@ class TestFirmwareAPI:
         assert resp.status_code == 200
         assert "files" in resp.json()
 
+    def test_missing_scheduler_keeps_expired_hold_unavailable_and_held(
+        self, authed_client, mock_db, tmp_path, monkeypatch
+    ):
+        name = "tna-30x-1.12.3-r55002-20200101-x.bin"
+        (tmp_path / name).write_bytes(b"firmware")
+        from updater import app as app_module
+
+        monkeypatch.setattr(app_module, "FIRMWARE_DIR", tmp_path)
+        monkeypatch.setattr(app_module, "get_scheduler", lambda: None)
+        response = authed_client.get("/api/firmware-files")
+
+        assert response.status_code == 200
+        file_data = next(item for item in response.json()["files"] if item["name"] == name)
+        assert file_data["hold_cleared"] is False
+        assert file_data["hold_clears_at"] is not None
+        assert file_data["effective_hold"] == {
+            "held": True, "available": False, "reason": "scheduler_unavailable"
+        }
+
     def test_unhashed_image_is_marked_unverified(self, authed_client, mock_db, tmp_path):
         from updater import database as db
 

@@ -314,6 +314,37 @@ def test_managed_fleet_uses_current_schema(mock_db):
     assert len(db.get_devices(enabled_only=False)) == 12
 
 
+@pytest.mark.asyncio
+async def test_firmware_file_hold_matches_scheduler_before_and_after_confirmation(
+    mock_db, monkeypatch, tmp_path
+):
+    fleet = make_fleet(aps_per_site=1, switches_per_site=0, ap_models=("TNA-301",))
+    name = _dated("tna-30x-1.12.3-r55002", 1)
+    (tmp_path / name).write_bytes(b"firmware")
+    settings = _settings(hold_days=6, firmware=name)
+    settings.update(schedule_scope="sites", schedule_scope_data=str(fleet["sites"][0]))
+    db.set_settings(settings)
+    scheduler, _ = _make_scheduler()
+    monkeypatch.setattr(app_module, "get_scheduler", lambda: scheduler)
+    monkeypatch.setattr(app_module, "FIRMWARE_DIR", tmp_path)
+
+    _, before = scheduler._held_families(settings, None)
+    before_payload = await app_module.list_firmware_files({})
+    before_file = next(item for item in before_payload["files"] if item["name"] == name)
+    assert before_file["effective_hold"]["held"] is before["tna-30x"]["held"] is True
+
+    device = fleet["aps"][0]
+    version = scheduler._target_versions(settings, None)["tna-30x"]
+    set_version(device, version)
+    set_health(device, datetime.now(timezone.utc).isoformat())
+    confirm(device, version)
+    _, after = scheduler._held_families(settings, None)
+    after_payload = await app_module.list_firmware_files({})
+    after_file = next(item for item in after_payload["files"] if item["name"] == name)
+    assert after_file["effective_hold"]["held"] is after["tna-30x"]["held"] is False
+    assert after_file["effective_hold"]["cleared_by_device"] is True
+
+
 @pytest.mark.parametrize("role", ["ap", "switch"])
 @pytest.mark.parametrize("case", [
     "valid", "wrong_version", "unconfirmed", "stale", "missing_seen",
