@@ -4868,11 +4868,11 @@
             for (const site of (topology?.sites || [])) {
                 for (const ap of walkSiteAPs(site)) {
                     const c = configCompliance[ap.ip];
-                    if (c && !c.compliant) nonCompliant++;
+                    if (c && c.compliant === false) nonCompliant++;
                     for (const cpe of (ap.cpes || [])) {
                         if (!cpe.ip) continue;
                         const cc = configCompliance[cpe.ip];
-                        if (cc && !cc.compliant) nonCompliant++;
+                        if (cc && cc.compliant === false) nonCompliant++;
                     }
                 }
                 for (const sw of (site.switches || [])) {
@@ -10721,10 +10721,10 @@
         function configStatusCell(ip) {
             if (!configLoaded && !configLoadFailed) return '<span class="spinner-inline" title="Loading…"></span>';
             const c = configCompliance[ip];
-            if (!c) return '<span class="config-compliance-unknown" title="Config not yet checked">&#8212;</span>';
+            if (!c) return '<span class="config-compliance-unknown" title="Config not yet checked">&#8212; Unknown</span>';
             if (c.compliant === null) {
                 const reason = c.stale ? 'Config evidence is stale' : `Config poll failed: ${c.poll_status || 'unknown'}`;
-                return `<span class="config-compliance-unknown" title="${escapeHtml(reason)}">&#8212;</span>`;
+                return `<span class="config-compliance-unknown" title="${escapeHtml(reason)}">&#8212; Unknown</span>`;
             }
             if (c.compliant) return '<span class="config-compliance-ok" title="Compliant">&#10003;</span>';
             return '<span class="config-compliance-warn" title="Non-compliant">&#9888;</span>';
