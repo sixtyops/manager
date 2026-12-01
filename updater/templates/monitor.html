@@ -10277,7 +10277,7 @@
                 // freshly-loaded version status.
                 if (topology) { renderTable(); updateTabBadges(); }
 
-                lastBehindCount = (data.devices || []).filter(d => d.status === 'behind' || d.update_action === 'downgrade').length;
+                lastBehindCount = (data.devices || []).filter(d => d.status === 'behind' || d.status === 'unknown' || d.update_action === 'downgrade').length;
                 lastFleetTotal = data.summary?.total || 0;
                 // Re-drive the scheduler UI so the "Up to date" badge override
                 // picks up the freshly-loaded counts even when the fleet
