@@ -3325,25 +3325,6 @@
                             </div>
                         </div>
 
-                        <div class="config-section" id="cfgSection-radius">
-                            <div class="config-section-header"><button class="toggle-sm not-saved" title="Save this section first" id="cfgToggle-radius" type="button" data-category="radius" onclick="toggleConfigEnabled(this);event.stopPropagation();"></button><span>RADIUS</span><span class="config-section-status" id="cfgStatus-radius"></span><button class="cfg-save-btn" data-min-role="operator" id="cfgSave-radius" onclick="saveConfigSection('radius');event.stopPropagation();">Save</button></div>
-                            <div class="config-section-body">
-                                <div style="margin-bottom:6px;">
-                                    <label for="cfgRadiusMethod">Auth Method</label>
-                                    <select id="cfgRadiusMethod" name="cfgRadiusMethod" style="width:100%;">
-                                        <option value="local">Local</option>
-                                        <option value="radius">RADIUS</option>
-                                    </select>
-                                </div>
-                                <div><label for="cfgRadiusServer">Auth Server</label><input type="text" id="cfgRadiusServer" name="cfgRadiusServer" placeholder="radius.example.com" style="width:100%;"></div>
-                                <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px;">
-                                    <div><label for="cfgRadiusPort">Port</label><input type="number" id="cfgRadiusPort" name="cfgRadiusPort" value="1812" style="width:100%;"></div>
-                                    <div><label for="cfgRadiusSecret">Secret</label><input type="password" id="cfgRadiusSecret" name="cfgRadiusSecret" placeholder="shared secret" autocomplete="off" data-1p-ignore style="width:100%;"></div>
-                                </div>
-                                <div style="margin-top:6px;font-size:var(--text-xs);color:var(--state-neutral-text);">
-                                </div>
-                            </div>
-                        </div>
                     </div>
 
                     <!-- Column 3: System -->
@@ -3954,8 +3935,8 @@
         let configSummary = {};     // {ip: {id, config_hash, model, fetched_at}}
         let configTemplates = [];
         let configPushingDevices = new Set();
-        const CONFIG_CATEGORIES = ['snmp', 'ntp', 'discovery', 'syslog', 'users', 'radius', 'watchdog', 'custom'];
-        const CONFIG_PREFILL_CATEGORIES = ['snmp', 'users', 'radius', 'ntp', 'syslog', 'watchdog'];
+        const CONFIG_CATEGORIES = ['snmp', 'ntp', 'discovery', 'syslog', 'users', 'watchdog', 'custom'];
+        const CONFIG_PREFILL_CATEGORIES = ['snmp', 'users', 'ntp', 'syslog', 'watchdog'];
         let activeConfigCategory = 'snmp';
         let configPrefillLoaded = new Set();
         let configSuggestedCategories = new Set();
@@ -10415,7 +10396,6 @@
 
         // Config Policy UI
         function configCategoryLabel(category) {
-            if (category === 'radius') return 'RADIUS';
             if (category === 'ntp') return 'NTP';
             if (category === 'custom') return 'Custom JSON';
             if (category === 'syslog') return 'Syslog';
@@ -10544,12 +10524,6 @@
                     if (formData.server1) document.getElementById('cfgNtpServer1').value = formData.server1;
                     if (formData.server2) document.getElementById('cfgNtpServer2').value = formData.server2;
                     break;
-                case 'radius':
-                    if (formData.method) document.getElementById('cfgRadiusMethod').value = formData.method;
-                    if (formData.server) document.getElementById('cfgRadiusServer').value = formData.server;
-                    if (formData.port) document.getElementById('cfgRadiusPort').value = formData.port;
-                    if (formData.secret) document.getElementById('cfgRadiusSecret').value = formData.secret;
-                    break;
                 case 'discovery':
                     if (formData.enabled !== undefined) document.getElementById('cfgDiscEnabled').checked = formData.enabled;
                     if (formData.lldp !== undefined) document.getElementById('cfgDiscLldp').checked = formData.lldp;
@@ -10623,13 +10597,6 @@
                         if (prefillData.servers) {
                             if (prefillData.servers[0]) document.getElementById('cfgNtpServer1').value = prefillData.servers[0];
                             if (prefillData.servers[1]) document.getElementById('cfgNtpServer2').value = prefillData.servers[1];
-                        }
-                        break;
-                    case 'radius':
-                        if (prefillData.method) document.getElementById('cfgRadiusMethod').value = prefillData.method;
-                        if (prefillData.radius) {
-                            if (prefillData.radius.auth_server1) document.getElementById('cfgRadiusServer').value = prefillData.radius.auth_server1;
-                            if (prefillData.radius.auth_port) document.getElementById('cfgRadiusPort').value = prefillData.radius.auth_port;
                         }
                         break;
                     case 'users': {
@@ -10738,12 +10705,6 @@
                     server1: document.getElementById('cfgNtpServer1').value,
                     server2: document.getElementById('cfgNtpServer2').value,
                 };
-                case 'radius': return {
-                    method: document.getElementById('cfgRadiusMethod').value,
-                    server: document.getElementById('cfgRadiusServer').value,
-                    port: document.getElementById('cfgRadiusPort').value,
-                    secret: document.getElementById('cfgRadiusSecret').value,
-                };
                 case 'discovery': return {
                     enabled: document.getElementById('cfgDiscEnabled').checked,
                     lldp: document.getElementById('cfgDiscLldp').checked,
@@ -10818,14 +10779,6 @@
                     mndp: formData.mndp,
                     cdp: formData.cdp,
                     lldp_server: formData.lldp_server,
-                }}};
-                case 'radius': return {system: {auth: {
-                    method: formData.method,
-                    radius: {
-                        auth_server1: formData.server,
-                        auth_port: parseInt(formData.port) || 1812,
-                        auth_secret: formData.secret,
-                    }
                 }}};
                 case 'syslog': return {services: {remote_syslog: {
                     enabled: formData.enabled,
@@ -10959,7 +10912,6 @@
             switch (category) {
                 case 'snmp': return formData.v2_ro_community || formData.v2_rw_community || formData.v3_ro_user || formData.v3_rw_user;
                 case 'ntp': return formData.server1 || formData.server2;
-                case 'radius': return formData.server || formData.secret;
                 case 'discovery': return formData.lldp || formData.mndp || formData.cdp || formData.lldp_server;
                 case 'users': return formData.users && formData.users.length > 0;
                 case 'syslog': return formData.server;
@@ -11019,7 +10971,7 @@
         }
 
         async function saveAllConfigSections() {
-            const categories = ['snmp', 'users', 'radius', 'ntp', 'discovery', 'syslog', 'watchdog', 'custom'];
+            const categories = ['snmp', 'users', 'ntp', 'discovery', 'syslog', 'watchdog', 'custom'];
             const errors = [];
 
             for (const cat of categories) {

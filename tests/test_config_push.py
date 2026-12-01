@@ -178,6 +178,26 @@ class TestPushApplyDeviceTypeFilter:
         status = operator_client.get(f"/api/config-push/jobs/{job_id}").json()
         assert "skipped" in status
 
+    def test_legacy_radius_template_is_rejected_before_job_creation(
+        self, operator_client, push_db, monkeypatch
+    ):
+        from updater import app as app_module
+
+        monkeypatch.setattr(app_module, "_config_push_jobs", {})
+        tid = _create_template(
+            push_db,
+            "Legacy RADIUS",
+            {"system": {"auth": {"radius": {"secret": "stored"}}}},
+            category="radius",
+        )
+        response = operator_client.post(
+            "/api/config-push",
+            json={"template_ids": [tid], "targets": [{"type": "ap", "ip": "10.0.0.1"}]},
+        )
+        assert response.status_code == 400
+        assert "Legacy RADIUS" in response.json()["detail"]
+        assert app_module._config_push_jobs == {}
+
 
 class TestRunConfigPushFilters:
     """Direct invocation of the background push function so we can verify

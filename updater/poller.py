@@ -1648,6 +1648,15 @@ class NetworkPoller:
         for ip, templates in effective.items():
             if not templates:
                 continue
+            radius_templates = [t for t in templates if t.get("category") == "radius"]
+            for template in radius_templates:
+                logger.warning(
+                    "Config enforce: skipped radius template '%s' for %s",
+                    template.get("name"), ip,
+                )
+            templates = [t for t in templates if t.get("category") != "radius"]
+            if not templates:
+                continue
             config_row = db.get_latest_device_config(ip)
             if not config_row:
                 continue  # No config snapshot yet — skip
@@ -2005,6 +2014,15 @@ class NetworkPoller:
             Used by the auto-rollback path to find the snapshot to revert to.
         """
         pre_snapshot_id: Optional[int] = None
+        radius_templates = [t for t in templates if t.get("category") == "radius"]
+        for template in radius_templates:
+            logger.warning(
+                "Config enforce: skipped radius template '%s' for %s",
+                template.get("name"), ip,
+            )
+        templates = [t for t in templates if t.get("category") != "radius"]
+        if radius_templates and not templates:
+            return (True, None, None, None)
         async with sem:
             if not config_write_guard.automatic_config_writes_allowed():
                 return (False, "policy", config_write_guard.CONFIG_WRITES_PAUSED_REASON, None)
