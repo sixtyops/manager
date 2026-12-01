@@ -7124,7 +7124,10 @@
                 'tns-100': settings.selected_firmware_tns100,
             };
             const targetFamilies = [...new Set(
-                ips.map(ip => fleetStatusMap.get(ip)?.target_version)
+                ips.map(ip => {
+                    const info = fleetStatusMap.get(ip);
+                    return info?.firmware_type || info?.model || info?.target_version;
+                })
                     .filter(Boolean).map(fwDetectType).filter(family => family in selectedFirmwareByFamily)
             )];
             const missingFirmware = targetFamilies.length
@@ -10255,6 +10258,8 @@
                 for (const d of (data.devices || [])) {
                     fleetStatusMap.set(d.ip, {
                         target_version: d.target_version,
+                        firmware_type: d.firmware_type,
+                        model: d.model,
                         status: d.status,
                         update_state: d.update_state,
                         update_action: d.update_action,
