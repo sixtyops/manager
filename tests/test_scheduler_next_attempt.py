@@ -1,6 +1,7 @@
 """Tests for per-device next-attempt computation and the schedule helper."""
 
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -19,6 +20,22 @@ END_HOUR = 4
 
 
 class TestUpcomingWindowStarts:
+    def test_keeps_overnight_window_that_ends_at_midnight(self):
+        zone = ZoneInfo("America/Los_Angeles")
+        now = datetime(2026, 5, 19, 23, 30, tzinfo=zone)  # Tuesday
+
+        windows = upcoming_window_starts(now, ["tue"], 22, 0, count=1)
+
+        assert windows == [now]
+
+    def test_midnight_end_uses_following_date_in_schedule_timezone(self):
+        zone = ZoneInfo("America/Los_Angeles")
+        now = datetime(2026, 5, 20, 0, 0, tzinfo=zone)  # Wednesday
+
+        windows = upcoming_window_starts(now, ["tue"], 22, 0, count=1)
+
+        assert windows == [datetime(2026, 5, 26, 22, 0, tzinfo=zone)]
+
     def test_returns_today_when_inside_active_day_before_end(self):
         # Tuesday at 02:30 — today's 03:00 window has not yet ended.
         now = datetime(2026, 5, 19, 2, 30)  # Tuesday

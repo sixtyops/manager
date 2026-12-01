@@ -136,9 +136,9 @@ def upcoming_window_starts(
     A window "starts" at `start_hour` on any day whose weekday is in
     `schedule_days`. Today's window counts if it has not yet ended (i.e.
     `now.hour < end_hour`); the start it returns is then clamped to `now`
-    when we're already inside the window. Overnight windows
-    (start_hour > end_hour) are not modelled here — the scheduler treats
-    them by day-of-start, so we match.
+    when we're already inside the window. Overnight windows use the day of
+    their start. An end hour of zero is midnight on the following day when
+    the window starts later in the day.
 
     `earliest_after` lets callers push the answer past a hold/freeze clear
     date (e.g. the new-firmware Firmware Hold).
@@ -158,8 +158,9 @@ def upcoming_window_starts(
             datetime.min.time().replace(hour=start_hour),
             tzinfo=floor.tzinfo,
         )
+        window_end_date = candidate_date + timedelta(days=1) if start_hour > end_hour else candidate_date
         window_end = datetime.combine(
-            candidate_date,
+            window_end_date,
             datetime.min.time().replace(hour=end_hour),
             tzinfo=floor.tzinfo,
         )
