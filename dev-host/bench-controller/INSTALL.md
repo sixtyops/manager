@@ -84,6 +84,12 @@ install -o root -g root -m 0750 controller.py /usr/local/sbin/sixtyops-bench-con
 Expect: Root can execute the controller.
 
 ```bash
+install -o root -g root -m 0755 submit.py /usr/local/bin/sixtyops-bench-submit
+```
+
+Expect: The runner can execute the request publisher.
+
+```bash
 install -o root -g root -m 0644 sixtyops-bench.path sixtyops-bench.service sixtyops-bench-recover.service 'var-spool-sixtyops\x2dbench.mount' /etc/systemd/system/
 ```
 
@@ -182,7 +188,8 @@ Docker namespace checks pass.
 systemctl enable --now sixtyops-bench-recover.service
 ```
 
-Expect: Recovery exits successfully and runs before the watcher at boot.
+Expect: Recovery exits successfully. At boot, the request service waits for
+recovery to finish.
 
 ```bash
 systemctl enable --now sixtyops-bench.path
@@ -193,8 +200,16 @@ Expect: The path unit begins watching `/var/spool/sixtyops-bench/request.json`.
 ## Submit a request
 
 Write the complete JSON to a new temporary file in the spool and close it.
-Publish it as `request.json` with an atomic rename on the same filesystem.
-Submit one request at a time and leave any pending request in place.
+Set `request_tmp` to the full path of that file and run this command as the
+runner.
+
+```bash
+/usr/local/bin/sixtyops-bench-submit "$request_tmp"
+```
+
+Expect: Exit status 0. The publisher renames the staging file to `request.json`
+in one operation. If a request is pending, the publisher reports a busy slot
+and exits with status 1. Retry with the same staging file after the slot clears.
 Do not edit a published file.
 
 The JSON contains exactly `digest`, `sha`, and `tag`. Use `sha256:` followed

@@ -3,7 +3,9 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +14,9 @@ BENCH = Path(__file__).parents[1] / "dev-host/bench-controller"
 SPEC = importlib.util.spec_from_file_location("bench_controller", BENCH / "controller.py")
 controller = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(controller)
+SUBMIT_SPEC = importlib.util.spec_from_file_location("bench_submit", BENCH / "submit.py")
+submit = importlib.util.module_from_spec(SUBMIT_SPEC)
+SUBMIT_SPEC.loader.exec_module(submit)
 
 REQUEST = {"digest": "sha256:" + "a" * 64, "sha": "b" * 40, "tag": "v1.4.1-dev10"}
 ORIGINAL = "1" * 64
@@ -73,6 +78,12 @@ elif key == "stop":
     assert saved.is_file()
     containers[args[-1]]["State"]["Running"] = False
     status = service.get("stop_status", 0)
+elif key == "wait":
+    status = service.get("wait_status", 0)
+    assert saved.is_file()
+    if not status:
+        containers[args[-1]]["State"]["Running"] = False
+        print(137)
 elif key == "rename":
     assert saved.is_file()
     containers[args[1]]["Name"] = "/" + args[2]
@@ -231,6 +242,38 @@ def test_claim_preserves_concurrent_submission(host, monkeypatch):
     assert host.request.read_text() == "next submission"
 
 
+def test_concurrent_publish_reports_busy_and_preserves_winner(host, monkeypatch, capsys):
+    monkeypatch.setattr(submit, "SPOOL", host.request.parent)
+    if sys.platform == "darwin":
+        libc = submit.ctypes.CDLL(None, use_errno=True)
+
+        def renameat2(old_fd, old, new_fd, new, flags):
+            assert (old_fd, new_fd, flags) == (-100, -100, 1)
+            return libc.renamex_np(old, new, 0x00000004)
+
+        monkeypatch.setattr(submit.ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(renameat2=renameat2))
+    sources = [host.request.with_suffix(f".staged-{index}") for index in range(2)]
+    for source in sources:
+        source.write_text(source.name)
+    ready = Barrier(2)
+
+    def publish(source):
+        ready.wait(timeout=5)
+        return submit.publish(source)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(publish, sources))
+    assert sorted(results) == [False, True]
+    winner, loser = sorted(sources, key=Path.exists)
+    assert host.request.read_text() == winner.name
+    assert host.request.stat().st_nlink == 1
+    assert loser.read_text() == loser.name
+    monkeypatch.setattr(sys, "argv", ["sixtyops-bench-submit", str(loser)])
+    assert submit.main() == 1
+    assert "bench request slot is busy" in capsys.readouterr().err
+    assert host.request.read_text() == winner.name
+
+
 def test_busy_request_is_retired_and_lock_inode_is_kept(host, monkeypatch, capsys):
     host.state.write_text("{}")
     host.request.write_text(json.dumps(REQUEST))
@@ -264,7 +307,8 @@ def test_candidate_from_tagged_image_restores_original(host, monkeypatch):
 
     monkeypatch.setattr(controller, "record_state", capture_durable_state)
     controller.run_candidate(REQUEST)
-    assert len(states) == 1
+    assert [state["stop_pending"] for state in states] == [True, False]
+    controller.restore()
     assert (states[0]["container_id"], states[0]["image_id"]) == (ORIGINAL, IMAGE_ID)
     assert states[0]["image"] == BASELINE["Config"]["Image"]
     assert states[0]["config"] == BASELINE["Config"]
@@ -332,6 +376,8 @@ def test_post_record_failure_restores_service(host, failed):
     setup_docker(host, **{f"{failed}_status": 1})
     with pytest.raises(controller.BenchError, match=failed):
         controller.run_candidate(REQUEST)
+    assert host.state.exists()
+    controller.restore()
     assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
     assert not host.state.exists()
 
@@ -348,8 +394,84 @@ def test_stop_timeout_after_docker_stopped_original_restores_service(host, monke
     monkeypatch.setattr(controller.subprocess, "run", time_out_after_stop)
     with pytest.raises(controller.BenchError, match="Docker stop failed"):
         controller.run_candidate(REQUEST)
+    controller.restore()
     assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
     assert not host.state.exists()
+
+
+def test_recovery_waits_for_stop_that_outlives_client(host, monkeypatch):
+    run = subprocess.run
+
+    def timeout_before_stop_finishes(args, **kwargs):
+        if args[0] == controller.DOCKER and args[1] == "stop":
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(controller.subprocess, "run", timeout_before_stop_finishes)
+    with pytest.raises(controller.BenchError, match="Docker stop failed"):
+        controller.run_candidate(REQUEST)
+    assert json.loads(host.db.read_text())["containers"][ORIGINAL]["State"]["Running"]
+
+    setup_docker(host, wait_status=1)
+    with pytest.raises(controller.BenchError, match="Docker wait failed"):
+        controller.restore()
+    assert json.loads(host.state.read_text())["stop_pending"]
+    assert not any(call[0] in ("exec", "start") for call in commands(host))
+
+    setup_docker(host, wait_status=0)
+    controller.restore()
+    calls = commands(host)
+    assert calls.index(["wait", ORIGINAL]) < calls.index(["start", ORIGINAL])
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()
+
+
+def test_hook_surviving_term_leaves_restore_to_post_stop(host, monkeypatch):
+    run = subprocess.run
+    with subprocess.Popen([sys.executable, "-c", """
+import signal
+signal.signal(signal.SIGTERM, lambda *args: print('term', flush=True))
+print('ready', flush=True)
+while True:
+    signal.pause()
+"""], stdout=subprocess.PIPE, text=True) as hook:
+        try:
+            assert hook.stdout.readline() == "ready\n"
+
+            def timeout_with_hook_still_active(args, **kwargs):
+                if args[0] == controller.TIMEOUT:
+                    hook.terminate()
+                    assert hook.stdout.readline() == "term\n"
+                    raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+                return run(args, **kwargs)
+
+            monkeypatch.setattr(controller.subprocess, "run", timeout_with_hook_still_active)
+            with pytest.raises(controller.BenchError, match="trusted bench hook failed"):
+                controller.run_candidate(REQUEST)
+            assert hook.poll() is None and host.state.exists()
+            assert not any(call[0] in ("rm", "start") for call in commands(host))
+        finally:
+            hook.kill()
+            hook.wait(timeout=5)
+
+    controller.restore()
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()
+
+
+def test_container_exec_discards_both_output_streams(host, monkeypatch):
+    run = subprocess.run
+    execs = []
+
+    def check_exec_output(args, **kwargs):
+        if args[:2] == [controller.DOCKER, "exec"]:
+            assert kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+            execs.append(args[2])
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(controller.subprocess, "run", check_exec_output)
+    controller.run_candidate(REQUEST)
+    assert execs == [CANDIDATE, CANDIDATE]
 
 
 def test_recovery_removes_only_owned_objects_and_retries_failed_cleanup(host, monkeypatch):
@@ -429,13 +551,24 @@ def test_full_run_budget_bounds_each_command(monkeypatch):
 def test_service_exit_and_boot_recovery_get_separate_budgets():
     service = (BENCH / "sixtyops-bench.service").read_text()
     boot = (BENCH / "sixtyops-bench-recover.service").read_text()
-    watcher = (BENCH / "sixtyops-bench.path").read_text()
     assert "ExecStopPost=/usr/local/sbin/sixtyops-bench-controller --recover" in service
     assert "KillMode=control-group" in service
     assert "TimeoutStartSec=35min" in service and controller.RUN_LIMIT + controller.RECOVERY_LIMIT < 35 * 60
     assert "TimeoutStopSec=5min" in service and "TimeoutStartSec=5min" in boot
     assert controller.RECOVERY_LIMIT < 5 * 60
-    assert "After=sixtyops-bench-recover.service" in watcher
+
+
+def test_request_service_waits_for_recovery_without_ordering_the_watcher():
+    service = (BENCH / "sixtyops-bench.service").read_text()
+    boot = (BENCH / "sixtyops-bench-recover.service").read_text()
+    watcher = (BENCH / "sixtyops-bench.path").read_text()
+    assert "sixtyops-bench-recover.service" not in watcher
+    assert "sixtyops-bench.path" not in boot
+    after = next(line.removeprefix("After=").split() for line in service.splitlines() if line.startswith("After="))
+    assert {"docker.service", "sixtyops-bench-recover.service"} <= set(after)
+    assert "Wants=sixtyops-bench-recover.service" in service
+    assert "After=docker.service" in boot
+    assert "Requires=docker.service" in service and "Requires=docker.service" in boot
 
 
 def test_hook_check_rejects_writable_hook_or_parent(monkeypatch, tmp_path):

@@ -53,18 +53,21 @@ class Budget:
             raise BenchError("bench time budget expired")
         return seconds
 
-    def command(self, args, operation, timeout=60, **kwargs):
+    def command(self, args, operation, timeout=60, *, discard_output=False, **kwargs):
+        output = subprocess.DEVNULL if discard_output else subprocess.PIPE
         try:
-            return subprocess.run(
-                args, check=True, text=True, capture_output=True,
+            result = subprocess.run(
+                args, check=True, text=True, stdout=output, stderr=output,
                 timeout=min(timeout, self.remaining()), **kwargs,
-            ).stdout.strip()
+            )
+            return None if discard_output else result.stdout.strip()
         except (subprocess.SubprocessError, OSError) as exc:
             raise BenchError(f"{operation} failed") from exc
 
     def docker(self, *args, timeout=60, **kwargs):
         operation = " ".join(args[:2]) if args[0] in ("container", "volume", "image") else args[0]
-        return self.command([DOCKER, *args], f"Docker {operation}", timeout, **kwargs)
+        return self.command([DOCKER, *args], f"Docker {operation}", timeout,
+                            discard_output=args[0] == "exec", **kwargs)
 
 
 def validate_request(data):
@@ -212,10 +215,20 @@ def restore():
     elif current_id != original_id:
         raise BenchError("dev container name does not match saved identity")
 
+    if state.get("stop_pending"):
+        if original["State"]["Running"]:
+            budget.docker("wait", original_id, timeout=35)
+            original = inspect(budget, original_id)
+            if original["State"]["Running"]:
+                raise BenchError("original container stop is still pending")
+        state["stop_pending"] = False
+        record_state(state)
     if not original["State"]["Running"]:
         budget.docker("start", original_id, timeout=30)
     wait_health(budget, original_id)
     original = inspect(budget, original_id)
+    if not original["State"]["Running"]:
+        raise BenchError("restored container stopped during recovery")
     if (original["Id"], original["Image"], original["Name"]) != (original_id, state["image_id"], f"/{CONTAINER}"):
         raise BenchError("restored container identity does not match saved state")
 
@@ -256,51 +269,46 @@ def run_candidate(request):
     volumes = [f"bench-{run_id}-{i}" for i in range(len(DATA_MOUNTS))]
     state = {"container_id": current["Id"], "image_id": current["Image"], "image": current_ref,
              "config": current["Config"], "host_config": current["HostConfig"],
-             "candidate_image_id": candidate_image, "run_id": run_id, "volumes": volumes}
+             "candidate_image_id": candidate_image, "run_id": run_id, "volumes": volumes,
+             "stop_pending": True}
     record_state(state)
+    budget.docker("stop", "--time", "20", current["Id"], timeout=35)
+    state["stop_pending"] = False
+    record_state(state)
+    budget.docker("rename", current["Id"], ROLLBACK_CONTAINER, timeout=15)
+    args = ["run", "-d", "--name", CONTAINER, "--network", "none", "--cgroupns", "private",
+            "--pull", "never", "--label", f"{RUN_LABEL}={run_id}", "--read-only",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=2",
+            "--pids-limit", "256", "--memory", "2g", "--cpus", "2",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=16m", "--user", "1500:1500",
+            "--entrypoint", "python"]
+    for volume, (path, size) in zip(volumes, DATA_MOUNTS):
+        budget.docker("volume", "create", "--label", f"{RUN_LABEL}={run_id}", "--driver", "local",
+                      "--opt", "type=tmpfs", "--opt", "device=tmpfs",
+                      "--opt", f"o=size={size},mode=1777,nosuid,nodev,noexec", volume)
+        labels = json.loads(budget.docker("volume", "inspect", "--format", "{{json .Labels}}", volume))
+        if not labels or labels.get(RUN_LABEL) != run_id:
+            raise BenchError("disposable volume name is occupied by a different run")
+        args += ["--mount", f"type=volume,src={volume},dst={path},volume-nocopy"]
+    args += ["--env", "ADMIN_USERNAME=bench", "--env", "ADMIN_PASSWORD", image, "-m", "updater.app"]
+    candidate_id = budget.docker(*args, timeout=120, env={**os.environ, "ADMIN_PASSWORD": "bench-only"})
+    budget.docker(
+        "exec", candidate_id, "python", "-c",
+        "from pathlib import Path; from tempfile import TemporaryFile; "
+        "mapping = Path('/proc/self/uid_map').read_text().split(); "
+        "assert mapping[0] == '0' and int(mapping[1]) > 0; "
+        "[TemporaryFile(dir=path).close() for path in ('/app/data', '/app/firmware', '/app/backups')]",
+    )
+    wait_health(budget, candidate_id)
     try:
-        budget.docker("stop", "--time", "20", current["Id"], timeout=35)
-        budget.docker("rename", current["Id"], ROLLBACK_CONTAINER, timeout=15)
-        args = ["run", "-d", "--name", CONTAINER, "--network", "none", "--cgroupns", "private",
-                "--pull", "never", "--label", f"{RUN_LABEL}={run_id}", "--read-only",
-                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-                "--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=2",
-                "--pids-limit", "256", "--memory", "2g", "--cpus", "2",
-                "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=16m", "--user", "1500:1500",
-                "--entrypoint", "python"]
-        for volume, (path, size) in zip(volumes, DATA_MOUNTS):
-            budget.docker("volume", "create", "--label", f"{RUN_LABEL}={run_id}", "--driver", "local",
-                          "--opt", "type=tmpfs", "--opt", "device=tmpfs",
-                          "--opt", f"o=size={size},mode=1777,nosuid,nodev,noexec", volume)
-            labels = json.loads(budget.docker("volume", "inspect", "--format", "{{json .Labels}}", volume))
-            if not labels or labels.get(RUN_LABEL) != run_id:
-                raise BenchError("disposable volume name is occupied by a different run")
-            args += ["--mount", f"type=volume,src={volume},dst={path},volume-nocopy"]
-        args += ["--env", "ADMIN_USERNAME=bench", "--env", "ADMIN_PASSWORD", image, "-m", "updater.app"]
-        candidate_id = budget.docker(*args, timeout=120, env={**os.environ, "ADMIN_PASSWORD": "bench-only"})
-        budget.docker(
-            "exec", candidate_id, "python", "-c",
-            "from pathlib import Path; from tempfile import TemporaryFile; "
-            "mapping = Path('/proc/self/uid_map').read_text().split(); "
-            "assert mapping[0] == '0' and int(mapping[1]) > 0; "
-            "[TemporaryFile(dir=path).close() for path in ('/app/data', '/app/firmware', '/app/backups')]",
-        )
-        wait_health(budget, candidate_id)
-        try:
-            seconds = max(1, int(budget.remaining()))
-            subprocess.run([TIMEOUT, "--signal=TERM", "--kill-after=5", str(seconds), str(HOOK)],
-                           check=True, timeout=budget.remaining())
-        except (subprocess.SubprocessError, OSError) as exc:
-            raise BenchError("trusted bench hook failed") from exc
-    except Exception as exc:
-        try:
-            restore()
-        except Exception:
-            print_failure(exc)
-            raise
-        raise
-    else:
-        restore()
+        seconds = int(budget.remaining()) - 5
+        if seconds < 1:
+            raise BenchError("bench time budget expired")
+        subprocess.run([TIMEOUT, "--signal=TERM", "--kill-after=5", str(seconds), str(HOOK)],
+                       check=True, timeout=budget.remaining())
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise BenchError("trusted bench hook failed") from exc
 
 
 def reject_duplicate_keys(pairs):

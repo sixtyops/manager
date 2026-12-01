@@ -1,7 +1,6 @@
 [Unit]
 Description=Restore Manager after an interrupted bench
 After=docker.service
-Before=sixtyops-bench.path
 Requires=docker.service
 
 [Service]

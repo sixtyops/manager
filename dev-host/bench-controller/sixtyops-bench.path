@@ -1,7 +1,6 @@
 [Unit]
 Description=Watch for one Manager bench request
-After=sixtyops-bench-recover.service systemd-tmpfiles-setup.service
-Wants=sixtyops-bench-recover.service
+After=systemd-tmpfiles-setup.service
 RequiresMountsFor=/var/spool/sixtyops-bench
 
 [Path]
