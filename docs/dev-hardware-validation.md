@@ -258,13 +258,13 @@ back the same config.
 
 ## Workflow Contracts
 
-- `.github/workflows/dev-hardware.yml` runs the merge-gating `dev_blocking`
-  lane on `pull_request`, `workflow_dispatch`, and `schedule`. It does not run
-  `dev_nonblocking` tests.
+- `.github/workflows/dev-hardware.yml` runs the `dev_blocking` lane on
+  `workflow_dispatch` and `schedule` only. Pull request events do not start
+  it. A manual run checks out the ref you select, so dispatch it only on
+  `main` or a reviewed branch. It does not run `dev_nonblocking` tests.
 - `.github/workflows/dev-sso.yml` runs the separate `dev_sso` lane on `workflow_dispatch` and `schedule`.
 - The Actions workflows accept repository variables or secrets for the non-sensitive host and device inputs, and secrets for passwords.
-- On `pull_request`, `Dev Hardware Validation` soft-skips with a warning if the live-dev inputs are not configured yet.
-- On `workflow_dispatch` and `schedule`, missing live-dev inputs are still treated as hard failures.
+- If the live-dev inputs are not configured, the workflow skips the live lane with a warning and a job summary.
 
 ## UI checks
 
