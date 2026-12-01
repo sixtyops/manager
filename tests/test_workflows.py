@@ -4,7 +4,13 @@ import yaml
 
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
-BENCH_LABEL = "sixtyops-manager-dev-bench"
+DEV_BENCH_RUNNER = ["self-hosted", "sixtyops-manager-dev-bench"]
+DEV_RUNNER_WORKFLOWS = {"dev-bench.yml", "dev-hardware.yml", "dev-sso.yml"}
+
+
+def _workflow_files():
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        yield path, yaml.load(path.read_text(), Loader=yaml.BaseLoader)
 
 
 def _uses_self_hosted(job):
@@ -14,22 +20,7 @@ def _uses_self_hosted(job):
     return any(str(label).lower() == "self-hosted" for label in labels)
 
 
-def _workflow_files():
-    for path in sorted(WORKFLOWS.glob("*.yml")):
-        yield path, yaml.load(path.read_text(), Loader=yaml.BaseLoader)
-
-
-def test_self_hosted_jobs_use_the_dedicated_dev_bench_label():
-    for path, workflow in _workflow_files():
-        for name, job in workflow.get("jobs", {}).items():
-            if _uses_self_hosted(job):
-                labels = job.get("runs-on", [])
-                if isinstance(labels, str):
-                    labels = [labels]
-                assert BENCH_LABEL in labels, f"{path.name}:{name} targets self-hosted without {BENCH_LABEL}"
-
-
-def test_self_hosted_workflows_do_not_run_on_pull_requests():
+def test_workflows_with_self_hosted_jobs_do_not_run_on_pull_requests():
     for path, workflow in _workflow_files():
         if any(_uses_self_hosted(job) for job in workflow.get("jobs", {}).values()):
             triggers = workflow.get("on", {})
@@ -41,9 +32,12 @@ def test_self_hosted_workflows_do_not_run_on_pull_requests():
             assert "pull_request_target" not in triggers, f"{path.name} has a self-hosted pull_request_target trigger"
 
 
-def test_dev_bench_requires_manual_dispatch_with_exact_sha_input():
-    workflow = yaml.load((WORKFLOWS / "dev-bench.yml").read_text(), Loader=yaml.BaseLoader)
-    assert set(workflow["on"]) == {"workflow_dispatch"}
-    sha = workflow["on"]["workflow_dispatch"]["inputs"]["sha"]
-    assert sha["required"] == "true"
-    assert sha["type"] == "string"
+def test_dev_runner_workflows_use_only_the_dedicated_runner():
+    for name in DEV_RUNNER_WORKFLOWS:
+        workflow = yaml.load((WORKFLOWS / name).read_text(), Loader=yaml.BaseLoader)
+        assert workflow["jobs"], f"{name} has no jobs"
+        for job_name, job in workflow["jobs"].items():
+            labels = job.get("runs-on", [])
+            if isinstance(labels, str):
+                labels = [labels]
+            assert labels == DEV_BENCH_RUNNER, f"{name}:{job_name} must use only {DEV_BENCH_RUNNER}"

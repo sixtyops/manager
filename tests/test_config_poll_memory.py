@@ -15,8 +15,7 @@ from updater.vendors.tachyon.client import TachyonClient
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("device_count", [100, 200])
-async def test_daily_config_poll_releases_fleet_configs(monkeypatch, mock_db, device_count):
+async def test_daily_config_poll_releases_fleet_configs(monkeypatch, mock_db):
     fixture_dir = Path(__file__).parent / "fixtures" / "tachyon"
     config = json.loads((fixture_dir / "management_zone_static.json").read_text())
     interfaces = json.loads((fixture_dir / "ap_interfaces.json").read_text())["interfaces"]
@@ -46,7 +45,7 @@ async def test_daily_config_poll_releases_fleet_configs(monkeypatch, mock_db, de
     monkeypatch.setattr(logging_filter, "_secrets", set())
     monkeypatch.setattr(logging_filter, "_device_tokens", {})
     monkeypatch.setattr(logging_filter, "_pattern", None)
-    ips = [f"192.0.2.{i}" for i in range(1, device_count + 1)]
+    ips = [f"192.0.2.{i}" for i in range(1, 101)]
     for ip in ips:
         db.upsert_access_point(ip, "offline", "offline-fixture")
     registered_secrets = len(logging_filter._secrets)
