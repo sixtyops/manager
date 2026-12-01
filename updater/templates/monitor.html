@@ -3127,6 +3127,7 @@
                 <div class="drawer-settings-grid">
                     <div class="drawer-col">
                         <div class="drawer-section-title">Schedule</div>
+                        <div class="u-text-xs-muted" id="scheduleTimezone" role="status">Schedule time zone loading</div>
                         <label>Days</label>
                         <div class="drawer-days" id="drawerDays">
                             <button class="drawer-day-btn" data-day="mon" onclick="toggleDrawerDay(this)" data-min-role-disable="operator">Mon</button>
@@ -10366,6 +10367,10 @@
                 const response = await fetch('/api/time');
                 const time = await response.json();
                 clockTimezone = time.timezone;
+                const scheduleTimezone = document.getElementById('scheduleTimezone');
+                if (scheduleTimezone && time.timezone) {
+                    scheduleTimezone.textContent = `Schedule time zone: ${time.timezone}`;
+                }
             } catch (e) {}
         }
         function tickClock() {
