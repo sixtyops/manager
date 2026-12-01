@@ -4984,7 +4984,7 @@ async def list_firmware_files(session: dict = Depends(require_auth)):
                 "source": "auto" if f.name in auto_fetched else "manual",
                 "channel": channels.get(f.name, ""),
                 "added_at": reg["added_at"] if reg else None,
-                "hold_cleared": info["cleared"],
+                "hold_cleared": bool(hold is not None and not hold.get("held", True)),
                 "hold_clears_at": info.get("clears_at"),
                 "hold_remaining_hours": round(info.get("remaining_days", 0) * 24, 1),
                 "effective_hold": ({**hold, "available": True} if hold is not None else {

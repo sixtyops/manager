@@ -620,7 +620,8 @@ class TestFirmwareAPI:
 
         assert response.status_code == 200
         file_data = next(item for item in response.json()["files"] if item["name"] == name)
-        assert file_data["hold_cleared"] is True
+        assert file_data["hold_cleared"] is False
+        assert file_data["hold_clears_at"] is not None
         assert file_data["effective_hold"] == {
             "held": True, "available": False, "reason": "scheduler_unavailable"
         }
