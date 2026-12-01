@@ -1492,6 +1492,15 @@
         .update-action:hover { background: var(--warning-bg); }
         .update-action.scheduled { color: var(--info-text); }
         .update-action.scheduled:hover { background: var(--info-bg); }
+        .next-window-estimate {
+            display: inline-block;
+            color: var(--text-muted);
+            font-size: var(--text-xs);
+            line-height: 1.3;
+            vertical-align: middle;
+            max-width: 220px;
+            white-space: normal;
+        }
 
         /* Connection status */
         .connection-status {
@@ -4922,16 +4931,31 @@
             return `${day} at ${time}`;
         }
 
-        function nextAttemptTooltip(ip) {
+        function nextAttemptPresentation(ip) {
             const info = fleetStatusMap.get(ip);
-            if (!info) return '';
-            if (info.next_attempt_iso) {
-                const when = formatWhen(info.next_attempt_iso);
-                return when ? `Next attempt ${when}` : '';
+            if (!info) return { estimate: '', state: 'Admission status unavailable' };
+            if (!info.next_attempt_iso) {
+                const reason = info.next_attempt_reason;
+                return {
+                    estimate: '',
+                    state: reason
+                        ? `Next window: unavailable (${reason})`
+                        : 'Next window: unavailable',
+                };
             }
-            if (info.next_attempt_reason === 'Updated') return '';
-            if (info.next_attempt_reason) return info.next_attempt_reason;
-            return '';
+            const when = formatWhen(info.next_attempt_iso);
+            if (!when) return { estimate: '', state: 'Admission status unavailable' };
+            return {
+                estimate: `Next window estimate: ${when}`,
+                state: info.next_attempt_reason
+                    ? `Blocked: ${info.next_attempt_reason}`
+                    : 'Admission status unavailable',
+            };
+        }
+
+        function nextAttemptTooltip(ip) {
+            const detail = nextAttemptPresentation(ip);
+            return [detail.estimate, detail.state].filter(Boolean).join(' · ');
         }
 
         function compareVersions(a, b) {
@@ -5662,7 +5686,11 @@
                 }
                 if (currentUserRole === 'viewer') {
                     const label = autoUpdateEnabled ? 'Auto-update scheduled' : 'Update available';
-                    return `<span class="status-icon-cell" title="${label}" style="color:var(--text-muted);">&#8593;</span>`;
+                    const detail = autoUpdateEnabled ? nextAttemptPresentation(ip) : { estimate: '', state: '' };
+                    const text = [detail.estimate, detail.state].filter(Boolean).join(' · ');
+                    const title = text ? `${label} · ${text}` : label;
+                    const visible = text ? `<span class="next-window-estimate">${escapeHtml(text)}</span>` : '';
+                    return `<span class="status-icon-cell" title="${escapeHtml(title)}" style="color:var(--text-muted);">&#8593;</span>${visible}`;
                 }
                 let title;
                 if (autoUpdateEnabled) {
@@ -5674,7 +5702,10 @@
                     title = 'Update available \u00b7 click to update now';
                 }
                 const cls = autoUpdateEnabled ? 'scheduled' : 'behind';
-                return `<button class="update-action ${cls}" title="${escapeHtml(title)}" onclick="triggerUpdate('${type}','${ip}');event.stopPropagation();">&#8593;</button>`;
+                const detail = autoUpdateEnabled ? nextAttemptPresentation(ip) : { estimate: '', state: '' };
+                const visibleText = [detail.estimate, detail.state].filter(Boolean).join(' · ');
+                const visible = visibleText ? `<span class="next-window-estimate">${escapeHtml(visibleText)}</span>` : '';
+                return `<button class="update-action ${cls}" title="${escapeHtml(title)}" onclick="triggerUpdate('${type}','${ip}');event.stopPropagation();">&#8593;</button>${visible}`;
             }
             return '';
         }
