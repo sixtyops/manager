@@ -92,6 +92,29 @@ def test_retired_radius_rollout_tables_are_absent_after_schema_setup():
         conn.close()
 
 
+def test_retired_radius_tables_are_absent_after_schema_setup():
+    retired_tables = ("radius_users", "radius_auth_log", "radius_client_overrides")
+    fresh_db = sqlite3.connect(":memory:")
+    build_schema(fresh_db)
+    db._migrate(fresh_db)
+
+    old_db = sqlite3.connect(":memory:")
+    old_db.executescript("""
+        CREATE TABLE radius_users (id INTEGER PRIMARY KEY);
+        CREATE TABLE radius_auth_log (id INTEGER PRIMARY KEY);
+        CREATE TABLE radius_client_overrides (id INTEGER PRIMARY KEY);
+    """)
+    build_schema(old_db)
+    db._migrate(old_db)
+
+    for conn in (fresh_db, old_db):
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+        assert tables.isdisjoint(retired_tables)
+        conn.close()
+
+
 def test_init_db_preserves_existing_device_group_rows(tmp_path, monkeypatch):
     db_path = tmp_path / "manager.db"
     conn = sqlite3.connect(db_path)

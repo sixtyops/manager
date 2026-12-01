@@ -40,12 +40,10 @@ _SETTINGS_CACHE_TTL = 5  # seconds
 SECRET_SETTINGS_KEYS = frozenset({
     "snmp_trap_community",
     "email_smtp_password",
+    # Keep encrypting legacy web-auth RADIUS secrets already stored in settings.
     "radius_secret",
-    "builtin_radius_secret",
     # Keep decrypting existing values; no migration removes stored settings.
     "backup_sftp_password",
-    "radius_server_secret",
-    "radius_server_ldap_bind_password",
     "webhook_secret",
     "oidc_client_secret",
 })
@@ -313,6 +311,9 @@ def _migrate(db):
     # Remove tables for the retired RADIUS rollout flow.
     db.execute("DROP TABLE IF EXISTS radius_rollout_devices")
     db.execute("DROP TABLE IF EXISTS radius_rollouts")
+    db.execute("DROP TABLE IF EXISTS radius_users")
+    db.execute("DROP TABLE IF EXISTS radius_auth_log")
+    db.execute("DROP TABLE IF EXISTS radius_client_overrides")
 
     # Add sha256 column to firmware_registry
     try:
@@ -761,20 +762,6 @@ def init_db():
             "email_smtp_tls": "true",
             "email_from_address": "",
             "email_to_addresses": "",
-            # RADIUS configuration for web authentication
-            "radius_enabled": "",  # Empty = use env vars, "true"/"false" = explicit
-            "radius_server": "",
-            "radius_secret": "",
-            "radius_port": "1812",
-            "radius_timeout": "5",
-            # Built-in RADIUS server for device admin auth
-            "builtin_radius_enabled": "true",
-            "builtin_radius_host": "",
-            "builtin_radius_port": "1812",
-            "builtin_radius_secret": "",
-            "builtin_radius_secret_updated_at": "",
-            "builtin_radius_secret_review_acknowledged_at": "",
-            "builtin_radius_mgmt_password": "",
             # Global default device credentials
             "device_default_auth_enabled": "false",
             "device_default_username": "",
@@ -823,17 +810,6 @@ def init_db():
             "license_grace_until": "",
             "license_device_limit": "0",
             "license_error": "",
-            # Built-in RADIUS server
-            "radius_server_enabled": "false",
-            "radius_server_port": "1812",
-            "radius_server_secret": "",
-            "radius_server_auth_mode": "local",
-            "radius_server_advertised_address": "",
-            "radius_server_ldap_url": "",
-            "radius_server_ldap_bind_dn": "",
-            "radius_server_ldap_bind_password": "",
-            "radius_server_ldap_base_dn": "",
-            "radius_server_ldap_user_filter": "(&(objectClass=user)(sAMAccountName={username}))",
             # Poller concurrency
             "poller_concurrency": "10",
             # Device alert configuration
@@ -2382,14 +2358,6 @@ def cleanup_old_device_durations(max_age_days: int = 180):
     cutoff = (datetime.now() - timedelta(days=max_age_days)).isoformat()
     with get_db() as db:
         db.execute("DELETE FROM device_durations WHERE created_at < ?", (cutoff,))
-
-
-def cleanup_old_radius_auth_log(max_age_days: int = 90):
-    """Remove RADIUS auth log entries older than max_age_days."""
-    from datetime import timedelta
-    cutoff = (datetime.now() - timedelta(days=max_age_days)).isoformat()
-    with get_db() as db:
-        db.execute("DELETE FROM radius_auth_log WHERE occurred_at < ?", (cutoff,))
 
 
 def cleanup_old_config_enforce_log(max_age_days: int = 90):

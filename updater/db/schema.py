@@ -413,40 +413,6 @@ def build_schema(db: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_config_enforce_ip ON config_enforce_log(ip, enforced_at DESC);
 
-        CREATE TABLE IF NOT EXISTS radius_users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL UNIQUE COLLATE NOCASE,
-            password TEXT NOT NULL,
-            description TEXT DEFAULT '',
-            enabled INTEGER DEFAULT 1,
-            auth_count INTEGER DEFAULT 0,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            last_auth_at TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS radius_auth_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT,
-            client_ip TEXT,
-            client_name TEXT,
-            client_model TEXT,
-            outcome TEXT NOT NULL,
-            reason TEXT,
-            occurred_at TEXT DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS radius_client_overrides (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            client_spec TEXT NOT NULL UNIQUE COLLATE NOCASE,
-            shortname TEXT,
-            enabled INTEGER DEFAULT 1,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE INDEX IF NOT EXISTS idx_radius_auth_occurred ON radius_auth_log(occurred_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_radius_auth_client_ip ON radius_auth_log(client_ip);
-        CREATE INDEX IF NOT EXISTS idx_radius_auth_username ON radius_auth_log(username);
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_radius_auth_unique ON radius_auth_log(occurred_at, username, client_ip, outcome);
         CREATE TABLE IF NOT EXISTS device_uptime_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ip TEXT NOT NULL,
