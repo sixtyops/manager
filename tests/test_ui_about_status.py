@@ -52,14 +52,13 @@ const assert=require('node:assert/strict'),vm=require('node:vm');
 const [source,data,mode,text,label,notes]=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
 function element() {return {value:'stale notes', get textContent(){return this.value;},
     set textContent(value){this.value=value;}, get innerHTML(){return this.value;}, set innerHTML(value){this.value=value;}};}
-const ids=['aboutInstanceId','aboutVersionText','appVersionDisplay','aboutWhatsNewVersion','aboutWhatsNewBody'];
+const ids=['aboutVersionText','appVersionDisplay','aboutWhatsNewVersion','aboutWhatsNewBody'];
 const elements=Object.fromEntries(ids.map(id=>[id,element()]));elements.appVersionDisplay.textContent='v1.4.1-dev5';
 const calls=[],rendered=[];
 const context={document:{getElementById:id=>elements[id]},AbortSignal,
     renderReleaseNotes(value){rendered.push(value);return '<strong>Synthetic notes</strong>';},
     fetch:async (url,options)=>{
         calls.push({url,options});
-        if(url==='/api/license/instance-id')return {ok:true,json:async()=>({instance_id:'synthetic-instance'})};
         assert.equal(url,'/api/updates');assert.ok(options.signal instanceof AbortSignal);
         if(mode==='fetch-error')throw new Error('Synthetic transport failure');
         return {ok:mode!=='http-error',json:async()=>{if(mode==='json-error')throw new Error('Invalid JSON');return data;}};
@@ -67,11 +66,10 @@ const context={document:{getElementById:id=>elements[id]},AbortSignal,
 vm.createContext(context);vm.runInContext(source,context);
 (async()=>{
     await context.loadAboutPanel();
-    assert.equal(elements.aboutInstanceId.textContent,'synthetic-instance');
     assert.equal(elements.aboutWhatsNewVersion.textContent,label);
     if(notes){assert.deepEqual(rendered,[notes]);assert.equal(elements.aboutWhatsNewBody.innerHTML,'<div class="release-notes-content"><strong>Synthetic notes</strong></div>');}
     else{assert.deepEqual(rendered,[]);assert.equal(elements.aboutWhatsNewBody.textContent,text);}
-    assert.deepEqual(calls.map(c=>c.url),['/api/license/instance-id','/api/updates']);
+    assert.deepEqual(calls.map(c=>c.url),['/api/updates']);
     // A later refresh must replace prior notes or current-version claims.
     if(mode==='ok'&&data){context.fetch=async url=>url==='/api/updates'?{ok:true,json:async()=>({...data,last_check:'',last_check_error:'',update_available:false})}:{ok:false};
         if(typeof data.current_version==='string') {await context.loadAboutPanel();assert.notEqual(elements.aboutWhatsNewBody.textContent,'You are running the latest version on the selected release channel.');}}

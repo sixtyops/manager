@@ -12,17 +12,7 @@ def test_dashboard_page_loads(session):
     assert "deviceTable" in resp.text
 
 
-def test_feature_and_system_endpoints(session, request_with_retry):
-    license_resp = request_with_retry("GET", "/api/license")
-    assert license_resp.status_code == 200
-    license_data = license_resp.json()
-    assert license_data["is_pro"] is True
-
-    features_resp = request_with_retry("GET", "/api/features")
-    assert features_resp.status_code == 200
-    feature_data = features_resp.json()
-    assert all(feature_data["features"].values())
-
+def test_system_endpoints(session, request_with_retry):
     system_resp = request_with_retry("GET", "/api/system/info")
     assert system_resp.status_code == 200
     assert system_resp.json().get("version")

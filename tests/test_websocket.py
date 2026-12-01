@@ -28,15 +28,12 @@ def test_websocket_rejects_unauthenticated_client(client):
 
 
 def test_websocket_sends_initial_dashboard_state(authed_client):
-    """A fresh connection receives topology and license state immediately."""
+    """A fresh connection receives topology immediately."""
     with authed_client.websocket_connect("/ws") as ws:
         first = ws.receive_json()
-        second = ws.receive_json()
 
     assert first["type"] == "topology_update"
     assert first["topology"]["sites"] == []
-    assert second["type"] == "license_state"
-    assert second["is_pro"] is True
 
 
 def test_websocket_reconnect_replays_current_state(authed_client):
@@ -46,10 +43,9 @@ def test_websocket_reconnect_replays_current_state(authed_client):
 
     with authed_client.websocket_connect("/ws") as ws:
         assert ws.receive_json()["type"] == "topology_update"
-        assert ws.receive_json()["type"] == "license_state"
 
 
-def test_websocket_replays_running_job_before_license_state(authed_client):
+def test_websocket_replays_running_job(authed_client):
     """Operators joining mid-update should see the active job before idle state."""
     from updater.app import DeviceStatus, UpdateJob, update_jobs
 
@@ -64,7 +60,6 @@ def test_websocket_replays_running_job_before_license_state(authed_client):
         assert ws.receive_json()["type"] == "topology_update"
         started = ws.receive_json()
         device = ws.receive_json()
-        license_state = ws.receive_json()
 
     assert started["type"] == "job_started"
     assert started["job_id"] == "job-1"
@@ -73,7 +68,6 @@ def test_websocket_replays_running_job_before_license_state(authed_client):
     assert device["job_id"] == "job-1"
     assert device["ip"] == "192.0.2.10"
     assert device["message"] == "Uploading firmware"
-    assert license_state["type"] == "license_state"
 
 
 def test_websocket_replays_completed_job_history(authed_client, mock_db):
@@ -97,14 +91,12 @@ def test_websocket_replays_completed_job_history(authed_client, mock_db):
     with authed_client.websocket_connect("/ws") as ws:
         assert ws.receive_json()["type"] == "topology_update"
         history = ws.receive_json()
-        license_state = ws.receive_json()
 
     assert history["type"] == "job_history"
     assert history["job_id"] == "job-history-1"
     assert history["duration"] == 300
     assert history["success_count"] == 1
     assert history["timezone"] == "America/Chicago"
-    assert license_state["type"] == "license_state"
 
 
 def test_websocket_replays_queue_status_without_wave_fields(authed_client, monkeypatch):
@@ -121,7 +113,6 @@ def test_websocket_replays_queue_status_without_wave_fields(authed_client, monke
     monkeypatch.setattr(app_mod, "get_scheduler", lambda: scheduler)
     with authed_client.websocket_connect("/ws") as ws:
         assert ws.receive_json()["type"] == "topology_update"
-        assert ws.receive_json()["type"] == "license_state"
         scheduler_status = ws.receive_json()
 
     assert scheduler_status["type"] == "scheduler_status"

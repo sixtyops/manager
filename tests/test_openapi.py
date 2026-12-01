@@ -7,6 +7,14 @@ from fastapi.testclient import TestClient
 class TestOpenAPISchema:
     """Test OpenAPI schema generation."""
 
+    @pytest.mark.parametrize("path", ["/api/license", "/api/license/instance-id", "/api/features"])
+    def test_removed_feature_routes_return_404(self, authed_client, path):
+        assert authed_client.get(path).status_code == 404
+
+    def test_removed_feature_routes_are_absent_from_openapi(self, authed_client):
+        paths = authed_client.get("/openapi.json").json()["paths"]
+        assert not {"/api/license", "/api/license/instance-id", "/api/features"} & paths.keys()
+
     def test_openapi_json_accessible(self, authed_client):
         resp = authed_client.get("/openapi.json")
         assert resp.status_code == 200
