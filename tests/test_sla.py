@@ -34,38 +34,6 @@ class TestUptimeDatabase:
         assert events[0]["event"] == "up"  # Most recent first
         assert events[1]["event"] == "down"
 
-    def test_fleet_availability(self, mock_db):
-        from updater.database import record_uptime_event, get_fleet_availability
-        record_uptime_event("10.0.0.1", "ap", "down")
-        record_uptime_event("10.0.0.2", "switch", "down")
-        # All devices
-        result = get_fleet_availability(days=30)
-        assert len(result) == 2
-        # Filter by type
-        result = get_fleet_availability(device_type="ap", days=30)
-        assert len(result) == 1
-        assert result[0]["ip"] == "10.0.0.1"
-
-    def test_fleet_availability_sorted_by_worst(self, mock_db):
-        from updater.database import get_fleet_availability
-        now = datetime.now()
-        # Device 1: down for 2 hours (worse)
-        mock_db.execute(
-            "INSERT INTO device_uptime_events (ip, device_type, event, occurred_at) VALUES (?, ?, ?, ?)",
-            ("10.0.0.1", "ap", "down", (now - timedelta(hours=2)).isoformat()),
-        )
-        # Device 2: down for 30 minutes (better)
-        mock_db.execute(
-            "INSERT INTO device_uptime_events (ip, device_type, event, occurred_at) VALUES (?, ?, ?, ?)",
-            ("10.0.0.2", "ap", "down", (now - timedelta(minutes=30)).isoformat()),
-        )
-        mock_db.commit()
-        result = get_fleet_availability(days=1)
-        assert len(result) == 2
-        # Worst first
-        assert result[0]["ip"] == "10.0.0.1"
-        assert result[0]["availability_pct"] < result[1]["availability_pct"]
-
     def test_cleanup_old_events(self, mock_db):
         from updater.database import cleanup_old_uptime_events
         old_date = (datetime.now() - timedelta(days=200)).isoformat()

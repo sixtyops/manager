@@ -310,13 +310,9 @@ def _migrate(db):
         db.execute("ALTER TABLE rollouts ADD COLUMN vendor TEXT DEFAULT 'tachyon'")
     if "firmware_files_json" not in rollout_columns:
         db.execute("ALTER TABLE rollouts ADD COLUMN firmware_files_json TEXT")
-    # Add target_ips_json to radius_rollouts
-    try:
-        rr_columns = [row[1] for row in db.execute("PRAGMA table_info(radius_rollouts)").fetchall()]
-        if rr_columns and "target_ips_json" not in rr_columns:
-            db.execute("ALTER TABLE radius_rollouts ADD COLUMN target_ips_json TEXT")
-    except Exception:
-        pass  # Table may not exist yet
+    # Remove tables for the retired RADIUS rollout flow.
+    db.execute("DROP TABLE IF EXISTS radius_rollout_devices")
+    db.execute("DROP TABLE IF EXISTS radius_rollouts")
 
     # Add sha256 column to firmware_registry
     try:
@@ -2613,9 +2609,6 @@ def get_rollout_devices_by_status(rollout_id: int, status: str) -> list[dict]:
 
 
 # Device duration tracking
-DEFAULT_DURATIONS = {"ap": 180.0, "cpe": 120.0, "switch": 600.0}
-
-
 def save_device_duration(job_id: str, ip: str, role: str, duration_seconds: float, bank_mode: str = None):
     """Save a successful device update duration."""
     with get_db() as db:
@@ -2623,129 +2616,6 @@ def save_device_duration(job_id: str, ip: str, role: str, duration_seconds: floa
             "INSERT INTO device_durations (job_id, ip, role, duration_seconds, bank_mode) VALUES (?, ?, ?, ?, ?)",
             (job_id, ip, role, duration_seconds, bank_mode)
         )
-
-
-def get_avg_durations() -> dict:
-    """Get average update duration per device role from recent history.
-
-    Returns dict like {"ap": 180.0, "cpe": 120.0, "switch": 600.0} in seconds.
-    Falls back to defaults if no history for a role.
-    """
-    result = dict(DEFAULT_DURATIONS)
-    with get_db() as db:
-        for role in ("ap", "cpe", "switch"):
-            row = db.execute(
-                """SELECT AVG(duration_seconds) as avg_dur FROM (
-                       SELECT duration_seconds FROM device_durations
-                       WHERE role = ? ORDER BY created_at DESC LIMIT 50
-                   )""",
-                (role,)
-            ).fetchone()
-            if row and row["avg_dur"] is not None:
-                result[role] = round(row["avg_dur"], 1)
-    return result
-
-
-# Analytics queries
-
-def get_analytics_summary(days: int = 90) -> dict:
-    """Get aggregate update analytics over the given time window."""
-    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
-    with get_db() as conn:
-        row = conn.execute(
-            """SELECT COUNT(*) as total_jobs,
-                      COALESCE(SUM(success_count), 0) as total_success,
-                      COALESCE(SUM(failed_count), 0) as total_failed,
-                      COALESCE(SUM(skipped_count), 0) as total_skipped,
-                      COALESCE(SUM(cancelled_count), 0) as total_cancelled,
-                      COALESCE(AVG(duration), 0) as avg_duration
-               FROM job_history WHERE completed_at >= ?""",
-            (cutoff,)
-        ).fetchone()
-        result = dict(row)
-        total_devices = result["total_success"] + result["total_failed"]
-        result["success_rate"] = round(
-            result["total_success"] / total_devices * 100, 1
-        ) if total_devices > 0 else 0.0
-        return result
-
-
-def get_analytics_trends(days: int = 30) -> list[dict]:
-    """Get daily success/failure counts over the given time window."""
-    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
-    with get_db() as conn:
-        rows = conn.execute(
-            """SELECT DATE(completed_at) as date,
-                      COUNT(*) as jobs,
-                      COALESCE(SUM(success_count), 0) as success,
-                      COALESCE(SUM(failed_count), 0) as failed,
-                      COALESCE(SUM(skipped_count), 0) as skipped
-               FROM job_history
-               WHERE completed_at IS NOT NULL AND completed_at >= ?
-               GROUP BY DATE(completed_at)
-               ORDER BY date""",
-            (cutoff,)
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-
-def get_analytics_by_model(days: int = 90) -> list[dict]:
-    """Get success/failure breakdown by device model."""
-    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
-    with get_db() as conn:
-        rows = conn.execute(
-            """SELECT COALESCE(model, 'Unknown') as model,
-                      COUNT(*) as total,
-                      SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success,
-                      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
-                      ROUND(AVG(duration_seconds), 1) as avg_duration
-               FROM device_update_history
-               WHERE completed_at >= ? AND action = 'firmware_update'
-               GROUP BY model
-               ORDER BY total DESC""",
-            (cutoff,)
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-
-def get_analytics_errors(days: int = 90, limit: int = 10) -> list[dict]:
-    """Get top error messages from failed updates."""
-    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
-    with get_db() as conn:
-        rows = conn.execute(
-            """SELECT COALESCE(error, 'Unknown error') as error,
-                      COALESCE(failed_stage, 'unknown') as stage,
-                      COUNT(*) as count
-               FROM device_update_history
-               WHERE completed_at >= ? AND status = 'failed'
-                     AND action = 'firmware_update'
-               GROUP BY error, failed_stage
-               ORDER BY count DESC
-               LIMIT ?""",
-            (cutoff, limit)
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-
-def get_analytics_device_reliability(days: int = 90, limit: int = 20) -> list[dict]:
-    """Get per-device success rates, ordered by worst performers."""
-    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
-    with get_db() as conn:
-        rows = conn.execute(
-            """SELECT ip, role, COALESCE(model, 'Unknown') as model,
-                      COUNT(*) as total,
-                      SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as success,
-                      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
-                      ROUND(AVG(duration_seconds), 1) as avg_duration
-               FROM device_update_history
-               WHERE completed_at >= ? AND action = 'firmware_update'
-               GROUP BY ip
-               HAVING total >= 2
-               ORDER BY (CAST(failed AS REAL) / total) DESC, total DESC
-               LIMIT ?""",
-            (cutoff, limit)
-        ).fetchall()
-        return [dict(r) for r in rows]
 
 
 # Uptime / SLA tracking
@@ -2757,67 +2627,6 @@ def record_uptime_event(ip: str, device_type: str, event: str, details: str = No
             "INSERT INTO device_uptime_events (ip, device_type, event, occurred_at, details) VALUES (?, ?, ?, ?, ?)",
             (ip, device_type, event, datetime.now().isoformat(), details),
         )
-
-
-def get_fleet_availability(device_type: str = None, days: int = 30) -> list[dict]:
-    """Get availability for all devices with uptime events."""
-    now = datetime.now()
-    cutoff = (now - timedelta(days=days)).isoformat()
-    with get_db() as conn:
-        query = "SELECT DISTINCT ip, device_type FROM device_uptime_events WHERE occurred_at >= ?"
-        params = [cutoff]
-        if device_type:
-            query += " AND device_type = ?"
-            params.append(device_type)
-        device_rows = conn.execute(query, params).fetchall()
-
-        # Batch-fetch all events in one query to avoid N+1
-        if not device_rows:
-            return []
-        all_ips = [r["ip"] for r in device_rows]
-        placeholders = ",".join("?" for _ in all_ips)
-        all_events = conn.execute(
-            f"SELECT ip, event, occurred_at FROM device_uptime_events WHERE ip IN ({placeholders}) AND occurred_at >= ? ORDER BY ip, occurred_at ASC",
-            all_ips + [cutoff],
-        ).fetchall()
-
-    # Group events by IP
-    events_by_ip: dict[str, list] = {}
-    for ev in all_events:
-        events_by_ip.setdefault(ev["ip"], []).append(ev)
-
-    window_start = now - timedelta(days=days)
-    window_seconds = days * 86400
-
-    results = []
-    device_type_map = {r["ip"]: r["device_type"] for r in device_rows}
-    for ip, events in events_by_ip.items():
-        downtime = 0.0
-        last_down_at = None
-        for ev in events:
-            ts = datetime.fromisoformat(ev["occurred_at"])
-            if ev["event"] == "down":
-                if last_down_at is None:
-                    last_down_at = max(ts, window_start)
-            elif ev["event"] == "up":
-                if last_down_at is not None:
-                    downtime += (ts - last_down_at).total_seconds()
-                    last_down_at = None
-        if last_down_at is not None:
-            downtime += (now - last_down_at).total_seconds()
-        downtime = min(downtime, window_seconds)
-        availability = (window_seconds - downtime) / window_seconds * 100
-        results.append({
-            "ip": ip,
-            "device_type": device_type_map.get(ip, "unknown"),
-            "availability_pct": round(availability, 3),
-            "downtime_seconds": round(downtime),
-            "events": len(events),
-            "window_days": days,
-        })
-
-    results.sort(key=lambda x: x["availability_pct"])
-    return results
 
 
 def cleanup_old_uptime_events(max_age_days: int = 180):
