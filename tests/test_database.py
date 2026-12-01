@@ -114,6 +114,9 @@ def test_init_db_preserves_existing_device_group_rows(tmp_path, monkeypatch):
     db.init_db()
 
     with sqlite3.connect(db_path) as conn:
+        assert conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='device_groups'"
+        ).fetchone() is not None
         assert tuple(conn.execute(
             "SELECT name, description, filter_json FROM device_groups"
         ).fetchone()) == ("legacy group", "kept", '{"device_type":"ap"}')
