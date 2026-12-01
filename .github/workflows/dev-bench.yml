@@ -1,0 +1,100 @@
+name: Dev bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Signed dev tag to bench
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-bench-controller
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/build-provenance.yml
+    with:
+      tag: ${{ inputs.tag }}
+
+  bench:
+    needs: build
+    runs-on: [sixtyops-manager-dev-bench]
+    environment: dev-bench
+    timeout-minutes: 40
+    steps:
+      - name: Submit one controller request
+        id: request
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+          SHA: ${{ needs.build.outputs.sha }}
+          TAG: ${{ inputs.tag }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          test -n "$DIGEST"
+          test -n "$SHA"
+          rm -f /var/spool/sixtyops-bench/result.json
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path('/var/spool/sixtyops-bench/request.json')
+          data = {"digest": os.environ["DIGEST"], "sha": os.environ["SHA"], "tag": os.environ["TAG"]}
+          with path.open('x', encoding='utf-8') as stream:
+              json.dump(data, stream, separators=(',', ':'))
+              stream.write('\n')
+          PY
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the controller result
+        id: result
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          result=/var/spool/sixtyops-bench/result.json
+          for _ in $(seq 1 240); do
+            if test -s "$result"; then
+              cp "$result" "$RUNNER_TEMP/bench-result.json"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Controller result timed out." >&2
+          exit 1
+
+      - name: Write Bench line
+        env:
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+          EXPECTED_SHA: ${{ needs.build.outputs.sha }}
+          EXPECTED_TAG: ${{ inputs.tag }}
+          RESULT_FILE: ${{ runner.temp }}/bench-result.json
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          result = json.loads(Path(os.environ['RESULT_FILE']).read_text())
+          expected = {'digest', 'version', 'health', 'integration', 'memory_100', 'memory_200'}
+          if set(result) != expected or result['digest'] != os.environ['EXPECTED_DIGEST']:
+              raise SystemExit('Controller result does not match the build request.')
+          counts = result['integration']
+          memory = (result['memory_100'], result['memory_200'])
+          if (set(counts) != {'passed', 'failed', 'skipped'} or counts['passed'] < 1 or
+              counts['failed'] != 0 or counts['skipped'] != 0 or result['health'] != 'healthy' or
+              any(set(row) != {'retained_rss_mb', 'peak_rss_mb'} for row in memory)):
+              raise SystemExit('Required bench checks did not pass.')
+          scenario = (f"digest={result['digest']}; integration={counts['passed']}/{counts['passed'] + counts['failed']} skipped={counts['skipped']}; "
+                      f"100-config retained={memory[0]['retained_rss_mb']}MiB peak={memory[0]['peak_rss_mb']}MiB; "
+                      f"200-config retained={memory[1]['retained_rss_mb']}MiB peak={memory[1]['peak_rss_mb']}MiB; health={result['health']}")
+          line = (f"Bench: {os.environ['EXPECTED_SHA']} | sixtyops manager dev | "
+                  f"{result['version']} ({os.environ['EXPECTED_TAG']}) | {scenario} | PASS | "
+                  f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}")
+          if not re.fullmatch(r'Bench: [0-9a-f]{40} \| [^|]+ \| [^|]+ \| [^|]+ \| PASS \| https://[^ ]+', line):
+              raise SystemExit('Bench result contains an invalid field.')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'w', encoding='utf-8') as summary:
+              summary.write(line + '\n')
+          PY

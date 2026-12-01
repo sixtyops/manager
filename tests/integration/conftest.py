@@ -151,9 +151,8 @@ def session(base_url):
     username = _require_env("SIXTYOPS_TEST_USER")
     password = _require_env("SIXTYOPS_TEST_PASS")
 
-    ssl_ctx = ssl.create_default_context()
-    ssl_ctx.check_hostname = False
-    ssl_ctx.verify_mode = ssl.CERT_NONE
+    ca_file = os.environ.get("SIXTYOPS_TEST_CA_FILE")
+    ssl_ctx = ssl.create_default_context(cafile=ca_file or None)
 
     client = httpx.Client(
         base_url=base_url,
