@@ -21,6 +21,15 @@ This repo now has two live-dev validation lanes:
 Set `SIXTYOPS_TEST_URL` to the authorized dev host URL for the authorized dev
 validation lane. Use this lane only with its authorized test devices.
 
+## Dev-bench runner
+
+The `dev-bench` environment gates the manual workflow that deploys a full commit
+SHA, checks Manager version and health, runs the read-only bench and the
+100/200-config memory probe, then restores the retained image. The runner uses
+the `sixtyops-manager-dev-bench` label. Do not add generic self-hosted labels to
+live-dev workflows. Store bench credentials only as `dev-bench` environment
+secrets. See [the dev-bench workflow](../.github/workflows/dev-bench.yml).
+
 ## Dev host access
 
 The owner host reaches the authorized dev host through a recorded SSH alias and

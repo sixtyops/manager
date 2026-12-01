@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   dev-sso:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, sixtyops-manager-dev-bench]
     timeout-minutes: 45
     env:
       SIXTYOPS_TEST_URL: ${{ vars.SIXTYOPS_TEST_URL || secrets.SIXTYOPS_TEST_URL }}

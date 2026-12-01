@@ -12,7 +12,7 @@ concurrency:
 jobs:
   dev-blocking:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, sixtyops-manager-dev-bench]
     timeout-minutes: 90
     env:
       SIXTYOPS_TEST_URL: ${{ vars.SIXTYOPS_TEST_URL || secrets.SIXTYOPS_TEST_URL }}

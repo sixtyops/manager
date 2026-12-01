@@ -1,0 +1,195 @@
+name: Dev Bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA to deploy and bench
+        required: true
+        type: string
+
+concurrency:
+  group: dev-bench
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: [self-hosted, sixtyops-manager-dev-bench]
+    environment: dev-bench
+    timeout-minutes: 30
+    env:
+      SIXTYOPS_TEST_URL: ${{ secrets.SIXTYOPS_TEST_URL }}
+      SIXTYOPS_TEST_USER: ${{ secrets.SIXTYOPS_TEST_USER }}
+      SIXTYOPS_TEST_PASS: ${{ secrets.SIXTYOPS_TEST_PASS }}
+      SIXTYOPS_BENCH_MANAGER_ACCESS: ${{ secrets.SIXTYOPS_BENCH_MANAGER_ACCESS }}
+      SIXTYOPS_BENCH_AP_ACCESS: ${{ secrets.SIXTYOPS_BENCH_AP_ACCESS }}
+      INSTALL_DIR: /opt/sixtyops
+    steps:
+      - name: Validate full commit SHA
+        id: input
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          if [[ ! "$INPUT_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Input must be a full 40-character commit SHA." >&2
+            exit 1
+          fi
+          echo "sha=${INPUT_SHA,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.input.outputs.sha }}
+          fetch-depth: 0
+          path: target
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          path: trusted
+
+      - name: Install bench dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/bench-venv"
+          "$RUNNER_TEMP/bench-venv/bin/pip" install -r "$GITHUB_WORKSPACE/target/requirements.txt"
+          echo "SIXTYOPS_BENCH_PYTHON=$RUNNER_TEMP/bench-venv/bin/python" >> "$GITHUB_ENV"
+
+      - name: Retain current image
+        id: previous
+        run: |
+          image_id="$(docker inspect --format '{{.Image}}' sixtyops-management)"
+          restore_image="sixtyops-manager:dev-bench-restore-${GITHUB_RUN_ID}"
+          docker image tag "$image_id" "$restore_image"
+          echo "image=$restore_image" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy requested commit
+        id: deploy
+        run: |
+          test_image="sixtyops-manager:dev-bench-${GITHUB_RUN_ID}"
+          docker build -t "$test_image" "$GITHUB_WORKSPACE/target"
+          cat > "$RUNNER_TEMP/dev-bench-compose.yml" <<EOF
+          services:
+            sixtyops-mgmt:
+              image: $test_image
+              build: null
+          EOF
+          docker compose --project-directory "$INSTALL_DIR" \
+            -f "$INSTALL_DIR/docker-compose.yml" \
+            -f "$INSTALL_DIR/docker-compose.standalone.yml" \
+            -f "$RUNNER_TEMP/dev-bench-compose.yml" \
+            up -d --force-recreate --no-build sixtyops-mgmt
+
+      - name: Check deployed version and health
+        id: readback
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import ssl
+          import urllib.parse
+          import urllib.request
+          import http.cookiejar
+
+          base = os.environ["SIXTYOPS_TEST_URL"].rstrip("/")
+          context = ssl.create_default_context()
+          context.check_hostname = False
+          context.verify_mode = ssl.CERT_NONE
+          cookies = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(
+              urllib.request.HTTPCookieProcessor(cookies),
+              urllib.request.HTTPSHandler(context=context),
+          )
+          login = urllib.request.Request(
+              base + "/login",
+              data=urllib.parse.urlencode({
+                  "username": os.environ["SIXTYOPS_TEST_USER"],
+                  "password": os.environ["SIXTYOPS_TEST_PASS"],
+              }).encode(),
+          )
+          with opener.open(login, timeout=20) as response:
+              if response.status != 200:
+                  raise SystemExit("Manager login failed")
+          with opener.open(base + "/api/system/info", timeout=20) as response:
+              info = json.load(response)
+          with opener.open(base + "/healthz", timeout=20) as response:
+              if response.status != 200:
+                  raise SystemExit("Manager health check failed")
+          version = str(info.get("version", ""))
+          if not version:
+              raise SystemExit("Manager version read-back was empty")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={version}\nhealth=PASS\n")
+          print(f"Manager version: {version}")
+          print("Manager health: PASS")
+          PY
+
+      - name: Prepare private bench access files
+        run: |
+          umask 077
+          printf '%s\n' "$SIXTYOPS_BENCH_MANAGER_ACCESS" > "$RUNNER_TEMP/manager-access.txt"
+          printf '%s\n' "$SIXTYOPS_BENCH_AP_ACCESS" > "$RUNNER_TEMP/ap-access.txt"
+          chmod 600 "$RUNNER_TEMP/manager-access.txt" "$RUNNER_TEMP/ap-access.txt"
+          echo "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE=$RUNNER_TEMP/manager-access.txt" >> "$GITHUB_ENV"
+          echo "SIXTYOPS_BENCH_AP_ACCESS_FILE=$RUNNER_TEMP/ap-access.txt" >> "$GITHUB_ENV"
+
+      - name: Run read-only bench
+        id: readonly
+        env:
+          COMMIT_SHA: ${{ steps.input.outputs.sha }}
+        run: |
+          cd "$GITHUB_WORKSPACE/target"
+          "$GITHUB_WORKSPACE/trusted/scripts/bench/run-readonly-bench.sh" "$COMMIT_SHA" --mode integration
+
+      - name: Run 100/200-config memory probe
+        id: memory
+        working-directory: target
+        run: |
+          "$RUNNER_TEMP/bench-venv/bin/python" -m pytest -q -p no:cacheprovider tests/test_config_poll_memory.py
+
+      - name: Restore previous image and write bench result
+        if: always()
+        env:
+          COMMIT_SHA: ${{ steps.input.outputs.sha }}
+          VERSION: ${{ steps.readback.outputs.version }}
+          PREVIOUS_IMAGE: ${{ steps.previous.outputs.image }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          READBACK_OUTCOME: ${{ steps.readback.outcome }}
+          BENCH_OUTCOME: ${{ steps.readonly.outcome }}
+          MEMORY_OUTCOME: ${{ steps.memory.outcome }}
+        run: |
+          restore_status=skipped
+          if [ -n "$PREVIOUS_IMAGE" ]; then
+            cat > "$RUNNER_TEMP/dev-bench-restore.yml" <<EOF
+          services:
+            sixtyops-mgmt:
+              image: $PREVIOUS_IMAGE
+              build: null
+          EOF
+            if docker compose --project-directory "$INSTALL_DIR" \
+              -f "$INSTALL_DIR/docker-compose.yml" \
+              -f "$INSTALL_DIR/docker-compose.standalone.yml" \
+              -f "$RUNNER_TEMP/dev-bench-restore.yml" \
+              up -d --force-recreate --no-build sixtyops-mgmt; then
+              restore_status=PASS
+            else
+              restore_status=FAIL
+            fi
+          fi
+          result=PASS
+          for outcome in "$DEPLOY_OUTCOME" "$READBACK_OUTCOME" "$BENCH_OUTCOME" "$MEMORY_OUTCOME" "$restore_status"; do
+            [ "$outcome" = success ] || [ "$outcome" = PASS ] || result=FAIL
+          done
+          if [ "$result" = PASS ]; then
+            scenario="read-only integration + 100/200-config memory"
+          else
+            scenario="read-only integration + 100/200-config memory; restore=$restore_status"
+          fi
+          printf 'Bench: %s | sixtyops manager dev | %s | %s | %s | %s\n' \
+            "$COMMIT_SHA" "$VERSION" "$scenario" "$result" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            >> "$GITHUB_STEP_SUMMARY"
+          rm -f "$RUNNER_TEMP/manager-access.txt" "$RUNNER_TEMP/ap-access.txt" \
+            "$RUNNER_TEMP/dev-bench-compose.yml" "$RUNNER_TEMP/dev-bench-restore.yml"
+          [ "$restore_status" = FAIL ] && exit 1
+          [ "$result" = PASS ]
