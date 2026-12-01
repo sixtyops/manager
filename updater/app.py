@@ -8239,6 +8239,8 @@ async def delete_config_template_api(template_id: int, session: dict = Depends(r
 # Config Compliance
 # ============================================================================
 
+CONFIG_COMPLIANCE_MAX_IPS = 1000
+
 @app.get("/api/config-compliance", tags=["config"])
 async def get_config_compliance(
     refresh: bool = False,
@@ -8250,6 +8252,9 @@ async def get_config_compliance(
     When refresh=true, polls fresh configs from APs and switches before
     computing compliance. Repeated ip values limit the poll and response.
     """
+    if ip is not None and len(ip) > CONFIG_COMPLIANCE_MAX_IPS:
+        raise HTTPException(400, "Use 1000 or fewer IP values.")
+
     polled = 0
     if refresh:
         # refresh=true polls the whole fleet and writes config state.

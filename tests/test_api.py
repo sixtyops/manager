@@ -1721,6 +1721,25 @@ class TestConfigComplianceAPI:
         assert resp.json()["polled"] == 1
         assert set(resp.json()["devices"]) == {selected_ip}
 
+    def test_compliance_accepts_two_selected_ips(self, authed_client, mock_db):
+        selected_ips = ("10.0.0.1", "10.0.0.2")
+        for ip in selected_ips:
+            self._seed_config(mock_db, ip, {"services": {}})
+
+        resp = authed_client.get(
+            "/api/config-compliance?ip=10.0.0.1&ip=10.0.0.2"
+        )
+
+        assert resp.status_code == 200
+        assert set(resp.json()["devices"]) == set(selected_ips)
+
+    def test_compliance_rejects_more_than_1000_selected_ips(self, authed_client):
+        query = "&".join(f"ip=10.0.0.{index}" for index in range(1001))
+        resp = authed_client.get(f"/api/config-compliance?{query}")
+
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Use 1000 or fewer IP values."
+
     def test_compliance_require_auth(self, client):
         resp = client.get("/api/config-compliance", follow_redirects=False)
         assert resp.status_code in (401, 303)
