@@ -59,6 +59,23 @@ def test_device_table_keeps_values_on_one_line_and_scrolls_horizontally():
     assert re.search(r"\.device-name-group\s*\{[^}]*contain: inline-size;", html)
 
 
+def test_firmware_hold_help_shows_date_rules_in_real_template():
+    html = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
+    assert re.search(
+        r'<input[^>]+id="drawerCanaryHoldDays"[^>]+aria-describedby="drawerHoldHelp"',
+        html,
+    )
+    help_text = re.search(
+        r'<div class="u-text-xs-muted" id="drawerHoldHelp">([^<]+)</div>',
+        html,
+    )
+    assert help_text, "Firmware Hold help must be visible in the template"
+    assert "release date in the firmware filename" in help_text.group(1)
+    assert "no release date" in help_text.group(1)
+    assert "download date" in help_text.group(1)
+    assert "Legacy files with no recorded download date clear the hold." in help_text.group(1)
+
+
 @pytest.mark.parametrize(("state", "shape_rule"), [
     ("green", r"border-radius:\s*50%"),
     ("yellow", r"border:\s*2px solid"),
