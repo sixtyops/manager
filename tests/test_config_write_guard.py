@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -47,8 +47,8 @@ def templates():
 async def test_scheduled_and_catchup_keep_polling_without_enforcement(push_db, device_client, monkeypatch, catchup):
     db.set_setting("config_auto_enforce", "true")
     db.set_setting("config_poll_enabled", "true")
-    db.set_setting("timezone", "auto")
-    db.set_setting("config_enforce_hour", str(datetime.now().hour))
+    db.set_setting("timezone", "UTC")
+    db.set_setting("config_enforce_hour", str(datetime.now(timezone.utc).hour))
     poller = NetworkPoller()
     poller._last_config_poll_hydrated = True
     poller._last_config_poll = datetime.now() - timedelta(hours=30) if catchup else None
