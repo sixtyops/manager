@@ -50,43 +50,53 @@ assert.equal(elements.barQueueCutoff.textContent, '');
     assert result.returncode == 0, result.stderr
 
 
-def test_unknown_firmware_does_not_show_up_to_date():
+@pytest.mark.parametrize(
+    "device, expected_badge, expected_remaining",
+    [
+        ({"ip": "10.0.0.1", "status": "unknown"}, "1 unknown", "0 devices to update"),
+        ({"ip": "10.0.0.1", "status": "behind"}, "Scheduled", "1 device to update"),
+    ],
+)
+def test_unknown_firmware_is_not_update_work(device, expected_badge, expected_remaining):
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js is needed to execute the fleet status renderer")
     html = TEMPLATE.read_text()
     sources = [
         re.search(rf"        (?:async )?function {name}\(.*?\n        \}}", html, re.S).group()
-        for name in ("updateSchedulerUI", "loadFleetStatus")
+        for name in ("updateSchedulerUI", "loadFleetStatus", "renderQueueStatus")
     ]
     tone_helper = re.search(r"        function setStatusTone\(.*?\n        \}", html, re.S).group()
     script = r'''
 const assert = require('node:assert/strict'), vm = require('node:vm');
-const [source, tone] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const [source, tone, device, expectedBadge, expectedRemaining] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const elements = Object.fromEntries(['barAutoToggle', 'barStateBadge', 'barNotice',
-    'barRolloutSection'].map(id => [id, {textContent: '', innerHTML: '', style: {},
+    'barRolloutSection', 'barQueueRemaining', 'barQueueCurrent', 'barQueueCutoff',
+    'barQueueNextWindow', 'barQueueReason'].map(id => [id, {textContent: '', innerHTML: '', style: {},
         className: '', classList: {add(name) {this.value = name}, remove() {},
             contains() {return false}}, hidden: false}]));
 const context = {
     document: {getElementById: id => elements[id] || null},
-    fetch: async () => ({json: async () => ({devices: [{ip: '10.0.0.1', status: 'unknown'}], summary: {total: 1}})}),
+    fetch: async () => ({json: async () => ({devices: [device], summary: {total: 1}})}),
     fleetStatusMap: new Map(), lastSchedulerStatus: {state: 'idle'}, lastFleetTotal: 1,
-    lastBehindCount: 0, lastAutoState: 'disabled', autoUpdateEnabled: false,
+    lastBehindCount: 0, lastUnknownCount: 0, lastAutoState: 'disabled', autoUpdateEnabled: false,
     topology: null, setToggleActive() {}, setHidden(element, hidden) {if (element) element.hidden = hidden;},
-    syncDrawerPadding() {}, renderQueueStatus() {}, refreshFirmwareStop() {},
+    syncDrawerPadding() {}, refreshFirmwareStop() {},
     updateTabBadges() {}, setStatusTone() {}
 };
 vm.createContext(context);
 vm.runInContext(tone + '\n' + source.join('\n'), context);
 (async () => {
     await context.loadFleetStatus();
-    assert.equal(context.lastBehindCount, 1);
+    assert.equal(context.lastBehindCount, device.status === 'behind' ? 1 : 0);
+    assert.equal(context.lastUnknownCount, device.status === 'unknown' ? 1 : 0);
+    assert.ok(elements.barStateBadge.innerHTML.includes(expectedBadge));
     assert.ok(!elements.barStateBadge.innerHTML.includes('Up to date'));
-    assert.match(elements.barStateBadge.innerHTML, /Scheduled/);
+    assert.equal(elements.barQueueRemaining.textContent, expectedRemaining);
 })().catch(error => {console.error(error); process.exitCode = 1;});
 '''
     result = subprocess.run(
-        [node, "-e", script], input=json.dumps([sources, tone_helper]),
+        [node, "-e", script], input=json.dumps([sources, tone_helper, device, expected_badge, expected_remaining]),
         capture_output=True, text=True, timeout=10,
     )
     assert result.returncode == 0, result.stderr
@@ -114,7 +124,7 @@ const elements = Object.fromEntries(['barAutoToggle', 'barStateBadge', 'barNotic
     }]));
 const context = {
     document: {getElementById: id => elements[id] || null},
-    autoUpdateEnabled: false, topology: null, lastFleetTotal: 1, lastBehindCount: 0,
+    autoUpdateEnabled: false, topology: null, lastFleetTotal: 1, lastBehindCount: 0, lastUnknownCount: 0,
     lastAutoState: 'disabled', setToggleActive() {},
     setHidden(element, hidden) {if (element) element.hidden = hidden;},
     syncDrawerPadding() {}, renderQueueStatus() {}, refreshFirmwareStop() {},

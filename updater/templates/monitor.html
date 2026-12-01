@@ -4415,6 +4415,7 @@
         let lastNextWindow = '';       // Next maintenance window text (legacy "3:00-4:00 on tue,wed,thu")
         let lastNextWindowIso = null;  // Next maintenance window start (ISO datetime)
         let lastBehindCount = 0;       // Devices needing update
+        let lastUnknownCount = 0;      // Devices with unknown firmware status
         let lastFleetTotal = 0;        // Total devices
         let lastAutoState = '';        // Last auto-update state (idle, waiting, running, etc.)
 
@@ -8942,11 +8943,14 @@
             // crucially, no-firmware-selected reports behind=0 (devices read as
             // unknown) and must NOT be silently flipped to "Up to date".
             const OVERRIDE_STATES = { idle: true, waiting: true };
-            const effectiveAllCurrent =
+            const effectiveNoUpdates =
                 !cutoff && OVERRIDE_STATES[state] === true &&
                 lastFleetTotal > 0 &&
                 lastBehindCount === 0;
-            if (effectiveAllCurrent) {
+            const effectiveAllCurrent = effectiveNoUpdates && lastUnknownCount === 0;
+            if (effectiveNoUpdates && lastUnknownCount > 0) {
+                view.label = `${lastUnknownCount} unknown`;
+            } else if (effectiveAllCurrent) {
                 view.label = 'Up to date';
                 view.cls = 'current';
                 view.icon = CURRENT_ICON;
@@ -10277,7 +10281,8 @@
                 // freshly-loaded version status.
                 if (topology) { renderTable(); updateTabBadges(); }
 
-                lastBehindCount = (data.devices || []).filter(d => d.status === 'behind' || d.status === 'unknown' || d.update_action === 'downgrade').length;
+                lastBehindCount = (data.devices || []).filter(d => d.status === 'behind' || d.update_action === 'downgrade').length;
+                lastUnknownCount = (data.devices || []).filter(d => d.status === 'unknown').length;
                 lastFleetTotal = data.summary?.total || 0;
                 // Re-drive the scheduler UI so the "Up to date" badge override
                 // picks up the freshly-loaded counts even when the fleet
