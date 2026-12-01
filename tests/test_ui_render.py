@@ -59,6 +59,24 @@ def test_device_table_keeps_values_on_one_line_and_scrolls_horizontally():
     assert re.search(r"\.device-name-group\s*\{[^}]*contain: inline-size;", html)
 
 
+@pytest.mark.parametrize(("state", "shape_rule"), [
+    ("green", r"border-radius:\s*50%"),
+    ("yellow", r"border:\s*2px solid"),
+    ("red", r"clip-path:\s*polygon\("),
+    ("offline", r"border-radius:\s*0"),
+])
+def test_aggregate_health_dots_have_distinct_shapes_and_accessible_names(state, shape_rule):
+    html = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
+    rule = re.search(
+        rf"\.row-status-dot\.{state}\s*\{{([^}}]*)\}}", html
+    )
+    assert rule, f"missing {state} status-dot class"
+    assert re.search(shape_rule, rule.group(1)), f"{state} status-dot has no shape cue"
+    assert f'${{apHealth}}" aria-label="${{escapeHtml(aggDotTitle(apInfo))}}' in html
+    assert f'${{swHealth}}" aria-label="${{escapeHtml(aggDotTitle(swInfo))}}' in html
+    assert "title=\"${aggDotTitle(" not in html
+
+
 @pytest.mark.parametrize("name_call", [
     "deviceNameHtml(ap.ip, apName)",
     "deviceNameHtml(sw.ip, swName)",

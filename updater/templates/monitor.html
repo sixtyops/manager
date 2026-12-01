@@ -1288,10 +1288,10 @@
             display: inline-block; width: 9px; height: 9px; border-radius: 50%;
             margin-right: 6px; vertical-align: middle; flex: 0 0 auto;
         }
-        .row-status-dot.green   { background: var(--state-neutral-text); }
-        .row-status-dot.yellow  { background: var(--warning); }
-        .row-status-dot.red     { background: var(--danger-bright); }
-        .row-status-dot.offline { background: var(--text-dim); }
+        .row-status-dot.green   { background: var(--state-neutral-text); border-radius: 50%; }
+        .row-status-dot.yellow  { background: transparent; border: 2px solid var(--warning); box-sizing: border-box; }
+        .row-status-dot.red     { background: var(--danger-bright); clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+        .row-status-dot.offline { background: transparent; border: 1px solid var(--text-dim); border-radius: 0; box-sizing: border-box; }
         /* Firmware "standby bank" — hidden until the cell is hovered, so the
          * common case (banks identical) doesn't visually duplicate the active
          * version. Touch devices keep it visible (no hover). */
@@ -5695,7 +5695,7 @@
             const apInfo = aggregateApHealthInfo(ap);
             const apHealth = apInfo.bucket;
             const apHealthDot = apHealth
-                ? `<span class="row-status-dot ${apHealth}" title="${aggDotTitle(apInfo)}"></span>`
+                ? `<span class="row-status-dot ${apHealth}" aria-label="${escapeHtml(aggDotTitle(apInfo))}"></span>`
                 : '';
 
             let out = `<tr class="row-ap ${isOffline ? 'row-offline' : ''} ${isApSelected ? 'row-selected' : ''}" onclick="selectAP('${ap.ip}')">
@@ -6011,7 +6011,7 @@
                     const swInfo = aggregateSwitchHealthInfo(sw, aps);
                     const swHealth = swInfo.bucket;
                     const swHealthDot = swHealth
-                        ? `<span class="row-status-dot ${swHealth}" title="${aggDotTitle(swInfo)}"></span>`
+                        ? `<span class="row-status-dot ${swHealth}" aria-label="${escapeHtml(aggDotTitle(swInfo))}"></span>`
                         : '';
                     html += `<tr class="row-ap ${isOffline ? 'row-offline' : ''} ${isSwSelected ? 'row-selected' : ''}" onclick="selectSwitch('${sw.ip}')">
                         <td>
