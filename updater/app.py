@@ -9021,6 +9021,7 @@ async def export_devices_csv(days: int = 30, ip: str = None,
                              session: dict = Depends(require_auth)):
     import csv
     import io
+    from datetime import date, timedelta
 
     if days < 1 or days > 365:
         raise HTTPException(status_code=400, detail="days must be 1-365")
@@ -9035,7 +9036,9 @@ async def export_devices_csv(days: int = 30, ip: str = None,
     if from_date:
         rows = [row for row in rows if row.get("completed_at", "") >= from_date]
     if to_date:
-        rows = [row for row in rows if row.get("completed_at", "") <= to_date]
+        # Accept both date-only values and the UI's YYYY-MM-DDT23:59:59 value.
+        exclusive_end = (date.fromisoformat(to_date[:10]) + timedelta(days=1)).isoformat()
+        rows = [row for row in rows if row.get("completed_at", "") < exclusive_end]
     if not rows:
         return StreamingResponse(
             iter(["No data for the selected period\n"]),
