@@ -3020,6 +3020,7 @@
         <div class="table-card">
             <div class="table-toolbar">
                 <input type="text" id="deviceFilterQuery" name="deviceFilterQuery" placeholder="Filter by name, IP, or site (comma for multiple)" aria-label="Search devices">
+                <button class="btn btn-sm btn-secondary hidden" id="showAllCpesBtn" type="button" onclick="clearCPESelection()">Show all CPEs</button>
                 <span id="activeFilterChips" class="filter-chips" style="display:none;"></span>
                 <span class="toolbar-right">
                     <span id="fleetStatusChips" class="fleet-status-chips" style="display:none;" role="group" aria-label="Filter by update status"></span>
@@ -4235,6 +4236,7 @@
 
         let ws = null;
         let chart = null;
+        let shChartPointerDown = null;
         let topology = null;
         let selectedNode = { type: 'all' };
         let fleetStatusMap = new Map(); // ip -> { target_version, status }
@@ -5932,6 +5934,8 @@
             }
 
             tbody.innerHTML = html;
+            const showAllCpesBtn = document.getElementById('showAllCpesBtn');
+            if (showAllCpesBtn) showAllCpesBtn.classList.toggle('hidden', selectedNode?.type !== 'cpe');
             updateCheckboxStates();
             updateSelectionBar();
             updateDeviceFilterSummary(visibleRows, totalRows);
@@ -6045,6 +6049,10 @@
         }
 
         function selectCPE(ip) {
+            if (selectedNode?.type === 'cpe' && selectedNode.data?.ip === ip) {
+                clearCPESelection();
+                return;
+            }
             const result = findCPE(ip);
             if (!result) return;
             selectedNode = { type: 'cpe', data: result.cpe, ap: result.ap };
@@ -6052,6 +6060,19 @@
             updateChart();
             highlightChartPoint(ip);
         }
+
+        function clearCPESelection() {
+            if (selectedNode?.type !== 'cpe') return;
+            selectedNode = { type: 'all' };
+            renderTable();
+            updateChart();
+        }
+
+        document.addEventListener('keydown', event => {
+            if (event.key === 'Escape' && selectedNode?.type === 'cpe') {
+                clearCPESelection();
+            }
+        });
 
         function selectSwitch(ip) {
             const result = findSwitch(ip);
@@ -6400,6 +6421,12 @@
                     },
                     onClick: (e, els) => {
                         if (els.length) { const r = els[0].element?.$context?.raw; if (r?.cpe) selectCPE(r.cpe.ip); }
+                        else {
+                            const point = e.native;
+                            const start = shChartPointerDown;
+                            shChartPointerDown = null;
+                            if (selectedNode?.type === 'cpe' && point && start && Math.hypot(point.clientX - start.x, point.clientY - start.y) < 5) clearCPESelection();
+                        }
                     },
                     scales: {
                         x: { type: 'linear', min: 0,
@@ -6462,6 +6489,7 @@
                     },
                     onClick: (e, els) => {
                         if (els.length) { const r = els[0].element?.$context?.raw; if (r?.cpe) selectCPE(r.cpe.ip); }
+                        else if (selectedNode?.type === 'cpe') clearCPESelection();
                     },
                     scales: {
                         x: { type: 'linear', min: 0,
@@ -6602,7 +6630,9 @@
                 const { titleSuffix } = shCollectCpes();
                 tEl.textContent = shView === 'rain' ? 'Rain Fade Tolerance' : ('Signal vs Distance \u00b7 ' + titleSuffix);
                 const cfg = shView === 'rain' ? shBuildRainChart() : shBuildDistanceChart();
-                chart = new Chart(document.getElementById('signalChart').getContext('2d'), cfg);
+                const canvas = document.getElementById('signalChart');
+                canvas.onpointerdown = event => { shChartPointerDown = { x: event.clientX, y: event.clientY }; };
+                chart = new Chart(canvas.getContext('2d'), cfg);
                 if (shView === 'distance') {
                     const segs = chart.options.plugins.shMarginLines?.segments;
                     if (segs && segs.length) shDetachGrayHover = shAttachGrayHover(chart, segs);
