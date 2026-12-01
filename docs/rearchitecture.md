@@ -39,7 +39,7 @@ The specific problems this plan fixes:
 | Distribution | **Pinned GHCR image.** `docker-compose.yml` gains `image: ghcr.io/sixtyops/manager:vX.Y.Z`; `install.sh` stops cloning source; upgrade is "edit the tag, `docker compose pull && up -d`". Release-side signed-tag verification stays in CI. |
 | Frontend | **Split into modules, still vanilla.** No framework, no build step. Separate JS/CSS files per area. |
 | Vendor abstraction | **Tachyon only.** Remove `VendorDriver` and the Mikrotik/Cambium stubs. |
-| Test bar | **Unit tests green on every PR; live `dev_blocking` hardware lane required for any PR touching the update engine, scheduler, or gate.** |
+| Test bar | **Unit tests green on every PR. Release benches will use the `dev-bench` workflow from [#944](https://github.com/sixtyops/manager/issues/944), which is being built.** |
 
 ### Feature disposition
 
