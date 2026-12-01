@@ -80,7 +80,7 @@ def test_compliance_refresh_keeps_last_successful_check_after_failure():
         pytest.skip("An existing Playwright package is required")
 
     source = TEMPLATE.read_text(encoding="utf-8")
-    check_start = source.index("        async function checkCompliance() {")
+    check_start = source.index("        async function checkCompliance(selectedIps = null) {")
     check_end = source.index("\n        // Config Policy UI", check_start)
     cell_start = source.index("        function configLastCheckedCell(ip) {")
     cell_end = source.index("\n        function configActionsCell", cell_start)

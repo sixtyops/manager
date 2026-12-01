@@ -11052,19 +11052,22 @@
             }
         }
 
-        async function checkCompliance() {
+        async function checkCompliance(selectedIps = null) {
             const btn = document.getElementById('checkComplianceBtn');
             const origText = btn ? btn.textContent : null;
             if (btn) { btn.disabled = true; btn.textContent = 'Polling devices\u2026'; }
             showToast('Polling devices for fresh configs\u2026', 'info', 3000);
             try {
-                const resp = await fetch('/api/config-compliance?refresh=true');
+                const params = new URLSearchParams({refresh: 'true'});
+                if (selectedIps) selectedIps.forEach(ip => params.append('ip', ip));
+                const resp = await fetch(`/api/config-compliance?${params}`);
                 if (!resp.ok) {
                     const err = await resp.json().catch(() => ({}));
                     throw new Error(extractDetail(err.detail) || `HTTP ${resp.status}`);
                 }
                 const data = await resp.json();
-                configCompliance = data.devices || {};
+                if (selectedIps) configCompliance = {...configCompliance, ...(data.devices || {})};
+                else configCompliance = data.devices || {};
                 const cfgResp = await fetch('/api/configs');
                 if (cfgResp.ok) {
                     const cfgData = await cfgResp.json();
@@ -11082,7 +11085,7 @@
                 if (activeColumnMode === 'config') renderTable();
                 updateConfigStats();
 
-                const entries = Object.values(configCompliance);
+                const entries = Object.values(data.devices || {});
                 const total = entries.length;
                 const ok = entries.filter(e => e.compliant === true).length;
                 const bad = entries.filter(e => e.compliant === false).length;
@@ -11830,8 +11833,9 @@
         }
 
         async function checkComplianceForSelected() {
-            showToast('Checking compliance...');
-            checkCompliance();
+            const ips = [...checkedDevices];
+            if (!ips.length) { showToast('No devices selected'); return; }
+            await checkCompliance(ips);
         }
 
         function handleConfigPushUpdate(msg) {
