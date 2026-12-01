@@ -1691,6 +1691,55 @@ class TestConfigComplianceAPI:
         assert device["stale"] is False
         assert device["evidence_age_seconds"] <= 1
 
+    def test_refresh_selected_device_polls_and_returns_only_that_device(self, authed_client, mock_db):
+        from unittest.mock import patch
+
+        selected_ip = "10.0.0.1"
+        other_ip = "10.0.0.2"
+        for ip in (selected_ip, other_ip):
+            self._seed_config(mock_db, ip, {"services": {}})
+            mock_db.execute(
+                "INSERT INTO access_points (ip, tower_site_id, username, password, enabled) "
+                "VALUES (?, NULL, 'admin', 'pw', 1)", (ip,),
+            )
+        mock_db.commit()
+
+        class RecordingPoller:
+            polled_ips = None
+
+            async def poll_configs_for_ips(self, ips):
+                self.polled_ips = ips
+
+        poller = RecordingPoller()
+        with patch("updater.app.get_poller", return_value=poller):
+            resp = authed_client.get(
+                f"/api/config-compliance?refresh=true&ip={selected_ip}"
+            )
+
+        assert resp.status_code == 200
+        assert poller.polled_ips == [selected_ip]
+        assert resp.json()["polled"] == 1
+        assert set(resp.json()["devices"]) == {selected_ip}
+
+    def test_compliance_accepts_two_selected_ips(self, authed_client, mock_db):
+        selected_ips = ("10.0.0.1", "10.0.0.2")
+        for ip in selected_ips:
+            self._seed_config(mock_db, ip, {"services": {}})
+
+        resp = authed_client.get(
+            "/api/config-compliance?ip=10.0.0.1&ip=10.0.0.2"
+        )
+
+        assert resp.status_code == 200
+        assert set(resp.json()["devices"]) == set(selected_ips)
+
+    def test_compliance_rejects_more_than_1000_selected_ips(self, authed_client):
+        query = "&".join(f"ip=10.0.0.{index}" for index in range(1001))
+        resp = authed_client.get(f"/api/config-compliance?{query}")
+
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Use 1000 or fewer IP values."
+
     def test_compliance_require_auth(self, client):
         resp = client.get("/api/config-compliance", follow_redirects=False)
         assert resp.status_code in (401, 303)
