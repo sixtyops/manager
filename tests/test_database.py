@@ -115,6 +115,32 @@ def test_retired_radius_tables_are_absent_after_schema_setup():
         conn.close()
 
 
+def test_init_db_removes_retired_radius_settings_from_upgraded_database(tmp_path, monkeypatch):
+    db_path = tmp_path / "manager.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.executemany(
+        "INSERT INTO settings (key, value) VALUES (?, ?)",
+        [
+            ("builtin_radius_secret", "legacy-plaintext-secret"),
+            ("builtin_radius_secret_updated_at", "2025-01-01"),
+            ("radius_server_secret", "encrypted-or-plaintext"),
+            ("radius_server_ldap_bind_password", "legacy-bind-password"),
+            ("radius_secret", "keep-this-setting"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(db, "DB_PATH", db_path)
+    db.init_db()
+
+    with sqlite3.connect(db_path) as conn:
+        keys = {row[0] for row in conn.execute("SELECT key FROM settings")}
+    assert not any(key.startswith(("builtin_radius_", "radius_server_")) for key in keys)
+    assert "radius_secret" in keys
+
+
 def test_init_db_preserves_existing_device_group_rows(tmp_path, monkeypatch):
     db_path = tmp_path / "manager.db"
     conn = sqlite3.connect(db_path)

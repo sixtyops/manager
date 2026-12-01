@@ -314,6 +314,12 @@ def _migrate(db):
     db.execute("DROP TABLE IF EXISTS radius_users")
     db.execute("DROP TABLE IF EXISTS radius_auth_log")
     db.execute("DROP TABLE IF EXISTS radius_client_overrides")
+    # Remove retired RADIUS settings, including legacy plaintext secrets.
+    db.execute(
+        "DELETE FROM settings WHERE "
+        "substr(key, 1, length(?)) = ? OR substr(key, 1, length(?)) = ?",
+        ("builtin_radius_", "builtin_radius_", "radius_server_", "radius_server_"),
+    )
 
     # Add sha256 column to firmware_registry
     try:

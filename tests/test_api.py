@@ -289,6 +289,22 @@ class TestSettingsAPI:
         assert resp.status_code == 200
         assert "settings" in resp.json()
 
+    def test_get_settings_omits_retired_radius_settings_after_migration(self, authed_client, mock_db):
+        mock_db.executemany(
+            "INSERT INTO settings (key, value) VALUES (?, ?)",
+            [
+                ("builtin_radius_secret", "legacy-plaintext-secret"),
+                ("radius_server_secret", "legacy-plaintext-secret"),
+                ("radius_server_ldap_bind_password", "legacy-bind-password"),
+            ],
+        )
+        db._migrate(mock_db)
+
+        response = authed_client.get("/api/settings")
+        assert response.status_code == 200
+        settings = response.json()["settings"]
+        assert not any(key.startswith(("builtin_radius_", "radius_server_")) for key in settings)
+
     def test_update_settings(self, authed_client):
         resp = authed_client.put("/api/settings", json={"schedule_enabled": "true"})
         assert resp.status_code == 200
