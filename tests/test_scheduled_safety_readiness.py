@@ -1,5 +1,6 @@
 """Auto-Update controls admission; old readiness values have no effect."""
 
+import asyncio
 from datetime import timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -138,6 +139,47 @@ async def test_revocation_during_tick_holds_new_admission(
         assert scheduler._state == "disabled"
     if boundary in {"time", "weather"}:
         assert db.get_current_rollout() is None
+
+
+@pytest.mark.asyncio
+async def test_auto_update_off_during_background_weather_fetch_holds_admission(mock_db, monkeypatch):
+    _seed_aps(10)
+    db.set_settings(_settings())
+    db.set_settings({"weather_check_enabled": "true", "temperature_unit": "c"})
+    scheduler, start = _make_scheduler()
+    harness = _Harness(scheduler, monkeypatch)
+    now = harness.now.astimezone(timezone.utc)
+    scheduler._utc_clock = lambda: now
+    fetch_pending = asyncio.Event()
+    fetch_complete = asyncio.Event()
+    reading_ready = asyncio.Event()
+
+    async def fetch_weather(_location):
+        fetch_pending.set()
+        await fetch_complete.wait()
+        return True, {"temperature_c": 10, "time": now.isoformat()}
+
+    async def broadcast(status):
+        if status["weather_attempt_state"] == "succeeded":
+            reading_ready.set()
+
+    monkeypatch.setattr("updater.scheduler.services.check_weather_ok", fetch_weather)
+    scheduler.broadcast_func = broadcast
+    await scheduler.start()
+    try:
+        await asyncio.wait_for(fetch_pending.wait(), timeout=2)
+        assert scheduler.get_status()["weather_attempt_state"] == "fetching"
+        db.set_setting("schedule_enabled", "false")
+        fetch_complete.set()
+        await asyncio.wait_for(reading_ready.wait(), timeout=2)
+        await harness.tick()
+
+        assert scheduler.get_status()["weather_reading_state"] == "fresh"
+        assert scheduler._state == "disabled"
+        start.assert_not_awaited()
+        assert db.get_current_rollout() is None
+    finally:
+        await scheduler.stop()
 
 
 def test_unreadable_current_auto_update_holds_admission():
