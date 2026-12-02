@@ -15,6 +15,7 @@ TARGETS = (
     ("tna-303l", "TNA-303L", "tna-303l-1.2.3-r123.bin", "b" * 64),
 )
 NOW = datetime(2026, 6, 2, 3, 15, tzinfo=timezone.utc)
+WINDOW_START = NOW.replace(minute=0)
 EXPIRES = NOW + timedelta(minutes=10)
 CUTOFF = NOW + timedelta(minutes=30)
 LOCATION = "60601"
@@ -104,7 +105,7 @@ def assert_weather_deferral(job, ips):
 async def test_weather_expiry_defers_queue_and_persists_cutoffs(weather_runner, monkeypatch, tmp_path):
     scheduler, update, clock = weather_runner
     before = admit_targets()
-    earlier = NOW - timedelta(minutes=5)
+    earlier = WINDOW_START - timedelta(minutes=5)
     spare = db.record_firmware_window_admission("tna-30x", "c" * 64, WINDOW, earlier.isoformat())
     other_window = db.record_firmware_window_admission(
         "tna-30x", "d" * 64, NEXT_WINDOW, CUTOFF.isoformat(),
@@ -130,7 +131,7 @@ async def test_weather_expiry_defers_queue_and_persists_cutoffs(weather_runner, 
     assert completion.args == (job.job_id, 1, 0)
     assert completion.kwargs["deferral_reasons"] == {DEVICES[1]: "cutoff_reached"}
     shortened = admit_targets()
-    assert shortened == [dict(row, cutoff_utc=EXPIRES.isoformat()) for row in before]
+    assert shortened == [dict(row, cutoff_utc=WINDOW_START.isoformat()) for row in before]
     assert db.record_firmware_window_admission("tna-30x", "c" * 64, WINDOW, CUTOFF.isoformat()) == spare
     assert db.record_firmware_window_admission(
         "tna-30x", "d" * 64, NEXT_WINDOW, CUTOFF.isoformat(),
@@ -167,8 +168,9 @@ async def test_weather_expiry_defers_queue_and_persists_cutoffs(weather_runner, 
         }
 
     monkeypatch.setattr(app, "get_scheduler", lambda: restarted)
-    clock.current = EXPIRES + timedelta(minutes=1)
+    clock.current = NOW - timedelta(minutes=5)
     refresh_weather()
+    assert restarted._weather_admission_reason(db.get_all_settings(), clock.current) is None
     retry = runner_job("same-window-retry")
     update.reset_mock()
     await app.run_update_job(retry, concurrency=1)
@@ -211,24 +213,68 @@ async def test_closed_admission_takes_precedence_over_expired_weather(
 
 
 @pytest.mark.asyncio
-async def test_cutoff_update_failure_rolls_back_and_defers_queue(weather_runner):
-    _, update, clock = weather_runner
-    clock.current = EXPIRES
+@pytest.mark.parametrize("operation", ["write", "read-back"])
+async def test_cutoff_persistence_failure_stops_window(weather_runner, operation):
+    scheduler, update, clock = weather_runner
     before = admit_targets()
+    trigger_action = (
+        "RAISE(ABORT, 'second cutoff write failed')" if operation == "write" else "RAISE(IGNORE)"
+    )
     with db.get_db() as conn:
         conn.execute(
             "CREATE TRIGGER reject_cutoff BEFORE UPDATE OF cutoff_utc ON firmware_window_timing "
             "WHEN EXISTS (SELECT 1 FROM firmware_window_timing "
             "WHERE cutoff_utc = NEW.cutoff_utc) "
-            "BEGIN SELECT RAISE(ABORT, 'second cutoff write failed'); END"
+            f"BEGIN SELECT {trigger_action}; END"
         )
+    job = runner_job()
+
+    async def finish_device_after_expiry(job, ip, pass_number):
+        clock.current = EXPIRES
+        job.devices[ip].status = "success"
+
+    update.side_effect = finish_device_after_expiry
+    await app.run_update_job(job, concurrency=1)
+
+    update.assert_awaited_once_with(job, DEVICES[0], pass_number=1)
+    assert [device.status for device in job.devices.values()] == ["success", "cancelled"]
+    assert admit_targets() == before
+    stop = db.get_firmware_window_stop(WINDOW)
+    assert stop["gate"] == "admission"
+    assert "Could not persist firmware window cutoffs" in stop["reason"]
+    assert db.get_unresolved_firmware_window_stops()[0]["id"] == stop["id"]
+
+    scheduler._weather_info.update(
+        time=clock.current.isoformat(),
+        fetched_at=clock.current.isoformat(),
+        expires_at=(clock.current + timedelta(minutes=10)).isoformat(),
+    )
+    assert scheduler._weather_admission_reason(db.get_all_settings(), clock.current) is None
+    retry = runner_job("same-window-retry")
+    update.reset_mock()
+    await app.run_update_job(retry, concurrency=1)
+
+    update.assert_not_awaited()
+    assert retry.cancelled
+    assert db.get_firmware_window_stop(WINDOW)["id"] == stop["id"]
+
+
+@pytest.mark.asyncio
+async def test_low_temperature_defers_with_scheduler_reason(weather_runner):
+    scheduler, update, clock = weather_runner
+    admit_targets()
+    scheduler._weather_info["temperature_c"] = -20.0
+    reason = scheduler._weather_admission_reason(db.get_all_settings(), clock.current)
+    assert reason.startswith("Temperature ")
     job = runner_job()
 
     await app.run_update_job(job, concurrency=1)
 
     update.assert_not_awaited()
-    assert_weather_deferral(job, DEVICES)
-    assert admit_targets() == before
+    for device in job.devices.values():
+        assert device.deferral_reason == "cutoff_reached"
+        assert device.deferral_message == f"{reason}. Remaining devices will retry next window."
+    assert db.get_firmware_window_stop(WINDOW) is None
 
 
 @pytest.mark.asyncio
@@ -248,7 +294,7 @@ async def test_unavailable_weather_check_defers_queue(weather_runner, monkeypatc
 
     update.assert_not_awaited()
     assert_weather_deferral(job, DEVICES)
-    assert all(row["cutoff_utc"] == NOW.isoformat() for row in admit_targets())
+    assert all(row["cutoff_utc"] == WINDOW_START.isoformat() for row in admit_targets())
 
 
 @pytest.mark.asyncio
