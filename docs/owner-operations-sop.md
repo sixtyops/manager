@@ -18,7 +18,9 @@ procedures do not extend Manager authority.
 
 **Detail:** Follow the canonical [feature owner model](https://github.com/isolson/personal-processes/blob/master/docs/feature-owner.md).
 The operator starts one owner for each epic, by desk, and talks to that owner
-directly. There is no PM, orchestrator, or standing repository lead. Keep the
+directly. There is no PM, orchestrator, or standing repository lead in the
+current model. Older records may use these role names; confirm current ownership
+before using them. Keep the
 Context, Decisions with a why, Next, log, and sub-issues in the epic body.
 Workers are Luna. Each worker takes one sub-issue in a fresh session and a
 worktree, and ends with a `DONE` line. Never run two workers on dependent
@@ -370,7 +372,10 @@ configuration and each loop status; do not dump credential files or environments
 
 **Key points:** Use the current review-loop and dev-host procedures.
 
-**Detail:** Worker GitHub label edits do not wake the review loop; the owner re-adds `agent:review`. Set bench session-proof timeout to at least 600 seconds. The dev host lock holder must run detached on the host through the `devlock` helper. The sign-off packet usually arrives in about five minutes. When a safety reviewer requires live-write approval, `ask-operator` through Signal is the trusted channel and needs `needs live-write`. Standing lab and dev-host approval is recorded in [dev-hardware-validation.md](dev-hardware-validation.md#lab-firmware-authority).
+**Detail:** Worker GitHub label edits do not wake the review loop; the owner re-adds `agent:review`. Set bench session-proof timeout to at least 600 seconds. The dev host lock holder must run detached on the host through the `devlock` helper. The sign-off packet usually arrives in about five minutes. When a safety reviewer requires live-write approval, use the approved
+`ask-operator` workflow and set `needs live-write`. Do not send a direct Signal
+message. Standing lab and dev-host approval is recorded in
+[dev-hardware-validation.md](dev-hardware-validation.md#lab-firmware-authority).
 
 ### Dev host runs
 

@@ -3,7 +3,7 @@
 > **Status:** this page describes the code as it runs today. The product is being
 > cut back to the firmware core (North Star v2, epic
 > [#316](https://github.com/sixtyops/manager/issues/316)). The target module layout is
-> in [rearchitecture.md](rearchitecture.md#target-layout). Modules marked
+> in the [rearchitecture decisions](rearchitecture.md#decisions). Modules marked
 > **(being removed)** below are deleted by that plan: SNMP traps, webhooks,
 > syslog forwarding, SFTP backup, the self-update apply path, the vendor
 > abstraction, feature gating, and the removed dummy poller.
