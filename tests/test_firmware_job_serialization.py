@@ -62,11 +62,7 @@ async def test_completion_data_keeps_success_failure_and_deferral_counts(mock_db
     def on_job_completed(job_id, success_count, failed_count, **kwargs):
         received.update(job_id=job_id, success_count=success_count, failed_count=failed_count, **kwargs)
 
-    monkeypatch.setattr(app_module, "get_scheduler", lambda: types.SimpleNamespace(
-        on_job_completed=on_job_completed,
-        _weather_admission_reason=lambda *_args: None,
-        _utc_clock=lambda: datetime.now(),
-    ))
+    monkeypatch.setattr(app_module, "get_scheduler", lambda: types.SimpleNamespace(on_job_completed=on_job_completed))
     monkeypatch.setattr(app_module, "_scheduled_job_guard", AsyncMock(return_value=(True, "")))
     monkeypatch.setattr(app_module, "broadcast", AsyncMock())
     monkeypatch.setattr(app_module.services, "get_timezone", AsyncMock(return_value="UTC"))

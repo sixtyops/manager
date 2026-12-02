@@ -6007,6 +6007,72 @@ def _firmware_write_gate(job: "UpdateJob", ip: str) -> tuple[bool, str]:
     return False, reason
 
 
+def _shorten_firmware_window_cutoffs(window_key, now: datetime) -> None:
+    """Close all target admissions for this window in one transaction."""
+    key = json.dumps(list(window_key), separators=(",", ":"))
+
+    def read_rows(conn):
+        return conn.execute(
+            "SELECT family, target_sha256, ordinal, last_window_key, cutoff_utc "
+            "FROM firmware_window_timing WHERE last_window_key = ?",
+            (key,),
+        ).fetchall()
+
+    with db.get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = read_rows(conn)
+        if not rows:
+            raise ValueError("No firmware timing rows for this window")
+        expected = {}
+        for row in rows:
+            family, target, ordinal, stored_key, stored_cutoff = tuple(row)
+            cutoff = datetime.fromisoformat(stored_cutoff)
+            if (
+                not family or not target
+                or type(ordinal) is not int or ordinal < 1
+                or cutoff.utcoffset() is None
+            ):
+                raise ValueError("Invalid firmware window timing row")
+            shortened = now.isoformat() if now < cutoff else stored_cutoff
+            expected[family, target] = (ordinal, stored_key, shortened)
+
+        conn.executemany(
+            "UPDATE firmware_window_timing SET cutoff_utc = ?, updated_at = CURRENT_TIMESTAMP "
+            "WHERE family = ? AND target_sha256 = ? AND last_window_key = ? AND cutoff_utc != ?",
+            [(cutoff, family, target, key, cutoff)
+             for (family, target), (_, _, cutoff) in expected.items()],
+        )
+        if {(row[0], row[1]): tuple(row)[2:] for row in read_rows(conn)} != expected:
+            raise ValueError("Could not verify shortened firmware window cutoffs")
+
+
+def _check_runner_weather(job: "UpdateJob", ip: str) -> bool:
+    """Defer the serial queue when Weather Guard blocks a new start."""
+    try:
+        scheduler = get_scheduler()
+        if scheduler is None:
+            raise RuntimeError("Weather scheduler is unavailable")
+        reason = scheduler._weather_admission_reason(
+            db.get_all_settings(), scheduler._utc_clock(),
+        )
+    except Exception as exc:
+        reason = f"Weather check failed: {exc}"
+    if not reason:
+        return True
+
+    logger.warning("Job %s: Weather Guard deferred device %s: %s", job.job_id, ip, reason)
+    try:
+        _shorten_firmware_window_cutoffs(job.window_key, datetime.now(timezone.utc))
+    except Exception:
+        logger.exception("Job %s: could not shorten firmware window cutoffs", job.job_id)
+
+    _record_device_deferral(
+        job, ip, rollout_gate.FIRMWARE_CUTOFF_REASON,
+        "Weather Guard is unverified. Remaining devices will retry next window.",
+    )
+    return False
+
+
 def _record_device_deferral(job: "UpdateJob", ip: str, reason_code: str, reason: str) -> None:
     device_status = job.devices[ip]
     device_status.status = "pending"
@@ -7057,21 +7123,10 @@ async def run_update_job(job: UpdateJob, concurrency: int):
             # Exact scheduled entries are a queue, not independent tasks.
             # Await each complete update and persist its result before moving on.
             for ip in device_ips:
-                if job.is_scheduled:
-                    scheduler = get_scheduler()
-                    try:
-                        if scheduler is None:
-                            raise RuntimeError("Weather scheduler is unavailable")
-                        reason = scheduler._weather_admission_reason(
-                            db.get_all_settings(), scheduler._utc_clock(),
-                        )
-                    except Exception as exc:
-                        logger.warning("Weather check failed before device %s: %s", ip, exc)
-                        reason = "Weather admission is unverified for this window"
-                    if reason:
-                        _stop_firmware_window(job, ip, "weather", reason)
-                        break
-                await _run_device(ip, pass_number)
+                if not job.is_scheduled or (
+                    _firmware_write_gate(job, ip)[0] and _check_runner_weather(job, ip)
+                ):
+                    await _run_device(ip, pass_number)
                 if job.cancelled:
                     break
                 if ip in getattr(job, "_deferred_admission_ips", set()):
