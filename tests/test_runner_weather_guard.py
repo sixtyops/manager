@@ -260,6 +260,59 @@ async def test_cutoff_persistence_failure_stops_window(weather_runner, operation
 
 
 @pytest.mark.asyncio
+async def test_double_persistence_failure_blocks_same_window_admission(
+    weather_runner, monkeypatch, caplog,
+):
+    scheduler, update, clock = weather_runner
+    before = admit_targets()
+    monkeypatch.setattr(app, "_closed_scheduled_firmware_windows", set())
+    with db.get_db() as conn:
+        conn.execute(
+            "CREATE TRIGGER reject_cutoff BEFORE UPDATE OF cutoff_utc ON firmware_window_timing "
+            "BEGIN SELECT RAISE(ABORT, 'cutoff storage unavailable'); END"
+        )
+    stop_write = Mock(side_effect=RuntimeError("stop storage unavailable"))
+    job = runner_job()
+
+    async def finish_device_after_expiry(job, ip, pass_number):
+        clock.current = EXPIRES
+        job.devices[ip].status = "success"
+
+    update.side_effect = finish_device_after_expiry
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "stop_firmware_window", stop_write)
+        await app.run_update_job(job, concurrency=1)
+
+    stop_write.assert_called_once()
+    update.assert_awaited_once_with(job, DEVICES[0], pass_number=1)
+    assert [device.status for device in job.devices.values()] == ["success", "cancelled"]
+    assert any(
+        record.levelname == "ERROR"
+        and "admission and stop persistence failed" in record.getMessage()
+        for record in caplog.records
+    )
+
+    with db.get_db() as conn:
+        conn.execute("DROP TRIGGER reject_cutoff")
+    assert admit_targets() == before
+    assert db.get_firmware_window_stop(WINDOW) is None
+    scheduler._weather_info.update(
+        time=clock.current.isoformat(),
+        fetched_at=clock.current.isoformat(),
+        expires_at=(clock.current + timedelta(minutes=10)).isoformat(),
+    )
+    assert scheduler._weather_admission_reason(db.get_all_settings(), clock.current) is None
+    update.reset_mock()
+
+    with pytest.raises(RuntimeError, match="admission is closed for this window"):
+        await app._start_scheduled_update(
+            ap_ips=[], firmware_file=TARGETS[0][2], window_key=WINDOW,
+        )
+
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_low_temperature_defers_with_scheduler_reason(weather_runner):
     scheduler, update, clock = weather_runner
     admit_targets()

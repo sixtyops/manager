@@ -131,6 +131,8 @@ update_jobs: Dict[str, "UpdateJob"] = {}
 # workers need a shared owner before they can safely admit firmware jobs.
 _firmware_job_owner_guard = threading.Lock()
 _firmware_job_owner: str | None = None
+_closed_scheduled_firmware_windows: set[tuple[str, str]] = set()
+_WINDOW_PERSISTENCE_FAILURE = "Scheduled firmware admission is closed for this window after a persistence failure."
 
 
 def _claim_firmware_job_owner() -> str:
@@ -5252,6 +5254,8 @@ async def _start_scheduled_update(
         "schedule_end_hour": end_hour,
         "schedule_timezone": schedule_timezone,
     })
+    if window_key and tuple(window_key) in _closed_scheduled_firmware_windows:
+        raise RuntimeError(_WINDOW_PERSISTENCE_FAILURE)
     try:
         _check_firmware_window_admission(window_key)
     except HTTPException as exc:
@@ -6158,6 +6162,8 @@ async def _scheduled_job_guard(job: "UpdateJob") -> tuple[bool, str]:
     """Fail-safe runtime gate for scheduled jobs."""
     if not job.is_scheduled:
         return (True, "")
+    if job.window_key and tuple(job.window_key) in _closed_scheduled_firmware_windows:
+        return (False, _WINDOW_PERSISTENCE_FAILURE)
 
     if (
         job.start_hour is None
@@ -7111,7 +7117,15 @@ async def run_update_job(job: UpdateJob, concurrency: int):
                 try:
                     _stop_firmware_window(job, ip, gate, err_text)
                 except Exception:
-                    logger.exception("Job %s: could not persist the firmware window stop", job.job_id)
+                    if not device_started and job.is_scheduled and job.window_key:
+                        _closed_scheduled_firmware_windows.add(tuple(job.window_key))
+                        logger.exception(
+                            "Job %s: closed scheduled window %s for this process after admission "
+                            "and stop persistence failed. Admission error: %s",
+                            job.job_id, job.window_key, exc,
+                        )
+                    else:
+                        logger.exception("Job %s: could not persist the firmware window stop", job.job_id)
 
     for device_ips, pass_number, phase_label in phases:
         if job.cancelled:
