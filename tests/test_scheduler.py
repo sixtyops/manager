@@ -543,6 +543,7 @@ class TestSchedulerStartFailure:
         fw = "tna-30x-1.2.3-r123.bin"
         db.set_settings({
             "schedule_enabled": "true",
+            "weather_check_enabled": "false",
             "selected_firmware_30x": fw,
             "timezone": "America/Chicago",
             "schedule_days": "mon,tue,wed,thu,fri,sat,sun",
@@ -636,6 +637,7 @@ class TestSchedulerStartFailure:
         fw = "tna-30x-1.2.3-r123.bin"
         db.set_settings({
             "schedule_enabled": "true",
+            "weather_check_enabled": "false",
             "selected_firmware_30x": fw,
             "timezone": "America/Chicago",
             "schedule_days": "mon,tue,wed,thu,fri,sat,sun",
@@ -687,6 +689,7 @@ class TestSchedulerStartFailure:
         fw = "tna-30x-1.2.3-r123.bin"
         db.set_settings({
             "schedule_enabled": "true",
+            "weather_check_enabled": "false",
             "selected_firmware_30x": fw,
             "timezone": "America/Chicago",
             "schedule_days": "mon,tue,wed,thu,fri,sat,sun",
@@ -1025,3 +1028,24 @@ async def test_queue_rejects_unresolved_auto_identity(mock_db, monkeypatch):
     start.assert_not_awaited()
     assert scheduler._state == "waiting"
     assert scheduler._block_reason == "Maintenance window identity is invalid"
+
+
+@pytest.mark.asyncio
+async def test_weather_failure_retries_and_success_clears_failure(mock_db, monkeypatch):
+    from updater import services
+
+    scheduler = AutoUpdateScheduler(AsyncMock(), AsyncMock())
+    settings = {"zip_code": "", "min_temperature_c": "-10"}
+    monkeypatch.setattr(services, "check_weather_ok", AsyncMock(return_value=(True, None)))
+    assert await scheduler._refresh_weather(settings) is False
+    assert scheduler._weather_attempt_state == "failed"
+    assert scheduler._weather_failure_reason
+
+    current = datetime.now().replace(second=0, microsecond=0)
+    monkeypatch.setattr(services, "check_weather_ok", AsyncMock(return_value=(True, {
+        "temperature_c": 2.0, "time": current.isoformat(),
+    })))
+    assert await scheduler._refresh_weather(settings) is True
+    assert scheduler._weather_attempt_state == "succeeded"
+    assert scheduler._weather_failure_reason is None
+    assert scheduler._weather_last_success
