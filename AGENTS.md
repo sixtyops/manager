@@ -3,6 +3,16 @@
 SixtyOps Manager automates firmware updates for Tachyon devices.
 Follow this file before work. `CLAUDE.md` is a symlink to it; keep one source.
 
+## North star
+
+All work in this repository serves the Treehouse north star ([sixtyops/treehouse-architecture#4284](https://github.com/sixtyops/treehouse-architecture/issues/4284)):
+
+1. **Treehouse runs itself safely.** Systems stay current and healthy without tending. Changes happen automatically and safely, and only within work that a human approved.
+2. **Problems fix themselves.** Faults are resolved without a person. A physical fault degrades service in a way that customers do not notice, until someone can visit at a convenient time.
+3. **Anyone comfortable on a ladder can fix what remains.** Field work needs no technical knowledge. Everything else happens remotely within minutes, and the system learns from the field work.
+
+Judge each change by one test: does it remove a human step or a failure that customers notice? A router change needs a plan that a human approved.
+
 ## Agent rules
 
 Follow this file. These rules match `AGENT_LOOP_REPO_RULES` in
