@@ -13,6 +13,41 @@ from updater.poller import NetworkPoller
 from updater.vendors import init_vendors
 from updater.vendors.tachyon import TachyonDriver
 from updater.vendors.tachyon.client import TachyonClient
+from scripts.bench.memory_probe_contract import validate_memory_result
+
+
+@pytest.mark.parametrize("count", [100, 200])
+def test_memory_probe_result_contract(count):
+    result = {
+        "configs": count,
+        "successful_fetches": count,
+        "stored_snapshots": count,
+        "retained_rss_mb": 12.5,
+        "peak_rss_mb": 15.0,
+        "allocation_growth_mb": 8.0,
+    }
+    assert validate_memory_result(result, count) is result
+
+
+@pytest.mark.parametrize("changes", [
+    {"successful_fetches": 99},
+    {"stored_snapshots": 99},
+    {"peak_rss_mb": 10.0},
+    {"allocation_growth_mb": float("inf")},
+    {"extra": 1},
+])
+def test_memory_probe_result_contract_rejects_incomplete_or_invalid_results(changes):
+    result = {
+        "configs": 100,
+        "successful_fetches": 100,
+        "stored_snapshots": 100,
+        "retained_rss_mb": 12.5,
+        "peak_rss_mb": 15.0,
+        "allocation_growth_mb": 8.0,
+    }
+    result.update(changes)
+    with pytest.raises(ValueError):
+        validate_memory_result(result, 100)
 
 
 def _rss_bytes():

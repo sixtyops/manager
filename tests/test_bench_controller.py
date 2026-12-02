@@ -654,7 +654,9 @@ def test_install_checks_hook_and_runner_before_enabling_pickup():
     assert "Options=size=1M,nr_inodes=64,mode=1700,nodev,nosuid,noexec" in mount
     install = (BENCH / "INSTALL.md").read_text()
     pickup = install.index("systemctl enable --now sixtyops-bench.path")
-    for check in ("/root/sixtyops-bench-hook /usr/local/libexec/sixtyops-bench-hook",
+    for check in ("/root/sixtyops-manager/scripts/bench/controller_hook.py /usr/local/libexec/sixtyops-bench-hook",
+                  "/root/sixtyops-manager/scripts/bench/memory_probe.py",
+                  "/root/sixtyops-manager/scripts/bench/memory_probe_contract.py",
                   "sudo -l -U gh-runner-bench", "runuser -u gh-runner-bench",
                   "/usr/local/sbin/sixtyops-bench-controller --preflight"):
         assert install.index(check) < pickup
