@@ -125,7 +125,8 @@ Gates that must land before the engine changes they protect:
   engine changes it protects.
 
 Exit gate: all Identity and Phase B issues in the epics are closed or
-re-scoped in writing. The [rollout invariant tests](../tests/test_rollout_invariants.py) cover the required rules.
+re-scoped in writing. The required queue rules are in
+[rollout logic, section 6](rollout-logic.md#6-target-state-and-tests).
 
 ### Stage 4: the first new-schema stable (one-way door 2)
 
@@ -208,7 +209,7 @@ owner issue or a recorded fact.
 
 | # | Check | Evidence |
 |---|---|---|
-| 1 | All invariants in [rollout invariant tests](../tests/test_rollout_invariants.py) cover the required rules | Tests in `tests/test_rollout_invariants.py` pass in CI; each invariant maps to a test name |
+| 1 | All invariants in [rollout logic, section 6](rollout-logic.md#6-target-state-and-tests) are tested | Tests in `tests/test_rollout_invariants.py` pass in CI; each invariant maps to a test name |
 | 2 | Live baseline ([#381](https://github.com/sixtyops/manager/issues/381)) is green on the new engine | `dev_blocking` hardware lane result on the exact release head |
 | 3 | Bridge rehearsal ([#379](https://github.com/sixtyops/manager/issues/379)) passed | Rehearsal record linked from the issue |
 | 4 | Docs sweep ([#384](https://github.com/sixtyops/manager/issues/384)) merged | Merged PR |

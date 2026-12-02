@@ -17,17 +17,3 @@ Ubuntu.
 - If you prefer an image-based or custom install, run the steps shown in the
   update banner on the host. That path is supported; it just does not
   self-apply from the UI.
-
-## Database error after self-update
-
-## Symptom
-The `sixtyops-mgmt` container restarts on a loop after applying an in-app
-update. Logs end in `sqlite3.OperationalError`, `no such column`, or
-`Database integrity check failed`.
-
-## Diagnose and recover
-This is a database-migration issue. The full recovery procedure
-(restart → restore from backup → manual repair) is in
-[docs/migration-recovery.md](migration-recovery.md). Start with Path 1
-(simple container restart) — `init_db()` is idempotent and resolves
-most cases on its own.

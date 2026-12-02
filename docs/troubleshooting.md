@@ -22,7 +22,8 @@ Settings shows manual host steps. See [app update paths](troubleshooting-app-upd
 
 ## 7. App won't start after self-update (database error)
 
-The Manager container restarts after an update. See [database error recovery](troubleshooting-app-update.md#database-error-after-self-update).
+The Manager container restarts after an update. Follow the
+[migration recovery procedure](migration-recovery.md).
 
 ## Still stuck?
 

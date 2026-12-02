@@ -19,8 +19,8 @@ no obvious reason.
    [scheduled queue guide](gradual-rollout.md).
 3. **Maintenance window**. A queue that reaches its cutoff at the end of its
    window will defer until the next window opens — that looks like
-   "stuck" but is correct behavior. Check the rollout's configured
-   window against the current time.
+   "stuck" but is correct behavior. Check the firmware schedule's configured
+   maintenance window (days and time range) against the current time.
 
 ## Recover
 - **Cancel a stuck job**: use the **Cancel** action on the Jobs page.
