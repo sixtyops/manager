@@ -1,7 +1,7 @@
 """Tests for updater.scheduler."""
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -559,7 +559,7 @@ class TestSchedulerStartFailure:
         rollout_id = db.create_rollout(fw)
         rollout = db.get_rollout(rollout_id)
 
-        now = dt(2026, 6, 23, 12, 0, tzinfo=ZoneInfo("America/Chicago"))
+        now = dt(2026, 6, 23, 0, 10, tzinfo=ZoneInfo("America/Chicago"))
         start = AsyncMock(side_effect=RuntimeError(
             "Cannot start update: no matching firmware selected for TNA-303L"
         ))
@@ -659,7 +659,7 @@ class TestSchedulerStartFailure:
         def resolve_scope(_settings):
             return ["10.0.0.10"]
 
-        now = dt(2026, 6, 23, 12, 0, tzinfo=ZoneInfo("America/Chicago"))
+        now = dt(2026, 6, 23, 0, 10, tzinfo=ZoneInfo("America/Chicago"))
         with patch("updater.scheduler.db.get_all_settings", return_value=settings), \
              patch("updater.services.validate_time_sources", AsyncMock(return_value=(True, now))), \
              patch.object(scheduler, "_firmware_changed", return_value=False), \
@@ -704,7 +704,7 @@ class TestSchedulerStartFailure:
         )
         rollout_id = db.create_rollout(fw)
 
-        now = dt(2026, 6, 23, 12, 0, tzinfo=ZoneInfo("America/Chicago"))
+        now = dt(2026, 6, 23, 0, 10, tzinfo=ZoneInfo("America/Chicago"))
         start = AsyncMock(return_value="job-123")
         scheduler = AutoUpdateScheduler(AsyncMock(), start)
 
@@ -1030,22 +1030,235 @@ async def test_queue_rejects_unresolved_auto_identity(mock_db, monkeypatch):
     assert scheduler._block_reason == "Maintenance window identity is invalid"
 
 
-@pytest.mark.asyncio
-async def test_weather_failure_retries_and_success_clears_failure(mock_db, monkeypatch):
+@pytest.fixture
+def weather_tick(mock_db, monkeypatch):
     from updater import services
 
-    scheduler = AutoUpdateScheduler(AsyncMock(), AsyncMock())
-    settings = {"zip_code": "", "min_temperature_c": "-10"}
-    monkeypatch.setattr(services, "check_weather_ok", AsyncMock(return_value=(True, None)))
-    assert await scheduler._refresh_weather(settings) is False
-    assert scheduler._weather_attempt_state == "failed"
-    assert scheduler._weather_failure_reason
+    class Clock:
+        now = datetime(2026, 6, 23, 3, 10, tzinfo=timezone.utc)
 
-    current = datetime.now().replace(second=0, microsecond=0)
-    monkeypatch.setattr(services, "check_weather_ok", AsyncMock(return_value=(True, {
-        "temperature_c": 2.0, "time": current.isoformat(),
-    })))
-    assert await scheduler._refresh_weather(settings) is True
-    assert scheduler._weather_attempt_state == "succeeded"
-    assert scheduler._weather_failure_reason is None
-    assert scheduler._weather_last_success
+        def __call__(self):
+            return self.now
+
+        def advance(self, *, minutes=0, seconds=0):
+            self.now += timedelta(minutes=minutes, seconds=seconds)
+
+        def reading(self, age=0):
+            observed = self.now - timedelta(minutes=age)
+            return True, {"temperature_c": 2.0, "time": observed.replace(tzinfo=None).isoformat()}
+
+    clock = Clock()
+    db.set_settings({
+        "schedule_enabled": "true",
+        "timezone": "UTC",
+        "schedule_days": "tue",
+        "schedule_start_hour": "3",
+        "schedule_end_hour": "4",
+        "temperature_unit": "f",
+        "weather_check_enabled": "true",
+        "zip_code": "60601",
+        "firmware_canary_hold_days": "0",
+        "selected_firmware_30x": "tna-30x-2.0.0-r200.bin",
+    })
+    db.register_firmware("tna-30x-2.0.0-r200.bin", sha256="a" * 64)
+    db.upsert_access_point(
+        "192.0.2.10", "test", "test", enabled=True, model="TNA-301", firmware_version="1.0.0",
+    )
+    monkeypatch.setattr(services, "validate_time_sources", AsyncMock(side_effect=lambda _: (True, clock())))
+    fetch = AsyncMock(side_effect=lambda *_: clock.reading())
+    monkeypatch.setattr(services, "check_weather_ok", fetch)
+    scheduler = AutoUpdateScheduler(AsyncMock(), AsyncMock(return_value="job"), utc_clock=clock)
+    return scheduler, clock, fetch
+
+
+@pytest.mark.asyncio
+async def test_weather_failure_retries_and_success_clears_failure(weather_tick):
+    scheduler, clock, fetch = weather_tick
+    restarted = AutoUpdateScheduler(None, None, utc_clock=clock)
+    assert restarted.get_status()["weather_reading_state"] == "not_checked"
+    assert restarted.get_status()["weather_status"] is None
+
+    fetch.side_effect = [RuntimeError("Offline")] * 4
+    await scheduler._check_and_run()
+    fetch.assert_not_awaited()
+    assert scheduler.get_status()["weather_admission_reason"]
+    scheduler.start_update_func.assert_not_awaited()
+
+    for attempt, delay in enumerate((1, 2, 5, 15), start=1):
+        await scheduler._refresh_weather_if_due()
+        status = scheduler.broadcast_func.await_args.args[0]
+        assert status["state"] == "blocked_weather"
+        assert status["weather_attempt_state"] == "failed"
+        assert status["weather_failure_reason"] == "Offline"
+        assert status["weather_status"]
+        assert status["weather_next_retry"] == (clock() + timedelta(minutes=delay)).isoformat()
+        clock.advance(minutes=delay, seconds=-1)
+        await scheduler._refresh_weather_if_due()
+        assert fetch.await_count == attempt
+        clock.advance(seconds=1)
+
+    db.set_setting("schedule_days", "wed")
+    assert scheduler.get_status()["weather_admission_reason"] is None
+    await scheduler._check_and_run()
+    fetch.side_effect = lambda *_: clock.reading()
+    await scheduler._refresh_weather_if_due()
+    status = scheduler.broadcast_func.await_args.args[0]
+    assert status["state"] == "idle"
+    assert status["weather_attempt_state"] == "succeeded"
+    assert status["weather_status"] is None
+    assert status["weather_failure_reason"] is None
+    assert status["weather_reading_state"] == "fresh"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observation_age", [0, 10])
+async def test_weather_expires_at_earlier_limit_on_non_utc_host(
+    weather_tick, observation_age, monkeypatch, utc_host,
+):
+    import time
+
+    monkeypatch.setenv("TZ", "Pacific/Honolulu")
+    time.tzset()
+    scheduler, clock, fetch = weather_tick
+    assert clock().astimezone().utcoffset() == timedelta(hours=-10)
+    fetch.side_effect = lambda *_: clock.reading(observation_age)
+    await scheduler._refresh_weather_if_due()
+    clock.advance(minutes=15 - observation_age, seconds=-1)
+    await scheduler._refresh_weather_if_due()
+    assert scheduler.get_status()["weather_reading_state"] == "fresh"
+    fetch.assert_awaited_once()
+
+    clock.advance(seconds=1)
+    assert scheduler.get_status()["weather_reading_state"] == "stale"
+    await scheduler._check_and_run()
+    assert scheduler.get_status()["weather_admission_reason"]
+    scheduler.start_update_func.assert_not_awaited()
+    await scheduler._refresh_weather_if_due()
+    assert fetch.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_weather_retry_after_persisted_cutoff_holds_queue(weather_tick):
+    scheduler, clock, fetch = weather_tick
+    cutoff = clock() + timedelta(minutes=1)
+    db.record_firmware_window_admission("tna-30x", "a" * 64, ("firmware", "2026-06-23"), cutoff.isoformat())
+    fetch.side_effect = [RuntimeError("Offline"), (True, {
+        "temperature_c": 2.0, "time": cutoff.isoformat(),
+    })]
+
+    await scheduler._refresh_weather_if_due()
+    await scheduler._check_and_run()
+    assert scheduler.get_status()["weather_admission_reason"]
+    clock.advance(minutes=1, seconds=1)
+    await scheduler._refresh_weather_if_due()
+    await scheduler._check_and_run()
+
+    assert scheduler.get_status()["weather_reading_state"] == "fresh"
+    assert scheduler.get_status()["weather_admission_reason"] is None
+    assert scheduler._block_reason == "Firmware admission cutoff has passed"
+    scheduler.start_update_func.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["zip_code", "min_temperature_c", "weather_check_enabled", "clock"])
+async def test_weather_and_window_rechecked_before_submission(weather_tick, change):
+    scheduler, clock, fetch = weather_tick
+    if change == "weather_check_enabled":
+        db.set_setting(change, "false")
+    else:
+        await scheduler._refresh_weather_if_due()
+    db.set_setting("firmware_window_ramp_minutes", "[]")
+
+    async def change_during_broadcast(status):
+        if status["state"] != "running":
+            return
+        if change == "clock":
+            clock.advance(minutes=35)
+        else:
+            db.set_setting(change, {
+                "zip_code": "60602", "min_temperature_c": "5", "weather_check_enabled": "true",
+            }[change])
+
+    scheduler.broadcast_func.side_effect = change_during_broadcast
+    await scheduler._check_and_run()
+    scheduler.start_update_func.assert_not_awaited()
+    status = scheduler.get_status()
+    if change == "clock":
+        assert status["block_reason"] == "Firmware admission cutoff has passed"
+    elif change == "min_temperature_c":
+        assert status["weather_reading_state"] == "fresh"
+        assert "below minimum" in status["weather_admission_reason"]
+        assert "°F" in status["weather_admission_reason"]
+        db.set_setting("weather_check_enabled", "false")
+        assert scheduler.get_status()["weather_admission_reason"] is None
+    else:
+        assert status["weather_reading_state"] == "not_checked"
+        assert status["weather_admission_reason"]
+
+
+@pytest.mark.asyncio
+async def test_weather_startup_task_does_not_block_tick_and_retries_by_location(weather_tick):
+    scheduler, clock, fetch = weather_tick
+    began = asyncio.Event()
+    release = asyncio.Event()
+    retried = asyncio.Event()
+
+    async def fetch_weather(location):
+        assert not scheduler._check_lock.locked()
+        if location == "60601":
+            began.set()
+            await release.wait()
+        elif fetch.await_count == 3:
+            retried.set()
+        raise RuntimeError("Offline")
+
+    fetch.side_effect = fetch_weather
+    await scheduler.start()
+    try:
+        await asyncio.wait_for(began.wait(), timeout=2)
+        await asyncio.wait_for(scheduler._check_and_run(), timeout=2)
+        assert scheduler.get_status()["weather_admission_reason"]
+        fetch.assert_awaited_once_with("60601")
+        release.set()
+        await asyncio.sleep(0)
+        assert scheduler.get_status()["weather_attempt_state"] == "failed"
+
+        db.set_setting("zip_code", "60602")
+        assert scheduler.get_status()["weather_attempt_state"] == "not_attempted"
+        clock.advance(seconds=30)
+        await asyncio.wait_for(_wait_for_weather_attempt(scheduler, "60602"), timeout=2)
+        fetch.assert_awaited_with("60602")
+        assert scheduler.get_status()["weather_next_retry"] == (clock() + timedelta(minutes=1)).isoformat()
+        clock.advance(seconds=60)
+        await asyncio.wait_for(retried.wait(), timeout=2)
+        assert fetch.await_count == 3
+        assert scheduler.get_status()["weather_next_retry"] == (clock() + timedelta(minutes=2)).isoformat()
+    finally:
+        await scheduler.stop()
+
+
+async def _wait_for_weather_attempt(scheduler, location):
+    while scheduler._weather_location != location or scheduler._weather_attempt_state != "failed":
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_idle_keeps_fresh_reading_and_tick_uses_raised_minimum(weather_tick):
+    scheduler, clock, fetch = weather_tick
+    await scheduler._refresh_weather_if_due()
+
+    db.set_setting("schedule_days", "wed")
+    await scheduler._check_and_run()
+    assert scheduler._state == "idle"
+    assert scheduler.get_status()["weather_reading_state"] == "fresh"
+
+    db.set_settings({"schedule_days": "tue", "min_temperature_c": "3"})
+    await scheduler._check_and_run()
+    assert "below minimum" in scheduler.get_status()["weather_admission_reason"]
+    scheduler.start_update_func.assert_not_awaited()
+    fetch.assert_awaited_once()
+
+    db.set_setting("min_temperature_c", "2")
+    await scheduler._check_and_run()
+    scheduler.start_update_func.assert_awaited_once()
+    fetch.assert_awaited_once()

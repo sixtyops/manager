@@ -22,6 +22,14 @@ from .services import format_temperature
 
 logger = logging.getLogger(__name__)
 
+
+def _weather_datetime(value):
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 # Do not start new scheduled jobs when the window has this many minutes or less remaining.
 SCHEDULE_END_BUFFER_MINUTES = 15
 
@@ -471,10 +479,14 @@ class AutoUpdateScheduler:
         "blocked_firmware_hold",
     )
 
-    def __init__(self, broadcast_func: Callable, start_update_func: Callable, check_interval: int = 60):
+    def __init__(
+        self, broadcast_func: Callable, start_update_func: Callable, check_interval: int = 60,
+        *, utc_clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ):
         self.broadcast_func = broadcast_func
         self.start_update_func = start_update_func
         self.check_interval = check_interval
+        self._utc_clock = utc_clock
 
         self._running = False
         self._task: Optional[asyncio.Task] = None
@@ -482,8 +494,6 @@ class AutoUpdateScheduler:
         self._state = "disabled"
         self._block_reason: Optional[str] = None
         self._weather_info: Optional[dict] = None
-        self._weather_checked_today: Optional[str] = None
-        self._weather_ok: Optional[bool] = None
         self._weather_attempt_state = "not_attempted"
         self._weather_last_attempt = None
         self._weather_last_success = None
@@ -491,7 +501,8 @@ class AutoUpdateScheduler:
         self._weather_next_retry = None
         self._weather_location = None
         self._weather_attempt_count = 0
-        self._weather_admission_hold_reason = None
+        self._weather_window_timezone = None
+        self._weather_auto_temperature_unit = "f"
         self._last_run_result: Optional[str] = None
         self._last_run_time: Optional[str] = None
         self._deferral_window_key = None
@@ -529,7 +540,7 @@ class AutoUpdateScheduler:
         # the handle so stop() can cancel it — otherwise the fire-and-forget task
         # can outlive the scheduler (e.g. in tests, leaving "Task was destroyed but
         # it is pending" warnings at loop teardown).
-        self._weather_task = asyncio.create_task(self._fetch_weather_initial())
+        self._weather_task = asyncio.create_task(self._weather_loop())
 
     def _restore_deferral(self):
         saved = db.get_latest_scheduled_deferral()
@@ -617,59 +628,64 @@ class AutoUpdateScheduler:
         self._deferral_targets = {}
         self._all_deferred = False
 
-    async def _fetch_weather_initial(self):
-        """Fetch weather on startup so the UI shows temperature immediately."""
-        try:
-            settings = db.get_all_settings()
-            if settings.get("weather_check_enabled") != "true":
-                return
-            await self._refresh_weather(settings)
-        except Exception as e:
-            logger.warning("Scheduler: initial weather fetch failed: %s", e)
+    async def _weather_loop(self):
+        while self._running:
+            try:
+                await self._refresh_weather_if_due()
+            except Exception:
+                logger.exception("Scheduler weather refresh failed")
+            await asyncio.sleep(1)
 
-    async def _refresh_weather(self, settings):
-        """Fetch and validate one weather reading for scheduled admission."""
-        now = datetime.now()
+    async def _refresh_weather_if_due(self):
+        settings = db.get_all_settings()
+        if settings.get("weather_check_enabled") != "true":
+            return
         location = settings.get("zip_code", "")
         if location != self._weather_location:
+            self._weather_location = location
             self._weather_info = None
-            self._weather_ok = None
             self._weather_last_success = None
             self._weather_attempt_count = 0
+            self._weather_failure_reason = None
+            self._weather_next_retry = None
+        now = self._utc_clock()
+        if self._weather_next_retry is not None and now < self._weather_next_retry:
+            return
+
         self._weather_attempt_state = "fetching"
-        self._weather_last_attempt = now.isoformat()
+        self._weather_last_attempt = now
         try:
             async with asyncio.timeout(30):
-                ok, data = await services.check_weather_ok(
-                    location or None,
-                    _as_float(settings.get("min_temperature_c", "-10"), -10.0),
-                )
-            received = datetime.now()
-            provider_time = datetime.fromisoformat(data["time"]) if isinstance(data, dict) and data.get("time") else None
-            temperature = data.get("temperature_c") if isinstance(data, dict) else None
-            if (provider_time is None or provider_time.tzinfo is not None
-                    or provider_time > received or (received - provider_time).total_seconds() > 900
+                _, data = await services.check_weather_ok(location or None)
+                received = self._utc_clock()
+                if data and settings.get("temperature_unit", "auto") == "auto":
+                    self._weather_auto_temperature_unit = await services.resolve_temperature_unit("auto")
+            if not isinstance(data, dict) or not data.get("time"):
+                raise ValueError("Weather observation time is unavailable")
+            observed = _weather_datetime(data["time"])
+            lifetime = timedelta(minutes=15)
+            expiry = min(observed + lifetime, received + lifetime)
+            temperature = data.get("temperature_c")
+            if (observed > received or received >= expiry
                     or not isinstance(temperature, (int, float)) or not math.isfinite(temperature)):
-                raise ValueError("weather reading is missing, stale, or invalid")
-            data["fetched_at"] = received.isoformat()
-            self._weather_info = data
-            self._weather_ok = temperature >= _as_float(settings.get("min_temperature_c", "-10"), -10.0)
-            self._weather_last_success = received.isoformat()
-            self._weather_attempt_state = "succeeded"
-            self._weather_attempt_count = 0
-            self._weather_failure_reason = None
-            self._weather_location = location
-            self._weather_checked_today = received.strftime("%Y-%m-%d")
-            self._weather_next_retry = (received + timedelta(minutes=15)).isoformat()
-            return self._weather_ok
+                raise ValueError("Weather reading is stale or invalid")
         except Exception as exc:
             self._weather_attempt_state = "failed"
             self._weather_attempt_count += 1
-            self._weather_failure_reason = str(exc) or "weather data unavailable"
+            self._weather_failure_reason = str(exc) or "Weather request timed out"
             delay = (1, 2, 5, 15)[min(self._weather_attempt_count - 1, 3)]
-            self._weather_next_retry = (datetime.now() + timedelta(minutes=delay)).isoformat()
-            self._weather_checked_today = None
-            return False
+            self._weather_next_retry = self._utc_clock() + timedelta(minutes=delay)
+        else:
+            self._weather_info = {
+                **data, "time": observed.isoformat(), "fetched_at": received.isoformat(),
+                "expires_at": expiry.isoformat(),
+            }
+            self._weather_last_success = received
+            self._weather_attempt_state = "succeeded"
+            self._weather_attempt_count = 0
+            self._weather_failure_reason = None
+            self._weather_next_retry = expiry
+        await self._broadcast_status()
 
     async def stop(self):
         """Stop the scheduler."""
@@ -686,7 +702,6 @@ class AutoUpdateScheduler:
 
     async def force_check(self):
         """Force immediate re-evaluation of scheduler state."""
-        self._weather_checked_today = None
         try:
             await self._check_and_run()
         except Exception as e:
@@ -710,23 +725,6 @@ class AutoUpdateScheduler:
     async def _check_and_run_locked(self):
         """Main decision logic each tick."""
         settings = db.get_all_settings()
-        if settings.get("weather_check_enabled") == "true":
-            now_local = datetime.now()
-            try:
-                retry_at = datetime.fromisoformat(self._weather_next_retry) if self._weather_next_retry else None
-                observed_at = datetime.fromisoformat(self._weather_info.get("fetched_at")) if self._weather_info else None
-            except (TypeError, ValueError):
-                retry_at = observed_at = None
-            location_changed = settings.get("zip_code", "") != self._weather_location
-            stale = observed_at is None or (now_local - observed_at).total_seconds() > 900
-            due = retry_at is None or now_local >= retry_at
-            if location_changed or (stale and due):
-                await self._refresh_weather(settings)
-        else:
-            self._weather_info = None
-            self._weather_ok = None
-            self._weather_attempt_state = "not_attempted"
-            self._weather_location = None
         schedule_enabled = settings.get("schedule_enabled")
         report_cleared = self._deferral_target_changed(settings)
         if report_cleared:
@@ -759,7 +757,7 @@ class AutoUpdateScheduler:
                 tz = ZoneInfo(tz_str)
             except Exception:
                 tz = ZoneInfo("America/Chicago")
-            now = datetime.now(tz)
+            now = self._utc_clock().astimezone(tz)
             # Only hard-block if the error is clock drift (not just unreachable)
             if "drift" in str(time_result).lower():
                 self._state = "blocked_time"
@@ -774,6 +772,7 @@ class AutoUpdateScheduler:
                 db.log_schedule_event("time_fallback", "Using system clock — external time source unavailable")
         else:
             now = time_result
+        clock_at_validation = self._utc_clock()
         logger.info(f"Time validation: {'passed' if time_ok else 'degraded (system clock)'}")
 
         schedule_days = [d.strip() for d in settings.get("schedule_days", "").split(",") if d.strip()]
@@ -810,8 +809,6 @@ class AutoUpdateScheduler:
                 )
                 self._state = "idle"
                 self._block_reason = None
-                self._weather_checked_today = None
-                self._weather_ok = None
                 await self._broadcast_status()
             return
 
@@ -824,29 +821,9 @@ class AutoUpdateScheduler:
             await self._broadcast_status()
             return
 
-        if settings.get("weather_check_enabled") == "true":
-            location = settings.get("zip_code", "")
-            received_at = None
-            try:
-                received_at = datetime.fromisoformat(self._weather_info.get("fetched_at")) if self._weather_info else None
-            except (TypeError, ValueError):
-                pass
-            stale = (received_at is None or (now - received_at).total_seconds() > 900
-                     or self._weather_location != location)
-            weather_ok = self._weather_ok if not stale else False
-            self._weather_admission_hold_reason = self._weather_admission_reason(
-                settings, now, getattr(self, "_weather_temperature_unit", "c")
-            ) if not weather_ok else None
-
-            if not weather_ok:
-                self._state = "blocked_weather"
-                temp_unit = await services.resolve_temperature_unit(settings.get("temperature_unit", "auto"))
-                self._weather_temperature_unit = temp_unit
-                self._block_reason = self._weather_admission_hold_reason or self._weather_admission_reason(settings, now, temp_unit)
-                db.log_schedule_event("blocked_weather", self._block_reason)
-                logger.warning(f"Scheduler blocked by weather: {self._block_reason}")
-                await self._broadcast_status()
-                return
+        self._weather_window_timezone = now.tzinfo
+        if await self._hold_for_current_weather():
+            return
 
         fw_30x = settings.get("selected_firmware_30x", "")
         if self._firmware_admission_reason(settings):
@@ -860,13 +837,16 @@ class AutoUpdateScheduler:
         return await self._run_derived_queue(
             settings, now, schedule_days, start_hour, end_hour, tz_str,
             fw_30x, fw_303l, fw_tns100, allow_downgrade,
+            clock_at_validation=clock_at_validation, weather_hold=self._hold_for_current_weather,
         )
 
     async def _run_derived_queue(
         self, settings, now, schedule_days, start_hour, end_hour,
         timezone_name, fw_30x, fw_303l, fw_tns100, allow_downgrade,
+        *, clock_at_validation=None, weather_hold=None,
     ):
         """Admit the selected firmware queue under its persisted family cutoffs."""
+        clock_at_start = clock_at_validation or self._utc_clock()
         window_key = rollout_gate.firmware_window_key({
             "schedule_days": ",".join(schedule_days),
             "schedule_start_hour": start_hour,
@@ -926,6 +906,18 @@ class AutoUpdateScheduler:
             end_hour=end_hour,
             tz=timezone_name,
         )
+        entries = [
+            ({"ip": item["ip"], "role": item["device_type"], "parent_ap": item["parent_ip"]}
+             | ({"verify_recovery_if_current": True}
+                if item.get("verify_recovery_if_current") else {}))
+            for item in queue
+        ]
+        self._state = "running"
+        self._block_reason = None
+        await self._broadcast_status()
+        if not self._scheduled_admission_allowed():
+            await self._broadcast_status()
+            return
         timing_admissions = []
         try:
             ramp_minutes = json.loads(settings.get("firmware_window_ramp_minutes", "[30, 120]"))
@@ -942,17 +934,16 @@ class AutoUpdateScheduler:
             await self._broadcast_status()
             return
 
-        entries = [
-            ({"ip": item["ip"], "role": item["device_type"], "parent_ap": item["parent_ip"]}
-             | ({"verify_recovery_if_current": True}
-                if item.get("verify_recovery_if_current") else {}))
-            for item in queue
-        ]
-        self._state = "running"
-        self._block_reason = None
-        await self._broadcast_status()
-        if not self._scheduled_admission_allowed():
+        latest_clock = self._utc_clock()
+        admission_time = now.astimezone(timezone.utc) + max(
+            timedelta(0), latest_clock - clock_at_start,
+        )
+        if admission_time >= min(timing[2] for timing in timing_admissions):
+            self._state = "waiting"
+            self._block_reason = "Firmware admission cutoff has passed"
             await self._broadcast_status()
+            return
+        if weather_hold is not None and await weather_hold():
             return
         db.log_schedule_event(
             "job_starting", f"Derived queue: {len(entries)} device(s), concurrency=1",
@@ -1009,17 +1000,43 @@ class AutoUpdateScheduler:
     def _firmware_admission_reason(self, settings):
         return None if settings.get("selected_firmware_30x") else "No firmware selected"
 
-    def _weather_admission_reason(self, settings, now, temperature_unit="c"):
+    def _weather_reading_state(self, settings, now):
+        if self._weather_info is None or self._weather_location != settings.get("zip_code", ""):
+            return "not_checked"
+        try:
+            expiry = _weather_datetime(self._weather_info["expires_at"])
+        except (KeyError, TypeError, ValueError):
+            return "stale"
+        return "fresh" if now < expiry else "stale"
+
+    def _weather_admission_reason(self, settings, now):
         if settings.get("weather_check_enabled") != "true":
             return None
-        if self._weather_checked_today != now.strftime("%Y-%m-%d") or self._weather_ok is None:
+        if self._weather_reading_state(settings, now) != "fresh":
             return "Weather admission is unverified for this window"
-        if self._weather_ok:
-            return None
-        temp_c = self._weather_info.get("temperature_c") if self._weather_info else None
+        temperature = self._weather_info["temperature_c"]
         minimum = _as_float(settings.get("min_temperature_c", "-10"), -10.0)
-        temperature = format_temperature(temp_c, temperature_unit) if temp_c is not None else "?"
-        return f"Temperature {temperature} is below minimum {format_temperature(minimum, temperature_unit)}"
+        if temperature >= minimum:
+            return None
+        temperature_unit = settings.get("temperature_unit", "auto")
+        if temperature_unit == "auto":
+            temperature_unit = self._weather_auto_temperature_unit
+        actual = format_temperature(temperature, temperature_unit)
+        required = format_temperature(minimum, temperature_unit)
+        return f"Temperature {actual} is below minimum {required}"
+
+    async def _hold_for_current_weather(self):
+        reason = self._weather_admission_reason(
+            db.get_all_settings(), self._utc_clock(),
+        )
+        if reason is None:
+            return False
+        if self._state != "blocked_weather" or self._block_reason != reason:
+            db.log_schedule_event("blocked_weather", reason)
+            logger.warning("Scheduler blocked by weather: %s", reason)
+        self._state, self._block_reason = "blocked_weather", reason
+        await self._broadcast_status()
+        return True
 
     def _queue_admission_decision(
         self, settings, allow_downgrade, recovery_ip, window_key, evaluation_time=None,
@@ -1844,30 +1861,42 @@ class AutoUpdateScheduler:
             )
             next_window_iso = next_windows[0].isoformat() if next_windows else None
 
+        now = self._utc_clock()
+        reading_state = self._weather_reading_state(settings, now)
+        matching_location = self._weather_location == settings.get("zip_code", "")
+        weather = self._weather_info if matching_location else None
+        attempt_state = self._weather_attempt_state if matching_location else "not_attempted"
         weather_status = None
-        reading_state = "not_checked"
-        if self._weather_info:
-            try:
-                age = (datetime.now() - datetime.fromisoformat(self._weather_info["fetched_at"])).total_seconds()
-                reading_state = "fresh" if age <= 900 else "stale"
-            except (KeyError, TypeError, ValueError):
-                reading_state = "stale"
-        if settings.get("weather_check_enabled") == "true" and self._weather_attempt_state == "failed":
+        if settings.get("weather_check_enabled") == "true" and attempt_state == "failed":
             weather_status = "Weather or location data unavailable. Weather Guard did not run."
+
+        weather_reason = None
+        if self._state == "blocked_weather" and settings.get("schedule_enabled") == "true":
+            local_now = now.astimezone(self._weather_window_timezone or timezone.utc)
+            days = [day.strip() for day in schedule_days.split(",")]
+            in_window = services.is_in_schedule_window(
+                local_now.hour, local_now.strftime("%a").lower(), days, start_hour, end_hour,
+            )
+            minutes_left = services.minutes_until_window_end(local_now, start_hour, end_hour)
+            if in_window and minutes_left > SCHEDULE_END_BUFFER_MINUTES:
+                weather_reason = self._weather_admission_reason(settings, now)
 
         return {
             "state": self._state,
-            "block_reason": self._block_reason,
-            "weather": self._weather_info,
+            "block_reason": weather_reason if self._state == "blocked_weather" else self._block_reason,
+            "weather": weather,
             "weather_status": weather_status,
             "weather_reading_state": reading_state,
-            "weather_attempt_state": self._weather_attempt_state,
-            "weather_admission_reason": self._weather_admission_hold_reason,
-            "weather_observation_time": (self._weather_info or {}).get("time"),
-            "weather_last_success": self._weather_last_success,
-            "weather_last_attempt": self._weather_last_attempt,
-            "weather_failure_reason": self._weather_failure_reason,
-            "weather_next_retry": self._weather_next_retry,
+            "weather_attempt_state": attempt_state,
+            "weather_admission_reason": weather_reason,
+            "weather_observation_time": (weather or {}).get("time"),
+            "weather_last_success": self._weather_last_success.isoformat()
+            if matching_location and self._weather_last_success else None,
+            "weather_last_attempt": self._weather_last_attempt.isoformat()
+            if matching_location and self._weather_last_attempt else None,
+            "weather_failure_reason": self._weather_failure_reason if matching_location else None,
+            "weather_next_retry": self._weather_next_retry.isoformat()
+            if matching_location and self._weather_next_retry else None,
             "last_run_result": self._last_run_result,
             "last_run_time": self._last_run_time,
             "current_job_id": self._current_job_id,
@@ -1944,7 +1973,6 @@ class AutoUpdateScheduler:
         if not global_hold_reason:
             global_hold_reason = self._weather_admission_reason(
                 settings, projected_admission_time,
-                getattr(self, "_weather_temperature_unit", settings.get("temperature_unit", "c")),
             )
         if not global_hold_reason:
             global_hold_reason = self._firmware_admission_reason(settings)
