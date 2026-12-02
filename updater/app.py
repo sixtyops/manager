@@ -7059,9 +7059,16 @@ async def run_update_job(job: UpdateJob, concurrency: int):
             for ip in device_ips:
                 if job.is_scheduled:
                     scheduler = get_scheduler()
-                    weather_check = getattr(scheduler, "_hold_for_current_weather", None)
-                    if weather_check and await weather_check():
+                    try:
+                        if scheduler is None:
+                            raise RuntimeError("Weather scheduler is unavailable")
+                        reason = scheduler._weather_admission_reason(
+                            db.get_all_settings(), scheduler._utc_clock(),
+                        )
+                    except Exception as exc:
+                        logger.warning("Weather check failed before device %s: %s", ip, exc)
                         reason = "Weather admission is unverified for this window"
+                    if reason:
                         _stop_firmware_window(job, ip, "weather", reason)
                         break
                 await _run_device(ip, pass_number)

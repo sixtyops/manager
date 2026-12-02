@@ -258,7 +258,11 @@ async def test_serial_queue_defers_remaining_devices(mock_db, monkeypatch, cutof
         assert not allowed
 
     broadcast = AsyncMock()
-    scheduler = SimpleNamespace(on_job_completed=Mock())
+    scheduler = SimpleNamespace(
+        on_job_completed=Mock(),
+        _weather_admission_reason=lambda *_args: None,
+        _utc_clock=lambda: datetime.now(timezone.utc),
+    )
     monkeypatch.setattr(app_module, "_update_single_device", update_device)
     monkeypatch.setattr(app_module, "_scheduled_job_guard", AsyncMock(return_value=(True, "")))
     monkeypatch.setattr(app_module, "get_scheduler", lambda: scheduler)
