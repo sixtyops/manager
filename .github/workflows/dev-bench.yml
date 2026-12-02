@@ -1,0 +1,115 @@
+name: Dev bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Signed dev tag to bench
+        required: true
+        type: string
+
+permissions:
+  contents: none
+
+concurrency:
+  group: dev-bench-controller
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: sixtyops/manager/.github/workflows/build-provenance.yml@58461f30890142ea3d2da2b45cf2dfba670f7346
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    with:
+      tag: ${{ inputs.tag }}
+
+  bench:
+    needs: build
+    permissions: {}
+    runs-on: [sixtyops-manager-dev-bench]
+    environment: dev-bench
+    timeout-minutes: 40
+    steps:
+      - name: Submit one controller request
+        id: request
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+          SHA: ${{ needs.build.outputs.sha }}
+          TAG: ${{ inputs.tag }}
+          RUNNER_TEMP: ${{ runner.temp }}
+          REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          test -n "$DIGEST"
+          test -n "$SHA"
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          request_tmp=$(mktemp /var/spool/sixtyops-bench/.request.XXXXXX)
+          python3 - "$request_tmp" <<'PY'
+          import json, os, sys
+          path = sys.argv[1]
+          data = {"digest": os.environ["DIGEST"], "sha": os.environ["SHA"], "tag": os.environ["TAG"], "request_id": os.environ["REQUEST_ID"]}
+          with open(path, 'w', encoding='utf-8') as stream:
+              json.dump(data, stream, separators=(',', ':'))
+              stream.write('\n')
+          PY
+          /usr/local/bin/sixtyops-bench-submit "$request_tmp" || {
+            rm -f "$request_tmp"
+            exit 1
+          }
+          touch "$RUNNER_TEMP/bench-request-published"
+
+      - name: Wait for the controller result
+        id: result
+        env:
+          SHA: ${{ needs.build.outputs.sha }}
+          RUNNER_TEMP: ${{ runner.temp }}
+          REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          result="/var/spool/sixtyops-bench/${REQUEST_ID}.result.json"
+          for _ in $(seq 1 240); do
+            if test -s "$result" && test "$result" -nt "$RUNNER_TEMP/bench-request-published"; then
+              cp "$result" "$RUNNER_TEMP/bench-result.json"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Controller result timed out." >&2
+          exit 1
+
+      - name: Write Bench line
+        env:
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+          EXPECTED_SHA: ${{ needs.build.outputs.sha }}
+          EXPECTED_TAG: ${{ inputs.tag }}
+          EXPECTED_REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          RESULT_FILE: ${{ runner.temp }}/bench-result.json
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          result = json.loads(Path(os.environ['RESULT_FILE']).read_text())
+          expected = {'request_id', 'digest', 'version', 'health', 'integration', 'memory_100', 'memory_200'}
+          if (set(result) != expected or result['digest'] != os.environ['EXPECTED_DIGEST']
+              or result['request_id'] != os.environ['EXPECTED_REQUEST_ID']):
+              raise SystemExit('Controller result does not match the build request.')
+          counts = result['integration']
+          memory = (result['memory_100'], result['memory_200'])
+          if (set(counts) != {'passed', 'failed', 'skipped'} or counts['passed'] < 1 or
+              counts['failed'] != 0 or counts['skipped'] != 0 or result['health'] != 'healthy' or
+              any(set(row) != {'retained_rss_mb', 'peak_rss_mb'} for row in memory)):
+              raise SystemExit('Required bench checks did not pass.')
+          scenario = (f"digest={result['digest']}; integration={counts['passed']}/{counts['passed'] + counts['failed']} skipped={counts['skipped']}; "
+                      f"100-config retained={memory[0]['retained_rss_mb']}MiB peak={memory[0]['peak_rss_mb']}MiB; "
+                      f"200-config retained={memory[1]['retained_rss_mb']}MiB peak={memory[1]['peak_rss_mb']}MiB; health={result['health']}")
+          line = (f"Bench: {os.environ['EXPECTED_SHA']} | sixtyops manager dev | "
+                  f"{result['version']} ({os.environ['EXPECTED_TAG']}) | {scenario} | PASS | "
+                  f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}")
+          if not re.fullmatch(r'Bench: [0-9a-f]{40} \| [^|]+ \| [^|]+ \| [^|]+ \| PASS \| https://[^ ]+', line):
+              raise SystemExit('Bench result contains an invalid field.')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'w', encoding='utf-8') as summary:
+              summary.write(line + '\n')
+          PY

@@ -4,6 +4,7 @@
 import argparse
 import fcntl
 import json
+import math
 import os
 import pwd
 import re
@@ -17,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path("/var/lib/sixtyops-bench")
 SPOOL = Path("/var/spool/sixtyops-bench")
+PENDING_RESULT = ROOT / "result-pending.json"
 HOOK = Path("/usr/local/libexec/sixtyops-bench-hook")
 RUNNER = "gh-runner-bench"
 ROOT_UID = 0
@@ -34,6 +36,7 @@ DATA_MOUNTS = (("/app/data", "64m"), ("/app/firmware", "256m"), ("/app/backups",
 DEV_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]+")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
+REQUEST_ID = re.compile(r"[0-9]{1,20}-[0-9]{1,10}")
 DOCKER = "/usr/bin/docker"
 GH = "/usr/bin/gh"
 TIMEOUT = "/usr/bin/timeout"
@@ -41,6 +44,93 @@ TIMEOUT = "/usr/bin/timeout"
 
 class BenchError(RuntimeError):
     pass
+
+
+def validate_result(data, request):
+    fields = {"digest", "version", "health", "integration", "memory_100", "memory_200"}
+    if not isinstance(data, dict) or set(data) != fields:
+        raise BenchError("trusted hook returned an invalid result")
+    if not isinstance(data["digest"], str) or not DIGEST.fullmatch(data["digest"]):
+        raise BenchError("trusted hook returned an invalid digest")
+    if data["digest"] != request["digest"]:
+        raise BenchError("trusted hook digest does not match the request")
+    if not isinstance(data["version"], str) or not re.fullmatch(r"[A-Za-z0-9.+_-]{1,64}", data["version"]):
+        raise BenchError("trusted hook returned an invalid version")
+    if data["health"] not in {"healthy", "unhealthy"}:
+        raise BenchError("trusted hook returned an invalid health state")
+    counts = data["integration"]
+    if (not isinstance(counts, dict) or set(counts) != {"passed", "failed", "skipped"}
+            or any(type(value) is not int or value < 0 or value > 10000 for value in counts.values())):
+        raise BenchError("trusted hook returned invalid integration counts")
+    for size in (100, 200):
+        memory = data[f"memory_{size}"]
+        if (not isinstance(memory, dict) or set(memory) != {"retained_rss_mb", "peak_rss_mb"}
+                or any(type(value) not in (int, float) or not math.isfinite(value)
+                       or value < 0 or value > 4096 for value in memory.values())
+                or memory["peak_rss_mb"] < memory["retained_rss_mb"]):
+            raise BenchError("trusted hook returned invalid memory values")
+    return data
+
+
+def store_pending_result(request, data):
+    temp = ROOT / "result-pending.tmp"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump({"sha": request["sha"], "request_id": request["request_id"], "result": data}, handle,
+                  separators=(",", ":"), allow_nan=False)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, PENDING_RESULT)
+    sync_state_directory()
+
+
+def retire_results():
+    for old_result in SPOOL.glob("*.result.json"):
+        try:
+            info = old_result.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_uid == ROOT_UID and info.st_nlink == 1:
+            old_result.unlink()
+
+
+def publish_pending_result():
+    try:
+        info = PENDING_RESULT.lstat()
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID
+            or info.st_nlink != 1 or info.st_size > 8192):
+        raise BenchError("invalid pending bench result")
+    pending = json.loads(PENDING_RESULT.read_text(encoding="utf-8"))
+    if not isinstance(pending, dict) or set(pending) != {"sha", "request_id", "result"}:
+        raise BenchError("invalid pending bench result")
+    sha = pending["sha"]
+    if not isinstance(sha, str) or not COMMIT_SHA.fullmatch(sha):
+        raise BenchError("invalid pending result SHA")
+    request_id = pending["request_id"]
+    if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
+        raise BenchError("invalid pending result request ID")
+    result = validate_result(pending["result"], {"digest": pending["result"].get("digest")})
+    result = {"request_id": request_id, **result}
+    retire_results()
+    temp = SPOOL / ".claim" / f"result-{request_id}.tmp"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    os.fchown(fd, ROOT_UID, SPOOL.stat().st_gid)
+    os.fchmod(fd, 0o640)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(result, handle, separators=(",", ":"), allow_nan=False)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, SPOOL / f"{request_id}.result.json")
+    spool_fd = os.open(SPOOL, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(spool_fd)
+    finally:
+        os.close(spool_fd)
+    PENDING_RESULT.unlink()
+    sync_state_directory()
 
 
 class Budget:
@@ -71,11 +161,13 @@ class Budget:
 
 
 def validate_request(data):
-    if not isinstance(data, dict) or set(data) != {"digest", "sha", "tag"}:
-        raise ValueError("request must contain only digest, sha, and tag")
+    if not isinstance(data, dict) or set(data) != {"digest", "sha", "tag", "request_id"}:
+        raise ValueError("request must contain digest, sha, tag, and request_id")
     for key, pattern in (("digest", DIGEST), ("sha", COMMIT_SHA), ("tag", DEV_TAG)):
         if not isinstance(data[key], str) or not pattern.fullmatch(data[key]):
             raise ValueError("invalid request " + key)
+    if not isinstance(data["request_id"], str) or not REQUEST_ID.fullmatch(data["request_id"]):
+        raise ValueError("invalid request request_id")
     return data
 
 
@@ -194,6 +286,7 @@ def wait_health(budget, container_id):
 def restore():
     saved = ROOT / "previous.json"
     if not saved.exists():
+        publish_pending_result()
         return
     budget = Budget(RECOVERY_LIMIT)
     state = json.loads(saved.read_text(encoding="utf-8"))
@@ -245,6 +338,7 @@ def restore():
         raise BenchError("failed to remove disposable volumes: " + ", ".join(failures))
     saved.unlink()
     sync_state_directory()
+    publish_pending_result()
 
 
 def run_candidate(request):
@@ -306,8 +400,20 @@ def run_candidate(request):
         seconds = int(budget.remaining()) - 5
         if seconds < 1:
             raise BenchError("bench time budget expired")
-        subprocess.run([TIMEOUT, "--signal=TERM", "--kill-after=5", str(seconds), str(HOOK)],
-                       check=True, timeout=budget.remaining())
+        result = subprocess.run(
+            [TIMEOUT, "--signal=TERM", "--kill-after=5", str(seconds), str(HOOK)],
+            check=True, capture_output=True, text=True, timeout=budget.remaining(),
+            env={**os.environ, "SIXTYOPS_BENCH_DIGEST": request["digest"],
+                 "SIXTYOPS_BENCH_TAG": request["tag"], "SIXTYOPS_BENCH_SHA": request["sha"],
+                 "SIXTYOPS_BENCH_CANDIDATE": CONTAINER},
+        )
+        if len(result.stdout) > 8192:
+            raise BenchError("trusted hook result exceeds its size limit")
+        try:
+            output = json.loads(result.stdout)
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise BenchError("trusted hook returned invalid JSON") from exc
+        store_pending_result(request, validate_result(output, request))
     except (subprocess.SubprocessError, OSError) as exc:
         raise BenchError("trusted bench hook failed") from exc
 
@@ -341,6 +447,9 @@ def retire_claim(path):
 
 def process_request(path):
     check_spool()
+    if PENDING_RESULT.exists():
+        print("bench request rejected: a completed result needs recovery", file=sys.stderr)
+        return
     claimed = SPOOL / ".claim" / "request.json"
     try:
         retire_claim(claimed)
@@ -363,6 +472,7 @@ def process_request(path):
             return
     finally:
         retire_claim(claimed)
+    retire_results()
     run_candidate(request)
 
 

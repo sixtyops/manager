@@ -18,7 +18,7 @@ SUBMIT_SPEC = importlib.util.spec_from_file_location("bench_submit", BENCH / "su
 submit = importlib.util.module_from_spec(SUBMIT_SPEC)
 SUBMIT_SPEC.loader.exec_module(submit)
 
-REQUEST = {"digest": "sha256:" + "a" * 64, "sha": "b" * 40, "tag": "v1.4.1-dev10"}
+REQUEST = {"digest": "sha256:" + "a" * 64, "sha": "b" * 40, "tag": "v1.4.1-dev10", "request_id": "123456-1"}
 ORIGINAL = "1" * 64
 CANDIDATE = "2" * 64
 STALE = "3" * 64
@@ -57,6 +57,14 @@ if tool == "gh":
         print(json.dumps(service["attestations"]))
     sys.exit(0)
 if tool == "timeout":
+    print(json.dumps({
+        "digest": "sha256:" + "a" * 64,
+        "version": "v1.4.1-dev10",
+        "health": "healthy",
+        "integration": {"passed": 3, "failed": 0, "skipped": 1},
+        "memory_100": {"retained_rss_mb": 10, "peak_rss_mb": 12},
+        "memory_200": {"retained_rss_mb": 20, "peak_rss_mb": 25},
+    }))
     sys.exit(service.get("hook_status", 0))
 
 containers = service["containers"]
@@ -142,6 +150,7 @@ def host(tmp_path, monkeypatch):
     spool.chmod(0o1730)
     (spool / ".claim").mkdir(mode=0o700)
     monkeypatch.setattr(controller, "ROOT", root)
+    monkeypatch.setattr(controller, "PENDING_RESULT", root / "result-pending.json")
     monkeypatch.setattr(controller, "SPOOL", spool)
     monkeypatch.setattr(controller, "ROOT_UID", os.getuid())
     monkeypatch.setattr(controller.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=os.getuid()))
@@ -192,9 +201,32 @@ def interrupt_run(host, *, running_candidate=True):
 
 def test_request_validation_is_strict():
     assert controller.validate_request(REQUEST) == REQUEST
-    for bad in ({"command": "id"}, {"digest": "sha256:" + "A" * 64}, {"sha": "b" * 39}, {"tag": "latest"}):
+    for bad in ({"command": "id"}, {"digest": "sha256:" + "A" * 64}, {"sha": "b" * 39},
+                {"tag": "latest"}, {"request_id": "not-a-run"}):
         with pytest.raises(ValueError):
             controller.validate_request({**REQUEST, **bad})
+
+
+def test_result_publication_binds_request_and_retires_previous_results(host):
+    old = host.request.parent / "old.result.json"
+    old.write_text("{}")
+    old.chmod(0o640)
+    payload = {
+        "digest": REQUEST["digest"], "version": "v1.4.1-dev10", "health": "healthy",
+        "integration": {"passed": 3, "failed": 0, "skipped": 0},
+        "memory_100": {"retained_rss_mb": 10, "peak_rss_mb": 12},
+        "memory_200": {"retained_rss_mb": 20, "peak_rss_mb": 25},
+    }
+    controller.PENDING_RESULT.write_text(json.dumps({
+        "sha": REQUEST["sha"], "request_id": REQUEST["request_id"], "result": payload,
+    }))
+
+    controller.publish_pending_result()
+
+    published = host.request.parent / f"{REQUEST['request_id']}.result.json"
+    assert json.loads(published.read_text())["request_id"] == REQUEST["request_id"]
+    assert not old.exists()
+    assert not controller.PENDING_RESULT.exists()
 
 
 @pytest.mark.parametrize("kind", ["fifo", "symlink", "directory", "hardlink", "wrong_owner", "large", "duplicate"])
