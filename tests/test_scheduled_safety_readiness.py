@@ -1,6 +1,7 @@
 """Auto-Update controls admission; old readiness values have no effect."""
 
-from unittest.mock import patch
+from datetime import timedelta, timezone
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -103,11 +104,23 @@ async def test_revocation_during_tick_holds_new_admission(
             return True, harness.now
         monkeypatch.setattr("updater.scheduler.services.validate_time_sources", revoke_time)
     elif boundary == "weather":
-        db.set_setting("weather_check_enabled", "true")
-        async def revoke_weather(*args):
-            db.set_setting("schedule_enabled", "false")
-            return True, {}
-        monkeypatch.setattr("updater.scheduler.services.check_weather_ok", revoke_weather)
+        db.set_settings({"weather_check_enabled": "true", "temperature_unit": "c"})
+        now = harness.now.astimezone(timezone.utc)
+        scheduler._utc_clock = lambda: now
+        fetch = AsyncMock(side_effect=[
+            (True, {"temperature_c": 10, "time": (now - timedelta(minutes=14)).isoformat()}),
+            RuntimeError("Weather provider unavailable"),
+        ])
+        monkeypatch.setattr("updater.scheduler.services.check_weather_ok", fetch)
+        await scheduler._refresh_weather_if_due()
+        assert scheduler.get_status()["weather_reading_state"] == "fresh"
+
+        async def expire_weather():
+            nonlocal now
+            if scheduler._state == "running":
+                now += timedelta(minutes=1)
+
+        monkeypatch.setattr(scheduler, "_broadcast_status", expire_weather)
     else:
         async def revoke_broadcast(*args):
             db.set_setting("schedule_enabled", "false")
@@ -115,7 +128,14 @@ async def test_revocation_during_tick_holds_new_admission(
 
     await harness.tick()
     start.assert_not_awaited()
-    assert scheduler._state == "disabled"
+    if boundary == "weather":
+        assert scheduler._state == "blocked_weather"
+        fetch.assert_awaited_once()
+        await scheduler._refresh_weather_if_due()
+        assert scheduler.get_status()["weather_attempt_state"] == "failed"
+        assert scheduler.get_status()["weather_reading_state"] == "stale"
+    else:
+        assert scheduler._state == "disabled"
     if boundary in {"time", "weather"}:
         assert db.get_current_rollout() is None
 

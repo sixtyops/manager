@@ -32,6 +32,7 @@ def _weather_datetime(value):
 
 # Do not start new scheduled jobs when the window has this many minutes or less remaining.
 SCHEDULE_END_BUFFER_MINUTES = 15
+QUEUE_CUTOFF_HOLD = "Firmware admission cutoff has passed"
 
 # A confirmed-working device only counts toward clearing its family's Firmware
 # Hold if it was seen this recently. One generous poll-day — a stale device that
@@ -940,7 +941,7 @@ class AutoUpdateScheduler:
         )
         if admission_time >= min(timing[2] for timing in timing_admissions):
             self._state = "waiting"
-            self._block_reason = "Firmware admission cutoff has passed"
+            self._block_reason = QUEUE_CUTOFF_HOLD
             await self._broadcast_status()
             return
         if weather_hold is not None and await weather_hold():
@@ -1980,6 +1981,7 @@ class AutoUpdateScheduler:
         devices = []
         timing_by_family = {}
         next_start = None
+        queue_timing = None
         try:
             held_families, _family_holds = self._held_families(settings, None, projected_admission_time)
             candidates = self._derive_pending_queue(
@@ -2062,20 +2064,22 @@ class AutoUpdateScheduler:
                         family, artifacts.get(family), schedule, timing_now,
                         window_key, ramp_minutes,
                     )
+                queue_timings = (
+                    timing_by_family[entry["family"]] for entry in admitted_queue
+                    if (entry["ip"], entry["device_type"]) not in deferred_keys
+                    and entry["family"] in timing_by_family
+                )
+                queue_timing = min(queue_timings, key=lambda timing: timing[2], default=None)
                 active_window = window[1] <= now.astimezone(window[1].tzinfo) < window[2]
-                if active_window:
-                    local_now = now.astimezone(timezone.utc)
-                    family_by_device = {(item["ip"], item["device_type"]): item.get("family") for item in candidates}
+                if active_window and not global_hold_reason and queue_timing and now >= queue_timing[2]:
+                    global_hold_reason = QUEUE_CUTOFF_HOLD
                     for device in devices:
-                        if not device["needs_update"] or device["held"]:
-                            continue
-                        family = family_by_device.get((device["ip"], device["role"]))
-                        family_timing = timing_by_family.get(family)
-                        if family_timing and local_now >= family_timing[2]:
+                        key = device["ip"], device["role"]
+                        if key in admitted_keys and not device["held"]:
                             device["held"] = True
                             device["hold_reason"] = rollout_gate.FIRMWARE_CUTOFF_MESSAGE
                             device["deferral_reason"] = rollout_gate.FIRMWARE_CUTOFF_REASON
-                    if next_start is None and any(device.get("deferral_reason") for device in devices):
+                    if next_start is None:
                         next_start = next_window_start_after(
                             window_key, settings.get("schedule_days", ""),
                             start_hour, end_hour, timezone_name,
@@ -2090,7 +2094,7 @@ class AutoUpdateScheduler:
                     item["held"] = True
                     item["hold_reason"] = timing_error
 
-        selected_timing = next(iter(timing_by_family.values()), None)
+        selected_timing = queue_timing or next(iter(timing_by_family.values()), None)
         cutoff = selected_timing[2] if selected_timing else None
         ramp_limit = None
         ramp_ordinal = None

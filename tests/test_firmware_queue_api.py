@@ -2,7 +2,7 @@
 
 import re
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -156,31 +156,33 @@ def test_scheduled_runner_rejects_legacy_ap_batch_input(mock_db, monkeypatch, tm
         ))
 
 
-@pytest.mark.parametrize(
-    "enabled, weather, unavailable",
-    [
-        ("true", None, True),
-        ("true", {"temperature_c": None}, True),
-        ("true", {"temperature_c": 0}, False),
-        ("false", None, False),
-    ],
-)
-def test_scheduler_status_reports_unchecked_weather_guard(
-    authed_client, mock_db, monkeypatch, enabled, weather, unavailable,
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", ["true", "false"])
+@pytest.mark.parametrize("failed", [False, True])
+async def test_scheduler_status_reports_weather_guard(
+    authed_client, mock_db, monkeypatch, enabled, failed,
 ):
     scheduler = AutoUpdateScheduler(broadcast_func=None, start_update_func=None)
     scheduler._state = "blocked_safety"
     scheduler._block_reason = "Safety check failed"
-    scheduler._weather_info = weather
-    scheduler_db.set_setting("weather_check_enabled", enabled)
+    scheduler_db.set_setting("weather_check_enabled", "true")
     monkeypatch.setattr(app_module, "get_scheduler", lambda: scheduler)
+    if failed:
+        fetch = AsyncMock(side_effect=RuntimeError("Weather provider unavailable"))
+        monkeypatch.setattr(app_module.services, "check_weather_ok", fetch)
+        await scheduler._refresh_weather_if_due()
+        fetch.assert_awaited_once()
+    scheduler_db.set_setting("weather_check_enabled", enabled)
 
     response = authed_client.get("/api/scheduler/status")
 
     assert response.status_code == 200
     status = response.json()
+    assert status["weather_reading_state"] == "not_checked"
+    assert status["weather_attempt_state"] == ("failed" if failed else "not_attempted")
     assert status["weather_status"] == (
-        "Weather or location data unavailable. Weather Guard did not run." if unavailable else None
+        "Weather or location data unavailable. Weather Guard did not run."
+        if enabled == "true" and failed else None
     )
     assert status["state"] == "blocked_safety"
     assert status["block_reason"] == "Safety check failed"
