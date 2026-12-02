@@ -12,11 +12,10 @@ outside that assigned run.
 [Agent rules](../AGENTS.md#agent-rules). Use existing private credentials
 without putting secret values on a command line.
 
-This repo now has two live-dev validation lanes:
-
-- `dev_blocking`: merge-gating validation against the shared dev host and dedicated lab devices
-- `dev_sso`: separate non-blocking SSO/OIDC validation lane
-- `dev_nonblocking`: live tests that do not gate a merge.
+This document describes approved live-dev procedures and test inputs. The
+retired GitHub workflows no longer run live tests. Release benches will use the
+`dev-bench` workflow from [#944](https://github.com/sixtyops/manager/issues/944),
+which is being built.
 
 Set `SIXTYOPS_TEST_URL` to the authorized dev host URL for the authorized dev
 validation lane. Use this lane only with its authorized test devices.
@@ -256,16 +255,6 @@ back the same config.
 | `SIXTYOPS_TEST_FIRMWARE_AP_IP` | *(required for `dev_blocking`)* | Dedicated firmware test AP |
 | `SIXTYOPS_TEST_CONFIG_AP_IP` | *(required for `dev_blocking`)* | Dedicated config test AP |
 
-## Workflow Contracts
-
-- `.github/workflows/dev-hardware.yml` runs the `dev_blocking` lane on
-  `workflow_dispatch` and `schedule` only. Pull request events do not start
-  it. A manual run checks out the ref you select, so dispatch it only on
-  `main` or a reviewed branch. It does not run `dev_nonblocking` tests.
-- `.github/workflows/dev-sso.yml` runs the separate `dev_sso` lane on `workflow_dispatch` and `schedule`.
-- The Actions workflows accept repository variables or secrets for the non-sensitive host and device inputs, and secrets for passwords.
-- If the live-dev inputs are not configured, the workflow skips the live lane with a warning and a job summary.
-
 ## UI checks
 
 **Key points:** Three test files check the UI without a browser. They run in the
@@ -276,10 +265,6 @@ normal `pytest -v` unit lane. There is no browser harness.
 - `tests/test_ui_routes.py`: each `/api/` request in `monitor.html` matches an OpenAPI route and method.
 - `tests/test_ui_render.py`: `/` and `/login` render with seeded data, show no template errors, list the expected panel ids, and every `/static/` asset resolves.
 - `tests/test_ui_js.py`: `static/js/*.js` and the inline scripts parse with `node --check`. The tests skip with a clear reason when `node` is not installed.
-
-## Branch Protection
-
-GitHub branch protection is not repo-tracked. After merging the workflow, configure the `Dev Hardware Validation` check as a required status check in repository settings.
 
 ## Firmware engine and driver changes
 

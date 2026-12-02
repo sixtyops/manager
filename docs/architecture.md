@@ -14,13 +14,13 @@ SixtyOps Manager is a FastAPI application with an async-first architecture. The 
 
 ## Code Promotion Flow
 
-Code reaches customers via three staged hops, with automated validation at every hop and one human approval at the stable cut:
+Code reaches customers via three staged hops, with automated validation and one human approval at the stable cut:
 
 ```
-feature branch  →  PR (CI + dev-hardware lane)  →  main  →  dev tag (vX.Y.Z-devN)  →  stable tag (vX.Y.Z)  →  customer install
+feature branch  →  PR (CI + installer smoke)  →  main  →  dev tag (vX.Y.Z-devN)  →  stable tag (vX.Y.Z)  →  customer install
 ```
 
-- **PR → main:** every PR runs unit tests, the installer smoke test, and the live `dev_blocking` lane against real Tachyon devices on the shared dev host. Merge only after green.
+- **PR → main:** every PR runs unit tests and the installer smoke test. Release benches will use the `dev-bench` workflow from [#944](https://github.com/sixtyops/manager/issues/944), which is being built.
 - **main → dev tag:** maintainer tags `vX.Y.Z-devN`; the GitHub release workflow auto-publishes a pre-release and a Docker image. Dev-channel installs (including the dev host itself) auto-update.
 - **dev tag → stable tag:** after dev-channel soak, maintainer tags `vX.Y.Z` and runs the release workflow with `confirm=RELEASE`. Stable-channel customers auto-update.
 
