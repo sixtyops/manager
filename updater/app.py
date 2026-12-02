@@ -7057,6 +7057,13 @@ async def run_update_job(job: UpdateJob, concurrency: int):
             # Exact scheduled entries are a queue, not independent tasks.
             # Await each complete update and persist its result before moving on.
             for ip in device_ips:
+                if job.is_scheduled:
+                    scheduler = get_scheduler()
+                    weather_check = getattr(scheduler, "_hold_for_current_weather", None)
+                    if weather_check and await weather_check():
+                        reason = "Weather admission is unverified for this window"
+                        _stop_firmware_window(job, ip, "weather", reason)
+                        break
                 await _run_device(ip, pass_number)
                 if job.cancelled:
                     break
