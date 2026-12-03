@@ -1,8 +1,9 @@
 import asyncio
 import gc
 import hashlib
+import io
 import json
-import subprocess
+import runpy
 import sys
 import tracemalloc
 from pathlib import Path
@@ -198,6 +199,32 @@ async def test_daily_config_poll_releases_fleet_configs(monkeypatch, mock_db):
     assert len(db.get_device_config_history(ips[0])) == 1
 
 
+def test_probe_excludes_startup_high_water_and_reports_interval_growth(monkeypatch, mock_db, capsys, tmp_path):
+    monkeypatch.setenv("SIXTYOPS_MEMORY_CONFIG_COUNT", "100")
+    monkeypatch.setattr(db, "init_db", lambda: None)
+    monkeypatch.setattr(TachyonDriver, "connect", TachyonDriver.connect)
+    monkeypatch.setattr(TachyonClient, "_curl", TachyonClient._curl)
+    mebibyte = 1024 ** 2
+    allocations = iter([(2 * mebibyte, 2 * mebibyte), (3 * mebibyte, 5 * mebibyte)])
+    monkeypatch.setattr(tracemalloc, "get_traced_memory", lambda: next(allocations))
+    reset = tmp_path / "clear_refs"
+    readings = iter([(64, 64), (70, 82)])
+
+    def open_counter(path, *args, **kwargs):
+        if path == "/proc/self/clear_refs":
+            return reset.open(*args, **kwargs)
+        assert path == "/proc/self/status"
+        rss, peak = next(readings)
+        if not reset.exists() or reset.read_text() != "5\n":
+            peak = 1024
+        return io.StringIO(f"VmRSS: {rss * 1024} kB\nVmHWM: {peak * 1024} kB\n")
+
+    probe = Path(__file__).parents[1] / "scripts/bench/memory_probe.py"
+    runpy.run_path(str(probe), init_globals={"open": open_counter})
+    result = validate_memory_result(json.loads(capsys.readouterr().out), 100)
+    assert (result["retained_rss_mb"], result["peak_rss_mb"], result["allocation_growth_mb"]) == (6, 18, 3)
+
+
 @pytest.fixture
 def fake_probe_docker(monkeypatch, tmp_path):
     from scripts.bench import memory_probe_contract
@@ -209,7 +236,6 @@ def fake_probe_docker(monkeypatch, tmp_path):
     calls = tmp_path / "calls"
     docker.write_text(f"#!{sys.executable}\n" + """
 import json
-import subprocess
 import os
 import sys
 import time
@@ -239,11 +265,6 @@ elif args == ["start", "-ai", cid]:
             "configs": count, "successful_fetches": count, "stored_snapshots": count,
             "retained_rss_mb": 0, "peak_rss_mb": 1, "allocation_growth_mb": 1,
         })[:-1] + (', "configs": 100}' if mode == "duplicate" else "}"))
-elif args == ["rm", "-f", cid]:
-    if mode == "rm_failure":
-        sys.exit(1)
-    if mode != "rm_unconfirmed":
-        print(cid)
 else:
     raise AssertionError(args)
 """)
@@ -253,19 +274,19 @@ else:
 
 
 @pytest.mark.parametrize("count", [100, 200])
-def test_hook_runs_both_offline_modes(fake_probe_docker, monkeypatch, count):
+def test_hook_runs_both_offline_modes(fake_probe_docker, monkeypatch, capsys, count):
     hook, calls = fake_probe_docker
     monkeypatch.setenv("FAKE_PROBE_MODE", "success")
     monkeypatch.setenv("FAKE_PROBE_COUNT", str(count))
     run_id = "b" * 32
     digest = "sha256:" + "c" * 64
-    result = hook._run_probe(digest, run_id, f"bench-{run_id}-memory-{count}", count)
-    assert result["configs"] == count
-    create, start, remove = map(json.loads, calls.read_text().splitlines())
+    monkeypatch.setattr(sys, "argv", ["hook", digest, run_id, f"bench-{run_id}-memory-{count}", str(count)])
+    hook.main()
+    assert json.loads(capsys.readouterr().out)[f"memory_{count}"]["configs"] == count
+    create, start = map(json.loads, calls.read_text().splitlines())
     assert create[-2:] == [hook.IMAGE + "@" + digest, "-"]
     assert f"SIXTYOPS_MEMORY_CONFIG_COUNT={count}" in create
     assert start == ["start", "-ai", "a" * 64]
-    assert remove == ["rm", "-f", "a" * 64]
 
 
 @pytest.mark.parametrize(("mode", "error"), [
@@ -274,17 +295,15 @@ def test_hook_runs_both_offline_modes(fake_probe_docker, monkeypatch, count):
     ("duplicate", ValueError),
     ("empty", ValueError),
     ("no_id", ValueError),
-    ("rm_failure", subprocess.CalledProcessError),
-    ("rm_unconfirmed", RuntimeError),
 ])
 def test_hook_fails_closed(fake_probe_docker, monkeypatch, mode, error):
     hook, calls = fake_probe_docker
     monkeypatch.setenv("FAKE_PROBE_MODE", mode)
     monkeypatch.setenv("FAKE_PROBE_COUNT", "100")
-    monkeypatch.setattr(hook, "PROBE_LIMIT", 2)
-    monkeypatch.setattr(hook, "CLEANUP_RESERVE", 1)
+    if mode == "stall":
+        monkeypatch.setattr(hook, "PROBE_LIMIT", 8)
     run_id = "b" * 32
     with pytest.raises(error):
         hook._run_probe("sha256:" + "c" * 64, run_id, f"bench-{run_id}-memory-100", 100)
     operations = [json.loads(line)[0] for line in calls.read_text().splitlines()]
-    assert operations == (["create"] if mode == "no_id" else ["create", "start", "rm"])
+    assert operations == (["create"] if mode == "no_id" else ["create", "start"])

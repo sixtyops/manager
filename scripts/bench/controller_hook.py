@@ -17,7 +17,6 @@ IMAGE = "ghcr.io/sixtyops/manager"
 PROBE = Path(__file__).with_name("memory_probe.py")
 OUTPUT_LIMIT = 4096
 PROBE_LIMIT = 600
-CLEANUP_RESERVE = 15
 PROBE_UID = 1500
 PROBE_GID = 1500
 RUN_LABEL = "com.sixtyops.bench.run"
@@ -58,7 +57,6 @@ def _read_probe(command, deadline):
 
 def _run_probe(digest, run_id, name, count):
     deadline = time.monotonic() + PROBE_LIMIT
-    work_deadline = deadline - CLEANUP_RESERVE
     command = [
         DOCKER, "create", "-i", "--name", name, "--label", f"{RUN_LABEL}={run_id}",
         "--pull", "never", "--log-driver", "none", "--no-healthcheck",
@@ -74,37 +72,27 @@ def _run_probe(digest, run_id, name, count):
     ]
     created = subprocess.run(
         command, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        timeout=_remaining(work_deadline), text=True,
+        timeout=_remaining(deadline), text=True,
     )
     container_id = created.stdout.strip()
     if not re.fullmatch(r"[0-9a-f]{64}", container_id):
         raise ValueError("Docker did not return a memory probe container ID")
-    try:
-        output = _read_probe([DOCKER, "start", "-ai", container_id], work_deadline)
-        result = parse_memory_result(output, count)
-        _remaining(work_deadline)
-    finally:
-        removed = subprocess.run(
-            [DOCKER, "rm", "-f", container_id], check=True, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, timeout=_remaining(deadline), text=True,
-        )
-        if removed.stdout.strip() != container_id:
-            raise RuntimeError("Docker did not confirm memory probe removal")
+    output = _read_probe([DOCKER, "start", "-ai", container_id], deadline)
+    result = parse_memory_result(output, count)
+    _remaining(deadline)
     return result
 
 
 def main():
-    digest, run_id, *names = sys.argv[1:]
+    digest, run_id, name, raw_count = sys.argv[1:]
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise ValueError("invalid candidate digest")
-    counts = (100, 200)
     if (not re.fullmatch(r"[0-9a-f]{32}", run_id)
-            or names != [f"bench-{run_id}-memory-{count}" for count in counts]):
+            or raw_count not in ("100", "200")
+            or name != f"bench-{run_id}-memory-{raw_count}"):
         raise ValueError("invalid memory probe identity")
-    results = {
-        f"memory_{count}": _run_probe(digest, run_id, name, count)
-        for count, name in zip(counts, names)
-    }
+    count = int(raw_count)
+    results = {f"memory_{count}": _run_probe(digest, run_id, name, count)}
     sys.stdout.write(json.dumps(results, separators=(",", ":")) + "\n")
 
 

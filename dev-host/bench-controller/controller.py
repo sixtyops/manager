@@ -192,18 +192,38 @@ def wait_health(budget, container_id):
 
 
 def remove_memory_probes(budget, state):
-    for name in state.get("memory_probes", []):
+    pending = state.get("memory_probes", {})
+    if isinstance(pending, list):
+        pending = dict.fromkeys(pending)
+        state["memory_probes"] = pending
+
+    for name, known_id in list(pending.items()):
         container_id = named_container(budget, name)
         if container_id is None:
-            continue
-        candidate = inspect(budget, container_id)
-        if (candidate["Id"] != container_id or candidate["Name"] != f"/{name}"
-                or candidate["Image"] != state["candidate_image_id"]
-                or (candidate["Config"]["Labels"] or {}).get(RUN_LABEL) != state["run_id"]):
-            raise BenchError("memory probe name is occupied by a different container")
-        budget.docker("rm", "-f", container_id, timeout=15)
-        if named_container(budget, name) is not None:
-            raise BenchError("memory probe container still exists after removal")
+            if known_id is None:
+                # Docker can finish a pending create after an empty lookup.
+                continue
+            ids = budget.docker("container", "ls", "-aq", "--no-trunc",
+                                "--filter", f"id={known_id}").splitlines()
+            if ids:
+                raise BenchError("memory probe container identity changed")
+        else:
+            candidate = inspect(budget, container_id)
+            if (known_id not in (None, container_id)
+                    or candidate["Id"] != container_id or candidate["Name"] != f"/{name}"
+                    or candidate["Image"] != state["candidate_image_id"]
+                    or (candidate["Config"]["Labels"] or {}).get(RUN_LABEL) != state["run_id"]):
+                raise BenchError("memory probe name is occupied by a different container")
+            if known_id is None:
+                pending[name] = container_id
+                record_state(state)
+            if budget.docker("rm", "-f", container_id, timeout=15) != container_id:
+                raise BenchError("Docker did not confirm memory probe removal")
+        del pending[name]
+        record_state(state)
+
+    if pending:
+        raise BenchError("memory probe creation is still unconfirmed")
 
 
 def restore():
@@ -212,11 +232,6 @@ def restore():
         return
     budget = Budget(RECOVERY_LIMIT)
     state = json.loads(saved.read_text(encoding="utf-8"))
-    probe_error = None
-    try:
-        remove_memory_probes(budget, state)
-    except BenchError as exc:
-        probe_error = exc
     original_id = state["container_id"]
     original = inspect(budget, original_id)
     if (original["Id"] != original_id or original["Image"] != state["image_id"]
@@ -261,10 +276,9 @@ def restore():
                 budget.docker("volume", "rm", volume, timeout=15)
             except BenchError:
                 failures.append(volume)
+    remove_memory_probes(budget, state)
     if failures:
         raise BenchError("failed to remove disposable volumes: " + ", ".join(failures))
-    if probe_error is not None:
-        raise probe_error
     saved.unlink()
     sync_state_directory()
 
@@ -331,17 +345,19 @@ def run_candidate(request):
     probe_names = [f"bench-{run_id}-memory-{count}" for count in (100, 200)]
     if any(named_container(budget, name) for name in probe_names):
         raise BenchError("memory probe container name is already occupied")
-    state["memory_probes"] = probe_names
-    record_state(state)
-    try:
+    for count, name in zip((100, 200), probe_names):
         seconds = int(budget.remaining()) - 5
         if seconds < 1:
             raise BenchError("bench time budget expired")
-        subprocess.run([TIMEOUT, "--signal=TERM", "--kill-after=5", str(seconds), str(HOOK),
-                        request["digest"], run_id, *probe_names],
-                       check=True, timeout=budget.remaining())
-    except (subprocess.SubprocessError, OSError) as exc:
-        raise BenchError("trusted bench hook failed") from exc
+        state["memory_probes"] = {name: None}
+        record_state(state)
+        try:
+            subprocess.run([TIMEOUT, "--signal=TERM", "--kill-after=5", str(seconds), str(HOOK),
+                            request["digest"], run_id, name, str(count)],
+                           check=True, timeout=budget.remaining())
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise BenchError("trusted bench hook failed") from exc
+        remove_memory_probes(budget, state)
 
 
 def reject_duplicate_keys(pairs):
