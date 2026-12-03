@@ -55,16 +55,15 @@ jobs:
               json.dump(data, stream, separators=(',', ':'))
               stream.write('\n')
           PY
+          touch "$RUNNER_TEMP/bench-request-published"
           /usr/local/bin/sixtyops-bench-submit "$request_tmp" || {
             rm -f "$request_tmp"
             exit 1
           }
-          touch "$RUNNER_TEMP/bench-request-published"
 
       - name: Wait for the controller result
         id: result
         env:
-          SHA: ${{ needs.build.outputs.sha }}
           RUNNER_TEMP: ${{ runner.temp }}
           REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
@@ -80,36 +79,34 @@ jobs:
           echo "Controller result timed out." >&2
           exit 1
 
-      - name: Write Bench line
+      - name: Report offline memory measurements
         env:
           EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
           EXPECTED_SHA: ${{ needs.build.outputs.sha }}
-          EXPECTED_TAG: ${{ inputs.tag }}
           EXPECTED_REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}
           RESULT_FILE: ${{ runner.temp }}/bench-result.json
         run: |
           python3 - <<'PY'
-          import json, os, re
+          import json, os
           from pathlib import Path
+
           result = json.loads(Path(os.environ['RESULT_FILE']).read_text())
-          expected = {'request_id', 'digest', 'version', 'health', 'integration', 'memory_100', 'memory_200'}
-          if (set(result) != expected or result['digest'] != os.environ['EXPECTED_DIGEST']
-              or result['request_id'] != os.environ['EXPECTED_REQUEST_ID']):
+          expected = {'request_id', 'sha', 'digest', 'memory_100', 'memory_200'}
+          if (not isinstance(result, dict) or set(result) != expected
+              or result['request_id'] != os.environ['EXPECTED_REQUEST_ID']
+              or result['sha'] != os.environ['EXPECTED_SHA']
+              or result['digest'] != os.environ['EXPECTED_DIGEST']):
               raise SystemExit('Controller result does not match the build request.')
-          counts = result['integration']
-          memory = (result['memory_100'], result['memory_200'])
-          if (set(counts) != {'passed', 'failed', 'skipped'} or counts['passed'] < 1 or
-              counts['failed'] != 0 or counts['skipped'] != 0 or result['health'] != 'healthy' or
-              any(set(row) != {'retained_rss_mb', 'peak_rss_mb'} for row in memory)):
-              raise SystemExit('Required bench checks did not pass.')
-          scenario = (f"digest={result['digest']}; integration={counts['passed']}/{counts['passed'] + counts['failed']} skipped={counts['skipped']}; "
-                      f"100-config retained={memory[0]['retained_rss_mb']}MiB peak={memory[0]['peak_rss_mb']}MiB; "
-                      f"200-config retained={memory[1]['retained_rss_mb']}MiB peak={memory[1]['peak_rss_mb']}MiB; health={result['health']}")
-          line = (f"Bench: {os.environ['EXPECTED_SHA']} | sixtyops manager dev | "
-                  f"{result['version']} ({os.environ['EXPECTED_TAG']}) | {scenario} | PASS | "
-                  f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}")
-          if not re.fullmatch(r'Bench: [0-9a-f]{40} \| [^|]+ \| [^|]+ \| [^|]+ \| PASS \| https://[^ ]+', line):
-              raise SystemExit('Bench result contains an invalid field.')
+
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'w', encoding='utf-8') as summary:
-              summary.write(line + '\n')
+              summary.write('### Offline memory diagnostics\n\n')
+              summary.write(f"Commit `{result['sha']}` with image `{result['digest']}`.\n\n")
+              summary.write('| Configs | Fetches | Snapshots | Retained RSS (MiB) | Peak RSS (MiB) | Allocation growth (MiB) |\n')
+              summary.write('| --- | --- | --- | --- | --- | --- |\n')
+              for key in ('memory_100', 'memory_200'):
+                  row = result[key]
+                  summary.write(
+                      f"| {row['configs']} | {row['successful_fetches']} | {row['stored_snapshots']} | "
+                      f"{row['retained_rss_mb']} | {row['peak_rss_mb']} | {row['allocation_growth_mb']} |\n"
+                  )
           PY

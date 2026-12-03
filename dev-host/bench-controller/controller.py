@@ -30,7 +30,15 @@ SIGNER_SHA = "58461f30890142ea3d2da2b45cf2dfba670f7346"
 SOURCE_PREDICATE = "https://github.com/sixtyops/manager/attestations/verified-source/v1"
 RUN_LIMIT = 1800
 RECOVERY_LIMIT = 270
+PROBE_LIMIT = 600
+PROBE_CLEANUP_LIMIT = 30
+HOOK_KILL_GRACE = 5
+HOOK_NO_CREATE = 42  # The trusted hook returns this only before Docker create starts.
+RECOVERY_PROBE_LIMIT = 45
+RECOVERY_VOLUME_LIMIT = 30
 REQUEST_LIMIT = 1024
+RESULT_LIMIT = 8192
+RESULT_MAX_AGE = 40 * 60
 RUN_LABEL = "com.sixtyops.bench.run"
 DATA_MOUNTS = (("/app/data", "64m"), ("/app/firmware", "256m"), ("/app/backups", "64m"))
 DEV_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]+")
@@ -46,37 +54,36 @@ class BenchError(RuntimeError):
     pass
 
 
-def validate_result(data, request):
-    fields = {"digest", "version", "health", "integration", "memory_100", "memory_200"}
-    if not isinstance(data, dict) or set(data) != fields:
-        raise BenchError("trusted hook returned an invalid result")
-    if not isinstance(data["digest"], str) or not DIGEST.fullmatch(data["digest"]):
-        raise BenchError("trusted hook returned an invalid digest")
-    if data["digest"] != request["digest"]:
-        raise BenchError("trusted hook digest does not match the request")
-    if not isinstance(data["version"], str) or not re.fullmatch(r"[A-Za-z0-9.+_-]{1,64}", data["version"]):
-        raise BenchError("trusted hook returned an invalid version")
-    if data["health"] not in {"healthy", "unhealthy"}:
-        raise BenchError("trusted hook returned an invalid health state")
-    counts = data["integration"]
-    if (not isinstance(counts, dict) or set(counts) != {"passed", "failed", "skipped"}
-            or any(type(value) is not int or value < 0 or value > 10000 for value in counts.values())):
-        raise BenchError("trusted hook returned invalid integration counts")
-    for size in (100, 200):
-        memory = data[f"memory_{size}"]
-        if (not isinstance(memory, dict) or set(memory) != {"retained_rss_mb", "peak_rss_mb"}
-                or any(type(value) not in (int, float) or not math.isfinite(value)
-                       or value < 0 or value > 4096 for value in memory.values())
-                or memory["peak_rss_mb"] < memory["retained_rss_mb"]):
-            raise BenchError("trusted hook returned invalid memory values")
+def validate_memory_result(data, count):
+    measurements = {"retained_rss_mb", "peak_rss_mb", "allocation_growth_mb"}
+    counts = {"configs", "successful_fetches", "stored_snapshots"}
+    if (not isinstance(data, dict) or set(data) != counts | measurements
+            or any(type(data[key]) is not int or data[key] != count for key in counts)):
+        raise BenchError("trusted hook returned invalid memory fields or counts")
+    for key in measurements:
+        value = data[key]
+        if type(value) not in (int, float) or not 0 <= value <= 1024 or not math.isfinite(value):
+            raise BenchError("trusted hook returned an invalid memory measurement")
+    if data["peak_rss_mb"] < data["retained_rss_mb"]:
+        raise BenchError("trusted hook returned peak RSS below retained RSS")
     return data
 
 
-def store_pending_result(request, data):
+def parse_result(snapshot):
+    if len(snapshot) > RESULT_LIMIT:
+        raise BenchError("bench result exceeds its size limit")
+    try:
+        return json.loads(snapshot, object_pairs_hook=reject_duplicate_keys)
+    except (ValueError, RecursionError) as exc:
+        raise BenchError("invalid bench result JSON") from exc
+
+
+def store_pending_result(state, rows):
     temp = ROOT / "result-pending.tmp"
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump({"sha": request["sha"], "request_id": request["request_id"], "result": data}, handle,
+        os.fchmod(handle.fileno(), 0o600)
+        json.dump({**state["request"], "run_id": state["run_id"], **rows}, handle,
                   separators=(",", ":"), allow_nan=False)
         handle.flush()
         os.fsync(handle.fileno())
@@ -94,31 +101,49 @@ def retire_results():
             old_result.unlink()
 
 
-def publish_pending_result():
+def read_pending_result(state=None):
     try:
-        info = PENDING_RESULT.lstat()
+        fd = os.open(PENDING_RESULT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or info.st_size > RESULT_LIMIT):
+            raise BenchError("invalid pending bench result file")
+        pending = parse_result(handle.read(RESULT_LIMIT + 1))
+    bindings = {"sha": COMMIT_SHA, "digest": DIGEST, "request_id": REQUEST_ID,
+                "run_id": re.compile(r"[0-9a-f]{32}")}
+    if (not isinstance(pending, dict) or set(pending) != bindings.keys() | {"memory_100", "memory_200"}
+            or any(not isinstance(pending[key], str) or not pattern.fullmatch(pending[key])
+                   for key, pattern in bindings.items())):
+        raise BenchError("invalid pending bench result envelope")
+    for size in (100, 200):
+        validate_memory_result(pending[f"memory_{size}"], size)
+    if state is not None and (
+            pending["run_id"] != state["run_id"]
+            or any(pending[key] != state.get("request", {}).get(key) for key in ("request_id", "sha", "digest"))):
+        raise BenchError("pending bench result does not match the saved run")
+    if time.time() - info.st_mtime >= RESULT_MAX_AGE:
+        PENDING_RESULT.unlink()
+        sync_state_directory()
+        return None
+    return pending
+
+
+def publish_pending_result(pending):
+    if pending is None:
         return
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID
-            or info.st_nlink != 1 or info.st_size > 8192):
-        raise BenchError("invalid pending bench result")
-    pending = json.loads(PENDING_RESULT.read_text(encoding="utf-8"))
-    if not isinstance(pending, dict) or set(pending) != {"sha", "request_id", "result"}:
-        raise BenchError("invalid pending bench result")
-    sha = pending["sha"]
-    if not isinstance(sha, str) or not COMMIT_SHA.fullmatch(sha):
-        raise BenchError("invalid pending result SHA")
-    request_id = pending["request_id"]
-    if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
-        raise BenchError("invalid pending result request ID")
-    result = validate_result(pending["result"], {"digest": pending["result"].get("digest")})
-    result = {"request_id": request_id, **result}
+    check_spool()
+    result = {key: value for key, value in pending.items() if key != "run_id"}
+    request_id = result["request_id"]
     retire_results()
     temp = SPOOL / ".claim" / f"result-{request_id}.tmp"
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    os.fchown(fd, ROOT_UID, SPOOL.stat().st_gid)
-    os.fchmod(fd, 0o640)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        os.fchown(handle.fileno(), ROOT_UID, SPOOL.stat().st_gid)
+        os.fchmod(handle.fileno(), 0o640)
         json.dump(result, handle, separators=(",", ":"), allow_nan=False)
         handle.write("\n")
         handle.flush()
@@ -283,13 +308,43 @@ def wait_health(budget, container_id):
     raise BenchError("container health check failed")
 
 
-def restore():
-    saved = ROOT / "previous.json"
-    if not saved.exists():
-        publish_pending_result()
-        return
-    budget = Budget(RECOVERY_LIMIT)
-    state = json.loads(saved.read_text(encoding="utf-8"))
+def remove_memory_probes(budget, state):
+    pending = state.get("memory_probes", {})
+    if isinstance(pending, list):
+        pending = dict.fromkeys(pending)
+        state["memory_probes"] = pending
+
+    for name, known_id in list(pending.items()):
+        container_id = named_container(budget, name)
+        if container_id is None:
+            if known_id is None:
+                # Docker can finish a pending create after an empty lookup.
+                continue
+            ids = budget.docker("container", "ls", "-aq", "--no-trunc",
+                                "--filter", f"id={known_id}").splitlines()
+            if ids:
+                raise BenchError("memory probe container identity changed")
+        else:
+            candidate = inspect(budget, container_id)
+            if (known_id not in (None, container_id)
+                    or candidate["Id"] != container_id or candidate["Name"] != f"/{name}"
+                    or candidate["Image"] != state["candidate_image_id"]
+                    or (candidate["Config"]["Labels"] or {}).get(RUN_LABEL) != state["run_id"]):
+                raise BenchError("memory probe name is occupied by a different container")
+            if known_id is None:
+                pending[name] = container_id
+                record_state(state)
+            if budget.docker("rm", "-f", container_id, timeout=15) != container_id:
+                raise BenchError("Docker did not confirm memory probe removal")
+        budget.remaining()
+        del pending[name]
+        record_state(state)
+
+    if pending:
+        raise BenchError("memory probe creation is still unconfirmed")
+
+
+def restore_service(budget, state):
     original_id = state["container_id"]
     original = inspect(budget, original_id)
     if (original["Id"] != original_id or original["Image"] != state["image_id"]
@@ -326,6 +381,8 @@ def restore():
     if (original["Id"], original["Image"], original["Name"]) != (original_id, state["image_id"], f"/{CONTAINER}"):
         raise BenchError("restored container identity does not match saved state")
 
+
+def remove_disposable_volumes(budget, state):
     owned = budget.docker("volume", "ls", "-q", "--filter", f"label={RUN_LABEL}={state['run_id']}").splitlines()
     failures = []
     for volume in state["volumes"]:
@@ -336,9 +393,43 @@ def restore():
                 failures.append(volume)
     if failures:
         raise BenchError("failed to remove disposable volumes: " + ", ".join(failures))
+
+
+def restore():
+    saved = ROOT / "previous.json"
+    if not saved.exists():
+        # A prior restore can finish before publication succeeds.
+        pending = read_pending_result()
+        if pending is not None:
+            sync_state_directory()
+            publish_pending_result(pending)
+        return
+    budget = Budget(RECOVERY_LIMIT)
+    state = json.loads(saved.read_text(encoding="utf-8"))
+    failures = []
+
+    def recover(operation, action, limit, reserve=0):
+        phase = Budget(limit)
+        phase.end = min(phase.end, budget.end - reserve)
+        try:
+            action(phase, state)
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, BenchError) else type(exc).__name__
+            failures.append(f"{operation}: {detail}")
+            return False
+        return True
+
+    reserved = RECOVERY_PROBE_LIMIT + RECOVERY_VOLUME_LIMIT
+    restored = recover("service restore", restore_service, RECOVERY_LIMIT - reserved, reserved)
+    recover("probe cleanup", remove_memory_probes, RECOVERY_PROBE_LIMIT, RECOVERY_VOLUME_LIMIT)
+    if restored:
+        recover("volume cleanup", remove_disposable_volumes, RECOVERY_VOLUME_LIMIT)
+    if failures:
+        raise BenchError(" | ".join(failures))
+    pending = read_pending_result(state)
     saved.unlink()
     sync_state_directory()
-    publish_pending_result()
+    publish_pending_result(pending)
 
 
 def run_candidate(request):
@@ -349,6 +440,10 @@ def run_candidate(request):
     verify_image(budget, image, request)
     budget.docker("pull", image, timeout=300)
     candidate_image = budget.docker("image", "inspect", "--format", "{{.Id}}", image)
+
+    declared_volumes = json.loads(budget.docker("image", "inspect", "--format", "{{json .Config.Volumes}}", image))
+    if declared_volumes not in (None, {}):
+        raise BenchError("candidate image must not declare Docker volumes")
 
     if named_container(budget, ROLLBACK_CONTAINER):
         raise BenchError("rollback container name is already occupied")
@@ -365,7 +460,8 @@ def run_candidate(request):
     state = {"container_id": current["Id"], "image_id": current["Image"], "image": current_ref,
              "config": current["Config"], "host_config": current["HostConfig"],
              "candidate_image_id": candidate_image, "run_id": run_id, "volumes": volumes,
-             "stop_pending": True}
+             "stop_pending": True,
+             "request": {key: request[key] for key in ("request_id", "sha", "digest")}}
     record_state(state)
     budget.docker("stop", "--time", "20", current["Id"], timeout=35)
     state["stop_pending"] = False
@@ -374,7 +470,7 @@ def run_candidate(request):
     args = ["run", "-d", "--name", CONTAINER, "--network", "none", "--cgroupns", "private",
             "--pull", "never", "--label", f"{RUN_LABEL}={run_id}", "--read-only",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=2",
+            "--log-driver", "none",
             "--pids-limit", "256", "--memory", "2g", "--cpus", "2",
             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=16m", "--user", "1500:1500",
             "--entrypoint", "python"]
@@ -396,32 +492,73 @@ def run_candidate(request):
         "[TemporaryFile(dir=path).close() for path in ('/app/data', '/app/firmware', '/app/backups')]",
     )
     wait_health(budget, candidate_id)
+    probe_names = [f"bench-{run_id}-memory-{count}" for count in (100, 200)]
+    if any(named_container(budget, name) for name in probe_names):
+        raise BenchError("memory probe container name is already occupied")
+    rows = {}
+    for count, name in zip((100, 200), probe_names):
+        rows[f"memory_{count}"] = run_memory_probe(budget, state, request["digest"], name, count)
+    budget.remaining()
+    store_pending_result(state, rows)
+
+
+def run_memory_probe(run_budget, state, digest, name, count):
+    budget = Budget(PROBE_LIMIT)
+    budget.end = min(budget.end, run_budget.end)
+    hook_end = budget.end - PROBE_CLEANUP_LIMIT
+    work_end = hook_end - HOOK_KILL_GRACE
+    if work_end - time.monotonic() < 1:
+        raise BenchError("insufficient bench time for a memory probe")
+    pending = state.setdefault("memory_probes", {})
+    pending[name] = None
+    record_state(state)
+    seconds = int(work_end - time.monotonic())
+    if seconds < 1:
+        del pending[name]
+        record_state(state)
+        raise BenchError("insufficient bench time for a memory probe")
+
     try:
-        seconds = int(budget.remaining()) - 5
-        if seconds < 1:
-            raise BenchError("bench time budget expired")
         result = subprocess.run(
-            [TIMEOUT, "--signal=TERM", "--kill-after=5", str(seconds), str(HOOK)],
-            check=True, capture_output=True, text=True, timeout=budget.remaining(),
-            env={**os.environ, "SIXTYOPS_BENCH_DIGEST": request["digest"],
-                 "SIXTYOPS_BENCH_TAG": request["tag"], "SIXTYOPS_BENCH_SHA": request["sha"],
-                 "SIXTYOPS_BENCH_CANDIDATE": CONTAINER},
+            [TIMEOUT, "--signal=TERM", f"--kill-after={HOOK_KILL_GRACE}", str(seconds),
+             str(HOOK), digest, state["run_id"], name, str(count), str(work_end)],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=max(0, hook_end - time.monotonic()),
         )
-        if len(result.stdout) > 8192:
-            raise BenchError("trusted hook result exceeds its size limit")
-        try:
-            output = json.loads(result.stdout)
-        except (json.JSONDecodeError, TypeError) as exc:
-            raise BenchError("trusted hook returned invalid JSON") from exc
-        store_pending_result(request, validate_result(output, request))
+    except (FileNotFoundError, PermissionError) as exc:
+        del pending[name]
+        record_state(state)
+        raise BenchError("trusted bench hook launcher could not start") from exc
     except (subprocess.SubprocessError, OSError) as exc:
-        raise BenchError("trusted bench hook failed") from exc
+        hook_error = BenchError("trusted bench hook failed")
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode == HOOK_NO_CREATE:
+            del pending[name]
+            record_state(state)
+        else:
+            try:
+                remove_memory_probes(budget, state)
+            except Exception as cleanup_error:
+                detail = str(cleanup_error) if isinstance(cleanup_error, BenchError) else type(cleanup_error).__name__
+                hook_error.add_note(f"probe cleanup: {detail}")
+        raise hook_error from exc
+
+    try:
+        budget.remaining()
+        output = parse_result(result.stdout)
+        key = f"memory_{count}"
+        if not isinstance(output, dict) or set(output) != {key}:
+            raise BenchError("trusted hook returned the wrong memory row")
+        row = validate_memory_result(output[key], count)
+    finally:
+        remove_memory_probes(budget, state)
+    budget.remaining()
+    return row
 
 
 def reject_duplicate_keys(pairs):
     data = dict(pairs)
     if len(data) != len(pairs):
-        raise ValueError("duplicate request key")
+        raise ValueError("duplicate JSON key")
     return data
 
 
@@ -447,9 +584,6 @@ def retire_claim(path):
 
 def process_request(path):
     check_spool()
-    if PENDING_RESULT.exists():
-        print("bench request rejected: a completed result needs recovery", file=sys.stderr)
-        return
     claimed = SPOOL / ".claim" / "request.json"
     try:
         retire_claim(claimed)
@@ -462,6 +596,9 @@ def process_request(path):
     except FileNotFoundError:
         return
     try:
+        if os.path.lexists(PENDING_RESULT):
+            print("bench request rejected: a completed result needs recovery", file=sys.stderr)
+            return
         if (ROOT / "previous.json").exists():
             print("bench request rejected: recovery is incomplete", file=sys.stderr)
             return

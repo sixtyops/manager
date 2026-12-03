@@ -1,5 +1,6 @@
 """Validate the bounded result from one offline memory probe."""
 
+import json
 import math
 
 
@@ -21,3 +22,15 @@ def validate_memory_result(result, expected_configs):
     if result["peak_rss_mb"] < result["retained_rss_mb"]:
         raise ValueError("memory probe peak RSS is below retained RSS")
     return result
+
+
+def parse_memory_result(output, expected_configs):
+    def reject_duplicate_keys(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate memory probe JSON key")
+        return result
+
+    return validate_memory_result(
+        json.loads(output, object_pairs_hook=reject_duplicate_keys), expected_configs,
+    )
