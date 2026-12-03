@@ -142,13 +142,113 @@ class TestDerivedPendingQueue:
 
         assert [item["ip"] for item in queue] == ["10.0.0.1"]
 
-    def test_unknown_model_holds_queue(self, mock_db):
-        db.upsert_access_point("10.0.0.1", "root", "pass", enabled=True, model="TNA-305", firmware_version="1.0.0")
+    @pytest.mark.parametrize("model", [None, "", "TNA-305"])
+    @pytest.mark.parametrize("invalid_ip", [None, "not-an-address"])
+    def test_unknown_model_with_unusable_address_is_excluded(self, mock_db, monkeypatch, model, invalid_ip):
+        ip = "10.0.0.1"
+        scheduler = AutoUpdateScheduler(AsyncMock(), AsyncMock())
+        db.upsert_access_point(ip, "root", "pass", enabled=True, model="TNA-301", firmware_version="1.0.0")
+        monkeypatch.setattr(db, "get_all_cpes_grouped", lambda: {
+            ip: [{"ip": invalid_ip, "model": model, "auth_status": "ok"}],
+        })
 
-        with pytest.raises(ValueError, match="unknown model"):
-            AutoUpdateScheduler(AsyncMock(), AsyncMock())._derive_pending_queue(
-                self._settings(), held_families=set()
-            )
+        queue = scheduler._derive_pending_queue(self._settings(), held_families=set())
+
+        assert [item["ip"] for item in queue] == [ip]
+
+    @pytest.mark.parametrize("role", ["ap", "switch"])
+    @pytest.mark.parametrize("model", ["", "TNA-305"])
+    def test_unsupported_confirmation_does_not_clear_firmware_hold(self, mock_db, monkeypatch, role, model):
+        queued_ip = "10.0.0.1"
+        prover_ip = "10.0.0.2"
+        target_version = "2.0.0.200"
+        db.upsert_access_point(queued_ip, "root", "pass", enabled=True, model="TNA-301", firmware_version="1.0.0")
+        upsert = db.upsert_access_point if role == "ap" else db.upsert_switch
+        update_status = db.update_ap_status if role == "ap" else db.update_switch_status
+        seen = datetime.now(timezone.utc).isoformat()
+        upsert(prover_ip, "root", "pass", enabled=True, model=model, firmware_version=target_version)
+        update_status(prover_ip, last_seen=seen)
+        db.mark_device_firmware_confirmed(prover_ip, target_version)
+        monkeypatch.setattr(db, "get_firmware_hold_info", lambda *_: {"cleared": False})
+        scheduler = AutoUpdateScheduler(AsyncMock(), AsyncMock())
+        settings = self._settings()
+
+        _, holds = scheduler._held_families(settings, None)
+        assert holds["tna-30x"]["held"] is True
+        assert holds["tna-30x"]["confirmed_by"] is None
+        assert scheduler._derive_pending_queue(settings) == []
+
+        supported_ip = "10.0.0.3"
+        db.upsert_access_point(
+            supported_ip, "root", "pass", enabled=True, model="TNA-301", firmware_version=target_version,
+        )
+        db.update_ap_status(supported_ip, last_seen=seen)
+        db.mark_device_firmware_confirmed(supported_ip, target_version)
+
+        _, holds = scheduler._held_families(settings, None)
+        assert holds["tna-30x"]["cleared_by_device"] is True
+        assert holds["tna-30x"]["confirmed_by"] == supported_ip
+        assert [item["ip"] for item in scheduler._derive_pending_queue(settings)] == [queued_ip]
+
+    @pytest.mark.parametrize("models", [
+        ("TNA-305", "TNA-303L"), ("TNA-303L", "TNA-305"),
+    ])
+    @pytest.mark.parametrize("selected", [True, False])
+    def test_unknown_model_reserves_duplicate_address_in_either_order(self, mock_db, models, selected):
+        parent = "10.0.0.1"
+        addresses = ("2001:db8::1", "2001:0db8:0:0:0:0:0:1")
+        db.upsert_access_point(parent, "root", "pass", enabled=True, model="TNA-301", firmware_version="1.0.0")
+        for ip, model in zip(addresses, models):
+            db.upsert_cpe(parent, {"ip": ip, "model": model, "firmware_version": "1.0.0", "auth_status": "ok"})
+        scheduler = AutoUpdateScheduler(AsyncMock(), AsyncMock())
+
+        settings = self._settings()
+        if not selected:
+            del settings["selected_firmware_303l"]
+        excluded = []
+        with pytest.raises(ValueError, match="duplicate management address"):
+            scheduler._derive_pending_queue(settings, held_families=set(), excluded_devices=excluded)
+        assert excluded == [{"ip": addresses[models.index("TNA-305")], "device_type": "cpe", "model": "TNA-305"}]
+        preview = scheduler._derive_pending_queue(settings, held_families=set(), include_all=True)
+        peers = [item for item in preview if item["device_type"] == "cpe"]
+        assert len(peers) == 2
+        assert all("duplicate management address" in item["hold_reason"] for item in peers)
+
+    def test_duplicate_unsupported_models_hold_otherwise_eligible_queue(self, mock_db):
+        parent = "10.0.0.1"
+        db.upsert_access_point(parent, "root", "pass", enabled=True, model="TNA-301", firmware_version="1.0.0")
+        for ip in ("2001:db8::1", "2001:0db8:0:0:0:0:0:1"):
+            db.upsert_cpe(parent, {"ip": ip, "model": "TNA-305", "firmware_version": "1.0.0", "auth_status": "ok"})
+
+        scheduler = AutoUpdateScheduler(AsyncMock(), AsyncMock())
+        with pytest.raises(ValueError, match="duplicate management address"):
+            scheduler._derive_pending_queue(self._settings(), held_families=set())
+
+        preview = scheduler._derive_pending_queue(self._settings(), held_families=set(), include_all=True)
+        peers = [item for item in preview if item["device_type"] == "cpe"]
+        assert len(peers) == 2
+        assert all(item["queue_blocking"] for item in peers)
+        assert all("duplicate management address" in item["hold_reason"] for item in peers)
+
+    @pytest.mark.parametrize("models", [("TNA-303L", "TNS-100"), ("TNS-100", "TNA-303L")])
+    def test_unselected_known_duplicate_addresses_do_not_hold_queue(self, mock_db, models):
+        parent = "10.0.0.1"
+        addresses = ("2001:0db8:0:0:0:0:0:1", "2001:db8::1")
+        db.upsert_access_point(parent, "root", "pass", enabled=True, model="TNA-301", firmware_version="1.0.0")
+        for ip, model in zip(addresses, models):
+            db.upsert_cpe(parent, {"ip": ip, "model": model, "firmware_version": "1.0.0", "auth_status": "ok"})
+        scheduler = AutoUpdateScheduler(AsyncMock(), AsyncMock())
+        settings = self._settings()
+        del settings["selected_firmware_303l"]
+        del settings["selected_firmware_tns100"]
+
+        assert [item["ip"] for item in scheduler._derive_pending_queue(settings, held_families=set())] == [parent]
+        preview = scheduler._derive_pending_queue(settings, held_families=set(), include_all=True)
+        assert not any(item.get("queue_blocking") for item in preview)
+
+        settings["selected_firmware_303l"] = self._settings()["selected_firmware_303l"]
+        with pytest.raises(ValueError, match="duplicate management address"):
+            scheduler._derive_pending_queue(settings, held_families=set())
 
     def test_duplicate_management_address_holds_queue(self, mock_db):
         db.upsert_access_point("10.0.0.1", "root", "pass", enabled=True, model="TNA-301", firmware_version="1.0.0")
