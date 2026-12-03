@@ -406,13 +406,18 @@ def run_memory_probe(run_budget, state, digest, name, count):
         del pending[name]
         record_state(state)
         raise BenchError("trusted bench hook launcher could not start") from exc
-    except subprocess.CalledProcessError as exc:
-        if exc.returncode == HOOK_NO_CREATE:
+    except (subprocess.SubprocessError, OSError) as exc:
+        hook_error = BenchError("trusted bench hook failed")
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode == HOOK_NO_CREATE:
             del pending[name]
             record_state(state)
-        raise BenchError("trusted bench hook failed") from exc
-    except (subprocess.SubprocessError, OSError) as exc:
-        raise BenchError("trusted bench hook failed") from exc
+        else:
+            try:
+                remove_memory_probes(budget, state)
+            except Exception as cleanup_error:
+                detail = str(cleanup_error) if isinstance(cleanup_error, BenchError) else type(cleanup_error).__name__
+                hook_error.add_note(f"probe cleanup: {detail}")
+        raise hook_error from exc
 
     remove_memory_probes(budget, state)
 
