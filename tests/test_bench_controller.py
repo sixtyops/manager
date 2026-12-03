@@ -179,12 +179,22 @@ def host(tmp_path, monkeypatch):
     spool.mkdir()
     spool.chmod(0o1730)
     (spool / ".claim").mkdir(mode=0o700)
+    results = spool / "results"
+    results.mkdir()
+    results.chmod(0o750)
     monkeypatch.setattr(controller, "ROOT", root)
     monkeypatch.setattr(controller, "PENDING_RESULT", root / "result-pending.json")
     monkeypatch.setattr(controller, "SPOOL", spool)
     monkeypatch.setattr(controller, "ROOT_UID", os.getuid())
     monkeypatch.setattr(controller.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=os.getuid()))
     monkeypatch.setattr(controller, "check_hook", lambda: None)
+    mount_info = Path("/proc/self/mountinfo")
+    mount = f"1 2 0:1 / {spool} rw - tmpfs tmpfs rw"
+    read_text = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda path, *args, **kwargs:
+                        mount if path == mount_info else read_text(path, *args, **kwargs))
+    storage = SimpleNamespace(f_blocks=256, f_frsize=4096, f_files=64)
+    monkeypatch.setattr(controller.os, "statvfs", lambda path: storage)
     for tool in ("docker", "gh", "timeout"):
         executable = tmp_path / tool
         executable.write_text(f"#!{sys.executable}\n" + FAKE_CLI)
@@ -198,7 +208,8 @@ def host(tmp_path, monkeypatch):
     }))
     log = tmp_path / "commands.log"
     log.touch()
-    return SimpleNamespace(db=db, log=log, state=root / "previous.json", request=spool / "request.json")
+    return SimpleNamespace(db=db, log=log, state=root / "previous.json", request=spool / "request.json",
+                           results=results, storage=storage)
 
 
 def setup_docker(host, **changes):
@@ -238,7 +249,7 @@ def test_request_validation_is_strict():
 
 
 def test_result_publication_binds_request_and_retires_previous_results(host, monkeypatch):
-    old = host.request.parent / "old.result.json"
+    old = host.results / "old.result.json"
     old.write_text("{}")
     foreign = host.request.parent / "foreign.result.json"
     foreign.symlink_to(old)
@@ -246,18 +257,21 @@ def test_result_publication_binds_request_and_retires_previous_results(host, mon
     pending = json.loads(controller.PENDING_RESULT.read_text())
     assert pending["run_id"] == json.loads(host.state.read_text())["run_id"]
     assert controller.PENDING_RESULT.stat().st_mode & 0o777 == 0o600
-    published = host.request.parent / f"{REQUEST['request_id']}.result.json"
+    published = host.results / f"{REQUEST['request_id']}.result.json"
     assert not published.exists()
 
+    read_text = Path.read_text
     with monkeypatch.context() as patch:
-        def fail_publication(_pending):
-            raise OSError("spool unavailable")
-
-        patch.setattr(controller, "publish_pending_result", fail_publication)
-        with pytest.raises(OSError, match="spool unavailable"):
+        patch.setattr(Path, "read_text", lambda path, *args, **kwargs:
+                      "" if path == Path("/proc/self/mountinfo") else read_text(path, *args, **kwargs))
+        with pytest.raises(controller.BenchError, match="request spool must be a tmpfs"):
             controller.restore()
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
     assert not host.state.exists()
     assert controller.PENDING_RESULT.exists()
+    assert not published.exists()
+    assert old.exists()
+    assert list((controller.SPOOL / ".claim").iterdir()) == []
 
     controller.restore()
 
@@ -274,7 +288,7 @@ def test_failed_second_probe_leaves_no_pending_result(host):
     assert len(commands(host, "timeout")) == 2
     controller.restore()
     assert not controller.PENDING_RESULT.exists()
-    assert not list(host.request.parent.glob("*.result.json"))
+    assert not list(host.results.glob("*.result.json"))
 
 
 @pytest.mark.parametrize("output", [
@@ -296,14 +310,14 @@ def test_failed_restore_blocks_publication_and_new_request(host):
     with pytest.raises(controller.BenchError, match="service restore"):
         controller.restore()
     assert controller.PENDING_RESULT.exists()
-    assert not list(host.request.parent.glob("*.result.json"))
+    assert not list(host.results.glob("*.result.json"))
     host.request.write_text(json.dumps({**REQUEST, "request_id": "123456-2"}))
     controller.process_request(host.request)
     assert not host.request.exists()
     assert len(commands(host, "timeout")) == 2
     setup_docker(host, start_status=0)
     controller.restore()
-    assert (host.request.parent / f"{REQUEST['request_id']}.result.json").exists()
+    assert (host.results / f"{REQUEST['request_id']}.result.json").exists()
 
 
 @pytest.mark.parametrize("key,value", [
@@ -317,7 +331,7 @@ def test_pending_result_must_match_saved_run(host, key, value):
         controller.restore()
     assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
     assert host.state.exists()
-    assert not list(host.request.parent.glob("*.result.json"))
+    assert not list(host.results.glob("*.result.json"))
 
 
 def test_expired_pending_result_is_retired_after_restore(host):
@@ -326,7 +340,7 @@ def test_expired_pending_result_is_retired_after_restore(host):
     controller.restore()
     assert not controller.PENDING_RESULT.exists()
     assert not host.state.exists()
-    assert not list(host.request.parent.glob("*.result.json"))
+    assert not list(host.results.glob("*.result.json"))
 
 
 @pytest.mark.parametrize("kind", ["fifo", "symlink", "directory", "hardlink", "wrong_owner", "large", "duplicate"])
@@ -735,8 +749,12 @@ def test_service_exit_and_boot_recovery_get_separate_budgets():
     assert "TimeoutStartSec=35min" in service and controller.RUN_LIMIT + controller.RECOVERY_LIMIT < 35 * 60
     assert "TimeoutStopSec=5min" in service and "TimeoutStartSec=5min" in boot
     assert controller.RECOVERY_LIMIT < 5 * 60
-    assert "RequiresMountsFor=/var/spool/sixtyops-bench" in boot
-    assert "ReadWritePaths=/var/lib/sixtyops-bench /var/spool/sixtyops-bench" in boot
+    mount = r"var-spool-sixtyops\x2dbench.mount"
+    assert "RequiresMountsFor=" not in boot
+    assert f"Wants={mount}" in boot
+    after = next(line for line in boot.splitlines() if line.startswith("After="))
+    assert mount in after.split()
+    assert "ReadWritePaths=/var/lib/sixtyops-bench -/var/spool/sixtyops-bench" in boot
 
 
 def test_request_service_waits_for_recovery_without_ordering_the_watcher():
@@ -776,15 +794,9 @@ def test_hook_check_rejects_writable_hook_or_parent(monkeypatch, tmp_path):
         controller.check_hook()
 
 
-def test_spool_must_be_bounded_for_preflight(host, monkeypatch):
-    mount_info = "1 2 0:1 / " + str(controller.SPOOL) + " rw - tmpfs tmpfs rw"
-    read_text = Path.read_text
-    monkeypatch.setattr(Path, "read_text", lambda path, *args, **kwargs:
-                        mount_info if path == Path("/proc/self/mountinfo") else read_text(path, *args, **kwargs))
-    size = SimpleNamespace(f_blocks=256, f_frsize=4096, f_files=64)
-    monkeypatch.setattr(controller.os, "statvfs", lambda path: size)
+def test_spool_must_be_bounded_for_preflight(host):
     controller.preflight()
-    size.f_files = 65
+    host.storage.f_files = 65
     with pytest.raises(controller.BenchError, match="request spool must be a tmpfs"):
         controller.preflight()
 

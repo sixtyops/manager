@@ -92,7 +92,7 @@ def store_pending_result(state, rows):
 
 
 def retire_results():
-    for old_result in SPOOL.glob("*.result.json"):
+    for old_result in (SPOOL / "results").glob("*.result.json"):
         try:
             info = old_result.lstat()
         except FileNotFoundError:
@@ -135,25 +135,29 @@ def read_pending_result(state=None):
 def publish_pending_result(pending):
     if pending is None:
         return
-    check_spool()
+    spool = check_spool()
+    results = SPOOL / "results"
     result = {key: value for key, value in pending.items() if key != "run_id"}
     request_id = result["request_id"]
     retire_results()
     temp = SPOOL / ".claim" / f"result-{request_id}.tmp"
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        os.fchown(handle.fileno(), ROOT_UID, SPOOL.stat().st_gid)
-        os.fchmod(handle.fileno(), 0o640)
-        json.dump(result, handle, separators=(",", ":"), allow_nan=False)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temp, SPOOL / f"{request_id}.result.json")
-    spool_fd = os.open(SPOOL, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        os.fsync(spool_fd)
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchown(handle.fileno(), ROOT_UID, spool.st_gid)
+            os.fchmod(handle.fileno(), 0o640)
+            json.dump(result, handle, separators=(",", ":"), allow_nan=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, results / f"{request_id}.result.json")
     finally:
-        os.close(spool_fd)
+        temp.unlink(missing_ok=True)
+    results_fd = os.open(results, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(results_fd)
+    finally:
+        os.close(results_fd)
     PENDING_RESULT.unlink()
     sync_state_directory()
 
@@ -220,21 +224,31 @@ def check_user_namespace(budget):
         raise BenchError("Docker user namespace remapping is required")
 
 
+def check_spool_mount():
+    mounts = Path("/proc/self/mountinfo").read_text().splitlines()
+    if not any(line.split()[3:5] == ["/", str(SPOOL)] and line.split(" - ")[1].startswith("tmpfs ")
+               for line in mounts):
+        raise BenchError("request spool must be a tmpfs limited to 1 MiB and 64 inodes")
+    storage = os.statvfs(SPOOL)
+    if storage.f_blocks * storage.f_frsize > 1024**2 or not 0 < storage.f_files <= 64:
+        raise BenchError("request spool must be a tmpfs limited to 1 MiB and 64 inodes")
+
+
 def check_spool():
     info = trusted_path(SPOOL, stat.S_ISDIR, 0o007)
     if not info.st_mode & stat.S_ISVTX:
         raise BenchError("request spool must have the sticky bit set")
+    check_spool_mount()
     trusted_path(SPOOL / ".claim", stat.S_ISDIR, 0o077)
+    results = trusted_path(SPOOL / "results", stat.S_ISDIR, 0o027)
+    if stat.S_IMODE(results.st_mode) != 0o750 or results.st_gid != info.st_gid:
+        raise BenchError("invalid bench result directory mode or group")
+    return info
 
 
 def preflight():
     check_hook()
     check_spool()
-    mounts = Path("/proc/self/mountinfo").read_text().splitlines()
-    storage = os.statvfs(SPOOL)
-    if not any(line.split()[4] == str(SPOOL) and line.split(" - ")[1].startswith("tmpfs ")
-               for line in mounts) or storage.f_blocks * storage.f_frsize > 1024**2 or storage.f_files > 64:
-        raise BenchError("request spool must be a tmpfs limited to 1 MiB and 64 inodes")
     pwd.getpwnam(RUNNER)
     budget = Budget(60)
     help_text = budget.command([GH, "attestation", "verify", "--help"], "GitHub CLI support check")
