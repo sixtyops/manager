@@ -5,6 +5,7 @@ import io
 import json
 import runpy
 import sys
+import time
 import tracemalloc
 from pathlib import Path
 
@@ -261,6 +262,8 @@ elif args == ["start", "-ai", cid]:
         print("x" * 4097)
     elif mode != "empty":
         count = int(os.environ["FAKE_PROBE_COUNT"])
+        if mode == "reserved_status":
+            sys.exit(42)
         print(json.dumps({
             "configs": count, "successful_fetches": count, "stored_snapshots": count,
             "retained_rss_mb": 0, "peak_rss_mb": 1, "allocation_growth_mb": 1,
@@ -280,7 +283,7 @@ def test_hook_runs_both_offline_modes(fake_probe_docker, monkeypatch, capsys, co
     monkeypatch.setenv("FAKE_PROBE_COUNT", str(count))
     run_id = "b" * 32
     digest = "sha256:" + "c" * 64
-    monkeypatch.setattr(sys, "argv", ["hook", digest, run_id, f"bench-{run_id}-memory-{count}", str(count)])
+    monkeypatch.setattr(sys, "argv", ["hook", digest, run_id, f"bench-{run_id}-memory-{count}", str(count), str(time.monotonic() + 10)])
     hook.main()
     assert json.loads(capsys.readouterr().out)[f"memory_{count}"]["configs"] == count
     create, start = map(json.loads, calls.read_text().splitlines())
@@ -291,6 +294,7 @@ def test_hook_runs_both_offline_modes(fake_probe_docker, monkeypatch, capsys, co
 
 @pytest.mark.parametrize(("mode", "error"), [
     ("stall", TimeoutError),
+    ("reserved_status", RuntimeError),
     ("overflow", ValueError),
     ("duplicate", ValueError),
     ("empty", ValueError),
@@ -300,10 +304,27 @@ def test_hook_fails_closed(fake_probe_docker, monkeypatch, mode, error):
     hook, calls = fake_probe_docker
     monkeypatch.setenv("FAKE_PROBE_MODE", mode)
     monkeypatch.setenv("FAKE_PROBE_COUNT", "100")
-    if mode == "stall":
-        monkeypatch.setattr(hook, "PROBE_LIMIT", 8)
     run_id = "b" * 32
     with pytest.raises(error):
-        hook._run_probe("sha256:" + "c" * 64, run_id, f"bench-{run_id}-memory-100", 100)
+        hook._run_probe("sha256:" + "c" * 64, run_id, f"bench-{run_id}-memory-100", 100, time.monotonic() + 2)
     operations = [json.loads(line)[0] for line in calls.read_text().splitlines()]
     assert operations == (["create"] if mode == "no_id" else ["create", "start"])
+
+
+@pytest.mark.parametrize("failure", ["validation", "launch"])
+def test_hook_reports_definite_no_create(fake_probe_docker, monkeypatch, tmp_path, failure):
+    hook, calls = fake_probe_docker
+    run_id = "b" * 32
+    digest = "invalid" if failure == "validation" else "sha256:" + "c" * 64
+    monkeypatch.setattr(hook, "DOCKER", str(tmp_path / "missing-docker"))
+    monkeypatch.setattr(sys, "argv", [
+        "hook", digest, run_id, f"bench-{run_id}-memory-100", "100", str(time.monotonic() + 10),
+    ])
+    if failure == "validation":
+        with pytest.raises(SystemExit) as exit_status:
+            runpy.run_path(hook.__file__, run_name="__main__")
+        assert exit_status.value.code == 42
+    else:
+        with pytest.raises(hook.NoCreateError):
+            hook.main()
+    assert not calls.exists()

@@ -2,6 +2,7 @@
 """Run bounded offline memory probes for a verified candidate image."""
 
 import json
+import math
 import os
 import re
 import selectors
@@ -16,10 +17,14 @@ DOCKER = "/usr/bin/docker"
 IMAGE = "ghcr.io/sixtyops/manager"
 PROBE = Path(__file__).with_name("memory_probe.py")
 OUTPUT_LIMIT = 4096
-PROBE_LIMIT = 600
+NO_CREATE = 42
 PROBE_UID = 1500
 PROBE_GID = 1500
 RUN_LABEL = "com.sixtyops.bench.run"
+
+
+class NoCreateError(RuntimeError):
+    pass
 
 
 def _remaining(deadline):
@@ -55,8 +60,7 @@ def _read_probe(command, deadline):
                 process.kill()
 
 
-def _run_probe(digest, run_id, name, count):
-    deadline = time.monotonic() + PROBE_LIMIT
+def _run_probe(digest, run_id, name, count, deadline):
     command = [
         DOCKER, "create", "-i", "--name", name, "--label", f"{RUN_LABEL}={run_id}",
         "--pull", "never", "--log-driver", "none", "--no-healthcheck",
@@ -70,11 +74,20 @@ def _run_probe(digest, run_id, name, count):
         "-e", "SIXTYOPS_DB_PATH=/tmp/bench.db", "--entrypoint", "python",
         IMAGE + "@" + digest, "-",
     ]
-    created = subprocess.run(
-        command, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        timeout=_remaining(deadline), text=True,
-    )
-    container_id = created.stdout.strip()
+    try:
+        _remaining(deadline)
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except (OSError, TimeoutError) as error:
+        raise NoCreateError("Docker create could not start") from error
+    with process:
+        try:
+            output, _ = process.communicate(timeout=_remaining(deadline))
+        finally:
+            if process.poll() is None:
+                process.kill()
+        if process.returncode != 0:
+            raise RuntimeError("Docker create failed")
+    container_id = output.strip()
     if not re.fullmatch(r"[0-9a-f]{64}", container_id):
         raise ValueError("Docker did not return a memory probe container ID")
     output = _read_probe([DOCKER, "start", "-ai", container_id], deadline)
@@ -84,21 +97,28 @@ def _run_probe(digest, run_id, name, count):
 
 
 def main():
-    digest, run_id, name, raw_count = sys.argv[1:]
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-        raise ValueError("invalid candidate digest")
-    if (not re.fullmatch(r"[0-9a-f]{32}", run_id)
-            or raw_count not in ("100", "200")
-            or name != f"bench-{run_id}-memory-{raw_count}"):
-        raise ValueError("invalid memory probe identity")
+    try:
+        digest, run_id, name, raw_count, raw_deadline = sys.argv[1:]
+        deadline = float(raw_deadline)
+        if not math.isfinite(deadline) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ValueError
+        if (not re.fullmatch(r"[0-9a-f]{32}", run_id)
+                or raw_count not in ("100", "200")
+                or name != f"bench-{run_id}-memory-{raw_count}"):
+            raise ValueError
+    except ValueError as error:
+        raise NoCreateError("invalid memory probe arguments") from error
     count = int(raw_count)
-    results = {f"memory_{count}": _run_probe(digest, run_id, name, count)}
+    results = {f"memory_{count}": _run_probe(digest, run_id, name, count, deadline)}
     sys.stdout.write(json.dumps(results, separators=(",", ":")) + "\n")
 
 
 if __name__ == "__main__":
     try:
         main()
+    except NoCreateError as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(NO_CREATE)
     except Exception as error:
         print("memory bench failed: " + type(error).__name__, file=sys.stderr)
         sys.exit(1)

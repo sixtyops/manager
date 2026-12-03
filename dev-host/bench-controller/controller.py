@@ -28,6 +28,12 @@ SIGNER_SHA = "58461f30890142ea3d2da2b45cf2dfba670f7346"
 SOURCE_PREDICATE = "https://github.com/sixtyops/manager/attestations/verified-source/v1"
 RUN_LIMIT = 1800
 RECOVERY_LIMIT = 270
+PROBE_LIMIT = 600
+PROBE_CLEANUP_LIMIT = 30
+HOOK_KILL_GRACE = 5
+HOOK_NO_CREATE = 42  # The trusted hook returns this only before Docker create starts.
+RECOVERY_PROBE_LIMIT = 45
+RECOVERY_VOLUME_LIMIT = 30
 REQUEST_LIMIT = 1024
 RUN_LABEL = "com.sixtyops.bench.run"
 DATA_MOUNTS = (("/app/data", "64m"), ("/app/firmware", "256m"), ("/app/backups", "64m"))
@@ -219,6 +225,7 @@ def remove_memory_probes(budget, state):
                 record_state(state)
             if budget.docker("rm", "-f", container_id, timeout=15) != container_id:
                 raise BenchError("Docker did not confirm memory probe removal")
+        budget.remaining()
         del pending[name]
         record_state(state)
 
@@ -226,12 +233,7 @@ def remove_memory_probes(budget, state):
         raise BenchError("memory probe creation is still unconfirmed")
 
 
-def restore():
-    saved = ROOT / "previous.json"
-    if not saved.exists():
-        return
-    budget = Budget(RECOVERY_LIMIT)
-    state = json.loads(saved.read_text(encoding="utf-8"))
+def restore_service(budget, state):
     original_id = state["container_id"]
     original = inspect(budget, original_id)
     if (original["Id"] != original_id or original["Image"] != state["image_id"]
@@ -268,6 +270,8 @@ def restore():
     if (original["Id"], original["Image"], original["Name"]) != (original_id, state["image_id"], f"/{CONTAINER}"):
         raise BenchError("restored container identity does not match saved state")
 
+
+def remove_disposable_volumes(budget, state):
     owned = budget.docker("volume", "ls", "-q", "--filter", f"label={RUN_LABEL}={state['run_id']}").splitlines()
     failures = []
     for volume in state["volumes"]:
@@ -276,9 +280,36 @@ def restore():
                 budget.docker("volume", "rm", volume, timeout=15)
             except BenchError:
                 failures.append(volume)
-    remove_memory_probes(budget, state)
     if failures:
         raise BenchError("failed to remove disposable volumes: " + ", ".join(failures))
+
+
+def restore():
+    saved = ROOT / "previous.json"
+    if not saved.exists():
+        return
+    budget = Budget(RECOVERY_LIMIT)
+    state = json.loads(saved.read_text(encoding="utf-8"))
+    failures = []
+
+    def recover(operation, action, limit, reserve=0):
+        phase = Budget(limit)
+        phase.end = min(phase.end, budget.end - reserve)
+        try:
+            action(phase, state)
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, BenchError) else type(exc).__name__
+            failures.append(f"{operation}: {detail}")
+            return False
+        return True
+
+    reserved = RECOVERY_PROBE_LIMIT + RECOVERY_VOLUME_LIMIT
+    restored = recover("service restore", restore_service, RECOVERY_LIMIT - reserved, reserved)
+    recover("probe cleanup", remove_memory_probes, RECOVERY_PROBE_LIMIT, RECOVERY_VOLUME_LIMIT)
+    if restored:
+        recover("volume cleanup", remove_disposable_volumes, RECOVERY_VOLUME_LIMIT)
+    if failures:
+        raise BenchError(" | ".join(failures))
     saved.unlink()
     sync_state_directory()
 
@@ -346,18 +377,44 @@ def run_candidate(request):
     if any(named_container(budget, name) for name in probe_names):
         raise BenchError("memory probe container name is already occupied")
     for count, name in zip((100, 200), probe_names):
-        seconds = int(budget.remaining()) - 5
-        if seconds < 1:
-            raise BenchError("bench time budget expired")
-        state["memory_probes"] = {name: None}
+        run_memory_probe(budget, state, request["digest"], name, count)
+
+
+def run_memory_probe(run_budget, state, digest, name, count):
+    budget = Budget(PROBE_LIMIT)
+    budget.end = min(budget.end, run_budget.end)
+    hook_end = budget.end - PROBE_CLEANUP_LIMIT
+    work_end = hook_end - HOOK_KILL_GRACE
+    if work_end - time.monotonic() < 1:
+        raise BenchError("insufficient bench time for a memory probe")
+    pending = state.setdefault("memory_probes", {})
+    pending[name] = None
+    record_state(state)
+    seconds = int(work_end - time.monotonic())
+    if seconds < 1:
+        del pending[name]
         record_state(state)
-        try:
-            subprocess.run([TIMEOUT, "--signal=TERM", "--kill-after=5", str(seconds), str(HOOK),
-                            request["digest"], run_id, name, str(count)],
-                           check=True, timeout=budget.remaining())
-        except (subprocess.SubprocessError, OSError) as exc:
-            raise BenchError("trusted bench hook failed") from exc
-        remove_memory_probes(budget, state)
+        raise BenchError("insufficient bench time for a memory probe")
+
+    try:
+        subprocess.run(
+            [TIMEOUT, "--signal=TERM", f"--kill-after={HOOK_KILL_GRACE}", str(seconds),
+             str(HOOK), digest, state["run_id"], name, str(count), str(work_end)],
+            check=True, timeout=max(0, hook_end - time.monotonic()),
+        )
+    except (FileNotFoundError, PermissionError) as exc:
+        del pending[name]
+        record_state(state)
+        raise BenchError("trusted bench hook launcher could not start") from exc
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == HOOK_NO_CREATE:
+            del pending[name]
+            record_state(state)
+        raise BenchError("trusted bench hook failed") from exc
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise BenchError("trusted bench hook failed") from exc
+
+    remove_memory_probes(budget, state)
 
 
 def reject_duplicate_keys(pairs):
