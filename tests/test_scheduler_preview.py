@@ -376,22 +376,29 @@ async def test_preview_reports_family_cutoffs_and_holds_queue_at_earliest(mock_d
     }
 
 
-def test_preview_includes_unsupported_model_as_held_when_target_selected(mock_db):
-    scheduler, settings, now = _fixed_preview(mock_db)
+def test_preview_excludes_unsupported_model_and_keeps_supported_device_eligible(mock_db):
+    scheduler, settings, now = _fixed_preview(
+        mock_db, now=datetime(2026, 11, 2, 9, 5, tzinfo=timezone.utc),
+    )
     db.upsert_access_point(
         "192.0.2.30", "operator", "secret", enabled=True,
         model="TNA-UNKNOWN", firmware_version="1.0.0",
     )
 
+    before = _snapshot(mock_db)
     preview = scheduler.get_preview(settings, now, "America/Chicago")
 
     device = next(item for item in preview["devices"] if item["ip"] == "192.0.2.30")
     assert device["held"] is True
+    assert device["needs_update"] is False
     assert "Unsupported model" in device["hold_reason"]
 
     supported = next(item for item in preview["devices"] if item["ip"] == "192.0.2.10")
-    assert supported["held"] is True
-    assert "unknown model" in supported["hold_reason"].lower()
+    assert supported["needs_update"] is True
+    assert supported["held"] is False
+    assert preview["hold_reason"] is None
+    assert scheduler.get_status()["excluded_devices"] == []
+    assert _snapshot(mock_db) == before
 
 
 def test_preview_keeps_unreadable_selected_target_and_holds_update_queue(mock_db):

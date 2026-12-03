@@ -504,6 +504,7 @@ class AutoUpdateScheduler:
         self._weather_task: Optional[asyncio.Task] = None
         self._state = "disabled"
         self._block_reason: Optional[str] = None
+        self._excluded_devices: list[dict] = []
         self._weather_info: Optional[dict] = None
         self._weather_attempt_state = "not_attempted"
         self._weather_last_attempt = None
@@ -739,6 +740,9 @@ class AutoUpdateScheduler:
         if report_cleared:
             self._clear_deferral()
 
+        if self._current_job_id is None:
+            self._excluded_devices = []
+
         if schedule_enabled != "true":
             if self._state != "disabled" or report_cleared:
                 logger.info(f"Scheduler disabled (schedule_enabled={schedule_enabled!r})")
@@ -884,8 +888,10 @@ class AutoUpdateScheduler:
             await self._broadcast_status()
             return
 
+        self._excluded_devices = []
         queue, state, reason = self._queue_admission_decision(
             settings, allow_downgrade, recovery_ip, window_key,
+            excluded_devices=self._excluded_devices,
         )
         if state:
             self._state, self._block_reason = state, reason
@@ -1005,6 +1011,12 @@ class AutoUpdateScheduler:
             "filenames": filenames,
         }
         db.log_schedule_event("job_started", f"Job {job_id} for derived firmware queue", job_id=job_id)
+        if self._excluded_devices:
+            db.log_schedule_event(
+                "firmware_devices_skipped",
+                f"Skipped devices with unsupported models ({len(self._excluded_devices)})",
+                job_id=job_id,
+            )
         if report_cleared:
             await self._broadcast_status()
         return
@@ -1054,8 +1066,11 @@ class AutoUpdateScheduler:
 
     def _queue_admission_decision(
         self, settings, allow_downgrade, recovery_ip, window_key, evaluation_time=None,
+        excluded_devices=None,
     ):
         """Return the eligible queue and its admission hold without writes."""
+        if excluded_devices is None:
+            excluded_devices = []
         held_families: set[str] = set()
         family_holds: dict = {}
         try:
@@ -1064,6 +1079,7 @@ class AutoUpdateScheduler:
                 recovery_queue = self._derive_pending_queue(
                     settings, None, allow_downgrade, held_families=set(),
                     recovery_ip=recovery_ip, evaluation_time=evaluation_time,
+                    excluded_devices=excluded_devices,
                 )
                 recovery_entry = next(
                     (entry for entry in recovery_queue if entry["ip"] == recovery_ip), None,
@@ -1083,9 +1099,12 @@ class AutoUpdateScheduler:
             else:
                 queue = self._derive_pending_queue(
                     settings, None, allow_downgrade, held_families=held_families, evaluation_time=evaluation_time,
+                    excluded_devices=excluded_devices,
                 )
         except Exception as exc:
             logger.warning("Derived firmware queue failed closed: %s", exc)
+            if recovery_ip:
+                return [], "blocked_safety", "Could not verify the previously failed device"
             if held_families:
                 state = "blocked_firmware_hold"
                 reason = self._firmware_hold_block_reason(held_families, family_holds)
@@ -1106,6 +1125,9 @@ class AutoUpdateScheduler:
             if held_queue:
                 state = "blocked_firmware_hold"
                 reason = self._firmware_hold_block_reason(held_families, family_holds)
+            elif excluded_devices:
+                state = "waiting"
+                reason = "No devices are eligible for scheduled updates. Devices with unsupported models are excluded."
             else:
                 state = "blocked_all_current"
                 reason = "All devices up to date"
@@ -1368,6 +1390,7 @@ class AutoUpdateScheduler:
         recovery_ip: Optional[str] = None,
         include_all: bool = False,
         evaluation_time: Optional[datetime] = None,
+        excluded_devices: Optional[list[dict]] = None,
     ) -> list[dict]:
         """Build the ordered queue from enabled Manager inventory.
 
@@ -1399,44 +1422,16 @@ class AutoUpdateScheduler:
                 entries.append(isolated)
                 return
             ip = device.get("ip")
-            family = _known_firmware_family(device.get("model"))
-            if not family:
-                if include_all and ip:
-                    entries.append({
-                        "ip": ip, "device_type": role, "parent_ip": parent_ip,
-                        "model": device.get("model"), "family": None,
-                        "current_version": device.get("firmware_version"),
-                        "target_version": None, "needs_update": False,
-                        "held": True,
-                        "hold_reason": f"Unsupported model for scheduled firmware updates: {device.get('model') or 'unknown'}",
-                    })
-                    return
-                if not any(target_versions.values()):
-                    return
-                raise ValueError(f"Pending queue held: unknown model for {role} {ip or 'without address'}")
+            model = device.get("model")
+            family = _known_firmware_family(model)
             target = target_versions.get(family, "")
-            if not target:
-                if include_all:
-                    entries.append({
-                        "ip": ip, "device_type": role, "parent_ip": parent_ip,
-                        "model": device.get("model"), "family": family,
-                        "current_version": device.get("firmware_version"),
-                        "target_version": None, "needs_update": False,
-                        "held": True, "hold_reason": "No target firmware is selected for this model",
-                    })
-                return
-            if target == "__unknown__":
-                if include_all:
-                    entries.append({
-                        "ip": ip, "device_type": role, "parent_ip": parent_ip,
-                        "model": device.get("model"), "family": family,
-                        "current_version": device.get("firmware_version"),
-                        "target_version": None, "needs_update": False,
-                        "held": True, "hold_reason": "Target firmware version is unreadable",
-                        "queue_blocking": True,
-                    })
-                    return
-                raise ValueError(f"Pending queue held: target version is unreadable for {family}")
+            version = device.get("firmware_version")
+            entry = {
+                "ip": ip, "device_type": role, "parent_ip": parent_ip,
+                "model": model, "family": family, "current_version": version,
+                "target_version": target if target and target != "__unknown__" else None,
+                "needs_update": False, "held": True,
+            }
             address_reason = None
             if not ip:
                 address_reason = f"Pending queue held: {role} has no management address"
@@ -1445,51 +1440,52 @@ class AutoUpdateScheduler:
             except (ValueError, AttributeError):
                 address_key = None
                 address_reason = f"Pending queue held: invalid management address for {role} {ip}"
-            is_duplicate = address_key is not None and address_key in address_owners
-            duplicate_owner = address_owners.get(address_key) if is_duplicate else None
-            if is_duplicate:
+            owner = address_owners.get(address_key) if address_key is not None else None
+            duplicate = owner is not None and bool(family or owner["family"])
+            if duplicate:
                 address_reason = f"Pending queue held: duplicate management address {ip}"
-                if include_all:
-                    if isinstance(duplicate_owner, dict):
-                        duplicate_owner["held"] = True
-                        duplicate_owner["hold_reason"] = address_reason
-                        duplicate_owner["queue_blocking"] = True
-            elif address_key is not None:
-                # Keep the row so preview can explain an admission failure.
-                address_owners[address_key] = None
+                if not include_all:
+                    raise ValueError(address_reason)
+                owner.update(held=True, hold_reason=address_reason, queue_blocking=True)
+            elif address_key is not None and owner is None:
+                address_owners[address_key] = entry
 
+            if not family:
+                if excluded_devices is not None:
+                    excluded_devices.append({"ip": ip, "device_type": role, "model": model})
+                if include_all:
+                    entry.update(
+                        excluded=True,
+                        hold_reason=address_reason if duplicate else
+                        f"Unsupported model for scheduled firmware updates: {model or 'unknown'}",
+                    )
+                    if duplicate:
+                        entry["queue_blocking"] = True
+                    entries.append(entry)
+                return
+            if not target and not duplicate:
+                if include_all:
+                    entry["hold_reason"] = "No target firmware is selected for this model"
+                    entries.append(entry)
+                return
             if address_reason:
                 if not include_all:
                     raise ValueError(address_reason)
-                entry = {
-                    "ip": ip, "device_type": role, "parent_ip": parent_ip,
-                    "model": device.get("model"), "family": family,
-                    "current_version": device.get("firmware_version"),
-                    "target_version": target, "needs_update": True,
-                    "held": True, "hold_reason": address_reason,
-                    "queue_blocking": True,
-                }
+                entry.update(needs_update=bool(target), hold_reason=address_reason, queue_blocking=True)
                 entries.append(entry)
-                if address_key is not None and not is_duplicate:
-                    address_owners[address_key] = entry
                 return
-
-            version = device.get("firmware_version")
+            if target == "__unknown__":
+                if not include_all:
+                    raise ValueError(f"Pending queue held: target version is unreadable for {family}")
+                entry.update(hold_reason="Target firmware version is unreadable", queue_blocking=True)
+                entries.append(entry)
+                return
             if not version:
-                if include_all:
-                    entry = {
-                        "ip": ip, "device_type": role, "parent_ip": parent_ip,
-                        "model": device.get("model"), "family": family,
-                        "current_version": version,
-                        "target_version": target, "needs_update": False,
-                        "held": True, "hold_reason": "Reported firmware version is unreadable",
-                        "queue_blocking": True,
-                    }
-                    entries.append(entry)
-                    if address_key is not None and not is_duplicate:
-                        address_owners[address_key] = entry
-                    return
-                raise ValueError(f"Pending queue held: reported version is unreadable for {role} {ip}")
+                if not include_all:
+                    raise ValueError(f"Pending queue held: reported version is unreadable for {role} {ip}")
+                entry.update(hold_reason="Reported firmware version is unreadable", queue_blocking=True)
+                entries.append(entry)
+                return
             if family in held_families and not include_all:
                 return
             needs_update = _device_needs_update(version, target, allow_downgrade)
@@ -1507,21 +1503,13 @@ class AutoUpdateScheduler:
                 hold_reason = self._firmware_hold_block_reason({family}, {
                     family: (family_holds.get(family) or {})
                 })
-            entries.append({
-                "ip": ip,
-                "device_type": role,
-                "parent_ip": parent_ip,
-                "model": device.get("model"),
-                "family": family,
-                "current_version": version,
-                "target_version": target,
-                "verify_recovery_if_current": ip == recovery_ip and not eligible_update,
-                "needs_update": needs_update,
-                "held": held,
-                "hold_reason": hold_reason,
-            })
-            if address_key is not None and not is_duplicate:
-                address_owners[address_key] = entries[-1]
+            entry.update(
+                verify_recovery_if_current=ip == recovery_ip and not eligible_update,
+                needs_update=needs_update,
+                held=held,
+                hold_reason=hold_reason,
+            )
+            entries.append(entry)
 
         for parent_ip in sorted(ap_scope):
             ap = aps.get(parent_ip)
@@ -1899,6 +1887,7 @@ class AutoUpdateScheduler:
         return {
             "state": self._state,
             "block_reason": weather_reason if self._state == "blocked_weather" else self._block_reason,
+            "excluded_devices": [device.copy() for device in self._excluded_devices],
             "weather": weather,
             "weather_status": weather_status,
             "weather_reading_state": reading_state,
