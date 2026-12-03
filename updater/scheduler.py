@@ -1230,8 +1230,8 @@ class AutoUpdateScheduler:
         confirmed_ips_cache: dict[str, set] = {}
         result: dict[str, str] = {}
         for dev in devices:
-            fam = _firmware_type_for_model(dev.get("model"))
-            if fam in result:
+            fam = _known_firmware_family(dev.get("model"))
+            if not fam or fam in result:
                 continue
             target_v = targets.get(fam, "")
             if not target_v or target_v == "__unknown__":
@@ -1411,7 +1411,7 @@ class AutoUpdateScheduler:
         switches = db.get_all_switches_dict(enabled_only=True)
         cpes_by_ap = db.get_all_cpes_grouped()
         entries: list[dict] = []
-        address_owners: dict[tuple[int, int], dict] = {}
+        address_claims: dict[tuple[int, int], list[dict]] = {}
 
         def add_device(
             device: dict, role: str, parent_ip: Optional[str] = None,
@@ -1424,6 +1424,8 @@ class AutoUpdateScheduler:
             ip = device.get("ip")
             model = device.get("model")
             family = _known_firmware_family(model)
+            if not family and excluded_devices is not None:
+                excluded_devices.append({"ip": ip, "device_type": role, "model": model})
             target = target_versions.get(family, "")
             version = device.get("firmware_version")
             entry = {
@@ -1440,19 +1442,21 @@ class AutoUpdateScheduler:
             except (ValueError, AttributeError):
                 address_key = None
                 address_reason = f"Pending queue held: invalid management address for {role} {ip}"
-            owner = address_owners.get(address_key) if address_key is not None else None
-            duplicate = owner is not None and bool(family or owner["family"])
+            claims = address_claims.setdefault(address_key, []) if address_key is not None else []
+            duplicate = any(
+                target or target_versions.get(claim["family"])
+                or bool(family) != bool(claim["family"])
+                for claim in claims
+            )
             if duplicate:
                 address_reason = f"Pending queue held: duplicate management address {ip}"
                 if not include_all:
                     raise ValueError(address_reason)
-                owner.update(held=True, hold_reason=address_reason, queue_blocking=True)
-            elif address_key is not None and owner is None:
-                address_owners[address_key] = entry
+                for claim in claims:
+                    claim.update(held=True, hold_reason=address_reason, queue_blocking=True)
+            claims.append(entry)
 
             if not family:
-                if excluded_devices is not None:
-                    excluded_devices.append({"ip": ip, "device_type": role, "model": model})
                 if include_all:
                     entry.update(
                         excluded=True,
