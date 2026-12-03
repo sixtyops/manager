@@ -1444,7 +1444,8 @@ class AutoUpdateScheduler:
                 address_reason = f"Pending queue held: invalid management address for {role} {ip}"
             claims = address_claims.setdefault(address_key, []) if address_key is not None else []
             duplicate = any(
-                target or target_versions.get(claim["family"])
+                (not family and not claim["family"])
+                or target or target_versions.get(claim["family"])
                 or bool(family) != bool(claim["family"])
                 for claim in claims
             )

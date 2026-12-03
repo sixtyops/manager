@@ -214,6 +214,22 @@ class TestDerivedPendingQueue:
         assert len(peers) == 2
         assert all("duplicate management address" in item["hold_reason"] for item in peers)
 
+    def test_duplicate_unsupported_models_hold_otherwise_eligible_queue(self, mock_db):
+        parent = "10.0.0.1"
+        db.upsert_access_point(parent, "root", "pass", enabled=True, model="TNA-301", firmware_version="1.0.0")
+        for ip in ("2001:db8::1", "2001:0db8:0:0:0:0:0:1"):
+            db.upsert_cpe(parent, {"ip": ip, "model": "TNA-305", "firmware_version": "1.0.0", "auth_status": "ok"})
+
+        scheduler = AutoUpdateScheduler(AsyncMock(), AsyncMock())
+        with pytest.raises(ValueError, match="duplicate management address"):
+            scheduler._derive_pending_queue(self._settings(), held_families=set())
+
+        preview = scheduler._derive_pending_queue(self._settings(), held_families=set(), include_all=True)
+        peers = [item for item in preview if item["device_type"] == "cpe"]
+        assert len(peers) == 2
+        assert all(item["queue_blocking"] for item in peers)
+        assert all("duplicate management address" in item["hold_reason"] for item in peers)
+
     @pytest.mark.parametrize("models", [("TNA-303L", "TNS-100"), ("TNS-100", "TNA-303L")])
     def test_unselected_known_duplicate_addresses_do_not_hold_queue(self, mock_db, models):
         parent = "10.0.0.1"
