@@ -2,6 +2,7 @@ import asyncio
 import gc
 import hashlib
 import json
+import subprocess
 import sys
 import tracemalloc
 from pathlib import Path
@@ -195,3 +196,95 @@ async def test_daily_config_poll_releases_fleet_configs(monkeypatch, mock_db):
     live_rows = mock_db.execute("SELECT COUNT(*) FROM device_configs WHERE deleted_at IS NULL")
     assert live_rows.fetchone()[0] == len(ips)
     assert len(db.get_device_config_history(ips[0])) == 1
+
+
+@pytest.fixture
+def fake_probe_docker(monkeypatch, tmp_path):
+    from scripts.bench import memory_probe_contract
+
+    monkeypatch.setitem(sys.modules, "memory_probe_contract", memory_probe_contract)
+    from scripts.bench import controller_hook
+
+    docker = tmp_path / "docker"
+    calls = tmp_path / "calls"
+    docker.write_text(f"#!{sys.executable}\n" + """
+import json
+import subprocess
+import os
+import sys
+import time
+from pathlib import Path
+
+args = sys.argv[1:]
+with Path(__file__).with_name("calls").open("a") as log:
+    log.write(json.dumps(args) + "\\n")
+
+mode = os.environ["FAKE_PROBE_MODE"]
+cid = "a" * 64
+if args[0] == "create":
+    assert "--pull" in args and args[args.index("--pull") + 1] == "never"
+    assert args[args.index("--network") + 1] == "none"
+    assert args[args.index("--log-driver") + 1] == "none"
+    if mode != "no_id":
+        print(cid)
+elif args == ["start", "-ai", cid]:
+    if mode == "stall":
+        print("{", flush=True)
+        time.sleep(30)
+    elif mode == "overflow":
+        print("x" * 4097)
+    elif mode != "empty":
+        count = int(os.environ["FAKE_PROBE_COUNT"])
+        print(json.dumps({
+            "configs": count, "successful_fetches": count, "stored_snapshots": count,
+            "retained_rss_mb": 0, "peak_rss_mb": 1, "allocation_growth_mb": 1,
+        })[:-1] + (', "configs": 100}' if mode == "duplicate" else "}"))
+elif args == ["rm", "-f", cid]:
+    if mode == "rm_failure":
+        sys.exit(1)
+    if mode != "rm_unconfirmed":
+        print(cid)
+else:
+    raise AssertionError(args)
+""")
+    docker.chmod(0o700)
+    monkeypatch.setattr(controller_hook, "DOCKER", str(docker))
+    return controller_hook, calls
+
+
+@pytest.mark.parametrize("count", [100, 200])
+def test_hook_runs_both_offline_modes(fake_probe_docker, monkeypatch, count):
+    hook, calls = fake_probe_docker
+    monkeypatch.setenv("FAKE_PROBE_MODE", "success")
+    monkeypatch.setenv("FAKE_PROBE_COUNT", str(count))
+    run_id = "b" * 32
+    digest = "sha256:" + "c" * 64
+    result = hook._run_probe(digest, run_id, f"bench-{run_id}-memory-{count}", count)
+    assert result["configs"] == count
+    create, start, remove = map(json.loads, calls.read_text().splitlines())
+    assert create[-2:] == [hook.IMAGE + "@" + digest, "-"]
+    assert f"SIXTYOPS_MEMORY_CONFIG_COUNT={count}" in create
+    assert start == ["start", "-ai", "a" * 64]
+    assert remove == ["rm", "-f", "a" * 64]
+
+
+@pytest.mark.parametrize(("mode", "error"), [
+    ("stall", TimeoutError),
+    ("overflow", ValueError),
+    ("duplicate", ValueError),
+    ("empty", ValueError),
+    ("no_id", ValueError),
+    ("rm_failure", subprocess.CalledProcessError),
+    ("rm_unconfirmed", RuntimeError),
+])
+def test_hook_fails_closed(fake_probe_docker, monkeypatch, mode, error):
+    hook, calls = fake_probe_docker
+    monkeypatch.setenv("FAKE_PROBE_MODE", mode)
+    monkeypatch.setenv("FAKE_PROBE_COUNT", "100")
+    monkeypatch.setattr(hook, "PROBE_LIMIT", 2)
+    monkeypatch.setattr(hook, "CLEANUP_RESERVE", 1)
+    run_id = "b" * 32
+    with pytest.raises(error):
+        hook._run_probe("sha256:" + "c" * 64, run_id, f"bench-{run_id}-memory-100", 100)
+    operations = [json.loads(line)[0] for line in calls.read_text().splitlines()]
+    assert operations == (["create"] if mode == "no_id" else ["create", "start", "rm"])

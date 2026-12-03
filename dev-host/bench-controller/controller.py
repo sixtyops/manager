@@ -191,12 +191,32 @@ def wait_health(budget, container_id):
     raise BenchError("container health check failed")
 
 
+def remove_memory_probes(budget, state):
+    for name in state.get("memory_probes", []):
+        container_id = named_container(budget, name)
+        if container_id is None:
+            continue
+        candidate = inspect(budget, container_id)
+        if (candidate["Id"] != container_id or candidate["Name"] != f"/{name}"
+                or candidate["Image"] != state["candidate_image_id"]
+                or (candidate["Config"]["Labels"] or {}).get(RUN_LABEL) != state["run_id"]):
+            raise BenchError("memory probe name is occupied by a different container")
+        budget.docker("rm", "-f", container_id, timeout=15)
+        if named_container(budget, name) is not None:
+            raise BenchError("memory probe container still exists after removal")
+
+
 def restore():
     saved = ROOT / "previous.json"
     if not saved.exists():
         return
     budget = Budget(RECOVERY_LIMIT)
     state = json.loads(saved.read_text(encoding="utf-8"))
+    probe_error = None
+    try:
+        remove_memory_probes(budget, state)
+    except BenchError as exc:
+        probe_error = exc
     original_id = state["container_id"]
     original = inspect(budget, original_id)
     if (original["Id"] != original_id or original["Image"] != state["image_id"]
@@ -243,6 +263,8 @@ def restore():
                 failures.append(volume)
     if failures:
         raise BenchError("failed to remove disposable volumes: " + ", ".join(failures))
+    if probe_error is not None:
+        raise probe_error
     saved.unlink()
     sync_state_directory()
 
@@ -255,6 +277,10 @@ def run_candidate(request):
     verify_image(budget, image, request)
     budget.docker("pull", image, timeout=300)
     candidate_image = budget.docker("image", "inspect", "--format", "{{.Id}}", image)
+
+    declared_volumes = json.loads(budget.docker("image", "inspect", "--format", "{{json .Config.Volumes}}", image))
+    if declared_volumes not in (None, {}):
+        raise BenchError("candidate image must not declare Docker volumes")
 
     if named_container(budget, ROLLBACK_CONTAINER):
         raise BenchError("rollback container name is already occupied")
@@ -280,7 +306,7 @@ def run_candidate(request):
     args = ["run", "-d", "--name", CONTAINER, "--network", "none", "--cgroupns", "private",
             "--pull", "never", "--label", f"{RUN_LABEL}={run_id}", "--read-only",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=2",
+            "--log-driver", "none",
             "--pids-limit", "256", "--memory", "2g", "--cpus", "2",
             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=16m", "--user", "1500:1500",
             "--entrypoint", "python"]
@@ -302,11 +328,17 @@ def run_candidate(request):
         "[TemporaryFile(dir=path).close() for path in ('/app/data', '/app/firmware', '/app/backups')]",
     )
     wait_health(budget, candidate_id)
+    probe_names = [f"bench-{run_id}-memory-{count}" for count in (100, 200)]
+    if any(named_container(budget, name) for name in probe_names):
+        raise BenchError("memory probe container name is already occupied")
+    state["memory_probes"] = probe_names
+    record_state(state)
     try:
         seconds = int(budget.remaining()) - 5
         if seconds < 1:
             raise BenchError("bench time budget expired")
-        subprocess.run([TIMEOUT, "--signal=TERM", "--kill-after=5", str(seconds), str(HOOK)],
+        subprocess.run([TIMEOUT, "--signal=TERM", "--kill-after=5", str(seconds), str(HOOK),
+                        request["digest"], run_id, *probe_names],
                        check=True, timeout=budget.remaining())
     except (subprocess.SubprocessError, OSError) as exc:
         raise BenchError("trusted bench hook failed") from exc

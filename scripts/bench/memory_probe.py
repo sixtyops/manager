@@ -59,6 +59,8 @@ async def main():
         raise RuntimeError("synthetic device count does not match the probe size")
 
     gc.collect()
+    with open("/proc/self/clear_refs", "w", encoding="ascii") as counters:
+        counters.write("5\n")
     rss_before = _rss_mb()
     tracemalloc.start()
     alloc_before, _ = tracemalloc.get_traced_memory()
@@ -78,7 +80,7 @@ async def main():
         raise RuntimeError("not every config fetch produced a stored snapshot")
 
     retained = max(0.0, rss_after["VmRSS"] - rss_before["VmRSS"])
-    peak = max(retained, rss_after["VmHWM"] - rss_before["VmHWM"])
+    peak = max(retained, rss_after["VmHWM"] - rss_before["VmRSS"])
     allocation_growth = max(alloc_after, alloc_peak) - alloc_before
     print(json.dumps({
         "configs": count,

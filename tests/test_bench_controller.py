@@ -57,6 +57,7 @@ if tool == "gh":
         print(json.dumps(service["attestations"]))
     sys.exit(0)
 if tool == "timeout":
+    assert args[-2:] == json.loads(saved.read_text())["memory_probes"]
     sys.exit(service.get("hook_status", 0))
 
 containers = service["containers"]
@@ -65,7 +66,10 @@ status = 0
 if key == "info":
     print(json.dumps(service["security"]))
 elif key == "image/inspect":
-    print(service["candidate_image"])
+    if ".Config.Volumes" in args[-2]:
+        print(json.dumps(service.get("declared_volumes")))
+    else:
+        print(service["candidate_image"])
 elif key == "container/ls":
     name = args[-1].removeprefix("name=^").removesuffix("$")
     print("\n".join(cid for cid, data in containers.items() if data["Name"] == name))
@@ -93,7 +97,10 @@ elif key == "start":
     status = service.get("start_status", 0)
     containers[args[1]]["State"]["Running"] = not status
 elif key == "rm":
-    del containers[args[-1]]
+    if service.get("keep_container") == args[-1]:
+        status = 1
+    else:
+        del containers[args[-1]]
 elif key == "exec":
     assert containers[args[1]]["State"]["Running"]
 elif key == "volume/create":
@@ -307,7 +314,7 @@ def test_candidate_from_tagged_image_restores_original(host, monkeypatch):
 
     monkeypatch.setattr(controller, "record_state", capture_durable_state)
     controller.run_candidate(REQUEST)
-    assert [state["stop_pending"] for state in states] == [True, False]
+    assert [state["stop_pending"] for state in states] == [True, False, False]
     controller.restore()
     assert (states[0]["container_id"], states[0]["image_id"]) == (ORIGINAL, IMAGE_ID)
     assert states[0]["image"] == BASELINE["Config"]["Image"]
@@ -327,11 +334,11 @@ def test_candidate_from_tagged_image_restores_original(host, monkeypatch):
     args = next(call for call in commands(host) if call[0] == "run")
     for option, value in (
         ("--user", "1500:1500"), ("--entrypoint", "python"), ("--cgroupns", "private"),
-        ("--cap-drop", "ALL"), ("--log-driver", "local"), ("--network", "none"),
+        ("--cap-drop", "ALL"), ("--log-driver", "none"), ("--network", "none"),
         ("--security-opt", "no-new-privileges"), ("--pull", "never"),
     ):
         assert args[args.index(option) + 1] == value
-    assert "--read-only" in args and "max-size=10m" in args and "max-file=2" in args
+    assert "--read-only" in args
     assert args[-3:] == [image, "-m", "updater.app"]
     assert all("volume-nocopy" in args[i + 1] for i, item in enumerate(args) if item == "--mount")
     volume_creates = [call for call in commands(host) if call[:2] == ["volume", "create"]]
@@ -342,16 +349,18 @@ def test_candidate_from_tagged_image_restores_original(host, monkeypatch):
     assert execs[0][1] == CANDIDATE and "TemporaryFile" in execs[0][-1] and "uid_map" in execs[0][-1]
     assert [call[1] for call in execs[1:]] == [CANDIDATE, ORIGINAL]
     hook = commands(host, "timeout")
-    assert len(hook) == 1 and hook[0][-1] == str(controller.HOOK)
-    assert len(hook[0]) == 4
-    assert 0 < int(hook[0][-2]) < controller.RUN_LIMIT
+    assert len(hook) == 1
+    assert hook[0][3:] == [
+        str(controller.HOOK), REQUEST["digest"], states[-1]["run_id"], *states[-1]["memory_probes"],
+    ]
+    assert 0 < int(hook[0][2]) < controller.RUN_LIMIT
     docker = json.loads(host.db.read_text())
     assert docker["containers"] == {ORIGINAL: BASELINE}
     assert docker["volumes"] == {}
     assert not host.state.exists()
 
 
-@pytest.mark.parametrize("failure", ["verify", "sha", "tag", "digest", "namespace", "collision"])
+@pytest.mark.parametrize("failure", ["verify", "sha", "tag", "digest", "namespace", "collision", "declared_volumes"])
 def test_predeployment_checks_refuse_before_stop(host, failure):
     changes = {
         "verify": {"gh_fail": True},
@@ -359,13 +368,14 @@ def test_predeployment_checks_refuse_before_stop(host, failure):
         "tag": {"attestations": [verified_source(predicate={"tag": "v9.9.9-dev9", "sha": REQUEST["sha"]})]},
         "digest": {"attestations": [verified_source(subject=[{"name": controller.IMAGE, "digest": {"sha256": "0" * 64}}])]},
         "namespace": {"security": ["name=seccomp,profile=builtin"]},
+        "declared_volumes": {"declared_volumes": {"/extra": {}}},
         "collision": {"containers": {ORIGINAL: BASELINE, STALE: {**BASELINE, "Name": "/sixtyops-dev-rollback"}}},
     }
     setup_docker(host, **changes[failure])
     with pytest.raises(controller.BenchError):
         controller.run_candidate(REQUEST)
     calls = commands(host)
-    if failure != "collision":
+    if failure not in ("collision", "declared_volumes"):
         assert not any(call[0] == "pull" for call in calls)
     assert not any(call[0] in ("stop", "rename", "run") for call in calls)
     assert not host.state.exists()
@@ -660,3 +670,28 @@ def test_install_checks_hook_and_runner_before_enabling_pickup():
                   "sudo -l -U gh-runner-bench", "runuser -u gh-runner-bench",
                   "/usr/local/sbin/sixtyops-bench-controller --preflight"):
         assert install.index(check) < pickup
+
+
+
+def test_recovery_force_removes_owned_memory_probe_and_retries_failure(host):
+    setup_docker(host, hook_status=1)
+    with pytest.raises(controller.BenchError, match="trusted bench hook failed"):
+        controller.run_candidate(REQUEST)
+    state = json.loads(host.state.read_text())
+    docker = json.loads(host.db.read_text())
+    probe = {
+        "Id": STALE, "Image": CANDIDATE_IMAGE, "Name": "/" + state["memory_probes"][0],
+        "State": {"Running": True},
+        "Config": {"Labels": {controller.RUN_LABEL: state["run_id"]}},
+    }
+    setup_docker(host, containers={**docker["containers"], STALE: probe}, keep_container=STALE)
+    with pytest.raises(controller.BenchError, match="Docker rm failed"):
+        controller.restore()
+    assert host.state.exists()
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE, STALE: probe}
+
+    setup_docker(host, keep_container=None)
+    controller.restore()
+    assert ["rm", "-f", STALE] in commands(host)
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()

@@ -4,24 +4,64 @@
 import json
 import os
 import re
+import selectors
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from memory_probe_contract import validate_memory_result
+from memory_probe_contract import parse_memory_result
 
 DOCKER = "/usr/bin/docker"
-TIMEOUT = "/usr/bin/timeout"
 IMAGE = "ghcr.io/sixtyops/manager"
 PROBE = Path(__file__).with_name("memory_probe.py")
 OUTPUT_LIMIT = 4096
+PROBE_LIMIT = 600
+CLEANUP_RESERVE = 15
 PROBE_UID = 1500
 PROBE_GID = 1500
+RUN_LABEL = "com.sixtyops.bench.run"
 
 
-def _run_probe(digest, count):
+def _remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError("memory probe deadline expired")
+    return seconds
+
+
+def _read_probe(command, deadline):
+    _remaining(deadline)
+    with PROBE.open("rb") as source, subprocess.Popen(
+        command, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as process:
+        try:
+            output = bytearray()
+            with selectors.DefaultSelector() as ready:
+                ready.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    if not ready.select(_remaining(deadline)):
+                        raise TimeoutError("memory probe output deadline expired")
+                    chunk = os.read(process.stdout.fileno(), OUTPUT_LIMIT + 1 - len(output))
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    if len(output) > OUTPUT_LIMIT:
+                        raise ValueError("memory probe output exceeds its limit")
+            if process.wait(timeout=_remaining(deadline)) != 0:
+                raise RuntimeError("memory probe failed")
+            return output
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def _run_probe(digest, run_id, name, count):
+    deadline = time.monotonic() + PROBE_LIMIT
+    work_deadline = deadline - CLEANUP_RESERVE
     command = [
-        TIMEOUT, "--signal=TERM", "--kill-after=5", "600", DOCKER, "run", "--rm", "-i",
+        DOCKER, "create", "-i", "--name", name, "--label", f"{RUN_LABEL}={run_id}",
+        "--pull", "never", "--log-driver", "none", "--no-healthcheck",
         "--network", "none", "--read-only", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges", "--pids-limit", "128",
         "--memory", "1g", "--cpus", "1",
@@ -32,30 +72,39 @@ def _run_probe(digest, count):
         "-e", "SIXTYOPS_DB_PATH=/tmp/bench.db", "--entrypoint", "python",
         IMAGE + "@" + digest, "-",
     ]
-    with PROBE.open("rb") as source:
-        process = subprocess.Popen(command, stdin=source, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL)
-        try:
-            output = process.stdout.read(OUTPUT_LIMIT + 1)
-            if len(output) > OUTPUT_LIMIT:
-                process.kill()
-                raise ValueError("memory probe output exceeds its limit")
-            status = process.wait(timeout=610)
-        except (OSError, subprocess.TimeoutExpired):
-            process.kill()
-            process.wait()
-            raise
-    if status != 0:
-        raise RuntimeError("memory probe failed")
-    result = json.loads(output)
-    return validate_memory_result(result, count)
+    created = subprocess.run(
+        command, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=_remaining(work_deadline), text=True,
+    )
+    container_id = created.stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", container_id):
+        raise ValueError("Docker did not return a memory probe container ID")
+    try:
+        output = _read_probe([DOCKER, "start", "-ai", container_id], work_deadline)
+        result = parse_memory_result(output, count)
+        _remaining(work_deadline)
+    finally:
+        removed = subprocess.run(
+            [DOCKER, "rm", "-f", container_id], check=True, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=_remaining(deadline), text=True,
+        )
+        if removed.stdout.strip() != container_id:
+            raise RuntimeError("Docker did not confirm memory probe removal")
+    return result
 
 
 def main():
-    digest = os.environ.get("SIXTYOPS_BENCH_DIGEST", "")
+    digest, run_id, *names = sys.argv[1:]
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise ValueError("invalid candidate digest")
-    results = {f"memory_{count}": _run_probe(digest, count) for count in (100, 200)}
+    counts = (100, 200)
+    if (not re.fullmatch(r"[0-9a-f]{32}", run_id)
+            or names != [f"bench-{run_id}-memory-{count}" for count in counts]):
+        raise ValueError("invalid memory probe identity")
+    results = {
+        f"memory_{count}": _run_probe(digest, run_id, name, count)
+        for count, name in zip(counts, names)
+    }
     sys.stdout.write(json.dumps(results, separators=(",", ":")) + "\n")
 
 

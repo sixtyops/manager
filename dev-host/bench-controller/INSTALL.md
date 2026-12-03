@@ -139,6 +139,14 @@ install -o root -g root -m 0640 /root/sixtyops-manager/scripts/bench/memory_prob
 
 Expect: Root can execute the trusted hook. It runs offline with the Python
 entrypoint and UID and GID 1500. Its writable tmpfs paths belong to that user.
+The controller passes the verified image digest to the hook and records both
+probe container names before the hook runs. Recovery removes containers that
+match the recorded names, image, and run label. The controller rejects images
+that declare Docker volumes. Docker logging is disabled for bench containers.
+
+Each 100- or 200-config probe has a 10-minute limit that includes output and
+cleanup. The probe resets the Linux process RSS high-water counter before
+polling. Candidate RSS values are diagnostic.
 
 ```bash
 env GH_CONFIG_DIR=/var/lib/sixtyops-bench/gh gh auth login --hostname github.com --web
