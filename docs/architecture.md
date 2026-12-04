@@ -1,7 +1,7 @@
 # Architecture
 
-This page describes the code that runs today. It also marks pending work as a
-target so readers can distinguish it from shipped behavior.
+This page describes the current source tree. It does not confirm that every
+behavior described here is deployed. Pending work appears in a target section.
 
 ## Overview
 
@@ -10,14 +10,15 @@ SixtyOps Manager is a FastAPI application with an async-first architecture. The 
 ## Code Promotion Flow
 
 Code moves from a feature branch to `main`, then through dev and stable
-releases. Pull requests run CI. Installer-related changes also run the
-installer smoke workflow.
+releases. Code pull requests that match the CI path filters run unit tests and
+build the Docker image. Docs-only changes are excluded. Installer smoke runs
+only when one of its listed paths changes.
 
 ```
 feature branch  →  PR (CI; installer smoke when relevant)  →  main  →  dev tag (vX.Y.Z-devN)  →  stable tag (vX.Y.Z)  →  customer install
 ```
 
-- **PR → main:** CI runs unit tests and builds the Docker image. The installer smoke workflow runs for installer-related changes.
+- **PR → main:** code pull requests that match the CI path filters run unit tests and build the Docker image. Installer smoke runs only when one of its listed paths changes.
 - **main → dev release:** a maintainer pushes a `vX.Y.Z-devN` tag. The release workflow publishes a pre-release and Docker image.
 - **dev → stable release:** after dev testing, a maintainer starts the release workflow with `confirm=RELEASE` to publish a stable tag and image.
 
@@ -177,7 +178,7 @@ Key templates:
 
 JavaScript in `static/js/` handles WebSocket connections and real-time DOM updates. No build step or framework dependencies.
 
-### Target state (not yet built)
+## Target state (not yet built)
 
 2026-12-03. Epic: [#316](https://github.com/sixtyops/manager/issues/316). Work:
 [#944](https://github.com/sixtyops/manager/issues/944).
