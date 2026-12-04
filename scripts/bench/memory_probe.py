@@ -4,6 +4,7 @@ import asyncio
 import gc
 import json
 import os
+import sys
 import tracemalloc
 
 from updater import database as db
@@ -36,6 +37,11 @@ def _rss_mb():
     return values
 
 
+def _wait_for_controller():
+    if sys.stdin.readline() != "continue\n":
+        raise RuntimeError("trusted controller did not release the probe")
+
+
 async def main():
     count = int(os.environ["SIXTYOPS_MEMORY_CONFIG_COUNT"])
     if count not in (100, 200):
@@ -64,6 +70,8 @@ async def main():
     rss_before = _rss_mb()
     tracemalloc.start()
     alloc_before, _ = tracemalloc.get_traced_memory()
+    print("interval-start", flush=True)
+    _wait_for_controller()
     try:
         await NetworkPoller().poll_all_configs()
         gc.collect()
@@ -90,6 +98,8 @@ async def main():
         "peak_rss_mb": round(peak, 3),
         "allocation_growth_mb": round(allocation_growth / (1024 * 1024), 3),
     }, separators=(",", ":")))
+    print("interval-end", flush=True)
+    _wait_for_controller()
 
 
 asyncio.run(main())

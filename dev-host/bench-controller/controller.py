@@ -38,6 +38,7 @@ RECOVERY_PROBE_LIMIT = 45
 RECOVERY_VOLUME_LIMIT = 30
 REQUEST_LIMIT = 1024
 RESULT_LIMIT = 8192
+MEMORY_LIMIT_BYTES = 1024 ** 3
 RESULT_MAX_AGE = 40 * 60
 RUN_LABEL = "com.sixtyops.bench.run"
 DATA_MOUNTS = (("/app/data", "64m"), ("/app/firmware", "256m"), ("/app/backups", "64m"))
@@ -536,7 +537,7 @@ def run_memory_probe(run_budget, state, digest, name, count):
         result = subprocess.run(
             [TIMEOUT, "--signal=TERM", f"--kill-after={HOOK_KILL_GRACE}", str(seconds),
              str(HOOK), digest, state["run_id"], name, str(count), str(work_end)],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            check=True, stdout=subprocess.PIPE,
             timeout=max(0, hook_end - time.monotonic()),
         )
     except (FileNotFoundError, PermissionError) as exc:
@@ -560,12 +561,16 @@ def run_memory_probe(run_budget, state, digest, name, count):
         budget.remaining()
         output = parse_result(result.stdout)
         key = f"memory_{count}"
-        if not isinstance(output, dict) or set(output) != {key}:
+        if not isinstance(output, dict) or set(output) != {key} or not isinstance(output[key], dict):
             raise BenchError("trusted hook returned the wrong memory row")
+        peak = output[key].pop("cgroup_peak_bytes", None)
+        if type(peak) is not int or not 0 < peak <= MEMORY_LIMIT_BYTES:
+            raise BenchError("trusted hook returned a missing or invalid cgroup peak")
         row = validate_memory_result(output[key], count)
     finally:
         remove_memory_probes(budget, state)
     budget.remaining()
+    print(f"bench {name}: cgroup interval peak {peak} bytes", file=sys.stderr)
     return row
 
 

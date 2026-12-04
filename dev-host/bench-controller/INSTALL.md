@@ -144,6 +144,11 @@ and passes the verified image digest to the hook. Recovery removes containers th
 match the recorded names, image, and run label. The controller rejects images
 that declare Docker volumes. Docker logging is disabled for bench containers.
 
+Use a cgroup v2 kernel with writable, per-descriptor `memory.peak` resets
+(Linux 6.12 or a kernel with that feature backported). The controller logs the
+interval peak in bytes in the service journal. The probe fails if the kernel
+counters are unavailable.
+
 Each 100- or 200-config probe has a 10-minute limit that includes output and
 cleanup. The probe resets the Linux process RSS high-water counter before
 polling. Candidate RSS values are diagnostic.

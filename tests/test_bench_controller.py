@@ -76,7 +76,8 @@ if tool == "timeout":
         sys.exit(1)
     count = int(count)
     row = {"configs": count, "successful_fetches": count, "stored_snapshots": count,
-           "retained_rss_mb": count / 10, "peak_rss_mb": count / 5, "allocation_growth_mb": 2}
+           "retained_rss_mb": count / 10, "peak_rss_mb": count / 5, "allocation_growth_mb": 2,
+           "cgroup_peak_bytes": 24 * 1024 ** 2}
     print(service.get("hook_output", json.dumps({f"memory_{count}": row})))
     sys.exit(service.get("hook_status", 0))
 
@@ -295,10 +296,11 @@ def test_failed_second_probe_leaves_no_pending_result(host):
     pytest.param(" " * 8193, id="oversized"),
     pytest.param('{"memory_100": {}, "memory_100": {}}', id="duplicate-key"),
     pytest.param('{"memory_200": {}}', id="wrong-size"),
+    pytest.param('{"memory_100": {}}', id="missing-cgroup-peak"),
 ])
 def test_invalid_hook_output_still_cleans_probe(host, output):
     setup_docker(host, hook_output=output)
-    with pytest.raises(controller.BenchError, match="result|memory row"):
+    with pytest.raises(controller.BenchError, match="result|memory row|cgroup peak"):
         controller.run_candidate(REQUEST)
     assert json.loads(host.state.read_text())["memory_probes"] == {}
     assert not controller.PENDING_RESULT.exists()
