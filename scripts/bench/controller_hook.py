@@ -41,6 +41,18 @@ SETUP_SOURCE = (
 )
 
 
+class MissingCounterError(RuntimeError):
+    pass
+
+
+class FreezeTimeoutError(TimeoutError):
+    pass
+
+
+class SetupCleanupError(RuntimeError):
+    pass
+
+
 class NoCreateError(RuntimeError):
     pass
 
@@ -160,12 +172,13 @@ def _lookup(deadline, name):
 
 
 @contextmanager
-def _isolated_setup(image, name, mount, entrypoint, args, deadline):
+def _isolated_setup(image, name, mount, entrypoint, args, deadline, run_id):
     work_end = deadline - 10
     if _lookup(work_end, name):
         raise ValueError("reserved bench setup container already exists")
     container_id = _docker(
-        work_end, "create", "--name", name, *_isolation(), "--workdir", "/",
+        work_end, "create", "--name", name, "--label", f"{RUN_LABEL}={run_id}",
+        *_isolation(), "--workdir", "/",
         "--mount", mount, "--entrypoint", entrypoint, image, *args,
     )
     if not re.fullmatch(r"[0-9a-f]{64}", container_id):
@@ -177,15 +190,22 @@ def _isolated_setup(image, name, mount, entrypoint, args, deadline):
         identity = _identity(container_id, setup_end)
         process, cgroup, start_ticks = identity
         time.sleep(_remaining(setup_end))
-        _freeze(cgroup, work_end)
+        try:
+            _freeze(cgroup, work_end)
+        except TimeoutError as error:
+            raise FreezeTimeoutError("setup freeze timed out") from error
         if _identity(container_id, work_end) != identity:
             raise ValueError("probe identity changed during freeze")
         _check_limits(cgroup)
         yield container_id, process, cgroup, start_ticks
     finally:
-        if (_docker(deadline, "rm", "-f", container_id) != container_id
-                or _lookup(deadline, name) or (cgroup is not None and cgroup.exists())):
-            raise ValueError("Docker did not cleanly remove the setup container")
+        try:
+            removed = (_docker(deadline, "rm", "-f", container_id) == container_id
+                       and not _lookup(deadline, name) and (cgroup is None or not cgroup.exists()))
+        except (OSError, subprocess.SubprocessError) as error:
+            raise SetupCleanupError("Docker setup cleanup failed") from error
+        if not removed:
+            raise SetupCleanupError("Docker did not confirm setup cleanup")
 
 
 def _check_static_helper(deadline):
@@ -198,15 +218,18 @@ def _check_static_helper(deadline):
         raise ValueError("preflight helper must be a static executable")
 
 
-def _preflight(image, deadline):
+def _preflight(image, deadline, run_id):
     _check_static_helper(deadline)
     helper_mount = f"type=bind,src={HELPER},dst=/busybox,readonly"
     with _isolated_setup(image, "sixtyops-bench-preflight", helper_mount, "/busybox",
-                         ["sleep", "60"], deadline) as (_, process, cgroup, _):
-        _check_counters(process, cgroup)
+                         ["sleep", "60"], deadline, run_id) as (_, process, cgroup, _):
+        try:
+            _check_counters(process, cgroup)
+        except (FileNotFoundError, KeyError) as error:
+            raise MissingCounterError("host counter is missing") from error
 
 
-def _fixture_setup(image, deadline):
+def _fixture_setup(image, deadline, run_id):
     with tempfile.TemporaryDirectory(dir=FIXTURE_ROOT) as directory, socket.socket(socket.AF_UNIX) as gate:
         path = Path(directory) / "fixture.sock"
         gate.bind(str(path))
@@ -214,7 +237,7 @@ def _fixture_setup(image, deadline):
         gate.listen(1)
         mount = f"type=bind,src={path},dst={FIXTURE_SOCKET},readonly"
         with _isolated_setup(image, "sixtyops-bench-fixture-setup", mount, "python",
-                             ["-c", SETUP_SOURCE], deadline) as (cid, process, cgroup, start_ticks):
+                             ["-c", SETUP_SOURCE], deadline, run_id) as (cid, process, cgroup, start_ticks):
             return {"container": cid, "cgroup": str(cgroup), "pid": int(process.name),
                     "start_ticks": start_ticks}
 
@@ -250,16 +273,16 @@ def _run_probe(digest, run_id, name, count, deadline):
 
 
 def main():
-    if len(sys.argv) == 4 and sys.argv[1] in ("preflight", "fixture-setup"):
-        mode, digest, raw_deadline = sys.argv[1:]
+    if len(sys.argv) == 5 and sys.argv[1] in ("preflight", "fixture-setup"):
+        mode, digest, raw_deadline, run_id = sys.argv[1:]
         deadline = float(raw_deadline)
-        if not math.isfinite(deadline) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        if (not math.isfinite(deadline) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                or not re.fullmatch(r"[0-9a-f]{32}", run_id)):
             raise NoCreateError("invalid bench setup arguments")
         image = IMAGE + "@" + digest
         if mode == "preflight":
-            _preflight(image, deadline)
-        else:
-            print(json.dumps(_fixture_setup(image, deadline)))
+            return _preflight(image, deadline, run_id)
+        print(json.dumps(_fixture_setup(image, deadline, run_id)))
         return
     try:
         digest, run_id, name, raw_count, raw_deadline = sys.argv[1:]
@@ -283,6 +306,12 @@ if __name__ == "__main__":
     except NoCreateError as error:
         print(str(error), file=sys.stderr)
         sys.exit(NO_CREATE)
+    except MissingCounterError:
+        sys.exit(43)
+    except FreezeTimeoutError:
+        sys.exit(44)
+    except SetupCleanupError:
+        sys.exit(45)
     except Exception as error:
         print("memory bench failed: " + type(error).__name__, file=sys.stderr)
         sys.exit(1)

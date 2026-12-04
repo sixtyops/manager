@@ -405,7 +405,7 @@ def test_candidate_stdout_cannot_release_fixture_gate(fake_setup, monkeypatch):
         assert (path / "cgroup.freeze").read_text() == "1"
 
     monkeypatch.setattr(hook, "_freeze", check_gate)
-    assert hook._fixture_setup("image", time.monotonic() + 20) == {
+    assert hook._fixture_setup("image", time.monotonic() + 20, "b" * 32) == {
         "container": "a" * 64, "pid": 123, "start_ticks": 9001, "cgroup": str(cgroup),
     }
     assert [command for command, _ in calls][-2:] == ["rm", "container"]
@@ -416,7 +416,7 @@ def test_setup_requires_kernel_limit_readback(fake_setup, counter, value):
     hook, _, cgroup, calls, _ = fake_setup
     (cgroup / counter).write_text(value)
     with pytest.raises(ValueError, match="memory or swap limit"):
-        hook._preflight("image", time.monotonic() + 20)
+        hook._preflight("image", time.monotonic() + 20, "b" * 32)
     assert [command for command, _ in calls][-2:] == ["rm", "container"]
 
 
@@ -437,8 +437,9 @@ def test_preflight_resets_host_counters_with_trusted_helper(fake_setup, monkeypa
     peak = FakePeak("100")
     monkeypatch.setattr(Path, "open", lambda path, *a, **kw:
                         peak if path == peak_path and a == ("r+",) else open_file(path, *a, **kw))
-    hook._preflight("image", time.monotonic() + 20)
+    hook._preflight("image", time.monotonic() + 20, "b" * 32)
     create = next(args for command, args in calls if command == "create")
+    assert create[create.index("--label") + 1] == hook.RUN_LABEL + "=" + "b" * 32
     assert create[create.index("--entrypoint") + 1] == "/busybox"
     assert str(hook.HELPER) in create[create.index("--mount") + 1]
     assert (process / "clear_refs").read_text() == "5"
@@ -450,6 +451,6 @@ def test_setup_requires_freeze_acknowledgement(fake_setup, monkeypatch):
     hook, _, cgroup, calls, _ = fake_setup
     (cgroup / "cgroup.events").write_text("populated 1\nfrozen 0\n")
     monkeypatch.setattr(hook, "FREEZE_SECONDS", 0.01)
-    with pytest.raises(TimeoutError):
-        hook._preflight("image", time.monotonic() + 20)
+    with pytest.raises(hook.FreezeTimeoutError):
+        hook._preflight("image", time.monotonic() + 20, "b" * 32)
     assert [command for command, _ in calls][-2:] == ["rm", "container"]
