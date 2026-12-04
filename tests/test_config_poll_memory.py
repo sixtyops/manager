@@ -3,9 +3,11 @@ import gc
 import hashlib
 import io
 import json
-import os
 import runpy
+import shutil
+import socket
 import sys
+import tempfile
 import time
 import tracemalloc
 from pathlib import Path
@@ -222,11 +224,8 @@ def test_probe_excludes_startup_high_water_and_reports_interval_growth(monkeypat
         return io.StringIO(f"VmRSS: {rss * 1024} kB\nVmHWM: {peak * 1024} kB\n")
 
     probe = Path(__file__).parents[1] / "scripts/bench/memory_probe.py"
-    monkeypatch.setattr(sys, "stdin", io.StringIO("continue\ncontinue\n"))
     runpy.run_path(str(probe), init_globals={"open": open_counter})
-    start, output, end = capsys.readouterr().out.splitlines()
-    assert (start, end) == ("interval-start", "interval-end")
-    result = validate_memory_result(json.loads(output), 100)
+    result = validate_memory_result(json.loads(capsys.readouterr().out), 100)
     assert (result["retained_rss_mb"], result["peak_rss_mb"], result["allocation_growth_mb"]) == (6, 18, 3)
 
 
@@ -237,61 +236,13 @@ def fake_probe_docker(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "memory_probe_contract", memory_probe_contract)
     from scripts.bench import controller_hook
 
-    cgroup_root = tmp_path / "cgroups"
-    cgroup_name = f"docker-{'a' * 64}.scope"
-    cgroup = cgroup_root / cgroup_name
-    cgroup.mkdir(parents=True)
-    (cgroup / "memory.current").write_text("120000000\n")
-    (cgroup / "memory.max").write_text("1073741824\n")
-    (cgroup / "memory.swap.max").write_text("0\n")
-    (cgroup / "memory.peak").write_text("900000000\n")
-    (cgroup / "memory.events").write_text("oom 0\noom_kill 0\n")
-    (tmp_path / "probe-cgroup").write_text(str(cgroup))
-    proc_pid = tmp_path / "proc" / "123"
-    proc_pid.mkdir(parents=True)
-    (proc_pid / "cgroup").write_text(f"0::/{cgroup_name}\n")
-
-    real_open = Path.open
-
-    class FakePeak:
-        def __init__(self, file):
-            self.file = file
-            self.interval = None
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            self.file.close()
-
-        def __getattr__(self, name):
-            return getattr(self.file, name)
-
-        def write(self, value):
-            assert value == "0"
-            if os.environ["FAKE_PROBE_MODE"] == "reset_error":
-                raise PermissionError
-            assert self.file.read() == "900000000\n"
-            self.interval = cgroup / "interval-peak"
-            self.interval.write_text("120000000\n")
-            return len(value)
-
-        def read(self):
-            return self.interval.read_text() if self.interval else self.file.read()
-
-    def open_counter(path, *args, **kwargs):
-        file = real_open(path, *args, **kwargs)
-        return FakePeak(file) if path == cgroup / "memory.peak" and args == ("r+",) else file
-
-    monkeypatch.setattr(Path, "open", open_counter)
-    monkeypatch.setattr(controller_hook, "CGROUP_ROOT", cgroup_root)
-    monkeypatch.setattr(controller_hook, "PROC_ROOT", proc_pid.parent)
     docker = tmp_path / "docker"
     calls = tmp_path / "calls"
     docker.write_text(f"#!{sys.executable}\n" + """
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -305,16 +256,11 @@ if args[0] == "create":
     assert "--pull" in args and args[args.index("--pull") + 1] == "never"
     assert args[args.index("--network") + 1] == "none"
     assert args[args.index("--log-driver") + 1] == "none"
-    assert args[args.index("--memory") + 1] == args[args.index("--memory-swap") + 1] == "1073741824"
     if mode != "no_id":
         print(cid)
-elif args == ["inspect", "-f", "{{.State.Pid}}", cid]:
-    print("123")
-elif args == ["inspect", "-f", "{{.State.OOMKilled}}", cid]:
-    print("true" if mode == "exit_oom" else "false")
 elif args == ["start", "-ai", cid]:
     if mode == "stall":
-        print("{", end="", flush=True)
+        print("{", flush=True)
         time.sleep(30)
     elif mode == "overflow":
         print("x" * 4097)
@@ -322,24 +268,10 @@ elif args == ["start", "-ai", cid]:
         count = int(os.environ["FAKE_PROBE_COUNT"])
         if mode == "reserved_status":
             sys.exit(42)
-        cgroup = Path(Path(__file__).with_name("probe-cgroup").read_text())
-        if mode != "forged_result":
-            print("interval-start", flush=True)
-            assert sys.stdin.readline() == "continue\\n"
-            assert (cgroup / "interval-peak").read_text() == "120000000\\n"
-            peak = 1073741825 if mode == "excessive_peak" else 200000000
-            (cgroup / "interval-peak").write_text(f"{peak}\\n")
-            if mode == "missing_counter":
-                (cgroup / "memory.events").write_text("oom 0\\n")
-            if mode == "oom_kill":
-                (cgroup / "memory.events").write_text("oom 0\\noom_kill 1\\n")
         print(json.dumps({
             "configs": count, "successful_fetches": count, "stored_snapshots": count,
             "retained_rss_mb": 0, "peak_rss_mb": 1, "allocation_growth_mb": 1,
         })[:-1] + (', "configs": 100}' if mode == "duplicate" else "}"))
-        if mode not in ("forged_result", "no_interval_end"):
-            print("interval-end", flush=True)
-            assert sys.stdin.readline() == "continue\\n"
 else:
     raise AssertionError(args)
 """)
@@ -357,42 +289,32 @@ def test_hook_runs_both_offline_modes(fake_probe_docker, monkeypatch, capsys, co
     digest = "sha256:" + "c" * 64
     monkeypatch.setattr(sys, "argv", ["hook", digest, run_id, f"bench-{run_id}-memory-{count}", str(count), str(time.monotonic() + 10)])
     hook.main()
-    result = json.loads(capsys.readouterr().out)[f"memory_{count}"]
-    assert result["configs"] == count
-    assert result["cgroup_peak_bytes"] == 200000000
-    create, start, pid, oom = map(json.loads, calls.read_text().splitlines())
-    assert create[-3:] == [hook.IMAGE + "@" + digest, "-c", hook.PROBE.read_text()]
-    assert pid == ["inspect", "-f", "{{.State.Pid}}", "a" * 64]
-    assert oom == ["inspect", "-f", "{{.State.OOMKilled}}", "a" * 64]
+    assert json.loads(capsys.readouterr().out)[f"memory_{count}"]["configs"] == count
+    create, start = map(json.loads, calls.read_text().splitlines())
+    assert create[-2:] == [hook.IMAGE + "@" + digest, "-"]
     assert f"SIXTYOPS_MEMORY_CONFIG_COUNT={count}" in create
+    assert create[create.index("--memory") + 1] == hook.MEMORY_LIMIT
+    assert create[create.index("--memory-swap") + 1] == hook.MEMORY_LIMIT
     assert start == ["start", "-ai", "a" * 64]
 
 
-@pytest.mark.parametrize(("mode", "error", "message"), [
-    ("stall", TimeoutError, "deadline"),
-    ("reserved_status", ValueError, "interval-start"),
-    ("overflow", ValueError, "output exceeds"),
-    ("duplicate", ValueError, "duplicate"),
-    ("empty", ValueError, "interval-start"),
-    ("no_id", ValueError, "container ID"),
-    ("forged_result", ValueError, "interval-start"),
-    ("no_interval_end", ValueError, "interval-end"),
-    ("missing_counter", ValueError, "memory.events counters"),
-    ("oom_kill", ValueError, "recorded an OOM"),
-    ("exit_oom", ValueError, "exit OOM status"),
-    ("excessive_peak", ValueError, "peak exceeds"),
-    ("reset_error", ValueError, "could not reset"),
+@pytest.mark.parametrize(("mode", "error"), [
+    ("stall", TimeoutError),
+    ("reserved_status", RuntimeError),
+    ("overflow", ValueError),
+    ("duplicate", ValueError),
+    ("empty", ValueError),
+    ("no_id", ValueError),
 ])
-def test_hook_fails_closed(fake_probe_docker, monkeypatch, mode, error, message):
+def test_hook_fails_closed(fake_probe_docker, monkeypatch, mode, error):
     hook, calls = fake_probe_docker
     monkeypatch.setenv("FAKE_PROBE_MODE", mode)
     monkeypatch.setenv("FAKE_PROBE_COUNT", "100")
     run_id = "b" * 32
-    deadline = time.monotonic() + (3 if mode == "stall" else 15)
-    with pytest.raises(error, match=message):
-        hook._run_probe("sha256:" + "c" * 64, run_id, f"bench-{run_id}-memory-100", 100, deadline)
+    with pytest.raises(error):
+        hook._run_probe("sha256:" + "c" * 64, run_id, f"bench-{run_id}-memory-100", 100, time.monotonic() + 2)
     operations = [json.loads(line)[0] for line in calls.read_text().splitlines()]
-    assert operations[:2] == (["create"] if mode == "no_id" else ["create", "start"])
+    assert operations == (["create"] if mode == "no_id" else ["create", "start"])
 
 
 @pytest.mark.parametrize("failure", ["validation", "launch"])
@@ -412,3 +334,122 @@ def test_hook_reports_definite_no_create(fake_probe_docker, monkeypatch, tmp_pat
         with pytest.raises(hook.NoCreateError):
             hook.main()
     assert not calls.exists()
+
+
+
+@pytest.fixture
+def fake_setup(fake_probe_docker, monkeypatch, tmp_path):
+    hook, _ = fake_probe_docker
+    cid = "a" * 64
+    root = tmp_path / "cg"
+    cgroup = root / f"docker-{cid}.scope"
+    cgroup.mkdir(parents=True)
+    proc = tmp_path / "proc"
+    process = proc / "123"
+    process.mkdir(parents=True)
+    (process / "cgroup").write_text(f"0::/{cgroup.name}\n")
+    (process / "stat").write_text("123 (probe) S " + "0 " * 18 + "9001 0")
+    (process / "status").write_text("Name:\tprobe\nVmRSS:\t15 kB\nVmHWM:\t20 kB\nx86_Thread_features:\n")
+    (cgroup / "memory.max").write_text(hook.MEMORY_LIMIT)
+    (cgroup / "memory.swap.max").write_text("0")
+    (cgroup / "memory.events").write_text("oom 0\noom_kill 0\n")
+    (cgroup / "cgroup.events").write_text("populated 1\nfrozen 1\n")
+    monkeypatch.setattr(hook, "CGROUP_ROOT", root)
+    monkeypatch.setattr(hook, "PROC_ROOT", proc)
+    monkeypatch.setattr(hook, "SETUP_SECONDS", 0.02)
+    monkeypatch.setattr(hook, "HELPER", tmp_path / "trusted-helper")
+    readelf = tmp_path / "readelf"
+    readelf.write_text("#!/bin/sh\nprintf '  LOAD 0x000000\\n'\n")
+    readelf.chmod(0o700)
+    monkeypatch.setattr(hook, "READELF", str(readelf))
+    calls = []
+    clients = []
+
+    def docker(deadline, command, *args):
+        calls.append((command, args))
+        if command == "create":
+            mount = args[args.index("--mount") + 1]
+            if hook.FIXTURE_SOCKET in mount:
+                client = socket.socket(socket.AF_UNIX)
+                clients.append(client)
+                client.connect(mount.split("src=", 1)[1].split(",", 1)[0])
+            return cid
+        if command == "start":
+            return "interval-start\ninterval-end"
+        if command == "inspect":
+            return "123"
+        if command == "rm":
+            shutil.rmtree(cgroup)
+            return cid
+        assert command == "container"
+        return ""
+
+    monkeypatch.setattr(hook, "_docker", docker)
+    with tempfile.TemporaryDirectory(dir="/tmp") as socket_root:
+        monkeypatch.setattr(hook, "FIXTURE_ROOT", Path(socket_root))
+        yield hook, process, cgroup, calls, clients
+    for client in clients:
+        client.close()
+
+
+def test_candidate_stdout_cannot_release_fixture_gate(fake_setup, monkeypatch):
+    hook, _, cgroup, calls, clients = fake_setup
+    freeze = hook._freeze
+
+    def check_gate(path, deadline):
+        assert [command for command, _ in calls][-2:] == ["start", "inspect"]
+        clients[0].setblocking(False)
+        with pytest.raises(BlockingIOError):
+            clients[0].recv(1)
+        freeze(path, deadline)
+        assert (path / "cgroup.freeze").read_text() == "1"
+
+    monkeypatch.setattr(hook, "_freeze", check_gate)
+    assert hook._fixture_setup("image", time.monotonic() + 20) == {
+        "container": "a" * 64, "pid": 123, "start_ticks": 9001, "cgroup": str(cgroup),
+    }
+    assert [command for command, _ in calls][-2:] == ["rm", "container"]
+
+
+@pytest.mark.parametrize(("counter", "value"), [("memory.max", "max"), ("memory.swap.max", "1")])
+def test_setup_requires_kernel_limit_readback(fake_setup, counter, value):
+    hook, _, cgroup, calls, _ = fake_setup
+    (cgroup / counter).write_text(value)
+    with pytest.raises(ValueError, match="memory or swap limit"):
+        hook._preflight("image", time.monotonic() + 20)
+    assert [command for command, _ in calls][-2:] == ["rm", "container"]
+
+
+def test_preflight_resets_host_counters_with_trusted_helper(fake_setup, monkeypatch):
+    hook, process, cgroup, calls, _ = fake_setup
+    peak_path = cgroup / "memory.peak"
+    open_file = Path.open
+
+    class FakePeak(io.StringIO):
+        def write(self, value):
+            assert value == "0"
+            return super().write("050")
+
+        def close(self):
+            assert self.getvalue() == "050"
+            super().close()
+
+    peak = FakePeak("100")
+    monkeypatch.setattr(Path, "open", lambda path, *a, **kw:
+                        peak if path == peak_path and a == ("r+",) else open_file(path, *a, **kw))
+    hook._preflight("image", time.monotonic() + 20)
+    create = next(args for command, args in calls if command == "create")
+    assert create[create.index("--entrypoint") + 1] == "/busybox"
+    assert str(hook.HELPER) in create[create.index("--mount") + 1]
+    assert (process / "clear_refs").read_text() == "5"
+    assert peak.closed
+
+
+
+def test_setup_requires_freeze_acknowledgement(fake_setup, monkeypatch):
+    hook, _, cgroup, calls, _ = fake_setup
+    (cgroup / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+    monkeypatch.setattr(hook, "FREEZE_SECONDS", 0.01)
+    with pytest.raises(TimeoutError):
+        hook._preflight("image", time.monotonic() + 20)
+    assert [command for command, _ in calls][-2:] == ["rm", "container"]

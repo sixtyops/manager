@@ -6,13 +6,15 @@ import math
 import os
 import re
 import selectors
+import socket
 import subprocess
 import sys
+import tempfile
 import time
-from contextlib import closing
+from contextlib import contextmanager
 from pathlib import Path
 
-from memory_probe_contract import CGROUP_MEMORY_LIMIT_BYTES, parse_memory_result
+from memory_probe_contract import parse_memory_result
 
 DOCKER = "/usr/bin/docker"
 IMAGE = "ghcr.io/sixtyops/manager"
@@ -22,8 +24,21 @@ NO_CREATE = 42
 PROBE_UID = 1500
 PROBE_GID = 1500
 RUN_LABEL = "com.sixtyops.bench.run"
+MEMORY_LIMIT = str(1024 ** 3)
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 PROC_ROOT = Path("/proc")
+HELPER = Path("/usr/bin/busybox")
+READELF = "/usr/bin/readelf"
+FIXTURE_ROOT = Path("/var/lib/sixtyops-bench")
+FIXTURE_SOCKET = "/bench-fixture.sock"
+SETUP_SECONDS = 5
+FREEZE_SECONDS = 2
+SETUP_SOURCE = (
+    "import socket\n"
+    "with socket.socket(socket.AF_UNIX) as fixture:\n"
+    "    fixture.connect('/bench-fixture.sock')\n"
+    "    fixture.recv(1)\n"
+)
 
 
 class NoCreateError(RuntimeError):
@@ -37,167 +52,180 @@ def _remaining(deadline):
     return seconds
 
 
-class ProbeError(ValueError):
-    pass
-
-
-def _inspect(container_id, field, deadline):
-    return subprocess.run(
-        [DOCKER, "inspect", "-f", field, container_id],
-        check=True, capture_output=True, text=True, timeout=_remaining(deadline),
-    ).stdout.strip()
-
-
-def _resolve_cgroup(container_id, deadline, root):
-    pid = _inspect(container_id, "{{.State.Pid}}", deadline)
-    if not re.fullmatch(r"[1-9][0-9]*", pid):
-        raise ProbeError("invalid probe container PID")
-    try:
-        paths = [line[3:] for line in (PROC_ROOT / pid / "cgroup").read_text().splitlines()
-                 if line.startswith("0::/")]
-    except OSError as error:
-        raise ProbeError("probe PID cgroup is unavailable") from error
-    if len(paths) != 1:
-        raise ProbeError("probe cgroup v2 path is unavailable")
-    root = root.resolve()
-    directory = (root / paths[0].lstrip("/")).resolve()
-    if not directory.is_relative_to(root) or container_id not in directory.name:
-        raise ProbeError("probe cgroup identity mismatch")
-    if not directory.is_dir():
-        raise ProbeError("probe cgroup directory is missing")
-    return directory
-
-
-def _read_counter(handle):
-    handle.seek(0)
-    value = int(handle.read())
-    if value <= 0:
-        raise ProbeError("invalid cgroup memory counter")
-    return value
-
-
-def _check_memory_limits(cgroup):
-    try:
-        memory_limit = (cgroup / "memory.max").read_text().strip()
-        swap_limit = (cgroup / "memory.swap.max").read_text().strip()
-    except OSError as error:
-        raise ProbeError("cgroup memory or swap limit is missing") from error
-    if memory_limit != str(CGROUP_MEMORY_LIMIT_BYTES) or swap_limit != "0":
-        raise ProbeError("cgroup memory or swap limit does not match the probe contract")
-
-
-def _reset_peak(peak, cgroup):
-    try:
-        with (cgroup / "memory.current").open() as current:
-            _read_counter(current)
-        # The kernel resets to current usage and keeps the reset on this file descriptor.
-        if peak.write("0") != 1:
-            raise ProbeError("cgroup memory.peak reset write was incomplete")
-        peak.flush()
-        _read_counter(peak)
-    except (OSError, ValueError) as error:
-        raise ProbeError("could not reset and read cgroup memory.peak or read memory.current") from error
-
-
-def _measure_interval(peak, cgroup):
-    try:
-        interval_peak = _read_counter(peak)
-        events = dict(line.split() for line in (cgroup / "memory.events").read_text().splitlines())
-        oom, oom_kill = int(events["oom"]), int(events["oom_kill"])
-    except (OSError, ValueError, KeyError) as error:
-        raise ProbeError("missing or invalid cgroup memory.peak or memory.events counters") from error
-    if oom or oom_kill:
-        raise ProbeError("probe cgroup recorded an OOM event")
-    if interval_peak > CGROUP_MEMORY_LIMIT_BYTES:
-        raise ProbeError("cgroup interval peak exceeds memory limit")
-    return interval_peak
-
-
-def _probe_lines(stdout, deadline):
-    pending = bytearray()
-    remaining = OUTPUT_LIMIT
-    with selectors.DefaultSelector() as ready:
-        ready.register(stdout, selectors.EVENT_READ)
-        while ready.select(_remaining(deadline)):
-            chunk = os.read(stdout.fileno(), remaining + 1)
-            if not chunk:
-                if pending:
-                    raise ProbeError("probe output ended with an incomplete line")
-                return
-            remaining -= len(chunk)
-            if remaining < 0:
-                raise ProbeError("memory probe output exceeds its limit")
-            pending.extend(chunk)
-            while (end := pending.find(b"\n")) >= 0:
-                yield bytes(pending[:end])
-                del pending[:end + 1]
-    raise TimeoutError("memory probe output deadline expired")
-
-
-def _read_probe(command, deadline, container_id, root):
+def _read_probe(command, deadline):
     _remaining(deadline)
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, bufsize=0) as process:
+    with PROBE.open("rb") as source, subprocess.Popen(
+        command, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as process:
         try:
             output = bytearray()
-            interval_peak = None
-            with closing(_probe_lines(process.stdout, deadline)) as lines:
-                first = next(lines, None)
-                if first != b"interval-start":
-                    raise ProbeError("probe interval-start marker is missing")
-                cgroup = _resolve_cgroup(container_id, deadline, root)
-                _check_memory_limits(cgroup)
-                try:
-                    peak = (cgroup / "memory.peak").open("r+")
-                except OSError as error:
-                    raise ProbeError("cannot open cgroup memory.peak for reset") from error
-                with peak:
-                    _reset_peak(peak, cgroup)
-                    process.stdin.write(b"continue\n")
-                    for line in lines:
-                        if line == b"interval-end":
-                            interval_peak = _measure_interval(peak, cgroup)
-                            _remaining(deadline)
-                            process.stdin.write(b"continue\n")
-                            process.stdin.close()
-                            break
-                        if line == b"interval-start":
-                            raise ProbeError("duplicate probe interval-start marker")
-                        output.extend(line + b"\n")
-                    if interval_peak is None:
-                        raise ProbeError("probe interval-end marker is missing")
-                    if next(lines, None) is not None:
-                        raise ProbeError("probe output after interval-end")
+            with selectors.DefaultSelector() as ready:
+                ready.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    if not ready.select(_remaining(deadline)):
+                        raise TimeoutError("memory probe output deadline expired")
+                    chunk = os.read(process.stdout.fileno(), OUTPUT_LIMIT + 1 - len(output))
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    if len(output) > OUTPUT_LIMIT:
+                        raise ValueError("memory probe output exceeds its limit")
             if process.wait(timeout=_remaining(deadline)) != 0:
-                raise ProbeError("memory probe exited with an error")
-            if _inspect(container_id, "{{.State.OOMKilled}}", deadline) != "false":
-                raise ProbeError("probe exit OOM status is missing or indicates an OOM kill")
-            return output, interval_peak
+                raise RuntimeError("memory probe failed")
+            return output
         finally:
             if process.poll() is None:
                 process.kill()
 
 
-def _run_probe(digest, run_id, name, count, deadline, *, cgroup_root=None):
-    if cgroup_root is None:
-        cgroup_root = CGROUP_ROOT
-    try:
-        source = PROBE.read_text(encoding="utf-8")
-    except OSError as error:
-        raise NoCreateError("trusted memory probe source is unavailable") from error
-    command = [
-        DOCKER, "create", "-i", "--name", name, "--label", f"{RUN_LABEL}={run_id}",
+def _isolation():
+    return [
         "--pull", "never", "--log-driver", "none", "--no-healthcheck",
-        "--network", "none", "--read-only", "--cap-drop", "ALL",
+        "--network", "none", "--cgroupns", "private", "--read-only", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges", "--pids-limit", "128",
-        "--memory", str(CGROUP_MEMORY_LIMIT_BYTES),
-        "--memory-swap", str(CGROUP_MEMORY_LIMIT_BYTES), "--cpus", "1",
+        "--memory", MEMORY_LIMIT, "--memory-swap", MEMORY_LIMIT, "--cpus", "1",
         "--tmpfs", f"/tmp:rw,noexec,nosuid,nodev,size=128m,uid={PROBE_UID},gid={PROBE_GID},mode=700",
         "--tmpfs", f"/app/data:rw,noexec,nosuid,nodev,size=128m,uid={PROBE_UID},gid={PROBE_GID},mode=700",
         "--user", f"{PROBE_UID}:{PROBE_GID}",
+    ]
+
+
+def _docker(deadline, *args):
+    return subprocess.run(
+        [DOCKER, *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=_remaining(deadline),
+    ).stdout.strip()
+
+
+def _fields(path):
+    return dict(line.split(maxsplit=1) for line in path.read_text().splitlines())
+
+
+def _identity(container_id, deadline):
+    pid = _docker(deadline, "inspect", "-f", "{{.State.Pid}}", container_id)
+    if not re.fullmatch(r"[1-9][0-9]*", pid):
+        raise ValueError("probe container has no live host PID")
+    process = PROC_ROOT / pid
+    paths = [line[3:] for line in (process / "cgroup").read_text().splitlines()
+             if line.startswith("0::/")]
+    if len(paths) != 1:
+        raise ValueError("probe PID has no unique cgroup v2 path")
+    root = CGROUP_ROOT.resolve()
+    cgroup = (root / paths[0].lstrip("/")).resolve(strict=True)
+    if not cgroup.is_relative_to(root) or cgroup.name not in (container_id, f"docker-{container_id}.scope"):
+        raise ValueError("probe cgroup identity mismatch")
+    start_ticks = int((process / "stat").read_text().rsplit(")", 1)[1].split()[19])
+    return process, cgroup, start_ticks
+
+
+def _check_limits(cgroup):
+    if ((cgroup / "memory.max").read_text().strip() != MEMORY_LIMIT
+            or (cgroup / "memory.swap.max").read_text().strip() != "0"):
+        raise ValueError("probe cgroup memory or swap limit does not match")
+
+
+def _freeze(cgroup, deadline):
+    end = min(deadline, time.monotonic() + FREEZE_SECONDS)
+    (cgroup / "cgroup.freeze").write_text("1")
+    while True:
+        _remaining(end)
+        if _fields(cgroup / "cgroup.events")["frozen"] == "1":
+            return
+        time.sleep(min(0.02, _remaining(end)))
+
+
+def _check_counters(process, cgroup):
+    with (cgroup / "memory.peak").open("r+") as peak:
+        if int(peak.read()) <= 0:
+            raise ValueError("invalid probe cgroup peak")
+        peak.seek(0)
+        peak.write("0")
+        peak.flush()
+        peak.seek(0)
+        if int(peak.read()) <= 0:
+            raise ValueError("invalid probe cgroup peak after reset")
+    events = _fields(cgroup / "memory.events")
+    if int(events["oom"]) or int(events["oom_kill"]):
+        raise ValueError("preflight helper recorded an OOM event")
+    status = dict(line.split(":", 1) for line in (process / "status").read_text().splitlines())
+    for field in ("VmRSS", "VmHWM"):
+        value, unit = status[field].split()
+        if int(value) < 0 or unit != "kB":
+            raise ValueError("invalid preflight helper RSS counter")
+    (process / "clear_refs").write_text("5")
+
+
+def _lookup(deadline, name):
+    return _docker(deadline, "container", "ls", "-aq", "--no-trunc", "--filter", f"name=^/{name}$")
+
+
+@contextmanager
+def _isolated_setup(image, name, mount, entrypoint, args, deadline):
+    work_end = deadline - 10
+    if _lookup(work_end, name):
+        raise ValueError("reserved bench setup container already exists")
+    container_id = _docker(
+        work_end, "create", "--name", name, *_isolation(), "--workdir", "/",
+        "--mount", mount, "--entrypoint", entrypoint, image, *args,
+    )
+    if not re.fullmatch(r"[0-9a-f]{64}", container_id):
+        raise ValueError("Docker did not return a setup container ID")
+    cgroup = None
+    try:
+        setup_end = min(work_end, time.monotonic() + SETUP_SECONDS)
+        _docker(setup_end, "start", container_id)
+        identity = _identity(container_id, setup_end)
+        process, cgroup, start_ticks = identity
+        time.sleep(_remaining(setup_end))
+        _freeze(cgroup, work_end)
+        if _identity(container_id, work_end) != identity:
+            raise ValueError("probe identity changed during freeze")
+        _check_limits(cgroup)
+        yield container_id, process, cgroup, start_ticks
+    finally:
+        if (_docker(deadline, "rm", "-f", container_id) != container_id
+                or _lookup(deadline, name) or (cgroup is not None and cgroup.exists())):
+            raise ValueError("Docker did not cleanly remove the setup container")
+
+
+def _check_static_helper(deadline):
+    headers = subprocess.run(
+        [READELF, "-lW", str(HELPER)], check=True, capture_output=True, text=True,
+        timeout=min(5, _remaining(deadline)),
+    ).stdout
+    types = {fields[0] for line in headers.splitlines() if (fields := line.split())}
+    if "LOAD" not in types or "INTERP" in types:
+        raise ValueError("preflight helper must be a static executable")
+
+
+def _preflight(image, deadline):
+    _check_static_helper(deadline)
+    helper_mount = f"type=bind,src={HELPER},dst=/busybox,readonly"
+    with _isolated_setup(image, "sixtyops-bench-preflight", helper_mount, "/busybox",
+                         ["sleep", "60"], deadline) as (_, process, cgroup, _):
+        _check_counters(process, cgroup)
+
+
+def _fixture_setup(image, deadline):
+    with tempfile.TemporaryDirectory(dir=FIXTURE_ROOT) as directory, socket.socket(socket.AF_UNIX) as gate:
+        path = Path(directory) / "fixture.sock"
+        gate.bind(str(path))
+        path.chmod(0o666)
+        gate.listen(1)
+        mount = f"type=bind,src={path},dst={FIXTURE_SOCKET},readonly"
+        with _isolated_setup(image, "sixtyops-bench-fixture-setup", mount, "python",
+                             ["-c", SETUP_SOURCE], deadline) as (cid, process, cgroup, start_ticks):
+            return {"container": cid, "cgroup": str(cgroup), "pid": int(process.name),
+                    "start_ticks": start_ticks}
+
+
+def _run_probe(digest, run_id, name, count, deadline):
+    command = [
+        DOCKER, "create", "-i", "--name", name, "--label", f"{RUN_LABEL}={run_id}",
+        *_isolation(),
         "-e", f"SIXTYOPS_MEMORY_CONFIG_COUNT={count}",
         "-e", "SIXTYOPS_DB_PATH=/tmp/bench.db", "--entrypoint", "python",
-        IMAGE + "@" + digest, "-c", source,
+        IMAGE + "@" + digest, "-",
     ]
     try:
         _remaining(deadline)
@@ -215,16 +243,24 @@ def _run_probe(digest, run_id, name, count, deadline, *, cgroup_root=None):
     container_id = output.strip()
     if not re.fullmatch(r"[0-9a-f]{64}", container_id):
         raise ValueError("Docker did not return a memory probe container ID")
-    output, cgroup_peak = _read_probe(
-        [DOCKER, "start", "-ai", container_id], deadline, container_id, cgroup_root,
-    )
+    output = _read_probe([DOCKER, "start", "-ai", container_id], deadline)
     result = parse_memory_result(output, count)
-    result["cgroup_peak_bytes"] = cgroup_peak
     _remaining(deadline)
     return result
 
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] in ("preflight", "fixture-setup"):
+        mode, digest, raw_deadline = sys.argv[1:]
+        deadline = float(raw_deadline)
+        if not math.isfinite(deadline) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise NoCreateError("invalid bench setup arguments")
+        image = IMAGE + "@" + digest
+        if mode == "preflight":
+            _preflight(image, deadline)
+        else:
+            print(json.dumps(_fixture_setup(image, deadline)))
+        return
     try:
         digest, run_id, name, raw_count, raw_deadline = sys.argv[1:]
         deadline = float(raw_deadline)
@@ -247,12 +283,6 @@ if __name__ == "__main__":
     except NoCreateError as error:
         print(str(error), file=sys.stderr)
         sys.exit(NO_CREATE)
-    except (TimeoutError, subprocess.TimeoutExpired):
-        print("memory bench failed: memory probe deadline expired", file=sys.stderr)
-        sys.exit(1)
-    except ProbeError as error:
-        print(f"memory bench failed: {error}", file=sys.stderr)
-        sys.exit(1)
     except Exception as error:
         print("memory bench failed: " + type(error).__name__, file=sys.stderr)
         sys.exit(1)

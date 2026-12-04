@@ -56,6 +56,21 @@ if tool == "gh":
     elif "--format" in args:
         print(json.dumps(service["attestations"]))
     sys.exit(0)
+def containers_running_before_stop(service, saved):
+    return not saved.exists() and any(
+        data["Name"] == "/sixtyops-dev" and data["State"]["Running"]
+        for data in service["containers"].values()
+    )
+
+if tool == "setup-hook":
+    mode, _, _ = args
+    assert containers_running_before_stop(service, saved)
+    if mode == "preflight" and service.get("incompatible_host"):
+        sys.exit(1)
+    if mode == "fixture-setup":
+        print(json.dumps({"container": "a" * 64, "cgroup": "/sys/fs/cgroup/probe", "pid": 123,
+                          "start_ticks": 321}))
+    sys.exit(0)
 if tool == "timeout":
     name, count, _ = args[-3:]
     state = json.loads(saved.read_text())
@@ -76,8 +91,7 @@ if tool == "timeout":
         sys.exit(1)
     count = int(count)
     row = {"configs": count, "successful_fetches": count, "stored_snapshots": count,
-           "retained_rss_mb": count / 10, "peak_rss_mb": count / 5, "allocation_growth_mb": 2,
-           "cgroup_peak_bytes": 24 * 1024 ** 2}
+           "retained_rss_mb": count / 10, "peak_rss_mb": count / 5, "allocation_growth_mb": 2}
     print(service.get("hook_output", json.dumps({f"memory_{count}": row})))
     sys.exit(service.get("hook_status", 0))
 
@@ -201,6 +215,15 @@ def host(tmp_path, monkeypatch):
         executable.write_text(f"#!{sys.executable}\n" + FAKE_CLI)
         executable.chmod(0o755)
         monkeypatch.setattr(controller, tool.upper(), str(executable))
+    setup_hook = tmp_path / "setup-hook"
+    setup_hook.write_text(f"#!{sys.executable}\n" + FAKE_CLI)
+    setup_hook.chmod(0o755)
+    monkeypatch.setattr(controller, "HOOK", setup_hook)
+    monkeypatch.setattr(controller, "PREFLIGHT_HELPER", setup_hook)
+    trusted_path = controller.trusted_path
+    monkeypatch.setattr(controller, "trusted_path", lambda path, kind, mode:
+                        path.lstat() if path in (setup_hook, *setup_hook.parents)
+                        else trusted_path(path, kind, mode))
     db = tmp_path / "docker.json"
     db.write_text(json.dumps({
         "containers": {ORIGINAL: BASELINE}, "volumes": {}, "candidate_id": CANDIDATE,
@@ -239,6 +262,18 @@ def interrupt_run(host, *, running_candidate=True):
         }
     setup_docker(host, containers=containers, volumes={v: f"{controller.RUN_LABEL}={run_id}" for v in volumes})
     return volumes
+
+
+def test_incompatible_probe_host_leaves_dev_service_running(host):
+    setup_docker(host, incompatible_host=True)
+
+    with pytest.raises(controller.BenchError, match="host preflight failed"):
+        controller.run_candidate(REQUEST)
+
+    assert [args[0] for args in commands(host, "setup-hook")] == ["preflight"]
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()
+    assert not any(args[0] == "stop" for args in commands(host))
 
 
 def test_request_validation_is_strict():
@@ -296,11 +331,10 @@ def test_failed_second_probe_leaves_no_pending_result(host):
     pytest.param(" " * 8193, id="oversized"),
     pytest.param('{"memory_100": {}, "memory_100": {}}', id="duplicate-key"),
     pytest.param('{"memory_200": {}}', id="wrong-size"),
-    pytest.param('{"memory_100": {}}', id="missing-cgroup-peak"),
 ])
 def test_invalid_hook_output_still_cleans_probe(host, output):
     setup_docker(host, hook_output=output)
-    with pytest.raises(controller.BenchError, match="result|memory row|cgroup peak"):
+    with pytest.raises(controller.BenchError, match="result|memory row"):
         controller.run_candidate(REQUEST)
     assert json.loads(host.state.read_text())["memory_probes"] == {}
     assert not controller.PENDING_RESULT.exists()

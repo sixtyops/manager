@@ -1,23 +1,60 @@
-# Trusted probe observation
+# Trusted memory probe observation
 
-## Slice A: memory authority
+## Slice 1. Host preflight and fixture gate
 
-**Key points:** The controller accepts kernel cgroup counters as the memory authority. RSS and candidate measurements are diagnostic. The hook sets `--memory-swap` equal to `--memory` and keeps `--network none`.
+**Key points**
 
-**Detail:** The controller creates each probe container with a fixed whole-run memory limit, swap disabled, and no external network. Docker owns container creation and removal. The trusted hook owns process launch and bounded output. The controller records the container name before launch. The hook checks the container ID before start. The controller removes the container during normal cleanup and recovery. Missing cgroup files, counters, or identity fail the probe. An OOM event fails the probe.
+Run a trusted helper on every bench request before stopping the dev service.
+Keep fixture responses disabled and freeze the candidate at a host deadline.
+The existing memory result still uses the offline acceptance path.
 
-After start, the hook waits for `interval-start`, checks the container PID, and resolves its cgroup v2 directory. The directory name must contain the full container ID. The hook resets `memory.peak` and reads it back on the same open file descriptor. Linux resets the peak to current usage. The probe waits for the hook before polling. See the [Linux cgroup v2 documentation](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files).
+**Detail**
 
-The probe reports its diagnostics and emits `interval-end`. The hook reads the interval peak on the same descriptor and checks the whole-run OOM counters. It then lets the probe exit and checks Docker's OOM status. Missing evidence fails the run. The controller logs the cgroup peak in bytes. The published result keeps the existing diagnostics schema. Slice B provides independent proof of fetch and storage.
+Mount a root-owned static BusyBox executable read-only and run its sleep
+applet with the probe's Docker isolation. Resolve the cgroup and read back
+the memory and swap limits. Confirm that the freezer reports `frozen 1`.
+Reset and read `memory.peak` through one file descriptor. Read both OOM
+counters and the host RSS fields. Write `5` to the host process's
+`clear_refs`. Require Docker to remove the helper while it is frozen.
 
-States are prepared, created, running, observed, and removed. Any transition without confirmed evidence fails closed. An unconfirmed create remains recorded for recovery. Cleanup failure prevents result publication.
+Start the candidate with the same isolation and a restricted Unix fixture
+socket. The host listens without accepting connections or sending bytes.
+At the setup deadline, freeze the whole cgroup and confirm the freeze. Record
+the container ID, cgroup path, host PID, and process start time. Keep the
+candidate frozen through removal. Candidate output cannot move the deadline
+or release fixtures.
 
-## Slice B: fetch and storage proof
+## Slice 2. Measured interval and final freeze
 
-**Key points:** A trusted fixture server and verifier prove each config was fetched and stored.
+**Key points**
 
-**Detail:** The controller creates one restricted Unix socket for a run. The fixture server records each complete response and serves fresh unpredictable content with representative sizes. External network access stays disabled. Missing responses or duplicate/missing devices fail verification.
+Use host deadlines and confirmed freezes as the measurement boundaries.
+Keep cgroup memory and host process RSS as separate evidence.
 
-After polling, the controller freezes the candidate before verification. A trusted unprivileged verifier reads the disposable database and SQLite journal, decrypts snapshots with a disposable test key, and compares each snapshot with the fixture record. It never imports candidate code. Missing database, journal, key, or matching snapshot fails closed. Candidate stdout and counts are diagnostic only.
+**Detail**
 
-States are socket-ready, serving, frozen, verifying, verified, and closed. The controller owns socket and freeze boundaries; the verifier owns read-only database checks. Failure or incomplete evidence prevents publication. Keep each slice near 400 non-test lines. Do not add hardware, credentials, workflow publication, release changes, or a generic framework.
+While the candidate is frozen, reset the cgroup peak on a retained descriptor,
+take the host RSS baseline, and reset the process high-water mark. Set a fixed
+end deadline, thaw the candidate, and enable fixture responses. At the
+deadline, stop responses and freeze the cgroup. Include the freeze latency
+and read the final counters while frozen. Fail on early exit, a missing
+counter, a freeze timeout, or an OOM event. Keep the cgroup frozen through
+removal. The cgroup ceiling enforces the memory bound. Host RSS records
+regression evidence.
+
+## Slice 3. Storage verification and acceptance
+
+**Key points**
+
+Require all three slices to pass before publishing a trusted result.
+
+**Detail**
+
+While the candidate is frozen, read the disposable database and SQLite
+journal within fixed size limits. Use an unprivileged host verifier to check
+the exact device set. Decrypt each snapshot with the disposable key and
+compare it with the fixture. The verifier runs independently of candidate code.
+
+[#985](https://github.com/sixtyops/manager/issues/985) ·
+[#986](https://github.com/sixtyops/manager/issues/986) ·
+[#987](https://github.com/sixtyops/manager/issues/987)

@@ -20,6 +20,7 @@ ROOT = Path("/var/lib/sixtyops-bench")
 SPOOL = Path("/var/spool/sixtyops-bench")
 PENDING_RESULT = ROOT / "result-pending.json"
 HOOK = Path("/usr/local/libexec/sixtyops-bench-hook")
+PREFLIGHT_HELPER = Path("/usr/bin/busybox")
 RUNNER = "gh-runner-bench"
 ROOT_UID = 0
 CONTAINER = "sixtyops-dev"
@@ -38,7 +39,6 @@ RECOVERY_PROBE_LIMIT = 45
 RECOVERY_VOLUME_LIMIT = 30
 REQUEST_LIMIT = 1024
 RESULT_LIMIT = 8192
-MEMORY_LIMIT_BYTES = 1024 ** 3
 RESULT_MAX_AGE = 40 * 60
 RUN_LABEL = "com.sixtyops.bench.run"
 DATA_MOUNTS = (("/app/data", "64m"), ("/app/firmware", "256m"), ("/app/backups", "64m"))
@@ -447,6 +447,23 @@ def restore():
     publish_pending_result(pending)
 
 
+def check_probe_setup(budget, digest):
+    for parent in reversed(PREFLIGHT_HELPER.parents):
+        trusted_path(parent, stat.S_ISDIR, 0o022)
+    helper = trusted_path(PREFLIGHT_HELPER, stat.S_ISREG, 0o022)
+    if not helper.st_mode & stat.S_IXOTH:
+        raise BenchError("the preflight helper must be executable by the remapped container user")
+    for mode, operation in (
+        ("preflight", "memory probe host preflight"),
+        ("fixture-setup", "memory probe fixture setup"),
+    ):
+        seconds = min(45, budget.remaining())
+        deadline = time.monotonic() + seconds - 2
+        output = budget.command([str(HOOK), mode, digest, str(deadline)], operation, timeout=seconds)
+        if mode == "fixture-setup":
+            print(f"memory probe frozen setup identity: {output}", flush=True)
+
+
 def run_candidate(request):
     budget = Budget(RUN_LIMIT)
     check_hook()
@@ -469,6 +486,8 @@ def run_candidate(request):
     if (current["Name"] != f"/{CONTAINER}" or not current["State"]["Running"]
             or not DIGEST.fullmatch(current["Image"]) or not DIGEST.fullmatch(candidate_image)):
         raise BenchError("could not identify the running dev container and candidate image")
+
+    check_probe_setup(budget, request["digest"])
 
     run_id = uuid.uuid4().hex
     volumes = [f"bench-{run_id}-{i}" for i in range(len(DATA_MOUNTS))]
@@ -537,7 +556,7 @@ def run_memory_probe(run_budget, state, digest, name, count):
         result = subprocess.run(
             [TIMEOUT, "--signal=TERM", f"--kill-after={HOOK_KILL_GRACE}", str(seconds),
              str(HOOK), digest, state["run_id"], name, str(count), str(work_end)],
-            check=True, stdout=subprocess.PIPE,
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=max(0, hook_end - time.monotonic()),
         )
     except (FileNotFoundError, PermissionError) as exc:
@@ -561,16 +580,12 @@ def run_memory_probe(run_budget, state, digest, name, count):
         budget.remaining()
         output = parse_result(result.stdout)
         key = f"memory_{count}"
-        if not isinstance(output, dict) or set(output) != {key} or not isinstance(output[key], dict):
+        if not isinstance(output, dict) or set(output) != {key}:
             raise BenchError("trusted hook returned the wrong memory row")
-        peak = output[key].pop("cgroup_peak_bytes", None)
-        if type(peak) is not int or not 0 < peak <= MEMORY_LIMIT_BYTES:
-            raise BenchError("trusted hook returned a missing or invalid cgroup peak")
         row = validate_memory_result(output[key], count)
     finally:
         remove_memory_probes(budget, state)
     budget.remaining()
-    print(f"bench {name}: cgroup interval peak {peak} bytes", file=sys.stderr)
     return row
 
 

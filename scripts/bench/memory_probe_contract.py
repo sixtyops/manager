@@ -4,9 +4,6 @@ import json
 import math
 
 
-CGROUP_MEMORY_LIMIT_BYTES = 1024 ** 3
-
-
 MEMORY_FIELDS = {"configs", "successful_fetches", "stored_snapshots",
                  "retained_rss_mb", "peak_rss_mb", "allocation_growth_mb"}
 

@@ -19,7 +19,7 @@ Restart=no
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/sixtyops-bench /var/spool/sixtyops-bench
+ReadWritePaths=/var/lib/sixtyops-bench /var/spool/sixtyops-bench /sys/fs/cgroup
 PrivateTmp=yes
 Environment=GH_CONFIG_DIR=/var/lib/sixtyops-bench/gh
 Environment=DOCKER_CONFIG=/var/lib/sixtyops-bench/docker
