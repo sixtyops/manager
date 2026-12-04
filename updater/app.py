@@ -131,6 +131,8 @@ update_jobs: Dict[str, "UpdateJob"] = {}
 # workers need a shared owner before they can safely admit firmware jobs.
 _firmware_job_owner_guard = threading.Lock()
 _firmware_job_owner: str | None = None
+_closed_scheduled_firmware_windows: set[tuple[str, str]] = set()
+_WINDOW_PERSISTENCE_FAILURE = "Scheduled firmware admission is closed for this window after a persistence failure."
 
 
 def _claim_firmware_job_owner() -> str:
@@ -5252,6 +5254,8 @@ async def _start_scheduled_update(
         "schedule_end_hour": end_hour,
         "schedule_timezone": schedule_timezone,
     })
+    if window_key and tuple(window_key) in _closed_scheduled_firmware_windows:
+        raise RuntimeError(_WINDOW_PERSISTENCE_FAILURE)
     try:
         _check_firmware_window_admission(window_key)
     except HTTPException as exc:
@@ -6007,6 +6011,84 @@ def _firmware_write_gate(job: "UpdateJob", ip: str) -> tuple[bool, str]:
     return False, reason
 
 
+def _shorten_firmware_window_cutoffs(job: "UpdateJob") -> None:
+    """Close all target admissions for this window in one transaction."""
+    from zoneinfo import ZoneInfo
+
+    start_date = _firmware_window_key_start_date(job.window_key, "firmware")
+    if start_date is None or job.start_hour is None:
+        raise ValueError("Firmware window start is unavailable")
+    window_start = datetime(
+        start_date.year, start_date.month, start_date.day, job.start_hour,
+        tzinfo=ZoneInfo(job.schedule_timezone),
+    ).astimezone(timezone.utc)
+    key = json.dumps(list(job.window_key), separators=(",", ":"))
+
+    def read_rows(conn):
+        return conn.execute(
+            "SELECT family, target_sha256, ordinal, last_window_key, cutoff_utc "
+            "FROM firmware_window_timing WHERE last_window_key = ?",
+            (key,),
+        ).fetchall()
+
+    with db.get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = read_rows(conn)
+        if not rows:
+            raise ValueError("No firmware timing rows for this window")
+        expected = {}
+        for row in rows:
+            family, target, ordinal, stored_key, stored_cutoff = tuple(row)
+            cutoff = datetime.fromisoformat(stored_cutoff)
+            if (
+                not family or not target
+                or type(ordinal) is not int or ordinal < 1
+                or cutoff.utcoffset() is None
+            ):
+                raise ValueError("Invalid firmware window timing row")
+            shortened = window_start.isoformat() if window_start < cutoff else stored_cutoff
+            expected[family, target] = (ordinal, stored_key, shortened)
+
+        conn.executemany(
+            "UPDATE firmware_window_timing SET cutoff_utc = ?, updated_at = CURRENT_TIMESTAMP "
+            "WHERE family = ? AND target_sha256 = ? AND last_window_key = ? AND cutoff_utc != ?",
+            [(cutoff, family, target, key, cutoff)
+             for (family, target), (_, _, cutoff) in expected.items()],
+        )
+        if {(row[0], row[1]): tuple(row)[2:] for row in read_rows(conn)} != expected:
+            raise ValueError("Could not verify shortened firmware window cutoffs")
+
+
+def _check_runner_weather(job: "UpdateJob", ip: str) -> bool:
+    """Defer the serial queue when Weather Guard blocks a new start."""
+    unverified = "Weather admission is unverified for this window"
+    try:
+        scheduler = get_scheduler()
+        if scheduler is None:
+            raise RuntimeError("Weather scheduler is unavailable")
+        reason = scheduler._weather_admission_reason(
+            db.get_all_settings(), scheduler._utc_clock(),
+        )
+    except Exception as exc:
+        logger.warning("Job %s: weather check failed: %s", job.job_id, exc)
+        reason = unverified
+    if not reason:
+        return True
+
+    logger.warning("Job %s: Weather Guard deferred device %s: %s", job.job_id, ip, reason)
+    try:
+        _shorten_firmware_window_cutoffs(job)
+    except Exception as exc:
+        raise RuntimeError(f"Could not persist firmware window cutoffs: {exc}") from exc
+
+    message = "Weather Guard is unverified" if reason == unverified else reason
+    _record_device_deferral(
+        job, ip, rollout_gate.FIRMWARE_CUTOFF_REASON,
+        f"{message}. Remaining devices will retry next window.",
+    )
+    return False
+
+
 def _record_device_deferral(job: "UpdateJob", ip: str, reason_code: str, reason: str) -> None:
     device_status = job.devices[ip]
     device_status.status = "pending"
@@ -6080,6 +6162,8 @@ async def _scheduled_job_guard(job: "UpdateJob") -> tuple[bool, str]:
     """Fail-safe runtime gate for scheduled jobs."""
     if not job.is_scheduled:
         return (True, "")
+    if job.window_key and tuple(job.window_key) in _closed_scheduled_firmware_windows:
+        return (False, _WINDOW_PERSISTENCE_FAILURE)
 
     if (
         job.start_hour is None
@@ -7003,17 +7087,24 @@ async def run_update_job(job: UpdateJob, concurrency: int):
         async with semaphore:
             if job.cancelled:
                 return
+            device_started = False
             try:
+                if job.is_scheduled and job.device_order and job.bank_mode == "one":
+                    if not _firmware_write_gate(job, ip)[0] or not _check_runner_weather(job, ip):
+                        return
+                device_started = True
                 await _update_single_device(job, ip, pass_number=pass_number)
                 if job.device_order and job.bank_mode == "one":
                     _persist_device_result(job, ip)
             except Exception as exc:
                 ds = job.devices[ip]
                 err_text = f"Internal device task error: {exc}"
-                ds.status = "failed"
-                ds.error = err_text
-                ds.progress_message = err_text
-                gate = ds.current_stage or "update"
+                gate = "admission"
+                if device_started:
+                    ds.status = "failed"
+                    ds.error = err_text
+                    ds.progress_message = err_text
+                    gate = ds.current_stage or "update"
                 # Set cancellation before writing the stop record so queued
                 # device tasks cannot pass the semaphore if persistence fails.
                 _request_job_cancel(job, _firmware_stop_message({
@@ -7022,8 +7113,19 @@ async def run_update_job(job: UpdateJob, concurrency: int):
                     "gate": gate,
                     "reason": err_text,
                 }))
-                _stop_firmware_window(job, ip, gate, err_text)
                 logger.exception("Unexpected device task failure for %s in job %s", ip, job.job_id)
+                try:
+                    _stop_firmware_window(job, ip, gate, err_text)
+                except Exception:
+                    if not device_started and job.is_scheduled and job.window_key:
+                        _closed_scheduled_firmware_windows.add(tuple(job.window_key))
+                        logger.exception(
+                            "Job %s: closed scheduled window %s for this process after admission "
+                            "and stop persistence failed. Admission error: %s",
+                            job.job_id, job.window_key, exc,
+                        )
+                    else:
+                        logger.exception("Job %s: could not persist the firmware window stop", job.job_id)
 
     for device_ips, pass_number, phase_label in phases:
         if job.cancelled:
