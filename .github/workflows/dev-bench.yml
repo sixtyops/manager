@@ -1,0 +1,182 @@
+name: Dev bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Signed dev tag to bench
+        required: true
+        type: string
+
+permissions:
+  contents: none
+
+concurrency:
+  group: dev-bench-controller
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: sixtyops/manager/.github/workflows/build-provenance.yml@58461f30890142ea3d2da2b45cf2dfba670f7346
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    with:
+      tag: ${{ inputs.tag }}
+
+  bench:
+    needs: build
+    permissions: {}
+    runs-on: [sixtyops-manager-dev-bench]
+    environment: dev-bench
+    timeout-minutes: 40
+    steps:
+      - name: Submit one controller request
+        id: request
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+          SHA: ${{ needs.build.outputs.sha }}
+          TAG: ${{ inputs.tag }}
+          RUNNER_TEMP: ${{ runner.temp }}
+          REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          test -n "$DIGEST"
+          test -n "$SHA"
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          request_tmp=$(mktemp /var/spool/sixtyops-bench/.request.XXXXXX)
+          trap 'rm -f -- "$request_tmp"' EXIT
+          python3 - "$request_tmp" <<'PY'
+          import json, os, sys
+          path = sys.argv[1]
+          data = {"digest": os.environ["DIGEST"], "sha": os.environ["SHA"], "tag": os.environ["TAG"], "request_id": os.environ["REQUEST_ID"]}
+          with open(path, 'w', encoding='utf-8') as stream:
+              json.dump(data, stream, separators=(',', ':'))
+              stream.write('\n')
+          PY
+          touch "$RUNNER_TEMP/bench-request-published"
+          /usr/local/bin/sixtyops-bench-submit "$request_tmp"
+
+      - name: Wait for and report offline memory measurements
+        env:
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+          EXPECTED_SHA: ${{ needs.build.outputs.sha }}
+          EXPECTED_REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import math
+          import os
+          from pathlib import Path
+          import re
+          import stat
+          import time
+
+          SPOOL = Path('/var/spool/sixtyops-bench')
+          OWNER = 0
+          LIMIT = 8192
+          DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+          def check_file(info, group):
+              if (not stat.S_ISREG(info.st_mode) or info.st_uid != OWNER or info.st_gid != group
+                  or stat.S_IMODE(info.st_mode) != 0o640 or info.st_nlink != 1
+                  or not 0 < info.st_size <= LIMIT):
+                  raise ValueError('Unsafe controller result file.')
+
+          def read_result(name, submitted):
+              for parent in reversed(SPOOL.parents):
+                  info = parent.lstat()
+                  if not stat.S_ISDIR(info.st_mode) or info.st_uid != OWNER or info.st_mode & 0o022:
+                      raise ValueError('Unsafe controller spool parent.')
+              spool_fd = os.open(SPOOL, getattr(os, "O_PATH", os.O_RDONLY) | DIR_FLAGS)
+              try:
+                  spool = os.fstat(spool_fd)
+                  if spool.st_uid != OWNER or stat.S_IMODE(spool.st_mode) != 0o1730:
+                      raise ValueError('Unsafe controller spool.')
+                  results_fd = os.open('results', DIR_FLAGS, dir_fd=spool_fd)
+              finally:
+                  os.close(spool_fd)
+              try:
+                  results = os.fstat(results_fd)
+                  if (results.st_uid != OWNER or results.st_gid != spool.st_gid
+                      or stat.S_IMODE(results.st_mode) != 0o750):
+                      raise ValueError('Unsafe controller result directory.')
+                  try:
+                      info = os.stat(name, dir_fd=results_fd, follow_symlinks=False)
+                      check_file(info, results.st_gid)
+                      fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=results_fd)
+                  except FileNotFoundError:
+                      return None
+                  with os.fdopen(fd, 'rb') as stream:
+                      opened = os.fstat(stream.fileno())
+                      check_file(opened, results.st_gid)
+                      if opened.st_mtime_ns <= submitted:
+                          return None
+                      data = stream.read(LIMIT + 1)
+                      if len(data) != opened.st_size:
+                          raise ValueError('Controller result size changed.')
+                      return data
+              finally:
+                  os.close(results_fd)
+
+          def unique_keys(pairs):
+              result = dict(pairs)
+              if len(result) != len(pairs):
+                  raise ValueError('Duplicate controller result key.')
+              return result
+
+          def validate_row(row, count):
+              counts = {'configs', 'successful_fetches', 'stored_snapshots'}
+              measurements = {'retained_rss_mb', 'peak_rss_mb', 'allocation_growth_mb'}
+              if (not isinstance(row, dict) or set(row) != counts | measurements
+                  or any(type(row[key]) is not int or row[key] != count for key in counts)):
+                  raise ValueError('Invalid controller memory fields or counts.')
+              for key in measurements:
+                  value = row[key]
+                  if type(value) not in (int, float) or not 0 <= value <= 1024 or not math.isfinite(value):
+                      raise ValueError('Invalid controller memory measurement.')
+              if row['peak_rss_mb'] < row['retained_rss_mb']:
+                  raise ValueError('Controller peak RSS is below retained RSS.')
+
+          def wait_for_result():
+              patterns = {'request_id': r'[0-9]{1,20}-[0-9]{1,10}', 'sha': r'[0-9a-f]{40}',
+                          'digest': r'sha256:[0-9a-f]{64}'}
+              identity = {key: os.environ[f'EXPECTED_{key.upper()}'] for key in patterns}
+              if any(not re.fullmatch(pattern, identity[key]) for key, pattern in patterns.items()):
+                  raise ValueError('Invalid expected build request identity.')
+              name = f"{identity['request_id']}.result.json"
+              submitted = (Path(os.environ['RUNNER_TEMP']) / 'bench-request-published').stat().st_mtime_ns
+              deadline = time.monotonic() + 40 * 60
+              while time.monotonic() < deadline:
+                  data = read_result(name, submitted)
+                  if data is not None:
+                      result = json.loads(data, object_pairs_hook=unique_keys)
+                      if (not isinstance(result, dict) or set(result) != identity.keys() | {'memory_100', 'memory_200'}
+                          or any(result[key] != value for key, value in identity.items())):
+                          raise ValueError('Controller result does not match the build request.')
+                      for count in (100, 200):
+                          validate_row(result[f'memory_{count}'], count)
+                      return result
+                  time.sleep(10)
+              raise ValueError('Controller result timed out.')
+
+          try:
+              result = wait_for_result()
+          except (ValueError, OSError, RecursionError) as exc:
+              raise SystemExit(f'Cannot read controller result: {exc}') from None
+
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'w', encoding='utf-8') as summary:
+              summary.write('### Offline memory diagnostics\n\n')
+              summary.write(f"Commit `{result['sha']}` with image `{result['digest']}`.\n\n")
+              summary.write('| Configs | Fetches | Snapshots | Retained RSS (MiB) | Peak RSS (MiB) | Allocation growth (MiB) |\n')
+              summary.write('| --- | --- | --- | --- | --- | --- |\n')
+              for key in ('memory_100', 'memory_200'):
+                  row = result[key]
+                  summary.write(
+                      f"| {row['configs']} | {row['successful_fetches']} | {row['stored_snapshots']} | "
+                      f"{row['retained_rss_mb']} | {row['peak_rss_mb']} | {row['allocation_growth_mb']} |\n"
+                  )
+          PY

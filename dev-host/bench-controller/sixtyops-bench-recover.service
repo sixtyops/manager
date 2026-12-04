@@ -1,7 +1,8 @@
 [Unit]
 Description=Restore Manager after an interrupted bench
-After=docker.service
+After=docker.service systemd-tmpfiles-setup.service var-spool-sixtyops\x2dbench.mount
 Requires=docker.service
+Wants=var-spool-sixtyops\x2dbench.mount
 
 [Service]
 Type=oneshot
@@ -12,7 +13,7 @@ TimeoutStartSec=5min
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/sixtyops-bench
+ReadWritePaths=/var/lib/sixtyops-bench -/var/spool/sixtyops-bench
 PrivateTmp=yes
 Environment=DOCKER_CONFIG=/var/lib/sixtyops-bench/docker
 

@@ -117,8 +117,8 @@ Expect: systemd mounts a 1 MiB tmpfs with 64 inodes and mounts it again at boot.
 systemd-tmpfiles --create /etc/tmpfiles.d/sixtyops-bench.conf
 ```
 
-Expect: The runner group can publish to the sticky spool. Only root can access
-`.claim`.
+Expect: The runner group can publish to the sticky spool and read files in
+`results`. Only root can write to `results` or access `.claim`.
 
 ## Install the hook and check access
 
@@ -177,7 +177,7 @@ sudo -l -U gh-runner-bench
 Expect: sudo reports that the runner cannot run sudo.
 
 ```bash
-runuser -u gh-runner-bench -- sh -c 'test -w /var/spool/sixtyops-bench && test ! -x /var/spool/sixtyops-bench/.claim && test ! -r /run/docker.sock && test ! -w /run/docker.sock && test ! -x /root && test ! -x /var/lib/sixtyops-bench && test ! -e "$HOME/.ssh" && test ! -r /var/lib/gh-runner-bench/.git-credentials && test ! -e "$HOME/.docker/config.json"'
+runuser -u gh-runner-bench -- sh -c 'test -w /var/spool/sixtyops-bench && test -x /var/spool/sixtyops-bench/results && test ! -w /var/spool/sixtyops-bench/results && test ! -x /var/spool/sixtyops-bench/.claim && test ! -r /run/docker.sock && test ! -w /run/docker.sock && test ! -x /root && test ! -x /var/lib/sixtyops-bench && test ! -e "$HOME/.ssh" && test ! -r /var/lib/gh-runner-bench/.git-credentials && test ! -e "$HOME/.docker/config.json"'
 ```
 
 Expect: Exit status 0. The runner can publish in the spool. The checks reject
@@ -221,11 +221,15 @@ in one operation. If a request is pending, the publisher reports a busy slot
 and exits with status 1. Retry with the same staging file after the slot clears.
 Do not edit a published file.
 
-The JSON contains exactly `digest`, `sha`, and `tag`. Use `sha256:` followed
-by 64 lowercase hex digits, a 40-digit lowercase hex commit SHA, and a
-`vX.Y.Z-devN` tag. The file must belong to the runner, have one link, and fit
-within 1,024 bytes. The journal records rejected requests, including requests
-received while recovery is incomplete.
+The JSON contains exactly `digest`, `sha`, `tag`, and `request_id`. Use `sha256:`
+followed by 64 lowercase hex digits, a 40-digit lowercase hex commit SHA, and
+a `vX.Y.Z-devN` tag. For `request_id`, join the run ID and attempt number with
+a hyphen, for example `123456-1`. Use 1 to 20 decimal digits for the ID and
+1 to 10 for the attempt. Use a fresh ID and attempt pair for each request.
+Read the diagnostic result in `results/<request_id>.result.json`. The request
+file must belong to the runner, have one link, and fit within 1,024 bytes. The
+journal records rejected requests, including requests received while recovery
+is incomplete.
 
 The hosted caller uses the approved build workflow at
 `sixtyops/manager/.github/workflows/build-provenance.yml@58461f30890142ea3d2da2b45cf2dfba670f7346`.
@@ -236,7 +240,9 @@ the requested digest, SHA, and tag before Docker pulls the image.
 
 If recovery fails, leave `previous.json` in place. It contains private dev
 configuration. Use the journal to find the failed operation and correct the
-cause before retrying.
+cause before retrying. If the spool mount failed, recovery can still restore
+the service and retain a recent pending result. Start the spool mount and run
+the tmpfiles command from the installation steps before you retry publication.
 
 ```bash
 journalctl -u sixtyops-bench.service -u sixtyops-bench-recover.service -n 50 --no-pager
