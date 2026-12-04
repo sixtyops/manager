@@ -289,45 +289,19 @@ async def test_preview_matches_run_after_same_day_window_edit(mock_db, monkeypat
     preview = scheduler.get_preview(settings, now, "America/Chicago")
     assert _snapshot(mock_db) == before
 
-    scheduler.start_update_func.return_value = "same-day-job"
     await _run_preview_scheduler(scheduler, now, monkeypatch)
-    admission = scheduler.start_update_func.await_args.kwargs
-    assert admission["window_key"] == window_key
-    ip = admission["device_entries"][0]["ip"]
-    job = app_module.UpdateJob(
-        job_id="same-day-job", device_firmware_map={ip: FIRMWARE},
-        credentials={}, device_order=[ip], device_roles={ip: "ap"},
-        devices={ip: app_module.DeviceStatus(ip=ip, model="TNA-301")},
-        is_scheduled=True, window_key=window_key,
-        start_hour=admission["start_hour"], end_hour=admission["end_hour"],
-        schedule_timezone=admission["schedule_timezone"],
-        schedule_days=admission["schedule_days"],
-    )
 
-    class FixedDateTime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
-
-    monkeypatch.setattr(app_module, "datetime", FixedDateTime)
-    allowed, _ = app_module._firmware_write_gate(job, ip)
-    assert not allowed
+    scheduler.start_update_func.assert_not_awaited()
+    assert scheduler._state == "waiting"
+    assert preview["hold_reason"] == scheduler._block_reason
+    assert preview["cutoff_utc"] == "2026-11-02T09:30:00+00:00"
     device = preview["devices"][0]
-    assert device["ip"] == ip
     assert device["needs_update"] and device["held"]
-    assert device["deferral_reason"] == job.devices[ip].deferral_reason == "cutoff_reached"
-    assert device["hold_reason"] == job.devices[ip].deferral_message
-
-    scheduler.on_job_completed(
-        job.job_id, 0, 0, deferred_count=1,
-        deferral_reasons={ip: job.devices[ip].deferral_reason},
-    )
+    assert device["deferral_reason"] == "cutoff_reached"
+    assert device["hold_reason"] == "Deferred: the firmware admission cutoff for this target has passed."
     next_start = datetime.fromisoformat(preview["next_window_start"])
     assert next_start == datetime(2026, 11, 3, 4, tzinfo=ZoneInfo("America/Chicago"))
-    assert scheduler._block_reason == scheduler._last_run_result
-    assert scheduler._last_run_result.endswith(
-        f"Next scheduled window: {next_start:%d %b %Y, %H:%M} America/Chicago."
-    )
+    assert _snapshot(mock_db) == before
 
 
 def test_preview_holds_recovery_at_target_without_saved_serial(mock_db):
@@ -362,7 +336,8 @@ def test_preview_checks_freeze_at_future_window_start(mock_db):
     assert device["hold_reason"] == "Maintenance freeze: future freeze"
 
 
-def test_preview_reports_and_applies_cutoffs_per_family(mock_db):
+@pytest.mark.asyncio
+async def test_preview_reports_family_cutoffs_and_holds_queue_at_earliest(mock_db, monkeypatch):
     scheduler, settings, now = _fixed_preview(mock_db)
     settings["firmware_canary_hold_days"] = "0"
     db.set_setting("firmware_canary_hold_days", "0")
@@ -384,7 +359,11 @@ def test_preview_reports_and_applies_cutoffs_per_family(mock_db):
     preview = scheduler.get_preview(settings, now, "America/Chicago")
 
     by_ip = {item["ip"]: item for item in preview["devices"]}
-    assert by_ip["192.0.2.10"]["held"] is False
+    await _run_preview_scheduler(scheduler, now, monkeypatch)
+    scheduler.start_update_func.assert_not_awaited()
+    assert preview["hold_reason"] == scheduler._block_reason
+    assert preview["cutoff_utc"] == "2026-11-02T09:00:00+00:00"
+    assert by_ip["192.0.2.10"]["held"] is True
     assert by_ip["192.0.2.20"]["held"] is True
     assert by_ip["192.0.2.20"]["hold_reason"] == "Deferred: the firmware admission cutoff for this target has passed."
     assert preview["family_timing"]["tna-30x"] == {
@@ -397,22 +376,29 @@ def test_preview_reports_and_applies_cutoffs_per_family(mock_db):
     }
 
 
-def test_preview_includes_unsupported_model_as_held_when_target_selected(mock_db):
-    scheduler, settings, now = _fixed_preview(mock_db)
+def test_preview_excludes_unsupported_model_and_keeps_supported_device_eligible(mock_db):
+    scheduler, settings, now = _fixed_preview(
+        mock_db, now=datetime(2026, 11, 2, 9, 5, tzinfo=timezone.utc),
+    )
     db.upsert_access_point(
         "192.0.2.30", "operator", "secret", enabled=True,
         model="TNA-UNKNOWN", firmware_version="1.0.0",
     )
 
+    before = _snapshot(mock_db)
     preview = scheduler.get_preview(settings, now, "America/Chicago")
 
     device = next(item for item in preview["devices"] if item["ip"] == "192.0.2.30")
     assert device["held"] is True
+    assert device["needs_update"] is False
     assert "Unsupported model" in device["hold_reason"]
 
     supported = next(item for item in preview["devices"] if item["ip"] == "192.0.2.10")
-    assert supported["held"] is True
-    assert "unknown model" in supported["hold_reason"].lower()
+    assert supported["needs_update"] is True
+    assert supported["held"] is False
+    assert preview["hold_reason"] is None
+    assert scheduler.get_status()["excluded_devices"] == []
+    assert _snapshot(mock_db) == before
 
 
 def test_preview_keeps_unreadable_selected_target_and_holds_update_queue(mock_db):
@@ -536,7 +522,9 @@ def test_preview_holds_all_update_rows_when_duplicate_address_breaks_queue(mock_
 
 
 def test_preview_ignores_missing_hash_for_already_held_family(mock_db, monkeypatch):
-    scheduler, settings, now = _fixed_preview(mock_db)
+    scheduler, settings, now = _fixed_preview(
+        mock_db, now=datetime(2026, 11, 2, 9, 10, tzinfo=timezone.utc),
+    )
     second_firmware = "tna-303l-2.0.0-r200.bin"
     settings["selected_firmware_303l"] = second_firmware
     settings["firmware_canary_hold_days"] = "0"

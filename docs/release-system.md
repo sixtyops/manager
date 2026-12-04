@@ -1,16 +1,16 @@
 # Release System
 
-**Bottom line:** code reaches customers via three staged hops — PR → main → dev tag → stable tag — with automated validation at every hop and one human approval at the stable cut.
+**Bottom line:** code reaches customers via three staged hops — PR → main → dev tag → stable tag — with automated validation and one human approval at the stable cut.
 
 ```
        feature branch
             │  PR opened
             ▼
-  ┌──────────────────┐  ┌──────────────────┐  ┌───────────────────────┐
-  │ ci.yml           │  │ install-smoke.yml│  │ dev-hardware.yml      │
-  │ unit tests +     │  │ fresh install +  │  │ dev_blocking lane     │
-  │ docker build     │  │ upgrade idempot. │  │ vs real Tachyon hw    │
-  └──────────────────┘  └──────────────────┘  └───────────────────────┘
+  ┌──────────────────┐  ┌──────────────────┐
+  │ ci.yml           │  │ install-smoke.yml│
+  │ unit tests +     │  │ fresh install +  │
+  │ docker build     │  │ upgrade idempot. │
+  └──────────────────┘  └──────────────────┘
                             │ all green
                             ▼
                           main
@@ -40,6 +40,9 @@ configuration are not verified by this document. Fresh source installs use
 
 This document describes how releases are produced, published, and consumed by
 the app updater.
+
+Release benches will use the `dev-bench` workflow from
+[#944](https://github.com/sixtyops/manager/issues/944), which is being built.
 
 ## Repositories and Artifacts
 
@@ -176,7 +179,7 @@ git checkout vX.Y.Z-devN
 docker compose -f docker-compose.yml -f docker-compose.standalone.yml up -d --build sixtyops-mgmt
 ```
 
-**Caveat — shared resource:** the dev host is a singleton. Other PRs' `dev_blocking` CI runs hit the same host while a feature branch is deployed there, so their results reflect the deployed branch, not their own. Coordinate with anyone whose PR is mid-CI before deploying, and revert to the latest dev tag when finished.
+**Caveat — shared resource:** the dev host is a singleton. Coordinate with anyone using it before deploying a feature branch, and revert to the latest dev tag when finished.
 
 ## Release Procedure
 

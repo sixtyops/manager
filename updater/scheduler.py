@@ -3,6 +3,7 @@
 import asyncio
 import ipaddress
 import json
+import math
 import logging
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable, Optional
@@ -21,8 +22,27 @@ from .services import format_temperature
 
 logger = logging.getLogger(__name__)
 
+
+def _weather_datetime(value):
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("Weather timestamp must include a time of day")
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 # Do not start new scheduled jobs when the window has this many minutes or less remaining.
 SCHEDULE_END_BUFFER_MINUTES = 15
+QUEUE_CUTOFF_HOLD = "Firmware admission cutoff has passed"
+_WINDOW_SETTINGS = (
+    "schedule_days", "schedule_start_hour", "schedule_end_hour",
+    "timezone", "schedule_timezone", "firmware_window_ramp_minutes",
+)
 
 # A confirmed-working device only counts toward clearing its family's Firmware
 # Hold if it was seen this recently. One generous poll-day — a stale device that
@@ -470,19 +490,30 @@ class AutoUpdateScheduler:
         "blocked_firmware_hold",
     )
 
-    def __init__(self, broadcast_func: Callable, start_update_func: Callable, check_interval: int = 60):
+    def __init__(
+        self, broadcast_func: Callable, start_update_func: Callable, check_interval: int = 60,
+        *, utc_clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ):
         self.broadcast_func = broadcast_func
         self.start_update_func = start_update_func
         self.check_interval = check_interval
+        self._utc_clock = utc_clock
 
         self._running = False
         self._task: Optional[asyncio.Task] = None
         self._weather_task: Optional[asyncio.Task] = None
         self._state = "disabled"
         self._block_reason: Optional[str] = None
+        self._excluded_devices: list[dict] = []
         self._weather_info: Optional[dict] = None
-        self._weather_checked_today: Optional[str] = None
-        self._weather_ok: Optional[bool] = None
+        self._weather_attempt_state = "not_attempted"
+        self._weather_last_attempt = None
+        self._weather_last_success = None
+        self._weather_failure_reason = None
+        self._weather_next_retry = None
+        self._weather_location = None
+        self._weather_attempt_count = 0
+        self._weather_window_timezone = None
         self._last_run_result: Optional[str] = None
         self._last_run_time: Optional[str] = None
         self._deferral_window_key = None
@@ -520,7 +551,7 @@ class AutoUpdateScheduler:
         # the handle so stop() can cancel it — otherwise the fire-and-forget task
         # can outlive the scheduler (e.g. in tests, leaving "Task was destroyed but
         # it is pending" warnings at loop teardown).
-        self._weather_task = asyncio.create_task(self._fetch_weather_initial())
+        self._weather_task = asyncio.create_task(self._weather_loop())
 
     def _restore_deferral(self):
         saved = db.get_latest_scheduled_deferral()
@@ -608,26 +639,62 @@ class AutoUpdateScheduler:
         self._deferral_targets = {}
         self._all_deferred = False
 
-    async def _fetch_weather_initial(self):
-        """Fetch weather on startup so the UI shows temperature immediately."""
+    async def _weather_loop(self):
+        while self._running:
+            try:
+                await self._refresh_weather_if_due()
+            except Exception:
+                logger.exception("Scheduler weather refresh failed")
+            await asyncio.sleep(1)
+
+    async def _refresh_weather_if_due(self):
+        settings = db.get_all_settings()
+        if settings.get("weather_check_enabled") != "true":
+            return
+        location = settings.get("zip_code", "")
+        if location != self._weather_location:
+            self._weather_location = location
+            self._weather_info = None
+            self._weather_last_success = None
+            self._weather_attempt_count = 0
+            self._weather_failure_reason = None
+            self._weather_next_retry = None
+        now = self._utc_clock()
+        if self._weather_next_retry is not None and now < self._weather_next_retry:
+            return
+
+        self._weather_attempt_state = "fetching"
+        self._weather_last_attempt = now
         try:
-            settings = db.get_all_settings()
-            if settings.get("weather_check_enabled") != "true":
-                return
-            zip_code = settings.get("zip_code", "")
-            min_temp_c = _as_float(settings.get("min_temperature_c", "-10"), -10.0)
-            weather_ok, weather_data = await services.check_weather_ok(
-                zip_code if zip_code else None, min_temp_c
-            )
-            if weather_data:
-                weather_data["fetched_at"] = datetime.now().isoformat()
-            self._weather_info = weather_data
-            self._weather_ok = weather_ok
-            self._weather_checked_today = datetime.now().strftime("%Y-%m-%d")
-            if weather_data:
-                logger.info("Scheduler: initial weather fetch: %.1f°C", weather_data.get("temperature_c", 0))
-        except Exception as e:
-            logger.warning("Scheduler: initial weather fetch failed: %s", e)
+            async with asyncio.timeout(30):
+                _, data = await services.check_weather_ok(location or None)
+            received = self._utc_clock()
+            if not isinstance(data, dict) or not data.get("time"):
+                raise ValueError("Weather observation time is unavailable")
+            observed = _weather_datetime(data["time"])
+            lifetime = timedelta(minutes=15)
+            expiry = min(observed + lifetime, received + lifetime)
+            temperature = data.get("temperature_c")
+            if (observed > received or received >= expiry
+                    or not isinstance(temperature, (int, float)) or not math.isfinite(temperature)):
+                raise ValueError("Weather reading is stale or invalid")
+        except Exception as exc:
+            self._weather_attempt_state = "failed"
+            self._weather_attempt_count += 1
+            self._weather_failure_reason = str(exc) or "Weather request timed out"
+            delay = (1, 2, 5, 15)[min(self._weather_attempt_count - 1, 3)]
+            self._weather_next_retry = self._utc_clock() + timedelta(minutes=delay)
+        else:
+            self._weather_info = {
+                **data, "time": observed.isoformat(), "fetched_at": received.isoformat(),
+                "expires_at": expiry.isoformat(),
+            }
+            self._weather_last_success = received
+            self._weather_attempt_state = "succeeded"
+            self._weather_attempt_count = 0
+            self._weather_failure_reason = None
+            self._weather_next_retry = expiry
+        await self._broadcast_status()
 
     async def stop(self):
         """Stop the scheduler."""
@@ -644,7 +711,6 @@ class AutoUpdateScheduler:
 
     async def force_check(self):
         """Force immediate re-evaluation of scheduler state."""
-        self._weather_checked_today = None
         try:
             await self._check_and_run()
         except Exception as e:
@@ -663,15 +729,19 @@ class AutoUpdateScheduler:
     async def _check_and_run(self):
         """Serialize scheduler ticks so one window cannot admit duplicate jobs."""
         async with self._check_lock:
-            await self._check_and_run_locked()
+            while await self._check_and_run_locked() is True:
+                pass
 
     async def _check_and_run_locked(self):
-        """Main decision logic each tick."""
+        """Evaluate admission and request a restart if the window settings change."""
         settings = db.get_all_settings()
         schedule_enabled = settings.get("schedule_enabled")
         report_cleared = self._deferral_target_changed(settings)
         if report_cleared:
             self._clear_deferral()
+
+        if self._current_job_id is None:
+            self._excluded_devices = []
 
         if schedule_enabled != "true":
             if self._state != "disabled" or report_cleared:
@@ -700,7 +770,7 @@ class AutoUpdateScheduler:
                 tz = ZoneInfo(tz_str)
             except Exception:
                 tz = ZoneInfo("America/Chicago")
-            now = datetime.now(tz)
+            now = self._utc_clock().astimezone(tz)
             # Only hard-block if the error is clock drift (not just unreachable)
             if "drift" in str(time_result).lower():
                 self._state = "blocked_time"
@@ -715,6 +785,7 @@ class AutoUpdateScheduler:
                 db.log_schedule_event("time_fallback", "Using system clock — external time source unavailable")
         else:
             now = time_result
+        clock_at_validation = self._utc_clock()
         logger.info(f"Time validation: {'passed' if time_ok else 'degraded (system clock)'}")
 
         schedule_days = [d.strip() for d in settings.get("schedule_days", "").split(",") if d.strip()]
@@ -751,8 +822,6 @@ class AutoUpdateScheduler:
                 )
                 self._state = "idle"
                 self._block_reason = None
-                self._weather_checked_today = None
-                self._weather_ok = None
                 await self._broadcast_status()
             return
 
@@ -765,31 +834,9 @@ class AutoUpdateScheduler:
             await self._broadcast_status()
             return
 
-        if settings.get("weather_check_enabled") == "true":
-            today_key = now.strftime("%Y-%m-%d")
-            if self._weather_checked_today != today_key:
-                zip_code = settings.get("zip_code", "")
-                min_temp_c = _as_float(settings.get("min_temperature_c", "-10"), -10.0)
-                weather_ok, weather_data = await services.check_weather_ok(
-                    zip_code if zip_code else None, min_temp_c
-                )
-                if weather_data:
-                    weather_data["fetched_at"] = datetime.now().isoformat()
-                self._weather_info = weather_data
-                self._weather_ok = weather_ok
-                self._weather_checked_today = today_key
-            else:
-                weather_ok = self._weather_ok
-
-            if not weather_ok:
-                self._state = "blocked_weather"
-                temp_unit = await services.resolve_temperature_unit(settings.get("temperature_unit", "auto"))
-                self._weather_temperature_unit = temp_unit
-                self._block_reason = self._weather_admission_reason(settings, now, temp_unit)
-                db.log_schedule_event("blocked_weather", self._block_reason)
-                logger.warning(f"Scheduler blocked by weather: {self._block_reason}")
-                await self._broadcast_status()
-                return
+        self._weather_window_timezone = now.tzinfo
+        if await self._hold_for_current_weather():
+            return
 
         fw_30x = settings.get("selected_firmware_30x", "")
         if self._firmware_admission_reason(settings):
@@ -803,13 +850,16 @@ class AutoUpdateScheduler:
         return await self._run_derived_queue(
             settings, now, schedule_days, start_hour, end_hour, tz_str,
             fw_30x, fw_303l, fw_tns100, allow_downgrade,
+            clock_at_validation=clock_at_validation, weather_hold=self._hold_for_current_weather,
         )
 
     async def _run_derived_queue(
         self, settings, now, schedule_days, start_hour, end_hour,
         timezone_name, fw_30x, fw_303l, fw_tns100, allow_downgrade,
+        *, clock_at_validation=None, weather_hold=None,
     ):
         """Admit the selected firmware queue under its persisted family cutoffs."""
+        clock_at_start = clock_at_validation or self._utc_clock()
         window_key = rollout_gate.firmware_window_key({
             "schedule_days": ",".join(schedule_days),
             "schedule_start_hour": start_hour,
@@ -838,8 +888,10 @@ class AutoUpdateScheduler:
             await self._broadcast_status()
             return
 
+        self._excluded_devices = []
         queue, state, reason = self._queue_admission_decision(
             settings, allow_downgrade, recovery_ip, window_key,
+            excluded_devices=self._excluded_devices,
         )
         if state:
             self._state, self._block_reason = state, reason
@@ -869,6 +921,21 @@ class AutoUpdateScheduler:
             end_hour=end_hour,
             tz=timezone_name,
         )
+        entries = [
+            ({"ip": item["ip"], "role": item["device_type"], "parent_ap": item["parent_ip"]}
+             | ({"verify_recovery_if_current": True}
+                if item.get("verify_recovery_if_current") else {}))
+            for item in queue
+        ]
+        self._state = "running"
+        self._block_reason = None
+        await self._broadcast_status()
+        if not self._scheduled_admission_allowed():
+            await self._broadcast_status()
+            return
+        current_settings = db.get_all_settings()
+        if any(current_settings.get(key) != settings.get(key) for key in _WINDOW_SETTINGS):
+            return True
         timing_admissions = []
         try:
             ramp_minutes = json.loads(settings.get("firmware_window_ramp_minutes", "[30, 120]"))
@@ -885,17 +952,16 @@ class AutoUpdateScheduler:
             await self._broadcast_status()
             return
 
-        entries = [
-            ({"ip": item["ip"], "role": item["device_type"], "parent_ap": item["parent_ip"]}
-             | ({"verify_recovery_if_current": True}
-                if item.get("verify_recovery_if_current") else {}))
-            for item in queue
-        ]
-        self._state = "running"
-        self._block_reason = None
-        await self._broadcast_status()
-        if not self._scheduled_admission_allowed():
+        latest_clock = self._utc_clock()
+        admission_time = now.astimezone(timezone.utc) + max(
+            timedelta(0), latest_clock - clock_at_start,
+        )
+        if admission_time >= min(timing[2] for timing in timing_admissions):
+            self._state = "waiting"
+            self._block_reason = QUEUE_CUTOFF_HOLD
             await self._broadcast_status()
+            return
+        if weather_hold is not None and await weather_hold():
             return
         db.log_schedule_event(
             "job_starting", f"Derived queue: {len(entries)} device(s), concurrency=1",
@@ -945,6 +1011,12 @@ class AutoUpdateScheduler:
             "filenames": filenames,
         }
         db.log_schedule_event("job_started", f"Job {job_id} for derived firmware queue", job_id=job_id)
+        if self._excluded_devices:
+            db.log_schedule_event(
+                "firmware_devices_skipped",
+                f"Skipped devices with unsupported models ({len(self._excluded_devices)})",
+                job_id=job_id,
+            )
         if report_cleared:
             await self._broadcast_status()
         return
@@ -952,22 +1024,53 @@ class AutoUpdateScheduler:
     def _firmware_admission_reason(self, settings):
         return None if settings.get("selected_firmware_30x") else "No firmware selected"
 
-    def _weather_admission_reason(self, settings, now, temperature_unit="c"):
+    def _weather_reading_state(self, settings, now):
+        if self._weather_info is None or self._weather_location != settings.get("zip_code", ""):
+            return "not_checked"
+        try:
+            observed = _weather_datetime(self._weather_info["time"])
+            received = _weather_datetime(self._weather_info["fetched_at"])
+            expiry = _weather_datetime(self._weather_info["expires_at"])
+        except (KeyError, TypeError, ValueError):
+            return "stale"
+        return "fresh" if observed <= received <= now < expiry else "stale"
+
+    def _weather_admission_reason(self, settings, now):
         if settings.get("weather_check_enabled") != "true":
             return None
-        if self._weather_checked_today != now.strftime("%Y-%m-%d") or self._weather_ok is None:
+        if self._weather_reading_state(settings, now) != "fresh":
             return "Weather admission is unverified for this window"
-        if self._weather_ok:
-            return None
-        temp_c = self._weather_info.get("temperature_c") if self._weather_info else None
+        temperature = self._weather_info["temperature_c"]
         minimum = _as_float(settings.get("min_temperature_c", "-10"), -10.0)
-        temperature = format_temperature(temp_c, temperature_unit) if temp_c is not None else "?"
-        return f"Temperature {temperature} is below minimum {format_temperature(minimum, temperature_unit)}"
+        if temperature >= minimum:
+            return None
+        temperature_unit = settings.get("temperature_unit", "auto")
+        if temperature_unit == "auto":
+            temperature_unit = "f"
+        actual = format_temperature(temperature, temperature_unit)
+        required = format_temperature(minimum, temperature_unit)
+        return f"Temperature {actual} is below minimum {required}"
+
+    async def _hold_for_current_weather(self):
+        reason = self._weather_admission_reason(
+            db.get_all_settings(), self._utc_clock(),
+        )
+        if reason is None:
+            return False
+        if self._state != "blocked_weather" or self._block_reason != reason:
+            db.log_schedule_event("blocked_weather", reason)
+            logger.warning("Scheduler blocked by weather: %s", reason)
+        self._state, self._block_reason = "blocked_weather", reason
+        await self._broadcast_status()
+        return True
 
     def _queue_admission_decision(
         self, settings, allow_downgrade, recovery_ip, window_key, evaluation_time=None,
+        excluded_devices=None,
     ):
         """Return the eligible queue and its admission hold without writes."""
+        if excluded_devices is None:
+            excluded_devices = []
         held_families: set[str] = set()
         family_holds: dict = {}
         try:
@@ -976,6 +1079,7 @@ class AutoUpdateScheduler:
                 recovery_queue = self._derive_pending_queue(
                     settings, None, allow_downgrade, held_families=set(),
                     recovery_ip=recovery_ip, evaluation_time=evaluation_time,
+                    excluded_devices=excluded_devices,
                 )
                 recovery_entry = next(
                     (entry for entry in recovery_queue if entry["ip"] == recovery_ip), None,
@@ -995,9 +1099,12 @@ class AutoUpdateScheduler:
             else:
                 queue = self._derive_pending_queue(
                     settings, None, allow_downgrade, held_families=held_families, evaluation_time=evaluation_time,
+                    excluded_devices=excluded_devices,
                 )
         except Exception as exc:
             logger.warning("Derived firmware queue failed closed: %s", exc)
+            if recovery_ip:
+                return [], "blocked_safety", "Could not verify the previously failed device"
             if held_families:
                 state = "blocked_firmware_hold"
                 reason = self._firmware_hold_block_reason(held_families, family_holds)
@@ -1018,6 +1125,9 @@ class AutoUpdateScheduler:
             if held_queue:
                 state = "blocked_firmware_hold"
                 reason = self._firmware_hold_block_reason(held_families, family_holds)
+            elif excluded_devices:
+                state = "waiting"
+                reason = "No devices are eligible for scheduled updates. Devices with unsupported models are excluded."
             else:
                 state = "blocked_all_current"
                 reason = "All devices up to date"
@@ -1120,8 +1230,8 @@ class AutoUpdateScheduler:
         confirmed_ips_cache: dict[str, set] = {}
         result: dict[str, str] = {}
         for dev in devices:
-            fam = _firmware_type_for_model(dev.get("model"))
-            if fam in result:
+            fam = _known_firmware_family(dev.get("model"))
+            if not fam or fam in result:
                 continue
             target_v = targets.get(fam, "")
             if not target_v or target_v == "__unknown__":
@@ -1280,6 +1390,7 @@ class AutoUpdateScheduler:
         recovery_ip: Optional[str] = None,
         include_all: bool = False,
         evaluation_time: Optional[datetime] = None,
+        excluded_devices: Optional[list[dict]] = None,
     ) -> list[dict]:
         """Build the ordered queue from enabled Manager inventory.
 
@@ -1300,7 +1411,7 @@ class AutoUpdateScheduler:
         switches = db.get_all_switches_dict(enabled_only=True)
         cpes_by_ap = db.get_all_cpes_grouped()
         entries: list[dict] = []
-        address_owners: dict[tuple[int, int], dict] = {}
+        address_claims: dict[tuple[int, int], list[dict]] = {}
 
         def add_device(
             device: dict, role: str, parent_ip: Optional[str] = None,
@@ -1311,44 +1422,18 @@ class AutoUpdateScheduler:
                 entries.append(isolated)
                 return
             ip = device.get("ip")
-            family = _known_firmware_family(device.get("model"))
-            if not family:
-                if include_all and ip:
-                    entries.append({
-                        "ip": ip, "device_type": role, "parent_ip": parent_ip,
-                        "model": device.get("model"), "family": None,
-                        "current_version": device.get("firmware_version"),
-                        "target_version": None, "needs_update": False,
-                        "held": True,
-                        "hold_reason": f"Unsupported model for scheduled firmware updates: {device.get('model') or 'unknown'}",
-                    })
-                    return
-                if not any(target_versions.values()):
-                    return
-                raise ValueError(f"Pending queue held: unknown model for {role} {ip or 'without address'}")
+            model = device.get("model")
+            family = _known_firmware_family(model)
+            if not family and excluded_devices is not None:
+                excluded_devices.append({"ip": ip, "device_type": role, "model": model})
             target = target_versions.get(family, "")
-            if not target:
-                if include_all:
-                    entries.append({
-                        "ip": ip, "device_type": role, "parent_ip": parent_ip,
-                        "model": device.get("model"), "family": family,
-                        "current_version": device.get("firmware_version"),
-                        "target_version": None, "needs_update": False,
-                        "held": True, "hold_reason": "No target firmware is selected for this model",
-                    })
-                return
-            if target == "__unknown__":
-                if include_all:
-                    entries.append({
-                        "ip": ip, "device_type": role, "parent_ip": parent_ip,
-                        "model": device.get("model"), "family": family,
-                        "current_version": device.get("firmware_version"),
-                        "target_version": None, "needs_update": False,
-                        "held": True, "hold_reason": "Target firmware version is unreadable",
-                        "queue_blocking": True,
-                    })
-                    return
-                raise ValueError(f"Pending queue held: target version is unreadable for {family}")
+            version = device.get("firmware_version")
+            entry = {
+                "ip": ip, "device_type": role, "parent_ip": parent_ip,
+                "model": model, "family": family, "current_version": version,
+                "target_version": target if target and target != "__unknown__" else None,
+                "needs_update": False, "held": True,
+            }
             address_reason = None
             if not ip:
                 address_reason = f"Pending queue held: {role} has no management address"
@@ -1357,51 +1442,55 @@ class AutoUpdateScheduler:
             except (ValueError, AttributeError):
                 address_key = None
                 address_reason = f"Pending queue held: invalid management address for {role} {ip}"
-            is_duplicate = address_key is not None and address_key in address_owners
-            duplicate_owner = address_owners.get(address_key) if is_duplicate else None
-            if is_duplicate:
+            claims = address_claims.setdefault(address_key, []) if address_key is not None else []
+            duplicate = any(
+                (not family and not claim["family"])
+                or target or target_versions.get(claim["family"])
+                or bool(family) != bool(claim["family"])
+                for claim in claims
+            )
+            if duplicate:
                 address_reason = f"Pending queue held: duplicate management address {ip}"
-                if include_all:
-                    if isinstance(duplicate_owner, dict):
-                        duplicate_owner["held"] = True
-                        duplicate_owner["hold_reason"] = address_reason
-                        duplicate_owner["queue_blocking"] = True
-            elif address_key is not None:
-                # Keep the row so preview can explain an admission failure.
-                address_owners[address_key] = None
+                if not include_all:
+                    raise ValueError(address_reason)
+                for claim in claims:
+                    claim.update(held=True, hold_reason=address_reason, queue_blocking=True)
+            claims.append(entry)
 
+            if not family:
+                if include_all:
+                    entry.update(
+                        excluded=True,
+                        hold_reason=address_reason if duplicate else
+                        f"Unsupported model for scheduled firmware updates: {model or 'unknown'}",
+                    )
+                    if duplicate:
+                        entry["queue_blocking"] = True
+                    entries.append(entry)
+                return
+            if not target and not duplicate:
+                if include_all:
+                    entry["hold_reason"] = "No target firmware is selected for this model"
+                    entries.append(entry)
+                return
             if address_reason:
                 if not include_all:
                     raise ValueError(address_reason)
-                entry = {
-                    "ip": ip, "device_type": role, "parent_ip": parent_ip,
-                    "model": device.get("model"), "family": family,
-                    "current_version": device.get("firmware_version"),
-                    "target_version": target, "needs_update": True,
-                    "held": True, "hold_reason": address_reason,
-                    "queue_blocking": True,
-                }
+                entry.update(needs_update=bool(target), hold_reason=address_reason, queue_blocking=True)
                 entries.append(entry)
-                if address_key is not None and not is_duplicate:
-                    address_owners[address_key] = entry
                 return
-
-            version = device.get("firmware_version")
+            if target == "__unknown__":
+                if not include_all:
+                    raise ValueError(f"Pending queue held: target version is unreadable for {family}")
+                entry.update(hold_reason="Target firmware version is unreadable", queue_blocking=True)
+                entries.append(entry)
+                return
             if not version:
-                if include_all:
-                    entry = {
-                        "ip": ip, "device_type": role, "parent_ip": parent_ip,
-                        "model": device.get("model"), "family": family,
-                        "current_version": version,
-                        "target_version": target, "needs_update": False,
-                        "held": True, "hold_reason": "Reported firmware version is unreadable",
-                        "queue_blocking": True,
-                    }
-                    entries.append(entry)
-                    if address_key is not None and not is_duplicate:
-                        address_owners[address_key] = entry
-                    return
-                raise ValueError(f"Pending queue held: reported version is unreadable for {role} {ip}")
+                if not include_all:
+                    raise ValueError(f"Pending queue held: reported version is unreadable for {role} {ip}")
+                entry.update(hold_reason="Reported firmware version is unreadable", queue_blocking=True)
+                entries.append(entry)
+                return
             if family in held_families and not include_all:
                 return
             needs_update = _device_needs_update(version, target, allow_downgrade)
@@ -1419,21 +1508,13 @@ class AutoUpdateScheduler:
                 hold_reason = self._firmware_hold_block_reason({family}, {
                     family: (family_holds.get(family) or {})
                 })
-            entries.append({
-                "ip": ip,
-                "device_type": role,
-                "parent_ip": parent_ip,
-                "model": device.get("model"),
-                "family": family,
-                "current_version": version,
-                "target_version": target,
-                "verify_recovery_if_current": ip == recovery_ip and not eligible_update,
-                "needs_update": needs_update,
-                "held": held,
-                "hold_reason": hold_reason,
-            })
-            if address_key is not None and not is_duplicate:
-                address_owners[address_key] = entries[-1]
+            entry.update(
+                verify_recovery_if_current=ip == recovery_ip and not eligible_update,
+                needs_update=needs_update,
+                held=held,
+                hold_reason=hold_reason,
+            )
+            entries.append(entry)
 
         for parent_ip in sorted(ap_scope):
             ap = aps.get(parent_ip)
@@ -1787,16 +1868,44 @@ class AutoUpdateScheduler:
             )
             next_window_iso = next_windows[0].isoformat() if next_windows else None
 
+        now = self._utc_clock()
+        reading_state = self._weather_reading_state(settings, now)
+        matching_location = self._weather_location == settings.get("zip_code", "")
+        weather = self._weather_info if matching_location else None
+        attempt_state = self._weather_attempt_state if matching_location else "not_attempted"
+        failure_reason = self._weather_failure_reason if matching_location else None
         weather_status = None
-        if (settings.get("weather_check_enabled") == "true"
-                and (self._weather_info or {}).get("temperature_c") is None):
+        if settings.get("weather_check_enabled") == "true" and failure_reason:
             weather_status = "Weather or location data unavailable. Weather Guard did not run."
+
+        weather_reason = None
+        if self._state == "blocked_weather" and settings.get("schedule_enabled") == "true":
+            local_now = now.astimezone(self._weather_window_timezone or timezone.utc)
+            days = [day.strip() for day in schedule_days.split(",")]
+            in_window = services.is_in_schedule_window(
+                local_now.hour, local_now.strftime("%a").lower(), days, start_hour, end_hour,
+            )
+            minutes_left = services.minutes_until_window_end(local_now, start_hour, end_hour)
+            if in_window and minutes_left > SCHEDULE_END_BUFFER_MINUTES:
+                weather_reason = self._weather_admission_reason(settings, now)
 
         return {
             "state": self._state,
-            "block_reason": self._block_reason,
-            "weather": self._weather_info,
+            "block_reason": weather_reason if self._state == "blocked_weather" else self._block_reason,
+            "excluded_devices": [device.copy() for device in self._excluded_devices],
+            "weather": weather,
             "weather_status": weather_status,
+            "weather_reading_state": reading_state,
+            "weather_attempt_state": attempt_state,
+            "weather_admission_reason": weather_reason,
+            "weather_observation_time": (weather or {}).get("time"),
+            "weather_last_success": self._weather_last_success.isoformat()
+            if matching_location and self._weather_last_success else None,
+            "weather_last_attempt": self._weather_last_attempt.isoformat()
+            if matching_location and self._weather_last_attempt else None,
+            "weather_failure_reason": failure_reason,
+            "weather_next_retry": self._weather_next_retry.isoformat()
+            if matching_location and self._weather_next_retry else None,
             "last_run_result": self._last_run_result,
             "last_run_time": self._last_run_time,
             "current_job_id": self._current_job_id,
@@ -1873,7 +1982,6 @@ class AutoUpdateScheduler:
         if not global_hold_reason:
             global_hold_reason = self._weather_admission_reason(
                 settings, projected_admission_time,
-                getattr(self, "_weather_temperature_unit", settings.get("temperature_unit", "c")),
             )
         if not global_hold_reason:
             global_hold_reason = self._firmware_admission_reason(settings)
@@ -1881,6 +1989,7 @@ class AutoUpdateScheduler:
         devices = []
         timing_by_family = {}
         next_start = None
+        queue_timing = None
         try:
             held_families, _family_holds = self._held_families(settings, None, projected_admission_time)
             candidates = self._derive_pending_queue(
@@ -1963,20 +2072,22 @@ class AutoUpdateScheduler:
                         family, artifacts.get(family), schedule, timing_now,
                         window_key, ramp_minutes,
                     )
+                queue_timings = (
+                    timing_by_family[entry["family"]] for entry in admitted_queue
+                    if (entry["ip"], entry["device_type"]) not in deferred_keys
+                    and entry["family"] in timing_by_family
+                )
+                queue_timing = min(queue_timings, key=lambda timing: timing[2], default=None)
                 active_window = window[1] <= now.astimezone(window[1].tzinfo) < window[2]
-                if active_window:
-                    local_now = now.astimezone(timezone.utc)
-                    family_by_device = {(item["ip"], item["device_type"]): item.get("family") for item in candidates}
+                if active_window and not global_hold_reason and queue_timing and now >= queue_timing[2]:
+                    global_hold_reason = QUEUE_CUTOFF_HOLD
                     for device in devices:
-                        if not device["needs_update"] or device["held"]:
-                            continue
-                        family = family_by_device.get((device["ip"], device["role"]))
-                        family_timing = timing_by_family.get(family)
-                        if family_timing and local_now >= family_timing[2]:
+                        key = device["ip"], device["role"]
+                        if key in admitted_keys and not device["held"]:
                             device["held"] = True
                             device["hold_reason"] = rollout_gate.FIRMWARE_CUTOFF_MESSAGE
                             device["deferral_reason"] = rollout_gate.FIRMWARE_CUTOFF_REASON
-                    if next_start is None and any(device.get("deferral_reason") for device in devices):
+                    if next_start is None:
                         next_start = next_window_start_after(
                             window_key, settings.get("schedule_days", ""),
                             start_hour, end_hour, timezone_name,
@@ -1991,7 +2102,7 @@ class AutoUpdateScheduler:
                     item["held"] = True
                     item["hold_reason"] = timing_error
 
-        selected_timing = next(iter(timing_by_family.values()), None)
+        selected_timing = queue_timing or next(iter(timing_by_family.values()), None)
         cutoff = selected_timing[2] if selected_timing else None
         ramp_limit = None
         ramp_ordinal = None
