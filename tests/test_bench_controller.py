@@ -57,6 +57,21 @@ if tool == "gh":
         print(json.dumps(service["attestations"]))
     sys.exit(0)
 if tool == "timeout":
+    name, count, _ = args[-3:]
+    state = json.loads(saved.read_text())
+    assert state["memory_probes"] == {name: None}
+    assert name == f"bench-{state['run_id']}-memory-{count}"
+    if service.get("hook_status") == 42:
+        sys.exit(42)
+    probe = {
+        "Id": service["probe_id"], "Name": "/" + name, "Image": service["candidate_image"],
+        "State": {"Running": False}, "Config": {"Labels": {"com.sixtyops.bench.run": state["run_id"]}},
+    }
+    if service.get("probe_deferred"):
+        service["deferred_probe"] = probe
+    else:
+        service["containers"][probe["Id"]] = probe
+    db.write_text(json.dumps(service))
     sys.exit(service.get("hook_status", 0))
 
 containers = service["containers"]
@@ -65,10 +80,23 @@ status = 0
 if key == "info":
     print(json.dumps(service["security"]))
 elif key == "image/inspect":
-    print(service["candidate_image"])
+    if ".Config.Volumes" in args[-2]:
+        print(json.dumps(service.get("declared_volumes")))
+    else:
+        print(service["candidate_image"])
 elif key == "container/ls":
-    name = args[-1].removeprefix("name=^").removesuffix("$")
-    print("\n".join(cid for cid, data in containers.items() if data["Name"] == name))
+    if args[-1].startswith("id="):
+        cid = args[-1].removeprefix("id=")
+        if cid in containers:
+            print(cid)
+    else:
+        name = args[-1].removeprefix("name=^").removesuffix("$")
+        print("\n".join(cid for cid, data in containers.items() if data["Name"] == name))
+        deferred = service.get("deferred_probe")
+        if deferred and deferred["Name"] == name:
+            service["probe_deferred"] -= 1
+            if service["probe_deferred"] == 0:
+                containers[deferred["Id"]] = service.pop("deferred_probe")
 elif key == "container/inspect":
     matches = [data for cid, data in containers.items() if args[2] in (cid, data["Name"][1:])]
     if not matches or service.get("fail_inspect") == args[2]:
@@ -93,7 +121,11 @@ elif key == "start":
     status = service.get("start_status", 0)
     containers[args[1]]["State"]["Running"] = not status
 elif key == "rm":
-    del containers[args[-1]]
+    if service.get("keep_container") == args[-1]:
+        status = 1
+    else:
+        del containers[args[-1]]
+        print(args[-1])
 elif key == "exec":
     assert containers[args[1]]["State"]["Running"]
 elif key == "volume/create":
@@ -154,7 +186,7 @@ def host(tmp_path, monkeypatch):
     db = tmp_path / "docker.json"
     db.write_text(json.dumps({
         "containers": {ORIGINAL: BASELINE}, "volumes": {}, "candidate_id": CANDIDATE,
-        "candidate_image": CANDIDATE_IMAGE, "security": ["name=seccomp,profile=builtin", "name=userns"],
+        "candidate_image": CANDIDATE_IMAGE, "probe_id": STALE, "security": ["name=seccomp,profile=builtin", "name=userns"],
         "attestations": [verified_source()],
     }))
     log = tmp_path / "commands.log"
@@ -307,7 +339,7 @@ def test_candidate_from_tagged_image_restores_original(host, monkeypatch):
 
     monkeypatch.setattr(controller, "record_state", capture_durable_state)
     controller.run_candidate(REQUEST)
-    assert [state["stop_pending"] for state in states] == [True, False]
+    assert [state["stop_pending"] for state in states] == [True] + [False] * 7
     controller.restore()
     assert (states[0]["container_id"], states[0]["image_id"]) == (ORIGINAL, IMAGE_ID)
     assert states[0]["image"] == BASELINE["Config"]["Image"]
@@ -327,11 +359,11 @@ def test_candidate_from_tagged_image_restores_original(host, monkeypatch):
     args = next(call for call in commands(host) if call[0] == "run")
     for option, value in (
         ("--user", "1500:1500"), ("--entrypoint", "python"), ("--cgroupns", "private"),
-        ("--cap-drop", "ALL"), ("--log-driver", "local"), ("--network", "none"),
+        ("--cap-drop", "ALL"), ("--log-driver", "none"), ("--network", "none"),
         ("--security-opt", "no-new-privileges"), ("--pull", "never"),
     ):
         assert args[args.index(option) + 1] == value
-    assert "--read-only" in args and "max-size=10m" in args and "max-file=2" in args
+    assert "--read-only" in args
     assert args[-3:] == [image, "-m", "updater.app"]
     assert all("volume-nocopy" in args[i + 1] for i, item in enumerate(args) if item == "--mount")
     volume_creates = [call for call in commands(host) if call[:2] == ["volume", "create"]]
@@ -342,16 +374,20 @@ def test_candidate_from_tagged_image_restores_original(host, monkeypatch):
     assert execs[0][1] == CANDIDATE and "TemporaryFile" in execs[0][-1] and "uid_map" in execs[0][-1]
     assert [call[1] for call in execs[1:]] == [CANDIDATE, ORIGINAL]
     hook = commands(host, "timeout")
-    assert len(hook) == 1 and hook[0][-1] == str(controller.HOOK)
-    assert len(hook[0]) == 4
-    assert 0 < int(hook[0][-2]) < controller.RUN_LIMIT
+    assert len(hook) == 2
+    for call, count in zip(hook, (100, 200)):
+        run_id = states[0]["run_id"]
+        name = f"bench-{run_id}-memory-{count}"
+        assert call[3:-1] == [str(controller.HOOK), REQUEST["digest"], run_id, name, str(count)]
+        assert 0 < int(call[2]) < controller.PROBE_LIMIT
+    assert commands(host).count(["rm", "-f", STALE]) == 2
     docker = json.loads(host.db.read_text())
     assert docker["containers"] == {ORIGINAL: BASELINE}
     assert docker["volumes"] == {}
     assert not host.state.exists()
 
 
-@pytest.mark.parametrize("failure", ["verify", "sha", "tag", "digest", "namespace", "collision"])
+@pytest.mark.parametrize("failure", ["verify", "sha", "tag", "digest", "namespace", "collision", "declared_volumes"])
 def test_predeployment_checks_refuse_before_stop(host, failure):
     changes = {
         "verify": {"gh_fail": True},
@@ -359,13 +395,14 @@ def test_predeployment_checks_refuse_before_stop(host, failure):
         "tag": {"attestations": [verified_source(predicate={"tag": "v9.9.9-dev9", "sha": REQUEST["sha"]})]},
         "digest": {"attestations": [verified_source(subject=[{"name": controller.IMAGE, "digest": {"sha256": "0" * 64}}])]},
         "namespace": {"security": ["name=seccomp,profile=builtin"]},
+        "declared_volumes": {"declared_volumes": {"/extra": {}}},
         "collision": {"containers": {ORIGINAL: BASELINE, STALE: {**BASELINE, "Name": "/sixtyops-dev-rollback"}}},
     }
     setup_docker(host, **changes[failure])
     with pytest.raises(controller.BenchError):
         controller.run_candidate(REQUEST)
     calls = commands(host)
-    if failure != "collision":
+    if failure not in ("collision", "declared_volumes"):
         assert not any(call[0] == "pull" for call in calls)
     assert not any(call[0] in ("stop", "rename", "run") for call in calls)
     assert not host.state.exists()
@@ -495,9 +532,10 @@ while True:
             hook.kill()
             hook.wait(timeout=5)
 
-    controller.restore()
+    with pytest.raises(controller.BenchError, match="memory probe creation is still unconfirmed"):
+        controller.restore()
     assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
-    assert not host.state.exists()
+    assert list(json.loads(host.state.read_text())["memory_probes"].values()) == [None]
 
 
 def test_container_exec_discards_both_output_streams(host, monkeypatch):
@@ -654,7 +692,249 @@ def test_install_checks_hook_and_runner_before_enabling_pickup():
     assert "Options=size=1M,nr_inodes=64,mode=1700,nodev,nosuid,noexec" in mount
     install = (BENCH / "INSTALL.md").read_text()
     pickup = install.index("systemctl enable --now sixtyops-bench.path")
-    for check in ("/root/sixtyops-bench-hook /usr/local/libexec/sixtyops-bench-hook",
+    for check in ("/root/sixtyops-manager/scripts/bench/controller_hook.py /usr/local/libexec/sixtyops-bench-hook",
+                  "/root/sixtyops-manager/scripts/bench/memory_probe.py",
+                  "/root/sixtyops-manager/scripts/bench/memory_probe_contract.py",
                   "sudo -l -U gh-runner-bench", "runuser -u gh-runner-bench",
                   "/usr/local/sbin/sixtyops-bench-controller --preflight"):
         assert install.index(check) < pickup
+
+
+
+@pytest.mark.parametrize("legacy_state", [False, True])
+def test_recovery_force_removes_owned_memory_probe_and_retries_failure(host, legacy_state):
+    setup_docker(host, hook_status=1, keep_container=STALE)
+    with pytest.raises(controller.BenchError, match="trusted bench hook failed") as error:
+        controller.run_candidate(REQUEST)
+    assert isinstance(error.value.__cause__, subprocess.CalledProcessError)
+    assert error.value.__cause__.returncode == 1
+    assert commands(host).count(["rm", "-f", STALE]) == 1
+    assert list(json.loads(host.state.read_text())["memory_probes"].values()) == [STALE]
+    probe = json.loads(host.db.read_text())["containers"][STALE]
+    if legacy_state:
+        state = json.loads(host.state.read_text())
+        state["memory_probes"] = list(state["memory_probes"])
+        controller.record_state(state)
+    with pytest.raises(controller.BenchError, match="Docker rm failed"):
+        controller.restore()
+    assert host.state.exists()
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE, STALE: probe}
+
+    setup_docker(host, keep_container=None)
+    controller.restore()
+    assert ["rm", "-f", STALE] in commands(host)
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()
+
+
+@pytest.mark.parametrize("status", [1, 124])
+def test_recovery_retains_pending_create_until_late_registration(host, capsys, status):
+    setup_docker(host, hook_status=status, probe_deferred=3)
+    with pytest.raises(controller.BenchError, match="trusted bench hook failed"):
+        controller.run_candidate(REQUEST)
+    pending = json.loads(host.state.read_text())["memory_probes"]
+    assert len(pending) == 1 and list(pending.values()) == [None]
+
+    for _ in range(2):
+        with pytest.raises(controller.BenchError, match="memory probe creation is still unconfirmed"):
+            controller.restore()
+        assert json.loads(host.state.read_text())["memory_probes"] == pending
+    assert json.loads(host.db.read_text())["containers"][ORIGINAL] == BASELINE
+    assert ["rm", "-f", STALE] not in commands(host)
+    host.request.write_text(json.dumps(REQUEST))
+    controller.process_request(host.request)
+    assert "recovery is incomplete" in capsys.readouterr().err
+    assert len(commands(host, "timeout")) == 1
+
+    controller.restore()
+    assert ["rm", "-f", STALE] in commands(host)
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()
+
+
+def test_recovery_restores_and_checks_health_before_slow_probe_cleanup(host, monkeypatch):
+    setup_docker(host, hook_status=124, keep_container=STALE)
+    with pytest.raises(controller.BenchError, match="trusted bench hook failed"):
+        controller.run_candidate(REQUEST)
+    run = subprocess.run
+    now = 100
+    monkeypatch.setattr(controller.time, "monotonic", lambda: now)
+
+    def slow_lookup(args, **kwargs):
+        nonlocal now
+        if args[:3] == [controller.DOCKER, "container", "ls"] and "-memory-" in args[-1]:
+            now += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(controller, "RECOVERY_PROBE_LIMIT", 10)
+    with monkeypatch.context() as patch:
+        patch.setattr(controller.subprocess, "run", slow_lookup)
+        with pytest.raises(controller.BenchError, match="Docker container ls failed"):
+            controller.restore()
+    assert now == 110
+    assert ["start", ORIGINAL] in commands(host)
+    assert any(call[:2] == ["exec", ORIGINAL] and "/healthz" in call[-1] for call in commands(host))
+    assert json.loads(host.db.read_text())["containers"][ORIGINAL] == BASELINE
+    assert list(json.loads(host.state.read_text())["memory_probes"].values()) == [STALE]
+    setup_docker(host, keep_container=None)
+    controller.restore()
+    assert not host.state.exists()
+
+
+def test_recovery_reconciles_remove_that_finishes_after_cli_timeout(host, monkeypatch):
+    setup_docker(host, hook_status=124, keep_container=STALE)
+    with pytest.raises(controller.BenchError, match="trusted bench hook failed"):
+        controller.run_candidate(REQUEST)
+    run = subprocess.run
+    setup_docker(host, keep_container=None)
+
+    def timeout_after_remove(args, **kwargs):
+        result = run(args, **kwargs)
+        if args == [controller.DOCKER, "rm", "-f", STALE]:
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(controller.subprocess, "run", timeout_after_remove)
+        with pytest.raises(controller.BenchError, match="Docker rm failed"):
+            controller.restore()
+    assert list(json.loads(host.state.read_text())["memory_probes"].values()) == [STALE]
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    controller.restore()
+    assert commands(host).count(["rm", "-f", STALE]) == 2
+    assert not host.state.exists()
+
+
+@pytest.mark.parametrize("launcher_missing", [False, True])
+def test_definite_no_create_allows_next_request(host, monkeypatch, launcher_missing):
+    with monkeypatch.context() as patch:
+        if launcher_missing:
+            patch.setattr(controller, "TIMEOUT", str(host.state.parent / "missing-timeout"))
+        else:
+            setup_docker(host, hook_status=controller.HOOK_NO_CREATE)
+        with pytest.raises(controller.BenchError, match="trusted bench hook"):
+            controller.run_candidate(REQUEST)
+
+    assert json.loads(host.state.read_text())["memory_probes"] == {}
+    assert ["rm", "-f", STALE] not in commands(host)
+    controller.restore()
+    assert not host.state.exists()
+    setup_docker(host, hook_status=0)
+    host.request.write_text(json.dumps(REQUEST))
+    controller.process_request(host.request)
+    assert commands(host).count(["rm", "-f", STALE]) == 2
+    controller.restore()
+    assert not host.state.exists()
+
+
+@pytest.mark.parametrize("remove_fails", [False, True])
+def test_unhealthy_original_still_gets_verified_probe_cleanup(host, monkeypatch, remove_fails):
+    setup_docker(host, hook_status=1, keep_container=STALE)
+    with pytest.raises(controller.BenchError, match="trusted bench hook failed"):
+        controller.run_candidate(REQUEST)
+    host.log.write_text("")
+
+    now = 100
+    monkeypatch.setattr(controller.time, "monotonic", lambda: now)
+
+    def unhealthy(budget, container_id):
+        nonlocal now
+        assert container_id == ORIGINAL
+        now = budget.end
+        raise controller.BenchError("container health check failed")
+
+    name, = json.loads(host.state.read_text())["memory_probes"]
+    setup_docker(host, keep_container=STALE if remove_fails else None)
+    with monkeypatch.context() as patch:
+        patch.setattr(controller, "wait_health", unhealthy)
+        with pytest.raises(controller.BenchError, match="container health check failed") as error:
+            controller.restore()
+    assert ("Docker rm failed" in str(error.value)) == remove_fails
+    calls = commands(host)
+    assert calls.index(["start", ORIGINAL]) < calls.index(["container", "inspect", STALE])
+    assert calls.index(["container", "inspect", STALE]) < calls.index(["rm", "-f", STALE])
+    assert not any(call[:2] == ["volume", "rm"] for call in calls)
+    assert json.loads(host.state.read_text())["memory_probes"] == (
+        {name: STALE} if remove_fails else {}
+    )
+
+    setup_docker(host, keep_container=None)
+    controller.restore()
+    assert not host.state.exists()
+
+
+@pytest.mark.parametrize("remove_fails", [False, True])
+def test_hook_timeout_attempts_owned_probe_removal_before_deadline(host, monkeypatch, remove_fails):
+    interrupt_run(host)
+    setup_docker(host, keep_container=STALE if remove_fails else None)
+    state = json.loads(host.state.read_text())
+    name = f"bench-{state['run_id']}-memory-100"
+    now = 100
+    run_limit = 200
+    end = now + min(run_limit, controller.PROBE_LIMIT)
+    monkeypatch.setattr(controller.time, "monotonic", lambda: now)
+    run = subprocess.run
+
+    def timeout_after_create(args, **kwargs):
+        nonlocal now
+        if args[0] == controller.TIMEOUT:
+            run(args, **kwargs)
+            now += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        if args[:3] in ([controller.DOCKER, "container", "ls"],
+                        [controller.DOCKER, "container", "inspect"]):
+            now += 14
+        if args == [controller.DOCKER, "rm", "-f", STALE]:
+            assert 0 < kwargs["timeout"] == end - now < 15
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(controller.subprocess, "run", timeout_after_create)
+    with pytest.raises(controller.BenchError, match="trusted bench hook failed") as error:
+        controller.run_memory_probe(controller.Budget(run_limit), state, REQUEST["digest"], name, 100)
+
+    assert isinstance(error.value.__cause__, subprocess.TimeoutExpired)
+    calls = commands(host)
+    assert calls.index(["container", "inspect", STALE]) < calls.index(["rm", "-f", STALE])
+    assert (STALE in json.loads(host.db.read_text())["containers"]) == remove_fails
+    assert json.loads(host.state.read_text())["memory_probes"] == ({name: STALE} if remove_fails else {})
+
+
+@pytest.mark.parametrize("run_limit", [controller.RUN_LIMIT, 200])
+def test_probe_result_and_cleanup_share_one_deadline(host, monkeypatch, run_limit):
+    interrupt_run(host)
+    state = json.loads(host.state.read_text())
+    now = 100
+    end = now + min(run_limit, controller.PROBE_LIMIT)
+    name = f"bench-{state['run_id']}-memory-100"
+    monkeypatch.setattr(controller.time, "monotonic", lambda: now)
+    run = subprocess.run
+
+    def consume_budget(args, **kwargs):
+        nonlocal now
+        if args[0] == controller.TIMEOUT:
+            work_end = end - controller.PROBE_CLEANUP_LIMIT - controller.HOOK_KILL_GRACE
+            assert float(args[-1]) == work_end
+            assert now + int(args[3]) == work_end
+            assert now + kwargs["timeout"] == end - controller.PROBE_CLEANUP_LIMIT
+            now += kwargs["timeout"]
+        elif args[:3] == [controller.DOCKER, "container", "ls"]:
+            now += 12
+            assert now < end
+        elif args[:3] == [controller.DOCKER, "container", "inspect"]:
+            now += 13
+            assert now < end
+        elif args == [controller.DOCKER, "rm", "-f", STALE]:
+            now += kwargs["timeout"]
+            assert now == end
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return run(args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(controller.subprocess, "run", consume_budget)
+        with pytest.raises(controller.BenchError, match="Docker rm failed"):
+            controller.run_memory_probe(controller.Budget(run_limit), state, REQUEST["digest"], name, 100)
+
+    assert json.loads(host.state.read_text())["memory_probes"] == {name: STALE}
+    controller.restore()
+    assert not host.state.exists()

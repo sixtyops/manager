@@ -122,9 +122,9 @@ Expect: The runner group can publish to the sticky spool. Only root can access
 
 ## Install the hook and check access
 
-Use the approved hook from the trusted bench slice. Stage that reviewed file
-at `/root/sixtyops-bench-hook` from a trusted checkout. Keep request pickup
-disabled until this file is available.
+Install the hook and its probe files from the reviewed checkout at
+`/root/sixtyops-manager`. Keep request pickup disabled until these files are
+available.
 
 ```bash
 install -d -o root -g root -m 0755 /usr/local/libexec
@@ -133,11 +133,20 @@ install -d -o root -g root -m 0755 /usr/local/libexec
 Expect: Root owns the hook directory. Group and other users lack write access.
 
 ```bash
-install -o root -g root -m 0750 /root/sixtyops-bench-hook /usr/local/libexec/sixtyops-bench-hook
+install -o root -g root -m 0750 /root/sixtyops-manager/scripts/bench/controller_hook.py /usr/local/libexec/sixtyops-bench-hook
+install -o root -g root -m 0640 /root/sixtyops-manager/scripts/bench/memory_probe.py /root/sixtyops-manager/scripts/bench/memory_probe_contract.py /usr/local/libexec/
 ```
 
-Expect: Root can execute the trusted hook. Its journal output contains only
-sanitized test results.
+Expect: Root can execute the trusted hook. It runs offline with the Python
+entrypoint and UID and GID 1500. Its writable tmpfs paths belong to that user.
+The controller records each probe container name before it starts that probe
+and passes the verified image digest to the hook. Recovery removes containers that
+match the recorded names, image, and run label. The controller rejects images
+that declare Docker volumes. Docker logging is disabled for bench containers.
+
+Each 100- or 200-config probe has a 10-minute limit that includes output and
+cleanup. The probe resets the Linux process RSS high-water counter before
+polling. Candidate RSS values are diagnostic.
 
 ```bash
 env GH_CONFIG_DIR=/var/lib/sixtyops-bench/gh gh auth login --hostname github.com --web

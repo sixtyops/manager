@@ -28,6 +28,12 @@ SIGNER_SHA = "58461f30890142ea3d2da2b45cf2dfba670f7346"
 SOURCE_PREDICATE = "https://github.com/sixtyops/manager/attestations/verified-source/v1"
 RUN_LIMIT = 1800
 RECOVERY_LIMIT = 270
+PROBE_LIMIT = 600
+PROBE_CLEANUP_LIMIT = 30
+HOOK_KILL_GRACE = 5
+HOOK_NO_CREATE = 42  # The trusted hook returns this only before Docker create starts.
+RECOVERY_PROBE_LIMIT = 45
+RECOVERY_VOLUME_LIMIT = 30
 REQUEST_LIMIT = 1024
 RUN_LABEL = "com.sixtyops.bench.run"
 DATA_MOUNTS = (("/app/data", "64m"), ("/app/firmware", "256m"), ("/app/backups", "64m"))
@@ -191,12 +197,43 @@ def wait_health(budget, container_id):
     raise BenchError("container health check failed")
 
 
-def restore():
-    saved = ROOT / "previous.json"
-    if not saved.exists():
-        return
-    budget = Budget(RECOVERY_LIMIT)
-    state = json.loads(saved.read_text(encoding="utf-8"))
+def remove_memory_probes(budget, state):
+    pending = state.get("memory_probes", {})
+    if isinstance(pending, list):
+        pending = dict.fromkeys(pending)
+        state["memory_probes"] = pending
+
+    for name, known_id in list(pending.items()):
+        container_id = named_container(budget, name)
+        if container_id is None:
+            if known_id is None:
+                # Docker can finish a pending create after an empty lookup.
+                continue
+            ids = budget.docker("container", "ls", "-aq", "--no-trunc",
+                                "--filter", f"id={known_id}").splitlines()
+            if ids:
+                raise BenchError("memory probe container identity changed")
+        else:
+            candidate = inspect(budget, container_id)
+            if (known_id not in (None, container_id)
+                    or candidate["Id"] != container_id or candidate["Name"] != f"/{name}"
+                    or candidate["Image"] != state["candidate_image_id"]
+                    or (candidate["Config"]["Labels"] or {}).get(RUN_LABEL) != state["run_id"]):
+                raise BenchError("memory probe name is occupied by a different container")
+            if known_id is None:
+                pending[name] = container_id
+                record_state(state)
+            if budget.docker("rm", "-f", container_id, timeout=15) != container_id:
+                raise BenchError("Docker did not confirm memory probe removal")
+        budget.remaining()
+        del pending[name]
+        record_state(state)
+
+    if pending:
+        raise BenchError("memory probe creation is still unconfirmed")
+
+
+def restore_service(budget, state):
     original_id = state["container_id"]
     original = inspect(budget, original_id)
     if (original["Id"] != original_id or original["Image"] != state["image_id"]
@@ -233,6 +270,8 @@ def restore():
     if (original["Id"], original["Image"], original["Name"]) != (original_id, state["image_id"], f"/{CONTAINER}"):
         raise BenchError("restored container identity does not match saved state")
 
+
+def remove_disposable_volumes(budget, state):
     owned = budget.docker("volume", "ls", "-q", "--filter", f"label={RUN_LABEL}={state['run_id']}").splitlines()
     failures = []
     for volume in state["volumes"]:
@@ -243,6 +282,34 @@ def restore():
                 failures.append(volume)
     if failures:
         raise BenchError("failed to remove disposable volumes: " + ", ".join(failures))
+
+
+def restore():
+    saved = ROOT / "previous.json"
+    if not saved.exists():
+        return
+    budget = Budget(RECOVERY_LIMIT)
+    state = json.loads(saved.read_text(encoding="utf-8"))
+    failures = []
+
+    def recover(operation, action, limit, reserve=0):
+        phase = Budget(limit)
+        phase.end = min(phase.end, budget.end - reserve)
+        try:
+            action(phase, state)
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, BenchError) else type(exc).__name__
+            failures.append(f"{operation}: {detail}")
+            return False
+        return True
+
+    reserved = RECOVERY_PROBE_LIMIT + RECOVERY_VOLUME_LIMIT
+    restored = recover("service restore", restore_service, RECOVERY_LIMIT - reserved, reserved)
+    recover("probe cleanup", remove_memory_probes, RECOVERY_PROBE_LIMIT, RECOVERY_VOLUME_LIMIT)
+    if restored:
+        recover("volume cleanup", remove_disposable_volumes, RECOVERY_VOLUME_LIMIT)
+    if failures:
+        raise BenchError(" | ".join(failures))
     saved.unlink()
     sync_state_directory()
 
@@ -255,6 +322,10 @@ def run_candidate(request):
     verify_image(budget, image, request)
     budget.docker("pull", image, timeout=300)
     candidate_image = budget.docker("image", "inspect", "--format", "{{.Id}}", image)
+
+    declared_volumes = json.loads(budget.docker("image", "inspect", "--format", "{{json .Config.Volumes}}", image))
+    if declared_volumes not in (None, {}):
+        raise BenchError("candidate image must not declare Docker volumes")
 
     if named_container(budget, ROLLBACK_CONTAINER):
         raise BenchError("rollback container name is already occupied")
@@ -280,7 +351,7 @@ def run_candidate(request):
     args = ["run", "-d", "--name", CONTAINER, "--network", "none", "--cgroupns", "private",
             "--pull", "never", "--label", f"{RUN_LABEL}={run_id}", "--read-only",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--log-driver", "local", "--log-opt", "max-size=10m", "--log-opt", "max-file=2",
+            "--log-driver", "none",
             "--pids-limit", "256", "--memory", "2g", "--cpus", "2",
             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=16m", "--user", "1500:1500",
             "--entrypoint", "python"]
@@ -302,14 +373,53 @@ def run_candidate(request):
         "[TemporaryFile(dir=path).close() for path in ('/app/data', '/app/firmware', '/app/backups')]",
     )
     wait_health(budget, candidate_id)
+    probe_names = [f"bench-{run_id}-memory-{count}" for count in (100, 200)]
+    if any(named_container(budget, name) for name in probe_names):
+        raise BenchError("memory probe container name is already occupied")
+    for count, name in zip((100, 200), probe_names):
+        run_memory_probe(budget, state, request["digest"], name, count)
+
+
+def run_memory_probe(run_budget, state, digest, name, count):
+    budget = Budget(PROBE_LIMIT)
+    budget.end = min(budget.end, run_budget.end)
+    hook_end = budget.end - PROBE_CLEANUP_LIMIT
+    work_end = hook_end - HOOK_KILL_GRACE
+    if work_end - time.monotonic() < 1:
+        raise BenchError("insufficient bench time for a memory probe")
+    pending = state.setdefault("memory_probes", {})
+    pending[name] = None
+    record_state(state)
+    seconds = int(work_end - time.monotonic())
+    if seconds < 1:
+        del pending[name]
+        record_state(state)
+        raise BenchError("insufficient bench time for a memory probe")
+
     try:
-        seconds = int(budget.remaining()) - 5
-        if seconds < 1:
-            raise BenchError("bench time budget expired")
-        subprocess.run([TIMEOUT, "--signal=TERM", "--kill-after=5", str(seconds), str(HOOK)],
-                       check=True, timeout=budget.remaining())
+        subprocess.run(
+            [TIMEOUT, "--signal=TERM", f"--kill-after={HOOK_KILL_GRACE}", str(seconds),
+             str(HOOK), digest, state["run_id"], name, str(count), str(work_end)],
+            check=True, timeout=max(0, hook_end - time.monotonic()),
+        )
+    except (FileNotFoundError, PermissionError) as exc:
+        del pending[name]
+        record_state(state)
+        raise BenchError("trusted bench hook launcher could not start") from exc
     except (subprocess.SubprocessError, OSError) as exc:
-        raise BenchError("trusted bench hook failed") from exc
+        hook_error = BenchError("trusted bench hook failed")
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode == HOOK_NO_CREATE:
+            del pending[name]
+            record_state(state)
+        else:
+            try:
+                remove_memory_probes(budget, state)
+            except Exception as cleanup_error:
+                detail = str(cleanup_error) if isinstance(cleanup_error, BenchError) else type(cleanup_error).__name__
+                hook_error.add_note(f"probe cleanup: {detail}")
+        raise hook_error from exc
+
+    remove_memory_probes(budget, state)
 
 
 def reject_duplicate_keys(pairs):
