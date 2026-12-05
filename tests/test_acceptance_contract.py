@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-MODULE = Path(__file__).parents[1] / "scripts/bench/acceptance_schema.py"
-SPEC = importlib.util.spec_from_file_location("acceptance_schema", MODULE)
+MODULE = Path(__file__).parents[1] / "dev-host/bench-controller/acceptance_contract.py"
+SPEC = importlib.util.spec_from_file_location("acceptance_contract", MODULE)
 schema = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(schema)
 
