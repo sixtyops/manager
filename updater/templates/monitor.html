@@ -2930,6 +2930,84 @@
                 transition-duration: 0.01ms !important;
             }
         }
+
+        /* Phone layout: 44 pt hit areas and 16 px control text. Desktop density
+           above 768 px is unchanged. Keep this block last so it wins the cascade. */
+        @media (max-width: 768px) {
+            :root { --text-base: 1rem; }
+            /* iOS zooms a focused field under 16 px. The longer selectors match
+               the specificity of the per-panel input rules above. */
+            input:not([type="checkbox"]):not([type="radio"]),
+            select, textarea,
+            .history-filters select, .config-section-body select, .config-section-body textarea,
+            .drawer-settings-grid select, .backup-modal select, .users-table .user-role-select,
+            .updates-select, .discovery-form textarea,
+            .config-section-body label, .drawer-settings-grid label, .toggle-sm-label,
+            .config-section-header, .status-bar-label { font-size: 1rem; }
+            input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), select { min-height: 44px; }
+
+            /* Buttons and tabs grow to the 44 pt target. */
+            .btn, .btn-sm, .cfg-save-btn, .fleet-chip, .user-btn, .users-table .user-btn,
+            .mode-tab-btn, .header-icon-btn, .drawer-day-btn, .sh-segmented .sh-view-tab {
+                min-height: 44px; min-width: 44px; font-size: 1rem;
+            }
+            .fleet-chip, .cfg-save-btn, .drawer-day-btn { justify-content: center; }
+            .drawer-day-btn { padding: 3px 0; }
+            .drawer-days { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+
+            /* Switches and tree controls keep their visual size and gain a
+               padded hit area. Rows and headers grow so the areas do not overlap.
+               The expand toggle paints above the status mark that follows it. */
+            .expand-toggle { position: relative; z-index: 1; }
+            .action-link { position: relative; }
+            .update-action { position: relative; }
+            .toggle::before, .toggle-sm::before, .expand-toggle::before,
+            .action-link::before, .update-action::before {
+                content: ''; position: absolute; top: 50%; left: 50%;
+                width: max(100%, 44px); height: 44px; transform: translate(-50%, -50%);
+            }
+            /* The name link clips overflow, so it grows by padding instead. */
+            .name-link { display: block; padding: 13px 0; margin: -13px 0; }
+            .toggle-sm-row:has(> .toggle-sm) { min-height: 44px; margin-bottom: 0; }
+            .toggle-sm-label-fixed { width: 9.5rem; }
+            .config-section-header { min-height: 44px; }
+            .config-section-body label:has(> input[type="checkbox"]) {
+                display: flex; align-items: center; gap: 8px; min-height: 44px; margin-bottom: 0;
+            }
+            .tree-table th, .tree-table td { height: 44px; }
+
+            /* Checkbox: a 44 pt box drawn as a 20 px mark. Negative margins keep
+               the row footprint; the right margin clears the expand toggle. */
+            .tree-table input[type="checkbox"],
+            .config-section-body input[type="checkbox"] {
+                appearance: none; -webkit-appearance: none;
+                width: 44px; height: 44px; margin: -12px 0 -12px -12px;
+                display: inline-grid; place-content: center; background: none; border: 0;
+            }
+            .tree-table .name-cell input[type="checkbox"] { margin-right: 8px; }
+            .tree-table input[type="checkbox"]::before,
+            .config-section-body input[type="checkbox"]::before {
+                content: ''; width: 20px; height: 20px; border-radius: var(--radius-sm);
+                background-color: var(--input-bg); box-shadow: inset 0 0 0 1.5px #6B7280;
+                background-position: center; background-repeat: no-repeat;
+            }
+            .tree-table input[type="checkbox"]:checked::before,
+            .tree-table input[type="checkbox"]:indeterminate::before,
+            .config-section-body input[type="checkbox"]:checked::before {
+                background-color: var(--primary-fill); box-shadow: inset 0 0 0 1.5px var(--primary-fill);
+            }
+            .tree-table input[type="checkbox"]:checked::before,
+            .config-section-body input[type="checkbox"]:checked::before {
+                background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M5 10.5l3.2 3.2L15 7' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+            }
+            .tree-table input[type="checkbox"]:indeterminate::before {
+                background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M5.5 10h9' stroke='%23fff' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E");
+            }
+            .tree-table input[type="checkbox"]:focus-visible,
+            .config-section-body input[type="checkbox"]:focus-visible { outline: none; }
+            .tree-table input[type="checkbox"]:focus-visible::before,
+            .config-section-body input[type="checkbox"]:focus-visible::before { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+        }
     </style>
 </head>
 <body>
@@ -3380,7 +3458,7 @@
                         <div class="config-section" id="cfgSection-custom">
                             <div class="config-section-header"><button class="toggle-sm not-saved" title="Save this section first" id="cfgToggle-custom" type="button" data-category="custom" onclick="toggleConfigEnabled(this);event.stopPropagation();"></button><span>Custom JSON</span><span class="config-section-status" id="cfgStatus-custom"></span><button class="cfg-save-btn" data-min-role="operator" id="cfgSave-custom" onclick="saveConfigSection('custom');event.stopPropagation();">Save</button></div>
                             <div class="config-section-body">
-                                <textarea id="cfgCustomJson" name="cfgCustomJson" aria-label="Custom JSON config" rows="5" placeholder='{"services": {"ssh": {"enabled": true}}}' style="width:100%;font-family:var(--font-mono);font-size:var(--text-sm);"></textarea>
+                                <textarea id="cfgCustomJson" name="cfgCustomJson" aria-label="Custom JSON config" rows="5" placeholder='{"services": {"ssh": {"enabled": true}}}' style="width:100%;font-family:var(--font-mono);"></textarea>
                             </div>
                         </div>
                     </div>
