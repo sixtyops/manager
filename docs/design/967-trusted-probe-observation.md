@@ -197,3 +197,35 @@ blocked during this slice. Start with an empty disposable inventory.
 | Bootstrap session verified | Require a same-origin login redirect, a session cookie and the expected username and admin role. Check that the AP, CPE and switch inventories are empty. | Stop provisioning on a mismatch. Discard the session with the candidate. |
 | Operator session verified | Create the operator as admin. Verify the operator independently in a fresh session before staging firmware or setting lab defaults. | Stop provisioning if login or role verification fails. Discard both sessions with the candidate. |
 | Firmware and lab defaults staged | Verify each approved artifact digest before upload. Compare the candidate firmware inventory with the staged files. Submit only the dedicated lab defaults as admin. | Keep device traffic blocked on any failure. Remove the candidate and disposable volumes before clearing recovery. |
+
+### Candidate route recovery checks
+
+**Key points**
+
+Keep default-deny rules in place until the controller confirms candidate removal.
+The journal identifies each resource before the next write.
+
+**Detail**
+
+| Recovery state | Write boundary and rule | Recovery action |
+| --- | --- | --- |
+| Network creation not confirmed | Record network intent before Docker create. Verify network identity and check for overlap before writing rules. | Keep the record if Docker cannot confirm the outcome. |
+| Firewall written, readback incomplete | Record the intended rules before the nftables transaction. Read back the inet and bridge tables. | Recover the matching network and tables. Preserve the journal if firewall installation remains unconfirmed. |
+| Attachment or upstream unverified | Check image, run label, network ID, address and exclusive membership before opening the upstream connection. | Refuse the connection. Close the proxy and recover by saved container identity. |
+| Network or firewall removal incomplete | Remove the network and rules only after container removal is confirmed. | Repeat identity and absence checks. Keep new requests blocked until cleanup succeeds. |
+
+## Slice 4 for [#960](https://github.com/sixtyops/manager/issues/960). Device observation
+
+**Key points**
+
+Read the approved AP and CPE directly from the controller. Pin each device TLS
+certificate and verify its serial and model. Use read-only accounts from a
+separate host file. Candidate status cannot satisfy any observation check.
+
+**Detail**
+
+| Recovery state | Write boundary and rule | Recovery action |
+| --- | --- | --- |
+| Observer ready | Require two approved endpoints, distinct identities and separate credentials. Check the certificate before sending credentials. | Fail before device access if the manifest or credentials fail validation. |
+| Baseline recorded | Send only a login and fixed status and boot bank reads. Save both validated observations in the controller journal before candidate start. | Discard in-memory tokens after each read. An incomplete baseline blocks the request. |
+| Post-operation observation | Read the approved device after the controller's operation boundary. Require fresh reads, the same identity and consistent firmware. Save validated observations in the same journal. | Missing, stale, unexpected or unreachable evidence fails the request. A failed read does not advance the observation. |

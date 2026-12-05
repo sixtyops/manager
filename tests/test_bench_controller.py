@@ -1489,6 +1489,7 @@ def test_provision_inputs_pass_privately(tmp_path, monkeypatch):
         assert os.read(pass_fds[0], 32) == b"firmware"
 
     budget = SimpleNamespace(command=command)
-    controller.provision_candidate(budget, "https://127.0.0.1:8123", endpoints, "fake-bootstrap-password")
+    inputs = controller.candidate_inputs(endpoints)
+    controller.provision_candidate(budget, "https://127.0.0.1:8123", inputs, "fake-bootstrap-password")
     with pytest.raises(controller.BenchError, match="approved endpoints"):
-        controller.provision_candidate(budget, "https://127.0.0.1:8123", endpoints[::-1], "fake-bootstrap-password")
+        controller.candidate_inputs(endpoints[::-1])
