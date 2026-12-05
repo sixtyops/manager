@@ -1086,6 +1086,46 @@ def test_recovery_clears_confirmed_create_rejection_and_next_request_runs(host):
     assert not host.state.exists()
 
 
+@pytest.mark.parametrize(("stdout", "stderr", "expected"), [
+    ("", "Error response from daemon: image missing", 48),
+    ("", "", RuntimeError),
+    ("", "cannot connect to daemon", RuntimeError),
+    ("", "Error response from daemon: Conflict: name is already in use", RuntimeError),
+])
+def test_hook_classifies_only_daemon_rejection_as_confirmed(monkeypatch, stdout, stderr, expected):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts/bench"))
+    from scripts.bench import controller_hook
+
+    class Process:
+        returncode = 1
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def communicate(self, **kwargs):
+            return stdout, stderr
+
+        def poll(self):
+            return 1
+
+    monkeypatch.setattr(controller_hook.subprocess, "Popen", Process)
+    if expected == 48:
+        with pytest.raises(SystemExit) as error:
+            controller_hook._run_probe("sha256:" + "a" * 64, "b" * 32,
+                                        "bench-b-memory-100", 100, 10**20)
+        assert error.value.code == expected
+    else:
+        with pytest.raises(expected, match="Docker create failed"):
+            controller_hook._run_probe("sha256:" + "a" * 64, "b" * 32,
+                                        "bench-b-memory-100", 100, 10**20)
+
+
 def test_recovery_restores_and_checks_health_before_slow_probe_cleanup(host, monkeypatch):
     setup_docker(host, hook_status=124, keep_container=STALE)
     with pytest.raises(controller.BenchError, match="trusted bench hook failed"):
