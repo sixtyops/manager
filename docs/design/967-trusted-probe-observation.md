@@ -53,19 +53,51 @@ state directory. The controller syncs the directory again after it removes
 
 **Key points**
 
-Use host deadlines and confirmed freezes as the measurement boundaries.
-Keep cgroup memory and host process RSS as separate evidence.
+Use the host monotonic clock for both fixed deadlines. Candidate output never
+changes a deadline or a state transition. Keep the cgroup frozen from the
+confirmed final freeze through forced removal. Do not claim a trusted pass
+until slice 3 passes.
 
 **Detail**
 
-While the candidate is frozen, reset the cgroup peak on a retained descriptor,
-take the host RSS baseline, and reset the process high-water mark. Set a fixed
-end deadline, thaw the candidate, and enable fixture responses. At the
-deadline, stop responses and freeze the cgroup. Include the freeze latency
-and read the final counters while frozen. Fail on early exit, a missing
-counter, a freeze timeout, or an OOM event. Keep the cgroup frozen through
-removal. The cgroup ceiling enforces the memory bound. Host RSS records
-regression evidence.
+The setup deadline ends fixture setup. At that deadline, stop fixture
+responses, freeze the whole cgroup, and wait for `frozen 1`. While frozen,
+verify container, cgroup, and host process identity. Reset `memory.peak` by
+writing `0` through the retained descriptor, take the RSS baseline, and write
+`5` to `/proc/<pid>/clear_refs`. Read back the reset peak and high-water
+fields. Only then arm the fixed measurement deadline, thaw, and enable
+responses. The deadline is monotonic and cannot be extended.
+
+During serving, sample host RSS for the sampled maximum. At the fixed deadline,
+stop accepting and serving fixture requests, request a cgroup freeze, and wait
+for confirmed `frozen 1`. Include freeze latency in the interval peak. Keep the
+candidate frozen while reading `memory.peak`, `memory.events` (`oom` and
+`oom_kill`), and final host RSS fields. Read `memory.peak` through the same
+retained descriptor. Require all counters and identity checks. Fail on early
+candidate exit, a missing or invalid counter, a freeze timeout, any increase
+in either OOM counter, or an interval peak above the cgroup ceiling. Never
+resume the candidate. Remove it forcibly while frozen and confirm removal
+before clearing the journal.
+
+Report cgroup memory separately from host RSS. RSS baseline, final value,
+sampled maximum, and high-water after `clear_refs=5` are regression evidence
+only. The cgroup ceiling enforces the memory bound. Do not compare that ceiling
+to an RSS-growth threshold.
+
+### Measured interval state table
+
+| State | Write boundary and rule | Recovery action |
+| --- | --- | --- |
+| Setup frozen | Require whole-cgroup `frozen 1` and matching container, cgroup, PID, and process start time before any reset. Failure leaves the dev service running. | Keep or recover the saved container identity. Do not enable fixtures. |
+| Counters reset and baseline captured | Write `0` to `memory.peak` on the retained descriptor; read it back. Record RSS baseline and reset host high-water with `clear_refs=5`; verify access. Any failure blocks thaw. | Keep the candidate frozen and remove it after identity-safe recovery. |
+| Deadline armed | Persist the fixed monotonic deadline before thaw. Candidate output cannot change it. | On interruption, treat the run as failed and recover frozen; never create a new deadline for the same candidate. |
+| Thawed and serving | Thaw only after all setup reads succeed; then enable fixture responses. Sample host RSS without changing the deadline. | On early exit, fail and proceed to freeze/removal. Do not restart the candidate. |
+| Deadline reached | At the host deadline, stop serving responses and request whole-cgroup freeze. | Continue polling for confirmation only until the bounded freeze timeout. |
+| Stop serving | Close or disable fixture service before the freeze request. | Keep service disabled on all failures. |
+| Freeze requested | Record the request and wait for the kernel acknowledgement. Deadline includes this latency. | On timeout or read error, fail closed and retain recovery record. |
+| Freeze confirmed or timed out | Confirmed means `frozen 1`; timeout is a failed run. No state thaws the candidate again. | Confirmed proceeds to reads and removal. Timed out proceeds to forced removal with the record retained. |
+| Counters read | While frozen, read `memory.peak` using the retained descriptor, `oom` and `oom_kill`, and final RSS. Require complete, valid values and zero OOM deltas. | Missing, invalid, or nonzero values fail. Preserve evidence and remove while frozen. |
+| Removal | Force-remove the exact recorded container while frozen. Keep the journal until Docker confirms the ID and name are absent. | On interruption or Docker error, retain journal and block new requests until identity-safe cleanup completes. |
 
 ## Slice 3. Storage verification and acceptance
 
