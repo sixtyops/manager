@@ -11,6 +11,7 @@ import tempfile
 import time
 import tracemalloc
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -245,6 +246,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 args = sys.argv[1:]
 with Path(__file__).with_name("calls").open("a") as log:
@@ -520,3 +522,313 @@ def test_setup_requires_freeze_acknowledgement(fake_setup, monkeypatch):
     with pytest.raises(hook.FreezeTimeoutError):
         hook._preflight("image", time.monotonic() + 20, "b" * 32)
     assert [command for command, _ in calls][-2:] == ["rm", "container"]
+
+
+@pytest.fixture
+def measured_probe(fake_setup, monkeypatch):
+    hook, process, cgroup, calls, clients = fake_setup
+    events = []
+    clock = SimpleNamespace(now=10.0)
+
+    def sleep(seconds):
+        clock.now += seconds
+
+    monkeypatch.setattr(hook, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    monkeypatch.setattr(hook, "SETUP_SECONDS", 5)
+    monkeypatch.setattr(hook, "MEASUREMENT_SECONDS", 3)
+
+    class FixtureSelector:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def register(self, gate, event):
+            self.gate = gate
+
+        def select(self, timeout):
+            if not events or events[-1] == "thaw":
+                events.append("serve")
+                return True
+            sleep(timeout)
+            return False
+
+    monkeypatch.setattr(hook.selectors, "DefaultSelector", FixtureSelector)
+    write_text = Path.write_text
+
+    def write(path, data, *args, **kwargs):
+        if path == cgroup / "cgroup.freeze":
+            if data == "0":
+                state = json.loads(hook.SETUP_JOURNAL.read_text())
+                assert state["measurement_deadline"] == 18
+                assert (process / "clear_refs").read_text() == "5"
+                events.append("thaw")
+            else:
+                events.append("freeze")
+        return write_text(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write)
+
+    def run():
+        return hook._fixture_setup("image", 60, "b" * 32, 100)
+
+    return SimpleNamespace(hook=hook, process=process, cgroup=cgroup, calls=calls,
+                           clients=clients, events=events, clock=clock, run=run)
+
+
+def test_measured_probe_resets_peak_and_includes_freeze_latency(measured_probe, monkeypatch):
+    probe = measured_probe
+    hook = probe.hook
+    open_file = Path.open
+    freeze = hook._freeze
+    sleep = hook.time.sleep
+    counters = probe.cgroup / "cgroup.events"
+    freeze_requested_at = []
+
+    class FakePeak(io.StringIO):
+        def write(self, value):
+            assert value == "0"
+            assert probe.events == ["freeze"]
+            super().write("150")
+            self.truncate()
+            return len(value)
+
+        def read(self, *args):
+            if probe.events[-1] == "confirmed":
+                return "350"
+            return super().read(*args)
+
+    peak = FakePeak("900")
+
+    def open_peak(path, *args, **kwargs):
+        if path == probe.cgroup / "memory.peak":
+            assert args == ("r+",)
+            assert not peak.closed
+            return peak
+        return open_file(path, *args, **kwargs)
+
+    def request_freeze(path, deadline, on_request=None):
+        if on_request is not None:
+            freeze_requested_at.append(probe.clock.now)
+            assert probe.clients[0].recv(4096) == hook.FIXTURE
+            assert probe.clients[0].recv(1) == b""
+            counters.write_text("populated 1\nfrozen 0\n")
+        freeze(path, deadline, on_request)
+
+    def acknowledge(seconds):
+        sleep(seconds)
+        if freeze_requested_at:
+            assert json.loads(hook.SETUP_JOURNAL.read_text())["final_freeze_requested"]
+            counters.write_text("populated 1\nfrozen 1\n")
+            probe.events.append("confirmed")
+
+    docker = hook._docker
+
+    def require_frozen_remove(deadline, command, *args):
+        if command == "rm":
+            assert probe.events[-1] == "confirmed"
+            assert (probe.cgroup / "cgroup.freeze").read_text() == "1"
+            assert peak.closed
+            probe.events.append("remove")
+        return docker(deadline, command, *args)
+
+    monkeypatch.setattr(Path, "open", open_peak)
+    monkeypatch.setattr(hook, "_freeze", request_freeze)
+    monkeypatch.setattr(hook.time, "sleep", acknowledge)
+    monkeypatch.setattr(hook, "_docker", require_frozen_remove)
+    assert probe.run()["cgroup_peak_bytes"] == 350
+    assert freeze_requested_at == [18]
+    assert probe.clock.now > 18
+    assert probe.events == ["freeze", "thaw", "serve", "freeze", "confirmed", "remove"]
+
+
+@pytest.mark.parametrize("counter", ["oom", "oom_kill"])
+def test_measured_probe_rejects_oom_after_candidate_completion_marker(measured_probe, monkeypatch, counter):
+    probe = measured_probe
+    freeze = probe.hook._freeze
+
+    def late_oom(path, deadline, on_request=None):
+        if on_request is not None:
+            assert probe.clock.now == 18
+            events = {"oom": 0, "oom_kill": 0, counter: 1}
+            (path / "memory.events").write_text("".join(f"{key} {value}\n" for key, value in events.items()))
+        freeze(path, deadline, on_request)
+
+    monkeypatch.setattr(probe.hook, "_freeze", late_oom)
+    with pytest.raises(probe.hook.SetupCheckError, match="probe recorded an OOM event"):
+        probe.run()
+    assert probe.events == ["freeze", "thaw", "serve", "freeze"]
+    assert [command for command, _ in probe.calls][-2:] == ["rm", "container"]
+
+
+@pytest.mark.parametrize("counter", ["memory.peak", "memory.events", "status"])
+def test_measured_probe_never_thaws_with_missing_baseline_evidence(measured_probe, counter):
+    probe = measured_probe
+    root = probe.process if counter == "status" else probe.cgroup
+    (root / counter).unlink()
+    with pytest.raises(probe.hook.MissingCounterError):
+        probe.run()
+    assert probe.events == ["freeze"]
+    assert "measurement_deadline" not in json.loads(probe.hook.SETUP_JOURNAL.read_text())
+
+
+def test_measured_probe_never_thaws_if_deadline_cannot_be_saved(measured_probe, monkeypatch):
+    probe = measured_probe
+    write_journal = probe.hook._write_journal
+
+    def fail_arm(state):
+        if "measurement_deadline" in state:
+            raise OSError("cannot save deadline")
+        write_journal(state)
+
+    monkeypatch.setattr(probe.hook, "_write_journal", fail_arm)
+    with pytest.raises(probe.hook.SetupCheckError, match="cannot save deadline"):
+        probe.run()
+    assert probe.events == ["freeze"]
+
+
+def test_measured_probe_freezes_before_removal_on_early_exit(measured_probe, monkeypatch):
+    probe = measured_probe
+    serve = probe.hook._serve_interval
+
+    def exit_early(gate, process, start_ticks, deadline):
+        stat = process / "stat"
+        stat.write_text(stat.read_text().replace(") S ", ") Z "))
+        return serve(gate, process, start_ticks, deadline)
+
+    monkeypatch.setattr(probe.hook, "_serve_interval", exit_early)
+    with pytest.raises(probe.hook.SetupCheckError, match="probe process exited"):
+        probe.run()
+    assert probe.events == ["freeze", "thaw", "freeze"]
+    assert [command for command, _ in probe.calls][-2:] == ["rm", "container"]
+
+
+def test_measured_probe_forces_removal_when_final_freeze_times_out(measured_probe, monkeypatch):
+    probe = measured_probe
+    freeze = probe.hook._freeze
+
+    def stall_freeze(path, deadline, on_request=None):
+        if on_request is not None:
+            (path / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        freeze(path, deadline, on_request)
+
+    monkeypatch.setattr(probe.hook, "_freeze", stall_freeze)
+    with pytest.raises(probe.hook.FreezeTimeoutError, match="final freeze timed out"):
+        probe.run()
+    assert probe.clock.now == 20
+    assert [command for command, _ in probe.calls][-2:] == ["rm", "container"]
+    assert json.loads(probe.hook.SETUP_JOURNAL.read_text())["final_freeze_requested"]
+
+
+def test_measured_probe_requires_final_counters(measured_probe, monkeypatch):
+    probe = measured_probe
+    freeze = probe.hook._freeze
+
+    def lose_counter(path, deadline, on_request=None):
+        freeze(path, deadline, on_request)
+        if on_request is not None:
+            (path / "memory.events").unlink()
+
+    monkeypatch.setattr(probe.hook, "_freeze", lose_counter)
+    with pytest.raises(probe.hook.MissingCounterError):
+        probe.run()
+    assert probe.events == ["freeze", "thaw", "serve", "freeze"]
+    assert [command for command, _ in probe.calls][-2:] == ["rm", "container"]
+
+
+def test_measured_probe_checks_identity_before_counter_reset(measured_probe, monkeypatch):
+    probe = measured_probe
+    identity = probe.hook._identity
+
+    def replace_process(container, deadline):
+        process, cgroup, ticks = identity(container, deadline)
+        return process, cgroup, ticks + (probe.clock.now >= 15)
+
+    monkeypatch.setattr(probe.hook, "_identity", replace_process)
+    with pytest.raises(probe.hook.SetupCheckError, match="identity changed during freeze"):
+        probe.run()
+    assert probe.events == ["freeze"]
+    assert not (probe.process / "clear_refs").exists()
+
+
+def test_measured_probe_rejects_peak_above_ceiling(measured_probe, monkeypatch):
+    probe = measured_probe
+    freeze = probe.hook._freeze
+
+    def over_limit(path, deadline, on_request=None):
+        freeze(path, deadline, on_request)
+        if on_request is not None:
+            (path / "memory.peak").write_text(str(int(probe.hook.MEMORY_LIMIT) + 1))
+
+    monkeypatch.setattr(probe.hook, "_freeze", over_limit)
+    with pytest.raises(probe.hook.SetupCheckError, match="invalid measured cgroup peak"):
+        probe.run()
+    assert [command for command, _ in probe.calls][-2:] == ["rm", "container"]
+
+
+def test_measured_workload_uses_host_fixtures_and_stays_alive(monkeypatch, mock_db):
+    monkeypatch.setenv("SIXTYOPS_MEMORY_CONFIG_COUNT", "100")
+    monkeypatch.setenv("SIXTYOPS_MEMORY_FIXTURE", "/fixture.sock")
+    monkeypatch.setattr(db, "init_db", lambda: None)
+    monkeypatch.setattr(TachyonDriver, "connect", TachyonDriver.connect)
+    monkeypatch.setattr(TachyonClient, "_curl", TachyonClient._curl)
+    connections = []
+    fixture = b'{"network":{"interfaces":{}},"system":{"name":"host-fixture"}}'
+
+    async def read_fixture():
+        return fixture
+
+    async def wait_closed():
+        pass
+
+    async def connect(path):
+        connections.append(path)
+        return (SimpleNamespace(read=read_fixture),
+                SimpleNamespace(close=lambda: None, wait_closed=wait_closed))
+
+    class Parked(Exception):
+        pass
+
+    def stop_parked_probe(seconds):
+        assert seconds == 60
+        raise Parked
+
+    def reject_self_counter_access(*args, **kwargs):
+        pytest.fail("measured workload accessed its own memory counters")
+
+    monkeypatch.setattr(asyncio, "open_unix_connection", connect)
+    monkeypatch.setattr(time, "sleep", stop_parked_probe)
+    probe = Path(__file__).parents[1] / "scripts/bench/memory_probe.py"
+    with pytest.raises(Parked):
+        runpy.run_path(str(probe), init_globals={"open": reject_self_counter_access})
+
+    assert connections == ["/fixture.sock"] * 101
+    addresses = [f"192.0.2.{index}" for index in range(1, 101)]
+    assert all(db.get_latest_device_config(ip)["config_json"] == fixture.decode() for ip in addresses)
+
+
+def test_final_freeze_acknowledged_before_cleanup_if_journal_write_fails(measured_probe, monkeypatch):
+    probe = measured_probe
+    write_journal = probe.hook._write_journal
+    sleep = probe.hook.time.sleep
+    events = probe.cgroup / "cgroup.events"
+
+    def fail_final_record(state):
+        if state.get("final_freeze_requested"):
+            events.write_text("frozen 0\n")
+            raise OSError("cannot save freeze request")
+        write_journal(state)
+
+    def acknowledge(seconds):
+        sleep(seconds)
+        if probe.clock.now > 18:
+            events.write_text("frozen 1\n")
+            probe.events.append("confirmed")
+
+    monkeypatch.setattr(probe.hook, "_write_journal", fail_final_record)
+    monkeypatch.setattr(probe.hook.time, "sleep", acknowledge)
+    with pytest.raises(probe.hook.SetupCheckError, match="cannot save freeze request"):
+        probe.run()
+    assert probe.events == ["freeze", "thaw", "serve", "freeze", "confirmed"]
+    assert [command for command, _ in probe.calls][-2:] == ["rm", "container"]

@@ -1249,3 +1249,82 @@ def test_probe_result_and_cleanup_share_one_deadline(host, monkeypatch, run_limi
     assert json.loads(host.state.read_text())["memory_probes"] == {name: STALE}
     controller.restore()
     assert not host.state.exists()
+
+
+@pytest.mark.parametrize("status", [0, 44, 46])
+def test_recovery_freezes_running_measurement_before_removal(host, monkeypatch, status):
+    run_id = "b" * 32
+    name = controller.SETUP_NAMES["fixture-setup"]
+    state = {"setup_container": name, "setup_container_id": STALE,
+             "candidate_image_id": CANDIDATE_IMAGE, "run_id": run_id,
+             "measurement_deadline": 1.0}
+    controller.record_state(state)
+    setup_docker(host, containers={
+        ORIGINAL: BASELINE,
+        STALE: {"Id": STALE, "Name": f"/{name}", "Image": CANDIDATE_IMAGE,
+                "State": {"Running": True}, "Config": {"Labels": {controller.RUN_LABEL: run_id}}},
+    })
+    command = controller.Budget.command
+    freezes = []
+
+    def fake_command(budget, args, operation, *pos, **kwargs):
+        if args[:2] == [str(controller.HOOK), "recover-freeze"]:
+            assert args[2] == STALE
+            assert json.loads(host.state.read_text()) == state
+            assert not any(call[0] == "rm" for call in commands(host))
+            freezes.append(args[2])
+            if status:
+                raise controller.BenchError(operation) from subprocess.CalledProcessError(status, args)
+            return ""
+        return command(budget, args, operation, *pos, **kwargs)
+
+    monkeypatch.setattr(controller.Budget, "command", fake_command)
+    if status == 46:
+        with pytest.raises(controller.BenchError, match="probe recovery freeze"):
+            controller.restore()
+        assert json.loads(host.state.read_text()) == state
+        assert not any(call[0] == "rm" for call in commands(host))
+    else:
+        controller.restore()
+        assert not host.state.exists()
+        assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert freezes == [STALE]
+
+
+def test_final_freeze_timeout_retains_journal_until_recovery(host, monkeypatch):
+    command = controller.Budget.command
+
+    def fail_measurement(budget, args, operation, *pos, **kwargs):
+        if args[:2] == [str(controller.HOOK), "fixture-setup"]:
+            state = json.loads(host.state.read_text())
+            state.update(setup_container_id=STALE, measurement_deadline=1.0,
+                         final_freeze_requested=True)
+            controller.record_state(state)
+            raise controller.BenchError(operation) from subprocess.CalledProcessError(44, args)
+        return command(budget, args, operation, *pos, **kwargs)
+
+    monkeypatch.setattr(controller.Budget, "command", fail_measurement)
+    with pytest.raises(controller.BenchError, match="freeze timeout"):
+        controller.run_candidate(REQUEST)
+    assert json.loads(host.state.read_text())["final_freeze_requested"]
+    assert not any(call[0] == "stop" for call in commands(host))
+    controller.restore()
+    assert not host.state.exists()
+
+
+def test_host_rss_is_evidence_separate_from_cgroup_ceiling():
+    evidence = {
+        "cgroup_peak_bytes": 1024 ** 3,
+        "host_rss_kib": {"baseline": 12, "final": 2 * 1024 ** 2,
+                         "sampled_max": 20, "high_water": 2 * 1024 ** 2},
+    }
+    controller.validate_interval_evidence(evidence)
+    with pytest.raises(controller.BenchError, match="invalid cgroup peak"):
+        controller.validate_interval_evidence({**evidence, "cgroup_peak_bytes": 1024 ** 3 + 1})
+
+
+def test_services_can_write_cgroup_freeze_during_measurement_and_recovery():
+    for name in ("sixtyops-bench.service", "sixtyops-bench-recover.service"):
+        paths = next(line for line in (BENCH / name).read_text().splitlines()
+                     if line.startswith("ReadWritePaths="))
+        assert "/sys/fs/cgroup" in paths.split("=", 1)[1].split()
