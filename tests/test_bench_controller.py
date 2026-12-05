@@ -1576,7 +1576,8 @@ def test_acceptance_recovery_retries_at_each_boundary(host, acceptance_result, m
     controller.restore()
     result = json.loads(public.read_text())
     assert result == {**pending["acceptance"], **state["request"], "run_id": state["run_id"],
-                      "version": 1, "verdict": "PASS", "storage_verified": True, "recovery_verified": True}
+                      "schema_version": 1, "version": 1, "verdict": "PASS",
+                      "storage_verified": True, "recovery_verified": True}
     assert public.stat().st_mode & 0o777 == 0o640
     assert not controller.PENDING_RESULT.exists()
 
