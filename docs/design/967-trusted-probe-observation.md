@@ -150,3 +150,29 @@ candidate modules or repository `conftest.py` files.
 | Request active | Write only to a private client scratch directory. Verify TLS and stop reading each response at the configured byte limit, before parsing. | Reject timeout, TLS error, malformed response, or response overflow. |
 | Cases complete | Accept only fixed case IDs and trusted local assertions. Ignore candidate counts and verdicts. | Any skipped or missing case fails the run. |
 | Result emitted | Write one bounded result record to the controller result pipe. | Reject malformed, oversized, duplicate, or forged result fields. |
+
+## Slice 2 for [#960](https://github.com/sixtyops/manager/issues/960). Candidate network and API route
+
+**Key points**
+
+Use a dedicated Docker bridge for the API candidate when the operator enables
+the route. Keep the memory probes offline. Keep the API route disabled until
+all six slices are installed and the operator approves hardware execution.
+
+**Detail**
+
+The host installs an nftables table for both IP families. Only approved
+TCP device endpoints and their replies may cross the bridge. The host accepts
+only replies to its own connections to the candidate API. Docker DNS uses a
+resolver address in the candidate's loopback namespace. The proxy listens on
+host loopback and checks the container ID, run label, image, network ID and
+upstream address before connecting. The trusted client verifies the server
+certificate and hostname. The host holds the private key.
+
+| Recovery state | Write boundary and rule | Recovery action |
+| --- | --- | --- |
+| Network intent | Save the bridge, network and table names before creation. Save the full network ID after Docker returns it. | Require a matching run label and bridge before adopting a late create. If creation may still complete, keep the journal even if the name is absent. |
+| Rules installed | Load the table atomically. Read back the complete table before candidate start. | Keep the table until Docker confirms candidate removal. A mismatch blocks start. |
+| Candidate intent | Save create intent before calling Docker. Save the full returned ID before start. | Confirm identity before adopting a late create. An absent name alone does not settle an interrupted create. |
+| Candidate started and proxy active | Check the container attachment and network membership before starting and before opening an upstream connection. TLS failure blocks the run. | The proxy closes with the controller. Recover the candidate by exact identity. |
+| Candidate removal confirmed | Confirm the name and full ID are absent and persist that result before releasing the rules. | Remove the verified network and table. Keep the journal and block requests until all cleanup checks pass. |

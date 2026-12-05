@@ -304,3 +304,29 @@ systemctl status sixtyops-bench.path --no-pager
 
 Expect: The watcher reports `active (waiting)` or `active (running)` if a
 request is already pending.
+
+## Install the candidate network route
+
+Install the distribution's `nftables` package. Install the route module and
+trusted client next to the controller.
+
+```bash
+install -o root -g root -m 0644 candidate_route.py /usr/local/sbin/
+install -o root -g root -m 0644 /root/sixtyops-manager/scripts/bench/trusted_api/client.py /usr/local/sbin/trusted_client.py
+```
+
+Keep `candidate-route.json` absent until all six API bench slices are
+installed and the operator approves hardware execution. To enable the route,
+use root-owned files with mode `0600` in `/var/lib/sixtyops-bench`.
+Provide `candidate-route.json` with the dedicated lab interface and two
+approved IPv4 TCP endpoints. This example uses documentation addresses.
+
+```json
+{"interface":"lab0","ap":["192.0.2.10",443],"cpe":["192.0.2.11",443]}
+```
+
+Provide `candidate-route.pem` with a certificate for IP SAN `127.0.0.1`,
+`candidate-route.key` with its private key. Install the issuing CA as
+`/usr/local/sbin/candidate-ca.pem` with mode `0644` so the client can read it.
+Verify that the lab devices cannot forward traffic onward. Leave the controller's
+nftables table installed while candidate cleanup is unconfirmed.

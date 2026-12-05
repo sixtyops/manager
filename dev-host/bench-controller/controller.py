@@ -22,6 +22,8 @@ PENDING_RESULT = ROOT / "result-pending.json"
 HOOK = Path("/usr/local/libexec/sixtyops-bench-hook")
 STORAGE_VERIFIER = HOOK.with_name("storage_verifier.py")
 PREFLIGHT_HELPER = Path("/usr/bin/busybox")
+ROUTE_CLIENT = Path("/usr/local/sbin/trusted_client.py")
+ROUTE_CA = ROUTE_CLIENT.with_name("candidate-ca.pem")
 RUNNER = "gh-runner-bench"
 ROOT_UID = 0
 CONTAINER = "sixtyops-dev"
@@ -39,6 +41,7 @@ HOOK_NO_CREATE = 42  # The trusted hook returns this only before Docker create s
 HOOK_CREATE_REJECTED = 48  # Docker rejected create and returned no container ID.
 RECOVERY_PROBE_LIMIT = 45
 RECOVERY_VOLUME_LIMIT = 30
+RECOVERY_ROUTE_LIMIT = 60
 REQUEST_LIMIT = 1024
 RESULT_LIMIT = 8192
 RESULT_MAX_AGE = 40 * 60
@@ -496,6 +499,25 @@ def recover_probe_setup(budget, state):
     clear_setup_record()
 
 
+def candidate_route(budget, state):
+    from candidate_route import CandidateRoute
+
+    return CandidateRoute(budget, state, record_state, named_container, inspect)
+
+
+def route_config():
+    config = ROOT / "candidate-route.json"
+    if not os.path.lexists(config):
+        return None
+    from candidate_route import settings
+
+    for path in (config, ROOT / "candidate-route.key", ROOT / "candidate-route.pem"):
+        trusted_path(path, stat.S_ISREG, 0o077)
+    for path in (ROUTE_CLIENT, ROUTE_CA):
+        trusted_path(path, stat.S_ISREG, 0o022)
+    return settings(json.loads(config.read_text(encoding="utf-8")))
+
+
 def restore():
     saved = ROOT / "previous.json"
     if not saved.exists():
@@ -524,9 +546,14 @@ def restore():
         return True
 
     reserved = RECOVERY_PROBE_LIMIT + RECOVERY_VOLUME_LIMIT
-    restored = recover("service restore", restore_service, RECOVERY_LIMIT - reserved, reserved)
+    route_limit = RECOVERY_ROUTE_LIMIT if "candidate_route" in state else 0
+    restored = recover("service restore", restore_service, RECOVERY_LIMIT - reserved - route_limit,
+                       reserved + route_limit)
+    route_removed = not route_limit or recover(
+        "candidate route cleanup", lambda phase, saved: candidate_route(phase, saved).cleanup(),
+        route_limit, reserved)
     recover("probe cleanup", remove_memory_probes, RECOVERY_PROBE_LIMIT, RECOVERY_VOLUME_LIMIT)
-    if restored:
+    if restored and route_removed:
         recover("volume cleanup", remove_disposable_volumes, RECOVERY_VOLUME_LIMIT)
     if failures:
         raise BenchError(" | ".join(failures))
@@ -589,6 +616,7 @@ def check_probe_setup(budget, digest, candidate_image, run_id, lock_fds):
 
 def run_candidate(request, lock_fds=()):
     budget = Budget(RUN_LIMIT)
+    network_settings = route_config()
     check_hook()
     check_storage_verifier()
     check_user_namespace(budget)
@@ -617,9 +645,14 @@ def run_candidate(request, lock_fds=()):
     state = {"container_id": current["Id"], "image_id": current["Image"], "image": current_ref,
              "config": current["Config"], "host_config": current["HostConfig"],
              "candidate_image_id": candidate_image, "run_id": run_id, "volumes": volumes,
-             "stop_pending": True,
+             "stop_pending": not network_settings,
              "request": {key: request[key] for key in ("request_id", "sha", "digest")}}
     record_state(state)
+    route = candidate_route(budget, state) if network_settings else None
+    if route:
+        route.prepare(*network_settings)
+        state["stop_pending"] = True
+        record_state(state)
     budget.docker("stop", "--time", "20", current["Id"], timeout=35)
     state["stop_pending"] = False
     record_state(state)
@@ -631,6 +664,9 @@ def run_candidate(request, lock_fds=()):
             "--pids-limit", "256", "--memory", "2g", "--cpus", "2",
             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=16m", "--user", "1500:1500",
             "--entrypoint", "python"]
+    if route:
+        args[:6] = ["create", "--name", route.route["name"], "--network", route.route["network_id"],
+                    "--ip", route.route["address"], "--dns", "127.0.0.1"]
     for volume, (path, size) in zip(volumes, DATA_MOUNTS):
         budget.docker("volume", "create", "--label", f"{RUN_LABEL}={run_id}", "--driver", "local",
                       "--opt", "type=tmpfs", "--opt", "device=tmpfs",
@@ -640,7 +676,9 @@ def run_candidate(request, lock_fds=()):
             raise BenchError("disposable volume name is occupied by a different run")
         args += ["--mount", f"type=volume,src={volume},dst={path},volume-nocopy"]
     args += ["--env", "ADMIN_USERNAME=bench", "--env", "ADMIN_PASSWORD", image, "-m", "updater.app"]
-    candidate_id = budget.docker(*args, timeout=120, env={**os.environ, "ADMIN_PASSWORD": "bench-only"})
+    options = {"timeout": 120, "env": {**os.environ, "ADMIN_PASSWORD": "bench-only"}}
+    candidate_id = (route.start(args, route.route["name"], **options) if route
+                    else budget.docker(*args, **options))
     budget.docker(
         "exec", candidate_id, "python", "-c",
         "from pathlib import Path; from tempfile import TemporaryFile; "
@@ -649,6 +687,12 @@ def run_candidate(request, lock_fds=()):
         "[TemporaryFile(dir=path).close() for path in ('/app/data', '/app/firmware', '/app/backups')]",
     )
     wait_health(budget, candidate_id)
+    if route:
+        account = pwd.getpwnam("nobody")
+        with route.proxy(ROOT / "candidate-route.pem", ROOT / "candidate-route.key") as base:
+            budget.command(["/usr/bin/python3", "-I", str(ROUTE_CLIENT), "--health", base, str(ROUTE_CA)],
+                           "verified candidate API health", timeout=10,
+                           user=account.pw_uid, group=account.pw_gid, extra_groups=[])
     probe_names = [f"bench-{run_id}-memory-{count}" for count in (100, 200)]
     if any(named_container(budget, name) for name in probe_names):
         raise BenchError("memory probe container name is already occupied")
