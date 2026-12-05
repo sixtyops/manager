@@ -205,7 +205,7 @@ def publish_pending_result(pending):
             raise BenchError("cannot publish acceptance before recovery")
         evidence = {
             **{key: result[key] for key in ("request_id", "sha", "digest")},
-            **acceptance, "run_id": pending["run_id"], "version": 1, "verdict": "PASS",
+            **acceptance, "run_id": pending["run_id"], "schema_version": 1, "verdict": "PASS",
             "storage_verified": True, "recovery_verified": True,
         }
         write_public_result(results, f"{request_id}.acceptance.json", evidence, spool.st_gid)
