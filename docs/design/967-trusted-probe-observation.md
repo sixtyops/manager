@@ -127,6 +127,7 @@ each decrypted snapshot with the fixture sent for that address.
 | Device evidence checked | Require the exact set of devices and one live poll snapshot per device. Decrypt each snapshot with the disposable key and compare it with the fixture served for that address. | A missing, extra, duplicate, undecryptable or mismatched record fails the run. |
 | Verifier finished | Remove the private directory, including any SQLite scratch files. Remove the exact candidate while frozen and confirm removal. | A cleanup failure blocks the pass. Retain the container recovery record until removal is confirmed. |
 | Controller verdict | Require successful preflight, interval and storage evidence for both sizes before continuing to the dev-service and diagnostics checks. Log the storage verdict in the service journal. Publish the existing diagnostics payload only after service recovery. | A failed check produces no result for this request. Candidate stdout cannot supply storage evidence. |
+| Result pending recovery | Save the result with the run identity and a storage verification marker. After service recovery, require the marker before publishing the existing diagnostics payload. | Retire pending results from earlier controller versions that lack the marker. |
 
 [#985](https://github.com/sixtyops/manager/issues/985) ·
 [#986](https://github.com/sixtyops/manager/issues/986) ·

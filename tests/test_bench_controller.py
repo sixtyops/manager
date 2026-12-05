@@ -90,7 +90,7 @@ if tool == "setup-hook":
         sys.exit(43)
     if mode == "fixture-setup":
         assert counts in (["100"], ["200"])
-        print(json.dumps({"cgroup_peak_bytes": 1024, "host_rss_kib": {
+        print(json.dumps({"storage_verified": True, "cgroup_peak_bytes": 1024, "host_rss_kib": {
             "baseline": 15, "final": 20, "sampled_max": 22, "high_water": 24,
         }}))
     sys.exit(0)
@@ -228,6 +228,7 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr(controller, "ROOT_UID", os.getuid())
     monkeypatch.setattr(controller.pwd, "getpwnam", lambda user: SimpleNamespace(pw_uid=os.getuid()))
     monkeypatch.setattr(controller, "check_hook", lambda: None)
+    monkeypatch.setattr(controller, "check_storage_verifier", lambda: None)
     mount_info = Path("/proc/self/mountinfo")
     mount = f"1 2 0:1 / {spool} rw - tmpfs tmpfs rw"
     read_text = Path.read_text
@@ -474,7 +475,10 @@ def test_result_publication_binds_request_and_retires_previous_results(host, mon
 
     controller.restore()
 
-    assert json.loads(published.read_text()) == {key: value for key, value in pending.items() if key != "run_id"}
+    assert pending["storage_verified"] is True
+    assert json.loads(published.read_text()) == {
+        key: value for key, value in pending.items() if key not in {"run_id", "storage_verified"}
+    }
     assert not old.exists()
     assert foreign.is_symlink()
     assert not controller.PENDING_RESULT.exists()

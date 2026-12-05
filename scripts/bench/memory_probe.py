@@ -7,6 +7,7 @@ import os
 import time
 import tracemalloc
 
+from updater import crypto
 from updater import database as db
 from updater.poller import NetworkPoller
 from updater.vendors import init_vendors
@@ -18,9 +19,12 @@ async def _connect(self):
     return True
 
 
-async def _fixture(path):
+async def _fixture(path, address):
     reader, writer = await asyncio.open_unix_connection(path)
     try:
+        writer.write(address.encode("ascii"))
+        writer.write_eof()
+        await writer.drain()
         return await reader.read()
     finally:
         writer.close()
@@ -32,7 +36,7 @@ async def _curl(self, method, path):
         raise RuntimeError("unexpected synthetic probe request")
     fixture = os.environ.get("SIXTYOPS_MEMORY_FIXTURE")
     if fixture:
-        payload = await _fixture(fixture)
+        payload = await _fixture(fixture, self.ip)
         if not payload:
             raise RuntimeError("fixture response is missing")
         return 200, payload.decode("utf-8")
@@ -56,6 +60,10 @@ async def main():
     count = int(os.environ["SIXTYOPS_MEMORY_CONFIG_COUNT"])
     if count not in (100, 200):
         raise ValueError("unsupported synthetic size")
+    fixture = os.environ.get("SIXTYOPS_MEMORY_FIXTURE")
+    if fixture:
+        crypto._KEY_PATH = db.DB_PATH.with_suffix(".key")
+        crypto.reset_cache()
     db.init_db()
     init_vendors()
     successful_fetches = set()
@@ -75,13 +83,16 @@ async def main():
         raise RuntimeError("synthetic device count does not match the probe size")
 
     gc.collect()
-    fixture = os.environ.get("SIXTYOPS_MEMORY_FIXTURE")
     if fixture:
-        if not await _fixture(fixture):
-            raise RuntimeError("fixture gate closed before measurement")
-        await NetworkPoller().poll_all_configs()
-        while True:
-            time.sleep(60)
+        # Keep the pre-poll read transaction open so snapshots stay in the WAL.
+        with db.get_db() as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM device_configs").fetchone()
+            if not await _fixture(fixture, "ready"):
+                raise RuntimeError("fixture gate closed before measurement")
+            await NetworkPoller().poll_all_configs()
+            while True:
+                time.sleep(60)
 
     with open("/proc/self/clear_refs", "w", encoding="ascii") as counters:
         counters.write("5\n")

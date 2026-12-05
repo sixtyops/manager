@@ -4,9 +4,12 @@
 import json
 import math
 import os
+import pwd
 import re
+import secrets
 import selectors
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,6 +22,9 @@ from memory_probe_contract import parse_memory_result
 DOCKER = "/usr/bin/docker"
 IMAGE = "ghcr.io/sixtyops/manager"
 PROBE = Path(__file__).with_name("memory_probe.py")
+VERIFIER = Path(__file__).with_name("storage_verifier.py")
+STORAGE_FILES = {"bench.db": 16 << 20, "bench.db-wal": 32 << 20, "bench.key": 128}
+STORAGE_SECONDS = 10
 OUTPUT_LIMIT = 4096
 NO_CREATE = 42
 PROBE_UID = 1500
@@ -36,7 +42,7 @@ SETUP_SECONDS = 5
 FREEZE_SECONDS = 2
 MEASUREMENT_SECONDS = 30
 RSS_SAMPLE_SECONDS = 0.1
-FIXTURE = b'{"network":{"interfaces":{}},"system":{"name":"offline-bench"}}'
+READY = b'{"ready":true}'
 
 
 class MissingCounterError(RuntimeError):
@@ -52,6 +58,10 @@ class SetupCheckError(ValueError):
 
 
 class SetupCleanupError(RuntimeError):
+    pass
+
+
+class StorageCheckError(RuntimeError):
     pass
 
 
@@ -282,7 +292,7 @@ def _isolated_setup(image, name, mount, entrypoint, args, deadline, run_id, opti
             raise ValueError("probe identity changed during freeze")
         _check_limits(cgroup)
         yield container_id, process, cgroup, start_ticks
-    except (MissingCounterError, FreezeTimeoutError):
+    except (MissingCounterError, FreezeTimeoutError, StorageCheckError):
         raise
     except Exception as error:
         raise SetupCheckError(str(error)) from error
@@ -320,7 +330,47 @@ def _preflight(image, deadline, run_id):
             raise MissingCounterError("host counter is missing") from error
 
 
-def _serve_interval(gate, process, start_ticks, deadline):
+def _fixture_records(count):
+    def config(index):
+        interfaces = {
+            f"lan{port}": {
+                "ifname": f"eth0.{port}", "proto": "static", "ipaddr": f"198.51.100.{index}",
+                "netmask": "255.255.255.0", "gateway": "198.51.100.254",
+                "dns": ["203.0.113.53", "203.0.113.54"], "mtu": 1500, "zone": f"lan{port}",
+            }
+            for port in range(1, 9 + index % 9)
+        }
+        return {"network": {"interfaces": interfaces}, "system": {"name": secrets.token_hex(16)}}
+
+    return {
+        f"192.0.2.{index}": json.dumps(config(index), sort_keys=True, separators=(",", ":"))
+        for index in range(1, count + 1)
+    }
+
+
+def _serve_fixture(client, fixtures, served, deadline):
+    end = min(deadline, time.monotonic() + 0.02)
+    request = bytearray()
+    try:
+        while len(request) < 16:
+            client.settimeout(_remaining(end))
+            chunk = client.recv(16 - len(request))
+            if not chunk:
+                break
+            request.extend(chunk)
+        address = request.decode("ascii")
+        record = fixtures.get(address)
+        if address != "ready" and record is None:
+            return
+        client.settimeout(_remaining(end))
+        client.sendall(READY if record is None else record.encode("utf-8"))
+        if record is not None:
+            served.add(address)
+    except (TimeoutError, ConnectionError, UnicodeDecodeError):
+        return
+
+
+def _serve_interval(gate, process, start_ticks, deadline, fixtures, served):
     sampled_max = 0
     next_sample = time.monotonic()
     with selectors.DefaultSelector() as ready:
@@ -335,18 +385,13 @@ def _serve_interval(gate, process, start_ticks, deadline):
             if ready.select(wait) and time.monotonic() < deadline:
                 client, _ = gate.accept()
                 with client:
-                    client.setblocking(False)
-                    if time.monotonic() < deadline:
-                        try:
-                            client.send(FIXTURE)
-                        except (BlockingIOError, BrokenPipeError, ConnectionResetError):
-                            pass
+                    _serve_fixture(client, fixtures, served, deadline)
     if sampled_max == 0:
         raise ValueError("probe has no RSS sample in the measured interval")
     return sampled_max
 
 
-def _measure(gate, identity, work_end):
+def _measure(gate, identity, work_end, fixtures, served):
     cid, process, cgroup, start_ticks = identity
     if _fields(cgroup / "cgroup.events")["frozen"] != "1":
         raise ValueError("probe is not frozen before measurement")
@@ -355,13 +400,13 @@ def _measure(gate, identity, work_end):
         baseline = _reset_rss(process)
         _check_oom(cgroup)
         deadline = time.monotonic() + MEASUREMENT_SECONDS
-        if deadline + FREEZE_SECONDS >= work_end:
+        if deadline + FREEZE_SECONDS + STORAGE_SECONDS >= work_end:
             raise TimeoutError("insufficient time for measured interval")
         _arm_deadline(cid, deadline)
         try:
             _remaining(deadline)
             (cgroup / "cgroup.freeze").write_text("0")
-            sampled_max = _serve_interval(gate, process, start_ticks, deadline)
+            sampled_max = _serve_interval(gate, process, start_ticks, deadline, fixtures, served)
         finally:
             try:
                 gate.close()
@@ -385,6 +430,63 @@ def _measure(gate, identity, work_end):
         }
 
 
+def _copy_storage(file_dir, name, target, limit, deadline):
+    _remaining(deadline)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=file_dir)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= limit:
+            raise StorageCheckError("invalid probe storage file")
+        with target.open("xb") as destination:
+            pending = info.st_size
+            while pending:
+                _remaining(deadline)
+                chunk = source.read(min(pending, 65536))
+                if not chunk:
+                    raise StorageCheckError("short probe storage read")
+                destination.write(chunk)
+                pending -= len(chunk)
+            if source.read(1):
+                raise StorageCheckError("probe storage size changed")
+
+
+def _verify_storage(identity, fixtures, served, deadline):
+    cid, process, cgroup, _ = identity
+    if served != fixtures.keys():
+        raise StorageCheckError("probe did not fetch all fixture records")
+    if _identity(cid, deadline) != identity or _fields(cgroup / "cgroup.events")["frozen"] != "1":
+        raise StorageCheckError("probe identity or freeze changed before extraction")
+    account = pwd.getpwnam("nobody")
+    if not account.pw_uid or not account.pw_gid:
+        raise StorageCheckError("invalid storage verifier user")
+
+    with tempfile.TemporaryDirectory(prefix="probe-storage-", dir="/tmp") as path:
+        directory = Path(path)
+        root_fd = os.open(process / "root", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            file_dir = os.open("tmp", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+            try:
+                for name, limit in STORAGE_FILES.items():
+                    target = directory / name
+                    _copy_storage(file_dir, name, target, limit, deadline)
+                    target.chmod(0o400)
+                    os.chown(target, account.pw_uid, account.pw_gid)
+            finally:
+                os.close(file_dir)
+        finally:
+            os.close(root_fd)
+
+        os.chown(directory, account.pw_uid, account.pw_gid)
+        subprocess.run(
+            ["/usr/bin/python3", "-I", str(VERIFIER)], cwd=directory, env={},
+            user=account.pw_uid, group=account.pw_gid, extra_groups=[],
+            input=json.dumps(fixtures).encode("utf-8"),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            check=True, timeout=_remaining(deadline),
+        )
+    _remaining(deadline)
+
+
 def _fixture_setup(image, deadline, run_id, count):
     with ExitStack() as stack:
         try:
@@ -398,6 +500,7 @@ def _fixture_setup(image, deadline, run_id, count):
             source = Path(directory) / "memory_probe.py"
             source.write_bytes(PROBE.read_bytes())
             source.chmod(0o444)
+            fixtures = _fixture_records(count)
         except OSError as error:
             raise NoCreateError("fixture socket setup failed") from error
         mount = f"type=bind,src={path},dst={FIXTURE_SOCKET},readonly"
@@ -410,9 +513,15 @@ def _fixture_setup(image, deadline, run_id, count):
         with _isolated_setup(image, "sixtyops-bench-fixture-setup", mount, "python",
                              ["/bench-probe.py"], deadline, run_id, options) as identity:
             try:
-                return _measure(gate, identity, deadline - 10)
+                evidence = _measure(gate, identity, deadline - 10, fixtures, served := set())
             except (FileNotFoundError, KeyError) as error:
                 raise MissingCounterError("host counter is missing") from error
+            try:
+                _verify_storage(identity, fixtures, served,
+                                min(deadline - 10, time.monotonic() + STORAGE_SECONDS))
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                raise StorageCheckError("probe storage verification failed") from error
+            return {**evidence, "storage_verified": True}
 
 
 def _run_probe(digest, run_id, name, count, deadline):
@@ -500,6 +609,8 @@ if __name__ == "__main__":
         sys.exit(44)
     except SetupCleanupError:
         sys.exit(45)
+    except StorageCheckError:
+        sys.exit(47)
     except SetupCheckError:
         sys.exit(46)
     except Exception as error:

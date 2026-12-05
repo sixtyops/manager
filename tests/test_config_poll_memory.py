@@ -384,6 +384,8 @@ def fake_setup(fake_probe_docker, monkeypatch, tmp_path):
                 client = socket.socket(socket.AF_UNIX)
                 clients.append(client)
                 client.connect(mount.split("src=", 1)[1].split(",", 1)[0])
+                client.sendall(b"ready")
+                client.shutdown(socket.SHUT_WR)
             return cid
         if command == "start":
             assert json.loads(journal.read_text())["setup_container_id"] == cid
@@ -398,6 +400,7 @@ def fake_setup(fake_probe_docker, monkeypatch, tmp_path):
         return ""
 
     monkeypatch.setattr(hook, "_docker", docker)
+    monkeypatch.setattr(hook, "_verify_storage", lambda *args: None)
     with tempfile.TemporaryDirectory(dir="/tmp") as socket_root:
         monkeypatch.setattr(hook, "FIXTURE_ROOT", Path(socket_root))
         yield hook, process, cgroup, calls, clients
@@ -419,11 +422,12 @@ def test_candidate_stdout_cannot_release_fixture_gate(fake_setup, monkeypatch):
         assert (path / "cgroup.freeze").read_text() == "1"
 
     monkeypatch.setattr(hook, "_freeze", check_gate)
-    assert hook._fixture_setup("image", time.monotonic() + 20, "b" * 32, 100) == {
+    assert hook._fixture_setup("image", time.monotonic() + 30, "b" * 32, 100) == {
+        "storage_verified": True,
         "cgroup_peak_bytes": 50,
         "host_rss_kib": {"baseline": 15, "final": 15, "sampled_max": 15, "high_water": 20},
     }
-    assert clients[0].recv(4096) == hook.FIXTURE
+    assert clients[0].recv(4096) == hook.READY
     assert [command for command, _ in calls][-2:] == ["rm", "container"]
 
 
@@ -611,7 +615,7 @@ def test_measured_probe_resets_peak_and_includes_freeze_latency(measured_probe, 
     def request_freeze(path, deadline, on_request=None):
         if on_request is not None:
             freeze_requested_at.append(probe.clock.now)
-            assert probe.clients[0].recv(4096) == hook.FIXTURE
+            assert probe.clients[0].recv(4096) == hook.READY
             assert probe.clients[0].recv(1) == b""
             counters.write_text("populated 1\nfrozen 0\n")
         freeze(path, deadline, on_request)
@@ -692,10 +696,10 @@ def test_measured_probe_freezes_before_removal_on_early_exit(measured_probe, mon
     probe = measured_probe
     serve = probe.hook._serve_interval
 
-    def exit_early(gate, process, start_ticks, deadline):
+    def exit_early(gate, process, start_ticks, deadline, fixtures, served):
         stat = process / "stat"
         stat.write_text(stat.read_text().replace(") S ", ") Z "))
-        return serve(gate, process, start_ticks, deadline)
+        return serve(gate, process, start_ticks, deadline, fixtures, served)
 
     monkeypatch.setattr(probe.hook, "_serve_interval", exit_early)
     with pytest.raises(probe.hook.SetupCheckError, match="probe process exited"):
@@ -767,10 +771,12 @@ def test_measured_probe_rejects_peak_above_ceiling(measured_probe, monkeypatch):
     assert [command for command, _ in probe.calls][-2:] == ["rm", "container"]
 
 
-def test_measured_workload_uses_host_fixtures_and_stays_alive(monkeypatch, mock_db):
+def test_measured_workload_uses_host_fixtures_and_stays_alive(monkeypatch, tmp_path):
     monkeypatch.setenv("SIXTYOPS_MEMORY_CONFIG_COUNT", "100")
     monkeypatch.setenv("SIXTYOPS_MEMORY_FIXTURE", "/fixture.sock")
-    monkeypatch.setattr(db, "init_db", lambda: None)
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "bench.db")
+    monkeypatch.setattr(crypto, "_KEY_PATH", tmp_path / "bench.key")
+    monkeypatch.setattr(crypto, "_fernet", None)
     monkeypatch.setattr(TachyonDriver, "connect", TachyonDriver.connect)
     monkeypatch.setattr(TachyonClient, "_curl", TachyonClient._curl)
     connections = []
@@ -783,9 +789,10 @@ def test_measured_workload_uses_host_fixtures_and_stays_alive(monkeypatch, mock_
         pass
 
     async def connect(path):
-        connections.append(path)
+        assert path == "/fixture.sock"
         return (SimpleNamespace(read=read_fixture),
-                SimpleNamespace(close=lambda: None, wait_closed=wait_closed))
+                SimpleNamespace(write=connections.append, write_eof=lambda: None,
+                                drain=wait_closed, close=lambda: None, wait_closed=wait_closed))
 
     class Parked(Exception):
         pass
@@ -803,8 +810,9 @@ def test_measured_workload_uses_host_fixtures_and_stays_alive(monkeypatch, mock_
     with pytest.raises(Parked):
         runpy.run_path(str(probe), init_globals={"open": reject_self_counter_access})
 
-    assert connections == ["/fixture.sock"] * 101
     addresses = [f"192.0.2.{index}" for index in range(1, 101)]
+    assert connections[0] == b"ready"
+    assert sorted(connections[1:]) == sorted(ip.encode("ascii") for ip in addresses)
     assert all(db.get_latest_device_config(ip)["config_json"] == fixture.decode() for ip in addresses)
 
 

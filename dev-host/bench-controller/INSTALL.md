@@ -135,6 +135,7 @@ Expect: Root owns the hook directory. Group and other users lack write access.
 ```bash
 install -o root -g root -m 0750 /root/sixtyops-manager/scripts/bench/controller_hook.py /usr/local/libexec/sixtyops-bench-hook
 install -o root -g root -m 0640 /root/sixtyops-manager/scripts/bench/memory_probe.py /root/sixtyops-manager/scripts/bench/memory_probe_contract.py /usr/local/libexec/
+install -o root -g root -m 0644 /root/sixtyops-manager/scripts/bench/storage_verifier.py /usr/local/libexec/
 ```
 
 Expect: Root can execute the trusted hook. It runs offline with the Python
@@ -144,7 +145,10 @@ and passes the verified image digest to the hook. Recovery removes containers th
 match the recorded names, image, and run label. The controller rejects images
 that declare Docker volumes. Docker logging is disabled for bench containers.
 
-Install the host distribution's `busybox-static` and `binutils` packages.
+Install the host distribution's `busybox-static`, `binutils`, and
+`python3-cryptography` packages. The host verifier uses the `nobody` account
+and the system Python. It checks frozen storage before the controller stops
+the dev service. Check the service journal for both storage verdicts.
 The hook uses `readelf` to check that `/usr/bin/busybox` has no dynamic loader.
 Install the updated service unit with the controller and hook. The unit allows
 the hook to write to the cgroup freezer and reset the memory peak.
