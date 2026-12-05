@@ -1454,3 +1454,41 @@ def test_candidate_route_recovery_record_blocks_new_request(host, monkeypatch, c
     assert "recovery is incomplete" in capsys.readouterr().err
     assert not run
     assert json.loads(host.state.read_text()) == {"candidate_route": {"network_pending": True}}
+
+
+def test_provision_inputs_pass_privately(tmp_path, monkeypatch):
+    import hashlib
+
+    digest = hashlib.sha256(b"firmware").hexdigest()
+    endpoints = [("192.0.2.10", 443), ("192.0.2.11", 443)]
+    config = tmp_path / "candidate-inputs.json"
+    config.write_text(json.dumps({
+        "endpoints": endpoints, "username": "fake-lab-user", "password": "fake-lab-password",
+        "firmware": {"target.bin": digest},
+    }))
+    config.chmod(0o600)
+    artifacts = tmp_path / "candidate-firmware"
+    artifacts.mkdir(mode=0o700)
+    artifact = artifacts / digest
+    artifact.write_bytes(b"firmware")
+    artifact.chmod(0o600)
+    monkeypatch.setattr(controller, "ROOT", tmp_path)
+    monkeypatch.setattr(controller, "ROOT_UID", os.getuid())
+
+    def command(args, operation, *, input, pass_fds, discard_output, **kwargs):
+        plan = json.loads(input)
+        assert plan["bootstrap"] == "fake-bootstrap-password"
+        assert len(plan["operator"]) >= 32
+        assert plan["defaults"]["password"] == "fake-lab-password"
+        assert all(secret not in str(args) + operation + str(kwargs) for secret in (
+            plan["bootstrap"], plan["operator"], plan["defaults"]["password"],
+        ))
+        assert discard_output
+        assert kwargs["env"] == {}
+        assert plan["artifacts"] == [["target.bin", digest, pass_fds[0]]]
+        assert os.read(pass_fds[0], 32) == b"firmware"
+
+    budget = SimpleNamespace(command=command)
+    controller.provision_candidate(budget, "https://127.0.0.1:8123", endpoints, "fake-bootstrap-password")
+    with pytest.raises(controller.BenchError, match="approved endpoints"):
+        controller.provision_candidate(budget, "https://127.0.0.1:8123", endpoints[::-1], "fake-bootstrap-password")

@@ -100,3 +100,137 @@ def test_verified_health_uses_explicit_ca_and_hostname_check(monkeypatch, tmp_pa
     monkeypatch.setattr(client.http.client, "HTTPSConnection", reject_hostname)
     with pytest.raises(client.ClientError, match="API request failed"):
         client.check_health("https://127.0.0.1:8123", cafile=ca)
+
+
+@pytest.fixture
+def plan():
+    import hashlib
+
+    return {
+        "bootstrap": "fake-bootstrap-password",
+        "operator": "fake-operator-password",
+        "defaults": {"enabled": True, "username": "fake-lab-user", "password": "fake-lab-password"},
+        "artifacts": [("target.bin", hashlib.sha256(b"firmware").hexdigest(), 9)],
+    }
+
+
+class ProvisionAPI:
+    base = "https://127.0.0.1:8123"
+    location = "/setup"
+    send_cookie = True
+    operator_role = "operator"
+    aps = []
+    files = [{"name": "target.bin", "size": 8}]
+
+    def __init__(self):
+        self.calls = []
+        self.logins = 0
+
+    def request(self, base, method, path, *, cafile, headers, body, status):
+        from email.message import Message
+
+        assert base == self.base
+        assert cafile == Path("test-ca.pem")
+        self.calls.append((method, path))
+        if method != "GET":
+            assert headers["Origin"] == base
+        if path == "/login":
+            assert status == 303
+            assert "Cookie" not in headers
+            self.logins += 1
+            response = Message()
+            response["Location"] = self.location
+            if self.send_cookie:
+                response["Set-Cookie"] = f"session_id=fake-session-token-{self.logins}; HttpOnly"
+            return response
+        cookie = headers["Cookie"]
+        is_admin = cookie == "session_id=fake-session-token-1"
+        if path == "/logout":
+            assert is_admin and status == 303
+            response = Message()
+            response["Location"] = "/login"
+            return response
+        answer = {
+            "/api/users/me": {"username": "bench" if is_admin else "bench-operator",
+                              "role": "admin" if is_admin else self.operator_role},
+            "/api/aps": {"aps": self.aps},
+            "/api/cpes": {"cpes": []},
+            "/api/switches": {"switches": []},
+            "/api/users": {},
+            "/api/upload-firmware": {"filename": "target.bin", "size": 8},
+            "/api/firmware-files": {"files": self.files},
+            "/api/auth/device-defaults": {"success": True},
+        }[path]
+        if path in ("/api/upload-firmware", "/api/firmware-files"):
+            assert not is_admin
+        if path == "/api/upload-firmware":
+            assert body[1] == b"firmware"
+            assert int(headers["Content-Length"]) == sum(map(len, body))
+        if path in ("/api/users", "/api/auth/device-defaults"):
+            assert is_admin
+        return json.dumps(answer).encode()
+
+    def provision(self, plan, *, read=lambda *_: b"firmware"):
+        admin, operator = [client.Session(self.base, Path("test-ca.pem"), request=self.request)
+                           for _ in range(2)]
+        client.provision(admin, operator, plan, read=read)
+        return admin, operator
+
+
+@pytest.mark.parametrize("location", ["/setup", ProvisionAPI.base + "/setup"])
+def test_provisions_over_same_origin_with_fresh_session(plan, location):
+    api = ProvisionAPI()
+    api.location = location
+    admin, operator = api.provision(plan)
+    assert api.calls[-2:] == [("PUT", "/api/auth/device-defaults"), ("POST", "/logout")]
+    assert admin.cookie is None
+    assert operator.cookie == "session_id=fake-session-token-2"
+    assert api.logins == 2
+
+
+@pytest.mark.parametrize(("attribute", "value", "error"), [
+    ("location", "//example.invalid/setup", "redirect"),
+    ("location", "http://127.0.0.1:8123/setup", "redirect"),
+    ("send_cookie", False, "session cookie"),
+    ("operator_role", "admin", "role differs"),
+    ("aps", [{"ip": "192.0.2.99"}], "inventory is not empty"),
+    ("files", [{"name": "unexpected.bin", "size": 8}], "firmware inventory differs"),
+])
+def test_bad_provisioning_stops_before_lab_settings(plan, attribute, value, error):
+    api = ProvisionAPI()
+    setattr(api, attribute, value)
+    with pytest.raises(client.ClientError, match=error):
+        api.provision(plan)
+    assert ("PUT", "/api/auth/device-defaults") not in api.calls
+    if attribute != "files":
+        assert ("POST", "/api/upload-firmware") not in api.calls
+
+
+def test_bad_artifact_digest_stops_before_upload(plan):
+    api = ProvisionAPI()
+    with pytest.raises(client.ClientError, match="digest or size"):
+        api.provision(plan, read=lambda *_: b"different firmware")
+    assert ("POST", "/api/upload-firmware") not in api.calls
+    assert ("PUT", "/api/auth/device-defaults") not in api.calls
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_provision_cli_output_contains_no_credentials(plan, monkeypatch, capsys, fails):
+    monkeypatch.setattr(client.sys, "argv", ["client", "--provision", ProvisionAPI.base, "test-ca.pem"])
+    monkeypatch.setattr(client.sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(plan).encode())})())
+    monkeypatch.setattr(client, "check_health", lambda *_, **__: None)
+    api = ProvisionAPI()
+    original_provision = client.provision
+    session = client.Session
+    monkeypatch.setattr(client, "Session", lambda *args: session(*args, request=api.request))
+
+    def provision(*args):
+        original_provision(*args, read=lambda *_: b"firmware")
+        if fails:
+            raise ValueError(plan["bootstrap"])
+
+    monkeypatch.setattr(client, "provision", provision)
+    assert client.main() == int(fails)
+    stdout, stderr = capsys.readouterr()
+    assert stdout == ""
+    assert stderr == ("candidate account or input provisioning failed\n" if fails else "")

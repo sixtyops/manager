@@ -8,12 +8,14 @@ import math
 import os
 import pwd
 import re
+import secrets
 import shutil
 import stat
 import subprocess
 import sys
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 ROOT = Path("/var/lib/sixtyops-bench")
@@ -518,6 +520,48 @@ def route_config():
     return settings(json.loads(config.read_text(encoding="utf-8")))
 
 
+def provision_candidate(budget, base, devices, bootstrap):
+    config = ROOT / "candidate-inputs.json"
+    info = trusted_path(config, stat.S_ISREG, 0o077)
+    if not 0 < info.st_size <= 8192:
+        raise BenchError("invalid candidate input manifest size")
+    try:
+        inputs = json.loads(config.read_text(encoding="utf-8"))
+        if (inputs["endpoints"] != [list(endpoint) for endpoint in devices]
+                or any(not isinstance(inputs[key], str) or not inputs[key]
+                       for key in ("username", "password"))
+                or not isinstance(inputs["firmware"], dict)
+                or not inputs["firmware"]):
+            raise ValueError()
+    except (KeyError, TypeError, ValueError):
+        raise BenchError("invalid candidate input manifest or approved endpoints") from None
+
+    firmware = ROOT / "candidate-firmware"
+    trusted_path(firmware, stat.S_ISDIR, 0o077)
+    account = pwd.getpwnam("nobody")
+    with ExitStack() as files:
+        artifacts = []
+        for filename, digest in inputs["firmware"].items():
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise BenchError("invalid approved firmware digest")
+            path = firmware / digest
+            trusted_path(path, stat.S_ISREG, 0o077)
+            source = files.enter_context(path.open("rb"))
+            artifacts.append((filename, digest, source.fileno()))
+        plan = {
+            "bootstrap": bootstrap,
+            "operator": secrets.token_urlsafe(32),
+            "defaults": {"enabled": True, "username": inputs["username"], "password": inputs["password"]},
+            "artifacts": artifacts,
+        }
+        budget.command(
+            ["/usr/bin/python3", "-I", str(ROUTE_CLIENT), "--provision", base, str(ROUTE_CA)],
+            "verified candidate account and input provisioning", timeout=120, discard_output=True,
+            input=json.dumps(plan), pass_fds=tuple(fd for _, _, fd in artifacts),
+            user=account.pw_uid, group=account.pw_gid, extra_groups=[], env={},
+        )
+
+
 def restore():
     saved = ROOT / "previous.json"
     if not saved.exists():
@@ -650,7 +694,7 @@ def run_candidate(request, lock_fds=()):
     record_state(state)
     route = candidate_route(budget, state) if network_settings else None
     if route:
-        route.prepare(*network_settings)
+        route.prepare(*network_settings, allow_devices=False)
         state["stop_pending"] = True
         record_state(state)
     budget.docker("stop", "--time", "20", current["Id"], timeout=35)
@@ -662,7 +706,8 @@ def run_candidate(request, lock_fds=()):
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--log-driver", "none",
             "--pids-limit", "256", "--memory", "2g", "--cpus", "2",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=16m", "--user", "1500:1500",
+            "--tmpfs", f"/tmp:rw,nosuid,nodev,noexec,size={144 if route else 16}m",
+            "--user", "1500:1500",
             "--entrypoint", "python"]
     if route:
         args[:6] = ["create", "--name", route.route["name"], "--network", route.route["network_id"],
@@ -676,7 +721,8 @@ def run_candidate(request, lock_fds=()):
             raise BenchError("disposable volume name is occupied by a different run")
         args += ["--mount", f"type=volume,src={volume},dst={path},volume-nocopy"]
     args += ["--env", "ADMIN_USERNAME=bench", "--env", "ADMIN_PASSWORD", image, "-m", "updater.app"]
-    options = {"timeout": 120, "env": {**os.environ, "ADMIN_PASSWORD": "bench-only"}}
+    bootstrap = secrets.token_urlsafe(32)
+    options = {"timeout": 120, "env": {**os.environ, "ADMIN_PASSWORD": bootstrap}}
     candidate_id = (route.start(args, route.route["name"], **options) if route
                     else budget.docker(*args, **options))
     budget.docker(
@@ -688,11 +734,8 @@ def run_candidate(request, lock_fds=()):
     )
     wait_health(budget, candidate_id)
     if route:
-        account = pwd.getpwnam("nobody")
         with route.proxy(ROOT / "candidate-route.pem", ROOT / "candidate-route.key") as base:
-            budget.command(["/usr/bin/python3", "-I", str(ROUTE_CLIENT), "--health", base, str(ROUTE_CA)],
-                           "verified candidate API health", timeout=10,
-                           user=account.pw_uid, group=account.pw_gid, extra_groups=[])
+            provision_candidate(budget, base, network_settings[1], bootstrap)
     probe_names = [f"bench-{run_id}-memory-{count}" for count in (100, 200)]
     if any(named_container(budget, name) for name in probe_names):
         raise BenchError("memory probe container name is already occupied")

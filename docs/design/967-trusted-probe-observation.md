@@ -172,8 +172,28 @@ certificate and hostname. The host holds the private key.
 
 | Recovery state | Write boundary and rule | Recovery action |
 | --- | --- | --- |
+| Names reserved, network create not issued | Check Docker and both firewall tables for collisions before recording create intent. Stop on any collision or lookup failure. | Leave pre-existing resources in place. |
 | Network intent | Save the bridge and network name and the IPv6 bridge table identity (`ipv6_table`) before creation. The inet table uses the network name. Save the full network ID after Docker returns it. | Require a matching run label and bridge before adopting a late create. If creation may still complete, keep the journal even if the name is absent. |
+| Network ID saved, restrictions unconfirmed | Save the rules before the nftables transaction. Require both rule readbacks. Do not start the candidate until both match. | Locate the network by full ID and run label. Check both tables for a partial or late install. Retain the journal if the outcome remains uncertain. |
 | Rules installed | Load both tables in one transaction. Read back both tables before candidate start. | Keep both tables until Docker confirms candidate removal. A missing table, read error, or mismatch blocks start. |
 | Candidate intent | Save create intent before calling Docker. Save the full returned ID before start. | Confirm identity before adopting a late create. An absent name alone does not settle an interrupted create. |
+| Container ID saved, start unconfirmed | Save the full container ID before Docker start. Require the image, run label, network ID and firewall rules to match. | Use the saved ID and reserved name for cleanup even if Docker start did not return. |
 | Candidate started and proxy active | Check the container attachment and network membership before starting and before opening an upstream connection. TLS failure blocks the run. | The proxy closes with the controller. Recover the candidate by exact identity. |
 | Candidate removal confirmed | Confirm the name and full ID are absent and persist that result before releasing the rules. | Remove the verified network and both tables. Keep the journal and block requests until all cleanup checks pass. |
+| Proxy closed, network cleanup pending | Verify the candidate name and ID are absent before removing the verified network or either firewall table. | Check the network name and ID and both table names again before clearing the recovery record. |
+
+## Slice 3 for [#960](https://github.com/sixtyops/manager/issues/960). Accounts and staged inputs
+
+**Key points**
+
+Provision accounts and firmware over the verified proxy. Keep device traffic
+blocked during this slice. Start with an empty disposable inventory.
+
+**Detail**
+
+| Recovery state | Write boundary and rule | Recovery action |
+| --- | --- | --- |
+| Bootstrap credentials ready | Generate fresh passwords for the candidate and operator. Pass the credentials through a private subprocess input or environment. Keep them out of controller state and results. | Remove the candidate and its disposable volumes. Generate new passwords on a new run. |
+| Bootstrap session verified | Require a same-origin login redirect, a session cookie and the expected username and admin role. Check that the AP, CPE and switch inventories are empty. | Stop provisioning on a mismatch. Discard the session with the candidate. |
+| Operator session verified | Create the operator as admin. Verify the operator independently in a fresh session before staging firmware or setting lab defaults. | Stop provisioning if login or role verification fails. Discard both sessions with the candidate. |
+| Firmware and lab defaults staged | Verify each approved artifact digest before upload. Compare the candidate firmware inventory with the staged files. Submit only the dedicated lab defaults as admin. | Keep device traffic blocked on any failure. Remove the candidate and disposable volumes before clearing recovery. |

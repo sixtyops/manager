@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import http.client
+import hashlib
 import json
+import os
+import re
+import secrets
 import ssl
 import sys
 import tempfile
-from urllib.parse import urlsplit
+from http.cookies import SimpleCookie
+from urllib.parse import urlencode, urljoin, urlsplit
 from pathlib import Path
 
 MANIFEST = Path(__file__).with_name("manifest.json")
 MAX_BODY = 65536
 MAX_RESULT = 2048
 TIMEOUT = 5
+MAX_FIRMWARE = 128 * 1024 * 1024
+BOOTSTRAP_USER = "bench"
+OPERATOR_USER = "bench-operator"
 
 
 class ClientError(Exception):
@@ -30,32 +38,141 @@ def _read_limited(response, limit: int = MAX_BODY) -> bytes:
     raise ClientError("response exceeds size limit")
 
 
-def _get(base: str, route: str, *, cafile: Path | None = None) -> object:
+def _request(base, method, route, *, cafile=None, body=None, headers=None, status=200):
     url = urlsplit(base)
     if url.scheme != "https" or not url.hostname or url.username or url.query or url.fragment:
         raise ClientError("invalid HTTPS API origin")
     context = ssl.create_default_context(cafile=cafile)
     connection = http.client.HTTPSConnection(url.hostname, url.port, context=context, timeout=TIMEOUT)
     try:
-        connection.request("GET", url.path.rstrip("/") + route)
+        if headers is None:
+            connection.request(method, url.path.rstrip("/") + route)
+        else:
+            connection.request(method, url.path.rstrip("/") + route, body, headers)
         with connection.getresponse() as response:
-            if response.status != 200:
+            if response.status != status:
                 raise ClientError("unexpected HTTP status")
-            raw = _read_limited(response)
-    except (OSError, http.client.HTTPException) as exc:
-        raise ClientError("API request failed") from exc
+            if status == 303:
+                return response.headers
+            return _read_limited(response)
+    except (OSError, http.client.HTTPException):
+        raise ClientError("API request failed") from None
     finally:
         connection.close()
+
+
+def _json(raw):
     try:
         return json.loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ClientError("malformed API response") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ClientError("malformed API response") from None
+
+
+def _get(base: str, route: str, *, cafile: Path | None = None) -> object:
+    return _json(_request(base, "GET", route, cafile=cafile))
 
 
 def check_health(base: str, *, cafile: Path | None = None) -> None:
     health = _get(base, "/healthz", cafile=cafile) if cafile is not None else _get(base, "/healthz")
-    if health != {"status": "ok"}:
+    if health not in ({"status": "ok"}, {"status": "ok", "db": "ok"}):
         raise ClientError("health case failed")
+
+
+class Session:
+    def __init__(self, base, cafile, *, request=_request):
+        self.base = base
+        self.cafile = cafile
+        self.request = request
+        self.cookie = None
+
+    def send(self, method, path, *, body=None, headers=None, status=200):
+        headers = {"Accept": "application/json", **(headers or {})}
+        if method != "GET":
+            headers["Origin"] = self.base
+        if self.cookie:
+            headers["Cookie"] = self.cookie
+        return self.request(self.base, method, path, cafile=self.cafile,
+                            body=body, headers=headers, status=status)
+
+    def check_redirect(self, headers, allowed_paths):
+        locations = headers.get_all("Location", [])
+        if len(locations) != 1:
+            raise ClientError("invalid session redirect")
+        target = urlsplit(urljoin(self.base, locations[0]))
+        origin = urlsplit(self.base)
+        if ((target.scheme, target.netloc) != (origin.scheme, origin.netloc)
+                or target.path not in allowed_paths or target.query or target.fragment):
+            raise ClientError("invalid session redirect")
+
+    def login(self, username, password, role):
+        self.cookie = None
+        headers = self.send("POST", "/login", status=303,
+                            body=urlencode({"username": username, "password": password}),
+                            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.check_redirect(headers, {"/", "/setup"})
+        cookies = [SimpleCookie(value).get("session_id")
+                   for value in headers.get_all("Set-Cookie", [])]
+        sessions = [cookie.value for cookie in cookies if cookie is not None]
+        if len(sessions) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", sessions[0]):
+            raise ClientError("missing or invalid session cookie")
+        self.cookie = "session_id=" + sessions[0]
+        if self.json("GET", "/api/users/me") != {"username": username, "role": role}:
+            raise ClientError("session identity or role differs")
+
+    def json(self, method, path, data=None):
+        headers = {"Content-Type": "application/json"} if data is not None else None
+        body = json.dumps(data).encode() if data is not None else None
+        return _json(self.send(method, path, body=body, headers=headers))
+
+    def upload(self, filename, blob):
+        boundary = secrets.token_hex(24)
+        start = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+                 f"filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode()
+        end = f"\r\n--{boundary}--\r\n".encode()
+        headers = {"Content-Type": f"multipart/form-data; boundary={boundary}",
+                   "Content-Length": str(len(start) + len(blob) + len(end))}
+        response = self.send("POST", "/api/upload-firmware", body=(start, blob, end), headers=headers)
+        if _json(response) != {"filename": filename, "size": len(blob)}:
+            raise ClientError("firmware upload confirmation differs")
+
+    def logout(self):
+        self.check_redirect(self.send("POST", "/logout", status=303), {"/login"})
+        self.cookie = None
+
+
+def read_artifact(fd, limit):
+    with os.fdopen(fd, "rb") as stream:
+        return stream.read(limit)
+
+
+def provision(admin, operator, plan, *, read=read_artifact):
+    admin.login(BOOTSTRAP_USER, plan["bootstrap"], "admin")
+    for kind in ("aps", "cpes", "switches"):
+        if admin.json("GET", f"/api/{kind}") != {kind: []}:
+            raise ClientError("candidate inventory is not empty")
+    user = {"username": OPERATOR_USER, "password": plan["operator"], "role": "operator"}
+    admin.json("POST", "/api/users", user)
+    operator.login(OPERATOR_USER, plan["operator"], "operator")
+
+    staged = {}
+    remaining = MAX_FIRMWARE
+    for filename, digest, fd in plan["artifacts"]:
+        if (filename in staged or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", filename)
+                or Path(filename).suffix not in {".bin", ".img", ".npk", ".tar", ".gz"}):
+            raise ClientError("invalid approved firmware filename")
+        blob = read(fd, remaining + 1)
+        if not 0 < len(blob) <= remaining or hashlib.sha256(blob).hexdigest() != digest:
+            raise ClientError("approved firmware digest or size differs")
+        operator.upload(filename, blob)
+        remaining -= len(blob)
+        staged[filename] = len(blob)
+    files = operator.json("GET", "/api/firmware-files")["files"]
+    if (not staged or len(files) != len(staged)
+            or {row["name"]: row["size"] for row in files} != staged):
+        raise ClientError("candidate firmware inventory differs")
+    if admin.json("PUT", "/api/auth/device-defaults", plan["defaults"]) != {"success": True}:
+        raise ClientError("lab settings confirmation differs")
+    admin.logout()
 
 
 def run(base: str, *, manifest: Path = MANIFEST, scratch: Path | None = None) -> dict:
@@ -83,6 +200,19 @@ def run(base: str, *, manifest: Path = MANIFEST, scratch: Path | None = None) ->
 
 
 def main() -> int:
+    if len(sys.argv) == 4 and sys.argv[1] == "--provision":
+        try:
+            base, ca = sys.argv[2], Path(sys.argv[3])
+            check_health(base, cafile=ca)
+            raw = sys.stdin.buffer.read(MAX_BODY + 1)
+            if len(raw) > MAX_BODY:
+                raise ClientError("candidate input exceeds size limit")
+            plan = _json(raw)
+            provision(Session(base, ca), Session(base, ca), plan)
+            return 0
+        except Exception:
+            print("candidate account or input provisioning failed", file=sys.stderr)
+            return 1
     try:
         if len(sys.argv) == 4 and sys.argv[1] == "--health":
             check_health(sys.argv[2], cafile=Path(sys.argv[3]))
