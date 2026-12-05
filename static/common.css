@@ -18,11 +18,6 @@
     --primary-fill: #0F766E;
     --primary-fill-hover: #115E59;
     --primary-fill-text: #ffffff;
-    /* AA text tones for links and status lines (same values as the dashboard). */
-    --primary-text: #115E59;
-    --success-text: #065f46;
-    --warning-text: #92400e;
-    --danger-text: #991b1b;
     --secondary-bg: #f3f4f6;
     --secondary-hover: #e5e7eb;
     --secondary-text: #374151;
@@ -255,3 +250,18 @@ textarea {
 }
 
 .success-message::before { content: "✓ "; }
+
+/* Phone layout: 16 px fields so iOS does not zoom, and 44 pt buttons. */
+@media (max-width: 768px) {
+    .form-group label,
+    .radio-option label {
+        font-size: 1rem;
+    }
+
+    .form-group input,
+    .btn-primary,
+    .btn-secondary {
+        font-size: 1rem;
+        min-height: 44px;
+    }
+}

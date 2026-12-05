@@ -34,11 +34,7 @@ the product does today.
   in progress*. Status pills, device-update spinners, the active phase in the
   rollout stepper, info toasts and banners.
 - Signal health uses stop-light colors and shape cues: green circle, yellow
-  triangle, red square. Keep the white ring on chart marks and on the 12 px
-  row marks (`.row-status-dot`). `.dot.warning` is a triangle and
-  `.dot.danger` a square. Low and critical signal values carry a word.
-- Teal as text (links, active tabs, text actions) uses `--primary-text`.
-  `--primary` is for borders, fills, focus rings, and selection tints.
+  triangle, red square. Keep the white ring on chart marks.
 - Never color a control blue; never use teal to express state. An operator must
   be able to tell "this is a control" from "this is happening" by hue alone.
 
@@ -70,10 +66,6 @@ Use the same state labels and icons with these colors. Status text must meet
 `--bg`, `--bg-card`, `--bg-subtle`, `--text`, `--text-muted`, `--text-dim`,
 `--text-subtle`, `--border`, `--border-light`, `--input-bg`, `--toggle-off`,
 `--overlay` (the one modal scrim), `--shadow-pop`.
-
-`--text-muted` (`#636b79`) and `--text-dim` (`#6b7280`) both meet 4.5:1 on
-white and on the subtle surfaces. Use `--text-dim` for tertiary text and
-hairlines only. Do not fade a row with opacity; use `--text-muted`.
 
 ## Typography
 

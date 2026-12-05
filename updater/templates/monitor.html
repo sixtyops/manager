@@ -14,12 +14,8 @@
             --bg: #f5f5f5;
             --bg-card: #ffffff;
             --text: #111827;
-            /* Both greys meet 4.5:1 on white and on the subtle surfaces
-               (#f3f4f6, #f5f5f5). Dim is the lighter of the two. */
-            --text-muted: #636b79;
-            --text-dim: #6b7280;
-            /* Colour slot for the shaped status marks; each state sets it. */
-            --mark: #FFFFFF;
+            --text-muted: #6b7280;
+            --text-dim: #9ca3af;
             --text-subtle: #374151;
             --border: #e5e7eb;
             --border-light: #f3f4f6;
@@ -459,7 +455,7 @@
         }
 
         .settings-tab.active {
-            color: var(--primary-text);
+            color: var(--primary);
             border-bottom-color: var(--primary);
         }
 
@@ -480,7 +476,7 @@
             border-bottom: 2px solid transparent;
         }
         .settings-subtab:hover { color: #374151; }
-        .settings-subtab.active { color: var(--primary-text); border-bottom-color: var(--primary); }
+        .settings-subtab.active { color: var(--primary); border-bottom-color: var(--primary); }
         .system-subpanel, .notif-subpanel, .access-subpanel { display: none; }
         .system-subpanel.active, .notif-subpanel.active, .access-subpanel.active {
             display: block;
@@ -527,7 +523,7 @@
             border-bottom:2px solid transparent;
         }
         .history-view-tab:hover { color:#374151; }
-        .history-view-tab.active { color:var(--primary-text); border-bottom-color:var(--primary); }
+        .history-view-tab.active { color:var(--primary); border-bottom-color:var(--primary); }
         .history-table-wrap { flex:1; overflow-y:auto; min-height:0; }
         .history-table { width:100%; border-collapse:collapse; }
         .history-table th {
@@ -757,7 +753,7 @@
         .about-support-body { font-size:var(--text-sm); color:#78350F; line-height:1.45; }
         .about-support-btn { display:inline-flex; align-items:center; justify-content:center; gap:8px; padding:8px 14px; border-radius: var(--radius-lg); background:#FFDD00; color:#111827; font-size:var(--text-base); font-weight:700; text-decoration:none; white-space:nowrap; box-shadow:inset 0 -1px 0 rgba(0,0,0,0.08); }
         .about-footer { display:flex; flex-wrap:wrap; gap:14px; margin-top:16px; font-size:var(--text-sm); }
-        .about-footer a { color:var(--primary-text); text-decoration:none; }
+        .about-footer a { color:var(--primary); text-decoration:none; }
         .about-footer a:hover { text-decoration:underline; }
 
         .release-notes-content {
@@ -987,9 +983,8 @@
         }
 
         .dot.success { background: var(--state-neutral-text); }
-        /* Same shape language as the chart: triangle = caution, square = danger. */
-        .dot.warning { background: var(--warning); border-radius: 0; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
-        .dot.danger { background: var(--danger-bright); border-radius: 0; }
+        .dot.warning { background: var(--warning); }
+        .dot.danger { background: var(--danger-bright); }
         .dot.primary { background: var(--primary-fill); }
 
         /* Chart */
@@ -1055,7 +1050,7 @@
         }
 
         .stat-label {
-            color: var(--text-muted);
+            color: var(--text-dim);
         }
 
         /* Tree Table */
@@ -1175,10 +1170,8 @@
             color: var(--text-subtle);
         }
 
-        /* Offline rows: muted text, not a 50% fade. The hollow square mark
-           and the Offline chip carry the state; the text stays at AA. */
         .tree-table .row-offline td {
-            color: var(--text-muted);
+            opacity: 0.5;
         }
 
         .tree-table .row-selected td {
@@ -1250,7 +1243,7 @@
         }
 
         .name-link {
-            color: var(--primary-text);
+            color: var(--primary);
             text-decoration: none;
         }
         .name-link:hover {
@@ -1266,11 +1259,10 @@
             font-weight: normal;
         }
 
-        /* Signal colors. Low and critical values also carry a word. */
+        /* Signal colors */
         .signal-good { color: var(--text); }
         .signal-low { color: var(--warning-text); }
         .signal-critical { color: var(--danger-fill); }
-        .signal-word { font-size: var(--text-2xs); font-weight: 600; margin-left: var(--space-3); }
         .sh-sig-margin {
             font-size: var(--text-2xs); margin-left: var(--space-3);
             font-variant-numeric: tabular-nums; font-weight: 600;
@@ -1294,18 +1286,13 @@
          * worst-CPE health beneath the device so the dropped STATUS column
          * doesn't leave parents un-flagged. */
         .row-status-dot {
-            display: inline-block; width: 12px; height: 12px; position: relative;
+            display: inline-block; width: 9px; height: 9px; border-radius: 50%;
             margin-right: 6px; vertical-align: middle; flex: 0 0 auto;
-            background: #FFFFFF; /* the white ring, as the chart marks */
         }
-        .row-status-dot::after {
-            content: ''; position: absolute; inset: 1.5px;
-            background: var(--mark); border-radius: inherit; clip-path: inherit;
-        }
-        .row-status-dot.green   { --mark: var(--success); border-radius: 50%; }
-        .row-status-dot.yellow  { --mark: var(--warning); clip-path: polygon(50% 0, 100% 100%, 0 100%); }
-        .row-status-dot.red     { --mark: var(--danger); border-radius: 0; }
-        .row-status-dot.offline { --mark: transparent; border: 1px solid var(--text-dim); border-radius: 0; box-sizing: border-box; }
+        .row-status-dot.green   { background: var(--success); border-radius: 50%; }
+        .row-status-dot.yellow  { background: var(--warning); clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+        .row-status-dot.red     { background: var(--danger); border-radius: 0; }
+        .row-status-dot.offline { background: transparent; border: 1px solid var(--text-dim); border-radius: 0; box-sizing: border-box; }
         /* Firmware "standby bank" — hidden until the cell is hovered, so the
          * common case (banks identical) doesn't visually duplicate the active
          * version. Touch devices keep it visible (no hover). */
@@ -1474,7 +1461,7 @@
         }
 
         .action-link.update {
-            color: var(--primary-text);
+            color: var(--primary);
         }
 
         .action-link.update:hover {
@@ -2122,7 +2109,7 @@
         }
 
         .drawer-fw-meta a {
-            color: var(--primary-text);
+            color: var(--primary);
             text-decoration: none;
             cursor: pointer;
         }
@@ -2150,7 +2137,7 @@
 
         .drawer-upload:hover {
             border-color: var(--primary);
-            color: var(--primary-text);
+            color: var(--primary);
             background: var(--primary-bg-subtle);
         }
 
@@ -2439,7 +2426,7 @@
             background: none; border: none; cursor: pointer; padding: 0 2px;
             font-size: var(--text-2xs); color: var(--text-dim); line-height: 1; vertical-align: middle;
         }
-        .col-filter-btn:hover, .col-filter-btn.active { color: var(--primary-text); }
+        .col-filter-btn:hover, .col-filter-btn.active { color: var(--primary); }
         .col-filter-dropdown {
             z-index: 100;
             background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-md);
@@ -2456,7 +2443,7 @@
             margin-top: 4px;
         }
         .col-filter-dropdown .col-filter-actions a {
-            font-size: var(--text-sm); color: var(--primary-text); cursor: pointer; text-decoration: none;
+            font-size: var(--text-sm); color: var(--primary); cursor: pointer; text-decoration: none;
         }
 
         /* Filter chip in toolbar */
@@ -2465,11 +2452,11 @@
         }
         .filter-chip {
             display: inline-flex; align-items: center; gap: 3px;
-            background: var(--primary-bg); color: var(--primary-text);
+            background: var(--primary-bg); color: var(--primary);
             padding: 2px 8px; border-radius: var(--radius-xl); font-size: var(--text-sm);
             white-space: nowrap;
         }
-        .filter-chip a { color: var(--primary-text); text-decoration: none; font-size: var(--text-md); line-height: 1; cursor: pointer; }
+        .filter-chip a { color: var(--primary); text-decoration: none; font-size: var(--text-md); line-height: 1; cursor: pointer; }
         .filter-chip a:hover { color: var(--primary-text); }
 
         /* Fleet update-status totals — tappable filters in the table toolbar.
@@ -2493,8 +2480,7 @@
         .fleet-chip.active.s-beh { background: var(--warning-bg); border-color: var(--warning-border); color: var(--warning-text); }
         .fleet-chip.active.s-off { background: var(--danger-fill); border-color: transparent; color: var(--danger-fill-text); }
         .fleet-chip.active .n { color: inherit; }
-        .fleet-chip.disabled { cursor: default; }
-        .fleet-chip.disabled, .fleet-chip.disabled .n, .fleet-chip.disabled .gl { color: var(--text-muted); }
+        .fleet-chip.disabled { opacity: 0.4; cursor: default; }
 
         /* Selection action bar */
         .selection-action-bar {
@@ -2929,6 +2915,84 @@
                 animation-iteration-count: 1 !important;
                 transition-duration: 0.01ms !important;
             }
+        }
+
+        /* Phone layout: 44 pt hit areas and 16 px control text. Desktop density
+           above 768 px is unchanged. Keep this block last so it wins the cascade. */
+        @media (max-width: 768px) {
+            :root { --text-base: 1rem; }
+            /* iOS zooms a focused field under 16 px. The longer selectors match
+               the specificity of the per-panel input rules above. */
+            input:not([type="checkbox"]):not([type="radio"]),
+            select, textarea,
+            .history-filters select, .config-section-body select, .config-section-body textarea,
+            .drawer-settings-grid select, .backup-modal select, .users-table .user-role-select,
+            .updates-select, .discovery-form textarea,
+            .config-section-body label, .drawer-settings-grid label, .toggle-sm-label,
+            .config-section-header, .status-bar-label { font-size: 1rem; }
+            input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), select { min-height: 44px; }
+
+            /* Buttons and tabs grow to the 44 pt target. */
+            .btn, .btn-sm, .cfg-save-btn, .fleet-chip, .user-btn, .users-table .user-btn,
+            .mode-tab-btn, .header-icon-btn, .drawer-day-btn, .sh-segmented .sh-view-tab {
+                min-height: 44px; min-width: 44px; font-size: 1rem;
+            }
+            .fleet-chip, .cfg-save-btn, .drawer-day-btn { justify-content: center; }
+            .drawer-day-btn { padding: 3px 0; }
+            .drawer-days { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+
+            /* Switches and tree controls keep their visual size and gain a
+               padded hit area. Rows and headers grow so the areas do not overlap.
+               The expand toggle paints above the status mark that follows it. */
+            .expand-toggle { position: relative; z-index: 1; }
+            .action-link { position: relative; }
+            .update-action { position: relative; }
+            .toggle::before, .toggle-sm::before, .expand-toggle::before,
+            .action-link::before, .update-action::before {
+                content: ''; position: absolute; top: 50%; left: 50%;
+                width: max(100%, 44px); height: 44px; transform: translate(-50%, -50%);
+            }
+            /* The name link clips overflow, so it grows by padding instead. */
+            .name-link { display: block; padding: 13px 0; margin: -13px 0; }
+            .toggle-sm-row:has(> .toggle-sm) { min-height: 44px; margin-bottom: 0; }
+            .toggle-sm-label-fixed { width: 9.5rem; }
+            .config-section-header { min-height: 44px; }
+            .config-section-body label:has(> input[type="checkbox"]) {
+                display: flex; align-items: center; gap: 8px; min-height: 44px; margin-bottom: 0;
+            }
+            .tree-table th, .tree-table td { height: 44px; }
+
+            /* Checkbox: a 44 pt box drawn as a 20 px mark. Negative margins keep
+               the row footprint; the right margin clears the expand toggle. */
+            .tree-table input[type="checkbox"],
+            .config-section-body input[type="checkbox"] {
+                appearance: none; -webkit-appearance: none;
+                width: 44px; height: 44px; margin: -12px 0 -12px -12px;
+                display: inline-grid; place-content: center; background: none; border: 0;
+            }
+            .tree-table .name-cell input[type="checkbox"] { margin-right: 8px; }
+            .tree-table input[type="checkbox"]::before,
+            .config-section-body input[type="checkbox"]::before {
+                content: ''; width: 20px; height: 20px; border-radius: var(--radius-sm);
+                background-color: var(--input-bg); box-shadow: inset 0 0 0 1.5px #6B7280;
+                background-position: center; background-repeat: no-repeat;
+            }
+            .tree-table input[type="checkbox"]:checked::before,
+            .tree-table input[type="checkbox"]:indeterminate::before,
+            .config-section-body input[type="checkbox"]:checked::before {
+                background-color: var(--primary-fill); box-shadow: inset 0 0 0 1.5px var(--primary-fill);
+            }
+            .tree-table input[type="checkbox"]:checked::before,
+            .config-section-body input[type="checkbox"]:checked::before {
+                background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M5 10.5l3.2 3.2L15 7' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+            }
+            .tree-table input[type="checkbox"]:indeterminate::before {
+                background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M5.5 10h9' stroke='%23fff' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E");
+            }
+            .tree-table input[type="checkbox"]:focus-visible,
+            .config-section-body input[type="checkbox"]:focus-visible { outline: none; }
+            .tree-table input[type="checkbox"]:focus-visible::before,
+            .config-section-body input[type="checkbox"]:focus-visible::before { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
         }
     </style>
 </head>
@@ -3380,7 +3444,7 @@
                         <div class="config-section" id="cfgSection-custom">
                             <div class="config-section-header"><button class="toggle-sm not-saved" title="Save this section first" id="cfgToggle-custom" type="button" data-category="custom" onclick="toggleConfigEnabled(this);event.stopPropagation();"></button><span>Custom JSON</span><span class="config-section-status" id="cfgStatus-custom"></span><button class="cfg-save-btn" data-min-role="operator" id="cfgSave-custom" onclick="saveConfigSection('custom');event.stopPropagation();">Save</button></div>
                             <div class="config-section-body">
-                                <textarea id="cfgCustomJson" name="cfgCustomJson" aria-label="Custom JSON config" rows="5" placeholder='{"services": {"ssh": {"enabled": true}}}' style="width:100%;font-family:var(--font-mono);font-size:var(--text-sm);"></textarea>
+                                <textarea id="cfgCustomJson" name="cfgCustomJson" aria-label="Custom JSON config" rows="5" placeholder='{"services": {"ssh": {"enabled": true}}}' style="width:100%;font-family:var(--font-mono);"></textarea>
                             </div>
                         </div>
                     </div>
@@ -5643,8 +5707,6 @@
                 const signalClass = parentOffline || signalVal == null
                     ? ''
                     : (signalVal >= -60 ? 'signal-good' : (signalVal >= -65 ? 'signal-low' : 'signal-critical'));
-                const signalWord = signalClass === 'signal-low' ? '<span class="signal-word">Low</span>'
-                    : signalClass === 'signal-critical' ? '<span class="signal-word">Critical</span>' : '';
                 const isCpeSelected = selectedNode?.type === 'cpe' && selectedNode?.data?.ip === cpe.ip;
                 // Inline margin badge — ▲/▼ delta vs the AP's target_rssi,
                 // hidden when the AP hasn't reported a target yet.
@@ -5669,7 +5731,7 @@
                     <td>${cpe.model || ''}</td>
                     ${activeColumnMode === 'firmware' ? `
                     <td>${versionCell(cpe)}</td>
-                    <td class="${signalClass} cpe-sig-cell" data-cpe-ip="${cpe.ip}">${signalVal != null ? signalVal.toFixed(0) + ' dBm' : ''}${signalWord}${signalMarginHtml}</td>
+                    <td class="${signalClass} cpe-sig-cell" data-cpe-ip="${cpe.ip}">${signalVal != null ? signalVal.toFixed(0) + ' dBm' : ''}${signalMarginHtml}</td>
                     <td>${formatDistance(cpe.link_distance)}</td>
                     <td>${updateCell('cpe', cpe.ip, ap.ip)}</td>
                     <td class="device-date"></td>
