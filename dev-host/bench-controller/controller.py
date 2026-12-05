@@ -20,6 +20,7 @@ ROOT = Path("/var/lib/sixtyops-bench")
 SPOOL = Path("/var/spool/sixtyops-bench")
 PENDING_RESULT = ROOT / "result-pending.json"
 HOOK = Path("/usr/local/libexec/sixtyops-bench-hook")
+PREFLIGHT_HELPER = Path("/usr/bin/busybox")
 RUNNER = "gh-runner-bench"
 ROOT_UID = 0
 CONTAINER = "sixtyops-dev"
@@ -40,6 +41,8 @@ REQUEST_LIMIT = 1024
 RESULT_LIMIT = 8192
 RESULT_MAX_AGE = 40 * 60
 RUN_LABEL = "com.sixtyops.bench.run"
+SETUP_NAMES = {"preflight": "sixtyops-bench-preflight", "fixture-setup": "sixtyops-bench-fixture-setup"}
+SETUP_FAILURES = {43: "missing host counter", 44: "freeze timeout", 45: "setup cleanup failure"}
 DATA_MOUNTS = (("/app/data", "64m"), ("/app/firmware", "256m"), ("/app/backups", "64m"))
 DEV_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]+")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -409,6 +412,45 @@ def remove_disposable_volumes(budget, state):
         raise BenchError("failed to remove disposable volumes: " + ", ".join(failures))
 
 
+def confirm_setup_removed(budget, name, container_id):
+    if not isinstance(container_id, str) or not re.fullmatch(r"[0-9a-f]{64}", container_id):
+        raise BenchError("invalid saved setup container ID")
+    if named_container(budget, name):
+        raise BenchError("Docker did not confirm setup container removal")
+    if budget.docker("container", "ls", "-aq", "--no-trunc", "--filter", f"id={container_id}"):
+        raise BenchError("setup container identity changed")
+
+
+def clear_setup_record():
+    (ROOT / "previous.json").unlink()
+    sync_state_directory()
+
+
+def recover_probe_setup(budget, state):
+    name = state["setup_container"]
+    if name not in SETUP_NAMES.values():
+        raise BenchError("invalid saved setup container name")
+    container_id = named_container(budget, name)
+    known_id = state.get("setup_container_id")
+    if container_id is None and known_id is None:
+        raise BenchError("setup container creation is still unconfirmed")
+    if container_id is not None:
+        candidate = inspect(budget, container_id)
+        if (known_id not in (None, container_id)
+                or candidate["Id"] != container_id or candidate["Name"] != f"/{name}"
+                or candidate["Image"] != state["candidate_image_id"]
+                or (candidate["Config"]["Labels"] or {}).get(RUN_LABEL) != state["run_id"]):
+            raise BenchError("setup container name is occupied by a different container")
+        if known_id is None:
+            state["setup_container_id"] = container_id
+            record_state(state)
+        known_id = container_id
+        if budget.docker("rm", "-f", container_id, timeout=15) != container_id:
+            raise BenchError("Docker did not confirm setup container removal")
+    confirm_setup_removed(budget, name, known_id)
+    clear_setup_record()
+
+
 def restore():
     saved = ROOT / "previous.json"
     if not saved.exists():
@@ -420,6 +462,9 @@ def restore():
         return
     budget = Budget(RECOVERY_LIMIT)
     state = json.loads(saved.read_text(encoding="utf-8"))
+    if "setup_container" in state:
+        recover_probe_setup(budget, state)
+        return
     failures = []
 
     def recover(operation, action, limit, reserve=0):
@@ -446,7 +491,52 @@ def restore():
     publish_pending_result(pending)
 
 
-def run_candidate(request):
+def check_probe_setup(budget, digest, candidate_image, run_id, lock_fds):
+    for parent in reversed(PREFLIGHT_HELPER.parents):
+        trusted_path(parent, stat.S_ISDIR, 0o022)
+    helper = trusted_path(PREFLIGHT_HELPER, stat.S_ISREG, 0o022)
+    if not helper.st_mode & stat.S_IXOTH:
+        raise BenchError("the preflight helper must be executable by the remapped container user")
+    for mode, operation in (
+        ("preflight", "memory probe host preflight"),
+        ("fixture-setup", "memory probe fixture setup"),
+    ):
+        seconds = min(45, budget.remaining())
+        deadline = time.monotonic() + seconds - 2
+        name = SETUP_NAMES[mode]
+        if named_container(budget, name):
+            raise BenchError("reserved bench setup container already exists")
+        state = {"setup_container": name, "candidate_image_id": candidate_image, "run_id": run_id}
+        record_state(state)
+        saved = ROOT / "previous.json"
+        try:
+            output = budget.command([str(HOOK), mode, digest, str(deadline), run_id],
+                                    operation, timeout=seconds, pass_fds=lock_fds)
+        except BenchError as error:
+            cause = error.__cause__
+            if isinstance(cause, subprocess.TimeoutExpired):
+                raise BenchError(f"{operation} failed (setup timeout)") from error
+            if (isinstance(cause, (FileNotFoundError, PermissionError))
+                    or isinstance(cause, subprocess.CalledProcessError)
+                    and cause.returncode == HOOK_NO_CREATE):
+                clear_setup_record()
+            if isinstance(cause, subprocess.CalledProcessError):
+                if cause.returncode in (43, 44, 46):
+                    saved_id = json.loads(saved.read_text(encoding="utf-8")).get("setup_container_id")
+                    confirm_setup_removed(budget, name, saved_id)
+                    clear_setup_record()
+                reason = SETUP_FAILURES.get(cause.returncode)
+                if reason:
+                    raise BenchError(f"{operation} failed ({reason})") from error
+            raise
+        saved_id = json.loads(saved.read_text(encoding="utf-8")).get("setup_container_id")
+        confirm_setup_removed(budget, name, saved_id)
+        clear_setup_record()
+        if mode == "fixture-setup":
+            print(f"memory probe frozen setup identity: {output}", flush=True)
+
+
+def run_candidate(request, lock_fds=()):
     budget = Budget(RUN_LIMIT)
     check_hook()
     check_user_namespace(budget)
@@ -470,6 +560,7 @@ def run_candidate(request):
         raise BenchError("could not identify the running dev container and candidate image")
 
     run_id = uuid.uuid4().hex
+    check_probe_setup(budget, request["digest"], candidate_image, run_id, lock_fds)
     volumes = [f"bench-{run_id}-{i}" for i in range(len(DATA_MOUNTS))]
     state = {"container_id": current["Id"], "image_id": current["Image"], "image": current_ref,
              "config": current["Config"], "host_config": current["HostConfig"],
@@ -596,7 +687,7 @@ def retire_claim(path):
         path.unlink()
 
 
-def process_request(path):
+def process_request(path, lock_fds=()):
     check_spool()
     claimed = SPOOL / ".claim" / "request.json"
     try:
@@ -613,9 +704,13 @@ def process_request(path):
         if os.path.lexists(PENDING_RESULT):
             print("bench request rejected: a completed result needs recovery", file=sys.stderr)
             return
-        if (ROOT / "previous.json").exists():
-            print("bench request rejected: recovery is incomplete", file=sys.stderr)
-            return
+        saved = ROOT / "previous.json"
+        if saved.exists():
+            state = json.loads(saved.read_text(encoding="utf-8"))
+            if "setup_container" not in state:
+                print("bench request rejected: recovery is incomplete", file=sys.stderr)
+                return
+            recover_probe_setup(Budget(RECOVERY_PROBE_LIMIT), state)
         try:
             request = read_request(claimed)
         except (OSError, ValueError, RecursionError):
@@ -624,7 +719,7 @@ def process_request(path):
     finally:
         retire_claim(claimed)
     retire_results()
-    run_candidate(request)
+    run_candidate(request, lock_fds)
 
 
 def main():
@@ -649,7 +744,7 @@ def main():
         elif args.preflight:
             preflight()
         else:
-            process_request(args.request)
+            process_request(args.request, (lock.fileno(),))
     return 0
 
 

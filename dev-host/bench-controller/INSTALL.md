@@ -144,6 +144,18 @@ and passes the verified image digest to the hook. Recovery removes containers th
 match the recorded names, image, and run label. The controller rejects images
 that declare Docker volumes. Docker logging is disabled for bench containers.
 
+Install the host distribution's `busybox-static` and `binutils` packages.
+The hook uses `readelf` to check that `/usr/bin/busybox` has no dynamic loader.
+Install the updated service unit with the controller and hook. The unit allows
+the hook to write to the cgroup freezer and reset the memory peak.
+
+Before each request can stop the dev service, the hook checks cgroup v2
+memory and freeze controls and host RSS access. It then freezes the fixture
+setup container with responses disabled and records its identity in the
+service journal. Both setup containers must be removed before the dev service
+stops. If an interrupted setup leaves a reserved container, inspect
+`sixtyops-bench-preflight` and `sixtyops-bench-fixture-setup` before retrying.
+
 Each 100- or 200-config probe has a 10-minute limit that includes output and
 cleanup. The probe resets the Linux process RSS high-water counter before
 polling. Candidate RSS values are diagnostic.

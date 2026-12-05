@@ -4,7 +4,10 @@ import hashlib
 import io
 import json
 import runpy
+import shutil
+import socket
 import sys
+import tempfile
 import time
 import tracemalloc
 from pathlib import Path
@@ -239,6 +242,7 @@ def fake_probe_docker(monkeypatch, tmp_path):
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -289,6 +293,8 @@ def test_hook_runs_both_offline_modes(fake_probe_docker, monkeypatch, capsys, co
     create, start = map(json.loads, calls.read_text().splitlines())
     assert create[-2:] == [hook.IMAGE + "@" + digest, "-"]
     assert f"SIXTYOPS_MEMORY_CONFIG_COUNT={count}" in create
+    assert create[create.index("--memory") + 1] == hook.MEMORY_LIMIT
+    assert create[create.index("--memory-swap") + 1] == hook.MEMORY_LIMIT
     assert start == ["start", "-ai", "a" * 64]
 
 
@@ -328,3 +334,184 @@ def test_hook_reports_definite_no_create(fake_probe_docker, monkeypatch, tmp_pat
         with pytest.raises(hook.NoCreateError):
             hook.main()
     assert not calls.exists()
+
+
+
+@pytest.fixture
+def fake_setup(fake_probe_docker, monkeypatch, tmp_path):
+    hook, _ = fake_probe_docker
+    cid = "a" * 64
+    root = tmp_path / "cg"
+    cgroup = root / f"docker-{cid}.scope"
+    cgroup.mkdir(parents=True)
+    proc = tmp_path / "proc"
+    process = proc / "123"
+    process.mkdir(parents=True)
+    (process / "cgroup").write_text(f"0::/{cgroup.name}\n")
+    (process / "stat").write_text("123 (probe) S " + "0 " * 18 + "9001 0")
+    (process / "status").write_text("Name:\tprobe\nVmRSS:\t15 kB\nVmHWM:\t20 kB\nx86_Thread_features:\n")
+    (cgroup / "memory.max").write_text(hook.MEMORY_LIMIT)
+    (cgroup / "memory.swap.max").write_text("0")
+    (cgroup / "memory.events").write_text("oom 0\noom_kill 0\n")
+    (cgroup / "cgroup.events").write_text("populated 1\nfrozen 1\n")
+    monkeypatch.setattr(hook, "CGROUP_ROOT", root)
+    monkeypatch.setattr(hook, "PROC_ROOT", proc)
+    monkeypatch.setattr(hook, "SETUP_SECONDS", 0.02)
+    monkeypatch.setattr(hook, "HELPER", tmp_path / "trusted-helper")
+    readelf = tmp_path / "readelf"
+    readelf.write_text("#!/bin/sh\nprintf '  LOAD 0x000000\\n'\n")
+    readelf.chmod(0o700)
+    monkeypatch.setattr(hook, "READELF", str(readelf))
+    journal = tmp_path / "previous.json"
+    monkeypatch.setattr(hook, "SETUP_JOURNAL", journal)
+    calls = []
+    clients = []
+
+    def docker(deadline, command, *args):
+        calls.append((command, args))
+        if command == "create":
+            journal.write_text(json.dumps({
+                "setup_container": args[args.index("--name") + 1],
+                "run_id": args[args.index("--label") + 1].split("=")[1],
+                "candidate_image_id": "sha256:" + "b" * 64,
+            }))
+            mount = args[args.index("--mount") + 1]
+            if hook.FIXTURE_SOCKET in mount:
+                client = socket.socket(socket.AF_UNIX)
+                clients.append(client)
+                client.connect(mount.split("src=", 1)[1].split(",", 1)[0])
+            return cid
+        if command == "start":
+            assert json.loads(journal.read_text())["setup_container_id"] == cid
+            return "interval-start\ninterval-end"
+        if command == "inspect":
+            return "123"
+        if command == "rm":
+            assert json.loads(journal.read_text())["setup_container_id"] == cid
+            shutil.rmtree(cgroup)
+            return cid
+        assert command == "container"
+        return ""
+
+    monkeypatch.setattr(hook, "_docker", docker)
+    with tempfile.TemporaryDirectory(dir="/tmp") as socket_root:
+        monkeypatch.setattr(hook, "FIXTURE_ROOT", Path(socket_root))
+        yield hook, process, cgroup, calls, clients
+    for client in clients:
+        client.close()
+
+
+def test_candidate_stdout_cannot_release_fixture_gate(fake_setup, monkeypatch):
+    hook, _, cgroup, calls, clients = fake_setup
+    freeze = hook._freeze
+
+    def check_gate(path, deadline):
+        assert [command for command, _ in calls][-2:] == ["start", "inspect"]
+        clients[0].setblocking(False)
+        with pytest.raises(BlockingIOError):
+            clients[0].recv(1)
+        freeze(path, deadline)
+        assert (path / "cgroup.freeze").read_text() == "1"
+
+    monkeypatch.setattr(hook, "_freeze", check_gate)
+    assert hook._fixture_setup("image", time.monotonic() + 20, "b" * 32) == {
+        "container": "a" * 64, "pid": 123, "start_ticks": 9001, "cgroup": str(cgroup),
+    }
+    assert [command for command, _ in calls][-2:] == ["rm", "container"]
+
+
+@pytest.mark.parametrize(("counter", "value"), [("memory.max", "max"), ("memory.swap.max", "1")])
+def test_setup_requires_kernel_limit_readback(fake_setup, counter, value):
+    hook, _, cgroup, calls, _ = fake_setup
+    (cgroup / counter).write_text(value)
+    with pytest.raises(ValueError, match="memory or swap limit"):
+        hook._preflight("image", time.monotonic() + 20, "b" * 32)
+    assert [command for command, _ in calls][-2:] == ["rm", "container"]
+
+
+@pytest.mark.parametrize("counter", ["memory.max", "memory.swap.max"])
+def test_setup_reports_missing_limit_as_host_counter(fake_setup, counter):
+    hook, _, cgroup, calls, _ = fake_setup
+    (cgroup / counter).unlink()
+
+    with pytest.raises(hook.MissingCounterError, match="host counter is missing"):
+        hook._preflight("image", time.monotonic() + 20, "b" * 32)
+
+    assert [command for command, _ in calls][-2:] == ["rm", "container"]
+
+
+def test_preflight_reports_confirmed_failure_before_create(fake_setup, monkeypatch):
+    hook, _, _, calls, _ = fake_setup
+    monkeypatch.setattr(hook, "READELF", "/nonexistent/bench-readelf")
+
+    with pytest.raises(hook.NoCreateError, match="preflight helper check failed"):
+        hook._preflight("image", time.monotonic() + 20, "b" * 32)
+
+    assert calls == []
+
+
+def test_setup_id_write_failure_leaves_container_for_recovery(fake_setup, monkeypatch):
+    hook, _, _, calls, _ = fake_setup
+
+    def fail_replace(*args):
+        raise OSError("journal replace failed")
+
+    monkeypatch.setattr(hook.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="journal replace failed"):
+        hook._preflight("image", time.monotonic() + 20, "b" * 32)
+
+    assert [command for command, _ in calls] == ["container", "create"]
+    assert "setup_container_id" not in json.loads(hook.SETUP_JOURNAL.read_text())
+
+
+def test_setup_retains_id_when_lookup_fails_after_removal(fake_setup, monkeypatch):
+    hook, _, cgroup, calls, _ = fake_setup
+    lookup = hook._lookup
+
+    def fail_after_removal(deadline, name):
+        if not cgroup.exists():
+            raise TimeoutError("setup lookup timed out")
+        return lookup(deadline, name)
+
+    monkeypatch.setattr(hook, "_lookup", fail_after_removal)
+    with pytest.raises(hook.SetupCleanupError, match="Docker setup cleanup failed"):
+        hook._fixture_setup("image", time.monotonic() + 20, "b" * 32)
+
+    assert calls[-1] == ("rm", ("-f", "a" * 64))
+    assert json.loads(hook.SETUP_JOURNAL.read_text())["setup_container_id"] == "a" * 64
+
+
+def test_preflight_resets_host_counters_with_trusted_helper(fake_setup, monkeypatch):
+    hook, process, cgroup, calls, _ = fake_setup
+    peak_path = cgroup / "memory.peak"
+    open_file = Path.open
+
+    class FakePeak(io.StringIO):
+        def write(self, value):
+            assert value == "0"
+            return super().write("050")
+
+        def close(self):
+            assert self.getvalue() == "050"
+            super().close()
+
+    peak = FakePeak("100")
+    monkeypatch.setattr(Path, "open", lambda path, *a, **kw:
+                        peak if path == peak_path and a == ("r+",) else open_file(path, *a, **kw))
+    hook._preflight("image", time.monotonic() + 20, "b" * 32)
+    create = next(args for command, args in calls if command == "create")
+    assert create[create.index("--label") + 1] == hook.RUN_LABEL + "=" + "b" * 32
+    assert create[create.index("--entrypoint") + 1] == "/busybox"
+    assert str(hook.HELPER) in create[create.index("--mount") + 1]
+    assert (process / "clear_refs").read_text() == "5"
+    assert peak.closed
+
+
+
+def test_setup_requires_freeze_acknowledgement(fake_setup, monkeypatch):
+    hook, _, cgroup, calls, _ = fake_setup
+    (cgroup / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+    monkeypatch.setattr(hook, "FREEZE_SECONDS", 0.01)
+    with pytest.raises(hook.FreezeTimeoutError):
+        hook._preflight("image", time.monotonic() + 20, "b" * 32)
+    assert [command for command, _ in calls][-2:] == ["rm", "container"]

@@ -33,6 +33,8 @@ BASELINE = {
 
 FAKE_CLI = r"""
 import json
+import os
+import signal
 import sys
 from pathlib import Path
 
@@ -55,6 +57,39 @@ if tool == "gh":
         sys.exit(1)
     elif "--format" in args:
         print(json.dumps(service["attestations"]))
+    sys.exit(0)
+if tool == "setup-hook":
+    mode, _, _, run_id = args
+    state = json.loads(saved.read_text())
+    name = "sixtyops-bench-" + mode
+    assert state == {"setup_container": name, "candidate_image_id": service["candidate_image"],
+                     "run_id": run_id}
+    assert any(data["Name"] == "/sixtyops-dev" and data["State"]["Running"]
+               for data in service["containers"].values())
+    if mode == "preflight" and service.get("setup_status"):
+        sys.exit(service["setup_status"])
+    if mode == service.get("interrupt_setup"):
+        cid = "a" * 64
+        service["containers"][cid] = {
+            "Id": cid, "Name": "/" + name, "Image": service["candidate_image"],
+            "State": {"Running": False}, "Config": {"Labels": {"com.sixtyops.bench.run": run_id}},
+        }
+        db.write_text(json.dumps(service))
+        os.kill(os.getpid(), signal.SIGKILL)
+    cid = "a" * 64
+    temp = saved.with_suffix(".tmp")
+    temp.write_text(json.dumps({**state, "setup_container_id": cid}))
+    temp.replace(saved)
+    if mode == service.get("lose_setup_lookup"):
+        service["fail_setup_lookup"] = "/" + name
+        db.write_text(json.dumps(service))
+        sys.exit(45)
+    if mode == "preflight" and service.get("incompatible_host"):
+        print("untrusted error details", file=sys.stderr)
+        sys.exit(43)
+    if mode == "fixture-setup":
+        print(json.dumps({"container": "a" * 64, "cgroup": "/sys/fs/cgroup/probe", "pid": 123,
+                          "start_ticks": 321}))
     sys.exit(0)
 if tool == "timeout":
     name, count, _ = args[-3:]
@@ -97,6 +132,8 @@ elif key == "container/ls":
             print(cid)
     else:
         name = args[-1].removeprefix("name=^").removesuffix("$")
+        if name == service.get("fail_setup_lookup"):
+            sys.exit(1)
         print("\n".join(cid for cid, data in containers.items() if data["Name"] == name))
         deferred = service.get("deferred_probe")
         if deferred and deferred["Name"] == name:
@@ -200,6 +237,15 @@ def host(tmp_path, monkeypatch):
         executable.write_text(f"#!{sys.executable}\n" + FAKE_CLI)
         executable.chmod(0o755)
         monkeypatch.setattr(controller, tool.upper(), str(executable))
+    setup_hook = tmp_path / "setup-hook"
+    setup_hook.write_text(f"#!{sys.executable}\n" + FAKE_CLI)
+    setup_hook.chmod(0o755)
+    monkeypatch.setattr(controller, "HOOK", setup_hook)
+    monkeypatch.setattr(controller, "PREFLIGHT_HELPER", setup_hook)
+    trusted_path = controller.trusted_path
+    monkeypatch.setattr(controller, "trusted_path", lambda path, kind, mode:
+                        path.lstat() if path in (setup_hook, *setup_hook.parents)
+                        else trusted_path(path, kind, mode))
     db = tmp_path / "docker.json"
     db.write_text(json.dumps({
         "containers": {ORIGINAL: BASELINE}, "volumes": {}, "candidate_id": CANDIDATE,
@@ -238,6 +284,153 @@ def interrupt_run(host, *, running_candidate=True):
         }
     setup_docker(host, containers=containers, volumes={v: f"{controller.RUN_LABEL}={run_id}" for v in volumes})
     return volumes
+
+
+def test_incompatible_probe_host_leaves_dev_service_running(host, capsys):
+    setup_docker(host, incompatible_host=True)
+
+    with pytest.raises(controller.BenchError, match="host preflight failed") as failure:
+        controller.run_candidate(REQUEST)
+    controller.print_failure(failure.value)
+    assert capsys.readouterr().err == (
+        "bench controller failed: memory probe host preflight failed (missing host counter)\n"
+    )
+
+    assert [args[0] for args in commands(host, "setup-hook")] == ["preflight"]
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not any(args[0] == "stop" for args in commands(host))
+    controller.restore()
+    assert not host.state.exists()
+
+
+def test_setup_recovery_keeps_record_until_late_create(host):
+    setup_docker(host, setup_status=1)
+    with pytest.raises(controller.BenchError, match="host preflight failed"):
+        controller.run_candidate(REQUEST)
+    saved = host.state.read_text()
+
+    with pytest.raises(controller.BenchError, match="setup container creation is still unconfirmed"):
+        controller.restore()
+    assert host.state.read_text() == saved
+    state = json.loads(saved)
+    setup_id = "a" * 64
+    setup_docker(host, containers={
+        ORIGINAL: BASELINE,
+        setup_id: {
+            "Id": setup_id, "Name": "/" + state["setup_container"], "Image": CANDIDATE_IMAGE,
+            "State": {"Running": False}, "Config": {"Labels": {controller.RUN_LABEL: state["run_id"]}},
+        },
+    })
+
+    controller.restore()
+
+    assert not host.state.exists()
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not any(args[0] == "stop" for args in commands(host))
+
+
+def test_setup_recovery_clears_record_when_create_did_not_start(host):
+    setup_docker(host, setup_status=controller.HOOK_NO_CREATE)
+    with pytest.raises(controller.BenchError, match="host preflight failed"):
+        controller.run_candidate(REQUEST)
+
+    assert not host.state.exists()
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not any(args[0] == "stop" for args in commands(host))
+
+
+def test_setup_journal_write_failure_blocks_hook_and_service_stop(host, monkeypatch):
+    def fail_record(state):
+        raise OSError("setup journal write failed")
+
+    monkeypatch.setattr(controller, "record_state", fail_record)
+    with pytest.raises(OSError, match="setup journal write failed"):
+        controller.run_candidate(REQUEST)
+
+    assert not host.state.exists()
+    assert not commands(host, "setup-hook")
+    assert not any(args[0] == "stop" for args in commands(host))
+
+
+@pytest.mark.parametrize("mode", ["preflight", "fixture-setup"])
+def test_next_request_recovers_when_setup_lookup_fails_after_removal(host, mode, monkeypatch):
+    name = controller.SETUP_NAMES[mode]
+    cid = "a" * 64
+    setup_docker(host, lose_setup_lookup=mode)
+    with pytest.raises(controller.BenchError, match="setup cleanup failure"):
+        controller.run_candidate(REQUEST)
+    saved = host.state.read_text()
+    assert json.loads(saved)["setup_container_id"] == cid
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    with pytest.raises(controller.BenchError, match="Docker container ls failed"):
+        controller.restore()
+    assert host.state.read_text() == saved
+    assert not any(args[0] == "stop" for args in commands(host))
+
+    setup_docker(host, lose_setup_lookup=None, fail_setup_lookup=None)
+    host.request.write_text(json.dumps(REQUEST))
+    monkeypatch.setattr(sys, "argv", ["controller", str(host.request)])
+    before = len(commands(host))
+    assert controller.main() == 0
+    assert [args[-1] for args in commands(host)[before:] if args[:2] == ["container", "ls"]][:3] == [
+        f"name=^/{name}$", f"name=^/{name}$", f"id={cid}",
+    ]
+    controller.restore()
+    assert (host.results / f"{REQUEST['request_id']}.result.json").is_file()
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_setup_recovery_preserves_record_when_identity_differs(host, renamed):
+    name = controller.SETUP_NAMES["preflight"]
+    run_id = "b" * 32
+    known_id = "a" * 64
+    state = {"setup_container": name, "setup_container_id": known_id,
+             "run_id": run_id, "candidate_image_id": CANDIDATE_IMAGE}
+    controller.record_state(state)
+    cid = known_id if renamed else STALE
+    setup_docker(host, containers={
+        ORIGINAL: BASELINE,
+        cid: {"Id": cid, "Name": "/renamed" if renamed else f"/{name}",
+              "Image": CANDIDATE_IMAGE, "Config": {"Labels": {controller.RUN_LABEL: run_id}}},
+    })
+
+    with pytest.raises(controller.BenchError, match="identity changed|different container"):
+        controller.restore()
+
+    assert json.loads(host.state.read_text()) == state
+    assert not any(args[0] in ("rm", "stop") for args in commands(host))
+
+
+@pytest.mark.parametrize("mode", ["preflight", "fixture-setup"])
+def test_next_request_recovers_interrupted_probe_setup(host, mode, monkeypatch):
+    setup_id = "a" * 64
+    setup_docker(host, interrupt_setup=mode, keep_container=setup_id)
+    host.request.write_text(json.dumps(REQUEST))
+    monkeypatch.setattr(sys, "argv", ["controller", str(host.request)])
+    with pytest.raises(controller.BenchError, match="setup failed|preflight failed"):
+        controller.main()
+    assert json.loads(host.state.read_text())["setup_container"] == controller.SETUP_NAMES[mode]
+    assert setup_id in json.loads(host.db.read_text())["containers"]
+
+    setup_docker(host, interrupt_setup=None)
+    monkeypatch.setattr(sys, "argv", ["controller", "--recover"])
+    with pytest.raises(controller.BenchError, match="Docker rm failed"):
+        controller.main()
+    assert host.state.exists()
+    assert not any(args[0] == "stop" for args in commands(host))
+    assert json.loads(host.db.read_text())["containers"][ORIGINAL] == BASELINE
+
+    setup_docker(host, keep_container=None)
+    host.request.write_text(json.dumps({**REQUEST, "request_id": "123456-2"}))
+    monkeypatch.setattr(sys, "argv", ["controller", str(host.request)])
+    assert controller.main() == 0
+    assert setup_id not in json.loads(host.db.read_text())["containers"]
+    docker = commands(host)
+    first_stop = next(index for index, args in enumerate(docker) if args[0] == "stop")
+    assert docker[:first_stop].count(["rm", "-f", setup_id]) == 2
+    monkeypatch.setattr(sys, "argv", ["controller", "--recover"])
+    assert controller.main() == 0
+    assert (host.results / "123456-2.result.json").is_file()
 
 
 def test_request_validation_is_strict():
@@ -382,7 +575,7 @@ def test_claim_preserves_concurrent_submission(host, monkeypatch):
         return read(claimed)
 
     monkeypatch.setattr(controller, "read_request", submit_again)
-    monkeypatch.setattr(controller, "run_candidate", handled.append)
+    monkeypatch.setattr(controller, "run_candidate", lambda request, lock_fds: handled.append(request))
     controller.process_request(host.request)
     assert handled == [REQUEST]
     assert host.request.read_text() == "next submission"
@@ -449,7 +642,8 @@ def test_candidate_from_tagged_image_restores_original(host, monkeypatch):
     def capture_durable_state(state):
         record(state)
         assert host.state.stat().st_mode & 0o777 == 0o600
-        states.append(json.loads(host.state.read_text()))
+        if "stop_pending" in state:
+            states.append(json.loads(host.state.read_text()))
 
     monkeypatch.setattr(controller, "record_state", capture_durable_state)
     controller.run_candidate(REQUEST)
@@ -555,7 +749,8 @@ def test_recovery_stops_original_when_first_stop_never_reaches_docker(host, monk
 
     def interrupt_after_recording(state):
         record(state)
-        raise InterruptedError
+        if state.get("stop_pending"):
+            raise InterruptedError
 
     with monkeypatch.context() as patch:
         patch.setattr(controller, "record_state", interrupt_after_recording)
