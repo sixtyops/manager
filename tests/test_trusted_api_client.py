@@ -234,3 +234,32 @@ def test_provision_cli_output_contains_no_credentials(plan, monkeypatch, capsys,
     stdout, stderr = capsys.readouterr()
     assert stdout == ""
     assert stderr == ("candidate account or input provisioning failed\n" if fails else "")
+
+
+def test_lab_firmware_submits_one_device_in_one_bank():
+    from urllib.parse import parse_qs
+
+    def request(base, method, path, **kwargs):
+        assert method == "POST" and path == "/api/update-device"
+        assert kwargs["headers"]["Origin"] == base
+        assert parse_qs(kwargs["body"]) == {
+            "ip": ["192.0.2.11"], "firmware_file": ["target.bin"],
+            "firmware_file_303l": ["target.bin"], "bank_mode": ["one"],
+        }
+        return b'{"job_id":"abc12345","device_count":1}'
+
+    session = client.Session("https://127.0.0.1:8443", None, request=request)
+    command = {"action": "start", "ip": "192.0.2.11", "image": "target.bin"}
+    assert client.firmware_command(session, command) == "abc12345"
+
+
+@pytest.mark.parametrize("change", [{"bank_mode": "both"}, {"devices": {}}, {"job_id": "12345678"}])
+def test_lab_firmware_refuses_mismatched_job(change):
+    result = {"job_id": "abc12345", "bank_mode": "one", "status": "completed",
+              "completed_at": "2026-12-05T00:00:00", "cancelled": False,
+              "devices": {"192.0.2.11": {"role": "cpe", "status": "success"}}}
+    session = client.Session("https://127.0.0.1:8443", None,
+                             request=lambda *a, **kw: json.dumps({**result, **change}).encode())
+    with pytest.raises(client.ClientError, match="identity differs"):
+        client.firmware_command(session, {"action": "status", "job": "abc12345",
+                                          "ip": "192.0.2.11", "role": "cpe"})

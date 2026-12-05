@@ -216,3 +216,4 @@ class DeviceObserver:
             **evidence,
             "post_operation": {**posts, role: [*history, {**observation, "after": after}]},
         })
+        return observation

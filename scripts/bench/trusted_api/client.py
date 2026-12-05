@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import hashlib
 import json
 import os
@@ -140,6 +141,45 @@ class Session:
         self.cookie = None
 
 
+def firmware_command(session, plan):
+    ip = plan["ip"]
+    if str(ipaddress.IPv4Address(ip)) != ip:
+        raise ClientError("invalid lab address")
+    if plan["action"] == "start":
+        image = plan["image"]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", image):
+            raise ClientError("invalid lab firmware filename")
+        raw = session.send(
+            "POST", "/api/update-device",
+            body=urlencode({"ip": ip, "firmware_file": image,
+                            "firmware_file_303l": image, "bank_mode": "one"}),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        result = _json(raw)
+        job = result.get("job_id")
+        if (type(result.get("device_count")) is not int or result["device_count"] != 1 or not isinstance(job, str)
+                or not re.fullmatch(r"[0-9a-f]{8}", job)):
+            raise ClientError("lab firmware submission is unconfirmed")
+        return job
+
+    job = plan["job"]
+    if plan["action"] != "status" or not re.fullmatch(r"[0-9a-f]{8}", job):
+        raise ClientError("invalid lab firmware job")
+    result = session.json("GET", f"/api/job/{job}")
+    devices = result["devices"]
+    if (result.get("job_id") != job or result.get("bank_mode") != "one"
+            or set(devices) != {ip} or devices[ip].get("role") != plan["role"]):
+        raise ClientError("lab firmware job identity differs")
+    if result.get("status") == "running" and result.get("completed_at") is None:
+        return "running"
+    outcome = devices[ip].get("status")
+    if (result.get("status") != "completed" or not isinstance(result.get("completed_at"), str)
+            or not result["completed_at"] or type(result.get("cancelled")) is not bool
+            or outcome not in ("success", "failed", "skipped", "cancelled", "deferred")):
+        raise ClientError("lab firmware job state is unconfirmed")
+    return "success" if not result["cancelled"] and outcome == "success" else "failure"
+
+
 def read_artifact(fd, limit):
     with os.fdopen(fd, "rb") as stream:
         return stream.read(limit)
@@ -200,6 +240,19 @@ def run(base: str, *, manifest: Path = MANIFEST, scratch: Path | None = None) ->
 
 
 def main() -> int:
+    if len(sys.argv) == 4 and sys.argv[1] == "--lab-firmware":
+        try:
+            raw = sys.stdin.buffer.read(MAX_BODY + 1)
+            if len(raw) > MAX_BODY:
+                raise ClientError("lab firmware input exceeds size limit")
+            plan = _json(raw)
+            session = Session(sys.argv[2], Path(sys.argv[3]))
+            session.login(OPERATOR_USER, plan["operator"], "operator")
+            print(firmware_command(session, plan))
+            return 0
+        except Exception:
+            print("lab firmware API command failed", file=sys.stderr)
+            return 1
     if len(sys.argv) == 4 and sys.argv[1] == "--provision":
         try:
             base, ca = sys.argv[2], Path(sys.argv[3])
