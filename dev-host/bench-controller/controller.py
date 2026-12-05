@@ -417,12 +417,22 @@ def recover_probe_setup(budget, state):
     if name not in SETUP_NAMES.values():
         raise BenchError("invalid saved setup container name")
     container_id = named_container(budget, name)
-    if container_id:
+    known_id = state.get("setup_container_id")
+    if container_id is None:
+        if known_id is None:
+            raise BenchError("setup container creation is still unconfirmed")
+        if budget.docker("container", "ls", "-aq", "--no-trunc", "--filter", f"id={known_id}"):
+            raise BenchError("setup container identity changed")
+    else:
         candidate = inspect(budget, container_id)
-        if (candidate["Id"] != container_id or candidate["Name"] != f"/{name}"
+        if (known_id not in (None, container_id)
+                or candidate["Id"] != container_id or candidate["Name"] != f"/{name}"
                 or candidate["Image"] != state["candidate_image_id"]
                 or (candidate["Config"]["Labels"] or {}).get(RUN_LABEL) != state["run_id"]):
             raise BenchError("setup container name is occupied by a different container")
+        if known_id is None:
+            state["setup_container_id"] = container_id
+            record_state(state)
         if (budget.docker("rm", "-f", container_id, timeout=15) != container_id
                 or named_container(budget, name)):
             raise BenchError("Docker did not confirm setup container removal")
@@ -494,6 +504,11 @@ def check_probe_setup(budget, digest, candidate_image, run_id):
             cause = error.__cause__
             if isinstance(cause, subprocess.TimeoutExpired):
                 raise BenchError(f"{operation} failed (setup timeout)") from error
+            if (isinstance(cause, (FileNotFoundError, PermissionError))
+                    or isinstance(cause, subprocess.CalledProcessError)
+                    and cause.returncode in (HOOK_NO_CREATE, 43, 44, 46)):
+                (ROOT / "previous.json").unlink()
+                sync_state_directory()
             if isinstance(cause, subprocess.CalledProcessError):
                 reason = SETUP_FAILURES.get(cause.returncode)
                 if reason:

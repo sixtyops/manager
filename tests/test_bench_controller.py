@@ -66,6 +66,8 @@ if tool == "setup-hook":
                      "run_id": run_id}
     assert any(data["Name"] == "/sixtyops-dev" and data["State"]["Running"]
                for data in service["containers"].values())
+    if mode == "preflight" and service.get("setup_status"):
+        sys.exit(service["setup_status"])
     if mode == service.get("interrupt_setup"):
         cid = "a" * 64
         service["containers"][cid] = {
@@ -289,6 +291,42 @@ def test_incompatible_probe_host_leaves_dev_service_running(host, capsys):
     assert not any(args[0] == "stop" for args in commands(host))
     controller.restore()
     assert not host.state.exists()
+
+
+def test_setup_recovery_keeps_record_until_late_create(host):
+    setup_docker(host, setup_status=1)
+    with pytest.raises(controller.BenchError, match="host preflight failed"):
+        controller.run_candidate(REQUEST)
+    saved = host.state.read_text()
+
+    with pytest.raises(controller.BenchError, match="setup container creation is still unconfirmed"):
+        controller.restore()
+    assert host.state.read_text() == saved
+    state = json.loads(saved)
+    setup_id = "a" * 64
+    setup_docker(host, containers={
+        ORIGINAL: BASELINE,
+        setup_id: {
+            "Id": setup_id, "Name": "/" + state["setup_container"], "Image": CANDIDATE_IMAGE,
+            "State": {"Running": False}, "Config": {"Labels": {controller.RUN_LABEL: state["run_id"]}},
+        },
+    })
+
+    controller.restore()
+
+    assert not host.state.exists()
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not any(args[0] == "stop" for args in commands(host))
+
+
+def test_setup_recovery_clears_record_when_create_did_not_start(host):
+    setup_docker(host, setup_status=controller.HOOK_NO_CREATE)
+    with pytest.raises(controller.BenchError, match="host preflight failed"):
+        controller.run_candidate(REQUEST)
+
+    assert not host.state.exists()
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not any(args[0] == "stop" for args in commands(host))
 
 
 @pytest.mark.parametrize("mode", ["preflight", "fixture-setup"])

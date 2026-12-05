@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from memory_probe_contract import parse_memory_result
@@ -46,6 +46,10 @@ class MissingCounterError(RuntimeError):
 
 
 class FreezeTimeoutError(TimeoutError):
+    pass
+
+
+class SetupCheckError(ValueError):
     pass
 
 
@@ -131,8 +135,12 @@ def _identity(container_id, deadline):
 
 
 def _check_limits(cgroup):
-    if ((cgroup / "memory.max").read_text().strip() != MEMORY_LIMIT
-            or (cgroup / "memory.swap.max").read_text().strip() != "0"):
+    try:
+        memory = (cgroup / "memory.max").read_text().strip()
+        swap = (cgroup / "memory.swap.max").read_text().strip()
+    except FileNotFoundError as error:
+        raise MissingCounterError("host counter is missing") from error
+    if memory != MEMORY_LIMIT or swap != "0":
         raise ValueError("probe cgroup memory or swap limit does not match")
 
 
@@ -174,13 +182,19 @@ def _lookup(deadline, name):
 @contextmanager
 def _isolated_setup(image, name, mount, entrypoint, args, deadline, run_id):
     work_end = deadline - 10
-    if _lookup(work_end, name):
-        raise ValueError("reserved bench setup container already exists")
-    container_id = _docker(
-        work_end, "create", "--name", name, "--label", f"{RUN_LABEL}={run_id}",
-        *_isolation(), "--workdir", "/",
-        "--mount", mount, "--entrypoint", entrypoint, image, *args,
-    )
+    try:
+        if _lookup(work_end, name):
+            raise ValueError("reserved bench setup container already exists")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise NoCreateError("Docker create did not start") from error
+    try:
+        container_id = _docker(
+            work_end, "create", "--name", name, "--label", f"{RUN_LABEL}={run_id}",
+            *_isolation(), "--workdir", "/",
+            "--mount", mount, "--entrypoint", entrypoint, image, *args,
+        )
+    except (FileNotFoundError, PermissionError, TimeoutError) as error:
+        raise NoCreateError("Docker create could not start") from error
     if not re.fullmatch(r"[0-9a-f]{64}", container_id):
         raise ValueError("Docker did not return a setup container ID")
     cgroup = None
@@ -198,6 +212,10 @@ def _isolated_setup(image, name, mount, entrypoint, args, deadline, run_id):
             raise ValueError("probe identity changed during freeze")
         _check_limits(cgroup)
         yield container_id, process, cgroup, start_ticks
+    except (MissingCounterError, FreezeTimeoutError):
+        raise
+    except Exception as error:
+        raise SetupCheckError(str(error)) from error
     finally:
         try:
             removed = (_docker(deadline, "rm", "-f", container_id) == container_id
@@ -219,7 +237,10 @@ def _check_static_helper(deadline):
 
 
 def _preflight(image, deadline, run_id):
-    _check_static_helper(deadline)
+    try:
+        _check_static_helper(deadline)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise NoCreateError("preflight helper check failed") from error
     helper_mount = f"type=bind,src={HELPER},dst=/busybox,readonly"
     with _isolated_setup(image, "sixtyops-bench-preflight", helper_mount, "/busybox",
                          ["sleep", "60"], deadline, run_id) as (_, process, cgroup, _):
@@ -230,11 +251,16 @@ def _preflight(image, deadline, run_id):
 
 
 def _fixture_setup(image, deadline, run_id):
-    with tempfile.TemporaryDirectory(dir=FIXTURE_ROOT) as directory, socket.socket(socket.AF_UNIX) as gate:
-        path = Path(directory) / "fixture.sock"
-        gate.bind(str(path))
-        path.chmod(0o666)
-        gate.listen(1)
+    with ExitStack() as stack:
+        try:
+            directory = stack.enter_context(tempfile.TemporaryDirectory(dir=FIXTURE_ROOT))
+            gate = stack.enter_context(socket.socket(socket.AF_UNIX))
+            path = Path(directory) / "fixture.sock"
+            gate.bind(str(path))
+            path.chmod(0o666)
+            gate.listen(1)
+        except OSError as error:
+            raise NoCreateError("fixture socket setup failed") from error
         mount = f"type=bind,src={path},dst={FIXTURE_SOCKET},readonly"
         with _isolated_setup(image, "sixtyops-bench-fixture-setup", mount, "python",
                              ["-c", SETUP_SOURCE], deadline, run_id) as (cid, process, cgroup, start_ticks):
@@ -312,6 +338,8 @@ if __name__ == "__main__":
         sys.exit(44)
     except SetupCleanupError:
         sys.exit(45)
+    except SetupCheckError:
+        sys.exit(46)
     except Exception as error:
         print("memory bench failed: " + type(error).__name__, file=sys.stderr)
         sys.exit(1)

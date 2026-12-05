@@ -420,6 +420,27 @@ def test_setup_requires_kernel_limit_readback(fake_setup, counter, value):
     assert [command for command, _ in calls][-2:] == ["rm", "container"]
 
 
+@pytest.mark.parametrize("counter", ["memory.max", "memory.swap.max"])
+def test_setup_reports_missing_limit_as_host_counter(fake_setup, counter):
+    hook, _, cgroup, calls, _ = fake_setup
+    (cgroup / counter).unlink()
+
+    with pytest.raises(hook.MissingCounterError, match="host counter is missing"):
+        hook._preflight("image", time.monotonic() + 20, "b" * 32)
+
+    assert [command for command, _ in calls][-2:] == ["rm", "container"]
+
+
+def test_preflight_reports_confirmed_failure_before_create(fake_setup, monkeypatch):
+    hook, _, _, calls, _ = fake_setup
+    monkeypatch.setattr(hook, "READELF", "/nonexistent/bench-readelf")
+
+    with pytest.raises(hook.NoCreateError, match="preflight helper check failed"):
+        hook._preflight("image", time.monotonic() + 20, "b" * 32)
+
+    assert calls == []
+
+
 def test_preflight_resets_host_counters_with_trusted_helper(fake_setup, monkeypatch):
     hook, process, cgroup, calls, _ = fake_setup
     peak_path = cgroup / "memory.peak"
