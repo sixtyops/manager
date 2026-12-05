@@ -545,6 +545,8 @@ def _run_probe(digest, run_id, name, count, deadline):
             if process.poll() is None:
                 process.kill()
         if process.returncode != 0:
+            if not output.strip():
+                sys.exit(48)
             raise RuntimeError("Docker create failed")
     container_id = output.strip()
     if not re.fullmatch(r"[0-9a-f]{64}", container_id):

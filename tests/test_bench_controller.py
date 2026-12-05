@@ -99,8 +99,8 @@ if tool == "timeout":
     state = json.loads(saved.read_text())
     assert state["memory_probes"] == {name: None}
     assert name == f"bench-{state['run_id']}-memory-{count}"
-    if service.get("hook_status") == 42:
-        sys.exit(42)
+    if service.get("hook_status") in (42, 48):
+        sys.exit(service["hook_status"])
     probe = {
         "Id": service["probe_id"], "Name": "/" + name, "Image": service["candidate_image"],
         "State": {"Running": False}, "Config": {"Labels": {"com.sixtyops.bench.run": state["run_id"]}},
@@ -1068,6 +1068,21 @@ def test_recovery_retains_pending_create_until_late_registration(host, capsys, s
     controller.restore()
     assert ["rm", "-f", STALE] in commands(host)
     assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not host.state.exists()
+
+
+def test_recovery_clears_confirmed_create_rejection_and_next_request_runs(host):
+    setup_docker(host, hook_status=controller.HOOK_CREATE_REJECTED)
+    with pytest.raises(controller.BenchError, match="trusted bench hook failed"):
+        controller.run_candidate(REQUEST)
+    state = json.loads(host.state.read_text())
+    assert state["memory_probes"] == {}
+    assert not state["memory_probe_rejections"]
+
+    controller.restore()
+
+    setup_docker(host, hook_status=0)
+    controller.process_request(host.request)
     assert not host.state.exists()
 
 
