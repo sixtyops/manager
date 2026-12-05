@@ -21,6 +21,33 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  // Copy buttons for the install commands
+  const copyStatus = document.getElementById('copy-status');
+  document.querySelectorAll('[data-copy]').forEach(btn => {
+    const source = document.querySelector(btn.dataset.copy);
+    if (!source) return;
+    const idle = btn.textContent;
+    let timer;
+    btn.addEventListener('click', async () => {
+      let done = 'Copied';
+      try {
+        await navigator.clipboard.writeText(source.textContent.trim());
+      } catch {
+        // No clipboard access: select the command so the visitor can copy it.
+        const range = document.createRange();
+        range.selectNodeContents(source);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        done = 'Selected';
+      }
+      btn.textContent = done;
+      if (copyStatus) copyStatus.textContent = done === 'Copied' ? 'Command copied' : 'Command selected. Copy it with your keyboard.';
+      clearTimeout(timer);
+      timer = setTimeout(() => { btn.textContent = idle; }, 2000);
+    });
+  });
+
   // Smooth scroll for anchor links
   document.querySelectorAll('a[href^="#"]').forEach(link => {
     link.addEventListener('click', (e) => {
