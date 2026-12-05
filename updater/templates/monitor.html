@@ -2937,9 +2937,24 @@
             .mode-tab-btn, .header-icon-btn, .drawer-day-btn, .sh-segmented .sh-view-tab {
                 min-height: 44px; min-width: 44px; font-size: 1rem;
             }
-            .fleet-chip, .cfg-save-btn, .drawer-day-btn { justify-content: center; }
-            .drawer-day-btn { padding: 3px 0; }
+            .fleet-chip { justify-content: center; }
+            /* The 16 px gray label reaches 4.5:1 on the #f5f5f5 and #f3f4f6 surfaces. */
+            .cfg-save-btn, .drawer-day-btn { justify-content: center; color: #69707e; }
+            /* The selected day and the status bar buttons outrank the phone
+               .drawer-day-btn and .btn rules, so they repeat the 16 px label. */
+            .drawer-day-btn, .drawer-day-btn.active { padding: 3px 0; font-size: 1rem; }
             .drawer-days { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+            .status-bar-actions .btn, .status-bar-inline-actions .btn { font-size: 1rem; }
+            /* Updates drawer: firmware chips, the remove mark and the Check Now
+               link. Touch has no hover, so the remove mark stays visible. Its
+               negative margins keep the chip at 44 pt. */
+            .drawer-fw-chip { min-height: 44px; font-size: 1rem; }
+            .drawer-fw-del {
+                display: inline-flex; align-items: center; justify-content: center;
+                min-width: 44px; min-height: 44px; margin: -3px -8px -3px 0; opacity: 0.6;
+            }
+            .drawer-fw-meta a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 8px; font-size: 1rem; }
+            .dropdown-item { min-height: 44px; font-size: 1rem; }
 
             /* Switches and tree controls keep their visual size and gain a
                padded hit area. Rows and headers grow so the areas do not overlap.
