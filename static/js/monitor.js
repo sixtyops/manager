@@ -7,15 +7,15 @@ const SIGNAL_THRESHOLD_GREEN = -65;
 const SIGNAL_THRESHOLD_YELLOW = -75;
 
 /**
- * Get color for signal health.
+ * Get the mark for signal health: colour plus shape, as the dashboard chart.
  * @param {string} health - Signal health: 'green', 'yellow', or 'red'
- * @returns {object} - Object with background and border colors
+ * @returns {object} - Object with background, border, and pointStyle
  */
 function getHealthColors(health) {
     const colors = {
-        green: { background: '#10b981', border: '#34d399' },
-        yellow: { background: '#f59e0b', border: '#fbbf24' },
-        red: { background: '#ef4444', border: '#f87171' },
+        green: { background: '#10b981', border: '#FFFFFF', pointStyle: 'circle' },
+        yellow: { background: '#f59e0b', border: '#FFFFFF', pointStyle: 'triangle' },
+        red: { background: '#dc2626', border: '#FFFFFF', pointStyle: 'rect' },
     };
     return colors[health] || colors.red;
 }
@@ -86,6 +86,11 @@ function createSignalChartConfig(data) {
                     const point = context.raw;
                     if (!point || !point.cpe) return '#94a3b8';
                     return getHealthColors(point.cpe.signal_health).border;
+                },
+                pointStyle: (context) => {
+                    const point = context.raw;
+                    if (!point || !point.cpe) return 'circle';
+                    return getHealthColors(point.cpe.signal_health).pointStyle;
                 },
                 pointRadius: 8,
                 pointHoverRadius: 12,

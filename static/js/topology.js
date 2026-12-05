@@ -165,8 +165,10 @@ function showTooltip(event, d, tooltip) {
         `;
     } else if (d.data.type === 'cpe') {
         const cpe = d.data.data;
-        const healthColor = cpe.signal_health === 'green' ? '#10b981' :
-                           cpe.signal_health === 'yellow' ? '#f59e0b' : '#ef4444';
+        // Colour plus a shape glyph and a word, so the tier reads without hue.
+        const healthMark = cpe.signal_health === 'green' ? { color: '#065f46', glyph: '\u25CF', word: 'Good' } :
+                           cpe.signal_health === 'yellow' ? { color: '#92400e', glyph: '\u25B2', word: 'Low' } :
+                           { color: '#991b1b', glyph: '\u25A0', word: 'Critical' };
         content = `
             <h4>${escapeHtml(cpe.system_name) || 'CPE'}</h4>
             <div class="tooltip-row">
@@ -183,7 +185,7 @@ function showTooltip(event, d, tooltip) {
             </div>
             <div class="tooltip-row">
                 <span class="tooltip-label">Signal</span>
-                <span class="tooltip-value" style="color: ${healthColor}">${cpe.primary_signal?.toFixed(1) || 'N/A'} dBm</span>
+                <span class="tooltip-value" style="color: ${healthMark.color}"><span aria-hidden="true">${healthMark.glyph}</span> ${cpe.primary_signal?.toFixed(1) || 'N/A'} dBm (${healthMark.word})</span>
             </div>
             <div class="tooltip-row">
                 <span class="tooltip-label">Distance</span>
