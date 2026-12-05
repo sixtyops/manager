@@ -108,10 +108,26 @@ Require all three slices to pass before publishing a trusted result.
 
 **Detail**
 
-While the candidate is frozen, read the disposable database and SQLite
-journal within fixed size limits. Use an unprivileged host verifier to check
-the exact device set. Decrypt each snapshot with the disposable key and
-compare it with the fixture. The verifier runs independently of candidate code.
+Keep a pre-poll SQLite read transaction open in the candidate. This keeps
+the measured snapshots in the write-ahead log (WAL). After the final freeze,
+copy the database, WAL and disposable key. Limit the copies to 16 MiB,
+32 MiB and 128 bytes, respectively. The verifier uses host libraries and
+runs as an unprivileged user. Require the exact set of devices and compare
+each decrypted snapshot with the fixture sent for that address.
+
+### Storage verification state table
+
+| State | Write boundary and rule | Recovery action |
+| --- | --- | --- |
+| Fixtures prepared | Generate a fresh fixture record for each expected address. Serve a record only after thaw and before the fixed deadline. Track each complete response by address. | An incomplete response earns no credit. A missing address fails storage verification. |
+| Final freeze confirmed | Require matching container, cgroup and process identity, valid final counters, and a complete set of served fixtures. Resolve only the fixed storage paths under the frozen process root. | Skip extraction on failure. Keep the candidate frozen through removal. |
+| Storage copied | Copy the database, WAL and disposable key into a private host temporary directory. Open fixed names without following symlinks. Require regular files, size limits, full reads and time remaining. Copy no SQLite shared-memory file. | Delete partial copies on any failure. The service's private temporary area bounds the lifetime of files after interruption. |
+| Verifier started | Drop to the host's unprivileged account before parsing any candidate data. Run only installed verifier code with a clean environment and a fixed deadline. | Launch failure, timeout or a nonzero exit fails verification. Delete the extracted files. |
+| SQLite state read | Open the copied database read-only and let SQLite replay committed WAL frames. Require a readable WAL and an intact database with the expected tables. | Corrupt, missing or unreadable storage fails verification. |
+| Device evidence checked | Require the exact set of devices and one live poll snapshot per device. Decrypt each snapshot with the disposable key and compare it with the fixture served for that address. | A missing, extra, duplicate, undecryptable or mismatched record fails the run. |
+| Verifier finished | Remove the private directory, including any SQLite scratch files. Remove the exact candidate while frozen and confirm removal. | A cleanup failure blocks the pass. Retain the container recovery record until removal is confirmed. |
+| Controller verdict | Require successful preflight, interval and storage evidence for both sizes before continuing to the dev-service and diagnostics checks. Log the storage verdict in the service journal. Publish the existing diagnostics payload only after service recovery. | A failed check produces no result for this request. Candidate stdout cannot supply storage evidence. |
+| Result pending recovery | Save the result with the run identity and a storage verification marker. After service recovery, require the marker before publishing the existing diagnostics payload. | Retire pending results from earlier controller versions that lack the marker. |
 
 [#985](https://github.com/sixtyops/manager/issues/985) ·
 [#986](https://github.com/sixtyops/manager/issues/986) ·

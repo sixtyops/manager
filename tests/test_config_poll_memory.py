@@ -3,17 +3,22 @@ import gc
 import hashlib
 import io
 import json
+import os
 import runpy
 import shutil
 import socket
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
 import tracemalloc
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from cryptography.fernet import Fernet, InvalidToken
 
 from updater import crypto, database as db, logging_filter
 from updater.poller import NetworkPoller
@@ -340,7 +345,7 @@ def test_hook_reports_definite_no_create(fake_probe_docker, monkeypatch, tmp_pat
 
 
 @pytest.fixture
-def fake_setup(fake_probe_docker, monkeypatch, tmp_path):
+def fake_setup(fake_probe_docker, monkeypatch, tmp_path, request):
     hook, _ = fake_probe_docker
     cid = "a" * 64
     root = tmp_path / "cg"
@@ -384,6 +389,8 @@ def fake_setup(fake_probe_docker, monkeypatch, tmp_path):
                 client = socket.socket(socket.AF_UNIX)
                 clients.append(client)
                 client.connect(mount.split("src=", 1)[1].split(",", 1)[0])
+                client.sendall(b"ready")
+                client.shutdown(socket.SHUT_WR)
             return cid
         if command == "start":
             assert json.loads(journal.read_text())["setup_container_id"] == cid
@@ -398,6 +405,8 @@ def fake_setup(fake_probe_docker, monkeypatch, tmp_path):
         return ""
 
     monkeypatch.setattr(hook, "_docker", docker)
+    if not getattr(request, "param", False):
+        monkeypatch.setattr(hook, "_verify_storage", lambda *args: None)
     with tempfile.TemporaryDirectory(dir="/tmp") as socket_root:
         monkeypatch.setattr(hook, "FIXTURE_ROOT", Path(socket_root))
         yield hook, process, cgroup, calls, clients
@@ -419,11 +428,12 @@ def test_candidate_stdout_cannot_release_fixture_gate(fake_setup, monkeypatch):
         assert (path / "cgroup.freeze").read_text() == "1"
 
     monkeypatch.setattr(hook, "_freeze", check_gate)
-    assert hook._fixture_setup("image", time.monotonic() + 20, "b" * 32, 100) == {
+    assert hook._fixture_setup("image", time.monotonic() + 30, "b" * 32, 100) == {
+        "storage_verified": True,
         "cgroup_peak_bytes": 50,
         "host_rss_kib": {"baseline": 15, "final": 15, "sampled_max": 15, "high_water": 20},
     }
-    assert clients[0].recv(4096) == hook.FIXTURE
+    assert clients[0].recv(4096) == hook.READY
     assert [command for command, _ in calls][-2:] == ["rm", "container"]
 
 
@@ -611,7 +621,7 @@ def test_measured_probe_resets_peak_and_includes_freeze_latency(measured_probe, 
     def request_freeze(path, deadline, on_request=None):
         if on_request is not None:
             freeze_requested_at.append(probe.clock.now)
-            assert probe.clients[0].recv(4096) == hook.FIXTURE
+            assert probe.clients[0].recv(4096) == hook.READY
             assert probe.clients[0].recv(1) == b""
             counters.write_text("populated 1\nfrozen 0\n")
         freeze(path, deadline, on_request)
@@ -692,10 +702,10 @@ def test_measured_probe_freezes_before_removal_on_early_exit(measured_probe, mon
     probe = measured_probe
     serve = probe.hook._serve_interval
 
-    def exit_early(gate, process, start_ticks, deadline):
+    def exit_early(gate, process, start_ticks, deadline, fixtures, served):
         stat = process / "stat"
         stat.write_text(stat.read_text().replace(") S ", ") Z "))
-        return serve(gate, process, start_ticks, deadline)
+        return serve(gate, process, start_ticks, deadline, fixtures, served)
 
     monkeypatch.setattr(probe.hook, "_serve_interval", exit_early)
     with pytest.raises(probe.hook.SetupCheckError, match="probe process exited"):
@@ -767,31 +777,49 @@ def test_measured_probe_rejects_peak_above_ceiling(measured_probe, monkeypatch):
     assert [command for command, _ in probe.calls][-2:] == ["rm", "container"]
 
 
-def test_measured_workload_uses_host_fixtures_and_stays_alive(monkeypatch, mock_db):
-    monkeypatch.setenv("SIXTYOPS_MEMORY_CONFIG_COUNT", "100")
+@pytest.mark.parametrize("count", [100, 200])
+def test_measured_workload_uses_host_fixtures_and_stays_alive(fake_probe_docker, monkeypatch, tmp_path, count):
+    from scripts.bench import storage_verifier
+
+    hook, _ = fake_probe_docker
+    fixtures = hook._fixture_records(count)
+    monkeypatch.setenv("SIXTYOPS_MEMORY_CONFIG_COUNT", str(count))
     monkeypatch.setenv("SIXTYOPS_MEMORY_FIXTURE", "/fixture.sock")
-    monkeypatch.setattr(db, "init_db", lambda: None)
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "bench.db")
+    monkeypatch.setattr(crypto, "_KEY_PATH", tmp_path / "bench.key")
+    monkeypatch.setattr(crypto, "_fernet", None)
     monkeypatch.setattr(TachyonDriver, "connect", TachyonDriver.connect)
     monkeypatch.setattr(TachyonClient, "_curl", TachyonClient._curl)
     connections = []
-    fixture = b'{"network":{"interfaces":{}},"system":{"name":"host-fixture"}}'
-
-    async def read_fixture():
-        return fixture
+    frozen = tmp_path / "frozen"
+    frozen.mkdir()
 
     async def wait_closed():
         pass
 
     async def connect(path):
-        connections.append(path)
+        assert path == "/fixture.sock"
+        request = []
+
+        def write(address):
+            request.append(address.decode("ascii"))
+            connections.append(address)
+
+        async def read_fixture():
+            address, = request
+            return hook.READY if address == "ready" else fixtures[address].encode("utf-8")
+
         return (SimpleNamespace(read=read_fixture),
-                SimpleNamespace(close=lambda: None, wait_closed=wait_closed))
+                SimpleNamespace(write=write, write_eof=lambda: None, drain=wait_closed,
+                                close=lambda: None, wait_closed=wait_closed))
 
     class Parked(Exception):
         pass
 
     def stop_parked_probe(seconds):
         assert seconds == 60
+        for name in hook.STORAGE_FILES:
+            shutil.copyfile(tmp_path / name, frozen / name)
         raise Parked
 
     def reject_self_counter_access(*args, **kwargs):
@@ -803,9 +831,10 @@ def test_measured_workload_uses_host_fixtures_and_stays_alive(monkeypatch, mock_
     with pytest.raises(Parked):
         runpy.run_path(str(probe), init_globals={"open": reject_self_counter_access})
 
-    assert connections == ["/fixture.sock"] * 101
-    addresses = [f"192.0.2.{index}" for index in range(1, 101)]
-    assert all(db.get_latest_device_config(ip)["config_json"] == fixture.decode() for ip in addresses)
+    addresses = [f"192.0.2.{index}" for index in range(1, count + 1)]
+    assert connections[0] == b"ready"
+    assert sorted(connections[1:]) == sorted(ip.encode("ascii") for ip in addresses)
+    storage_verifier.verify(frozen, fixtures)
 
 
 def test_final_freeze_acknowledged_before_cleanup_if_journal_write_fails(measured_probe, monkeypatch):
@@ -832,3 +861,184 @@ def test_final_freeze_acknowledged_before_cleanup_if_journal_write_fails(measure
         probe.run()
     assert probe.events == ["freeze", "thaw", "serve", "freeze", "confirmed"]
     assert [command for command, _ in probe.calls][-2:] == ["rm", "container"]
+
+def _make_frozen_storage(directory, fixtures, fault):
+    directory.mkdir(parents=True)
+    key = Fernet.generate_key()
+    (directory / "bench.key").write_bytes(key)
+    path = directory / "bench.db"
+    with closing(sqlite3.connect(path)) as database:
+        database.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE access_points (ip, enabled);
+            CREATE TABLE device_configs (ip, config_json, config_hash, kind, deleted_at);
+            CREATE TABLE switches (ip);
+            CREATE TABLE cpe_cache (ip);
+        """)
+        devices = [(ip, 1) for ip in fixtures]
+        if fault == "extra-device":
+            devices.append(("192.0.2.254", 1))
+        database.executemany("INSERT INTO access_points VALUES (?, ?)", devices)
+        database.commit()
+        database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        with closing(sqlite3.connect(path)) as reader:
+            reader.execute("BEGIN")
+            assert reader.execute("SELECT count(*) FROM device_configs").fetchone() == (0,)
+            rows = []
+            for ip, record in fixtures.items():
+                clear = record.encode()
+                if not rows and fault == "wrong-fixture":
+                    clear = b"{}"
+                rows.append((ip, Fernet(key).encrypt(clear).decode(), hashlib.sha256(clear).hexdigest()))
+            if fault == "incomplete":
+                rows.pop()
+            if fault == "duplicate":
+                rows.append(rows[0])
+            database.executemany("INSERT INTO device_configs VALUES (?, ?, ?, 'poll', NULL)", rows)
+            database.commit()
+            frozen = directory.with_name("tmp")
+            frozen.mkdir()
+            for name in ("bench.db", "bench.db-wal", "bench.key"):
+                shutil.copyfile(directory / name, frozen / name)
+    return frozen
+
+
+@pytest.mark.parametrize("fake_setup", [True], indirect=True)
+@pytest.mark.parametrize("fault", [None, "incomplete", "wrong-fixture", "wrong-key", "duplicate",
+                                   "extra-device", "corrupt-wal", "bench.db", "bench.db-wal",
+                                   "bench.key", "symlink", "fifo", "oversize", "launch", "timeout", "cleanup"])
+def test_frozen_storage_verdict_and_cleanup(measured_probe, monkeypatch, fault):
+    from scripts.bench import storage_verifier
+
+    probe = measured_probe
+    hook = probe.hook
+    fixtures = hook._fixture_records(100)
+    frozen = _make_frozen_storage(probe.process / "root" / "source", fixtures, fault)
+    if fault == "wrong-key":
+        (frozen / "bench.key").write_bytes(Fernet.generate_key())
+    if fault == "corrupt-wal":
+        (frozen / "bench.db-wal").write_bytes(b"invalid WAL")
+    if fault in hook.STORAGE_FILES:
+        (frozen / fault).unlink()
+    if fault in {"symlink", "fifo", "oversize"}:
+        path = frozen / "bench.key"
+        path.unlink()
+        if fault == "symlink":
+            path.symlink_to("../source/bench.key")
+        elif fault == "fifo":
+            os.mkfifo(path)
+        else:
+            path.write_bytes(b" " * 129)
+
+    monkeypatch.setattr(hook.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=1234, pw_gid=1234))
+    monkeypatch.setattr(hook.os, "chown", lambda *args: None)
+    extracted = []
+    launched = False
+    run = hook.subprocess.run
+    temporary_directory = hook.tempfile.TemporaryDirectory
+
+    @contextmanager
+    def cleanup(*args, **kwargs):
+        is_storage = kwargs.get("prefix") == "probe-storage-"
+        with temporary_directory(*args, **kwargs) as directory:
+            if is_storage:
+                extracted.append(Path(directory))
+            yield directory
+        if fault == "cleanup" and is_storage:
+            raise OSError("cleanup failed")
+
+    def launch(args, **kwargs):
+        nonlocal launched
+        if args[0] != "/usr/bin/python3":
+            return run(args, **kwargs)
+        launched = True
+        assert args == ["/usr/bin/python3", "-I", str(hook.VERIFIER)]
+        assert kwargs["env"] == {} and kwargs["extra_groups"] == []
+        assert kwargs["user"] == kwargs["group"] == 1234
+        assert 0 < kwargs["timeout"] <= hook.STORAGE_SECONDS
+        assert (probe.cgroup / "cgroup.freeze").read_text() == "1"
+        directory = kwargs["cwd"]
+        assert {p.name for p in directory.iterdir()} == set(hook.STORAGE_FILES)
+        if fault == "launch":
+            raise FileNotFoundError
+        if fault == "timeout":
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        try:
+            storage_verifier.verify(directory, json.loads(kwargs["input"]))
+        except (ValueError, OSError, sqlite3.DatabaseError, InvalidToken):
+            raise subprocess.CalledProcessError(1, args) from None
+
+    def complete_fixture_requests(client, records, served, deadline):
+        assert records == fixtures
+        served.update(records)
+
+    monkeypatch.setattr(hook, "_fixture_records", lambda count: fixtures)
+    monkeypatch.setattr(hook, "_serve_fixture", complete_fixture_requests)
+    monkeypatch.setattr(hook.subprocess, "run", launch)
+    monkeypatch.setattr(hook.tempfile, "TemporaryDirectory", cleanup)
+    if fault is None:
+        assert probe.run()["storage_verified"] is True
+    else:
+        with pytest.raises(hook.StorageCheckError):
+            probe.run()
+    assert launched == (fault not in {*hook.STORAGE_FILES, "symlink", "fifo", "oversize"})
+    assert not probe.cgroup.exists()
+    assert len(extracted) == 1 and not extracted[0].exists()
+
+
+@pytest.mark.parametrize("fake_setup", [True], indirect=True)
+def test_forged_valid_counts_fail_without_fetch_or_storage(measured_probe, monkeypatch):
+    probe = measured_probe
+    hook = probe.hook
+    docker = hook._docker
+    forged = {"configs": 100, "successful_fetches": 100, "stored_snapshots": 100,
+              "retained_rss_mb": 0, "peak_rss_mb": 0, "allocation_growth_mb": 0}
+    assert validate_memory_result(forged, 100) == forged
+
+    def fake_stdout(end, operation, *args):
+        result = docker(end, operation, *args)
+        return json.dumps(forged) if operation == "start" else result
+
+    monkeypatch.setattr(hook, "_docker", fake_stdout)
+    with pytest.raises(hook.StorageCheckError, match="did not fetch"):
+        probe.run()
+    assert not probe.cgroup.exists()
+
+
+@pytest.mark.parametrize("fake_setup", [True], indirect=True)
+@pytest.mark.parametrize("fault", ["freeze", "identity"])
+def test_storage_rechecks_candidate_identity_and_freeze(measured_probe, monkeypatch, fault):
+    probe = measured_probe
+    hook = probe.hook
+    fixtures = hook._fixture_records(100)
+    identity = ("a" * 64, probe.process, probe.cgroup, 9001)
+    if fault == "freeze":
+        (probe.cgroup / "cgroup.events").write_text("populated 1\nfrozen 0\n")
+        monkeypatch.setattr(hook, "_identity", lambda *args: identity[1:])
+    else:
+        monkeypatch.setattr(hook, "_identity", lambda *args: (*identity[1:3], 9002))
+    with pytest.raises(hook.StorageCheckError, match="identity or freeze changed"):
+        hook._verify_storage(identity, fixtures, set(fixtures), 60)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_storage_tracks_complete_fixture_responses(measured_probe, partial):
+    hook = measured_probe.hook
+    records = hook._fixture_records(100)
+    assert len(set(records.values())) == 100
+    assert records["192.0.2.1"] != hook._fixture_records(100)["192.0.2.1"]
+    served = set()
+    left, right = socket.socketpair()
+    with left, right:
+        right.sendall(b"192.0.2.1")
+        right.shutdown(socket.SHUT_WR)
+        if partial:
+            right.close()
+        hook._serve_fixture(left, records, served, 60)
+        if partial:
+            assert not served
+        else:
+            left.shutdown(socket.SHUT_WR)
+            with right.makefile("rb") as response:
+                assert response.read().decode() == records["192.0.2.1"]
+            assert served == {"192.0.2.1"}

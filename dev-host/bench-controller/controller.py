@@ -20,6 +20,7 @@ ROOT = Path("/var/lib/sixtyops-bench")
 SPOOL = Path("/var/spool/sixtyops-bench")
 PENDING_RESULT = ROOT / "result-pending.json"
 HOOK = Path("/usr/local/libexec/sixtyops-bench-hook")
+STORAGE_VERIFIER = HOOK.with_name("storage_verifier.py")
 PREFLIGHT_HELPER = Path("/usr/bin/busybox")
 RUNNER = "gh-runner-bench"
 ROOT_UID = 0
@@ -42,7 +43,8 @@ RESULT_LIMIT = 8192
 RESULT_MAX_AGE = 40 * 60
 RUN_LABEL = "com.sixtyops.bench.run"
 SETUP_NAMES = {"preflight": "sixtyops-bench-preflight", "fixture-setup": "sixtyops-bench-fixture-setup"}
-SETUP_FAILURES = {43: "missing host counter", 44: "freeze timeout", 45: "setup cleanup failure"}
+SETUP_FAILURES = {43: "missing host counter", 44: "freeze timeout", 45: "setup cleanup failure",
+                  47: "storage verification failed"}
 DATA_MOUNTS = (("/app/data", "64m"), ("/app/firmware", "256m"), ("/app/backups", "64m"))
 DEV_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]+")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -84,6 +86,12 @@ def validate_interval_evidence(data):
         raise BenchError("trusted hook returned invalid host RSS")
 
 
+def validate_storage_evidence(data):
+    if not isinstance(data, dict) or data.get("storage_verified") is not True:
+        raise BenchError("trusted hook returned no storage verdict")
+    validate_interval_evidence({key: value for key, value in data.items() if key != "storage_verified"})
+
+
 def parse_result(snapshot):
     if len(snapshot) > RESULT_LIMIT:
         raise BenchError("bench result exceeds its size limit")
@@ -98,7 +106,7 @@ def store_pending_result(state, rows):
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         os.fchmod(handle.fileno(), 0o600)
-        json.dump({**state["request"], "run_id": state["run_id"], **rows}, handle,
+        json.dump({**state["request"], "run_id": state["run_id"], "storage_verified": True, **rows}, handle,
                   separators=(",", ":"), allow_nan=False)
         handle.flush()
         os.fsync(handle.fileno())
@@ -130,7 +138,8 @@ def read_pending_result(state=None):
         pending = parse_result(handle.read(RESULT_LIMIT + 1))
     bindings = {"sha": COMMIT_SHA, "digest": DIGEST, "request_id": REQUEST_ID,
                 "run_id": re.compile(r"[0-9a-f]{32}")}
-    if (not isinstance(pending, dict) or set(pending) != bindings.keys() | {"memory_100", "memory_200"}
+    if (not isinstance(pending, dict)
+            or pending.keys() - {"storage_verified"} != bindings.keys() | {"memory_100", "memory_200"}
             or any(not isinstance(pending[key], str) or not pattern.fullmatch(pending[key])
                    for key, pattern in bindings.items())):
         raise BenchError("invalid pending bench result envelope")
@@ -140,7 +149,7 @@ def read_pending_result(state=None):
             pending["run_id"] != state["run_id"]
             or any(pending[key] != state.get("request", {}).get(key) for key in ("request_id", "sha", "digest"))):
         raise BenchError("pending bench result does not match the saved run")
-    if time.time() - info.st_mtime >= RESULT_MAX_AGE:
+    if pending.get("storage_verified") is not True or time.time() - info.st_mtime >= RESULT_MAX_AGE:
         PENDING_RESULT.unlink()
         sync_state_directory()
         return None
@@ -152,7 +161,7 @@ def publish_pending_result(pending):
         return
     spool = check_spool()
     results = SPOOL / "results"
-    result = {key: value for key, value in pending.items() if key != "run_id"}
+    result = {key: value for key, value in pending.items() if key not in {"run_id", "storage_verified"}}
     request_id = result["request_id"]
     retire_results()
     temp = SPOOL / ".claim" / f"result-{request_id}.tmp"
@@ -231,6 +240,14 @@ def check_hook():
     info = trusted_path(HOOK, stat.S_ISREG, 0o022)
     if not info.st_mode & stat.S_IXUSR:
         raise BenchError("trusted hook must be executable by root")
+
+
+def check_storage_verifier():
+    for parent in reversed(STORAGE_VERIFIER.parents):
+        trusted_path(parent, stat.S_ISDIR, 0o022)
+    info = trusted_path(STORAGE_VERIFIER, stat.S_ISREG, 0o022)
+    if not info.st_mode & stat.S_IROTH:
+        raise BenchError("storage verifier must be readable by its unprivileged user")
 
 
 def check_user_namespace(budget):
@@ -544,11 +561,13 @@ def check_probe_setup(budget, digest, candidate_image, run_id, lock_fds):
                     and cause.returncode == HOOK_NO_CREATE):
                 clear_setup_record()
             if isinstance(cause, subprocess.CalledProcessError):
-                if cause.returncode in (43, 46):
+                if cause.returncode in (43, 46, 47):
                     saved_id = json.loads(saved.read_text(encoding="utf-8")).get("setup_container_id")
                     confirm_setup_removed(budget, name, saved_id)
                     clear_setup_record()
                 reason = SETUP_FAILURES.get(cause.returncode)
+                if cause.returncode == 47:
+                    print(f"memory probe {count} storage verdict: FAIL", flush=True)
                 if reason:
                     raise BenchError(f"{operation} failed ({reason})") from error
             raise
@@ -557,13 +576,15 @@ def check_probe_setup(budget, digest, candidate_image, run_id, lock_fds):
         clear_setup_record()
         if count is not None:
             evidence = parse_result(output)
-            validate_interval_evidence(evidence)
+            validate_storage_evidence(evidence)
+            print(f"memory probe {count} storage verdict: PASS", flush=True)
             print(f"memory probe {count} frozen interval evidence: {json.dumps(evidence)}", flush=True)
 
 
 def run_candidate(request, lock_fds=()):
     budget = Budget(RUN_LIMIT)
     check_hook()
+    check_storage_verifier()
     check_user_namespace(budget)
     image = f"{IMAGE}@{request['digest']}"
     verify_image(budget, image, request)
