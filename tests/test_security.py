@@ -618,9 +618,6 @@ class TestSecurityHeaders:
 
 
 # =========================================================================
-# XSS escaping (topology.js is JS, so we test the escapeHtml pattern)
-# =========================================================================
-
 class TestAPIPasswordRedaction:
     """Tests that passwords are never returned in API responses."""
 
