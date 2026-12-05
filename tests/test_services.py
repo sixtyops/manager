@@ -265,6 +265,26 @@ class TestCheckWeatherOk:
             assert data is None
 
 
+class TestGetCoordinates:
+    @pytest.mark.asyncio
+    async def test_failed_zip_does_not_use_ip_location(self):
+        from updater.services import get_coordinates
+
+        with patch("updater.services.get_location_from_zip", new_callable=AsyncMock, return_value=None), \
+             patch("updater.services.get_location_from_ip", new_callable=AsyncMock) as ip_lookup:
+            assert await get_coordinates("60601") is None
+            ip_lookup.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_automatic_location_uses_ip(self):
+        from updater.services import get_coordinates
+
+        with patch("updater.services.get_location_from_ip", new_callable=AsyncMock,
+                   return_value={"lat": 41.0, "lon": -87.0}) as ip_lookup:
+            assert await get_coordinates() == (41.0, -87.0)
+            ip_lookup.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 async def test_resolved_timezone_cache_states(monkeypatch):
     from updater import services

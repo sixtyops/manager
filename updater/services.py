@@ -260,6 +260,7 @@ async def get_coordinates(zip_code: str = None) -> Optional[Tuple[float, float]]
         location = await get_location_from_zip(zip_code)
         if location:
             return (location["lat"], location["lon"])
+        return None
 
     location = await get_location_from_ip()
     if location:
