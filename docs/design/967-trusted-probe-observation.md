@@ -133,3 +133,20 @@ each decrypted snapshot with the fixture sent for that address.
 [#985](https://github.com/sixtyops/manager/issues/985) ·
 [#986](https://github.com/sixtyops/manager/issues/986) ·
 [#987](https://github.com/sixtyops/manager/issues/987)
+
+## Slice 1. Trusted API client and fixed manifest
+
+**Key points**
+
+Install a root-owned client and fixed case manifest. Run them as an unprivileged
+account outside the candidate checkout and pytest ancestry. Do not import
+candidate modules or repository `conftest.py` files.
+
+**Detail**
+
+| State | Write boundary and rule | Fail-closed rule |
+| --- | --- | --- |
+| Not started | Read only the trusted manifest and client configuration. | Reject an unknown or missing required case before network access. |
+| Request active | Write only to a private client scratch directory. Verify TLS and stop reading each response at the configured byte limit, before parsing. | Reject timeout, TLS error, malformed response, or response overflow. |
+| Cases complete | Accept only fixed case IDs and trusted local assertions. Ignore candidate counts and verdicts. | Any skipped or missing case fails the run. |
+| Result emitted | Write one bounded result record to the controller result pipe. | Reject malformed, oversized, duplicate, or forged result fields. |
