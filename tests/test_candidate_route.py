@@ -38,8 +38,12 @@ class Host:
                 (f"table bridge {NAME}", self.ipv6_rules),
             ) if rules)
         if command == ["-f", "-"]:
-            self.rules, bridge = kwargs["input"].split("table bridge ")
-            self.ipv6_rules = "table bridge " + bridge
+            update = kwargs["input"]
+            if update.startswith(f"delete table inet {NAME}\n"):
+                self.rules = update.split("\n", 1)[1]
+            else:
+                self.rules, bridge = update.split("table bridge ")
+                self.ipv6_rules = "table bridge " + bridge
         if command == ["list", "table", "bridge", NAME]:
             return self.ipv6_rules
         if command[:2] == ["list", "table"]:
@@ -242,3 +246,21 @@ def test_provisioning_route_denies_device_traffic(route):
     candidate.start(["create"], NAME)
     assert all(address not in host.rules for address, _ in DEVICES)
     assert f'iifname "{NAME}" drop' in host.rules
+
+
+def test_lab_admission_journals_atomic_policy_replacement(route):
+    candidate, host, journal = route
+    candidate.prepare("lab0", DEVICES, allow_devices=False)
+    candidate.start(["create"], NAME)
+    assert all(address not in host.rules for address, _ in DEVICES)
+    ipv6_rules = host.ipv6_rules
+
+    candidate.admit_devices("lab0", DEVICES)
+
+    assert journal[-2]["candidate_route"]["admission_pending"] is True
+    assert journal[-1]["candidate_route"]["admission_pending"] is False
+    assert journal[-1]["candidate_route"]["devices_admitted"] is True
+    assert all(address in host.rules for address, _ in DEVICES)
+    assert host.ipv6_rules == ipv6_rules
+    candidate.cleanup()
+    assert host.container is None and not host.rules and not host.ipv6_rules

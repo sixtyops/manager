@@ -151,6 +151,16 @@ class CandidateRoute:
         self.check_rules()
         self.write(rules_checked=True)
 
+    def admit_devices(self, interface, endpoints):
+        self.check_rules()
+        self.upstream(self.route["name"])
+        name = self.route["name"]
+        rules = policy(name, self.route["address"], interface, endpoints)
+        self.write(rules=rules, admission_pending=True)
+        self.nft("-f", "-", input=f"delete table inet {name}\n" + rules)
+        self.check_rules()
+        self.write(admission_pending=False, devices_admitted=True)
+
     def check_rules(self):
         actual = self.nft("list", "table", "inet", self.route["name"])
         if normalize_rules(actual) != normalize_rules(self.route["rules"]):

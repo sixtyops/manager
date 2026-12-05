@@ -179,6 +179,7 @@ certificate and hostname. The host holds the private key.
 | Candidate intent | Save create intent before calling Docker. Save the full returned ID before start. | Confirm identity before adopting a late create. An absent name alone does not settle an interrupted create. |
 | Container ID saved, start unconfirmed | Save the full container ID before Docker start. Require the image, run label, network ID and firewall rules to match. | Use the saved ID and reserved name for cleanup even if Docker start did not return. |
 | Candidate started and proxy active | Check the container attachment and network membership before starting and before opening an upstream connection. TLS failure blocks the run. | The proxy closes with the controller. Recover the candidate by exact identity. |
+| Device admission pending | After account and API verification, record lab recovery intent and the new IPv4 rules before one atomic table replacement. Require both firewall readbacks before enrollment. | Remove the candidate before removing either firewall table. Keep the lab recovery block if a final baseline verification is missing. |
 | Candidate removal confirmed | Confirm the name and full ID are absent and persist that result before releasing the rules. | Remove the verified network and both tables. Keep the journal and block requests until all cleanup checks pass. |
 | Proxy closed, network cleanup pending | Verify the candidate name and ID are absent before removing the verified network or either firewall table. | Check the network name and ID and both table names again before clearing the recovery record. |
 
@@ -241,9 +242,9 @@ transition and verify the original active firmware and bank after restore.
 
 **Detail**
 
-The runner requires an explicit operator-approved hardware flag. The existing
-request entry point does not pass this flag. The acceptance slice connects
-the runner to the prepared candidate and its approved lab inventory.
+The runner requires an explicit operator-approved hardware flag. The controller
+passes this flag after it consumes approval for the exact request and checks
+the prepared candidate route.
 
 | Recovery state | Write boundary and rule | Recovery action |
 | --- | --- | --- |
@@ -254,3 +255,24 @@ the runner to the prepared candidate and its approved lab inventory.
 | Restore intent saved | Save the approved baseline image and observed pre-restore state before the restore submission. | Any unverified restore blocks the lab. Do not retry an uncertain submission. |
 | Baseline restored | Require a fresh observation of the original active firmware and bank. Save verification before starting the next device. | Allow controller cleanup after success. A failed update still ends the run. |
 | Lab recovery blocked | Restore the dev service and remove disposable resources. Retain the controller journal if device recovery remains unverified. | Refuse new requests. The operator must verify lab recovery before retiring the journal. |
+
+## Slice 6 for [#960](https://github.com/sixtyops/manager/issues/960). Acceptance and publication
+
+**Key points**
+
+Keep the diagnostic result schema for the existing workflow. Write a separate
+versioned acceptance record for the release check. Bind it to the request and
+installed suite and lab configuration. Approve one exact request at a time
+through the root-owned lab plan.
+
+**Detail**
+
+| Recovery state | Write boundary and rule | Recovery action |
+| --- | --- | --- |
+| Network restricted | Read back the IPv4 and IPv6 rules. Verify attachment and TLS before provisioning. | On interruption, keep rules until the candidate is absent. Remove the network and rules by their recorded identities. |
+| Accounts pending or verified | Record intent before provisioning. Require the verified operator session, staged inputs and every fixed API case before opening device access. | Remove the candidate and disposable volumes. Discard the sessions. |
+| Lab access pending or active | Record the recovery block before the atomic firewall update. Require readback of the approved lab rules. | Remove the candidate before removing rules. Keep the lab block even after host recovery if final lab verification did not finish. |
+| Inventory pending or verified | Record intent before adding the approved AP. Confirm that the table contains only that AP, its approved CPE and no switches before beginning firmware operations. | A mismatch or interruption leaves the lab recovery block in place. |
+| Lab access closed and baseline verified | Confirm candidate removal, then independently read both devices again. Require the original active firmware and bank and both successful update and restore observations. | An interruption before verification leaves the lab block in place. Never repeat firmware writes during recovery. |
+| Acceptance pending | Save bounded request-bound evidence after both storage checks. Require all fixed cases and independent observations. | Missing, stale or invalid evidence earns no acceptance record. |
+| Recovery verified | Confirm the dev service, candidate route, probe and volume cleanup. Seal the pending record before removing the journal. | Publish only a sealed acceptance record. Retry publication after interruption while the evidence is fresh. |
