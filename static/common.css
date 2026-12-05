@@ -264,4 +264,12 @@ textarea {
         font-size: 1rem;
         min-height: 44px;
     }
+
+    /* The page style sheets define .back-link later; the type selector wins. */
+    a.back-link {
+        min-height: 44px;
+        line-height: 44px;
+        margin-top: 4px;
+        font-size: 1rem;
+    }
 }
