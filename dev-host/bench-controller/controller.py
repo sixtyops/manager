@@ -559,6 +559,7 @@ def record_device_baseline(devices, inputs, state):
         observer.baseline()
     except ObservationError as exc:
         raise BenchError(str(exc)) from None
+    return observer
 
 
 def provision_candidate(budget, base, inputs, bootstrap):
@@ -587,6 +588,57 @@ def provision_candidate(budget, base, inputs, bootstrap):
             user=account.pw_uid, group=account.pw_gid, extra_groups=[], env={},
         )
 
+    return plan["operator"]
+
+
+class CandidateFirmwareAPI:
+    def __init__(self, budget, base, operator):
+        self.budget = budget
+        self.base = base
+        self.operator = operator
+
+    def command(self, action, **fields):
+        account = pwd.getpwnam("nobody")
+        return self.budget.command(
+            ["/usr/bin/python3", "-I", str(ROUTE_CLIENT), "--lab-firmware", self.base, str(ROUTE_CA)],
+            "candidate lab firmware API command", timeout=25,
+            input=json.dumps({"operator": self.operator, "action": action, **fields}),
+            user=account.pw_uid, group=account.pw_gid, extra_groups=[], env={},
+        )
+
+    def start(self, ip, image):
+        return self.command("start", ip=ip, image=image)
+
+    def status(self, job, role, ip):
+        return self.command("status", job=job, role=role, ip=ip)
+
+
+def run_lab_firmware(budget, route, operator, observer, state, plan, inputs, *,
+                     operator_approved_hardware=False):
+    if operator_approved_hardware is not True:
+        raise BenchError("operator approval is required for lab firmware writes")
+    runner_path = OBSERVER.with_name("lab_firmware.py")
+    trusted_path(runner_path, stat.S_ISREG, 0o022)
+    from candidate_route import policy
+    from lab_firmware import LabFirmwareError, LabFirmwareRunner
+
+    network_settings = route_config()
+    if network_settings is None or route.state is not state:
+        raise BenchError("approved lab route is missing")
+    interface, endpoints = network_settings
+    if (inputs["endpoints"] != [list(endpoint) for endpoint in endpoints]
+            or route.route["rules"] != policy(route.route["name"], route.route["address"], interface, endpoints)):
+        raise BenchError("approved lab route differs from the firmware inputs")
+    route.check_rules()
+    with route.proxy(ROOT / "candidate-route.pem", ROOT / "candidate-route.key") as base:
+        runner = LabFirmwareRunner(CandidateFirmwareAPI(budget, base, operator),
+                                   observer, state, record_state)
+        try:
+            runner.run(plan, endpoints, inputs["firmware"],
+                       operator_approved_hardware=operator_approved_hardware)
+        except LabFirmwareError as exc:
+            raise BenchError(str(exc)) from None
+
 
 def restore():
     saved = ROOT / "previous.json"
@@ -602,6 +654,9 @@ def restore():
     if "setup_container" in state:
         recover_probe_setup(budget, state)
         return
+    lab_blocked = state.get("lab_firmware", {}).get("active") is not None
+    if lab_blocked and state.get("lab_host_recovered"):
+        raise BenchError("lab firmware recovery is unverified")
     failures = []
 
     def recover(operation, action, limit, reserve=0):
@@ -627,6 +682,10 @@ def restore():
         recover("volume cleanup", remove_disposable_volumes, RECOVERY_VOLUME_LIMIT)
     if failures:
         raise BenchError(" | ".join(failures))
+    if lab_blocked:
+        state["lab_host_recovered"] = True
+        record_state(state)
+        raise BenchError("lab firmware recovery is unverified")
     pending = read_pending_result(state)
     saved.unlink()
     sync_state_directory()

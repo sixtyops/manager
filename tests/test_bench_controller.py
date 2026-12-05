@@ -1493,3 +1493,23 @@ def test_provision_inputs_pass_privately(tmp_path, monkeypatch):
     controller.provision_candidate(budget, "https://127.0.0.1:8123", inputs, "fake-bootstrap-password")
     with pytest.raises(controller.BenchError, match="approved endpoints"):
         controller.candidate_inputs(endpoints[::-1])
+
+
+def test_host_recovery_preserves_unverified_lab_block(host, monkeypatch, capsys):
+    callbacks = []
+    monkeypatch.setattr(controller, "restore_service", lambda *_: callbacks.append("service"))
+    monkeypatch.setattr(controller, "remove_memory_probes", lambda *_: callbacks.append("probes"))
+    monkeypatch.setattr(controller, "remove_disposable_volumes", lambda *_: callbacks.append("volumes"))
+    block = {"active": {"role": "cpe", "phase": "restore", "baseline": {"firmware": "2.5.0"}}}
+    host.state.write_text(json.dumps({"lab_firmware": block}))
+
+    for _ in range(2):
+        with pytest.raises(controller.BenchError, match="lab firmware recovery is unverified"):
+            controller.restore()
+    assert callbacks == ["service", "probes", "volumes"]
+    assert json.loads(host.state.read_text()) == {"lab_firmware": block, "lab_host_recovered": True}
+
+    host.request.write_text(json.dumps(REQUEST))
+    monkeypatch.setattr(controller, "run_candidate", lambda *_: pytest.fail("request must stay blocked"))
+    controller.process_request(host.request)
+    assert "recovery is incomplete" in capsys.readouterr().err

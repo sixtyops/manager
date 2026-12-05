@@ -377,3 +377,26 @@ Keep the observer manifest in controller state, outside candidate mounts
 and provisioning inputs. Replace a certificate pin only after you verify
 the replacement independently. Keep the route disabled until all six slices
 are installed and the operator approves hardware execution.
+
+### Lab firmware runner
+
+Install the runner next to the controller. Install the matching trusted client
+and observer from the same revision.
+
+```bash
+install -o root -g root -m 0644 lab_firmware.py /usr/local/sbin/
+```
+
+Keep hardware execution off until the acceptance slice is installed. The
+request watcher cannot approve a hardware run. The operator must approve use of
+the dedicated AP and CPE and the staged target and baseline images for each.
+The acceptance caller must pass `operator_approved_hardware=True` explicitly.
+Supply a plan with one entry each for `ap` and `cpe`. Each entry specifies
+`target_file`, `target_version`, `baseline_file` and `baseline_version`.
+Both filenames must be in the staged firmware inputs. The baseline version
+must match the independent observation.
+
+If the controller reports unverified lab recovery, it retains `previous.json`
+after restoring the dev service and removing disposable resources. Keep that
+journal until the operator verifies lab recovery. New requests remain blocked
+while the journal is present.

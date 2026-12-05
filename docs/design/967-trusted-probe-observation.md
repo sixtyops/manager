@@ -212,6 +212,7 @@ The journal identifies each resource before the next write.
 | Network creation not confirmed | Record network intent before Docker create. Verify network identity and check for overlap before writing rules. | Keep the record if Docker cannot confirm the outcome. |
 | Firewall written, readback incomplete | Record the intended rules before the nftables transaction. Read back the inet and bridge tables. | Recover the matching network and tables. Preserve the journal if firewall installation remains unconfirmed. |
 | Attachment or upstream unverified | Check image, run label, network ID, address and exclusive membership before opening the upstream connection. | Refuse the connection. Close the proxy and recover by saved container identity. |
+| Provisioning complete, firmware admission closed | Keep device egress blocked in this slice. Require approved lab inventory and an operator-approved hardware flag before a later slice opens firmware admission. | Recover the candidate and firewall by saved identity. |
 | Network or firewall removal incomplete | Remove the network and rules only after container removal is confirmed. | Repeat identity and absence checks. Keep new requests blocked until cleanup succeeds. |
 
 ## Slice 4 for [#960](https://github.com/sixtyops/manager/issues/960). Device observation
@@ -229,3 +230,27 @@ separate host file. Candidate status cannot satisfy any observation check.
 | Observer ready | Require two approved endpoints, distinct identities and separate credentials. Check the certificate before sending credentials. | Fail before device access if the manifest or credentials fail validation. |
 | Baseline recorded | Send only a login and fixed status and boot bank reads. Save both validated observations in the controller journal before candidate start. | Discard in-memory tokens after each read. An incomplete baseline blocks the request. |
 | Post-operation observation | Read the approved device after the controller's operation boundary. Require fresh reads, the same identity and consistent firmware. Save validated observations in the same journal. | Missing, stale, unexpected or unreachable evidence fails the request. A failed read does not advance the observation. |
+
+## Slice 5 for [#960](https://github.com/sixtyops/manager/issues/960). Lab firmware update and restore
+
+**Key points**
+
+Update and restore the approved CPE before starting the AP. Use the verified
+candidate route and one bank per operation. Require an independent firmware
+transition and verify the original active firmware and bank after restore.
+
+**Detail**
+
+The runner requires an explicit operator-approved hardware flag. The existing
+request entry point does not pass this flag. The acceptance slice connects
+the runner to the prepared candidate and its approved lab inventory.
+
+| Recovery state | Write boundary and rule | Recovery action |
+| --- | --- | --- |
+| Route ready | Require the saved network and firewall identities, verified TLS proxy, staged firmware and approved device inventory before calling the runner. | Apply the slice 2 recovery checks. Keep the firewall until the candidate is absent. |
+| Baseline verified | Compare a fresh independent read with the approved baseline before each device update. | Stop before sending a write if identity, firmware or bank differs. |
+| Update intent saved | Record the role, address, baseline and approved image before the single-device API submission. | If the writer cannot be confirmed stopped, block lab recovery. Do not submit another write. |
+| Update settled | Require terminal job evidence before recovery. Compare fresh independent observations with the approved target. | Stop new updates on failure. Restore a changed device only after the writer settles. |
+| Restore intent saved | Save the approved baseline image and observed pre-restore state before the restore submission. | Any unverified restore blocks the lab. Do not retry an uncertain submission. |
+| Baseline restored | Require a fresh observation of the original active firmware and bank. Save verification before starting the next device. | Allow controller cleanup after success. A failed update still ends the run. |
+| Lab recovery blocked | Restore the dev service and remove disposable resources. Retain the controller journal if device recovery remains unverified. | Refuse new requests. The operator must verify lab recovery before retiring the journal. |
