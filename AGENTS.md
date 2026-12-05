@@ -213,6 +213,8 @@ Write each issue or PR reference as a Markdown link with `#NNN` as its text.
 
 ## UI work and skills
 
+Fable reviewers use the [UI review checks](https://github.com/isolson/agentic-processes/blob/master/docs/ui-review-checks.md) as a checklist for web UI mockups and pages.
+
 Before UI changes, read [UI_STYLE_GUIDE.md](UI_STYLE_GUIDE.md),
 [UI principles](docs/ui-principles.md), and the existing flow. Reuse its tokens,
 components, and operator terms. Keep "Keep my fleet current" as the primary task.
