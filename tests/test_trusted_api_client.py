@@ -68,3 +68,35 @@ def test_client_source_imports_no_candidate_module():
     source = CLIENT_PATH.read_text()
     assert "import updater" not in source
     assert "tests.conftest" not in source
+
+
+def test_verified_health_uses_explicit_ca_and_hostname_check(monkeypatch, tmp_path):
+    import ssl
+
+    ca = tmp_path / "bench-ca.pem"
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    def load_context(*, cafile):
+        assert cafile == ca
+        return context
+
+    class Connection:
+        def request(self, method, path):
+            assert (method, path) == ("GET", "/healthz")
+
+        def getresponse(self):
+            raise ssl.SSLCertVerificationError("hostname mismatch")
+
+        def close(self):
+            pass
+
+    def reject_hostname(host, port, *, context, timeout):
+        assert (host, port) == ("127.0.0.1", 8123)
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert context.check_hostname
+        return Connection()
+
+    monkeypatch.setattr(client.ssl, "create_default_context", load_context)
+    monkeypatch.setattr(client.http.client, "HTTPSConnection", reject_hostname)
+    with pytest.raises(client.ClientError, match="API request failed"):
+        client.check_health("https://127.0.0.1:8123", cafile=ca)

@@ -1441,3 +1441,16 @@ def test_legacy_pending_result_without_storage_proof_is_retired(host):
     assert not controller.PENDING_RESULT.exists()
     assert not host.state.exists()
     assert not list(host.results.glob("*.result.json"))
+
+
+def test_candidate_route_recovery_record_blocks_new_request(host, monkeypatch, capsys):
+    controller.record_state({"candidate_route": {"network_pending": True}})
+    run = []
+    monkeypatch.setattr(controller, "run_candidate", lambda *args: run.append(args))
+    host.request.write_text(json.dumps(REQUEST))
+
+    controller.process_request(host.request)
+
+    assert "recovery is incomplete" in capsys.readouterr().err
+    assert not run
+    assert json.loads(host.state.read_text()) == {"candidate_route": {"network_pending": True}}

@@ -2,14 +2,12 @@
 """Trusted, fixed-scope API checks for an isolated bench candidate."""
 from __future__ import annotations
 
+import http.client
 import json
-import os
 import ssl
 import sys
 import tempfile
-import time
-import urllib.error
-import urllib.request
+from urllib.parse import urlsplit
 from pathlib import Path
 
 MANIFEST = Path(__file__).with_name("manifest.json")
@@ -32,20 +30,32 @@ def _read_limited(response, limit: int = MAX_BODY) -> bytes:
     raise ClientError("response exceeds size limit")
 
 
-def _get(base: str, route: str) -> object:
-    request = urllib.request.Request(base.rstrip("/") + route, method="GET")
-    context = ssl.create_default_context()
+def _get(base: str, route: str, *, cafile: Path | None = None) -> object:
+    url = urlsplit(base)
+    if url.scheme != "https" or not url.hostname or url.username or url.query or url.fragment:
+        raise ClientError("invalid HTTPS API origin")
+    context = ssl.create_default_context(cafile=cafile)
+    connection = http.client.HTTPSConnection(url.hostname, url.port, context=context, timeout=TIMEOUT)
     try:
-        with urllib.request.urlopen(request, context=context, timeout=TIMEOUT) as response:
+        connection.request("GET", url.path.rstrip("/") + route)
+        with connection.getresponse() as response:
             if response.status != 200:
                 raise ClientError("unexpected HTTP status")
             raw = _read_limited(response)
-    except (TimeoutError, urllib.error.URLError, ssl.SSLError) as exc:
+    except (OSError, http.client.HTTPException) as exc:
         raise ClientError("API request failed") from exc
+    finally:
+        connection.close()
     try:
         return json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ClientError("malformed API response") from exc
+
+
+def check_health(base: str, *, cafile: Path | None = None) -> None:
+    health = _get(base, "/healthz", cafile=cafile) if cafile is not None else _get(base, "/healthz")
+    if health != {"status": "ok"}:
+        raise ClientError("health case failed")
 
 
 def run(base: str, *, manifest: Path = MANIFEST, scratch: Path | None = None) -> dict:
@@ -61,9 +71,7 @@ def run(base: str, *, manifest: Path = MANIFEST, scratch: Path | None = None) ->
     if root.stat().st_mode & 0o077:
         raise ClientError("scratch directory is not private")
     passed = []
-    health = _get(base, "/healthz")
-    if health != {"status": "ok"}:
-        raise ClientError("health case failed")
+    check_health(base)
     passed.append("health")
     topology = _get(base, "/api/topology")
     if not isinstance(topology, dict) or not isinstance(topology.get("sites"), list):
@@ -75,9 +83,12 @@ def run(base: str, *, manifest: Path = MANIFEST, scratch: Path | None = None) ->
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        return 2
     try:
+        if len(sys.argv) == 4 and sys.argv[1] == "--health":
+            check_health(sys.argv[2], cafile=Path(sys.argv[3]))
+            return 0
+        if len(sys.argv) != 2:
+            return 2
         result = run(sys.argv[1])
         payload = json.dumps(result, separators=(",", ":")).encode()
         if len(payload) > MAX_RESULT:
