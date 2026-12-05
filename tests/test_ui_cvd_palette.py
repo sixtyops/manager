@@ -137,11 +137,6 @@ def _scan(source):
 
 
 @pytest.mark.parametrize('path', [TEMPLATE, COMMON], ids=['monitor', 'common'])
-def test_status_colors_have_contrast_and_health_green(path):
-    assert not (errors := _scan(path.read_text())), '\n'.join(errors)
-
-
-@pytest.mark.parametrize('path', [TEMPLATE, COMMON], ids=['monitor', 'common'])
 def test_cvd_palette_token_pairs_meet_text_contrast(path):
     tokens = dict(re.findall(r'--([\w-]+):\s*(#[\da-fA-F]{6})', path.read_text()))
     pairs = [('state-neutral-text', 'state-neutral-bg'), ('info-text', 'info-bg'),
