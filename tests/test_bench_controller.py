@@ -72,7 +72,8 @@ if tool == "setup-hook":
         cid = "a" * 64
         service["containers"][cid] = {
             "Id": cid, "Name": "/" + name, "Image": service["candidate_image"],
-            "State": {"Running": False}, "Config": {"Labels": {"com.sixtyops.bench.run": run_id}},
+            "State": {"Running": False, "Status": "created"},
+            "Config": {"Labels": {"com.sixtyops.bench.run": run_id}},
         }
         db.write_text(json.dumps(service))
         os.kill(os.getpid(), signal.SIGKILL)
@@ -305,7 +306,8 @@ def test_incompatible_probe_host_leaves_dev_service_running(host, capsys):
     assert not host.state.exists()
 
 
-def test_setup_recovery_keeps_record_until_late_create(host):
+@pytest.mark.parametrize("status", ["created", "exited"])
+def test_setup_recovery_keeps_record_until_late_create(host, status):
     setup_docker(host, setup_status=1)
     with pytest.raises(controller.BenchError, match="host preflight failed"):
         controller.run_candidate(REQUEST)
@@ -320,7 +322,8 @@ def test_setup_recovery_keeps_record_until_late_create(host):
         ORIGINAL: BASELINE,
         setup_id: {
             "Id": setup_id, "Name": "/" + state["setup_container"], "Image": CANDIDATE_IMAGE,
-            "State": {"Running": False}, "Config": {"Labels": {controller.RUN_LABEL: state["run_id"]}},
+            "State": {"Running": False, "Status": status},
+            "Config": {"Labels": {controller.RUN_LABEL: state["run_id"]}},
         },
     })
 
@@ -328,6 +331,7 @@ def test_setup_recovery_keeps_record_until_late_create(host):
 
     assert not host.state.exists()
     assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert [args for args in commands(host) if args[0] == "rm"] == [["rm", setup_id]]
     assert not any(args[0] == "stop" for args in commands(host))
 
 
@@ -429,7 +433,7 @@ def test_next_request_recovers_interrupted_probe_setup(host, mode, monkeypatch):
     assert setup_id not in json.loads(host.db.read_text())["containers"]
     docker = commands(host)
     first_stop = next(index for index, args in enumerate(docker) if args[0] == "stop")
-    assert docker[:first_stop].count(["rm", "-f", setup_id]) == 2
+    assert docker[:first_stop].count(["rm", setup_id]) == 2
     monkeypatch.setattr(sys, "argv", ["controller", "--recover"])
     assert controller.main() == 0
     assert (host.results / "123456-2.result.json").is_file()
@@ -1251,7 +1255,7 @@ def test_probe_result_and_cleanup_share_one_deadline(host, monkeypatch, run_limi
     assert not host.state.exists()
 
 
-@pytest.mark.parametrize("status", [0, 44, 46])
+@pytest.mark.parametrize("status", [0, 44, 1], ids=["confirmed", "timeout", "identity-error"])
 def test_recovery_freezes_running_measurement_before_removal(host, monkeypatch, status):
     run_id = "b" * 32
     name = controller.SETUP_NAMES["fixture-setup"]
@@ -1266,6 +1270,7 @@ def test_recovery_freezes_running_measurement_before_removal(host, monkeypatch, 
     })
     command = controller.Budget.command
     freezes = []
+    failure_status = status
 
     def fake_command(budget, args, operation, *pos, **kwargs):
         if args[:2] == [str(controller.HOOK), "recover-freeze"]:
@@ -1273,22 +1278,31 @@ def test_recovery_freezes_running_measurement_before_removal(host, monkeypatch, 
             assert json.loads(host.state.read_text()) == state
             assert not any(call[0] == "rm" for call in commands(host))
             freezes.append(args[2])
-            if status:
-                raise controller.BenchError(operation) from subprocess.CalledProcessError(status, args)
+            if failure_status:
+                raise controller.BenchError(operation) from subprocess.CalledProcessError(failure_status, args)
             return ""
         return command(budget, args, operation, *pos, **kwargs)
 
     monkeypatch.setattr(controller.Budget, "command", fake_command)
-    if status == 46:
+    if status:
         with pytest.raises(controller.BenchError, match="probe recovery freeze"):
             controller.restore()
         assert json.loads(host.state.read_text()) == state
         assert not any(call[0] == "rm" for call in commands(host))
-    else:
-        controller.restore()
-        assert not host.state.exists()
-        assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
-    assert freezes == [STALE]
+        host.request.write_text(json.dumps(REQUEST))
+        with pytest.raises(controller.BenchError, match="probe recovery freeze"):
+            controller.process_request(host.request)
+        assert json.loads(host.state.read_text()) == state
+        assert not any(call[0] in ("rm", "stop") for call in commands(host))
+        assert freezes == [STALE, STALE]
+        failure_status = 0
+
+    controller.restore()
+
+    assert freezes == [STALE] * (3 if status else 1)
+    assert [call for call in commands(host) if call[0] == "rm"] == [["rm", "-f", STALE]]
+    assert not host.state.exists()
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
 
 
 def test_final_freeze_timeout_retains_journal_until_recovery(host, monkeypatch):

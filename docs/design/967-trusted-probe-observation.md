@@ -95,8 +95,9 @@ to an RSS-growth threshold.
 | Deadline reached | At the host deadline, stop serving responses and request whole-cgroup freeze. | Continue polling for confirmation only until the bounded freeze timeout. |
 | Stop serving | Close or disable fixture service before the freeze request. | Keep service disabled on all failures. |
 | Freeze requested | Record the request and wait for the kernel acknowledgement. Deadline includes this latency. | On timeout or read error, fail closed and retain recovery record. |
-| Freeze confirmed or timed out | Confirmed means `frozen 1`; timeout is a failed run. No state thaws the candidate again. | Confirmed proceeds to reads and removal. Timed out proceeds to forced removal with the record retained. |
+| Freeze confirmed or timed out | Confirmed means `frozen 1`; timeout is a failed run. No state thaws the candidate again. | During recovery, keep the journal and block new requests if the freeze or identity check fails. Retry before removal. |
 | Counters read | While frozen, read `memory.peak` using the retained descriptor, `oom` and `oom_kill`, and final RSS. Require complete, valid values and zero OOM deltas. | Missing, invalid, or nonzero values fail. Preserve evidence and remove while frozen. |
+| Candidate created or exited | Confirm the Docker ID, name, image, and run label. The candidate has no running process to freeze. | Use non-forced removal. If Docker rejects it or the state is unclear, keep the journal and block new requests. |
 | Removal | Force-remove the exact recorded container while frozen. Keep the journal until Docker confirms the ID and name are absent. | On interruption or Docker error, retain journal and block new requests until identity-safe cleanup completes. |
 
 ## Slice 3. Storage verification and acceptance

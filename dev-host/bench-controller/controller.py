@@ -457,16 +457,17 @@ def recover_probe_setup(budget, state):
             state["setup_container_id"] = container_id
             record_state(state)
         known_id = container_id
-        if candidate["State"]["Running"]:
+        docker_state = candidate["State"]
+        if docker_state["Running"]:
             deadline = time.monotonic() + min(5, budget.remaining())
-            try:
-                budget.command([str(HOOK), "recover-freeze", container_id, str(deadline)],
-                               "probe recovery freeze", timeout=6)
-            except BenchError as error:
-                cause = error.__cause__
-                if not isinstance(cause, subprocess.CalledProcessError) or cause.returncode != 44:
-                    raise
-        if budget.docker("rm", "-f", container_id, timeout=15) != container_id:
+            budget.command([str(HOOK), "recover-freeze", container_id, str(deadline)],
+                           "probe recovery freeze", timeout=6)
+            remove = ("rm", "-f", container_id)
+        elif docker_state.get("Status") in ("created", "exited"):
+            remove = ("rm", container_id)
+        else:
+            raise BenchError("setup container state does not allow recovery removal")
+        if budget.docker(*remove, timeout=15) != container_id:
             raise BenchError("Docker did not confirm setup container removal")
     confirm_setup_removed(budget, name, known_id)
     clear_setup_record()
