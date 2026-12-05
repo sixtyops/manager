@@ -46,7 +46,7 @@
           <div class="w-6 h-6 bg-brand-600 rounded flex items-center justify-center">
             <svg class="w-3.5 h-3.5" viewBox="0 0 28 28" fill="none"><rect x="3" y="8" width="2.5" height="12" rx="1" fill="white" opacity="0.9"/><rect x="7.5" y="6" width="2.5" height="16" rx="1" fill="white"/><rect x="12" y="4" width="2.5" height="20" rx="1" fill="white"/><path d="M17 10 L25 6" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/><path d="M17 14 L26 14" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.8"/><path d="M17 18 L25 22" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/></svg>
           </div>
-          <span class="text-base font-bold tracking-tight text-slate-900">Sixty<span class="text-brand-600">Ops</span></span>
+          <span class="text-base font-bold tracking-tight text-slate-900">Sixty<span class="text-brand-700">Ops</span></span>
         </a>
         <div class="hidden md:flex items-center gap-8">
           <a href="#features" class="text-sm text-slate-500 hover:text-slate-900 transition-colors">Features</a>
@@ -68,7 +68,7 @@
   <section class="py-20 sm:py-28">
     <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
       <div class="max-w-3xl mx-auto mb-16">
-        <p class="font-mono text-sm text-slate-400 mb-4 tracking-wide">// automated firmware management</p>
+        <p class="font-mono text-sm text-slate-500 mb-4 tracking-wide">// automated firmware management</p>
         <h1 class="text-4xl sm:text-5xl lg:text-6xl font-extrabold tracking-tight text-slate-900 leading-[1.1]">
           Your Tachyon Network, On Autopilot
         </h1>
@@ -88,7 +88,7 @@
           <div class="app-frame-dot" style="background:#f59e0b"></div>
           <div class="app-frame-dot" style="background:#22c55e"></div>
           <div class="app-frame-url">sixtyops.local</div>
-          <div class="ml-auto text-xs text-slate-400" style="font-size:10px">12:03 PM CST &middot; Feb 18 &middot; 29&deg;F</div>
+          <div class="ml-auto text-xs text-slate-600" style="font-size:10px">12:03 PM CST &middot; Feb 18 &middot; 29&deg;F</div>
         </div>
         <div class="app-frame-body">
           <!-- Top row: Device add + Signal chart -->
@@ -96,48 +96,49 @@
             <!-- Left: Add devices card -->
             <div class="mock-card p-3 hidden sm:block" style="width:200px; flex-shrink:0">
               <div class="font-semibold text-xs text-slate-800 mb-1">Add APs &amp; Switches</div>
-              <div class="text-xs text-slate-400 mb-2" style="font-size:9px; line-height:1.3">Devices are auto-classified as APs or switches based on model.</div>
-              <div class="bg-slate-50 border border-slate-200 rounded p-2 mb-2" style="font-size:10px; font-family:monospace; color:#9ca3af; line-height:1.5">
+              <div class="text-xs text-slate-500 mb-2" style="font-size:9px; line-height:1.3">Devices are auto-classified as APs or switches based on model.</div>
+              <div class="bg-slate-50 border border-slate-200 rounded p-2 mb-2" style="font-size:10px; font-family:monospace; color:#6b7280; line-height:1.5">
                 Device IPs (one per line)<br>192.168.1.1<br>192.168.1.2
               </div>
               <div class="flex gap-1 mb-2">
                 <div class="bg-slate-50 border border-slate-200 rounded px-2 py-1 flex-1" style="font-size:10px; color:#6b7280">root</div>
-                <div class="bg-slate-50 border border-slate-200 rounded px-2 py-1 flex-1" style="font-size:10px; color:#9ca3af">Password</div>
+                <div class="bg-slate-50 border border-slate-200 rounded px-2 py-1 flex-1" style="font-size:10px; color:#6b7280">Password</div>
               </div>
-              <div class="bg-red-500 text-white text-center rounded py-1.5" style="font-size:10px; font-weight:600">Add APs &amp; Switches</div>
+              <div class="bg-red-600 text-white text-center rounded py-1.5" style="font-size:10px; font-weight:600">Add APs &amp; Switches</div>
             </div>
             <!-- Right: Signal chart -->
             <div class="mock-card p-3 flex-1">
               <div class="font-semibold text-xs text-slate-800 mb-2">Signal vs Distance &mdash; All Devices</div>
               <div class="relative flex">
                 <!-- Y-axis labels -->
-                <div class="flex flex-col justify-between py-0 pr-1 shrink-0" style="width:28px; font-size:8px; color:#9ca3af; text-align:right">
+                <div class="flex flex-col justify-between py-0 pr-1 shrink-0" style="width:28px; font-size:8px; color:#6b7280; text-align:right">
                   <span>-35</span><span>-45</span><span>-55</span><span>-65</span><span>-75</span>
                 </div>
                 <div class="scatter-area rounded flex-1">
-                <div class="scatter-dot" style="background:#10b981; left:8%; top:40%"></div>
-                <div class="scatter-dot" style="background:#10b981; left:12%; top:35%"></div>
-                <div class="scatter-dot" style="background:#10b981; left:5%; top:50%"></div>
-                <div class="scatter-dot" style="background:#f59e0b; left:6%; top:78%"></div>
-                <div class="scatter-dot" style="background:#10b981; left:90%; top:32%"></div>
-                <div class="scatter-dot" style="background:#f59e0b; left:88%; top:82%"></div>
+                <div class="scatter-dot strong" style="left:8%; top:40%"></div>
+                <div class="scatter-dot strong" style="left:12%; top:35%"></div>
+                <div class="scatter-dot strong" style="left:5%; top:50%"></div>
+                <div class="scatter-dot low" style="left:6%; top:78%"></div>
+                <div class="scatter-dot strong" style="left:90%; top:32%"></div>
+                <div class="scatter-dot low" style="left:88%; top:82%"></div>
                 </div>
               </div>
-              <div class="flex gap-4 mt-2 justify-center" style="font-size:9px; color:#6b7280">
-                <span><span class="inline-block w-2 h-2 rounded-full mr-1" style="background:#10b981"></span>Strong (&gt; -65 dBm)</span>
-                <span><span class="inline-block w-2 h-2 rounded-full mr-1" style="background:#f59e0b"></span>Low (-65 to -75)</span>
-                <span><span class="inline-block w-2 h-2 rounded-full mr-1" style="background:#dc2626"></span>Critical</span>
-                <span class="hidden sm:inline"><span class="inline-block w-2 h-2 rounded-full mr-1" style="background:#d1d5db"></span>Offline</span>
+              <div class="flex flex-wrap gap-x-4 gap-y-1 mt-2 justify-center" style="font-size:9px">
+                <span class="sig sig-strong">Strong (&gt; -65 dBm)</span>
+                <span class="sig sig-low">Low (-65 to -75)</span>
+                <span class="sig sig-critical">Critical</span>
+                <span class="sig sig-offline hidden sm:inline">Offline</span>
               </div>
             </div>
           </div>
 
           <!-- Device count badges -->
-          <div class="flex items-center gap-3 mt-3 mb-2 px-1" style="font-size:11px">
-            <span class="flex items-center gap-1"><span class="status-dot status-online"></span> <strong>1</strong> APs</span>
-            <span class="flex items-center gap-1"><span class="inline-block w-2 h-2 rounded-full" style="background:#10b981"></span> <strong>3</strong></span>
-            <span class="flex items-center gap-1"><span class="inline-block w-2 h-2 rounded-full" style="background:#dc2626"></span> <strong>0</strong></span>
-            <span class="flex items-center gap-1"><span class="inline-block w-2 h-2 rounded-full" style="background:#d1d5db"></span> <strong>0</strong></span>
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-1 mt-3 mb-2 px-1" style="font-size:11px">
+            <span class="sig sig-online">1 AP online</span>
+            <span class="sig sig-strong">2 CPEs strong</span>
+            <span class="sig sig-low">1 low</span>
+            <span class="sig sig-critical">0 critical</span>
+            <span class="sig sig-offline">0 offline</span>
           </div>
 
           <!-- Mini device table -->
@@ -154,7 +155,7 @@
               </thead>
               <tbody>
                 <tr class="site-row">
-                  <td><span style="font-size:9px; margin-right:4px">&#9654;</span> <span class="device-badge site">S</span>tw35 <span style="font-size:9px; color:#9ca3af">1 AP, 3 CPEs</span></td>
+                  <td><span style="font-size:9px; margin-right:4px">&#9654;</span> <span class="device-badge site">S</span>tw35 <span style="font-size:9px; color:#6b7280">1 AP, 3 CPEs</span></td>
                   <td class="hidden sm:table-cell"></td>
                   <td class="hidden sm:table-cell"></td>
                   <td></td>
@@ -165,28 +166,28 @@
                   <td class="hidden sm:table-cell">TNA-301</td>
                   <td class="hidden sm:table-cell version-cell">1.12.3.54970</td>
                   <td></td>
-                  <td class="hidden sm:table-cell"><span class="status-dot status-online"></span></td>
+                  <td class="hidden sm:table-cell"><span class="sig sig-online">Online</span></td>
                 </tr>
                 <tr class="cpe-row">
-                  <td><span class="device-badge cpe-low">C</span>NewCustomer</td>
+                  <td><span class="device-badge cpe">C</span>NewCustomer</td>
                   <td class="hidden sm:table-cell">TNA-303L-65</td>
                   <td class="hidden sm:table-cell version-cell">1.12.4.7782</td>
-                  <td class="signal-low">-57.0 dBm</td>
-                  <td class="hidden sm:table-cell"><span class="status-dot status-online"></span></td>
+                  <td class="sig sig-strong">-57.0 dBm</td>
+                  <td class="hidden sm:table-cell"><span class="sig sig-online">Online</span></td>
                 </tr>
                 <tr class="cpe-row">
-                  <td><span class="device-badge cpe-good">C</span>NewCustomer</td>
+                  <td><span class="device-badge cpe">C</span>NewCustomer</td>
                   <td class="hidden sm:table-cell">TNA-301</td>
                   <td class="hidden sm:table-cell version-cell">1.12.3.54970</td>
-                  <td class="signal-low">-53.0 dBm</td>
-                  <td class="hidden sm:table-cell"><span class="status-dot status-online"></span></td>
+                  <td class="sig sig-strong">-53.0 dBm</td>
+                  <td class="hidden sm:table-cell"><span class="sig sig-online">Online</span></td>
                 </tr>
                 <tr class="cpe-row">
-                  <td><span class="device-badge cpe-low">C</span>NewCustomer</td>
+                  <td><span class="device-badge cpe">C</span>NewCustomer</td>
                   <td class="hidden sm:table-cell">TNA-303X</td>
                   <td class="hidden sm:table-cell version-cell">1.12.2.54944</td>
-                  <td class="signal-low">-57.0 dBm</td>
-                  <td class="hidden sm:table-cell"><span class="status-dot status-online"></span></td>
+                  <td class="sig sig-low">-68.0 dBm</td>
+                  <td class="hidden sm:table-cell"><span class="sig sig-online">Online</span></td>
                 </tr>
               </tbody>
             </table>
@@ -197,7 +198,7 @@
             <span class="autoupdate-toggle on"></span>
             <span style="font-size:12px; font-weight:600">Auto-Update</span>
             <span class="status-badge idle">Idle</span>
-            <span style="font-size:11px; color:#10b981; flex:1">3 pending &middot; 3:00&ndash;4:00 on tue,wed,thu</span>
+            <span style="font-size:11px; color:#1d4ed8; flex:1">3 pending &middot; 3:00&ndash;4:00 on tue,wed,thu</span>
             <div class="ramp-track w-full">
               <span class="ramp-label">Serial queue</span>
               <span class="ramp-step done"><span aria-hidden="true">&#10003;</span> Firmware Hold</span>
@@ -217,26 +218,26 @@
     <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
       <div class="grid lg:grid-cols-2 gap-12 items-center">
         <div data-animate>
-          <p class="font-mono text-xs text-slate-400 tracking-wide mb-3">01 &mdash; fleet visibility</p>
+          <p class="font-mono text-xs text-slate-500 tracking-wide mb-3">01 &mdash; fleet visibility</p>
           <h2 class="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight mb-4">Every Device, One Dashboard</h2>
           <p class="text-slate-500 mb-6 leading-relaxed">
             See your entire Tachyon fleet at a glance. Devices auto-classify by type&mdash;APs, CPEs, switches&mdash;and group into sites with signal health, firmware versions, and status in real time.
           </p>
           <ul class="space-y-2 text-sm text-slate-600">
             <li class="flex items-start gap-2">
-              <span class="text-brand-600 mt-0.5">&mdash;</span>
+              <span class="text-brand-700 mt-0.5">&mdash;</span>
               Hierarchical site &rarr; AP &rarr; CPE tree view
             </li>
             <li class="flex items-start gap-2">
-              <span class="text-brand-600 mt-0.5">&mdash;</span>
+              <span class="text-brand-700 mt-0.5">&mdash;</span>
               Signal vs distance scatter chart across all devices
             </li>
             <li class="flex items-start gap-2">
-              <span class="text-brand-600 mt-0.5">&mdash;</span>
+              <span class="text-brand-700 mt-0.5">&mdash;</span>
               Dual-bank firmware version tracking
             </li>
             <li class="flex items-start gap-2">
-              <span class="text-brand-600 mt-0.5">&mdash;</span>
+              <span class="text-brand-700 mt-0.5">&mdash;</span>
               Add APs and switches by IP. SixtyOps finds their CPEs from the AP.
             </li>
           </ul>
@@ -257,59 +258,54 @@
                   <th>Model</th>
                   <th>Version</th>
                   <th>Signal</th>
-                  <th>Dist</th>
                   <th>Status</th>
                   <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 <tr class="site-row">
-                  <td style="padding-left:12px"><span style="font-size:9px; margin-right:3px">&#9660;</span> <span class="device-badge site">S</span>tw35 <span style="font-size:9px; color:#9ca3af">1 AP, 3 CPEs</span></td>
-                  <td></td><td></td><td></td><td></td><td></td><td></td>
+                  <td style="padding-left:12px"><span style="font-size:9px; margin-right:3px">&#9660;</span> <span class="device-badge site">S</span>tw35 <span style="font-size:9px; color:#6b7280">1 AP, 3 CPEs</span></td>
+                  <td></td><td></td><td></td><td></td><td></td>
                 </tr>
                 <tr class="ap-row">
                   <td><span class="device-badge ap">A</span>tw35-ap-test</td>
                   <td>TNA-301</td>
                   <td class="version-cell">1.12.3.54970</td>
                   <td></td>
-                  <td></td>
-                  <td><span class="status-dot status-online"></span></td>
+                  <td><span class="sig sig-online">Online</span></td>
                   <td><span class="mock-action update">&#8593;</span> &nbsp;<span class="mock-action refresh">Refresh</span> &nbsp;<span class="mock-action danger">Delete</span></td>
                 </tr>
                 <tr class="cpe-row">
-                  <td><span class="device-badge cpe-low">C</span>NewCustomer</td>
+                  <td><span class="device-badge cpe">C</span>NewCustomer</td>
                   <td>TNA-303L-65</td>
                   <td class="version-cell">1.12.4.7782</td>
-                  <td class="signal-low">-57.0 dBm</td>
-                  <td style="color:#6b7280">0 m</td>
-                  <td><span class="status-dot status-online"></span></td>
+                  <td class="sig sig-strong">-57.0 dBm</td>
+                  <td><span class="sig sig-online">Online</span></td>
                   <td><span class="mock-action refresh">Refresh</span> &nbsp;<span class="mock-action danger">Delete</span></td>
                 </tr>
                 <tr class="cpe-row">
-                  <td><span class="device-badge cpe-good">C</span>NewCustomer</td>
+                  <td><span class="device-badge cpe">C</span>NewCustomer</td>
                   <td>TNA-301</td>
                   <td class="version-cell">1.12.3.54970</td>
-                  <td class="signal-low">-53.0 dBm</td>
-                  <td style="color:#6b7280">1 m</td>
-                  <td><span class="status-dot status-online"></span></td>
+                  <td class="sig sig-strong">-53.0 dBm</td>
+                  <td><span class="sig sig-online">Online</span></td>
                   <td><span class="mock-action refresh">Refresh</span> &nbsp;<span class="mock-action danger">Delete</span></td>
                 </tr>
                 <tr class="cpe-row">
-                  <td><span class="device-badge cpe-low">C</span>NewCustomer</td>
+                  <td><span class="device-badge cpe">C</span>NewCustomer</td>
                   <td>TNA-303X</td>
                   <td class="version-cell">1.12.2.54944</td>
-                  <td class="signal-low">-57.0 dBm</td>
-                  <td style="color:#6b7280">1 m</td>
-                  <td><span class="status-dot status-online"></span></td>
+                  <td class="sig sig-low">-68.0 dBm</td>
+                  <td><span class="sig sig-online">Online</span></td>
                   <td><span class="mock-action refresh">Refresh</span> &nbsp;<span class="mock-action danger">Delete</span></td>
                 </tr>
                 <tr class="site-row">
-                  <td style="padding-left:12px"><span style="font-size:9px; margin-right:3px">&#9654;</span> <span class="device-badge site">S</span>north-ridge <span style="font-size:9px; color:#9ca3af">2 APs, 8 CPEs</span></td>
-                  <td></td><td></td><td></td><td></td><td></td><td></td>
+                  <td style="padding-left:12px"><span style="font-size:9px; margin-right:3px">&#9654;</span> <span class="device-badge site">S</span>north-ridge <span style="font-size:9px; color:#6b7280">2 APs, 8 CPEs</span></td>
+                  <td></td><td></td><td></td><td></td><td></td>
                 </tr>
                 <tr class="site-row">
-                  <td style="padding-left:12px"><span style="font-size:9px; margin-right:3px">&#9654;</span> <span class="device-badge site">S</span>main-tower <span style="font-size:9px; color:#9ca3af">4 APs, 22 CPEs</span></td>
-                  <td></td><td></td><td></td><td></td><td></td><td></td>
+                  <td style="padding-left:12px"><span style="font-size:9px; margin-right:3px">&#9654;</span> <span class="device-badge site">S</span>main-tower <span style="font-size:9px; color:#6b7280">4 APs, 22 CPEs</span></td>
+                  <td></td><td></td><td></td><td></td><td></td>
                 </tr>
               </tbody>
             </table>
@@ -351,7 +347,7 @@
                   <div class="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1">Window</div>
                   <div class="flex items-center gap-1">
                     <span class="mock-select">3 AM</span>
-                    <span style="font-size:11px; color:#9ca3af">&rarr;</span>
+                    <span style="font-size:11px; color:#6b7280">&rarr;</span>
                     <span class="mock-select">4 AM</span>
                   </div>
                 </div>
@@ -377,7 +373,7 @@
                   <span class="fw-chip"><span class="fw-label">303L</span> 1.12.4 r7782</span>
                   <span class="fw-chip"><span class="fw-label">TNS100</span> 1.12.8 r54729</span>
                 </div>
-                <div class="mt-2 text-xs text-slate-400">Checked today &middot; <span style="color:#0D9488; cursor:default">Check Now</span></div>
+                <div class="mt-2 text-xs text-slate-500">Checked today &middot; <span style="color:#0F766E; cursor:default">Check Now</span></div>
               </div>
             </div>
           </div>
@@ -385,26 +381,26 @@
 
         <!-- Text -->
         <div class="order-1 lg:order-2" data-animate>
-          <p class="font-mono text-xs text-slate-400 tracking-wide mb-3">02 &mdash; hands-off scheduling</p>
+          <p class="font-mono text-xs text-slate-500 tracking-wide mb-3">02 &mdash; hands-off scheduling</p>
           <h2 class="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight mb-4">Set It Once. Updates Run While You Sleep.</h2>
           <p class="text-slate-500 mb-6 leading-relaxed">
             Pick your maintenance window, set your safety thresholds, and SixtyOps takes care of the rest. Updates only run during approved hours and pause if conditions aren't right.
           </p>
           <ul class="space-y-2 text-sm text-slate-600">
             <li class="flex items-start gap-2">
-              <span class="text-brand-600 mt-0.5">&mdash;</span>
+              <span class="text-brand-700 mt-0.5">&mdash;</span>
               Day-of-week and time-range scheduling
             </li>
             <li class="flex items-start gap-2">
-              <span class="text-brand-600 mt-0.5">&mdash;</span>
+              <span class="text-brand-700 mt-0.5">&mdash;</span>
               Weather Guard holds updates below a set temperature
             </li>
             <li class="flex items-start gap-2">
-              <span class="text-brand-600 mt-0.5">&mdash;</span>
+              <span class="text-brand-700 mt-0.5">&mdash;</span>
               Per-model firmware targeting with version pinning
             </li>
             <li class="flex items-start gap-2">
-              <span class="text-brand-600 mt-0.5">&mdash;</span>
+              <span class="text-brand-700 mt-0.5">&mdash;</span>
               Scheduled updates use one bank. Manual updates can use both banks.
             </li>
           </ul>
@@ -419,22 +415,22 @@
     <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
       <div class="grid lg:grid-cols-2 gap-12 items-center">
         <div data-animate>
-          <p class="font-mono text-xs text-slate-400 tracking-wide mb-3">03 &mdash; safe by default</p>
+          <p class="font-mono text-xs text-slate-500 tracking-wide mb-3">03 &mdash; safe by default</p>
           <h2 class="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight mb-4">Serial Firmware Updates</h2>
           <p class="text-slate-500 mb-6 leading-relaxed">
             SixtyOps updates one device at a time during the maintenance window. It updates CPEs first, then APs, then switches. By default, SixtyOps limits the first window for new firmware to 30 minutes and the second to 120 minutes. Later windows use the full scheduled window.
           </p>
           <ul class="space-y-2 text-sm text-slate-600">
             <li class="flex items-start gap-2">
-              <span class="text-brand-600 mt-0.5">&mdash;</span>
+              <span class="text-brand-700 mt-0.5">&mdash;</span>
               Checks each device before it starts
             </li>
             <li class="flex items-start gap-2">
-              <span class="text-brand-600 mt-0.5">&mdash;</span>
+              <span class="text-brand-700 mt-0.5">&mdash;</span>
               Confirms recovery before the next device
             </li>
             <li class="flex items-start gap-2">
-              <span class="text-brand-600 mt-0.5">&mdash;</span>
+              <span class="text-brand-700 mt-0.5">&mdash;</span>
               Stops the queue when a device fails recovery checks
             </li>
           </ul>
@@ -466,7 +462,7 @@
               <!-- Serial device queue: CPEs, then APs, then switches -->
               <div class="space-y-2">
                 <div class="flex items-center gap-3 bg-green-50 rounded-lg p-2.5 border border-green-100">
-                  <span class="device-badge cpe-good" style="margin-right:0">C</span>
+                  <span class="device-badge cpe" style="margin-right:0">C</span>
                   <span style="font-size:11px; font-weight:500; flex:1">NewCustomer</span>
                   <span style="font-size:10px; background:#d1fae5; color:#065f46; padding:2px 8px; border-radius:10px">Updated</span>
                 </div>
@@ -478,7 +474,7 @@
                 <div class="flex items-center gap-3 bg-slate-50 rounded-lg p-2.5 border border-slate-100">
                   <span class="device-badge switch" style="margin-right:0">SW</span>
                   <span style="font-size:11px; font-weight:500; flex:1; color:#6b7280">north-ridge-sw1</span>
-                  <span style="font-size:10px; background:#f1f5f9; color:#64748b; padding:2px 8px; border-radius:10px">Queued</span>
+                  <span style="font-size:10px; background:#f1f5f9; color:#475569; padding:2px 8px; border-radius:10px">Queued</span>
                 </div>
               </div>
 
@@ -526,8 +522,8 @@
                     <span style="font-size:10px; background:#dbeafe; color:#1e40af; padding:1px 6px; border-radius:8px">auto</span>
                   </div>
                   <div class="flex items-center gap-3">
-                    <span style="font-size:10px; color:#9ca3af">Feb 18, 3:01 AM</span>
-                    <span style="font-size:10px; color:#0D9488; font-weight:500; cursor:default">Restore</span>
+                    <span style="font-size:10px; color:#6b7280">Feb 18, 3:01 AM</span>
+                    <span style="font-size:10px; color:#0F766E; font-weight:500; cursor:default">Restore</span>
                   </div>
                 </div>
                 <div class="backup-row">
@@ -537,8 +533,8 @@
                     <span style="font-size:10px; background:#dbeafe; color:#1e40af; padding:1px 6px; border-radius:8px">auto</span>
                   </div>
                   <div class="flex items-center gap-3">
-                    <span style="font-size:10px; color:#9ca3af">Feb 18, 3:04 AM</span>
-                    <span style="font-size:10px; color:#0D9488; font-weight:500; cursor:default">Restore</span>
+                    <span style="font-size:10px; color:#6b7280">Feb 18, 3:04 AM</span>
+                    <span style="font-size:10px; color:#0F766E; font-weight:500; cursor:default">Restore</span>
                   </div>
                 </div>
                 <div class="backup-row">
@@ -547,8 +543,8 @@
                     <span style="font-size:11px; font-weight:500">Manual backup</span>
                   </div>
                   <div class="flex items-center gap-3">
-                    <span style="font-size:10px; color:#9ca3af">Feb 15, 2:30 PM</span>
-                    <span style="font-size:10px; color:#0D9488; font-weight:500; cursor:default">Restore</span>
+                    <span style="font-size:10px; color:#6b7280">Feb 15, 2:30 PM</span>
+                    <span style="font-size:10px; color:#0F766E; font-weight:500; cursor:default">Restore</span>
                   </div>
                 </div>
                 <div class="backup-row">
@@ -558,13 +554,13 @@
                     <span style="font-size:10px; background:#dbeafe; color:#1e40af; padding:1px 6px; border-radius:8px">auto</span>
                   </div>
                   <div class="flex items-center gap-3">
-                    <span style="font-size:10px; color:#9ca3af">Feb 11, 3:02 AM</span>
-                    <span style="font-size:10px; color:#0D9488; font-weight:500; cursor:default">Restore</span>
+                    <span style="font-size:10px; color:#6b7280">Feb 11, 3:02 AM</span>
+                    <span style="font-size:10px; color:#0F766E; font-weight:500; cursor:default">Restore</span>
                   </div>
                 </div>
               </div>
               <div class="mt-3 pt-3 border-t border-slate-100 flex items-center gap-2" style="font-size:11px; color:#6b7280">
-                <svg class="w-3.5 h-3.5 text-brand-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+                <svg class="w-3.5 h-3.5 text-brand-700" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
                 4 versions &middot; Last backup: 2 min ago
               </div>
             </div>
@@ -573,22 +569,22 @@
 
         <!-- Text -->
         <div class="order-1 lg:order-2" data-animate>
-          <p class="font-mono text-xs text-slate-400 tracking-wide mb-3">04 &mdash; never lose a config</p>
+          <p class="font-mono text-xs text-slate-500 tracking-wide mb-3">04 &mdash; never lose a config</p>
           <h2 class="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight mb-4">Automatic Config Backup &amp; One-Click Restore</h2>
           <p class="text-slate-500 mb-6 leading-relaxed">
             Every device config is captured and versioned automatically. Pre-update snapshots are taken before every firmware change, so you can roll back to a known-good state in seconds.
           </p>
           <ul class="space-y-2 text-sm text-slate-600">
             <li class="flex items-start gap-2">
-              <span class="text-brand-600 mt-0.5">&mdash;</span>
+              <span class="text-brand-700 mt-0.5">&mdash;</span>
               Automatic pre- and post-update snapshots
             </li>
             <li class="flex items-start gap-2">
-              <span class="text-brand-600 mt-0.5">&mdash;</span>
+              <span class="text-brand-700 mt-0.5">&mdash;</span>
               Full version history with timestamps
             </li>
             <li class="flex items-start gap-2">
-              <span class="text-brand-600 mt-0.5">&mdash;</span>
+              <span class="text-brand-700 mt-0.5">&mdash;</span>
               One-click restore to any previous config
             </li>
           </ul>
@@ -600,7 +596,7 @@
 
       <!-- FAQ -->
       <div class="max-w-2xl mx-auto mt-16" x-data="{ openFaq: null }">
-        <p class="font-mono text-xs text-slate-400 tracking-wide mb-6">// faq</p>
+        <p class="font-mono text-xs text-slate-500 tracking-wide mb-6">// faq</p>
         <div class="space-y-0 divide-y divide-slate-200 border-t border-b border-slate-200">
           <div>
             <button aria-expanded="false" :aria-expanded="openFaq === 1" aria-controls="faq-location-panel" @click="openFaq = openFaq === 1 ? null : 1" class="w-full flex items-center justify-between py-4 text-left">
@@ -633,7 +629,7 @@
   <section id="download" class="section-rule py-20">
     <div class="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8">
       <div class="text-center mb-10">
-        <p class="font-mono text-xs text-slate-400 tracking-wide mb-3">// install</p>
+        <p class="font-mono text-xs text-slate-500 tracking-wide mb-3">// install</p>
         <h2 class="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight mb-3">Install SixtyOps</h2>
         <p class="text-slate-500">Recommended easy path: Debian 12 with the managed installer. Open the URL it prints, set an admin password, add your first AP, and the in-app app updater works out of the box.</p>
       </div>
@@ -643,12 +639,12 @@
           <span class="inline-block w-2 h-2 rounded-full bg-green-400"></span>
           Recommended easy path
         </div>
-<pre class="font-mono text-sm leading-relaxed text-slate-100 whitespace-pre"><span class="text-slate-500"># Debian 12 recommended: installs Docker if needed, clones the repo,
+<pre class="font-mono text-sm leading-relaxed text-slate-100 whitespace-pre"><span class="text-slate-400"># Debian 12 recommended: installs Docker if needed, clones the repo,
 # starts the full stack, and enables one-click app updates in Settings</span>
 curl -sSL https://raw.githubusercontent.com/sixtyops/manager/main/scripts/install.sh \
   | sudo bash
 
-<span class="text-slate-500"># Then open https://&lt;your-server&gt; and create your admin password.
+<span class="text-slate-400"># Then open https://&lt;your-server&gt; and create your admin password.
 # Need another distro or a manual setup? Use the deployment docs below.</span></pre>
       </div>
 
@@ -656,7 +652,7 @@ curl -sSL https://raw.githubusercontent.com/sixtyops/manager/main/scripts/instal
         <div class="mb-3 text-xs font-mono text-slate-400">
           Container image: <span class="text-slate-100">ghcr.io/sixtyops/manager:v1.4.1-dev10</span>
         </div>
-<pre class="font-mono text-sm leading-relaxed text-slate-100 whitespace-pre"><span class="text-slate-500"># Image-based install: you pull new tags and bring your own TLS proxy</span>
+<pre class="font-mono text-sm leading-relaxed text-slate-100 whitespace-pre"><span class="text-slate-400"># Image-based install: you pull new tags and bring your own TLS proxy</span>
 docker run -d --name sixtyops --restart unless-stopped \
   -p 127.0.0.1:8000:8000 \
   -v sixtyops-data:/app/data \
@@ -687,7 +683,7 @@ docker run -d --name sixtyops --restart unless-stopped \
           <div class="w-5 h-5 bg-brand-600 rounded flex items-center justify-center">
             <svg class="w-3 h-3" viewBox="0 0 28 28" fill="none"><rect x="3" y="8" width="2.5" height="12" rx="1" fill="white" opacity="0.9"/><rect x="7.5" y="6" width="2.5" height="16" rx="1" fill="white"/><rect x="12" y="4" width="2.5" height="20" rx="1" fill="white"/><path d="M17 10 L25 6" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/><path d="M17 14 L26 14" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.8"/><path d="M17 18 L25 22" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/></svg>
           </div>
-          <span class="text-sm font-bold text-slate-900">Sixty<span class="text-brand-600">Ops</span></span>
+          <span class="text-sm font-bold text-slate-900">Sixty<span class="text-brand-700">Ops</span></span>
         </div>
         <div class="flex items-center gap-6 text-xs text-slate-500">
           <a href="#features" class="hover:text-slate-700 transition-colors">Features</a>
