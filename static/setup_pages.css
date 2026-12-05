@@ -14,20 +14,39 @@
     margin-bottom: 24px;
 }
 
+/* Step marks read by shape: pending is a hollow ring, the current step is
+   solid with a halo, a completed step is solid with a check. */
 .progress-dot {
-    width: 10px;
-    height: 10px;
+    position: relative;
+    width: 14px;
+    height: 14px;
     border-radius: 50%;
-    background: #d1d5db;
+    border: 2px solid #6b7280;
+    background: transparent;
+    box-sizing: border-box;
     transition: background 0.3s;
 }
 
 .progress-dot.active {
-    background: var(--primary);
+    border-color: var(--primary-fill);
+    background: var(--primary-fill);
+    box-shadow: 0 0 0 3px #CCFBF1;
 }
 
 .progress-dot.completed {
-    background: #22c55e;
+    border-color: var(--primary-fill);
+    background: var(--primary-fill);
+}
+
+.progress-dot.completed::after {
+    content: "\2713";
+    position: absolute;
+    inset: 0;
+    color: var(--primary-fill-text);
+    font-size: 9px;
+    line-height: 10px;
+    font-weight: 700;
+    text-align: center;
 }
 
 .step-label {
@@ -124,18 +143,18 @@
 }
 
 .status-good {
-    color: #34d399;
+    color: var(--success-text);
 }
 
 .status-error {
-    color: #f87171;
+    color: var(--danger-text);
 }
 
 .back-link {
     display: block;
     text-align: center;
     margin-top: 16px;
-    color: var(--primary);
+    color: var(--primary-text);
     font-size: 0.85rem;
     text-decoration: none;
 }
