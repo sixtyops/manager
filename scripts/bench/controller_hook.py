@@ -34,12 +34,9 @@ SETUP_JOURNAL = FIXTURE_ROOT / "previous.json"
 FIXTURE_SOCKET = "/bench-fixture.sock"
 SETUP_SECONDS = 5
 FREEZE_SECONDS = 2
-SETUP_SOURCE = (
-    "import socket\n"
-    "with socket.socket(socket.AF_UNIX) as fixture:\n"
-    "    fixture.connect('/bench-fixture.sock')\n"
-    "    fixture.recv(1)\n"
-)
+MEASUREMENT_SECONDS = 30
+RSS_SAMPLE_SECONDS = 0.1
+FIXTURE = b'{"network":{"interfaces":{}},"system":{"name":"offline-bench"}}'
 
 
 class MissingCounterError(RuntimeError):
@@ -131,8 +128,14 @@ def _identity(container_id, deadline):
     cgroup = (root / paths[0].lstrip("/")).resolve(strict=True)
     if not cgroup.is_relative_to(root) or cgroup.name not in (container_id, f"docker-{container_id}.scope"):
         raise ValueError("probe cgroup identity mismatch")
-    start_ticks = int((process / "stat").read_text().rsplit(")", 1)[1].split()[19])
-    return process, cgroup, start_ticks
+    return process, cgroup, _start_ticks(process)
+
+
+def _start_ticks(process):
+    fields = (process / "stat").read_text().rsplit(")", 1)[1].split()
+    if fields[0] in ("Z", "X", "x"):
+        raise ValueError("probe process exited")
+    return int(fields[19])
 
 
 def _check_limits(cgroup):
@@ -145,35 +148,60 @@ def _check_limits(cgroup):
         raise ValueError("probe cgroup memory or swap limit does not match")
 
 
-def _freeze(cgroup, deadline):
+def _freeze(cgroup, deadline, on_request=None):
     end = min(deadline, time.monotonic() + FREEZE_SECONDS)
     (cgroup / "cgroup.freeze").write_text("1")
-    while True:
-        _remaining(end)
-        if _fields(cgroup / "cgroup.events")["frozen"] == "1":
-            return
-        time.sleep(min(0.02, _remaining(end)))
+    try:
+        if on_request is not None:
+            on_request()
+    finally:
+        while True:
+            _remaining(end)
+            if _fields(cgroup / "cgroup.events")["frozen"] == "1":
+                break
+            time.sleep(min(0.02, _remaining(end)))
+
+
+def _reset_peak(peak):
+    if int(peak.read()) <= 0:
+        raise ValueError("invalid probe cgroup peak")
+    peak.seek(0)
+    peak.write("0")
+    peak.flush()
+    peak.seek(0)
+    if int(peak.read()) <= 0:
+        raise ValueError("invalid probe cgroup peak after reset")
+
+
+def _check_oom(cgroup):
+    events = _fields(cgroup / "memory.events")
+    if any(int(events[key]) != 0 for key in ("oom", "oom_kill")):
+        raise ValueError("probe recorded an OOM event")
+
+
+def _rss(process):
+    status = dict(line.split(":", 1) for line in (process / "status").read_text().splitlines())
+    readings = []
+    for field in ("VmRSS", "VmHWM"):
+        value, unit = status[field].split()
+        if int(value) <= 0 or unit != "kB":
+            raise ValueError("invalid probe RSS counter")
+        readings.append(int(value))
+    return tuple(readings)
+
+
+def _reset_rss(process):
+    baseline, _ = _rss(process)
+    (process / "clear_refs").write_text("5")
+    _rss(process)
+    return baseline
 
 
 def _check_counters(process, cgroup):
     with (cgroup / "memory.peak").open("r+") as peak:
-        if int(peak.read()) <= 0:
-            raise ValueError("invalid probe cgroup peak")
-        peak.seek(0)
-        peak.write("0")
-        peak.flush()
-        peak.seek(0)
-        if int(peak.read()) <= 0:
-            raise ValueError("invalid probe cgroup peak after reset")
-    events = _fields(cgroup / "memory.events")
-    if int(events["oom"]) or int(events["oom_kill"]):
-        raise ValueError("preflight helper recorded an OOM event")
-    status = dict(line.split(":", 1) for line in (process / "status").read_text().splitlines())
-    for field in ("VmRSS", "VmHWM"):
-        value, unit = status[field].split()
-        if int(value) < 0 or unit != "kB":
-            raise ValueError("invalid preflight helper RSS counter")
-    (process / "clear_refs").write_text("5")
+        _reset_peak(peak)
+    _check_oom(cgroup)
+    _reset_rss(process)
 
 
 def _lookup(deadline, name):
@@ -186,6 +214,26 @@ def _save_setup_id(name, run_id, container_id):
             or "setup_container_id" in state):
         raise ValueError("setup journal does not match the current create")
     state["setup_container_id"] = container_id
+    _write_journal(state)
+
+
+def _arm_deadline(container_id, deadline):
+    state = json.loads(SETUP_JOURNAL.read_text(encoding="utf-8"))
+    if state.get("setup_container_id") != container_id or "measurement_deadline" in state:
+        raise ValueError("setup journal does not match the current measurement")
+    state["measurement_deadline"] = deadline
+    _write_journal(state)
+
+
+def _record_final_freeze(container_id):
+    state = json.loads(SETUP_JOURNAL.read_text(encoding="utf-8"))
+    if state.get("setup_container_id") != container_id or "measurement_deadline" not in state:
+        raise ValueError("setup journal does not match the final freeze")
+    state["final_freeze_requested"] = True
+    _write_journal(state)
+
+
+def _write_journal(state):
     temp = SETUP_JOURNAL.with_suffix(".tmp")
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -201,7 +249,7 @@ def _save_setup_id(name, run_id, container_id):
 
 
 @contextmanager
-def _isolated_setup(image, name, mount, entrypoint, args, deadline, run_id):
+def _isolated_setup(image, name, mount, entrypoint, args, deadline, run_id, options=()):
     work_end = deadline - 10
     try:
         if _lookup(work_end, name):
@@ -212,7 +260,7 @@ def _isolated_setup(image, name, mount, entrypoint, args, deadline, run_id):
         container_id = _docker(
             work_end, "create", "--name", name, "--label", f"{RUN_LABEL}={run_id}",
             *_isolation(), "--workdir", "/",
-            "--mount", mount, "--entrypoint", entrypoint, image, *args,
+            "--mount", mount, *options, "--entrypoint", entrypoint, image, *args,
         )
     except (FileNotFoundError, PermissionError, TimeoutError) as error:
         raise NoCreateError("Docker create could not start") from error
@@ -242,7 +290,7 @@ def _isolated_setup(image, name, mount, entrypoint, args, deadline, run_id):
         try:
             removed = (_docker(deadline, "rm", "-f", container_id) == container_id
                        and not _lookup(deadline, name) and (cgroup is None or not cgroup.exists()))
-        except (OSError, subprocess.SubprocessError) as error:
+        except (OSError, subprocess.SubprocessError, TimeoutError) as error:
             raise SetupCleanupError("Docker setup cleanup failed") from error
         if not removed:
             raise SetupCleanupError("Docker did not confirm setup cleanup")
@@ -272,7 +320,72 @@ def _preflight(image, deadline, run_id):
             raise MissingCounterError("host counter is missing") from error
 
 
-def _fixture_setup(image, deadline, run_id):
+def _serve_interval(gate, process, start_ticks, deadline):
+    sampled_max = 0
+    next_sample = time.monotonic()
+    with selectors.DefaultSelector() as ready:
+        ready.register(gate, selectors.EVENT_READ)
+        while (now := time.monotonic()) < deadline:
+            if now >= next_sample:
+                if _start_ticks(process) != start_ticks:
+                    raise ValueError("probe process changed during measurement")
+                sampled_max = max(sampled_max, _rss(process)[0])
+                next_sample = now + RSS_SAMPLE_SECONDS
+            wait = max(0, min(next_sample, deadline) - time.monotonic())
+            if ready.select(wait) and time.monotonic() < deadline:
+                client, _ = gate.accept()
+                with client:
+                    client.setblocking(False)
+                    if time.monotonic() < deadline:
+                        try:
+                            client.send(FIXTURE)
+                        except (BlockingIOError, BrokenPipeError, ConnectionResetError):
+                            pass
+    if sampled_max == 0:
+        raise ValueError("probe has no RSS sample in the measured interval")
+    return sampled_max
+
+
+def _measure(gate, identity, work_end):
+    cid, process, cgroup, start_ticks = identity
+    if _fields(cgroup / "cgroup.events")["frozen"] != "1":
+        raise ValueError("probe is not frozen before measurement")
+    with (cgroup / "memory.peak").open("r+") as peak:
+        _reset_peak(peak)
+        baseline = _reset_rss(process)
+        _check_oom(cgroup)
+        deadline = time.monotonic() + MEASUREMENT_SECONDS
+        if deadline + FREEZE_SECONDS >= work_end:
+            raise TimeoutError("insufficient time for measured interval")
+        _arm_deadline(cid, deadline)
+        try:
+            _remaining(deadline)
+            (cgroup / "cgroup.freeze").write_text("0")
+            sampled_max = _serve_interval(gate, process, start_ticks, deadline)
+        finally:
+            try:
+                gate.close()
+            finally:
+                try:
+                    _freeze(cgroup, work_end, lambda: _record_final_freeze(cid))
+                except TimeoutError as error:
+                    raise FreezeTimeoutError("final freeze timed out") from error
+        if _identity(cid, work_end) != (process, cgroup, start_ticks):
+            raise ValueError("probe identity changed during measurement")
+        peak.seek(0)
+        peak_bytes = int(peak.read())
+        if not 0 < peak_bytes <= int(MEMORY_LIMIT):
+            raise ValueError("invalid measured cgroup peak")
+        _check_oom(cgroup)
+        final, high_water = _rss(process)
+        return {
+            "cgroup_peak_bytes": peak_bytes,
+            "host_rss_kib": {"baseline": baseline, "final": final,
+                             "sampled_max": sampled_max, "high_water": high_water},
+        }
+
+
+def _fixture_setup(image, deadline, run_id, count):
     with ExitStack() as stack:
         try:
             directory = stack.enter_context(tempfile.TemporaryDirectory(dir=FIXTURE_ROOT))
@@ -280,14 +393,26 @@ def _fixture_setup(image, deadline, run_id):
             path = Path(directory) / "fixture.sock"
             gate.bind(str(path))
             path.chmod(0o666)
-            gate.listen(1)
+            gate.listen(128)
+            gate.setblocking(False)
+            source = Path(directory) / "memory_probe.py"
+            source.write_bytes(PROBE.read_bytes())
+            source.chmod(0o444)
         except OSError as error:
             raise NoCreateError("fixture socket setup failed") from error
         mount = f"type=bind,src={path},dst={FIXTURE_SOCKET},readonly"
+        options = [
+            "--mount", f"type=bind,src={source},dst=/bench-probe.py,readonly",
+            "-e", "PYTHONPATH=/app", "-e", f"SIXTYOPS_MEMORY_CONFIG_COUNT={count}",
+            "-e", f"SIXTYOPS_MEMORY_FIXTURE={FIXTURE_SOCKET}",
+            "-e", "SIXTYOPS_DB_PATH=/tmp/bench.db",
+        ]
         with _isolated_setup(image, "sixtyops-bench-fixture-setup", mount, "python",
-                             ["-c", SETUP_SOURCE], deadline, run_id) as (cid, process, cgroup, start_ticks):
-            return {"container": cid, "cgroup": str(cgroup), "pid": int(process.name),
-                    "start_ticks": start_ticks}
+                             ["/bench-probe.py"], deadline, run_id, options) as identity:
+            try:
+                return _measure(gate, identity, deadline - 10)
+            except (FileNotFoundError, KeyError) as error:
+                raise MissingCounterError("host counter is missing") from error
 
 
 def _run_probe(digest, run_id, name, count, deadline):
@@ -321,8 +446,23 @@ def _run_probe(digest, run_id, name, count, deadline):
 
 
 def main():
-    if len(sys.argv) == 5 and sys.argv[1] in ("preflight", "fixture-setup"):
-        mode, digest, raw_deadline, run_id = sys.argv[1:]
+    if sys.argv[1:2] == ["recover-freeze"]:
+        container_id, raw_deadline = sys.argv[2:]
+        deadline = float(raw_deadline)
+        if not math.isfinite(deadline) or not re.fullmatch(r"[0-9a-f]{64}", container_id):
+            raise ValueError("invalid recovery freeze arguments")
+        identity = _identity(container_id, deadline)
+        try:
+            _freeze(identity[1], deadline)
+        except TimeoutError as error:
+            raise FreezeTimeoutError("recovery freeze timed out") from error
+        if _identity(container_id, deadline) != identity:
+            raise ValueError("probe identity changed during recovery")
+        return
+    if sys.argv[1:2] in (["preflight"], ["fixture-setup"]):
+        mode, digest, raw_deadline, run_id, *counts = sys.argv[1:]
+        if counts not in ([["100"], ["200"]] if mode == "fixture-setup" else [[]]):
+            raise NoCreateError("invalid bench setup size")
         deadline = float(raw_deadline)
         if (not math.isfinite(deadline) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
                 or not re.fullmatch(r"[0-9a-f]{32}", run_id)):
@@ -330,7 +470,7 @@ def main():
         image = IMAGE + "@" + digest
         if mode == "preflight":
             return _preflight(image, deadline, run_id)
-        print(json.dumps(_fixture_setup(image, deadline, run_id)))
+        print(json.dumps(_fixture_setup(image, deadline, run_id, int(counts[0]))))
         return
     try:
         digest, run_id, name, raw_count, raw_deadline = sys.argv[1:]

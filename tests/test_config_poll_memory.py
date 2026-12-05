@@ -352,11 +352,13 @@ def fake_setup(fake_probe_docker, monkeypatch, tmp_path):
     (process / "status").write_text("Name:\tprobe\nVmRSS:\t15 kB\nVmHWM:\t20 kB\nx86_Thread_features:\n")
     (cgroup / "memory.max").write_text(hook.MEMORY_LIMIT)
     (cgroup / "memory.swap.max").write_text("0")
+    (cgroup / "memory.peak").write_text("150")
     (cgroup / "memory.events").write_text("oom 0\noom_kill 0\n")
     (cgroup / "cgroup.events").write_text("populated 1\nfrozen 1\n")
     monkeypatch.setattr(hook, "CGROUP_ROOT", root)
     monkeypatch.setattr(hook, "PROC_ROOT", proc)
     monkeypatch.setattr(hook, "SETUP_SECONDS", 0.02)
+    monkeypatch.setattr(hook, "MEASUREMENT_SECONDS", 0.02)
     monkeypatch.setattr(hook, "HELPER", tmp_path / "trusted-helper")
     readelf = tmp_path / "readelf"
     readelf.write_text("#!/bin/sh\nprintf '  LOAD 0x000000\\n'\n")
@@ -405,18 +407,21 @@ def test_candidate_stdout_cannot_release_fixture_gate(fake_setup, monkeypatch):
     hook, _, cgroup, calls, clients = fake_setup
     freeze = hook._freeze
 
-    def check_gate(path, deadline):
-        assert [command for command, _ in calls][-2:] == ["start", "inspect"]
-        clients[0].setblocking(False)
-        with pytest.raises(BlockingIOError):
-            clients[0].recv(1)
-        freeze(path, deadline)
+    def check_gate(path, deadline, on_request=None):
+        if not (path / "cgroup.freeze").exists():
+            assert [command for command, _ in calls][-2:] == ["start", "inspect"]
+            clients[0].setblocking(False)
+            with pytest.raises(BlockingIOError):
+                clients[0].recv(1)
+        freeze(path, deadline, on_request)
         assert (path / "cgroup.freeze").read_text() == "1"
 
     monkeypatch.setattr(hook, "_freeze", check_gate)
-    assert hook._fixture_setup("image", time.monotonic() + 20, "b" * 32) == {
-        "container": "a" * 64, "pid": 123, "start_ticks": 9001, "cgroup": str(cgroup),
+    assert hook._fixture_setup("image", time.monotonic() + 20, "b" * 32, 100) == {
+        "cgroup_peak_bytes": 50,
+        "host_rss_kib": {"baseline": 15, "final": 15, "sampled_max": 15, "high_water": 20},
     }
+    assert clients[0].recv(4096) == hook.FIXTURE
     assert [command for command, _ in calls][-2:] == ["rm", "container"]
 
 
@@ -475,7 +480,7 @@ def test_setup_retains_id_when_lookup_fails_after_removal(fake_setup, monkeypatc
 
     monkeypatch.setattr(hook, "_lookup", fail_after_removal)
     with pytest.raises(hook.SetupCleanupError, match="Docker setup cleanup failed"):
-        hook._fixture_setup("image", time.monotonic() + 20, "b" * 32)
+        hook._fixture_setup("image", time.monotonic() + 20, "b" * 32, 100)
 
     assert calls[-1] == ("rm", ("-f", "a" * 64))
     assert json.loads(hook.SETUP_JOURNAL.read_text())["setup_container_id"] == "a" * 64

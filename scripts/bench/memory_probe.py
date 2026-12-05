@@ -4,6 +4,7 @@ import asyncio
 import gc
 import json
 import os
+import time
 import tracemalloc
 
 from updater import database as db
@@ -17,9 +18,24 @@ async def _connect(self):
     return True
 
 
+async def _fixture(path):
+    reader, writer = await asyncio.open_unix_connection(path)
+    try:
+        return await reader.read()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
 async def _curl(self, method, path):
     if method != "GET" or path != "/cgi.lua/config":
         raise RuntimeError("unexpected synthetic probe request")
+    fixture = os.environ.get("SIXTYOPS_MEMORY_FIXTURE")
+    if fixture:
+        payload = await _fixture(fixture)
+        if not payload:
+            raise RuntimeError("fixture response is missing")
+        return 200, payload.decode("utf-8")
     config = {"network": {"interfaces": {}}, "system": {"name": self.ip}}
     return 200, json.dumps(config, separators=(",", ":"))
 
@@ -59,6 +75,14 @@ async def main():
         raise RuntimeError("synthetic device count does not match the probe size")
 
     gc.collect()
+    fixture = os.environ.get("SIXTYOPS_MEMORY_FIXTURE")
+    if fixture:
+        if not await _fixture(fixture):
+            raise RuntimeError("fixture gate closed before measurement")
+        await NetworkPoller().poll_all_configs()
+        while True:
+            time.sleep(60)
+
     with open("/proc/self/clear_refs", "w", encoding="ascii") as counters:
         counters.write("5\n")
     rss_before = _rss_mb()

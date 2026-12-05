@@ -59,7 +59,7 @@ if tool == "gh":
         print(json.dumps(service["attestations"]))
     sys.exit(0)
 if tool == "setup-hook":
-    mode, _, _, run_id = args
+    mode, _, _, run_id, *counts = args
     state = json.loads(saved.read_text())
     name = "sixtyops-bench-" + mode
     assert state == {"setup_container": name, "candidate_image_id": service["candidate_image"],
@@ -88,8 +88,10 @@ if tool == "setup-hook":
         print("untrusted error details", file=sys.stderr)
         sys.exit(43)
     if mode == "fixture-setup":
-        print(json.dumps({"container": "a" * 64, "cgroup": "/sys/fs/cgroup/probe", "pid": 123,
-                          "start_ticks": 321}))
+        assert counts in (["100"], ["200"])
+        print(json.dumps({"cgroup_peak_bytes": 1024, "host_rss_kib": {
+            "baseline": 15, "final": 20, "sampled_max": 22, "high_water": 24,
+        }}))
     sys.exit(0)
 if tool == "timeout":
     name, count, _ = args[-3:]

@@ -72,6 +72,18 @@ def validate_memory_result(data, count):
     return data
 
 
+def validate_interval_evidence(data):
+    if not isinstance(data, dict) or set(data) != {"cgroup_peak_bytes", "host_rss_kib"}:
+        raise BenchError("trusted hook returned invalid interval evidence")
+    peak = data["cgroup_peak_bytes"]
+    rss = data["host_rss_kib"]
+    if type(peak) is not int or not 0 < peak <= 1024 ** 3:
+        raise BenchError("trusted hook returned invalid cgroup peak")
+    if (not isinstance(rss, dict) or set(rss) != {"baseline", "final", "sampled_max", "high_water"}
+            or any(type(value) is not int or value <= 0 for value in rss.values())):
+        raise BenchError("trusted hook returned invalid host RSS")
+
+
 def parse_result(snapshot):
     if len(snapshot) > RESULT_LIMIT:
         raise BenchError("bench result exceeds its size limit")
@@ -445,6 +457,15 @@ def recover_probe_setup(budget, state):
             state["setup_container_id"] = container_id
             record_state(state)
         known_id = container_id
+        if candidate["State"]["Running"]:
+            deadline = time.monotonic() + min(5, budget.remaining())
+            try:
+                budget.command([str(HOOK), "recover-freeze", container_id, str(deadline)],
+                               "probe recovery freeze", timeout=6)
+            except BenchError as error:
+                cause = error.__cause__
+                if not isinstance(cause, subprocess.CalledProcessError) or cause.returncode != 44:
+                    raise
         if budget.docker("rm", "-f", container_id, timeout=15) != container_id:
             raise BenchError("Docker did not confirm setup container removal")
     confirm_setup_removed(budget, name, known_id)
@@ -497,11 +518,10 @@ def check_probe_setup(budget, digest, candidate_image, run_id, lock_fds):
     helper = trusted_path(PREFLIGHT_HELPER, stat.S_ISREG, 0o022)
     if not helper.st_mode & stat.S_IXOTH:
         raise BenchError("the preflight helper must be executable by the remapped container user")
-    for mode, operation in (
-        ("preflight", "memory probe host preflight"),
-        ("fixture-setup", "memory probe fixture setup"),
-    ):
-        seconds = min(45, budget.remaining())
+    for count in (None, 100, 200):
+        mode = "preflight" if count is None else "fixture-setup"
+        operation = "memory probe host preflight" if count is None else "memory probe fixture setup"
+        seconds = min(65, budget.remaining())
         deadline = time.monotonic() + seconds - 2
         name = SETUP_NAMES[mode]
         if named_container(budget, name):
@@ -510,8 +530,10 @@ def check_probe_setup(budget, digest, candidate_image, run_id, lock_fds):
         record_state(state)
         saved = ROOT / "previous.json"
         try:
-            output = budget.command([str(HOOK), mode, digest, str(deadline), run_id],
-                                    operation, timeout=seconds, pass_fds=lock_fds)
+            args = [str(HOOK), mode, digest, str(deadline), run_id]
+            if count is not None:
+                args.append(str(count))
+            output = budget.command(args, operation, timeout=seconds, pass_fds=lock_fds)
         except BenchError as error:
             cause = error.__cause__
             if isinstance(cause, subprocess.TimeoutExpired):
@@ -521,7 +543,7 @@ def check_probe_setup(budget, digest, candidate_image, run_id, lock_fds):
                     and cause.returncode == HOOK_NO_CREATE):
                 clear_setup_record()
             if isinstance(cause, subprocess.CalledProcessError):
-                if cause.returncode in (43, 44, 46):
+                if cause.returncode in (43, 46):
                     saved_id = json.loads(saved.read_text(encoding="utf-8")).get("setup_container_id")
                     confirm_setup_removed(budget, name, saved_id)
                     clear_setup_record()
@@ -532,8 +554,10 @@ def check_probe_setup(budget, digest, candidate_image, run_id, lock_fds):
         saved_id = json.loads(saved.read_text(encoding="utf-8")).get("setup_container_id")
         confirm_setup_removed(budget, name, saved_id)
         clear_setup_record()
-        if mode == "fixture-setup":
-            print(f"memory probe frozen setup identity: {output}", flush=True)
+        if count is not None:
+            evidence = parse_result(output)
+            validate_interval_evidence(evidence)
+            print(f"memory probe {count} frozen interval evidence: {json.dumps(evidence)}", flush=True)
 
 
 def run_candidate(request, lock_fds=()):
