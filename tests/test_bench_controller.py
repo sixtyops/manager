@@ -59,7 +59,7 @@ if tool == "gh":
         print(json.dumps(service["attestations"]))
     sys.exit(0)
 if tool == "setup-hook":
-    mode, _, _, run_id = args
+    mode, _, _, run_id, *counts = args
     state = json.loads(saved.read_text())
     name = "sixtyops-bench-" + mode
     assert state == {"setup_container": name, "candidate_image_id": service["candidate_image"],
@@ -72,7 +72,8 @@ if tool == "setup-hook":
         cid = "a" * 64
         service["containers"][cid] = {
             "Id": cid, "Name": "/" + name, "Image": service["candidate_image"],
-            "State": {"Running": False}, "Config": {"Labels": {"com.sixtyops.bench.run": run_id}},
+            "State": {"Running": False, "Status": "created"},
+            "Config": {"Labels": {"com.sixtyops.bench.run": run_id}},
         }
         db.write_text(json.dumps(service))
         os.kill(os.getpid(), signal.SIGKILL)
@@ -88,8 +89,10 @@ if tool == "setup-hook":
         print("untrusted error details", file=sys.stderr)
         sys.exit(43)
     if mode == "fixture-setup":
-        print(json.dumps({"container": "a" * 64, "cgroup": "/sys/fs/cgroup/probe", "pid": 123,
-                          "start_ticks": 321}))
+        assert counts in (["100"], ["200"])
+        print(json.dumps({"cgroup_peak_bytes": 1024, "host_rss_kib": {
+            "baseline": 15, "final": 20, "sampled_max": 22, "high_water": 24,
+        }}))
     sys.exit(0)
 if tool == "timeout":
     name, count, _ = args[-3:]
@@ -303,7 +306,8 @@ def test_incompatible_probe_host_leaves_dev_service_running(host, capsys):
     assert not host.state.exists()
 
 
-def test_setup_recovery_keeps_record_until_late_create(host):
+@pytest.mark.parametrize("status", ["created", "exited"])
+def test_setup_recovery_keeps_record_until_late_create(host, status):
     setup_docker(host, setup_status=1)
     with pytest.raises(controller.BenchError, match="host preflight failed"):
         controller.run_candidate(REQUEST)
@@ -318,7 +322,8 @@ def test_setup_recovery_keeps_record_until_late_create(host):
         ORIGINAL: BASELINE,
         setup_id: {
             "Id": setup_id, "Name": "/" + state["setup_container"], "Image": CANDIDATE_IMAGE,
-            "State": {"Running": False}, "Config": {"Labels": {controller.RUN_LABEL: state["run_id"]}},
+            "State": {"Running": False, "Status": status},
+            "Config": {"Labels": {controller.RUN_LABEL: state["run_id"]}},
         },
     })
 
@@ -326,6 +331,7 @@ def test_setup_recovery_keeps_record_until_late_create(host):
 
     assert not host.state.exists()
     assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert [args for args in commands(host) if args[0] == "rm"] == [["rm", setup_id]]
     assert not any(args[0] == "stop" for args in commands(host))
 
 
@@ -427,7 +433,7 @@ def test_next_request_recovers_interrupted_probe_setup(host, mode, monkeypatch):
     assert setup_id not in json.loads(host.db.read_text())["containers"]
     docker = commands(host)
     first_stop = next(index for index, args in enumerate(docker) if args[0] == "stop")
-    assert docker[:first_stop].count(["rm", "-f", setup_id]) == 2
+    assert docker[:first_stop].count(["rm", setup_id]) == 2
     monkeypatch.setattr(sys, "argv", ["controller", "--recover"])
     assert controller.main() == 0
     assert (host.results / "123456-2.result.json").is_file()
@@ -1247,3 +1253,92 @@ def test_probe_result_and_cleanup_share_one_deadline(host, monkeypatch, run_limi
     assert json.loads(host.state.read_text())["memory_probes"] == {name: STALE}
     controller.restore()
     assert not host.state.exists()
+
+
+@pytest.mark.parametrize("status", [0, 44, 1], ids=["confirmed", "timeout", "identity-error"])
+def test_recovery_freezes_running_measurement_before_removal(host, monkeypatch, status):
+    run_id = "b" * 32
+    name = controller.SETUP_NAMES["fixture-setup"]
+    state = {"setup_container": name, "setup_container_id": STALE,
+             "candidate_image_id": CANDIDATE_IMAGE, "run_id": run_id,
+             "measurement_deadline": 1.0}
+    controller.record_state(state)
+    setup_docker(host, containers={
+        ORIGINAL: BASELINE,
+        STALE: {"Id": STALE, "Name": f"/{name}", "Image": CANDIDATE_IMAGE,
+                "State": {"Running": True}, "Config": {"Labels": {controller.RUN_LABEL: run_id}}},
+    })
+    command = controller.Budget.command
+    freezes = []
+    failure_status = status
+
+    def fake_command(budget, args, operation, *pos, **kwargs):
+        if args[:2] == [str(controller.HOOK), "recover-freeze"]:
+            assert args[2] == STALE
+            assert json.loads(host.state.read_text()) == state
+            assert not any(call[0] == "rm" for call in commands(host))
+            freezes.append(args[2])
+            if failure_status:
+                raise controller.BenchError(operation) from subprocess.CalledProcessError(failure_status, args)
+            return ""
+        return command(budget, args, operation, *pos, **kwargs)
+
+    monkeypatch.setattr(controller.Budget, "command", fake_command)
+    if status:
+        with pytest.raises(controller.BenchError, match="probe recovery freeze"):
+            controller.restore()
+        assert json.loads(host.state.read_text()) == state
+        assert not any(call[0] == "rm" for call in commands(host))
+        host.request.write_text(json.dumps(REQUEST))
+        with pytest.raises(controller.BenchError, match="probe recovery freeze"):
+            controller.process_request(host.request)
+        assert json.loads(host.state.read_text()) == state
+        assert not any(call[0] in ("rm", "stop") for call in commands(host))
+        assert freezes == [STALE, STALE]
+        failure_status = 0
+
+    controller.restore()
+
+    assert freezes == [STALE] * (3 if status else 1)
+    assert [call for call in commands(host) if call[0] == "rm"] == [["rm", "-f", STALE]]
+    assert not host.state.exists()
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+
+
+def test_final_freeze_timeout_retains_journal_until_recovery(host, monkeypatch):
+    command = controller.Budget.command
+
+    def fail_measurement(budget, args, operation, *pos, **kwargs):
+        if args[:2] == [str(controller.HOOK), "fixture-setup"]:
+            state = json.loads(host.state.read_text())
+            state.update(setup_container_id=STALE, measurement_deadline=1.0,
+                         final_freeze_requested=True)
+            controller.record_state(state)
+            raise controller.BenchError(operation) from subprocess.CalledProcessError(44, args)
+        return command(budget, args, operation, *pos, **kwargs)
+
+    monkeypatch.setattr(controller.Budget, "command", fail_measurement)
+    with pytest.raises(controller.BenchError, match="freeze timeout"):
+        controller.run_candidate(REQUEST)
+    assert json.loads(host.state.read_text())["final_freeze_requested"]
+    assert not any(call[0] == "stop" for call in commands(host))
+    controller.restore()
+    assert not host.state.exists()
+
+
+def test_host_rss_is_evidence_separate_from_cgroup_ceiling():
+    evidence = {
+        "cgroup_peak_bytes": 1024 ** 3,
+        "host_rss_kib": {"baseline": 12, "final": 2 * 1024 ** 2,
+                         "sampled_max": 20, "high_water": 2 * 1024 ** 2},
+    }
+    controller.validate_interval_evidence(evidence)
+    with pytest.raises(controller.BenchError, match="invalid cgroup peak"):
+        controller.validate_interval_evidence({**evidence, "cgroup_peak_bytes": 1024 ** 3 + 1})
+
+
+def test_services_can_write_cgroup_freeze_during_measurement_and_recovery():
+    for name in ("sixtyops-bench.service", "sixtyops-bench-recover.service"):
+        paths = next(line for line in (BENCH / name).read_text().splitlines()
+                     if line.startswith("ReadWritePaths="))
+        assert "/sys/fs/cgroup" in paths.split("=", 1)[1].split()
