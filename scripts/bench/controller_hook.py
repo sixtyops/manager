@@ -451,10 +451,11 @@ def _copy_storage(file_dir, name, target, limit, deadline):
 
 
 def _verify_storage(identity, fixtures, served, deadline):
-    cid, process, cgroup, _ = identity
+    cid, process, cgroup, start_ticks = identity
     if served != fixtures.keys():
         raise StorageCheckError("probe did not fetch all fixture records")
-    if _identity(cid, deadline) != identity or _fields(cgroup / "cgroup.events")["frozen"] != "1":
+    if (_identity(cid, deadline) != (process, cgroup, start_ticks)
+            or _fields(cgroup / "cgroup.events")["frozen"] != "1"):
         raise StorageCheckError("probe identity or freeze changed before extraction")
     account = pwd.getpwnam("nobody")
     if not account.pw_uid or not account.pw_gid:

@@ -1346,3 +1346,43 @@ def test_services_can_write_cgroup_freeze_during_measurement_and_recovery():
         paths = next(line for line in (BENCH / name).read_text().splitlines()
                      if line.startswith("ReadWritePaths="))
         assert "/sys/fs/cgroup" in paths.split("=", 1)[1].split()
+
+
+@pytest.mark.parametrize(("size", "mode"), [(100, "failed"), (200, "missing"), (200, "invalid")])
+def test_trusted_storage_verdict_blocks_bench_acceptance(host, monkeypatch, size, mode, capsys):
+    command = controller.Budget.command
+
+    def without_storage(budget, args, operation, *pos, **kwargs):
+        output = command(budget, args, operation, *pos, **kwargs)
+        if args[:2] == [str(controller.HOOK), "fixture-setup"] and args[-1] == str(size):
+            if mode == "failed":
+                raise controller.BenchError(operation) from subprocess.CalledProcessError(47, args)
+            evidence = json.loads(output)
+            evidence.pop("storage_verified")
+            if mode == "invalid":
+                evidence["storage_verified"] = 1
+            return json.dumps(evidence)
+        return output
+
+    monkeypatch.setattr(controller.Budget, "command", without_storage)
+    with pytest.raises(controller.BenchError, match="storage verification failed|no storage verdict"):
+        controller.run_candidate(REQUEST)
+    assert not host.state.exists()
+    assert not controller.PENDING_RESULT.exists()
+    assert not commands(host, "timeout")
+    assert not any(call[0] == "stop" for call in commands(host))
+    assert f"memory probe {size} storage verdict: PASS" not in capsys.readouterr().out
+
+
+def test_legacy_pending_result_without_storage_proof_is_retired(host):
+    controller.run_candidate(REQUEST)
+    pending = json.loads(controller.PENDING_RESULT.read_text())
+    del pending["storage_verified"]
+    controller.PENDING_RESULT.write_text(json.dumps(pending))
+
+    controller.restore()
+
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    assert not controller.PENDING_RESULT.exists()
+    assert not host.state.exists()
+    assert not list(host.results.glob("*.result.json"))
