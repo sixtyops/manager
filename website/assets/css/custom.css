@@ -322,7 +322,7 @@ button:focus-visible {
 }
 .scatter-dot.strong { background: #2563eb; }
 .scatter-dot.low {
-  background: #92400e;
+  background: #f59e0b;
   border: 0;
   border-radius: 0;
   box-shadow: none;
