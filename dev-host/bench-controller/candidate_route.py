@@ -121,7 +121,7 @@ class CandidateRoute:
             raise RouteError("candidate network identity differs")
         return data
 
-    def prepare(self, interface, devices):
+    def prepare(self, interface, devices, *, allow_devices=True):
         name = "sb" + self.state["run_id"][:13]
         self.state["candidate_route"] = {
             "name": name, "network_pending": False, "ipv6_table": name,
@@ -145,7 +145,7 @@ class CandidateRoute:
         if (address == config["Gateway"] or any(ipaddress.IPv4Address(ip) in subnet for ip, _ in devices)
                 or interface == name):
             raise RouteError("candidate network overlaps the approved route")
-        rules = policy(name, address, interface, devices)
+        rules = policy(name, address, interface, devices if allow_devices else ())
         self.write(address=address, rules=rules)
         self.nft("-f", "-", input=rules + ipv6_policy(name))
         self.check_rules()
@@ -263,6 +263,7 @@ class CandidateRoute:
 
         class Handler(socketserver.BaseRequestHandler):
             def handle(self):
+                candidate.check_rules()
                 address = candidate.upstream(candidate.route["name"])
                 self.request.settimeout(2)
                 with context.wrap_socket(self.request, server_side=True) as downstream, socket.socket() as upstream:

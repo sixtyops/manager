@@ -234,3 +234,11 @@ def test_interrupted_candidate_create_keeps_firewall(route, monkeypatch):
     assert host.rules
     assert journal[-1]["candidate_route"]["candidate_pending"]
     assert "candidate_id" not in journal[-1]["candidate_route"]
+
+
+def test_provisioning_route_denies_device_traffic(route):
+    candidate, host, _ = route
+    candidate.prepare("lab0", DEVICES, allow_devices=False)
+    candidate.start(["create"], NAME)
+    assert all(address not in host.rules for address, _ in DEVICES)
+    assert f'iifname "{NAME}" drop' in host.rules

@@ -330,3 +330,26 @@ Provide `candidate-route.pem` with a certificate for IP SAN `127.0.0.1`,
 `/usr/local/sbin/candidate-ca.pem` with mode `0644` so the client can read it.
 Verify that the lab devices cannot forward traffic onward. Leave the controller's
 nftables table installed while candidate cleanup is unconfirmed.
+
+### Candidate accounts and firmware inputs
+
+Install the current controller, route module and trusted client together.
+Keep the route disabled until the installation and operator approval are
+complete.
+
+In the controller state directory, prepare a root-owned
+`candidate-inputs.json` file with mode `0600`. Set these fields.
+
+| Field | Value |
+| --- | --- |
+| `endpoints` | The exact AP and CPE address and port pairs from `candidate-route.json`, in AP then CPE order. |
+| `username`, `password` | Dedicated lab device credentials. |
+| `firmware` | A map from each approved firmware filename to its lowercase SHA-256 digest in hex. |
+
+Place the approved artifacts in the root-owned `candidate-firmware/`
+directory with mode `0700`. Name each file after its digest and set mode
+`0600`. The combined size limit is 128 MiB. The controller verifies the
+bytes before forwarding them. The candidate uses a fresh admin password
+and a fresh operator password on each run. Provisioning keeps device egress
+blocked and requires empty device inventory. Candidate cleanup removes the
+accounts and uploaded files with the disposable volumes.
