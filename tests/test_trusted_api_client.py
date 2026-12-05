@@ -263,3 +263,29 @@ def test_lab_firmware_refuses_mismatched_job(change):
     with pytest.raises(client.ClientError, match="identity differs"):
         client.firmware_command(session, {"action": "status", "job": "abc12345",
                                           "ip": "192.0.2.11", "role": "cpe"})
+
+
+@pytest.mark.parametrize("extra_cpe", [False, True])
+def test_lab_enrollment_checks_exact_inventory(extra_cpe):
+    ap, cpe = "192.0.2.10", "192.0.2.11"
+
+    class Session:
+        def send(self, method, path, **kwargs):
+            assert (method, path) == ("POST", "/api/aps")
+            assert kwargs["body"] == f"ip={ap}&username=lab-user&password=lab-password"
+            return json.dumps({"ip": ap}).encode()
+
+        def json(self, method, path):
+            assert method == "GET"
+            cpes = [{"ip": cpe, "ap_ip": ap}]
+            if extra_cpe:
+                cpes.append({"ip": "192.0.2.12", "ap_ip": ap})
+            return {"/api/cpes": {"cpes": cpes}, "/api/switches": {"switches": []},
+                    "/api/aps": {"aps": [{"ip": ap}]}}[path]
+
+    plan = {"ap": ap, "cpe": cpe, "username": "lab-user", "password": "lab-password"}
+    if extra_cpe:
+        with pytest.raises(client.ClientError, match="inventory differs"):
+            client.verify_lab_inventory(Session(), plan)
+    else:
+        client.verify_lab_inventory(Session(), plan)

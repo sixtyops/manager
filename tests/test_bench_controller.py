@@ -1513,3 +1513,272 @@ def test_host_recovery_preserves_unverified_lab_block(host, monkeypatch, capsys)
     monkeypatch.setattr(controller, "run_candidate", lambda *_: pytest.fail("request must stay blocked"))
     controller.process_request(host.request)
     assert "recovery is incomplete" in capsys.readouterr().err
+
+
+def observation(role, version, bank, started):
+    return {"model": "TNA", "serial": role, "firmware": version, "active_bank": bank,
+            "started": started, "observed": started + 0.5}
+
+
+@pytest.fixture
+def acceptance_result(host, monkeypatch):
+    request = {key: REQUEST[key] for key in ("request_id", "sha", "digest")}
+    state = {"request": request, "run_id": "e" * 32}
+    pending = {**request, "run_id": state["run_id"], "storage_verified": True}
+    for count in (100, 200):
+        pending[f"memory_{count}"] = {
+            "configs": count, "successful_fetches": count, "stored_snapshots": count,
+            "retained_rss_mb": 10, "peak_rss_mb": 20, "allocation_growth_mb": 2,
+        }
+    for operation in ("restore_service", "remove_memory_probes", "remove_disposable_volumes"):
+        monkeypatch.setattr(controller, operation, lambda *_: None)
+    devices = {}
+    for role, offset in (("cpe", 0), ("ap", 10)):
+        devices[role] = {
+            "baseline": observation(role, "2.5.0", 1, 1),
+            "target": observation(role, "2.6.0", 2, 3 + offset),
+            "restored": observation(role, "2.5.0", 1, 5 + offset),
+            "final": observation(role, "2.5.0", 1, 30),
+        }
+    activation = {
+        "api": controller.API_RESULT,
+        "suite_revision": "sha256:" + "c" * 64,
+        "lab_manifest": "sha256:" + "d" * 64,
+        "completed_at": controller.time.time(),
+        "devices": devices,
+    }
+    state.update(lab_access="verified", acceptance=activation, candidate_route={"candidate_removed": True})
+    controller.record_state(state)
+    monkeypatch.setattr(controller, "candidate_route", lambda *_: SimpleNamespace(cleanup=lambda: None))
+    pending.update(acceptance=activation, recovery_verified=False)
+    controller.write_pending_result(pending)
+    return state, pending, host.results / f"{REQUEST['request_id']}.acceptance.json"
+
+
+@pytest.mark.parametrize("phase", ["restore_service", "route", "remove_memory_probes",
+                                  "remove_disposable_volumes", "seal", "publish"])
+def test_acceptance_recovery_retries_at_each_boundary(host, acceptance_result, monkeypatch, phase):
+    state, pending, public = acceptance_result
+
+    def interrupt(*_):
+        raise controller.BenchError("interrupted")
+
+    with monkeypatch.context() as patch:
+        if phase == "route":
+            patch.setattr(controller, "candidate_route", lambda *_: SimpleNamespace(cleanup=interrupt))
+        else:
+            operation = {"seal": "write_pending_result", "publish": "publish_pending_result"}.get(phase, phase)
+            patch.setattr(controller, operation, interrupt)
+        with pytest.raises(controller.BenchError, match="interrupted"):
+            controller.restore()
+    assert not public.exists()
+
+    controller.restore()
+    result = json.loads(public.read_text())
+    assert result == {**pending["acceptance"], **state["request"], "run_id": state["run_id"],
+                      "version": 1, "verdict": "PASS", "storage_verified": True, "recovery_verified": True}
+    assert public.stat().st_mode & 0o777 == 0o640
+    assert not controller.PENDING_RESULT.exists()
+
+
+@pytest.mark.parametrize("phase", ["accounts", "admission", "update", "final_read"])
+def test_interrupted_lab_run_never_publishes(host, acceptance_result, phase):
+    state, _, public = acceptance_result
+    controller.PENDING_RESULT.unlink()
+    del state["acceptance"]
+    state["accounts"] = "pending" if phase == "accounts" else "verified"
+    state["lab_access"] = "pending" if phase != "accounts" else None
+    state["lab_firmware"] = {"active": {"phase": "update"}} if phase == "update" else {"active": None}
+    controller.record_state(state)
+    if phase == "accounts":
+        controller.restore()
+        assert not host.state.exists()
+    else:
+        with pytest.raises(controller.BenchError, match="lab firmware recovery is unverified"):
+            controller.restore()
+        assert json.loads(host.state.read_text())["lab_host_recovered"]
+    assert not public.exists()
+
+
+@pytest.mark.parametrize("defect", ["forged", "wrong_suite", "stale", "future", "skipped",
+                                    "oversized", "missing_storage", "unsealed", "missing_observation"])
+def test_invalid_acceptance_cannot_publish(host, acceptance_result, defect):
+    state, pending, public = acceptance_result
+    now = pending["acceptance"]["completed_at"]
+    if defect == "forged":
+        host.state.unlink()
+        controller.PENDING_RESULT.chmod(0o644)
+    elif defect == "unsealed":
+        host.state.unlink()
+    elif defect == "oversized":
+        controller.PENDING_RESULT.write_bytes(b" " * (controller.RESULT_LIMIT + 1))
+    elif defect in {"stale", "future"}:
+        clock = (lambda: now + controller.RESULT_MAX_AGE) if defect == "stale" else (lambda: now - 1)
+        assert controller.read_pending_result(state, clock=clock) is None
+    elif defect == "missing_storage":
+        pending.pop("storage_verified")
+        controller.write_pending_result(pending)
+        assert controller.read_pending_result(state, clock=lambda: now) is None
+    else:
+        if defect == "skipped":
+            pending["acceptance"]["api"] = {"version": 1, "cases": ["health"], "verdict": "PASS"}
+            controller.record_state(state)
+        elif defect == "missing_observation":
+            del pending["acceptance"]["devices"]["ap"]["restored"]
+            controller.record_state(state)
+        else:
+            state["acceptance"] = {**pending["acceptance"], "suite_revision": REQUEST["digest"]}
+        controller.write_pending_result(pending)
+    if defect not in {"stale", "future", "missing_storage"}:
+        with pytest.raises(controller.BenchError):
+            controller.read_pending_result(state if host.state.exists() else None, clock=lambda: now)
+    assert not public.exists()
+
+
+def test_lab_approval_is_exact_and_single_use(host):
+    path = controller.ROOT / "lab-approval.json"
+    bound = {key: REQUEST[key] for key in ("request_id", "sha", "digest")}
+    plan = {"ap": {}, "cpe": {}}
+    path.write_text(json.dumps({"request": bound, "firmware": plan}))
+    path.chmod(0o600)
+    with pytest.raises(controller.BenchError, match="approval does not match"):
+        controller.approved_lab_request({**REQUEST, "request_id": "123456-2"})
+    assert controller.approved_lab_request(REQUEST) == plan
+    with pytest.raises(controller.BenchError, match="path is unavailable"):
+        controller.approved_lab_request(REQUEST)
+
+
+def test_acceptance_checks_baseline_after_candidate_removal(host, acceptance_result):
+    state, pending, _ = acceptance_result
+    devices = state["acceptance"]["devices"]
+    state["accounts"] = state["inventory"] = "verified"
+    state["device_observer"] = {"baseline": {role: row["baseline"] for role, row in devices.items()}}
+    state["lab_firmware"] = {"active": None, "completed": {
+        role: {phase: row[phase] for phase in ("target", "restored")} for role, row in devices.items()
+    }}
+
+    def post_operation(role, *, after):
+        assert after == 29
+        return devices[role]["final"]
+
+    observer = SimpleNamespace(post_operation=post_operation)
+    evidence = controller.acceptance_evidence(
+        state, observer, pending["acceptance"]["suite_revision"], pending["acceptance"]["lab_manifest"],
+        clock=lambda: pending["acceptance"]["completed_at"], monotonic=lambda: 29,
+    )
+    assert evidence == pending["acceptance"]
+    state["candidate_route"]["candidate_removed"] = False
+    with pytest.raises(controller.BenchError, match="acceptance is incomplete"):
+        controller.acceptance_evidence(state, observer, "", "")
+    state["candidate_route"]["candidate_removed"] = True
+    devices["ap"]["final"]["active_bank"] = 2
+    with pytest.raises(controller.BenchError, match="invalid lab acceptance evidence"):
+        controller.acceptance_evidence(
+            state, observer, evidence["suite_revision"], evidence["lab_manifest"], monotonic=lambda: 29,
+        )
+
+
+@pytest.mark.parametrize("second_probe_passes", [True, False])
+def test_routed_candidate_requires_lab_and_both_storage_checks(
+    host, acceptance_result, monkeypatch, second_probe_passes,
+):
+    from contextlib import nullcontext
+
+    _, pending, public = acceptance_result
+    controller.PENDING_RESULT.unlink()
+    events = []
+    endpoints = [("192.0.2.10", 443), ("192.0.2.11", 443)]
+    devices = pending["acceptance"]["devices"]
+    plan = {role: {"baseline_file": "baseline.bin", "baseline_version": "2.5.0",
+                   "target_file": "target.bin", "target_version": "2.6.0"} for role in devices}
+    inputs = {"firmware": {"target.bin": "a" * 64, "baseline.bin": "b" * 64}}
+
+    class Budget:
+        def __init__(self, seconds):
+            self.end = seconds
+
+        def remaining(self):
+            return self.end
+
+        def docker(self, *args, **_):
+            if args[:2] == ("image", "inspect"):
+                return "null" if ".Config.Volumes" in args[-2] else CANDIDATE_IMAGE
+            if args[:2] == ("volume", "inspect"):
+                state = json.loads(host.state.read_text())
+                return json.dumps({controller.RUN_LABEL: state["run_id"]})
+            assert args[0] in {"pull", "stop", "rename", "exec", "volume"}
+
+    def baseline(_, __, state):
+        state["lab_devices"] = {role: {"serial": role} for role in devices}
+        state["device_observer"] = {"baseline": {role: row["baseline"] for role, row in devices.items()}}
+        controller.record_state(state)
+        return SimpleNamespace(post_operation=lambda role, **_: devices[role]["final"])
+
+    def route(_, state):
+        def prepare(*_, allow_devices):
+            assert allow_devices is False
+            state["candidate_route"] = {"name": "bench-route", "network_id": "network", "address": "address"}
+            controller.record_state(state)
+
+        def admit(*_):
+            journal = json.loads(host.state.read_text())
+            assert journal["lab_access"] == "pending" and journal["accounts"] == "verified"
+            events.append("admit")
+
+        def cleanup():
+            state["candidate_route"]["candidate_removed"] = True
+            controller.record_state(state)
+            events.append("cleanup")
+
+        return SimpleNamespace(
+            prepare=prepare, admit_devices=admit, cleanup=cleanup,
+            proxy=lambda *_: nullcontext("https://127.0.0.1:8123"),
+            start=lambda *_, **__: CANDIDATE, route={"name": "bench-route", "network_id": "network",
+                                                    "address": "address"},
+        )
+
+    def provision(*_, acceptance):
+        assert acceptance and json.loads(host.state.read_text())["accounts"] == "pending"
+        events.append("accounts")
+        return "operator"
+
+    def firmware(_, __, ___, ____, state, *args, operator_approved_hardware):
+        assert operator_approved_hardware
+        events.append("firmware")
+        state["inventory"] = "verified"
+        state["lab_firmware"] = {"active": None, "completed": {
+            role: {phase: row[phase] for phase in ("target", "restored")} for role, row in devices.items()
+        }}
+        controller.record_state(state)
+
+    def probe(_, state, __, ___, count):
+        assert state["lab_access"] == "verified"
+        events.append(count)
+        if count == 200 and not second_probe_passes:
+            raise controller.BenchError("storage verification failed")
+        return pending[f"memory_{count}"]
+
+    monkeypatch.syspath_prepend(str(BENCH))
+    overrides = {
+        "Budget": Budget, "route_config": lambda: ("lab0", endpoints),
+        "approved_lab_request": lambda _: plan,
+        "suite_revision": lambda: pending["acceptance"]["suite_revision"],
+        "check_user_namespace": lambda _: None, "verify_image": lambda *_: None,
+        "named_container": lambda *_: None, "inspect": lambda *_: BASELINE,
+        "wait_health": lambda *_: None, "check_probe_setup": lambda *_: None,
+        "candidate_inputs": lambda _: inputs, "record_device_baseline": baseline,
+        "candidate_route": route, "provision_candidate": provision,
+        "run_lab_firmware": firmware, "run_memory_probe": probe,
+    }
+    for name, implementation in overrides.items():
+        monkeypatch.setattr(controller, name, implementation)
+
+    if second_probe_passes:
+        controller.run_candidate(REQUEST)
+    else:
+        with pytest.raises(controller.BenchError, match="storage verification failed"):
+            controller.run_candidate(REQUEST)
+    assert events == ["accounts", "admit", "firmware", "cleanup", 100, 200]
+    assert not public.exists()
+    controller.restore()
+    assert public.exists() is second_probe_passes

@@ -400,3 +400,32 @@ If the controller reports unverified lab recovery, it retains `previous.json`
 after restoring the dev service and removing disposable resources. Keep that
 journal until the operator verifies lab recovery. New requests remain blocked
 while the journal is present.
+
+## Enable acceptance for one request
+
+Install the fixed manifest beside the installed trusted client.
+
+```bash
+install -o root -g root -m 0644 /root/sixtyops-manager/scripts/bench/trusted_api/manifest.json /usr/local/sbin/manifest.json
+```
+
+After operator approval, put a root-owned file with mode `0600` at
+`/var/lib/sixtyops-bench/lab-approval.json`. Set `request` to an object
+with the exact `request_id`, `sha` and `digest` from the approved bench
+request. Set `firmware` to the AP and CPE plan described above.
+The controller consumes this file before accessing the lab. A new attempt
+requires a new approval. Keep the route configuration absent for offline runs.
+
+Read `results/<request_id>.acceptance.json` for release evidence. The
+version 1 record contains the request ID, SHA, image digest, run ID,
+suite revision, lab manifest fingerprint, completion time in Unix seconds,
+fixed API cases, independent device observations, and storage and recovery
+verdicts. The suite revision hashes the installed trusted files. The lab
+manifest fingerprint covers the approved device identities, endpoints,
+certificate pins, interface and firmware plan. Both fingerprints exclude
+credentials. Check the ownership and mode of the result directory and file,
+the exact bindings, and the evidence age (less than 40 minutes). The
+controller retains the current request's result files on the spool.
+
+The workflow still reads `results/<request_id>.result.json` for its
+memory summary. That file alone gives no release evidence.

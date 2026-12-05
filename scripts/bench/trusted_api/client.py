@@ -141,6 +141,23 @@ class Session:
         self.cookie = None
 
 
+def verify_lab_inventory(session, plan):
+    ap, cpe = plan["ap"], plan["cpe"]
+    raw = session.send(
+        "POST", "/api/aps",
+        body=urlencode({"ip": ap, "username": plan["username"], "password": plan["password"]}),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    if _json(raw).get("ip") != ap:
+        raise ClientError("lab AP enrollment differs")
+    aps = session.json("GET", "/api/aps")["aps"]
+    cpes = session.json("GET", "/api/cpes")["cpes"]
+    switches = session.json("GET", "/api/switches")["switches"]
+    if (len(aps) != 1 or aps[0]["ip"] != ap or len(cpes) != 1
+            or (cpes[0]["ip"], cpes[0]["ap_ip"]) != (cpe, ap) or switches != []):
+        raise ClientError("candidate inventory differs from the approved lab")
+
+
 def firmware_command(session, plan):
     ip = plan["ip"]
     if str(ipaddress.IPv4Address(ip)) != ip:
@@ -215,28 +232,42 @@ def provision(admin, operator, plan, *, read=read_artifact):
     admin.logout()
 
 
-def run(base: str, *, manifest: Path = MANIFEST, scratch: Path | None = None) -> dict:
+def run(base: str, *, manifest: Path = MANIFEST, scratch: Path | None = None,
+        session: Session | None = None) -> dict:
     try:
         definition = json.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ClientError("invalid trusted manifest") from exc
     required = definition.get("required_cases")
-    if definition.get("version") != 1 or required != ["health", "topology"]:
+    if type(definition.get("version")) is not int or definition["version"] != 1 or required != ["health", "topology"]:
         raise ClientError("invalid trusted case manifest")
     root = scratch or Path(tempfile.mkdtemp(prefix="trusted-api-", dir="/tmp"))
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.stat().st_mode & 0o077:
         raise ClientError("scratch directory is not private")
     passed = []
-    check_health(base)
+    if session is None:
+        check_health(base)
+        topology = _get(base, "/api/topology")
+    else:
+        check_health(base, cafile=session.cafile)
+        topology = session.json("GET", "/api/topology")
     passed.append("health")
-    topology = _get(base, "/api/topology")
-    if not isinstance(topology, dict) or not isinstance(topology.get("sites"), list):
+    if (not isinstance(topology, dict) or "skipped" in topology
+            or not isinstance(topology.get("sites"), list)):
         raise ClientError("topology case failed")
     passed.append("topology")
     if passed != required:
         raise ClientError("required case missing")
     return {"version": 1, "cases": passed, "verdict": "PASS"}
+
+
+def emit_result(result):
+    payload = json.dumps(result, separators=(",", ":")).encode()
+    if len(payload) > MAX_RESULT:
+        raise ClientError("result exceeds size limit")
+    sys.stdout.buffer.write(payload + b"\n")
+    sys.stdout.buffer.flush()
 
 
 def main() -> int:
@@ -248,12 +279,15 @@ def main() -> int:
             plan = _json(raw)
             session = Session(sys.argv[2], Path(sys.argv[3]))
             session.login(OPERATOR_USER, plan["operator"], "operator")
-            print(firmware_command(session, plan))
+            if plan["action"] == "enroll":
+                verify_lab_inventory(session, plan)
+            else:
+                print(firmware_command(session, plan))
             return 0
         except Exception:
             print("lab firmware API command failed", file=sys.stderr)
             return 1
-    if len(sys.argv) == 4 and sys.argv[1] == "--provision":
+    if len(sys.argv) == 4 and sys.argv[1] in {"--provision", "--acceptance"}:
         try:
             base, ca = sys.argv[2], Path(sys.argv[3])
             check_health(base, cafile=ca)
@@ -261,7 +295,13 @@ def main() -> int:
             if len(raw) > MAX_BODY:
                 raise ClientError("candidate input exceeds size limit")
             plan = _json(raw)
-            provision(Session(base, ca), Session(base, ca), plan)
+            operator = Session(base, ca)
+            provision(Session(base, ca), operator, plan)
+            if sys.argv[1] == "--acceptance":
+                with tempfile.TemporaryDirectory(prefix="trusted-api-", dir="/tmp") as scratch:
+                    result = run(base, scratch=Path(scratch), session=operator)
+                operator.logout()
+                emit_result(result)
             return 0
         except Exception:
             print("candidate account or input provisioning failed", file=sys.stderr)
@@ -272,12 +312,7 @@ def main() -> int:
             return 0
         if len(sys.argv) != 2:
             return 2
-        result = run(sys.argv[1])
-        payload = json.dumps(result, separators=(",", ":")).encode()
-        if len(payload) > MAX_RESULT:
-            raise ClientError("result exceeds size limit")
-        sys.stdout.buffer.write(payload + b"\n")
-        sys.stdout.buffer.flush()
+        emit_result(run(sys.argv[1]))
         return 0
     except ClientError as exc:
         print(str(exc), file=sys.stderr)

@@ -3,6 +3,7 @@
 
 import argparse
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -47,6 +48,7 @@ RECOVERY_VOLUME_LIMIT = 30
 RECOVERY_ROUTE_LIMIT = 60
 REQUEST_LIMIT = 1024
 RESULT_LIMIT = 8192
+API_RESULT = {"version": 1, "cases": ["health", "topology"], "verdict": "PASS"}
 RESULT_MAX_AGE = 40 * 60
 RUN_LABEL = "com.sixtyops.bench.run"
 SETUP_NAMES = {"preflight": "sixtyops-bench-preflight", "fixture-setup": "sixtyops-bench-fixture-setup"}
@@ -108,21 +110,32 @@ def parse_result(snapshot):
         raise BenchError("invalid bench result JSON") from exc
 
 
-def store_pending_result(state, rows):
+def write_pending_result(result):
     temp = ROOT / "result-pending.tmp"
+    payload = json.dumps(result, separators=(",", ":"), allow_nan=False).encode()
+    if len(payload) > RESULT_LIMIT:
+        raise BenchError("bench result exceeds its size limit")
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    with os.fdopen(fd, "wb") as handle:
         os.fchmod(handle.fileno(), 0o600)
-        json.dump({**state["request"], "run_id": state["run_id"], "storage_verified": True, **rows}, handle,
-                  separators=(",", ":"), allow_nan=False)
+        handle.write(payload)
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temp, PENDING_RESULT)
     sync_state_directory()
 
 
+def store_pending_result(state, rows):
+    result = {**state["request"], "run_id": state["run_id"], "storage_verified": True, **rows}
+    if "acceptance" in state:
+        result.update(acceptance=state["acceptance"], recovery_verified=False)
+    write_pending_result(result)
+
+
 def retire_results():
-    for old_result in (SPOOL / "results").glob("*.result.json"):
+    for old_result in (SPOOL / "results").glob("*.json"):
+        if not old_result.name.endswith((".result.json", ".acceptance.json")):
+            continue
         try:
             info = old_result.lstat()
         except FileNotFoundError:
@@ -131,7 +144,7 @@ def retire_results():
             old_result.unlink()
 
 
-def read_pending_result(state=None):
+def read_pending_result(state=None, *, clock=time.time):
     try:
         fd = os.open(PENDING_RESULT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -145,8 +158,9 @@ def read_pending_result(state=None):
         pending = parse_result(handle.read(RESULT_LIMIT + 1))
     bindings = {"sha": COMMIT_SHA, "digest": DIGEST, "request_id": REQUEST_ID,
                 "run_id": re.compile(r"[0-9a-f]{32}")}
+    optional = {"storage_verified", "acceptance", "recovery_verified"}
     if (not isinstance(pending, dict)
-            or pending.keys() - {"storage_verified"} != bindings.keys() | {"memory_100", "memory_200"}
+            or pending.keys() - optional != bindings.keys() | {"memory_100", "memory_200"}
             or any(not isinstance(pending[key], str) or not pattern.fullmatch(pending[key])
                    for key, pattern in bindings.items())):
         raise BenchError("invalid pending bench result envelope")
@@ -156,7 +170,20 @@ def read_pending_result(state=None):
             pending["run_id"] != state["run_id"]
             or any(pending[key] != state.get("request", {}).get(key) for key in ("request_id", "sha", "digest"))):
         raise BenchError("pending bench result does not match the saved run")
-    if pending.get("storage_verified") is not True or time.time() - info.st_mtime >= RESULT_MAX_AGE:
+    age = clock() - info.st_mtime
+    acceptance = pending.get("acceptance")
+    if state is not None and acceptance != state.get("acceptance"):
+        raise BenchError("pending acceptance does not match the saved run")
+    if "acceptance" in pending or "recovery_verified" in pending:
+        validate_acceptance(acceptance)
+        if state is not None and state.get("lab_access") != "verified":
+            raise BenchError("saved lab access was not verified")
+        if type(pending.get("recovery_verified")) is not bool:
+            raise BenchError("invalid acceptance recovery verdict")
+        if state is None and pending["recovery_verified"] is not True:
+            raise BenchError("pending acceptance has no verified recovery")
+        age = clock() - acceptance["completed_at"]
+    if pending.get("storage_verified") is not True or not 0 <= age < RESULT_MAX_AGE:
         PENDING_RESULT.unlink()
         sync_state_directory()
         return None
@@ -168,22 +195,21 @@ def publish_pending_result(pending):
         return
     spool = check_spool()
     results = SPOOL / "results"
-    result = {key: value for key, value in pending.items() if key not in {"run_id", "storage_verified"}}
+    private = {"run_id", "storage_verified", "acceptance", "recovery_verified"}
+    result = {key: value for key, value in pending.items() if key not in private}
     request_id = result["request_id"]
     retire_results()
-    temp = SPOOL / ".claim" / f"result-{request_id}.tmp"
-    try:
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            os.fchown(handle.fileno(), ROOT_UID, spool.st_gid)
-            os.fchmod(handle.fileno(), 0o640)
-            json.dump(result, handle, separators=(",", ":"), allow_nan=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, results / f"{request_id}.result.json")
-    finally:
-        temp.unlink(missing_ok=True)
+    acceptance = pending.get("acceptance")
+    if acceptance is not None:
+        if pending["recovery_verified"] is not True:
+            raise BenchError("cannot publish acceptance before recovery")
+        evidence = {
+            **{key: result[key] for key in ("request_id", "sha", "digest")},
+            **acceptance, "run_id": pending["run_id"], "version": 1, "verdict": "PASS",
+            "storage_verified": True, "recovery_verified": True,
+        }
+        write_public_result(results, f"{request_id}.acceptance.json", evidence, spool.st_gid)
+    write_public_result(results, f"{request_id}.result.json", result, spool.st_gid)
     results_fd = os.open(results, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(results_fd)
@@ -191,6 +217,24 @@ def publish_pending_result(pending):
         os.close(results_fd)
     PENDING_RESULT.unlink()
     sync_state_directory()
+
+
+def write_public_result(results, filename, result, group):
+    temp = SPOOL / ".claim" / (filename + ".tmp")
+    payload = json.dumps(result, separators=(",", ":"), allow_nan=False).encode() + b"\n"
+    if len(payload) > RESULT_LIMIT:
+        raise BenchError("bench result exceeds its size limit")
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            os.fchown(handle.fileno(), ROOT_UID, group)
+            os.fchmod(handle.fileno(), 0o640)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, results / filename)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 class Budget:
@@ -451,6 +495,10 @@ def remove_disposable_volumes(budget, state):
                 failures.append(volume)
     if failures:
         raise BenchError("failed to remove disposable volumes: " + ", ".join(failures))
+    remaining = budget.docker("volume", "ls", "-q", "--filter",
+                              f"label={RUN_LABEL}={state['run_id']}").splitlines()
+    if set(remaining).intersection(state["volumes"]):
+        raise BenchError("disposable volume removal is unconfirmed")
 
 
 def confirm_setup_removed(budget, name, container_id):
@@ -521,6 +569,102 @@ def route_config():
     return settings(json.loads(config.read_text(encoding="utf-8")))
 
 
+def fingerprint(data):
+    payload = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
+def suite_revision():
+    installed = Path(__file__).resolve().parent
+    suite = (Path(__file__), HOOK, STORAGE_VERIFIER, OBSERVER, ROUTE_CLIENT,
+             installed / "candidate_route.py", installed / "lab_firmware.py",
+             HOOK.with_name("memory_probe.py"), HOOK.with_name("memory_probe_contract.py"),
+             ROUTE_CLIENT.with_name("manifest.json"))
+    revisions = {}
+    for path in suite:
+        trusted_path(path, stat.S_ISREG, 0o022)
+        revisions[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return fingerprint(revisions)
+
+
+def approved_lab_request(request):
+    path = ROOT / "lab-approval.json"
+    info = trusted_path(path, stat.S_ISREG, 0o077)
+    if info.st_nlink != 1 or info.st_size > RESULT_LIMIT:
+        raise BenchError("invalid lab approval file")
+    with path.open("rb") as handle:
+        approval = parse_result(handle.read(RESULT_LIMIT + 1))
+    expected = {key: request[key] for key in ("request_id", "sha", "digest")}
+    if (not isinstance(approval, dict) or set(approval) != {"request", "firmware"}
+            or approval["request"] != expected or not isinstance(approval["firmware"], dict)):
+        raise BenchError("lab approval does not match the request")
+    path.unlink()
+    sync_state_directory()
+    return approval["firmware"]
+
+
+def validate_api_result(result):
+    if not isinstance(result, dict) or result != API_RESULT or type(result["version"]) is not int:
+        raise BenchError("invalid trusted API result")
+
+
+def validate_acceptance(evidence):
+    try:
+        if (set(evidence) != {"suite_revision", "lab_manifest", "completed_at", "api", "devices"}
+                or any(not DIGEST.fullmatch(evidence[key]) for key in ("suite_revision", "lab_manifest"))
+                or type(evidence["completed_at"]) not in (int, float)
+                or not math.isfinite(evidence["completed_at"])
+                or set(evidence["devices"]) != {"ap", "cpe"}):
+            raise ValueError()
+        validate_api_result(evidence["api"])
+        for phases in evidence["devices"].values():
+            if set(phases) != {"baseline", "target", "restored", "final"}:
+                raise ValueError()
+            baseline = phases["baseline"]
+            previous = -1
+            for phase in ("baseline", "target", "restored", "final"):
+                row = phases[phase]
+                if (set(row) != {"model", "serial", "firmware", "active_bank", "started", "observed"}
+                        or any(not isinstance(row[key], str) or not 0 < len(row[key]) <= 128
+                               for key in ("model", "serial", "firmware"))
+                        or any(row[key] != baseline[key] for key in ("model", "serial"))
+                        or type(row["active_bank"]) is not int or row["active_bank"] not in (1, 2)
+                        or any(type(row[key]) not in (int, float) or not math.isfinite(row[key])
+                               for key in ("started", "observed"))
+                        or not previous < row["started"] <= row["observed"]
+                        or any((row[key] != baseline[key]) != (phase == "target")
+                               for key in ("firmware", "active_bank"))):
+                    raise ValueError()
+                previous = row["observed"]
+        devices = evidence["devices"]
+        if devices["ap"]["baseline"]["serial"] == devices["cpe"]["baseline"]["serial"]:
+            raise ValueError()
+        if devices["cpe"]["restored"]["observed"] >= devices["ap"]["target"]["started"]:
+            raise ValueError()
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
+        raise BenchError("invalid lab acceptance evidence") from None
+
+
+def acceptance_evidence(state, observer, suite, manifest, *, clock=time.time, monotonic=time.monotonic):
+    lab = state.get("lab_firmware", {})
+    completed = lab.get("completed", {})
+    if (state.get("accounts") != "verified" or state.get("inventory") != "verified"
+            or not state["candidate_route"].get("candidate_removed")
+            or lab.get("active") is not None or set(completed) != {"ap", "cpe"}):
+        raise BenchError("lab acceptance is incomplete")
+    boundary = monotonic()
+    evidence = {
+        "suite_revision": suite, "lab_manifest": manifest, "completed_at": clock(), "api": API_RESULT,
+        "devices": {
+            role: {"baseline": state["device_observer"]["baseline"][role], **completed[role],
+                   "final": observer.post_operation(role, after=boundary)}
+            for role in ("ap", "cpe")
+        },
+    }
+    validate_acceptance(evidence)
+    return evidence
+
+
 def candidate_inputs(devices):
     config = ROOT / "candidate-inputs.json"
     info = trusted_path(config, stat.S_ISREG, 0o077)
@@ -554,6 +698,10 @@ def record_device_baseline(devices, inputs, state):
         approved = approved_devices(manifest, devices, (inputs["username"], inputs["password"]))
     except (ValueError, RecursionError, ObservationError):
         raise BenchError("invalid device observer manifest") from None
+    state["lab_devices"] = {
+        role: {key: row[key] for key in ("address", "port", "serial", "model", "certificate_sha256")}
+        for role, row in manifest.items()
+    }
     observer = DeviceObserver(approved, state, record_state)
     try:
         observer.baseline()
@@ -562,7 +710,7 @@ def record_device_baseline(devices, inputs, state):
     return observer
 
 
-def provision_candidate(budget, base, inputs, bootstrap):
+def provision_candidate(budget, base, inputs, bootstrap, *, acceptance=False):
     firmware = ROOT / "candidate-firmware"
     trusted_path(firmware, stat.S_ISDIR, 0o077)
     account = pwd.getpwnam("nobody")
@@ -581,13 +729,18 @@ def provision_candidate(budget, base, inputs, bootstrap):
             "defaults": {"enabled": True, "username": inputs["username"], "password": inputs["password"]},
             "artifacts": artifacts,
         }
-        budget.command(
-            ["/usr/bin/python3", "-I", str(ROUTE_CLIENT), "--provision", base, str(ROUTE_CA)],
-            "verified candidate account and input provisioning", timeout=120, discard_output=True,
+        mode = "--acceptance" if acceptance else "--provision"
+        output = budget.command(
+            ["/usr/bin/python3", "-I", str(ROUTE_CLIENT), mode, base, str(ROUTE_CA)],
+            "verified candidate account and input provisioning", timeout=120, discard_output=not acceptance,
             input=json.dumps(plan), pass_fds=tuple(fd for _, _, fd in artifacts),
             user=account.pw_uid, group=account.pw_gid, extra_groups=[], env={},
         )
 
+    if acceptance:
+        if len(output) > 2048:
+            raise BenchError("trusted API result exceeds its size limit")
+        validate_api_result(parse_result(output))
     return plan["operator"]
 
 
@@ -631,8 +784,14 @@ def run_lab_firmware(budget, route, operator, observer, state, plan, inputs, *,
         raise BenchError("approved lab route differs from the firmware inputs")
     route.check_rules()
     with route.proxy(ROOT / "candidate-route.pem", ROOT / "candidate-route.key") as base:
-        runner = LabFirmwareRunner(CandidateFirmwareAPI(budget, base, operator),
-                                   observer, state, record_state)
+        api = CandidateFirmwareAPI(budget, base, operator)
+        state["inventory"] = "pending"
+        record_state(state)
+        api.command("enroll", ap=endpoints[0][0], cpe=endpoints[1][0],
+                    username=inputs["username"], password=inputs["password"])
+        state["inventory"] = "verified"
+        record_state(state)
+        runner = LabFirmwareRunner(api, observer, state, record_state)
         try:
             runner.run(plan, endpoints, inputs["firmware"],
                        operator_approved_hardware=operator_approved_hardware)
@@ -654,7 +813,8 @@ def restore():
     if "setup_container" in state:
         recover_probe_setup(budget, state)
         return
-    lab_blocked = state.get("lab_firmware", {}).get("active") is not None
+    lab_blocked = (state.get("lab_access") == "pending"
+                   or state.get("lab_firmware", {}).get("active") is not None)
     if lab_blocked and state.get("lab_host_recovered"):
         raise BenchError("lab firmware recovery is unverified")
     failures = []
@@ -687,6 +847,9 @@ def restore():
         record_state(state)
         raise BenchError("lab firmware recovery is unverified")
     pending = read_pending_result(state)
+    if pending is not None and "acceptance" in pending:
+        pending["recovery_verified"] = True
+        write_pending_result(pending)
     saved.unlink()
     sync_state_directory()
     publish_pending_result(pending)
@@ -751,6 +914,8 @@ def run_candidate(request, lock_fds=()):
     check_user_namespace(budget)
     image = f"{IMAGE}@{request['digest']}"
     verify_image(budget, image, request)
+    approval = approved_lab_request(request) if network_settings else None
+    suite = suite_revision() if network_settings else None
     budget.docker("pull", image, timeout=300)
     candidate_image = budget.docker("image", "inspect", "--format", "{{.Id}}", image)
 
@@ -778,7 +943,13 @@ def run_candidate(request, lock_fds=()):
              "request": {key: request[key] for key in ("request_id", "sha", "digest")}}
     if network_settings:
         inputs = candidate_inputs(network_settings[1])
-        record_device_baseline(network_settings[1], inputs, state)
+        observer = record_device_baseline(network_settings[1], inputs, state)
+        from lab_firmware import approved_plan
+
+        approved = approved_plan(approval, network_settings[1], inputs["firmware"],
+                                 state["device_observer"]["baseline"])
+        manifest = fingerprint({"interface": network_settings[0], "devices": state["lab_devices"],
+                                "firmware": approved})
     else:
         record_state(state)
     route = candidate_route(budget, state) if network_settings else None
@@ -823,8 +994,20 @@ def run_candidate(request, lock_fds=()):
     )
     wait_health(budget, candidate_id)
     if route:
+        state["accounts"] = "pending"
+        record_state(state)
         with route.proxy(ROOT / "candidate-route.pem", ROOT / "candidate-route.key") as base:
-            provision_candidate(budget, base, inputs, bootstrap)
+            operator = provision_candidate(budget, base, inputs, bootstrap, acceptance=True)
+        state["accounts"] = "verified"
+        state["lab_access"] = "pending"
+        record_state(state)
+        route.admit_devices(*network_settings)
+        run_lab_firmware(budget, route, operator, observer, state, approval, inputs,
+                         operator_approved_hardware=True)
+        route.cleanup()
+        state["acceptance"] = acceptance_evidence(state, observer, suite, manifest)
+        state["lab_access"] = "verified"
+        record_state(state)
     probe_names = [f"bench-{run_id}-memory-{count}" for count in (100, 200)]
     if any(named_container(budget, name) for name in probe_names):
         raise BenchError("memory probe container name is already occupied")
@@ -832,6 +1015,8 @@ def run_candidate(request, lock_fds=()):
     for count, name in zip((100, 200), probe_names):
         rows[f"memory_{count}"] = run_memory_probe(budget, state, request["digest"], name, count)
     budget.remaining()
+    if route and suite_revision() != suite:
+        raise BenchError("installed trusted suite changed during the run")
     store_pending_result(state, rows)
 
 
