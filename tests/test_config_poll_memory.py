@@ -362,12 +362,19 @@ def fake_setup(fake_probe_docker, monkeypatch, tmp_path):
     readelf.write_text("#!/bin/sh\nprintf '  LOAD 0x000000\\n'\n")
     readelf.chmod(0o700)
     monkeypatch.setattr(hook, "READELF", str(readelf))
+    journal = tmp_path / "previous.json"
+    monkeypatch.setattr(hook, "SETUP_JOURNAL", journal)
     calls = []
     clients = []
 
     def docker(deadline, command, *args):
         calls.append((command, args))
         if command == "create":
+            journal.write_text(json.dumps({
+                "setup_container": args[args.index("--name") + 1],
+                "run_id": args[args.index("--label") + 1].split("=")[1],
+                "candidate_image_id": "sha256:" + "b" * 64,
+            }))
             mount = args[args.index("--mount") + 1]
             if hook.FIXTURE_SOCKET in mount:
                 client = socket.socket(socket.AF_UNIX)
@@ -375,10 +382,12 @@ def fake_setup(fake_probe_docker, monkeypatch, tmp_path):
                 client.connect(mount.split("src=", 1)[1].split(",", 1)[0])
             return cid
         if command == "start":
+            assert json.loads(journal.read_text())["setup_container_id"] == cid
             return "interval-start\ninterval-end"
         if command == "inspect":
             return "123"
         if command == "rm":
+            assert json.loads(journal.read_text())["setup_container_id"] == cid
             shutil.rmtree(cgroup)
             return cid
         assert command == "container"
@@ -439,6 +448,37 @@ def test_preflight_reports_confirmed_failure_before_create(fake_setup, monkeypat
         hook._preflight("image", time.monotonic() + 20, "b" * 32)
 
     assert calls == []
+
+
+def test_setup_id_write_failure_leaves_container_for_recovery(fake_setup, monkeypatch):
+    hook, _, _, calls, _ = fake_setup
+
+    def fail_replace(*args):
+        raise OSError("journal replace failed")
+
+    monkeypatch.setattr(hook.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="journal replace failed"):
+        hook._preflight("image", time.monotonic() + 20, "b" * 32)
+
+    assert [command for command, _ in calls] == ["container", "create"]
+    assert "setup_container_id" not in json.loads(hook.SETUP_JOURNAL.read_text())
+
+
+def test_setup_retains_id_when_lookup_fails_after_removal(fake_setup, monkeypatch):
+    hook, _, cgroup, calls, _ = fake_setup
+    lookup = hook._lookup
+
+    def fail_after_removal(deadline, name):
+        if not cgroup.exists():
+            raise TimeoutError("setup lookup timed out")
+        return lookup(deadline, name)
+
+    monkeypatch.setattr(hook, "_lookup", fail_after_removal)
+    with pytest.raises(hook.SetupCleanupError, match="Docker setup cleanup failed"):
+        hook._fixture_setup("image", time.monotonic() + 20, "b" * 32)
+
+    assert calls[-1] == ("rm", ("-f", "a" * 64))
+    assert json.loads(hook.SETUP_JOURNAL.read_text())["setup_container_id"] == "a" * 64
 
 
 def test_preflight_resets_host_counters_with_trusted_helper(fake_setup, monkeypatch):

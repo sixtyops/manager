@@ -76,6 +76,14 @@ if tool == "setup-hook":
         }
         db.write_text(json.dumps(service))
         os.kill(os.getpid(), signal.SIGKILL)
+    cid = "a" * 64
+    temp = saved.with_suffix(".tmp")
+    temp.write_text(json.dumps({**state, "setup_container_id": cid}))
+    temp.replace(saved)
+    if mode == service.get("lose_setup_lookup"):
+        service["fail_setup_lookup"] = "/" + name
+        db.write_text(json.dumps(service))
+        sys.exit(45)
     if mode == "preflight" and service.get("incompatible_host"):
         print("untrusted error details", file=sys.stderr)
         sys.exit(43)
@@ -124,6 +132,8 @@ elif key == "container/ls":
             print(cid)
     else:
         name = args[-1].removeprefix("name=^").removesuffix("$")
+        if name == service.get("fail_setup_lookup"):
+            sys.exit(1)
         print("\n".join(cid for cid, data in containers.items() if data["Name"] == name))
         deferred = service.get("deferred_probe")
         if deferred and deferred["Name"] == name:
@@ -329,6 +339,68 @@ def test_setup_recovery_clears_record_when_create_did_not_start(host):
     assert not any(args[0] == "stop" for args in commands(host))
 
 
+def test_setup_journal_write_failure_blocks_hook_and_service_stop(host, monkeypatch):
+    def fail_record(state):
+        raise OSError("setup journal write failed")
+
+    monkeypatch.setattr(controller, "record_state", fail_record)
+    with pytest.raises(OSError, match="setup journal write failed"):
+        controller.run_candidate(REQUEST)
+
+    assert not host.state.exists()
+    assert not commands(host, "setup-hook")
+    assert not any(args[0] == "stop" for args in commands(host))
+
+
+@pytest.mark.parametrize("mode", ["preflight", "fixture-setup"])
+def test_next_request_recovers_when_setup_lookup_fails_after_removal(host, mode, monkeypatch):
+    name = controller.SETUP_NAMES[mode]
+    cid = "a" * 64
+    setup_docker(host, lose_setup_lookup=mode)
+    with pytest.raises(controller.BenchError, match="setup cleanup failure"):
+        controller.run_candidate(REQUEST)
+    saved = host.state.read_text()
+    assert json.loads(saved)["setup_container_id"] == cid
+    assert json.loads(host.db.read_text())["containers"] == {ORIGINAL: BASELINE}
+    with pytest.raises(controller.BenchError, match="Docker container ls failed"):
+        controller.restore()
+    assert host.state.read_text() == saved
+    assert not any(args[0] == "stop" for args in commands(host))
+
+    setup_docker(host, lose_setup_lookup=None, fail_setup_lookup=None)
+    host.request.write_text(json.dumps(REQUEST))
+    monkeypatch.setattr(sys, "argv", ["controller", str(host.request)])
+    before = len(commands(host))
+    assert controller.main() == 0
+    assert [args[-1] for args in commands(host)[before:] if args[:2] == ["container", "ls"]][:3] == [
+        f"name=^/{name}$", f"name=^/{name}$", f"id={cid}",
+    ]
+    controller.restore()
+    assert (host.results / f"{REQUEST['request_id']}.result.json").is_file()
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_setup_recovery_preserves_record_when_identity_differs(host, renamed):
+    name = controller.SETUP_NAMES["preflight"]
+    run_id = "b" * 32
+    known_id = "a" * 64
+    state = {"setup_container": name, "setup_container_id": known_id,
+             "run_id": run_id, "candidate_image_id": CANDIDATE_IMAGE}
+    controller.record_state(state)
+    cid = known_id if renamed else STALE
+    setup_docker(host, containers={
+        ORIGINAL: BASELINE,
+        cid: {"Id": cid, "Name": "/renamed" if renamed else f"/{name}",
+              "Image": CANDIDATE_IMAGE, "Config": {"Labels": {controller.RUN_LABEL: run_id}}},
+    })
+
+    with pytest.raises(controller.BenchError, match="identity changed|different container"):
+        controller.restore()
+
+    assert json.loads(host.state.read_text()) == state
+    assert not any(args[0] in ("rm", "stop") for args in commands(host))
+
+
 @pytest.mark.parametrize("mode", ["preflight", "fixture-setup"])
 def test_next_request_recovers_interrupted_probe_setup(host, mode, monkeypatch):
     setup_id = "a" * 64
@@ -503,7 +575,7 @@ def test_claim_preserves_concurrent_submission(host, monkeypatch):
         return read(claimed)
 
     monkeypatch.setattr(controller, "read_request", submit_again)
-    monkeypatch.setattr(controller, "run_candidate", handled.append)
+    monkeypatch.setattr(controller, "run_candidate", lambda request, lock_fds: handled.append(request))
     controller.process_request(host.request)
     assert handled == [REQUEST]
     assert host.request.read_text() == "next submission"

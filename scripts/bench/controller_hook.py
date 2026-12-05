@@ -30,6 +30,7 @@ PROC_ROOT = Path("/proc")
 HELPER = Path("/usr/bin/busybox")
 READELF = "/usr/bin/readelf"
 FIXTURE_ROOT = Path("/var/lib/sixtyops-bench")
+SETUP_JOURNAL = FIXTURE_ROOT / "previous.json"
 FIXTURE_SOCKET = "/bench-fixture.sock"
 SETUP_SECONDS = 5
 FREEZE_SECONDS = 2
@@ -179,6 +180,26 @@ def _lookup(deadline, name):
     return _docker(deadline, "container", "ls", "-aq", "--no-trunc", "--filter", f"name=^/{name}$")
 
 
+def _save_setup_id(name, run_id, container_id):
+    state = json.loads(SETUP_JOURNAL.read_text(encoding="utf-8"))
+    if (state.get("setup_container") != name or state.get("run_id") != run_id
+            or "setup_container_id" in state):
+        raise ValueError("setup journal does not match the current create")
+    state["setup_container_id"] = container_id
+    temp = SETUP_JOURNAL.with_suffix(".tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(state, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, SETUP_JOURNAL)
+    fd = os.open(SETUP_JOURNAL.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def _isolated_setup(image, name, mount, entrypoint, args, deadline, run_id):
     work_end = deadline - 10
@@ -197,6 +218,7 @@ def _isolated_setup(image, name, mount, entrypoint, args, deadline, run_id):
         raise NoCreateError("Docker create could not start") from error
     if not re.fullmatch(r"[0-9a-f]{64}", container_id):
         raise ValueError("Docker did not return a setup container ID")
+    _save_setup_id(name, run_id, container_id)
     cgroup = None
     try:
         setup_end = min(work_end, time.monotonic() + SETUP_SECONDS)
