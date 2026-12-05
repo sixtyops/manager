@@ -2946,9 +2946,10 @@
             .drawer-days { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
             .status-bar-actions .btn, .status-bar-inline-actions .btn { font-size: 1rem; }
             /* Updates drawer: firmware chips, the remove mark and the Check Now
-               link. Touch has no hover, so the remove mark stays visible. Its
-               negative margins keep the chip at 44 pt. */
-            .drawer-fw-chip { min-height: 44px; font-size: 1rem; }
+               link. A chip wraps inside the column, so a 320 px screen does not
+               scroll sideways. Touch has no hover, so the remove mark stays
+               visible. Its negative margins keep the chip at 44 pt. */
+            .drawer-fw-chip { min-height: 44px; max-width: 100%; flex-wrap: wrap; white-space: normal; font-size: 1rem; }
             .drawer-fw-del {
                 display: inline-flex; align-items: center; justify-content: center;
                 min-width: 44px; min-height: 44px; margin: -3px -8px -3px 0; opacity: 0.6;
