@@ -353,3 +353,27 @@ bytes before forwarding them. The candidate uses a fresh admin password
 and a fresh operator password on each run. Provisioning keeps device egress
 blocked and requires empty device inventory. Candidate cleanup removes the
 accounts and uploaded files with the disposable volumes.
+
+### Independent device observer
+
+Install the observer beside the current controller.
+
+```bash
+install -o root -g root -m 0644 device_observer.py /usr/local/sbin/
+```
+
+Prepare `device-observer.json` in the controller state directory. Set owner
+`root` and mode `0600`. Use the exact keys `ap` and `cpe`. For each device,
+set these fields.
+
+| Field | Value |
+| --- | --- |
+| `address`, `port` | The approved IPv4 address and HTTPS port from the corresponding route entry. |
+| `model`, `serial` | The exact values from the approved device's system status. |
+| `certificate_sha256` | Lowercase hex SHA-256 of the exact device leaf certificate in DER format. Obtain it through an approved independent channel. Require a distinct certificate and private key for each device. |
+| `username`, `password` | An account that can read system status and boot bank. Use credentials separate from the candidate's lab credentials. |
+
+Keep the observer manifest in controller state, outside candidate mounts
+and provisioning inputs. Replace a certificate pin only after you verify
+the replacement independently. Keep the route disabled until all six slices
+are installed and the operator approves hardware execution.

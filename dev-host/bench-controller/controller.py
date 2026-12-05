@@ -26,6 +26,7 @@ STORAGE_VERIFIER = HOOK.with_name("storage_verifier.py")
 PREFLIGHT_HELPER = Path("/usr/bin/busybox")
 ROUTE_CLIENT = Path("/usr/local/sbin/trusted_client.py")
 ROUTE_CA = ROUTE_CLIENT.with_name("candidate-ca.pem")
+OBSERVER = ROUTE_CLIENT.with_name("device_observer.py")
 RUNNER = "gh-runner-bench"
 ROOT_UID = 0
 CONTAINER = "sixtyops-dev"
@@ -520,22 +521,47 @@ def route_config():
     return settings(json.loads(config.read_text(encoding="utf-8")))
 
 
-def provision_candidate(budget, base, devices, bootstrap):
+def candidate_inputs(devices):
     config = ROOT / "candidate-inputs.json"
     info = trusted_path(config, stat.S_ISREG, 0o077)
     if not 0 < info.st_size <= 8192:
         raise BenchError("invalid candidate input manifest size")
     try:
-        inputs = json.loads(config.read_text(encoding="utf-8"))
+        inputs = json.loads(config.read_text(encoding="utf-8"), object_pairs_hook=reject_duplicate_keys)
         if (inputs["endpoints"] != [list(endpoint) for endpoint in devices]
                 or any(not isinstance(inputs[key], str) or not inputs[key]
                        for key in ("username", "password"))
                 or not isinstance(inputs["firmware"], dict)
                 or not inputs["firmware"]):
             raise ValueError()
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, RecursionError):
         raise BenchError("invalid candidate input manifest or approved endpoints") from None
+    return inputs
 
+
+def record_device_baseline(devices, inputs, state):
+    for parent in reversed(OBSERVER.parents):
+        trusted_path(parent, stat.S_ISDIR, 0o022)
+    trusted_path(OBSERVER, stat.S_ISREG, 0o022)
+    from device_observer import DeviceObserver, ObservationError, approved_devices
+
+    path = ROOT / "device-observer.json"
+    info = trusted_path(path, stat.S_ISREG, 0o077)
+    if not 0 < info.st_size <= 8192 or info.st_nlink != 1:
+        raise BenchError("invalid device observer manifest file")
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=reject_duplicate_keys)
+        approved = approved_devices(manifest, devices, (inputs["username"], inputs["password"]))
+    except (ValueError, RecursionError, ObservationError):
+        raise BenchError("invalid device observer manifest") from None
+    observer = DeviceObserver(approved, state, record_state)
+    try:
+        observer.baseline()
+    except ObservationError as exc:
+        raise BenchError(str(exc)) from None
+
+
+def provision_candidate(budget, base, inputs, bootstrap):
     firmware = ROOT / "candidate-firmware"
     trusted_path(firmware, stat.S_ISDIR, 0o077)
     account = pwd.getpwnam("nobody")
@@ -691,7 +717,11 @@ def run_candidate(request, lock_fds=()):
              "candidate_image_id": candidate_image, "run_id": run_id, "volumes": volumes,
              "stop_pending": not network_settings,
              "request": {key: request[key] for key in ("request_id", "sha", "digest")}}
-    record_state(state)
+    if network_settings:
+        inputs = candidate_inputs(network_settings[1])
+        record_device_baseline(network_settings[1], inputs, state)
+    else:
+        record_state(state)
     route = candidate_route(budget, state) if network_settings else None
     if route:
         route.prepare(*network_settings, allow_devices=False)
@@ -735,7 +765,7 @@ def run_candidate(request, lock_fds=()):
     wait_health(budget, candidate_id)
     if route:
         with route.proxy(ROOT / "candidate-route.pem", ROOT / "candidate-route.key") as base:
-            provision_candidate(budget, base, network_settings[1], bootstrap)
+            provision_candidate(budget, base, inputs, bootstrap)
     probe_names = [f"bench-{run_id}-memory-{count}" for count in (100, 200)]
     if any(named_container(budget, name) for name in probe_names):
         raise BenchError("memory probe container name is already occupied")
