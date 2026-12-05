@@ -72,6 +72,14 @@ def require_id(value):
     return value
 
 
+def ipv6_policy(bridge):
+    lines = [f"table bridge {bridge} {{"]
+    for hook in ("input", "forward"):
+        lines += [f"chain {hook} {{", f"type filter hook {hook} priority 0; policy accept;",
+                  f'meta ibrname "{bridge}" ether type ip6 drop;', "}"]
+    return "\n".join([*lines, "}", ""])
+
+
 def normalize_rules(value):
     return re.findall(r'"[^"]*"|[{}]|[^\s;{}"]+', value)
 
@@ -115,9 +123,12 @@ class CandidateRoute:
 
     def prepare(self, interface, devices):
         name = "sb" + self.state["run_id"][:13]
-        self.state["candidate_route"] = {"name": name, "network_pending": False}
+        self.state["candidate_route"] = {
+            "name": name, "network_pending": False, "ipv6_table": name,
+        }
         self.save(self.state)
-        if self.networks() or f"table inet {name}" in self.nft("list", "tables").splitlines():
+        tables = self.nft("list", "tables").splitlines()
+        if self.networks() or any(f"table {family} {name}" in tables for family in ("inet", "bridge")):
             raise RouteError("candidate network name is occupied")
         self.write(network_pending=True)
         network_id = require_id(self.budget.docker(
@@ -136,7 +147,7 @@ class CandidateRoute:
             raise RouteError("candidate network overlaps the approved route")
         rules = policy(name, address, interface, devices)
         self.write(address=address, rules=rules)
-        self.nft("-f", "-", input=rules)
+        self.nft("-f", "-", input=rules + ipv6_policy(name))
         self.check_rules()
         self.write(rules_checked=True)
 
@@ -144,6 +155,12 @@ class CandidateRoute:
         actual = self.nft("list", "table", "inet", self.route["name"])
         if normalize_rules(actual) != normalize_rules(self.route["rules"]):
             raise RouteError("candidate firewall readback differs")
+        name = self.route["name"]
+        if self.route.get("ipv6_table") != name:
+            raise RouteError("candidate IPv6 firewall identity differs")
+        actual = self.nft("list", "table", "bridge", name)
+        if normalize_rules(actual) != normalize_rules(ipv6_policy(name)):
+            raise RouteError("candidate IPv6 firewall readback differs")
 
     def identity(self, container_id, name):
         data = self.inspect(self.budget, container_id)
@@ -220,13 +237,19 @@ class CandidateRoute:
                 raise RouteError("candidate network removal is unconfirmed")
 
         if "rules" in route:
-            name = route["name"]
-            if f"table inet {name}" in self.nft("list", "tables").splitlines():
+            expected = [f"table inet {route['name']}"]
+            if "ipv6_table" in route:
+                expected.append(f"table bridge {route['ipv6_table']}")
+            tables = self.nft("list", "tables").splitlines()
+            present = [table for table in expected if table in tables]
+            if present:
                 self.write(rules_checked=True)
-                self.nft("delete", "table", "inet", name)
+                for table in present:
+                    self.nft("delete", *table.split())
             if not route.get("rules_checked"):
                 raise RouteError("candidate firewall installation is unconfirmed")
-            if f"table inet {name}" in self.nft("list", "tables").splitlines():
+            tables = self.nft("list", "tables").splitlines()
+            if any(table in tables for table in expected):
                 raise RouteError("candidate firewall removal is unconfirmed")
 
     @contextmanager

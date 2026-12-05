@@ -24,6 +24,7 @@ class Host:
     def __init__(self):
         self.calls = []
         self.rules = ""
+        self.ipv6_rules = ""
         self.network = None
         self.container = None
         self.alter_readback = False
@@ -32,11 +33,20 @@ class Host:
         command = args[2:]
         self.calls.append(tuple(command))
         if command == ["list", "tables"]:
-            return f"table inet {NAME}" if self.rules else ""
+            return "\n".join(table for table, rules in (
+                (f"table inet {NAME}", self.rules),
+                (f"table bridge {NAME}", self.ipv6_rules),
+            ) if rules)
         if command == ["-f", "-"]:
-            self.rules = kwargs["input"]
+            self.rules, bridge = kwargs["input"].split("table bridge ")
+            self.ipv6_rules = "table bridge " + bridge
+        if command == ["list", "table", "bridge", NAME]:
+            return self.ipv6_rules
         if command[:2] == ["list", "table"]:
             return self.rules.replace("drop", "accept", 1) if self.alter_readback else self.rules
+        if command == ["delete", "table", "bridge", NAME]:
+            self.ipv6_rules = ""
+            return
         if command[:2] == ["delete", "table"]:
             self.rules = ""
 
@@ -95,7 +105,10 @@ def test_firewall_readback_precedes_start(route):
     candidate.prepare("lab0", DEVICES)
     candidate.start(["create"], NAME)
     assert host.calls.index(("-f", "-")) < host.calls.index(("create",))
-    assert host.calls[-2:] == [("list", "table", "inet", NAME), ("start", CID)]
+    assert host.calls[-3:] == [
+        ("list", "table", "inet", NAME), ("list", "table", "bridge", NAME), ("start", CID),
+    ]
+    assert journal[-1]["candidate_route"]["ipv6_table"] == NAME
     assert journal[-2]["candidate_route"]["candidate_pending"]
     assert journal[-1]["candidate_route"]["candidate_id"] == CID
 
@@ -109,7 +122,31 @@ def test_rule_mismatch_blocks_start(route):
     assert ("start", CID) not in host.calls
 
 
-def test_forward_rules_deny_unapproved_egress_for_both_families(route):
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "mismatched"])
+def test_ipv6_rule_readback_blocks_start(route, missing):
+    candidate, host, _ = route
+    candidate.prepare("lab0", DEVICES)
+    rule = f'meta ibrname "{NAME}" ether type ip6 drop;'
+    host.ipv6_rules = host.ipv6_rules.replace(
+        rule, "" if missing else rule.replace("drop", "accept"), 1,
+    )
+    with pytest.raises(module.RouteError, match="IPv6 firewall readback differs"):
+        candidate.start(["create"], NAME)
+    assert ("start", CID) not in host.calls
+
+
+def test_ipv6_egress_drops_at_bridge_input_and_forward(route):
+    candidate, host, _ = route
+    candidate.prepare("lab0", DEVICES)
+    for hook in ("input", "forward"):
+        chain = host.ipv6_rules.split(f"chain {hook} {{\n")[1].split("}")[0]
+        assert chain.splitlines() == [
+            f"type filter hook {hook} priority 0; policy accept;",
+            f'meta ibrname "{NAME}" ether type ip6 drop;',
+        ]
+
+
+def test_forward_rules_deny_unapproved_ipv4_egress(route):
     candidate, host, _ = route
     candidate.prepare("lab0", DEVICES)
     forward = host.rules.split("chain forward {")[1]
@@ -149,7 +186,9 @@ def test_interrupted_network_create_keeps_journal(route, monkeypatch):
         candidate.prepare("lab0", DEVICES)
     with pytest.raises(module.RouteError, match="network creation is unconfirmed"):
         candidate.cleanup()
-    assert journal[-1]["candidate_route"] == {"name": NAME, "network_pending": True}
+    assert journal[-1]["candidate_route"] == {
+        "name": NAME, "network_pending": True, "ipv6_table": NAME,
+    }
 
 
 def test_interrupted_candidate_removal_keeps_firewall(route, monkeypatch):
@@ -167,11 +206,14 @@ def test_interrupted_candidate_removal_keeps_firewall(route, monkeypatch):
     with pytest.raises(TimeoutError):
         candidate.cleanup()
     assert host.rules
+    assert host.ipv6_rules
     assert journal[-1]["candidate_route"]["candidate_id"] == CID
+    assert journal[-1]["candidate_route"]["ipv6_table"] == NAME
     monkeypatch.setattr(host, "docker", docker)
     candidate.cleanup()
     assert journal[-1]["candidate_route"]["candidate_removed"]
     assert not host.rules
+    assert not host.ipv6_rules
 
 
 def test_interrupted_candidate_create_keeps_firewall(route, monkeypatch):
