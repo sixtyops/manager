@@ -535,16 +535,22 @@ def _run_probe(digest, run_id, name, count, deadline):
     ]
     try:
         _remaining(deadline)
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     except (OSError, TimeoutError) as error:
         raise NoCreateError("Docker create could not start") from error
     with process:
         try:
-            output, _ = process.communicate(timeout=_remaining(deadline))
+            output, error_output = process.communicate(timeout=_remaining(deadline))
         finally:
             if process.poll() is None:
                 process.kill()
         if process.returncode != 0:
+            if (not output.strip() and any(
+                    line.startswith("Error response from daemon:")
+                    and "Conflict" not in line
+                    and "is already in use" not in line
+                    for line in error_output.splitlines())):
+                sys.exit(48)
             raise RuntimeError("Docker create failed")
     container_id = output.strip()
     if not re.fullmatch(r"[0-9a-f]{64}", container_id):

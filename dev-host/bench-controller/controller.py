@@ -36,6 +36,7 @@ PROBE_LIMIT = 600
 PROBE_CLEANUP_LIMIT = 30
 HOOK_KILL_GRACE = 5
 HOOK_NO_CREATE = 42  # The trusted hook returns this only before Docker create starts.
+HOOK_CREATE_REJECTED = 48  # Docker rejected create and returned no container ID.
 RECOVERY_PROBE_LIMIT = 45
 RECOVERY_VOLUME_LIMIT = 30
 REQUEST_LIMIT = 1024
@@ -364,6 +365,11 @@ def remove_memory_probes(budget, state):
         container_id = named_container(budget, name)
         if container_id is None:
             if known_id is None:
+                if name in state.get("memory_probe_rejections", []):
+                    state["memory_probe_rejections"].remove(name)
+                    del pending[name]
+                    record_state(state)
+                    continue
                 # Docker can finish a pending create after an empty lookup.
                 continue
             ids = budget.docker("container", "ls", "-aq", "--no-trunc",
@@ -685,6 +691,14 @@ def run_memory_probe(run_budget, state, digest, name, count):
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode == HOOK_NO_CREATE:
             del pending[name]
             record_state(state)
+        elif isinstance(exc, subprocess.CalledProcessError) and exc.returncode == HOOK_CREATE_REJECTED:
+            state.setdefault("memory_probe_rejections", []).append(name)
+            record_state(state)
+            try:
+                remove_memory_probes(budget, state)
+            except Exception as cleanup_error:
+                detail = str(cleanup_error) if isinstance(cleanup_error, BenchError) else type(cleanup_error).__name__
+                hook_error.add_note(f"probe cleanup: {detail}")
         else:
             try:
                 remove_memory_probes(budget, state)
