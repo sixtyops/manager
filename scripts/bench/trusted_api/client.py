@@ -62,7 +62,7 @@ def run(base: str, *, manifest: Path = MANIFEST, scratch: Path | None = None) ->
         raise ClientError("scratch directory is not private")
     passed = []
     health = _get(base, "/healthz")
-    if health not in ({"status": "ok"}, {"ok": True}, None):
+    if health != {"status": "ok"}:
         raise ClientError("health case failed")
     passed.append("health")
     topology = _get(base, "/api/topology")

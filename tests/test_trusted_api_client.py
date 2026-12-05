@@ -37,6 +37,13 @@ def test_manifest_requires_every_fixed_case(tmp_path, monkeypatch):
         client.run("https://localhost", manifest=manifest, scratch=tmp_path / "scratch")
 
 
+@pytest.mark.parametrize("health", [None, {}, {"status": None}])
+def test_health_requires_explicit_status(monkeypatch, tmp_path, health):
+    monkeypatch.setattr(client, "_get", lambda *_: health)
+    with pytest.raises(client.ClientError, match="health case failed"):
+        client.run("https://localhost", scratch=tmp_path / "scratch")
+
+
 def test_skip_is_not_an_accepted_result(monkeypatch, tmp_path):
     answers = iter([{"status": "ok"}, {"skipped": True}])
     monkeypatch.setattr(client, "_get", lambda *_: next(answers))
