@@ -7115,7 +7115,9 @@ async def run_update_job(job: UpdateJob, concurrency: int):
                 }))
                 logger.exception("Unexpected device task failure for %s in job %s", ip, job.job_id)
                 try:
-                    _stop_firmware_window(job, ip, gate, err_text)
+                    stop = _stop_firmware_window(job, ip, gate, err_text)
+                    if stop is None:
+                        raise RuntimeError("firmware window stop record was not created")
                 except Exception:
                     if not device_started and job.is_scheduled and job.window_key:
                         _closed_scheduled_firmware_windows.add(tuple(job.window_key))

@@ -260,8 +260,9 @@ async def test_cutoff_persistence_failure_stops_window(weather_runner, operation
 
 
 @pytest.mark.asyncio
-async def test_double_persistence_failure_blocks_same_window_admission(
-    weather_runner, monkeypatch, caplog,
+@pytest.mark.parametrize("stop_result", ["raises", None])
+async def test_missing_stop_record_blocks_same_window_admission(
+    weather_runner, monkeypatch, caplog, stop_result,
 ):
     scheduler, update, clock = weather_runner
     before = admit_targets()
@@ -271,7 +272,11 @@ async def test_double_persistence_failure_blocks_same_window_admission(
             "CREATE TRIGGER reject_cutoff BEFORE UPDATE OF cutoff_utc ON firmware_window_timing "
             "BEGIN SELECT RAISE(ABORT, 'cutoff storage unavailable'); END"
         )
-    stop_write = Mock(side_effect=RuntimeError("stop storage unavailable"))
+    stop_write = (
+        Mock(side_effect=RuntimeError("stop storage unavailable"))
+        if stop_result == "raises"
+        else Mock(return_value=None)
+    )
     job = runner_job()
 
     async def finish_device_after_expiry(job, ip, pass_number):
