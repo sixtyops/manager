@@ -15,6 +15,15 @@ WINDOW = (1, "2026-11-03")
 TARGET = "tna-30x-1.12.3-r55002.bin"
 
 
+@pytest.fixture(autouse=True)
+def _reset_window_closure_latch():
+    app_module._closed_scheduled_firmware_windows.clear()
+    app_module._scheduled_firmware_window_permits.clear()
+    yield
+    app_module._closed_scheduled_firmware_windows.clear()
+    app_module._scheduled_firmware_window_permits.clear()
+
+
 def _timed_job(
     ip="192.0.2.1", firmware_path=TARGET, sha256=SHA, cutoff="2026-11-03T03:30:00+00:00"
 ):
@@ -88,7 +97,8 @@ def test_later_same_day_window_defers_every_device_after_cutoff(mock_db, monkeyp
 
     assert job._deferred_admission_ips == {first, second}
     assert all(job.devices[ip].status == "pending" for ip in job.device_order)
-    assert all(job.devices[ip].deferral_reason == "cutoff_reached" for ip in job.device_order)
+    assert job.devices[first].deferral_reason == "cutoff_reached"
+    assert job.devices[second].deferral_reason == "window_closed"
 
 
 @pytest.mark.parametrize("timing", ["missing", "mismatched"])
@@ -208,6 +218,73 @@ async def test_slow_preparation_rechecks_cutoff_before_first_action(mock_db, mon
 
 async def _resolved(value):
     return value
+
+
+def _clear_runner_window_state():
+    app_module._closed_scheduled_firmware_windows.clear()
+    app_module._scheduled_firmware_window_permits.clear()
+
+
+def test_confirmed_intent_allows_once_then_restart_refuses(mock_db):
+    job = _timed_job()
+    before_cutoff = datetime(2026, 11, 3, 3, 0, tzinfo=timezone.utc)
+
+    assert app_module._firmware_deadline_admits(job, "192.0.2.1", before_cutoff)
+    _clear_runner_window_state()
+    assert not app_module._firmware_deadline_admits(job, "192.0.2.1", before_cutoff)
+
+
+@pytest.mark.parametrize("readback", ["write_error", "false"])
+def test_unconfirmed_closure_intent_never_grants_permit(mock_db, monkeypatch, readback):
+    job = _timed_job()
+    monkeypatch.setattr(db, "is_window_closed", lambda _key: False)
+    if readback == "write_error":
+        monkeypatch.setattr(db, "set_window_closed", Mock(side_effect=OSError("write failed")))
+    else:
+        monkeypatch.setattr(db, "set_window_closed", Mock())
+
+    assert not app_module._firmware_deadline_admits(
+        job, "192.0.2.1", datetime(2026, 11, 3, 3, 0, tzinfo=timezone.utc)
+    )
+    assert WINDOW not in app_module._scheduled_firmware_window_permits
+
+
+@pytest.mark.parametrize("restart_change", ["start_and_clock", "target", "mid_window"])
+def test_restart_refuses_same_window_after_schedule_or_target_change(mock_db, restart_change):
+    job = _timed_job()
+    before_cutoff = datetime(2026, 11, 3, 3, 0, tzinfo=timezone.utc)
+    assert app_module._firmware_deadline_admits(job, "192.0.2.1", before_cutoff)
+    _clear_runner_window_state()
+
+    if restart_change == "start_and_clock":
+        job.start_hour = 2
+        now = datetime(2026, 11, 3, 2, 0, tzinfo=timezone.utc)
+    elif restart_change == "target":
+        changed_target = "tna-30x-1.12.4-r55003.bin"
+        db.register_firmware(changed_target, sha256="c" * 64)
+        job.device_firmware_map["192.0.2.1"] = changed_target
+        now = before_cutoff
+    else:
+        now = datetime(2026, 11, 3, 3, 10, tzinfo=timezone.utc)
+
+    assert not app_module._firmware_deadline_admits(job, "192.0.2.1", now)
+
+
+def test_new_window_after_restart_can_admit(mock_db):
+    job = _timed_job()
+    before_cutoff = datetime(2026, 11, 3, 3, 0, tzinfo=timezone.utc)
+    assert app_module._firmware_deadline_admits(job, "192.0.2.1", before_cutoff)
+    _clear_runner_window_state()
+    next_key = (1, "2026-11-04")
+    job.window_key = next_key
+    db.record_firmware_window_admission(
+        app_module._get_firmware_type_for_model("TNA-301"), SHA, next_key,
+        "2026-11-04T03:30:00+00:00",
+    )
+
+    assert app_module._firmware_deadline_admits(
+        job, "192.0.2.1", datetime(2026, 11, 4, 3, 0, tzinfo=timezone.utc)
+    )
 
 
 def test_started_device_keeps_admission_after_cutoff(mock_db, monkeypatch):

@@ -7,6 +7,14 @@ from updater import app
 from updater import database as db
 from updater.scheduler import AutoUpdateScheduler
 
+
+@pytest.fixture(autouse=True)
+def _reset_window_closure_latch():
+    app._closed_scheduled_firmware_windows.clear()
+    yield
+    app._closed_scheduled_firmware_windows.clear()
+
+
 WINDOW = ("firmware", "2026-06-02")
 NEXT_WINDOW = ("firmware", "2026-06-03")
 DEVICES = ("192.0.2.10", "192.0.2.11")
