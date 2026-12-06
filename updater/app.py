@@ -132,6 +132,7 @@ update_jobs: Dict[str, "UpdateJob"] = {}
 _firmware_job_owner_guard = threading.Lock()
 _firmware_job_owner: str | None = None
 _closed_scheduled_firmware_windows: set[tuple[str, str]] = set()
+_scheduled_firmware_window_permits: set[tuple[str, str]] = set()
 _WINDOW_PERSISTENCE_FAILURE = "Scheduled firmware admission is closed for this window after a persistence failure."
 
 
@@ -6168,6 +6169,7 @@ def _close_scheduled_window(window_key) -> None:
     """Latch and persist a reached scheduled window before releasing admission."""
     key = tuple(window_key)
     _closed_scheduled_firmware_windows.add(key)
+    _scheduled_firmware_window_permits.discard(key)
     try:
         db.set_window_closed(window_key)
     except Exception:
@@ -6175,20 +6177,26 @@ def _close_scheduled_window(window_key) -> None:
 
 
 def _scheduled_window_is_closed(window_key) -> bool:
-    """Fail closed on a stored closure or any closure-storage error."""
+    """Require a process permit backed by a confirmed durable intent."""
     key = tuple(window_key)
+    if key in _scheduled_firmware_window_permits:
+        return False
     if key in _closed_scheduled_firmware_windows:
-        _close_scheduled_window(window_key)
         return True
     try:
-        closed = db.is_window_closed(window_key)
+        if db.is_window_closed(window_key):
+            _closed_scheduled_firmware_windows.add(key)
+            return True
+        db.set_window_closed(window_key)
+        if not db.is_window_closed(window_key):
+            _closed_scheduled_firmware_windows.add(key)
+            return True
     except Exception:
         _closed_scheduled_firmware_windows.add(key)
-        logger.exception("Could not read closure for scheduled window %s", window_key)
+        logger.exception("Could not confirm closure intent for scheduled window %s", window_key)
         return True
-    if closed:
-        _closed_scheduled_firmware_windows.add(key)
-    return closed
+    _scheduled_firmware_window_permits.add(key)
+    return False
 
 
 async def _scheduled_job_guard(job: "UpdateJob") -> tuple[bool, str]:

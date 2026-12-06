@@ -21,8 +21,10 @@ HASH_TNS = "b" * 64
 @pytest.fixture(autouse=True)
 def _reset_window_closure_latch():
     app_module._closed_scheduled_firmware_windows.clear()
+    app_module._scheduled_firmware_window_permits.clear()
     yield
     app_module._closed_scheduled_firmware_windows.clear()
+    app_module._scheduled_firmware_window_permits.clear()
 
 
 def _queue_fixture(mock_db, *, firmware_30x=FW_30X, now=None):
@@ -300,8 +302,11 @@ async def test_restart_reuses_cutoff_and_later_window_continues(mock_db):
             "SELECT cutoff_utc FROM firmware_window_timing WHERE family='tna-30x'"
         ).fetchone()["cutoff_utc"]
 
+    app_module._closed_scheduled_firmware_windows.clear()
+    app_module._scheduled_firmware_window_permits.clear()
     restarted = AutoUpdateScheduler(AsyncMock(), AsyncMock(return_value="after-restart"))
     await _admit(restarted, settings, now, restarted.start_update_func)
+    assert restarted._current_job_id == "after-restart"
     with db.get_db() as conn:
         same_window = conn.execute(
             "SELECT ordinal, cutoff_utc FROM firmware_window_timing WHERE family='tna-30x'"
