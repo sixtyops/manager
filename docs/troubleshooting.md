@@ -1,200 +1,32 @@
 # Troubleshooting
 
-Top five failure modes operators hit during the design-partner window, with
-the diagnostic and recovery path for each. If something here doesn't match
-what you're seeing, email **support@sixtyops.net** with the symptom and a
-copy of the logs.
+This index keeps the issue numbers from the source guide, which described failure modes from the design-partner window.
 
-## When in doubt, grab logs first
-
-Most issues are diagnosable from container logs. Run these from the install
-directory (typically `/opt/sixtyops`):
-
-```bash
-docker compose logs sixtyops-mgmt --tail=200
-docker compose logs sixtyops-nginx --tail=200
-docker compose logs sixtyops-certbot --tail=50
-```
-
-For a live tail, append `-f`. Errors are uppercased and include a Python
-traceback when something blew up.
-
----
+Collect logs with the [log procedure](troubleshooting-logs.md). Then open the page for the symptom.
 
 ## 1. Device unreachable
 
-### Symptom
-An AP shows as offline / red on the dashboard, `last_seen` is hours stale, or
-an update job reports `unreachable`.
-
-### Diagnose
-1. Hover the AP's red offline marker in **Signal vs Distance** or **Rain Fade
-   Tolerance**. The popover shows the AP name, model or IP, and the stored
-   `last_error` value.
-2. Read the stored `last_error`. `Invalid credentials` means the Tachyon login
-   response reported an authentication rejection. `Device not reachable` is
-   stored when the login curl request exits with an error. This value does not
-   identify the exact cause. Use the container check in step 3 to see the
-   connection error.
-3. From the Manager container, check whether the device responds:
-   ```bash
-   docker compose exec sixtyops-mgmt curl -k -m 5 https://<device-ip>/
-   ```
-   A timeout or connection refusal suggests a network path problem. Any HTTP
-   response confirms that an HTTPS service answered from the Manager
-   container. This request has no device credentials, so it does not verify
-   the AP identity or its login credentials. The Manager polls from inside
-   its container's network namespace. Host-side reachability does not confirm
-   container-side reachability.
-4. Check `sixtyops-mgmt` logs for `Login curl failed`. This line shows when
-   the login request failed. It usually has no error detail, because the
-   client runs curl in silent mode. The Tachyon client stores
-   `Device not reachable` when this login request fails. It stores
-   `Invalid credentials` when the login response reports an authentication
-   rejection.
-
-### Recover
-- **Credentials rejected**: credential repair requires an authenticated
-  admin or operator. The current UI has no general credential **Edit** flow.
-  This section covers diagnosis only. It does not document credential repair.
-- **Timeout or unreachable**: confirm the AP IP, route, firewall, VPN, and
-  VLAN from the Manager host. Then repeat the check from inside the container.
-- **Verify recovery**: use the AP row's **Refresh** action. Confirm that the
-  offline marker clears and `last_seen` updates.
-
----
+An AP is offline or an update reports `unreachable`. See [device unreachable](troubleshooting-device-unreachable.md).
 
 ## 2. Update job hung
 
-### Symptom
-A job on the **Jobs** page is stuck in `running` with no progress for
-more than ~10 minutes, or a gradual rollout banner shows `paused` with
-no obvious reason.
-
-### Diagnose
-1. **Job status**. An `UpdateJob` lives in one of
-   `pending / running / completed / failed / cancelled`
-   (`updater/app.py:3855`). "Hung" means `running` with no log progress.
-   Open the job's row to see the per-device step log; if the last entry
-   is "Device not reachable" or "Waiting for reboot", a device has dropped
-   offline after its update (which halts the job — halt-on-first-failure).
-2. **Rollout state**. Gradual rollouts move through
-   `active / paused / completed / cancelled`
-   ([docs/gradual-rollout.md](gradual-rollout.md)). The scheduler
-   auto-pauses on device failure, and the reason is stored in the
-   rollout's `pause_reason` field. Look for `pause_reason` in the
-   rollout's API response (`GET /api/rollout/current`) or in the banner
-   tooltip on the dashboard.
-3. **Maintenance window**. A queue that reaches its cutoff at the end of its
-   window will defer until the next window opens — that looks like
-   "stuck" but is correct behavior. Check the rollout's configured
-   window against the current time.
-
-### Recover
-- **Cancel a stuck job**:
-  ```bash
-  curl -X POST -u admin:<pass> https://<manager>/api/job/<job-id>/cancel
-  ```
-  Or use the **Cancel** button on the Jobs page
-  (`updater/app.py:5877`).
-- **Resume / cancel / reset a rollout**: the dashboard rollout banner
-  exposes these as buttons; the underlying endpoints are
-  `/api/rollout/{id}/resume`, `/api/rollout/{id}/cancel`,
-  `/api/rollout/{id}/reset`.
-- **Test new firmware before the fleet rolls**: the firmware is held until its
-  Firmware Hold elapses or a device is confirmed working on it. To clear the hold
-  sooner, manually update one device (the **Update Firmware** button skips the
-  hold); once it reboots healthy and passes smoke tests, that firmware family's scheduled queue
-  proceeds at the next window.
-
----
+A job has no progress or the queue is held. See [update job recovery](troubleshooting-update-job.md).
 
 ## 4. SSL cert renewal failure
 
-### Symptom
-Browsers warn about an expired certificate, or **Settings > HTTPS** shows
-`needs_renewal: true` (cert is within 30 days of expiry —
-`updater/ssl_manager.py:90`).
-
-### Diagnose
-1. Check the certbot container's recent renewal attempts:
-   ```bash
-   docker compose logs sixtyops-certbot --tail=50
-   ```
-   The container runs `certbot renew` every 12 hours
-   (`docker-compose.standalone.yml`).
-2. Probe a dry-run manually:
-   ```bash
-   docker exec sixtyops-certbot certbot renew --non-interactive --dry-run
-   ```
-3. **DNS misconfig**: certbot output contains `DNS problem` or `NXDOMAIN`
-   (`updater/ssl_manager.py:302`). The A record for the configured domain
-   isn't pointing at this host — usually a DNS change that didn't fully
-   propagate, or a typo in the host setting.
-4. **Rate limit**: certbot mentions "too many certificates already issued
-   for ...". Let's Encrypt enforces 50 certs per registered domain per
-   week. Hitting this usually means a renewal loop ran in error.
-
-### Recover
-- **DNS**: fix the A record on your DNS provider, wait for TTL, then
-  force a renewal:
-  ```bash
-  docker exec sixtyops-certbot certbot renew --force-renewal
-  ```
-- **Rate limit**: wait the printed reset window. Do not loop retries —
-  every failed attempt counts against the limit.
-- The active cert lives at
-  `/etc/letsencrypt/live/<domain>/fullchain.pem` inside the certbot
-  container (`updater/ssl_manager.py:79`); nginx reloads automatically
-  on successful renewal.
-
----
+HTTPS reports an expired certificate or `needs_renewal`. See [SSL certificate renewal](troubleshooting-ssl-renewal.md).
 
 ## 5. Update panel shows steps instead of an Update Now button
 
-### Symptom
-In **Settings → Updates**, the update banner says this install uses manual app
-updates. It shows numbered host steps and no **Update Now** button.
-
-### What it means
-This is expected when the manager is not running in the managed install shape.
-One-click app updates require the same ingredients `scripts/install.sh`
-creates: a mounted repo, Docker Compose on the host, and Docker socket access.
-The behavior is based on install shape, not whether the host is Debian or
-Ubuntu.
-
-### What to do
-- If you want one-click app updates, move to the managed install path from
-  [docs/deployment.md](deployment.md): Debian 12 + `install.sh`.
-- If you prefer an image-based or custom install, run the steps shown in the
-  update banner on the host. That path is supported; it just does not
-  self-apply from the UI.
-
----
+Settings shows manual host steps. See [app update paths](troubleshooting-app-update.md).
 
 ## 7. App won't start after self-update (database error)
 
-### Symptom
-The `sixtyops-mgmt` container restarts on a loop after applying an in-app
-update. Logs end in `sqlite3.OperationalError`, `no such column`, or
-`Database integrity check failed`.
-
-### Diagnose & recover
-This is a database-migration issue. The full recovery procedure
-(restart → restore from backup → manual repair) is in
-[docs/migration-recovery.md](migration-recovery.md). Start with Path 1
-(simple container restart) — `init_db()` is idempotent and resolves
-most cases on its own.
-
----
+The Manager container restarts after an update. Follow the
+[migration recovery procedure](migration-recovery.md).
 
 ## Still stuck?
 
-Email **support@sixtyops.net** with:
-- A description of what you were trying to do
-- The relevant section above and which step failed
-- A copy of the log output from the relevant container
-- Manager version (visible in **Settings > About**)
+Email **support@sixtyops.net** with the action you tried, the relevant section and failed step, relevant container logs, and the Manager version from **Settings > About**.
 
-<!-- TODO(#A2): add self-update auth failure entry once that feature ships
-     (per acceptance criteria of issue #124). -->
+<!-- TODO(#A2): confirm whether the self-update auth failure entry is still needed. -->
