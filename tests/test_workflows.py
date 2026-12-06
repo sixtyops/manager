@@ -39,6 +39,11 @@ def test_build_provenance_uses_only_github_hosted_runner_and_required_permission
         assert actual_permissions == expected_permissions
 
 
+def test_release_verifier_precedes_publication():
+    source = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    assert source.index("name: Verify dev-bench evidence") < source.index("name: Create GitHub Release")
+
+
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 BENCH_LABEL = "sixtyops-manager-dev-bench"
 

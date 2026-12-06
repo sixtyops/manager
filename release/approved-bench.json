@@ -1,0 +1,7 @@
+{
+  "suite_fingerprint": "",
+  "lab_manifest_fingerprint": "",
+  "dev_bench_workflow_path": ".github/workflows/dev-bench.yml",
+  "dev_bench_workflow_revision": "",
+  "runner_label": ""
+}

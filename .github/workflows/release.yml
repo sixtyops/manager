@@ -14,6 +14,14 @@ on:
         description: "Type RELEASE to confirm stable release"
         required: true
         type: string
+      bench_run_id:
+        description: Successful dev-bench run ID
+        required: true
+        type: string
+      bench_attempt:
+        description: Successful dev-bench run attempt
+        required: true
+        type: string
 
 concurrency:
   group: release-${{ github.ref }}
@@ -217,6 +225,7 @@ jobs:
               echo "tag=$TAG"
               echo "name=$TAG"
             } >> "$GITHUB_OUTPUT"
+
           else
             TAG="$RELEASE_TAG"
             {
@@ -226,6 +235,16 @@ jobs:
             } >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Verify dev-bench evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BENCH_RUN_ID: ${{ inputs.bench_run_id || '' }}
+          BENCH_ATTEMPT: ${{ inputs.bench_attempt || '' }}
+        run: |
+          set -euo pipefail
+          test -n "$BENCH_RUN_ID" && test -n "$BENCH_ATTEMPT"
+          RELEASE_COMMIT="$(git rev-parse "refs/tags/$RELEASE_TAG^{}")"
+          python3 scripts/verify_release_bench.py --run-id "$BENCH_RUN_ID" --attempt "$BENCH_ATTEMPT" --candidate-sha "$RELEASE_COMMIT"
       - name: Generate dev release notes
         if: steps.meta.outputs.is_prerelease == 'true'
         run: |
