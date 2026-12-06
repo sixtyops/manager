@@ -293,6 +293,11 @@ def build_schema(db: sqlite3.Connection) -> None:
             PRIMARY KEY (family, target_sha256)
         );
 
+        CREATE TABLE IF NOT EXISTS firmware_window_closures (
+            window_key TEXT PRIMARY KEY,
+            closed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
         CREATE TABLE IF NOT EXISTS rollout_devices (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             rollout_id INTEGER NOT NULL,

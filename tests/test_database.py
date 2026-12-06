@@ -13,6 +13,29 @@ from updater.db.schema import build_schema
 from updater.database import _migrate_identity
 
 
+def test_firmware_window_closure_is_durable_and_irreversible(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "manager.db")
+    db.init_db()
+    key = ("firmware", "2026-12-05")
+    assert not db.is_window_closed(key)
+    db.set_window_closed(key)
+    db.set_window_closed(key)
+    with db.get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM firmware_window_closures").fetchone()[0] == 1
+    assert db.is_window_closed(key)
+    db.init_db()
+    assert db.is_window_closed(key)
+    assert not hasattr(db, "clear_window_closed")
+
+
+def test_firmware_window_closure_read_error_raises(monkeypatch):
+    def fail_db():
+        raise sqlite3.OperationalError("read failed")
+    monkeypatch.setattr(db, "get_db", fail_db)
+    with pytest.raises(sqlite3.OperationalError, match="read failed"):
+        db.is_window_closed(("firmware", "2026-12-05"))
+
+
 def test_identity_migration_preserves_legacy_rows_and_is_repeatable():
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row

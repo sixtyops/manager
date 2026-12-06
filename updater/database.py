@@ -954,6 +954,29 @@ def record_firmware_window_admission(
         return dict(row)
 
 
+def set_window_closed(window_key):
+    """Persist an irreversible closure for one firmware window key."""
+    if not isinstance(window_key, (tuple, list)) or len(window_key) != 2:
+        raise ValueError("Firmware window key must contain two values")
+    key_json = json.dumps(list(window_key), separators=(",", ":"))
+    with get_db() as db:
+        db.execute(
+            "INSERT OR IGNORE INTO firmware_window_closures (window_key) VALUES (?)",
+            (key_json,),
+        )
+
+
+def is_window_closed(window_key) -> bool:
+    """Return whether a firmware window key is closed; database errors propagate."""
+    if not isinstance(window_key, (tuple, list)) or len(window_key) != 2:
+        raise ValueError("Firmware window key must contain two values")
+    key_json = json.dumps(list(window_key), separators=(",", ":"))
+    with get_db() as db:
+        return db.execute(
+            "SELECT 1 FROM firmware_window_closures WHERE window_key = ?", (key_json,)
+        ).fetchone() is not None
+
+
 def stop_firmware_window(
     window_key, job_id: str, device_ip: str, gate: str, reason: str,
     expected_serial: str | None = None,
