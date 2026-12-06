@@ -250,12 +250,7 @@ async def test_serial_queue_defers_remaining_devices(mock_db, monkeypatch, cutof
     job.start_hour = 1
     job.end_hour = 5
 
-    attempts = []
-
-    async def update_device(update_job, ip, pass_number=1):
-        allowed, message = app_module._firmware_write_gate(update_job, ip)
-        attempts.append((ip, message))
-        assert not allowed
+    update_device = AsyncMock()
 
     broadcast = AsyncMock()
     scheduler = SimpleNamespace(on_job_completed=Mock())
@@ -270,8 +265,8 @@ async def test_serial_queue_defers_remaining_devices(mock_db, monkeypatch, cutof
 
     await app_module.run_update_job(job, concurrency=1)
 
-    [(attempted_ip, message)] = attempts
-    assert attempted_ip == first
+    update_device.assert_not_awaited()
+    message = job.devices[first].deferral_message
     assert message
     history = db.get_job_history(limit=1)[0]["devices"]
     result = next(
