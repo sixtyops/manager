@@ -83,6 +83,27 @@ def test_only_manual_dev_bench_uses_the_dedicated_runner():
     assert '"request_id": os.environ["REQUEST_ID"]' in source
 
 
+def test_dev_bench_uploads_only_validated_attempt_acceptance():
+    workflow = _workflow(WORKFLOWS / "dev-bench.yml")
+    steps = workflow["jobs"]["bench"]["steps"]
+    uploads = [index for index, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/upload-artifact@")]
+    assert len(uploads) == 1
+    upload_index = uploads[0]
+    upload = steps[upload_index]
+    assert re.fullmatch(r"actions/upload-artifact@[0-9a-f]{40}", upload["uses"])
+    assert upload["with"]["name"] == "bench-acceptance-${{ github.run_id }}-${{ github.run_attempt }}"
+    validation_index = next(index for index, step in enumerate(steps)
+                            if step.get("name") == "Validate bench acceptance evidence")
+    assert validation_index < upload_index
+    validation = steps[validation_index]
+    assert "module.validate(raw)" in validation["run"]
+    assert "EXPECTED_REQUEST_ID" in validation["run"]
+    assert "40 * 60" in validation["run"]
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert all("checkout" not in str(step.get("uses", "")).lower() for step in steps)
+    assert all("run:" not in str(step) or "candidate" not in str(step["run"]).lower() for step in steps)
+
+
 @pytest.mark.parametrize("defect", [
     None, "request_id", "sha", "digest", "writable", "hardlink", "symlink", "fifo",
     "oversized", "directory", "directory_symlink", "owner", "row_type", "count",
