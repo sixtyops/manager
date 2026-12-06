@@ -5968,6 +5968,7 @@ def _firmware_write_gate(job: "UpdateJob", ip: str) -> tuple[bool, str]:
         messages = {
             rollout_gate.FIRMWARE_CUTOFF_REASON: rollout_gate.FIRMWARE_CUTOFF_MESSAGE,
             "timing_unavailable": "Deferred: firmware admission timing is missing or invalid.",
+                "window_closed": "Deferred: maintenance window is closed.",
         }
         reason = messages[reason_code]
         _record_device_deferral(job, ip, reason_code, reason)
@@ -6116,6 +6117,10 @@ def _firmware_deadline_admits(job: "UpdateJob", ip: str, now=None) -> bool:
         _record_firmware_timing_reason(job, ip, "timing_unavailable")
         return False
 
+    if _scheduled_window_is_closed(job.window_key):
+        _record_firmware_timing_reason(job, ip, "window_closed")
+        return False
+
     try:
         device_status = job.devices.get(ip)
         fw_path = job.device_firmware_map.get(ip)
@@ -6145,6 +6150,7 @@ def _firmware_deadline_admits(job: "UpdateJob", ip: str, now=None) -> bool:
             return False
         admitted = now.astimezone(timezone.utc) < cutoff.astimezone(timezone.utc)
         if not admitted:
+            _close_scheduled_window(job.window_key)
             _record_firmware_timing_reason(job, ip, rollout_gate.FIRMWARE_CUTOFF_REASON)
         return admitted
     except Exception:
@@ -6158,11 +6164,38 @@ def _record_firmware_timing_reason(job: "UpdateJob", ip: str, reason: str) -> No
     job._firmware_deadline_reasons = reasons
 
 
+def _close_scheduled_window(window_key) -> None:
+    """Latch and persist a reached scheduled window before releasing admission."""
+    key = tuple(window_key)
+    _closed_scheduled_firmware_windows.add(key)
+    try:
+        db.set_window_closed(window_key)
+    except Exception:
+        logger.exception("Could not persist closure for scheduled window %s", window_key)
+
+
+def _scheduled_window_is_closed(window_key) -> bool:
+    """Fail closed on a stored closure or any closure-storage error."""
+    key = tuple(window_key)
+    if key in _closed_scheduled_firmware_windows:
+        _close_scheduled_window(window_key)
+        return True
+    try:
+        closed = db.is_window_closed(window_key)
+    except Exception:
+        _closed_scheduled_firmware_windows.add(key)
+        logger.exception("Could not read closure for scheduled window %s", window_key)
+        return True
+    if closed:
+        _closed_scheduled_firmware_windows.add(key)
+    return closed
+
+
 async def _scheduled_job_guard(job: "UpdateJob") -> tuple[bool, str]:
     """Fail-safe runtime gate for scheduled jobs."""
     if not job.is_scheduled:
         return (True, "")
-    if job.window_key and tuple(job.window_key) in _closed_scheduled_firmware_windows:
+    if job.window_key and _scheduled_window_is_closed(job.window_key):
         return (False, _WINDOW_PERSISTENCE_FAILURE)
 
     if (
@@ -6304,6 +6337,9 @@ async def _verify_recovered_device(job: "UpdateJob", ip: str) -> None:
 async def _update_single_device(job: "UpdateJob", ip: str, pass_number: int = 1):
     """Update a single device within a job."""
     device_status = job.devices[ip]
+    if job.is_scheduled and job.window_key and _scheduled_window_is_closed(job.window_key):
+        _record_device_deferral(job, ip, "window_closed", "Deferred: maintenance window is closed")
+        return
     if _hold_scheduled_device(job, device_status):
         return
     if device_status.status == "deferred":
@@ -7120,7 +7156,7 @@ async def run_update_job(job: UpdateJob, concurrency: int):
                         raise RuntimeError("firmware window stop record was not created")
                 except Exception:
                     if not device_started and job.is_scheduled and job.window_key:
-                        _closed_scheduled_firmware_windows.add(tuple(job.window_key))
+                        _close_scheduled_window(job.window_key)
                         logger.exception(
                             "Job %s: closed scheduled window %s for this process after admission "
                             "and stop persistence failed. Admission error: %s",

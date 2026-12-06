@@ -15,6 +15,13 @@ WINDOW = (1, "2026-11-03")
 TARGET = "tna-30x-1.12.3-r55002.bin"
 
 
+@pytest.fixture(autouse=True)
+def _reset_window_closure_latch():
+    app_module._closed_scheduled_firmware_windows.clear()
+    yield
+    app_module._closed_scheduled_firmware_windows.clear()
+
+
 def _timed_job(
     ip="192.0.2.1", firmware_path=TARGET, sha256=SHA, cutoff="2026-11-03T03:30:00+00:00"
 ):
@@ -88,7 +95,8 @@ def test_later_same_day_window_defers_every_device_after_cutoff(mock_db, monkeyp
 
     assert job._deferred_admission_ips == {first, second}
     assert all(job.devices[ip].status == "pending" for ip in job.device_order)
-    assert all(job.devices[ip].deferral_reason == "cutoff_reached" for ip in job.device_order)
+    assert job.devices[first].deferral_reason == "cutoff_reached"
+    assert job.devices[second].deferral_reason == "window_closed"
 
 
 @pytest.mark.parametrize("timing", ["missing", "mismatched"])
