@@ -18,6 +18,13 @@ HASH_30X = "a" * 64
 HASH_TNS = "b" * 64
 
 
+@pytest.fixture(autouse=True)
+def _reset_window_closure_latch():
+    app_module._closed_scheduled_firmware_windows.clear()
+    yield
+    app_module._closed_scheduled_firmware_windows.clear()
+
+
 def _queue_fixture(mock_db, *, firmware_30x=FW_30X, now=None):
     now = now or datetime(2026, 6, 23, 3, 10, tzinfo=ZONE)
     db.set_settings({
@@ -163,7 +170,7 @@ async def test_tick_after_all_deferred(mock_db, monkeypatch, reload_scheduler, s
     monkeypatch.setattr("updater.scheduler.datetime", FixedClock)
     monkeypatch.setattr(app_module, "datetime", FixedClock)
 
-    def check_write(job_id, firmware):
+    def check_write(job_id, firmware, expected_reason="cutoff_reached"):
         ip = "10.0.0.1"
         job = app_module.UpdateJob(
             job_id=job_id, device_firmware_map={ip: firmware}, device_order=[ip],
@@ -174,7 +181,7 @@ async def test_tick_after_all_deferred(mock_db, monkeypatch, reload_scheduler, s
         allowed, message = app_module._firmware_write_gate(job, ip)
         if not allowed:
             reason = job.devices[ip].deferral_reason
-            assert reason == "cutoff_reached"
+            assert reason == expected_reason
             db.save_job_history(
                 job_id, now.isoformat(), now.isoformat(), 0, "one", 0, 0, 0, 0,
                 {ip: {"deferral_reason": reason, "deferral_message": message}},
@@ -253,7 +260,11 @@ async def test_tick_after_all_deferred(mock_db, monkeypatch, reload_scheduler, s
     assert status["state"] == "running"
     assert status["block_reason"] is None
     assert status["last_run_result"] is None
-    assert check_write("later", firmware)
+    later_allowed = check_write(
+        "later", firmware,
+        expected_reason="window_closed" if scenario == "different_target" else "cutoff_reached",
+    )
+    assert later_allowed is (scenario != "different_target")
 
 
 @pytest.mark.asyncio
