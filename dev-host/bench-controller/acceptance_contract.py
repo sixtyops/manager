@@ -1,6 +1,7 @@
 """Strict schema checks for published bench acceptance records."""
 
 import json
+import math
 
 SCHEMA_VERSION = 1
 REQUIRED_FIELDS = (
@@ -37,4 +38,34 @@ def validate(raw_bytes):
         raise ValueError("storage verification failed")
     if record["recovery_verified"] is not True:
         raise ValueError("recovery verification failed")
+    api = record["api"]
+    if (not isinstance(api, dict) or set(api) != {"version", "cases", "verdict"}
+            or type(api["version"]) is not int or api["version"] != 1
+            or api["cases"] != ["health", "topology"] or api["verdict"] != "PASS"):
+        raise ValueError("invalid API evidence")
+    devices = record["devices"]
+    if not isinstance(devices, dict) or set(devices) != {"ap", "cpe"}:
+        raise ValueError("invalid device evidence")
+    for phases in devices.values():
+        if not isinstance(phases, dict) or set(phases) != {"baseline", "target", "restored", "final"}:
+            raise ValueError("incomplete device observations")
+        baseline = phases["baseline"]
+        previous = -1
+        for phase in ("baseline", "target", "restored", "final"):
+            row = phases[phase]
+            if (not isinstance(row, dict)
+                    or set(row) != {"model", "serial", "firmware", "active_bank", "started", "observed"}
+                    or any(not isinstance(row[key], str) or not 0 < len(row[key]) <= 128
+                           for key in ("model", "serial", "firmware"))
+                    or any(row[key] != baseline[key] for key in ("model", "serial"))
+                    or type(row["active_bank"]) is not int or row["active_bank"] not in (1, 2)
+                    or any(type(row[key]) not in (int, float) or not math.isfinite(row[key])
+                           for key in ("started", "observed"))
+                    or not previous < row["started"] <= row["observed"]
+                    or any((row[key] != baseline[key]) != (phase == "target")
+                           for key in ("firmware", "active_bank"))):
+                raise ValueError("unconfirmed device observation")
+            previous = row["observed"]
+    if devices["ap"]["baseline"]["serial"] == devices["cpe"]["baseline"]["serial"]:
+        raise ValueError("device identities are not distinct")
     return record
