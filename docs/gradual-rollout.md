@@ -30,4 +30,4 @@ Manager records the expected serial and address before a write. After reboot, it
 
 ## Related behavior
 
-The queue stops after its first failure. After resume, Manager checks the failed device first and verifies recovery before any repeat write. See [the rollout model](rollout-logic.md) for failure handling and [the API reference](api.md#scheduler) for scheduler status.
+The queue stops after its first failure. After the operator resolves it, Manager checks the failed device first in the next eligible window and verifies recovery before it repeats a write. Never reopen the failed window. See [the rollout model](rollout-logic.md) and [scheduler status](api.md#get-apischedulerstatus).
