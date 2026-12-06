@@ -324,6 +324,25 @@ button:focus-visible {
   box-shadow: 0 1px 3px rgba(0,0,0,0.15);
 }
 
+/* ─── Install panels ─── */
+/* Wrap long commands so the full line shows on a phone. Copy keeps the source
+   line breaks because the wraps are soft. */
+.install-code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 12px;
+  border-radius: 6px;
+  background: #1e293b;
+  color: #f1f5f9;
+  font: inherit;
+  cursor: pointer;
+}
+.copy-btn:hover { background: #334155; }
+.copy-btn:focus-visible { outline-color: #5eead4; }
+
 /* ─── Mock card within app frame ─── */
 .mock-card {
   background: white;

@@ -145,7 +145,7 @@ def test_firmware_hold_help_shows_date_rules_in_real_template():
     ("red", r"border-radius:\s*0"),
     ("offline", r"border-radius:\s*0"),
 ])
-def test_aggregate_health_dots_have_distinct_shapes(state, shape_rule):
+def test_aggregate_health_dots_keep_pre_995_shapes(state, shape_rule):
     html = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
     rule = re.search(
         rf"\.row-status-dot\.{state}\s*\{{([^}}]*)\}}", html
@@ -160,7 +160,7 @@ def test_aggregate_health_dots_have_distinct_shapes(state, shape_rule):
     ("red", r"border-radius:\s*0"),
     ("offline", r"border-radius:\s*0"),
 ])
-def test_cpe_table_marks_match_chart_state_shapes(state, shape_rule):
+def test_cpe_table_marks_keep_pre_995_shapes(state, shape_rule):
     html = (ROOT / "updater/templates/monitor.html").read_text(encoding="utf-8")
     rule = re.search(rf"\.device-icon\.cpe\.{state}\s*\{{([^}}]*)\}}", html)
     assert rule, f"missing {state} CPE status-mark class"

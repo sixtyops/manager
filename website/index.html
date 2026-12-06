@@ -42,24 +42,24 @@
        @keydown.escape="if (open) { $event.preventDefault(); open = false; $refs.menuToggle.focus() }">
     <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
       <div class="flex items-center justify-between h-12">
-        <a href="#" class="flex items-center gap-2">
+        <a href="#" class="flex items-center gap-2 min-h-11">
           <div class="w-6 h-6 bg-brand-600 rounded flex items-center justify-center">
             <svg class="w-3.5 h-3.5" viewBox="0 0 28 28" fill="none"><rect x="3" y="8" width="2.5" height="12" rx="1" fill="white" opacity="0.9"/><rect x="7.5" y="6" width="2.5" height="16" rx="1" fill="white"/><rect x="12" y="4" width="2.5" height="20" rx="1" fill="white"/><path d="M17 10 L25 6" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/><path d="M17 14 L26 14" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.8"/><path d="M17 18 L25 22" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/></svg>
           </div>
           <span class="text-base font-bold tracking-tight text-slate-900">Sixty<span class="text-brand-600">Ops</span></span>
         </a>
-        <div class="hidden md:flex items-center gap-8">
-          <a href="#features" class="text-sm text-slate-500 hover:text-slate-900 transition-colors">Features</a>
-          <a href="#download" class="text-sm text-slate-500 hover:text-slate-900 transition-colors">Install</a>
+        <div class="hidden md:flex items-center gap-4 -mr-2">
+          <a href="#features" class="inline-flex items-center min-h-11 px-2 text-sm text-slate-500 hover:text-slate-900 transition-colors">Features</a>
+          <a href="#download" class="inline-flex items-center min-h-11 px-2 text-sm text-slate-500 hover:text-slate-900 transition-colors">Install</a>
         </div>
-        <button x-ref="menuToggle" aria-expanded="false" :aria-expanded="open" aria-controls="mobile-menu-panel" @click="open = !open" class="md:hidden p-1.5 text-slate-400 hover:text-slate-900" aria-label="Menu">
+        <button x-ref="menuToggle" aria-expanded="false" :aria-expanded="open" aria-controls="mobile-menu-panel" @click="open = !open" class="md:hidden p-3 -mr-3 text-slate-400 hover:text-slate-900" aria-label="Menu">
           <svg x-show="!open" class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/></svg>
           <svg x-show="open" x-cloak class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
         </button>
       </div>
-      <div id="mobile-menu-panel" x-show="open" x-cloak x-transition class="md:hidden pb-4 border-t border-slate-100 mt-1 pt-3 space-y-2">
-        <a href="#features" @click="open=false" class="block text-sm text-slate-500 hover:text-slate-900">Features</a>
-        <a href="#download" @click="open=false" class="block text-sm text-slate-500 hover:text-slate-900">Install</a>
+      <div id="mobile-menu-panel" x-show="open" x-cloak x-transition class="md:hidden pb-2 border-t border-slate-100 mt-1 pt-1">
+        <a href="#features" @click="open=false" class="flex items-center min-h-11 text-sm text-slate-500 hover:text-slate-900">Features</a>
+        <a href="#download" @click="open=false" class="flex items-center min-h-11 text-sm text-slate-500 hover:text-slate-900">Install</a>
       </div>
     </div>
   </nav>
@@ -75,9 +75,9 @@
         <p class="mt-6 text-lg text-slate-500 leading-relaxed max-w-2xl">
           Schedule firmware updates for supported Tachyon access points, CPEs, and switches. SixtyOps also tracks device status and configuration changes on your network.
         </p>
-        <div class="mt-8 flex items-center gap-6">
-          <a href="#download" class="text-brand-700 hover:text-brand-800 font-medium text-sm transition-colors">Install Now &darr;</a>
-          <a href="#features" class="text-slate-500 hover:text-slate-700 font-medium text-sm transition-colors">See How It Works &darr;</a>
+        <div class="mt-5 flex items-center gap-6">
+          <a href="#download" class="inline-flex items-center min-h-11 text-brand-700 hover:text-brand-800 font-medium text-sm transition-colors">Install Now &darr;</a>
+          <a href="#features" class="inline-flex items-center min-h-11 text-slate-500 hover:text-slate-700 font-medium text-sm transition-colors">See How It Works &darr;</a>
         </div>
       </div>
 
@@ -638,43 +638,43 @@
         <p class="text-slate-500">Recommended easy path: Debian 12 with the managed installer. Open the URL it prints, set an admin password, add your first AP, and the in-app app updater works out of the box.</p>
       </div>
 
-      <div class="bg-slate-900 rounded-lg p-5 sm:p-6 mb-6 overflow-x-auto">
-        <div class="flex items-center gap-2 mb-3 text-xs font-mono text-slate-400">
-          <span class="inline-block w-2 h-2 rounded-full bg-green-400"></span>
-          Recommended easy path
+      <div class="bg-slate-900 rounded-lg p-5 sm:p-6 mb-6 overflow-x-auto" tabindex="0" role="region" aria-label="Debian installer command">
+        <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 mb-2 text-xs font-mono text-slate-400">
+          <span class="inline-flex items-center gap-2">
+            <span class="inline-block w-2 h-2 rounded-full bg-green-400"></span>
+            Recommended easy path
+          </span>
+          <button type="button" data-copy="#install-cmd" class="copy-btn">Copy command</button>
         </div>
-<pre class="font-mono text-sm leading-relaxed text-slate-100 whitespace-pre"><span class="text-slate-500"># Debian 12 recommended: installs Docker if needed, clones the repo,
+<pre class="install-code font-mono text-sm leading-relaxed text-slate-100"><span class="text-slate-500"># Debian 12 recommended: installs Docker if needed, clones the repo,
 # starts the full stack, and enables one-click app updates in Settings</span>
-curl -sSL https://raw.githubusercontent.com/sixtyops/manager/main/scripts/install.sh \
-  | sudo bash
+<span id="install-cmd">curl -sSL https://raw.githubusercontent.com/sixtyops/manager/main/scripts/install.sh \
+  | sudo bash</span>
 
 <span class="text-slate-500"># Then open https://&lt;your-server&gt; and create your admin password.
 # Need another distro or a manual setup? Use the deployment docs below.</span></pre>
       </div>
 
-      <div class="bg-slate-900 rounded-lg p-5 sm:p-6 mb-6 overflow-x-auto">
-        <div class="mb-3 text-xs font-mono text-slate-400">
-          Container image: <span class="text-slate-100">ghcr.io/sixtyops/manager:v1.4.1-dev10</span>
+      <div class="bg-slate-900 rounded-lg p-5 sm:p-6 mb-6 overflow-x-auto" tabindex="0" role="region" aria-label="Container image command">
+        <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 mb-2 text-xs font-mono text-slate-400">
+          <span>Container image: <span class="text-slate-100">ghcr.io/sixtyops/manager:v1.4.1-dev10</span></span>
+          <button type="button" data-copy="#docker-cmd" class="copy-btn">Copy command</button>
         </div>
-<pre class="font-mono text-sm leading-relaxed text-slate-100 whitespace-pre"><span class="text-slate-500"># Image-based install: you pull new tags and bring your own TLS proxy</span>
-docker run -d --name sixtyops --restart unless-stopped \
+<pre class="install-code font-mono text-sm leading-relaxed text-slate-100"><span class="text-slate-500"># Image-based install: you pull new tags and bring your own TLS proxy</span>
+<span id="docker-cmd">docker run -d --name sixtyops --restart unless-stopped \
   -p 127.0.0.1:8000:8000 \
   -v sixtyops-data:/app/data \
   -v sixtyops-firmware:/app/firmware \
   -v sixtyops-backups:/app/backups \
-  ghcr.io/sixtyops/manager:v1.4.1-dev10</pre>
+  ghcr.io/sixtyops/manager:v1.4.1-dev10</span></pre>
       </div>
+      <p class="sr-only" role="status" aria-live="polite" id="copy-status"></p>
 
-      <p class="text-sm text-slate-500 text-center">
-        Need Ubuntu or another Linux distro, or prefer image-based/manual updates?
-        <a href="https://github.com/sixtyops/manager/blob/main/docs/deployment.md" class="text-brand-700 hover:text-brand-800 font-medium">See deployment options</a>.
-      </p>
+      <p class="text-sm text-slate-500 text-center">Need Ubuntu or another Linux distro, or prefer image-based/manual updates?</p>
+      <p class="text-sm text-center"><a href="https://github.com/sixtyops/manager/blob/main/docs/deployment.md" class="inline-flex items-center min-h-11 px-2 text-brand-700 hover:text-brand-800 font-medium">See deployment options</a></p>
 
-      <p class="text-sm text-slate-500 text-center mt-3">
-        Want help getting set up, or have a network bigger than a couple of sites?
-        <a href="mailto:hello@sixtyops.net?subject=SixtyOps%20Alpha%20Help" class="text-brand-700 hover:text-brand-800 font-medium">Email us</a>
-        &mdash; alpha includes hands-on onboarding support.
-      </p>
+      <p class="text-sm text-slate-500 text-center mt-3">Want help getting set up, or have a network bigger than a couple of sites? Alpha includes hands-on onboarding support.</p>
+      <p class="text-sm text-center"><a href="mailto:hello@sixtyops.net?subject=SixtyOps%20Alpha%20Help" class="inline-flex items-center min-h-11 px-2 text-brand-700 hover:text-brand-800 font-medium">Email us</a></p>
     </div>
   </section>
 
@@ -689,16 +689,16 @@ docker run -d --name sixtyops --restart unless-stopped \
           </div>
           <span class="text-sm font-bold text-slate-900">Sixty<span class="text-brand-600">Ops</span></span>
         </div>
-        <div class="flex items-center gap-6 text-xs text-slate-500">
-          <a href="#features" class="hover:text-slate-700 transition-colors">Features</a>
-          <a href="#download" class="hover:text-slate-700 transition-colors">Install</a>
-          <a href="terms.html" class="hover:text-slate-700 transition-colors">Terms</a>
-          <a href="privacy.html" class="hover:text-slate-700 transition-colors">Privacy</a>
+        <div class="flex flex-wrap items-center justify-center gap-x-2 text-xs text-slate-500">
+          <a href="#features" class="inline-flex items-center min-h-11 px-2 hover:text-slate-700 transition-colors">Features</a>
+          <a href="#download" class="inline-flex items-center min-h-11 px-2 hover:text-slate-700 transition-colors">Install</a>
+          <a href="terms.html" class="inline-flex items-center min-h-11 px-2 hover:text-slate-700 transition-colors">Terms</a>
+          <a href="privacy.html" class="inline-flex items-center min-h-11 px-2 hover:text-slate-700 transition-colors">Privacy</a>
         </div>
         <div class="text-xs text-slate-500">&copy; 2026 Isaac Olson</div>
       </div>
       <div class="mt-6 pt-4 border-t border-slate-200 text-center text-xs text-slate-500">
-        Made for <a href="https://treehouse.mn" class="text-slate-600 hover:text-slate-800 transition-colors">Treehouse Broadband</a> &amp; all WISPs by <a href="https://olson.io" class="text-slate-600 hover:text-slate-800 transition-colors">Isaac Olson</a>
+        Made for <a href="https://treehouse.mn" class="inline-flex items-center min-h-11 text-slate-600 hover:text-slate-800 transition-colors">Treehouse Broadband</a> &amp; all WISPs by <a href="https://olson.io" class="inline-flex items-center min-h-11 text-slate-600 hover:text-slate-800 transition-colors">Isaac Olson</a>
       </div>
     </div>
   </footer>

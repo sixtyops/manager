@@ -254,7 +254,7 @@ Auto-detect server location from IP address or configured zip code.
 ## Scheduler
 
 ### `GET /api/scheduler/status`
-Get scheduler state and the serial queue summary. The queue shows remaining devices, the current device, its pause or stop reason, persisted cutoff and ramp window ordinal, and next maintenance window. `GET /api/settings` returns `firmware_window_ramp_minutes`; administrators can update it through `PUT /api/settings` as an ascending JSON array of minutes from 30 to 120.
+Get scheduler state and the serial queue summary. The queue shows remaining devices, the current device, its pause or stop reason, persisted cutoff and ramp window ordinal, and next maintenance window. `GET /api/settings` returns `firmware_window_ramp_minutes`. Administrators can set it through `PUT /api/settings` as an ascending JSON array. Each value must be from 30 to 120 minutes; the default is `[30, 120]`.
 
 ### `GET /api/scheduler/preview`
 Preview the next scheduled firmware window. Any authenticated role can call this endpoint. It reads Manager settings and inventory only. It does not contact devices or create jobs.

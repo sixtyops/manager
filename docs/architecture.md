@@ -1,12 +1,7 @@
 # Architecture
 
-> **Status:** this page describes the code as it runs today. The product is being
-> cut back to the firmware core (North Star v2, epic
-> [#316](https://github.com/sixtyops/manager/issues/316)). The target module layout is
-> in [rearchitecture.md](rearchitecture.md#target-layout). Modules marked
-> **(being removed)** below are deleted by that plan: SNMP traps, webhooks,
-> syslog forwarding, SFTP backup, the self-update apply path, the vendor
-> abstraction, feature gating, and the removed dummy poller.
+This page describes the current source tree. It does not confirm that every
+behavior described here is deployed. Pending work appears in a target section.
 
 ## Overview
 
@@ -14,17 +9,28 @@ SixtyOps Manager is a FastAPI application with an async-first architecture. The 
 
 ## Code Promotion Flow
 
-Code reaches customers via three staged hops, with automated validation and one human approval at the stable cut:
+Code moves from a feature branch to `main`, then through dev and stable
+releases. Code pull requests that match the CI path filters run unit tests and
+build the Docker image. Docs-only changes are excluded. Installer smoke runs
+only when one of its listed paths changes.
 
 ```
-feature branch  →  PR (CI + installer smoke)  →  main  →  dev tag (vX.Y.Z-devN)  →  stable tag (vX.Y.Z)  →  customer install
+feature branch  →  PR (CI; installer smoke when relevant)  →  main  →  dev tag (vX.Y.Z-devN)  →  stable tag (vX.Y.Z)  →  customer install
 ```
 
-- **PR → main:** every PR runs unit tests and the installer smoke test. Release benches will use the `dev-bench` workflow from [#944](https://github.com/sixtyops/manager/issues/944), which is being built.
-- **main → dev tag:** maintainer tags `vX.Y.Z-devN`; the GitHub release workflow auto-publishes a pre-release and a Docker image. Dev-channel installs (including the dev host itself) auto-update.
-- **dev tag → stable tag:** after dev-channel soak, maintainer tags `vX.Y.Z` and runs the release workflow with `confirm=RELEASE`. Stable-channel customers auto-update.
+- **PR → main:** code pull requests that match the CI path filters run unit tests and build the Docker image. Installer smoke runs only when one of its listed paths changes.
+- **main → dev release:** a maintainer pushes a `vX.Y.Z-devN` tag. The release workflow publishes a pre-release and Docker image.
+- **dev → stable release:** after dev testing, a maintainer starts the release workflow with `confirm=RELEASE` to publish a stable tag and image.
 
-**Customers run stable tags only** — never `main` HEAD. See [release-system.md](release-system.md) for tag and workflow mechanics, and [dev-hardware-validation.md](dev-hardware-validation.md) for the hardware test surface.
+The release checker offers a newer release when automatic checks are enabled.
+An administrator starts an available update from Settings. The install type
+determines whether Manager can apply it or shows host steps. See
+[release-system.md](release-system.md) for release details and
+[dev-hardware-validation.md](dev-hardware-validation.md) for the hardware test
+surface.
+
+Use stable release tags for customer installs. Never install `main` HEAD on a
+customer system.
 
 ```
 ┌─────────────────────────────────────┐
@@ -37,20 +43,16 @@ feature branch  →  PR (CI + installer smoke)  →  main  →  dev tag (vX.Y.Z-
 │  REST API │ WebSocket │ Templates   │
 └──┬────┬───────┬───────┬─────────────┘
    │    │       │       │
-┌──▼──┐ │ ┌────▼───┐ ┌─▼───┐
-│Tele-│ │ │Schedul-│ │Poll-│
-│metry│ │ │er      │ │er   │
-└──┬──┘ │ └───┬────┘ └──┬──┘
-   │    │     │          │
-   ▼    ▼     │          │
- AWS  Slack   │          │
-Lambda Webhook│          │
-       ┌──────▼──────────▼──┐
-       │  SQLite (database) │
-       └────────────────────┘
-                              HTTPS/curl
-                                   ▼
-                            Network Devices
+┌──▼──┐   ┌────▼────┐   ┌──▼───┐
+│Auth │   │Scheduler│   │Poller│
+└──┬──┘   └────┬────┘   └──┬───┘
+   │           │           │
+   └───────────┴─────┬─────┘
+                     ▼
+             SQLite (database)
+
+Scheduler ── HTTPS/curl ──┐
+Poller ────── HTTPS/curl ──┴──> Network Devices
 ```
 
 ## Modules
@@ -132,35 +134,22 @@ Helpers for IP geolocation, weather forecasts (weather.gov), timezone detection,
 
 Sends rich webhook notifications on job completion with success/failure counts, failed device details, queue progress, and next scheduled job info. Configured via `slack_webhook_url` in settings.
 
-### `features.py` - Feature Classification (being removed)
+### `release_checker.py` - Release checks and application updates
 
-Defines the `Feature` enum and classifies features as stable or dangerous. All features are always enabled — there is no license gating or remote validation.
+When automatic checks are enabled, the background checker reads GitHub
+Releases. The stable channel checks the latest non-prerelease release. The dev
+channel checks recent releases, including prereleases. Manager compares the
+release version with its current version and reports a newer version in the
+Settings UI. Checking for a release does not apply it.
 
-Key concepts:
-- **Feature enum**: 14 features (firmware updates, config management, notifications, auth, etc.)
-- **Dangerous classification**: 5 features that make sweeping network changes are labeled "dangerous" in the UI: `CONFIG_BACKUP`, `CONFIG_TEMPLATES`, `CONFIG_COMPLIANCE`, `CONFIG_PUSH`, `SSO_OIDC`
-- **No-op dependencies**: `require_feature()` and `require_pro()` remain in 60+ endpoint signatures but do nothing — kept for minimal diff and future extensibility
-- **Backward compatibility**: `license.py` re-exports everything from `features.py` so existing imports continue to work
-
-### `release_checker.py` - Self-Update (apply path being removed; release check stays)
-
-Background service that checks GitHub Releases API for new versions. Compares the current `__version__` against the latest release tag. When a newer version is found, broadcasts a notification over WebSocket. Admins can apply the update from the Settings UI, which pulls the latest Docker image and recreates the container.
-
-Respects appliance version compatibility: if a release's notes contain `<!-- min_appliance_version: X.Y -->`, the update is blocked on appliances running an older platform version.
-
-## Feature Classification
-
-All 14 features are always enabled. Five features that make sweeping changes to network devices or authentication infrastructure are classified as "dangerous" and shown with an amber badge in the UI:
-
-| Dangerous Feature | Why |
-|-------------------|-----|
-| `CONFIG_BACKUP` | Backup/restore can overwrite device state |
-| `CONFIG_TEMPLATES` | Templates push config patterns fleet-wide |
-| `CONFIG_COMPLIANCE` | Auto-enforces config drift corrections across all devices |
-| `CONFIG_PUSH` | Pushes configuration changes to live production devices |
-| `SSO_OIDC` | Changes login/authentication for the management UI |
-
-The remaining 9 features (firmware updates, Slack, SNMP, webhooks, device portal, history, sites, beta firmware, firmware holds) are stable and have no special label.
+An administrator can start an available update from Settings. Appliance mode
+pulls the release image and swaps containers with guarded recovery. Other
+installations can apply in-app only when the Docker socket and a mounted Git
+repository are available; this path verifies the signed release tag before
+checkout and uses a watchdog to build, restart, and roll back if health checks
+fail. Otherwise, the UI provides host steps: pull and recreate an image-based
+container, or fetch the tag and rebuild a source install with Compose. Appliance
+version requirements in release notes can block an incompatible update.
 
 ## Key Design Decisions
 
@@ -172,15 +161,28 @@ The remaining 9 features (firmware updates, Slack, SNMP, webhooks, device portal
 
 **Scheduled queue** - Scheduled work uses the current inventory and selected firmware. It applies the configured ramp to first used windows, stops new starts at cutoff, and stops after a failed check. After resume, Manager checks the failed device first.
 
-**curl for device communication** - Tachyon devices require specific TLS handling that is simplest to achieve with curl's `-k` flag for self-signed certs.
+**curl for device communication** - The Tachyon driver uses curl to handle device TLS compatibility.
 
 ## Frontend
 
-Six HTML templates rendered by Jinja2:
+Jinja2 renders the login, monitor, password setup, and SSL setup pages. On the
+first visit to the main page, Manager opens App Settings. The password setup
+page handles initial password creation. The legacy `/setup-wizard` URL redirects
+to the main page.
+
+Key templates:
 - `login.html` - Authentication form
 - `monitor.html` - Main UI with firmware, update, auto-update, and network topology
-- `setup.html` - Initial site configuration
-- `setup_wizard.html` - Guided first-run setup
+- `setup.html` - Create or change the admin password
 - `ssl_setup.html` - SSL certificate setup
 
 JavaScript in `static/js/` handles WebSocket connections and real-time DOM updates. No build step or framework dependencies.
+
+## Target state (not yet built)
+
+2026-12-03. Epic: [#316](https://github.com/sixtyops/manager/issues/316). Work:
+[#944](https://github.com/sixtyops/manager/issues/944).
+
+The scoped `dev-bench` workflow is pending. It will run release bench checks on
+the Manager dev host. Do not treat the workflow or its proof as available until
+this work ships.

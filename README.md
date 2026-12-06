@@ -146,7 +146,7 @@ Background polling keeps data current. Check here before scheduling updates to u
 - **[Quickstart](docs/quickstart.md)** — Install to first device polled in ~10 minutes
 - **[Post-Deploy Checklist](docs/post-deploy-checklist.md)** — 5-minute smoke test after install
 - **[Deployment Guide](docs/deployment.md)** — HTTPS and environment variables
-- **[Gradual Rollout](docs/gradual-rollout.md)** — How the 4-night rollout works
+- **[Scheduled firmware queue](docs/gradual-rollout.md)** — Queue order, window cutoff, and recovery
 - **[Release System](docs/release-system.md)** — Release channels, versioning, and self-update behavior
 - **[API Reference](docs/api.md)** — REST endpoints and WebSocket protocol
 - **[Architecture](docs/architecture.md)** — System design and data flow
@@ -157,7 +157,7 @@ Background polling keeps data current. Check here before scheduling updates to u
 Key endpoints for automation and monitoring:
 - `POST /api/start-update` — Trigger manual update
 - `GET /api/scheduler/status` — Check scheduler state
-- `GET /api/rollout/current` — Get rollout progress
+- `GET /api/scheduler/preview` — Preview the next scheduled firmware window
 - `WebSocket /ws` — Real-time updates
 
 Full API docs: [docs/api.md](docs/api.md)

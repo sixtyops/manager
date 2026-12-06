@@ -117,14 +117,14 @@ Expect: systemd mounts a 1 MiB tmpfs with 64 inodes and mounts it again at boot.
 systemd-tmpfiles --create /etc/tmpfiles.d/sixtyops-bench.conf
 ```
 
-Expect: The runner group can publish to the sticky spool. Only root can access
-`.claim`.
+Expect: The runner group can publish to the sticky spool and read files in
+`results`. Only root can write to `results` or access `.claim`.
 
 ## Install the hook and check access
 
-Use the approved hook from the trusted bench slice. Stage that reviewed file
-at `/root/sixtyops-bench-hook` from a trusted checkout. Keep request pickup
-disabled until this file is available.
+Install the hook and its probe files from the reviewed checkout at
+`/root/sixtyops-manager`. Keep request pickup disabled until these files are
+available.
 
 ```bash
 install -d -o root -g root -m 0755 /usr/local/libexec
@@ -133,11 +133,36 @@ install -d -o root -g root -m 0755 /usr/local/libexec
 Expect: Root owns the hook directory. Group and other users lack write access.
 
 ```bash
-install -o root -g root -m 0750 /root/sixtyops-bench-hook /usr/local/libexec/sixtyops-bench-hook
+install -o root -g root -m 0750 /root/sixtyops-manager/scripts/bench/controller_hook.py /usr/local/libexec/sixtyops-bench-hook
+install -o root -g root -m 0640 /root/sixtyops-manager/scripts/bench/memory_probe.py /root/sixtyops-manager/scripts/bench/memory_probe_contract.py /usr/local/libexec/
+install -o root -g root -m 0644 /root/sixtyops-manager/scripts/bench/storage_verifier.py /usr/local/libexec/
 ```
 
-Expect: Root can execute the trusted hook. Its journal output contains only
-sanitized test results.
+Expect: Root can execute the trusted hook. It runs offline with the Python
+entrypoint and UID and GID 1500. Its writable tmpfs paths belong to that user.
+The controller records each probe container name before it starts that probe
+and passes the verified image digest to the hook. Recovery removes containers that
+match the recorded names, image, and run label. The controller rejects images
+that declare Docker volumes. Docker logging is disabled for bench containers.
+
+Install the host distribution's `busybox-static`, `binutils`, and
+`python3-cryptography` packages. The host verifier uses the `nobody` account
+and the system Python. It checks frozen storage before the controller stops
+the dev service. Check the service journal for both storage verdicts.
+The hook uses `readelf` to check that `/usr/bin/busybox` has no dynamic loader.
+Install the updated service unit with the controller and hook. The unit allows
+the hook to write to the cgroup freezer and reset the memory peak.
+
+Before each request can stop the dev service, the hook checks cgroup v2
+memory and freeze controls and host RSS access. It then freezes the fixture
+setup container with responses disabled and records its identity in the
+service journal. Both setup containers must be removed before the dev service
+stops. If an interrupted setup leaves a reserved container, inspect
+`sixtyops-bench-preflight` and `sixtyops-bench-fixture-setup` before retrying.
+
+Each 100- or 200-config probe has a 10-minute limit that includes output and
+cleanup. The probe resets the Linux process RSS high-water counter before
+polling. Candidate RSS values are diagnostic.
 
 ```bash
 env GH_CONFIG_DIR=/var/lib/sixtyops-bench/gh gh auth login --hostname github.com --web
@@ -168,7 +193,7 @@ sudo -l -U gh-runner-bench
 Expect: sudo reports that the runner cannot run sudo.
 
 ```bash
-runuser -u gh-runner-bench -- sh -c 'test -w /var/spool/sixtyops-bench && test ! -x /var/spool/sixtyops-bench/.claim && test ! -r /run/docker.sock && test ! -w /run/docker.sock && test ! -x /root && test ! -x /var/lib/sixtyops-bench && test ! -e "$HOME/.ssh" && test ! -r /var/lib/gh-runner-bench/.git-credentials && test ! -e "$HOME/.docker/config.json"'
+runuser -u gh-runner-bench -- sh -c 'test -w /var/spool/sixtyops-bench && test -x /var/spool/sixtyops-bench/results && test ! -w /var/spool/sixtyops-bench/results && test ! -x /var/spool/sixtyops-bench/.claim && test ! -r /run/docker.sock && test ! -w /run/docker.sock && test ! -x /root && test ! -x /var/lib/sixtyops-bench && test ! -e "$HOME/.ssh" && test ! -r /var/lib/gh-runner-bench/.git-credentials && test ! -e "$HOME/.docker/config.json"'
 ```
 
 Expect: Exit status 0. The runner can publish in the spool. The checks reject
@@ -212,11 +237,15 @@ in one operation. If a request is pending, the publisher reports a busy slot
 and exits with status 1. Retry with the same staging file after the slot clears.
 Do not edit a published file.
 
-The JSON contains exactly `digest`, `sha`, and `tag`. Use `sha256:` followed
-by 64 lowercase hex digits, a 40-digit lowercase hex commit SHA, and a
-`vX.Y.Z-devN` tag. The file must belong to the runner, have one link, and fit
-within 1,024 bytes. The journal records rejected requests, including requests
-received while recovery is incomplete.
+The JSON contains exactly `digest`, `sha`, `tag`, and `request_id`. Use `sha256:`
+followed by 64 lowercase hex digits, a 40-digit lowercase hex commit SHA, and
+a `vX.Y.Z-devN` tag. For `request_id`, join the run ID and attempt number with
+a hyphen, for example `123456-1`. Use 1 to 20 decimal digits for the ID and
+1 to 10 for the attempt. Use a fresh ID and attempt pair for each request.
+Read the diagnostic result in `results/<request_id>.result.json`. The request
+file must belong to the runner, have one link, and fit within 1,024 bytes. The
+journal records rejected requests, including requests received while recovery
+is incomplete.
 
 The hosted caller uses the approved build workflow at
 `sixtyops/manager/.github/workflows/build-provenance.yml@58461f30890142ea3d2da2b45cf2dfba670f7346`.
@@ -227,7 +256,9 @@ the requested digest, SHA, and tag before Docker pulls the image.
 
 If recovery fails, leave `previous.json` in place. It contains private dev
 configuration. Use the journal to find the failed operation and correct the
-cause before retrying.
+cause before retrying. If the spool mount failed, recovery can still restore
+the service and retain a recent pending result. Start the spool mount and run
+the tmpfiles command from the installation steps before you retry publication.
 
 ```bash
 journalctl -u sixtyops-bench.service -u sixtyops-bench-recover.service -n 50 --no-pager
@@ -273,3 +304,128 @@ systemctl status sixtyops-bench.path --no-pager
 
 Expect: The watcher reports `active (waiting)` or `active (running)` if a
 request is already pending.
+
+## Install the candidate network route
+
+Install the distribution's `nftables` package. Install the route module and
+trusted client next to the controller.
+
+```bash
+install -o root -g root -m 0644 candidate_route.py /usr/local/sbin/
+install -o root -g root -m 0644 /root/sixtyops-manager/scripts/bench/trusted_api/client.py /usr/local/sbin/trusted_client.py
+```
+
+Keep `candidate-route.json` absent until all six API bench slices are
+installed and the operator approves hardware execution. To enable the route,
+use root-owned files with mode `0600` in `/var/lib/sixtyops-bench`.
+Provide `candidate-route.json` with the dedicated lab interface and two
+approved IPv4 TCP endpoints. This example uses documentation addresses.
+
+```json
+{"interface":"lab0","ap":["192.0.2.10",443],"cpe":["192.0.2.11",443]}
+```
+
+Provide `candidate-route.pem` with a certificate for IP SAN `127.0.0.1`,
+`candidate-route.key` with its private key. Install the issuing CA as
+`/usr/local/sbin/candidate-ca.pem` with mode `0644` so the client can read it.
+Verify that the lab devices cannot forward traffic onward. Leave the controller's
+nftables table installed while candidate cleanup is unconfirmed.
+
+### Candidate accounts and firmware inputs
+
+Install the current controller, route module and trusted client together.
+Keep the route disabled until the installation and operator approval are
+complete.
+
+In the controller state directory, prepare a root-owned
+`candidate-inputs.json` file with mode `0600`. Set these fields.
+
+| Field | Value |
+| --- | --- |
+| `endpoints` | The exact AP and CPE address and port pairs from `candidate-route.json`, in AP then CPE order. |
+| `username`, `password` | Dedicated lab device credentials. |
+| `firmware` | A map from each approved firmware filename to its lowercase SHA-256 digest in hex. |
+
+Place the approved artifacts in the root-owned `candidate-firmware/`
+directory with mode `0700`. Name each file after its digest and set mode
+`0600`. The combined size limit is 128 MiB. The controller verifies the
+bytes before forwarding them. The candidate uses a fresh admin password
+and a fresh operator password on each run. Provisioning keeps device egress
+blocked and requires empty device inventory. Candidate cleanup removes the
+accounts and uploaded files with the disposable volumes.
+
+### Independent device observer
+
+Install the observer beside the current controller.
+
+```bash
+install -o root -g root -m 0644 device_observer.py /usr/local/sbin/
+```
+
+Prepare `device-observer.json` in the controller state directory. Set owner
+`root` and mode `0600`. Use the exact keys `ap` and `cpe`. For each device,
+set these fields.
+
+| Field | Value |
+| --- | --- |
+| `address`, `port` | The approved IPv4 address and HTTPS port from the corresponding route entry. |
+| `model`, `serial` | The exact values from the approved device's system status. |
+| `certificate_sha256` | Lowercase hex SHA-256 of the exact device leaf certificate in DER format. Obtain it through an approved independent channel. Require a distinct certificate and private key for each device. |
+| `username`, `password` | An account that can read system status and boot bank. Use credentials separate from the candidate's lab credentials. |
+
+Keep the observer manifest in controller state, outside candidate mounts
+and provisioning inputs. Replace a certificate pin only after you verify
+the replacement independently. Keep the route disabled until all six slices
+are installed and the operator approves hardware execution.
+
+### Lab firmware runner
+
+Install the runner next to the controller. Install the matching trusted client
+and observer from the same revision.
+
+```bash
+install -o root -g root -m 0644 lab_firmware.py /usr/local/sbin/
+```
+
+Keep hardware execution off until the acceptance slice is installed. The
+request watcher cannot approve a hardware run. The operator must approve use of
+the dedicated AP and CPE and the staged target and baseline images for each.
+The acceptance caller must pass `operator_approved_hardware=True` explicitly.
+Supply a plan with one entry each for `ap` and `cpe`. Each entry specifies
+`target_file`, `target_version`, `baseline_file` and `baseline_version`.
+Both filenames must be in the staged firmware inputs. The baseline version
+must match the independent observation.
+
+If the controller reports unverified lab recovery, it retains `previous.json`
+after restoring the dev service and removing disposable resources. Keep that
+journal until the operator verifies lab recovery. New requests remain blocked
+while the journal is present.
+
+## Enable acceptance for one request
+
+Install the fixed manifest beside the installed trusted client.
+
+```bash
+install -o root -g root -m 0644 /root/sixtyops-manager/scripts/bench/trusted_api/manifest.json /usr/local/sbin/manifest.json
+```
+
+After operator approval, put a root-owned file with mode `0600` at
+`/var/lib/sixtyops-bench/lab-approval.json`. Set `request` to an object
+with the exact `request_id`, `sha` and `digest` from the approved bench
+request. Set `firmware` to the AP and CPE plan described above.
+The controller consumes this file before accessing the lab. A new attempt
+requires a new approval. Keep the route configuration absent for offline runs.
+
+Read `results/<request_id>.acceptance.json` for release evidence. The
+version 1 record contains the request ID, SHA, image digest, run ID,
+suite revision, lab manifest fingerprint, completion time in Unix seconds,
+fixed API cases, independent device observations, and storage and recovery
+verdicts. The suite revision hashes the installed trusted files. The lab
+manifest fingerprint covers the approved device identities, endpoints,
+certificate pins, interface and firmware plan. Both fingerprints exclude
+credentials. Check the ownership and mode of the result directory and file,
+the exact bindings, and the evidence age (less than 40 minutes). The
+controller retains the current request's result files on the spool.
+
+The workflow still reads `results/<request_id>.result.json` for its
+memory summary. That file alone gives no release evidence.

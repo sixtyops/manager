@@ -356,3 +356,48 @@ async def test_held_recovery_family_blocks_later_devices(mock_db, monkeypatch):
     assert scheduler.start_update_func.await_count == 0
     assert scheduler._state == "blocked_firmware_hold"
     assert "Firmware hold" in scheduler._block_reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["mixed", "all_excluded", "recovery", "rejected"])
+async def test_unknown_model_admission_and_reporting(mock_db, scenario):
+    now = _queue_fixture(mock_db)
+    db.upsert_access_point(
+        "10.0.0.1", "root", "secret", enabled=True, model="TNA-305", firmware_version="1.0.0",
+    )
+    if scenario == "all_excluded":
+        db.upsert_switch(
+            "10.0.1.1", "admin", "secret", enabled=True, model="", firmware_version="1.0.0",
+        )
+    if scenario == "recovery":
+        stop = db.stop_firmware_window(
+            ("firmware", "2026-06-22"), "prior-job", "10.0.0.1", "update", "device failed",
+        )
+        db.resolve_firmware_window_stop(stop["id"], "operator", "reviewed")
+    start = AsyncMock(return_value="queue-job")
+    if scenario == "rejected":
+        start.side_effect = RuntimeError("Runner rejected queue")
+    scheduler = AutoUpdateScheduler(AsyncMock(), start)
+
+    await _admit(scheduler, db.get_all_settings(), now, start)
+    if scenario == "all_excluded":
+        await _admit(scheduler, db.get_all_settings(), now, start)
+
+    status = scheduler.get_status()
+    excluded_ips = {row["ip"] for row in status["excluded_devices"]}
+    skip_events = [row for row in db.get_schedule_log() if row["event"] == "firmware_devices_skipped"]
+    if scenario == "all_excluded":
+        start.assert_not_awaited()
+        assert excluded_ips == {"10.0.0.1", "10.0.1.1"}
+        assert status["state"] == "waiting"
+        assert "No devices are eligible" in status["block_reason"]
+    elif scenario == "recovery":
+        start.assert_not_awaited()
+        assert excluded_ips == {"10.0.0.1"}
+        assert status["state"] == "blocked_safety"
+        assert status["block_reason"] == "Could not verify the previously failed device"
+    else:
+        start.assert_awaited_once()
+        assert excluded_ips == {"10.0.0.1"}
+        assert [row["ip"] for row in start.await_args.kwargs["device_entries"]] == ["10.0.1.1"]
+    assert [row["job_id"] for row in skip_events] == (["queue-job"] if scenario == "mixed" else [])

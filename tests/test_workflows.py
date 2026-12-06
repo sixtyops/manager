@@ -1,7 +1,13 @@
 """Check that hosted build workflows keep runner and permission scope narrow."""
 
+import json
+import os
 from pathlib import Path
 import re
+import subprocess
+import sys
+import yaml
+import pytest
 
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/build-provenance.yml"
@@ -31,3 +37,163 @@ def test_build_provenance_uses_only_github_hosted_runner_and_required_permission
             line.strip().split(": ", 1) for line in permissions[1].splitlines()
         )
         assert actual_permissions == expected_permissions
+
+
+WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
+BENCH_LABEL = "sixtyops-manager-dev-bench"
+
+
+def _workflow_files():
+    return sorted(path for ext in ("*.yml", "*.yaml") for path in WORKFLOWS.glob(ext))
+
+
+def _workflow(path):
+    return yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+
+
+def _values(value):
+    if isinstance(value, dict):
+        for key, nested in value.items():
+            yield key
+            yield from _values(nested)
+    elif isinstance(value, list):
+        for nested in value:
+            yield from _values(nested)
+    else:
+        yield value
+
+
+def test_only_manual_dev_bench_uses_the_dedicated_runner():
+    matches = []
+    for path in _workflow_files():
+        workflow = _workflow(path)
+        for job in workflow.get("jobs", {}).values():
+            labels = list(_values(job.get("runs-on", [])))
+            if BENCH_LABEL in labels:
+                matches.append(path.name)
+    assert matches == ["dev-bench.yml"]
+    bench = _workflow(WORKFLOWS / "dev-bench.yml")
+    assert _trigger_names(bench["on"]) == {"workflow_dispatch"}
+    assert bench["jobs"]["build"]["uses"].endswith("@58461f30890142ea3d2da2b45cf2dfba670f7346")
+    assert bench["jobs"]["build"]["permissions"] == {
+        "contents": "read", "packages": "write", "id-token": "write", "attestations": "write",
+    }
+    assert bench["jobs"]["bench"]["permissions"] == {}
+    source = (WORKFLOWS / "dev-bench.yml").read_text(encoding="utf-8")
+    assert '"request_id": os.environ["REQUEST_ID"]' in source
+
+
+@pytest.mark.parametrize("defect", [
+    None, "request_id", "sha", "digest", "writable", "hardlink", "symlink", "fifo",
+    "oversized", "directory", "directory_symlink", "owner", "row_type", "count",
+    "measurement", "extra_field", "peak", "duplicate_key",
+])
+def test_dev_bench_reports_only_trusted_offline_memory_results(tmp_path, defect):
+    workflow = _workflow(WORKFLOWS / "dev-bench.yml")
+    step = workflow["jobs"]["bench"]["steps"][-1]
+    assert step["env"]["EXPECTED_SHA"] == "${{ needs.build.outputs.sha }}"
+    assert step["env"]["EXPECTED_DIGEST"] == "${{ needs.build.outputs.digest }}"
+    assert step["env"]["EXPECTED_REQUEST_ID"] == "${{ github.run_id }}-${{ github.run_attempt }}"
+
+    identity = {"request_id": "123456-1", "sha": "b" * 40, "digest": "sha256:" + "a" * 64}
+    result = dict(identity)
+    for count in (100, 200):
+        result[f"memory_{count}"] = {
+            "configs": count, "successful_fetches": count, "stored_snapshots": count,
+            "retained_rss_mb": count // 10, "peak_rss_mb": count // 5, "allocation_growth_mb": 2,
+        }
+    if defect in identity:
+        result[defect] = "wrong"
+    row = result["memory_200"]
+    if defect == "row_type":
+        result["memory_200"] = []
+    elif defect == "count":
+        row["successful_fetches"] = 100
+    elif defect == "measurement":
+        row["retained_rss_mb"] = float("nan")
+    elif defect == "extra_field":
+        result["memory_100"]["extra"] = 1
+    elif defect == "peak":
+        row["peak_rss_mb"] = 1
+
+    marker = tmp_path / "bench-request-published"
+    marker.touch()
+    os.utime(marker, (1, 1))
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    spool.chmod(0o1730)
+    results = spool / "results"
+    results.mkdir()
+    results.chmod(0o750)
+    result_path = results / f"{identity['request_id']}.result.json"
+    payload = json.dumps(result)
+    if defect == "duplicate_key":
+        payload = payload.replace('"configs": 100', '"configs": 100, "configs": 100')
+    if defect == "fifo":
+        os.mkfifo(result_path, mode=0o640)
+    else:
+        result_path.write_text(" " * 8193 if defect == "oversized" else payload)
+    result_path.chmod(0o660 if defect == "writable" else 0o640)
+    if defect == "hardlink":
+        os.link(result_path, tmp_path / "extra-link")
+    elif defect == "symlink":
+        target = result_path.rename(tmp_path / "target")
+        result_path.symlink_to(target)
+    elif defect == "directory":
+        results.chmod(0o770)
+    elif defect == "directory_symlink":
+        target = results.rename(tmp_path / "target-dir")
+        results.symlink_to(target, target_is_directory=True)
+    summary = tmp_path / "summary.md"
+    env = {**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_STEP_SUMMARY": str(summary),
+           **{f"EXPECTED_{key.upper()}": value for key, value in identity.items()}}
+    source = step["run"].replace("Path('/var/spool/sixtyops-bench')", f"Path({str(spool)!r})")
+    source = source.replace("reversed(SPOOL.parents)", "()")
+    source = source.replace("OWNER = 0", f"OWNER = {os.getuid()}")
+    if defect == "owner":
+        source = source.replace("info.st_uid != OWNER or info.st_gid", "info.st_uid != OWNER + 1 or info.st_gid")
+    completed = subprocess.run(["bash", "-e", "-c", source], env=env,
+                               capture_output=True, text=True, timeout=5)
+
+    if defect:
+        assert completed.returncode != 0
+        assert "Cannot read controller result" in completed.stderr
+        assert not summary.exists()
+    else:
+        assert completed.returncode == 0, completed.stderr
+        report = summary.read_text()
+        assert "| 100 | 100 | 100 | 10 | 20 | 2 |" in report
+        assert "| 200 | 200 | 200 | 20 | 40 | 2 |" in report
+        assert all(label not in report for label in ("Bench:", "PASS", "integration", "health", "version"))
+
+
+def _trigger_names(triggers):
+    return {triggers} if isinstance(triggers, str) else set(triggers)
+
+
+def _assert_no_pr_self_hosted_jobs():
+    for path in _workflow_files():
+        workflow = _workflow(path)
+        trigger_names = _trigger_names(workflow.get("on", {}))
+        if not trigger_names.intersection({"pull_request", "pull_request_target"}):
+            continue
+        for job_name, job in workflow.get("jobs", {}).items():
+            labels = list(_values(job.get("runs-on", [])))
+            assert "self-hosted" not in labels, f"{path.name}:{job_name}"
+
+
+def test_self_hosted_runner_jobs_do_not_accept_pull_requests():
+    _assert_no_pr_self_hosted_jobs()
+
+
+@pytest.mark.parametrize("trigger", [
+    "on: pull_request", "on: pull_request_target", "on: [pull_request]",
+    "on:\n  pull_request_target:",
+])
+def test_workflow_guard_parses_yaml_extension_and_trigger_forms(tmp_path, monkeypatch, trigger):
+    workflow = tmp_path / "hosted.yaml"
+    workflow.write_text(f"{trigger}\njobs:\n  bench:\n    runs-on: [self-hosted, lab]\n", encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "WORKFLOWS", tmp_path)
+    assert _workflow_files() == [workflow]
+    with pytest.raises(AssertionError, match="hosted.yaml:bench"):
+        _assert_no_pr_self_hosted_jobs()

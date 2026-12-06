@@ -71,7 +71,7 @@ On first run, you'll be prompted to create an admin password.
 <!-- screenshot: terminal showing "Installation complete!" -->
 
 If the install command hangs at the "waiting for HTTPS" health check, jump
-to [docs/troubleshooting.md](troubleshooting.md#when-in-doubt-grab-logs-first)
+to [docs/troubleshooting-logs.md](troubleshooting-logs.md)
 — `docker compose logs sixtyops-mgmt --tail=200` from `/opt/sixtyops` will
 usually tell you why.
 
