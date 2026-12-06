@@ -2033,6 +2033,9 @@
         }
         .drawer-fw-chip:hover .drawer-fw-del { opacity: 0.6; }
         .drawer-fw-del:hover { opacity: 1; color: var(--danger, #dc2626); }
+        /* White mark on the teal pinned chip: 5.47:1, as the chip label. */
+        .drawer-fw-chip.active .drawer-fw-del { color: #FFFFFF; }
+        .drawer-fw-chip.active:hover .drawer-fw-del { opacity: 1; }
 
         /* Per-file health flags (#222) */
         .drawer-fw-warn {
@@ -2946,14 +2949,17 @@
             .drawer-days { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
             .status-bar-actions .btn, .status-bar-inline-actions .btn { font-size: 1rem; }
             /* Updates drawer: firmware chips, the remove mark and the Check Now
-               link. A chip wraps inside the column, so a 320 px screen does not
-               scroll sideways. Touch has no hover, so the remove mark stays
-               visible. Its negative margins keep the chip at 44 pt. */
-            .drawer-fw-chip { min-height: 44px; max-width: 100%; flex-wrap: wrap; white-space: normal; font-size: 1rem; }
+               link. The version stays on one line and the chip labels wrap, so a
+               320 px screen does not scroll sideways and the remove mark stays
+               on the chip's line. Touch has no hover, so the mark stays visible.
+               Its negative margins keep the chip at 44 pt. */
+            .drawer-fw-chip { min-height: 44px; max-width: 100%; font-size: 1rem; }
             .drawer-fw-del {
                 display: inline-flex; align-items: center; justify-content: center;
                 min-width: 44px; min-height: 44px; margin: -3px -8px -3px 0; opacity: 0.6;
             }
+            .drawer-fw-chip.active .drawer-fw-del { opacity: 1; }
+            .drawer-fw-chip > span { white-space: normal; }
             .drawer-fw-meta a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 8px; font-size: 1rem; }
             .dropdown-item { min-height: 44px; font-size: 1rem; }
 
