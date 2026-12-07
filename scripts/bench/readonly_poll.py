@@ -4,18 +4,26 @@ Run this only through run-readonly-bench.sh. The wrapper supplies the AP
 address and login in the environment. This script logs in, reads device
 information and the connected CPE list, and prints a short summary.
 
-It does not change the device or print the login or serial number.
+It does not change the device. It does not print the address, login, serial
+number, or MAC addresses. It prints only fingerprints for addresses and MACs.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import os
 import sys
 from pathlib import Path
 
 REQUIRED_ENV = ("SIXTYOPS_BENCH_AP_IP", "SIXTYOPS_BENCH_AP_USER", "SIXTYOPS_BENCH_AP_PASS")
+
+
+def _fingerprint(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return "unknown"
+    return hashlib.sha256(value.lower().encode()).hexdigest()[:12]
 
 
 async def _poll() -> int:
@@ -44,13 +52,16 @@ async def _poll() -> int:
     macs = getattr(info, "macs", {}) or {}
     if macs:
         for name, mac in sorted(macs.items()):
-            print(f"local-poll: ap_mac_{name}={mac or 'unknown'}")
+            print(f"local-poll: ap_mac_{name}_fp={_fingerprint(mac)}")
     else:
-        print("local-poll: ap_mac_eth0=unknown")
-    for cpe in cpes:
-        ip = getattr(cpe, "ip", None) or "unknown"
-        mac = getattr(cpe, "mac", None) or "unknown"
-        print(f"local-poll: cpe={ip} mac={mac}")
+        print("local-poll: ap_mac_eth0_fp=unknown")
+    fingerprinted_cpes = sorted(
+        cpes, key=lambda cpe: _fingerprint(getattr(cpe, "mac", None))
+    )
+    for index, cpe in enumerate(fingerprinted_cpes, start=1):
+        ip_fp = _fingerprint(getattr(cpe, "ip", None))
+        mac_fp = _fingerprint(getattr(cpe, "mac", None))
+        print(f"local-poll: cpe_{index}_ip_fp={ip_fp} mac_fp={mac_fp}")
 
     print(f"local-poll: model={info.model or 'unknown'}")
     print(f"local-poll: current_version={info.current_version or 'unknown'}")
