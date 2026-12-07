@@ -4,13 +4,11 @@ name: Auto-review PRs from trusted authors
 # label exists, so the Codex review loop on llm01 can start without a retry.
 # PRs from other authors never enter the autonomous pipeline.
 #
-# Safe use of pull_request_target: this workflow NEVER checks out or runs PR
-# code. It reads the event payload, sets a label, and sends a fixed wake message.
-# The review runs on llm01. See docs/security-model.md section 9 in
-# isolson/personal-processes.
+# Same-repo pull_request runs get a write token and wake secrets. Fork PRs get
+# neither and are excluded from auto-review. See docs/security-model.md section 9.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, ready_for_review]
 
 permissions:
@@ -42,8 +40,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # Pinned to a full commit SHA, not the floating @v7 tag: this is a
-      # pull_request_target job with write access, so the action is a
-      # supply-chain-sensitive dependency.
+      # This job has write access, so the action is a supply-chain-sensitive
+      # dependency.
       - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.0.1
         env:
           WAKE_URL: ${{ secrets.AGENT_WAKE_URL }}
