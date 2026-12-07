@@ -43,6 +43,14 @@ def inventory_matches(session, ip: str, ap_ip: str, cpe_ips: list[str]) -> bool:
         return len(matches) == 1 and matches[0].get("role") == "ap"
     if ip not in cpe_ips:
         return False
+    aps = session.json("GET", "/api/aps").get("aps")
+    switches = session.json("GET", "/api/switches").get("switches")
+    if not isinstance(aps, list) or not isinstance(switches, list):
+        return False
+    if any(isinstance(row, dict) and row.get("ip") == ip for row in aps):
+        return False
+    if any(isinstance(row, dict) and row.get("ip") == ip for row in switches):
+        return False
     records = session.json("GET", "/api/cpes").get("cpes")
     matches = [row for row in records if isinstance(row, dict) and row.get("ip") == ip] if isinstance(records, list) else []
     return (len(matches) == 1 and matches[0].get("ap_ip") == ap_ip
@@ -241,25 +249,33 @@ async def _read_ap_snapshot(ap_ip: str, username: str, password: str,
             "connected_count": len(peers), "config_sections": tuple(sorted(config))}
 
 
+async def _read_cpe_snapshot(ip: str, username: str, password: str) -> dict:
+    from updater.vendors.tachyon.client import TachyonClient
+
+    logging.disable(logging.CRITICAL)
+    client = TachyonClient(ip, username, password)
+    if await client.login() is not True:
+        raise ClientError("lab CPE login failed")
+    info = await client.get_device_info()
+    config = await client.get_config()
+    if (not info.current_version or not _valid_bank(info.active_bank)
+            or not info.bank1_version or not info.bank2_version
+            or not isinstance(config, dict)
+            or any(not isinstance(key, str) for key in config)):
+        raise ClientError("lab CPE read-back is incomplete")
+    return {"firmware_version": info.current_version, "active_bank": info.active_bank,
+            "bank1_version": info.bank1_version, "bank2_version": info.bank2_version,
+            "config_sections": tuple(sorted(config))}
+
+
 def read_device_snapshot(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
                          username: str, password: str) -> dict:
     ap = asyncio.run(_read_ap_snapshot(ap_ip, username, password, cpe_ips))
     if ip == ap_ip:
         return ap
-    records = session.json("GET", "/api/cpes").get("cpes")
-    matches = [row for row in records if isinstance(row, dict) and row.get("ip") == ip] if isinstance(records, list) else []
-    if len(matches) != 1 or matches[0].get("ap_ip") != ap_ip:
-        raise ClientError("lab CPE read-back is unavailable")
-    row = matches[0]
-    device = {"firmware_version": row.get("firmware_version"),
-              "active_bank": row.get("active_bank"),
-              "bank1_version": row.get("bank1_version"),
-              "bank2_version": row.get("bank2_version"),
-              "connected_count": ap["connected_count"],
-              "config_sections": ap["config_sections"]}
-    if (not device["firmware_version"] or not _valid_bank(device["active_bank"])
-            or not device["bank1_version"] or not device["bank2_version"]):
-        raise ClientError("lab CPE read-back is incomplete")
+    device = asyncio.run(_read_cpe_snapshot(ip, username, password))
+    device.update({"connected_count": ap["connected_count"],
+                   "ap_config_sections": ap["config_sections"]})
     return device
 
 

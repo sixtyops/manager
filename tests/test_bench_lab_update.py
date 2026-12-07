@@ -20,6 +20,7 @@ class FakeSession:
         self.job_ips = {}
         self.next_job = 0
         self.aps = [{"ip": "192.0.2.44", "role": "ap"}]
+        self.switches = []
         self.cpes = [{"ip": ip, "ap_ip": cpe_parent, "role": "cpe"} for ip in cpe_ips]
 
     def send(self, method, path, **kwargs):
@@ -34,6 +35,8 @@ class FakeSession:
         self.calls.append((method, path, {}))
         if path == "/api/aps":
             return {"aps": self.aps}
+        if path == "/api/switches":
+            return {"switches": self.switches}
         if path == "/api/cpes":
             return {"cpes": self.cpes}
         job_id = path.rsplit("/", 1)[1]
@@ -203,7 +206,7 @@ def test_matching_but_stale_readbacks_fail_against_job_result(monkeypatch):
     assert snapshots == [ap_ip, ap_ip]
 
 
-def test_cpe_readback_uses_manager_device_data_twice(monkeypatch):
+def test_cpe_readback_uses_live_device_twice(monkeypatch):
     ap_ip, cpe_ip = "192.0.2.44", "192.0.2.45"
     sample = {"firmware_version": "1.2.3", "active_bank": 1,
               "bank1_version": "1.2.3", "bank2_version": "1.2.2",
@@ -212,14 +215,47 @@ def test_cpe_readback_uses_manager_device_data_twice(monkeypatch):
     async def read_ap(*args):
         return sample
 
+    cpe_reads = []
+
+    async def read_cpe(*args):
+        cpe_reads.append(args)
+        return {"firmware_version": "1.2.3", "active_bank": 1,
+                "bank1_version": "1.2.3", "bank2_version": "1.2.2",
+                "config_sections": ("cpe",)}
+
     monkeypatch.setattr(lab_update, "_read_ap_snapshot", read_ap)
+    monkeypatch.setattr(lab_update, "_read_cpe_snapshot", read_cpe)
     session = FakeSession([], cpe_ips=[cpe_ip])
     session.cpes[0].update({"firmware_version": "1.2.3", "active_bank": 1,
                             "bank1_version": "1.2.3", "bank2_version": "1.2.2"})
     assert lab_update.readback_twice(session=session, ip=cpe_ip, ap_ip=ap_ip,
                                     cpe_ips=[cpe_ip], username="user", password="pass",
                                     expected={"firmware_version": "1.2.3", "active_bank": 1})
-    assert len([call for call in session.calls if call[1] == "/api/cpes"]) == 2
+    assert len(cpe_reads) == 2
+    assert not session.calls
+
+
+def test_cached_cpe_success_does_not_hide_failed_live_read(monkeypatch):
+    ap_ip, cpe_ip = "192.0.2.44", "192.0.2.45"
+    sample = {"firmware_version": "1.2.3", "active_bank": 1,
+              "bank1_version": "1.2.3", "bank2_version": "1.2.2",
+              "connected_count": 1, "config_sections": ("network",)}
+
+    async def read_ap(*args):
+        return sample
+
+    async def read_cpe(*args):
+        raise lab_update.ClientError("offline")
+
+    monkeypatch.setattr(lab_update, "_read_ap_snapshot", read_ap)
+    monkeypatch.setattr(lab_update, "_read_cpe_snapshot", read_cpe)
+    session = FakeSession([], cpe_ips=[cpe_ip])
+    session.cpes[0].update({"firmware_version": "2.0.0", "active_bank": 2,
+                            "bank1_version": "2.0.0", "bank2_version": "1.0.0"})
+
+    assert not lab_update.readback_twice(session=session, ip=cpe_ip, ap_ip=ap_ip,
+                                         cpe_ips=[cpe_ip], username="user", password="pass",
+                                         expected={"firmware_version": "2.0.0", "active_bank": 2})
 
 
 def test_update_refuses_both_bank_mode_before_post():
@@ -251,6 +287,17 @@ def test_inventory_mismatch_prevents_all_update_posts(inventory):
 
     assert not run_lane(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"],
                         target="both", firmware_file="release.bin", bank_mode="one")
+    assert not [call for call in session.calls if call[0] == "POST"]
+
+
+@pytest.mark.parametrize("collection", ["aps", "switches"])
+def test_cpe_address_also_listed_as_other_device_prevents_posts(collection):
+    cpe_ip = "192.0.2.45"
+    session = FakeSession(["completed"])
+    getattr(session, collection).append({"ip": cpe_ip, "role": collection[:-1]})
+
+    assert not run_lane(session=session, ap_ip="192.0.2.44", cpe_ips=[cpe_ip],
+                        target="cpe", firmware_file="release.bin", bank_mode="one")
     assert not [call for call in session.calls if call[0] == "POST"]
 
 

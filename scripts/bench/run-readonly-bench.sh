@@ -267,12 +267,22 @@ stop_dev_hardware_lock() {
   [ -n "$dev_lock_pid" ] || return 0
   ssh -T "$dev_lock_host" "child=\$(pgrep -P $dev_lock_pid || true); [ -z \"\$child\" ] || kill \$child; kill $dev_lock_pid" >/dev/null 2>&1
 }
+validate_dev_hardware_host() {
+  local lock_host=$1 ssh_config ssh_hostname manager_addresses
+  [[ $lock_host =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+  ssh_config=$(ssh -G "$lock_host" 2>/dev/null) || return 1
+  ssh_hostname=$(printf '%s\n' "$ssh_config" | awk 'tolower($1) == "hostname" { print $2 }')
+  [ -n "$ssh_hostname" ] && [ "$(printf '%s\n' "$ssh_hostname" | wc -l | tr -d ' ')" = 1 ] || return 1
+  manager_addresses=$(python3 -c 'import ipaddress,socket,sys; print("|".join(sorted({str(ipaddress.ip_address(item[4][0])) for item in socket.getaddrinfo(sys.argv[1], None)})))' "$ALLOWED_TEST_HOST" 2>/dev/null) || return 1
+  case "|$manager_addresses|" in *"|$ssh_hostname|"*) return 0 ;; esac
+  return 1
+}
 acquire_dev_hardware_lock() {
   local lock_host=$1 lock_result
   [[ $lock_host =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
   dev_lock_host=$lock_host
   dev_lock_pid=$(ssh -T "$dev_lock_host" \
-    'setsid nohup flock -n /var/lock/sixtyops-dev-hardware.lock sleep 3600 >/dev/null 2>&1 </dev/null & echo $!' \
+    'setsid nohup flock -n /var/lock/sixtyops-dev-hardware.lock sleep 14400 >/dev/null 2>&1 </dev/null & echo $!' \
     2>/dev/null) || return 1
   [[ $dev_lock_pid =~ ^[1-9][0-9]*$ ]] || { dev_lock_pid=""; return 1; }
   sleep 1
@@ -427,7 +437,10 @@ set +e
         echo "run-readonly-bench: REFUSED: the Manager URL is not the authorized dev host" >&2
         exit 2
       fi
-      if ! acquire_dev_hardware_lock "$SIXTYOPS_BENCH_DEV_HOST_ALIAS"; then
+      if ! validate_dev_hardware_host "$SIXTYOPS_BENCH_DEV_HOST_ALIAS"; then
+        echo "lab-update: FAIL: SSH alias does not resolve to the authorized dev host"
+        status=1
+      elif ! acquire_dev_hardware_lock "$SIXTYOPS_BENCH_DEV_HOST_ALIAS"; then
         echo "lab-update: FAIL: shared dev hardware lock is held or unavailable"
         status=1
       else
