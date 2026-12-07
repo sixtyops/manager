@@ -296,7 +296,7 @@ SIXTYOPS_BENCH_MANAGER_ACCESS_FILE=<manager-file> \
 SIXTYOPS_BENCH_AP_ACCESS_FILE=<ap-file> \
   <main-checkout>/scripts/bench/run-readonly-bench.sh <full-commit-sha> \
   [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] \
-  [--duration-min 35] [--stop-id N] [--firmware-file NAME] [--bank-mode one|both] \
+  [--duration-min 35] [--stop-id N] [--firmware-file NAME] [--bank-mode one] \
   [--target ap|cpe|both]
 ```
 
@@ -304,7 +304,10 @@ The `lab-update` mode writes firmware to the configured lab AP and, when
 selected, only the CPEs reported by that AP. It needs operator approval. Use
 `--target ap` by default, `--target cpe` for its connected CPEs, or
 `--target both` to update the AP first. The AP must report one or two connected
-CPEs. The lane then runs `local-poll` to record the AP versions and fingerprints.
+CPEs. Set `SIXTYOPS_BENCH_DEV_HOST_ALIAS` to the recorded SSH alias. The lane
+holds the shared dev hardware lock through its read-backs and local poll. It
+uses one bank only. The lane runs `local-poll` to record AP versions and
+fingerprints.
 
 Guards, in this order:
 

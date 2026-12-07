@@ -4,7 +4,7 @@
 #
 # Usage, from the root of the checkout under test:
 #   /path/to/run-readonly-bench.sh <full-commit-sha> \
-#     [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one|both] [--target ap|cpe|both]
+#     [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both]
 #
 # Run this script from a trusted checkout of main. It tests the checkout in
 # the current directory, so the commit under test does not need to contain it.
@@ -39,7 +39,7 @@ refuse() {
 }
 
 usage() {
-  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one|both] [--target ap|cpe|both]" >&2
+  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both]" >&2
   exit 2
 }
 
@@ -130,7 +130,7 @@ esac
 if [ "$mode" = lab-update ]; then
   [ -n "$firmware_file" ] || refuse "lab-update requires --firmware-file"
   [[ $firmware_file != */* && $firmware_file != *\\* && $firmware_file = *.bin ]] || refuse "lab-update requires a .bin filename without a path"
-  [ "$bank_mode" = one ] || [ "$bank_mode" = both ] || refuse "--bank-mode must be one or both"
+  [ "$bank_mode" = one ] || refuse "--bank-mode must be one"
   [ "$target" = ap ] || [ "$target" = cpe ] || [ "$target" = both ] || refuse "--target must be ap, cpe, or both"
 elif [ -n "$firmware_file" ] || [ "$bank_mode" != one ] || [ "$target" != ap ]; then
   refuse "--firmware-file, --bank-mode, and --target are only valid with lab-update"
@@ -261,6 +261,44 @@ if [ "$mode" != integration ]; then
   fi
 fi
 
+dev_lock_pid=""
+dev_lock_host=""
+stop_dev_hardware_lock() {
+  [ -n "$dev_lock_pid" ] || return 0
+  ssh -T "$dev_lock_host" "child=\$(pgrep -P $dev_lock_pid || true); [ -z \"\$child\" ] || kill \$child; kill $dev_lock_pid" >/dev/null 2>&1
+}
+acquire_dev_hardware_lock() {
+  local lock_host=$1 lock_result
+  [[ $lock_host =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+  dev_lock_host=$lock_host
+  dev_lock_pid=$(ssh -T "$dev_lock_host" \
+    'setsid nohup flock -n /var/lock/sixtyops-dev-hardware.lock sleep 3600 >/dev/null 2>&1 </dev/null & echo $!' \
+    2>/dev/null) || return 1
+  [[ $dev_lock_pid =~ ^[1-9][0-9]*$ ]] || { dev_lock_pid=""; return 1; }
+  sleep 1
+  lock_result=$(ssh -T "$dev_lock_host" \
+    "if kill -0 $dev_lock_pid 2>/dev/null; then echo ALIVE; else echo DEAD; fi" 2>/dev/null) || { release_dev_hardware_lock >/dev/null 2>&1 || true; return 1; }
+  if [ "$lock_result" != ALIVE ]; then
+    dev_lock_pid=""
+    return 1
+  fi
+  lock_result=$(ssh -T "$dev_lock_host" \
+    'if flock -n /var/lock/sixtyops-dev-hardware.lock -c true; then echo FREE; else echo HELD; fi' \
+    2>/dev/null) || { release_dev_hardware_lock >/dev/null 2>&1 || true; return 1; }
+  [ "$lock_result" = HELD ] || { release_dev_hardware_lock >/dev/null 2>&1 || true; return 1; }
+  return 0
+}
+release_dev_hardware_lock() {
+  local lock_result
+  [ -n "$dev_lock_pid" ] || return 0
+  stop_dev_hardware_lock
+  lock_result=$(ssh -T "$dev_lock_host" \
+    'if flock -n /var/lock/sixtyops-dev-hardware.lock -c true; then echo FREE; else echo HELD; fi' \
+    2>/dev/null) || return 1
+  [ "$lock_result" = FREE ] || return 1
+  dev_lock_pid=""
+}
+
 # 4. Parse the access file and run one mode in a subshell. The credential
 # values exist only in this subshell and its children.
 set +e
@@ -334,7 +372,8 @@ set +e
 
   case $mode in
     local-switch) required="SIXTYOPS_TEST_SWITCH_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
-    firmware-stop | lab-update) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
+    firmware-stop) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
+    lab-update) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_DEV_HOST_ALIAS" ;;
     integration) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_TEST_AP_IP SIXTYOPS_TEST_SWITCH_IP" ;;
     *) required="SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
   esac
@@ -388,14 +427,25 @@ set +e
         echo "run-readonly-bench: REFUSED: the Manager URL is not the authorized dev host" >&2
         exit 2
       fi
-      echo "== lane: lab-update (operator-approved lab AP write)"
-      env "${unset_args[@]}" "$python" "$bench_dir/lab_update.py" --repo "$code_dir" --firmware-file "$firmware_file" --bank-mode "$bank_mode" --target "$target" 2>&1 \
-        | "$python" "$bench_dir/redact.py"
-      status=${PIPESTATUS[0]}
-      if [ "$status" = 0 ]; then
-        env "${unset_args[@]}" "$python" "$bench_dir/readonly_poll.py" --repo "$code_dir" 2>&1 \
+      if ! acquire_dev_hardware_lock "$SIXTYOPS_BENCH_DEV_HOST_ALIAS"; then
+        echo "lab-update: FAIL: shared dev hardware lock is held or unavailable"
+        status=1
+      else
+        trap 'release_dev_hardware_lock >/dev/null 2>&1 || true' EXIT
+        echo "== lane: lab-update (operator-approved lab AP write)"
+        env "${unset_args[@]}" "$python" "$bench_dir/lab_update.py" --repo "$code_dir" --firmware-file "$firmware_file" --bank-mode "$bank_mode" --target "$target" 2>&1 \
           | "$python" "$bench_dir/redact.py"
         status=${PIPESTATUS[0]}
+        if [ "$status" = 0 ]; then
+          env "${unset_args[@]}" "$python" "$bench_dir/readonly_poll.py" --repo "$code_dir" 2>&1 \
+            | "$python" "$bench_dir/redact.py"
+          status=${PIPESTATUS[0]}
+        fi
+        if ! release_dev_hardware_lock; then
+          echo "lab-update: FAIL: shared dev hardware lock did not release"
+          status=1
+        fi
+        trap - EXIT
       fi
       ;;
     local-poll)

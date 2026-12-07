@@ -492,13 +492,68 @@ def test_lab_update_refuses_non_dev_url_and_missing_firmware_file(tmp_path):
     stub.chmod(0o755)
     common = {**base_env, "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE": str(manager),
               "SIXTYOPS_BENCH_AP_ACCESS_FILE": str(ap),
+              "SIXTYOPS_BENCH_DEV_HOST_ALIAS": "synthetic-host",
               "SIXTYOPS_BENCH_PYTHON": str(stub),
               "SIXTYOPS_BENCH_SUMMARY_DIR": str(tmp_path / "out")}
     bad_host = subprocess.run([str(WRAPPER), head, "--mode", "lab-update", "--firmware-file", "x.bin"],
                               cwd=repo, env=common, capture_output=True, text=True, timeout=60)
     missing_file = subprocess.run([str(WRAPPER), head, "--mode", "lab-update"],
                                    cwd=repo, env=common, capture_output=True, text=True, timeout=60)
+    both_banks = subprocess.run([str(WRAPPER), head, "--mode", "lab-update",
+                                 "--firmware-file", "x.bin", "--bank-mode", "both"],
+                                cwd=repo, env=common, capture_output=True, text=True, timeout=60)
     assert bad_host.returncode == 2
     assert "not the authorized dev host" in bad_host.stdout + bad_host.stderr
     assert missing_file.returncode == 2
     assert "requires --firmware-file" in missing_file.stderr
+    assert both_banks.returncode == 2
+    assert "--bank-mode must be one" in both_banks.stderr
+
+
+@pytest.mark.parametrize("lock_busy", [False, True])
+def test_lab_update_holds_dev_lock_and_refuses_busy_lock(tmp_path, lock_busy):
+    base_env, repo, head = _make_bench_repo(tmp_path)
+    manager = _access_file(tmp_path / "manager.env",
+                            "Manager URL: https://sixtyops-dev.infra.treehouse.mn\n"
+                            "Manager CA file: /tmp/ca.pem\nManager username: synthetic-user\n"
+                            "Manager password: synthetic-pass\n")
+    ap = _access_file(tmp_path / "ap.env", "AP IP: 192.0.2.20\nShared device username: bench-user\n"
+                      "Shared device password: bench-pass\n")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    state = tmp_path / "lock-held"
+    python_stub = tmp_path / "python"
+    calls = tmp_path / "python-calls"
+    python_stub.write_text("#!/bin/sh\ncase \"$1\" in *lab_update.py|*readonly_poll.py) echo \"$1\" >> \"$PYTHON_CALLS\" ;; esac\nexit 0\n")
+    python_stub.chmod(0o755)
+    ssh_stub = bin_dir / "ssh"
+    ssh_stub.write_text("#!/bin/sh\nshift 2\ncommand=$1\n"
+                        "case \"$command\" in\n"
+                        "  *setsid*) echo 123; [ \"$LOCK_BUSY\" = 1 ] || touch \"$LOCK_STATE\" ;;\n"
+                        "  *'kill -0 123'*) [ -e \"$LOCK_STATE\" ] && echo ALIVE || echo DEAD ;;\n"
+                        "  *'pgrep -P 123'*) rm -f \"$LOCK_STATE\" ;;\n"
+                        "  *'flock -n '*'-c true'*) [ -e \"$LOCK_STATE\" ] && echo HELD || echo FREE ;;\n"
+                        "esac\n")
+    ssh_stub.chmod(0o755)
+    result = subprocess.run(
+        [str(WRAPPER), head, "--mode", "lab-update", "--firmware-file", "release.bin"],
+        cwd=repo,
+        env={**base_env, "PATH": f"{bin_dir}:/usr/bin:/bin", "PYTHON_CALLS": str(calls),
+             "LOCK_STATE": str(state), "LOCK_BUSY": "1" if lock_busy else "0",
+             "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE": str(manager),
+             "SIXTYOPS_BENCH_AP_ACCESS_FILE": str(ap),
+             "SIXTYOPS_BENCH_DEV_HOST_ALIAS": "synthetic-host",
+             "SIXTYOPS_BENCH_PYTHON": str(python_stub),
+             "SIXTYOPS_BENCH_SUMMARY_DIR": str(tmp_path / "out")},
+        capture_output=True, text=True, timeout=60)
+
+    output = result.stdout + result.stderr
+    if lock_busy:
+        assert result.returncode == 1
+        assert "shared dev hardware lock is held or unavailable" in output
+        assert not calls.exists()
+    else:
+        assert result.returncode == 0, output
+        assert "lab_update.py" in calls.read_text()
+        assert "readonly_poll.py" in calls.read_text()
+        assert not state.exists()

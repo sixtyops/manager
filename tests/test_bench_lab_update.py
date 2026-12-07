@@ -14,11 +14,13 @@ spec.loader.exec_module(lab_update)
 
 
 class FakeSession:
-    def __init__(self, states):
+    def __init__(self, states, cpe_ips=("192.0.2.45",), cpe_parent="192.0.2.44"):
         self.states = iter(states)
         self.calls = []
         self.job_ips = {}
         self.next_job = 0
+        self.aps = [{"ip": "192.0.2.44", "role": "ap"}]
+        self.cpes = [{"ip": ip, "ap_ip": cpe_parent, "role": "cpe"} for ip in cpe_ips]
 
     def send(self, method, path, **kwargs):
         self.calls.append((method, path, kwargs))
@@ -30,6 +32,10 @@ class FakeSession:
 
     def json(self, method, path):
         self.calls.append((method, path, {}))
+        if path == "/api/aps":
+            return {"aps": self.aps}
+        if path == "/api/cpes":
+            return {"cpes": self.cpes}
         job_id = path.rsplit("/", 1)[1]
         state = next(self.states)
         if isinstance(state, str):
@@ -47,11 +53,18 @@ def _device(ip, status, role="ap", parent_ap=None):
             "stage_history": [], "smoke_warnings": None, "smoke_checks": None}
 
 
+def run_lane(session, **kwargs):
+    kwargs.setdefault("username", "synthetic-user")
+    kwargs.setdefault("password", "synthetic-password")
+    kwargs.setdefault("readback", lambda **_: True)
+    return lab_update.run(session=session, **kwargs)
+
+
 def test_update_posts_once_to_configured_ap_and_prints_no_secrets(capsys):
     ap_ip = "192.0.2.44"
     session = FakeSession(["pending", "completed"])
 
-    assert lab_update.run(session=session, ap_ip=ap_ip, cpe_ips=["192.0.2.45"], target="ap", firmware_file="release.bin",
+    assert run_lane(session=session, ap_ip=ap_ip, cpe_ips=["192.0.2.45"], target="ap", firmware_file="release.bin",
                           bank_mode="one", sleep=lambda _: None) is True
 
     posts = [call for call in session.calls if call[0] == "POST" and call[1] == "/api/update-device"]
@@ -68,7 +81,7 @@ def test_bad_filename_is_refused_before_post(filename):
     session = FakeSession([])
 
     with pytest.raises(lab_update.ClientError):
-        lab_update.run(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"], target="ap", firmware_file=filename,
+        run_lane(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"], target="ap", firmware_file=filename,
                        bank_mode="one")
 
     assert not session.calls
@@ -81,7 +94,7 @@ def test_update_times_out_to_fail(capsys):
     def sleep(seconds):
         now[0] += seconds
 
-    passed = lab_update.run(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"], target="ap", firmware_file="release.bin",
+    passed = run_lane(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"], target="ap", firmware_file="release.bin",
                             bank_mode="one", sleep=sleep, clock=lambda: now[0])
 
     assert passed is False
@@ -101,9 +114,9 @@ def test_both_updates_ap_then_only_reported_cpes(capsys):
         {"status": "completed", "cancelled": False,
          "devices": {cpe_ips[1]: _device(cpe_ips[1], "success", "cpe", ap_ip)},
          "ap_cpe_map": {ap_ip: [cpe_ips[1]]}},
-    ])
+    ], cpe_ips=cpe_ips)
 
-    assert lab_update.run(session=session, ap_ip=ap_ip, cpe_ips=cpe_ips, target="both",
+    assert run_lane(session=session, ap_ip=ap_ip, cpe_ips=cpe_ips, target="both",
                           firmware_file="release.bin", bank_mode="one",
                           sleep=lambda _: None) is True
 
@@ -127,7 +140,7 @@ def test_completed_job_rejects_outside_device_without_printing_ip(capsys):
                                         outside_ip: _device(outside_ip, "success", "cpe", ap_ip)},
                             "ap_cpe_map": {ap_ip: [cpe_ip, outside_ip]}}])
 
-    assert not lab_update.run(session=session, ap_ip=ap_ip, cpe_ips=[cpe_ip], target="both",
+    assert not run_lane(session=session, ap_ip=ap_ip, cpe_ips=[cpe_ip], target="both",
                               firmware_file="release.bin", bank_mode="one",
                               sleep=lambda _: None)
     assert outside_ip not in capsys.readouterr().out
@@ -138,14 +151,57 @@ def test_invalid_job_status_fails_without_waiting(capsys):
     session = FakeSession(["failed", "completed"])
     sleeps = []
 
-    assert not lab_update.run(session=session, ap_ip="192.0.2.44",
+    assert not run_lane(session=session, ap_ip="192.0.2.44",
                               cpe_ips=["192.0.2.45"], target="ap",
                               firmware_file="release.bin", bank_mode="one",
                               sleep=sleeps.append)
     output = capsys.readouterr().out
     assert "lab-update: FAIL: job status=unknown" in output
     assert sleeps == []
-    assert len([call for call in session.calls if call[0] == "GET"]) == 1
+    assert len([call for call in session.calls if call[0] == "GET" and call[1].startswith("/api/job/")]) == 1
+
+
+def test_readback_takes_two_matching_samples(monkeypatch):
+    ap_ip = "192.0.2.44"
+    sample = {"firmware_version": "1.2.3", "active_bank": 1,
+              "bank1_version": "1.2.3", "bank2_version": "1.2.2",
+              "connected_count": 1, "config_sections": ("network", "radio")}
+    reads = []
+
+    async def read_ap(*args):
+        reads.append(args)
+        return sample
+
+    monkeypatch.setattr(lab_update, "_read_ap_snapshot", read_ap)
+    assert lab_update.readback_twice(session=FakeSession([]), ip=ap_ip, ap_ip=ap_ip,
+                                    cpe_ips=["192.0.2.45"], username="user", password="pass")
+    assert len(reads) == 2
+
+
+def test_cpe_readback_uses_manager_device_data_twice(monkeypatch):
+    ap_ip, cpe_ip = "192.0.2.44", "192.0.2.45"
+    sample = {"firmware_version": "1.2.3", "active_bank": 1,
+              "bank1_version": "1.2.3", "bank2_version": "1.2.2",
+              "connected_count": 1, "config_sections": ("network",)}
+
+    async def read_ap(*args):
+        return sample
+
+    monkeypatch.setattr(lab_update, "_read_ap_snapshot", read_ap)
+    session = FakeSession([], cpe_ips=[cpe_ip])
+    session.cpes[0].update({"firmware_version": "1.2.3", "active_bank": 1,
+                            "bank1_version": "1.2.3", "bank2_version": "1.2.2"})
+    assert lab_update.readback_twice(session=session, ip=cpe_ip, ap_ip=ap_ip,
+                                    cpe_ips=[cpe_ip], username="user", password="pass")
+    assert len([call for call in session.calls if call[1] == "/api/cpes"]) == 2
+
+
+def test_update_refuses_both_bank_mode_before_post():
+    session = FakeSession([])
+
+    assert not run_lane(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"],
+                        target="ap", firmware_file="release.bin", bank_mode="both")
+    assert not [call for call in session.calls if call[0] == "POST"]
 
 
 def test_completed_cancelled_job_fails(capsys):
@@ -154,9 +210,41 @@ def test_completed_cancelled_job_fails(capsys):
                             "devices": {ap_ip: _device(ap_ip, "success")},
                             "ap_cpe_map": {}}])
 
-    assert not lab_update.run(session=session, ap_ip=ap_ip, cpe_ips=["192.0.2.45"],
+    assert not run_lane(session=session, ap_ip=ap_ip, cpe_ips=["192.0.2.45"],
                               target="ap", firmware_file="release.bin", bank_mode="one",
                               sleep=lambda _: None)
     output = capsys.readouterr().out
     assert "lab-update: FAIL: device status=cancelled" in output
     assert ap_ip not in output
+
+
+@pytest.mark.parametrize("inventory", [[], [{"ip": "192.0.2.45", "ap_ip": "192.0.2.99", "role": "cpe"}]])
+def test_inventory_mismatch_prevents_all_update_posts(inventory):
+    session = FakeSession(["completed"])
+    session.cpes = inventory
+
+    assert not run_lane(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"],
+                        target="both", firmware_file="release.bin", bank_mode="one")
+    assert not [call for call in session.calls if call[0] == "POST"]
+
+
+def test_ap_target_requires_ap_inventory_record():
+    session = FakeSession(["completed"])
+    session.aps = [{"ip": "192.0.2.44", "role": "switch"}]
+
+    assert not run_lane(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"],
+                        target="ap", firmware_file="release.bin", bank_mode="one")
+    assert not [call for call in session.calls if call[0] == "POST"]
+
+
+def test_failed_readback_prevents_next_device_update():
+    ap_ip, cpe_ip = "192.0.2.44", "192.0.2.45"
+    session = FakeSession([{"status": "completed", "cancelled": False,
+                            "devices": {ap_ip: _device(ap_ip, "success")},
+                            "ap_cpe_map": {ap_ip: []}}])
+
+    assert not run_lane(session=session, ap_ip=ap_ip, cpe_ips=[cpe_ip], target="both",
+                        firmware_file="release.bin", bank_mode="one",
+                        readback=lambda **_: False)
+    assert [parse_qs(call[2]["body"])["ip"][0] for call in session.calls
+            if call[0] == "POST"] == [ap_ip]

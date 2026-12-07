@@ -32,18 +32,35 @@ def select_targets(ap_ip: str, cpe_ips: list[str], target: str) -> list[str]:
     return [ap_ip, *cpe_ips]
 
 
+def inventory_matches(session, ip: str, ap_ip: str, cpe_ips: list[str]) -> bool:
+    if ip == ap_ip:
+        records = session.json("GET", "/api/aps").get("aps")
+        matches = [row for row in records if isinstance(row, dict) and row.get("ip") == ip] if isinstance(records, list) else []
+        return len(matches) == 1 and matches[0].get("role") == "ap"
+    if ip not in cpe_ips:
+        return False
+    records = session.json("GET", "/api/cpes").get("cpes")
+    matches = [row for row in records if isinstance(row, dict) and row.get("ip") == ip] if isinstance(records, list) else []
+    return (len(matches) == 1 and matches[0].get("ap_ip") == ap_ip
+            and matches[0].get("role", "cpe") == "cpe")
+
+
 def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
-               firmware_file: str, bank_mode: str,
+               firmware_file: str, bank_mode: str, username: str, password: str,
                sleep=time.sleep, clock=time.monotonic) -> set[str] | None:
     if (not re.fullmatch(r"[^/\\]+\.bin", firmware_file)
             or firmware_file in (".", "..")):
         raise ClientError("firmware file must be a .bin filename without a path")
-    if bank_mode not in ("one", "both"):
-        raise ClientError("invalid bank mode")
+    if bank_mode != "one":
+        raise ClientError("only one bank is allowed")
+    if (not inventory_matches(session, ap_ip, ap_ip, cpe_ips)
+            or not inventory_matches(session, ip, ap_ip, cpe_ips)):
+        print("lab-update: FAIL: inventory mismatch")
+        return None
     response = session.send(
         "POST", "/api/update-device",
         body=urlencode({"ip": ip, "firmware_file": firmware_file,
-                        "bank_mode": bank_mode}),
+                        "bank_mode": "one"}),
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
     result = _json(response)
@@ -99,24 +116,47 @@ def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
 
 
 def run(*, session, ap_ip: str, cpe_ips: list[str], target: str,
-        firmware_file: str, bank_mode: str, sleep=time.sleep,
-        clock=time.monotonic) -> bool:
+        firmware_file: str, bank_mode: str, username: str, password: str,
+        readback=None, sleep=time.sleep, clock=time.monotonic) -> bool:
     targets = select_targets(ap_ip, cpe_ips, target)
+    if (not re.fullmatch(r"[^/\\]+\.bin", firmware_file)
+            or firmware_file in (".", "..")):
+        raise ClientError("firmware file must be a .bin filename without a path")
+    if bank_mode != "one":
+        print("lab-update: FAIL: only one bank is allowed")
+        return False
+    if (not inventory_matches(session, ap_ip, ap_ip, cpe_ips)
+            or any(not inventory_matches(session, ip, ap_ip, cpe_ips) for ip in targets)):
+        print("lab-update: FAIL: inventory mismatch")
+        return False
+    readback = readback or readback_twice
     updated_cpes = set()
     if target == "both":
         completed_cpes = update_one(session=session, ip=ap_ip, ap_ip=ap_ip,
                                     cpe_ips=cpe_ips, firmware_file=firmware_file,
-                                    bank_mode=bank_mode, sleep=sleep, clock=clock)
+                                    bank_mode=bank_mode, username=username, password=password,
+                                    sleep=sleep, clock=clock)
         if completed_cpes is None:
             return False
+        for device_ip in [ap_ip, *sorted(completed_cpes)]:
+            if not readback(session=session, ip=device_ip, ap_ip=ap_ip,
+                            cpe_ips=cpe_ips, username=username, password=password):
+                print("lab-update: FAIL: read-back failed")
+                return False
         updated_cpes.update(completed_cpes)
         targets = [ip for ip in targets[1:] if ip not in updated_cpes]
     for ip in targets:
         completed_cpes = update_one(session=session, ip=ip, ap_ip=ap_ip,
                                     cpe_ips=cpe_ips, firmware_file=firmware_file,
-                                    bank_mode=bank_mode, sleep=sleep, clock=clock)
+                                    bank_mode=bank_mode, username=username, password=password,
+                                    sleep=sleep, clock=clock)
         if completed_cpes is None:
             return False
+        for device_ip in [ip, *sorted(completed_cpes)]:
+            if not readback(session=session, ip=device_ip, ap_ip=ap_ip,
+                            cpe_ips=cpe_ips, username=username, password=password):
+                print("lab-update: FAIL: read-back failed")
+                return False
         updated_cpes.update(completed_cpes)
     print("lab-update: PASS")
     return True
@@ -138,11 +178,66 @@ async def connected_cpe_ips(ap_ip: str, username: str, password: str) -> list[st
     return ips
 
 
+async def _read_ap_snapshot(ap_ip: str, username: str, password: str,
+                            cpe_ips: list[str]) -> dict:
+    from updater.vendors.tachyon.client import TachyonClient
+
+    logging.disable(logging.CRITICAL)
+    client = TachyonClient(ap_ip, username, password)
+    if await client.login() is not True:
+        raise ClientError("lab AP login failed")
+    info = await client.get_device_info()
+    peers = await client.get_connected_cpes()
+    config = await client.get_config()
+    peer_ips = {str(ipaddress.IPv4Address(getattr(peer, "ip", ""))) for peer in peers}
+    if (not getattr(client, "last_connected_cpes_valid", False)
+            or peer_ips != set(cpe_ips) or not info.current_version
+            or info.active_bank not in (1, 2) or not info.bank1_version
+            or not info.bank2_version or not isinstance(config, dict)
+            or any(not isinstance(key, str) for key in config)):
+        raise ClientError("lab AP read-back is incomplete")
+    return {"firmware_version": info.current_version, "active_bank": info.active_bank,
+            "bank1_version": info.bank1_version, "bank2_version": info.bank2_version,
+            "connected_count": len(peers), "config_sections": tuple(sorted(config))}
+
+
+def readback_twice(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
+                   username: str, password: str) -> bool:
+    try:
+        snapshots = []
+        for _ in range(2):
+            ap = asyncio.run(_read_ap_snapshot(ap_ip, username, password, cpe_ips))
+            if ip == ap_ip:
+                device = ap
+            else:
+                records = session.json("GET", "/api/cpes").get("cpes")
+                matches = [row for row in records if isinstance(row, dict) and row.get("ip") == ip] if isinstance(records, list) else []
+                if len(matches) != 1 or matches[0].get("ap_ip") != ap_ip:
+                    raise ClientError("lab CPE read-back is unavailable")
+                row = matches[0]
+                device = {"firmware_version": row.get("firmware_version"),
+                          "active_bank": row.get("active_bank"),
+                          "bank1_version": row.get("bank1_version"),
+                          "bank2_version": row.get("bank2_version"),
+                          "connected_count": ap["connected_count"],
+                          "config_sections": ap["config_sections"]}
+                if (not device["firmware_version"] or device["active_bank"] not in (1, 2)
+                        or not device["bank1_version"] or not device["bank2_version"]):
+                    raise ClientError("lab CPE read-back is incomplete")
+            snapshots.append(device)
+        if snapshots[0] != snapshots[1]:
+            return False
+        print("lab-update: read-back: PASS")
+        return True
+    except Exception:
+        return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", required=True)
     parser.add_argument("--firmware-file", required=True)
-    parser.add_argument("--bank-mode", choices=("one", "both"), default="one")
+    parser.add_argument("--bank-mode", choices=("one",), default="one")
     parser.add_argument("--target", choices=("ap", "cpe", "both"), default="ap")
     args = parser.parse_args()
     sys.path.insert(0, str(Path(args.repo).resolve()))
@@ -161,7 +256,9 @@ def main() -> int:
         cpe_ips = asyncio.run(connected_cpe_ips(
             ap_ip, os.environ["SIXTYOPS_BENCH_AP_USER"], os.environ["SIXTYOPS_BENCH_AP_PASS"]))
         return 0 if run(session=session, ap_ip=ap_ip, cpe_ips=cpe_ips, target=args.target,
-                        firmware_file=args.firmware_file, bank_mode=args.bank_mode) else 1
+                        firmware_file=args.firmware_file, bank_mode=args.bank_mode,
+                        username=os.environ["SIXTYOPS_BENCH_AP_USER"],
+                        password=os.environ["SIXTYOPS_BENCH_AP_PASS"]) else 1
     except Exception:
         print("lab-update: FAIL: request or AP read failed")
         return 1
