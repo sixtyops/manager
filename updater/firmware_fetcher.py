@@ -214,20 +214,39 @@ def _beta_versions_in_page(html: str, links: list[tuple[str, str]]) -> set[str]:
         heading_text = unescape(re.sub(r"<[^>]+>", " ", heading_text))
         sections.append((heading.end(), bool(re.search(r"\bbeta(?:-\d+)?\b", heading_text, re.I))))
 
-    link_positions = {url: match.start() for match in RE_DOWNLOAD_LINK.finditer(html)
-                      for url, _ in [match.groups()]}
+    link_positions: dict[str, list[int]] = {}
+    for match in RE_DOWNLOAD_LINK.finditer(html):
+        link_positions.setdefault(match.group(1), []).append(match.start())
     for url, raw_version in links:
         version = _normalize_version(raw_version)
-        position = link_positions.get(url)
-        if position is not None:
+        positions = link_positions.get(url, [])
+        section_betas = []
+        for position in positions:
             section_beta = False
             for section_start, is_beta in sections:
                 if section_start > position:
                     break
                 section_beta = is_beta
-            if section_beta:
+            section_betas.append(section_beta)
+        if any(section_betas):
+            beta_versions.add(version)
+            continue
+
+        if re.search(r"\bbeta(?:-\d+)?\b", url.rsplit("/", 1)[-1], re.I):
+            beta_versions.add(version)
+            continue
+
+        href_pattern = re.escape(url)
+        for anchor in re.finditer(
+            rf"<a\b[^>]*href=[\"']{href_pattern}[\"'][^>]*>(.*?)</a>",
+            html,
+            re.I | re.S,
+        ):
+            link_text = unescape(re.sub(r"<[^>]+>", " ", anchor.group(1)))
+            if re.search(r"\bbeta(?:-\d+)?\b", link_text, re.I):
                 beta_versions.add(version)
                 continue
+
         version_pattern = re.escape(version)
         if re.search(
             rf"(?:v\.?\s*)?{version_pattern}(?:(?!\d).){{0,40}}?\bbeta(?:-\d+)?\b",
@@ -237,20 +256,6 @@ def _beta_versions_in_page(html: str, links: list[tuple[str, str]]) -> set[str]:
             beta_versions.add(version)
             continue
 
-        if re.search(r"\bbeta(?:-\d+)?\b", url.rsplit("/", 1)[-1], re.I):
-            beta_versions.add(version)
-            continue
-
-        href_pattern = re.escape(url)
-        anchor = re.search(
-            rf"<a\b[^>]*href=[\"']{href_pattern}[\"'][^>]*>(.*?)</a>",
-            html,
-            re.I | re.S,
-        )
-        if anchor:
-            link_text = unescape(re.sub(r"<[^>]+>", " ", anchor.group(1)))
-            if re.search(r"\bbeta(?:-\d+)?\b", link_text, re.I):
-                beta_versions.add(version)
     return beta_versions
 
 
