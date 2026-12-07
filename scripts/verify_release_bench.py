@@ -47,7 +47,7 @@ def unique(pairs):
 
 
 def verify(record, approved, run, attempt, candidate_sha, artifact, now):
-    for key in ("suite_fingerprint", "lab_manifest_fingerprint", "dev_bench_workflow_revision", "runner_label"):
+    for key in ("suite_fingerprint", "lab_manifest_fingerprint", "dev_bench_workflow_revision", "build_signer_digest", "runner_label"):
         if not approved.get(key):
             raise ValueError(f"approved-bench.json {key} is empty")
     for key, actual in (("suite_fingerprint", record.get("suite_revision")),
@@ -99,6 +99,9 @@ def main():
     parser.add_argument("--approved", type=Path, default=Path("release/approved-bench.json"))
     args = parser.parse_args()
     approved = json.loads(args.approved.read_text())
+    for key in ("suite_fingerprint", "lab_manifest_fingerprint", "dev_bench_workflow_revision", "build_signer_digest", "runner_label"):
+        if not approved.get(key):
+            raise ValueError(f"approved-bench.json {key} is empty")
     workflow = api(f"actions/runs/{args.run_id}/attempts/{args.attempt}")
     if workflow.get("id") != args.run_id or workflow.get("run_attempt") != args.attempt:
         raise ValueError("selected workflow run or attempt mismatch")
@@ -128,6 +131,7 @@ def main():
         "gh", "attestation", "verify", "oci://ghcr.io/sixtyops/manager@" + record["digest"],
         "--repo", "sixtyops/manager",
         "--cert-identity", "https://github.com/sixtyops/manager/.github/workflows/build-provenance.yml@refs/heads/main",
+        "--signer-digest", approved["build_signer_digest"],
         "--deny-self-hosted-runners",
         "--predicate-type", "https://github.com/sixtyops/manager/attestations/verified-source/v1",
         "--format", "json",

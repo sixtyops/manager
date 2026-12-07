@@ -117,6 +117,7 @@ def test_zip_link_entry_fails_before_open(monkeypatch):
     ("run", "selected workflow run or attempt mismatch"),
     ("attempt", "artifact is missing or ambiguous"),
     ("source", "signed source predicate does not match release tag and commit"),
+    ("signer", "attestation verification failed"),
     ("missing", "missing required fields"),
     ("verdict", "verdict must be PASS"),
     ("storage", "storage verification failed"),
@@ -148,6 +149,7 @@ def test_main_binds_github_artifact_and_signed_source(monkeypatch, tmp_path, fau
     approved = {
         "suite_fingerprint": "suite", "lab_manifest_fingerprint": "lab",
         "dev_bench_workflow_revision": "c" * 40, "runner_label": "lab-runner",
+        "build_signer_digest": "e" * 40,
         "dev_bench_workflow_path": ".github/workflows/dev-bench.yml",
     }
     approved_path = tmp_path / "approved.json"
@@ -188,13 +190,40 @@ def test_main_binds_github_artifact_and_signed_source(monkeypatch, tmp_path, fau
     completed = SimpleNamespace(stdout=json.dumps([{
         "verificationResult": {"statement": {"predicate": predicate}}
     }]))
-    monkeypatch.setattr(verifier.subprocess, "run", lambda *args, **kwargs: completed)
+    calls = []
+    def run(*args, **kwargs):
+        calls.append((args, kwargs))
+        if fault == "signer":
+            raise verifier.subprocess.CalledProcessError(1, args[0], stderr="signer digest mismatch")
+        return completed
+    monkeypatch.setattr(verifier.subprocess, "run", run)
     monkeypatch.setattr("sys.argv", ["verify_release_bench.py", "--run-id", str(run_id),
                                     "--attempt", str(attempt), "--candidate-sha", candidate_sha,
                                     "--approved", str(approved_path)])
 
     if fault is None:
         assert verifier.main() is None
+        command = calls[0][0][0]
+        assert command[command.index("--signer-digest") + 1] == approved["build_signer_digest"]
+    elif fault == "signer":
+        with pytest.raises(verifier.subprocess.CalledProcessError):
+            verifier.main()
     else:
         with pytest.raises(ValueError, match=message):
             verifier.main()
+
+
+def test_empty_build_signer_digest_fails_before_github_call(tmp_path, monkeypatch):
+    approved = {
+        "suite_fingerprint": "suite", "lab_manifest_fingerprint": "lab",
+        "dev_bench_workflow_revision": "c" * 40, "build_signer_digest": "",
+        "runner_label": "lab-runner",
+    }
+    path = tmp_path / "approved.json"
+    path.write_text(json.dumps(approved))
+    monkeypatch.setattr("sys.argv", ["verify_release_bench.py", "--run-id", "1",
+                                    "--attempt", "1", "--candidate-sha", "a" * 40,
+                                    "--approved", str(path)])
+    monkeypatch.setattr(verifier, "api", lambda _path: pytest.fail("API called"))
+    with pytest.raises(ValueError, match="build_signer_digest is empty"):
+        verifier.main()
