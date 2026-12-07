@@ -216,6 +216,22 @@ class TestScrapePage:
         }
         assert warnings == []
 
+    def test_current_303l_table_keeps_beta_out_of_stable(self, fetcher):
+        html = (FIXTURE_DIR / "tna_303l_beta_label.html").read_text()
+        with patch(
+            "updater.firmware_fetcher.httpx.AsyncClient",
+            return_value=self._make_mock_client(html),
+        ):
+            releases, warnings = asyncio.run(
+                fetcher._scrape_page("tna-303l", FRESHDESK_PAGES["tna-303l"])
+            )
+
+        assert {r.version: r.channel for r in releases} == {
+            "1.15.1": "stable",
+            "1.15.2": "beta",
+        }
+        assert warnings == []
+
 
 class TestFamilyPageDiscovery(TestScrapePage):
     def test_discovers_supported_families_and_skips_unsupported_successor(self):
@@ -367,6 +383,22 @@ class TestFamilyPageDiscovery(TestScrapePage):
         html = """
         <table><tr><td><strong dir="ltr">Latest beta</strong></td>
         <td>vendor changed this cell</td></tr></table>
+        <a href="https://tachyon-networks.com/fw/tna-30x/1.15.2/tna-30x-1.15.2.bin">
+        Version 1.15.2</a>
+        """
+        with patch(
+            "updater.firmware_fetcher.httpx.AsyncClient",
+            return_value=self._make_mock_client(html),
+        ):
+            releases, warnings = asyncio.run(
+                fetcher._scrape_page("tna-30x", "https://example/tna-30x")
+            )
+
+        assert releases == []
+        assert warnings
+
+    def test_tna_page_without_summary_table_fails_closed(self, fetcher):
+        html = """
         <a href="https://tachyon-networks.com/fw/tna-30x/1.15.2/tna-30x-1.15.2.bin">
         Version 1.15.2</a>
         """

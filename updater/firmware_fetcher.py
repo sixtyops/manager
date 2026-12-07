@@ -499,13 +499,15 @@ class FirmwareFetcher:
                     channel = "beta"
                 else:
                     continue  # skip older versions
-            else:
-                # Pages without a summary table (e.g. TNS-100): treat the
-                # first (newest) link as stable, skip the rest.
+            elif platform == "tns-100":
+                # TNS-100 has no summary table. Treat its first link as stable.
                 if not releases:
                     channel = "stable"
                 else:
                     break
+            else:
+                # Supported TNA pages must have a parsed summary table.
+                continue
 
             filename = download_url.rsplit("/", 1)[-1]
             releases.append(FirmwareRelease(
