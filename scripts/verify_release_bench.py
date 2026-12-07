@@ -17,6 +17,26 @@ import acceptance_contract
 LIMIT = 8192
 
 
+def read_acceptance_zip(raw_archive):
+    import io
+
+    with zipfile.ZipFile(io.BytesIO(raw_archive)) as archive:
+        entries = archive.infolist()
+        if len(entries) != 1:
+            raise ValueError("unsafe or substituted artifact entries")
+        entry = entries[0]
+        mode = (entry.external_attr >> 16) & 0o170000
+        if (entry.filename != "bench-acceptance.json" or entry.is_dir()
+                or mode in (0o040000, 0o120000) or entry.file_size > LIMIT
+                or entry.compress_size > LIMIT):
+            raise ValueError("unsafe or substituted artifact entries")
+        with archive.open(entry) as member:
+            raw = member.read(LIMIT + 1)
+        if len(raw) > LIMIT:
+            raise ValueError("acceptance record exceeds size limit")
+        return raw
+
+
 def unique(pairs):
     result = {}
     for key, value in pairs:
@@ -49,12 +69,7 @@ def verify(record, approved, run, attempt, candidate_sha, artifact, now):
         raise ValueError("artifact binding, expiry, or digest mismatch")
     if len(artifact["archive"]) > LIMIT * 2:
         raise ValueError("artifact archive exceeds size limit")
-    import io
-    with zipfile.ZipFile(io.BytesIO(artifact["archive"])) as archive:
-        entries = archive.infolist()
-        if len(entries) != 1 or entries[0].filename != "bench-acceptance.json" or entries[0].file_size > LIMIT:
-            raise ValueError("unsafe or substituted artifact entries")
-        raw = archive.read(entries[0])
+    raw = read_acceptance_zip(artifact["archive"])
     validated = acceptance_contract.validate(raw)
     if validated != record:
         raise ValueError("artifact record substitution")
@@ -99,7 +114,7 @@ def main():
     with urllib.request.urlopen(artifact["archive_download_url"], timeout=30) as response:
         archive = response.read(LIMIT * 2 + 1)
     artifact["archive"] = archive
-    raw = zipfile.ZipFile(__import__("io").BytesIO(archive)).read("bench-acceptance.json")
+    raw = read_acceptance_zip(archive)
     record = acceptance_contract.validate(raw)
     verify(record, approved, workflow, args.attempt, args.candidate_sha,
            {**artifact, "workflow_run": {"id": args.run_id}, "digest": artifact.get("digest")}, __import__("time").time())

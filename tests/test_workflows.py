@@ -41,7 +41,21 @@ def test_build_provenance_uses_only_github_hosted_runner_and_required_permission
 
 def test_release_verifier_precedes_publication():
     source = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
-    assert source.index("name: Verify dev-bench evidence") < source.index("name: Create GitHub Release")
+    workflow = yaml.load(source, Loader=yaml.BaseLoader)
+    verify = workflow["jobs"]["verify-release-bench"]
+    assert verify["runs-on"] == "ubuntu-latest"
+    assert verify["permissions"] == {"contents": "read", "actions": "read"}
+    checkout = next(step for step in verify["steps"] if step.get("uses") == "actions/checkout@v4")
+    assert checkout["with"]["ref"] == "${{ vars.RELEASE_VERIFIER_SHA }}"
+    validate = verify["steps"][0]
+    assert validate["env"]["VERIFIER_SHA"] == "${{ vars.RELEASE_VERIFIER_SHA }}"
+    assert "^[0-9a-fA-F]{40}$" in validate["run"]
+    assert "::error::" in validate["run"]
+    evidence = verify["steps"][-1]["run"]
+    assert "scripts/verify_release_bench.py" in evidence
+    assert "release/approved-bench.json" in evidence
+    assert "verify-release-bench" in workflow["jobs"]["release"]["needs"]
+    assert "verify-release-bench" in workflow["jobs"]["docker-push"]["needs"]
 
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"

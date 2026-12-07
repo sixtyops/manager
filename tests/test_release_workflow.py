@@ -5,6 +5,8 @@ from pathlib import Path
 import re
 import subprocess
 
+import yaml
+
 import pytest
 
 
@@ -91,15 +93,33 @@ def test_validation_precedes_every_checkout_and_shell_has_no_templates():
         assert "${{" not in body
 
 
+def test_trusted_verifier_job_is_hosted_read_only_and_pinned():
+    workflow = yaml.safe_load(SOURCE)
+    verify = workflow["jobs"]["verify-release-bench"]
+    assert verify["runs-on"] == "ubuntu-latest"
+    assert verify["permissions"] == {"contents": "read", "actions": "read"}
+    checkout = next(step for step in verify["steps"] if step.get("uses") == "actions/checkout@v4")
+    assert checkout["with"]["ref"] == "${{ vars.RELEASE_VERIFIER_SHA }}"
+    validate = verify["steps"][0]
+    assert validate["env"]["VERIFIER_SHA"] == "${{ vars.RELEASE_VERIFIER_SHA }}"
+    assert "^[0-9a-fA-F]{40}$" in validate["run"]
+    assert "::error::" in validate["run"]
+    verify_step = verify["steps"][-1]["run"]
+    assert "scripts/verify_release_bench.py" in verify_step
+    assert "release/approved-bench.json" in verify_step
+    assert "verify-release-bench" in workflow["jobs"]["release"]["needs"]
+    assert "verify-release-bench" in workflow["jobs"]["docker-push"]["needs"]
+
+
 def test_job_and_permission_gates_are_retained():
     assert "    if: github.event_name == 'workflow_dispatch'" in JOBS["validate-dispatch"]
     assert "    needs: [validate-dispatch]" in JOBS["test"]
     assert "    if: always() && (needs.validate-dispatch.result == 'success' || needs.validate-dispatch.result == 'skipped')" in JOBS["test"]
-    assert "    needs: [test]" in JOBS["release"]
-    assert "    if: always() && needs.test.result == 'success'" in JOBS["release"]
+    assert "    needs: [test, verify-release-bench]" in JOBS["release"]
+    assert "needs.verify-release-bench.result == 'success'" in JOBS["release"]
     assert "    permissions:\n      contents: write\n" in JOBS["release"]
-    assert "    needs: [release]" in JOBS["docker-push"]
-    assert "    if: always() && needs.release.result == 'success'" in JOBS["docker-push"]
+    assert "    needs: [release, verify-release-bench]" in JOBS["docker-push"]
+    assert "needs.verify-release-bench.result == 'success'" in JOBS["docker-push"]
     assert "    permissions:\n      contents: read\n      packages: write\n" in JOBS["docker-push"]
     steps = JOBS["release"]
     assert steps.index("Verify release tag is signed") < steps.index("Determine release type") < steps.index("Create GitHub Release")
