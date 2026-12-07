@@ -315,7 +315,7 @@ set +e
   unset SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS
   unset SIXTYOPS_TEST_AP_IP SIXTYOPS_TEST_CONFIG_AP_IP SIXTYOPS_TEST_SWITCH_IP
   unset SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_SM_303L_IP SIXTYOPS_BENCH_SM_303X_IP
-  unset SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS
+  unset SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_LAB_CPE_IPS
   redact_n=0
   seen_keys="|"
   parse_access_source() {
@@ -331,7 +331,7 @@ set +e
         "Manager URL" | "Manager CA file" | "Manager username" | "Manager password")
           [ "$source_kind" = manager ] || [ "$source_kind" = legacy ] || { echo "run-readonly-bench: REFUSED: a key is in the wrong access source" >&2; return 2; }
           ;;
-        "AP IP" | "TNS-100 IP" | "303L SM IP" | "303X SM IP" | "Shared device username" | "Shared device password")
+        "AP IP" | "TNS-100 IP" | "303L SM IP" | "303X SM IP" | "Shared device username" | "Shared device password" | "SIXTYOPS_BENCH_LAB_CPE_IPS")
           [ "$source_kind" = ap ] || [ "$source_kind" = legacy ] || { echo "run-readonly-bench: REFUSED: a key is in the wrong access source" >&2; return 2; }
           ;;
         *) echo "run-readonly-bench: REFUSED: an access source has an unsupported key" >&2; return 2 ;;
@@ -351,6 +351,7 @@ set +e
         "303X SM IP") export SIXTYOPS_BENCH_SM_303X_IP="$value" ;;
         "Shared device username") export SIXTYOPS_BENCH_AP_USER="$value" ;;
         "Shared device password") export SIXTYOPS_BENCH_AP_PASS="$value" ;;
+        "SIXTYOPS_BENCH_LAB_CPE_IPS") export SIXTYOPS_BENCH_LAB_CPE_IPS="$value" ;;
       esac
       if [ -n "$value" ]; then
         redact_n=$((redact_n + 1))
@@ -380,7 +381,7 @@ set +e
   case $mode in
     local-switch) required="SIXTYOPS_TEST_SWITCH_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
     firmware-stop) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
-    lab-update) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_DEV_HOST_ALIAS" ;;
+    lab-update) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_LAB_CPE_IPS SIXTYOPS_BENCH_DEV_HOST_ALIAS" ;;
     integration) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_TEST_AP_IP SIXTYOPS_TEST_SWITCH_IP" ;;
     *) required="SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
   esac
@@ -441,21 +442,34 @@ set +e
         echo "lab-update: FAIL: shared dev hardware lock is held or unavailable"
         status=1
       else
-        trap 'release_dev_hardware_lock >/dev/null 2>&1 || true' EXIT
+        lab_job_unresolved=1
+        job_unresolved_reported=0
+        trap 'if [ "$lab_job_unresolved" = 1 ]; then if [ "$job_unresolved_reported" = 0 ]; then echo "lab-update: FAIL: job still running, lock kept"; fi; else release_dev_hardware_lock >/dev/null 2>&1 || true; fi' EXIT
         echo "== lane: lab-update (operator-approved lab AP write)"
         env "${unset_args[@]}" "$python" "$bench_dir/lab_update.py" --repo "$code_dir" --firmware-file "$firmware_file" --bank-mode "$bank_mode" --target "$target" 2>&1 \
           | "$python" "$bench_dir/redact.py"
         status=${PIPESTATUS[0]}
+        if [ "$status" = 75 ]; then
+          job_unresolved_reported=1
+        elif [ "$status" = 0 ] || [ "$status" = 1 ]; then
+          lab_job_unresolved=0
+        else
+          echo "lab-update: FAIL: job still running, lock kept"
+          job_unresolved_reported=1
+          status=75
+        fi
         if [ "$status" = 0 ]; then
           env "${unset_args[@]}" "$python" "$bench_dir/readonly_poll.py" --repo "$code_dir" 2>&1 \
             | "$python" "$bench_dir/redact.py"
           status=${PIPESTATUS[0]}
         fi
-        if ! release_dev_hardware_lock; then
-          echo "lab-update: FAIL: shared dev hardware lock did not release"
-          status=1
+        if [ "$lab_job_unresolved" = 0 ]; then
+          if ! release_dev_hardware_lock; then
+            echo "lab-update: FAIL: shared dev hardware lock did not release"
+            status=1
+          fi
+          trap - EXIT
         fi
-        trap - EXIT
       fi
       ;;
     local-poll)

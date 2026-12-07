@@ -486,7 +486,7 @@ def test_lab_update_refuses_non_dev_url_and_missing_firmware_file(tmp_path):
                             "Manager URL: https://example.invalid\nManager CA file: /tmp/ca.pem\n"
                             "Manager username: synthetic-user\nManager password: synthetic-pass\n")
     ap = _access_file(tmp_path / "ap.env", "AP IP: 192.0.2.20\nShared device username: bench-user\n"
-                      "Shared device password: bench-pass\n")
+                      "Shared device password: bench-pass\nSIXTYOPS_BENCH_LAB_CPE_IPS: 192.0.2.45\n")
     stub = tmp_path / "python"
     stub.write_text("#!/bin/sh\nexit 0\n")
     stub.chmod(0o755)
@@ -510,24 +510,26 @@ def test_lab_update_refuses_non_dev_url_and_missing_firmware_file(tmp_path):
     assert "--bank-mode must be one" in both_banks.stderr
 
 
-@pytest.mark.parametrize("lock_busy,host_matches,helper_fails", [
-    (False, True, False), (True, True, False), (False, False, False), (False, True, True),
+@pytest.mark.parametrize("lock_busy,host_matches,helper_fails,job_running", [
+    (False, True, False, False), (True, True, False, False),
+    (False, False, False, False), (False, True, True, False),
+    (False, True, False, True),
 ])
 def test_lab_update_validates_host_holds_and_releases_lock(
-        tmp_path, lock_busy, host_matches, helper_fails):
+        tmp_path, lock_busy, host_matches, helper_fails, job_running):
     base_env, repo, head = _make_bench_repo(tmp_path)
     manager = _access_file(tmp_path / "manager.env",
                             "Manager URL: https://sixtyops-dev.infra.treehouse.mn\n"
                             "Manager CA file: /tmp/ca.pem\nManager username: synthetic-user\n"
                             "Manager password: synthetic-pass\n")
     ap = _access_file(tmp_path / "ap.env", "AP IP: 192.0.2.20\nShared device username: bench-user\n"
-                      "Shared device password: bench-pass\n")
+                      "Shared device password: bench-pass\nSIXTYOPS_BENCH_LAB_CPE_IPS: 192.0.2.45\n")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     state = tmp_path / "lock-held"
     python_stub = tmp_path / "python"
     calls = tmp_path / "python-calls"
-    python_stub.write_text("#!/bin/sh\ncase \"$1\" in *lab_update.py|*readonly_poll.py) echo \"$1\" >> \"$PYTHON_CALLS\" ;; esac\ncase \"$1\" in *lab_update.py) [ \"$HELPER_FAIL\" = 1 ] && exit 7 ;; esac\nexit 0\n")
+    python_stub.write_text("#!/bin/sh\ncase \"$1\" in *lab_update.py|*readonly_poll.py) echo \"$1\" >> \"$PYTHON_CALLS\" ;; esac\ncase \"$1\" in *lab_update.py) echo \"$SIXTYOPS_BENCH_LAB_CPE_IPS\" > \"$APPROVAL_OUT\"; if [ \"$JOB_RUNNING\" = 1 ]; then echo 'lab-update: FAIL: job still running, lock kept'; exit 75; fi; [ \"$HELPER_FAIL\" = 1 ] && exit 1 ;; esac\nexit 0\n")
     python_stub.chmod(0o755)
     ssh_stub = bin_dir / "ssh"
     ssh_stub.write_text("#!/bin/sh\nif [ \"$1\" = -T ] && [ \"$3\" = hostname ]; then echo \"$SSH_HOSTNAME\"; exit 0; fi\nshift 2\ncommand=$1\n"
@@ -544,6 +546,7 @@ def test_lab_update_validates_host_holds_and_releases_lock(
         env={**base_env, "PATH": f"{bin_dir}:/usr/bin:/bin", "PYTHON_CALLS": str(calls),
              "LOCK_STATE": str(state), "LOCK_BUSY": "1" if lock_busy else "0",
              "LOCK_COMMAND": str(tmp_path / "lock-command"), "HELPER_FAIL": "1" if helper_fails else "0",
+             "JOB_RUNNING": "1" if job_running else "0", "APPROVAL_OUT": str(tmp_path / "approval-out"),
              "SSH_HOSTNAME": "manager-dev01" if host_matches else "other-host",
              "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE": str(manager),
              "SIXTYOPS_BENCH_AP_ACCESS_FILE": str(ap),
@@ -563,12 +566,48 @@ def test_lab_update_validates_host_holds_and_releases_lock(
         assert "shared dev hardware lock is held or unavailable" in output
         assert not calls.exists()
     elif helper_fails:
-        assert result.returncode == 7
+        assert result.returncode == 1
         assert not state.exists()
+    elif job_running:
+        assert result.returncode == 75
+        assert "lab-update: FAIL: job still running, lock kept" in output
+        assert state.exists()
     else:
         assert result.returncode == 0, output
         assert "lab_update.py" in calls.read_text()
         assert "readonly_poll.py" in calls.read_text()
         assert not state.exists()
-    if host_matches and not lock_busy:
+        assert (tmp_path / "approval-out").read_text().strip() == "192.0.2.45"
+        assert "192.0.2.45" not in output
+    if host_matches and not lock_busy and not job_running:
         assert "sleep 14400" in (tmp_path / "lock-command").read_text()
+
+
+@pytest.mark.parametrize("approval_line", [None, "SIXTYOPS_BENCH_LAB_CPE_IPS: "])
+@pytest.mark.parametrize("target", ["ap", "cpe"])
+def test_lab_update_requires_nonempty_explicit_cpe_approval(tmp_path, approval_line, target):
+    base_env, repo, head = _make_bench_repo(tmp_path)
+    manager = _access_file(tmp_path / "manager.env",
+                            "Manager URL: https://sixtyops-dev.infra.treehouse.mn\n"
+                            "Manager CA file: /tmp/ca.pem\nManager username: synthetic-user\n"
+                            "Manager password: synthetic-pass\n")
+    content = "AP IP: 192.0.2.20\nShared device username: bench-user\nShared device password: bench-pass\n"
+    if approval_line is not None:
+        content += approval_line + "\n"
+    ap = _access_file(tmp_path / "ap.env", content)
+    python_stub = tmp_path / "python"
+    python_stub.write_text("#!/bin/sh\nexit 0\n")
+    python_stub.chmod(0o755)
+    result = subprocess.run(
+        [str(WRAPPER), head, "--mode", "lab-update", "--firmware-file", "x.bin",
+         "--target", target],
+        cwd=repo,
+        env={**base_env, "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE": str(manager),
+             "SIXTYOPS_BENCH_AP_ACCESS_FILE": str(ap),
+             "SIXTYOPS_BENCH_DEV_HOST_ALIAS": "synthetic-host",
+             "SIXTYOPS_BENCH_PYTHON": str(python_stub),
+             "SIXTYOPS_BENCH_SUMMARY_DIR": str(tmp_path / "out")},
+        capture_output=True, text=True, timeout=60)
+
+    assert result.returncode == 2
+    assert "required access fields are missing" in result.stdout + result.stderr

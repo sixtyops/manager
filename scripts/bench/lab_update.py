@@ -14,8 +14,27 @@ from urllib.parse import urlencode
 
 from trusted_api.client import ClientError, Session, _json
 
-MAX_WAIT = 30 * 60
+# Leave time within the four-hour holder for read-backs and local-poll.
+MAX_WAIT = 4 * 60 * 60 - 30 * 60
 POLL_SECONDS = 15
+job_may_be_active = False
+
+
+class JobStillRunning(ClientError):
+    """A submitted job did not reach a terminal state before lock expiry."""
+
+
+def parse_approved_cpe_ips(value: str) -> list[str]:
+    if not isinstance(value, str) or not value.strip():
+        raise ClientError("approved lab CPE list is missing")
+    parts = [item.strip() for item in value.split(",")]
+    try:
+        ips = [str(ipaddress.IPv4Address(item)) for item in parts]
+    except ipaddress.AddressValueError as exc:
+        raise ClientError("approved lab CPE list is invalid") from exc
+    if any(not item for item in parts) or len(set(ips)) != len(ips):
+        raise ClientError("approved lab CPE list is invalid")
+    return ips
 
 
 def _valid_bank(value: object) -> bool:
@@ -57,40 +76,63 @@ def inventory_matches(session, ip: str, ap_ip: str, cpe_ips: list[str]) -> bool:
             and matches[0].get("role", "cpe") == "cpe")
 
 
+def lab_cpe_inventory_matches(session, ap_ip: str, cpe_ips: list[str]) -> bool:
+    records = session.json("GET", "/api/cpes").get("cpes")
+    if not isinstance(records, list):
+        return False
+    managed = [row.get("ip") for row in records
+               if isinstance(row, dict) and row.get("ap_ip") == ap_ip]
+    return (all(isinstance(ip, str) for ip in managed)
+            and len(managed) == len(set(managed))
+            and set(managed) == set(cpe_ips))
+
+
 def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
                firmware_file: str, bank_mode: str, username: str, password: str,
-               pre_snapshots: dict, sleep=time.sleep,
-               clock=time.monotonic) -> tuple[set[str], dict] | None:
+               pre_snapshots: dict, approved_cpe_ips: list[str], deadline: float,
+               sleep=time.sleep, clock=time.monotonic) -> tuple[set[str], dict] | None:
     if (not re.fullmatch(r"[^/\\]+\.bin", firmware_file)
             or firmware_file in (".", "..")):
         raise ClientError("firmware file must be a .bin filename without a path")
     if bank_mode != "one":
         raise ClientError("only one bank is allowed")
-    if (not inventory_matches(session, ap_ip, ap_ip, cpe_ips)
+    if (not lab_cpe_inventory_matches(session, ap_ip, cpe_ips)
+            or not inventory_matches(session, ap_ip, ap_ip, cpe_ips)
             or not inventory_matches(session, ip, ap_ip, cpe_ips)):
         print("lab-update: FAIL: inventory mismatch")
         return None
-    response = session.send(
-        "POST", "/api/update-device",
-        body=urlencode({"ip": ip, "firmware_file": firmware_file,
-                        "bank_mode": "one"}),
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-    )
-    result = _json(response)
+    if clock() >= deadline:
+        print("lab-update: FAIL: update deadline reached before submission")
+        return None
+    global job_may_be_active
+    job_may_be_active = True
+    try:
+        response = session.send(
+            "POST", "/api/update-device",
+            body=urlencode({"ip": ip, "firmware_file": firmware_file,
+                            "bank_mode": "one"}),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        result = _json(response)
+    except Exception as exc:
+        raise JobStillRunning("lab-update: FAIL: job still running, lock kept") from exc
+    if not isinstance(result, dict):
+        raise JobStillRunning("lab-update: FAIL: job still running, lock kept")
     job_id = result.get("job_id")
-    if (type(result.get("device_count")) is not int or result["device_count"] != 1
-            or not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{8}", job_id)):
-        raise ClientError("update submission is unconfirmed")
-    deadline = clock() + MAX_WAIT
+    if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{8}", job_id):
+        raise JobStillRunning("lab-update: FAIL: job still running, lock kept")
+    if type(result.get("device_count")) is not int or result["device_count"] != 1:
+        raise JobStillRunning("lab-update: FAIL: job still running, lock kept")
     while clock() < deadline:
-        state = session.json("GET", f"/api/job/{job_id}")
-        raw_status = state.get("status")
-        status = raw_status if raw_status in ("pending", "running", "completed") else "unknown"
+        try:
+            state = session.json("GET", f"/api/job/{job_id}")
+            raw_status = state.get("status") if isinstance(state, dict) else None
+        except Exception:
+            raw_status = None
+        status = raw_status if raw_status in ("pending", "running", "completed") else "unavailable"
         print(f"lab-update: job={job_id} status={status}")
-        if raw_status not in ("pending", "running", "completed"):
-            print(f"lab-update: FAIL: job status={status}")
-            return None
         if raw_status == "completed":
+            job_may_be_active = False
             if state.get("cancelled") is True:
                 print("lab-update: FAIL: device status=cancelled")
                 return None
@@ -99,10 +141,17 @@ def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
             mapped_cpes = ap_cpe_map.get(ap_ip, []) if isinstance(ap_cpe_map, dict) else None
             if (not isinstance(mapped_cpes, list)
                     or any(not isinstance(value, str) for value in mapped_cpes)
-                    or not set(mapped_cpes).issubset(cpe_ips)):
+                    or len(set(mapped_cpes)) != len(mapped_cpes)
+                    or not set(mapped_cpes).issubset(cpe_ips)
+                    or not set(mapped_cpes).issubset(approved_cpe_ips)):
                 print("lab-update: FAIL: device status=unknown")
                 return None
             if not isinstance(devices, dict) or ip not in devices:
+                print("lab-update: FAIL: device status=unknown")
+                return None
+            job_cpes = {device_ip for device_ip, device_state in devices.items()
+                        if isinstance(device_state, dict) and device_state.get("role") == "cpe"}
+            if job_cpes != set(mapped_cpes):
                 print("lab-update: FAIL: device status=unknown")
                 return None
             target_state = devices[ip]
@@ -135,28 +184,40 @@ def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
                     continue
                 other_status = other_state.get("status") if isinstance(other_state, dict) else None
                 safe_status = other_status if other_status in ("success", "skipped", "failed", "pending", "running", "cancelled", "deferred") else "unknown"
-                if other_ip not in cpe_ips or other_status not in ("success", "skipped"):
+                if (other_ip not in cpe_ips or other_ip not in approved_cpe_ips
+                        or other_status not in ("success", "skipped")):
                     print(f"lab-update: FAIL: device status={safe_status}")
                     return None
                 if other_status == "success":
                     successful_cpes.add(other_ip)
             return successful_cpes, expected
-        sleep(min(POLL_SECONDS, max(0, deadline - clock())))
-    print("lab-update: FAIL: timed out")
-    return None
+        try:
+            sleep(min(POLL_SECONDS, max(0, deadline - clock())))
+        except Exception:
+            continue
+    raise JobStillRunning("lab-update: FAIL: job still running, lock kept")
 
 
 def run(*, session, ap_ip: str, cpe_ips: list[str], target: str,
         firmware_file: str, bank_mode: str, username: str, password: str,
-        readback=None, pre_read=None, sleep=time.sleep, clock=time.monotonic) -> bool:
+        approved_cpe_ips: list[str],
+        readback=None, pre_read=None, deadline: float | None = None,
+        sleep=time.sleep, clock=time.monotonic) -> bool:
+    global job_may_be_active
+    job_may_be_active = False
+    deadline = deadline if deadline is not None else clock() + MAX_WAIT
     targets = select_targets(ap_ip, cpe_ips, target)
+    if set(cpe_ips) != set(approved_cpe_ips) or len(cpe_ips) != len(approved_cpe_ips):
+        print("lab-update: FAIL: lab CPE approval does not match connected clients")
+        return False
     if (not re.fullmatch(r"[^/\\]+\.bin", firmware_file)
             or firmware_file in (".", "..")):
         raise ClientError("firmware file must be a .bin filename without a path")
     if bank_mode != "one":
         print("lab-update: FAIL: only one bank is allowed")
         return False
-    if (not inventory_matches(session, ap_ip, ap_ip, cpe_ips)
+    if (not lab_cpe_inventory_matches(session, ap_ip, cpe_ips)
+            or not inventory_matches(session, ap_ip, ap_ip, cpe_ips)
             or any(not inventory_matches(session, ip, ap_ip, cpe_ips) for ip in targets)):
         print("lab-update: FAIL: inventory mismatch")
         return False
@@ -179,7 +240,8 @@ def run(*, session, ap_ip: str, cpe_ips: list[str], target: str,
         result = update_one(session=session, ip=ap_ip, ap_ip=ap_ip,
                             cpe_ips=cpe_ips, firmware_file=firmware_file,
                             bank_mode=bank_mode, username=username, password=password,
-                            pre_snapshots=pre_snapshots, sleep=sleep, clock=clock)
+                            pre_snapshots=pre_snapshots, approved_cpe_ips=approved_cpe_ips,
+                            deadline=deadline, sleep=sleep, clock=clock)
         if result is None:
             return False
         completed_cpes, expected = result
@@ -195,7 +257,8 @@ def run(*, session, ap_ip: str, cpe_ips: list[str], target: str,
         result = update_one(session=session, ip=ip, ap_ip=ap_ip,
                             cpe_ips=cpe_ips, firmware_file=firmware_file,
                             bank_mode=bank_mode, username=username, password=password,
-                            pre_snapshots=pre_snapshots, sleep=sleep, clock=clock)
+                            pre_snapshots=pre_snapshots, approved_cpe_ips=approved_cpe_ips,
+                            deadline=deadline, sleep=sleep, clock=clock)
         if result is None:
             return False
         completed_cpes, expected = result
@@ -210,7 +273,8 @@ def run(*, session, ap_ip: str, cpe_ips: list[str], target: str,
     return True
 
 
-async def connected_cpe_ips(ap_ip: str, username: str, password: str) -> list[str]:
+async def connected_cpe_ips(ap_ip: str, username: str, password: str,
+                            approved_cpe_ips: list[str]) -> list[str]:
     from updater.vendors.tachyon.client import TachyonClient
 
     logging.disable(logging.CRITICAL)
@@ -221,7 +285,9 @@ async def connected_cpe_ips(ap_ip: str, username: str, password: str) -> list[st
     if not getattr(client, "last_connected_cpes_valid", False):
         raise ClientError("lab AP CPE list is unavailable")
     ips = [str(ipaddress.IPv4Address(getattr(cpe, "ip", ""))) for cpe in cpes]
-    if any(str(ipaddress.IPv4Address(ip)) != ip for ip in ips):
+    if (any(str(ipaddress.IPv4Address(ip)) != ip for ip in ips)
+            or not 1 <= len(ips) <= 2 or len(set(ips)) != len(ips)
+            or set(ips) != set(approved_cpe_ips)):
         raise ClientError("lab AP CPE list is invalid")
     return ips
 
@@ -310,19 +376,32 @@ def main() -> int:
         print("lab-update: FAIL: required access fields are missing")
         return 1
     try:
+        deadline = time.monotonic() + MAX_WAIT
+        approved_cpe_ips = parse_approved_cpe_ips(
+            os.environ.get("SIXTYOPS_BENCH_LAB_CPE_IPS", ""))
+        ap_ip = os.environ["SIXTYOPS_BENCH_AP_IP"]
+        cpe_ips = asyncio.run(connected_cpe_ips(
+            ap_ip, os.environ["SIXTYOPS_BENCH_AP_USER"],
+            os.environ["SIXTYOPS_BENCH_AP_PASS"], approved_cpe_ips))
+        select_targets(ap_ip, cpe_ips, args.target)
         ca = Path(os.environ["SIXTYOPS_TEST_CA_FILE"])
         if not ca.is_file():
             raise ClientError("Manager CA file is unavailable")
         session = Session(os.environ["SIXTYOPS_TEST_URL"], ca)
         session.login(os.environ["SIXTYOPS_TEST_USER"], os.environ["SIXTYOPS_TEST_PASS"], "admin")
-        ap_ip = os.environ["SIXTYOPS_BENCH_AP_IP"]
-        cpe_ips = asyncio.run(connected_cpe_ips(
-            ap_ip, os.environ["SIXTYOPS_BENCH_AP_USER"], os.environ["SIXTYOPS_BENCH_AP_PASS"]))
         return 0 if run(session=session, ap_ip=ap_ip, cpe_ips=cpe_ips, target=args.target,
                         firmware_file=args.firmware_file, bank_mode=args.bank_mode,
+                        approved_cpe_ips=approved_cpe_ips,
+                        deadline=deadline,
                         username=os.environ["SIXTYOPS_BENCH_AP_USER"],
                         password=os.environ["SIXTYOPS_BENCH_AP_PASS"]) else 1
+    except JobStillRunning as exc:
+        print(str(exc))
+        return 75
     except Exception:
+        if job_may_be_active:
+            print("lab-update: FAIL: job still running, lock kept")
+            return 75
         print("lab-update: FAIL: request or AP read failed")
         return 1
 
