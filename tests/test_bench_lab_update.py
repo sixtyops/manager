@@ -14,8 +14,8 @@ spec.loader.exec_module(lab_update)
 
 
 class FakeSession:
-    def __init__(self, statuses):
-        self.statuses = iter(statuses)
+    def __init__(self, states):
+        self.states = iter(states)
         self.calls = []
         self.job_ips = {}
         self.next_job = 0
@@ -30,18 +30,28 @@ class FakeSession:
 
     def json(self, method, path):
         self.calls.append((method, path, {}))
-        status = next(self.statuses)
-        if status == "completed":
-            job_id = path.rsplit("/", 1)[1]
-            return {"status": status, "devices": {self.job_ips[job_id]: {"status": "success"}}}
-        return {"status": status}
+        job_id = path.rsplit("/", 1)[1]
+        state = next(self.states)
+        if isinstance(state, str):
+            state = {"status": state}
+        if state["status"] == "completed" and "devices" not in state:
+            state = {**state, "cancelled": False,
+                     "devices": {self.job_ips[job_id]: _device(self.job_ips[job_id], "success")},
+                     "ap_cpe_map": {}}
+        return state
+
+
+def _device(ip, status, role="ap", parent_ap=None):
+    return {"ip": ip, "status": status, "old_version": None, "new_version": None,
+            "error": None, "progress_message": "", "role": role, "parent_ap": parent_ap,
+            "stage_history": [], "smoke_warnings": None, "smoke_checks": None}
 
 
 def test_update_posts_once_to_configured_ap_and_prints_no_secrets(capsys):
     ap_ip = "192.0.2.44"
-    session = FakeSession(["completed"])
+    session = FakeSession(["pending", "completed"])
 
-    assert lab_update.run(session=session, ap_ip=ap_ip, cpe_ips=[], target="ap", firmware_file="release.bin",
+    assert lab_update.run(session=session, ap_ip=ap_ip, cpe_ips=["192.0.2.45"], target="ap", firmware_file="release.bin",
                           bank_mode="one", sleep=lambda _: None) is True
 
     posts = [call for call in session.calls if call[0] == "POST" and call[1] == "/api/update-device"]
@@ -58,20 +68,20 @@ def test_bad_filename_is_refused_before_post(filename):
     session = FakeSession([])
 
     with pytest.raises(lab_update.ClientError):
-        lab_update.run(session=session, ap_ip="192.0.2.44", cpe_ips=[], target="ap", firmware_file=filename,
+        lab_update.run(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"], target="ap", firmware_file=filename,
                        bank_mode="one")
 
     assert not session.calls
 
 
 def test_update_times_out_to_fail(capsys):
-    session = FakeSession(["running"] * 121)
+    session = FakeSession(["pending"] * 121)
     now = [0]
 
     def sleep(seconds):
         now[0] += seconds
 
-    passed = lab_update.run(session=session, ap_ip="192.0.2.44", cpe_ips=[], target="ap", firmware_file="release.bin",
+    passed = lab_update.run(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"], target="ap", firmware_file="release.bin",
                             bank_mode="one", sleep=sleep, clock=lambda: now[0])
 
     assert passed is False
@@ -82,7 +92,16 @@ def test_both_updates_ap_then_only_reported_cpes(capsys):
     ap_ip = "192.0.2.44"
     cpe_ips = ["192.0.2.45", "192.0.2.46"]
     outside_ip = "192.0.2.99"
-    session = FakeSession(["completed"] * 3)
+    session = FakeSession([
+        {"status": "completed", "cancelled": False,
+         "devices": {ap_ip: _device(ap_ip, "success"),
+                     cpe_ips[0]: _device(cpe_ips[0], "success", "cpe", ap_ip),
+                     cpe_ips[1]: _device(cpe_ips[1], "skipped", "cpe", ap_ip)},
+         "ap_cpe_map": {ap_ip: cpe_ips}},
+        {"status": "completed", "cancelled": False,
+         "devices": {cpe_ips[1]: _device(cpe_ips[1], "success", "cpe", ap_ip)},
+         "ap_cpe_map": {ap_ip: [cpe_ips[1]]}},
+    ])
 
     assert lab_update.run(session=session, ap_ip=ap_ip, cpe_ips=cpe_ips, target="both",
                           firmware_file="release.bin", bank_mode="one",
@@ -90,7 +109,7 @@ def test_both_updates_ap_then_only_reported_cpes(capsys):
 
     posted = [parse_qs(call[2]["body"])["ip"][0] for call in session.calls
               if call[0] == "POST" and call[1] == "/api/update-device"]
-    assert posted == [ap_ip, *cpe_ips]
+    assert posted == [ap_ip, cpe_ips[1]]
     assert outside_ip not in posted
 
 
@@ -98,3 +117,32 @@ def test_both_updates_ap_then_only_reported_cpes(capsys):
 def test_cpe_target_refuses_invalid_connected_count(cpe_ips):
     with pytest.raises(lab_update.ClientError):
         lab_update.select_targets("192.0.2.44", cpe_ips, "cpe")
+
+
+def test_completed_job_rejects_outside_device_without_printing_ip(capsys):
+    ap_ip, cpe_ip, outside_ip = "192.0.2.44", "192.0.2.45", "192.0.2.99"
+    session = FakeSession([{"status": "completed", "cancelled": False,
+                            "devices": {ap_ip: _device(ap_ip, "success"),
+                                        cpe_ip: _device(cpe_ip, "success", "cpe", ap_ip),
+                                        outside_ip: _device(outside_ip, "success", "cpe", ap_ip)},
+                            "ap_cpe_map": {ap_ip: [cpe_ip]}}])
+
+    assert not lab_update.run(session=session, ap_ip=ap_ip, cpe_ips=[cpe_ip], target="both",
+                              firmware_file="release.bin", bank_mode="one",
+                              sleep=lambda _: None)
+    assert outside_ip not in capsys.readouterr().out
+    assert len([call for call in session.calls if call[0] == "POST"]) == 1
+
+
+def test_completed_cancelled_job_fails(capsys):
+    ap_ip = "192.0.2.44"
+    session = FakeSession([{"status": "completed", "cancelled": True,
+                            "devices": {ap_ip: _device(ap_ip, "success")},
+                            "ap_cpe_map": {}}])
+
+    assert not lab_update.run(session=session, ap_ip=ap_ip, cpe_ips=["192.0.2.45"],
+                              target="ap", firmware_file="release.bin", bank_mode="one",
+                              sleep=lambda _: None)
+    output = capsys.readouterr().out
+    assert "lab-update: FAIL: device status=cancelled" in output
+    assert ap_ip not in output

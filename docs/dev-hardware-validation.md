@@ -303,8 +303,8 @@ SIXTYOPS_BENCH_AP_ACCESS_FILE=<ap-file> \
 The `lab-update` mode writes firmware to the configured lab AP and, when
 selected, only the CPEs reported by that AP. It needs operator approval. Use
 `--target ap` by default, `--target cpe` for its connected CPEs, or
-`--target both` to update the AP first. The lane then runs `local-poll` to
-record the AP versions and fingerprints.
+`--target both` to update the AP first. The AP must report one or two connected
+CPEs. The lane then runs `local-poll` to record the AP versions and fingerprints.
 
 Guards, in this order:
 
