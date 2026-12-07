@@ -278,6 +278,21 @@ class TestScrapePage:
         assert warnings == []
         assert "tna-30x" in caplog.text and "1.15.2" in caplog.text
 
+    def test_distant_beta_heading_keeps_version_out_of_stable(self, fetcher, caplog):
+        html = (
+            "<h2>Release 1.15.2 beta-1</h2>"
+            + ("<p>Release details.</p>" * 100)
+            + '<a href="https://tachyon-networks.com/fw/tna-30x/1.15.2/tna-30x-1.15.2.bin">Version 1.15.2</a>'
+            + '<a href="https://tachyon-networks.com/fw/tna-30x/1.15.1/tna-30x-1.15.1.bin">Version 1.15.1</a>'
+        )
+        assert html.find("1.15.2 beta-1") < html.find("Version 1.15.2") - 1000
+        with patch("updater.firmware_fetcher.httpx.AsyncClient",
+                   return_value=self._make_mock_client(html)):
+            releases, warnings = asyncio.run(fetcher._scrape_page("tna-30x", "https://example"))
+        assert [(r.version, r.channel) for r in releases] == [("1.15.1", "stable")]
+        assert warnings == []
+        assert "1.15.1" in caplog.text
+
 
 class TestFamilyPageDiscovery(TestScrapePage):
     def test_discovers_supported_families_and_skips_unsupported_successor(self):

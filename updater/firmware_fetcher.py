@@ -192,6 +192,44 @@ def _has_version_table_label(html: str) -> bool:
     return parser.has_channel_label
 
 
+def _beta_versions_in_page(html: str, links: list[tuple[str, str]]) -> set[str]:
+    """Return versions marked beta in page text, download link text, or names."""
+    plain = unescape(re.sub(r"<[^>]+>", " ", html))
+    while "&" in plain:
+        decoded = unescape(plain)
+        if decoded == plain:
+            break
+        plain = decoded
+    plain = " ".join(plain.split())
+    beta_versions = set()
+    for url, raw_version in links:
+        version = _normalize_version(raw_version)
+        version_pattern = re.escape(version)
+        if re.search(
+            rf"(?:v\.?\s*)?{version_pattern}(?:(?!\d).){{0,40}}?\bbeta(?:-\d+)?\b",
+            plain,
+            re.I,
+        ):
+            beta_versions.add(version)
+            continue
+
+        if re.search(r"\bbeta(?:-\d+)?\b", url.rsplit("/", 1)[-1], re.I):
+            beta_versions.add(version)
+            continue
+
+        href_pattern = re.escape(url)
+        anchor = re.search(
+            rf"<a\b[^>]*href=[\"']{href_pattern}[\"'][^>]*>(.*?)</a>",
+            html,
+            re.I | re.S,
+        )
+        if anchor:
+            link_text = unescape(re.sub(r"<[^>]+>", " ", anchor.group(1)))
+            if re.search(r"\bbeta(?:-\d+)?\b", link_text, re.I):
+                beta_versions.add(version)
+    return beta_versions
+
+
 def _normalize_version(v: str) -> str:
     """Canonicalise a version string captured from KB HTML.
 
@@ -542,21 +580,7 @@ class FirmwareFetcher:
         # beta in its link or release-note section. Keep the warning visible.
         fallback_stable = None
         if not has_version_table and platform != "tns-100" and link_matches:
-            beta_versions = set()
-            link_matches_iter = list(RE_DOWNLOAD_LINK.finditer(html))
-            for index, match in enumerate(link_matches_iter):
-                raw_version = match.group(2)
-                version = _normalize_version(raw_version)
-                previous_anchor_end = (
-                    html.find("</a>", link_matches_iter[index - 1].end()) + 4
-                    if index else max(0, match.start() - 1000)
-                )
-                context_start = previous_anchor_end if previous_anchor_end >= 4 else match.start()
-                anchor_end = html.find("</a>", match.end())
-                context_end = anchor_end + 4 if anchor_end >= 0 else match.end()
-                context = html[context_start:context_end]
-                if re.search(r"\bbeta(?:\s*-?\d+)?\b", context, re.I):
-                    beta_versions.add(version)
+            beta_versions = _beta_versions_in_page(html, link_matches)
             candidates = sorted(
                 {_normalize_version(version) for _, version in link_matches} - beta_versions,
                 key=lambda value: tuple(int(part) for part in value.split(".")),
