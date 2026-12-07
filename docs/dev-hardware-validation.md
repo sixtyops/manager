@@ -279,12 +279,11 @@ does not claim hardware proof. Use
 [Expected Tachyon CPE and AP behavior](tachyon-expected-behavior.md) for the
 read-only customer-router signals and their current limits.
 
-## Read-only bench wrapper
+## Bench wrapper
 
 **Key points:** The owner runs `scripts/bench/run-readonly-bench.sh` to get
-read-only bench evidence on an exact commit. The wrapper reads private access
-files and never prints their values. The wrapper does not change device
-firmware or configuration.
+bench evidence on an exact commit. The wrapper reads private access files and
+never prints their values.
 
 **Detail:**
 
@@ -296,9 +295,13 @@ cd <checkout-under-test>
 SIXTYOPS_BENCH_MANAGER_ACCESS_FILE=<manager-file> \
 SIXTYOPS_BENCH_AP_ACCESS_FILE=<ap-file> \
   <main-checkout>/scripts/bench/run-readonly-bench.sh <full-commit-sha> \
-  [--mode integration|local-poll|session-proof|local-switch|firmware-stop] \
-  [--duration-min 35] [--stop-id N]
+  [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] \
+  [--duration-min 35] [--stop-id N] [--firmware-file NAME] [--bank-mode one|both]
 ```
+
+The `lab-update` mode writes firmware to the configured lab AP only. It needs
+operator approval. It then runs `local-poll` to record the AP versions and
+fingerprints.
 
 Guards, in this order:
 

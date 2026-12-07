@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Run read-only bench checks against the lab devices without printing
+# Run bench checks against the lab devices without printing
 # credentials.
 #
 # Usage, from the root of the checkout under test:
 #   /path/to/run-readonly-bench.sh <full-commit-sha> \
-#     [--mode integration|local-poll|session-proof|local-switch|firmware-stop] [--duration-min N] [--stop-id N]
+#     [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one|both]
 #
 # Run this script from a trusted checkout of main. It tests the checkout in
 # the current directory, so the commit under test does not need to contain it.
@@ -39,7 +39,7 @@ refuse() {
 }
 
 usage() {
-  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|session-proof|local-switch|firmware-stop] [--duration-min N] [--stop-id N]" >&2
+  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one|both]" >&2
   exit 2
 }
 
@@ -83,6 +83,8 @@ mode=integration
 duration_min=35
 duration_explicit=0
 stop_id=""
+firmware_file=""
+bank_mode=one
 while [ $# -gt 0 ]; do
   case $1 in
     --mode)
@@ -101,14 +103,31 @@ while [ $# -gt 0 ]; do
       stop_id=$2
       shift
       ;;
+    --firmware-file)
+      [ $# -ge 2 ] || usage
+      firmware_file=$2
+      shift
+      ;;
+    --bank-mode)
+      [ $# -ge 2 ] || usage
+      bank_mode=$2
+      shift
+      ;;
     *) refuse "unknown option" ;;
   esac
   shift
 done
 case $mode in
-  integration | local-poll | session-proof | local-switch | firmware-stop) ;;
+  integration | local-poll | session-proof | local-switch | firmware-stop | lab-update) ;;
   *) refuse "unknown mode" ;;
 esac
+if [ "$mode" = lab-update ]; then
+  [ -n "$firmware_file" ] || refuse "lab-update requires --firmware-file"
+  [[ $firmware_file != */* && $firmware_file != *\\* && $firmware_file = *.bin ]] || refuse "lab-update requires a .bin filename without a path"
+  [ "$bank_mode" = one ] || [ "$bank_mode" = both ] || refuse "--bank-mode must be one or both"
+elif [ -n "$firmware_file" ] || [ "$bank_mode" != one ]; then
+  refuse "--firmware-file and --bank-mode are only valid with lab-update"
+fi
 if [ "$mode" = firmware-stop ]; then
   [[ $stop_id =~ ^[1-9][0-9]*$ ]] || refuse "firmware-stop requires a positive --stop-id"
 elif [ -n "$stop_id" ]; then
@@ -154,12 +173,12 @@ if [ -n "$legacy_access_file" ]; then
   legacy_mode=1
 fi
 need_manager=0
-case $mode in integration | firmware-stop) need_manager=1 ;; esac
+case $mode in integration | firmware-stop | lab-update) need_manager=1 ;; esac
 if [ "$need_manager" = 1 ] && { [ -z "$manager_access_file" ] || [ -z "$ap_access_file" ]; }; then
   refuse "Manager and AP access sources are required for this mode"
 fi
 case $mode in
-  local-poll | session-proof | local-switch) [ -n "$ap_access_file" ] || refuse "the AP access source is required for this mode" ;;
+  local-poll | session-proof | local-switch | lab-update) [ -n "$ap_access_file" ] || refuse "the AP access source is required for this mode" ;;
 esac
 for access_file in "$manager_access_file" "$ap_access_file"; do
   [ -n "$access_file" ] || continue
@@ -356,6 +375,21 @@ set +e
       fi
       env "${unset_args[@]}" "$python" "$bench_dir/readonly_stop.py" --repo "$code_dir" --checkout "$repo" --stop-id "$stop_id" 2>/dev/null
       status=$?
+      ;;
+    lab-update)
+      if [ "${SIXTYOPS_TEST_URL%%://*}" != https ] || [ "$url_host" != "$ALLOWED_TEST_HOST" ]; then
+        echo "run-readonly-bench: REFUSED: the Manager URL is not the authorized dev host" >&2
+        exit 2
+      fi
+      echo "== lane: lab-update (operator-approved lab AP write)"
+      env "${unset_args[@]}" "$python" "$bench_dir/lab_update.py" --firmware-file "$firmware_file" --bank-mode "$bank_mode" 2>&1 \
+        | "$python" "$bench_dir/redact.py"
+      status=${PIPESTATUS[0]}
+      if [ "$status" = 0 ]; then
+        env "${unset_args[@]}" "$python" "$bench_dir/readonly_poll.py" --repo "$code_dir" 2>&1 \
+          | "$python" "$bench_dir/redact.py"
+        status=${PIPESTATUS[0]}
+      fi
       ;;
     local-poll)
       echo "== lane: local-poll (checked-out commit, read-only)"

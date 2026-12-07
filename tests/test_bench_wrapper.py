@@ -478,3 +478,27 @@ def test_session_proof_duration_defaults_short_and_keeps_override(tmp_path, dura
     assert result.returncode == 0, result.stderr
     session_call = next(line for line in calls.read_text().splitlines() if "session_proof.py" in line)
     assert f"--duration-min {expected}" in session_call
+
+
+def test_lab_update_refuses_non_dev_url_and_missing_firmware_file(tmp_path):
+    base_env, repo, head = _make_bench_repo(tmp_path)
+    manager = _access_file(tmp_path / "manager.env",
+                            "Manager URL: https://example.invalid\nManager CA file: /tmp/ca.pem\n"
+                            "Manager username: synthetic-user\nManager password: synthetic-pass\n")
+    ap = _access_file(tmp_path / "ap.env", "AP IP: 192.0.2.20\nShared device username: bench-user\n"
+                      "Shared device password: bench-pass\n")
+    stub = tmp_path / "python"
+    stub.write_text("#!/bin/sh\nexit 0\n")
+    stub.chmod(0o755)
+    common = {**base_env, "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE": str(manager),
+              "SIXTYOPS_BENCH_AP_ACCESS_FILE": str(ap),
+              "SIXTYOPS_BENCH_PYTHON": str(stub),
+              "SIXTYOPS_BENCH_SUMMARY_DIR": str(tmp_path / "out")}
+    bad_host = subprocess.run([str(WRAPPER), head, "--mode", "lab-update", "--firmware-file", "x.bin"],
+                              cwd=repo, env=common, capture_output=True, text=True, timeout=60)
+    missing_file = subprocess.run([str(WRAPPER), head, "--mode", "lab-update"],
+                                   cwd=repo, env=common, capture_output=True, text=True, timeout=60)
+    assert bad_host.returncode == 2
+    assert "not the authorized dev host" in bad_host.stdout + bad_host.stderr
+    assert missing_file.returncode == 2
+    assert "requires --firmware-file" in missing_file.stderr
