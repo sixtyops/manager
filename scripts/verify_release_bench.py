@@ -65,7 +65,7 @@ def verify(record, approved, run, attempt, candidate_sha, artifact, now):
     if run.get("runner_label") != approved["runner_label"] or run.get("conclusion") != "success":
         raise ValueError("runner or run conclusion mismatch")
     artifact_run = artifact.get("workflow_run") or {}
-    if (artifact_run.get("id") != run["id"] or artifact_run.get("run_attempt") != attempt
+    if (artifact_run.get("id") != run["id"] or artifact_run.get("head_sha") != run.get("head_sha")
             or artifact.get("name") != f"bench-acceptance-{run['id']}-{attempt}"
             or artifact.get("expired") or artifact.get("digest") != "sha256:" + hashlib.sha256(artifact["archive"]).hexdigest()):
         raise ValueError("artifact binding, expiry, or digest mismatch")

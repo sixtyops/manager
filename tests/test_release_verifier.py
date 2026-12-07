@@ -102,7 +102,7 @@ def test_zip_link_entry_fails_before_open(monkeypatch):
 @pytest.mark.parametrize("fault, message", [
     (None, None),
     ("run", "selected workflow run or attempt mismatch"),
-    ("attempt", "artifact binding, expiry, or digest mismatch"),
+    ("attempt", "artifact is missing or ambiguous"),
     ("source", "signed source predicate does not match release tag and commit"),
 ])
 def test_main_binds_github_artifact_and_signed_source(monkeypatch, tmp_path, fault, message):
@@ -129,16 +129,16 @@ def test_main_binds_github_artifact_and_signed_source(monkeypatch, tmp_path, fau
     api_workflow = {"id": run_id, "run_attempt": attempt, "event": "workflow_dispatch",
                     "path": approved["dev_bench_workflow_path"],
                     "head_sha": approved["dev_bench_workflow_revision"], "conclusion": "success"}
-    artifact_workflow = {"id": run_id, "run_attempt": attempt}
+    artifact_workflow = {"id": run_id, "head_sha": api_workflow["head_sha"]}
     if fault == "run":
         api_workflow["id"] = run_id + 1
-    if fault == "attempt":
-        artifact_workflow["run_attempt"] = attempt + 1
     artifact = {
         "name": f"bench-acceptance-{run_id}-{attempt}", "workflow_run": artifact_workflow,
         "expired": False, "digest": "sha256:" + hashlib.sha256(raw_archive).hexdigest(),
         "archive_download_url": "https://api.github.com/archive",
     }
+    if fault == "attempt":
+        artifact["name"] = f"bench-acceptance-{run_id}-{attempt + 1}"
     monkeypatch.setenv("GH_TOKEN", "test-token")
     monkeypatch.setenv("RELEASE_TAG", release_tag)
     monkeypatch.setattr(verifier, "api", lambda path: (
