@@ -15,7 +15,7 @@ from updater.firmware_fetcher import (
     FRESHDESK_PAGES,
     _discover_family_pages,
     RE_TABLE_MD5,
-    RE_VERSION_TABLE,
+    _version_table_matches,
     _normalize_version,
     _parse_table_md5s,
 )
@@ -42,32 +42,32 @@ class TestNormalizeVersion:
         assert _normalize_version("") == ""
 
 
-class TestVersionTableRegex:
+class TestVersionTableParser:
     """The summary-table capture must anchor on a digit even when the
     cell HTML has a stray character between 'v' and the version."""
 
     def test_matches_plain_version(self):
         html = (
-            '<td><strong>Latest stable</strong></td>'
-            '<td>v1.12.3 - some notes</td>'
+            '<table><tr><td><strong>Latest stable</strong></td>'
+            '<td>v1.12.3 - some notes</td></tr></table>'
         )
-        assert RE_VERSION_TABLE.findall(html) == [("Latest stable", "1.12.3")]
+        assert _version_table_matches(html) == [("Latest stable", "1.12.3")]
 
     def test_matches_with_stray_leading_dot(self):
         # Regression: prior regex `v([\d.]+)` greedily captured the dot,
         # yielding ".1.15.0" which never matched any download link.
         html = (
-            '<td><strong>Latest beta</strong></td>'
-            '<td>v.1.15.0 beta-1 - notes</td>'
+            '<table><tr><td><strong>Latest beta</strong></td>'
+            '<td>v.1.15.0 beta-1 - notes</td></tr></table>'
         )
-        assert RE_VERSION_TABLE.findall(html) == [("Latest beta", "1.15.0")]
+        assert _version_table_matches(html) == [("Latest beta", "1.15.0")]
 
     def test_matches_with_inline_span_and_nbsp(self):
         html = (
-            '<td><strong>Latest stable</strong></td>'
-            '<td><span>&nbsp;v1.12.3</span></td>'
+            '<table><tr><td><strong>Latest stable</strong></td>'
+            '<td><span>&nbsp;v1.12.3</span></td></tr></table>'
         )
-        assert RE_VERSION_TABLE.findall(html) == [("Latest stable", "1.12.3")]
+        assert _version_table_matches(html) == [("Latest stable", "1.12.3")]
 
 
 class TestTableMd5:
@@ -231,6 +231,44 @@ class TestScrapePage:
             "1.15.2": "beta",
         }
         assert warnings == []
+
+    @pytest.mark.parametrize("fixture", ["tna_303l_beta_label.html", "tna_300_beta_label.html"])
+    def test_label_tables_match_stable_and_beta(self, fetcher, fixture):
+        html = (FIXTURE_DIR / fixture).read_text()
+        # Current Freshdesk uses attributed strong tags and can entity-encode
+        # the non-breaking space before the label.
+        html = html.replace("<strong dir=\"ltr\">Latest stable</strong>",
+                            "<strong dir=\"ltr\">&amp;nbsp;Latest stable</strong>")
+        with patch("updater.firmware_fetcher.httpx.AsyncClient",
+                   return_value=self._make_mock_client(html)):
+            releases, warnings = asyncio.run(fetcher._scrape_page("tna-30x", "https://example"))
+        assert {r.version: r.channel for r in releases} == {"1.15.1": "stable", "1.15.2": "beta"}
+        assert warnings == []
+
+    @pytest.mark.parametrize("beta_mark", ["Version 1.15.2 beta-1", "<h2>Release beta-1</h2>"])
+    def test_missing_labels_skip_beta_and_warn(self, fetcher, caplog, beta_mark):
+        html = f"""
+        <p><a href="https://tachyon-networks.com/fw/tna-30x/1.15.2/tna-30x-1.15.2.bin">{beta_mark}</a></p>
+        <p><a href="https://tachyon-networks.com/fw/tna-30x/1.15.1/tna-30x-1.15.1.bin">Version 1.15.1</a></p>
+        """
+        with patch("updater.firmware_fetcher.httpx.AsyncClient",
+                   return_value=self._make_mock_client(html)):
+            releases, warnings = asyncio.run(fetcher._scrape_page("tna-30x", "https://example"))
+        assert [(r.version, r.channel) for r in releases] == [("1.15.1", "stable")]
+        assert warnings == []
+        assert "tna-30x" in caplog.text and "1.15.1" in caplog.text
+
+    def test_missing_labels_uses_highest_version_when_no_beta_marks(self, fetcher, caplog):
+        html = """
+        <a href="https://tachyon-networks.com/fw/tna-30x/1.15.1/tna-30x-1.15.1.bin">Version 1.15.1</a>
+        <a href="https://tachyon-networks.com/fw/tna-30x/1.15.2/tna-30x-1.15.2.bin">Version 1.15.2</a>
+        """
+        with patch("updater.firmware_fetcher.httpx.AsyncClient",
+                   return_value=self._make_mock_client(html)):
+            releases, warnings = asyncio.run(fetcher._scrape_page("tna-30x", "https://example"))
+        assert [(r.version, r.channel) for r in releases] == [("1.15.2", "stable")]
+        assert warnings == []
+        assert "tna-30x" in caplog.text and "1.15.2" in caplog.text
 
 
 class TestFamilyPageDiscovery(TestScrapePage):
@@ -397,7 +435,7 @@ class TestFamilyPageDiscovery(TestScrapePage):
         assert releases == []
         assert warnings
 
-    def test_tna_page_without_summary_table_fails_closed(self, fetcher):
+    def test_tna_page_without_summary_table_uses_release(self, fetcher):
         html = """
         <a href="https://tachyon-networks.com/fw/tna-30x/1.15.2/tna-30x-1.15.2.bin">
         Version 1.15.2</a>
@@ -410,8 +448,8 @@ class TestFamilyPageDiscovery(TestScrapePage):
                 fetcher._scrape_page("tna-30x", "https://example/tna-30x")
             )
 
-        assert releases == []
-        assert warnings
+        assert [(r.version, r.channel) for r in releases] == [("1.15.2", "stable")]
+        assert warnings == []
 
     def test_no_warning_for_summary_less_page(self, fetcher):
         """TNS-100-shape pages have no summary table; the 'first link is

@@ -128,15 +128,69 @@ def _discover_family_pages(html: str) -> tuple[list[tuple[str, str, str]], list[
             errors.append(f"Firmware index has no family page for supported platform {platform}")
     return pages, errors
 
-# Regex: extract "Latest stable" / "Latest beta" version from the summary table.
-# Handles inline <span> tags and &nbsp; in the version cell, and tolerates a
-# stray character between the leading "v" and the first digit (the tna-30x
-# beta cell on Freshdesk has been observed rendering as "v.1.15.0 beta-1").
-RE_VERSION_TABLE = re.compile(
-    r"<td[^>]*>\s*<strong[^>]*>(?:\s|&nbsp;)*(Latest\s+(?:stable|beta))\s*</strong>\s*</td>"
-    r"\s*<td[^>]*>(?:<[^>]+>|\s|&nbsp;)*v[^\d<]*(\d+(?:\.\d+)*)",
-    re.IGNORECASE,
-)
+class _SummaryTableParser(HTMLParser):
+    """Read channel labels and versions from summary-table cell text."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.matches: list[tuple[str, str]] = []
+        self.has_channel_label = False
+        self._table_depth = 0
+        self._row: list[list[str]] | None = None
+        self._cell: list[str] | None = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self._table_depth += 1
+        elif tag == "tr" and self._table_depth:
+            self._row = []
+        elif tag in ("td", "th") and self._row is not None:
+            self._cell = []
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self._cell is not None:
+            self._row.append(" ".join("".join(self._cell).split()))
+            self._cell = None
+        elif tag == "tr" and self._row is not None:
+            if len(self._row) > 1:
+                label = self._row[0]
+                self.has_channel_label = self.has_channel_label or bool(
+                    re.search(r"latest\s+(?:stable|beta)", label, re.I)
+                )
+                version_match = re.search(
+                    r"v[^\d]*([\d]+(?:\.[\d]+)*)(?:\s+beta-?\d*)?",
+                    " ".join(self._row[1:]),
+                    re.I,
+                )
+                if version_match:
+                    if re.search(r"latest\s+stable", label, re.I):
+                        self.matches.append(("Latest stable", version_match.group(1)))
+                    elif re.search(r"latest\s+beta", label, re.I):
+                        self.matches.append(("Latest beta", version_match.group(1)))
+            self._row = None
+        elif tag == "table" and self._table_depth:
+            self._table_depth -= 1
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            while "&" in data:
+                decoded = unescape(data)
+                if decoded == data:
+                    break
+                data = decoded
+            self._cell.append(data)
+
+
+def _version_table_matches(html: str) -> list[tuple[str, str]]:
+    parser = _SummaryTableParser()
+    parser.feed(html)
+    return parser.matches
+
+
+def _has_version_table_label(html: str) -> bool:
+    parser = _SummaryTableParser()
+    parser.feed(html)
+    return parser.has_channel_label
 
 
 def _normalize_version(v: str) -> str:
@@ -463,7 +517,7 @@ class FirmwareFetcher:
             html = resp.text
 
         # Parse the version summary table
-        table_matches = RE_VERSION_TABLE.findall(html)
+        table_matches = _version_table_matches(html)
         stable_version = None
         beta_version = None
         for label, version in table_matches:
@@ -483,11 +537,38 @@ class FirmwareFetcher:
             checksums_by_version.setdefault(version, {}).update(fields)
 
         releases = []
-        has_version_table = (
-            stable_version is not None
-            or beta_version is not None
-            or bool(re.search(r"Latest\s+(?:stable|beta)", html, re.IGNORECASE))
-        )
+        has_version_table = stable_version is not None or beta_version is not None or _has_version_table_label(html)
+
+        # Without channel labels, choose the newest release that is not marked
+        # beta in its link or release-note section. Keep the warning visible.
+        fallback_stable = None
+        if not has_version_table and platform != "tns-100" and link_matches:
+            beta_versions = set()
+            link_matches_iter = list(RE_DOWNLOAD_LINK.finditer(html))
+            for index, match in enumerate(link_matches_iter):
+                raw_version = match.group(2)
+                version = _normalize_version(raw_version)
+                previous_anchor_end = (
+                    html.find("</a>", link_matches_iter[index - 1].end()) + 4
+                    if index else max(0, match.start() - 1000)
+                )
+                context_start = previous_anchor_end if previous_anchor_end >= 4 else match.start()
+                anchor_end = html.find("</a>", match.end())
+                context_end = anchor_end + 4 if anchor_end >= 0 else match.end()
+                context = html[context_start:context_end]
+                if re.search(r"\bbeta(?:\s*-?\d+)?\b", context, re.I):
+                    beta_versions.add(version)
+            candidates = sorted(
+                {_normalize_version(version) for _, version in link_matches} - beta_versions,
+                key=lambda value: tuple(int(part) for part in value.split(".")),
+            )
+            if candidates:
+                fallback_stable = candidates[-1]
+                logger.warning(
+                    "%s: no stable/beta labels found; using v%s as stable",
+                    platform,
+                    fallback_stable,
+                )
 
         for download_url, version in link_matches:
             version = _normalize_version(version)
@@ -500,13 +581,14 @@ class FirmwareFetcher:
                 else:
                     continue  # skip older versions
             elif platform == "tns-100":
-                # TNS-100 has no summary table. Treat its first link as stable.
+                # TNS-100 has no summary table. Keep its first link as stable.
                 if not releases:
                     channel = "stable"
                 else:
                     break
+            elif version == fallback_stable:
+                channel = "stable"
             else:
-                # Supported TNA pages must have a parsed summary table.
                 continue
 
             filename = download_url.rsplit("/", 1)[-1]
