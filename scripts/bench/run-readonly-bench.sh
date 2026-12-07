@@ -4,7 +4,7 @@
 #
 # Usage, from the root of the checkout under test:
 #   /path/to/run-readonly-bench.sh <full-commit-sha> \
-#     [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one|both]
+#     [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one|both] [--target ap|cpe|both]
 #
 # Run this script from a trusted checkout of main. It tests the checkout in
 # the current directory, so the commit under test does not need to contain it.
@@ -39,7 +39,7 @@ refuse() {
 }
 
 usage() {
-  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one|both]" >&2
+  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one|both] [--target ap|cpe|both]" >&2
   exit 2
 }
 
@@ -85,6 +85,7 @@ duration_explicit=0
 stop_id=""
 firmware_file=""
 bank_mode=one
+target=ap
 while [ $# -gt 0 ]; do
   case $1 in
     --mode)
@@ -113,6 +114,11 @@ while [ $# -gt 0 ]; do
       bank_mode=$2
       shift
       ;;
+    --target)
+      [ $# -ge 2 ] || usage
+      target=$2
+      shift
+      ;;
     *) refuse "unknown option" ;;
   esac
   shift
@@ -125,8 +131,9 @@ if [ "$mode" = lab-update ]; then
   [ -n "$firmware_file" ] || refuse "lab-update requires --firmware-file"
   [[ $firmware_file != */* && $firmware_file != *\\* && $firmware_file = *.bin ]] || refuse "lab-update requires a .bin filename without a path"
   [ "$bank_mode" = one ] || [ "$bank_mode" = both ] || refuse "--bank-mode must be one or both"
-elif [ -n "$firmware_file" ] || [ "$bank_mode" != one ]; then
-  refuse "--firmware-file and --bank-mode are only valid with lab-update"
+  [ "$target" = ap ] || [ "$target" = cpe ] || [ "$target" = both ] || refuse "--target must be ap, cpe, or both"
+elif [ -n "$firmware_file" ] || [ "$bank_mode" != one ] || [ "$target" != ap ]; then
+  refuse "--firmware-file, --bank-mode, and --target are only valid with lab-update"
 fi
 if [ "$mode" = firmware-stop ]; then
   [[ $stop_id =~ ^[1-9][0-9]*$ ]] || refuse "firmware-stop requires a positive --stop-id"
@@ -327,7 +334,7 @@ set +e
 
   case $mode in
     local-switch) required="SIXTYOPS_TEST_SWITCH_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
-    firmware-stop) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
+    firmware-stop | lab-update) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
     integration) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_TEST_AP_IP SIXTYOPS_TEST_SWITCH_IP" ;;
     *) required="SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
   esac
@@ -382,7 +389,7 @@ set +e
         exit 2
       fi
       echo "== lane: lab-update (operator-approved lab AP write)"
-      env "${unset_args[@]}" "$python" "$bench_dir/lab_update.py" --firmware-file "$firmware_file" --bank-mode "$bank_mode" 2>&1 \
+      env "${unset_args[@]}" "$python" "$bench_dir/lab_update.py" --repo "$code_dir" --firmware-file "$firmware_file" --bank-mode "$bank_mode" --target "$target" 2>&1 \
         | "$python" "$bench_dir/redact.py"
       status=${PIPESTATUS[0]}
       if [ "$status" = 0 ]; then

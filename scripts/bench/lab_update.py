@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import ipaddress
+import logging
 import os
 import re
 import sys
@@ -15,7 +18,21 @@ MAX_WAIT = 30 * 60
 POLL_SECONDS = 15
 
 
-def run(*, session, ap_ip: str, firmware_file: str, bank_mode: str,
+def select_targets(ap_ip: str, cpe_ips: list[str], target: str) -> list[str]:
+    if target not in ("ap", "cpe", "both"):
+        raise ClientError("invalid target")
+    if target in ("cpe", "both") and not 1 <= len(cpe_ips) <= 2:
+        raise ClientError("lab AP must report one or two connected CPEs")
+    if len(set(cpe_ips)) != len(cpe_ips) or ap_ip in cpe_ips:
+        raise ClientError("lab AP CPE list is invalid")
+    if target == "ap":
+        return [ap_ip]
+    if target == "cpe":
+        return list(cpe_ips)
+    return [ap_ip, *cpe_ips]
+
+
+def update_one(*, session, ip: str, firmware_file: str, bank_mode: str,
         sleep=time.sleep, clock=time.monotonic) -> bool:
     if (not re.fullmatch(r"[^/\\]+\.bin", firmware_file)
             or firmware_file in (".", "..")):
@@ -24,7 +41,7 @@ def run(*, session, ap_ip: str, firmware_file: str, bank_mode: str,
         raise ClientError("invalid bank mode")
     response = session.send(
         "POST", "/api/update-device",
-        body=urlencode({"ip": ap_ip, "firmware_file": firmware_file,
+        body=urlencode({"ip": ip, "firmware_file": firmware_file,
                         "bank_mode": bank_mode}),
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
@@ -41,9 +58,8 @@ def run(*, session, ap_ip: str, firmware_file: str, bank_mode: str,
         print(f"lab-update: job={job_id} status={status}")
         if status == "completed":
             devices = state.get("devices")
-            if (isinstance(devices, dict) and set(devices) == {ap_ip}
-                    and devices[ap_ip].get("status") == "success"):
-                print("lab-update: PASS")
+            if (isinstance(devices, dict) and set(devices) == {ip}
+                and devices[ip].get("status") == "success"):
                 return True
             print("lab-update: FAIL: device update did not succeed")
             return False
@@ -55,11 +71,42 @@ def run(*, session, ap_ip: str, firmware_file: str, bank_mode: str,
     return False
 
 
+def run(*, session, ap_ip: str, cpe_ips: list[str], target: str,
+        firmware_file: str, bank_mode: str, sleep=time.sleep,
+        clock=time.monotonic) -> bool:
+    targets = select_targets(ap_ip, cpe_ips, target)
+    for ip in targets:
+        if not update_one(session=session, ip=ip, firmware_file=firmware_file,
+                          bank_mode=bank_mode, sleep=sleep, clock=clock):
+            return False
+    print("lab-update: PASS")
+    return True
+
+
+async def connected_cpe_ips(ap_ip: str, username: str, password: str) -> list[str]:
+    from updater.vendors.tachyon.client import TachyonClient
+
+    logging.disable(logging.CRITICAL)
+    client = TachyonClient(ap_ip, username, password)
+    if await client.login() is not True:
+        raise ClientError("lab AP login failed")
+    cpes = await client.get_connected_cpes()
+    if not getattr(client, "last_connected_cpes_valid", False):
+        raise ClientError("lab AP CPE list is unavailable")
+    ips = [str(ipaddress.IPv4Address(getattr(cpe, "ip", ""))) for cpe in cpes]
+    if any(str(ipaddress.IPv4Address(ip)) != ip for ip in ips):
+        raise ClientError("lab AP CPE list is invalid")
+    return ips
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--repo", required=True)
     parser.add_argument("--firmware-file", required=True)
     parser.add_argument("--bank-mode", choices=("one", "both"), default="one")
+    parser.add_argument("--target", choices=("ap", "cpe", "both"), default="ap")
     args = parser.parse_args()
+    sys.path.insert(0, str(Path(args.repo).resolve()))
     required = ("SIXTYOPS_TEST_URL", "SIXTYOPS_TEST_CA_FILE", "SIXTYOPS_TEST_USER",
                 "SIXTYOPS_TEST_PASS", "SIXTYOPS_BENCH_AP_IP")
     if any(not os.environ.get(name, "").strip() for name in required):
@@ -71,10 +118,15 @@ def main() -> int:
             raise ClientError("Manager CA file is unavailable")
         session = Session(os.environ["SIXTYOPS_TEST_URL"], ca)
         session.login(os.environ["SIXTYOPS_TEST_USER"], os.environ["SIXTYOPS_TEST_PASS"], "admin")
-        return 0 if run(session=session, ap_ip=os.environ["SIXTYOPS_BENCH_AP_IP"],
+        ap_ip = os.environ["SIXTYOPS_BENCH_AP_IP"]
+        cpe_ips = []
+        if args.target in ("cpe", "both"):
+            cpe_ips = asyncio.run(connected_cpe_ips(
+                ap_ip, os.environ["SIXTYOPS_BENCH_AP_USER"], os.environ["SIXTYOPS_BENCH_AP_PASS"]))
+        return 0 if run(session=session, ap_ip=ap_ip, cpe_ips=cpe_ips, target=args.target,
                         firmware_file=args.firmware_file, bank_mode=args.bank_mode) else 1
-    except (ClientError, OSError, ValueError):
-        print("lab-update: FAIL: Manager request failed")
+    except Exception:
+        print("lab-update: FAIL: request or AP read failed")
         return 1
 
 
