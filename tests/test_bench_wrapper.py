@@ -529,11 +529,8 @@ def test_lab_update_validates_host_holds_and_releases_lock(
     calls = tmp_path / "python-calls"
     python_stub.write_text("#!/bin/sh\ncase \"$1\" in *lab_update.py|*readonly_poll.py) echo \"$1\" >> \"$PYTHON_CALLS\" ;; esac\ncase \"$1\" in *lab_update.py) [ \"$HELPER_FAIL\" = 1 ] && exit 7 ;; esac\nexit 0\n")
     python_stub.chmod(0o755)
-    python3_stub = bin_dir / "python3"
-    python3_stub.write_text("#!/bin/sh\necho \"$MANAGER_IP\"\n")
-    python3_stub.chmod(0o755)
     ssh_stub = bin_dir / "ssh"
-    ssh_stub.write_text("#!/bin/sh\nif [ \"$1\" = -G ]; then echo \"hostname $SSH_HOSTNAME\"; exit 0; fi\nshift 2\ncommand=$1\n"
+    ssh_stub.write_text("#!/bin/sh\nif [ \"$1\" = -T ] && [ \"$3\" = hostname ]; then echo \"$SSH_HOSTNAME\"; exit 0; fi\nshift 2\ncommand=$1\n"
                         "case \"$command\" in\n"
                         "  *setsid*) echo 123; echo \"$command\" > \"$LOCK_COMMAND\"; [ \"$LOCK_BUSY\" = 1 ] || touch \"$LOCK_STATE\" ;;\n"
                         "  *'kill -0 123'*) [ -e \"$LOCK_STATE\" ] && echo ALIVE || echo DEAD ;;\n"
@@ -547,7 +544,7 @@ def test_lab_update_validates_host_holds_and_releases_lock(
         env={**base_env, "PATH": f"{bin_dir}:/usr/bin:/bin", "PYTHON_CALLS": str(calls),
              "LOCK_STATE": str(state), "LOCK_BUSY": "1" if lock_busy else "0",
              "LOCK_COMMAND": str(tmp_path / "lock-command"), "HELPER_FAIL": "1" if helper_fails else "0",
-             "MANAGER_IP": "192.0.2.20", "SSH_HOSTNAME": "192.0.2.20" if host_matches else "192.0.2.99",
+             "SSH_HOSTNAME": "manager-dev01" if host_matches else "other-host",
              "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE": str(manager),
              "SIXTYOPS_BENCH_AP_ACCESS_FILE": str(ap),
              "SIXTYOPS_BENCH_DEV_HOST_ALIAS": "synthetic-host",
@@ -558,7 +555,7 @@ def test_lab_update_validates_host_holds_and_releases_lock(
     output = result.stdout + result.stderr
     if not host_matches:
         assert result.returncode == 1
-        assert "SSH alias does not resolve" in output
+        assert "SSH alias does not reach" in output
         assert not state.exists()
         assert not calls.exists()
     elif lock_busy:

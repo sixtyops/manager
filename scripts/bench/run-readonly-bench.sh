@@ -24,6 +24,7 @@ PYTEST_MARKER="integration and dev_blocking and not slow"
 
 # The integration mode runs only against the authorized dev host.
 ALLOWED_TEST_HOST="sixtyops-dev.infra.treehouse.mn"
+ALLOWED_DEV_HOSTNAME="manager-dev01"
 
 # Write-lane inputs. The script removes them from the child environment, so
 # a write test fixture skips even if it is collected.
@@ -268,14 +269,10 @@ stop_dev_hardware_lock() {
   ssh -T "$dev_lock_host" "child=\$(pgrep -P $dev_lock_pid || true); [ -z \"\$child\" ] || kill \$child; kill $dev_lock_pid" >/dev/null 2>&1
 }
 validate_dev_hardware_host() {
-  local lock_host=$1 ssh_config ssh_hostname manager_addresses
+  local lock_host=$1 ssh_hostname
   [[ $lock_host =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
-  ssh_config=$(ssh -G "$lock_host" 2>/dev/null) || return 1
-  ssh_hostname=$(printf '%s\n' "$ssh_config" | awk 'tolower($1) == "hostname" { print $2 }')
-  [ -n "$ssh_hostname" ] && [ "$(printf '%s\n' "$ssh_hostname" | wc -l | tr -d ' ')" = 1 ] || return 1
-  manager_addresses=$(python3 -c 'import ipaddress,socket,sys; print("|".join(sorted({str(ipaddress.ip_address(item[4][0])) for item in socket.getaddrinfo(sys.argv[1], None)})))' "$ALLOWED_TEST_HOST" 2>/dev/null) || return 1
-  case "|$manager_addresses|" in *"|$ssh_hostname|"*) return 0 ;; esac
-  return 1
+  ssh_hostname=$(ssh -T "$lock_host" hostname 2>/dev/null) || return 1
+  [ "$ssh_hostname" = "$ALLOWED_DEV_HOSTNAME" ]
 }
 acquire_dev_hardware_lock() {
   local lock_host=$1 lock_result
@@ -438,7 +435,7 @@ set +e
         exit 2
       fi
       if ! validate_dev_hardware_host "$SIXTYOPS_BENCH_DEV_HOST_ALIAS"; then
-        echo "lab-update: FAIL: SSH alias does not resolve to the authorized dev host"
+        echo "lab-update: FAIL: SSH alias does not reach the authorized dev host"
         status=1
       elif ! acquire_dev_hardware_lock "$SIXTYOPS_BENCH_DEV_HOST_ALIAS"; then
         echo "lab-update: FAIL: shared dev hardware lock is held or unavailable"
