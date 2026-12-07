@@ -81,7 +81,7 @@ def verify(record, approved, run, attempt, candidate_sha, artifact, now):
         raise ValueError("acceptance evidence is stale or future-dated")
     if record["run_id"] == "":
         raise ValueError("controller run ID is empty")
-    return True
+    return record["digest"]
 
 
 def api(path):
@@ -125,8 +125,8 @@ def main():
     artifact["archive"] = archive
     raw = read_acceptance_zip(archive)
     record = acceptance_contract.validate(raw)
-    verify(record, approved, workflow, workflow["run_attempt"], args.candidate_sha,
-           artifact, __import__("time").time())
+    digest = verify(record, approved, workflow, workflow["run_attempt"], args.candidate_sha,
+                    artifact, __import__("time").time())
     result = subprocess.run([
         "gh", "attestation", "verify", "oci://ghcr.io/sixtyops/manager@" + record["digest"],
         "--repo", "sixtyops/manager",
@@ -144,6 +144,9 @@ def main():
         for item in attestations
     ):
         raise ValueError("signed source predicate does not match release tag and commit")
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"digest={digest}\n")
 
 
 if __name__ == "__main__":

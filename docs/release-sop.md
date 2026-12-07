@@ -23,11 +23,11 @@ masks credentials and device addresses in its logs. A failed version check or
 integration test stops publication. Do not run write, settings, scheduler,
 firmware, config push, or RADIUS rollout checks during release.
 
-Every release is a **GPG-signed tag on `main`**: merge the
-version-bump PR first, then sign the tag at `origin/main` and push the tag by
-name. Dev tags start validation and publish only after it passes; stable tags
-need the manual workflow approval. Unsigned tags are refused by CI and by
-every fielded instance.
+Every release uses a **GPG-signed tag on `main`**. Merge the version-bump PR
+first. Then sign the tag at `origin/main` and push the tag by name. Run the
+Release workflow by dispatch for both dev and stable releases. The workflow
+requires bench evidence and publishes only the image digest that the evidence
+verified. Unsigned tags are refused by CI and by every fielded instance.
 
 The tag *is* the code customers run: self-update checks it out and rebuilds on
 hosts that hold the Docker socket. The signature is what makes that safe, so
@@ -58,23 +58,6 @@ trust model: [self-update-signing.md](self-update-signing.md).
 Keep each dev release body short: include Highlights, Known risks, a link to
 the full change list, and the image line. Keep it under the in-app 2,000-character limit.
 
-### One-command path
-
-The operator runs this command on the machine that holds the release key:
-
-```bash
-scripts/release-dev.sh <full-commit-sha>
-```
-
-The script fetches `origin`, checks that the commit is the current `main` head,
-checks CI and the dev version, and refuses an existing tag. It shows the
-version, commit, and changes since the last tag. The operator confirms with one
-`yes`; use `--yes` only when the operator has already authorized the release.
-The script signs and verifies the tag, pushes only that tag, watches its
-Release run, and prints the GitHub Release and GHCR tags. Only the operator signs
-and pushes release tags. The script does not move branches or use `--tags`.
-It warns if the website install snippet does not pin the new image tag.
-
 ### Manual fallback
 
 1. Collect the pull request fragments into the changelog before the version
@@ -94,23 +77,33 @@ It warns if the website install snippet does not pin the new image tag.
    ```
    The `-c` overrides force the GPG release key; without them git uses the
    machine's default (e.g. SSH/1Password) and produces a tag the gate rejects.
-4. The tag push auto-runs **Release**: tests, development-instance version
-   check, and read-only integration lane → signature gate → GitHub pre-release →
-   `ghcr.io/sixtyops/manager:vX.Y.Z-devN` + `:dev`. The signed tag must exist
-   to start validation. The workflow creates no GitHub Release or GHCR image,
-   and does not move `:dev`, until validation passes. Watch it under Actions
-   (`gh run watch`).
+4. Build the candidate image from the signed tag with **Build provenance**.
+   Record its digest. Do not rebuild the image during publication.
+5. Run **Dev bench** by dispatch for the candidate tag commit. Record the
+   successful run ID and attempt. The evidence must name the same commit and
+   candidate image digest.
+6. Run **Release** by dispatch. Enter the dev tag, bench run ID, and attempt.
+   Leave the stable confirmation blank. The workflow checks the signature,
+   tests, development-instance version, read-only integration lane, and bench
+   evidence. It then creates a prerelease and promotes the verified digest to
+   `ghcr.io/sixtyops/manager:vX.Y.Z-devN` and `:dev`.
 
 ## Stable release (`vX.Y.Z`)
+
+Stable releases are blocked until a supported source-binding path exists.
 
 1. Collect the pull request fragments into the changelog:
    `python scripts/collect_changelog.py X.Y.Z YYYY-MM-DD`. Review the new
    version section and confirm the fragment files were removed. Bump to the
    stable version on a branch and merge the PR.
-2. Sign + verify + push the tag exactly as above.
-3. **Actions → Release → Run workflow**, enter the tag, type `RELEASE`.
-4. Publishes the GitHub Release and `:vX.Y.Z` + `:latest`; the non-prerelease
-   publish also triggers the appliance build.
+2. Sign, verify, and push the tag exactly as above.
+3. Build the candidate image and run the dev bench. Record the successful bench
+   run ID and attempt for the same commit and digest.
+4. **Actions → Release → Run workflow**, enter the tag and bench run ID and
+   attempt, then type `RELEASE`.
+5. The workflow remains fail-closed until the stable source-binding path is
+   supported. After that gate passes, it creates the stable release and promotes
+   the verified digest to `:vX.Y.Z` and `:latest`.
 
 ## Verify
 
