@@ -122,8 +122,8 @@ jobs:
           record = module.validate(raw)
           if record['request_id'] != request_id:
               raise SystemExit('Acceptance evidence does not match this workflow attempt.')
-          if (record['candidate_sha'] != os.environ['EXPECTED_SHA']
-                  or record['oci_digest'] != os.environ['EXPECTED_DIGEST']):
+          if (record['sha'] != os.environ['EXPECTED_SHA']
+                  or record['digest'] != os.environ['EXPECTED_DIGEST']):
               raise SystemExit('Acceptance evidence does not match the submitted build.')
           Path(os.environ['RUNNER_TEMP'], 'bench-acceptance.json').write_bytes(raw)
           PY

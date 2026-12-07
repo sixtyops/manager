@@ -1,6 +1,7 @@
 """Check that hosted build workflows keep runner and permission scope narrow."""
 
 import json
+import importlib.util
 import os
 from pathlib import Path
 import re
@@ -41,6 +42,10 @@ def test_build_provenance_uses_only_github_hosted_runner_and_required_permission
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 BENCH_LABEL = "sixtyops-manager-dev-bench"
+ACCEPTANCE_CONTRACT = Path(__file__).resolve().parents[1] / "dev-host/bench-controller/acceptance_contract.py"
+_contract_spec = importlib.util.spec_from_file_location("acceptance_contract", ACCEPTANCE_CONTRACT)
+acceptance_contract = importlib.util.module_from_spec(_contract_spec)
+_contract_spec.loader.exec_module(acceptance_contract)
 
 
 def _workflow_files():
@@ -100,8 +105,20 @@ def test_dev_bench_uploads_only_validated_attempt_acceptance():
     assert "EXPECTED_REQUEST_ID" in validation["run"]
     assert validation["env"]["EXPECTED_SHA"] == "${{ needs.build.outputs.sha }}"
     assert validation["env"]["EXPECTED_DIGEST"] == "${{ needs.build.outputs.digest }}"
-    assert "record['candidate_sha'] != os.environ['EXPECTED_SHA']" in validation["run"]
-    assert "record['oci_digest'] != os.environ['EXPECTED_DIGEST']" in validation["run"]
+    comparisons = re.findall(
+        r"record\['([^']+)'\] != os\.environ\['(EXPECTED_[A-Z]+)'\]",
+        validation["run"],
+    )
+    expected_fields = {
+        env.removeprefix("EXPECTED_").lower()
+        for env in ("EXPECTED_SHA", "EXPECTED_DIGEST")
+    }
+    required_fields = set(acceptance_contract.REQUIRED_FIELDS)
+    assert dict(comparisons) == {
+        field: f"EXPECTED_{field.upper()}"
+        for field in expected_fields
+        if field in required_fields
+    }
     assert validation["run"].count("not 0 <= time.time() -") == 2
     assert "40 * 60" in validation["run"]
     assert upload["with"]["if-no-files-found"] == "error"
