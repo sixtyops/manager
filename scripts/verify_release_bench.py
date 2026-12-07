@@ -64,7 +64,9 @@ def verify(record, approved, run, attempt, candidate_sha, artifact, now):
         raise ValueError("workflow revision mismatch")
     if run.get("runner_label") != approved["runner_label"] or run.get("conclusion") != "success":
         raise ValueError("runner or run conclusion mismatch")
-    if (artifact.get("workflow_run", {}).get("id") != run["id"] or artifact.get("name") != f"bench-acceptance-{run['id']}-{attempt}"
+    artifact_run = artifact.get("workflow_run") or {}
+    if (artifact_run.get("id") != run["id"] or artifact_run.get("run_attempt") != attempt
+            or artifact.get("name") != f"bench-acceptance-{run['id']}-{attempt}"
             or artifact.get("expired") or artifact.get("digest") != "sha256:" + hashlib.sha256(artifact["archive"]).hexdigest()):
         raise ValueError("artifact binding, expiry, or digest mismatch")
     if len(artifact["archive"]) > LIMIT * 2:
@@ -98,28 +100,46 @@ def main():
     args = parser.parse_args()
     approved = json.loads(args.approved.read_text())
     workflow = api(f"actions/runs/{args.run_id}/attempts/{args.attempt}")
+    if workflow.get("id") != args.run_id or workflow.get("run_attempt") != args.attempt:
+        raise ValueError("selected workflow run or attempt mismatch")
     jobs = api(f"actions/runs/{args.run_id}/attempts/{args.attempt}/jobs?per_page=100")["jobs"]
     if not jobs or any(job.get("conclusion") != "success" for job in jobs):
         raise ValueError("selected attempt has failed jobs")
     if not any(approved["runner_label"] in (job.get("labels") or []) for job in jobs):
         raise ValueError("permitted runner label missing")
-    workflow.update({"event": workflow.get("event"), "path": workflow.get("path"), "head_sha": workflow.get("head_sha"),
-                     "runner_label": approved["runner_label"], "id": args.run_id,
-                     "conclusion": workflow.get("conclusion")})
+    workflow["runner_label"] = approved["runner_label"]
     artifacts = api(f"actions/runs/{args.run_id}/artifacts")["artifacts"]
     matching = [item for item in artifacts if item["name"] == f"bench-acceptance-{args.run_id}-{args.attempt}"]
     if len(matching) != 1:
         raise ValueError("artifact is missing or ambiguous")
     artifact = matching[0]
-    with urllib.request.urlopen(artifact["archive_download_url"], timeout=30) as response:
+    request = urllib.request.Request(artifact["archive_download_url"], headers={
+        "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+        "Accept": "application/vnd.github+json",
+    })
+    with urllib.request.urlopen(request, timeout=30) as response:
         archive = response.read(LIMIT * 2 + 1)
     artifact["archive"] = archive
     raw = read_acceptance_zip(archive)
     record = acceptance_contract.validate(raw)
-    verify(record, approved, workflow, args.attempt, args.candidate_sha,
-           {**artifact, "workflow_run": {"id": args.run_id}, "digest": artifact.get("digest")}, __import__("time").time())
-    subprocess.run(["gh", "attestation", "verify", "oci://ghcr.io/sixtyops/manager@" + record["digest"], "-R", "sixtyops/manager",
-                    "--source-repo", "sixtyops/manager", "--source-digest", args.candidate_sha], check=True)
+    verify(record, approved, workflow, workflow["run_attempt"], args.candidate_sha,
+           artifact, __import__("time").time())
+    result = subprocess.run([
+        "gh", "attestation", "verify", "oci://ghcr.io/sixtyops/manager@" + record["digest"],
+        "--repo", "sixtyops/manager",
+        "--cert-identity", "https://github.com/sixtyops/manager/.github/workflows/build-provenance.yml@refs/heads/main",
+        "--deny-self-hosted-runners",
+        "--predicate-type", "https://github.com/sixtyops/manager/attestations/verified-source/v1",
+        "--format", "json",
+    ], check=True, capture_output=True, text=True)
+    release_tag = os.environ["RELEASE_TAG"]
+    attestations = json.loads(result.stdout)
+    if not any(
+        item.get("verificationResult", {}).get("statement", {}).get("predicate", {}).get("tag") == release_tag
+        and item.get("verificationResult", {}).get("statement", {}).get("predicate", {}).get("sha") == args.candidate_sha
+        for item in attestations
+    ):
+        raise ValueError("signed source predicate does not match release tag and commit")
 
 
 if __name__ == "__main__":

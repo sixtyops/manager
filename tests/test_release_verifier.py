@@ -1,6 +1,11 @@
 """Bound reads from the release evidence ZIP."""
 
 import zipfile
+import hashlib
+import io
+import json
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -92,3 +97,80 @@ def test_zip_link_entry_fails_before_open(monkeypatch):
     with pytest.raises(ValueError, match="unsafe or substituted"):
         verifier.read_acceptance_zip(b"archive")
     assert not Archive.opened
+
+
+@pytest.mark.parametrize("fault, message", [
+    (None, None),
+    ("run", "selected workflow run or attempt mismatch"),
+    ("attempt", "artifact binding, expiry, or digest mismatch"),
+    ("source", "signed source predicate does not match release tag and commit"),
+])
+def test_main_binds_github_artifact_and_signed_source(monkeypatch, tmp_path, fault, message):
+    run_id, attempt = 12345, 2
+    candidate_sha = "a" * 40
+    release_tag = "v1.2.3"
+    record = {
+        "suite_revision": "suite", "lab_manifest": "lab",
+        "request_id": f"{run_id}-{attempt}", "sha": candidate_sha,
+        "completed_at": time.time(), "run_id": "controller-1",
+        "digest": "sha256:" + "b" * 64,
+    }
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("bench-acceptance.json", json.dumps(record))
+    raw_archive = buffer.getvalue()
+    approved = {
+        "suite_fingerprint": "suite", "lab_manifest_fingerprint": "lab",
+        "dev_bench_workflow_revision": "c" * 40, "runner_label": "lab-runner",
+        "dev_bench_workflow_path": ".github/workflows/dev-bench.yml",
+    }
+    approved_path = tmp_path / "approved.json"
+    approved_path.write_text(json.dumps(approved))
+    api_workflow = {"id": run_id, "run_attempt": attempt, "event": "workflow_dispatch",
+                    "path": approved["dev_bench_workflow_path"],
+                    "head_sha": approved["dev_bench_workflow_revision"], "conclusion": "success"}
+    artifact_workflow = {"id": run_id, "run_attempt": attempt}
+    if fault == "run":
+        api_workflow["id"] = run_id + 1
+    if fault == "attempt":
+        artifact_workflow["run_attempt"] = attempt + 1
+    artifact = {
+        "name": f"bench-acceptance-{run_id}-{attempt}", "workflow_run": artifact_workflow,
+        "expired": False, "digest": "sha256:" + hashlib.sha256(raw_archive).hexdigest(),
+        "archive_download_url": "https://api.github.com/archive",
+    }
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    monkeypatch.setenv("RELEASE_TAG", release_tag)
+    monkeypatch.setattr(verifier, "api", lambda path: (
+        api_workflow if "/attempts/" in path and path.endswith(str(attempt)) else
+        {"jobs": [{"conclusion": "success", "labels": ["lab-runner"]}]} if path.endswith("/jobs?per_page=100") else
+        {"artifacts": [artifact]}
+    ))
+    monkeypatch.setattr(verifier.acceptance_contract, "validate", lambda data: json.loads(data))
+
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def read(self, _size=-1): return raw_archive
+
+    def urlopen(request, timeout):
+        assert request.get_header("Authorization") == "Bearer test-token"
+        return Response()
+
+    monkeypatch.setattr(verifier.urllib.request, "urlopen", urlopen)
+    predicate = {"tag": release_tag, "sha": candidate_sha}
+    if fault == "source":
+        predicate["sha"] = "d" * 40
+    completed = SimpleNamespace(stdout=json.dumps([{
+        "verificationResult": {"statement": {"predicate": predicate}}
+    }]))
+    monkeypatch.setattr(verifier.subprocess, "run", lambda *args, **kwargs: completed)
+    monkeypatch.setattr("sys.argv", ["verify_release_bench.py", "--run-id", str(run_id),
+                                    "--attempt", str(attempt), "--candidate-sha", candidate_sha,
+                                    "--approved", str(approved_path)])
+
+    if fault is None:
+        assert verifier.main() is None
+    else:
+        with pytest.raises(ValueError, match=message):
+            verifier.main()
