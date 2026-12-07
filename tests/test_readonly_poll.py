@@ -64,4 +64,28 @@ async def test_poll_prints_unknown_for_missing_addresses(monkeypatch, capsys):
 
     output = capsys.readouterr().out
     assert "local-poll: ap_mac_eth0_fp=unknown" in output
+    assert "local-poll: ap_mac_br0_fp=unknown" in output
     assert "local-poll: cpe_1_ip_fp=unknown mac_fp=unknown" in output
+
+
+@pytest.mark.asyncio
+async def test_poll_prints_unknown_eth0_when_only_br0_is_available(monkeypatch, capsys):
+    client = SimpleNamespace(
+        login=AsyncMock(return_value=True),
+        get_device_info=AsyncMock(return_value=SimpleNamespace(
+            model="TNA-303", current_version="1.2.3", active_bank=1,
+            bank1_version="1.2.3", bank2_version="1.2.2",
+            macs={"br0": "aa:bb:cc:dd:ee:ff"},
+        )),
+        get_connected_cpes=AsyncMock(return_value=[]),
+    )
+    monkeypatch.setenv("SIXTYOPS_BENCH_AP_IP", "192.0.2.1")
+    monkeypatch.setenv("SIXTYOPS_BENCH_AP_USER", "bench")
+    monkeypatch.setenv("SIXTYOPS_BENCH_AP_PASS", "secret")
+    monkeypatch.setattr("updater.vendors.tachyon.client.TachyonClient", lambda *args: client)
+
+    assert await readonly_poll._poll() == 0
+
+    output = capsys.readouterr().out
+    assert "local-poll: ap_mac_eth0_fp=unknown" in output
+    assert f"local-poll: ap_mac_br0_fp={_fp('aa:bb:cc:dd:ee:ff')}" in output

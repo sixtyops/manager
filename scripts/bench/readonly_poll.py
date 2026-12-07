@@ -50,11 +50,11 @@ async def _poll() -> int:
     cpes = await client.get_connected_cpes()
 
     macs = getattr(info, "macs", {}) or {}
-    if macs:
-        for name, mac in sorted(macs.items()):
+    for name in ("eth0", "br0"):
+        print(f"local-poll: ap_mac_{name}_fp={_fingerprint(macs.get(name))}")
+    for name, mac in sorted(macs.items()):
+        if name not in {"eth0", "br0"}:
             print(f"local-poll: ap_mac_{name}_fp={_fingerprint(mac)}")
-    else:
-        print("local-poll: ap_mac_eth0_fp=unknown")
     fingerprinted_cpes = sorted(
         cpes, key=lambda cpe: _fingerprint(getattr(cpe, "mac", None))
     )
