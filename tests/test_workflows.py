@@ -98,6 +98,11 @@ def test_dev_bench_uploads_only_validated_attempt_acceptance():
     validation = steps[validation_index]
     assert "module.validate(raw)" in validation["run"]
     assert "EXPECTED_REQUEST_ID" in validation["run"]
+    assert validation["env"]["EXPECTED_SHA"] == "${{ needs.build.outputs.sha }}"
+    assert validation["env"]["EXPECTED_DIGEST"] == "${{ needs.build.outputs.digest }}"
+    assert "record['candidate_sha'] != os.environ['EXPECTED_SHA']" in validation["run"]
+    assert "record['oci_digest'] != os.environ['EXPECTED_DIGEST']" in validation["run"]
+    assert validation["run"].count("not 0 <= time.time() -") == 2
     assert "40 * 60" in validation["run"]
     assert upload["with"]["if-no-files-found"] == "error"
     assert all("checkout" not in str(step.get("uses", "")).lower() for step in steps)

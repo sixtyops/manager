@@ -61,6 +61,8 @@ jobs:
 
       - name: Validate bench acceptance evidence
         env:
+          EXPECTED_SHA: ${{ needs.build.outputs.sha }}
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
           EXPECTED_REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           python3 - <<'PY'
@@ -99,13 +101,13 @@ jobs:
               info = os.stat(name, dir_fd=results_fd, follow_symlinks=False)
               if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_gid != results.st_gid
                       or stat.S_IMODE(info.st_mode) != 0o640 or info.st_nlink != 1 or not 0 < info.st_size <= limit
-                      or time.time() - info.st_mtime > 40 * 60):
+                      or not 0 <= time.time() - info.st_mtime <= 40 * 60):
                   raise SystemExit('Unsafe, oversized, or stale acceptance evidence.')
               fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=results_fd)
               with os.fdopen(fd, 'rb') as stream:
                   opened = os.fstat(stream.fileno())
                   if (opened.st_ino != info.st_ino or opened.st_dev != info.st_dev or opened.st_size != info.st_size
-                          or time.time() - opened.st_mtime > 40 * 60):
+                          or not 0 <= time.time() - opened.st_mtime <= 40 * 60):
                       raise SystemExit('Acceptance evidence changed during read.')
                   raw = stream.read(limit + 1)
                   if len(raw) != opened.st_size:
@@ -120,6 +122,9 @@ jobs:
           record = module.validate(raw)
           if record['request_id'] != request_id:
               raise SystemExit('Acceptance evidence does not match this workflow attempt.')
+          if (record['candidate_sha'] != os.environ['EXPECTED_SHA']
+                  or record['oci_digest'] != os.environ['EXPECTED_DIGEST']):
+              raise SystemExit('Acceptance evidence does not match the submitted build.')
           Path(os.environ['RUNNER_TEMP'], 'bench-acceptance.json').write_bytes(raw)
           PY
 
