@@ -18,6 +18,10 @@ MAX_WAIT = 30 * 60
 POLL_SECONDS = 15
 
 
+def _valid_bank(value: object) -> bool:
+    return type(value) is int and value in (1, 2)
+
+
 def select_targets(ap_ip: str, cpe_ips: list[str], target: str) -> list[str]:
     if target not in ("ap", "cpe", "both"):
         raise ClientError("invalid target")
@@ -47,7 +51,8 @@ def inventory_matches(session, ip: str, ap_ip: str, cpe_ips: list[str]) -> bool:
 
 def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
                firmware_file: str, bank_mode: str, username: str, password: str,
-               sleep=time.sleep, clock=time.monotonic) -> set[str] | None:
+               pre_snapshots: dict, sleep=time.sleep,
+               clock=time.monotonic) -> tuple[set[str], dict] | None:
     if (not re.fullmatch(r"[^/\\]+\.bin", firmware_file)
             or firmware_file in (".", "..")):
         raise ClientError("firmware file must be a .bin filename without a path")
@@ -99,6 +104,24 @@ def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
                 print(f"lab-update: FAIL: device status={safe_status}")
                 return None
             successful_cpes = set()
+            expected = {}
+            for device_ip, device_state in devices.items():
+                if not isinstance(device_state, dict):
+                    print("lab-update: FAIL: device status=unknown")
+                    return None
+                if device_ip != ip and device_state.get("status") != "success":
+                    continue
+                version = device_state.get("new_version")
+                active_bank = device_state.get("active_bank")
+                if active_bank is None:
+                    previous = pre_snapshots.get(device_ip, {}).get("active_bank")
+                    active_bank = 3 - previous if _valid_bank(previous) else None
+                if not isinstance(version, str) or not version or not _valid_bank(active_bank):
+                    print("lab-update: FAIL: device status=unknown")
+                    return None
+                expected[device_ip] = {"firmware_version": version, "active_bank": active_bank}
+                if device_ip != ip:
+                    successful_cpes.add(device_ip)
             for other_ip, other_state in devices.items():
                 if other_ip == ip:
                     continue
@@ -109,7 +132,7 @@ def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
                     return None
                 if other_status == "success":
                     successful_cpes.add(other_ip)
-            return successful_cpes
+            return successful_cpes, expected
         sleep(min(POLL_SECONDS, max(0, deadline - clock())))
     print("lab-update: FAIL: timed out")
     return None
@@ -117,7 +140,7 @@ def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
 
 def run(*, session, ap_ip: str, cpe_ips: list[str], target: str,
         firmware_file: str, bank_mode: str, username: str, password: str,
-        readback=None, sleep=time.sleep, clock=time.monotonic) -> bool:
+        readback=None, pre_read=None, sleep=time.sleep, clock=time.monotonic) -> bool:
     targets = select_targets(ap_ip, cpe_ips, target)
     if (not re.fullmatch(r"[^/\\]+\.bin", firmware_file)
             or firmware_file in (".", "..")):
@@ -130,31 +153,48 @@ def run(*, session, ap_ip: str, cpe_ips: list[str], target: str,
         print("lab-update: FAIL: inventory mismatch")
         return False
     readback = readback or readback_twice
+    pre_read = pre_read or read_device_snapshot
+    pre_snapshots = {}
+    try:
+        for device_ip in [ap_ip, *cpe_ips]:
+            snapshot = pre_read(session=session, ip=device_ip, ap_ip=ap_ip,
+                                cpe_ips=cpe_ips, username=username, password=password)
+            if not isinstance(snapshot, dict) or not _valid_bank(snapshot.get("active_bank")):
+                raise ClientError("pre-update read is incomplete")
+            pre_snapshots[device_ip] = snapshot
+    except Exception:
+        print("lab-update: FAIL: pre-update read failed")
+        return False
+
     updated_cpes = set()
     if target == "both":
-        completed_cpes = update_one(session=session, ip=ap_ip, ap_ip=ap_ip,
-                                    cpe_ips=cpe_ips, firmware_file=firmware_file,
-                                    bank_mode=bank_mode, username=username, password=password,
-                                    sleep=sleep, clock=clock)
-        if completed_cpes is None:
+        result = update_one(session=session, ip=ap_ip, ap_ip=ap_ip,
+                            cpe_ips=cpe_ips, firmware_file=firmware_file,
+                            bank_mode=bank_mode, username=username, password=password,
+                            pre_snapshots=pre_snapshots, sleep=sleep, clock=clock)
+        if result is None:
             return False
+        completed_cpes, expected = result
         for device_ip in [ap_ip, *sorted(completed_cpes)]:
             if not readback(session=session, ip=device_ip, ap_ip=ap_ip,
-                            cpe_ips=cpe_ips, username=username, password=password):
+                            cpe_ips=cpe_ips, username=username, password=password,
+                            expected=expected[device_ip]):
                 print("lab-update: FAIL: read-back failed")
                 return False
         updated_cpes.update(completed_cpes)
         targets = [ip for ip in targets[1:] if ip not in updated_cpes]
     for ip in targets:
-        completed_cpes = update_one(session=session, ip=ip, ap_ip=ap_ip,
-                                    cpe_ips=cpe_ips, firmware_file=firmware_file,
-                                    bank_mode=bank_mode, username=username, password=password,
-                                    sleep=sleep, clock=clock)
-        if completed_cpes is None:
+        result = update_one(session=session, ip=ip, ap_ip=ap_ip,
+                            cpe_ips=cpe_ips, firmware_file=firmware_file,
+                            bank_mode=bank_mode, username=username, password=password,
+                            pre_snapshots=pre_snapshots, sleep=sleep, clock=clock)
+        if result is None:
             return False
+        completed_cpes, expected = result
         for device_ip in [ip, *sorted(completed_cpes)]:
             if not readback(session=session, ip=device_ip, ap_ip=ap_ip,
-                            cpe_ips=cpe_ips, username=username, password=password):
+                            cpe_ips=cpe_ips, username=username, password=password,
+                            expected=expected[device_ip]):
                 print("lab-update: FAIL: read-back failed")
                 return False
         updated_cpes.update(completed_cpes)
@@ -192,7 +232,7 @@ async def _read_ap_snapshot(ap_ip: str, username: str, password: str,
     peer_ips = {str(ipaddress.IPv4Address(getattr(peer, "ip", ""))) for peer in peers}
     if (not getattr(client, "last_connected_cpes_valid", False)
             or peer_ips != set(cpe_ips) or not info.current_version
-            or info.active_bank not in (1, 2) or not info.bank1_version
+            or not _valid_bank(info.active_bank) or not info.bank1_version
             or not info.bank2_version or not isinstance(config, dict)
             or any(not isinstance(key, str) for key in config)):
         raise ClientError("lab AP read-back is incomplete")
@@ -201,31 +241,38 @@ async def _read_ap_snapshot(ap_ip: str, username: str, password: str,
             "connected_count": len(peers), "config_sections": tuple(sorted(config))}
 
 
+def read_device_snapshot(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
+                         username: str, password: str) -> dict:
+    ap = asyncio.run(_read_ap_snapshot(ap_ip, username, password, cpe_ips))
+    if ip == ap_ip:
+        return ap
+    records = session.json("GET", "/api/cpes").get("cpes")
+    matches = [row for row in records if isinstance(row, dict) and row.get("ip") == ip] if isinstance(records, list) else []
+    if len(matches) != 1 or matches[0].get("ap_ip") != ap_ip:
+        raise ClientError("lab CPE read-back is unavailable")
+    row = matches[0]
+    device = {"firmware_version": row.get("firmware_version"),
+              "active_bank": row.get("active_bank"),
+              "bank1_version": row.get("bank1_version"),
+              "bank2_version": row.get("bank2_version"),
+              "connected_count": ap["connected_count"],
+              "config_sections": ap["config_sections"]}
+    if (not device["firmware_version"] or not _valid_bank(device["active_bank"])
+            or not device["bank1_version"] or not device["bank2_version"]):
+        raise ClientError("lab CPE read-back is incomplete")
+    return device
+
+
 def readback_twice(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
-                   username: str, password: str) -> bool:
+                   username: str, password: str, expected: dict) -> bool:
     try:
-        snapshots = []
-        for _ in range(2):
-            ap = asyncio.run(_read_ap_snapshot(ap_ip, username, password, cpe_ips))
-            if ip == ap_ip:
-                device = ap
-            else:
-                records = session.json("GET", "/api/cpes").get("cpes")
-                matches = [row for row in records if isinstance(row, dict) and row.get("ip") == ip] if isinstance(records, list) else []
-                if len(matches) != 1 or matches[0].get("ap_ip") != ap_ip:
-                    raise ClientError("lab CPE read-back is unavailable")
-                row = matches[0]
-                device = {"firmware_version": row.get("firmware_version"),
-                          "active_bank": row.get("active_bank"),
-                          "bank1_version": row.get("bank1_version"),
-                          "bank2_version": row.get("bank2_version"),
-                          "connected_count": ap["connected_count"],
-                          "config_sections": ap["config_sections"]}
-                if (not device["firmware_version"] or device["active_bank"] not in (1, 2)
-                        or not device["bank1_version"] or not device["bank2_version"]):
-                    raise ClientError("lab CPE read-back is incomplete")
-            snapshots.append(device)
-        if snapshots[0] != snapshots[1]:
+        snapshots = [read_device_snapshot(session=session, ip=ip, ap_ip=ap_ip,
+                                          cpe_ips=cpe_ips, username=username,
+                                          password=password) for _ in range(2)]
+        if any(snapshot != snapshots[0] for snapshot in snapshots[1:]):
+            return False
+        if (snapshots[0].get("firmware_version") != expected.get("firmware_version")
+                or snapshots[0].get("active_bank") != expected.get("active_bank")):
             return False
         print("lab-update: read-back: PASS")
         return True

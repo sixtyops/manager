@@ -48,8 +48,9 @@ class FakeSession:
 
 
 def _device(ip, status, role="ap", parent_ap=None):
-    return {"ip": ip, "status": status, "old_version": None, "new_version": None,
+    return {"ip": ip, "status": status, "old_version": "1.0.0", "new_version": "2.0.0",
             "error": None, "progress_message": "", "role": role, "parent_ap": parent_ap,
+            "active_bank": 2, "bank1_version": "2.0.0", "bank2_version": "1.0.0",
             "stage_history": [], "smoke_warnings": None, "smoke_checks": None}
 
 
@@ -57,6 +58,7 @@ def run_lane(session, **kwargs):
     kwargs.setdefault("username", "synthetic-user")
     kwargs.setdefault("password", "synthetic-password")
     kwargs.setdefault("readback", lambda **_: True)
+    kwargs.setdefault("pre_read", lambda **_: {"active_bank": 1})
     return lab_update.run(session=session, **kwargs)
 
 
@@ -174,8 +176,31 @@ def test_readback_takes_two_matching_samples(monkeypatch):
 
     monkeypatch.setattr(lab_update, "_read_ap_snapshot", read_ap)
     assert lab_update.readback_twice(session=FakeSession([]), ip=ap_ip, ap_ip=ap_ip,
-                                    cpe_ips=["192.0.2.45"], username="user", password="pass")
+                                    cpe_ips=["192.0.2.45"], username="user", password="pass",
+                                    expected={"firmware_version": "1.2.3", "active_bank": 1})
     assert len(reads) == 2
+
+
+def test_matching_but_stale_readbacks_fail_against_job_result(monkeypatch):
+    ap_ip = "192.0.2.44"
+    session = FakeSession([{"status": "completed", "cancelled": False,
+                            "devices": {ap_ip: {**_device(ap_ip, "success"), "active_bank": None}},
+                            "ap_cpe_map": {ap_ip: []}}])
+    stale = {"firmware_version": "1.9.0", "active_bank": 1,
+             "bank1_version": "1.9.0", "bank2_version": "1.8.0",
+             "connected_count": 1, "config_sections": ("network",)}
+    snapshots = []
+
+    def read_snapshot(**kwargs):
+        snapshots.append(kwargs["ip"])
+        return stale
+
+    monkeypatch.setattr(lab_update, "read_device_snapshot", read_snapshot)
+    assert not run_lane(session=session, ap_ip=ap_ip, cpe_ips=["192.0.2.45"],
+                        target="ap", firmware_file="release.bin", bank_mode="one",
+                        readback=lab_update.readback_twice,
+                        pre_read=lambda **_: {"active_bank": 1})
+    assert snapshots == [ap_ip, ap_ip]
 
 
 def test_cpe_readback_uses_manager_device_data_twice(monkeypatch):
@@ -192,7 +217,8 @@ def test_cpe_readback_uses_manager_device_data_twice(monkeypatch):
     session.cpes[0].update({"firmware_version": "1.2.3", "active_bank": 1,
                             "bank1_version": "1.2.3", "bank2_version": "1.2.2"})
     assert lab_update.readback_twice(session=session, ip=cpe_ip, ap_ip=ap_ip,
-                                    cpe_ips=[cpe_ip], username="user", password="pass")
+                                    cpe_ips=[cpe_ip], username="user", password="pass",
+                                    expected={"firmware_version": "1.2.3", "active_bank": 1})
     assert len([call for call in session.calls if call[1] == "/api/cpes"]) == 2
 
 
