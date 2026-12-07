@@ -6,10 +6,23 @@ import io
 import json
 import time
 from types import SimpleNamespace
+from pathlib import Path
+import importlib.util
 
 import pytest
 
 from scripts import verify_release_bench as verifier
+
+_CONTRACT_TESTS = Path(__file__).with_name("test_acceptance_contract.py")
+_CONTRACT_SPEC = importlib.util.spec_from_file_location("acceptance_contract_tests", _CONTRACT_TESTS)
+_CONTRACT_TEST_MODULE = importlib.util.module_from_spec(_CONTRACT_SPEC)
+_CONTRACT_SPEC.loader.exec_module(_CONTRACT_TEST_MODULE)
+
+
+def valid_acceptance_record():
+    record = _CONTRACT_TEST_MODULE.record.__wrapped__()
+    assert set(record) == set(verifier.acceptance_contract.REQUIRED_FIELDS)
+    return record
 
 
 class Entry:
@@ -104,17 +117,30 @@ def test_zip_link_entry_fails_before_open(monkeypatch):
     ("run", "selected workflow run or attempt mismatch"),
     ("attempt", "artifact is missing or ambiguous"),
     ("source", "signed source predicate does not match release tag and commit"),
+    ("missing", "missing required fields"),
+    ("verdict", "verdict must be PASS"),
+    ("storage", "storage verification failed"),
+    ("recovery", "recovery verification failed"),
 ])
 def test_main_binds_github_artifact_and_signed_source(monkeypatch, tmp_path, fault, message):
     run_id, attempt = 12345, 2
     candidate_sha = "a" * 40
     release_tag = "v1.2.3"
-    record = {
+    record = valid_acceptance_record()
+    record.update({
         "suite_revision": "suite", "lab_manifest": "lab",
         "request_id": f"{run_id}-{attempt}", "sha": candidate_sha,
         "completed_at": time.time(), "run_id": "controller-1",
         "digest": "sha256:" + "b" * 64,
-    }
+    })
+    if fault == "missing":
+        del record[verifier.acceptance_contract.REQUIRED_FIELDS[0]]
+    elif fault == "verdict":
+        record["verdict"] = "FAIL"
+    elif fault == "storage":
+        record["storage_verified"] = False
+    elif fault == "recovery":
+        record["recovery_verified"] = False
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         archive.writestr("bench-acceptance.json", json.dumps(record))
@@ -146,8 +172,6 @@ def test_main_binds_github_artifact_and_signed_source(monkeypatch, tmp_path, fau
         {"jobs": [{"conclusion": "success", "labels": ["lab-runner"]}]} if path.endswith("/jobs?per_page=100") else
         {"artifacts": [artifact]}
     ))
-    monkeypatch.setattr(verifier.acceptance_contract, "validate", lambda data: json.loads(data))
-
     class Response:
         def __enter__(self): return self
         def __exit__(self, *_args): return False
