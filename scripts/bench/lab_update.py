@@ -57,16 +57,21 @@ def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
         raw_status = state.get("status")
         status = raw_status if raw_status in ("pending", "running", "completed") else "unknown"
         print(f"lab-update: job={job_id} status={status}")
+        if raw_status not in ("pending", "running", "completed"):
+            print(f"lab-update: FAIL: job status={status}")
+            return None
         if raw_status == "completed":
             if state.get("cancelled") is True:
                 print("lab-update: FAIL: device status=cancelled")
                 return None
             devices = state.get("devices")
             ap_cpe_map = state.get("ap_cpe_map")
-            mapped_cpes = ap_cpe_map.get(ap_ip, []) if isinstance(ap_cpe_map, dict) else []
-            if not isinstance(mapped_cpes, list) or any(not isinstance(value, str) for value in mapped_cpes):
-                mapped_cpes = []
-            allowed_cpes = set(cpe_ips) | set(mapped_cpes)
+            mapped_cpes = ap_cpe_map.get(ap_ip, []) if isinstance(ap_cpe_map, dict) else None
+            if (not isinstance(mapped_cpes, list)
+                    or any(not isinstance(value, str) for value in mapped_cpes)
+                    or not set(mapped_cpes).issubset(cpe_ips)):
+                print("lab-update: FAIL: device status=unknown")
+                return None
             if not isinstance(devices, dict) or ip not in devices:
                 print("lab-update: FAIL: device status=unknown")
                 return None
@@ -82,7 +87,7 @@ def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
                     continue
                 other_status = other_state.get("status") if isinstance(other_state, dict) else None
                 safe_status = other_status if other_status in ("success", "skipped", "failed", "pending", "running", "cancelled", "deferred") else "unknown"
-                if other_ip not in allowed_cpes or other_status not in ("success", "skipped"):
+                if other_ip not in cpe_ips or other_status not in ("success", "skipped"):
                     print(f"lab-update: FAIL: device status={safe_status}")
                     return None
                 if other_status == "success":

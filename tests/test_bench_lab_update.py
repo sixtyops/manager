@@ -125,13 +125,27 @@ def test_completed_job_rejects_outside_device_without_printing_ip(capsys):
                             "devices": {ap_ip: _device(ap_ip, "success"),
                                         cpe_ip: _device(cpe_ip, "success", "cpe", ap_ip),
                                         outside_ip: _device(outside_ip, "success", "cpe", ap_ip)},
-                            "ap_cpe_map": {ap_ip: [cpe_ip]}}])
+                            "ap_cpe_map": {ap_ip: [cpe_ip, outside_ip]}}])
 
     assert not lab_update.run(session=session, ap_ip=ap_ip, cpe_ips=[cpe_ip], target="both",
                               firmware_file="release.bin", bank_mode="one",
                               sleep=lambda _: None)
     assert outside_ip not in capsys.readouterr().out
     assert len([call for call in session.calls if call[0] == "POST"]) == 1
+
+
+def test_invalid_job_status_fails_without_waiting(capsys):
+    session = FakeSession(["failed", "completed"])
+    sleeps = []
+
+    assert not lab_update.run(session=session, ap_ip="192.0.2.44",
+                              cpe_ips=["192.0.2.45"], target="ap",
+                              firmware_file="release.bin", bank_mode="one",
+                              sleep=sleeps.append)
+    output = capsys.readouterr().out
+    assert "lab-update: FAIL: job status=unknown" in output
+    assert sleeps == []
+    assert len([call for call in session.calls if call[0] == "GET"]) == 1
 
 
 def test_completed_cancelled_job_fails(capsys):
