@@ -4,8 +4,7 @@ Run this only through run-readonly-bench.sh. The wrapper supplies the AP
 address and login in the environment. This script logs in, reads device
 information and the connected CPE list, and prints a short summary.
 
-It does not change the device. It does not print the address, the login,
-the serial number, or MAC addresses.
+It does not change the device or print the login or serial number.
 """
 
 from __future__ import annotations
@@ -41,6 +40,17 @@ async def _poll() -> int:
 
     info = await client.get_device_info()
     cpes = await client.get_connected_cpes()
+
+    macs = getattr(info, "macs", {}) or {}
+    if macs:
+        for name, mac in sorted(macs.items()):
+            print(f"local-poll: ap_mac_{name}={mac or 'unknown'}")
+    else:
+        print("local-poll: ap_mac_eth0=unknown")
+    for cpe in cpes:
+        ip = getattr(cpe, "ip", None) or "unknown"
+        mac = getattr(cpe, "mac", None) or "unknown"
+        print(f"local-poll: cpe={ip} mac={mac}")
 
     print(f"local-poll: model={info.model or 'unknown'}")
     print(f"local-poll: current_version={info.current_version or 'unknown'}")
