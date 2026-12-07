@@ -253,10 +253,9 @@ class TestScrapePage:
         assert {r.version: r.channel for r in releases} == {"1.15.1": "stable", "1.15.2": "beta"}
         assert warnings == []
 
-    @pytest.mark.parametrize("beta_mark", ["Version 1.15.2 beta-1", "<h2>Release beta-1</h2>"])
-    def test_missing_labels_skip_beta_and_warn(self, fetcher, caplog, beta_mark):
+    def test_missing_labels_skip_beta_and_warn(self, fetcher, caplog):
         html = f"""
-        <p><a href="https://tachyon-networks.com/fw/tna-30x/1.15.2/tna-30x-1.15.2.bin">{beta_mark}</a></p>
+        <p><a href="https://tachyon-networks.com/fw/tna-30x/1.15.2/tna-30x-1.15.2.bin">Version 1.15.2 beta-1</a></p>
         <p><a href="https://tachyon-networks.com/fw/tna-30x/1.15.1/tna-30x-1.15.1.bin">Version 1.15.1</a></p>
         """
         with patch("updater.firmware_fetcher.httpx.AsyncClient",
@@ -283,9 +282,24 @@ class TestScrapePage:
             "<h2>Release 1.15.2 beta-1</h2>"
             + ("<p>Release details.</p>" * 100)
             + '<a href="https://tachyon-networks.com/fw/tna-30x/1.15.2/tna-30x-1.15.2.bin">Version 1.15.2</a>'
+            + "<h2>Older releases</h2>"
             + '<a href="https://tachyon-networks.com/fw/tna-30x/1.15.1/tna-30x-1.15.1.bin">Version 1.15.1</a>'
         )
         assert html.find("1.15.2 beta-1") < html.find("Version 1.15.2") - 1000
+        with patch("updater.firmware_fetcher.httpx.AsyncClient",
+                   return_value=self._make_mock_client(html)):
+            releases, warnings = asyncio.run(fetcher._scrape_page("tna-30x", "https://example"))
+        assert [(r.version, r.channel) for r in releases] == [("1.15.1", "stable")]
+        assert warnings == []
+        assert "1.15.1" in caplog.text
+
+    def test_beta_section_heading_keeps_link_out_of_stable(self, fetcher, caplog):
+        html = """
+        <h2>Release beta-1</h2>
+        <a href="https://tachyon-networks.com/fw/tna-30x/1.15.2/tna-30x-1.15.2.bin">Version 1.15.2</a>
+        <h2>Older releases</h2>
+        <a href="https://tachyon-networks.com/fw/tna-30x/1.15.1/tna-30x-1.15.1.bin">Version 1.15.1</a>
+        """
         with patch("updater.firmware_fetcher.httpx.AsyncClient",
                    return_value=self._make_mock_client(html)):
             releases, warnings = asyncio.run(fetcher._scrape_page("tna-30x", "https://example"))

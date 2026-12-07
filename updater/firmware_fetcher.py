@@ -202,8 +202,32 @@ def _beta_versions_in_page(html: str, links: list[tuple[str, str]]) -> set[str]:
         plain = decoded
     plain = " ".join(plain.split())
     beta_versions = set()
+
+    heading_pattern = re.compile(
+        r"<h[1-6]\b[^>]*>(.*?)</h[1-6]\s*>"
+        r"|<p\b[^>]*>\s*<(strong|b)\b[^>]*>(.*?)</\2>\s*</p>",
+        re.I | re.S,
+    )
+    sections = []
+    for heading in heading_pattern.finditer(html):
+        heading_text = heading.group(1) if heading.group(1) is not None else heading.group(3)
+        heading_text = unescape(re.sub(r"<[^>]+>", " ", heading_text))
+        sections.append((heading.end(), bool(re.search(r"\bbeta(?:-\d+)?\b", heading_text, re.I))))
+
+    link_positions = {url: match.start() for match in RE_DOWNLOAD_LINK.finditer(html)
+                      for url, _ in [match.groups()]}
     for url, raw_version in links:
         version = _normalize_version(raw_version)
+        position = link_positions.get(url)
+        if position is not None:
+            section_beta = False
+            for section_start, is_beta in sections:
+                if section_start > position:
+                    break
+                section_beta = is_beta
+            if section_beta:
+                beta_versions.add(version)
+                continue
         version_pattern = re.escape(version)
         if re.search(
             rf"(?:v\.?\s*)?{version_pattern}(?:(?!\d).){{0,40}}?\bbeta(?:-\d+)?\b",
