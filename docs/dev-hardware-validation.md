@@ -304,10 +304,11 @@ The `lab-update` mode writes firmware to the configured lab AP and, when
 selected, only the CPEs reported by that AP. It needs operator approval. Use
 `--target ap` by default, `--target cpe` for its connected CPEs, or
 `--target both` to update the AP first. The AP must report one or two connected
-CPEs. Add their addresses as a comma-separated value in
-`SIXTYOPS_BENCH_LAB_CPE_IPS` in the private AP access file. The list must match
-the AP peer list. Set `SIXTYOPS_BENCH_DEV_HOST_ALIAS` to the recorded SSH
-alias. The test plan updates the lab AP first, then its approved client CPEs.
+CPEs. Approve their addresses with the existing `303L SM IP` and `303X SM IP`
+fields in the private AP access file. Set at least one field. The set values
+must match the AP peer list. Set `SIXTYOPS_BENCH_DEV_HOST_ALIAS` to the
+recorded SSH alias. The test plan updates the lab AP first, then its approved
+client CPEs.
 After each write, take two live read-backs before the next write. The lane
 holds the shared dev hardware lock through job completion, read-backs, and
 local poll. It uses one bank only. The lane runs `local-poll` to record AP
@@ -335,9 +336,9 @@ Guards, in this order:
 The Manager file accepts `Manager URL`, `Manager CA file`, `Manager username`,
 and `Manager password`. The AP file accepts `TNS-100 IP`, `AP IP`, `303L SM IP`,
 `303X SM IP`, `Shared device username`, and `Shared device password`. The
-`lab-update` mode also requires `SIXTYOPS_BENCH_LAB_CPE_IPS`. `integration`,
-`firmware-stop`, and `lab-update` require both files. Other AP-only modes need
-only the AP file. Existing one-file setups can keep using
+`lab-update` mode uses `303L SM IP` and `303X SM IP` as its approved CPE list.
+`integration`, `firmware-stop`, and `lab-update` require both files. Other
+AP-only modes need only the AP file. Existing one-file setups can keep using
 `SIXTYOPS_BENCH_ACCESS_FILE`; that file may contain keys from both groups. Do
 not set the legacy variable with either separate-file variable.
 

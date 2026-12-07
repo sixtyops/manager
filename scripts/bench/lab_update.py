@@ -377,8 +377,9 @@ def main() -> int:
         return 1
     try:
         deadline = time.monotonic() + MAX_WAIT
-        approved_cpe_ips = parse_approved_cpe_ips(
-            os.environ.get("SIXTYOPS_BENCH_LAB_CPE_IPS", ""))
+        approved_values = [os.environ.get(name, "") for name in
+                           ("SIXTYOPS_BENCH_SM_303L_IP", "SIXTYOPS_BENCH_SM_303X_IP")]
+        approved_cpe_ips = parse_approved_cpe_ips(",".join(value for value in approved_values if value))
         ap_ip = os.environ["SIXTYOPS_BENCH_AP_IP"]
         cpe_ips = asyncio.run(connected_cpe_ips(
             ap_ip, os.environ["SIXTYOPS_BENCH_AP_USER"],

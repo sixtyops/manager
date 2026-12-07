@@ -315,7 +315,7 @@ set +e
   unset SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS
   unset SIXTYOPS_TEST_AP_IP SIXTYOPS_TEST_CONFIG_AP_IP SIXTYOPS_TEST_SWITCH_IP
   unset SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_SM_303L_IP SIXTYOPS_BENCH_SM_303X_IP
-  unset SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_LAB_CPE_IPS
+  unset SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS
   redact_n=0
   seen_keys="|"
   parse_access_source() {
@@ -331,7 +331,7 @@ set +e
         "Manager URL" | "Manager CA file" | "Manager username" | "Manager password")
           [ "$source_kind" = manager ] || [ "$source_kind" = legacy ] || { echo "run-readonly-bench: REFUSED: a key is in the wrong access source" >&2; return 2; }
           ;;
-        "AP IP" | "TNS-100 IP" | "303L SM IP" | "303X SM IP" | "Shared device username" | "Shared device password" | "SIXTYOPS_BENCH_LAB_CPE_IPS")
+        "AP IP" | "TNS-100 IP" | "303L SM IP" | "303X SM IP" | "Shared device username" | "Shared device password")
           [ "$source_kind" = ap ] || [ "$source_kind" = legacy ] || { echo "run-readonly-bench: REFUSED: a key is in the wrong access source" >&2; return 2; }
           ;;
         *) echo "run-readonly-bench: REFUSED: an access source has an unsupported key" >&2; return 2 ;;
@@ -351,7 +351,6 @@ set +e
         "303X SM IP") export SIXTYOPS_BENCH_SM_303X_IP="$value" ;;
         "Shared device username") export SIXTYOPS_BENCH_AP_USER="$value" ;;
         "Shared device password") export SIXTYOPS_BENCH_AP_PASS="$value" ;;
-        "SIXTYOPS_BENCH_LAB_CPE_IPS") export SIXTYOPS_BENCH_LAB_CPE_IPS="$value" ;;
       esac
       if [ -n "$value" ]; then
         redact_n=$((redact_n + 1))
@@ -381,7 +380,7 @@ set +e
   case $mode in
     local-switch) required="SIXTYOPS_TEST_SWITCH_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
     firmware-stop) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
-    lab-update) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_LAB_CPE_IPS SIXTYOPS_BENCH_DEV_HOST_ALIAS" ;;
+    lab-update) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_DEV_HOST_ALIAS" ;;
     integration) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_TEST_AP_IP SIXTYOPS_TEST_SWITCH_IP" ;;
     *) required="SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
   esac
@@ -391,6 +390,10 @@ set +e
   done
   if [ -n "$missing" ]; then
     echo "run-readonly-bench: REFUSED: required access fields are missing" >&2
+    exit 2
+  fi
+  if [ "$mode" = lab-update ] && [ -z "${SIXTYOPS_BENCH_SM_303L_IP:-}" ] && [ -z "${SIXTYOPS_BENCH_SM_303X_IP:-}" ]; then
+    echo "run-readonly-bench: REFUSED: lab-update requires at least one approved SM IP" >&2
     exit 2
   fi
 

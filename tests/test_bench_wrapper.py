@@ -486,7 +486,7 @@ def test_lab_update_refuses_non_dev_url_and_missing_firmware_file(tmp_path):
                             "Manager URL: https://example.invalid\nManager CA file: /tmp/ca.pem\n"
                             "Manager username: synthetic-user\nManager password: synthetic-pass\n")
     ap = _access_file(tmp_path / "ap.env", "AP IP: 192.0.2.20\nShared device username: bench-user\n"
-                      "Shared device password: bench-pass\nSIXTYOPS_BENCH_LAB_CPE_IPS: 192.0.2.45\n")
+                      "Shared device password: bench-pass\n303L SM IP: 192.0.2.45\n")
     stub = tmp_path / "python"
     stub.write_text("#!/bin/sh\nexit 0\n")
     stub.chmod(0o755)
@@ -515,21 +515,22 @@ def test_lab_update_refuses_non_dev_url_and_missing_firmware_file(tmp_path):
     (False, False, False, False), (False, True, True, False),
     (False, True, False, True),
 ])
+@pytest.mark.parametrize("approved_key", ["303L SM IP", "303X SM IP"])
 def test_lab_update_validates_host_holds_and_releases_lock(
-        tmp_path, lock_busy, host_matches, helper_fails, job_running):
+        tmp_path, lock_busy, host_matches, helper_fails, job_running, approved_key):
     base_env, repo, head = _make_bench_repo(tmp_path)
     manager = _access_file(tmp_path / "manager.env",
                             "Manager URL: https://sixtyops-dev.infra.treehouse.mn\n"
                             "Manager CA file: /tmp/ca.pem\nManager username: synthetic-user\n"
                             "Manager password: synthetic-pass\n")
     ap = _access_file(tmp_path / "ap.env", "AP IP: 192.0.2.20\nShared device username: bench-user\n"
-                      "Shared device password: bench-pass\nSIXTYOPS_BENCH_LAB_CPE_IPS: 192.0.2.45\n")
+                      f"Shared device password: bench-pass\n{approved_key}: 192.0.2.45\n")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     state = tmp_path / "lock-held"
     python_stub = tmp_path / "python"
     calls = tmp_path / "python-calls"
-    python_stub.write_text("#!/bin/sh\ncase \"$1\" in *lab_update.py|*readonly_poll.py) echo \"$1\" >> \"$PYTHON_CALLS\" ;; esac\ncase \"$1\" in *lab_update.py) echo \"$SIXTYOPS_BENCH_LAB_CPE_IPS\" > \"$APPROVAL_OUT\"; if [ \"$JOB_RUNNING\" = 1 ]; then echo 'lab-update: FAIL: job still running, lock kept'; exit 75; fi; [ \"$HELPER_FAIL\" = 1 ] && exit 1 ;; esac\nexit 0\n")
+    python_stub.write_text("#!/bin/sh\ncase \"$1\" in *lab_update.py|*readonly_poll.py) echo \"$1\" >> \"$PYTHON_CALLS\" ;; esac\ncase \"$1\" in *lab_update.py) printf '%s\\n%s\\n' \"$SIXTYOPS_BENCH_SM_303L_IP\" \"$SIXTYOPS_BENCH_SM_303X_IP\" > \"$APPROVAL_OUT\"; if [ \"$JOB_RUNNING\" = 1 ]; then echo 'lab-update: FAIL: job still running, lock kept'; exit 75; fi; [ \"$HELPER_FAIL\" = 1 ] && exit 1 ;; esac\nexit 0\n")
     python_stub.chmod(0o755)
     ssh_stub = bin_dir / "ssh"
     ssh_stub.write_text("#!/bin/sh\nif [ \"$1\" = -T ] && [ \"$3\" = hostname ]; then echo \"$SSH_HOSTNAME\"; exit 0; fi\nshift 2\ncommand=$1\n"
@@ -577,23 +578,25 @@ def test_lab_update_validates_host_holds_and_releases_lock(
         assert "lab_update.py" in calls.read_text()
         assert "readonly_poll.py" in calls.read_text()
         assert not state.exists()
-        assert (tmp_path / "approval-out").read_text().strip() == "192.0.2.45"
+        approved_values = [line for line in (tmp_path / "approval-out").read_text().splitlines() if line]
+        assert approved_values == ["192.0.2.45"]
         assert "192.0.2.45" not in output
     if host_matches and not lock_busy and not job_running:
         assert "sleep 14400" in (tmp_path / "lock-command").read_text()
 
 
-@pytest.mark.parametrize("approval_line", [None, "SIXTYOPS_BENCH_LAB_CPE_IPS: "])
+@pytest.mark.parametrize("approval_lines", [
+    "", "303L SM IP: \n303X SM IP: ",
+])
 @pytest.mark.parametrize("target", ["ap", "cpe"])
-def test_lab_update_requires_nonempty_explicit_cpe_approval(tmp_path, approval_line, target):
+def test_lab_update_requires_nonempty_explicit_cpe_approval(tmp_path, approval_lines, target):
     base_env, repo, head = _make_bench_repo(tmp_path)
     manager = _access_file(tmp_path / "manager.env",
                             "Manager URL: https://sixtyops-dev.infra.treehouse.mn\n"
                             "Manager CA file: /tmp/ca.pem\nManager username: synthetic-user\n"
                             "Manager password: synthetic-pass\n")
     content = "AP IP: 192.0.2.20\nShared device username: bench-user\nShared device password: bench-pass\n"
-    if approval_line is not None:
-        content += approval_line + "\n"
+    content += approval_lines + "\n"
     ap = _access_file(tmp_path / "ap.env", content)
     python_stub = tmp_path / "python"
     python_stub.write_text("#!/bin/sh\nexit 0\n")
@@ -610,4 +613,4 @@ def test_lab_update_requires_nonempty_explicit_cpe_approval(tmp_path, approval_l
         capture_output=True, text=True, timeout=60)
 
     assert result.returncode == 2
-    assert "required access fields are missing" in result.stdout + result.stderr
+    assert "requires at least one approved SM IP" in result.stdout + result.stderr
