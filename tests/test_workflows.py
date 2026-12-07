@@ -1,6 +1,7 @@
 """Check that hosted build workflows keep runner and permission scope narrow."""
 
 import json
+import importlib.util
 import os
 from pathlib import Path
 import re
@@ -41,6 +42,10 @@ def test_build_provenance_uses_only_github_hosted_runner_and_required_permission
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
 BENCH_LABEL = "sixtyops-manager-dev-bench"
+ACCEPTANCE_CONTRACT = Path(__file__).resolve().parents[1] / "dev-host/bench-controller/acceptance_contract.py"
+_contract_spec = importlib.util.spec_from_file_location("acceptance_contract", ACCEPTANCE_CONTRACT)
+acceptance_contract = importlib.util.module_from_spec(_contract_spec)
+_contract_spec.loader.exec_module(acceptance_contract)
 
 
 def _workflow_files():
@@ -81,6 +86,44 @@ def test_only_manual_dev_bench_uses_the_dedicated_runner():
     assert bench["jobs"]["bench"]["permissions"] == {}
     source = (WORKFLOWS / "dev-bench.yml").read_text(encoding="utf-8")
     assert '"request_id": os.environ["REQUEST_ID"]' in source
+
+
+def test_dev_bench_uploads_only_validated_attempt_acceptance():
+    workflow = _workflow(WORKFLOWS / "dev-bench.yml")
+    steps = workflow["jobs"]["bench"]["steps"]
+    uploads = [index for index, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/upload-artifact@")]
+    assert len(uploads) == 1
+    upload_index = uploads[0]
+    upload = steps[upload_index]
+    assert re.fullmatch(r"actions/upload-artifact@[0-9a-f]{40}", upload["uses"])
+    assert upload["with"]["name"] == "bench-acceptance-${{ github.run_id }}-${{ github.run_attempt }}"
+    validation_index = next(index for index, step in enumerate(steps)
+                            if step.get("name") == "Validate bench acceptance evidence")
+    assert validation_index < upload_index
+    validation = steps[validation_index]
+    assert "module.validate(raw)" in validation["run"]
+    assert "EXPECTED_REQUEST_ID" in validation["run"]
+    assert validation["env"]["EXPECTED_SHA"] == "${{ needs.build.outputs.sha }}"
+    assert validation["env"]["EXPECTED_DIGEST"] == "${{ needs.build.outputs.digest }}"
+    comparisons = re.findall(
+        r"record\['([^']+)'\] != os\.environ\['(EXPECTED_[A-Z]+)'\]",
+        validation["run"],
+    )
+    expected_fields = {
+        env.removeprefix("EXPECTED_").lower()
+        for env in ("EXPECTED_SHA", "EXPECTED_DIGEST")
+    }
+    required_fields = set(acceptance_contract.REQUIRED_FIELDS)
+    assert dict(comparisons) == {
+        field: f"EXPECTED_{field.upper()}"
+        for field in expected_fields
+        if field in required_fields
+    }
+    assert validation["run"].count("not 0 <= time.time() -") == 2
+    assert "40 * 60" in validation["run"]
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert all("checkout" not in str(step.get("uses", "")).lower() for step in steps)
+    assert all("run:" not in str(step) or "candidate" not in str(step["run"]).lower() for step in steps)
 
 
 @pytest.mark.parametrize("defect", [

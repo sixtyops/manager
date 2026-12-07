@@ -59,6 +59,82 @@ jobs:
           touch "$RUNNER_TEMP/bench-request-published"
           /usr/local/bin/sixtyops-bench-submit "$request_tmp"
 
+      - name: Validate bench acceptance evidence
+        env:
+          EXPECTED_SHA: ${{ needs.build.outputs.sha }}
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+          EXPECTED_REQUEST_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          python3 - <<'PY'
+          import importlib.util
+          import os
+          from pathlib import Path
+          import re
+          import stat
+          import time
+
+          spool = Path('/var/spool/sixtyops-bench')
+          owner = 0
+          limit = 8192
+          flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+          request_id = os.environ['EXPECTED_REQUEST_ID']
+          if not re.fullmatch(r'[0-9]{1,20}-[0-9]{1,10}', request_id):
+              raise SystemExit('Invalid expected request ID.')
+          for parent in reversed(spool.parents):
+              info = parent.lstat()
+              if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022:
+                  raise SystemExit('Unsafe controller spool parent.')
+          spool_fd = os.open(spool, getattr(os, 'O_PATH', os.O_RDONLY) | flags)
+          try:
+              info = os.fstat(spool_fd)
+              if info.st_uid != owner or stat.S_IMODE(info.st_mode) != 0o1730:
+                  raise SystemExit('Unsafe controller spool.')
+              results_fd = os.open('results', flags, dir_fd=spool_fd)
+          finally:
+              os.close(spool_fd)
+          try:
+              results = os.fstat(results_fd)
+              if (results.st_uid != owner or results.st_gid != os.stat(spool).st_gid
+                      or stat.S_IMODE(results.st_mode) != 0o750):
+                  raise SystemExit('Unsafe controller result directory.')
+              name = f'{request_id}.acceptance.json'
+              info = os.stat(name, dir_fd=results_fd, follow_symlinks=False)
+              if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_gid != results.st_gid
+                      or stat.S_IMODE(info.st_mode) != 0o640 or info.st_nlink != 1 or not 0 < info.st_size <= limit
+                      or not 0 <= time.time() - info.st_mtime <= 40 * 60):
+                  raise SystemExit('Unsafe, oversized, or stale acceptance evidence.')
+              fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=results_fd)
+              with os.fdopen(fd, 'rb') as stream:
+                  opened = os.fstat(stream.fileno())
+                  if (opened.st_ino != info.st_ino or opened.st_dev != info.st_dev or opened.st_size != info.st_size
+                          or not 0 <= time.time() - opened.st_mtime <= 40 * 60):
+                      raise SystemExit('Acceptance evidence changed during read.')
+                  raw = stream.read(limit + 1)
+                  if len(raw) != opened.st_size:
+                      raise SystemExit('Acceptance evidence size changed.')
+          finally:
+              os.close(results_fd)
+
+          module_path = Path('/root/sixtyops-manager/dev-host/bench-controller/acceptance_contract.py')
+          spec = importlib.util.spec_from_file_location('acceptance_contract', module_path)
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          record = module.validate(raw)
+          if record['request_id'] != request_id:
+              raise SystemExit('Acceptance evidence does not match this workflow attempt.')
+          if (record['sha'] != os.environ['EXPECTED_SHA']
+                  or record['digest'] != os.environ['EXPECTED_DIGEST']):
+              raise SystemExit('Acceptance evidence does not match the submitted build.')
+          Path(os.environ['RUNNER_TEMP'], 'bench-acceptance.json').write_bytes(raw)
+          PY
+
+      - name: Upload bench acceptance evidence
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: bench-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bench-acceptance.json
+          if-no-files-found: error
+
       - name: Wait for and report offline memory measurements
         env:
           EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
