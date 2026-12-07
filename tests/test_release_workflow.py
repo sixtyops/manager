@@ -16,11 +16,13 @@ JOBS = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)",
                        SOURCE.split("jobs:\n", 1)[1], re.M | re.S))
 
 
-def script(job: str, name: str) -> str:
+def script(job: str, name: str, substitutions: dict[str, str] | None = None) -> str:
     """Extract one named shell step and reject template expansion before execution."""
     step = JOBS[job].split(f"      - name: {name}\n", 1)[1]
     step = re.split(r"^      - ", step, maxsplit=1, flags=re.M)[0]
     body = step.split("        run: |\n", 1)[1]
+    for expression, value in (substitutions or {}).items():
+        body = body.replace(expression, value)
     assert "${{" not in body
     return "\n".join(line[10:] for line in body.splitlines())
 
@@ -218,5 +220,32 @@ def test_release_publication_is_dispatch_only_and_promotes_verified_digest():
     assert verify["outputs"]["digest"] == "${{ steps.verify.outputs.digest }}"
     promotion = JOBS["docker-push"]
     assert "needs.verify-release-bench.outputs.digest" in promotion
-    assert "docker buildx imagetools create --tag" in promotion
+    assert 'docker buildx imagetools create "${TAG_ARGS[@]}" "$SOURCE"' in promotion
     assert "docker/build-push-action" not in promotion
+
+
+def test_promotion_passes_each_tag_to_verified_digest(tmp_path):
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    docker = commands / "docker"
+    docker.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CALL_LOG\"\n")
+    docker.chmod(0o700)
+    log = tmp_path / "calls"
+    body = script(
+        "docker-push", "Promote verified image digest",
+        {
+            "${{ needs.verify-release-bench.outputs.digest }}": "sha256:abc123",
+            "${{ steps.tags.outputs.tags }}": (
+                "ghcr.io/sixtyops/manager:v1.4.1-dev5,"
+                "ghcr.io/sixtyops/manager:dev"
+            ),
+        },
+    )
+    result = run_script(body, tmp_path, PATH=f"{commands}:{os.defpath}", CALL_LOG=str(log))
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().splitlines() == [
+        "buildx", "imagetools", "create",
+        "--tag", "ghcr.io/sixtyops/manager:v1.4.1-dev5",
+        "--tag", "ghcr.io/sixtyops/manager:dev",
+        "ghcr.io/sixtyops/manager@sha256:abc123",
+    ]

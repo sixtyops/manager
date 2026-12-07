@@ -344,6 +344,9 @@ jobs:
         run: |
           set -euo pipefail
           SOURCE="ghcr.io/sixtyops/manager@${{ needs.verify-release-bench.outputs.digest }}"
-          while IFS=, read -r image_tag; do
-            docker buildx imagetools create --tag "$image_tag" "$SOURCE"
-          done <<< "${{ steps.tags.outputs.tags }}"
+          IFS=, read -r -a IMAGE_TAGS <<< "${{ steps.tags.outputs.tags }}"
+          TAG_ARGS=()
+          for image_tag in "${IMAGE_TAGS[@]}"; do
+            TAG_ARGS+=(--tag "$image_tag")
+          done
+          docker buildx imagetools create "${TAG_ARGS[@]}" "$SOURCE"
