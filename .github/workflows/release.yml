@@ -30,6 +30,7 @@ env:
 
 jobs:
   verify-release-bench:
+    needs: [validate-dispatch]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -75,10 +76,15 @@ jobs:
     steps:
       - name: Validate release request
         env:
+          RELEASE_REF: ${{ github.ref }}
           RELEASE_TAG: ${{ inputs.tag }}
           BENCH_RUN_ID: ${{ inputs.bench_run_id }}
           BENCH_ATTEMPT: ${{ inputs.bench_attempt }}
         run: |
+          if [ "$RELEASE_REF" != "refs/heads/main" ]; then
+            echo "::error::Release runs only from main."
+            exit 1
+          fi
           if [[ "$RELEASE_TAG" =~ -dev[0-9]+$ ]]; then
             if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]+$ ]]; then
               echo "::error::Dev releases require a vX.Y.Z-devN tag."

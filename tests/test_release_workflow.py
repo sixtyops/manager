@@ -78,19 +78,39 @@ def test_supported_tags_and_events(job, event, tag, accepted, tmp_path):
 ])
 def test_dispatch_requires_confirmation_only_for_stable(tag, confirmation, accepted, tmp_path):
     result = run_script(script("validate-dispatch", "Validate release request"), tmp_path,
-                        RELEASE_CONFIRM=confirmation, RELEASE_TAG=tag,
+                        RELEASE_REF="refs/heads/main", RELEASE_CONFIRM=confirmation, RELEASE_TAG=tag,
                         BENCH_RUN_ID="1", BENCH_ATTEMPT="1")
     assert (result.returncode == 0) == accepted
 
 
 def test_stable_dispatch_is_blocked_until_source_binding_exists(tmp_path):
     result = run_script(script("validate-dispatch", "Validate release request"), tmp_path,
-                        RELEASE_TAG="v1.4.1", BENCH_RUN_ID="1", BENCH_ATTEMPT="1")
+                        RELEASE_REF="refs/heads/main", RELEASE_TAG="v1.4.1",
+                        BENCH_RUN_ID="1", BENCH_ATTEMPT="1")
     assert result.returncode == 1
     assert result.stdout.strip() == (
         "::error::Stable releases are blocked until a supported source-binding path exists."
     )
     assert not (tmp_path / "injected").exists()
+
+
+@pytest.mark.parametrize("ref,accepted", [
+    ("refs/heads/main", True),
+    ("refs/heads/feature", False),
+    ("refs/tags/v1.4.1", False),
+])
+def test_dispatch_runs_only_from_main(ref, accepted, tmp_path):
+    result = run_script(script("validate-dispatch", "Validate release request"), tmp_path,
+                        RELEASE_REF=ref, RELEASE_TAG="v1.4.1-dev5",
+                        BENCH_RUN_ID="1", BENCH_ATTEMPT="1")
+    assert (result.returncode == 0) == accepted
+    if not accepted:
+        assert result.stdout.strip() == "::error::Release runs only from main."
+
+
+def test_release_verifier_waits_for_dispatch_ref_validation():
+    workflow = yaml.load(SOURCE, Loader=yaml.BaseLoader)
+    assert workflow["jobs"]["verify-release-bench"]["needs"] == ["validate-dispatch"]
 
 
 def test_validation_precedes_every_checkout_and_shell_has_no_templates():
