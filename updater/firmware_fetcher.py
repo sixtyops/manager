@@ -133,7 +133,7 @@ def _discover_family_pages(html: str) -> tuple[list[tuple[str, str, str]], list[
 # stray character between the leading "v" and the first digit (the tna-30x
 # beta cell on Freshdesk has been observed rendering as "v.1.15.0 beta-1").
 RE_VERSION_TABLE = re.compile(
-    r"<td[^>]*>\s*<strong>\s*(Latest\s+(?:stable|beta))\s*</strong>\s*</td>"
+    r"<td[^>]*>\s*<strong[^>]*>(?:\s|&nbsp;)*(Latest\s+(?:stable|beta))\s*</strong>\s*</td>"
     r"\s*<td[^>]*>(?:<[^>]+>|\s|&nbsp;)*v[^\d<]*(\d+(?:\.\d+)*)",
     re.IGNORECASE,
 )
@@ -483,7 +483,11 @@ class FirmwareFetcher:
             checksums_by_version.setdefault(version, {}).update(fields)
 
         releases = []
-        has_version_table = stable_version is not None or beta_version is not None
+        has_version_table = (
+            stable_version is not None
+            or beta_version is not None
+            or bool(re.search(r"Latest\s+(?:stable|beta)", html, re.IGNORECASE))
+        )
 
         for download_url, version in link_matches:
             version = _normalize_version(version)

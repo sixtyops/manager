@@ -200,6 +200,22 @@ class TestScrapePage:
         # Healthy parse → no warnings
         assert warnings == []
 
+    def test_current_30x_table_keeps_beta_out_of_stable(self, fetcher):
+        html = (FIXTURE_DIR / "tna_300_beta_label.html").read_text()
+        with patch(
+            "updater.firmware_fetcher.httpx.AsyncClient",
+            return_value=self._make_mock_client(html),
+        ):
+            releases, warnings = asyncio.run(
+                fetcher._scrape_page("tna-30x", FRESHDESK_PAGES["tna-30x"])
+            )
+
+        assert {r.version: r.channel for r in releases} == {
+            "1.15.1": "stable",
+            "1.15.2": "beta",
+        }
+        assert warnings == []
+
 
 class TestFamilyPageDiscovery(TestScrapePage):
     def test_discovers_supported_families_and_skips_unsupported_successor(self):
@@ -346,6 +362,24 @@ class TestFamilyPageDiscovery(TestScrapePage):
         assert "tna-30x" in w
         assert "beta" in w
         assert "1.15.0" in w
+
+    def test_summary_table_without_parsed_row_does_not_promote_download(self, fetcher):
+        html = """
+        <table><tr><td><strong dir="ltr">Latest beta</strong></td>
+        <td>vendor changed this cell</td></tr></table>
+        <a href="https://tachyon-networks.com/fw/tna-30x/1.15.2/tna-30x-1.15.2.bin">
+        Version 1.15.2</a>
+        """
+        with patch(
+            "updater.firmware_fetcher.httpx.AsyncClient",
+            return_value=self._make_mock_client(html),
+        ):
+            releases, warnings = asyncio.run(
+                fetcher._scrape_page("tna-30x", "https://example/tna-30x")
+            )
+
+        assert releases == []
+        assert warnings
 
     def test_no_warning_for_summary_less_page(self, fetcher):
         """TNS-100-shape pages have no summary table; the 'first link is
