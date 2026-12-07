@@ -157,10 +157,9 @@ class _SummaryTableParser(HTMLParser):
                 self.has_channel_label = self.has_channel_label or bool(
                     re.search(r"latest\s+(?:stable|beta)", label, re.I)
                 )
+                file_cell = next((cell for cell in self._row[1:] if cell), "")
                 version_match = re.search(
-                    r"v[^\d]*([\d]+(?:\.[\d]+)*)(?:\s+beta-?\d*)?",
-                    " ".join(self._row[1:]),
-                    re.I,
+                    r"v?[^\d]{0,2}(\d+(?:\.\d+)+)", file_cell, re.I
                 )
                 if version_match:
                     if re.search(r"latest\s+stable", label, re.I):

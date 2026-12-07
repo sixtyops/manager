@@ -69,6 +69,14 @@ class TestVersionTableParser:
         )
         assert _version_table_matches(html) == [("Latest stable", "1.12.3")]
 
+    def test_version_without_v_does_not_match_release_date(self):
+        html = (
+            '<table><tr><td><strong>Latest stable</strong></td>'
+            '<td><a href="/firmware">1.15.2</a></td>'
+            '<td>Nov 3, 2026</td></tr></table>'
+        )
+        assert _version_table_matches(html) == [("Latest stable", "1.15.2")]
+
 
 class TestTableMd5:
     """Vendor-MD5 parsing reads the summary-table cells only — never the
