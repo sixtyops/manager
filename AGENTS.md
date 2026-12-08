@@ -83,6 +83,25 @@ export PYTEST_ADDOPTS="--ignore=tests/integration"
 pytest -v
 ```
 
+## Rust 2.0.0
+
+Follow [Rust standards](docs/rust-standards.md) and load
+[rust-best-practices](.claude/skills/rust-best-practices/SKILL.md) for Rust work.
+Keep all Rust code and its Cargo workspace in `rust/` alongside Python on
+`main`. Before 2.0.0, keep Rust changes out of `scripts/install.sh`, the root
+`Dockerfile`, and the default service. Remove the Python implementation in
+one PR at the 2.0.0 cutover.
+
+Keep module boundaries narrow. Add abstractions only for a current need.
+Use typed `thiserror` errors at boundaries. Read back uncertain device writes
+before retry. Use cancel-safe selects and supervise tasks through shutdown.
+Deny unsafe code unless design review approves a local exception with a
+`SAFETY:` comment.
+
+Once the workspace exists, run the Cargo checks from `rust/`. CI must pass
+rustfmt `--check`, Clippy `-D warnings` with pedantic, `cargo deny`, `cargo test`,
+and the repository's `acceptance/` suite. Use the commands in the Rust standards.
+
 ## Release workflow
 
 Use changelog fragments for user-facing changes. At release time, run

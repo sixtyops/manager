@@ -1,0 +1,5 @@
+allow-expect-in-consts = false
+allow-unwrap-in-consts = false
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
