@@ -287,6 +287,10 @@ does not claim hardware proof. Use
 [Expected Tachyon CPE and AP behavior](tachyon-expected-behavior.md) for the
 read-only customer-router signals and their current limits.
 
+### Bench account
+
+**Key points:** The `devtest` local admin on SixtyOps Manager dev belongs to the bench.
+
 ## Bench wrapper
 
 **Key points:** The owner runs `scripts/bench/run-readonly-bench.sh` to get

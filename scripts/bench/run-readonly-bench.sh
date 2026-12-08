@@ -406,6 +406,18 @@ set +e
     exit 2
   fi
 
+  if [ "$need_manager" = 1 ] && { [ "${SIXTYOPS_TEST_URL%%://*}" != https ] || [ "$url_host" != "$ALLOWED_TEST_HOST" ]; }; then
+    echo "run-readonly-bench: REFUSED: the Manager URL is not the authorized dev host" >&2
+    exit 2
+  fi
+
+  if [ "$need_manager" = 1 ]; then
+    if ! "$python" "$bench_dir/manager_login.py" "$mode"; then
+      echo "run-readonly-bench: REFUSED: stored bench login for Manager dev is rejected; the bench account must not change; see docs/dev-hardware-validation.md (Bench account)" >&2
+      exit 2
+    fi
+  fi
+
   unset_args=()
   for name in $WRITE_LANE_VARS; do
     unset_args+=(-u "$name")
@@ -413,10 +425,6 @@ set +e
 
   case $mode in
     integration)
-      if [ "${SIXTYOPS_TEST_URL%%://*}" != https ] || [ "$url_host" != "$ALLOWED_TEST_HOST" ]; then
-        echo "run-readonly-bench: REFUSED: the Manager URL is not the authorized dev host" >&2
-        exit 2
-      fi
       deselect_args=()
       for node in "${DESELECT[@]}"; do
         deselect_args+=(--deselect "$node")
@@ -435,18 +443,10 @@ set +e
       status=$?
       ;;
     firmware-stop)
-      if [ "${SIXTYOPS_TEST_URL%%://*}" != https ] || [ "$url_host" != "$ALLOWED_TEST_HOST" ]; then
-        echo "run-readonly-bench: REFUSED: the Manager URL is not the authorized dev host" >&2
-        exit 2
-      fi
       env "${unset_args[@]}" "$python" "$bench_dir/readonly_stop.py" --repo "$code_dir" --checkout "$repo" --stop-id "$stop_id" 2>/dev/null
       status=$?
       ;;
     lab-update)
-      if [ "${SIXTYOPS_TEST_URL%%://*}" != https ] || [ "$url_host" != "$ALLOWED_TEST_HOST" ]; then
-        echo "run-readonly-bench: REFUSED: the Manager URL is not the authorized dev host" >&2
-        exit 2
-      fi
       if ! validate_dev_hardware_host "$SIXTYOPS_BENCH_DEV_HOST_ALIAS"; then
         echo "lab-update: FAIL: SSH alias does not reach the authorized dev host"
         status=1
