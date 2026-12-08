@@ -4,6 +4,7 @@ import http.client
 from http.cookies import CookieError, SimpleCookie
 import os
 from pathlib import Path
+import ssl
 import sys
 from urllib.parse import urlencode, urlsplit
 
@@ -11,7 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from readonly_stop import _manager_ssl_context
 
 
-def main():
+def main(mode="integration"):
+    if mode not in ("integration", "firmware-stop"):
+        return 1
     base = os.environ.get("SIXTYOPS_TEST_URL", "")
     ca = os.environ.get("SIXTYOPS_TEST_CA_FILE", "")
     username = os.environ.get("SIXTYOPS_TEST_USER", "")
@@ -21,7 +24,12 @@ def main():
         return 1
     connection = None
     try:
-        context = _manager_ssl_context(Path(ca), Path.cwd())
+        if ca:
+            context = _manager_ssl_context(Path(ca), Path.cwd())
+        elif mode == "integration":
+            context = ssl.create_default_context()
+        else:
+            return 1
         connection = http.client.HTTPSConnection(url.hostname, url.port, context=context, timeout=5)
         origin = f"{url.scheme}://{url.netloc}"
         connection.request(
@@ -52,4 +60,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1] if len(sys.argv) == 2 else ""))

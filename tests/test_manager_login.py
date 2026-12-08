@@ -1,6 +1,7 @@
 """Mocked checks for the Manager login pre-check."""
 
 import importlib.util
+import ssl
 from pathlib import Path
 
 import pytest
@@ -76,3 +77,49 @@ def test_login_rejects_unsafe_certificate_before_sending_password(monkeypatch, t
     monkeypatch.setattr(manager_login.http.client, "HTTPSConnection", forbidden_request)
 
     assert manager_login.main() == 1
+
+
+def test_integration_login_without_ca_uses_verified_system_trust(monkeypatch):
+    class Headers:
+        def get_all(self, name, default=None):
+            return {"Location": ["/"], "Set-Cookie": ["session_id=valid-session; Path=/"]}.get(name, default or [])
+
+    class Response:
+        status = 303
+        headers = Headers()
+
+    class Connection:
+        def __init__(self, host, port, *, context, timeout):
+            assert context.verify_mode == ssl.CERT_REQUIRED
+            assert context.check_hostname is True
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(manager_login, "_manager_ssl_context", lambda *args: pytest.fail("unexpected CA load"))
+    monkeypatch.setattr(manager_login.http.client, "HTTPSConnection", Connection)
+    monkeypatch.setenv("SIXTYOPS_TEST_URL", "https://manager.example")
+    monkeypatch.setenv("SIXTYOPS_TEST_CA_FILE", "")
+    monkeypatch.setenv("SIXTYOPS_TEST_USER", "devtest")
+    monkeypatch.setenv("SIXTYOPS_TEST_PASS", "private-value")
+
+    assert manager_login.main("integration") == 0
+
+
+def test_firmware_stop_login_requires_ca_before_sending_password(monkeypatch):
+    monkeypatch.setenv("SIXTYOPS_TEST_URL", "https://manager.example")
+    monkeypatch.setenv("SIXTYOPS_TEST_CA_FILE", "")
+    monkeypatch.setenv("SIXTYOPS_TEST_USER", "devtest")
+    monkeypatch.setenv("SIXTYOPS_TEST_PASS", "private-value")
+    monkeypatch.setattr(
+        manager_login.http.client, "HTTPSConnection",
+        lambda *args, **kwargs: pytest.fail("the login request ran without a CA file"),
+    )
+
+    assert manager_login.main("firmware-stop") == 1
