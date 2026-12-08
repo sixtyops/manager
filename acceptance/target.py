@@ -6,7 +6,7 @@ import socket
 import subprocess
 import sys
 import time
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +15,11 @@ import httpx
 REPO = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
 STARTUP_TIMEOUT = 20
+CUSTOM_START_ATTEMPTS = 3
+
+
+class TargetExited(RuntimeError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -62,10 +67,32 @@ class Target:
                     ignore=shutil.ignore_patterns("__pycache__"),
                 )
 
-        with socket.socket() as listener, socket.socket() as proxy:
-            listener.bind((HOST, 0))
+        log_path = self.work_dir / "manager.log"
+        used_ports: set[int] = set()
+        attempts = CUSTOM_START_ATTEMPTS if self.start_command else 1
+        for attempt in range(attempts):
+            log_offset = log_path.stat().st_size if log_path.exists() else 0
+            with self._launch(log_path, used_ports) as (process, manager):
+                try:
+                    self._wait_until_ready(process, manager)
+                except TargetExited:
+                    if attempt + 1 == attempts or not _address_in_use(log_path, log_offset):
+                        raise
+                    continue
+                yield manager
+                return
+
+    @contextmanager
+    def _launch(self, log_path: Path, used_ports: set[int]):
+        with ExitStack() as sockets, socket.socket() as proxy:
+            while True:
+                listener = sockets.enter_context(socket.socket())
+                listener.bind((HOST, 0))
+                port = listener.getsockname()[1]
+                if port not in used_ports:
+                    used_ports.add(port)
+                    break
             proxy.bind((HOST, 0))
-            port = listener.getsockname()[1]
             refused_proxy = f"http://{HOST}:{proxy.getsockname()[1]}"
             manager = RunningManager(f"http://{HOST}:{port}", self.db_path)
             env = {
@@ -100,7 +127,7 @@ class Target:
                 ]
                 listener.close()
 
-            with open(self.work_dir / "manager.log", "ab") as log:
+            with log_path.open("ab") as log:
                 process = subprocess.Popen(
                     command,
                     cwd=self.work_dir,
@@ -111,22 +138,20 @@ class Target:
                     start_new_session=True,
                     pass_fds=pass_fds,
                 )
-            listener.close()
             try:
-                self._wait_until_ready(process, manager)
-                yield manager
+                listener.close()
+                yield process, manager
             finally:
                 _stop_process(process)
 
     def _wait_until_ready(self, process: subprocess.Popen, manager: RunningManager) -> None:
         deadline = time.monotonic() + STARTUP_TIMEOUT
-        log_path = self.work_dir / "manager.log"
         last_status = "no HTTP response"
         with manager.client() as client:
             while time.monotonic() < deadline:
                 if process.poll() is not None:
-                    raise RuntimeError(
-                        f"{self.name} exited with status {process.returncode}. See {log_path}."
+                    raise TargetExited(
+                        f"{self.name} exited with status {process.returncode}."
                     )
                 try:
                     response = client.get("/healthz", timeout=0.5)
@@ -138,20 +163,30 @@ class Target:
                 time.sleep(0.05)
         raise RuntimeError(
             f"{self.name} did not become ready within {STARTUP_TIMEOUT} seconds "
-            f"({last_status}). See {log_path}."
+            f"({last_status})."
+        )
+
+
+def _address_in_use(log_path: Path, offset: int) -> bool:
+    with log_path.open("rb") as log:
+        log.seek(offset)
+        return any(
+            b"address already in use" in line or b"eaddrinuse" in line
+            for line in map(bytes.lower, log)
         )
 
 
 def _stop_process(process: subprocess.Popen) -> None:
-    with suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGTERM)
     try:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
         pass
-    with suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGKILL)
-    process.wait()
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
 
 
 def configured_target(work_dir: Path) -> Target:

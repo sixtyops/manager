@@ -1,18 +1,25 @@
 import os
 import re
 import secrets
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from .auth import complete_setup, login
-from .target import configured_target
+from .target import REPO, configured_target
 
 
 def pytest_collection_modifyitems(items):
     for item in items:
         if not item.path.is_relative_to(Path(__file__).parent):
             continue
+        timeout = item.get_closest_marker("timeout")
+        timeout_args = timeout.args[:1] if timeout else ()
+        timeout_options = dict(timeout.kwargs) if timeout else {}
+        timeout_options.update(method="signal", func_only=True)
+        item.add_marker(pytest.mark.timeout(*timeout_args, **timeout_options), append=False)
+
         marker = item.get_closest_marker("known_bug")
         if marker is None:
             continue
@@ -29,8 +36,16 @@ def pytest_collection_modifyitems(items):
 
 
 @pytest.fixture
-def target(tmp_path):
-    return configured_target(tmp_path)
+def target(request):
+    basetemp = request.config.option.basetemp
+    excluded = (REPO, Path(basetemp).resolve()) if basetemp else (REPO,)
+    for location in ("/tmp", "/var/tmp"):
+        root = Path(location).resolve()
+        if root.is_dir() and not any(root.is_relative_to(path) for path in excluded):
+            with tempfile.TemporaryDirectory(prefix="manager-acceptance-", dir=root) as workspace:
+                yield configured_target(Path(workspace))
+            return
+    raise pytest.UsageError("Acceptance tests need a temporary directory outside the checkout and --basetemp.")
 
 
 @pytest.fixture
