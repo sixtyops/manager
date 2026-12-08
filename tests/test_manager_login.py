@@ -11,15 +11,37 @@ manager_login = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(manager_login)
 
 
-@pytest.mark.parametrize(("status", "expected"), [(303, 0), (401, 1), (403, 1)])
-def test_login_status(monkeypatch, status, expected):
+@pytest.mark.parametrize(
+    ("status", "location", "cookies", "expected"),
+    [
+        (303, "/", ["session_id=valid-session; Path=/"], 0),
+        (303, "/setup", ["session_id=valid-session; Path=/"], 0),
+        (303, "/", [], 1),
+        (303, "https://other.example/", ["session_id=valid-session; Path=/"], 1),
+        (303, "/login", ["session_id=valid-session; Path=/"], 1),
+        (401, None, [], 1),
+        (403, None, [], 1),
+    ],
+)
+def test_login_requires_local_redirect_and_session_cookie(
+    monkeypatch, status, location, cookies, expected
+):
+    context = object()
+    monkeypatch.setattr(manager_login, "_manager_ssl_context", lambda path, checkout: context)
+
+    class Headers:
+        def get_all(self, name, default=None):
+            values = {"Location": [location] if location else [], "Set-Cookie": cookies}
+            return values.get(name, default or [])
+
     class Response:
         def __init__(self, status):
             self.status = status
+            self.headers = Headers()
 
     class Connection:
         def __init__(self, *args, **kwargs):
-            pass
+            assert kwargs["context"] is context
 
         def request(self, *args, **kwargs):
             pass
@@ -32,8 +54,25 @@ def test_login_status(monkeypatch, status, expected):
 
     monkeypatch.setattr(manager_login.http.client, "HTTPSConnection", Connection)
     monkeypatch.setenv("SIXTYOPS_TEST_URL", "https://manager.example")
-    monkeypatch.setenv("SIXTYOPS_TEST_CA_FILE", "")
+    monkeypatch.setenv("SIXTYOPS_TEST_CA_FILE", "/tmp/verified-ca.pem")
     monkeypatch.setenv("SIXTYOPS_TEST_USER", "devtest")
     monkeypatch.setenv("SIXTYOPS_TEST_PASS", "private-value")
 
     assert manager_login.main() == expected
+
+
+def test_login_rejects_unsafe_certificate_before_sending_password(monkeypatch, tmp_path):
+    ca_file = tmp_path / "manager-ca.pem"
+    ca_file.write_text("certificate")
+    ca_file.chmod(0o666)
+    monkeypatch.setenv("SIXTYOPS_TEST_URL", "https://manager.example")
+    monkeypatch.setenv("SIXTYOPS_TEST_CA_FILE", str(ca_file))
+    monkeypatch.setenv("SIXTYOPS_TEST_USER", "devtest")
+    monkeypatch.setenv("SIXTYOPS_TEST_PASS", "private-value")
+
+    def forbidden_request(*args, **kwargs):
+        pytest.fail("the login request ran before the CA permissions check")
+
+    monkeypatch.setattr(manager_login.http.client, "HTTPSConnection", forbidden_request)
+
+    assert manager_login.main() == 1
