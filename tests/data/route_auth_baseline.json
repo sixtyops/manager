@@ -38,6 +38,9 @@
   "GET /": [
     "require_auth"
   ],
+  "GET /api/active-jobs": [
+    "require_auth"
+  ],
   "GET /api/aps": [
     "require_inventory_read"
   ],
