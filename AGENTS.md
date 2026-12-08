@@ -83,6 +83,20 @@ export PYTEST_ADDOPTS="--ignore=tests/integration"
 pytest -v
 ```
 
+## Rust 2.0.0
+
+Follow [Rust standards](docs/rust-standards.md) and load
+[rust-best-practices](.claude/skills/rust-best-practices/SKILL.md) for Rust work.
+Keep module boundaries narrow. Add abstractions only for a current need.
+Use typed `thiserror` errors at boundaries. Read back uncertain device writes
+before retry. Use cancel-safe selects and supervise tasks through shutdown.
+Deny unsafe code unless design review approves a local exception with a
+`SAFETY:` comment.
+
+Once the Rust workspace exists, CI must pass rustfmt `--check`, Clippy
+`-D warnings` with pedantic, `cargo deny`, `cargo test`, and the suite in
+`acceptance/`. Use the commands in the Rust standards.
+
 ## Release workflow
 
 Use changelog fragments for user-facing changes. At release time, run
