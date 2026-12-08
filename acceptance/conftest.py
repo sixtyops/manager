@@ -1,0 +1,67 @@
+import os
+import re
+import secrets
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from .auth import complete_setup, login
+from .target import REPO, configured_target
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        if not item.path.is_relative_to(Path(__file__).parent):
+            continue
+        timeout = item.get_closest_marker("timeout")
+        timeout_args = timeout.args[:1] if timeout else ()
+        timeout_options = dict(timeout.kwargs) if timeout else {}
+        timeout_options.update(method="signal", func_only=True)
+        item.add_marker(pytest.mark.timeout(*timeout_args, **timeout_options), append=False)
+
+        marker = item.get_closest_marker("known_bug")
+        if marker is None:
+            continue
+        reason = marker.kwargs.get("reason")
+        issue = marker.kwargs.get("issue")
+        if not isinstance(reason, str) or not reason.strip() or not (
+            isinstance(issue, str) and re.fullmatch(r"https://github\.com/[^/]+/[^/]+/issues/\d+", issue)
+        ):
+            raise pytest.UsageError(f"{item.nodeid} needs a known_bug reason and a GitHub issue URL.")
+        if os.environ.get("ACCEPTANCE_TARGET", "python") == "python":
+            item.add_marker(pytest.mark.xfail(
+                reason=f"{reason} ({issue})", strict=True, raises=marker.kwargs.get("raises"),
+            ))
+
+
+@pytest.fixture
+def target(request):
+    basetemp = request.config.option.basetemp
+    excluded = (REPO, Path(basetemp).resolve()) if basetemp else (REPO,)
+    for location in ("/tmp", "/var/tmp"):
+        root = Path(location).resolve()
+        if root.is_dir() and not any(root.is_relative_to(path) for path in excluded):
+            with tempfile.TemporaryDirectory(prefix="manager-acceptance-", dir=root) as workspace:
+                yield configured_target(Path(workspace))
+            return
+    raise pytest.UsageError("Acceptance tests need a temporary directory outside the checkout and --basetemp.")
+
+
+@pytest.fixture
+def manager(target):
+    with target.start() as running:
+        yield running
+
+
+@pytest.fixture
+def admin_password():
+    return secrets.token_urlsafe(24)
+
+
+@pytest.fixture
+def admin_client(manager, admin_password):
+    with manager.client() as client:
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
+        yield client

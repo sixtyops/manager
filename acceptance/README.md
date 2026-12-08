@@ -1,0 +1,67 @@
+# Manager acceptance tests
+
+From the repository root, use Python 3.12 or later with the repository
+dependencies installed.
+
+```sh
+python -m pip install -r requirements.txt
+ACCEPTANCE_TARGET=python python -m pytest -v -rx acceptance
+```
+
+The Python job in CI uses this command. Allow one minute for the tests after
+dependency installation. Plain `pytest` runs the repository tests in `tests/`.
+
+## Start a target
+
+The harness defaults to Python. It runs the Uvicorn command from `dev.sh` on a
+loopback socket. It stages the application and static files in a temporary
+workspace so file writes stay inside that workspace. Each test gets fresh
+files and a new port. The workspace is outside the checkout and pytest's
+base temp directory. Restarts can reuse the workspace within one test.
+The harness removes the workspace after it stops Manager.
+
+For another launch command, set `ACCEPTANCE_START_COMMAND`. For Rust, set
+`ACCEPTANCE_TARGET=rust` and supply the command for the local build. This
+example shows the command format. Replace the path and flags with those of the
+build under test.
+
+```sh
+ACCEPTANCE_TARGET=rust \
+ACCEPTANCE_START_COMMAND='/path/to/manager serve --host {host} --port {port} --data-dir {data_dir}' \
+python -m pytest -v acceptance
+```
+
+The harness splits the command into arguments without a shell. It substitutes
+`{host}`, `{port}`, `{data_dir}`, and `{db_path}` after it splits the arguments.
+The command runs in a temporary workspace. It also receives
+`ACCEPTANCE_HOST`, `ACCEPTANCE_PORT`, `ACCEPTANCE_DATA_DIR`, and
+`ACCEPTANCE_DB_PATH`. Keep the service in the foreground. Bind the supplied
+loopback address and use the supplied data directory. For database fault tests,
+use the supplied SQLite path.
+If the custom command exits and reports an address conflict, the harness
+tries up to two more times with fresh ports.
+
+The process gets a private home directory. The harness passes a local proxy
+that refuses external HTTP requests for clients that honor proxy settings.
+Start fake devices on loopback. Register their addresses through the API.
+Use local targets and test data.
+
+## Add a test
+
+- Use `manager.client()` for HTTP. Each client has its own cookies. Use
+  `manager.url` to build WebSocket URLs.
+- Use `target.start()` when a test needs to restart the process. Each start
+  attempt waits up to 20 seconds for HTTP 200 from `/healthz`. The signal
+  timeout lets pytest stop the process group if a test hangs.
+- Seed state through the API when possible. For state that needs a SQLite
+  seed, pass a checkpointed fixture file to `target.start(seed_db=path)`
+  before the first start.
+- Python has no fixed-clock launch setting. These tests use a monotonic
+  deadline for readiness and database fault polling. They use explicit
+  settings for time zone and temperature. The health fault makes the
+  SQLite schema unreadable, including on connections that are already open.
+- For a known Python bug, assert the correct behavior and add
+  `@pytest.mark.known_bug(reason="...", issue="https://github.com/org/repo/issues/123")`.
+  Use `raises=` when you can name the exception for the known failure.
+  An unexpected pass fails the Python run. Rust runs the same assertion as a
+  regular test.
