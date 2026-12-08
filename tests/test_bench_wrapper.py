@@ -6,6 +6,7 @@ These tests never load real credentials and never contact a device.
 import re
 import subprocess
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,42 @@ def test_wrapper_refuses_short_sha(tmp_path):
     assert result.returncode == 2
     assert "full 40-character" in result.stderr
     assert not marker.exists()
+
+
+def test_wrapper_stops_on_rejected_manager_login_before_pytest(tmp_path):
+    base_env, repo, head = _make_bench_repo(tmp_path)
+    bench_dir = repo / "scripts/bench"
+    bench_dir.mkdir(parents=True)
+    for source in (WRAPPER, REPO / "scripts/bench/manager_login.py", READONLY_TESTS, DESELECT_TESTS):
+        target = bench_dir / source.name
+        target.write_bytes(source.read_bytes())
+    (bench_dir / WRAPPER.name).chmod(0o755)
+    subprocess.run(["git", "add", "scripts"], cwd=repo, env=base_env, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                    "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture"], cwd=repo,
+                   env=base_env, check=True)
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+    access = tmp_path / "access.env"
+    access.write_text("Manager URL: https://sixtyops-dev.infra.treehouse.mn\nManager username: devtest\nManager password: private-value\nAP IP: 192.0.2.10\nTNS-100 IP: 192.0.2.11\n")
+    access.chmod(0o600)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shim = bin_dir / "python3"
+    shim.write_text(f"#!/bin/sh\ncase \"$1\" in */manager_login.py) exit 1 ;; esac\nexec {sys.executable} \"$@\"\n")
+    shim.chmod(0o700)
+    result = subprocess.run(
+        [str(bench_dir / WRAPPER.name), head], cwd=repo,
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path),
+             "SIXTYOPS_BENCH_PYTHON": str(shim),
+             "SIXTYOPS_BENCH_ACCESS_FILE": str(access),
+             "SIXTYOPS_BENCH_SUMMARY_DIR": str(tmp_path / "out")},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 2
+    output = result.stdout + result.stderr
+    assert "run-readonly-bench: REFUSED: stored bench login for Manager dev is rejected; the bench account must not change; see docs/dev-hardware-validation.md (Bench account)" in output
+    assert "private-value" not in output
+    assert "== lane:" not in result.stdout
 
 
 def test_allowlist_has_no_write_test():

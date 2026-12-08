@@ -321,6 +321,13 @@ set +e
     exit 2
   fi
 
+  if [ "$need_manager" = 1 ]; then
+    if ! "$python" "$bench_dir/manager_login.py"; then
+      echo "run-readonly-bench: REFUSED: stored bench login for Manager dev is rejected; the bench account must not change; see docs/dev-hardware-validation.md (Bench account)" >&2
+      exit 2
+    fi
+  fi
+
   unset_args=()
   for name in $WRITE_LANE_VARS; do
     unset_args+=(-u "$name")
