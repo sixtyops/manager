@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Effective config · NH-CPE-2240 · SixtyOps Manager mockup (#1068)</title>
+<link rel="stylesheet" href="mockup.css">
+<style>
+  .page { max-width: 1380px; }
+
+  /* Device identity */
+  .devhead { display: flex; align-items: flex-start; gap: var(--space-6); flex-wrap: wrap; }
+  .devhead .id { display: flex; flex-direction: column; gap: 2px; }
+  .devhead .facts { color: var(--text-subtle); }
+  .devhead .facts a { color: var(--primary-text); text-decoration: none; }
+  .devhead .facts a:hover { text-decoration: underline; }
+  .devhead .backup { margin-left: auto; color: var(--text-muted); text-align: right; }
+  .devhead .backup strong { color: var(--text-subtle); font-weight: 500; }
+
+  /* Summary bar: counts left, the one filled action right */
+  .summary { display: flex; align-items: center; gap: var(--space-5); flex-wrap: wrap; background: var(--bg-card); border-radius: var(--radius-xl); padding: var(--space-5) var(--space-6); }
+  .summary .counts { display: flex; gap: var(--space-4); flex-wrap: wrap; align-items: center; }
+  .summary .counts .chip { font-size: var(--text-md); padding: 4px 12px; }
+  .summary .counts .chip svg { width: 14px; height: 14px; }
+  .chip.unk { background: var(--state-neutral-text); color: #fff; }
+  .chip.quiet { background: transparent; color: var(--text-muted); font-weight: 500; }
+  .summary .note { color: var(--text-subtle); margin-left: auto; text-align: right; max-width: 460px; }
+  .summary .btn-primary { white-space: nowrap; }
+
+  /* The field table */
+  .tablecard { background: var(--bg-card); border-radius: var(--radius-xl); }
+  .cfg th { padding: 10px; background: var(--bg-subtle); border-bottom: 1px solid var(--border); }
+  .cfg th:first-child { border-top-left-radius: var(--radius-xl); }
+  .cfg th:last-child { border-top-right-radius: var(--radius-xl); }
+  .cfg td { padding: 10px; vertical-align: top; }
+  .cfg .field { font-weight: 500; min-width: 170px; }
+  .cfg tr.ok .field { font-weight: 400; }
+  .val { font-family: var(--font-mono); font-size: var(--text-sm); color: var(--text); }
+  .val.plain { font-family: var(--font-sans); font-size: var(--text-base); }
+  .cfg tr.ok .val { color: var(--text-subtle); }
+  .sm { display: block; color: var(--text-muted); font-size: var(--text-sm); margin-top: 2px; }
+  .secret { display: inline-flex; align-items: center; gap: 5px; font-size: var(--text-sm); color: var(--text-subtle); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0 6px; line-height: 20px; }
+  .secret svg { width: 12px; height: 12px; }
+
+  /* Source: level pill + template */
+  .lvl { display: inline-block; font-size: var(--text-sm); font-weight: 500; color: var(--text-subtle); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0 6px; line-height: 20px; margin-right: 4px; }
+  .lvl.cpe { border-color: var(--primary-text); color: var(--primary-text); }
+  .src a { color: var(--text-subtle); text-decoration: none; }
+  .src a:hover { text-decoration: underline; }
+  .src .sm a { color: var(--primary-text); }
+  .cap { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-sm); color: var(--text-muted); margin-top: 2px; }
+  .cap svg { width: 12px; height: 12px; }
+
+  /* Device side: differing value is the loud part */
+  .dev .val { color: var(--text-subtle); }
+  .cfg tr.drift .dev .val { color: var(--warning-text); font-weight: 600; background: var(--warning-bg); padding: 0 4px; border-radius: var(--radius-sm); }
+
+  .state { white-space: nowrap; }
+  .state .sm { white-space: normal; max-width: 220px; }
+  .chip.quiet, .summary .counts .chip.quiet { padding-left: 0; }
+  .risk.mini { padding: 1px 8px; font-size: var(--text-xs); vertical-align: 1px; }
+  .risk.mini svg { width: 10px; height: 10px; }
+  .why-btn.icon { color: var(--text-muted); width: 32px; justify-content: center; padding: 4px; }
+  .secret { justify-self: start; }
+  .rm { margin-top: var(--space-3); }
+  .rowact { white-space: nowrap; text-align: right; }
+  .why-btn { display: inline-flex; align-items: center; gap: 4px; font: inherit; font-size: var(--text-sm); font-weight: 500; color: var(--primary-text); background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm); padding: 4px 6px; cursor: pointer; min-height: 32px; }
+  .why-btn:hover { background: var(--border-light); }
+  .why-btn svg { width: 14px; height: 14px; transition: transform 120ms; }
+  .why-btn[aria-expanded="true"] svg { transform: rotate(180deg); }
+  .btn-sm { min-height: 32px; padding: 4px 10px; font-size: var(--text-sm); }
+
+  /* Glance: problem rows carry a coloured left edge and tint, as in templates-table.html */
+  .cfg tr.drift > td { background: #fffbeb; }
+  .cfg tr.drift > td:first-child { box-shadow: inset 5px 0 0 var(--warning); }
+  .cfg tr.unknown > td { background: var(--state-neutral-bg); }
+  .cfg tr.unknown > td:first-child { box-shadow: inset 5px 0 0 var(--state-neutral-text); }
+  .cfg tr.unknown .state .sm { color: var(--state-neutral-text); }
+  .cfg tr.drift .state .sm { color: var(--warning-text); }
+  .group td { background: var(--bg) !important; box-shadow: none !important; color: var(--text-muted); font-size: var(--text-sm); font-weight: 600; padding: 6px 10px; }
+
+  /* Inheritance chain of one field */
+  .cfg tr.chain > td { background: #fffbeb; box-shadow: inset 5px 0 0 var(--warning); padding: 0 10px 12px 10px; }
+  .chainbox { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: var(--space-5) var(--space-6); margin-left: 160px; }
+  .chainbox h3 { font-size: var(--text-md); font-weight: 600; margin-bottom: var(--space-4); }
+  .chainbox ol { list-style: none; display: grid; grid-template-columns: 9rem 1fr; gap: 0; }
+  .chainbox li { display: contents; }
+  .chainbox .lv, .chainbox .said { padding: 5px 8px; border-bottom: 1px solid var(--border-light); }
+  .chainbox .lv { color: var(--text-muted); }
+  .chainbox .said { color: var(--text-muted); }
+  .chainbox .said .val { color: var(--text-subtle); }
+  .chainbox li.over .said .val { text-decoration: line-through; color: var(--text-muted); }
+  .chainbox li.win .lv, .chainbox li.win .said { background: var(--bg-subtle); color: var(--text); font-weight: 500; }
+  .chainbox li.win .said .val { color: var(--text); font-weight: 600; }
+  .wins { display: inline-block; margin-left: 6px; font-size: var(--text-xs); font-weight: 600; color: #fff; background: var(--primary-fill); border-radius: var(--radius-full); padding: 0 8px; line-height: 18px; vertical-align: 1px; }
+  .chainbox .foot { margin-top: var(--space-4); color: var(--text-subtle); }
+
+  .tfoot { display: flex; justify-content: space-between; gap: var(--space-6); flex-wrap: wrap; padding: 10px 12px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: var(--text-sm); }
+
+  @media (max-width: 1100px) {
+    .chainbox { margin-left: 0; }
+  }
+
+  /* Phone: one card per field */
+  @media (max-width: 768px) {
+    .devhead .backup { margin-left: 0; text-align: left; }
+    .summary { padding: var(--space-5); }
+    .summary .note { margin-left: 0; text-align: left; max-width: none; }
+    .summary .btn-primary { width: 100%; }
+    .tablecard { background: transparent; }
+    .cfg thead { display: none; }
+    .cfg, .cfg tbody { display: block; }
+    .cfg tr { display: grid; grid-template-columns: 1fr auto; grid-template-areas: "field state" "eff eff" "src src" "dev dev" "act act";
+      background: var(--bg-card); border-radius: var(--radius-lg); margin-bottom: var(--space-4); padding: var(--space-5) var(--space-6); gap: 6px var(--space-4); }
+    .cfg tr.group { display: block; background: transparent; padding: var(--space-4) 0 var(--space-2); margin: 0; }
+    .group td { background: transparent !important; padding: 0; font-size: var(--text-md); }
+    .cfg td { display: block; padding: 0; border: 0; background: transparent !important; box-shadow: none !important; }
+    .cfg tr.drift { background: #fffbeb; box-shadow: inset 5px 0 0 var(--warning); }
+    .cfg tr.unknown { background: var(--state-neutral-bg); box-shadow: inset 5px 0 0 var(--state-neutral-text); }
+    .cfg tr.drift.has-chain { border-bottom-left-radius: 0; border-bottom-right-radius: 0; margin-bottom: 0; }
+    .cfg tr.chain { display: block; background: #fffbeb; box-shadow: inset 5px 0 0 var(--warning); border-radius: 0 0 var(--radius-lg) var(--radius-lg); padding: 0 var(--space-5) var(--space-5) var(--space-6); }
+    .cfg tr.chain > td { padding: 0; }
+    .c-field { grid-area: field; font-size: 1rem; }
+    .c-state { grid-area: state; justify-self: end; }
+    .c-state .sm { display: none; }
+    .c-eff { grid-area: eff; }
+    .c-src { grid-area: src; }
+    .c-dev { grid-area: dev; }
+    .c-act { grid-area: act; text-align: left; display: flex !important; gap: var(--space-4); flex-wrap: wrap; }
+    .c-eff::before, .c-src::before, .c-dev::before { display: block; content: attr(data-l); color: var(--text-muted); font-size: var(--text-sm); }
+    .c-eff, .c-src, .c-dev { display: grid !important; grid-template-columns: 6.5rem 1fr; column-gap: var(--space-4); }
+    .c-eff::before, .c-src::before, .c-dev::before { grid-row: 1 / span 4; }
+    .why-btn, .btn-sm { min-height: 44px; }
+    .why-btn { padding-left: 0; }
+    .cfg tr.drift, .cfg tr.unknown { grid-template-areas: "field field" "state state" "eff eff" "src src" "dev dev" "act act"; }
+    .cfg tr.drift .c-state, .cfg tr.unknown .c-state { justify-self: start; display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; }
+    .cfg tr.drift .c-state .sm, .cfg tr.unknown .c-state .sm { display: inline; margin: 0; }
+    .chainbox { padding: var(--space-4) var(--space-5); }
+    .cfg tr.ok { grid-template-areas: "field act" "eff eff" "src src"; padding-top: var(--space-4); padding-bottom: var(--space-4); }
+    .cfg tr.ok .c-dev, .cfg tr.ok .c-state { display: none !important; }
+    .cfg tr.ok .c-act { justify-self: end; }
+    .why-btn.icon { width: 44px; margin: -10px -12px -10px 0; }
+    .rm { grid-column: 1 / -1; justify-self: start; }
+    .chainbox ol { grid-template-columns: 7.5rem 1fr; }
+    .tfoot { border: 0; padding: var(--space-3) 0; }
+  }
+</style>
+</head>
+<body>
+<header class="header">
+  <h1><span class="logo"><svg width="14" height="14" viewBox="0 0 28 28" fill="none" aria-hidden="true"><rect x="3" y="8" width="2.5" height="12" rx="1" fill="white" opacity="0.9"/><rect x="7.5" y="6" width="2.5" height="16" rx="1" fill="white"/><rect x="12" y="4" width="2.5" height="20" rx="1" fill="white"/><path d="M17 10 L25 6" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/><path d="M17 14 L26 14" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.8"/><path d="M17 18 L25 22" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/></svg></span>Sixty<span class="ops">Ops</span></h1>
+  <span class="header-right num">Mon 8 Dec · 14:20</span>
+</header>
+<nav class="tabs" aria-label="Main">
+  <a class="tab" href="#">Updates</a>
+  <a class="tab active" href="#" aria-current="page">Configuration</a>
+  <a class="tab" href="#">Jobs</a>
+  <a class="tab" href="#">Devices</a>
+</nav>
+
+<main class="page">
+  <nav class="crumb" aria-label="Breadcrumb"><a href="#">Devices</a> / <a href="#">NH-CPE-2240</a> / Effective config</nav>
+
+  <div class="devhead">
+    <div class="id">
+      <h2 class="page-title">NH-CPE-2240 effective config</h2>
+      <span class="facts">CPE · ePMP Force 300 · firmware 4.8.1 · on <a href="#">NH-AP2</a> · AP group <a href="#">East</a> · site <a href="#">North Hill</a></span>
+    </div>
+    <div class="backup">Device values come from the latest backup<br><strong>Today 12:10, 2 h ago</strong></div>
+  </div>
+
+  <section class="summary" aria-label="Config state">
+    <div class="counts">
+      <span class="chip warn"><i data-i="drift"></i>2 drift</span>
+      <span class="chip unk"><i data-i="unknown"></i>1 unknown</span>
+      <span class="chip quiet">6 compliant</span>
+    </div>
+    <span class="note">The fix job sets the 2 drift fields. The safety layer checks it before any write. Highest risk: <span class="risk break mini"><i data-i="break"></i>Can break CPE link</span></span>
+    <button class="btn btn-primary" type="button">Make fix job for 2 fields</button>
+  </section>
+
+  <section class="tablecard" aria-label="Managed fields">
+    <table class="cfg">
+      <thead>
+        <tr>
+          <th>Field</th>
+          <th>Effective value</th>
+          <th>From</th>
+          <th>On device</th>
+          <th>State</th>
+          <th><span class="sr-only" style="position:absolute;left:-9999px">Actions</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr class="group"><td colspan="6">Needs attention · 3</td></tr>
+
+        <tr class="drift has-chain">
+          <td class="c-field field">Syslog server</td>
+          <td class="c-eff" data-l="Effective"><span class="val">198.51.100.20:514</span></td>
+          <td class="c-src src" data-l="From"><span><span class="lvl">Site</span>North Hill</span><span class="sm"><a href="#">Syslog North Hill</a></span></td>
+          <td class="c-dev dev" data-l="On device"><span class="val">198.51.100.10:514</span></td>
+          <td class="c-state state"><span class="chip warn"><i data-i="drift"></i>Drift</span><span class="sm">Site value set Fri 5 Dec. Device still has the global value.</span></td>
+          <td class="c-act rowact"><button class="why-btn" type="button" aria-expanded="true" aria-controls="chain-syslog">Why this value<i data-i="chev"></i></button></td>
+        </tr>
+        <tr class="chain" id="chain-syslog">
+          <td colspan="6">
+            <div class="chainbox">
+              <h3>Syslog server: what each level says</h3>
+              <ol>
+                <li class="over"><span class="lv">Global</span><span class="said"><span class="val">198.51.100.10:514</span> · Syslog regional collector</span></li>
+                <li><span class="lv">Vendor ePMP</span><span class="said">No value</span></li>
+                <li><span class="lv">Model Force 300</span><span class="said">No value</span></li>
+                <li class="win"><span class="lv">Site North Hill</span><span class="said"><span class="val">198.51.100.20:514</span> · Syslog North Hill<span class="wins">Wins</span></span></li>
+                <li><span class="lv">AP group East</span><span class="said">No value</span></li>
+                <li><span class="lv">AP NH-AP2</span><span class="said">No value</span></li>
+                <li><span class="lv">This CPE</span><span class="said">No value</span></li>
+              </ol>
+              <p class="foot">The narrowest level with a value wins. Set by Sam P., Fri 5 Dec 13:40.</p>
+            </div>
+          </td>
+        </tr>
+
+        <tr class="drift">
+          <td class="c-field field">CPE association policy</td>
+          <td class="c-eff" data-l="Effective"><span class="val plain">Roam with prioritized fallback</span></td>
+          <td class="c-src src" data-l="From"><span><span class="lvl">Vendor</span>ePMP</span><span class="sm"><a href="#">CPE association policy</a></span><span class="cap"><i data-i="safe"></i>Mode supported on Force 300, 4.8.1</span></td>
+          <td class="c-dev dev" data-l="On device"><span class="val plain">Locked to one AP</span></td>
+          <td class="c-state state"><span class="chip warn"><i data-i="drift"></i>Drift</span><span class="sm">Fix risk: <span class="risk break mini"><i data-i="break"></i>Can break CPE link</span></span></td>
+          <td class="c-act rowact"><button class="why-btn" type="button" aria-expanded="false">Why this value<i data-i="chev"></i></button></td>
+        </tr>
+
+        <tr class="unknown">
+          <td class="c-field field">Client isolation</td>
+          <td class="c-eff" data-l="Effective"><span class="val plain">On</span></td>
+          <td class="c-src src" data-l="From"><span><span class="lvl">Global</span></span><span class="sm"><a href="#">Client isolation</a></span></td>
+          <td class="c-dev dev" data-l="On device"><span class="val plain">Not read</span></td>
+          <td class="c-state state"><span class="chip unk"><i data-i="unknown"></i>Unknown</span><span class="sm">No bench proof on Force 300, 4.8.1. Apply is blocked.</span></td>
+          <td class="c-act rowact"><button class="why-btn" type="button" aria-expanded="false">Why this value<i data-i="chev"></i></button></td>
+        </tr>
+
+        <tr class="group"><td colspan="6">Compliant · 6</td></tr>
+
+        <tr class="ok override">
+          <td class="c-field field">Management VLAN</td>
+          <td class="c-eff" data-l="Effective"><span class="val">31</span></td>
+          <td class="c-src src" data-l="From"><span><span class="lvl cpe">CPE override</span></span><span class="sm">Set by Dana K., Tue 2 Dec 10:14. Global says 30.</span><button class="btn btn-sm rm" type="button">Remove override</button></td>
+          <td class="c-dev dev" data-l="On device"><span class="val">31</span></td>
+          <td class="c-state state"><span class="chip quiet">Compliant</span></td>
+          <td class="c-act rowact"><button class="why-btn icon" type="button" aria-expanded="false" aria-label="Why this value"><i data-i="chev"></i></button></td>
+        </tr>
+
+        <tr class="ok">
+          <td class="c-field field">NTP servers</td>
+          <td class="c-eff" data-l="Effective"><span class="val">198.51.100.1, 198.51.100.2</span></td>
+          <td class="c-src src" data-l="From"><span><span class="lvl">Global</span></span><span class="sm"><a href="#">NTP servers</a></span></td>
+          <td class="c-dev dev" data-l="On device"><span class="val">198.51.100.1, 198.51.100.2</span></td>
+          <td class="c-state state"><span class="chip quiet">Compliant</span></td>
+          <td class="c-act rowact"><button class="why-btn icon" type="button" aria-expanded="false" aria-label="Why this value"><i data-i="chev"></i></button></td>
+        </tr>
+
+        <tr class="ok">
+          <td class="c-field field">SNMP read community</td>
+          <td class="c-eff" data-l="Effective"><span class="secret"><i data-i="lock"></i>Secret: snmp-read-fleet</span></td>
+          <td class="c-src src" data-l="From"><span><span class="lvl">Global</span></span><span class="sm"><a href="#">SNMP</a></span></td>
+          <td class="c-dev dev" data-l="On device"><span class="val plain">Matches the secret</span></td>
+          <td class="c-state state"><span class="chip quiet">Compliant</span></td>
+          <td class="c-act rowact"><button class="why-btn icon" type="button" aria-expanded="false" aria-label="Why this value"><i data-i="chev"></i></button></td>
+        </tr>
+
+        <tr class="ok">
+          <td class="c-field field">Device users</td>
+          <td class="c-eff" data-l="Effective"><span class="val plain">admin, installer on · home, readonly off</span><span class="sm">Passwords from secrets</span></td>
+          <td class="c-src src" data-l="From"><span><span class="lvl">Vendor</span>ePMP</span><span class="sm"><a href="#">Device users and password rules</a></span><span class="cap"><i data-i="safe"></i>ePMP: 4 fixed accounts</span></td>
+          <td class="c-dev dev" data-l="On device"><span class="val plain">admin, installer on · home, readonly off</span></td>
+          <td class="c-state state"><span class="chip quiet">Compliant</span></td>
+          <td class="c-act rowact"><button class="why-btn icon" type="button" aria-expanded="false" aria-label="Why this value"><i data-i="chev"></i></button></td>
+        </tr>
+
+        <tr class="ok">
+          <td class="c-field field">RADIUS admin login</td>
+          <td class="c-eff" data-l="Effective"><span class="val">192.0.2.50:1812</span><span class="sm">Shared key from secret</span></td>
+          <td class="c-src src" data-l="From"><span><span class="lvl">Vendor</span>ePMP</span><span class="sm"><a href="#">RADIUS admin login</a></span><span class="cap"><i data-i="safe"></i>Supported on Force 300, 4.8.1</span></td>
+          <td class="c-dev dev" data-l="On device"><span class="val">192.0.2.50:1812</span></td>
+          <td class="c-state state"><span class="chip quiet">Compliant</span></td>
+          <td class="c-act rowact"><button class="why-btn icon" type="button" aria-expanded="false" aria-label="Why this value"><i data-i="chev"></i></button></td>
+        </tr>
+
+        <tr class="ok">
+          <td class="c-field field">DNS servers</td>
+          <td class="c-eff" data-l="Effective"><span class="val">198.51.100.53, 198.51.100.54</span></td>
+          <td class="c-src src" data-l="From"><span><span class="lvl">Global</span></span><span class="sm"><a href="#">DNS servers</a></span></td>
+          <td class="c-dev dev" data-l="On device"><span class="val">198.51.100.53, 198.51.100.54</span></td>
+          <td class="c-state state"><span class="chip quiet">Compliant</span></td>
+          <td class="c-act rowact"><button class="why-btn icon" type="button" aria-expanded="false" aria-label="Why this value"><i data-i="chev"></i></button></td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="tfoot">
+      <span>Order: global, vendor, model, site, AP group, AP, CPE. The narrowest value wins.</span>
+      <span>9 managed fields</span>
+    </div>
+  </section>
+</main>
+<script>
+  // Mockup only: one copy of each icon.
+  const I = {
+    safe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+    drift: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>',
+    unknown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="3.2 2.4"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.8-.9 1.4v.5"/><path d="M12 17h.01"/></svg>',
+    lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>',
+    break: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>',
+    chev: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>'
+  };
+  document.querySelectorAll('i[data-i]').forEach(el => { el.outerHTML = I[el.dataset.i]; });
+</script>
+</body>
+</html>
