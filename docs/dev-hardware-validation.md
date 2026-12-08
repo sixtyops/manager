@@ -260,6 +260,8 @@ back the same config.
 **Key points:** Three test files check the UI without a browser. They run in the
 normal `pytest -v` unit lane. There is no browser harness.
 
+**Detail:**
+
 - `tests/test_ui_routes.py`: each `/api/` request in `monitor.html` matches an OpenAPI route and method.
 - `tests/test_ui_render.py`: `/` and `/login` render with seeded data, show no template errors, list the expected panel ids, and every `/static/` asset resolves.
 - `tests/test_ui_js.py`: `static/js/*.js` and the inline scripts parse with `node --check`. The tests skip with a clear reason when `node` is not installed.
