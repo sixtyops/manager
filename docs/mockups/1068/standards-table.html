@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Standards · SixtyOps Manager mockup (#1068)</title>
+<link rel="stylesheet" href="mockup.css">
+<style>
+  .page { max-width: 1340px; }
+  .titlebar { display: flex; align-items: baseline; gap: var(--space-5); flex-wrap: wrap; }
+  .titlebar .sub { color: var(--text-muted); }
+
+  /* Saved views, as in jobs-table.html */
+  .toolbar { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; }
+  .views { display: flex; gap: var(--space-2); background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 3px; }
+  .view { font: inherit; font-size: var(--text-md); border: 0; background: transparent; color: var(--text-subtle); padding: 6px 12px; border-radius: var(--radius-sm); cursor: pointer; white-space: nowrap; min-height: 32px; }
+  .view[aria-pressed="true"] { background: var(--primary-fill); color: #fff; font-weight: 500; }
+  .view .n { color: var(--danger-text); font-weight: 600; margin-left: 4px; }
+  .view[aria-pressed="true"] .n { color: #fff; }
+  .toolbar .spacer { margin-left: auto; }
+  .filter-btn { display: none; }
+
+  /* The table */
+  .tablecard { background: var(--bg-card); border-radius: var(--radius-xl); }
+  .std th { padding: 10px; background: var(--bg-subtle); border-bottom: 1px solid var(--border); }
+  .std th:first-child { border-top-left-radius: var(--radius-xl); }
+  .std th:last-child { border-top-right-radius: var(--radius-xl); }
+  .std td { padding: 12px 10px; vertical-align: top; }
+  .th { display: inline-flex; align-items: center; gap: 4px; }
+  .fbtn { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: 0; background: transparent; border-radius: var(--radius-sm); color: var(--text-muted); cursor: pointer; }
+  .fbtn svg { width: 14px; height: 14px; }
+  .fbtn:hover { background: var(--border-light); }
+
+  .name { font-weight: 600; color: var(--text); font-size: var(--text-md); }
+  .name a { color: inherit; text-decoration: none; }
+  .name a:hover { text-decoration: underline; }
+  .why { display: block; font-size: var(--text-sm); font-weight: 500; margin-top: 2px; }
+  .why a { color: inherit; font-weight: 600; }
+  .sm { display: block; color: var(--text-muted); font-size: var(--text-sm); }
+  .muted { color: var(--text-muted); }
+
+  /* Devices: the problem chip first, the in-line count after it */
+  .dev { display: flex; align-items: center; gap: var(--space-4); white-space: nowrap; }
+  .dev .ok { color: var(--text-muted); }
+  .chip.unk { background: var(--state-neutral-text); color: #fff; }
+  .risk.safe { background: transparent; padding-left: 0; font-weight: 500; }
+
+  /* Vendor support: proven vendors are plain words; a gap names the model */
+  .vend { color: var(--text-subtle); white-space: nowrap; }
+  .gap { display: flex; align-items: center; gap: 4px; font-size: var(--text-sm); font-weight: 600; margin-top: 3px; white-space: nowrap; }
+  .gap svg { width: 12px; height: 12px; flex-shrink: 0; }
+  .gap.unk { color: var(--state-neutral-text); }
+  .gap.no { color: var(--text-muted); font-weight: 500; }
+
+  .when { color: var(--text-subtle); white-space: nowrap; }
+
+  /* Glance: problem rows carry a coloured left edge and tint; rows in line fall back */
+  .std tr.bad td { background: #fef2f2; }
+  .std tr.bad td:first-child { box-shadow: inset 5px 0 0 var(--danger-fill); }
+  .std tr.bad .why { color: var(--danger-text); }
+  .std tr.unknown td { background: var(--state-neutral-bg); }
+  .std tr.unknown td:first-child { box-shadow: inset 5px 0 0 var(--state-neutral-text); }
+  .std tr.unknown .why { color: var(--state-neutral-text); }
+  .std tr.drift td:first-child { box-shadow: inset 5px 0 0 var(--warning); }
+  .std tr.drift .why { color: var(--warning-text); }
+  .std tr.ok .name { font-weight: 500; }
+  .group td { background: var(--bg) !important; box-shadow: none !important; color: var(--text-muted); font-size: var(--text-sm); font-weight: 600; padding: 6px 10px; }
+
+  .tfoot { display: flex; justify-content: flex-end; padding: 10px 12px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: var(--text-sm); }
+
+  /* Phone: one card per standard, as in jobs-table.html */
+  @media (max-width: 768px) {
+    .views { width: 100%; overflow-x: auto; }
+    .view { min-height: 40px; }
+    .toolbar .spacer { display: none; }
+    .toolbar > .btn { flex: 1; white-space: nowrap; }
+    .save-view { display: none !important; }
+    .filter-btn { display: inline-flex; }
+    .titlebar .sub { display: none; }
+    .page { gap: var(--space-4); }
+    .tablecard { background: transparent; }
+    .std thead { display: none; }
+    .std, .std tbody { display: block; }
+    .std tr { display: grid; grid-template-columns: 1fr auto; grid-template-areas: "dev risk" "name name" "scope scope" "vend vend" "meta meta";
+      background: var(--bg-card); border-radius: var(--radius-lg); margin-bottom: var(--space-4); padding: var(--space-5) var(--space-6); gap: 6px var(--space-4); }
+    .std tr.group { display: block; background: transparent; padding: var(--space-4) 0 var(--space-2); margin: 0; }
+    .group td { background: transparent !important; padding: 0; font-size: var(--text-md); }
+    .std td { display: block; padding: 0; border: 0; background: transparent !important; box-shadow: none !important; }
+    .std tr.bad { background: #fef2f2; box-shadow: inset 5px 0 0 var(--danger-fill); }
+    .std tr.unknown { background: var(--state-neutral-bg); box-shadow: inset 5px 0 0 var(--state-neutral-text); }
+    .std tr.drift { box-shadow: inset 5px 0 0 var(--warning); }
+    .c-dev { grid-area: dev; }
+    .c-risk { grid-area: risk; justify-self: end; }
+    .c-name { grid-area: name; }
+    .name { font-size: 1rem; }
+    .why { font-size: var(--text-md); }
+    .c-scope { grid-area: scope; color: var(--text-subtle); }
+    .c-scope .sm { display: inline; font-size: var(--text-md); }
+    .c-scope .sm::before { content: " · "; }
+    .c-vend { grid-area: vend; }
+    .c-vend .vend::before { content: "Vendors: "; color: var(--text-muted); }
+    .gap { display: flex; white-space: normal; }
+    .c-when { grid-area: meta; font-size: var(--text-sm); }
+    .c-when .sm { display: inline; }
+    .c-when .sm::before { content: " · "; }
+    .tfoot { border: 0; padding: var(--space-3) 0; justify-content: flex-start; }
+  }
+</style>
+</head>
+<body>
+<header class="header">
+  <h1><span class="logo"><svg width="14" height="14" viewBox="0 0 28 28" fill="none" aria-hidden="true"><rect x="3" y="8" width="2.5" height="12" rx="1" fill="white" opacity="0.9"/><rect x="7.5" y="6" width="2.5" height="16" rx="1" fill="white"/><rect x="12" y="4" width="2.5" height="20" rx="1" fill="white"/><path d="M17 10 L25 6" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/><path d="M17 14 L26 14" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.8"/><path d="M17 18 L25 22" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/></svg></span>Sixty<span class="ops">Ops</span></h1>
+  <span class="header-right num">Mon 8 Dec · 14:20</span>
+</header>
+<nav class="tabs" aria-label="Main">
+  <a class="tab" href="#">Updates</a>
+  <a class="tab active" href="#" aria-current="page">Configuration</a>
+  <a class="tab" href="#">Jobs</a>
+  <a class="tab" href="#">Devices</a>
+</nav>
+
+<main class="page">
+  <div class="titlebar">
+    <h2 class="page-title">Standards</h2>
+    <span class="sub">One value for each setting on the whole fleet. Standards that need you stay at the top.</span>
+  </div>
+
+  <div class="toolbar">
+    <div class="views" role="group" aria-label="Saved views">
+      <button class="view" type="button" aria-pressed="false">Needs attention<span class="n">6</span></button>
+      <button class="view" type="button" aria-pressed="true">All standards</button>
+      <button class="view" type="button" aria-pressed="false">Pine Ridge</button>
+    </div>
+    <span class="spacer"></span>
+    <button class="btn filter-btn" type="button">Filter</button>
+    <button class="btn save-view" type="button">Save view</button>
+    <button class="btn btn-primary" type="button">New standard</button>
+  </div>
+
+  <section class="tablecard" aria-label="Standards">
+    <table class="std">
+      <thead>
+        <tr>
+          <th>Standard</th>
+          <th><span class="th"><span class="label">Applies to</span><button class="fbtn" type="button" aria-label="Filter Applies to"><i data-i="funnel"></i></button></span></th>
+          <th><span class="th"><span class="label">Devices</span><button class="fbtn" type="button" aria-label="Filter Devices"><i data-i="funnel"></i></button></span></th>
+          <th><span class="th"><span class="label">Vendor support</span><button class="fbtn" type="button" aria-label="Filter Vendor support"><i data-i="funnel"></i></button></span></th>
+          <th><span class="th"><span class="label">Risk to change</span><button class="fbtn" type="button" aria-label="Filter Risk to change"><i data-i="funnel"></i></button></span></th>
+          <th><span class="th"><span class="label">Last changed</span><button class="fbtn" type="button" aria-label="Filter Last changed"><i data-i="funnel"></i></button></span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr class="group"><td colspan="6">Needs attention · 6</td></tr>
+
+        <tr class="bad">
+          <td class="c-name"><span class="name"><a href="#">Syslog</a></span><span class="why">Two values set for site Pine Ridge. <a href="#">Choose one</a></span></td>
+          <td class="c-scope">Fleet + 2 overrides<span class="sm">2 sites</span></td>
+          <td class="c-dev"><span class="dev"><span class="chip bad"><i data-i="conflict"></i>30 held</span><span class="ok">382 in line</span></span></td>
+          <td class="c-vend"><span class="vend">Tachyon, ePMP, Wave</span></td>
+          <td class="c-risk"><span class="risk safe"><i data-i="safe"></i>Safe</span></td>
+          <td class="c-when when">Mon 8 Dec 11:40<span class="sm">Dana K.</span></td>
+        </tr>
+
+        <tr class="bad">
+          <td class="c-name"><span class="name"><a href="#">SNMP</a></span><span class="why">Change held at CF-CPE-4410. <a href="#">Open job</a></span></td>
+          <td class="c-scope">Fleet</td>
+          <td class="c-dev"><span class="dev"><span class="chip bad"><i data-i="conflict"></i>19 held</span><span class="ok">393 in line</span></span></td>
+          <td class="c-vend"><span class="vend">Tachyon, ePMP, Wave</span></td>
+          <td class="c-risk"><span class="risk safe"><i data-i="safe"></i>Safe</span></td>
+          <td class="c-when when">Mon 8 Dec 02:41<span class="sm">Dana K.</span></td>
+        </tr>
+
+        <tr class="unknown">
+          <td class="c-name"><span class="name"><a href="#">Client isolation</a></span><span class="why">Not proven on Wave 5 AC. Apply is blocked there.</span></td>
+          <td class="c-scope">Fleet<span class="sm">APs only</span></td>
+          <td class="c-dev"><span class="dev"><span class="chip unk"><i data-i="unknown"></i>6 unknown</span><span class="ok">52 in line</span></span></td>
+          <td class="c-vend"><span class="vend">Tachyon, ePMP</span><span class="gap unk"><i data-i="unknown"></i>Wave 5 AC not proven</span></td>
+          <td class="c-risk"><span class="risk unknown"><i data-i="unknown"></i>Unknown</span></td>
+          <td class="c-when when">Thu 4 Dec 15:10<span class="sm">Sam P.</span></td>
+        </tr>
+
+        <tr class="drift">
+          <td class="c-name"><span class="name"><a href="#">CPE association</a></span><span class="why">PR-CPE-3107 and 4 more differ.</span></td>
+          <td class="c-scope">Fleet + 3 overrides<span class="sm">2 AP groups, 1 CPE</span></td>
+          <td class="c-dev"><span class="dev"><span class="chip warn"><i data-i="drift"></i>5 drift</span><span class="ok">349 in line</span></span></td>
+          <td class="c-vend"><span class="vend">Tachyon, ePMP, Wave</span></td>
+          <td class="c-risk"><span class="risk break"><i data-i="break"></i>Can break CPE link</span></td>
+          <td class="c-when when">Wed 3 Dec 16:05<span class="sm">Dana K.</span></td>
+        </tr>
+
+        <tr class="drift">
+          <td class="c-name"><span class="name"><a href="#">NTP servers</a></span><span class="why">CF-AP2 and 2 more differ.</span></td>
+          <td class="c-scope">Fleet + 1 override<span class="sm">1 site</span></td>
+          <td class="c-dev"><span class="dev"><span class="chip warn"><i data-i="drift"></i>3 drift</span><span class="ok">409 in line</span></span></td>
+          <td class="c-vend"><span class="vend">Tachyon, ePMP, Wave</span></td>
+          <td class="c-risk"><span class="risk safe"><i data-i="safe"></i>Safe</span></td>
+          <td class="c-when when">Sat 6 Dec 09:15<span class="sm">Sam P.</span></td>
+        </tr>
+
+        <tr class="drift">
+          <td class="c-name"><span class="name"><a href="#">AP names by direction</a></span><span class="why">NH-AP1 and NH-AP3 differ.</span></td>
+          <td class="c-scope">Fleet<span class="sm">APs only</span></td>
+          <td class="c-dev"><span class="dev"><span class="chip warn"><i data-i="drift"></i>2 drift</span><span class="ok">56 in line</span></span></td>
+          <td class="c-vend"><span class="vend">Tachyon, ePMP, Wave</span></td>
+          <td class="c-risk"><span class="risk safe"><i data-i="safe"></i>Safe</span></td>
+          <td class="c-when when">Wed 3 Dec 10:22<span class="sm">Dana K.</span></td>
+        </tr>
+
+        <tr class="group"><td colspan="6">In line · 4</td></tr>
+
+        <tr class="ok">
+          <td class="c-name"><span class="name"><a href="#">Device users and password rules</a></span></td>
+          <td class="c-scope">Fleet + 1 override<span class="sm">1 model</span></td>
+          <td class="c-dev"><span class="dev"><span class="ok">All 412 in line</span></span></td>
+          <td class="c-vend"><span class="vend">Tachyon, ePMP, Wave</span></td>
+          <td class="c-risk"><span class="risk safe"><i data-i="safe"></i>Safe</span></td>
+          <td class="c-when when">Tue 25 Nov 10:02<span class="sm">Sam P.</span></td>
+        </tr>
+
+        <tr class="ok">
+          <td class="c-name"><span class="name"><a href="#">RADIUS admin login</a></span></td>
+          <td class="c-scope">Fleet</td>
+          <td class="c-dev"><span class="dev"><span class="ok">All 366 in line</span></span></td>
+          <td class="c-vend"><span class="vend">Tachyon, ePMP</span><span class="gap no"><i data-i="no"></i>Wave cannot do this (46 devices)</span></td>
+          <td class="c-risk"><span class="risk safe"><i data-i="safe"></i>Safe</span></td>
+          <td class="c-when when">Mon 24 Nov 14:48<span class="sm">Dana K.</span></td>
+        </tr>
+
+        <tr class="ok">
+          <td class="c-name"><span class="name"><a href="#">Management VLAN</a></span></td>
+          <td class="c-scope">Fleet + 2 overrides<span class="sm">2 sites</span></td>
+          <td class="c-dev"><span class="dev"><span class="ok">All 412 in line</span></span></td>
+          <td class="c-vend"><span class="vend">Tachyon, ePMP, Wave</span></td>
+          <td class="c-risk"><span class="risk break"><i data-i="break"></i>Can break CPE link</span></td>
+          <td class="c-when when">Thu 20 Nov 09:30<span class="sm">Sam P.</span></td>
+        </tr>
+
+        <tr class="ok">
+          <td class="c-name"><span class="name"><a href="#">DNS servers</a></span></td>
+          <td class="c-scope">Fleet</td>
+          <td class="c-dev"><span class="dev"><span class="ok">All 412 in line</span></span></td>
+          <td class="c-vend"><span class="vend">Tachyon, ePMP, Wave</span></td>
+          <td class="c-risk"><span class="risk safe"><i data-i="safe"></i>Safe</span></td>
+          <td class="c-when when">Fri 14 Nov 11:05<span class="sm">Sam P.</span></td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="tfoot">10 standards. Sorted by attention, then last changed.</div>
+  </section>
+</main>
+<script>
+  // Mockup only: one copy of each icon.
+  const I = {
+    funnel: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18l-7 8v6l-4-2v-4z"/></svg>',
+    safe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>',
+    drift: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>',
+    break: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>',
+    conflict: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M12 8v5"/><path d="M12 16.5h.01"/></svg>',
+    unknown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="3.2 2.4"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.8-.9 1.4v.5"/><path d="M12 17h.01"/></svg>',
+    no: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg>'
+  };
+  document.querySelectorAll('i[data-i]').forEach(el => { el.outerHTML = I[el.dataset.i]; });
+</script>
+</body>
+</html>
