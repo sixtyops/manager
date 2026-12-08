@@ -34,7 +34,11 @@
     .stop .hint { text-align: left; max-width: none; }
     .steps { grid-template-columns: 1fr; }
     .key { grid-template-columns: 1fr 1fr; }
-    .devices th:nth-child(2), .devices td:nth-child(2) { display: none; }
+    .devices thead { display: none; }
+    .devices tr { display: grid; grid-template-columns: 1fr auto; align-items: center; border-bottom: 1px solid var(--border-light); }
+    .devices td { border: 0; }
+    .devices td:nth-child(2) { display: none; }
+    .devices td:nth-child(4) { grid-column: 1 / -1; padding-top: 0; color: var(--text-subtle); }
   }
 </style>
 </head>
@@ -63,7 +67,7 @@
       </div>
       <div class="big">CPEs back 13 of 14</div>
       <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="14" aria-valuenow="13" aria-label="CPEs back"><span style="width:92.8%"></span></div>
-      <div class="timer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2"/><path d="M9.5 2.5h5"/></svg>Waiting for NH-CPE-1105: 0:47 of 3:00</div>
+      <div class="timer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2"/><path d="M9.5 2.5h5"/></svg>Waiting for NH-CPE-1105: 0:47 of 5:00</div>
       <p class="sub" style="margin-top:var(--space-3)">Next: stage 2, NH-AP2 and NH-AP3.</p>
     </div>
     <div class="stop">
@@ -87,7 +91,7 @@
       <tbody>
         <tr><td class="devname">NH-CPE-1105</td><td class="ip">198.51.100.15</td>
             <td><span class="chip warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2"/></svg>Not back</span></td>
-            <td>0:47 of 3:00</td></tr>
+            <td>0:47 of 5:00</td></tr>
         <tr><td class="devname">NH-AP1</td><td class="ip">192.0.2.11</td>
             <td><span class="chip run"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>Applied</span></td>
             <td>Checks run until all CPEs are back</td></tr>

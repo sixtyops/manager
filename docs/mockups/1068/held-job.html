@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Held job · SixtyOps Manager mockup (#1068)</title>
+<link rel="stylesheet" href="mockup.css">
+<style>
+  .status { background: var(--bg-card); border-radius: var(--radius-xl); border-left: 6px solid var(--danger-fill); padding: var(--space-6) var(--space-7); }
+  .status .line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-5); font-size: var(--text-md); color: var(--text-subtle); }
+  .status .big { font-size: 1.75rem; font-weight: 600; line-height: 1.2; margin-top: var(--space-3); }
+  .decide { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-5) var(--space-6); margin-top: var(--space-6); padding-top: var(--space-6); border-top: 1px solid var(--border); }
+  .decide .opt { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-3); }
+  .decide .opt p { color: var(--text-subtle); }
+  .devname { font-weight: 500; white-space: nowrap; }
+  @media (max-width: 768px) {
+    .status { padding: var(--space-5) var(--space-6); }
+    .status .big { font-size: 1.375rem; }
+    .decide { grid-template-columns: 1fr; }
+    .decide .opt .btn { width: 100%; }
+    .rb thead { display: none; }
+    .rb tr { display: grid; grid-template-columns: 1fr auto; align-items: center; border-bottom: 1px solid var(--border-light); }
+    .rb td { border: 0; }
+    .rb td:nth-child(3) { grid-column: 1 / -1; padding-top: 0; color: var(--text-subtle); }
+  }
+</style>
+</head>
+<body>
+<header class="header">
+  <h1><span class="logo"><svg width="14" height="14" viewBox="0 0 28 28" fill="none" aria-hidden="true"><rect x="3" y="8" width="2.5" height="12" rx="1" fill="white" opacity="0.9"/><rect x="7.5" y="6" width="2.5" height="16" rx="1" fill="white"/><rect x="12" y="4" width="2.5" height="20" rx="1" fill="white"/><path d="M17 10 L25 6" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/><path d="M17 14 L26 14" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.8"/><path d="M17 18 L25 22" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/></svg></span>Sixty<span class="ops">Ops</span></h1>
+  <span class="header-right num">Mon 8 Dec · 14:20</span>
+</header>
+<nav class="tabs" aria-label="Main">
+  <a class="tab" href="#">Updates</a>
+  <a class="tab active" href="#" aria-current="page">Configuration</a>
+  <a class="tab" href="#">Devices</a>
+</nav>
+
+<main class="page">
+  <p class="crumb"><a href="fleet-standards.html">Standards</a> › SNMP on Cedar Flats</p>
+
+  <section class="status" aria-labelledby="h-held">
+    <div class="line">
+      <span class="chip bad"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M10 9v6M14 9v6"/></svg>Held</span>
+      <span>Stage 1 of 1</span>
+      <span>Held since Mon 03:09</span>
+      <span class="risk brief"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>Brief CPE drop</span>
+    </div>
+    <h2 class="big" id="h-held">Check failed: CF-CPE-4410 not back after 5:00</h2>
+    <p style="margin-top:var(--space-3)">Manager rolled back CF-AP1. 17 of 18 CPEs are back. Manager makes no more writes until you decide.</p>
+    <div class="decide">
+      <div class="opt">
+        <button class="btn btn-primary" type="button">Resume (checks CF-CPE-4410 first)</button>
+        <p>Runs in the next window, Tue 03:00-04:00. If CF-CPE-4410 is not back and healthy, the job stays held.</p>
+      </div>
+      <div class="opt">
+        <button class="btn" type="button">Cancel job</button>
+        <p>No more writes. CF-AP1 and its 18 CPEs keep the old SNMP settings and stay in drift.</p>
+      </div>
+    </div>
+  </section>
+
+  <div class="grid-2">
+    <section class="card" aria-labelledby="h-check">
+      <h2 id="h-check">Failed check</h2>
+      <dl class="kv">
+        <dt>Check</dt><dd>Each CPE is back within 5:00</dd>
+        <dt>Device</dt><dd>CF-CPE-4410 <span class="ip">198.51.100.140</span></dd>
+        <dt>On AP</dt><dd>CF-AP1 <span class="ip">192.0.2.31</span></dd>
+        <dt>Last seen</dt><dd>Mon 03:04, during the change</dd>
+      </dl>
+      <p style="margin-top:var(--space-5)"><a class="btn-link" href="#">Site visit steps for CF-CPE-4410</a></p>
+    </section>
+
+    <section class="card" aria-labelledby="h-rb">
+      <h2 id="h-rb">Rollback result</h2>
+      <table class="devices rb">
+        <thead><tr><th>Device</th><th>State</th><th>Detail</th></tr></thead>
+        <tbody>
+          <tr><td class="devname">CF-CPE-4410</td><td><span class="chip bad"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M12 8v5M12 16h.01"/></svg>Needs local recovery</span></td><td>Offline</td></tr>
+          <tr><td class="devname">CF-AP1</td><td><span class="chip warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/></svg>Rolled back</span></td><td>Copy from 03:02. Healthy.</td></tr>
+          <tr><td class="devname">17 CPEs</td><td><span class="chip ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Verified</span></td><td>Back on CF-AP1</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </div>
+</main>
+</body>
+</html>

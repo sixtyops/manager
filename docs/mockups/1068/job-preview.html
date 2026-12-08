@@ -23,6 +23,20 @@
   .variant-label { font-size: var(--text-sm); color: var(--text-muted); font-weight: 600; margin-bottom: var(--space-4); }
   .blocked-reason { display: grid; gap: var(--space-4); }
   .nw { white-space: nowrap; }
+  @media (max-width: 768px) {
+    /* The approve bar stays in view on a phone. */
+    body { padding-bottom: 120px; }
+    .action-card { position: fixed; left: 0; right: 0; bottom: 0; z-index: 10; border-radius: 0;
+      padding: var(--space-4) 12px var(--space-5); border-top: 1px solid var(--border); box-shadow: 0 -4px 16px rgba(0,0,0,.08); }
+    .action-card .actions { display: grid; grid-template-columns: auto 1fr; gap: var(--space-3) var(--space-4); }
+    .action-card .note { grid-column: 1 / -1; text-align: left; font-size: var(--text-sm); }
+    .action-card .btn { width: auto; }
+    /* Phone mockup: the Unknown example renders on its own at #unknown. */
+    .variant { display: none; }
+    body:has(#unknown:target) .variant { display: block; border-top: 0; margin-top: 0; padding-top: 0; }
+    body:has(#unknown:target) .page > :not(.variant) { display: none; }
+    body:has(#unknown:target) { padding-bottom: 0; }
+  }
   .notice.warn.risk-card { background: var(--bg-card); }
   .td-num { text-align: right; }
   @media (max-width: 768px) {
@@ -100,7 +114,7 @@
         <li><span class="n">2</span><div><div class="t">Rest of the site</div><div class="sub">NH-AP2, then NH-AP3. 27 CPEs. One AP at a time.</div></div></li>
       </ol>
       <h3 style="margin-top:var(--space-6)">Recovery</h3>
-      <p>If a CPE is not back in 3 min, Manager restores the AP from the copy taken just before the change. Then it holds the job.</p>
+      <p>If a CPE is not back in 5 min, Manager restores the AP from the copy taken just before the change. Then it holds the job.</p>
     </section>
   </div>
 
@@ -113,7 +127,7 @@
   </section>
 
   <!-- Variant: the same screen when the class is Unknown -->
-  <div class="variant">
+  <div class="variant" id="unknown">
     <p class="variant-label">Same screen when the class is Unknown</p>
     <div class="preview-top">
       <h2 class="page-title">SSID standard on Ridgeview</h2>
@@ -124,7 +138,7 @@
           <div class="why">Manager writes only changes it has tested on this model and firmware.</div>
         </div>
       </section>
-      <div class="scope"><span><b>2</b> APs</span><span><b>23</b> CPEs</span><span>Cambium Wave, firmware 2.4</span></div>
+      <div class="scope"><span><b>2</b> APs</span><span><b>23</b> CPEs</span><span>Ubiquiti Wave, firmware 2.4</span></div>
     </div>
     <section class="card blocked-reason" aria-labelledby="h-why" style="margin-top:var(--space-5)">
       <h2 id="h-why" style="margin-bottom:0">Why</h2>
