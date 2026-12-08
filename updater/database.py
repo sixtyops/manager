@@ -264,6 +264,11 @@ def _migrate(db):
         db.execute("ALTER TABLE devices ADD COLUMN last_config_poll_status TEXT")
     if "last_config_poll_error" not in dev_columns:
         db.execute("ALTER TABLE devices ADD COLUMN last_config_poll_error TEXT")
+    for column, definition in (("last_config_backup_at", "TEXT"),
+                               ("config_poll_failures", "INTEGER NOT NULL DEFAULT 0"),
+                               ("config_backup_alerted", "INTEGER NOT NULL DEFAULT 0")):
+        if column not in dev_columns:
+            db.execute(f"ALTER TABLE devices ADD COLUMN {column} {definition}")
 
     # Mirror config-poll outcome columns onto cpe_cache so per-CPE polls
     # become diagnosable (PR #52 originally only covered AP/switch).
@@ -274,6 +279,11 @@ def _migrate(db):
         db.execute("ALTER TABLE cpe_cache ADD COLUMN last_config_poll_status TEXT")
     if "last_config_poll_error" not in cpe_columns:
         db.execute("ALTER TABLE cpe_cache ADD COLUMN last_config_poll_error TEXT")
+    for column, definition in (("last_config_backup_at", "TEXT"),
+                               ("config_poll_failures", "INTEGER NOT NULL DEFAULT 0"),
+                               ("config_backup_alerted", "INTEGER NOT NULL DEFAULT 0")):
+        if column not in cpe_columns:
+            db.execute(f"ALTER TABLE cpe_cache ADD COLUMN {column} {definition}")
 
     # Add performance indexes for scaling
     db.execute("CREATE INDEX IF NOT EXISTS idx_schedule_log_timestamp ON schedule_log(timestamp DESC)")
@@ -790,6 +800,7 @@ def init_db():
             "pre_update_reboot": "true",
             # Config polling
             "config_poll_enabled": "true",
+            "config_backup_stale_hours": "48",
             "config_poll_interval_hours": "24",
             # Config auto-enforce
             "config_auto_enforce": "false",
@@ -1224,17 +1235,49 @@ def update_device_config_poll_status(ip: str, status: str, error: Optional[str] 
     Unknown IPs (no row in either table) silently no-op.
     """
     ts = datetime.now().isoformat()
+    failures = "0" if status == "ok" else "config_poll_failures + 1"
+    alerted = ", config_backup_alerted = 0" if status == "ok" else ""
     with get_db() as db:
         db.execute(
             "UPDATE devices SET last_config_poll_at = ?, last_config_poll_status = ?, "
-            "last_config_poll_error = ? WHERE ip = ?",
-            (ts, status, error, ip),
+            f"last_config_poll_error = ?, config_poll_failures = {failures}{alerted}, "
+            "last_config_backup_at = CASE WHEN ? = 'ok' THEN ? ELSE last_config_backup_at END WHERE ip = ?",
+            (ts, status, error, status, ts, ip),
         )
         db.execute(
             "UPDATE cpe_cache SET last_config_poll_at = ?, last_config_poll_status = ?, "
-            "last_config_poll_error = ? WHERE ip = ?",
-            (ts, status, error, ip),
+            f"last_config_poll_error = ?, config_poll_failures = {failures}{alerted}, "
+            "last_config_backup_at = CASE WHEN ? = 'ok' THEN ? ELSE last_config_backup_at END WHERE ip = ?",
+            (ts, status, error, status, ts, ip),
         )
+
+
+def claim_config_backup_alert(ip: str) -> bool:
+    """Persist one alert latch per device until a successful config poll."""
+    with get_db() as db:
+        for table in ("devices", "cpe_cache"):
+            cursor = db.execute(
+                f"UPDATE {table} SET config_backup_alerted = 1 "
+                "WHERE ip = ? AND config_backup_alerted = 0", (ip,)
+            )
+            if cursor.rowcount:
+                return True
+    return False
+
+
+def get_config_backup_status(ip: str) -> Optional[dict]:
+    """Return the managed device's backup poll state and latest snapshot time."""
+    with get_db() as db:
+        row = db.execute(
+            """SELECT d.config_poll_failures, d.config_backup_alerted,
+                      COALESCE(d.last_config_backup_at, d.created_at) AS backup_at
+                 FROM devices d WHERE d.ip = ?
+               UNION ALL
+               SELECT c.config_poll_failures, c.config_backup_alerted,
+                      COALESCE(c.last_config_backup_at, c.last_updated) AS backup_at
+                 FROM cpe_cache c WHERE c.ip = ? LIMIT 1""", (ip, ip)
+        ).fetchone()
+        return dict(row) if row else None
 
 
 def delete_device(ip: str):

@@ -1,6 +1,7 @@
 """Background poller for refreshing AP/CPE data."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -48,6 +49,35 @@ class PolicyEnforceError(RuntimeError):
 
 
 logger = logging.getLogger(__name__)
+
+
+def _scrub_config_secrets(config: dict, vendor: str) -> dict:
+    """Replace configured vendor secret paths with value fingerprints."""
+    import copy
+    result = copy.deepcopy(config)
+    try:
+        paths = get_driver(vendor).CONFIG_SECRET_PATHS
+    except (KeyError, AttributeError):
+        return result
+
+    def scrub(node, path):
+        if not path:
+            return
+        key, *tail = path
+        if key == "*":
+            children = node if isinstance(node, list) else []
+            for child in children:
+                scrub(child, tail)
+        elif isinstance(node, dict) and key in node:
+            if tail:
+                scrub(node[key], tail)
+            elif node[key] is not None:
+                digest = hashlib.sha256(str(node[key]).encode()).hexdigest()[:12]
+                node[key] = f"[redacted:{digest}]"
+
+    for secret_path in paths:
+        scrub(result, secret_path)
+    return result
 
 CPE_SESSION_POLICY = "credential_change"
 _CREDENTIAL_IP_UNSET = object()
@@ -115,6 +145,30 @@ class NetworkPoller:
         # Alert cooldown tracking
         self._last_alert_time: dict[str, float] = {}
         self._enforce_running = False
+
+    async def _check_config_backup_alert(self, ip: str) -> None:
+        """Alert once when config polling fails repeatedly or stays stale."""
+        status = db.get_config_backup_status(ip)
+        if not status:
+            return
+        try:
+            stale_hours = max(1, int(db.get_setting("config_backup_stale_hours", "48")))
+        except (TypeError, ValueError):
+            stale_hours = 48
+        stale = True
+        if status.get("backup_at"):
+            try:
+                stamp = datetime.fromisoformat(status["backup_at"])
+                stale = datetime.now() - stamp > timedelta(hours=stale_hours)
+            except (TypeError, ValueError):
+                stale = True
+        if int(status.get("config_poll_failures") or 0) < 3 and not stale:
+            return
+        if not db.claim_config_backup_alert(ip):
+            return
+        reason = "three config polls failed in a row" if int(status.get("config_poll_failures") or 0) >= 3 else f"no successful config backup for more than {stale_hours} hours"
+        db.log_audit("scheduler", "config_backup.alert", "device", ip, reason)
+        await self._notify_device_offline(ip, "config_backup", reason, skip_cooldown=True)
 
     async def start(self):
         """Start the background polling loop."""
@@ -429,14 +483,15 @@ class NetworkPoller:
             except RuntimeError:
                 pass  # No event loop (e.g., in sync test context)
 
-    async def _notify_device_offline(self, ip: str, device_type: str, error: str):
+    async def _notify_device_offline(self, ip: str, device_type: str, error: str,
+                                    skip_cooldown: bool = False):
         """Send notifications when a device goes offline."""
         try:
             if db.get_setting("alert_device_offline_enabled", "true") != "true":
                 return
             cooldown = int(db.get_setting("alert_device_offline_cooldown_minutes", "60")) * 60
             last_alert = self._last_alert_time.get(ip, 0)
-            if time.time() - last_alert < cooldown:
+            if not skip_cooldown and time.time() - last_alert < cooldown:
                 return
             self._last_alert_time[ip] = time.time()
 
@@ -1483,6 +1538,7 @@ class NetworkPoller:
                     logger.debug(f"Config poll: login failed for {ip}: {login_result}")
                     err = login_result if isinstance(login_result, str) else "login failed"
                     db.update_device_config_poll_status(ip, "auth", err)
+                    await self._check_config_backup_alert(ip)
                     return
 
             if not self._credentials_current(credential_generation, credential_ip):
@@ -1496,13 +1552,19 @@ class NetworkPoller:
                 "401" in poll_error or "403" in poll_error
             ):
                 poll_status = "auth"
-            db.update_device_config_poll_status(ip, poll_status, poll_error)
             if config is None:
+                db.update_device_config_poll_status(
+                    ip, poll_status if poll_status != "ok" else "unknown", poll_error
+                )
+                await self._check_config_backup_alert(ip)
                 logger.debug(f"Config poll: failed to get config from {ip}: {poll_status} {poll_error}")
                 return
+            db.update_device_config_poll_status(ip, "ok", None)
+            await self._check_config_backup_alert(ip)
 
-            import hashlib
             # Use compact separators to match _compute_config_hash in app.py
+            device = db.get_device(ip) or {}
+            config = _scrub_config_secrets(config, device.get("vendor", "tachyon"))
             config_json = json.dumps(config, sort_keys=True, separators=(",", ":"))
             config_hash = hashlib.sha256(config_json.encode()).hexdigest()
 
@@ -1594,6 +1656,7 @@ class NetworkPoller:
                 return
             try:
                 db.update_device_config_poll_status(ip, "unknown", str(e)[:200])
+                await self._check_config_backup_alert(ip)
             except Exception:
                 pass
 
