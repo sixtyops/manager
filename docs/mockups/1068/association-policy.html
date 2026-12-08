@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CPE association policy · SixtyOps Manager mockup (#1068)</title>
+<link rel="stylesheet" href="mockup.css">
+<style>
+  .page { max-width: 1380px; padding-bottom: 0; }
+
+  .titlebar { display: flex; align-items: center; gap: var(--space-4) var(--space-5); flex-wrap: wrap; }
+  .layer { display: inline-block; font-size: var(--text-sm); color: var(--text-subtle); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0 6px; line-height: 20px; }
+  .titlebar .what { flex-basis: 100%; color: var(--text-subtle); }
+
+  /* Summary: the outcome of this edit in four counts and one risk */
+  .summary { display: flex; align-items: center; gap: var(--space-5) var(--space-6); flex-wrap: wrap; background: var(--bg-card); border-radius: var(--radius-xl); padding: var(--space-5) var(--space-6); }
+  .summary .counts { display: flex; gap: var(--space-4); flex-wrap: wrap; align-items: center; }
+  .summary .counts .chip { font-size: var(--text-md); padding: 4px 12px; }
+  .summary .counts .chip svg { width: 14px; height: 14px; }
+  .summary .riskline { margin-left: auto; display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; color: var(--text-subtle); }
+  .chip.unk { background: var(--state-neutral-text); color: #fff; }
+  .chip.chg { background: var(--info-bg); color: var(--info-text); }
+  .chip.quiet { background: transparent; color: var(--text-muted); font-weight: 500; padding-left: 0; }
+
+  .cols { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: var(--space-6); align-items: start; }
+  .card h2 { margin-bottom: var(--space-2); }
+  .card .lead { color: var(--text-muted); margin-bottom: var(--space-5); }
+
+  /* Intent per scope */
+  .scopes { list-style: none; display: flex; flex-direction: column; }
+  .scope { display: grid; grid-template-columns: 12rem 1fr; gap: var(--space-3) var(--space-6); padding: var(--space-5) 0; border-top: 1px solid var(--border-light); align-items: start; }
+  .scope:first-child { border-top: 0; padding-top: 0; }
+  .scope .who { display: flex; flex-direction: column; gap: 2px; }
+  .scope .who strong { font-weight: 600; }
+  .scope .who .lvl { color: var(--text-muted); font-size: var(--text-sm); }
+  .scope .ctl { display: flex; flex-direction: column; gap: var(--space-3); align-items: flex-start; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 3px; gap: 3px; background: var(--bg-card); }
+  .seg button { font: inherit; font-size: var(--text-md); border: 0; background: transparent; color: var(--text-subtle); padding: 6px 12px; border-radius: var(--radius-sm); cursor: pointer; white-space: nowrap; min-height: 34px; }
+  .seg button[aria-pressed="true"] { background: var(--primary-fill); color: #fff; font-weight: 500; }
+  .meta { color: var(--text-muted); font-size: var(--text-sm); }
+  .meta .edited { color: var(--warning-text); font-weight: 600; }
+  .scope.changed { background: #fffbeb; box-shadow: inset 4px 0 0 var(--warning); margin: 0 calc(-1 * var(--space-6)); padding-left: var(--space-6); padding-right: var(--space-6); border-top: 0; }
+  .scope.changed:first-child { padding-top: var(--space-5); }
+  .rowbtns { display: flex; gap: var(--space-4); flex-wrap: wrap; }
+  .btn-sm { min-height: 32px; padding: 4px 10px; font-size: var(--text-sm); }
+  .addrow { padding-top: var(--space-4); border-top: 1px solid var(--border-light); }
+  .linkbtn { font: inherit; font-weight: 500; color: var(--primary-text); background: transparent; border: 0; padding: 6px 0; cursor: pointer; min-height: 32px; }
+  .linkbtn:hover { text-decoration: underline; }
+
+  /* Risk and blast radius */
+  .riskbox { display: flex; flex-direction: column; gap: var(--space-3); margin-bottom: var(--space-6); }
+  .riskbox strong { color: var(--danger-text); font-weight: 600; }
+  .riskbox p { color: var(--text-subtle); }
+  .blast th, .blast td { text-align: right; }
+  .blast th:first-child, .blast td:first-child { text-align: left; }
+  .blast td { padding: 8px; }
+  .blast .z { color: var(--text-muted); }
+  .blast .chip { font-size: var(--text-sm); }
+  .blast tr.total td { border-top: 1px solid var(--border); font-weight: 600; }
+  .blast tr.held td { background: #fef2f2; }
+  .blast tr.held td:first-child { box-shadow: inset 4px 0 0 var(--danger-fill); }
+  .blast tr.unknown td { background: var(--state-neutral-bg); }
+  .blast tr.unknown td:first-child { box-shadow: inset 4px 0 0 var(--state-neutral-text); }
+
+  /* What each model gets */
+  .tablecard { background: var(--bg-card); border-radius: var(--radius-xl); }
+  .tablecard > header { padding: var(--space-6) var(--space-6) var(--space-5); }
+  .tablecard > header h2 { font-size: var(--text-lg); font-weight: 600; margin-bottom: var(--space-2); }
+  .tablecard > header p { color: var(--text-muted); }
+  .mx th { padding: 10px; background: var(--bg-subtle); border-bottom: 1px solid var(--border); border-top: 1px solid var(--border); }
+  .mx td { padding: 10px; vertical-align: top; }
+  .mx .model { font-weight: 500; white-space: nowrap; }
+  .mx .model .sm { font-weight: 400; }
+  .sm { display: block; color: var(--text-muted); font-size: var(--text-sm); margin-top: 2px; }
+  .mode { display: inline-flex; align-items: center; gap: 5px; color: var(--text-subtle); white-space: nowrap; }
+  .mode svg { width: 14px; height: 14px; color: var(--success-text); flex-shrink: 0; }
+  .mode.no { color: var(--danger-text); font-weight: 600; }
+  .mode.no svg { color: var(--danger-text); }
+  .mode.unk { color: var(--state-neutral-text); font-weight: 600; }
+  .mode.unk svg { color: var(--state-neutral-text); }
+  .mode.off { color: var(--text-muted); }
+  .mx .num { text-align: right; white-space: nowrap; }
+  .mx .out { white-space: nowrap; }
+  .mx .out .sm { white-space: normal; max-width: 300px; }
+  .mx .fix { display: flex; gap: var(--space-4); flex-wrap: wrap; margin-top: var(--space-4); }
+
+  .vend td { background: var(--bg) !important; box-shadow: none !important; padding: 8px 10px; }
+  .vend .vn { font-weight: 600; color: var(--text); margin-right: var(--space-4); }
+  .vend .vs { font-size: var(--text-sm); font-weight: 500; }
+  .vs.ok { color: var(--success-text); }
+  .vs.gap { color: var(--state-neutral-text); font-weight: 600; }
+  .vs.lim { color: var(--danger-text); font-weight: 600; }
+
+  .mx tr.held > td { background: #fef2f2; }
+  .mx tr.held > td:first-child { box-shadow: inset 5px 0 0 var(--danger-fill); }
+  .mx tr.unknown > td { background: var(--state-neutral-bg); }
+  .mx tr.unknown > td:first-child { box-shadow: inset 5px 0 0 var(--state-neutral-text); }
+  .mx tr.ok .model { font-weight: 400; }
+
+  .tfoot { display: flex; justify-content: space-between; gap: var(--space-6); flex-wrap: wrap; padding: 10px 12px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: var(--text-sm); }
+
+  /* The one action, after the preview */
+  .actionbar { background: var(--bg-card); border-radius: var(--radius-xl); margin-bottom: var(--space-8);
+    padding: var(--space-5) var(--space-6); display: flex; align-items: center; gap: var(--space-5); flex-wrap: wrap; }
+  .actionbar .note { margin-right: auto; color: var(--text-subtle); }
+  .actionbar .note strong { color: var(--text); font-weight: 600; }
+
+  @media (max-width: 1100px) {
+    .cols { grid-template-columns: 1fr; }
+  }
+
+  /* Phone */
+  @media (max-width: 768px) {
+    .summary { padding: var(--space-5); }
+    .summary .riskline { margin-left: 0; }
+    .scope { grid-template-columns: 1fr; }
+    .scope.changed { margin: 0 calc(-1 * var(--space-6)); }
+    .seg { width: 100%; }
+    .seg button { flex: 1; min-height: 44px; white-space: normal; line-height: 1.2; }
+    .btn-sm { min-height: 44px; }
+    .linkbtn { min-height: 44px; }
+    .blast th, .blast td { padding: 8px 4px; }
+    .blast .chip { padding: 2px 7px; }
+
+    .tablecard { background: transparent; }
+    .tablecard > header { padding: 0 0 var(--space-4); }
+    .mx thead { display: none; }
+    .mx, .mx tbody { display: block; }
+    .mx tr { display: grid; grid-template-columns: 1fr auto; grid-template-areas: "model num" "out out" "lock lock" "roam roam";
+      background: var(--bg-card); border-radius: var(--radius-lg); margin-bottom: var(--space-4); padding: var(--space-5) var(--space-6); gap: 6px var(--space-4); }
+    .mx tr.vend { display: block; background: transparent; padding: var(--space-4) 0 var(--space-2); margin: 0; }
+    .vend td { background: transparent !important; padding: 0; }
+    .vend .vn { display: block; font-size: var(--text-md); }
+    .mx td { display: block; padding: 0; border: 0; background: transparent !important; box-shadow: none !important; }
+    .mx tr.held { background: #fef2f2; box-shadow: inset 5px 0 0 var(--danger-fill); }
+    .mx tr.unknown { background: var(--state-neutral-bg); box-shadow: inset 5px 0 0 var(--state-neutral-text); }
+    .c-model { grid-area: model; font-size: 1rem; }
+    .c-num { grid-area: num; }
+    .c-num::after { content: " CPEs"; color: var(--text-muted); }
+    .c-lock { grid-area: lock; }
+    .c-roam { grid-area: roam; }
+    .c-out { grid-area: out; }
+    .c-lock::before, .c-roam::before { content: attr(data-l) ": "; color: var(--text-muted); }
+    .c-lock, .c-roam { font-size: var(--text-sm); }
+    .mode { white-space: normal; }
+    .mx .out .sm { max-width: none; }
+    .mx .fix .btn { flex: 1; }
+    .tfoot { border: 0; padding: var(--space-3) 0; }
+
+    .actionbar { padding: var(--space-5); flex-direction: column-reverse; align-items: stretch; gap: var(--space-3); }
+    .actionbar .note { margin-right: 0; text-align: center; font-size: var(--text-sm); }
+    .actionbar .btn { width: 100%; }
+  }
+</style>
+</head>
+<body>
+<header class="header">
+  <h1><span class="logo"><svg width="14" height="14" viewBox="0 0 28 28" fill="none" aria-hidden="true"><rect x="3" y="8" width="2.5" height="12" rx="1" fill="white" opacity="0.9"/><rect x="7.5" y="6" width="2.5" height="16" rx="1" fill="white"/><rect x="12" y="4" width="2.5" height="20" rx="1" fill="white"/><path d="M17 10 L25 6" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/><path d="M17 14 L26 14" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.8"/><path d="M17 18 L25 22" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/></svg></span>Sixty<span class="ops">Ops</span></h1>
+  <span class="header-right num">Mon 8 Dec · 14:20</span>
+</header>
+<nav class="tabs" aria-label="Main">
+  <a class="tab" href="#">Updates</a>
+  <a class="tab active" href="#" aria-current="page">Configuration</a>
+  <a class="tab" href="#">Jobs</a>
+  <a class="tab" href="#">Devices</a>
+</nav>
+
+<main class="page">
+  <nav class="crumb" aria-label="Breadcrumb"><a href="#">Templates</a> / CPE association policy</nav>
+
+  <div class="titlebar">
+    <h2 class="page-title">CPE association policy</h2>
+    <span class="layer">Best practice</span>
+    <span class="chip warn"><i data-i="drift"></i>1 unsaved edit</span>
+    <p class="what">Sets how each CPE picks its AP. Manager writes the mode that each model supports.</p>
+  </div>
+
+  <section class="summary" aria-label="Result of this edit">
+    <div class="counts">
+      <span class="chip bad"><i data-i="hold"></i>23 held</span>
+      <span class="chip unk"><i data-i="unknown"></i>6 unknown</span>
+      <span class="chip chg">168 will change</span>
+      <span class="chip quiet">157 no change</span>
+    </div>
+    <div class="riskline">Risk of this edit <span class="risk break"><i data-i="break"></i>Can break CPE link</span></div>
+  </section>
+
+  <div class="cols">
+    <section class="card" aria-labelledby="h-intent">
+      <h2 id="h-intent">Intent per scope</h2>
+      <p class="lead">The narrowest scope wins. Order: global, vendor, model, site, AP group, AP, CPE.</p>
+      <ul class="scopes">
+        <li class="scope changed">
+          <div class="who"><strong>Global default</strong><span class="lvl">All CPEs without an override · 354</span></div>
+          <div class="ctl">
+            <div class="seg" role="group" aria-label="Global default intent">
+              <button type="button" aria-pressed="false">Locked to one AP</button>
+              <button type="button" aria-pressed="true">Roam to a backup AP</button>
+            </div>
+            <span class="meta"><span class="edited">Edited.</span> Saved value: Locked to one AP.</span>
+          </div>
+        </li>
+        <li class="scope">
+          <div class="who"><strong>Site Cedar Flats</strong><span class="lvl">Site override · 127 CPEs</span></div>
+          <div class="ctl">
+            <div class="seg" role="group" aria-label="Cedar Flats intent">
+              <button type="button" aria-pressed="true">Locked to one AP</button>
+              <button type="button" aria-pressed="false">Roam to a backup AP</button>
+            </div>
+            <span class="meta">Set by Dana K., Tue 2 Dec 10:14. APs at this site do not overlap.</span>
+            <button class="btn btn-sm" type="button">Remove override</button>
+          </div>
+        </li>
+        <li class="scope">
+          <div class="who"><strong>AP group Pine Ridge North</strong><span class="lvl">AP group override · 30 CPEs</span></div>
+          <div class="ctl">
+            <div class="seg" role="group" aria-label="Pine Ridge North intent">
+              <button type="button" aria-pressed="true">Locked to one AP</button>
+              <button type="button" aria-pressed="false">Roam to a backup AP</button>
+            </div>
+            <span class="meta">Set by Sam P., Thu 4 Dec 15:02. Backup AP is on a weak path.</span>
+            <button class="btn btn-sm" type="button">Remove override</button>
+          </div>
+        </li>
+      </ul>
+      <div class="addrow"><button class="linkbtn" type="button">Add override</button></div>
+    </section>
+
+    <section class="card" aria-labelledby="h-risk">
+      <h2 id="h-risk">Risk and blast radius</h2>
+      <p class="lead">CPEs that this edit changes, by site.</p>
+      <div class="riskbox">
+        <p><strong>Why it can break a CPE link:</strong> a CPE that joins the wrong AP drops and may need a site visit. Manager changes one CPE at a time and checks that it is back before the next.</p>
+      </div>
+      <table class="blast">
+        <thead>
+          <tr><th>Site</th><th>Change</th><th>Held</th><th>Unknown</th><th>Same</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>North Hill</td><td>100</td><td class="z">0</td><td class="z">0</td><td class="z">0</td></tr>
+          <tr class="unknown"><td>Pine Ridge</td><td>68</td><td class="z">0</td><td><span class="chip unk"><i data-i="unknown"></i>6</span></td><td>30</td></tr>
+          <tr class="held"><td>Ridgeview</td><td class="z">0</td><td><span class="chip bad"><i data-i="hold"></i>23</span></td><td class="z">0</td><td class="z">0</td></tr>
+          <tr><td>Cedar Flats</td><td class="z">0</td><td class="z">0</td><td class="z">0</td><td>127</td></tr>
+          <tr class="total"><td>4 sites</td><td>168</td><td>23</td><td>6</td><td>157</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </div>
+
+  <section class="tablecard" aria-labelledby="h-models">
+    <header>
+      <h2 id="h-models">What each model gets</h2>
+      <p>Each deployed model and firmware, with the mode Manager writes for each intent. A vendor shows as supported only when every deployed model is proven on the bench.</p>
+    </header>
+    <table class="mx">
+      <thead>
+        <tr>
+          <th>Model and firmware</th>
+          <th>After this edit</th>
+          <th>CPEs</th>
+          <th>Locked to one AP</th>
+          <th>Roam to a backup AP</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr class="vend"><td colspan="5"><span class="vn">Ubiquiti Wave</span><span class="vs lim">Supports locked only</span></td></tr>
+        <tr class="held">
+          <td class="c-model model">Wave Nano<span class="sm">firmware 2.4</span></td>
+          <td class="c-out out"><span class="chip bad"><i data-i="hold"></i>23 held</span><span class="sm">Roam is not supported on this model. Manager holds these CPEs until you change the intent for Ridgeview or exclude them.</span>
+            <div class="fix"><button class="btn btn-sm" type="button">Lock Ridgeview to one AP</button><button class="btn btn-sm" type="button">Exclude 23 CPEs</button></div></td>
+          <td class="c-num num">23</td>
+          <td class="c-lock" data-l="If locked"><span class="mode"><i data-i="safe"></i>Locked</span></td>
+          <td class="c-roam" data-l="If roam"><span class="mode no"><i data-i="no"></i>Not supported on this model</span></td>
+        </tr>
+
+        <tr class="vend"><td colspan="5"><span class="vn">Cambium ePMP</span><span class="vs gap">Model gap: Force 200 has no bench proof for roam</span></td></tr>
+        <tr class="unknown">
+          <td class="c-model model">ePMP Force 200<span class="sm">firmware 4.7.1</span></td>
+          <td class="c-out out"><span class="chip unk"><i data-i="unknown"></i>6 unknown</span><span class="sm">No bench proof for prioritized fallback on this model and firmware. Apply is blocked. These CPEs stay locked.</span></td>
+          <td class="c-num num">6</td>
+          <td class="c-lock" data-l="If locked"><span class="mode"><i data-i="safe"></i>Locked</span></td>
+          <td class="c-roam" data-l="If roam"><span class="mode unk"><i data-i="unknown"></i>Unknown: no bench proof</span></td>
+        </tr>
+        <tr class="ok">
+          <td class="c-model model">ePMP Force 300-25<span class="sm">firmware 4.8.1</span></td>
+          <td class="c-out out"><span class="chip chg">58 will change</span><span class="sm">64 at Cedar Flats stay locked.</span></td>
+          <td class="c-num num">122</td>
+          <td class="c-lock" data-l="If locked"><span class="mode"><i data-i="safe"></i>Locked</span></td>
+          <td class="c-roam" data-l="If roam"><span class="mode"><i data-i="safe"></i>Roam with prioritized fallback</span></td>
+        </tr>
+
+        <tr class="vend"><td colspan="5"><span class="vn">Tachyon</span><span class="vs ok">Supported on every deployed model</span></td></tr>
+        <tr class="ok">
+          <td class="c-model model">TNA-301<span class="sm">firmware 1.12.3</span></td>
+          <td class="c-out out"><span class="chip chg">70 will change</span><span class="sm">72 stay locked by override.</span></td>
+          <td class="c-num num">142</td>
+          <td class="c-lock" data-l="If locked"><span class="mode"><i data-i="safe"></i>Locked</span></td>
+          <td class="c-roam" data-l="If roam"><span class="mode"><i data-i="safe"></i>Roam with priority</span></td>
+        </tr>
+        <tr class="ok">
+          <td class="c-model model">TNA-303X<span class="sm">firmware 1.12.3</span></td>
+          <td class="c-out out"><span class="chip chg">40 will change</span><span class="sm">21 stay locked by override.</span></td>
+          <td class="c-num num">61</td>
+          <td class="c-lock" data-l="If locked"><span class="mode"><i data-i="safe"></i>Locked</span></td>
+          <td class="c-roam" data-l="If roam"><span class="mode"><i data-i="safe"></i>Roam with priority</span></td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="tfoot">
+      <span>The bench proves each mode per model and firmware. A narrower override cannot add support.</span>
+      <span>5 models · 354 CPEs</span>
+    </div>
+  </section>
+
+  <div class="actionbar">
+    <span class="note">The job changes <strong>168 CPEs</strong> from locked to roam. It skips 23 held and 6 unknown. You approve it on the next screen.</span>
+    <button class="btn btn-ghost" type="button">Discard edit</button>
+    <button class="btn btn-primary" type="button">Make job for 168 CPEs</button>
+  </div>
+</main>
+<script>
+  // Mockup only: one copy of each icon.
+  const I = {
+    safe: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+    drift: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>',
+    unknown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="3.2 2.4"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.8-.9 1.4v.5"/><path d="M12 17h.01"/></svg>',
+    no: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg>',
+    hold: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M10 9v6M14 9v6" stroke-linecap="round"/></svg>',
+    break: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>'
+  };
+  document.querySelectorAll('i[data-i]').forEach(el => { el.outerHTML = I[el.dataset.i]; });
+</script>
+</body>
+</html>
