@@ -150,6 +150,20 @@ def test_disconnect_during_submission_blocks_further_writes():
     assert len(posts) == 1
 
 
+def test_second_run_after_lost_session_refuses_active_job():
+    first = FakeSession([])
+    first.submission_error = TimeoutError("connection dropped")
+    with pytest.raises(lab_update.SubmissionStateUnknown):
+        run_lane(session=first, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"],
+                 target="ap", firmware_file="release.bin", bank_mode="one")
+
+    second = FakeSession([])
+    second.active_jobs = [{"job_id": "first-job", "status": "running"}]
+    assert not run_lane(session=second, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"],
+                        target="ap", firmware_file="release.bin", bank_mode="one")
+    assert not [call for call in second.calls if call[0] == "POST"]
+
+
 def test_lost_job_status_response_is_retried_until_terminal(capsys):
     session = FakeSession([TimeoutError(), "completed"])
 
