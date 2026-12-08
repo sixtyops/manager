@@ -61,7 +61,8 @@ in its SSH session. It keeps the session input open until the lane ends. The
 lock ends when the wrapper closes that input or the SSH session ends. Do not
 assume that an SSH loss releases the lock at once. Before each write, the lane
 checks `GET /api/active-jobs` and stops if Manager reports an active job or the
-request fails.
+request fails. This check requires Manager dev build 1.5.0-dev1 or later, which
+provides `GET /api/active-jobs`; the lane fails closed on older builds.
 
 After each write, read back firmware, active bank, both bank versions,
 connected CPE count, and config section names twice. Judge the write from
@@ -90,7 +91,7 @@ check `poe_out`, `poe_fault`, and `link`.
 Hold the shared dev hardware lock with a detached process on the dev host:
 
 ```sh
-ssh <dev host alias> 'setsid nohup flock -w 300 /var/lock/sixtyops-dev-hardware.lock sleep infinity >/dev/null 2>&1 < /dev/null & echo $!'
+ssh <dev host alias> 'setsid nohup flock -w 300 /var/lock/sixtyops-dev-hardware.lock sleep <seconds> >/dev/null 2>&1 < /dev/null & echo $!'
 ```
 
 Confirm that the lock is held with
