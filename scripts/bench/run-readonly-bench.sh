@@ -264,9 +264,34 @@ fi
 
 dev_lock_pid=""
 dev_lock_host=""
-stop_dev_hardware_lock() {
-  [ -n "$dev_lock_pid" ] || return 0
-  ssh -T "$dev_lock_host" "child=\$(pgrep -P $dev_lock_pid || true); [ -z \"\$child\" ] || kill \$child; kill $dev_lock_pid" >/dev/null 2>&1
+dev_lock_token=""
+dev_lock_holder_file() {
+  printf '/var/lock/sixtyops-dev-hardware.holder.%s' "$dev_lock_token"
+}
+report_orphaned_dev_hardware_lock() {
+  local holder_file
+  holder_file=$(dev_lock_holder_file)
+  echo "lab-update: FAIL: lock holder may be left; release with: ssh $dev_lock_host sudo kill \$(cat $holder_file)" >&2
+}
+cleanup_dev_hardware_lock() {
+  [ -n "$dev_lock_token" ] || return 0
+  if ! ssh -T "$dev_lock_host" bash -s -- "$dev_lock_token" 2>/dev/null <<'REMOTE'
+token=$1
+holder_file="/var/lock/sixtyops-dev-hardware.holder.$token"
+if [ -f "$holder_file" ]; then
+  pid=$(cat "$holder_file")
+  case $pid in ''|*[!0-9]*) exit 1 ;; esac
+  args=$(ps -p "$pid" -o args= 2>/dev/null || true)
+  if [ "$args" = 'sleep infinity' ] && tr '\000' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -Fxq "SIXTYOPS_LAB_LOCK_TOKEN=$token"; then
+    kill "$pid" 2>/dev/null || true
+  fi
+  rm -f "$holder_file"
+fi
+REMOTE
+  then
+    report_orphaned_dev_hardware_lock
+    return 1
+  fi
 }
 validate_dev_hardware_host() {
   local lock_host=$1 ssh_hostname
@@ -278,45 +303,63 @@ acquire_dev_hardware_lock() {
   local lock_host=$1 lock_result
   [[ $lock_host =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
   dev_lock_host=$lock_host
-  lock_result=$(ssh -T "$dev_lock_host" "
-    capture_dir=\$(mktemp -d) || exit 1
-    capture_file=\$capture_dir/result
-    setsid nohup flock -n /var/lock/sixtyops-dev-hardware.lock sh -c 'echo ACQUIRED \$\$; exec sleep infinity' >\"\$capture_file\" 2>&1 </dev/null &
-    launcher=\$!
-    attempt=0
-    while [ \$attempt -lt 50 ]; do
-      if [ -s \"\$capture_file\" ]; then
-        IFS= read -r result < \"\$capture_file\"
-        case \$result in
-          'ACQUIRED '[1-9]*)
-            pid=\${result#ACQUIRED }
-            case \$pid in *[!0-9]*|'') break ;; esac
-            printf '%s\\n' \"\$result\"
-            rm -rf \"\$capture_dir\"
-            exit 0
-            ;;
-          *) break ;;
-        esac
-      fi
-      sleep 0.1
-      attempt=\$((attempt + 1))
-    done
-    kill -- -\$launcher 2>/dev/null || true
-    rm -rf \"\$capture_dir\"
-    exit 1
-  " 2>/dev/null) || true
-  [[ $lock_result =~ ^ACQUIRED\ ([1-9][0-9]*)$ ]] || return 1
-  dev_lock_pid=${BASH_REMATCH[1]}
+  dev_lock_token=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
+  [[ $dev_lock_token =~ ^[0-9a-f]{32}$ ]] || { dev_lock_token=""; return 1; }
+  lock_result=$(ssh -T "$dev_lock_host" bash -s -- "$dev_lock_token" 2>/dev/null <<'REMOTE'
+token=$1
+umask 077
+holder_file="/var/lock/sixtyops-dev-hardware.holder.$token"
+capture_dir=$(mktemp -d) || exit 1
+capture_file=$capture_dir/result
+export SIXTYOPS_LAB_LOCK_TOKEN=$token
+setsid nohup flock -n /var/lock/sixtyops-dev-hardware.lock sh -c '
+  holder_file=$1
+  printf "%s\n" "$$" > "$holder_file"
+  printf "ACQUIRED %s\n" "$$"
+  exec sleep infinity
+' sh "$holder_file" >"$capture_file" 2>&1 </dev/null &
+launcher=$!
+attempt=0
+while [ "$attempt" -lt 50 ]; do
+  if [ -s "$capture_file" ]; then
+    IFS= read -r result < "$capture_file"
+    if [ "${result%% *}" = ACQUIRED ] && [ "${result#* }" != "$result" ]; then
+        pid=${result#* }
+        [ -n "$pid" ] && ! printf '%s' "$pid" | grep -Eq '[^0-9]' || break
+        printf '%s\n' "$result"
+        rm -rf "$capture_dir"
+        exit 0
+    else
+      break
+    fi
+  fi
+  sleep 0.1
+  attempt=$((attempt + 1))
+done
+kill -- -$launcher 2>/dev/null || true
+rm -rf "$capture_dir"
+exit 1
+REMOTE
+  ) || true
+  if [[ $lock_result =~ ^ACQUIRED\ ([1-9][0-9]*)$ ]]; then
+    read -r marker dev_lock_pid <<< "$lock_result"
+    return 0
+  fi
+  if cleanup_dev_hardware_lock; then
+    dev_lock_token=""
+  fi
+  return 1
 }
 release_dev_hardware_lock() {
   local lock_result
-  [ -n "$dev_lock_pid" ] || return 0
-  stop_dev_hardware_lock
+  [ -n "$dev_lock_token" ] || return 0
+  cleanup_dev_hardware_lock || return 1
   lock_result=$(ssh -T "$dev_lock_host" \
     'if flock -n /var/lock/sixtyops-dev-hardware.lock -c true; then echo FREE; else echo HELD; fi' \
     2>/dev/null) || return 1
   [ "$lock_result" = FREE ] || return 1
   dev_lock_pid=""
+  dev_lock_token=""
 }
 
 # 4. Parse the access file and run one mode in a subshell. The credential

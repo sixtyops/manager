@@ -66,6 +66,8 @@ ssh <dev host alias> 'setsid nohup flock -w 300 /var/lock/sixtyops-dev-hardware.
 
 Confirm that the lock is held with `flock -n /var/lock/sixtyops-dev-hardware.lock -c true`; it must fail while the holder runs. Release the lock by stopping the printed PID and its child on the dev host. Then confirm that `flock -n /var/lock/sixtyops-dev-hardware.lock -c true` succeeds. A local background holder does not stay alive across agent tool calls.
 
+If `lab-update` reports a possible orphan holder, confirm its update job ended, then run the printed SSH release command and remove the matching holder file.
+
 After each write, read back firmware, active bank, both bank versions,
 connected CPE count, and config section names twice. Judge the write from
 these read-backs. On 2026-11-01, two lab bank writes returned success and the
