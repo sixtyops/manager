@@ -530,26 +530,17 @@ def test_lab_update_validates_host_holds_and_releases_lock(
     state = tmp_path / "lock-held"
     python_stub = tmp_path / "python"
     calls = tmp_path / "python-calls"
-    python_stub.write_text("#!/bin/sh\ncase \"$1\" in *lab_update.py|*readonly_poll.py) echo \"$1\" >> \"$PYTHON_CALLS\" ;; esac\ncase \"$1\" in *lab_update.py) printf '%s\\n%s\\n' \"$SIXTYOPS_BENCH_SM_303L_IP\" \"$SIXTYOPS_BENCH_SM_303X_IP\" > \"$APPROVAL_OUT\"; if [ \"$JOB_RUNNING\" = 1 ]; then echo 'lab-update: FAIL: job still running, lock kept'; exit 75; fi; [ \"$HELPER_FAIL\" = 1 ] && exit 1 ;; esac\nexit 0\n")
+    python_stub.write_text("#!/bin/sh\ncase \"$1\" in *lab_update.py|*readonly_poll.py) echo \"$1\" >> \"$PYTHON_CALLS\" ;; esac\ncase \"$1\" in *lab_update.py) [ -e \"$LOCK_STATE\" ] || exit 90; printf '%s\\n%s\\n' \"$SIXTYOPS_BENCH_SM_303L_IP\" \"$SIXTYOPS_BENCH_SM_303X_IP\" > \"$APPROVAL_OUT\"; if [ \"$JOB_RUNNING\" = 1 ]; then echo 'lab-update: FAIL: job still running; closing the SSH lock session'; exit 75; fi; [ \"$HELPER_FAIL\" = 1 ] && exit 1 ;; esac\nexit 0\n")
     python_stub.chmod(0o755)
     ssh_stub = bin_dir / "ssh"
     ssh_stub.write_text("#!/bin/sh\nif [ \"$1\" = -T ] && [ \"$3\" = hostname ]; then echo \"$SSH_HOSTNAME\"; exit 0; fi\n"
-                        "if [ \"$1\" = -T ] && [ \"$3\" = bash ]; then token=$6; script=$(cat); "
-                        "case \"$script\" in *'setsid nohup'*) echo \"$script\" > \"$LOCK_COMMAND\"; "
-                        "if [ \"$LOCK_BUSY\" = 1 ]; then exit 1; fi; touch \"$LOCK_STATE\"; echo \"$token\" > \"$LOCK_OWNER\"; echo \"$token\" > \"$START_TOKEN\"; "
-                        "[ \"$HOLDER_CONFIRMS\" = 1 ] && { echo 'ACQUIRED 123'; exit 0; }; exit 1 ;; "
-                        "*'ps -p'*) echo \"$token\" >> \"$CLEANUP_TOKENS\"; if [ \"$(cat \"$LOCK_OWNER\" 2>/dev/null)\" = \"$token\" ]; then rm -f \"$LOCK_STATE\" \"$LOCK_OWNER\"; fi; exit 0 ;; esac; fi\n"
-                        "shift 2\ncommand=$1\n"
-                        "case \"$command\" in\n"
-                        "  *'flock -n '*'-c true'*) [ -e \"$LOCK_STATE\" ] && echo HELD || echo FREE ;;\n"
-                        "esac\n")
+                        "if [ \"$1\" = -T ] && [ \"$3\" = 'flock -n /var/lock/sixtyops-dev-hardware.lock -c \"echo ACQUIRED; cat >/dev/null\"' ]; then "
+                        "echo \"$3\" > \"$LOCK_COMMAND\"; if [ \"$HOLDER_CONFIRMS\" != 1 ]; then echo DENIED; exit 1; fi; "
+                        "touch \"$LOCK_STATE\"; echo ACQUIRED; cat >/dev/null; rm -f \"$LOCK_STATE\"; exit 0; fi\n")
     ssh_stub.chmod(0o755)
     bench_env = {**base_env, "PATH": f"{bin_dir}:/usr/bin:/bin", "PYTHON_CALLS": str(calls),
                  "LOCK_STATE": str(state), "LOCK_BUSY": "0",
                  "LOCK_COMMAND": str(tmp_path / "lock-command"), "HELPER_FAIL": "1" if helper_fails else "0",
-                 "LOCK_OWNER": str(tmp_path / "lock-owner"),
-                 "START_TOKEN": str(tmp_path / "start-token"),
-                 "CLEANUP_TOKENS": str(tmp_path / "cleanup-tokens"),
                  "JOB_RUNNING": "1" if job_running else "0", "APPROVAL_OUT": str(tmp_path / "approval-out"),
                  "HOLDER_CONFIRMS": "1" if holder_confirms else "0",
                  "SSH_HOSTNAME": "manager-dev01" if host_matches else "other-host",
@@ -575,27 +566,13 @@ def test_lab_update_validates_host_holds_and_releases_lock(
         assert "shared dev hardware lock is held or unavailable" in output
         assert not calls.exists()
         assert not state.exists()
-        assert (tmp_path / "cleanup-tokens").read_text().strip() == (tmp_path / "start-token").read_text().strip()
     elif helper_fails:
         assert result.returncode == 1
         assert not state.exists()
     elif job_running:
         assert result.returncode == 75
-        assert "lab-update: FAIL: job still running, lock kept" in output
-        assert "lab-update: lock holder pid=123" in output
-        assert state.exists()
-        assert "sleep infinity" in (tmp_path / "lock-command").read_text()
-        calls_before_second_run = calls.read_text()
-        second = subprocess.run(
-            [str(WRAPPER), head, "--mode", "lab-update", "--firmware-file", "release.bin"],
-            cwd=repo,
-            env={**bench_env, "LOCK_BUSY": "1", "SIXTYOPS_BENCH_SUMMARY_DIR": str(tmp_path / "second-out")},
-            capture_output=True, text=True, timeout=60)
-        second_output = second.stdout + second.stderr
-        assert second.returncode == 1
-        assert "shared dev hardware lock is held or unavailable" in second_output
-        assert calls.read_text() == calls_before_second_run
-        assert state.exists()
+        assert "lab-update: FAIL: job still running; closing the SSH lock session" in output
+        assert not state.exists()
     else:
         assert result.returncode == 0, output
         assert "lab_update.py" in calls.read_text()
@@ -605,7 +582,7 @@ def test_lab_update_validates_host_holds_and_releases_lock(
         assert approved_values == ["192.0.2.45"]
         assert "192.0.2.45" not in output
     if host_matches and holder_confirms and not job_running:
-        assert "sleep infinity" in (tmp_path / "lock-command").read_text()
+        assert "cat >/dev/null" in (tmp_path / "lock-command").read_text()
 
 
 @pytest.mark.parametrize("approval_lines", [

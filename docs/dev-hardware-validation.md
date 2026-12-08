@@ -56,17 +56,12 @@ named run may follow these steps without per-run operator approval. Use this
 section as the approval source in the run brief.
 
 Use only firmware images in the Manager store for that model. Change one
-device at a time. Hold the shared dev hardware lock with a detached process on
-the dev host. The owner's lock helper starts this holder over one SSH call and
-prints its PID:
-
-```sh
-ssh <dev host alias> 'setsid nohup flock -w 300 /var/lock/sixtyops-dev-hardware.lock sleep infinity >/dev/null 2>&1 < /dev/null & echo $!'
-```
-
-Confirm that the lock is held with `flock -n /var/lock/sixtyops-dev-hardware.lock -c true`; it must fail while the holder runs. Release the lock by stopping the printed PID and its child on the dev host. Then confirm that `flock -n /var/lock/sixtyops-dev-hardware.lock -c true` succeeds. A local background holder does not stay alive across agent tool calls.
-
-If `lab-update` reports a possible orphan holder, confirm its update job ended, then run the printed SSH release command and remove the matching holder file.
+device at a time. The `lab-update` wrapper holds the shared dev hardware lock
+in its SSH session. It keeps the session input open until the lane ends. The
+lock ends when the wrapper closes that input or the SSH session ends. Do not
+assume that an SSH loss releases the lock at once. Before each write, the lane
+checks `GET /api/active-jobs` and stops if Manager reports an active job or the
+request fails.
 
 After each write, read back firmware, active bank, both bank versions,
 connected CPE count, and config section names twice. Judge the write from

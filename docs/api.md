@@ -331,6 +331,9 @@ Start a firmware update for a single device (AP, CPE, or switch).
 - **Body** (form): `ip`, `firmware_file`, `firmware_file_303l` (optional), `firmware_file_tns100` (optional), `bank_mode`
 - **Response**: `{ "job_id": "...", "device_count": 1 }`
 
+### `GET /api/active-jobs`
+List active firmware jobs with their job IDs and status.
+
 ### `GET /api/job/{job_id}`
 Get the status of an update job including per-device results.
 

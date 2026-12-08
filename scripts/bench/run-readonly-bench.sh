@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
+  for bash_path in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+    if [ -x "$bash_path" ]; then
+      exec "$bash_path" "$0" "$@"
+    fi
+  done
+  echo "run-readonly-bench: REFUSED: lab-update requires Bash 4 or newer" >&2
+  exit 2
+fi
 # Run bench checks against the lab devices without printing
 # credentials.
 #
@@ -264,34 +273,21 @@ fi
 
 dev_lock_pid=""
 dev_lock_host=""
-dev_lock_token=""
-dev_lock_holder_file() {
-  printf '/var/lock/sixtyops-dev-hardware.holder.%s' "$dev_lock_token"
-}
-report_orphaned_dev_hardware_lock() {
-  local holder_file
-  holder_file=$(dev_lock_holder_file)
-  echo "lab-update: FAIL: lock holder may be left; release with: ssh $dev_lock_host sudo kill \$(cat $holder_file)" >&2
-}
-cleanup_dev_hardware_lock() {
-  [ -n "$dev_lock_token" ] || return 0
-  if ! ssh -T "$dev_lock_host" bash -s -- "$dev_lock_token" 2>/dev/null <<'REMOTE'
-token=$1
-holder_file="/var/lock/sixtyops-dev-hardware.holder.$token"
-if [ -f "$holder_file" ]; then
-  pid=$(cat "$holder_file")
-  case $pid in ''|*[!0-9]*) exit 1 ;; esac
-  args=$(ps -p "$pid" -o args= 2>/dev/null || true)
-  if [ "$args" = 'sleep infinity' ] && tr '\000' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -Fxq "SIXTYOPS_LAB_LOCK_TOKEN=$token"; then
-    kill "$pid" 2>/dev/null || true
+dev_lock_read_fd=""
+dev_lock_write_fd=""
+stop_dev_hardware_lock() {
+  if [ -n "$dev_lock_write_fd" ]; then
+    exec {dev_lock_write_fd}>&-
   fi
-  rm -f "$holder_file"
-fi
-REMOTE
-  then
-    report_orphaned_dev_hardware_lock
-    return 1
+  if [ -n "$dev_lock_read_fd" ]; then
+    exec {dev_lock_read_fd}<&-
   fi
+  if [ "$dev_lock_pid" != 0 ] && [ -n "$dev_lock_pid" ]; then
+    wait "$dev_lock_pid" 2>/dev/null || true
+  fi
+  dev_lock_pid=""
+  dev_lock_read_fd=""
+  dev_lock_write_fd=""
 }
 validate_dev_hardware_host() {
   local lock_host=$1 ssh_hostname
@@ -303,63 +299,20 @@ acquire_dev_hardware_lock() {
   local lock_host=$1 lock_result
   [[ $lock_host =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
   dev_lock_host=$lock_host
-  dev_lock_token=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
-  [[ $dev_lock_token =~ ^[0-9a-f]{32}$ ]] || { dev_lock_token=""; return 1; }
-  lock_result=$(ssh -T "$dev_lock_host" bash -s -- "$dev_lock_token" 2>/dev/null <<'REMOTE'
-token=$1
-umask 077
-holder_file="/var/lock/sixtyops-dev-hardware.holder.$token"
-capture_dir=$(mktemp -d) || exit 1
-capture_file=$capture_dir/result
-export SIXTYOPS_LAB_LOCK_TOKEN=$token
-setsid nohup flock -n /var/lock/sixtyops-dev-hardware.lock sh -c '
-  holder_file=$1
-  printf "%s\n" "$$" > "$holder_file"
-  printf "ACQUIRED %s\n" "$$"
-  exec sleep infinity
-' sh "$holder_file" >"$capture_file" 2>&1 </dev/null &
-launcher=$!
-attempt=0
-while [ "$attempt" -lt 50 ]; do
-  if [ -s "$capture_file" ]; then
-    IFS= read -r result < "$capture_file"
-    if [ "${result%% *}" = ACQUIRED ] && [ "${result#* }" != "$result" ]; then
-        pid=${result#* }
-        [ -n "$pid" ] && ! printf '%s' "$pid" | grep -Eq '[^0-9]' || break
-        printf '%s\n' "$result"
-        rm -rf "$capture_dir"
-        exit 0
-    else
-      break
-    fi
-  fi
-  sleep 0.1
-  attempt=$((attempt + 1))
-done
-kill -- -$launcher 2>/dev/null || true
-rm -rf "$capture_dir"
-exit 1
-REMOTE
-  ) || true
-  if [[ $lock_result =~ ^ACQUIRED\ ([1-9][0-9]*)$ ]]; then
-    read -r marker dev_lock_pid <<< "$lock_result"
+  coproc DEV_LOCK_SESSION {
+    ssh -T "$dev_lock_host" 'flock -n /var/lock/sixtyops-dev-hardware.lock -c "echo ACQUIRED; cat >/dev/null"' 2>/dev/null
+  }
+  dev_lock_pid=${DEV_LOCK_SESSION_PID:-0}
+  dev_lock_read_fd=${DEV_LOCK_SESSION[0]:-}
+  dev_lock_write_fd=${DEV_LOCK_SESSION[1]:-}
+  if [ -n "$dev_lock_read_fd" ] && IFS= read -r -t 5 lock_result <&"$dev_lock_read_fd" && [ "$lock_result" = ACQUIRED ]; then
     return 0
   fi
-  if cleanup_dev_hardware_lock; then
-    dev_lock_token=""
-  fi
+  stop_dev_hardware_lock
   return 1
 }
 release_dev_hardware_lock() {
-  local lock_result
-  [ -n "$dev_lock_token" ] || return 0
-  cleanup_dev_hardware_lock || return 1
-  lock_result=$(ssh -T "$dev_lock_host" \
-    'if flock -n /var/lock/sixtyops-dev-hardware.lock -c true; then echo FREE; else echo HELD; fi' \
-    2>/dev/null) || return 1
-  [ "$lock_result" = FREE ] || return 1
-  dev_lock_pid=""
-  dev_lock_token=""
+  stop_dev_hardware_lock
 }
 
 # 4. Parse the access file and run one mode in a subshell. The credential
@@ -503,23 +456,18 @@ set +e
       else
         lab_job_unresolved=1
         job_unresolved_reported=0
-        lock_holder_reported=0
-        trap 'if [ "$lab_job_unresolved" = 1 ]; then if [ "$job_unresolved_reported" = 0 ]; then echo "lab-update: FAIL: job still running, lock kept"; fi; if [ "$lock_holder_reported" = 0 ]; then echo "lab-update: lock holder pid=$dev_lock_pid"; fi; else release_dev_hardware_lock >/dev/null 2>&1 || true; fi' EXIT
+        trap 'if [ "$lab_job_unresolved" = 1 ]; then if [ "$job_unresolved_reported" = 0 ]; then echo "lab-update: FAIL: job still running; closing the SSH lock session"; fi; fi; release_dev_hardware_lock >/dev/null 2>&1 || true' EXIT
         echo "== lane: lab-update (operator-approved lab AP write)"
         env "${unset_args[@]}" "$python" "$bench_dir/lab_update.py" --repo "$code_dir" --firmware-file "$firmware_file" --bank-mode "$bank_mode" --target "$target" 2>&1 \
           | "$python" "$bench_dir/redact.py"
         status=${PIPESTATUS[0]}
         if [ "$status" = 75 ]; then
           job_unresolved_reported=1
-          echo "lab-update: lock holder pid=$dev_lock_pid"
-          lock_holder_reported=1
         elif [ "$status" = 0 ] || [ "$status" = 1 ]; then
           lab_job_unresolved=0
         else
-          echo "lab-update: FAIL: job still running, lock kept"
+          echo "lab-update: FAIL: job still running; closing the SSH lock session"
           job_unresolved_reported=1
-          echo "lab-update: lock holder pid=$dev_lock_pid"
-          lock_holder_reported=1
           status=75
         fi
         if [ "$status" = 0 ]; then

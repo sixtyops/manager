@@ -22,9 +22,14 @@ class FakeSession:
         self.aps = [{"ip": "192.0.2.44", "role": "ap"}]
         self.switches = []
         self.cpes = [{"ip": ip, "ap_ip": cpe_parent, "role": "cpe"} for ip in cpe_ips]
+        self.active_jobs = []
+        self.active_jobs_error = None
+        self.submission_error = None
 
     def send(self, method, path, **kwargs):
         self.calls.append((method, path, kwargs))
+        if self.submission_error is not None:
+            raise self.submission_error
         ip = parse_qs(kwargs["body"])["ip"][0]
         job_id = f"{self.next_job:08x}"
         self.next_job += 1
@@ -39,6 +44,10 @@ class FakeSession:
             return {"switches": self.switches}
         if path == "/api/cpes":
             return {"cpes": self.cpes}
+        if path == "/api/active-jobs":
+            if self.active_jobs_error is not None:
+                raise self.active_jobs_error
+            return {"jobs": self.active_jobs}
         job_id = path.rsplit("/", 1)[1]
         state = next(self.states)
         if isinstance(state, BaseException):
@@ -105,10 +114,40 @@ def test_update_times_out_keeps_lock_for_running_job(monkeypatch):
     def sleep(seconds):
         now[0] += seconds
 
-    with pytest.raises(lab_update.JobStillRunning, match="job still running, lock kept"):
+    with pytest.raises(lab_update.JobStillRunning, match="job still running"):
         run_lane(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"], target="ap",
                  firmware_file="release.bin", bank_mode="one", sleep=sleep,
                  clock=lambda: now[0])
+
+
+def test_active_manager_job_blocks_write():
+    session = FakeSession([])
+    session.active_jobs = [{"job_id": "another-job", "status": "running"}]
+
+    assert not run_lane(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"],
+                        target="ap", firmware_file="release.bin", bank_mode="one")
+    assert not [call for call in session.calls if call[0] == "POST"]
+
+
+def test_active_jobs_api_error_blocks_write():
+    session = FakeSession([])
+    session.active_jobs_error = lab_update.ClientError("offline")
+
+    assert not run_lane(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"],
+                        target="ap", firmware_file="release.bin", bank_mode="one")
+    assert not [call for call in session.calls if call[0] == "POST"]
+
+
+def test_disconnect_during_submission_blocks_further_writes():
+    session = FakeSession([])
+    session.submission_error = TimeoutError("connection dropped")
+
+    with pytest.raises(lab_update.SubmissionStateUnknown,
+                       match="submission state unknown; check Manager dev jobs before the next run"):
+        run_lane(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"],
+                 target="both", firmware_file="release.bin", bank_mode="one")
+    posts = [call for call in session.calls if call[0] == "POST"]
+    assert len(posts) == 1
 
 
 def test_lost_job_status_response_is_retried_until_terminal(capsys):
@@ -178,7 +217,7 @@ def test_invalid_job_status_keeps_polling_until_lock_deadline(monkeypatch):
         sleeps.append(seconds)
         now[0] += seconds
 
-    with pytest.raises(lab_update.JobStillRunning, match="job still running, lock kept"):
+    with pytest.raises(lab_update.JobStillRunning, match="job still running"):
         run_lane(session=session, ap_ip="192.0.2.44", cpe_ips=["192.0.2.45"],
                  target="ap", firmware_file="release.bin", bank_mode="one",
                  sleep=sleep, clock=lambda: now[0])

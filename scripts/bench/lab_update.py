@@ -21,7 +21,11 @@ job_may_be_active = False
 
 
 class JobStillRunning(ClientError):
-    """A submitted job did not reach a terminal state before lock expiry."""
+    """A submitted job did not reach a terminal state before the wait deadline."""
+
+
+class SubmissionStateUnknown(ClientError):
+    """A write may have reached Manager but has no clear response."""
 
 
 def parse_approved_cpe_ips(value: str) -> list[str]:
@@ -87,6 +91,24 @@ def lab_cpe_inventory_matches(session, ap_ip: str, cpe_ips: list[str]) -> bool:
             and set(managed) == set(cpe_ips))
 
 
+def no_active_jobs(session) -> bool:
+    try:
+        result = session.json("GET", "/api/active-jobs")
+    except Exception:
+        print("lab-update: FAIL: active jobs check failed")
+        return False
+    jobs = result.get("jobs") if isinstance(result, dict) else None
+    if not isinstance(jobs, list) or any(
+            not isinstance(job, dict) or job.get("status") != "running"
+            or not isinstance(job.get("job_id"), str) for job in jobs):
+        print("lab-update: FAIL: active jobs check failed")
+        return False
+    if jobs:
+        print("lab-update: FAIL: Manager has active update jobs")
+        return False
+    return True
+
+
 def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
                firmware_file: str, bank_mode: str, username: str, password: str,
                pre_snapshots: dict, approved_cpe_ips: list[str], deadline: float,
@@ -96,6 +118,8 @@ def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
         raise ClientError("firmware file must be a .bin filename without a path")
     if bank_mode != "one":
         raise ClientError("only one bank is allowed")
+    if not no_active_jobs(session):
+        return None
     if (not lab_cpe_inventory_matches(session, ap_ip, cpe_ips)
             or not inventory_matches(session, ap_ip, ap_ip, cpe_ips)
             or not inventory_matches(session, ip, ap_ip, cpe_ips)):
@@ -113,16 +137,33 @@ def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
                             "bank_mode": "one"}),
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
+    except Exception as exc:
+        job_may_be_active = False
+        if isinstance(exc, ClientError) and str(exc) == "unexpected HTTP status":
+            print("lab-update: FAIL: update request rejected")
+            return None
+        raise SubmissionStateUnknown(
+            "lab-update: FAIL: submission state unknown; check Manager dev jobs before the next run"
+        ) from exc
+    try:
         result = _json(response)
     except Exception as exc:
-        raise JobStillRunning("lab-update: FAIL: job still running, lock kept") from exc
+        raise SubmissionStateUnknown(
+            "lab-update: FAIL: submission state unknown; check Manager dev jobs before the next run"
+        ) from exc
     if not isinstance(result, dict):
-        raise JobStillRunning("lab-update: FAIL: job still running, lock kept")
+        raise SubmissionStateUnknown(
+            "lab-update: FAIL: submission state unknown; check Manager dev jobs before the next run"
+        )
     job_id = result.get("job_id")
     if not isinstance(job_id, str) or not re.fullmatch(r"[0-9a-f]{8}", job_id):
-        raise JobStillRunning("lab-update: FAIL: job still running, lock kept")
+        raise SubmissionStateUnknown(
+            "lab-update: FAIL: submission state unknown; check Manager dev jobs before the next run"
+        )
     if type(result.get("device_count")) is not int or result["device_count"] != 1:
-        raise JobStillRunning("lab-update: FAIL: job still running, lock kept")
+        raise SubmissionStateUnknown(
+            "lab-update: FAIL: submission state unknown; check Manager dev jobs before the next run"
+        )
     while clock() < deadline:
         try:
             state = session.json("GET", f"/api/job/{job_id}")
@@ -195,7 +236,7 @@ def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
             sleep(min(POLL_SECONDS, max(0, deadline - clock())))
         except Exception:
             continue
-    raise JobStillRunning("lab-update: FAIL: job still running, lock kept")
+    raise JobStillRunning("lab-update: FAIL: job still running; closing the SSH lock session")
 
 
 def run(*, session, ap_ip: str, cpe_ips: list[str], target: str,
@@ -396,12 +437,15 @@ def main() -> int:
                         deadline=deadline,
                         username=os.environ["SIXTYOPS_BENCH_AP_USER"],
                         password=os.environ["SIXTYOPS_BENCH_AP_PASS"]) else 1
+    except SubmissionStateUnknown as exc:
+        print(str(exc))
+        return 1
     except JobStillRunning as exc:
         print(str(exc))
         return 75
     except Exception:
         if job_may_be_active:
-            print("lab-update: FAIL: job still running, lock kept")
+            print("lab-update: FAIL: job still running; closing the SSH lock session")
             return 75
         print("lab-update: FAIL: request or AP read failed")
         return 1
