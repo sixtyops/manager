@@ -88,7 +88,11 @@ def test_wrapper_refuses_short_sha(tmp_path):
     assert not marker.exists()
 
 
-def test_wrapper_stops_on_rejected_manager_login_before_pytest(tmp_path):
+@pytest.mark.parametrize("manager_url", [
+    "https://sixtyops-dev.infra.treehouse.mn",
+    "https://other.example",
+])
+def test_wrapper_checks_manager_host_before_login(tmp_path, manager_url):
     base_env, repo, head = _make_bench_repo(tmp_path)
     bench_dir = repo / "scripts/bench"
     bench_dir.mkdir(parents=True)
@@ -102,12 +106,13 @@ def test_wrapper_stops_on_rejected_manager_login_before_pytest(tmp_path):
                    env=base_env, check=True)
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
     access = tmp_path / "access.env"
-    access.write_text("Manager URL: https://sixtyops-dev.infra.treehouse.mn\nManager username: devtest\nManager password: private-value\nAP IP: 192.0.2.10\nTNS-100 IP: 192.0.2.11\n")
+    access.write_text(f"Manager URL: {manager_url}\nManager username: devtest\nManager password: private-value\nAP IP: 192.0.2.10\nTNS-100 IP: 192.0.2.11\n")
     access.chmod(0o600)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    login_marker = tmp_path / "login-called"
     shim = bin_dir / "python3"
-    shim.write_text(f"#!/bin/sh\ncase \"$1\" in */manager_login.py) exit 1 ;; esac\nexec {sys.executable} \"$@\"\n")
+    shim.write_text(f"#!/bin/sh\ncase \"$1\" in */manager_login.py) touch '{login_marker}'; exit 1 ;; esac\nexec {sys.executable} \"$@\"\n")
     shim.chmod(0o700)
     result = subprocess.run(
         [str(bench_dir / WRAPPER.name), head], cwd=repo,
@@ -119,7 +124,12 @@ def test_wrapper_stops_on_rejected_manager_login_before_pytest(tmp_path):
     )
     assert result.returncode == 2
     output = result.stdout + result.stderr
-    assert "run-readonly-bench: REFUSED: stored bench login for Manager dev is rejected; the bench account must not change; see docs/dev-hardware-validation.md (Bench account)" in output
+    if manager_url.endswith("sixtyops-dev.infra.treehouse.mn"):
+        assert "stored bench login for Manager dev is rejected" in output
+        assert login_marker.exists()
+    else:
+        assert "the Manager URL is not the authorized dev host" in output
+        assert not login_marker.exists()
     assert "private-value" not in output
     assert "== lane:" not in result.stdout
 
