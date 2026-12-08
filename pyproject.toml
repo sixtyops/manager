@@ -26,6 +26,7 @@ dependencies = [
 firmware-updater = "updater.app:main"
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
 timeout = 60
 timeout_method = "thread"
 markers = [
@@ -35,6 +36,7 @@ markers = [
     "dev_nonblocking: live dev tests that do not gate a merge",
     "slow: tests that take a long time (e.g. firmware update with reboot)",
     "loopback: tests that require loopback UDP socket access",
+    "known_bug(reason, issue, raises=None): strict expected failure on the Python acceptance target",
 ]
 
 [tool.setuptools.packages.find]
