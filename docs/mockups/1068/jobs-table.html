@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jobs · SixtyOps Manager mockup (#1068)</title>
+<link rel="stylesheet" href="mockup.css">
+<style>
+  .page { max-width: 1340px; }
+  .titlebar { display: flex; align-items: baseline; gap: var(--space-5); flex-wrap: wrap; }
+  .titlebar .sub { color: var(--text-muted); }
+
+  /* Saved views */
+  .toolbar { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; }
+  .views { display: flex; gap: var(--space-2); background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 3px; }
+  .view { font: inherit; font-size: var(--text-md); border: 0; background: transparent; color: var(--text-subtle); padding: 6px 12px; border-radius: var(--radius-sm); cursor: pointer; white-space: nowrap; min-height: 32px; }
+  .view[aria-pressed="true"] { background: var(--primary-fill); color: #fff; font-weight: 500; }
+  .toolbar .spacer { margin-left: auto; }
+  .filters { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; color: var(--text-muted); font-size: var(--text-sm); }
+  .fchip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 4px 2px 10px; border: 1px solid var(--primary); border-radius: var(--radius-full); color: var(--primary-text); background: #f0fdfa; font-size: var(--text-sm); font-weight: 500; }
+  .fchip button { border: 0; background: transparent; color: inherit; font-size: 14px; line-height: 1; width: 20px; height: 20px; border-radius: 50%; cursor: pointer; }
+  .filter-btn { display: none; }
+
+  /* The table */
+  .tablecard { background: var(--bg-card); border-radius: var(--radius-xl); position: relative; }
+  .jobs th { padding: 10px 10px; background: var(--bg-subtle); border-bottom: 1px solid var(--border); }
+  .jobs th:first-child { border-top-left-radius: var(--radius-xl); }
+  .jobs th:last-child { border-top-right-radius: var(--radius-xl); }
+  .jobs td { padding: 10px; white-space: nowrap; }
+  .th { display: inline-flex; align-items: center; gap: 4px; }
+  .fbtn { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: 0; background: transparent; border-radius: var(--radius-sm); color: var(--text-muted); cursor: pointer; }
+  .fbtn svg { width: 14px; height: 14px; }
+  .fbtn:hover { background: var(--border-light); }
+  .fbtn.on { color: var(--primary-text); background: #ccfbf1; }
+  .fbtn.open { color: #fff; background: var(--primary-fill); }
+  th.filtered .label { color: var(--primary-text); }
+
+  .jobs .name { font-weight: 500; color: var(--text); }
+  .jobs .name a { color: inherit; text-decoration: none; }
+  .jobs .name a:hover { text-decoration: underline; }
+  .jobs .tgt { color: var(--text-subtle); }
+  .jobs .tgt small { display: block; color: var(--text-muted); font-size: var(--text-sm); }
+  .jobs .when { color: var(--text-subtle); }
+  .jobs .when small { display: block; color: var(--text-muted); font-size: var(--text-sm); }
+  .type { display: inline-block; font-size: var(--text-sm); color: var(--text-subtle); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0 6px; }
+
+  /* Glance: active rows carry a coloured left edge and tint. Done rows fall back. */
+  .jobs tr.held td { background: #fef2f2; }
+  .jobs tr.held td:first-child { box-shadow: inset 5px 0 0 var(--danger-fill); }
+  .jobs tr.running td { background: var(--info-bg-subtle); }
+  .jobs tr.running td:first-child { box-shadow: inset 5px 0 0 var(--info); }
+  .jobs tr.sched td:first-child { box-shadow: inset 5px 0 0 var(--info-border); }
+  .jobs tr.done .name, .jobs tr.done .tgt, .jobs tr.done .when { color: var(--text-muted); font-weight: 400; }
+  .jobs tr.held .why { color: var(--danger-text); font-size: var(--text-sm); font-weight: 500; }
+  .jobs tr.running .why { color: var(--info-text); font-size: var(--text-sm); font-weight: 500; }
+  .jobs tr.sched .why { color: var(--info-text); font-size: var(--text-sm); }
+  .why { display: block; }
+  .group td { background: var(--bg) !important; box-shadow: none !important; color: var(--text-muted); font-size: var(--text-sm); font-weight: 600; padding: 6px 10px; }
+
+  /* Status chips */
+  .chip.runfill { background: var(--info-text); color: #fff; }
+  .chip.plain { background: transparent; padding-left: 0; }
+  .chip.plain.ok { color: var(--success-text); }
+  .chip.plain.neutral { color: var(--text-muted); font-weight: 500; }
+  .spin { width: 10px; height: 10px; border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin 1s linear infinite; flex-shrink: 0; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  /* Safe risk falls back; the other classes keep their fill */
+  .risk.safe { background: transparent; padding-left: 0; font-weight: 500; }
+  .mini-bar { display: inline-block; width: 64px; height: 6px; border-radius: var(--radius-sm); background: var(--info-border); vertical-align: middle; margin-right: 6px; overflow: hidden; }
+  .mini-bar span { display: block; height: 100%; background: var(--info); }
+
+  /* Open column filter (spreadsheet style) */
+  .menu { position: absolute; z-index: 5; top: 44px; width: 272px; background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-lg);
+    box-shadow: 0 10px 28px rgba(17, 24, 39, 0.16); padding: var(--space-4); font-size: var(--text-base); white-space: normal; }
+  .menu .sort { display: flex; flex-direction: column; border-bottom: 1px solid var(--border-light); padding-bottom: var(--space-3); margin-bottom: var(--space-4); }
+  .menu .sort button { font: inherit; text-align: left; border: 0; background: transparent; padding: 6px 8px; border-radius: var(--radius-sm); color: var(--text); cursor: pointer; }
+  .menu .sort button:hover { background: var(--border-light); }
+  .menu input[type="search"] { width: 100%; font: inherit; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-md); margin-bottom: var(--space-3); }
+  .menu ul { list-style: none; max-height: 220px; overflow: auto; }
+  .menu li label { display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-radius: var(--radius-sm); cursor: pointer; }
+  .menu li label:hover { background: var(--border-light); }
+  .menu input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--primary-fill); }
+  .menu .n { margin-left: auto; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+  .menu .all { border-bottom: 1px solid var(--border-light); margin-bottom: 2px; }
+  .menu .foot { display: flex; justify-content: flex-end; gap: var(--space-4); margin-top: var(--space-4); padding-top: var(--space-4); border-top: 1px solid var(--border-light); }
+  .menu .btn { min-height: 32px; padding: 4px 12px; font-size: var(--text-base); }
+
+  .tfoot { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: var(--text-sm); }
+
+  /* Phone: one card per job, not a squeezed table */
+  @media (max-width: 768px) {
+    .views { width: 100%; overflow-x: auto; }
+    .view { min-height: 40px; font-size: var(--text-md); }
+    .toolbar .spacer { display: none; }
+    .toolbar > .btn { flex: 1; }
+    .filter-btn { display: inline-flex; }
+    .menu { display: none; }
+    .titlebar .sub { display: none; }
+    .page { gap: var(--space-4); }
+    .fchip { padding: 2px 2px 2px 12px; font-size: var(--text-base); }
+    .fchip button { width: 36px; height: 36px; }
+    .tablecard { background: transparent; }
+    .jobs thead { display: none; }
+    .jobs, .jobs tbody { display: block; }
+    .jobs tr { display: grid; grid-template-columns: 1fr auto; grid-template-areas: "status risk" "name name" "tgt tgt" "meta meta";
+      background: var(--bg-card); border-radius: var(--radius-lg); margin-bottom: var(--space-4); padding: var(--space-5) var(--space-6); gap: 4px var(--space-4); position: relative; overflow: hidden; }
+    .jobs tr.group { display: block; background: transparent; padding: var(--space-4) 0 var(--space-2); margin: 0; }
+    .group td { background: transparent !important; padding: 0; font-size: var(--text-md); }
+    .jobs td { display: block; padding: 0; border: 0; white-space: normal; background: transparent !important; box-shadow: none !important; }
+    .jobs tr.held { background: #fef2f2; box-shadow: inset 5px 0 0 var(--danger-fill); }
+    .jobs tr.running { background: var(--info-bg-subtle); box-shadow: inset 5px 0 0 var(--info); }
+    .jobs tr.sched { box-shadow: inset 5px 0 0 var(--info-border); }
+    .c-status { grid-area: status; }
+    .c-risk { grid-area: risk; justify-self: end; }
+    .c-name { grid-area: name; font-size: 1rem; margin-top: 4px; }
+    .c-tgt { grid-area: tgt; }
+    .c-type { display: none !important; }
+    .c-by { display: none !important; }
+    .c-created { grid-area: meta; font-size: var(--text-sm); }
+    .c-created small { display: inline !important; }
+    .c-done { display: none !important; }
+    .c-name .type { display: inline-block !important; margin-right: 6px; font-weight: 400; }
+    .jobs .tgt small { display: inline; }
+    .jobs .tgt small::before { content: " · "; }
+    .tfoot { border: 0; padding: var(--space-3) 0; }
+  }
+  @media (min-width: 769px) { .c-name .type, .jobs .when .ph { display: none; } }
+</style>
+</head>
+<body>
+<header class="header">
+  <h1><span class="logo"><svg width="14" height="14" viewBox="0 0 28 28" fill="none" aria-hidden="true"><rect x="3" y="8" width="2.5" height="12" rx="1" fill="white" opacity="0.9"/><rect x="7.5" y="6" width="2.5" height="16" rx="1" fill="white"/><rect x="12" y="4" width="2.5" height="20" rx="1" fill="white"/><path d="M17 10 L25 6" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/><path d="M17 14 L26 14" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.8"/><path d="M17 18 L25 22" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/></svg></span>Sixty<span class="ops">Ops</span></h1>
+  <span class="header-right num">Mon 8 Dec · 14:20</span>
+</header>
+<nav class="tabs" aria-label="Main">
+  <a class="tab" href="#">Updates</a>
+  <a class="tab" href="#">Configuration</a>
+  <a class="tab active" href="#" aria-current="page">Jobs</a>
+  <a class="tab" href="#">Devices</a>
+</nav>
+
+<main class="page">
+  <div class="titlebar">
+    <h2 class="page-title">Jobs</h2>
+    <span class="sub">Config, firmware, report and action jobs in one list. Held and running jobs stay at the top.</span>
+  </div>
+
+  <div class="toolbar">
+    <div class="views" role="group" aria-label="Saved views">
+      <button class="view" type="button" aria-pressed="false">Open jobs</button>
+      <button class="view" type="button" aria-pressed="true">Last 30 days</button>
+      <button class="view" type="button" aria-pressed="false">North Hill firmware</button>
+    </div>
+    <span class="spacer"></span>
+    <button class="btn filter-btn" type="button">Filter (1)</button>
+    <button class="btn" type="button">Save view</button>
+  </div>
+
+  <div class="filters" aria-label="Active filters">
+    <span class="fchip">Created: last 30 days <button type="button" aria-label="Remove filter Created">×</button></span>
+    <a class="btn-link" href="#">Clear filters</a>
+  </div>
+
+  <section class="tablecard" aria-label="Jobs">
+    <table class="jobs">
+      <thead>
+        <tr>
+          <th><span class="th"><span class="label">Status</span><button class="fbtn" type="button" aria-label="Filter Status"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18l-7 8v6l-4-2v-4z"/></svg></button></span></th>
+          <th><span class="th"><span class="label">Type</span><button class="fbtn" type="button" aria-label="Filter Type"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18l-7 8v6l-4-2v-4z"/></svg></button></span></th>
+          <th>Job</th>
+          <th><span class="th"><span class="label">Target</span><button class="fbtn" type="button" aria-label="Filter Target"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18l-7 8v6l-4-2v-4z"/></svg></button></span></th>
+          <th style="position:relative"><span class="th"><span class="label">Risk class</span><button class="fbtn open" type="button" aria-label="Filter Risk class, open" aria-expanded="true" aria-controls="risk-menu"><svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18l-7 8v6l-4-2v-4z"/></svg></button></span>
+            <div class="menu" id="risk-menu" role="dialog" aria-label="Filter Risk class" style="left:0">
+              <div class="sort">
+                <button type="button">Sort by risk, highest first</button>
+                <button type="button">Sort by risk, lowest first</button>
+              </div>
+              <input type="search" placeholder="Search values" aria-label="Search risk class values">
+              <ul>
+                <li class="all"><label><input type="checkbox" aria-checked="mixed">Select all<span class="n">13</span></label></li>
+                <li><label><input type="checkbox" checked><span class="risk break"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>Can break CPE link</span><span class="n">1</span></label></li>
+                <li><label><input type="checkbox" checked><span class="risk brief"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>Brief CPE drop</span><span class="n">5</span></label></li>
+                <li><label><input type="checkbox" checked><span class="risk unknown"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="3.2 2.4"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.8-.9 1.4v.5"/><path d="M12 17h.01"/></svg>Unknown</span><span class="n">1</span></label></li>
+                <li><label><input type="checkbox"><span class="risk safe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>Safe</span><span class="n">6</span></label></li>
+              </ul>
+              <div class="foot">
+                <button class="btn btn-ghost" type="button">Clear</button>
+                <button class="btn btn-primary" type="button">Apply</button>
+              </div>
+            </div>
+          </th>
+          <th><span class="th"><span class="label">Created by</span><button class="fbtn" type="button" aria-label="Filter Created by"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18l-7 8v6l-4-2v-4z"/></svg></button></span></th>
+          <th class="filtered"><span class="th"><span class="label">Created</span><button class="fbtn on" type="button" aria-label="Filter Created, filter on"><svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18l-7 8v6l-4-2v-4z"/></svg></button></span></th>
+          <th><span class="th"><span class="label">Completed</span><button class="fbtn" type="button" aria-label="Filter Completed"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18l-7 8v6l-4-2v-4z"/></svg></button></span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr class="group"><td colspan="8">Open · 3</td></tr>
+
+        <tr class="held">
+          <td class="c-status"><span class="chip bad"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M10 9v6M14 9v6"/></svg>Held</span></td>
+          <td class="c-type"><span class="type">Config</span></td>
+          <td class="c-name name"><span class="type">Config</span><a href="held-job.html">SNMP standard</a><span class="why">CF-CPE-4410 not back. Resume or cancel.</span></td>
+          <td class="c-tgt tgt">Cedar Flats · CF-AP1<small>1 AP, 18 CPEs</small></td>
+          <td class="c-risk"><span class="risk brief"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>Brief CPE drop</span></td>
+          <td class="c-by">Dana K.</td>
+          <td class="c-created when">Mon 8 Dec 02:41<small class="ph"> · Dana K.</small></td>
+          <td class="c-done when">Held 03:09</td>
+        </tr>
+
+        <tr class="running">
+          <td class="c-status"><span class="chip runfill"><span class="spin" aria-hidden="true"></span>Running</span></td>
+          <td class="c-type"><span class="type">Firmware</span></td>
+          <td class="c-name name"><span class="type">Firmware</span><a href="#">Tachyon 1.14.2</a><span class="why"><span class="mini-bar"><span style="width:30%"></span></span>12 of 40 CPEs · NH-CPE-2218 now</span></td>
+          <td class="c-tgt tgt">North Hill · all CPEs<small>40 CPEs, then 3 APs</small></td>
+          <td class="c-risk"><span class="risk brief"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>Brief CPE drop</span></td>
+          <td class="c-by">Scheduled policy</td>
+          <td class="c-created when">Mon 8 Dec 13:00<small class="ph"> · Scheduled policy</small></td>
+          <td class="c-done when">Ends by 15:00</td>
+        </tr>
+
+        <tr class="sched">
+          <td class="c-status"><span class="chip run"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2"/></svg>Scheduled</span></td>
+          <td class="c-type"><span class="type">Config</span></td>
+          <td class="c-name name"><span class="type">Config</span><a href="job-preview.html">SSID change</a><span class="why">Next window Tue 03:00-04:00</span></td>
+          <td class="c-tgt tgt">North Hill · AP group East<small>2 APs, 31 CPEs</small></td>
+          <td class="c-risk"><span class="risk break"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>Can break CPE link</span></td>
+          <td class="c-by">Sam P.</td>
+          <td class="c-created when">Mon 8 Dec 11:52<small class="ph"> · Sam P.</small></td>
+          <td class="c-done when"></td>
+        </tr>
+
+        <tr class="group"><td colspan="8">Finished · 10</td></tr>
+
+        <tr class="done">
+          <td class="c-status"><span class="chip plain ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Completed</span></td>
+          <td class="c-type"><span class="type">Report</span></td>
+          <td class="c-name name"><span class="type">Report</span><a href="#">Config drift</a></td>
+          <td class="c-tgt tgt">All sites<small>412 devices</small></td>
+          <td class="c-risk"><span class="risk safe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>Safe</span></td>
+          <td class="c-by">Scheduled report</td>
+          <td class="c-created when">Mon 8 Dec 06:00<small class="ph"> · Scheduled report</small></td>
+          <td class="c-done when">Mon 8 Dec 06:04</td>
+        </tr>
+
+        <tr class="done">
+          <td class="c-status"><span class="chip plain ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Completed</span></td>
+          <td class="c-type"><span class="type">Action</span></td>
+          <td class="c-name name"><span class="type">Action</span><a href="#">Reboot</a></td>
+          <td class="c-tgt tgt">Cedar Flats · CF-AP2<small>192.0.2.32 · 14 CPEs</small></td>
+          <td class="c-risk"><span class="risk brief"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>Brief CPE drop</span></td>
+          <td class="c-by">Dana K.</td>
+          <td class="c-created when">Sun 7 Dec 16:30<small class="ph"> · Dana K.</small></td>
+          <td class="c-done when">Sun 7 Dec 16:34</td>
+        </tr>
+
+        <tr class="done">
+          <td class="c-status"><span class="chip plain ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Completed</span></td>
+          <td class="c-type"><span class="type">Config</span></td>
+          <td class="c-name name"><span class="type">Config</span><a href="#">NTP servers</a></td>
+          <td class="c-tgt tgt">Global<small>412 devices</small></td>
+          <td class="c-risk"><span class="risk safe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>Safe</span></td>
+          <td class="c-by">Sam P.</td>
+          <td class="c-created when">Sat 6 Dec 09:15<small class="ph"> · Sam P.</small></td>
+          <td class="c-done when">Sat 6 Dec 09:48</td>
+        </tr>
+
+        <tr class="done">
+          <td class="c-status"><span class="chip plain ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Completed</span></td>
+          <td class="c-type"><span class="type">Firmware</span></td>
+          <td class="c-name name"><span class="type">Firmware</span><a href="#">Tachyon 1.14.2</a></td>
+          <td class="c-tgt tgt">Cedar Flats · all devices<small>58 CPEs, 4 APs</small></td>
+          <td class="c-risk"><span class="risk brief"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>Brief CPE drop</span></td>
+          <td class="c-by">Scheduled policy</td>
+          <td class="c-created when">Fri 5 Dec 03:00<small class="ph"> · Scheduled policy</small></td>
+          <td class="c-done when">Fri 5 Dec 03:57</td>
+        </tr>
+
+        <tr class="done">
+          <td class="c-status"><span class="chip plain neutral"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg>Cancelled</span></td>
+          <td class="c-type"><span class="type">Config</span></td>
+          <td class="c-name name"><span class="type">Config</span><a href="#">CPE association policy</a></td>
+          <td class="c-tgt tgt">Pine Ridge · PR-AP3<small>192.0.2.53 · 9 CPEs</small></td>
+          <td class="c-risk"><span class="risk unknown"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="3.2 2.4"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.8-.9 1.4v.5"/><path d="M12 17h.01"/></svg>Unknown</span></td>
+          <td class="c-by">Sam P.</td>
+          <td class="c-created when">Thu 4 Dec 15:10<small class="ph"> · Sam P.</small></td>
+          <td class="c-done when">Thu 4 Dec 15:12</td>
+        </tr>
+
+        <tr class="done">
+          <td class="c-status"><span class="chip plain ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Completed</span></td>
+          <td class="c-type"><span class="type">Config</span></td>
+          <td class="c-name name"><span class="type">Config</span><a href="#">AP names by direction</a></td>
+          <td class="c-tgt tgt">Cedar Flats<small>4 APs</small></td>
+          <td class="c-risk"><span class="risk safe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>Safe</span></td>
+          <td class="c-by">Dana K.</td>
+          <td class="c-created when">Wed 3 Dec 10:22<small class="ph"> · Dana K.</small></td>
+          <td class="c-done when">Wed 3 Dec 10:23</td>
+        </tr>
+
+        <tr class="done">
+          <td class="c-status"><span class="chip plain neutral"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg>Cancelled</span></td>
+          <td class="c-type"><span class="type">Firmware</span></td>
+          <td class="c-name name"><span class="type">Firmware</span><a href="#">Tachyon 1.14.1</a></td>
+          <td class="c-tgt tgt">North Hill · NH-AP1<small>192.0.2.11 · 22 CPEs</small></td>
+          <td class="c-risk"><span class="risk brief"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>Brief CPE drop</span></td>
+          <td class="c-by">Sam P.</td>
+          <td class="c-created when">Tue 2 Dec 17:05<small class="ph"> · Sam P.</small></td>
+          <td class="c-done when">Tue 2 Dec 17:40</td>
+        </tr>
+
+        <tr class="done">
+          <td class="c-status"><span class="chip plain ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Completed</span></td>
+          <td class="c-type"><span class="type">Report</span></td>
+          <td class="c-name name"><span class="type">Report</span><a href="#">Firmware inventory</a></td>
+          <td class="c-tgt tgt">All sites<small>412 devices</small></td>
+          <td class="c-risk"><span class="risk safe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>Safe</span></td>
+          <td class="c-by">Dana K.</td>
+          <td class="c-created when">Mon 1 Dec 08:30<small class="ph"> · Dana K.</small></td>
+          <td class="c-done when">Mon 1 Dec 08:31</td>
+        </tr>
+
+        <tr class="done">
+          <td class="c-status"><span class="chip plain ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Completed</span></td>
+          <td class="c-type"><span class="type">Action</span></td>
+          <td class="c-name name"><span class="type">Action</span><a href="#">Back up configs</a></td>
+          <td class="c-tgt tgt">All sites<small>412 devices</small></td>
+          <td class="c-risk"><span class="risk safe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>Safe</span></td>
+          <td class="c-by">Scheduled policy</td>
+          <td class="c-created when">Sun 30 Nov 02:00<small class="ph"> · Scheduled policy</small></td>
+          <td class="c-done when">Sun 30 Nov 02:11</td>
+        </tr>
+
+        <tr class="done">
+          <td class="c-status"><span class="chip plain ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Completed</span></td>
+          <td class="c-type"><span class="type">Config</span></td>
+          <td class="c-name name"><span class="type">Config</span><a href="#">Syslog target</a></td>
+          <td class="c-tgt tgt">Pine Ridge<small>3 APs, 27 CPEs</small></td>
+          <td class="c-risk"><span class="risk safe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>Safe</span></td>
+          <td class="c-by">Sam P.</td>
+          <td class="c-created when">Fri 28 Nov 13:40<small class="ph"> · Sam P.</small></td>
+          <td class="c-done when">Fri 28 Nov 14:02</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="tfoot"><span>13 jobs match. Sorted by status, then newest first.</span><span class="num">Page 1 of 1</span></div>
+  </section>
+</main>
+</body>
+</html>
