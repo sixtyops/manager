@@ -7,6 +7,8 @@ over the general advice in the [vendored skill](../.claude/skills/rust-best-prac
 
 ## Crates and modules
 
+- Keep the Cargo workspace and all first-party Rust code in `rust/`.
+  Python remains the default service until the 2.0.0 cutover.
 - Start with one application package, a thin `main.rs`, and application modules in `lib.rs`.
   This keeps startup separate from code that tests need to call.
 - Group code by responsibility. Put HTTP and templates, job execution, storage, and vendor I/O in separate modules.
@@ -102,18 +104,22 @@ over the general advice in the [vendored skill](../.claude/skills/rust-best-prac
   The [root license](../LICENSE) applies to Manager. Cargo Deny checks third-party licenses against the allowlist.
 - Run a pinned Cargo Deny version to check advisories, licenses, bans, and sources.
   Review duplicate versions and record the owner, reason, and expiry of any advisory exception.
-  The dependency graph must meet the policy in [deny.toml](../deny.toml).
-- Run these gates when the workspace exists. If features conflict, check each supported feature set separately.
+  The dependency graph must meet the policy in [rust/deny.toml](../rust/deny.toml).
+- Run the Cargo gates from `rust/` once the workspace exists. If features conflict, check each supported feature set separately.
   Every shipped feature set must pass the checks.
 
   ```sh
+  cd rust
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -D clippy::pedantic
   cargo deny --all-features --locked check
   cargo test --workspace --all-features --locked
   ```
 
-- Run the suite in `acceptance/` as a separate CI gate.
+  Use the templates in [rust/rustfmt.toml](../rust/rustfmt.toml) and
+  [rust/clippy.toml](../rust/clippy.toml) for the workspace.
+
+- Run the repository's `acceptance/` suite as a separate CI gate.
   A passing unit test can miss a regression at a public interface.
 - Use `#[expect]` with a reason for a narrow Clippy exception.
   A narrow exception keeps the lint active elsewhere and flags stale exceptions.
