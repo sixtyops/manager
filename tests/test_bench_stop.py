@@ -380,6 +380,11 @@ def test_wrapper_reads_private_access_file_and_dispatches_stop_id(bench_stop, tm
     date = bin_dir / "date"
     date.write_text("#!/bin/sh\nprintf '20261113T000000Z\\n'\n")
     date.chmod(0o700)
+    python_stub = bin_dir / "python-with-login-stub"
+    python_stub.write_text(
+        f"#!/bin/sh\ncase \"$1\" in */manager_login.py) exit 0 ;; esac\nexec {sys.executable} \"$@\"\n"
+    )
+    python_stub.chmod(0o700)
     result = subprocess.run(
         [str(REPO / "scripts/bench/run-readonly-bench.sh"), head,
          "--mode", "firmware-stop", "--stop-id", "77"],
@@ -389,7 +394,7 @@ def test_wrapper_reads_private_access_file_and_dispatches_stop_id(bench_stop, tm
             "HOME": str(tmp_path),
             "SIXTYOPS_BENCH_ACCESS_FILE": str(access),
             "SIXTYOPS_BENCH_SUMMARY_DIR": str(summary),
-            "SIXTYOPS_BENCH_PYTHON": sys.executable,
+            "SIXTYOPS_BENCH_PYTHON": str(python_stub),
             "SIXTYOPS_TEST_URL": "https://wrong.example",
             "SIXTYOPS_TEST_CA_FILE": "/wrong/inherited-ca.pem",
             "SIXTYOPS_BENCH_AP_IP": "192.0.2.99",

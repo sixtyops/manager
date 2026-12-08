@@ -39,6 +39,8 @@ Operational how-to documents do not grant approval to exceed these limits.
   Production installs stay with the operator.
 - Secrets or credentials. Never print them, put them on a command line,
   store them in memory, or commit them.
+- Any agent that changes a lab or dev credential writes the new value to the
+  lab access file in the same step, never only in its own context.
 - The live loop clone under `~/repos/`. Do branch work in a git worktree
   off fetched `origin/main`. Do not switch branches or move the live clone.
 
