@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Job preview · SixtyOps Manager mockup (#1068)</title>
+<link rel="stylesheet" href="mockup.css">
+<style>
+  .preview-top { display: grid; grid-template-columns: 1fr; gap: var(--space-5); }
+  .scope { display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-6); color: var(--text-subtle); font-size: var(--text-md); }
+  .scope b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .offline-list { list-style: none; display: flex; flex-direction: column; gap: var(--space-4); margin-top: var(--space-4); }
+  .offline-list li { background: var(--warning-bg); color: var(--text); border-radius: var(--radius-md); padding: var(--space-4) var(--space-5); }
+  .offline-list .dev { font-weight: 600; }
+  .offline-list .why { color: var(--text-subtle); }
+  .notice .head { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: var(--text-md); }
+  .notice .head svg { width: 18px; height: 18px; flex-shrink: 0; }
+  .stages { list-style: none; display: flex; flex-direction: column; gap: var(--space-5); }
+  .stages li { display: grid; grid-template-columns: 28px 1fr; gap: var(--space-5); }
+  .stages .n { width: 28px; height: 28px; border-radius: 50%; border: 2px solid var(--border); display: flex; align-items: center; justify-content: center; font-weight: 600; color: var(--text-subtle); }
+  .stages .t { font-weight: 600; }
+  .variant { border-top: 2px dashed var(--border); padding-top: var(--space-6); margin-top: var(--space-4); }
+  .variant-label { font-size: var(--text-sm); color: var(--text-muted); font-weight: 600; margin-bottom: var(--space-4); }
+  .blocked-reason { display: grid; gap: var(--space-4); }
+  .nw { white-space: nowrap; }
+  .notice.warn.risk-card { background: var(--bg-card); }
+  .td-num { text-align: right; }
+  @media (max-width: 768px) {
+    .targets th:nth-child(2), .targets td:nth-child(2) { display: none; }
+  }
+</style>
+</head>
+<body>
+<header class="header">
+  <h1><span class="logo"><svg width="14" height="14" viewBox="0 0 28 28" fill="none" aria-hidden="true"><rect x="3" y="8" width="2.5" height="12" rx="1" fill="white" opacity="0.9"/><rect x="7.5" y="6" width="2.5" height="16" rx="1" fill="white"/><rect x="12" y="4" width="2.5" height="20" rx="1" fill="white"/><path d="M17 10 L25 6" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/><path d="M17 14 L26 14" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.8"/><path d="M17 18 L25 22" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/></svg></span>Sixty<span class="ops">Ops</span></h1>
+  <span class="header-right num">Mon 8 Dec · 14:20</span>
+</header>
+<nav class="tabs" aria-label="Main">
+  <a class="tab" href="#">Updates</a>
+  <a class="tab active" href="#" aria-current="page">Configuration</a>
+  <a class="tab" href="#">Devices</a>
+</nav>
+
+<main class="page">
+  <div class="preview-top">
+    <p class="crumb"><a href="fleet-standards.html">Standards</a> › SSID › New job</p>
+    <h2 class="page-title">SSID standard on North Hill</h2>
+
+    <section class="risk-hero brief" aria-label="Risk class">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>
+      <div>
+        <div class="cls">Brief CPE drop</div>
+        <div class="why">CPEs on each AP lose their link for about 30 s while the AP changes SSID. Each online CPE gets the new SSID first, so it rejoins by itself.</div>
+      </div>
+    </section>
+
+    <div class="scope" aria-label="Job scope">
+      <span><b>3</b> APs</span>
+      <span><b>41</b> CPEs</span>
+      <span>Next window <b>Tue 9 Dec, 03:00-04:00</b></span>
+    </div>
+  </div>
+
+  <section class="notice warn risk-card" aria-labelledby="risk-offline">
+    <div class="head" id="risk-offline">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg>
+      Risk: 2 CPEs are offline and cannot get the new SSID first
+    </div>
+    <p style="margin-top:4px;color:var(--text)">If a CPE comes back before its AP step, Manager gives it the new SSID. If it is still offline, it cannot rejoin after the change and needs a site visit.</p>
+    <ul class="offline-list">
+      <li><span class="dev">NH-CPE-2207</span> <span class="ip">198.51.100.47</span> · on NH-AP2<br><span class="why">No reply since Sun 18:42. The last poll saw the power drop.</span></li>
+      <li><span class="dev">NH-CPE-3114</span> <span class="ip">198.51.100.83</span> · on NH-AP3<br><span class="why">No reply since Fri 09:15. Signal fell for 2 days before.</span></li>
+    </ul>
+  </section>
+
+  <div class="grid-2">
+    <section class="card" aria-labelledby="h-change">
+      <h2 id="h-change">What changes</h2>
+      <dl class="kv">
+        <dt>Setting</dt><dd>SSID <span class="nw">"NorthHill"</span> to <span class="nw">"NH-Wireless"</span></dd>
+        <dt>Vendor</dt><dd>Tachyon, firmware 1.12.3</dd>
+        <dt>Method</dt><dd>Add the new SSID to each CPE. Then change the AP.</dd>
+        <dt>Link drop</dt><dd>About 30 s per AP</dd>
+      </dl>
+      <h3 style="margin-top:var(--space-6)">APs and CPEs</h3>
+      <table class="targets">
+        <thead><tr><th>AP</th><th>IP</th><th class="td-num">CPEs</th><th>Stage</th></tr></thead>
+        <tbody>
+          <tr><td>NH-AP1</td><td class="ip">192.0.2.11</td><td class="td-num">14</td><td>1</td></tr>
+          <tr><td>NH-AP2</td><td class="ip">192.0.2.12</td><td class="td-num">15 <span class="chip warn">1 offline</span></td><td>2</td></tr>
+          <tr><td>NH-AP3</td><td class="ip">192.0.2.13</td><td class="td-num">12 <span class="chip warn">1 offline</span></td><td>2</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card" aria-labelledby="h-plan">
+      <h2 id="h-plan">Stages and recovery</h2>
+      <ol class="stages">
+        <li><span class="n">1</span><div><div class="t">One AP</div><div class="sub">NH-AP1 and its 14 CPEs. Manager checks that all CPEs are back.</div></div></li>
+        <li><span class="n">2</span><div><div class="t">Rest of the site</div><div class="sub">NH-AP2, then NH-AP3. 27 CPEs. One AP at a time.</div></div></li>
+      </ol>
+      <h3 style="margin-top:var(--space-6)">Recovery</h3>
+      <p>If a CPE is not back in 3 min, Manager restores the AP from the copy taken just before the change. Then it holds the job.</p>
+    </section>
+  </div>
+
+  <section class="card action-card" aria-label="Approve">
+    <div class="actions">
+      <span class="note">You approve once. You can stop the job at any time.</span>
+      <a class="btn btn-ghost" href="#">Cancel</a>
+      <button class="btn btn-primary" type="button">Approve job for 41 CPEs</button>
+    </div>
+  </section>
+
+  <!-- Variant: the same screen when the class is Unknown -->
+  <div class="variant">
+    <p class="variant-label">Same screen when the class is Unknown</p>
+    <div class="preview-top">
+      <h2 class="page-title">SSID standard on Ridgeview</h2>
+      <section class="risk-hero unknown" aria-label="Risk class">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="3.2 2.4"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.8-.9 1.4v.5"/><path d="M12 17h.01"/></svg>
+        <div>
+          <div class="cls">Unknown: Manager will not apply this</div>
+          <div class="why">Manager writes only changes it has tested on this model and firmware.</div>
+        </div>
+      </section>
+      <div class="scope"><span><b>2</b> APs</span><span><b>23</b> CPEs</span><span>Cambium Wave, firmware 2.4</span></div>
+    </div>
+    <section class="card blocked-reason" aria-labelledby="h-why" style="margin-top:var(--space-5)">
+      <h2 id="h-why" style="margin-bottom:0">Why</h2>
+      <p>Wave CPEs cannot hold a second SSID. When the AP changes SSID, every CPE loses its link and nothing can bring it back remotely.</p>
+      <p>No bench test covers this change on Wave firmware 2.4.</p>
+      <h2 style="margin:var(--space-3) 0 0">What happens next</h2>
+      <p>Manager checks this job again after each new bench result. North Hill and other Tachyon sites are not affected.</p>
+    </section>
+  </div>
+</main>
+</body>
+</html>

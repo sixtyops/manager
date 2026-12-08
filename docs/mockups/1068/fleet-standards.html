@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fleet standards · SixtyOps Manager mockup (#1068)</title>
+<link rel="stylesheet" href="mockup.css">
+<style>
+  .held { display: grid; grid-template-columns: auto 1fr auto; gap: var(--space-4) var(--space-6); align-items: center; }
+  .held > svg { width: 28px; height: 28px; }
+  .held .t { font-weight: 600; font-size: var(--text-lg); }
+  .held p { color: var(--text); }
+  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--space-5); }
+  .tile { background: var(--bg-card); border-radius: var(--radius-xl); padding: var(--space-5) var(--space-6); display: grid; grid-template-columns: auto 1fr; gap: 2px var(--space-4); align-items: center; }
+  .tile svg { width: 22px; height: 22px; grid-row: span 2; }
+  .tile .v { font-size: 1.5rem; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; }
+  .tile .l { color: var(--text-subtle); }
+  .tile.ok svg { color: var(--success); }
+  .tile.warn svg { color: var(--warning-border); }
+  .tile.unk svg { color: var(--state-neutral-text); }
+  .matrix th, .matrix td { padding: 10px 8px; }
+  .matrix td.site { font-weight: 600; white-space: nowrap; }
+  .matrix td.site .muted { font-weight: 400; display: block; font-size: var(--text-sm); }
+  .ok-q { display: inline-flex; align-items: center; gap: 5px; color: var(--success-text); font-weight: 500; }
+  .ok-q svg, .cell-note svg { width: 14px; height: 14px; }
+  .cell-note { display: block; font-size: var(--text-sm); color: var(--text-subtle); margin-top: 3px; white-space: nowrap; }
+  .cell-note.run { color: var(--info-text); }
+  .cell-note.bad { color: var(--danger-text); font-weight: 600; }
+  .okline { display: none; }
+  .cell-link { color: var(--primary-text); font-weight: 500; text-decoration: none; }
+  .tile .v { white-space: nowrap; }
+  .legend { display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-6); color: var(--text-subtle); font-size: var(--text-sm); margin-top: var(--space-5); padding-top: var(--space-5); border-top: 1px solid var(--border); }
+  @media (max-width: 768px) {
+    .held { grid-template-columns: auto 1fr; }
+    .held .btn { grid-column: 1 / -1; width: 100%; }
+    .tiles { grid-template-columns: 1fr 1fr; gap: var(--space-4); }
+    .tile { grid-template-columns: 1fr; padding: var(--space-4) var(--space-5); }
+    .tile svg { grid-row: auto; }
+    .tile .v { font-size: 1.25rem; }
+    .matrix td.c-ok { display: none; }
+    .matrix td.okline { display: block; grid-column: 1 / -1; order: 99; padding-top: var(--space-3); }
+    .matrix td.okline .ok-q { font-weight: 400; font-size: var(--text-sm); }
+    .matrix thead { display: none; }
+    .matrix, .matrix tbody, .matrix tr { display: block; }
+    .matrix tr { border: 1px solid var(--border); border-radius: var(--radius-lg); padding: var(--space-4) var(--space-5); margin-bottom: var(--space-4); display: grid; grid-template-columns: 1fr 1fr; gap: 0 var(--space-5); }
+    .matrix td { border: 0; padding: 6px 0; }
+    .matrix td.site { grid-column: 1 / -1; font-size: var(--text-lg); padding-bottom: var(--space-3); border-bottom: 1px solid var(--border-light); margin-bottom: 4px; }
+    .matrix td.site .muted { display: inline; margin-left: 6px; }
+    .matrix td:not(.site)::before { content: attr(data-label); display: block; font-size: var(--text-sm); color: var(--text-muted); }
+  }
+</style>
+</head>
+<body>
+<header class="header">
+  <h1><span class="logo"><svg width="14" height="14" viewBox="0 0 28 28" fill="none" aria-hidden="true"><rect x="3" y="8" width="2.5" height="12" rx="1" fill="white" opacity="0.9"/><rect x="7.5" y="6" width="2.5" height="16" rx="1" fill="white"/><rect x="12" y="4" width="2.5" height="20" rx="1" fill="white"/><path d="M17 10 L25 6" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/><path d="M17 14 L26 14" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.8"/><path d="M17 18 L25 22" stroke="white" stroke-width="1.5" stroke-linecap="round" opacity="0.5"/></svg></span>Sixty<span class="ops">Ops</span></h1>
+  <span class="header-right num">Mon 8 Dec · 14:20</span>
+</header>
+<nav class="tabs" aria-label="Main">
+  <a class="tab" href="#">Updates</a>
+  <a class="tab active" href="#" aria-current="page">Configuration</a>
+  <a class="tab" href="#">Devices</a>
+</nav>
+
+<main class="page">
+  <h2 class="page-title">Standards</h2>
+
+  <section class="notice held" role="alert" aria-labelledby="h-held">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M10 9v6M14 9v6"/></svg>
+    <div>
+      <div class="t" id="h-held">Job held: SNMP on Cedar Flats</div>
+      <p>CF-CPE-4410 was not back after 3:00. Manager rolled back CF-AP1. 17 of 18 CPEs are back. Resume checks CF-CPE-4410 first.</p>
+    </div>
+    <a class="btn btn-primary" href="#">Review held job</a>
+  </section>
+
+  <div class="tiles" aria-label="Fleet summary, 187 devices">
+    <div class="tile ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg><span class="v">92</span><span class="l">Devices compliant</span></div>
+    <div class="tile warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg><span class="v">70</span><span class="l">Devices with drift</span></div>
+    <div class="tile unk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="3.2 2.4"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.8-.9 1.4v.5"/><path d="M12 17h.01"/></svg><span class="v">25</span><span class="l">Devices unknown</span></div>
+    <div class="tile warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/><path d="M12 17h.01"/></svg><span class="v">184 of 187</span><span class="l">Backups under 24 h</span></div>
+  </div>
+
+  <section class="card" aria-labelledby="h-sites">
+    <h2 id="h-sites">By site</h2>
+    <table class="matrix">
+      <thead><tr><th>Site</th><th>NTP</th><th>Syslog</th><th>SNMP</th><th>SSID</th><th>Credentials</th><th>Backups</th></tr></thead>
+      <tbody>
+        <tr>
+          <td class="site">Cedar Flats <span class="muted">56 devices</span></td>
+          <td class="okline"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant: NTP, Syslog, SSID, Credentials, Backups</span></td>
+          <td class="c-ok" data-label="NTP"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td class="c-ok" data-label="Syslog"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td data-label="SNMP"><span class="chip warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/></svg>19 drift</span><span class="cell-note bad">Job held</span></td>
+          <td class="c-ok" data-label="SSID"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td class="c-ok" data-label="Credentials"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td class="c-ok num" data-label="Backups">56 of 56</td>
+        </tr>
+        <tr>
+          <td class="site">North Hill <span class="muted">44 devices</span></td>
+          <td class="okline"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant: NTP, Syslog, SNMP, Credentials, Backups</span></td>
+          <td class="c-ok" data-label="NTP"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td class="c-ok" data-label="Syslog"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td class="c-ok" data-label="SNMP"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td data-label="SSID"><span class="chip warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/></svg>44 drift</span><span class="cell-note run">Job Tue 03:00</span></td>
+          <td class="c-ok" data-label="Credentials"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td class="c-ok num" data-label="Backups">44 of 44</td>
+        </tr>
+        <tr>
+          <td class="site">Ridgeview <span class="muted">25 devices</span></td>
+          <td data-label="NTP"><span class="chip neutral"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="3.2 2.4"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.8-.9 1.4v.5"/><path d="M12 17h.01"/></svg>25 unknown</span></td>
+          <td data-label="Syslog"><span class="chip neutral"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="3.2 2.4"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.8-.9 1.4v.5"/><path d="M12 17h.01"/></svg>25 unknown</span></td>
+          <td data-label="SNMP"><span class="chip neutral"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="3.2 2.4"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.8-.9 1.4v.5"/><path d="M12 17h.01"/></svg>25 unknown</span></td>
+          <td data-label="SSID"><span class="chip neutral"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="3.2 2.4"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.8-.9 1.4v.5"/><path d="M12 17h.01"/></svg>25 unknown</span></td>
+          <td data-label="Credentials"><span class="chip neutral"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="3.2 2.4"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6.3-.9.8-.9 1.4v.5"/><path d="M12 17h.01"/></svg>25 unknown</span></td>
+          <td data-label="Backups"><span class="chip warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/></svg>2 stale</span><span class="cell-note">Last 3 days ago</span></td>
+        </tr>
+        <tr>
+          <td class="site">Mill Pond <span class="muted">21 devices</span></td>
+          <td class="okline"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant: NTP, Syslog, SNMP, SSID</span></td>
+          <td class="c-ok" data-label="NTP"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td class="c-ok" data-label="Syslog"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td class="c-ok" data-label="SNMP"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td class="c-ok" data-label="SSID"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td data-label="Credentials"><span class="chip warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/></svg>4 default login</span><a class="cell-note cell-link" href="#">Make a job</a></td>
+          <td data-label="Backups"><span class="chip warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/></svg>1 stale</span><span class="cell-note">Last 2 days ago</span></td>
+        </tr>
+        <tr>
+          <td class="site">Lakeside <span class="muted">41 devices</span></td>
+          <td class="okline"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant: NTP, SNMP, SSID, Credentials, Backups</span></td>
+          <td class="c-ok" data-label="NTP"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td data-label="Syslog"><span class="chip warn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4"/></svg>3 drift</span><span class="cell-note run">Auto fix Tue 03:00</span></td>
+          <td class="c-ok" data-label="SNMP"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td class="c-ok" data-label="SSID"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td class="c-ok" data-label="Credentials"><span class="ok-q"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></svg>Compliant</span></td>
+          <td class="c-ok num" data-label="Backups">41 of 41</td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="legend">Sites with the worst problem come first. Unknown: Manager has no tested read or write for that model and firmware. Backups count as fresh when under 24 h old.</p>
+  </section>
+</main>
+</body>
+</html>
