@@ -510,14 +510,14 @@ def test_lab_update_refuses_non_dev_url_and_missing_firmware_file(tmp_path):
     assert "--bank-mode must be one" in both_banks.stderr
 
 
-@pytest.mark.parametrize("lock_busy,host_matches,helper_fails,job_running", [
-    (False, True, False, False), (True, True, False, False),
-    (False, False, False, False), (False, True, True, False),
-    (False, True, False, True),
+@pytest.mark.parametrize("host_matches,helper_fails,job_running,holder_confirms", [
+    (True, False, False, True), (False, False, False, True),
+    (True, True, False, True), (True, False, True, True),
+    (True, False, False, False),
 ])
 @pytest.mark.parametrize("approved_key", ["303L SM IP", "303X SM IP"])
 def test_lab_update_validates_host_holds_and_releases_lock(
-        tmp_path, lock_busy, host_matches, helper_fails, job_running, approved_key):
+        tmp_path, host_matches, helper_fails, job_running, holder_confirms, approved_key):
     base_env, repo, head = _make_bench_repo(tmp_path)
     manager = _access_file(tmp_path / "manager.env",
                             "Manager URL: https://sixtyops-dev.infra.treehouse.mn\n"
@@ -535,16 +535,16 @@ def test_lab_update_validates_host_holds_and_releases_lock(
     ssh_stub = bin_dir / "ssh"
     ssh_stub.write_text("#!/bin/sh\nif [ \"$1\" = -T ] && [ \"$3\" = hostname ]; then echo \"$SSH_HOSTNAME\"; exit 0; fi\nshift 2\ncommand=$1\n"
                         "case \"$command\" in\n"
-                        "  *setsid*) echo 123; echo \"$command\" > \"$LOCK_COMMAND\"; [ \"$LOCK_BUSY\" = 1 ] || touch \"$LOCK_STATE\" ;;\n"
-                        "  *'kill -0 123'*) [ \"$LOCK_BUSY\" = 1 ] && echo DEAD || { [ -e \"$LOCK_STATE\" ] && echo ALIVE || echo DEAD; } ;;\n"
+                        "  *setsid*) echo \"$command\" > \"$LOCK_COMMAND\"; if [ \"$LOCK_BUSY\" = 1 ]; then echo LOCKED; elif [ \"$HOLDER_CONFIRMS\" = 1 ]; then touch \"$LOCK_STATE\"; echo 'ACQUIRED 123'; else echo STARTED; exit 1; fi ;;\n"
                         "  *'pgrep -P 123'*) rm -f \"$LOCK_STATE\" ;;\n"
                         "  *'flock -n '*'-c true'*) [ -e \"$LOCK_STATE\" ] && echo HELD || echo FREE ;;\n"
                         "esac\n")
     ssh_stub.chmod(0o755)
     bench_env = {**base_env, "PATH": f"{bin_dir}:/usr/bin:/bin", "PYTHON_CALLS": str(calls),
-                 "LOCK_STATE": str(state), "LOCK_BUSY": "1" if lock_busy else "0",
+                 "LOCK_STATE": str(state), "LOCK_BUSY": "0",
                  "LOCK_COMMAND": str(tmp_path / "lock-command"), "HELPER_FAIL": "1" if helper_fails else "0",
                  "JOB_RUNNING": "1" if job_running else "0", "APPROVAL_OUT": str(tmp_path / "approval-out"),
+                 "HOLDER_CONFIRMS": "1" if holder_confirms else "0",
                  "SSH_HOSTNAME": "manager-dev01" if host_matches else "other-host",
                  "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE": str(manager),
                  "SIXTYOPS_BENCH_AP_ACCESS_FILE": str(ap),
@@ -563,10 +563,11 @@ def test_lab_update_validates_host_holds_and_releases_lock(
         assert "SSH alias does not reach" in output
         assert not state.exists()
         assert not calls.exists()
-    elif lock_busy:
+    elif not holder_confirms:
         assert result.returncode == 1
         assert "shared dev hardware lock is held or unavailable" in output
         assert not calls.exists()
+        assert not state.exists()
     elif helper_fails:
         assert result.returncode == 1
         assert not state.exists()
@@ -595,7 +596,7 @@ def test_lab_update_validates_host_holds_and_releases_lock(
         approved_values = [line for line in (tmp_path / "approval-out").read_text().splitlines() if line]
         assert approved_values == ["192.0.2.45"]
         assert "192.0.2.45" not in output
-    if host_matches and not lock_busy and not job_running:
+    if host_matches and holder_confirms and not job_running:
         assert "sleep infinity" in (tmp_path / "lock-command").read_text()
 
 

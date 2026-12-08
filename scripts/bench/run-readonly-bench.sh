@@ -278,22 +278,35 @@ acquire_dev_hardware_lock() {
   local lock_host=$1 lock_result
   [[ $lock_host =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
   dev_lock_host=$lock_host
-  dev_lock_pid=$(ssh -T "$dev_lock_host" \
-    'setsid nohup flock -n /var/lock/sixtyops-dev-hardware.lock sleep infinity >/dev/null 2>&1 </dev/null & echo $!' \
-    2>/dev/null) || return 1
-  [[ $dev_lock_pid =~ ^[1-9][0-9]*$ ]] || { dev_lock_pid=""; return 1; }
-  sleep 1
-  lock_result=$(ssh -T "$dev_lock_host" \
-    "if kill -0 $dev_lock_pid 2>/dev/null; then echo ALIVE; else echo DEAD; fi" 2>/dev/null) || { release_dev_hardware_lock >/dev/null 2>&1 || true; return 1; }
-  if [ "$lock_result" != ALIVE ]; then
-    dev_lock_pid=""
-    return 1
-  fi
-  lock_result=$(ssh -T "$dev_lock_host" \
-    'if flock -n /var/lock/sixtyops-dev-hardware.lock -c true; then echo FREE; else echo HELD; fi' \
-    2>/dev/null) || { release_dev_hardware_lock >/dev/null 2>&1 || true; return 1; }
-  [ "$lock_result" = HELD ] || { release_dev_hardware_lock >/dev/null 2>&1 || true; return 1; }
-  return 0
+  lock_result=$(ssh -T "$dev_lock_host" "
+    capture_dir=\$(mktemp -d) || exit 1
+    capture_file=\$capture_dir/result
+    setsid nohup flock -n /var/lock/sixtyops-dev-hardware.lock sh -c 'echo ACQUIRED \$\$; exec sleep infinity' >\"\$capture_file\" 2>&1 </dev/null &
+    launcher=\$!
+    attempt=0
+    while [ \$attempt -lt 50 ]; do
+      if [ -s \"\$capture_file\" ]; then
+        IFS= read -r result < \"\$capture_file\"
+        case \$result in
+          'ACQUIRED '[1-9]*)
+            pid=\${result#ACQUIRED }
+            case \$pid in *[!0-9]*|'') break ;; esac
+            printf '%s\\n' \"\$result\"
+            rm -rf \"\$capture_dir\"
+            exit 0
+            ;;
+          *) break ;;
+        esac
+      fi
+      sleep 0.1
+      attempt=\$((attempt + 1))
+    done
+    kill -- -\$launcher 2>/dev/null || true
+    rm -rf \"\$capture_dir\"
+    exit 1
+  " 2>/dev/null) || true
+  [[ $lock_result =~ ^ACQUIRED\ ([1-9][0-9]*)$ ]] || return 1
+  dev_lock_pid=${BASH_REMATCH[1]}
 }
 release_dev_hardware_lock() {
   local lock_result
