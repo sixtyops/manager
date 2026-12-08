@@ -2002,17 +2002,30 @@
             background: var(--bg-card);
         }
 
-        /* Row: check | version | flag | status word | 44 px remove column. */
+        /* Row: pin button (check and version) | status word | 44 px remove
+           column. The three are sibling buttons. */
         .drawer-fw-item {
             display: grid;
-            grid-template-columns: 16px minmax(0, 1fr) auto 44px;
+            grid-template-columns: minmax(0, 1fr) auto 44px;
             align-items: center;
             height: 44px;
-            padding-left: 4px;
             border-top: 1px solid var(--border-light);
             color: var(--text-subtle);
             font-family: var(--font-mono);
             font-size: var(--text-base);
+        }
+        .drawer-fw-pick {
+            display: grid;
+            grid-template-columns: 16px minmax(0, 1fr);
+            align-items: center;
+            min-width: 0;
+            height: 44px;
+            padding: 0 0 0 4px;
+            border: 0;
+            background: none;
+            color: inherit;
+            font: inherit;
+            text-align: left;
             cursor: pointer;
         }
         .drawer-fw-items > :first-child { border-top: 0; }
@@ -2021,14 +2034,14 @@
         /* Pinned row: check and light teal fill. Status words keep their colours. */
         .drawer-fw-item.active { background: #E6F4F1; }
         .drawer-fw-item.active:hover { background: var(--primary-bg); }
-        .drawer-fw-item.active::before { content: "✓"; grid-column: 1; color: var(--primary-fill); font-family: var(--font-sans); font-weight: 700; }
+        .drawer-fw-item.active .drawer-fw-pick::before { content: "✓"; grid-column: 1; color: var(--primary-fill); font-family: var(--font-sans); font-weight: 700; }
         .drawer-fw-item.active .drawer-fw-ver { color: var(--primary-text); font-weight: 700; }
 
         .drawer-fw-ver { grid-column: 2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
         /* Status: one word. A tap opens the detail line. */
         .drawer-fw-status {
-            grid-column: 3;
+            grid-column: 2;
             min-width: 44px;
             height: 44px;
             padding: 0 10px;
@@ -2053,7 +2066,7 @@
 
         /* Remove mark: fixed 44 px column on every row, so all marks line up. */
         .drawer-fw-del {
-            grid-column: 4;
+            grid-column: 3;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -2069,7 +2082,7 @@
         .drawer-fw-item.active .drawer-fw-del { color: var(--text-subtle); }
         .drawer-fw-del:hover { color: var(--danger-text); }
 
-        .drawer-fw-item:focus-visible,
+        .drawer-fw-pick:focus-visible,
         .drawer-fw-status:focus-visible,
         .drawer-fw-del:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 
@@ -9554,15 +9567,15 @@
                 // toggle). It's the default; picking a specific version below pins it.
                 if (type !== 'unknown') {
                     const latestActive = !drawerFwSelected[type];
-                    html += `<div class="drawer-fw-item${latestActive ? ' active' : ''}" role="button" tabindex="0" aria-pressed="${latestActive}" onclick="selectDrawerFw('','${type}')" onkeydown="drawerFwRowKey(event)" title="Always use the newest available firmware"><span class="drawer-fw-ver">Latest</span></div>`;
+                    html += `<div class="drawer-fw-item${latestActive ? ' active' : ''}"><button type="button" class="drawer-fw-pick" aria-pressed="${latestActive}" onclick="selectDrawerFw('','${type}')" title="Always use the newest available firmware"><span class="drawer-fw-ver">Latest</span></button></div>`;
                 }
                 for (const f of groups[type]) {
                     const versionLabel = fwVersionLabel(f.name);
                     const isActive = drawerFwSelected[type] === f.name;
                     const escapedName = f.name.replace(/'/g, "\\'");
                     const st = drawerFwStatus(f);
-                    html += `<div class="drawer-fw-item${isActive ? ' active' : ''}" role="button" tabindex="0" aria-pressed="${isActive}" onclick="selectDrawerFw('${escapedName}','${type}')" onkeydown="drawerFwRowKey(event)"${st.word ? '' : ` title="${st.detail}"`}>`;
-                    html += `<span class="drawer-fw-ver">${versionLabel}</span>`;
+                    html += `<div class="drawer-fw-item${isActive ? ' active' : ''}">`;
+                    html += `<button type="button" class="drawer-fw-pick" aria-pressed="${isActive}" onclick="selectDrawerFw('${escapedName}','${type}')"${st.word ? '' : ` title="${st.detail}"`}><span class="drawer-fw-ver">${versionLabel}</span></button>`;
                     if (st.word) {
                         html += `<button type="button" class="drawer-fw-status ${st.word.toLowerCase()}" aria-expanded="false" title="${st.detail}" onclick="toggleDrawerFwDetail(this,event)"><span>${st.word}</span></button>`;
                     }
@@ -9624,14 +9637,6 @@
             const open = btn.getAttribute('aria-expanded') !== 'true';
             btn.setAttribute('aria-expanded', String(open));
             if (detail && detail.classList.contains('drawer-fw-detail')) detail.hidden = !open;
-        }
-
-        function drawerFwRowKey(ev) {
-            if (ev.target !== ev.currentTarget) return;
-            if (ev.key === 'Enter' || ev.key === ' ') {
-                ev.preventDefault();
-                ev.currentTarget.click();
-            }
         }
 
         function selectDrawerFw(filename, type) {
