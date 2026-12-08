@@ -279,7 +279,7 @@ acquire_dev_hardware_lock() {
   [[ $lock_host =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
   dev_lock_host=$lock_host
   dev_lock_pid=$(ssh -T "$dev_lock_host" \
-    'setsid nohup flock -n /var/lock/sixtyops-dev-hardware.lock sleep 14400 >/dev/null 2>&1 </dev/null & echo $!' \
+    'setsid nohup flock -n /var/lock/sixtyops-dev-hardware.lock sleep infinity >/dev/null 2>&1 </dev/null & echo $!' \
     2>/dev/null) || return 1
   [[ $dev_lock_pid =~ ^[1-9][0-9]*$ ]] || { dev_lock_pid=""; return 1; }
   sleep 1
@@ -447,18 +447,23 @@ set +e
       else
         lab_job_unresolved=1
         job_unresolved_reported=0
-        trap 'if [ "$lab_job_unresolved" = 1 ]; then if [ "$job_unresolved_reported" = 0 ]; then echo "lab-update: FAIL: job still running, lock kept"; fi; else release_dev_hardware_lock >/dev/null 2>&1 || true; fi' EXIT
+        lock_holder_reported=0
+        trap 'if [ "$lab_job_unresolved" = 1 ]; then if [ "$job_unresolved_reported" = 0 ]; then echo "lab-update: FAIL: job still running, lock kept"; fi; if [ "$lock_holder_reported" = 0 ]; then echo "lab-update: lock holder pid=$dev_lock_pid"; fi; else release_dev_hardware_lock >/dev/null 2>&1 || true; fi' EXIT
         echo "== lane: lab-update (operator-approved lab AP write)"
         env "${unset_args[@]}" "$python" "$bench_dir/lab_update.py" --repo "$code_dir" --firmware-file "$firmware_file" --bank-mode "$bank_mode" --target "$target" 2>&1 \
           | "$python" "$bench_dir/redact.py"
         status=${PIPESTATUS[0]}
         if [ "$status" = 75 ]; then
           job_unresolved_reported=1
+          echo "lab-update: lock holder pid=$dev_lock_pid"
+          lock_holder_reported=1
         elif [ "$status" = 0 ] || [ "$status" = 1 ]; then
           lab_job_unresolved=0
         else
           echo "lab-update: FAIL: job still running, lock kept"
           job_unresolved_reported=1
+          echo "lab-update: lock holder pid=$dev_lock_pid"
+          lock_holder_reported=1
           status=75
         fi
         if [ "$status" = 0 ]; then
@@ -467,11 +472,12 @@ set +e
           status=${PIPESTATUS[0]}
         fi
         if [ "$lab_job_unresolved" = 0 ]; then
-          if ! release_dev_hardware_lock; then
+          if release_dev_hardware_lock; then
+            trap - EXIT
+          else
             echo "lab-update: FAIL: shared dev hardware lock did not release"
             status=1
           fi
-          trap - EXIT
         fi
       fi
       ;;

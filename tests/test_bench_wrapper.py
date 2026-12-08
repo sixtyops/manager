@@ -536,24 +536,25 @@ def test_lab_update_validates_host_holds_and_releases_lock(
     ssh_stub.write_text("#!/bin/sh\nif [ \"$1\" = -T ] && [ \"$3\" = hostname ]; then echo \"$SSH_HOSTNAME\"; exit 0; fi\nshift 2\ncommand=$1\n"
                         "case \"$command\" in\n"
                         "  *setsid*) echo 123; echo \"$command\" > \"$LOCK_COMMAND\"; [ \"$LOCK_BUSY\" = 1 ] || touch \"$LOCK_STATE\" ;;\n"
-                        "  *'kill -0 123'*) [ -e \"$LOCK_STATE\" ] && echo ALIVE || echo DEAD ;;\n"
+                        "  *'kill -0 123'*) [ \"$LOCK_BUSY\" = 1 ] && echo DEAD || { [ -e \"$LOCK_STATE\" ] && echo ALIVE || echo DEAD; } ;;\n"
                         "  *'pgrep -P 123'*) rm -f \"$LOCK_STATE\" ;;\n"
                         "  *'flock -n '*'-c true'*) [ -e \"$LOCK_STATE\" ] && echo HELD || echo FREE ;;\n"
                         "esac\n")
     ssh_stub.chmod(0o755)
+    bench_env = {**base_env, "PATH": f"{bin_dir}:/usr/bin:/bin", "PYTHON_CALLS": str(calls),
+                 "LOCK_STATE": str(state), "LOCK_BUSY": "1" if lock_busy else "0",
+                 "LOCK_COMMAND": str(tmp_path / "lock-command"), "HELPER_FAIL": "1" if helper_fails else "0",
+                 "JOB_RUNNING": "1" if job_running else "0", "APPROVAL_OUT": str(tmp_path / "approval-out"),
+                 "SSH_HOSTNAME": "manager-dev01" if host_matches else "other-host",
+                 "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE": str(manager),
+                 "SIXTYOPS_BENCH_AP_ACCESS_FILE": str(ap),
+                 "SIXTYOPS_BENCH_DEV_HOST_ALIAS": "synthetic-host",
+                 "SIXTYOPS_BENCH_PYTHON": str(python_stub),
+                 "SIXTYOPS_BENCH_SUMMARY_DIR": str(tmp_path / "out")}
     result = subprocess.run(
         [str(WRAPPER), head, "--mode", "lab-update", "--firmware-file", "release.bin"],
         cwd=repo,
-        env={**base_env, "PATH": f"{bin_dir}:/usr/bin:/bin", "PYTHON_CALLS": str(calls),
-             "LOCK_STATE": str(state), "LOCK_BUSY": "1" if lock_busy else "0",
-             "LOCK_COMMAND": str(tmp_path / "lock-command"), "HELPER_FAIL": "1" if helper_fails else "0",
-             "JOB_RUNNING": "1" if job_running else "0", "APPROVAL_OUT": str(tmp_path / "approval-out"),
-             "SSH_HOSTNAME": "manager-dev01" if host_matches else "other-host",
-             "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE": str(manager),
-             "SIXTYOPS_BENCH_AP_ACCESS_FILE": str(ap),
-             "SIXTYOPS_BENCH_DEV_HOST_ALIAS": "synthetic-host",
-             "SIXTYOPS_BENCH_PYTHON": str(python_stub),
-             "SIXTYOPS_BENCH_SUMMARY_DIR": str(tmp_path / "out")},
+        env=bench_env,
         capture_output=True, text=True, timeout=60)
 
     output = result.stdout + result.stderr
@@ -572,6 +573,19 @@ def test_lab_update_validates_host_holds_and_releases_lock(
     elif job_running:
         assert result.returncode == 75
         assert "lab-update: FAIL: job still running, lock kept" in output
+        assert "lab-update: lock holder pid=123" in output
+        assert state.exists()
+        assert "sleep infinity" in (tmp_path / "lock-command").read_text()
+        calls_before_second_run = calls.read_text()
+        second = subprocess.run(
+            [str(WRAPPER), head, "--mode", "lab-update", "--firmware-file", "release.bin"],
+            cwd=repo,
+            env={**bench_env, "LOCK_BUSY": "1", "SIXTYOPS_BENCH_SUMMARY_DIR": str(tmp_path / "second-out")},
+            capture_output=True, text=True, timeout=60)
+        second_output = second.stdout + second.stderr
+        assert second.returncode == 1
+        assert "shared dev hardware lock is held or unavailable" in second_output
+        assert calls.read_text() == calls_before_second_run
         assert state.exists()
     else:
         assert result.returncode == 0, output
@@ -582,7 +596,7 @@ def test_lab_update_validates_host_holds_and_releases_lock(
         assert approved_values == ["192.0.2.45"]
         assert "192.0.2.45" not in output
     if host_matches and not lock_busy and not job_running:
-        assert "sleep 14400" in (tmp_path / "lock-command").read_text()
+        assert "sleep infinity" in (tmp_path / "lock-command").read_text()
 
 
 @pytest.mark.parametrize("approval_lines", [

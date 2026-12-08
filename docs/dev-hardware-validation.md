@@ -61,7 +61,7 @@ the dev host. The owner's lock helper starts this holder over one SSH call and
 prints its PID:
 
 ```sh
-ssh <dev host alias> 'setsid nohup flock -w 300 /var/lock/sixtyops-dev-hardware.lock sleep <seconds> >/dev/null 2>&1 < /dev/null & echo $!'
+ssh <dev host alias> 'setsid nohup flock -w 300 /var/lock/sixtyops-dev-hardware.lock sleep infinity >/dev/null 2>&1 < /dev/null & echo $!'
 ```
 
 Confirm that the lock is held with `flock -n /var/lock/sixtyops-dev-hardware.lock -c true`; it must fail while the holder runs. Release the lock by stopping the printed PID and its child on the dev host. Then confirm that `flock -n /var/lock/sixtyops-dev-hardware.lock -c true` succeeds. A local background holder does not stay alive across agent tool calls.
@@ -93,7 +93,7 @@ check `poe_out`, `poe_fault`, and `link`.
 Hold the shared dev hardware lock with a detached process on the dev host:
 
 ```sh
-ssh <dev host alias> 'setsid nohup flock -w 300 /var/lock/sixtyops-dev-hardware.lock sleep <seconds> >/dev/null 2>&1 < /dev/null & echo $!'
+ssh <dev host alias> 'setsid nohup flock -w 300 /var/lock/sixtyops-dev-hardware.lock sleep infinity >/dev/null 2>&1 < /dev/null & echo $!'
 ```
 
 Confirm that the lock is held with
