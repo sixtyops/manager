@@ -1,9 +1,6 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*-dev*"
   workflow_dispatch:
     inputs:
       tag:
@@ -12,7 +9,7 @@ on:
         type: string
       confirm:
         description: "Type RELEASE to confirm stable release"
-        required: true
+        required: false
         type: string
       bench_run_id:
         description: Successful dev-bench run ID
@@ -33,11 +30,14 @@ env:
 
 jobs:
   verify-release-bench:
+    needs: [validate-dispatch]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
       actions: read
+    outputs:
+      digest: ${{ steps.verify.outputs.digest }}
     steps:
       - name: Validate trusted verifier revision
         env:
@@ -59,6 +59,7 @@ jobs:
           echo "RELEASE_COMMIT=$RELEASE_COMMIT" >> "$GITHUB_ENV"
 
       - name: Verify dev-bench evidence
+        id: verify
         env:
           GH_TOKEN: ${{ github.token }}
           BENCH_RUN_ID: ${{ inputs.bench_run_id || '' }}
@@ -73,20 +74,31 @@ jobs:
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
     steps:
-      - name: Validate confirmation
+      - name: Validate release request
         env:
-          RELEASE_CONFIRM: ${{ inputs.confirm }}
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          BENCH_RUN_ID: ${{ inputs.bench_run_id }}
+          BENCH_ATTEMPT: ${{ inputs.bench_attempt }}
         run: |
-          if [ "$RELEASE_CONFIRM" != "RELEASE" ]; then
-            echo "::error::You must type RELEASE to confirm."
+          if [ "$RELEASE_REF" != "refs/heads/main" ]; then
+            echo "::error::Release runs only from main."
             exit 1
           fi
-
-      - name: Reject dev tags
-        run: |
-          TAG="$RELEASE_TAG"
-          if echo "$TAG" | grep -q -- "-dev"; then
-            echo "::error::Use tag push for dev releases, not workflow_dispatch"
+          if [[ "$RELEASE_TAG" =~ -dev[0-9]+$ ]]; then
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]+$ ]]; then
+              echo "::error::Dev releases require a vX.Y.Z-devN tag."
+              exit 1
+            fi
+          elif [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Stable releases are blocked until a supported source-binding path exists."
+            exit 1
+          else
+            echo "::error::Use a vX.Y.Z or vX.Y.Z-devN tag."
+            exit 1
+          fi
+          if [ -z "$BENCH_RUN_ID" ] || [ -z "$BENCH_ATTEMPT" ]; then
+            echo "::error::Bench run ID and attempt are required."
             exit 1
           fi
 
@@ -98,18 +110,12 @@ jobs:
     steps:
       - name: Validate release tag
         run: |
-          if [ "$RELEASE_EVENT" = "workflow_dispatch" ]; then
-            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::Stable releases require a vX.Y.Z tag."
-              exit 1
-            fi
-          elif [ "$RELEASE_EVENT" = "push" ]; then
-            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]+$ ]]; then
-              echo "::error::Dev releases require a vX.Y.Z-devN tag."
-              exit 1
-            fi
-          else
-            echo "::error::Unsupported release event."
+          if [ "$RELEASE_EVENT" != "workflow_dispatch" ]; then
+            echo "::error::Release publication requires workflow_dispatch."
+            exit 1
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-dev[0-9]+)?$ ]]; then
+            echo "::error::Use a vX.Y.Z or vX.Y.Z-devN tag."
             exit 1
           fi
 
@@ -195,18 +201,12 @@ jobs:
     steps:
       - name: Validate release tag
         run: |
-          if [ "$RELEASE_EVENT" = "workflow_dispatch" ]; then
-            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::Stable releases require a vX.Y.Z tag."
-              exit 1
-            fi
-          elif [ "$RELEASE_EVENT" = "push" ]; then
-            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]+$ ]]; then
-              echo "::error::Dev releases require a vX.Y.Z-devN tag."
-              exit 1
-            fi
-          else
-            echo "::error::Unsupported release event."
+          if [ "$RELEASE_EVENT" != "workflow_dispatch" ]; then
+            echo "::error::Release publication requires workflow_dispatch."
+            exit 1
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-dev[0-9]+)?$ ]]; then
+            echo "::error::Use a vX.Y.Z or vX.Y.Z-devN tag."
             exit 1
           fi
 
@@ -254,21 +254,20 @@ jobs:
       - name: Determine release type
         id: meta
         run: |
-          if [ "$RELEASE_EVENT" = "workflow_dispatch" ]; then
-            TAG="$RELEASE_TAG"
+          TAG="$RELEASE_TAG"
+          if [[ "$TAG" == *-dev* ]]; then
+            {
+              echo "is_prerelease=true"
+              echo "tag=$TAG"
+              echo "name=$TAG (dev)"
+            } >> "$GITHUB_OUTPUT"
+          else
             {
               echo "is_prerelease=false"
               echo "tag=$TAG"
               echo "name=$TAG"
             } >> "$GITHUB_OUTPUT"
 
-          else
-            TAG="$RELEASE_TAG"
-            {
-              echo "is_prerelease=true"
-              echo "tag=$TAG"
-              echo "name=$TAG (dev)"
-            } >> "$GITHUB_OUTPUT"
           fi
 
       - name: Generate dev release notes
@@ -309,18 +308,12 @@ jobs:
     steps:
       - name: Validate release tag
         run: |
-          if [ "$RELEASE_EVENT" = "workflow_dispatch" ]; then
-            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::Stable releases require a vX.Y.Z tag."
-              exit 1
-            fi
-          elif [ "$RELEASE_EVENT" = "push" ]; then
-            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]+$ ]]; then
-              echo "::error::Dev releases require a vX.Y.Z-devN tag."
-              exit 1
-            fi
-          else
-            echo "::error::Unsupported release event."
+          if [ "$RELEASE_EVENT" != "workflow_dispatch" ]; then
+            echo "::error::Release publication requires workflow_dispatch."
+            exit 1
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-dev[0-9]+)?$ ]]; then
+            echo "::error::Use a vX.Y.Z or vX.Y.Z-devN tag."
             exit 1
           fi
 
@@ -340,15 +333,20 @@ jobs:
           TAG="$RELEASE_TAG"
           TAGS="ghcr.io/sixtyops/manager:${TAG}"
           # Floating tags: :latest on stable cuts, :dev on every dev push.
-          if [ "$RELEASE_EVENT" = "workflow_dispatch" ]; then
-            TAGS="${TAGS},ghcr.io/sixtyops/manager:latest"
-          else
+          if [[ "$TAG" == *-dev* ]]; then
             TAGS="${TAGS},ghcr.io/sixtyops/manager:dev"
+          else
+            TAGS="${TAGS},ghcr.io/sixtyops/manager:latest"
           fi
           echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/build-push-action@v5
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.tags.outputs.tags }}
+      - name: Promote verified image digest
+        run: |
+          set -euo pipefail
+          SOURCE="ghcr.io/sixtyops/manager@${{ needs.verify-release-bench.outputs.digest }}"
+          IFS=, read -r -a IMAGE_TAGS <<< "${{ steps.tags.outputs.tags }}"
+          TAG_ARGS=()
+          for image_tag in "${IMAGE_TAGS[@]}"; do
+            TAG_ARGS+=(--tag "$image_tag")
+          done
+          docker buildx imagetools create "${TAG_ARGS[@]}" "$SOURCE"

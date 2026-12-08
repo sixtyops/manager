@@ -116,6 +116,12 @@ def test_zip_link_entry_fails_before_open(monkeypatch):
     (None, None),
     ("run", "selected workflow run or attempt mismatch"),
     ("attempt", "artifact is missing or ambiguous"),
+    ("wrong_attempt", "selected workflow run or attempt mismatch"),
+    ("workflow_revision", "workflow revision mismatch"),
+    ("sha", "candidate SHA mismatch"),
+    ("fingerprint", "suite_fingerprint mismatch"),
+    ("expired", "artifact binding, expiry, or digest mismatch"),
+    ("artifact_digest", "artifact binding, expiry, or digest mismatch"),
     ("source", "signed source predicate does not match release tag and commit"),
     ("signer", "attestation verification failed"),
     ("missing", "missing required fields"),
@@ -134,6 +140,10 @@ def test_main_binds_github_artifact_and_signed_source(monkeypatch, tmp_path, fau
         "completed_at": time.time(), "run_id": "controller-1",
         "digest": "sha256:" + "b" * 64,
     })
+    if fault == "sha":
+        record["sha"] = "f" * 40
+    if fault == "fingerprint":
+        record["suite_revision"] = "unapproved-suite"
     if fault == "missing":
         del record[verifier.acceptance_contract.REQUIRED_FIELDS[0]]
     elif fault == "verdict":
@@ -160,6 +170,10 @@ def test_main_binds_github_artifact_and_signed_source(monkeypatch, tmp_path, fau
     artifact_workflow = {"id": run_id, "head_sha": api_workflow["head_sha"]}
     if fault == "run":
         api_workflow["id"] = run_id + 1
+    elif fault == "wrong_attempt":
+        api_workflow["run_attempt"] = attempt + 1
+    elif fault == "workflow_revision":
+        api_workflow["head_sha"] = "d" * 40
     artifact = {
         "name": f"bench-acceptance-{run_id}-{attempt}", "workflow_run": artifact_workflow,
         "expired": False, "digest": "sha256:" + hashlib.sha256(raw_archive).hexdigest(),
@@ -167,6 +181,10 @@ def test_main_binds_github_artifact_and_signed_source(monkeypatch, tmp_path, fau
     }
     if fault == "attempt":
         artifact["name"] = f"bench-acceptance-{run_id}-{attempt + 1}"
+    elif fault == "expired":
+        artifact["expired"] = True
+    elif fault == "artifact_digest":
+        artifact["digest"] = "sha256:" + "0" * 64
     monkeypatch.setenv("GH_TOKEN", "test-token")
     monkeypatch.setenv("RELEASE_TAG", release_tag)
     monkeypatch.setattr(verifier, "api", lambda path: (

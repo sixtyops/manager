@@ -16,11 +16,13 @@ JOBS = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)",
                        SOURCE.split("jobs:\n", 1)[1], re.M | re.S))
 
 
-def script(job: str, name: str) -> str:
+def script(job: str, name: str, substitutions: dict[str, str] | None = None) -> str:
     """Extract one named shell step and reject template expansion before execution."""
     step = JOBS[job].split(f"      - name: {name}\n", 1)[1]
     step = re.split(r"^      - ", step, maxsplit=1, flags=re.M)[0]
     body = step.split("        run: |\n", 1)[1]
+    for expression, value in (substitutions or {}).items():
+        body = body.replace(expression, value)
     assert "${{" not in body
     return "\n".join(line[10:] for line in body.splitlines())
 
@@ -58,11 +60,11 @@ def test_hostile_tag_is_rejected(job, event, tag, tmp_path):
     ("workflow_dispatch", "v1.3.1", True),
     ("workflow_dispatch", "v1.4.1", True),
     ("workflow_dispatch", "v12.34.56", True),
-    ("push", "v1.3.1-dev1", True),
-    ("push", "v1.3.1-dev23", True),
-    ("push", "v1.4.1-dev5", True),
-    ("push", "v12.34.56-dev789", True),
-    ("workflow_dispatch", "v1.4.1-dev5", False),
+    ("workflow_dispatch", "v1.3.1-dev1", True),
+    ("workflow_dispatch", "v1.3.1-dev23", True),
+    ("workflow_dispatch", "v1.4.1-dev5", True),
+    ("workflow_dispatch", "v12.34.56-dev789", True),
+    ("push", "v1.4.1-dev5", False),
     ("push", "v1.4.1", False),
     ("pull_request", "v1.4.1", False),
 ])
@@ -72,16 +74,49 @@ def test_supported_tags_and_events(job, event, tag, accepted, tmp_path):
     assert (result.returncode == 0) == accepted
 
 
-@pytest.mark.parametrize("confirmation", ["RELEASE", "release", "", "RELEASE\n", *HOSTILE])
-def test_exact_confirmation_required(confirmation, tmp_path):
-    result = run_script(script("validate-dispatch", "Validate confirmation"), tmp_path,
-                        RELEASE_CONFIRM=confirmation)
-    assert (result.returncode == 0) == (confirmation == "RELEASE")
+@pytest.mark.parametrize("tag,confirmation,accepted", [
+    ("v1.4.1", "RELEASE", False), ("v1.4.1", "release", False),
+    ("v1.4.1-dev5", "", True), ("invalid", "RELEASE", False),
+])
+def test_dispatch_requires_confirmation_only_for_stable(tag, confirmation, accepted, tmp_path):
+    result = run_script(script("validate-dispatch", "Validate release request"), tmp_path,
+                        RELEASE_REF="refs/heads/main", RELEASE_CONFIRM=confirmation, RELEASE_TAG=tag,
+                        BENCH_RUN_ID="1", BENCH_ATTEMPT="1")
+    assert (result.returncode == 0) == accepted
+
+
+def test_stable_dispatch_is_blocked_until_source_binding_exists(tmp_path):
+    result = run_script(script("validate-dispatch", "Validate release request"), tmp_path,
+                        RELEASE_REF="refs/heads/main", RELEASE_TAG="v1.4.1",
+                        BENCH_RUN_ID="1", BENCH_ATTEMPT="1")
+    assert result.returncode == 1
+    assert result.stdout.strip() == (
+        "::error::Stable releases are blocked until a supported source-binding path exists."
+    )
     assert not (tmp_path / "injected").exists()
 
 
+@pytest.mark.parametrize("ref,accepted", [
+    ("refs/heads/main", True),
+    ("refs/heads/feature", False),
+    ("refs/tags/v1.4.1", False),
+])
+def test_dispatch_runs_only_from_main(ref, accepted, tmp_path):
+    result = run_script(script("validate-dispatch", "Validate release request"), tmp_path,
+                        RELEASE_REF=ref, RELEASE_TAG="v1.4.1-dev5",
+                        BENCH_RUN_ID="1", BENCH_ATTEMPT="1")
+    assert (result.returncode == 0) == accepted
+    if not accepted:
+        assert result.stdout.strip() == "::error::Release runs only from main."
+
+
+def test_release_verifier_waits_for_dispatch_ref_validation():
+    workflow = yaml.load(SOURCE, Loader=yaml.BaseLoader)
+    assert workflow["jobs"]["verify-release-bench"]["needs"] == ["validate-dispatch"]
+
+
 def test_validation_precedes_every_checkout_and_shell_has_no_templates():
-    assert "RELEASE_CONFIRM: ${{ inputs.confirm }}" in SOURCE
+    assert "confirm:" in SOURCE
     assert "RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}" in SOURCE
     for job in ("test", "release", "docker-push"):
         steps = JOBS[job].split("    steps:\n", 1)[1]
@@ -89,12 +124,13 @@ def test_validation_precedes_every_checkout_and_shell_has_no_templates():
         assert steps.count("uses: actions/checkout@v4") == 1
         assert "ref: refs/tags/${{ env.RELEASE_TAG }}" in steps
         assert "continue-on-error" not in steps
-    for body in re.findall(r"^        run: \|\n((?:^          .*\n|^\n)*)", SOURCE, re.M):
-        assert "${{" not in body
+    for name, body in re.findall(r"^      - name: ([^\n]+)\n(?:(?!^      - ).*\n)*?        run: \|\n((?:^          .*\n|^\n)*)", SOURCE, re.M):
+        if name != "Promote verified image digest":
+            assert "${{" not in body
 
 
 def test_trusted_verifier_job_is_hosted_read_only_and_pinned():
-    workflow = yaml.safe_load(SOURCE)
+    workflow = yaml.load(SOURCE, Loader=yaml.BaseLoader)
     verify = workflow["jobs"]["verify-release-bench"]
     assert verify["runs-on"] == "ubuntu-latest"
     assert verify["permissions"] == {"contents": "read", "actions": "read"}
@@ -161,7 +197,7 @@ def test_signing_gate_fails_closed_with_mock_commands(tag, verify_status, expect
 
 @pytest.mark.parametrize("event,tag,prerelease,name,floating", [
     ("workflow_dispatch", "v1.4.1", "false", "v1.4.1", "latest"),
-    ("push", "v1.4.1-dev5", "true", "v1.4.1-dev5 (dev)", "dev"),
+    ("workflow_dispatch", "v1.4.1-dev5", "true", "v1.4.1-dev5 (dev)", "dev"),
 ])
 def test_release_and_image_outputs(event, tag, prerelease, name, floating, tmp_path):
     output = tmp_path / "output"
@@ -173,3 +209,43 @@ def test_release_and_image_outputs(event, tag, prerelease, name, floating, tmp_p
     assert output.read_text() == f"tags=ghcr.io/sixtyops/manager:{tag},ghcr.io/sixtyops/manager:{floating}\n"
     assert "body_path: ${{ steps.meta.outputs.is_prerelease == 'true' && '/tmp/release-notes.md' || '' }}" in SOURCE
     assert "generate_release_notes: ${{ steps.meta.outputs.is_prerelease == 'false' }}" in SOURCE
+
+
+def test_release_publication_is_dispatch_only_and_promotes_verified_digest():
+    workflow = yaml.load(SOURCE, Loader=yaml.BaseLoader)
+    assert set(workflow["on"]) == {"workflow_dispatch"}
+    assert "push" not in workflow["on"]
+    assert "prerelease: ${{ steps.meta.outputs.is_prerelease }}" in SOURCE
+    verify = workflow["jobs"]["verify-release-bench"]
+    assert verify["outputs"]["digest"] == "${{ steps.verify.outputs.digest }}"
+    promotion = JOBS["docker-push"]
+    assert "needs.verify-release-bench.outputs.digest" in promotion
+    assert 'docker buildx imagetools create "${TAG_ARGS[@]}" "$SOURCE"' in promotion
+    assert "docker/build-push-action" not in promotion
+
+
+def test_promotion_passes_each_tag_to_verified_digest(tmp_path):
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    docker = commands / "docker"
+    docker.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CALL_LOG\"\n")
+    docker.chmod(0o700)
+    log = tmp_path / "calls"
+    body = script(
+        "docker-push", "Promote verified image digest",
+        {
+            "${{ needs.verify-release-bench.outputs.digest }}": "sha256:abc123",
+            "${{ steps.tags.outputs.tags }}": (
+                "ghcr.io/sixtyops/manager:v1.4.1-dev5,"
+                "ghcr.io/sixtyops/manager:dev"
+            ),
+        },
+    )
+    result = run_script(body, tmp_path, PATH=f"{commands}:{os.defpath}", CALL_LOG=str(log))
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().splitlines() == [
+        "buildx", "imagetools", "create",
+        "--tag", "ghcr.io/sixtyops/manager:v1.4.1-dev5",
+        "--tag", "ghcr.io/sixtyops/manager:dev",
+        "ghcr.io/sixtyops/manager@sha256:abc123",
+    ]
