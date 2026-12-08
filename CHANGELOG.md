@@ -219,6 +219,109 @@ All notable changes to this project are documented in this file.
 ### Fixed
 - Reduce memory use during config polls. Manager keeps encrypted snapshots and checks for missing snapshots without loading full configs.
 
+## 1.5.0-dev1 - 2026-12-08
+
+### Highlights
+- Remove RADIUS, LDAP, device groups, and dead routes from the firmware core.
+- Fix scheduled maintenance window closure.
+- Unknown-model CPEs no longer hold the whole queue ([#977](https://github.com/sixtyops/manager/issues/977)).
+- Never label beta firmware as stable ([#1041](https://github.com/sixtyops/manager/issues/1041)).
+- Improve bench validation and release evidence.
+
+### Added
+- The bench controller uses fresh run credentials and stages approved firmware by SHA-256 digest.
+- The bench controller can record firmware and boot bank evidence directly from approved lab devices with separate read-only accounts.
+- The dev bench publishes release evidence after it verifies both lab devices, storage, cleanup and dev service recovery.
+- Use `sixtyops-bench-submit` to queue attested Manager images for isolated bench runs.
+- The controller limits storage and restores the original dev container after each run.
+
+### Changed
+- The Manager status marks use the earlier look again.
+- The site hero uses its earlier status marks, legend, counts, and colours.
+- The troubleshooting index now links to separate symptom guides. Scheduled firmware queue references now match the current API and queue behavior.
+- Show each scheduled device's next window as an estimate.
+- Show a known blocker or state that admission status is unavailable.
+
+### Fixed
+- Make every control at least 44 pt and all field text 16 px on phones. Desktop density is unchanged.
+- Firmware chips, status bar buttons, the selected day, user menu items and the ssl-setup back link reach 44 pt and 16 px on phones. Desktop is unchanged.
+- Website: nav, footer, hero, and contact links now have a 44 pt hit area. The install commands wrap on phones, are keyboard reachable, and have a Copy button.
+- Manager stores durable closure records for firmware windows.
+- Manager keeps a maintenance window closed after its cutoff or a device failure.
+- Manager reads Tachyon summary labels when the page changes its HTML format.
+- Manager selects the highest release that is not marked beta when labels are missing.
+- Reject stored RADIUS templates before a manual push starts.
+- Skip stored RADIUS templates during automatic enforcement.
+- Keep header controls inside narrow screens when the clock and role badge use long values.
+- Keep site and device names readable on phone screens.
+- Keep the full name available on keyboard focus.
+- Expose aggregate health dots as named images for screen readers.
+- Keep the health description available on hover.
+- Show the scheduler's effective Firmware Hold state on firmware files.
+- Keep missing scheduler state held and unavailable.
+- Firmware Hold help now explains which date starts the hold.
+- It also explains how legacy files are handled.
+- Keep scheduled windows that end at midnight in the next-window estimate.
+- Preserve the schedule timezone when checking overnight windows.
+- Show why the next maintenance window is unavailable.
+- Show an unavailable label when no reason is available.
+- Add midnight as an end time for maintenance windows.
+- Keep a saved midnight end time when the operator saves settings.
+- Show enabled configuration policies as enabled.
+- Do not imply that enabling a policy applies it to a device.
+- Compliance checks report unknown when a device poll fails or config evidence is older than 25 hours.
+- The device table labels unknown compliance and separates it from drift.
+- Limit compliance checks from the selection toolbar to selected devices.
+- Return only the selected devices in the compliance result.
+- Limit selected IP values in config compliance requests to 1000.
+- Return HTTP 400 when a request has more than 1000 IP values.
+- Refresh the Last Checked value after a compliance check.
+- Failed polls keep the last successful time and show Poll failed.
+- Include history completed during the final second of the selected end date.
+- Filter job history by status and date. Load more than the first 100 matching jobs.
+- Show cancelled device counts in the By Job history table.
+- Manual updates stop when a device family has no selected firmware.
+- The Updates message names where to select the firmware.
+- Automatic config polling uses Manager's resolved timezone.
+- The schedule controls show the resolved timezone.
+- Show devices with unknown firmware as unknown. Do not count them as update work.
+- Use neutral text for chart labels and match CPE table marks to chart state shapes.
+- Show all CPEs after selecting a chart point.
+- Press Escape or select the same point again to clear the selection.
+- The Config tab explains how a config push applies enabled policies.
+- The help text describes policies matching settings on the device.
+- Run offline memory probes against the verified image digest. Bound probe output and recover leftover probe containers.
+- Scheduled firmware admission now holds when weather data is missing, stale, or invalid.
+- The scheduler retries weather checks and reports failure only after an attempt fails.
+- Scheduled firmware jobs recheck Weather Guard before each device.
+- Unverified weather defers remaining devices to the next window.
+- Weather Guard reports location unavailable when a configured ZIP code does not resolve.
+- Skip devices with unknown models during scheduled firmware updates.
+- Keep shared management addresses blocked from the update queue.
+- Keep the OpenTelemetry API version compatible with FastAPI's logger setup.
+
+### Removed
+- Remove the unused analytics, uptime, jobs report, and quick-add API routes.
+- Keep the protected device history CSV export for the history download button.
+- Manager no longer loads feature or license gates. Existing route roles stay in place.
+- The feature and license API routes are removed.
+- Removed the RADIUS rollout and device push routes.
+- Removed the RADIUS rollout helpers and UI controls.
+- Remove the in-process RADIUS server, local users, and LDAP support.
+- Remove the RADIUS API routes and the `pyrad` dependency.
+- Remove the RADIUS configuration policy form.
+- Reject RADIUS config-template categories in create and update requests.
+- Remove the retired RADIUS server port, setup guides, and website claims.
+- Remove the retired RADIUS hardware test input.
+- The device group API routes are removed.
+- Existing device group rows remain in the database.
+- Remove the unused Smoke strict mode setting from settings and the database defaults.
+- Smoke test failures continue to stop the rollout.
+- Manager no longer creates or keeps the retired RADIUS server tables.
+- Manager no longer adds retired RADIUS server settings by default.
+- Startup removes stored settings for the retired RADIUS server.
+- Retire the disabled dev hardware and SSO workflows. Release benches will use the `dev-bench` workflow under construction in [#944](https://github.com/sixtyops/manager/issues/944).
+
 ## Unreleased
 
 ### Added
