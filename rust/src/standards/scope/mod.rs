@@ -1,9 +1,9 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 
 use super::{Assignment, Error};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Scope {
     pub(crate) level: String,
@@ -85,7 +85,7 @@ pub(super) async fn read(
 }
 
 impl Device {
-    fn scopes(&self) -> [Option<String>; 7] {
+    pub(crate) fn scopes(&self) -> [Option<String>; 7] {
         [
             Some("all".into()),
             Some(self.vendor.clone()),

@@ -136,6 +136,16 @@ pub fn assess(
     overridden: &[Draft],
     password: impl FnMut(&str, i64) -> Option<Zeroizing<Vec<u8>>>,
 ) -> Assessment {
+    #[cfg(test)]
+    if key == APPROVAL_FIXTURE_KEY {
+        return assess_with_profiles(
+            tests::APPROVAL_FIXTURE_PROFILES,
+            key,
+            effective,
+            overridden,
+            password,
+        );
+    }
     assess_with_profiles(PROFILES, key, effective, overridden, password)
 }
 
@@ -252,5 +262,7 @@ impl Profile {
     }
 }
 
+#[cfg(test)]
+pub(crate) use tests::APPROVAL_FIXTURE_KEY;
 #[cfg(test)]
 mod tests;

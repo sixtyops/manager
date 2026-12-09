@@ -8,37 +8,57 @@ from acceptance.auth import complete_setup, login
 
 from .test_standards_scope import create_inventory, read, save
 
-ISSUE_CLASSES = "https://github.com/sixtyops/manager/issues/1076"
 ISSUE_STAGES = "https://github.com/sixtyops/manager/issues/1078"
 
 
+class PreviewNotFound(AssertionError):
+    pass
+
+
 @pytest.mark.known_bug(
-    reason="Python has no vendor change-class table or fail-closed Unknown class contract.",
-    issue=ISSUE_CLASSES,
+    reason="Python returns HTTP 404 from POST /api/config-jobs/preview.",
+    issue="https://github.com/sixtyops/manager/issues/1162",
+    raises=PreviewNotFound,
 )
-def test_unknown_change_class_has_no_apply_path(manager, admin_password):
-    with manager.client() as client:
-        complete_setup(client, admin_password)
-        login(client, "admin", admin_password)
+def test_unknown_change_class_has_no_apply_path(admin_client):
+    client = admin_client
+    preview_path = "/api/config-jobs/preview"
+    draft = {
+        "scope": {"level": "global", "id": "all"},
+        "apply_method": "live",
+        "standard": {"channel": 11},
+    }
+    empty = client.post(preview_path, json=draft)
+    if empty.status_code == 404:
+        raise PreviewNotFound("POST /api/config-jobs/preview returned HTTP 404.")
+    assert empty.status_code == 200
 
-        classes = client.get("/api/standards/classes")
-        assert classes.status_code == 200
-        unknown = next(
-            item for item in classes.json()["items"] if item["class"] == "Unknown"
-        )
-        assert {
-            "vendor",
-            "model",
-            "firmware",
-            "apply_method",
-            "class",
-        } <= unknown.keys()
+    _, _, ap, _ = create_inventory(client)
+    draft["scope"] = {"level": "ap", "id": str(ap)}
+    preview = client.post(preview_path, json=draft)
+    assert preview.status_code == 200
+    plan = preview.json()
+    assert plan["state"] == "held"
+    assert plan["proof"] is None
+    assert ap in [target["device_id"] for target in plan["targets"]]
+    assert plan["change_class"] == "Unknown"
 
-        apply = client.post(
-            "/api/config-jobs",
-            json={"device_id": "unknown-device", "changes": {"channel": 11}},
-        )
-        assert 400 <= apply.status_code < 500
+    headers = {"Idempotency-Key": "unknown-change-contract"}
+    path = "/api/config-jobs/approve"
+    marker = "synthetic-approval-marker"
+    malformed = client.post(path, headers=headers, json={"draft": marker})
+    if marker in malformed.text:
+        pytest.fail("Approval returned the malformed value.", pytrace=False)
+    assert malformed.status_code == 400
+    assert malformed.json() == {"detail": "Check the submitted fields."}
+
+    response = client.post(path, headers=headers, json={"draft": draft, "proof": plan["proof"]})
+    assert response.status_code == 422
+    assert response.json()["change_class"] == "Unknown"
+    assert client.get("/api/config-jobs", headers=headers).status_code == 404
+    audit = client.get("/api/audit", params={"action": "write"})
+    assert audit.status_code == 200
+    assert audit.json()["total"] == 0
 
 
 @pytest.mark.known_bug(
@@ -62,10 +82,6 @@ def test_failed_stage_holds_job_and_rolls_back(manager, admin_password):
         assert job.json()["state"] == "held"
         assert job.json()["failed_check"]
         assert job.json()["rollback_state"] == "complete"
-
-
-class PreviewNotFound(AssertionError):
-    pass
 
 
 @pytest.mark.known_bug(
@@ -128,7 +144,7 @@ def test_preview_reports_gaps_and_blast_radius_without_writes(admin_client):
             "ap_ids": [ap], "cpe_count": 1, "offline_cpe_ids": [], "unknown_cpe_ids": [cpe],
         }
         for gap in result["capability_gaps"]:
-            assert "missing_profile" in gap["reasons"]
+            assert "firmware_unobserved" in gap["reasons"]
             assert ("secret_unavailable" in gap["reasons"]) == (key == "template")
         assert {(gap["vendor"], gap["model"]) for gap in result["capability_gaps"]} == {
             ("acme", "ap-1"), ("ACME:West", "X1"),

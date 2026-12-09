@@ -167,7 +167,7 @@ def test_recover_uncertain_write(target, admin_password):
     fake = FakeConfigWrite()
     fake.write_fault = "no_effect"
     with fake.serve() as address:
-        assert step(target, job, address)["state"] == "pending"
+        assert step(target, job, address, fault="seed_unknown_attempt")["state"] == "pending"
         with restarted_client(target, admin_password) as client:
             attempt = job_status(client, job)["attempt"]["id"]
         target_id = job["target_id"]
@@ -190,16 +190,30 @@ def test_recover_uncertain_write(target, admin_password):
             assert client.put("/api/settings", json={"schedule_enabled": "true"}).status_code == 200
 
         fake.write_fault = "acknowledge"
-        assert step(target, job, address, 5 * (LEASE + 1))["state"] == "resolved"
+        assert step(target, job, address, 5 * (LEASE + 1))["state"] == "denied"
         with restarted_client(target, admin_password) as client:
             verified = job_status(client, job)
-        retry = verified["attempt"]["id"]
-        assert retry > attempt
-        assert verified["state"] == "done"
-        assert verified["attempt"]["state"] == "succeeded"
-        assert fake.events == [("write", target_id, attempt)] + [("read", target_id, attempt)] * 3 + [
-            ("write", target_id, retry), ("read", target_id, retry),
-        ]
+            audit = client.get("/api/audit", params={"action": "write"})
+        assert verified["state"] == "held"
+        assert verified["attempt"] == {"id": attempt, "state": "no_effect"}
+        assert audit.status_code == 200
+        assert sum(item["result"] == "started" for item in audit.json()["items"]) == 1
+        assert fake.events == [("write", target_id, attempt)] + [("read", target_id, attempt)] * 3
+
+        with restarted_client(target, admin_password) as client:
+            admitted = client.post(
+                "/api/config-jobs", json={"device_id": target_id, "changes": {"ntp": "192.0.2.13"}},
+            )
+            assert admitted.status_code == 202
+            unapproved = job | {"job_id": admitted.json()["job_id"]}
+        assert step(target, unapproved, address, 6 * (LEASE + 1))["state"] == "denied"
+        with restarted_client(target, admin_password) as client:
+            refused = job_status(client, unapproved)
+            audit_after = client.get("/api/audit", params={"action": "write"})
+        assert refused == {"job_id": unapproved["job_id"], "state": "held"}
+        assert audit_after.status_code == 200
+        assert sum(item["result"] == "started" for item in audit_after.json()["items"]) == 1
+        assert fake.events == [("write", target_id, attempt)] + [("read", target_id, attempt)] * 3
 
 
 @pytest.mark.known_bug(

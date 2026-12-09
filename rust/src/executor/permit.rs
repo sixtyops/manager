@@ -1,7 +1,7 @@
 use super::{
     ClaimAudit, ClockReading, Lease, MAX_QUEUED_JOBS, Queue, QueueError, windows::Decision,
 };
-use crate::{admission::audit, stop};
+use crate::{admission::audit, config_preview::approval, recovery::SecretStore, stop};
 use sqlx::{SqliteConnection, SqlitePool};
 
 #[path = "reconcile.rs"]
@@ -133,13 +133,19 @@ impl<A: ClaimAudit> Queue<A> {
     ///
     /// Returns an error when a safety check fails or SQLite cannot commit.
     /// Read back uncertain dispatch state after a commit error.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep permit validation and writes in one transaction"
+    )]
     pub(crate) async fn grant_permit(
         &self,
+        config_store: &SecretStore,
         lease: &Lease,
         target_id: i64,
         fence: &DispatchFence<'_>,
-        read_clock: impl FnOnce() -> ClockReading,
+        read_clock: impl Fn() -> ClockReading,
     ) -> Result<DispatchPermit, QueueError> {
+        let _slot = config_store.slot_readers.read().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if stop::stopped(&mut tx).await? {
             return Err(QueueError::TransitionRejected);
@@ -151,8 +157,8 @@ impl<A: ClaimAudit> Queue<A> {
             return Err(QueueError::TransitionRejected);
         };
         let window_date = window.start_date.to_string();
-        let window_cutoff: i64 = sqlx::query_scalar(
-            "SELECT min(a.claim_window_cutoff_at, ?8)
+        let (window_cutoff, reserved_ap_id): (i64, i64) = sqlx::query_as(
+            "SELECT min(a.claim_window_cutoff_at, ?8), ap.id
              FROM config_job_admission a
              JOIN queue_jobs j ON j.id = a.job_id
              JOIN devices d ON d.id = ?1 AND CAST(d.site_id AS TEXT) = j.site_id
@@ -191,6 +197,40 @@ impl<A: ClaimAudit> Queue<A> {
         if !self.fence_is_live(&mut tx, lease, now.monotonic).await? {
             return Err(QueueError::TransitionRejected);
         }
+        let observed_at = jiff::Timestamp::from_millisecond(now.utc_ms)
+            .map_err(|_| QueueError::TransitionRejected)?;
+        let firmware_fresh_until_ms = match approval::check_permit(
+            config_store,
+            &mut tx,
+            lease.job_id,
+            target_id,
+            observed_at,
+        )
+        .await
+        {
+            Ok(deadline) => Some(deadline),
+            Err(QueueError::TransitionRejected) => None,
+            Err(error) => return Err(error),
+        };
+        let ready = read_clock();
+        if ready.utc_ms >= window_cutoff
+            || schedule::admission(&mut tx, lease.job_id, ready.utc_ms).await?
+                != Decision::Admit(window)
+            || !self.fence_is_live(&mut tx, lease, ready.monotonic).await?
+        {
+            return Err(QueueError::TransitionRejected);
+        }
+        if firmware_fresh_until_ms.is_none_or(|deadline| ready.utc_ms >= deadline) {
+            sqlx::query("UPDATE queue_jobs SET state = 'held', updated_at = ? WHERE id = ?")
+                .bind(ready.utc_ms)
+                .bind(lease.job_id)
+                .execute(&mut *tx)
+                .await?;
+            Self::release_site(&mut tx, &lease.site_id).await?;
+            tx.commit().await.map_err(QueueError::Commit)?;
+            self.retire_deadline(lease).await;
+            return Err(QueueError::TransitionRejected);
+        }
         sqlx::query_scalar::<_, i64>(
             "UPDATE queue_jobs SET state = 'dispatching', updated_at = ? WHERE id = ? RETURNING id",
         )
@@ -207,7 +247,7 @@ impl<A: ClaimAudit> Queue<A> {
         .bind(attempt_id)
         .bind(lease.job_id)
         .bind(target_id)
-        .bind(fence.ap_id)
+        .bind(reserved_ap_id)
         .bind(lease.generation)
         .bind(fence.intent_digest)
         .bind(now.utc_ms)

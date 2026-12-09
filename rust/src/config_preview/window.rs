@@ -6,7 +6,10 @@ use sqlx::SqliteConnection;
 
 use crate::queue::windows::{Decision, ScheduleZone, WindowSettings};
 
-pub(super) async fn read(conn: &mut SqliteConnection, now: Timestamp) -> sqlx::Result<Value> {
+pub(super) async fn read(
+    conn: &mut SqliteConnection,
+    now: Timestamp,
+) -> sqlx::Result<(Value, BTreeMap<String, String>)> {
     let settings: BTreeMap<String, String> = sqlx::query_as(
         "SELECT key, value FROM settings
          WHERE key IN ('schedule_enabled', 'schedule_days', 'schedule_start_hour',
@@ -50,17 +53,18 @@ pub(super) async fn read(conn: &mut SqliteConnection, now: Timestamp) -> sqlx::R
     };
     let initial = window.admission(now.as_millisecond());
     let (state, next) = match initial {
-        Ok(Decision::Disabled) => return Ok(json!({"state": "disabled"})),
+        Ok(Decision::Disabled) => return Ok((json!({"state": "disabled"}), settings)),
         Ok(Decision::Wait { next_start_utc_ms }) => ("next", Some(next_start_utc_ms)),
         Ok(Decision::Admit(_)) => ("active", None),
-        Err(_) => return Ok(json!({"state": "unknown"})),
+        Err(_) => return Ok((json!({"state": "unknown"}), settings)),
     };
     let admission = next.map_or(initial, |start| window.admission(start));
-    Ok(match admission {
+    let forecast = match admission {
         Ok(Decision::Admit(window)) => json!({
             "state": state, "start_date": window.start_date.to_string(),
             "next_start_utc_ms": next, "cutoff_utc_ms": window.cutoff_utc_ms,
         }),
         _ => json!({"state": "unknown"}),
-    })
+    };
+    Ok((forecast, settings))
 }

@@ -117,6 +117,7 @@ async fn insert_config_job(store: &SecretStore, request: &str, now: ClockReading
     .await
     .unwrap();
     tx.commit().await.unwrap();
+    crate::config_preview::approval::approve_fixture_job(store, job, now.utc_ms).await;
     job
 }
 
@@ -155,7 +156,7 @@ async fn fail_job(store: &SecretStore, queue: &Queue<FixtureAudit>, now: ClockRe
     let job = insert_config_job(store, "first", now).await;
     let lease = claim(queue, job, now).await;
     let permit = queue
-        .grant_permit(&lease, 1, &fence(queue).await, || now)
+        .grant_permit(store, &lease, 1, &fence(queue).await, || now)
         .await
         .unwrap();
     queue
@@ -199,7 +200,10 @@ async fn restore_refuses_pending_attempts_and_clears_resolved_history() {
     let stale = fence(&queue).await;
     let job = insert_config_job(&store, "active", now).await;
     let lease = claim(&queue, job, now).await;
-    let permit = queue.grant_permit(&lease, 1, &stale, || now).await.unwrap();
+    let permit = queue
+        .grant_permit(&store, &lease, 1, &stale, || now)
+        .await
+        .unwrap();
     store.export(12, admin.clone()).await.unwrap();
     assert!(matches!(
         store.activate(11, 13, Some(key.clone()), &admin).await,
@@ -240,11 +244,16 @@ async fn restore_refuses_pending_attempts_and_clears_resolved_history() {
     let job = insert_config_job(&store, "after-restore", now).await;
     let lease = claim(&queue, job, now).await;
     assert!(matches!(
-        queue.grant_permit(&lease, 1, &stale, || now).await,
+        queue.grant_permit(&store, &lease, 1, &stale, || now).await,
         Err(QueueError::TransitionRejected)
     ));
     let fresh = fence(&queue).await;
-    assert!(queue.grant_permit(&lease, 1, &fresh, || now).await.is_ok());
+    assert!(
+        queue
+            .grant_permit(&store, &lease, 1, &fresh, || now)
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -262,7 +271,7 @@ async fn delayed_readback_cannot_complete_replacement_attempt_after_restore() {
     let job = insert_config_job(&store, "first", now).await;
     let lease = claim(&queue, job, now).await;
     let first = queue
-        .grant_permit(&lease, 1, &fence(&queue).await, || now)
+        .grant_permit(&store, &lease, 1, &fence(&queue).await, || now)
         .await
         .unwrap();
     let mut replacement_attempt = None;
@@ -290,7 +299,7 @@ async fn delayed_readback_cannot_complete_replacement_attempt_after_restore() {
                 assert_eq!(replacement.generation(), lease.generation());
                 assert_eq!(replacement.expires_at(), lease.expires_at());
                 let permit = queue
-                    .grant_permit(&replacement, target, &fence(&queue).await, || now)
+                    .grant_permit(&store, &replacement, target, &fence(&queue).await, || now)
                     .await
                     .unwrap();
                 assert_ne!(permit.attempt_id(), attempt);
@@ -332,6 +341,20 @@ async fn restore_keeps_unresolved_hold_in_failed_and_later_windows() {
         .await
         .unwrap();
     fail_job(&store, &queue, failed_window).await;
+    let failed_job = queue.job_id("config:first").await.unwrap().unwrap();
+    let intent = serde_json::json!({
+        "v": 1,
+        "draft": {
+            "scope": {"level": "ap", "id": "1"}, "apply_method": "live", "standard": {"channel": 11},
+        },
+        "approved_revision": {"draft": vec![0; 32], "plan": vec![0; 32], "cutoff": 1_607_572_800_000_i64},
+    });
+    sqlx::query("UPDATE config_job_admission SET intent_json = ? WHERE job_id = ?")
+        .bind(intent.to_string())
+        .bind(failed_job)
+        .execute(&store.database)
+        .await
+        .unwrap();
     queue
         .enqueue("discarded", "1", failed_window.utc_ms)
         .await
@@ -339,13 +362,24 @@ async fn restore_keeps_unresolved_hold_in_failed_and_later_windows() {
 
     store.activate(11, 12, Some(key), &admin).await.unwrap();
 
+    let retained: String =
+        sqlx::query_scalar("SELECT intent_json FROM config_job_admission WHERE job_id = ?")
+            .bind(failed_job)
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    let retained: serde_json::Value = serde_json::from_str(&retained).unwrap();
+    assert!(retained.get("v").is_none());
+    assert!(retained.get("approved_revision").is_none());
+    assert_eq!(retained["draft"]["standard"]["channel"], 11);
     assert_eq!(queue.job_id("discarded").await.unwrap(), None);
     let job = insert_config_job(&store, "after-restore", failed_window).await;
     for now in [failed_window, later_window] {
+        crate::config_preview::approval::approve_fixture_job(&store, job, now.utc_ms).await;
         let lease = claim(&queue, job, now).await;
         assert!(matches!(
             queue
-                .grant_permit(&lease, 1, &fence(&queue).await, || now)
+                .grant_permit(&store, &lease, 1, &fence(&queue).await, || now)
                 .await,
             Err(QueueError::TransitionRejected)
         ));
@@ -376,14 +410,15 @@ async fn restore_keeps_resolved_hold_and_its_failed_window_closed() {
     let lease = claim(&queue, job, failed_window).await;
     assert!(matches!(
         queue
-            .grant_permit(&lease, 1, &fence(&queue).await, || failed_window)
+            .grant_permit(&store, &lease, 1, &fence(&queue).await, || failed_window)
             .await,
         Err(QueueError::TransitionRejected)
     ));
+    crate::config_preview::approval::approve_fixture_job(&store, job, later_window.utc_ms).await;
     let lease = claim(&queue, job, later_window).await;
     assert!(
         queue
-            .grant_permit(&lease, 1, &fence(&queue).await, || later_window)
+            .grant_permit(&store, &lease, 1, &fence(&queue).await, || later_window)
             .await
             .is_ok()
     );

@@ -4,6 +4,8 @@ use std::convert::Infallible;
 
 use axum::{ServiceExt, body::Body, extract::Request};
 
+const NO_ATTEMPTS: [(i64, Option<i64>); 0] = [];
+
 async fn send(
     mut app: impl ServiceExt<Request, Response = Response, Error = Infallible>,
     request: Request,
@@ -21,12 +23,15 @@ async fn cancel(service: &Service, lease: &Lease) -> StatusCode {
 
 #[tokio::test]
 async fn cancel_before_permit_retires_claim_without_starting_an_attempt() {
-    let (_directory, service) = setup().await;
-    let lease = admitted_claim(&service, "[1]").await;
+    let (_directory, service, store) = setup().await;
+    let lease = admitted_claim(&service, &store, "[1]").await;
     assert_eq!(cancel(&service, &lease).await, StatusCode::NO_CONTENT);
 
     assert!(matches!(
-        service.queue.grant_permit(&lease, 1, &FENCE, clock).await,
+        service
+            .queue
+            .grant_permit(&store, &lease, 1, &FENCE, clock)
+            .await,
         Err(QueueError::TransitionRejected)
     ));
     let next = insert_job(&service, "next", "[1]").await;
@@ -43,11 +48,11 @@ async fn cancel_before_permit_retires_claim_without_starting_an_attempt() {
 
 #[tokio::test]
 async fn permit_before_cancel_preserves_recovery_and_stops_remaining_targets() {
-    let (_directory, service) = setup().await;
-    let lease = admitted_claim(&service, "[1,2]").await;
+    let (_directory, service, store) = setup().await;
+    let lease = admitted_claim(&service, &store, "[1,2]").await;
     let permit = service
         .queue
-        .grant_permit(&lease, 1, &FENCE, clock)
+        .grant_permit(&store, &lease, 1, &FENCE, clock)
         .await
         .unwrap();
     assert_eq!(cancel(&service, &lease).await, StatusCode::NO_CONTENT);
@@ -92,8 +97,8 @@ async fn permit_before_cancel_preserves_recovery_and_stops_remaining_targets() {
 
 #[tokio::test]
 async fn rejects_stale_lease_ap_approval_epoch_and_window() {
-    let (_directory, service) = setup().await;
-    let stale = admitted_claim(&service, "[2]").await;
+    let (_directory, service, store) = setup().await;
+    let stale = admitted_claim(&service, &store, "[2]").await;
     let now = ClockReading {
         monotonic: clock().monotonic + Duration::from_secs(61),
         ..clock()
@@ -101,7 +106,10 @@ async fn rejects_stale_lease_ap_approval_epoch_and_window() {
     let lease = overnight_claim(&service, stale.job_id(), now).await;
     assert!(lease.generation() > stale.generation());
     assert!(matches!(
-        service.queue.grant_permit(&stale, 2, &FENCE, || now).await,
+        service
+            .queue
+            .grant_permit(&store, &stale, 2, &FENCE, || now)
+            .await,
         Err(QueueError::TransitionRejected)
     ));
     for fence in [
@@ -116,13 +124,16 @@ async fn rejects_stale_lease_ap_approval_epoch_and_window() {
         },
     ] {
         assert!(matches!(
-            service.queue.grant_permit(&lease, 2, &fence, || now).await,
+            service
+                .queue
+                .grant_permit(&store, &lease, 2, &fence, || now)
+                .await,
             Err(QueueError::TransitionRejected)
         ));
     }
     let permit = service
         .queue
-        .grant_permit(&lease, 2, &FENCE, || now)
+        .grant_permit(&store, &lease, 2, &FENCE, || now)
         .await
         .unwrap();
     assert_eq!(permit.target_id(), 2);
@@ -130,8 +141,8 @@ async fn rejects_stale_lease_ap_approval_epoch_and_window() {
 
 #[tokio::test]
 async fn permit_rechecks_schedule_changes_committed_after_claim() {
-    let (_directory, service) = setup().await;
-    let lease = admitted_claim(&service, "[1]").await;
+    let (_directory, service, store) = setup().await;
+    let lease = admitted_claim(&service, &store, "[1]").await;
 
     for (key, value) in [("schedule_end_hour", "23"), ("schedule_enabled", "false")] {
         sqlx::query("UPDATE settings SET value = ? WHERE key = ?")
@@ -141,7 +152,10 @@ async fn permit_rechecks_schedule_changes_committed_after_claim() {
             .await
             .unwrap();
         assert!(matches!(
-            service.queue.grant_permit(&lease, 1, &FENCE, clock).await,
+            service
+                .queue
+                .grant_permit(&store, &lease, 1, &FENCE, clock)
+                .await,
             Err(QueueError::TransitionRejected)
         ));
         sqlx::query(
@@ -156,19 +170,147 @@ async fn permit_rechecks_schedule_changes_committed_after_claim() {
     assert!(
         service
             .queue
-            .grant_permit(&lease, 1, &FENCE, clock)
+            .grant_permit(&store, &lease, 1, &FENCE, clock)
             .await
             .is_ok()
     );
 }
 
 #[tokio::test]
+async fn dispatch_holds_job_when_firmware_expires_between_permit_clock_reads() {
+    let (_directory, service, store) = setup().await;
+    let lease = admitted_claim(&service, &store, "[1,2]").await;
+    sqlx::query("UPDATE devices SET last_seen_at = last_seen_at + 1 WHERE id = 1")
+        .execute(service.pool())
+        .await
+        .unwrap();
+    let observed = clock();
+    let first = ClockReading {
+        utc_ms: observed.utc_ms + 179_999,
+        ..observed
+    };
+    let second = ClockReading {
+        utc_ms: observed.utc_ms + 180_001,
+        monotonic: observed.monotonic + Duration::from_millis(2),
+    };
+    let readings = std::cell::Cell::new(0);
+    let read_clock = || {
+        let index = readings.get();
+        readings.set(index + 1);
+        [first, second][index]
+    };
+
+    let result = service
+        .queue
+        .dispatch_config(&store, &lease, 1, &FENCE, read_clock, async |_| {
+            panic!("Expired firmware must prevent dispatch")
+        })
+        .await;
+    assert!(matches!(result, Err(QueueError::TransitionRejected)));
+    assert_eq!(readings.get(), 2);
+    assert_eq!(state(&service, &lease).await, "held");
+    assert_eq!(attempt_reservations(service.pool()).await, NO_ATTEMPTS);
+}
+
+#[tokio::test]
+async fn dispatch_rejects_fence_for_another_ap_without_recording_an_attempt() {
+    let (_directory, service, store) = setup().await;
+    sqlx::raw_sql(
+        "INSERT INTO secret_versions VALUES ('fixture-3', 1, 'verified', 1, 'fixture');
+         INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+         VALUES (3, '192.0.2.3', 1, 'tachyon', 'fixture', 'ap', 'fixture-3', 1);",
+    )
+    .execute(service.pool())
+    .await
+    .unwrap();
+    let lease = admitted_claim(&service, &store, "[2]").await;
+    let wrong_ap = DispatchFence { ap_id: 3, ..FENCE };
+    let result = service
+        .queue
+        .dispatch_config(&store, &lease, 2, &wrong_ap, clock, async |_| {
+            panic!("A fence for another AP must prevent dispatch")
+        })
+        .await;
+
+    assert!(matches!(result, Err(QueueError::TransitionRejected)));
+    assert_eq!(attempt_reservations(service.pool()).await, NO_ATTEMPTS);
+}
+
+#[tokio::test]
+async fn concurrent_dispatches_on_the_same_ap_record_one_attempt() {
+    let (_directory, service, store) = setup().await;
+    let first_lease = admitted_claim(&service, &store, "[2]").await;
+    let second_job = insert_job(&service, "second-dispatch", "[1]").await;
+    let (started, wait_for_adapter) = tokio::sync::oneshot::channel();
+    let (finish, wait_for_second_dispatch) = tokio::sync::oneshot::channel();
+
+    let first = service.queue.dispatch_config(
+        &store,
+        &first_lease,
+        2,
+        &FENCE,
+        clock,
+        async move |permit| {
+            started.send(permit.attempt_id()).unwrap();
+            wait_for_second_dispatch.await.unwrap();
+            true
+        },
+    );
+    let second = async {
+        let first_attempt = wait_for_adapter.await.unwrap();
+        // Move the AP so the second job has an independent site lease.
+        sqlx::raw_sql(
+            "INSERT INTO sites (id, name) VALUES (2, 'second site');
+             UPDATE devices SET site_id = 2 WHERE site_id = 1;
+             UPDATE queue_jobs SET site_id = '2' WHERE state = 'queued';",
+        )
+        .execute(service.pool())
+        .await
+        .unwrap();
+        let now = clock();
+        approve_fixture_job(&store, second_job, now.utc_ms).await;
+        let request = LeaseRequest::new("second-worker", now, now.utc_ms + 60_000).unwrap();
+        let ScheduledClaim::Ready { lease, .. } = service
+            .queue
+            .claim_scheduled("2", second_job, &request, || now, &WINDOW)
+            .await
+            .unwrap()
+        else {
+            panic!("Expected a scheduled claim at the new site")
+        };
+        let result = service
+            .queue
+            .dispatch_config(&store, &lease, 1, &FENCE, clock, async |_| {
+                panic!("An outstanding attempt must reserve the AP")
+            })
+            .await;
+        finish.send(()).unwrap();
+        (first_attempt, result)
+    };
+    let (first, (attempt, second)) = tokio::join!(first, second);
+
+    assert!(first.unwrap());
+    assert!(matches!(second, Err(QueueError::TransitionRejected)));
+    assert_eq!(
+        attempt_reservations(service.pool()).await,
+        [(attempt, Some(FENCE.ap_id))]
+    );
+}
+
+async fn attempt_reservations(pool: &SqlitePool) -> Vec<(i64, Option<i64>)> {
+    sqlx::query_as("SELECT id, ap_id FROM config_write_attempts ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
 async fn pending_attempt_reserves_cpe_after_it_moves_to_another_site() {
-    let (_directory, service) = setup().await;
-    let old = admitted_claim(&service, "[2]").await;
+    let (_directory, service, store) = setup().await;
+    let old = admitted_claim(&service, &store, "[2]").await;
     let permit = service
         .queue
-        .grant_permit(&old, 2, &FENCE, clock)
+        .grant_permit(&store, &old, 2, &FENCE, clock)
         .await
         .unwrap();
     let job = insert_job(&service, "moved", "[2]").await;
@@ -184,6 +326,7 @@ async fn pending_attempt_reserves_cpe_after_it_moves_to_another_site() {
     .await
     .unwrap();
     let now = clock();
+    approve_fixture_job(&store, job, now.utc_ms).await;
     let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000).unwrap();
     let ScheduledClaim::Ready { lease, .. } = service
         .queue
@@ -195,7 +338,10 @@ async fn pending_attempt_reserves_cpe_after_it_moves_to_another_site() {
     };
     let fence = DispatchFence { ap_id: 3, ..FENCE };
     assert!(matches!(
-        service.queue.grant_permit(&lease, 2, &fence, clock).await,
+        service
+            .queue
+            .grant_permit(&store, &lease, 2, &fence, clock)
+            .await,
         Err(QueueError::TransitionRejected)
     ));
     let error = sqlx::query(
@@ -226,7 +372,7 @@ async fn pending_attempt_reserves_cpe_after_it_moves_to_another_site() {
     assert!(
         service
             .queue
-            .grant_permit(&lease, 2, &fence, clock)
+            .grant_permit(&store, &lease, 2, &fence, clock)
             .await
             .is_ok()
     );
@@ -234,11 +380,11 @@ async fn pending_attempt_reserves_cpe_after_it_moves_to_another_site() {
 
 #[tokio::test]
 async fn outcome_requires_an_unresolved_attempt_before_clearing_the_marker() {
-    let (_directory, service) = setup().await;
-    let lease = admitted_claim(&service, "[1]").await;
+    let (_directory, service, store) = setup().await;
+    let lease = admitted_claim(&service, &store, "[1]").await;
     let permit = service
         .queue
-        .grant_permit(&lease, 1, &FENCE, clock)
+        .grant_permit(&store, &lease, 1, &FENCE, clock)
         .await
         .unwrap();
     assert!(matches!(
@@ -283,6 +429,10 @@ async fn outcome_requires_an_unresolved_attempt_before_clearing_the_marker() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the migration and recovery fixture with its assertions"
+)]
 async fn migrated_attempts_block_permits_until_recovery_finishes()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::bootstrap::storage::MIGRATIONS;
@@ -340,8 +490,15 @@ async fn migrated_attempts_block_permits_until_recovery_finishes()
     assert_eq!(reservations, [Some(1), None, Some(1)]);
     assert!(!crate::executor::prepare_restore(&mut *pool.acquire().await?).await?);
 
+    let store = SecretStore::open(
+        pool.clone(),
+        directory.path().join("keys"),
+        directory.path().join("backups"),
+    )
+    .await?;
     let queue = Queue::new(pool.clone(), ClaimWriter, clock).await?;
     let now = clock();
+    approve_fixture_job(&store, 4, now.utc_ms).await;
     let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000)?;
     let ScheduledClaim::Ready { lease, .. } = queue
         .claim_scheduled("2", 4, &request, || now, &WINDOW)
@@ -351,7 +508,9 @@ async fn migrated_attempts_block_permits_until_recovery_finishes()
     };
     let other_ap = DispatchFence { ap_id: 4, ..FENCE };
     assert!(matches!(
-        queue.grant_permit(&lease, 4, &other_ap, clock).await,
+        queue
+            .grant_permit(&store, &lease, 4, &other_ap, clock)
+            .await,
         Err(QueueError::TransitionRejected)
     ));
 
@@ -367,14 +526,14 @@ async fn migrated_attempts_block_permits_until_recovery_finishes()
             .await?;
         if job != 1 {
             assert!(matches!(
-                queue.grant_permit(&lease, 1, &FENCE, clock).await,
+                queue.grant_permit(&store, &lease, 1, &FENCE, clock).await,
                 Err(QueueError::TransitionRejected)
             ));
         }
     }
     assert_eq!(
         queue
-            .grant_permit(&lease, 1, &FENCE, clock)
+            .grant_permit(&store, &lease, 1, &FENCE, clock)
             .await?
             .target_id(),
         1

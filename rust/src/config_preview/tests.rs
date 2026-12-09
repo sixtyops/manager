@@ -2,6 +2,7 @@ use axum::body::to_bytes;
 use sqlx::sqlite::SqlitePoolOptions;
 
 use super::*;
+use crate::recovery::SecretStore;
 
 #[tokio::test]
 async fn preview_reads_an_exact_secret_and_separates_offline_stale_and_unobserved_cpes() {
@@ -46,13 +47,17 @@ async fn preview_reads_an_exact_secret_and_separates_offline_stale_and_unobserve
          INSERT INTO standard_assignments (scope_level, scope_id, field, value_json, actor)
          VALUES ('global', 'all', 'channel', '0', 'fixture'),
                 ('ap', '1', 'channel', '11', 'fixture');
+         UPDATE devices SET firmware_version = '1.2.3', last_seen_at = unixepoch() - 2 WHERE id = 2;
+         UPDATE devices SET firmware_version = '1.2.3', last_seen_at = unixepoch() - 180 WHERE id = 3;
+         UPDATE devices SET firmware_version = '1.2.3', last_seen_at = unixepoch() + 300 WHERE id = 4;
          PRAGMA query_only = ON;",
     ).execute(&pool).await.unwrap();
 
+    let service = approval::Service::new(store).unwrap();
     let run = |payload| async {
         let request = serde_json::from_value(payload).unwrap();
         let admin = Extension(Admin::for_test());
-        let response = preview(State(store.clone()), admin, Ok(Json(request)))
+        let response = preview(State(service.clone()), admin, Ok(Json(request)))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -89,8 +94,9 @@ async fn preview_reads_an_exact_secret_and_separates_offline_stale_and_unobserve
     );
     assert_eq!(
         result["capability_gaps"][0]["reasons"],
-        json!(["firmware_unobserved", "missing_profile"])
+        json!(["firmware_unobserved"])
     );
+    assert_firmware_gaps(&result);
     let pending = run(payload(
         global,
         json!({"channel": 6, "snmp": {
@@ -100,10 +106,18 @@ async fn preview_reads_an_exact_secret_and_separates_offline_stale_and_unobserve
     .await;
     assert_eq!(
         pending["capability_gaps"][0]["reasons"],
-        json!([
-            "firmware_unobserved",
-            "missing_profile",
-            "secret_unavailable"
-        ])
+        json!(["firmware_unobserved", "secret_unavailable"])
     );
+}
+
+fn assert_firmware_gaps(result: &Value) {
+    let gaps = result["capability_gaps"].as_array().unwrap();
+    assert_eq!(gaps[1]["device_id"], 2);
+    assert_eq!(gaps[1]["firmware"], "1.2.3");
+    assert_eq!(gaps[1]["reasons"], json!(["missing_profile"]));
+    for (gap, id) in gaps[2..4].iter().zip([3, 4]) {
+        assert_eq!(gap["device_id"], id);
+        assert!(gap["firmware"].is_null());
+        assert_eq!(gap["reasons"], json!(["firmware_unobserved"]));
+    }
 }

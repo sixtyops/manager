@@ -3,8 +3,11 @@ use super::{
     QueueError,
 };
 
+use crate::recovery::SecretStore;
+
 impl<A: ClaimAudit> Queue<A> {
     /// Persist a permit before calling the private write adapter.
+    /// The committed attempt reserves the target's AP until reconciliation records an outcome.
     /// Follow an acknowledgement with reconciliation.
     ///
     /// Returns true if the adapter received an acknowledgement within the lease
@@ -15,13 +18,16 @@ impl<A: ClaimAudit> Queue<A> {
     /// Returns the permit error without calling the adapter.
     pub async fn dispatch_config(
         &self,
+        config_store: &SecretStore,
         lease: &Lease,
         target: i64,
         fence: &DispatchFence<'_>,
         clock: impl Fn() -> ClockReading,
         write: impl AsyncFnOnce(DispatchPermit) -> bool,
     ) -> Result<bool, QueueError> {
-        let permit = self.grant_permit(lease, target, fence, &clock).await?;
+        let permit = self
+            .grant_permit(config_store, lease, target, fence, &clock)
+            .await?;
         let budget = lease.remaining_budget(clock().monotonic);
         if budget.is_zero() {
             return Ok(false);

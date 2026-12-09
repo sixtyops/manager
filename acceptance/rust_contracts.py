@@ -49,6 +49,7 @@ REQUIRED_TESTS = (
     "acceptance/safety/test_standards_scope.py::test_scope_inheritance",
     "acceptance/safety/test_standards_scope.py::test_ap_group_writes_require_admin_and_current_revision",
     "acceptance/safety/test_standards_scope.py::test_override_removal_and_same_scope_conflict",
+    "acceptance/safety/test_classes_stages.py::test_unknown_change_class_has_no_apply_path",
     "acceptance/safety/test_classes_stages.py::test_preview_reports_gaps_and_blast_radius_without_writes",
     "acceptance/safety/test_executor_stop.py::test_config_writes_use_the_common_executor",
     "acceptance/safety/test_executor_stop.py::test_stop_survives_restart_and_audits_refused_writes",
