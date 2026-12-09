@@ -79,6 +79,7 @@ key. Export the current installation before you restore a backup.
 field named `backup`. Manager returns 201 with `backup_id`. The request limit
 is 64 MiB, including the multipart envelope. Manager returns 413 if the
 request exceeds the limit and 415 for an unsupported request media type.
+Manager returns 409 while another backup upload is active.
 The JSON export request still uses `POST /api/backups`.
 
 Manager keeps the most recent upload in private staging until the next upload

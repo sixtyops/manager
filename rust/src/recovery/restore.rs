@@ -23,6 +23,8 @@ pub(super) enum RestoreError {
     MissingKey,
     #[error("Check the recovery key and backup integrity.")]
     InvalidBackup,
+    #[error("Use a new operation ID for a different backup.")]
+    OperationConflict,
     #[error(transparent)]
     Auth(#[from] AuthError),
     #[error(transparent)]
@@ -100,7 +102,7 @@ impl SecretStore {
         .await?
         {
             if result.backup_id != backup_id {
-                return Err(StoreError::InvalidOperation.into());
+                return Err(RestoreError::OperationConflict);
             }
             let row = recovery_row(&mut conn)
                 .await?
@@ -131,14 +133,7 @@ impl SecretStore {
 
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         admin.require_current(&mut tx).await?;
-        let slot = files::write_slot(self.key_dir.clone(), key).await?;
         replace_rows(&mut tx, inventory).await?;
-        sqlx::query("INSERT OR REPLACE INTO recovery_keyring VALUES (1, 1, ?, ?, ?, 1)")
-            .bind(slot)
-            .bind(row.generation)
-            .bind(row.wrapped_keyring)
-            .execute(&mut *tx)
-            .await?;
         sqlx::query(
             "INSERT INTO recovery_restores (operation_id, backup_id, generation) VALUES (?, ?, ?)",
         )
@@ -149,6 +144,13 @@ impl SecretStore {
         .await?;
         admin
             .record(&mut tx, "recovery.restore_completed", backup_id)
+            .await?;
+        let slot = files::write_slot(self.key_dir.clone(), key).await?;
+        sqlx::query("INSERT OR REPLACE INTO recovery_keyring VALUES (1, 1, ?, ?, ?, 1)")
+            .bind(slot)
+            .bind(row.generation)
+            .bind(row.wrapped_keyring)
+            .execute(&mut *tx)
             .await?;
         tx.commit().await?;
 

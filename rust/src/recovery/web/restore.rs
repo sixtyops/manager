@@ -2,9 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json,
-    extract::{
-        DefaultBodyLimit, FromRequest, Multipart, Request, State, multipart::MultipartError,
-    },
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State, rejection::JsonRejection},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -61,8 +59,17 @@ pub(super) async fn backup(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .map(str::trim);
-    let backup_id = match media_type {
-        Some(media) if media.eq_ignore_ascii_case("multipart/form-data") => {
+    let backup_id =
+        if media_type.is_some_and(|media| media.eq_ignore_ascii_case("multipart/form-data")) {
+            if request
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<usize>().ok())
+                .is_some_and(|length| length > MAX_UPLOAD)
+            {
+                return Err(upload_error(StatusCode::PAYLOAD_TOO_LARGE));
+            }
             DefaultBodyLimit::max(MAX_UPLOAD).apply(&mut request);
             let multipart = Multipart::from_request(request, &store)
                 .await
@@ -70,34 +77,35 @@ pub(super) async fn backup(
             timeout(Duration::from_secs(60), upload(&store, multipart))
                 .await
                 .map_err(|_| message(StatusCode::REQUEST_TIMEOUT, "Upload the backup again."))??
-        }
-        Some(media) if media.eq_ignore_ascii_case("application/json") => {
-            let export: Export = input(Json::from_request(request, &store).await)
-                .map_err(IntoResponse::into_response)?;
+        } else {
+            let body = Json::from_request(request, &store).await;
+            if matches!(body, Err(JsonRejection::MissingJsonContentType(_))) {
+                return Err(message(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "Send JSON or a multipart backup.",
+                ));
+            }
+            let export: Export = input(body).map_err(IntoResponse::into_response)?;
             let operation_id = operation_id_or_generate(export.operation_id)
                 .map_err(IntoResponse::into_response)?;
             store
                 .export(operation_id, admin)
                 .await
                 .map_err(store_response)?
-        }
-        _ => {
-            return Err(message(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Send JSON or a multipart backup.",
-            ));
-        }
-    };
+        };
     Ok((StatusCode::CREATED, Json(json!({ "backup_id": backup_id }))))
 }
 
 async fn upload(store: &SecretStore, mut multipart: Multipart) -> Result<i64, Response> {
-    let mut staged = store.upload.lock().await;
+    let _permit = store
+        .upload_permit
+        .try_acquire()
+        .map_err(|_| message(StatusCode::CONFLICT, "Wait for the current backup upload."))?;
     let mut field = multipart
         .next_field()
         .await
-        .map_err(multipart_error)?
-        .filter(|field| field.name() == Some("backup"))
+        .map_err(|error| upload_error(error.status()))?
+        .filter(|field| field.name() == Some("backup") && field.file_name().is_some())
         .ok_or_else(invalid_upload)?;
     let directory = store.backup_dir.clone();
     let (file, path) = spawn_blocking(move || {
@@ -110,7 +118,11 @@ async fn upload(store: &SecretStore, mut multipart: Multipart) -> Result<i64, Re
     .map_err(|error| store_response(error.into()))?
     .into_parts();
     let mut file = File::from_std(file);
-    while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
+    while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(|error| upload_error(error.status()))?
+    {
         file.write_all(&chunk)
             .await
             .map_err(|error| store_response(error.into()))?;
@@ -121,13 +133,13 @@ async fn upload(store: &SecretStore, mut multipart: Multipart) -> Result<i64, Re
     if multipart
         .next_field()
         .await
-        .map_err(multipart_error)?
+        .map_err(|error| upload_error(error.status()))?
         .is_some()
     {
         return Err(invalid_upload());
     }
     let id = operation_id_or_generate(None).map_err(IntoResponse::into_response)?;
-    *staged = Some((id, Arc::new(path)));
+    *store.upload.lock().await = Some((id, Arc::new(path)));
     Ok(id)
 }
 
@@ -139,13 +151,14 @@ fn restore_error(error: RestoreError) -> Response {
     match error {
         RestoreError::Auth(error) => error.into_response(),
         RestoreError::Store(error) => store_response(error),
+        RestoreError::OperationConflict => message(StatusCode::CONFLICT, &error.to_string()),
         error => message(StatusCode::BAD_REQUEST, &error.to_string()),
     }
 }
 
-fn multipart_error(error: MultipartError) -> Response {
-    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        return message(error.status(), "The upload exceeds 64 MiB.");
+fn upload_error(status: StatusCode) -> Response {
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        return message(status, "The upload exceeds 64 MiB.");
     }
     invalid_upload()
 }

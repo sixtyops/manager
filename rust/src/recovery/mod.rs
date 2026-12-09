@@ -11,7 +11,7 @@ use fernet::{Fernet, MultiFernet};
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use zeroize::Zeroizing;
 
 use crate::auth::Admin;
@@ -55,6 +55,7 @@ pub struct SecretStore {
     pub(crate) writes: Arc<Mutex<()>>,
     pub(crate) backup_dir: PathBuf,
     upload: Arc<Mutex<restore::StagedUpload>>,
+    upload_permit: Arc<Semaphore>,
     key_dir: PathBuf,
     #[cfg(test)]
     rotation_pause: Option<Arc<tokio::sync::Barrier>>,
@@ -91,6 +92,7 @@ impl SecretStore {
             writes: Arc::new(Mutex::new(())),
             backup_dir,
             upload: Arc::default(),
+            upload_permit: Arc::new(Semaphore::new(1)),
             key_dir,
             #[cfg(test)]
             rotation_pause: None,
@@ -136,7 +138,14 @@ impl SecretStore {
         tokio::spawn(async move {
             let _write = write;
             let result = store.create_setup(reset_unverified).await;
-            store.reconcile_slots().await?;
+            if result.is_ok()
+                || matches!(
+                    store.status().await,
+                    Ok(RecoveryStatus::Unconfigured | RecoveryStatus::Unverified)
+                )
+            {
+                store.reconcile_slots().await?;
+            }
             result
         })
         .await?
