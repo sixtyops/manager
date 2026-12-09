@@ -128,7 +128,13 @@ async fn open(input: &Input) -> Result<Session, Error> {
         input.workspace.join("backups"),
     )
     .await?;
-    let mut session = Session::open(database.pool(), store, Zeroizing::new(String::new())).await?;
+    let mut session = Session::open(
+        database.pool(),
+        store,
+        Zeroizing::new(String::new()),
+        &url::Url::parse("http://127.0.0.1")?,
+    )
+    .await?;
     let form = |fields: &[(&str, &str)]| {
         url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(fields)

@@ -450,7 +450,21 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
         "standard": {"ntp": "time.new.example"},
     }
 
-    with target.start() as manager, manager.client() as client:
+    def ntp_probe():
+        command = shlex.split(os.environ.get("ACCEPTANCE_TACHYON_NTP_COMMAND", ""))
+        if not command:
+            subprocess.run(
+                ["cargo", "build", "--locked", "--example", "tachyon_ntp_probe"],
+                cwd=REPO / "rust", check=True, timeout=300,
+            )
+            cargo_target = os.environ.get("CARGO_TARGET_DIR", "target")
+            executable = REPO / "rust" / cargo_target / "debug" / "examples" / "tachyon_ntp_probe"
+            command = [str(executable)]
+        probe = replace(target, start_command=command + ["--serve"])
+        return probe, command
+
+    probe, command = ntp_probe() if target.name == "rust" else (target, None)
+    with probe.start() as manager, manager.client() as client:
         complete_setup(client, admin_password)
         login(client, "admin", admin_password)
         if client.post("/api/config-jobs/preview", json={}).status_code == 404:
@@ -473,16 +487,8 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
             "firmware_window_ramp_minutes": "[120]",
         }).status_code == 200
 
-    command = shlex.split(os.environ.get("ACCEPTANCE_TACHYON_NTP_COMMAND", ""))
-    if not command:
-        subprocess.run(
-            ["cargo", "build", "--locked", "--example", "tachyon_ntp_probe"],
-            cwd=REPO / "rust", check=True, timeout=300,
-        )
-        cargo_target = os.environ.get("CARGO_TARGET_DIR", "target")
-        executable = REPO / "rust" / cargo_target / "debug" / "examples" / "tachyon_ntp_probe"
-        command = [str(executable)]
-    probe = replace(target, start_command=command + ["--serve"])
+    if command is None:
+        probe, command = ntp_probe()
     context, pin = _device_tls(tmp_path / "ntp", ca="FALSE")
 
     with _device(context, fake.handler()) as address:

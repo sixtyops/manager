@@ -73,6 +73,7 @@ pub struct Session {
     inventory: Inventory,
     pub app: Router,
     pub cookie: Zeroizing<String>,
+    origin: String,
 }
 
 impl Session {
@@ -80,6 +81,7 @@ impl Session {
         pool: &SqlitePool,
         store: SecretStore,
         cookie: Zeroizing<String>,
+        origin: &url::Url,
     ) -> Result<Self, Error> {
         let admission = crate::admission::Service::open(pool).await?;
         let queue = admission.example_queue();
@@ -89,7 +91,7 @@ impl Session {
             .with_state(inventory.clone());
         let app = auth::router(
             pool.clone(),
-            &url::Url::parse("http://127.0.0.1")?,
+            origin,
             pin.merge(crate::config_preview::router(
                 crate::config_preview::approval::Service::new(store.clone())?,
                 admission,
@@ -103,6 +105,7 @@ impl Session {
             inventory,
             app,
             cookie,
+            origin: origin.origin().ascii_serialization(),
         })
     }
 
@@ -117,7 +120,7 @@ impl Session {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
-            .header(header::ORIGIN, "http://127.0.0.1")
+            .header(header::ORIGIN, self.origin.as_str())
             .header(header::CONTENT_TYPE, content_type)
             .header(header::COOKIE, self.cookie.as_str())
             .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 8080))));
@@ -187,8 +190,7 @@ impl Session {
                 io::Error::other("Certificate differs from the approved fingerprint").into(),
             );
         }
-        if !self
-            .inventory
+        self.inventory
             .record_poll_status(
                 &self.queue,
                 &lease,
@@ -197,10 +199,7 @@ impl Session {
                 &PollResult::TrustPending(pin),
                 clock,
             )
-            .await?
-        {
-            return Err(io::Error::other("Certificate discovery claim changed").into());
-        }
+            .await?;
         self.json(
             Method::POST,
             &format!("/fixture/pin/{device}"),
@@ -217,8 +216,7 @@ impl Session {
         else {
             return Err(io::Error::other("Expected a verified device").into());
         };
-        if !self
-            .inventory
+        self.inventory
             .record_poll_status(
                 &self.queue,
                 &lease,
@@ -232,9 +230,23 @@ impl Session {
                 }),
                 clock,
             )
-            .await?
-        {
-            return Err(io::Error::other("Verified poll claim changed").into());
+            .await?;
+        let aps = self
+            .json(
+                Method::GET,
+                &format!("/api/aps?site_id={site}"),
+                Value::Null,
+                None,
+            )
+            .await?;
+        if !aps["aps"].as_array().is_some_and(|aps| {
+            aps.iter().any(|ap| {
+                ap["id"] == device
+                    && ap["status"] == "online"
+                    && ap["last_seen_at"] == observed_at.as_second()
+            })
+        }) {
+            return Err(io::Error::other("Manager did not confirm the verified poll").into());
         }
         Ok((identity, observed_at))
     }

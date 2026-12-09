@@ -58,21 +58,57 @@ struct Input {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), ProbeError> {
     if std::env::args().nth(1).as_deref() == Some("--serve") {
-        if !config::Config::load()
-            .await?
-            .bind_address()
-            .ip()
-            .is_loopback()
-        {
-            return Err(io::Error::other("The probe HTTP server requires loopback").into());
-        }
-        serve().await?;
-        return Ok(());
+        return serve_probe().await;
     }
     let Ok(input) = serde_json::from_reader(io::stdin().lock()) else {
         return Err(io::Error::other("invalid_acceptance_tachyon_ntp_clock_input").into());
     };
     println!("{}", step(input).await?);
+    Ok(())
+}
+
+async fn serve_probe() -> Result<(), ProbeError> {
+    let config = config::Config::load().await?;
+    let bind = config.bind_address();
+    if !bind.ip().is_loopback() {
+        return Err(io::Error::other("The probe HTTP server requires loopback").into());
+    }
+    let directory =
+        tokio::fs::canonicalize(config.db_path.parent().ok_or_else(|| {
+            io::Error::other("The probe requires an acceptance database directory")
+        })?)
+        .await?;
+    workspace(&directory.join("manager.db"))?;
+    let database = bootstrap::storage::Database::open(&config.db_path).await?;
+    config.validate_key_directory().await?;
+    let origin = config.public_origin()?;
+    let mut backups = config.db_path.into_os_string();
+    backups.push(".backups");
+    let store =
+        recovery::SecretStore::open(database.pool().clone(), config.key_dir, backups.into())
+            .await?;
+    let session = Session::open(
+        database.pool(),
+        store,
+        Zeroizing::new(String::new()),
+        &origin,
+    )
+    .await?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let app = session.app.clone().merge(
+        axum::Router::new()
+            .route("/healthz", axum::routing::get(health::check))
+            .with_state(database),
+    );
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        terminate.recv().await;
+    })
+    .await?;
     Ok(())
 }
 
@@ -111,7 +147,13 @@ async fn step(input: Input) -> Result<Value, ProbeError> {
     let mut backups = database.into_os_string();
     backups.push(".backups");
     let store = recovery::SecretStore::open(pool.clone(), keys, backups.into()).await?;
-    let session = Session::open(&pool, store, input.cookie).await?;
+    let session = Session::open(
+        &pool,
+        store,
+        input.cookie,
+        &url::Url::parse("http://127.0.0.1")?,
+    )
+    .await?;
     let identity = ExpectedIdentity {
         model: "TNA-301".into(),
         role: Role::Ap,
