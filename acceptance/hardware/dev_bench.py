@@ -31,18 +31,6 @@ def version(value):
     return f"{match[1]}.{revision}" if revision else match[1]
 
 
-def radio_mac(value):
-    if not isinstance(value, str):
-        return None
-    value = value.strip().lower()
-    if not re.fullmatch(r"[0-9a-f]{12}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}", value):
-        return None
-    mac = value.replace(":", "").replace("-", "")
-    if int(mac, 16):
-        return mac
-    return None
-
-
 def require_owner_reservation(access_file, radio, run_name):
     stage.require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}", run_name),
                   "A named owner reservation for the bench AP is required")
@@ -121,18 +109,19 @@ class Radio:
         system, _ = self.request("GET", "/cgi.lua/status?type=system", deadline, token=token)
         return system["system"]["serial"]
 
-    def snapshot(self, deadline):
+    def snapshot(self, deadline, check_peer_scope):
         token = self.login(deadline)
         serial = self.identity(token, deadline)
         stage.require(serial == self.serial, "Protected AP serial differs")
         banks, _ = self.request("GET", "/cgi.lua/bootbank", deadline, token=token)
         wireless, _ = self.request("GET", "/cgi.lua/status?type=wireless,zones", deadline, token=token)
-        config, _ = self.request("GET", "/cgi.lua/config", deadline, token=token)
         peers = wireless["wireless"]["peers"]
         stage.require(isinstance(peers, list), "AP peer read is incomplete")
-        identities = {str(IPv4Address(peer["ipv4"])): radio_mac(peer.get("mac")) for peer in peers}
+        identities = {str(IPv4Address(peer["ipv4"])): stage.radio_mac(peer.get("mac")) for peer in peers}
         stage.require(len(identities) == len(peers) == len(set(identities.values()))
                       and None not in identities.values(), "AP peer identities are incomplete or duplicate")
+        check_peer_scope(identities)
+        config, _ = self.request("GET", "/cgi.lua/config", deadline, token=token)
         active, backup = banks["active"], banks["backup"]
         active_bank, backup_bank = active["bootbank"], backup["bootbank"]
         stage.require(type(active_bank) is int and type(backup_bank) is int
@@ -141,7 +130,7 @@ class Radio:
         ordered = (active, backup) if active_bank == 1 else (backup, active)
         body = encode(config)
         state = stage.State(serial, sha256(body).hexdigest(), active_bank,
-                            tuple(version(bank["firmux"]) for bank in ordered), frozenset(identities))
+                            tuple(version(bank["firmux"]) for bank in ordered), frozenset(identities.items()))
         return token, state, identities
 
 
@@ -189,7 +178,7 @@ class DevBench:
     def approved(self, device):
         if device != self.ap:
             return (device.role == "cpe" and device.parent == self.ap.ip
-                    and device.ip in (self.witnesses or {}))
+                    and device.ip in (self.witnesses or {}) and device.mac == self.witnesses[device.ip])
         require_owner_reservation(self.ap_access_file, self.radio, self.owner_reservation)
         try:
             with stage.bounded(stage.READ_SECONDS) as deadline:
@@ -204,37 +193,27 @@ class DevBench:
         return state
 
     def ap_snapshot(self, deadline):
-        token, state, peers = self.radio.snapshot(deadline)
-        self.check_witnesses(peers)
-        return token, state
-
-    def check_witnesses(self, peers):
-        baseline = peers if self.witnesses is None else self.witnesses
-        stage.require(peers.items() <= baseline.items(), "Unknown CPE peer in AP read-back")
-        rows = self.session.json("GET", "/api/cpes").get("cpes")
-        stage.require(isinstance(rows, list), "Manager dev CPE inventory unavailable")
-        children = {}
-        for row in rows:
-            ip, mac = row["ip"], radio_mac(row.get("mac"))
-            if row["ap_ip"] != self.ap.ip:
-                stage.require(ip not in baseline and mac not in baseline.values(), "CPE peer reparented")
-                continue
-            stage.require(ip in baseline and mac == baseline[ip] and ip not in children,
-                          "Unknown CPE peer in Manager dev inventory")
-            children[ip] = row.get("auth_status")
-        if self.witnesses is None:
-            stage.require(peers.keys() == children.keys(), "Unknown CPE peer in AP read-back")
-        if (peers.keys() != baseline.keys() or children.keys() != baseline.keys()
-                or any(status != "ok" for status in children.values())):
-            raise stage.ReadUnavailable("Baseline CPE witness unavailable")
-        for ip in baseline:
+        token, state, peers = self.radio.snapshot(deadline, self.check_peer_scope)
+        for ip in peers:
             try:
                 polled = self.session.json("POST", f"/api/configs/{ip}/poll")
             except stage.manager_login.ClientError:
                 raise stage.ReadUnavailable("CPE management read unavailable") from None
             if not isinstance(polled, dict) or polled.get("success") is not True or not polled.get("config_hash"):
                 raise stage.ReadUnavailable("CPE management read unavailable")
-        self.witnesses = baseline
+        self.witnesses = peers
+        return token, state
+
+    def check_peer_scope(self, peers):
+        baseline = peers if self.witnesses is None else self.witnesses
+        stage.require(peers.items() <= baseline.items(), "Unknown CPE peer in AP read-back")
+        devices = list(stage.inventory_rows(self.session, "cpe", "cpes"))
+        available = stage.witnesses_available(devices, self.ap, baseline)
+        if self.witnesses is None:
+            children = {device.ip for device in devices if device.parent == self.ap.ip}
+            stage.require(peers.keys() == children, "Unknown CPE peer in AP read-back")
+        if peers.keys() != baseline.keys() or not available:
+            raise stage.ReadUnavailable("Baseline CPE witness unavailable")
 
     def expected_config(self, device, original, snapshot_id, *, deadline):
         stage.require(device == self.ap, "Config plan is outside the AP scope")
@@ -274,6 +253,8 @@ class DevBench:
     def config_request(self, change, token, deadline, *, dry_run):
         require_owner_reservation(self.ap_access_file, self.radio, self.owner_reservation)
         path = "/cgi.lua/config" + ("?dry_run=true" if dry_run else "")
+        if not dry_run:
+            stage.admit_scope(self.session, self, change.target, change.before.peers)
         result, _ = self.radio.request("POST", path, deadline, token=token,
                                        body=self.configs[change.after.config_hash])
         stage.require(type(result.get("success")) is bool and "error" not in result,

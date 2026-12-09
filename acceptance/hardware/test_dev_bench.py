@@ -94,9 +94,8 @@ def set_peers(handler, *peers):
     handler.replies[WIRELESS] = encode(wireless)
 
 
-def radio_fixture(*, peer=False, lose_reply=False):
-    requests = []
-    parent = recording_handler(DEV_SERIAL, requests)
+def radio_fixture(*, peer=False, lose_reply=False, requests=None):
+    parent = recording_handler(DEV_SERIAL, [] if requests is None else requests)
     config = {"system": {"location": "Starting location"}}
     parent.replies[CONFIG, ""] = encode(config)
     if peer:
@@ -230,9 +229,15 @@ def test_adapter_uses_exact_ap_plan(tmp_path, fault, monkeypatch):
     ("reparented", "CPE peer reparented"),
     ("identity changed", "Unknown CPE peer"),
     ("unreachable", "read-back expired"),
+    ("reparented at write dispatch", "Write completion is unknown"),
+    ("reparented at restore dispatch", "Write completion is unknown"),
+    ("inventory MAC changed on second restore read", "Unknown CPE peer in Manager dev inventory"),
+    ("reparented after restore read-back", "CPE peer reparented"),
+    ("unknown with config read failure", "Unknown CPE peer in AP read-back"),
 ])
 def test_adapter_verifies_cpe_witnesses(tmp_path, monkeypatch, fault, refusal):
-    handler, writes = radio_fixture(peer=True)
+    requests = []
+    handler, writes = radio_fixture(peer=True, requests=requests)
     journal = tmp_path / "recovery"
     with serve_fake_devices({FAKE_IP: handler}) as fingerprint, holder(journal) as lock:
         assert lock.stdout.readline() == b"ACQUIRED\n"
@@ -242,10 +247,19 @@ def test_adapter_verifies_cpe_witnesses(tmp_path, monkeypatch, fault, refusal):
                          owner_reservation=RESERVATION, ap_access_file=access)
         session = bench.session = ManagerFake(handler, managed_child=True)
         exchange = acceptance_lock.exchange
+        manager_request = session.json
         read_counts = []
         elapsed = 0
+        fault_at_poll = None
+        rejected_config_read = None
+        request_offset = None
 
         def witness_fault(read_fd, write_fd, command, data=None):
+            nonlocal fault_at_poll, rejected_config_read, request_offset
+            if command == "audit" and data["status"] == "dispatch":
+                phase = "restore" if data["operation"] == "config restore" else "write"
+                if fault == f"reparented at {phase} dispatch":
+                    fault_at_poll = session.management_reads + 1
             if command == "audit" and data["status"] == "read-back started":
                 read_counts.append(session.management_reads)
                 if data["operation"] == "config write":
@@ -259,29 +273,66 @@ def test_adapter_verifies_cpe_witnesses(tmp_path, monkeypatch, fault, refusal):
                         set_peers(handler, (CPE_IP, "02:00:00:00:02:03"))
                     if fault == "unreachable":
                         session.management_available = False
+                    if fault == "unknown with config read failure":
+                        set_peers(handler, (CPE_IP, CPE_MAC), ("127.0.0.3", "02:00:00:00:02:03"))
+                        rejected_config_read = handler.replies.pop((CONFIG, ""))
+                        request_offset = len(requests)
                 elif fault == "missing after restore":
                     set_peers(handler)
+                elif fault == "inventory MAC changed on second restore read":
+                    fault_at_poll = session.management_reads + 2
             if command == "audit" and data["status"] == "read-back passed":
                 assert session.management_reads - read_counts[-1] == 2
-            return exchange(read_fd, write_fd, command, data)
+            confirmed = exchange(read_fd, write_fd, command, data)
+            if (confirmed and fault == "reparented after restore read-back" and command == "audit"
+                    and data == {"operation": "config restore", "status": "read-back passed"}):
+                session.children[0]["ap_ip"] = "127.0.0.3"
+            return confirmed
+
+        def change_inventory_after_poll(method, path):
+            response = manager_request(method, path)
+            if path == f"/api/configs/{CPE_IP}/poll" and session.management_reads == fault_at_poll:
+                if fault == "inventory MAC changed on second restore read":
+                    session.children[0]["mac"] = "02:00:00:00:02:03"
+                else:
+                    session.children[0]["ap_ip"] = "127.0.0.3"
+            return response
 
         def wait_for_peer(_seconds):
-            nonlocal elapsed
+            nonlocal elapsed, rejected_config_read
             if fault == "returns":
                 set_peers(handler, (CPE_IP, CPE_MAC))
+            if rejected_config_read is not None:
+                set_peers(handler, (CPE_IP, CPE_MAC))
+                handler.replies[CONFIG, ""] = rejected_config_read
+                rejected_config_read = None
             if fault in ("missing", "unreachable") or fault == "missing after restore" and len(read_counts) == 2:
                 elapsed += stage.READ_BACK_SECONDS
 
         monkeypatch.setattr(acceptance_lock, "exchange", witness_fault)
+        monkeypatch.setattr(session, "json", change_inventory_after_poll)
         monkeypatch.setattr(stage, "monotonic", lambda: monotonic() + elapsed)
         monkeypatch.setattr(stage, "sleep", wait_for_peer)
         with (pytest.raises(stage.Refused, match=refusal) if refusal else nullcontext()):
             stage.run(bench, connection=lambda: nullcontext(session), plans=(stage.config_plan,))
-        assert len(read_counts) == (2 if not refusal or fault == "missing after restore" else 1)
-        assert writes == ["Manager dev acceptance"] + (["Starting location"] if len(read_counts) == 2 else [])
+        restore_read_back = not refusal or fault in (
+            "missing after restore", "inventory MAC changed on second restore read",
+            "reparented after restore read-back",
+        )
+        if fault == "reparented at write dispatch":
+            assert not read_counts
+            assert writes == []
+        else:
+            assert len(read_counts) == (2 if restore_read_back else 1)
+            assert writes == ["Manager dev acceptance"] + (["Starting location"] if restore_read_back else [])
+        if fault == "unknown with config read failure":
+            assert request_offset is not None
+            assert ("GET", CONFIG) not in requests[request_offset:]
         assert bench.has_lock(stage.LOCK_PATH)
         assert journal.exists() == bool(refusal)
-        record = journal if refusal else next(tmp_path.glob("verified-*"))
+        verified_records = list(tmp_path.glob("verified-*"))
+        assert len(verified_records) == (0 if refusal else 1)
+        record = journal if refusal else verified_records[0]
         saved = json.loads(record.read_text().splitlines()[0])
         assert saved["cpe_witnesses"] == {CPE_IP: CPE_MAC.replace(":", "")}
 

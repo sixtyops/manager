@@ -7,6 +7,7 @@ from ipaddress import IPv4Address
 from itertools import pairwise
 from math import inf
 import os
+import re
 from time import monotonic, sleep
 
 from scripts.bench import manager_login
@@ -49,6 +50,8 @@ class Device:
     ip: str
     role: str
     parent: str | None = None
+    mac: str | None = None
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -57,7 +60,7 @@ class State:
     config_hash: str
     active_bank: int
     banks: tuple[str, str]
-    peers: frozenset[str]
+    peers: frozenset[tuple[str, str]]
 
 
 @dataclass(frozen=True)
@@ -93,19 +96,51 @@ def connect():
                 raise Refused("Manager dev session revocation unconfirmed") from None
 
 
+def radio_mac(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{12}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}", value):
+        return None
+    mac = value.replace(":", "").replace("-", "")
+    if int(mac, 16):
+        return mac
+    return None
+
+
+def inventory_rows(session, role, collection):
+    rows = session.json("GET", f"/api/{collection}").get(collection)
+    require(isinstance(rows, list), "Manager dev inventory unavailable")
+    for row in rows:
+        ip = row.get("ip")
+        require(isinstance(ip, str) and ip == str(IPv4Address(ip)), "Invalid inventory address")
+        if role == "cpe":
+            yield Device(ip, role, row["ap_ip"], radio_mac(row.get("mac")), row.get("auth_status") == "ok")
+        else:
+            yield Device(ip, role, enabled=row.get("enabled") in (1, True))
+
+
 def inventory(session):
     devices = {}
-    for role, collection in (("ap", "aps"), ("cpe", "cpes"), ("switch", "switches")):
-        rows = session.json("GET", f"/api/{collection}").get(collection)
-        require(isinstance(rows, list), "Manager dev inventory unavailable")
-        for row in rows:
-            ip = row.get("ip")
-            require(isinstance(ip, str) and ip == str(IPv4Address(ip)), "Invalid inventory address")
-            require(ip not in devices, "Manager dev inventory has duplicate addresses")
-            enabled = row.get("auth_status") == "ok" if role == "cpe" else row.get("enabled") in (1, True)
-            device = Device(ip, role, row["ap_ip"] if role == "cpe" else None)
-            devices[ip] = device if enabled else None
+    for role, collection in (("switch", "switches"), ("ap", "aps"), ("cpe", "cpes")):
+        for device in inventory_rows(session, role, collection):
+            require(device.ip not in devices, "Manager dev inventory has duplicate addresses")
+            devices[device.ip] = device
     return devices
+
+
+def witnesses_available(devices, ap, expected):
+    children = {}
+    for device in devices:
+        if device.role != "cpe":
+            continue
+        if device.parent != ap.ip:
+            require(device.ip not in expected and device.mac not in expected.values(), "CPE peer reparented")
+            continue
+        require(device.ip in expected and device.mac == expected[device.ip] and device.ip not in children,
+                "Unknown CPE peer in Manager dev inventory")
+        children[device.ip] = device.enabled
+    return children.keys() == expected.keys() and all(children.values())
 
 
 def admit(session, bench, device=None):
@@ -126,6 +161,15 @@ def admit(session, bench, device=None):
 def admit_device(session, bench, device):
     require(inventory(session).get(device.ip) == device, "Device left Manager dev inventory")
     require(bench.approved(device) is True, "Device is outside the approved lab scope")
+
+
+def admit_scope(session, bench, device, peers):
+    devices = inventory(session)
+    require(devices.get(device.ip) == device, "Device left Manager dev inventory")
+    require(witnesses_available(devices.values(), device, dict(peers))
+            and all(bench.approved(devices[ip]) is True for ip, _ in peers),
+            "Connected device is outside the approved Manager dev inventory")
+    require(bench.has_lock(LOCK_PATH) is True, "Dev hardware lock unavailable")
 
 
 def backup(session, device, state):
@@ -166,15 +210,7 @@ def observe(session, bench, device, *, limit=inf):
         "Device read-back is incomplete",
     )
     with bounded(CHECK_SECONDS, limit=limit):
-        devices = inventory(session)
-        require(devices.get(device.ip) == device, "Device left Manager dev inventory during read-back")
-        for ip in state.peers:
-            peer = devices.get(ip)
-            require(
-                peer == Device(ip, "cpe", device.ip) and bench.approved(peer) is True,
-                "Connected device is outside the approved Manager dev inventory",
-            )
-        require(bench.has_lock(LOCK_PATH) is True, "Dev hardware lock unavailable")
+        admit_scope(session, bench, device, state.peers)
     return state
 
 
@@ -251,7 +287,9 @@ def restore(session, bench, change, restores, state):
                 with bounded(CHECK_SECONDS, limit=deadline):
                     record(bench, step, "read-back passed")
     with bounded(CHECK_SECONDS, limit=deadline):
-        admit(session, bench, change.target)
+        admit(session, bench)
+        require(bench.approved(change.target) is True, "Device is outside the approved lab scope")
+        admit_scope(session, bench, change.target, change.before.peers)
         record(bench, change, "starting state verified")
     require(restored, "Restore reported failure and starting state is verified")
 
@@ -314,7 +352,7 @@ def run(bench, *, connection=None, plans=(config_plan, firmware_plan)):
         with bounded(CHECK_SECONDS):
             admit(session, bench)
             selected = [device for device in inventory(session).values()
-                        if device and device.role == "ap" and bench.approved(device) is True]
+                        if device.enabled and device.role == "ap" and bench.approved(device) is True]
             require(selected, "No approved Tachyon AP in Manager dev inventory")
         for device in selected:
             exercise(session, bench, device, plans)

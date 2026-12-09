@@ -117,7 +117,7 @@ def test_refuses_devices_outside_scope(lab, reason):
         aps[0]["ip"] = "192.0.2.5"
     else:
         bench.read.side_effect = None
-        bench.read.return_value = replace(original, peers=frozenset({"192.0.2.5"}))
+        bench.read.return_value = replace(original, peers=frozenset({("192.0.2.5", "020000000205")}))
     with pytest.raises(stage.Refused):
         stage.run(bench)
     bench.write.assert_not_called()
