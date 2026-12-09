@@ -194,7 +194,7 @@ def test_wrapper_has_no_tracing_or_environment_dump():
 def test_wrapper_extracts_archive_from_file_not_pipe():
     source = WRAPPER.read_text()
 
-    assert 'git archive HEAD > "$archive_file"' in source
+    assert 'git archive "$source_sha" > "$archive_file"' in source
     assert 'tar -x -f "$archive_file" -C "$code_dir"' in source
     assert 'git archive HEAD | tar' not in source
 
@@ -258,14 +258,19 @@ def test_wrapper_refuses_short_access_value(tmp_path):
     assert "bench-user" not in output
 
 
-def _make_bench_repo(tmp_path):
+def _make_bench_repo(tmp_path, *, live_wrapper=False):
     base_env = {"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME": str(tmp_path)}
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "README").write_text("bench\n")
+    if live_wrapper:
+        wrapper = repo / WRAPPER.relative_to(REPO)
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_bytes(WRAPPER.read_bytes())
+        (wrapper.parent / "acceptance_lock.py").touch()
     for cmd in (
         ["git", "init", "-q"],
-        ["git", "add", "README"],
+        ["git", "add", "."],
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
         ["git", "update-ref", "refs/remotes/origin/main", "HEAD"],
     ):
@@ -275,10 +280,148 @@ def _make_bench_repo(tmp_path):
     return base_env, repo, head
 
 
+@pytest.mark.parametrize("changed_path", [
+    "scripts/bench/run-readonly-bench.sh",
+    "acceptance/hardware/dev_bench.py",
+    "acceptance/conftest.py",
+    "conftest.py",
+    "pyproject.toml",
+    "invoked wrapper",
+    None,
+])
+def test_live_wrapper_refuses_candidate_bench_changes_or_missing_reservation(tmp_path, changed_path):
+    env, repo, _ = _make_bench_repo(tmp_path, live_wrapper=True)
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=repo, env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit():
+        git("add", ".")
+        git("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+            "commit", "-q", "-m", "bench fixture")
+
+    reservation = []
+    invoked_wrapper = WRAPPER
+    if changed_path == "invoked wrapper":
+        invoked_wrapper = tmp_path / WRAPPER.name
+        invoked_wrapper.write_bytes(WRAPPER.read_bytes() + b"\n")
+        invoked_wrapper.chmod(0o755)
+        reservation = ["--owner-reservation", "offline-proof"]
+    elif changed_path:
+        changed = repo / changed_path
+        changed.parent.mkdir(parents=True, exist_ok=True)
+        with changed.open("a") as file:
+            file.write("\n# Candidate change\n")
+        commit()
+        reservation = ["--owner-reservation", "offline-proof"]
+
+    result = subprocess.run(
+        [str(invoked_wrapper), git("rev-parse", "HEAD"), "--mode", "hardware-acceptance", *reservation],
+        cwd=repo, env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 2
+    expected = {
+        "invoked wrapper": "the live wrapper differs from merged origin/main",
+        None: "requires --owner-reservation RUN",
+    }.get(changed_path, "live bench code or pytest hooks differ from merged origin/main")
+    assert expected in result.stderr
+
+
 def _access_file(path, contents, mode=0o600):
     path.write_text(contents)
     path.chmod(mode)
     return path
+
+
+@pytest.mark.parametrize("entry,accepted", [
+    ("", False),
+    ("192.0.2.20 fake-serial another-run", False),
+    ("192.0.2.21 fake-serial offline-proof", False),
+    ("192.0.2.20 other-serial offline-proof", False),
+    ("192.0.2.20 fake-serial offline-proof", True),
+])
+def test_live_wrapper_checks_protected_reservation_before_ssh(tmp_path, entry, accepted):
+    tmp_path = tmp_path.resolve()
+    env, repo, head = _make_bench_repo(tmp_path, live_wrapper=True)
+    manager = _access_file(tmp_path / "manager.env",
+                           "Manager URL: https://sixtyops-dev.infra.treehouse.mn\n"
+                           "Manager CA file: /tmp/ca.pem\nManager username: fake-user\n"
+                           "Manager password: fake-manager-pass\n")
+    ap = _access_file(tmp_path / "ap.env",
+                      "AP IP: 192.0.2.20\nAP serial: fake-serial\nAP certificate SHA256: fake-cert\n"
+                      "Shared device username: fake-user\nShared device password: fake-ap-pass\n"
+                      + (f"AP owner reservation: {entry}\n" if entry else ""))
+    ssh_stub = tmp_path / "ssh"
+    ssh_stub.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$SSH_CALLS"\nexit 1\n')
+    ssh_stub.chmod(0o755)
+    calls = tmp_path / "ssh-calls"
+    result = subprocess.run(
+        [str(WRAPPER), head, "--mode", "hardware-acceptance", "--owner-reservation", "offline-proof"],
+        cwd=repo, capture_output=True, text=True, timeout=10,
+        env={**env, "PATH": f"{tmp_path}:{env['PATH']}", "SSH_CALLS": str(calls),
+             "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE": str(manager),
+             "SIXTYOPS_BENCH_AP_ACCESS_FILE": str(ap),
+             "SIXTYOPS_BENCH_DEV_HOST_ALIAS": "fake-host",
+             "SIXTYOPS_BENCH_PYTHON": "/usr/bin/true",
+             "SIXTYOPS_BENCH_SUMMARY_DIR": str(tmp_path / "out")},
+    )
+    output = result.stdout + result.stderr
+    if accepted:
+        assert result.returncode == 1, output
+        assert calls.read_text().splitlines() == ["-T fake-host hostname"]
+    else:
+        assert result.returncode == 2, output
+        assert "the protected owner reservation does not match the selected AP and run" in output
+        assert not calls.exists()
+    assert "fake-ap-pass" not in output
+    assert "fake-manager-pass" not in output
+
+
+@pytest.mark.parametrize("redact_status,tee_status,expected_status", [(0, 0, 0), (17, 0, 17), (0, 19, 19)])
+def test_live_wrapper_rejects_failed_output_pipeline(tmp_path, redact_status, tee_status, expected_status):
+    tmp_path = tmp_path.resolve()
+    env, repo, head = _make_bench_repo(tmp_path, live_wrapper=True)
+    manager = _access_file(tmp_path / "manager.env",
+                           "Manager URL: https://sixtyops-dev.infra.treehouse.mn\n"
+                           "Manager CA file: /tmp/ca.pem\nManager username: fake-user\n"
+                           "Manager password: fake-manager-pass\n")
+    ap = _access_file(tmp_path / "ap.env",
+                      "AP IP: 192.0.2.20\nAP serial: fake-serial\nAP certificate SHA256: fake-cert\n"
+                      "Shared device username: fake-user\nShared device password: fake-ap-pass\n"
+                      "AP owner reservation: 192.0.2.20 fake-serial offline-proof\n")
+    ssh = tmp_path / "ssh"
+    ssh.write_text('#!/bin/sh\ncase "$3" in\n'
+                   "  hostname) echo manager-dev01 ;;\n"
+                   "  flock*) echo ACQUIRED; cat >/dev/null ;;\n"
+                   "  *) exit 90 ;;\nesac\n")
+    python = tmp_path / "python"
+    python.write_text('#!/bin/sh\ncase "$2" in\n'
+                      f"  */redact.py) cat; exit {redact_status} ;;\n"
+                      '  -c) case "$3" in *pytest.main*) echo "fake pytest passed" ;; esac ;;\n'
+                      "  *) exit 91 ;;\nesac\n")
+    tee = tmp_path / "tee"
+    tee.write_text(f'#!/bin/sh\n/usr/bin/tee "$@" || exit $?\nexit {tee_status}\n')
+    for stub in (ssh, python, tee):
+        stub.chmod(0o700)
+    output_dir = tmp_path / "out"
+
+    result = subprocess.run(
+        [str(WRAPPER), head, "--mode", "hardware-acceptance", "--owner-reservation", "offline-proof"],
+        cwd=repo, capture_output=True, text=True, timeout=10,
+        env={**env, "PATH": f"{tmp_path}:{env['PATH']}",
+             "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE": str(manager),
+             "SIXTYOPS_BENCH_AP_ACCESS_FILE": str(ap),
+             "SIXTYOPS_BENCH_DEV_HOST_ALIAS": "fake-host",
+             "SIXTYOPS_BENCH_PYTHON": str(python),
+             "SIXTYOPS_BENCH_SUMMARY_DIR": str(output_dir)},
+    )
+
+    assert "fake pytest passed" in result.stdout
+    assert result.returncode == expected_status, result.stdout + result.stderr
+    summary = next(output_dir.glob("*.summary.txt")).read_text()
+    expected_result = "PASS" if expected_status == 0 else f"FAIL (exit {expected_status})"
+    assert f"overall: {expected_result}\n" in summary
 
 
 def _run_local_poll(tmp_path, *, manager=None, ap=None, legacy=None, python_stub=None, env_extra=None):
@@ -591,11 +734,11 @@ def test_lab_update_validates_host_holds_and_releases_lock(
     state = tmp_path / "lock-held"
     python_stub = tmp_path / "python"
     calls = tmp_path / "python-calls"
-    python_stub.write_text("#!/bin/sh\ncase \"$1\" in *lab_update.py|*readonly_poll.py) echo \"$1\" >> \"$PYTHON_CALLS\" ;; esac\ncase \"$1\" in *lab_update.py) [ -e \"$LOCK_STATE\" ] || exit 90; echo lock-probe || exit 91; read -r reply || exit 92; exec >&2; [ \"$reply\" = lock-probe ] || exit 93; printf '%s\\n%s\\n' \"$SIXTYOPS_BENCH_SM_303L_IP\" \"$SIXTYOPS_BENCH_SM_303X_IP\" > \"$APPROVAL_OUT\"; if [ \"$JOB_RUNNING\" = 1 ]; then echo 'lab-update: FAIL: job still running; closing the SSH lock session'; exit 75; fi; [ \"$HELPER_FAIL\" = 1 ] && exit 1 ;; esac\nexit 0\n")
+    python_stub.write_text("#!/bin/sh\ncase \"$1\" in *lab_update.py|*readonly_poll.py) echo \"$1\" >> \"$PYTHON_CALLS\" ;; esac\ncase \"$1\" in *lab_update.py) [ -e \"$LOCK_STATE\" ] || exit 90; echo 00000000000000000000000000000001 || exit 91; read -r reply || exit 92; exec >&2; [ \"$reply\" = 00000000000000000000000000000001 ] || exit 93; printf '%s\\n%s\\n' \"$SIXTYOPS_BENCH_SM_303L_IP\" \"$SIXTYOPS_BENCH_SM_303X_IP\" > \"$APPROVAL_OUT\"; if [ \"$JOB_RUNNING\" = 1 ]; then echo 'lab-update: FAIL: job still running; closing the SSH lock session'; exit 75; fi; [ \"$HELPER_FAIL\" = 1 ] && exit 1 ;; esac\nexit 0\n")
     python_stub.chmod(0o755)
     ssh_stub = bin_dir / "ssh"
     ssh_stub.write_text("#!/bin/sh\nif [ \"$1\" = -T ] && [ \"$3\" = hostname ]; then echo \"$SSH_HOSTNAME\"; exit 0; fi\n"
-                        "if [ \"$1\" = -T ] && [ \"$3\" = 'flock -n /var/lock/sixtyops-dev-hardware.lock -c \"echo ACQUIRED; cat\"' ]; then "
+                        "if [ \"$1\" = -T ] && printf %s \"$3\" | grep -q '^flock -n /var/lock/sixtyops-dev-hardware.lock python3 -c '; then "
                         "echo \"$3\" > \"$LOCK_COMMAND\"; if [ \"$HOLDER_CONFIRMS\" != 1 ]; then echo DENIED; exit 1; fi; "
                         "touch \"$LOCK_STATE\"; trap 'rm -f \"$LOCK_STATE\"' EXIT; trap 'exit 0' TERM; echo ACQUIRED; cat; exit 0; fi\n")
     ssh_stub.chmod(0o755)
@@ -643,7 +786,7 @@ def test_lab_update_validates_host_holds_and_releases_lock(
         assert approved_values == ["192.0.2.45"]
         assert "192.0.2.45" not in output
     if host_matches and holder_confirms and not job_running:
-        assert "echo ACQUIRED; cat" in (tmp_path / "lock-command").read_text()
+        assert "flock -n /var/lock/sixtyops-dev-hardware.lock python3" in (tmp_path / "lock-command").read_text()
 
 
 @pytest.mark.parametrize("approval_lines", [

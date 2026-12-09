@@ -39,11 +39,12 @@ def _read_limited(response, limit: int = MAX_BODY) -> bytes:
     raise ClientError("response exceeds size limit")
 
 
-def _request(base, method, route, *, cafile=None, body=None, headers=None, status=200):
+def _request(base, method, route, *, cafile=None, body=None, headers=None, status=200, context=None):
     url = urlsplit(base)
     if url.scheme != "https" or not url.hostname or url.username or url.query or url.fragment:
         raise ClientError("invalid HTTPS API origin")
-    context = ssl.create_default_context(cafile=cafile)
+    if context is None:
+        context = ssl.create_default_context(cafile=cafile)
     connection = http.client.HTTPSConnection(url.hostname, url.port, context=context, timeout=TIMEOUT)
     try:
         if headers is None:
@@ -89,7 +90,8 @@ class Session:
     def send(self, method, path, *, body=None, headers=None, status=200):
         headers = {"Accept": "application/json", **(headers or {})}
         if method != "GET":
-            headers["Origin"] = self.base
+            origin = urlsplit(self.base)
+            headers["Origin"] = f"{origin.scheme}://{origin.netloc}"
         if self.cookie:
             headers["Cookie"] = self.cookie
         return self.request(self.base, method, path, cafile=self.cafile,

@@ -13,7 +13,7 @@ fi
 #
 # Usage, from the root of the checkout under test:
 #   /path/to/run-readonly-bench.sh <full-commit-sha> \
-#     [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both]
+#     [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both] [--owner-reservation RUN]
 #
 # Run this script from a trusted checkout of main. It tests the checkout in
 # the current directory, so the commit under test does not need to contain it.
@@ -49,7 +49,7 @@ refuse() {
 }
 
 usage() {
-  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both]" >&2
+  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both] [--owner-reservation RUN]" >&2
   exit 2
 }
 
@@ -96,6 +96,7 @@ stop_id=""
 firmware_file=""
 bank_mode=one
 target=ap
+owner_reservation=""
 while [ $# -gt 0 ]; do
   case $1 in
     --mode)
@@ -129,14 +130,22 @@ while [ $# -gt 0 ]; do
       target=$2
       shift
       ;;
+    --owner-reservation)
+      [ $# -ge 2 ] || usage
+      owner_reservation=$2
+      shift
+      ;;
     *) refuse "unknown option" ;;
   esac
   shift
 done
 case $mode in
-  integration | local-poll | session-proof | local-switch | firmware-stop | lab-update) ;;
+  integration | local-poll | session-proof | local-switch | firmware-stop | lab-update | hardware-acceptance) ;;
   *) refuse "unknown mode" ;;
 esac
+if [ "$mode" = hardware-acceptance ] && { [ "${CI+x}" ] || [ "${GITHUB_ACTIONS+x}" ]; }; then
+  refuse "hardware acceptance must run outside CI"
+fi
 if [ "$mode" = lab-update ]; then
   [ -n "$firmware_file" ] || refuse "lab-update requires --firmware-file"
   [[ $firmware_file != */* && $firmware_file != *\\* && $firmware_file = *.bin ]] || refuse "lab-update requires a .bin filename without a path"
@@ -156,14 +165,7 @@ fi
 [[ $duration_min =~ ^[1-9][0-9]{0,2}$ ]] || refuse "--duration-min must be a whole number from 1 to 999"
 
 bench_dir=$(physical_dir "$(dirname "$0")")
-READONLY_TESTS=()
-while IFS= read -r test_file; do
-  [ -n "$test_file" ] && READONLY_TESTS+=("$test_file")
-done < "$bench_dir/readonly-tests.txt"
-DESELECT=()
-while IFS= read -r test_node; do
-  [ -n "$test_node" ] && DESELECT+=("$test_node")
-done < "$bench_dir/readonly-deselect.txt"
+wrapper="$bench_dir/${0##*/}"
 
 # 1. Exact-head proof. This runs before the script reads the access file.
 [[ $expected_sha =~ ^[0-9a-f]{40}$ ]] || refuse "the SHA must be a full 40-character lowercase commit ID"
@@ -175,8 +177,32 @@ head_sha=$(git rev-parse HEAD)
 [ -z "$(git status --porcelain)" ] || refuse "the working tree has changes or untracked files"
 
 base=$(git merge-base origin/main HEAD 2>/dev/null) || refuse "cannot find the merge base with origin/main"
+source_sha=$head_sha
+if [ "$mode" = hardware-acceptance ]; then
+  source_sha=$(git rev-parse --verify 'origin/main^{commit}') || refuse "merged origin/main is unavailable"
+  git diff --quiet --no-ext-diff --no-textconv "$source_sha" "$head_sha" -- \
+    acceptance scripts/bench scripts/__init__.py conftest.py pyproject.toml \
+    || refuse "live bench code or pytest hooks differ from merged origin/main"
+  git show "$source_sha:scripts/bench/run-readonly-bench.sh" | cmp -s - "$wrapper" \
+    || refuse "the live wrapper differs from merged origin/main"
+  [[ $owner_reservation =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$ ]] \
+    || refuse "hardware acceptance requires --owner-reservation RUN"
+elif [ -n "$owner_reservation" ]; then
+  refuse "--owner-reservation is only valid with hardware-acceptance"
+fi
 # shellcheck disable=SC2086
 git diff --quiet "$base" HEAD -- $PROTECTED_PATHS || refuse "the commit changes test infrastructure; the operator must run it manually"
+
+if [ "$mode" = integration ]; then
+  READONLY_TESTS=()
+  while IFS= read -r test_file; do
+    [ -n "$test_file" ] && READONLY_TESTS+=("$test_file")
+  done < "$bench_dir/readonly-tests.txt"
+  DESELECT=()
+  while IFS= read -r test_node; do
+    [ -n "$test_node" ] && DESELECT+=("$test_node")
+  done < "$bench_dir/readonly-deselect.txt"
+fi
 
 # 2. Validate every supplied source. Do not print paths or file contents.
 manager_access_file=${SIXTYOPS_BENCH_MANAGER_ACCESS_FILE:-}
@@ -190,12 +216,12 @@ if [ -n "$legacy_access_file" ]; then
   legacy_mode=1
 fi
 need_manager=0
-case $mode in integration | firmware-stop | lab-update) need_manager=1 ;; esac
+case $mode in integration | firmware-stop | lab-update | hardware-acceptance) need_manager=1 ;; esac
 if [ "$need_manager" = 1 ] && { [ -z "$manager_access_file" ] || [ -z "$ap_access_file" ]; }; then
   refuse "Manager and AP access sources are required for this mode"
 fi
 case $mode in
-  local-poll | session-proof | local-switch | lab-update) [ -n "$ap_access_file" ] || refuse "the AP access source is required for this mode" ;;
+  local-poll | session-proof | local-switch | lab-update | hardware-acceptance) [ -n "$ap_access_file" ] || refuse "the AP access source is required for this mode" ;;
 esac
 for access_file in "$manager_access_file" "$ap_access_file"; do
   [ -n "$access_file" ] || continue
@@ -236,7 +262,17 @@ if [ "$mode" = local-switch ] || [ "$mode" = firmware-stop ]; then
   done
 fi
 
-if [ -n "${SIXTYOPS_BENCH_PYTHON:-}" ]; then
+if [ "$mode" = hardware-acceptance ]; then
+  python=${SIXTYOPS_BENCH_PYTHON:-}
+  [[ $python = /* && -x $python ]] || refuse "set SIXTYOPS_BENCH_PYTHON to the trusted Python outside the checkout"
+  python_dir=$(physical_dir "$(dirname "$python")")
+  python_binary=$(realpath "$python") || refuse "cannot resolve the trusted Python"
+  case "$python_dir/:$python_binary" in
+    "$repo"/* | *:"$repo"/*) refuse "the live Python must be outside the checkout" ;;
+  esac
+  (cd / && "$python" -I -c "import pytest, pytest_timeout") 2>/dev/null \
+    || refuse "pytest and pytest-timeout are required in the trusted Python"
+elif [ -n "${SIXTYOPS_BENCH_PYTHON:-}" ]; then
   python=$SIXTYOPS_BENCH_PYTHON
 elif [ -x "$repo/.venv/bin/python" ]; then
   python="$repo/.venv/bin/python"
@@ -246,7 +282,7 @@ fi
 if [ "$mode" = integration ]; then
   "$python" -c "import pytest, pytest_timeout" 2>/dev/null || refuse "pytest and pytest-timeout are required (pip install -r requirements.txt)"
 fi
-# The local modes run an exact copy of the commit in a temporary directory.
+# The local modes use a temporary archive. Live acceptance uses merged main.
 # updater.database creates data/sixtyops.db on import, so the copy gets a
 # fresh database and key, and the checkout stays unchanged. The script
 # deletes the copy at exit.
@@ -264,9 +300,12 @@ if [ "$mode" != integration ]; then
   code_dir="$work_dir/src"
   archive_file="$work_dir/source.tar"
   mkdir "$code_dir"
-  git archive HEAD > "$archive_file"
+  git archive "$source_sha" > "$archive_file"
   tar -x -f "$archive_file" -C "$code_dir"
-  if [ "$mode" != local-switch ] && [ "$mode" != firmware-stop ]; then
+  if [ "$mode" = hardware-acceptance ]; then
+    bench_dir="$code_dir/scripts/bench"
+  fi
+  if [ "$mode" != local-switch ] && [ "$mode" != firmware-stop ] && [ "$mode" != hardware-acceptance ]; then
     (cd "$code_dir" && "$python" -c "from updater import database; database.init_db(); import updater.poller" >/dev/null 2>&1) || refuse "the commit dependencies are not installed for this Python (set SIXTYOPS_BENCH_PYTHON)"
   fi
 fi
@@ -309,11 +348,12 @@ validate_dev_hardware_host() {
   [ "$ssh_hostname" = "$ALLOWED_DEV_HOSTNAME" ]
 }
 acquire_dev_hardware_lock() {
-  local lock_host=$1 lock_result
+  local lock_host=$1 lock_result holder
   [[ $lock_host =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
   dev_lock_host=$lock_host
+  holder=$(base64 < "$bench_dir/acceptance_lock.py" | tr -d '\n') || return 1
   coproc DEV_LOCK_SESSION {
-    exec ssh -T "$dev_lock_host" 'flock -n /var/lock/sixtyops-dev-hardware.lock -c "echo ACQUIRED; cat"' 2>/dev/null
+    exec ssh -T "$dev_lock_host" "flock -n /var/lock/sixtyops-dev-hardware.lock python3 -c 'import base64;exec(base64.b64decode(\"$holder\"))'" 2>/dev/null
   }
   dev_lock_pid=${DEV_LOCK_SESSION_PID:-0}
   dev_lock_read_fd=${DEV_LOCK_SESSION[0]:-}
@@ -331,6 +371,17 @@ release_dev_hardware_lock() {
   stop_dev_hardware_lock "$@"
 }
 
+redacted_status() {
+  local command_status=$1 redact_status=$2
+  if [ "$redact_status" -ne 0 ]; then
+    echo "run-readonly-bench: FAIL: redaction failed (exit $redact_status)" >&2
+    if [ "$command_status" -eq 0 ]; then
+      return "$redact_status"
+    fi
+  fi
+  return "$command_status"
+}
+
 # 4. Parse the access file and run one mode in a subshell. The credential
 # values exist only in this subshell and its children.
 set +e
@@ -341,6 +392,8 @@ set +e
   unset SIXTYOPS_TEST_AP_IP SIXTYOPS_TEST_CONFIG_AP_IP SIXTYOPS_TEST_SWITCH_IP
   unset SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_SM_303L_IP SIXTYOPS_BENCH_SM_303X_IP
   unset SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS
+  unset SIXTYOPS_BENCH_AP_SERIAL SIXTYOPS_BENCH_AP_CERT_SHA256
+  reserved_ap_run=""
   redact_n=0
   seen_keys="|"
   parse_access_source() {
@@ -356,7 +409,7 @@ set +e
         "Manager URL" | "Manager CA file" | "Manager username" | "Manager password")
           [ "$source_kind" = manager ] || [ "$source_kind" = legacy ] || { echo "run-readonly-bench: REFUSED: a key is in the wrong access source" >&2; return 2; }
           ;;
-        "AP IP" | "TNS-100 IP" | "303L SM IP" | "303X SM IP" | "Shared device username" | "Shared device password")
+        "AP IP" | "TNS-100 IP" | "303L SM IP" | "303X SM IP" | "Shared device username" | "Shared device password" | "AP serial" | "AP certificate SHA256" | "AP owner reservation")
           [ "$source_kind" = ap ] || [ "$source_kind" = legacy ] || { echo "run-readonly-bench: REFUSED: a key is in the wrong access source" >&2; return 2; }
           ;;
         *) echo "run-readonly-bench: REFUSED: an access source has an unsupported key" >&2; return 2 ;;
@@ -371,6 +424,9 @@ set +e
         "Manager username") export SIXTYOPS_TEST_USER="$value" ;;
         "Manager password") export SIXTYOPS_TEST_PASS="$value" ;;
         "AP IP") export SIXTYOPS_TEST_AP_IP="$value" SIXTYOPS_TEST_CONFIG_AP_IP="$value" SIXTYOPS_BENCH_AP_IP="$value" ;;
+        "AP serial") export SIXTYOPS_BENCH_AP_SERIAL="$value" ;;
+        "AP certificate SHA256") export SIXTYOPS_BENCH_AP_CERT_SHA256="$value" ;;
+        "AP owner reservation") reserved_ap_run="$value" ;;
         "TNS-100 IP") export SIXTYOPS_TEST_SWITCH_IP="$value" ;;
         "303L SM IP") export SIXTYOPS_BENCH_SM_303L_IP="$value" ;;
         "303X SM IP") export SIXTYOPS_BENCH_SM_303X_IP="$value" ;;
@@ -406,6 +462,7 @@ set +e
     local-switch) required="SIXTYOPS_TEST_SWITCH_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
     firmware-stop) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
     lab-update) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_DEV_HOST_ALIAS" ;;
+    hardware-acceptance) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_DEV_HOST_ALIAS SIXTYOPS_BENCH_AP_SERIAL SIXTYOPS_BENCH_AP_CERT_SHA256" ;;
     integration) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_TEST_AP_IP SIXTYOPS_TEST_SWITCH_IP" ;;
     *) required="SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
   esac
@@ -417,6 +474,12 @@ set +e
     echo "run-readonly-bench: REFUSED: required access fields are missing" >&2
     exit 2
   fi
+  if [ "$mode" = hardware-acceptance ]; then
+    [ "$reserved_ap_run" = "$SIXTYOPS_BENCH_AP_IP $SIXTYOPS_BENCH_AP_SERIAL $owner_reservation" ] \
+      || refuse "the protected owner reservation does not match the selected AP and run"
+    ap_access_dir=$(physical_dir "$(dirname "$ap_access_file")") || refuse "the AP access source is unavailable"
+    export SIXTYOPS_BENCH_AP_ACCESS_FILE="$ap_access_dir/${ap_access_file##*/}"
+  fi
   if [ "$mode" = lab-update ] && [ -z "${SIXTYOPS_BENCH_SM_303L_IP:-}" ] && [ -z "${SIXTYOPS_BENCH_SM_303X_IP:-}" ]; then
     echo "run-readonly-bench: REFUSED: lab-update requires at least one approved SM IP" >&2
     exit 2
@@ -427,7 +490,7 @@ set +e
     exit 2
   fi
 
-  if [ "$need_manager" = 1 ]; then
+  if [ "$need_manager" = 1 ] && [ "$mode" != hardware-acceptance ]; then
     if ! "$python" "$bench_dir/manager_login.py" "$mode"; then
       echo "run-readonly-bench: REFUSED: stored bench login for Manager dev is rejected; the bench account must not change; see docs/dev-hardware-validation.md (Bench account)" >&2
       exit 2
@@ -452,7 +515,8 @@ set +e
         -rfEs --tb=short --show-capture=no \
         "${deselect_args[@]}" "${READONLY_TESTS[@]}" 2>&1 \
         | "$python" "$bench_dir/redact.py"
-      status=${PIPESTATUS[0]}
+      redacted_status "${PIPESTATUS[@]}"
+      status=$?
       ;;
     local-switch)
       env "${unset_args[@]}" "$python" "$bench_dir/readonly_switch.py" --repo "$code_dir" 2>/dev/null
@@ -461,6 +525,29 @@ set +e
     firmware-stop)
       env "${unset_args[@]}" "$python" "$bench_dir/readonly_stop.py" --repo "$code_dir" --checkout "$repo" --stop-id "$stop_id" 2>/dev/null
       status=$?
+      ;;
+    hardware-acceptance)
+      if ! validate_dev_hardware_host "$SIXTYOPS_BENCH_DEV_HOST_ALIAS" \
+        || ! acquire_dev_hardware_lock "$SIXTYOPS_BENCH_DEV_HOST_ALIAS"; then
+        echo "hardware-acceptance: FAIL: dev lock is unavailable"
+        status=1
+      else
+        trap 'release_dev_hardware_lock 75' EXIT
+        (
+          cd "$code_dir" || exit 2
+          export ACCEPTANCE_DEV_HARDWARE=1
+          export SIXTYOPS_BENCH_OWNER_RESERVATION="$owner_reservation"
+          export SIXTYOPS_BENCH_LOCK_READ_FD="$dev_lock_helper_read_fd"
+          export SIXTYOPS_BENCH_LOCK_WRITE_FD="$dev_lock_helper_write_fd"
+          env "${unset_args[@]}" -u PYTEST_ADDOPTS -u PYTEST_PLUGINS -u ACCEPTANCE_TARGET \
+            PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$python" -I -c \
+            'import os, sys, pytest; sys.path.insert(0, os.getcwd()); raise SystemExit(pytest.main(sys.argv[1:]))' \
+            -c pyproject.toml --confcutdir "$code_dir" -p pytest_timeout -p no:cacheprovider \
+            -q -s acceptance/hardware/test_live.py
+        ) 2>&1 | "$python" -I "$bench_dir/redact.py" {dev_lock_helper_read_fd}<&- {dev_lock_helper_write_fd}>&-
+        redacted_status "${PIPESTATUS[@]}"
+        status=$?
+      fi
       ;;
     lab-update)
       if ! validate_dev_hardware_host "$SIXTYOPS_BENCH_DEV_HOST_ALIAS"; then
@@ -478,7 +565,8 @@ set +e
           2>&1 <&"$dev_lock_helper_read_fd" >&"$dev_lock_helper_write_fd" \
           {dev_lock_helper_read_fd}<&- {dev_lock_helper_write_fd}>&- \
           | "$python" "$bench_dir/redact.py" {dev_lock_helper_read_fd}<&- {dev_lock_helper_write_fd}>&-
-        status=${PIPESTATUS[0]}
+        update_statuses=("${PIPESTATUS[@]}")
+        status=${update_statuses[0]}
         if [ "$status" = 75 ]; then
           job_unresolved_reported=1
         elif [ "$status" = 0 ] || [ "$status" = 1 ]; then
@@ -491,7 +579,8 @@ set +e
         if [ "$status" = 0 ]; then
           env "${unset_args[@]}" "$python" "$bench_dir/readonly_poll.py" --repo "$code_dir" 2>&1 \
             | "$python" "$bench_dir/redact.py"
-          status=${PIPESTATUS[0]}
+          redacted_status "${PIPESTATUS[@]}"
+          status=$?
         fi
         if [ "$lab_job_unresolved" = 0 ]; then
           if release_dev_hardware_lock; then
@@ -501,20 +590,24 @@ set +e
             status=1
           fi
         fi
+        redacted_status "$status" "${update_statuses[1]}"
+        status=$?
       fi
       ;;
     local-poll)
       echo "== lane: local-poll (checked-out commit, read-only)"
       env "${unset_args[@]}" "$python" "$bench_dir/readonly_poll.py" --repo "$code_dir" 2>&1 \
         | "$python" "$bench_dir/redact.py"
-      status=${PIPESTATUS[0]}
+      redacted_status "${PIPESTATUS[@]}"
+      status=$?
       ;;
     session-proof)
       echo "== lane: session-proof (checked-out commit, $duration_min min)"
       env "${unset_args[@]}" "$python" "$bench_dir/session_proof.py" \
         --repo "$code_dir" --duration-min "$duration_min" 2>&1 \
         | "$python" "$bench_dir/redact.py"
-      status=${PIPESTATUS[0]}
+      redacted_status "${PIPESTATUS[@]}"
+      status=$?
       ;;
   esac
   if [ "$mode" != local-switch ]; then
@@ -524,8 +617,11 @@ set +e
 ) 2>&1 | tee "$log_file"
 run_statuses=("${PIPESTATUS[@]}")
 run_status=${run_statuses[0]}
-if { [ "$mode" = local-switch ] || [ "$mode" = firmware-stop ]; } && [ "${run_statuses[1]}" -ne 0 ]; then
-  run_status=1
+if [ "${run_statuses[1]}" -ne 0 ]; then
+  echo "run-readonly-bench: FAIL: log writer failed (exit ${run_statuses[1]})" >&2
+  if [ "$run_status" -eq 0 ]; then
+    run_status=${run_statuses[1]}
+  fi
 fi
 set -e
 
