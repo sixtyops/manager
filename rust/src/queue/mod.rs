@@ -1,10 +1,13 @@
 //! Durable queue and site leases. Timestamps use UTC Unix milliseconds.
 
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    time::{Duration, Instant},
+};
 
 use sqlx::{SqliteConnection, SqlitePool, sqlite::SqliteConnectOptions};
 
-const MAX_PENDING_JOBS: i64 = 10_000;
+const MAX_QUEUED_JOBS: i64 = 10_000;
 
 /// Records `lease.claimed` in the same SQLite transaction as the claim.
 pub trait ClaimAudit {
@@ -28,6 +31,58 @@ pub struct ClaimEvent<'a> {
     pub claimed_at: i64,
 }
 
+/// A UTC and monotonic clock reading taken together.
+#[derive(Clone, Copy)]
+pub struct ClockReading {
+    pub utc_ms: i64,
+    pub monotonic: Instant,
+}
+
+/// Keep the original request for claim readback after a commit error.
+pub struct LeaseRequest<'a> {
+    owner: &'a str,
+    expires_at: i64,
+    deadline: Instant,
+}
+
+impl<'a> LeaseRequest<'a> {
+    /// Create a lease request with a fresh owner token and two expiry fences.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidLease` for an empty owner or an invalid lease duration.
+    pub fn new(owner: &'a str, now: ClockReading, expires_at: i64) -> Result<Self, QueueError> {
+        if owner.is_empty() || expires_at <= now.utc_ms {
+            return Err(QueueError::InvalidLease);
+        }
+        let duration = Duration::from_millis(expires_at.abs_diff(now.utc_ms));
+        let deadline = now
+            .monotonic
+            .checked_add(duration)
+            .ok_or(QueueError::InvalidLease)?;
+        Ok(Self {
+            owner,
+            expires_at,
+            deadline,
+        })
+    }
+
+    fn is_expired(&self, now: ClockReading) -> bool {
+        now.utc_ms >= self.expires_at || now.monotonic >= self.deadline
+    }
+
+    fn lease(&self, site_id: &str, job_id: i64, generation: i64) -> Lease {
+        Lease {
+            site_id: site_id.into(),
+            job_id,
+            owner: self.owner.into(),
+            expires_at: self.expires_at,
+            generation,
+            deadline: self.deadline,
+        }
+    }
+}
+
 /// A fence for one job at one site. Only the queue issues leases.
 pub struct Lease {
     site_id: String,
@@ -35,6 +90,7 @@ pub struct Lease {
     owner: String,
     expires_at: i64,
     generation: i64,
+    deadline: Instant,
 }
 
 impl Lease {
@@ -79,15 +135,13 @@ pub enum Transition {
     Complete,
     /// Record a known failed result.
     Fail,
-    /// Hold the job for review after the result is known.
-    Hold,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueueError {
-    #[error("Queue has reached its pending job limit")]
+    #[error("Queue has reached its queued job limit")]
     Full,
-    #[error("Lease requires an owner and an expiry later than the claim time")]
+    #[error("Lease requires an owner and a valid expiry in the future")]
     InvalidLease,
     #[error("Lease is stale or the job state rejects this transition")]
     TransitionRejected,
@@ -116,11 +170,9 @@ impl<A: ClaimAudit> Queue<A> {
 
     /// Return the original job ID for a repeated operation key.
     ///
-    /// A claimed or held job keeps its slot so it can return to the queue.
-    ///
     /// # Errors
     ///
-    /// Returns `Full` if pending jobs occupy all slots, or a database error.
+    /// Returns `Full` if queued jobs occupy all slots, or a database error.
     /// After `Commit`, use [`Self::job_id`] to check if the enqueue took effect.
     pub async fn enqueue(
         &self,
@@ -142,15 +194,14 @@ impl<A: ClaimAudit> Queue<A> {
         let job_id = sqlx::query_scalar(
             "INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
              SELECT ?, ?, 'queued', ?, ? WHERE (
-                 SELECT count(*) FROM queue_jobs
-                 WHERE state IN ('queued', 'claimed', 'dispatching', 'uncertain', 'held')
+                 SELECT count(*) FROM queue_jobs WHERE state = 'queued'
              ) < ? RETURNING id",
         )
         .bind(operation_key)
         .bind(site_id)
         .bind(now)
         .bind(now)
-        .bind(MAX_PENDING_JOBS)
+        .bind(MAX_QUEUED_JOBS)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(QueueError::Full)?;
@@ -174,8 +225,8 @@ impl<A: ClaimAudit> Queue<A> {
 
     /// Claim work for one site. Recovery takes priority over queued jobs.
     ///
-    /// Use a fresh owner token for each claim request. After `Commit`, check
-    /// [`Self::current_claim`] with that token before acting. Returns `None` if
+    /// Read both clocks after SQLite grants the write lock. After `Commit`, check
+    /// [`Self::current_claim`] with the original request before acting. Returns `None` if
     /// the site has a current lease or has no work.
     ///
     /// # Errors
@@ -184,15 +235,16 @@ impl<A: ClaimAudit> Queue<A> {
     pub async fn claim(
         &self,
         site_id: &str,
-        owner: &str,
-        now: i64,
-        expires_at: i64,
+        request: &LeaseRequest<'_>,
+        read_clock: impl FnOnce() -> ClockReading,
     ) -> Result<Option<Claim>, QueueError> {
-        if owner.is_empty() || expires_at <= now {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = read_clock();
+        if request.is_expired(now) {
             return Err(QueueError::InvalidLease);
         }
+        let now = now.utc_ms;
 
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let candidate = sqlx::query_as::<_, (i64, String)>(
             "SELECT id, state FROM queue_jobs
              WHERE site_id = ? AND state IN ('queued', 'claimed', 'dispatching', 'uncertain')
@@ -232,8 +284,8 @@ impl<A: ClaimAudit> Queue<A> {
         )
         .bind(site_id)
         .bind(job_id)
-        .bind(owner)
-        .bind(expires_at)
+        .bind(request.owner)
+        .bind(request.expires_at)
         .fetch_one(&mut *tx)
         .await?;
         self.audit
@@ -255,13 +307,7 @@ impl<A: ClaimAudit> Queue<A> {
             generation,
             stage = state
         );
-        let lease = Lease {
-            site_id: site_id.into(),
-            job_id,
-            owner: owner.into(),
-            expires_at,
-            generation,
-        };
+        let lease = request.lease(site_id, job_id, generation);
         Ok(Some(if recover {
             Claim::Recover(lease)
         } else {
@@ -269,7 +315,7 @@ impl<A: ClaimAudit> Queue<A> {
         }))
     }
 
-    /// Read a current claim by its request token.
+    /// Read a current claim with the original request and its monotonic deadline.
     ///
     /// `DispatchRecorded` means a write can be outstanding. Require recovery
     /// before another dispatch. A read does not extend the lease.
@@ -280,28 +326,25 @@ impl<A: ClaimAudit> Queue<A> {
     pub async fn current_claim(
         &self,
         site_id: &str,
-        owner: &str,
-        now: i64,
+        request: &LeaseRequest<'_>,
+        read_clock: impl FnOnce() -> ClockReading,
     ) -> Result<Option<Claim>, QueueError> {
-        let row = sqlx::query_as::<_, (i64, i64, i64, String)>(
-            "SELECT job.id, lease.expires_at, lease.generation, job.state
+        let row = sqlx::query_as::<_, (i64, i64, String)>(
+            "SELECT job.id, lease.generation, job.state
              FROM queue_site_leases AS lease JOIN queue_jobs AS job ON job.id = lease.job_id
-             WHERE lease.site_id = ? AND lease.owner = ? AND lease.expires_at > ?",
+             WHERE lease.site_id = ? AND lease.owner = ? AND lease.expires_at = ?",
         )
         .bind(site_id)
-        .bind(owner)
-        .bind(now)
+        .bind(request.owner)
+        .bind(request.expires_at)
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(row.map(|(job_id, expires_at, generation, state)| {
-            let lease = Lease {
-                site_id: site_id.into(),
-                job_id,
-                owner: owner.into(),
-                expires_at,
-                generation,
-            };
+        if request.is_expired(read_clock()) {
+            return Ok(None);
+        }
+        Ok(row.map(|(job_id, generation, state)| {
+            let lease = request.lease(site_id, job_id, generation);
             match state.as_str() {
                 "claimed" => Claim::Ready(lease),
                 "dispatching" => Claim::DispatchRecorded(lease),
@@ -312,8 +355,8 @@ impl<A: ClaimAudit> Queue<A> {
 
     /// Apply a state change with the owner, generation, and expiry fence.
     ///
-    /// Use the current UTC time for each transition. Uncertain dispatch
-    /// requires readback at the device.
+    /// Read both clocks after SQLite grants the write lock. Uncertain dispatch
+    /// requires readback at the device. Requeue requires a free queue slot.
     ///
     /// # Errors
     ///
@@ -322,7 +365,7 @@ impl<A: ClaimAudit> Queue<A> {
     pub async fn transition(
         &self,
         lease: &Lease,
-        now: i64,
+        read_clock: impl FnOnce() -> ClockReading,
         transition: Transition,
     ) -> Result<(), QueueError> {
         let (state, release) = match transition {
@@ -332,17 +375,23 @@ impl<A: ClaimAudit> Queue<A> {
             Transition::Requeue => ("queued", true),
             Transition::Complete => ("done", true),
             Transition::Fail => ("failed", true),
-            Transition::Hold => ("held", true),
         };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = read_clock();
+        if now.monotonic >= lease.deadline {
+            return Err(QueueError::TransitionRejected);
+        }
         let result = sqlx::query(
             "UPDATE queue_jobs SET state = ?1, updated_at = ?2
              WHERE id = ?3 AND site_id = ?4
                AND CASE state
-                   WHEN 'claimed' THEN ?1 IN ('dispatching', 'queued', 'done', 'failed', 'held')
-                   WHEN 'dispatching' THEN ?1 IN ('uncertain', 'done', 'failed', 'held')
-                   WHEN 'uncertain' THEN ?1 IN ('claimed', 'uncertain', 'done', 'failed', 'held')
+                   WHEN 'claimed' THEN ?1 IN ('dispatching', 'queued', 'done', 'failed')
+                   WHEN 'dispatching' THEN ?1 IN ('uncertain', 'done', 'failed')
+                   WHEN 'uncertain' THEN ?1 IN ('claimed', 'uncertain', 'done', 'failed')
                END
+               AND (?1 != 'queued' OR (
+                   SELECT count(*) FROM queue_jobs WHERE state = 'queued'
+               ) < ?7)
                AND EXISTS (
                    SELECT 1 FROM queue_site_leases
                    WHERE site_id = ?4 AND job_id = ?3
@@ -350,11 +399,12 @@ impl<A: ClaimAudit> Queue<A> {
                )",
         )
         .bind(state)
-        .bind(now)
+        .bind(now.utc_ms)
         .bind(lease.job_id)
         .bind(&lease.site_id)
         .bind(&lease.owner)
         .bind(lease.generation)
+        .bind(MAX_QUEUED_JOBS)
         .execute(&mut *tx)
         .await?;
         if result.rows_affected() == 0 {

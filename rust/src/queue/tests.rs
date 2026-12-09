@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{cell::Cell, future::poll_fn, path::Path, task::Poll};
 
 use super::*;
 
@@ -72,9 +72,21 @@ fn ready(claim: Option<Claim>) -> Result<Lease, TestError> {
     }
 }
 
+struct TestClock(Instant);
+
+impl TestClock {
+    fn at(&self, utc_ms: i64) -> ClockReading {
+        ClockReading {
+            utc_ms,
+            monotonic: self.0 + Duration::from_millis(utc_ms.unsigned_abs()),
+        }
+    }
+}
+
 #[tokio::test]
 async fn racing_workers_share_one_job_and_one_lease_across_restart() -> Result<(), TestError> {
     let (directory, first) = setup().await?;
+    let clock = TestClock(Instant::now());
     let path = directory.path().join("manager.db");
     let second = connect(&path).await?;
     let (a, b) = tokio::join!(
@@ -83,16 +95,24 @@ async fn racing_workers_share_one_job_and_one_lease_across_restart() -> Result<(
     );
     let job_id = a?;
     assert_eq!(job_id, b?);
+    let other_job = first.enqueue("poll:ap-2:cycle-9", "site-1", 51).await?;
+    let first_request = LeaseRequest::new("worker-a", clock.at(100), 300)?;
+    let second_request = LeaseRequest::new("worker-b", clock.at(100), 300)?;
     let (a, b) = tokio::join!(
-        first.claim("site-1", "worker-a", 100, 200),
-        second.claim("site-1", "worker-b", 100, 200)
+        first.claim("site-1", &first_request, || clock.at(100)),
+        second.claim("site-1", &second_request, || clock.at(100))
     );
     let (a, b) = (a?, b?);
     assert_ne!(a.is_some(), b.is_some());
     let mut old = ready(a.or(b))?;
     assert_eq!(old.job_id(), job_id);
     assert_eq!(old.generation(), 1);
-    assert_eq!(old.expires_at(), 200);
+    assert_eq!(old.expires_at(), 300);
+    let state: String = sqlx::query_scalar("SELECT state FROM queue_jobs WHERE id = ?")
+        .bind(other_job)
+        .fetch_one(&first.pool)
+        .await?;
+    assert_eq!(state, "queued");
     first.pool.close().await;
     second.pool.close().await;
 
@@ -104,22 +124,34 @@ async fn racing_workers_share_one_job_and_one_lease_across_restart() -> Result<(
             .await?,
         job_id
     );
+    let request = LeaseRequest::new("worker-c", clock.at(299), 400)?;
     assert!(
         restarted
-            .claim("site-1", "worker-c", 199, 300)
+            .claim("site-1", &request, || clock.at(299))
             .await?
             .is_none()
     );
-    let current = ready(restarted.claim("site-1", "worker-c", 200, 300).await?)?;
+    let current = ready(
+        restarted
+            .claim("site-1", &request, || clock.at(300))
+            .await?,
+    )?;
     assert_eq!(current.job_id(), job_id);
     assert_eq!(current.generation(), 2);
 
     old.owner.clone_from(&current.owner);
+    old.deadline = current.deadline;
     assert!(matches!(
-        restarted.transition(&old, 201, Transition::Complete).await,
+        restarted
+            .transition(&old, || clock.at(301), Transition::Complete)
+            .await,
         Err(QueueError::TransitionRejected)
     ));
-    let stored = ready(restarted.current_claim("site-1", "worker-c", 201).await?)?;
+    let stored = ready(
+        restarted
+            .current_claim("site-1", &request, || clock.at(301))
+            .await?,
+    )?;
     assert_eq!(stored.generation(), current.generation());
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM test_audit")
         .fetch_one(&restarted.pool)
@@ -131,24 +163,33 @@ async fn racing_workers_share_one_job_and_one_lease_across_restart() -> Result<(
 #[tokio::test]
 async fn expired_dispatch_requires_readback_before_another_dispatch() -> Result<(), TestError> {
     let (directory, queue) = setup().await?;
+    let clock = TestClock(Instant::now());
     let job_id = queue.enqueue("change-ap", "site-1", 90).await?;
     let next_id = queue.enqueue("change-cpe", "site-1", 91).await?;
-    let lease = ready(queue.claim("site-1", "worker-a", 100, 200).await?)?;
+    let request = LeaseRequest::new("worker-a", clock.at(100), 200)?;
+    let lease = ready(queue.claim("site-1", &request, || clock.at(100)).await?)?;
     queue
-        .transition(&lease, 101, Transition::RecordDispatch)
+        .transition(&lease, || clock.at(101), Transition::RecordDispatch)
         .await?;
     assert!(matches!(
-        queue.current_claim("site-1", "worker-a", 102).await?,
+        queue
+            .current_claim("site-1", &request, || clock.at(102))
+            .await?,
         Some(Claim::DispatchRecorded(_))
     ));
     assert!(matches!(
-        queue.transition(&lease, 200, Transition::Complete).await,
+        queue
+            .transition(&lease, || clock.at(200), Transition::Complete)
+            .await,
         Err(QueueError::TransitionRejected)
     ));
     queue.pool.close().await;
     let restarted = connect(&directory.path().join("manager.db")).await?;
 
-    let Some(Claim::Recover(recovery)) = restarted.claim("site-1", "worker-b", 200, 300).await?
+    let request = LeaseRequest::new("worker-b", clock.at(200), 300)?;
+    let Some(Claim::Recover(recovery)) = restarted
+        .claim("site-1", &request, || clock.at(200))
+        .await?
     else {
         return Err(TestError::NoRecoveryClaim);
     };
@@ -156,27 +197,32 @@ async fn expired_dispatch_requires_readback_before_another_dispatch() -> Result<
     assert_eq!(recovery.generation(), lease.generation() + 1);
     assert!(matches!(
         restarted
-            .transition(&recovery, 201, Transition::RecordDispatch)
+            .transition(&recovery, || clock.at(201), Transition::RecordDispatch)
             .await,
         Err(QueueError::TransitionRejected)
     ));
     assert!(matches!(
         restarted
-            .transition(&recovery, 201, Transition::Requeue)
+            .transition(&recovery, || clock.at(201), Transition::Requeue)
             .await,
         Err(QueueError::TransitionRejected)
     ));
     restarted
-        .transition(&recovery, 202, Transition::ConfirmNoEffect)
+        .transition(&recovery, || clock.at(202), Transition::ConfirmNoEffect)
         .await?;
     restarted
-        .transition(&recovery, 203, Transition::RecordDispatch)
+        .transition(&recovery, || clock.at(203), Transition::RecordDispatch)
         .await?;
     restarted
-        .transition(&recovery, 204, Transition::Complete)
+        .transition(&recovery, || clock.at(204), Transition::Complete)
         .await?;
 
-    let next = ready(restarted.claim("site-1", "worker-c", 205, 300).await?)?;
+    let request = LeaseRequest::new("worker-c", clock.at(205), 300)?;
+    let next = ready(
+        restarted
+            .claim("site-1", &request, || clock.at(205))
+            .await?,
+    )?;
     assert_eq!(next.job_id(), next_id);
     assert_eq!(next.generation(), 3);
     assert_eq!(restarted.enqueue("change-ap", "site-1", 206).await?, job_id);
@@ -186,24 +232,34 @@ async fn expired_dispatch_requires_readback_before_another_dispatch() -> Result<
 #[tokio::test]
 async fn site_leases_are_independent_and_requeue_releases_ownership() -> Result<(), TestError> {
     let (_directory, queue) = setup().await?;
+    let clock = TestClock(Instant::now());
     queue.enqueue("poll-a", "site-a", 100).await?;
     queue.enqueue("poll-b", "site-b", 100).await?;
-    let a = ready(queue.claim("site-a", "worker-a", 101, 200).await?)?;
-    let b = ready(queue.claim("site-b", "worker-b", 102, 200).await?)?;
+    let first = LeaseRequest::new("worker-a", clock.at(101), 200)?;
+    let second = LeaseRequest::new("worker-b", clock.at(102), 200)?;
+    let a = ready(queue.claim("site-a", &first, || clock.at(101)).await?)?;
+    let b = ready(queue.claim("site-b", &second, || clock.at(102)).await?)?;
     assert_eq!(b.generation(), 1);
-    queue.transition(&a, 103, Transition::Requeue).await?;
+    queue
+        .transition(&a, || clock.at(103), Transition::Requeue)
+        .await?;
     assert!(
         queue
-            .current_claim("site-a", "worker-a", 104)
+            .current_claim("site-a", &first, || clock.at(104))
             .await?
             .is_none()
     );
-    let next = ready(queue.claim("site-a", "worker-c", 104, 200).await?)?;
+    let next_request = LeaseRequest::new("worker-c", clock.at(104), 200)?;
+    let next = ready(
+        queue
+            .claim("site-a", &next_request, || clock.at(104))
+            .await?,
+    )?;
     assert_eq!(next.job_id(), a.job_id());
     assert_eq!(next.generation(), 2);
     assert!(
         queue
-            .current_claim("site-b", "worker-b", 104)
+            .current_claim("site-b", &second, || clock.at(104))
             .await?
             .is_some()
     );
@@ -213,6 +269,7 @@ async fn site_leases_are_independent_and_requeue_releases_ownership() -> Result<
 #[tokio::test]
 async fn failed_audit_leaves_no_lease_or_generation() -> Result<(), TestError> {
     let (_directory, queue) = setup().await?;
+    let clock = TestClock(Instant::now());
     let job_id = queue.enqueue("poll-a", "site-a", 100).await?;
     sqlx::query(
         "CREATE TRIGGER refuse_claim BEFORE INSERT ON test_audit
@@ -220,13 +277,14 @@ async fn failed_audit_leaves_no_lease_or_generation() -> Result<(), TestError> {
     )
     .execute(&queue.pool)
     .await?;
+    let request = LeaseRequest::new("worker-a", clock.at(101), 200)?;
     assert!(matches!(
-        queue.claim("site-a", "worker-a", 101, 200).await,
+        queue.claim("site-a", &request, || clock.at(101)).await,
         Err(QueueError::Storage(_))
     ));
     assert!(
         queue
-            .current_claim("site-a", "worker-a", 102)
+            .current_claim("site-a", &request, || clock.at(102))
             .await?
             .is_none()
     );
@@ -238,8 +296,28 @@ async fn failed_audit_leaves_no_lease_or_generation() -> Result<(), TestError> {
     sqlx::query("DROP TRIGGER refuse_claim")
         .execute(&queue.pool)
         .await?;
-    let lease = ready(queue.claim("site-a", "worker-b", 103, 200).await?)?;
+    let next_request = LeaseRequest::new("worker-b", clock.at(103), 200)?;
+    let lease = ready(
+        queue
+            .claim("site-a", &next_request, || clock.at(103))
+            .await?,
+    )?;
     assert_eq!(lease.generation(), 1);
+    Ok(())
+}
+
+async fn seed_jobs(queue: &Queue<TestAudit>, state: &str, count: i64) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH RECURSIVE seed(n) AS (
+             VALUES(1) UNION ALL SELECT n + 1 FROM seed WHERE n < ?
+         )
+         INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
+         SELECT 'seed-' || n, 'site-a', ?, 100, 100 FROM seed",
+    )
+    .bind(count)
+    .bind(state)
+    .execute(&queue.pool)
+    .await?;
     Ok(())
 }
 
@@ -247,17 +325,7 @@ async fn failed_audit_leaves_no_lease_or_generation() -> Result<(), TestError> {
 async fn concurrent_admission_respects_capacity_and_duplicates_still_resolve()
 -> Result<(), TestError> {
     let (_directory, queue) = setup().await?;
-    sqlx::query(
-        "WITH RECURSIVE seed(n) AS (
-             VALUES(1) UNION ALL SELECT n + 1 FROM seed WHERE n < ?
-         )
-         INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
-         SELECT 'seed-' || n, 'site-a', 'queued', 100, 100 FROM seed",
-    )
-    .bind(MAX_PENDING_JOBS - 1)
-    .execute(&queue.pool)
-    .await?;
-
+    seed_jobs(&queue, "queued", MAX_QUEUED_JOBS - 1).await?;
     let (a, b) = tokio::join!(
         queue.enqueue("poll-a", "site-a", 101),
         queue.enqueue("poll-b", "site-b", 101),
@@ -270,5 +338,104 @@ async fn concurrent_admission_respects_capacity_and_duplicates_still_resolve()
         Some(queue.enqueue("seed-1", "site-a", 102).await?),
         queue.job_id("seed-1").await?,
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_jobs_do_not_count_toward_admission_capacity() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    seed_jobs(&queue, "held", 10_000).await?;
+    let job = queue.enqueue("poll-a", "site-b", 101).await?;
+    assert_eq!(queue.job_id("poll-a").await?, Some(job));
+    Ok(())
+}
+
+#[tokio::test]
+async fn requeue_cannot_exceed_capacity() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let clock = TestClock(Instant::now());
+    queue.enqueue("poll-a", "site-a", 100).await?;
+    let request = LeaseRequest::new("worker-a", clock.at(101), 200)?;
+    let lease = ready(queue.claim("site-a", &request, || clock.at(101)).await?)?;
+    seed_jobs(&queue, "queued", MAX_QUEUED_JOBS).await?;
+    assert!(matches!(
+        queue
+            .transition(&lease, || clock.at(102), Transition::Requeue)
+            .await,
+        Err(QueueError::TransitionRejected)
+    ));
+    assert!(
+        queue
+            .current_claim("site-a", &request, || clock.at(103))
+            .await?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatch_rejects_a_lease_that_expires_while_waiting_for_the_write_lock()
+-> Result<(), TestError> {
+    let (directory, queue) = setup().await?;
+    let clock = TestClock(Instant::now());
+    queue.enqueue("poll-a", "site-a", 100).await?;
+    let request = LeaseRequest::new("worker-a", clock.at(101), 200)?;
+    let lease = ready(queue.claim("site-a", &request, || clock.at(101)).await?)?;
+    let other = connect(&directory.path().join("manager.db")).await?;
+    let lock = other.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+    let utc_ms = Cell::new(199);
+    let dispatch = queue.transition(
+        &lease,
+        || ClockReading {
+            utc_ms: utc_ms.get(),
+            monotonic: clock.at(199).monotonic,
+        },
+        Transition::RecordDispatch,
+    );
+    tokio::pin!(dispatch);
+    poll_fn(|cx| {
+        assert!(dispatch.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    utc_ms.set(201);
+    lock.rollback().await?;
+
+    assert!(matches!(
+        dispatch.await,
+        Err(QueueError::TransitionRejected)
+    ));
+    let state: String = sqlx::query_scalar("SELECT state FROM queue_jobs WHERE id = ?")
+        .bind(lease.job_id())
+        .fetch_one(&queue.pool)
+        .await?;
+    assert_eq!(state, "claimed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_backward_utc_adjustment_cannot_extend_a_running_lease() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let clock = TestClock(Instant::now());
+    queue.enqueue("poll-a", "site-a", 100).await?;
+    let request = LeaseRequest::new("worker-a", clock.at(101), 200)?;
+    let lease = ready(queue.claim("site-a", &request, || clock.at(101)).await?)?;
+    let after_adjustment = || ClockReading {
+        utc_ms: 90,
+        monotonic: clock.at(201).monotonic,
+    };
+    assert!(
+        queue
+            .current_claim("site-a", &request, after_adjustment)
+            .await?
+            .is_none()
+    );
+    assert!(matches!(
+        queue
+            .transition(&lease, after_adjustment, Transition::RecordDispatch)
+            .await,
+        Err(QueueError::TransitionRejected)
+    ));
     Ok(())
 }
