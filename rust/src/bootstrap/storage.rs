@@ -35,30 +35,47 @@ impl Database {
             .connect_with(options)
             .await
             .map_err(StartupError::Connect)?;
-        let application_id: i64 = sqlx::query_scalar("PRAGMA application_id")
-            .fetch_one(&database)
+        let mut connection = database.acquire().await.map_err(StartupError::Connect)?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *connection)
             .await
             .map_err(StartupError::Connect)?;
-        let has_user_tables: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 7) != 'sqlite_')",
-        )
-        .fetch_one(&database)
-        .await
-        .map_err(StartupError::Connect)?;
-        if application_id != MANAGER_APPLICATION_ID && (application_id != 0 || has_user_tables) {
-            return Err(StartupError::ForeignDatabase);
+        let claim = async {
+            let application_id: i64 = sqlx::query_scalar("PRAGMA application_id")
+                .fetch_one(&mut *connection)
+                .await?;
+            let has_user_objects: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE substr(name, 1, 7) != 'sqlite_')",
+            )
+            .fetch_one(&mut *connection)
+            .await?;
+            if application_id == MANAGER_APPLICATION_ID {
+                sqlx::query("COMMIT").execute(&mut *connection).await?;
+            } else if application_id == 0 && !has_user_objects {
+                sqlx::query(SET_MANAGER_APPLICATION_ID)
+                    .execute(&mut *connection)
+                    .await?;
+                sqlx::query("COMMIT").execute(&mut *connection).await?;
+            } else {
+                sqlx::query("ROLLBACK").execute(&mut *connection).await?;
+                return Err(sqlx::Error::Protocol("foreign database ownership".into()));
+            }
+            Ok::<(), sqlx::Error>(())
         }
+        .await;
+        drop(connection);
+        claim.map_err(|error| {
+            if error.to_string().contains("foreign database ownership") {
+                StartupError::ForeignDatabase
+            } else {
+                StartupError::Connect(error)
+            }
+        })?;
         let mut transaction = database.begin().await.map_err(StartupError::Connect)?;
         MIGRATIONS
             .run(&mut *transaction)
             .await
             .map_err(StartupError::Migrate)?;
-        if application_id == 0 {
-            sqlx::query(SET_MANAGER_APPLICATION_ID)
-                .execute(&mut *transaction)
-                .await
-                .map_err(StartupError::Connect)?;
-        }
         transaction.commit().await.map_err(StartupError::Connect)?;
         Ok(Self(database))
     }
@@ -152,6 +169,41 @@ mod tests {
         .fetch_one(&db)
         .await?;
         assert_eq!(count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_view_only_database_without_changing_ownership_or_schema() -> sqlx::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("foreign.db");
+        let db = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true),
+            )
+            .await?;
+        sqlx::query("CREATE VIEW foreign_view AS SELECT 1 AS value")
+            .execute(&db)
+            .await?;
+        db.close().await;
+        assert!(matches!(
+            Database::open(&path).await,
+            Err(StartupError::ForeignDatabase)
+        ));
+        let db = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(&path))
+            .await?;
+        let application_id: i64 = sqlx::query_scalar("PRAGMA application_id")
+            .fetch_one(&db)
+            .await?;
+        let views: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_schema WHERE type='view' AND name='foreign_view'",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(application_id, 0);
+        assert_eq!(views, 1);
         Ok(())
     }
 
