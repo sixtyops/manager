@@ -351,7 +351,7 @@ async fn abrupt_restore_exit_reopens_the_committed_slot() {
 }
 
 #[tokio::test]
-async fn restore_keeps_firmware_checksums_and_clears_approvals() {
+async fn restore_keeps_firmware_checksums_and_clears_approvals_and_upload_markers() {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path()).await;
     let admin = Admin::for_test();
@@ -374,7 +374,17 @@ async fn restore_keeps_firmware_checksums_and_clears_approvals() {
     .execute(&store.database)
     .await
     .unwrap();
+    sqlx::query("INSERT INTO firmware_pending_uploads (sha256) VALUES (?)")
+        .bind("b".repeat(64))
+        .execute(&store.database)
+        .await
+        .unwrap();
     store.export(1, admin.clone()).await.unwrap();
+    sqlx::query("INSERT INTO firmware_pending_uploads (sha256) VALUES (?)")
+        .bind("c".repeat(64))
+        .execute(&store.database)
+        .await
+        .unwrap();
     store.activate(1, 2, Some(key), &admin).await.unwrap();
     let restored = sqlx::query_as::<_, (String, String, i64)>(
         "SELECT sha256, filename, size FROM firmware_artifacts",
@@ -388,4 +398,9 @@ async fn restore_keeps_firmware_checksums_and_clears_approvals() {
         .await
         .unwrap();
     assert_eq!(approvals, 0);
+    let markers: i64 = sqlx::query_scalar("SELECT count(*) FROM firmware_pending_uploads")
+        .fetch_one(&store.database)
+        .await
+        .unwrap();
+    assert_eq!(markers, 0);
 }

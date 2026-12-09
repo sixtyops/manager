@@ -1,158 +1,203 @@
-use std::collections::HashSet;
+use std::{fs, io, sync::Arc};
 
-use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+use tokio::task::spawn_blocking;
 
-use crate::recovery::{StoreError, prune_files};
+use crate::recovery::{StoreError, prune_files, sync_directory};
 
-use super::{STAGING, Store, policy};
+use super::{STAGING, Store};
 
 impl Store {
-    pub(super) async fn reclaim(&self, failed_digest: Option<String>) -> Result<(), StoreError> {
-        let directory = self.directory.to_path_buf();
-        if failed_digest.is_none() {
-            prune_files(directory.clone(), Some(STAGING), |_| false).await?;
-        }
-        let mut entries = tokio::fs::read_dir(&directory).await?;
-        let mut candidates = HashSet::new();
-        while let Some(entry) = entries.next_entry().await? {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if policy::digest(&name) && failed_digest.as_ref().is_none_or(|digest| *digest == name)
-            {
-                candidates.insert(name);
-            }
-        }
-        if candidates.is_empty() {
-            return Ok(());
-        }
-        let live = sqlx::query_scalar::<_, String>("SELECT sha256 FROM firmware_artifacts")
-            .fetch_all(&self.database)
-            .await?;
-        for digest in live {
-            candidates.remove(&digest);
-        }
-        if candidates.is_empty() {
-            return Ok(());
-        }
+    pub(super) async fn mark_upload(&self, digest: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO firmware_pending_uploads (sha256) VALUES (?) ON CONFLICT DO NOTHING",
+        )
+        .bind(digest)
+        .execute(&self.database)
+        .await?;
+        Ok(())
+    }
 
-        let backups = sqlx::query_scalar::<_, i64>("SELECT operation_id FROM backup_exports")
-            .fetch_all(&self.database)
-            .await?;
-        for id in backups {
-            let path = self.recovery.export_path(id).await?;
-            if !tokio::fs::try_exists(&path).await? {
-                continue;
-            }
-            let options = SqliteConnectOptions::new()
-                .filename(path)
-                .read_only(true)
-                .immutable(true)
-                .pragma("trusted_schema", "OFF");
-            let mut backup = SqliteConnection::connect_with(&options).await?;
-            let has_artifacts: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-                 WHERE type = 'table' AND name = 'firmware_artifacts')",
-            )
-            .fetch_one(&mut backup)
-            .await?;
-            if has_artifacts {
-                for digest in
-                    sqlx::query_scalar::<_, String>("SELECT sha256 FROM firmware_artifacts")
-                        .fetch_all(&mut backup)
-                        .await?
-                {
-                    candidates.remove(&digest);
-                }
-            }
-            if candidates.is_empty() {
-                return Ok(());
-            }
+    pub(super) async fn reclaim(&self, failed_digest: Option<&str>) -> Result<(), StoreError> {
+        if failed_digest.is_none() {
+            prune_files(self.directory.to_path_buf(), Some(STAGING), |_| false).await?;
         }
-        prune_files(directory, None, move |name| candidates.contains(name)).await
+        let candidates: Vec<String> = sqlx::query_scalar(
+            "SELECT sha256 FROM firmware_pending_uploads AS pending
+             WHERE (?1 IS NULL OR sha256 = ?1)
+               AND NOT EXISTS (SELECT 1 FROM firmware_artifacts WHERE sha256 = pending.sha256)",
+        )
+        .bind(failed_digest)
+        .fetch_all(&self.database)
+        .await?;
+        if !candidates.is_empty() {
+            let directory = Arc::clone(&self.directory);
+            spawn_blocking(move || {
+                for digest in candidates {
+                    match fs::remove_file(directory.join(digest)) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                sync_directory(&directory)
+            })
+            .await??;
+        }
+        sqlx::query("DELETE FROM firmware_pending_uploads WHERE ?1 IS NULL OR sha256 = ?1")
+            .bind(failed_digest)
+            .execute(&self.database)
+            .await?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{io::Write, path::Path};
+
     use axum::{Extension, body::Body, extract::State, http::header};
     use sha2::{Digest, Sha256};
 
     use crate::{
         auth::{Admin, InventoryActor},
         bootstrap::storage::Database,
+        firmware::{Error, hex_digest, prepare, publish, upload},
         recovery::SecretStore,
     };
 
     use super::*;
-    use crate::firmware::{Error, hex_digest, upload};
 
-    #[tokio::test]
-    async fn reclaims_failed_and_abandoned_blobs_but_keeps_live_and_backed_up_blobs() {
-        let root = tempfile::tempdir().unwrap();
-        let db_path = root.path().join("data/manager.db");
-        let db = Database::open(&db_path).await.unwrap();
-        let recovery = SecretStore::open(
-            db.pool().clone(),
-            root.path().join("keys"),
-            root.path().join("backups"),
+    async fn open_recovery(root: &Path, db_path: &Path) -> SecretStore {
+        let database = Database::open(db_path).await.unwrap();
+        SecretStore::open(
+            database.pool().clone(),
+            root.join("keys"),
+            root.join("backups"),
         )
         .await
-        .unwrap();
-        let store = Store::open(recovery.clone(), &db_path).await.unwrap();
+        .unwrap()
+    }
 
+    async fn marker_count(store: &Store) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM firmware_pending_uploads")
+            .fetch_one(&store.database)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn startup_keeps_copied_unmarked_blobs_without_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("data/manager.db");
+        let recovery = open_recovery(root.path(), &db_path).await;
+        let directory = prepare(&db_path.with_extension("db.firmware")).unwrap();
+        let content = b"copied firmware";
+        let copied = directory.join(hex_digest(Sha256::new_with_prefix(content)));
+        fs::write(&copied, content).unwrap();
+
+        Store::open(recovery, &db_path).await.unwrap();
+
+        assert_eq!(fs::read(copied).unwrap(), content);
+    }
+
+    #[tokio::test]
+    async fn startup_reclaims_only_marked_blobs_without_metadata_with_a_corrupt_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("data/manager.db");
+        let recovery = open_recovery(root.path(), &db_path).await;
         let admin = Admin::for_test();
         let key = recovery.setup(false).await.unwrap();
         recovery.verify(&key, &admin).await.unwrap();
+        let id = recovery.export(1, admin).await.unwrap();
+        fs::write(recovery.export_path(id).await.unwrap(), b"corrupt backup").unwrap();
+
+        let store = Store::open(recovery, &db_path).await.unwrap();
         let live = "a".repeat(64);
-        let backed_up = "b".repeat(64);
-        let abandoned = "c".repeat(64);
+        let pending = "b".repeat(64);
         sqlx::query(
-            "INSERT INTO firmware_artifacts (sha256, filename, size)
-             VALUES (?, 'live.bin', 1), (?, 'backup.bin', 1)",
+            "INSERT INTO firmware_artifacts (sha256, filename, size) VALUES (?, 'live.bin', 1)",
         )
         .bind(&live)
-        .bind(&backed_up)
-        .execute(db.pool())
+        .execute(&store.database)
         .await
         .unwrap();
-        recovery.export(1, admin).await.unwrap();
-        sqlx::query("DELETE FROM firmware_artifacts WHERE sha256 = ?")
-            .bind(&backed_up)
-            .execute(db.pool())
-            .await
-            .unwrap();
+        for digest in [&live, &pending] {
+            store.mark_upload(digest).await.unwrap();
+            fs::write(store.directory.join(digest), b"x").unwrap();
+        }
+
+        let recovery = open_recovery(root.path(), &db_path).await;
+        let reopened = Store::open(recovery, &db_path).await.unwrap();
+        assert!(!reopened.directory.join(pending).exists());
+        assert!(reopened.directory.join(live).is_file());
+        assert_eq!(marker_count(&reopened).await, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_upload_reclaims_its_blob_and_preserves_a_preexisting_blob() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("data/manager.db");
+        let recovery = open_recovery(root.path(), &db_path).await;
+        let store = Store::open(recovery, &db_path).await.unwrap();
         sqlx::query(
             "CREATE TRIGGER reject_artifact BEFORE INSERT ON firmware_artifacts
              BEGIN SELECT RAISE(ABORT, 'test write failure'); END",
         )
-        .execute(db.pool())
+        .execute(&store.database)
         .await
         .unwrap();
 
-        for name in [&live, &backed_up, &abandoned] {
-            std::fs::write(store.directory.join(name), b"x").unwrap();
-        }
         let digest = hex_digest(Sha256::new_with_prefix(b"test"));
-        let request = axum::http::Request::builder()
-            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=fw")
-            .body(Body::from(format!(
-                "--fw\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.bin\"\r\n\r\ntest\r\n\
-                 --fw\r\nContent-Disposition: form-data; name=\"sha256\"\r\n\r\n{digest}\r\n--fw--\r\n"
-            )))
-            .unwrap();
-        let result = upload(
-            State(store.clone()),
-            Extension(InventoryActor::for_test()),
-            request,
+        let path = store.directory.join(&digest);
+        let mut staged = tempfile::NamedTempFile::new_in(&store.directory).unwrap();
+        staged.write_all(b"test").unwrap();
+
+        let actor = InventoryActor::for_test();
+        let failed = publish(
+            &store,
+            &actor,
+            staged.into_temp_path(),
+            "test.bin",
+            &digest,
+            4,
         )
         .await;
-        assert!(matches!(result, Err(Error::Database(_))));
-        assert!(!store.directory.join(digest).exists());
+        assert!(matches!(failed, Err(Error::Database(_))));
+        assert_eq!(fs::read(&path).unwrap(), b"test");
+        assert_eq!(marker_count(&store).await, 1);
+        store.reclaim(Some(&digest)).await.unwrap();
+        assert!(!path.exists());
 
-        let reopened = Store::open(recovery, &db_path).await.unwrap();
-        assert!(!reopened.directory.join(abandoned).exists());
-        assert!(reopened.directory.join(live).is_file());
-        assert!(reopened.directory.join(backed_up).is_file());
+        let request = || {
+            axum::http::Request::builder()
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=fw")
+                .body(Body::from(format!(
+                    "--fw\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.bin\"\r\n\r\ntest\r\n\
+                     --fw\r\nContent-Disposition: form-data; name=\"sha256\"\r\n\r\n{digest}\r\n--fw--\r\n"
+                )))
+                .unwrap()
+        };
+
+        for preexisting in [false, true] {
+            if preexisting {
+                fs::write(&path, b"test").unwrap();
+            }
+            let result = upload(State(store.clone()), Extension(actor.clone()), request()).await;
+            assert!(matches!(result, Err(Error::Database(_))));
+            assert_eq!(path.exists(), preexisting);
+            assert_eq!(marker_count(&store).await, 0);
+        }
+
+        sqlx::query("DROP TRIGGER reject_artifact")
+            .execute(&store.database)
+            .await
+            .unwrap();
+        fs::remove_file(&path).unwrap();
+        let response = upload(State(store.clone()), Extension(actor), request())
+            .await
+            .unwrap();
+        assert_eq!(response.0["sha256"], digest);
+        assert_eq!(fs::read(path).unwrap(), b"test");
+        assert_eq!(marker_count(&store).await, 0);
     }
 }

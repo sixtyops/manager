@@ -15,3 +15,8 @@ CREATE TABLE firmware_approvals (
     target_version TEXT NOT NULL CHECK (length(target_version) BETWEEN 1 AND 64),
     UNIQUE (sha256, vendor, model, running_version, target_version)
 ) STRICT;
+
+CREATE TABLE firmware_pending_uploads (
+    sha256 TEXT PRIMARY KEY
+        CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*')
+) STRICT;

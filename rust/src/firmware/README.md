@@ -30,11 +30,12 @@ fields when retrying an upload.
 Manager stores blobs in the private `<db_path>.firmware` directory. Uploads
 have a 500 MiB file limit, a small multipart framing budget, and a 30-second
 body deadline. The directory holds up to 4 GiB and 4,096 installed blobs,
-plus one temporary upload. Manager removes abandoned staging files at
-startup and reclaims blobs with no references in live metadata or retained
-Manager backups.
+plus one temporary upload. Manager marks new blobs before it installs them.
+The metadata commit clears the marker. After an upload fails or at startup,
+Manager reclaims marked blobs that have no committed metadata. Startup also
+removes abandoned staging files.
 
 Database backups include image metadata and checksums. Keep the blob
-directory with the backups. Restore clears all approvals. An administrator
-must approve each image again through the API. Manager records each new
+directory with the backups. Restore clears all approvals and upload markers.
+An administrator must approve each image again through the API. Manager records each new
 approval in the audit log. An absent or changed blob makes an image ineligible.

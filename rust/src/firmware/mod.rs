@@ -30,7 +30,7 @@ use tokio::{
 
 use crate::{
     auth::{Admin, AuthError, InventoryActor},
-    recovery::{SecretStore, StoreError},
+    recovery::{SecretStore, StoreError, sync_directory},
 };
 
 use self::framing::Framing;
@@ -111,7 +111,6 @@ pub(crate) struct Store {
     database: SqlitePool,
     directory: Arc<Path>,
     io_permit: Arc<Semaphore>,
-    recovery: SecretStore,
 }
 
 impl Store {
@@ -123,10 +122,9 @@ impl Store {
         directory.push(".firmware");
         let directory = spawn_blocking(move || prepare(Path::new(&directory))).await??;
         let store = Self {
-            database: recovery.database.clone(),
+            database: recovery.database,
             directory: directory.into(),
             io_permit: Arc::new(Semaphore::new(1)),
-            recovery,
         };
         store.reclaim(None).await?;
         Ok(store)
@@ -236,8 +234,9 @@ async fn upload(
         timeout(DEADLINE, receive(multipart, &framing, &store.directory))
             .await
             .map_err(|_| Error::Timeout)??;
+    // The HTTP write gate drains uploads before restore clears their markers.
     if let Err(error) = publish(&store, &actor, staged, &filename, &digest, size).await {
-        if let Err(cleanup) = store.reclaim(Some(digest)).await {
+        if let Err(cleanup) = store.reclaim(Some(&digest)).await {
             tracing::error!(error = ?cleanup, "firmware.cleanup_failed");
         }
         return Err(error);
@@ -256,10 +255,20 @@ async fn publish(
     size: i64,
 ) -> Result<(), Error> {
     let path = store.directory.join(digest);
-    let directory = Arc::clone(&store.directory);
-    let installed = spawn_blocking(move || install(staged, &directory, &path)).await??;
-    if !installed && !check_blob(store, digest, size).await? {
-        return Err(Error::Missing);
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(_) => {
+            if !check_blob(store, digest, size).await? {
+                return Err(Error::Missing);
+            }
+            let directory = Arc::clone(&store.directory);
+            spawn_blocking(move || sync_directory(&directory)).await??;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            store.mark_upload(digest).await?;
+            let directory = Arc::clone(&store.directory);
+            spawn_blocking(move || install(staged, &directory, &path)).await??;
+        }
+        Err(error) => return Err(error.into()),
     }
     let mut tx = store.database.begin().await?;
     let id = sqlx::query_scalar::<_, i64>(
@@ -283,32 +292,31 @@ async fn publish(
             return Err(Error::FilenameConflict);
         }
     }
+    sqlx::query("DELETE FROM firmware_pending_uploads WHERE sha256 = ?")
+        .bind(digest)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(())
 }
 
-fn install(staged: TempPath, directory: &Path, path: &Path) -> Result<bool, Error> {
-    let installed = if path.try_exists()? {
-        false
-    } else {
-        let mut remaining = MAX_STORAGE;
-        for (index, entry) in fs::read_dir(directory)?.enumerate() {
-            let entry = entry?;
-            // The staged file already counts toward the storage limit.
-            remaining = remaining
-                .checked_sub(entry.metadata()?.len())
-                .ok_or(Error::Full)?;
-            if index >= MAX_BLOBS {
-                return Err(Error::Full);
-            }
+fn install(staged: TempPath, directory: &Path, path: &Path) -> Result<(), Error> {
+    let mut remaining = MAX_STORAGE;
+    for (index, entry) in fs::read_dir(directory)?.enumerate() {
+        let entry = entry?;
+        // The staged file already counts toward the storage limit.
+        remaining = remaining
+            .checked_sub(entry.metadata()?.len())
+            .ok_or(Error::Full)?;
+        if index >= MAX_BLOBS {
+            return Err(Error::Full);
         }
-        staged
-            .persist_noclobber(path)
-            .map_err(|error| error.error)?;
-        true
-    };
-    fs::File::open(directory)?.sync_all()?;
-    Ok(installed)
+    }
+    staged
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    sync_directory(directory)?;
+    Ok(())
 }
 
 async fn receive(
