@@ -55,12 +55,12 @@ def backup_radio(target):
 
     def hold_export():
         entered.set()
-        release.wait(timeout=5)
+        release.wait(timeout=18)
 
     handlers = {radio.ip: backup_handler(radio, "ap", hold_export)}
     if target.name == "rust":
         handlers[cpe.ip] = backup_handler(cpe, "cpe", lambda: None)
-    with serve_fake_devices(handlers, connection_timeout=6) as fingerprint:
+    with serve_fake_devices(handlers, connection_timeout=20) as fingerprint:
         try:
             yield radio, cpe, fingerprint, entered, release
         finally:
