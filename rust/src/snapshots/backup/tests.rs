@@ -1,0 +1,105 @@
+use crate::{auth::Admin, bootstrap::storage::MIGRATIONS};
+
+use super::*;
+
+#[tokio::test]
+async fn backup_audit_failure_rolls_back_snapshot_result_and_site_release() {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(directory.path().join("manager.db"))
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    MIGRATIONS.run(&pool).await.unwrap();
+    let root = directory.path();
+    let store = SecretStore::open(pool.clone(), root.join("keys"), root.join("backups"))
+        .await
+        .unwrap();
+    let recovery = store.setup(false).await.unwrap();
+    store.verify(&recovery, &Admin::for_test()).await.unwrap();
+    let version = store.stage_secret("test-radio", b"{}").await.unwrap();
+    store.verify_secret("test-radio", version).await.unwrap();
+    sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'Backup test')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id,
+                              secret_version, pinned_fingerprint, verified_serial)
+         VALUES (1, '127.0.0.1', 1, 'tachyon', 'TNA-301', 'ap', 'test-radio', ?, zeroblob(32), 'test')",
+    )
+    .bind(version)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let queue = Arc::new(Queue::new(pool.clone(), ClaimWriter, clock).await.unwrap());
+    let backups = Backups::new(store, queue.clone());
+    let now = clock();
+    let request = LeaseRequest::new("backup-test", now, now.utc_ms + 10_000).unwrap();
+    let key = "backup:1:1:test";
+    let lease = queue
+        .claim_backup(1, "1", key, &request, clock)
+        .await
+        .unwrap()
+        .unwrap();
+    let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let device = target(&mut pool.acquire().await.unwrap(), ip)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut export: Map<String, Value> = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/tachyon/management_zone_dhcp.json"
+    ))
+    .unwrap();
+    export.insert("system".into(), json!({"users": [{"username": "admin"}]}));
+    export.insert("services".into(), json!({"snmp": {"enabled": false}}));
+    let actor = InventoryActor::for_test();
+    sqlx::query(
+        "CREATE TRIGGER reject_backup_audit BEFORE INSERT ON audit_events
+         WHEN NEW.action = 'backup.saved' BEGIN SELECT RAISE(ABORT, 'test'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        backups
+            .finish(&lease, ip, &device, &actor, key, Ok(export.clone()))
+            .await,
+        Err(Error::Database(_))
+    ));
+    assert_eq!(backups.status(key).await.unwrap(), BackupStatus::Pending);
+    let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM config_snapshots")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    sqlx::query("DROP TRIGGER reject_backup_audit")
+        .execute(&pool)
+        .await
+        .unwrap();
+    backups
+        .finish(&lease, ip, &device, &actor, key, Ok(export))
+        .await
+        .unwrap();
+    let BackupStatus::Finished(result) = backups.status(key).await.unwrap() else {
+        panic!("backup result did not commit");
+    };
+    let BackupOutcome::Saved(decision) = serde_json::from_str(&result).unwrap() else {
+        panic!("backup did not save a snapshot");
+    };
+    let ip = ip.to_string();
+    let snapshot = backups
+        .store
+        .config_snapshot(&ip, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(snapshot).unwrap()["config_hash"],
+        decision.config_hash
+    );
+}

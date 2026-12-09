@@ -24,6 +24,8 @@ use tokio::{
 };
 use tokio_util::io::ReaderStream;
 
+pub(crate) type SharedWritePermit = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
+
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) async fn admit(
@@ -39,7 +41,9 @@ pub(super) async fn admit(
     let permit = if activation {
         (Some(wait_for_permit(gate.write_owned(), true).await), None)
     } else {
-        (None, Some(wait_for_permit(gate.read_owned(), false).await))
+        let shared = Arc::new(wait_for_permit(gate.read_owned(), false).await);
+        request.extensions_mut().insert(Arc::clone(&shared));
+        (None, Some(shared))
     };
 
     let expired = Arc::new(AtomicBool::new(false));

@@ -1,5 +1,7 @@
 //! Storage for scrubbed device configuration versions.
 
+mod backup;
+pub(crate) mod backup_api;
 mod history;
 mod scrub;
 pub(crate) mod web;
@@ -92,8 +94,9 @@ fn config_hash(config: &Value) -> Result<String, StoreError> {
 impl SecretStore {
     /// Save a scrubbed export or return the existing version if it matches the latest.
     ///
-    /// Call with the store write lock and a `BEGIN IMMEDIATE` transaction, after checking
-    /// the device identity and claim fence. Use Unix milliseconds for the capture time.
+    /// Hold the store write lock and use a `BEGIN IMMEDIATE` transaction. Check the
+    /// device identity and fence the commit with the lease. Use Unix milliseconds
+    /// for the capture time.
     ///
     /// # Errors
     ///

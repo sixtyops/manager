@@ -1,5 +1,6 @@
 """Serve fake HTTPS devices with shared TLS and a fixed connection limit."""
 
+import hashlib
 import http.server
 import selectors
 import socket
@@ -26,7 +27,7 @@ class _Listener(socketserver.TCPServer):
     request_queue_size = MAX_CONNECTIONS
 
 
-def _tls_context() -> ssl.SSLContext:
+def _tls_context() -> tuple[ssl.SSLContext, str]:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     with tempfile.TemporaryDirectory(prefix="manager-fake-tls-") as directory:
         cert = Path(directory) / "device.crt"
@@ -34,10 +35,11 @@ def _tls_context() -> ssl.SSLContext:
         subprocess.run([
             "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
             "-keyout", str(key), "-out", str(cert), "-days", "1",
-            "-subj", "/CN=localhost",
+            "-subj", "/CN=localhost", "-addext", "basicConstraints=critical,CA:FALSE",
         ], check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         context.load_cert_chain(cert, key)
-    return context
+        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+    return context, fingerprint
 
 
 def _disconnect(connection):
@@ -97,7 +99,7 @@ def _serve(selector, context, stopping, workers):
 
 @contextmanager
 def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandler]]):
-    context = _tls_context()
+    context, fingerprint = _tls_context()
     stopping = threading.Event()
     errors = []
 
@@ -122,7 +124,7 @@ def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandl
         thread = threading.Thread(target=run, name="fake-device-listeners", daemon=True)
         thread.start()
         try:
-            yield
+            yield fingerprint
         finally:
             stopping.set()
             thread.join(timeout=STOP_TIMEOUT + SELECT_TIMEOUT + 1)

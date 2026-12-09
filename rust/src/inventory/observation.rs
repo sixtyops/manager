@@ -259,13 +259,6 @@ impl Inventory {
     }
 
     /// Approve the exact pending certificate with the authenticated admin's audit identity.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "The pin approval route calls this service in a later slice"
-        )
-    )]
     pub(crate) async fn approve_poll_pin(
         &self,
         admin: &Admin,
