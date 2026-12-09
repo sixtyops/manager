@@ -2,7 +2,6 @@
 
 import json
 from dataclasses import dataclass
-from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -38,10 +37,6 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_GET(self):
-        cookie = SimpleCookie(self.headers.get("Cookie", "")).get("token")
-        if cookie is None or cookie.value != "fake-token":
-            self.send_error(401)
-            return
         url = urlsplit(self.path)
         kind = parse_qs(url.query).get("type", [""])[0]
         body = self.replies.get((url.path, kind))

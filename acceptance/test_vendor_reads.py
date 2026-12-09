@@ -139,7 +139,7 @@ def _fault_handler(fault, traffic, credentials, firmware, read_delay, disconnect
                 body["wireless"]["vaps"][0]["operationMode"] = mode
                 self.reply(json.dumps(body).encode())
             else:
-                self.reply(self.replies[("/cgi.lua/status", "system")])
+                super().do_GET()
 
         def do_HEAD(self):
             traffic.unexpected.append(self.path)

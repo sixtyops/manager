@@ -60,9 +60,14 @@ pub(crate) async fn run(
                 }
             }
             _ = scan.tick(), if tasks.len() < MAX_ACTIVE => {
-                match inventory.due_polls(cursor).await {
-                    Ok(devices) => admit(&mut tasks, &mut active, &queue, &store, devices, &mut cursor),
-                    Err(_) => tracing::warn!("poll.scan_failed"),
+                let due = inventory.due_polls(cursor).await;
+                if !matches!(shutdown.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                    break;
+                }
+                if let Ok(devices) = due {
+                    admit(&mut tasks, &mut active, &queue, &store, devices, &mut cursor);
+                } else {
+                    tracing::warn!("poll.scan_failed");
                 }
             }
         }

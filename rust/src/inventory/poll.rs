@@ -110,7 +110,7 @@ impl Inventory {
                 PollResult::TrustPending(pin) => (Some("trust_pending"), Some(pin.as_slice())),
                 PollResult::CertificateChanged(pin) => (
                     Some("certificate_changed"),
-                    pin.as_ref().map(|pin| pin.as_slice()),
+                    pin.as_ref().map(Fingerprint::as_slice),
                 ),
                 PollResult::Failed(code) => (Some(code.as_str()), None),
                 PollResult::Verified { .. } => (None, None),
