@@ -40,3 +40,19 @@ Inventory and topology report `online`, `offline`, or `unknown`.
 `last_seen_at` is the UTC Unix second of the last successful observation.
 It is null until Manager reaches the device. Status becomes `unknown` 180
 seconds after the last observation. Manager retains the last successful time.
+
+### Topology WebSocket
+
+Connect to `GET /ws` with an active session cookie. A browser must send
+Manager's public origin. Manager returns 403 for a foreign origin or inactive
+session. Manager allows up to 32 concurrent subscriptions.
+
+The first `topology_update` carries the same topology as `GET /api/topology`.
+Site changes send another full snapshot. A device inventory change sends
+`topology.changed` with `device_id`, `parent_id`, `site_id`, and UTC `at`.
+Removal sets both `parent_id` and `site_id` to null. A status change sends
+`status.changed` with `device_id`, `status`, `last_seen_at`, and UTC `at`.
+
+Manager coalesces pending revisions and closes a connection after more than
+30 seconds of continuous delivery lag. Reconnect for a fresh snapshot.
+Signing out or reaching session expiry ends delivery.

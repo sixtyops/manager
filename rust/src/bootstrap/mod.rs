@@ -79,15 +79,15 @@ pub async fn serve() -> Result<(), StartupError> {
     let listener = TcpListener::bind(bind_address)
         .await
         .map_err(StartupError::Bind)?;
+    let inventory = inventory::Inventory::new(recovery.clone());
     let app = Router::new()
         .route("/healthz", get(health::check))
         .with_state(database.clone())
         .merge(auth::router(
             database.pool().clone(),
             &public_origin,
-            recovery::web::router(recovery.clone())
-                .merge(crate::audit::router(database.pool().clone())),
-            inventory::router(recovery),
+            recovery::web::router(recovery).merge(crate::audit::router(database.pool().clone())),
+            inventory::router(inventory.clone()),
         ));
     let shutdown = async move {
         #[cfg(unix)]
@@ -102,7 +102,7 @@ pub async fn serve() -> Result<(), StartupError> {
         listener,
         app,
         shutdown,
-        async { database.pool().close().await },
+        drain(database.pool(), &inventory),
         HTTP_DRAIN_TIMEOUT,
     )
     .await
@@ -112,7 +112,7 @@ async fn serve_until_shutdown(
     listener: TcpListener,
     app: Router,
     shutdown: impl Future<Output = ()>,
-    close_database: impl Future<Output = ()>,
+    drain_services: impl Future<Output = ()>,
     drain_timeout: Duration,
 ) -> Result<(), StartupError> {
     let (start_drain, drain_requested) = oneshot::channel();
@@ -133,8 +133,7 @@ async fn serve_until_shutdown(
             let _ = start_drain.send(());
             timeout_at(deadline, async {
                 server.await?;
-                // Closing the pool waits for finalization tasks that still hold a connection.
-                close_database.await;
+                drain_services.await;
                 Ok(())
             })
                 .await
@@ -142,6 +141,10 @@ async fn serve_until_shutdown(
                 .map_err(StartupError::Serve)
         }
     }
+}
+
+async fn drain(database: &sqlx::SqlitePool, inventory: &inventory::Inventory) {
+    tokio::join!(database.close(), inventory.drain_subscribers());
 }
 
 fn log_signal_error(result: io::Result<()>) {
