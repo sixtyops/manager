@@ -686,7 +686,7 @@ async fn old_poll_cannot_complete_restored_claim_with_reused_ids() {
     sqlx::raw_sql(
         "INSERT INTO sites (id, name) VALUES (1, 'Restore test');
          INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
-             VALUES (1, '192.0.2.1', 1, 'tachyon', 'Test', 'ap', 'radio', 1);",
+             VALUES (1, '192.0.2.1', 1, 'tachyon', 'TNA-301', 'ap', 'radio', 1);",
     )
     .execute(&store.database)
     .await

@@ -1,4 +1,10 @@
-use std::{collections::HashMap, future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
 
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -16,13 +22,14 @@ use crate::{
         observation::{ObservationError, PollResult},
         poll_targets::PollDevice,
     },
-    queue::{Lease, LeaseRequest, Queue, QueueError},
+    queue::{Lease, LeaseRequest, Queue, QueueError, poll::PollClaim},
     read_contract::{Credential, Fingerprint, ReadError, ReadOutcome, Target},
     tachyon,
 };
 
 const MAX_ACTIVE: usize = 4;
 const READ_BUDGET: Duration = Duration::from_secs(3);
+const READBACK_BUDGET: Duration = Duration::from_millis(250);
 const DRAIN_BUDGET: Duration = Duration::from_secs(4);
 
 pub(crate) async fn run(
@@ -33,22 +40,31 @@ pub(crate) async fn run(
 ) {
     let mut tasks = JoinSet::new();
     let mut active = HashMap::new();
+    // Keep devices fenced during readback with all poll slots available.
+    let mut pending = VecDeque::new();
     let mut cursor = 0;
     let mut scan = interval(Duration::from_millis(250));
     let mut prune = interval(Duration::from_secs(5));
     scan.set_missed_tick_behavior(MissedTickBehavior::Skip);
     prune.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut readback = interval(Duration::from_secs(1));
+    readback.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let task_stop = stop.clone();
     let maintenance = async {
         loop {
             tokio::select! {
                 biased;
                 Some(result) = tasks.join_next_with_id() => {
-                    let id = result.unwrap_or_else(|error| {
+                    let (task, readback) = result.unwrap_or_else(|error| {
                         tracing::error!("poll.task_failed");
-                        (error.id(), ())
-                    }).0;
-                    active.remove(&id);
+                        (error.id(), None)
+                    });
+                    if let (Some(device), Some(readback)) = (active.remove(&task), readback) {
+                        pending.push_back((device, readback));
+                    }
+                }
+                _ = readback.tick(), if !pending.is_empty() => {
+                    reconcile_next(&queue, &inventory, &mut pending).await;
                 }
                 _ = prune.tick() => {
                     if queue.prune_polls(clock()).await.is_err() {
@@ -68,14 +84,19 @@ pub(crate) async fn run(
                             break;
                         }
                         cursor = id;
-                        if active.values().any(|active_id| *active_id == id) {
+                        if active.values().any(|active_id| *active_id == id)
+                            || pending.iter().any(|(device, _)| *device == id)
+                        {
                             continue;
                         }
                         let (queue, inventory, gate) = (queue.clone(), inventory.clone(), gate.clone());
                         let mut stop = task_stop.clone();
                         let task = tasks.spawn(async move {
-                            if poll_device(&queue, &inventory, &gate, &mut stop, (id, revision, site)).await.is_err() {
+                            if let Ok(readback) = poll_device(&queue, &inventory, &gate, &mut stop, (id, revision, site)).await {
+                                readback
+                            } else {
                                 tracing::warn!(device_id = id, "poll.storage_failed");
+                                None
                             }
                         });
                         active.insert(task.id(), id);
@@ -93,7 +114,7 @@ pub(crate) async fn run(
     drain(tasks, Instant::now() + DRAIN_BUDGET).await;
 }
 
-async fn drain(mut tasks: JoinSet<()>, deadline: Instant) {
+async fn drain<T: Send + 'static>(mut tasks: JoinSet<T>, deadline: Instant) {
     if timeout_at(deadline, async {
         while let Some(result) = tasks.join_next().await {
             if result.is_err() {
@@ -109,47 +130,98 @@ async fn drain(mut tasks: JoinSet<()>, deadline: Instant) {
     }
 }
 
+enum PollReadback {
+    Claim { revision: i64, lease: Lease },
+    Result { key: String, lease: Lease },
+}
+
+async fn reconcile_next(
+    queue: &Queue<ClaimWriter>,
+    inventory: &Inventory,
+    pending: &mut VecDeque<(i64, PollReadback)>,
+) {
+    let Some((id, readback)) = pending.pop_front() else {
+        return;
+    };
+    let lookup = async {
+        match &readback {
+            PollReadback::Claim { revision, lease } => {
+                if queue.read_poll_claim(id, *revision, lease).await?.is_none() {
+                    queue.forget_poll(lease).await;
+                }
+            }
+            PollReadback::Result { key, lease } => {
+                if let Some(applied) = inventory.read_poll_commit::<ClaimWriter>(id, key).await? {
+                    queue.forget_poll(lease).await;
+                    if applied {
+                        inventory.publish_poll_observation();
+                    }
+                }
+            }
+        }
+        Ok::<_, sqlx::Error>(())
+    };
+    if !matches!(
+        tokio::time::timeout(READBACK_BUDGET, lookup).await,
+        Ok(Ok(()))
+    ) {
+        tracing::warn!(device_id = id, "poll.readback_failed");
+        pending.push_back((id, readback));
+    }
+}
+
 async fn poll_device(
     queue: &Queue<ClaimWriter>,
     inventory: &Inventory,
     gate: &RwLock<()>,
     stop: &mut watch::Receiver<bool>,
     (id, revision, site): (i64, i64, i64),
-) -> Result<(), ObservationError> {
-    let (_restore_permit, lease) = tokio::select! {
+) -> Result<Option<PollReadback>, ObservationError> {
+    let (_restore_permit, claim) = tokio::select! {
         biased;
-        _ = stop.wait_for(|stopping| *stopping) => return Ok(()),
+        _ = stop.wait_for(|stopping| *stopping) => return Ok(None),
         claim = async {
             let permit = gate.read().await;
             let now = clock();
             let request = LeaseRequest::new("status-poller", now, now.utc_ms + 10_000)?;
-            let lease = queue.claim_poll(id, revision, &site.to_string(), &request, clock).await?;
+            let lease = queue.try_claim_poll(id, revision, &site.to_string(), &request, clock).await?;
             Ok::<_, QueueError>((permit, lease))
         } => claim?,
     };
-    let Some(lease) = lease else {
-        return Ok(());
+    let lease = match claim {
+        PollClaim::Ready(lease) => lease,
+        PollClaim::Skipped => return Ok(None),
+        PollClaim::Unconfirmed(lease, _source) => {
+            return Ok(Some(PollReadback::Claim { revision, lease }));
+        }
     };
     let deadline = read_deadline(&lease, Instant::now());
     let Ok(device) = timeout_at_read(deadline, inventory.poll_device(id, revision)).await else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(device) = device? else {
-        return Ok(());
+        return Ok(None);
     };
 
     let (at, result) = observe(inventory, &device, deadline).await;
-    if inventory
+    match inventory
         .record_poll_status(queue, &lease, &device.fence(), at, &result, clock)
-        .await?
+        .await
     {
-        tracing::info!(
+        Ok(true) => tracing::info!(
             device_id = id,
             verified = matches!(result, PollResult::Verified(_)),
             "poll.completed"
-        );
+        ),
+        Ok(false) => {}
+        Err(ObservationError::UnconfirmedCommit {
+            operation_key: key, ..
+        }) => {
+            return Ok(Some(PollReadback::Result { key, lease }));
+        }
+        Err(error) => return Err(error),
     }
-    Ok(())
+    Ok(None)
 }
 
 fn read_deadline(lease: &Lease, now: Instant) -> Instant {

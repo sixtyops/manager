@@ -162,32 +162,23 @@ impl Inventory {
             )
             .await?;
         }
-        let commit = tx.commit().await;
+        tx.commit()
+            .await
+            .map_err(|source| ObservationError::UnconfirmedCommit {
+                operation_key: key,
+                source,
+            })?;
         drop(write);
-        let applied = if let Err(source) = commit {
-            loop {
-                match self.read_poll_commit::<A>(fence.device_id, &key).await {
-                    Ok(Some(applied)) => break applied,
-                    Ok(None) => {
-                        return Err(ObservationError::UnconfirmedCommit {
-                            operation_key: key,
-                            source,
-                        });
-                    }
-                    Err(_) => {
-                        tracing::warn!(device_id = fence.device_id, "poll.result_readback_failed");
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    }
-                }
-            }
-        } else {
-            current.is_some()
-        };
         queue.forget_poll(lease).await;
+        let applied = current.is_some();
         if applied {
-            self.revision.send_replace(());
+            self.publish_poll_observation();
         }
         Ok(applied)
+    }
+
+    pub(crate) fn publish_poll_observation(&self) {
+        self.revision.send_replace(());
     }
 
     async fn write_poll_observation(

@@ -168,6 +168,25 @@ async fn poll_claim_readback_matches_device_and_operation_key() -> Result<(), Te
 }
 
 #[tokio::test]
+async fn poll_cleanup_preserves_a_reacquired_deadline() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("poller", clock.at(100), 400)?;
+    let mut lease = queue
+        .claim_poll(1, 0, &site, &request, || clock.at(100))
+        .await?
+        .ok_or(TestError::NoReadyClaim)?;
+    lease.deadline.instant = clock.at(399).monotonic;
+    queue.forget_poll(&lease).await;
+    assert_eq!(
+        queue.lease_deadline(&site, lease.generation()).await?,
+        clock.at(400).monotonic
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn prune_retires_a_deleted_devices_poll_at_monotonic_expiry() -> Result<(), TestError> {
     let (_directory, queue) = setup().await?;
     let site = add_poll_device(&queue.pool).await?.to_string();

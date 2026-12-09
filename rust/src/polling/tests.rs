@@ -79,21 +79,7 @@ async fn drain_aborts_a_task_that_cannot_finish() {
 
 #[tokio::test]
 async fn read_uses_the_remaining_lease_and_skips_io_after_expiry() {
-    let root = tempfile::tempdir().unwrap();
-    let database = Database::open(&root.path().join("data/manager.sqlite"))
-        .await
-        .unwrap();
-    let service = Service::open(database.pool()).await.unwrap();
-    sqlx::raw_sql(
-        "INSERT INTO sites (id, name) VALUES (1, 'Test site');
-         INSERT INTO secret_versions (secret_id, version, state, generation, ciphertext)
-             VALUES ('test-ap', 1, 'pending', 1, 'test');
-         INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
-             VALUES (1, '192.0.2.10', 1, 'tachyon', 'TNA-303X', 'ap', 'test-ap', 1);",
-    )
-    .execute(database.pool())
-    .await
-    .unwrap();
+    let (_root, _database, service, _inventory) = poll_fixture("TNA-303X").await;
 
     let start = clock();
     let elapsed = Duration::from_millis(9_950);
@@ -128,4 +114,111 @@ async fn read_uses_the_remaining_lease_and_skips_io_after_expiry() {
     let result = timeout_at_read(deadline, async { io_started.set(true) }).await;
     assert!(matches!(result, Err(ReadError::Deadline)));
     assert!(!io_started.get());
+}
+
+async fn poll_fixture(model: &str) -> (tempfile::TempDir, Database, Service, Inventory) {
+    let root = tempfile::tempdir().unwrap();
+    let database = Database::open(&root.path().join("data/manager.sqlite"))
+        .await
+        .unwrap();
+    let store = SecretStore::open(
+        database.pool().clone(),
+        root.path().join("keys"),
+        root.path().join("backups"),
+    )
+    .await
+    .unwrap();
+    let service = Service::open(database.pool()).await.unwrap();
+    let inventory = Inventory::new(store, service.job_revision.clone());
+    sqlx::raw_sql(
+        "INSERT INTO sites (id, name) VALUES (1, 'Test site');
+         INSERT INTO secret_versions (secret_id, version, state, generation, ciphertext)
+             VALUES ('test-ap', 1, 'pending', 1, 'test');",
+    )
+    .execute(database.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+         VALUES (1, 'invalid address', 1, 'Tachyon', ?, 'ap', 'test-ap', 1)",
+    )
+    .bind(model)
+    .execute(database.pool())
+    .await
+    .unwrap();
+    (root, database, service, inventory)
+}
+
+#[tokio::test]
+async fn failed_claim_readback_keeps_the_device_fenced_and_releases_restore() {
+    let (_root, database, service, inventory) = poll_fixture("TNA-303X").await;
+    sqlx::raw_sql(
+        "CREATE TABLE commit_check (
+             site_id INTEGER REFERENCES sites(id) DEFERRABLE INITIALLY DEFERRED
+         );
+         CREATE TRIGGER reject_poll_claim AFTER INSERT ON queue_poll_jobs
+         BEGIN INSERT INTO commit_check VALUES (-1); END;",
+    )
+    .execute(database.pool())
+    .await
+    .unwrap();
+
+    let held = exhaust(service.pool()).await;
+    let gate = RwLock::new(());
+    let (_stop, mut receiver) = watch::channel(false);
+    let attempt = poll_device(service.queue(), &inventory, &gate, &mut receiver, (1, 0, 1));
+    tokio::pin!(attempt);
+    assert!(
+        timeout(Duration::from_millis(25), &mut attempt)
+            .await
+            .is_err()
+    );
+
+    let restore = gate.write();
+    tokio::pin!(restore);
+    assert!(
+        timeout(Duration::from_millis(25), &mut restore)
+            .await
+            .is_err()
+    );
+    drop(held);
+    let readback = timeout(Duration::from_secs(1), &mut attempt)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    service.pool().close().await;
+    let _restore_permit = timeout(Duration::from_secs(1), &mut restore).await.unwrap();
+    let mut pending = VecDeque::from([(1, readback)]);
+    for _ in 0..2 {
+        reconcile_next(service.queue(), &inventory, &mut pending).await;
+        assert_eq!(pending.front().map(|(id, _)| *id), Some(1));
+    }
+}
+
+#[tokio::test]
+async fn unsupported_model_is_excluded_from_scan_claim_and_reader_input() {
+    let (_root, database, service, inventory) = poll_fixture("TNA-399").await;
+    assert_eq!(inventory.due_polls(0).await.unwrap(), []);
+    assert!(inventory.poll_device(1, 0).await.unwrap().is_none());
+
+    let (_stop, mut receiver) = watch::channel(false);
+    assert!(
+        poll_device(
+            service.queue(),
+            &inventory,
+            &RwLock::new(()),
+            &mut receiver,
+            (1, 0, 1)
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM queue_poll_jobs")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(jobs, 0);
 }

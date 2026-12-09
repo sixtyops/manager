@@ -10,10 +10,17 @@ use super::*;
 use crate::{
     bootstrap::inventory::{
         Change,
-        tests::{device, inventory},
+        tests::{device as inventory_device, inventory},
     },
     queue::{ClaimEvent, LeaseRequest},
 };
+
+fn device(site_id: i64) -> DeviceInput {
+    DeviceInput {
+        model: "tna-301".into(),
+        ..inventory_device(site_id)
+    }
+}
 
 struct TestAudit;
 
@@ -117,7 +124,7 @@ impl Fixture {
 
 fn proof(serial: &str) -> PollResult {
     PollResult::Verified(Identity {
-        model: "TEST".into(),
+        model: "TNA-301".into(),
         role: read_contract::Role::Ap,
         serial: serial.into(),
         firmware: "3.5".into(),
@@ -233,7 +240,7 @@ async fn credential_edit_keeps_serial_and_bad_proof_cannot_promote() {
     );
 
     let mut edit = device(fixture.fence.site_id);
-    edit.model = "TEST".into();
+    edit.model = "TNA-301".into();
     fixture
         .inventory
         .change(

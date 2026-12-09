@@ -1,8 +1,27 @@
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, time::Instant};
 
 use sqlx::SqliteConnection;
 
 use super::{ClaimAudit, ClockReading, Lease, LeaseRequest, Queue, QueueError};
+
+macro_rules! tachyon_poll_sql {
+    ($before:literal, $after:literal) => {
+        concat!(
+            $before,
+            "vendor = 'tachyon' COLLATE NOCASE
+             AND model COLLATE NOCASE IN ('TNA-301', 'TNA-303X')
+             AND role IN ('ap', 'cpe')",
+            $after
+        )
+    };
+}
+pub(crate) use tachyon_poll_sql;
+
+pub(crate) enum PollClaim {
+    Skipped,
+    Ready(Lease),
+    Unconfirmed(Lease, sqlx::Error),
+}
 
 impl<A: ClaimAudit> Queue<A> {
     /// Claim a due device poll and acquire its site lease.
@@ -13,7 +32,7 @@ impl<A: ClaimAudit> Queue<A> {
     ///
     /// # Errors
     /// Returns an error if the lease expired or SQLite rejects the claim.
-    /// If the claim commit fails, wait for readback before allowing a retry.
+    /// If the claim commit and its readback fail, the commit remains uncertain.
     pub async fn claim_poll(
         &self,
         device: i64,
@@ -22,11 +41,41 @@ impl<A: ClaimAudit> Queue<A> {
         request: &LeaseRequest<'_>,
         read_clock: impl FnOnce() -> ClockReading,
     ) -> Result<Option<Lease>, QueueError> {
+        match self
+            .try_claim_poll(device, revision, site_id, request, read_clock)
+            .await?
+        {
+            PollClaim::Skipped => Ok(None),
+            PollClaim::Ready(lease) => Ok(Some(lease)),
+            PollClaim::Unconfirmed(lease, source) => {
+                match self.read_poll_claim(device, revision, &lease).await {
+                    Ok(None) => self.forget_poll(&lease).await,
+                    Ok(Some(current)) => {
+                        return Ok(
+                            (current && !lease.remaining_budget(Instant::now()).is_zero())
+                                .then_some(lease),
+                        );
+                    }
+                    Err(_) => {}
+                }
+                Err(QueueError::Commit(source))
+            }
+        }
+    }
+
+    pub(crate) async fn try_claim_poll(
+        &self,
+        device: i64,
+        revision: i64,
+        site_id: &str,
+        request: &LeaseRequest<'_>,
+        read_clock: impl FnOnce() -> ClockReading,
+    ) -> Result<PollClaim, QueueError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = read_clock();
         let Some(current) = self.available_site(&mut tx, site_id, request, now).await? else {
             tx.rollback().await?;
-            return Ok(None);
+            return Ok(PollClaim::Skipped);
         };
         let retired = if current.is_some() {
             Self::retire_expired_read(&mut tx, site_id, now.utc_ms).await?
@@ -35,7 +84,7 @@ impl<A: ClaimAudit> Queue<A> {
         };
         if !self.read_permit_available(&mut tx, device, now).await? {
             tx.rollback().await?;
-            return Ok(None);
+            return Ok(PollClaim::Skipped);
         }
         let cycle = now.utc_ms.div_euclid(90_000);
         // Restore keeps its local history and clears the queue in the same transaction.
@@ -43,29 +92,31 @@ impl<A: ClaimAudit> Queue<A> {
             .fetch_one(&mut *tx)
             .await?;
         let key = format!("poll:{device}:{revision}:{cycle}:{epoch}");
-        let job_id = sqlx::query_scalar(
+        let sql = tachyon_poll_sql!(
             "INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
              SELECT ?1, ?2, 'claimed', ?3, ?3
              FROM devices WHERE id = ?4 AND CAST(site_id AS TEXT) = ?2 AND poll_revision = ?5
-               AND vendor = 'tachyon' COLLATE NOCASE AND next_poll_at <= ?3 / 1000 AND pending_fingerprint IS NULL
+               AND ",
+            " AND next_poll_at <= ?3 / 1000 AND pending_fingerprint IS NULL
                AND NOT EXISTS (SELECT 1 FROM queue_jobs
                    WHERE site_id = ?2 AND state IN ('claimed', 'dispatching', 'uncertain'))
-             ON CONFLICT(operation_key) DO NOTHING RETURNING id",
-        )
-        .bind(&key)
-        .bind(site_id)
-        .bind(now.utc_ms)
-        .bind(device)
-        .bind(revision)
-        .fetch_optional(&mut *tx)
-        .await?;
+             ON CONFLICT(operation_key) DO NOTHING RETURNING id"
+        );
+        let job_id = sqlx::query_scalar(sql)
+            .bind(&key)
+            .bind(site_id)
+            .bind(now.utc_ms)
+            .bind(device)
+            .bind(revision)
+            .fetch_optional(&mut *tx)
+            .await?;
         let Some(job_id) = job_id else {
             if retired {
                 tx.commit().await.map_err(QueueError::Commit)?;
             } else {
                 tx.rollback().await?;
             }
-            return Ok(None);
+            return Ok(PollClaim::Skipped);
         };
         sqlx::query("INSERT INTO queue_poll_jobs (job_id, device_id) VALUES (?, ?)")
             .bind(job_id)
@@ -75,24 +126,13 @@ impl<A: ClaimAudit> Queue<A> {
         let mut lease = Self::grant_lease(&mut tx, site_id, job_id, request).await?;
         lease.deadline.poll_key = Some(Arc::from(key));
         self.remember_deadline(&lease, current).await;
-        if let Err(source) = tx.commit().await {
-            loop {
-                if let Ok(state) = self.read_poll_claim(device, revision, &lease).await {
-                    let Some(current) = state else {
-                        self.forget_poll(&lease).await;
-                        return Err(QueueError::Commit(source));
-                    };
-                    let live = !lease.remaining_budget(std::time::Instant::now()).is_zero();
-                    return Ok((current && live).then_some(lease));
-                }
-                tracing::warn!(device_id = device, "poll.claim_readback_failed");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-        Ok(Some(lease))
+        Ok(match tx.commit().await {
+            Ok(()) => PollClaim::Ready(lease),
+            Err(source) => PollClaim::Unconfirmed(lease, source),
+        })
     }
 
-    pub(super) async fn read_poll_claim(
+    pub(crate) async fn read_poll_claim(
         &self,
         device: i64,
         revision: i64,
@@ -253,20 +293,28 @@ impl<A: ClaimAudit> Queue<A> {
     }
 
     pub(crate) async fn forget_poll(&self, lease: &Lease) {
-        if let Some(key) = lease.deadline.poll_key.as_deref() {
-            self.forget_poll_key(&lease.site_id, lease.generation, key)
-                .await;
-        }
+        self.forget_poll_deadline(&lease.site_id, lease.generation, |deadline| {
+            deadline == &lease.deadline
+        })
+        .await;
     }
 
     async fn forget_poll_key(&self, site_id: &str, generation: i64, key: &str) {
+        self.forget_poll_deadline(site_id, generation, |deadline| {
+            deadline.poll_key.as_deref() == Some(key)
+        })
+        .await;
+    }
+
+    async fn forget_poll_deadline(
+        &self,
+        site_id: &str,
+        generation: i64,
+        matches: impl FnOnce(&super::LeaseDeadline) -> bool,
+    ) {
         let mut deadlines = self.deadlines.lock().await;
         if let Some(site) = deadlines.get_mut(site_id) {
-            if site
-                .get(&generation)
-                .and_then(|entry| entry.poll_key.as_deref())
-                == Some(key)
-            {
+            if site.get(&generation).is_some_and(matches) {
                 site.remove(&generation);
             }
             if site.is_empty() {
