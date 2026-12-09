@@ -5,15 +5,16 @@ and the test device IPs. It must trust `SSL_CERT_FILE` for timeapi.io.
 Device TLS keeps the Tachyon client's existing verification behavior.
 
 When set, `ACCEPTANCE_CLOCK_FILE` contains one UTC timestamp in RFC 3339
-format. Read it for each wall-clock decision, including preview and dispatch.
-The fake time source reads the same file. Keep deadlines on a monotonic
-clock. Python uses real time.
+format. Read it for application decisions that use wall time, including preview
+and dispatch. The fake time source reads the same file. TLS certificate
+validation uses real time. Keep deadlines on a monotonic clock. Python uses
+real time for application decisions.
 
-Use public APIs to arrange state where available. For pre-start state without
-an API, pass a closed, checkpointed snapshot for that target to
-`launch.start(seed_db=path)`. Use the supplied `ACCEPTANCE_DB_PATH` and
-retain the seeded records at startup. Restart with `launch.start()` to
-reuse that state. Change fixtures only while Manager is stopped.
+Use public APIs to arrange state where available. If no API exists for the
+initial state, edit the input snapshot before the first start. Pass the closed,
+checkpointed snapshot for that target to `launch.start(seed_db=path)`.
+Use the supplied `ACCEPTANCE_DB_PATH` and retain the seeded records at startup.
+Restart with `launch.start()` to reuse the target's persisted state.
 """
 
 import json
@@ -109,13 +110,48 @@ def serve_in_thread(server):
 
 @contextmanager
 def trusted_time(work_dir, clock):
+    ca_cert = work_dir / "clock-ca.crt"
+    ca_key = work_dir / "clock-ca.key"
     cert = work_dir / "clock.crt"
     key = work_dir / "clock.key"
-    subprocess.run([
-        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-        "-keyout", str(key), "-out", str(cert), "-subj", "/CN=timeapi.io",
-        "-addext", "subjectAltName=DNS:timeapi.io",
-    ], check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    csr = work_dir / "clock.csr"
+    config = work_dir / "clock-openssl.cnf"
+    config.write_text("""\
+[req]
+distinguished_name = dn
+[dn]
+[ca]
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign
+subjectKeyIdentifier = hash
+[server]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:timeapi.io
+authorityKeyIdentifier = keyid
+""")
+    commands = [
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-keyout", str(ca_key), "-out", str(ca_cert), "-subj", "/CN=Acceptance Clock CA",
+            "-config", str(config), "-extensions", "ca",
+        ],
+        [
+            "openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(key), "-out", str(csr), "-subj", "/CN=timeapi.io",
+            "-config", str(config),
+        ],
+        [
+            "openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca_cert),
+            "-CAkey", str(ca_key), "-set_serial", "1", "-days", "1", "-out", str(cert),
+            "-extfile", str(config), "-extensions", "server",
+        ],
+    ]
+    for command in commands:
+        subprocess.run(
+            command, check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
 
@@ -134,14 +170,14 @@ def trusted_time(work_dir, clock):
             self.wfile.write(data)
 
     with serve_in_thread(BoundedServer(Clock, tls=context)) as port:
-        yield port, cert
+        yield port, ca_cert
 
 
 @contextmanager
 def offline_firmware_target(target, device_ips, *, clock=None):
     if clock is None:
         clock = FirmwareClock(target)
-    with trusted_time(target.work_dir, clock) as (clock_port, cert):
+    with trusted_time(target.work_dir, clock) as (clock_port, ca_cert):
         routes = {"timeapi.io:443": ("127.0.0.1", clock_port)}
         routes.update({
             f"{ip}:443": (loopback_address(ip), 443) for ip in device_ips
@@ -169,7 +205,7 @@ def offline_firmware_target(target, device_ips, *, clock=None):
 
         with serve_in_thread(BoundedServer(Proxy)) as port:
             command = [
-                "env", f"https_proxy=http://127.0.0.1:{port}", f"SSL_CERT_FILE={cert}",
+                "env", f"https_proxy=http://127.0.0.1:{port}", f"SSL_CERT_FILE={ca_cert}",
             ]
             if clock.path is not None:
                 command.append(f"ACCEPTANCE_CLOCK_FILE={clock.path}")
