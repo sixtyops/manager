@@ -1,9 +1,5 @@
 """Black-box contracts for the common write executor and global Stop."""
 
-import json
-import sqlite3
-from contextlib import closing
-
 import pytest
 
 from acceptance.auth import complete_setup, login
@@ -12,15 +8,10 @@ ISSUE_EXECUTOR = "https://github.com/sixtyops/manager/issues/1073"
 ISSUE_STOP = "https://github.com/sixtyops/manager/issues/1074"
 
 
-def write_audit(manager):
-    with closing(sqlite3.connect(f"{manager.db_path.as_uri()}?mode=ro", uri=True)) as db:
-        return [
-            (action, target, actor, json.loads(detail))
-            for action, target, actor, detail in db.execute(
-                "SELECT action, target, actor, detail_json FROM audit_events "
-                "WHERE action IN ('stop', 'write') ORDER BY id"
-            )
-        ]
+def write_audit(client):
+    response = client.get("/api/audit")
+    assert response.status_code == 200
+    return [row for row in response.json()["items"] if row["action"] in {"stop", "write"}]
 
 
 @pytest.mark.known_bug(
@@ -62,11 +53,13 @@ def test_stop_survives_restart_and_audits_refused_writes(target, admin_password)
             json={"device_id": "acceptance-device", "changes": {"ntp": "192.0.2.2"}},
         )
         assert refusal.status_code == 409
-        assert write_audit(restarted) == [
-            ("stop", None, "admin", {"result": "accepted"}),
-            ("write", None, "admin", {"result": "refused"}),
-            ("write", None, "admin", {"result": "result", "write_performed": False}),
+        rows = write_audit(client)
+        assert [(row["action"], row["result"], row["actor"]) for row in rows] == [
+            ("write", "result", "admin"),
+            ("write", "refused", "admin"),
+            ("stop", "accepted", "admin"),
         ]
+        assert rows[0]["write_performed"] is False
 
 
 @pytest.mark.known_bug(
@@ -115,7 +108,11 @@ def test_stop_racing_admission(manager, admin_password):
             job = client.get(f"/api/config-jobs/{job_id}")
             assert job.status_code == 200
             assert job.json() == {"job_id": job_id, "state": "held"}
-            assert ("write", str(job_id), "admin", {"result": "refused"}) in write_audit(manager)
+        writes = [row for row in write_audit(client) if row["action"] == "write"]
+        results = [(row["result"], row["actor"]) for row in writes]
+        assert results[:2] == [("result", "admin"), ("refused", "admin")]
+        assert writes[0]["write_performed"] is False
+        assert results[2:] == ([("accepted", "admin")] if admitted.status_code == 202 else [])
         refused = client.post(
             "/api/config-jobs", json={"device_id": "later", "changes": {"ntp": "192.0.2.4"}}
         )
@@ -157,7 +154,7 @@ def test_admission_replay_and_stop_persist(target, admin_password):
         job_id = admitted.json()["job_id"]
         site = client.post("/api/config-jobs", json={"site_id": 10, "stages": ["cpe", "ap"]})
         assert site.status_code == 202
-        site_job_id = site.json()["job_id"]
+        assert site.json()["job_id"]
         password = "acceptance-second-admin"
         created = client.post(
             "/api/users", json={"username": "second", "password": password, "role": "admin"}
@@ -174,18 +171,6 @@ def test_admission_replay_and_stop_persist(target, admin_password):
 
     with target.start() as manager, manager.client() as client:
         login(client, "admin", admin_password)
-        with closing(sqlite3.connect(f"{manager.db_path.as_uri()}?mode=ro", uri=True)) as db:
-            intents = {
-                row_id: json.loads(intent)
-                for row_id, intent in db.execute(
-                    "SELECT job_id, intent_json FROM config_job_admission WHERE job_id IN (?, ?)",
-                    (job_id, site_job_id),
-                )
-            }
-        assert intents == {
-            job_id: {**payload, "device_id": "123"},
-            site_job_id: {"site_id": "10", "stages": ["cpe", "ap"]},
-        }
         assert client.get("/api/config/stop").json() == first_stop
         assert client.post("/api/config/stop", json={"reason": "replacement"}).json() == first_stop
         assert client.get("/api/config-jobs", headers=key).json() == {
@@ -201,10 +186,8 @@ def test_admission_replay_and_stop_persist(target, admin_password):
         assert client.post("/api/config-jobs", json=changed, headers=key).status_code == 409
         assert client.get(f"/api/config-jobs/{job_id}").json()["state"] == "held"
 
-        for _, _, _, detail in write_audit(manager):
-            assert detail in (
-                {"result": "accepted"},
-                {"result": "refused"},
-                {"result": "result", "write_performed": False},
-                {"result": "cleared"},
-            )
+        rows = write_audit(client)
+        assert any(row["action"] == "stop" and row["result"] == "cleared" for row in rows)
+        audit_text = str(rows)
+        assert reason not in audit_text
+        assert all(value not in audit_text for value in payload["changes"].values())

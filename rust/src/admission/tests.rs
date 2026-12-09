@@ -61,6 +61,47 @@ async fn state(service: &Service, lease: &Lease) -> String {
 }
 
 #[tokio::test]
+async fn normalized_device_and_site_intent_survives_reopen() {
+    let (directory, service) = setup().await;
+    for input in [
+        json!({"device_id": 1, "changes": {"ntp": "192.0.2.10", "dns": "192.0.2.11"}}),
+        json!({"site_id": 1, "stages": ["cpe", "ap"]}),
+    ] {
+        let response = admit(
+            State(service.clone()),
+            Extension(InventoryActor::for_test()),
+            HeaderMap::new(),
+            Json(serde_json::from_value(input).unwrap()),
+        )
+        .await
+        .unwrap()
+        .into_response();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+    service.pool().close().await;
+
+    let reopened = Database::open(&directory.path().join("data/manager.db"))
+        .await
+        .unwrap();
+    let stored: Vec<String> =
+        sqlx::query_scalar("SELECT intent_json FROM config_job_admission ORDER BY job_id")
+            .fetch_all(reopened.pool())
+            .await
+            .unwrap();
+    let intents: Vec<Value> = stored
+        .iter()
+        .map(|intent| serde_json::from_str(intent).unwrap())
+        .collect();
+    assert_eq!(
+        intents,
+        [
+            json!({"device_id": "1", "changes": {"ntp": "192.0.2.10", "dns": "192.0.2.11"}}),
+            json!({"site_id": "1", "stages": ["cpe", "ap"]}),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn stop_racing_permit_serializes_dispatch_and_blocks_all_later_grants() {
     let (_directory, service) = setup().await;
     let lease = admitted_claim(&service, "[1]").await;
