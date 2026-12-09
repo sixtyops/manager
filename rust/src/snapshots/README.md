@@ -6,9 +6,27 @@ Sign in as an admin, operator, or viewer to read config snapshot history.
   `limit` (default 20, maximum 500) and `offset` (default 0).
 - GET `/api/configs/{ip}/latest` returns the latest stored snapshot.
 - GET `/api/configs/{ip}/snapshot/{id}` returns the specified stored snapshot.
+- GET `/api/configs/{ip}/diff?a={id}&b={id}` compares two stored versions of
+  the device. It returns metadata in `config_a` and `config_b`, plus
+  `diff_lines` and `identical`. Each changed line identifies a field by its
+  JSON pointer. Secret changes show field paths only.
 
 Snapshot details include scrubbed `config_json`. Capture times use UTC Unix
 milliseconds. Manager returns 404 if the device has no matching snapshot.
+
+Each successful backup keeps the newest 50 versions. Older versions remain
+while an attempt links to them or a backup result can still be replayed.
+
+## Daily backup
+
+Manager starts daily backups for Tachyon devices with verified credentials,
+serial numbers, and approved certificates. The first backup becomes due one
+hour after certificate approval. A successful manual backup also satisfies
+the daily schedule. Manager keeps the last good version if a backup fails.
+
+Scheduled backups use the same four worker slots as manual backups. Health
+polls have separate workers. The queue prevents simultaneous reads of a device
+and enforces the site lease.
 
 ## Manual backup
 

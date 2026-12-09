@@ -91,9 +91,9 @@ async fn shutdown_releases_backup_gate_when_result_storage_stalls() {
     let worker = backups.clone();
     backups.tasks.lock().await.spawn(async move {
         let _permit = permit;
-        let actor = InventoryActor::for_test();
+        let actor = "test-operator";
         let mut complete =
-            std::pin::pin!(worker.complete(&lease, ip, &device, &actor, key, Ok(sample_export()),));
+            std::pin::pin!(worker.complete(&lease, ip, &device, actor, key, Ok(sample_export()),));
         poll_fn(|cx| {
             assert!(complete.as_mut().poll(cx).is_pending());
             Poll::Ready(())
@@ -169,7 +169,7 @@ async fn backup_audit_failure_rolls_back_snapshot_result_and_site_release() {
         .unwrap()
         .unwrap();
     let export = sample_export();
-    let actor = InventoryActor::for_test();
+    let actor = "test-operator";
     sqlx::query(
         "CREATE TRIGGER reject_backup_audit BEFORE INSERT ON audit_events
          WHEN NEW.action = 'backup.saved' BEGIN SELECT RAISE(ABORT, 'test'); END",
@@ -180,7 +180,7 @@ async fn backup_audit_failure_rolls_back_snapshot_result_and_site_release() {
 
     assert!(matches!(
         backups
-            .finish(&lease, ip, &device, &actor, key, Ok(export.clone()))
+            .finish(&lease, ip, &device, actor, key, Ok(export.clone()))
             .await,
         Err(Error::Database(_))
     ));
@@ -196,7 +196,7 @@ async fn backup_audit_failure_rolls_back_snapshot_result_and_site_release() {
         .await
         .unwrap();
     backups
-        .finish(&lease, ip, &device, &actor, key, Ok(export))
+        .finish(&lease, ip, &device, actor, key, Ok(export))
         .await
         .unwrap();
     let BackupStatus::Finished(result) = backups.status(key).await.unwrap() else {
@@ -216,4 +216,66 @@ async fn backup_audit_failure_rolls_back_snapshot_result_and_site_release() {
         serde_json::to_value(snapshot).unwrap()["config_hash"],
         decision.config_hash
     );
+}
+
+#[tokio::test]
+async fn pruning_keeps_attempt_snapshot_links() {
+    let (_directory, pool, _) = fixture().await;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::raw_sql(
+        "WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id + 1 FROM ids WHERE id < 53)
+         INSERT INTO config_snapshots
+             (id, device_id, captured_at, schema_version, config_hash, generation, ciphertext)
+         SELECT id, 1, 0, 1, hex(zeroblob(32)), 1, 'fixture' FROM ids;
+         INSERT INTO audit_events (id, actor, request_id, action)
+         VALUES (100, 'operator', 'before', 'write');
+         INSERT INTO queue_jobs VALUES (1, 'config:fixture', '1', 'dispatching', 0, 0);
+         INSERT INTO config_job_admission
+             (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids)
+         VALUES (1, 1, 'operator', 'before', X'01', '{}', '[1]');
+         INSERT INTO config_write_attempts (id, job_id, target_id, ap_id, intent_digest, started_at)
+         VALUES (100, 1, 1, 1, X'01', 0);",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let link_columns: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pragma_table_info('config_write_attempts') WHERE name = 'pre_push_id'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    if link_columns == 0 {
+        crate::snapshots::retention::prune(&mut tx, 1, 1)
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM config_snapshots")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(count, 53);
+        sqlx::raw_sql(
+            "ALTER TABLE config_write_attempts ADD COLUMN pre_push_id
+                 INTEGER REFERENCES config_snapshots(id) ON DELETE SET NULL;
+             ALTER TABLE config_write_attempts ADD COLUMN post_push_id
+                 INTEGER REFERENCES config_snapshots(id) ON DELETE SET NULL;",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE config_write_attempts SET pre_push_id = 1, post_push_id = 2")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+    crate::snapshots::retention::prune(&mut tx, 1, 1)
+        .await
+        .unwrap();
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM config_snapshots ORDER BY id")
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(ids, (1..=53).filter(|id| *id != 3).collect::<Vec<_>>());
 }

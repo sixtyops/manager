@@ -6,6 +6,9 @@ import pytest
 REQUIRED_TESTS = (
     "acceptance/firmware/test_attempt.py::test_tachyon_single_bank_requires_approved_image_and_running_version",
     "acceptance/test_backup_config.py::test_tachyon_config_poll_creates_version_and_deduplicates",
+    "acceptance/test_backup_config.py::test_rust_config_diff_is_scrubbed_and_device_scoped",
+    "acceptance/test_backup_config.py::test_rust_config_retention_preserves_live_links",
+    "acceptance/test_backup_config.py::test_rust_daily_config_backup",
     "acceptance/test_snapshot_history.py::test_viewer_can_read_empty_snapshot_history",
     "acceptance/test_vendor_reads.py::test_tachyon_poll_faults",
     "acceptance/test_inventory.py::test_settings_read_and_write",

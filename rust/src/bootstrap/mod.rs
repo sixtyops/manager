@@ -162,7 +162,7 @@ pub async fn serve() -> Result<(), StartupError> {
         stop_poll.send_replace(true);
         result
     };
-    tokio::join!(http, worker).0
+    tokio::join!(http, worker, backups.run_schedule(gate.clone())).0
 }
 
 pub(crate) async fn serve_until_shutdown(

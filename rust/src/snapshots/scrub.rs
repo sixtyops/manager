@@ -12,7 +12,7 @@ const MARKER: &str = "[redacted]";
 #[derive(Deserialize, Serialize, PartialEq)]
 pub(super) struct Payload {
     pub(super) config: Value,
-    tags: BTreeMap<String, [u8; 32]>,
+    pub(super) tags: BTreeMap<String, [u8; 32]>,
 }
 
 /// AP and CPE exports use the same structure. Require WAN management, a

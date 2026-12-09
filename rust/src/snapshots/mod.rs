@@ -2,7 +2,9 @@
 
 mod backup;
 pub(crate) mod backup_api;
+mod diff;
 mod history;
+mod retention;
 mod scrub;
 pub(crate) mod web;
 
@@ -159,6 +161,7 @@ impl SecretStore {
         .bind(captured_at)
         .execute(&mut **tx)
         .await?;
+        retention::prune(tx, device_id, captured_at).await?;
         Ok(Decision {
             id,
             changed: deduplicated.is_none(),

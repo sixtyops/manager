@@ -1,8 +1,10 @@
 """Black-box config backup behavior through a Tachyon fake."""
 
 import json
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextlib import closing, contextmanager
 from threading import Event
 
 import pytest
@@ -281,3 +283,176 @@ def test_tachyon_config_poll_creates_version_and_deduplicates(target, admin_pass
         assert wrong_device.status_code == 404
         assert wrong_device.json()["detail"] == "Config snapshot not found"
 
+
+
+
+@contextmanager
+def backup_operator(admin, manager, password):
+    assert admin.post("/api/users", json={
+        "username": "operator", "password": password, "role": "operator",
+    }).status_code == 200
+    with manager.client() as operator:
+        login(operator, "operator", password)
+        yield operator
+
+
+
+def test_rust_config_diff_is_scrubbed_and_device_scoped(target, admin_password, backup_radio):
+    if target.name != "rust":
+        pytest.skip("Uses the Rust backup queue and snapshot metadata.")
+    radio, cpe, fingerprint, _, _ = backup_radio
+    with target.start(fake_device_ips=(radio.ip, cpe.ip)) as manager, manager.client() as admin, manager.client() as guest:
+        complete_setup(admin, admin_password)
+        login(admin, "admin", admin_password)
+        site = setup_site(admin)
+        with backup_operator(admin, manager, admin_password) as operator:
+            ap_id = register_and_verify(admin, operator, radio.ip, fingerprint, site)
+            register_and_verify(admin, operator, cpe.ip, fingerprint, site, parent=ap_id)
+        first = finished_backup(admin, start_backup(admin, radio.ip, "diff-first"))
+        radio.config["system"]["users"][0]["password_hash"] = "fixture-changed-hash"
+        second = finished_backup(admin, start_backup(admin, radio.ip, "diff-second"))
+        assert second["id"] != first["id"]
+        assert second["config_hash"] == first["config_hash"]
+        radio.config["system"]["name"] = "diff-public-change"
+        third = finished_backup(admin, start_backup(admin, radio.ip, "diff-third"))
+        cpe_version = finished_backup(admin, start_backup(admin, cpe.ip, "diff-cpe"))
+
+        path = f"/api/configs/{radio.ip}/diff"
+        params = {"a": first["id"], "b": second["id"]}
+        assert guest.get(path, params=params, follow_redirects=False).status_code in (302, 303, 401)
+        response = admin.get(path, params=params)
+        assert response.status_code == 200
+        delta = response.json()
+        assert delta["identical"] is False
+        assert delta["config_a"]["id"] == first["id"]
+        assert delta["config_b"]["id"] == second["id"]
+        assert delta["diff_lines"] == ["~ /system/users/0/password_hash: secret changed"]
+        assert "fixture-hash" not in response.text and "fixture-changed-hash" not in response.text
+
+        reverse = admin.get(path, params={"a": third["id"], "b": second["id"]}).json()
+        assert reverse["diff_lines"] == [
+            '- /system/name: "diff-public-change"',
+            '+ /system/name: "backup-test-ap"',
+        ]
+        same = admin.get(path, params={"a": first["id"], "b": first["id"]}).json()
+        assert same["identical"] is True and same["diff_lines"] == []
+        for foreign_id in (0, cpe_version["id"]):
+            assert admin.get(path, params={"a": foreign_id, "b": first["id"]}).status_code == 404
+
+
+def test_rust_config_retention_preserves_live_links(target, admin_password, backup_radio):
+    if target.name != "rust":
+        pytest.skip("Uses the Rust backup queue and snapshot metadata.")
+    radio, _, fingerprint, _, _ = backup_radio
+    path = f"/api/configs/{radio.ip}"
+    with target.start(fake_device_ips=(radio.ip,)) as manager, manager.client() as admin:
+        complete_setup(admin, admin_password)
+        login(admin, "admin", admin_password)
+        with backup_operator(admin, manager, admin_password) as operator:
+            register_and_verify(admin, operator, radio.ip, fingerprint, setup_site(admin))
+        versions = []
+        for index in range(52):
+            radio.config["system"]["name"] = f"retention-version-{index}"
+            result = finished_backup(admin, start_backup(admin, radio.ip, f"version-{index}"))
+            assert result["success"] is True and result["changed"] is True
+            versions.append(result["id"])
+
+        # Age the replay records without changing the clock of the running process.
+        with closing(sqlite3.connect(manager.db_path)) as db, db:
+            db.execute(
+                "UPDATE queue_jobs SET updated_at = 0 WHERE operation_key LIKE 'backup:%:version-%'"
+                " AND operation_key NOT LIKE '%:version-0'"
+            )
+        repeat = finished_backup(admin, start_backup(admin, radio.ip, "retention-dedup"))
+        assert repeat["id"] == versions[-1] and repeat["changed"] is False
+        history = admin.get(path, params={"limit": 52}).json()["history"]
+        assert [row["id"] for row in history] == list(reversed(versions[2:])) + versions[:1]
+        assert admin.get(f"{path}/poll/version-0").json()["id"] == versions[0]
+        assert admin.get(f"{path}/snapshot/{versions[1]}").status_code == 404
+
+        with closing(sqlite3.connect(manager.db_path)) as db, db:
+            db.execute("UPDATE queue_jobs SET updated_at = 0 WHERE operation_key LIKE 'backup:%:version-0'")
+        repeat = finished_backup(admin, start_backup(admin, radio.ip, "retention-final"))
+        assert repeat["id"] == versions[-1] and repeat["changed"] is False
+        history = admin.get(path, params={"limit": 52}).json()["history"]
+        assert [row["id"] for row in history] == list(reversed(versions[2:]))
+        assert admin.get(f"{path}/snapshot/{versions[0]}").status_code == 404
+
+
+def test_rust_daily_config_backup(target, admin_password):
+    if target.name != "rust":
+        pytest.skip("Uses the Rust backup queue and certificate approval.")
+    radio, other = BackupTachyon(), BackupTachyon()
+    other.ip = "::1"
+    entered, release = Event(), Event()
+    release.set()
+    exports = []
+
+    def stall_export():
+        exports.append(time.monotonic())
+        entered.set()
+        release.wait(timeout=18)
+
+    handlers = {
+        radio.ip: backup_handler(radio, "ap", stall_export),
+        other.ip: backup_handler(other, "ap", lambda: None),
+    }
+    ips = (radio.ip, other.ip)
+    endpoint = f"/api/configs/{radio.ip}/latest"
+    with serve_fake_devices(handlers, connection_timeout=20) as fingerprint:
+        with target.start(fake_device_ips=ips) as manager, manager.client() as admin:
+            complete_setup(admin, admin_password)
+            login(admin, "admin", admin_password)
+            with backup_operator(admin, manager, admin_password) as operator:
+                ap_id = register_and_verify(admin, operator, radio.ip, fingerprint, setup_site(admin))
+
+            second_site = admin.post("/api/sites", json={"name": "Other backup site"}).json()["id"]
+            added = admin.post("/api/devices", json={
+                "ip": other.ip, "site_id": second_site, "vendor": "tachyon", "model": "TNA-301",
+                "role": "ap", "username": "admin", "password": "fake-password",
+            })
+            assert added.status_code == 200
+            other_id = added.json()["id"]
+            approval = f"/api/devices/{other_id}/pin-approval"
+            wait_for(lambda: admin.post(approval, json={"fingerprint": fingerprint}).status_code == 204)
+
+            def last_seen():
+                return next(ap["last_seen_at"] for ap in admin.get("/api/aps").json()["aps"]
+                            if ap["id"] == other_id)
+
+            seen = wait_for(last_seen)
+            assert admin.get(endpoint).status_code == 404
+            release.clear()
+            try:
+                with closing(sqlite3.connect(manager.db_path)) as db, db:
+                    db.execute("UPDATE devices SET pin_approved_at = 0 WHERE id = ?", (ap_id,))
+                assert entered.wait(timeout=5)
+                assert admin.get(endpoint).status_code == 404
+                # Start a new poll revision because the current 90-second cycle already ran.
+                wait_for(lambda: time.time() >= seen + 1)
+                with closing(sqlite3.connect(manager.db_path)) as db, db:
+                    db.execute(
+                        "UPDATE devices SET next_poll_at = 0, poll_revision = poll_revision + 1 WHERE id = ?",
+                        (other_id,),
+                    )
+                wait_for(lambda: last_seen() > seen, seconds=4)
+                assert admin.get(endpoint).status_code == 404
+            finally:
+                release.set()
+
+            def latest():
+                response = admin.get(endpoint)
+                return response.json() if response.status_code == 200 else None
+
+            saved = wait_for(latest)
+            audit = admin.get("/api/audit", params={"action": "backup.saved"}).json()
+            assert audit["total"] == 1 and audit["items"][0]["actor"] == "system:backup-scheduler"
+            assert "fixture-hash" not in json.dumps(saved)
+
+        with target.start(fake_device_ips=ips) as manager, manager.client() as admin:
+            login(admin, "admin", admin_password)
+            assert admin.get(endpoint).json()["id"] == saved["id"]
+            entered.clear()
+            assert not entered.wait(timeout=2.5)
+            assert len(exports) == 1
+        assert radio.writes == other.writes == []

@@ -1,3 +1,5 @@
+mod schedule;
+
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -14,7 +16,7 @@ use tokio::{
 use zeroize::Zeroizing;
 
 use crate::{
-    auth::{self, AuthError, InventoryActor},
+    auth::{self, AuthError},
     bootstrap::write_gate::SharedWritePermit,
     queue::{
         ClaimWriter, ClockReading, Lease, LeaseRequest, Queue, QueueError,
@@ -149,7 +151,7 @@ impl Backups {
         self,
         ip: IpAddr,
         id: i64,
-        actor: InventoryActor,
+        actor: String,
         key: String,
         gate: SharedWritePermit,
     ) -> Result<Option<String>, Error> {
@@ -288,7 +290,7 @@ impl Backups {
         lease: &Lease,
         ip: IpAddr,
         device: &Device,
-        actor: &InventoryActor,
+        actor: &str,
         key: &str,
         export: Result<Map<String, Value>, BackupFailure>,
     ) -> Result<bool, Error> {
@@ -327,7 +329,7 @@ impl Backups {
         lease: &Lease,
         ip: IpAddr,
         device: &Device,
-        actor: &InventoryActor,
+        actor: &str,
         key: &str,
         export: Result<Map<String, Value>, BackupFailure>,
     ) -> Result<(), Error> {
@@ -363,7 +365,7 @@ impl Backups {
             "INSERT INTO audit_events (actor, request_id, action, target, detail_json)
                      VALUES (?, ?, ?, ?, ?)",
         )
-        .bind(actor.identity().1)
+        .bind(actor)
         .bind(key)
         .bind(action)
         .bind(device.id.to_string())

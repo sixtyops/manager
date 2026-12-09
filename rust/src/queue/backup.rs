@@ -26,9 +26,14 @@ pub(crate) fn valid_key(device: i64, key: &str) -> bool {
     else {
         return false;
     };
-    actor
-        .parse::<i64>()
-        .is_ok_and(|id| id > 0 && id.to_string() == actor)
+    (actor == "0"
+        && operation.strip_prefix("daily-").is_some_and(|day| {
+            day.parse::<u64>()
+                .is_ok_and(|number| number.to_string() == day)
+        })
+        || actor
+            .parse::<i64>()
+            .is_ok_and(|id| id > 0 && id.to_string() == actor))
         && !operation.is_empty()
         && operation.len() <= 64
         && operation
