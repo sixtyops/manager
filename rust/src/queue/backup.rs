@@ -298,3 +298,35 @@ impl<A: ClaimAudit> Queue<A> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::valid_key;
+
+    #[test]
+    fn system_actor_accepts_a_canonical_daily_key() {
+        assert!(valid_key(1, "backup:1:0:daily-20448"));
+    }
+
+    #[test]
+    fn system_actor_rejects_other_operations() {
+        for operation in [
+            "manual", "daily", "daily-", "daily--1", "daily-01", "daily-+1",
+        ] {
+            assert!(
+                !valid_key(1, &format!("backup:1:0:{operation}")),
+                "{operation}"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_key_rejects_negative_or_padded_actor_ids() {
+        for actor in ["-1", "-0", "00", "01", "+1"] {
+            assert!(
+                !valid_key(1, &format!("backup:1:{actor}:daily-1")),
+                "{actor}"
+            );
+        }
+    }
+}
