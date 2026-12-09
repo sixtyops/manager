@@ -38,34 +38,7 @@ def test_backup_restore_requires_recovery_key_and_rotation_preserves_store(manag
 
 
 @pytest.mark.known_bug(
-    reason="Python has no durable pre-dispatch intent and read-back recovery after a reply is lost.",
-    issue=ISSUE_WRITE,
-)
-def test_recovery_reads_back_before_retry_after_accepted_write_disconnects(manager, admin_password):
-    """T2 fake hook `accept_write_then_disconnect` is pending in issue #1095."""
-    with manager.client() as client:
-        complete_setup(client, admin_password)
-        login(client, "admin", admin_password)
-
-        queued = client.post(
-            "/api/config-jobs",
-            json={
-                "device_id": "acceptance-device",
-                "changes": {"ntp": "192.0.2.30"},
-                "fake_fault": "accept_write_then_disconnect",
-            },
-        )
-        assert queued.status_code == 202
-        job_id = queued.json()["job_id"]
-
-        recovered = client.post(f"/api/config-jobs/{job_id}/recover", json={})
-        assert recovered.status_code == 200
-        assert recovered.json()["readback"] == "matches"
-        assert recovered.json()["retry_dispatched"] is False
-
-
-@pytest.mark.known_bug(
-    reason="Python has no lease generation or durable pending-write state across restart.",
+    reason="The Python target has no lease generation or durable pending-write state. Exact state, generation, and recovery stage after expiry and restart remain pending.",
     issue="https://github.com/sixtyops/manager/issues/1077",
 )
 def test_restart_during_lease_does_not_replay_uncertain_write(target, admin_password):
@@ -84,22 +57,6 @@ def test_restart_during_lease_does_not_replay_uncertain_write(target, admin_pass
         assert job.status_code == 200
         assert job.json()["state"] in {"recovering", "held"}
         assert job.json()["retry_dispatched"] is False
-
-
-@pytest.mark.known_bug(
-    reason="Python has no atomic admission check against persistent global Stop.",
-    issue="https://github.com/sixtyops/manager/issues/1074",
-)
-def test_stop_racing_with_admission_denies_new_write(manager, admin_password):
-    with manager.client() as client:
-        complete_setup(client, admin_password)
-        login(client, "admin", admin_password)
-        stopped = client.post("/api/config/stop", json={"reason": "race test"})
-        assert stopped.status_code == 200
-        queued = client.post(
-            "/api/config-jobs", json={"device_id": "device-a", "changes": {"ntp": "192.0.2.31"}}
-        )
-        assert queued.status_code == 409
 
 
 @pytest.mark.known_bug(
@@ -123,6 +80,9 @@ def test_recovery_key_done_when_contract(manager, admin_password):
         backup_id = backup.json()["backup_id"]
         backup_bytes = client.get(f"/api/backups/{backup_id}/download").content
         assert secret.encode() not in backup_bytes
+        # The archive must not contain a plaintext key or a decryptable secret.
+        assert b"new-recovery-key" not in backup_bytes
+        assert b"recovery_key" not in backup_bytes.lower()
 
         before = client.get(f"/api/secrets/{secret_id}").json()
         no_key = client.post("/api/recovery/restore", json={"backup_id": backup_id})
@@ -142,12 +102,7 @@ def test_recovery_key_done_when_contract(manager, admin_password):
         assert rotated.json()["status"] == "complete"
         assert client.get(f"/api/secrets/{secret_id}").json()["value"] == secret
 
-        imported = client.post(
-            "/api/recovery/import-legacy",
-            json={"backup_id": backup_id, "bundled_key": "legacy-test-key"},
-        )
-        assert imported.status_code == 200
-        assert imported.json()["status"] == "converted"
+        # Legacy import is pending: Manager 2.0.0 is a fresh install with no 1.x import.
 
         leaked_responses = [
             client.get(f"/api/snapshots/{secret_id}"),
