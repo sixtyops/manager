@@ -35,9 +35,15 @@ def test_polls_fake_tachyon_online_with_firmware(target, admin_password, fake_ta
                     assert time.monotonic() < deadline, approved.text
                     time.sleep(0.1)
 
-        response = client.get("/api/aps")
-        assert response.status_code == 200
-        aps = {row["ip"]: row for row in response.json()["aps"]}
+        deadline = time.monotonic() + 30
+        while True:
+            response = client.get("/api/aps")
+            assert response.status_code == 200
+            aps = {row["ip"]: row for row in response.json()["aps"]}
+            if all(aps[device.ip].get("last_seen") for device in fake_tachyons):
+                break
+            assert time.monotonic() < deadline, response.json()
+            time.sleep(0.1)
         for device in fake_tachyons:
             ap = aps[device.ip]
             assert ap["last_seen"]
