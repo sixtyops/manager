@@ -15,6 +15,10 @@ When set, `ACCEPTANCE_FIRMWARE_SNAPSHOT_FILE` names a JSON input snapshot with
 role, model, site_id, version, seen, error, enabled and confirmed_version.
 Load these records before the first start. Keep their firmware and poll
 observations fixed during the test. Other devices poll and update normally.
+An optional `legacy_rollout` record has `id`, `firmware_file`, `target_version`,
+`status`, `pause_reason`, and `members`. Each member has `ip`,
+`phase_assigned`, and `status`.
+The Python seed loads it before startup. A fresh-install target may ignore it.
 
 When set, `ACCEPTANCE_CONFIRMATION_FAULT_FILE` names a text file. Empty or
 absent means normal reads. A value of `ap` or `switch` fails only that fleet
@@ -250,10 +254,13 @@ def loopback_address(ip):
     return f"127.0.0.{ip.rsplit('.', 1)[1]}"
 
 
-def firmware_snapshot(target, *, sites, observations):
+def firmware_snapshot(target, *, sites, observations, legacy_rollout=None):
     """Return the logical snapshot and the optional Python seed database."""
     snapshot = target.work_dir / "firmware-snapshot.json"
-    snapshot.write_text(json.dumps({"sites": sites, "observations": observations}))
+    data = {"sites": sites, "observations": observations}
+    if legacy_rollout is not None:
+        data["legacy_rollout"] = legacy_rollout
+    snapshot.write_text(json.dumps(data))
     if target.name != "python":
         return snapshot, None
 
@@ -288,6 +295,19 @@ def firmware_snapshot(target, *, sites, observations):
             WHEN OLD.ip IN (SELECT ip FROM acceptance_observations)
             BEGIN SELECT RAISE(IGNORE); END
         """)
+        if legacy_rollout is not None:
+            for table in ("rollouts", "rollout_devices"):
+                db.execute(re.search(rf"CREATE TABLE IF NOT EXISTS {table} \([^;]+;", base_schema)[0])
+            db.execute(
+                "INSERT INTO rollouts (id, firmware_file, target_version, status, pause_reason) "
+                "VALUES (:id, :firmware_file, :target_version, :status, :pause_reason)",
+                legacy_rollout,
+            )
+            db.executemany(
+                "INSERT INTO rollout_devices (rollout_id, ip, phase_assigned, status) "
+                "VALUES (:rollout_id, :ip, :phase_assigned, :status)",
+                ({"rollout_id": legacy_rollout["id"], **row} for row in legacy_rollout["members"]),
+            )
     return snapshot, seed
 
 
