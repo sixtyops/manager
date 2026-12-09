@@ -197,6 +197,7 @@ async fn step(input: Input) -> Result<Value, ProbeError> {
             "time.new.example",
             dispatch_clock,
             |_| {},
+            |_, _| {},
             |_, _, _| true,
         )
         .await;

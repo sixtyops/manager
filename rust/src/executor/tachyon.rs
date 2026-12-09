@@ -7,7 +7,7 @@ use tokio::time::{Instant, timeout_at};
 use zeroize::Zeroizing;
 
 use crate::{
-    read_contract::{Credential, Role, Target},
+    read_contract::{Credential, ReadError, Role, Target},
     recovery::SecretStore,
     tachyon::{prepare_ntp, read_ntp_document},
 };
@@ -67,6 +67,7 @@ impl<A: ClaimAudit> Queue<A> {
             firmware,
             server,
             clock,
+            |_, _| {},
             |_, _| true,
         )
         .await
@@ -87,8 +88,10 @@ impl<A: ClaimAudit> Queue<A> {
         firmware: &str,
         server: &str,
         clock: impl Fn() -> ClockReading,
+        on_operation: impl Fn(&'static str, Option<ReadError>),
         check: impl FnOnce(&Value, &Value) -> bool,
     ) -> Result<bool, QueueError> {
+        on_operation("prepare NTP write", None);
         let deadline = target
             .deadline
             .min(Instant::now() + lease.remaining_budget(clock().monotonic));
@@ -97,14 +100,22 @@ impl<A: ClaimAudit> Queue<A> {
             prepare_ntp(target_id, target, credential, firmware, server),
         )
         .await
-        .map_err(|_| QueueError::TransitionRejected)?
-        .map_err(|_| QueueError::TransitionRejected)?;
-        if !timeout_at(deadline, prepared.validate())
-            .await
-            .unwrap_or(false)
-            || !check(&prepared.before, &prepared.desired)
-        {
+        .unwrap_or(Err(ReadError::Deadline))
+        .map_err(|error| {
+            on_operation("prepare NTP write", Some(error));
+            QueueError::TransitionRejected
+        })?;
+        let validation = timeout_at(deadline, prepared.validate()).await;
+        if !matches!(validation, Ok(true)) {
+            on_operation("hold after dry run", None);
             self.hold_before_dispatch(lease, &clock).await?;
+            on_operation("dry run", validation.err().map(|_| ReadError::Deadline));
+            return Ok(false);
+        }
+        if !check(&prepared.before, &prepared.desired) {
+            on_operation("hold after failed preflight", None);
+            self.hold_before_dispatch(lease, &clock).await?;
+            on_operation("check bench preflight", None);
             return Ok(false);
         }
         let pre = PrePush {
@@ -114,6 +125,7 @@ impl<A: ClaimAudit> Queue<A> {
             before: &prepared.before,
             desired: &prepared.desired,
         };
+        on_operation("grant write permit", None);
         let permit = self
             .grant_with_capture(store, lease, target_id, fence, &clock, Some(pre))
             .await?;
@@ -122,6 +134,7 @@ impl<A: ClaimAudit> Queue<A> {
         if !budget.is_zero() {
             let _ = timeout_at(deadline.min(Instant::now() + budget), prepared.send(permit)).await;
         }
+        on_operation("verify write readback", None);
         self.read_tachyon_outcome(
             store,
             lease,

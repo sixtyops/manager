@@ -32,12 +32,16 @@ use crate::{
         ClaimWriter, ClockReading, DispatchFence, LeaseRequest, Queue, ScheduledClaim,
         windows::{ScheduleZone, WindowSettings},
     },
-    read_contract::{Credential, Fingerprint, Identity, ReadOutcome, Target},
+    read_contract::{Credential, Fingerprint, Identity, ReadError, ReadOutcome, Target},
     recovery::SecretStore,
     tachyon,
 };
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Manager returned HTTP {0}")]
+pub struct RequestStatus(pub StatusCode);
 
 pub const DISPATCH_LEASE_MS: i64 = 30_000;
 pub const IO_BUDGET: Duration = Duration::from_secs(10);
@@ -144,11 +148,7 @@ impl Session {
         )
         .await?;
         if !response.status().is_success() && response.status() != StatusCode::SEE_OTHER {
-            return Err(io::Error::other(format!(
-                "Manager returned {} for {path}",
-                response.status()
-            ))
-            .into());
+            return Err(RequestStatus(response.status()).into());
         }
         Ok(response)
     }
@@ -309,8 +309,10 @@ impl Session {
         server: &str,
         dispatch_clock: impl Fn() -> ClockReading,
         on_step: impl Fn(DispatchStep),
+        on_operation: impl Fn(&'static str, Option<ReadError>),
         check: impl FnOnce(&Value, &Value, &crate::queue::Lease) -> bool,
     ) -> Result<bool, Error> {
+        on_operation("claim dispatch lease", None);
         let now = clock();
         let request = LeaseRequest::new("tachyon-ntp-executor", now, now.utc_ms + DISPATCH_LEASE_MS)?;
         let ScheduledClaim::Ready { lease, .. } = self
@@ -321,6 +323,7 @@ impl Session {
             return Err(io::Error::other("Could not claim the approved job").into());
         };
         on_step(DispatchStep::LeaseClaimed);
+        on_operation("load dispatch context", None);
         let (digest, restore_epoch) = self.queue.dispatch_context(&lease).await?;
         on_step(DispatchStep::ContextLoaded);
         let fence = DispatchFence {
@@ -340,6 +343,7 @@ impl Session {
                 firmware,
                 server,
                 dispatch_clock,
+                on_operation,
                 |before, desired| check(before, desired, &lease),
             )
             .await?)
