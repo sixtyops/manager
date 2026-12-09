@@ -70,7 +70,7 @@ struct SecretRef {
 
 type StoredValue = (Option<String>, Option<String>, Option<i64>);
 
-fn encode(value: Value) -> Result<StoredValue, Error> {
+fn encode(value: &Value) -> Result<StoredValue, Error> {
     if let Some(reference) = value.get("secret") {
         if value.as_object().is_none_or(|object| object.len() != 1) {
             return Err(Error::Input);
@@ -174,11 +174,11 @@ async fn mutate(
                 if field.is_empty() || field.trim() != field {
                     return Err(Error::Input);
                 }
-                rows.push(save(&mut tx, &actor, &create.scope, &field, encode(value)?).await?);
+                rows.push(save(&mut tx, &actor, &create.scope, &field, encode(&value)?).await?);
             }
         }
         Change::Edit(id, edit) => {
-            let (value, secret_id, secret_version) = encode(edit.value)?;
+            let (value, secret_id, secret_version) = encode(&edit.value)?;
             let row = sqlx::query_as(
                 "UPDATE standard_assignments SET value_json = ?, secret_id = ?, secret_version = ?,
                  revision = revision + 1, actor = ?, at = unixepoch()
