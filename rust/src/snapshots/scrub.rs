@@ -15,6 +15,9 @@ pub(super) struct Payload {
     tags: BTreeMap<String, [u8; 32]>,
 }
 
+/// AP and CPE exports use the same structure. Require WAN management, a
+/// nonempty account list, and an SNMP block with an enable flag. SNMP version
+/// and access blocks are optional objects.
 pub(super) fn scrub(
     export: Map<String, Value>,
     device: i64,
@@ -27,37 +30,8 @@ pub(super) fn scrub(
     let mut config = scrub_network(&source)?;
 
     let mut tags = BTreeMap::new();
-    if let Some(system) = source.get("system") {
-        let system = system.as_object().ok_or(SnapshotError::Unsupported)?;
-        if let Some(name) = system.get("name") {
-            if !name.is_string() {
-                return Err(SnapshotError::Unsupported);
-            }
-            config["system"]["name"] = name.clone();
-        }
-        if let Some(users) = system.get("users") {
-            let users = users.as_array().ok_or(SnapshotError::Unsupported)?;
-            let mut clean = Vec::with_capacity(users.len());
-            for (index, user) in users.iter().enumerate() {
-                let username = user
-                    .get("username")
-                    .and_then(Value::as_str)
-                    .filter(|name| !name.is_empty())
-                    .ok_or(SnapshotError::Unsupported)?;
-                let mut entry = serde_json::json!({"username": username});
-                for field in ["password", "password_hash", "authorized_keys", "ssh_key"] {
-                    if let Some(value) = user.get(field) {
-                        let path = format!("/system/users/{index}/{field}");
-                        let tag = redact(value, device, &path, key)?;
-                        tags.insert(path, tag);
-                        entry[field] = Value::String(MARKER.into());
-                    }
-                }
-                clean.push(entry);
-            }
-            config["system"]["users"] = Value::Array(clean);
-        }
-    }
+    config["system"] = scrub_system(&source["system"], device, key, &mut tags)?;
+    config["services"]["snmp"] = scrub_snmp(&source["services"]["snmp"])?;
     for path in [
         "/services/snmp/community",
         "/services/snmp/v2_ro_community",
@@ -68,6 +42,9 @@ pub(super) fn scrub(
         "/services/snmp/v3/rw/password",
     ] {
         if let Some(value) = source.pointer(path) {
+            if !value.is_string() {
+                return Err(SnapshotError::Unsupported);
+            }
             let tag = redact(value, device, path, key)?;
             tags.insert(path.into(), tag);
             let mut destination = &mut config;
@@ -79,6 +56,115 @@ pub(super) fn scrub(
     }
     config.sort_all_objects();
     Ok(Payload { config, tags })
+}
+
+fn scrub_system(
+    system: &Value,
+    device: i64,
+    key: &[u8; 32],
+    tags: &mut BTreeMap<String, [u8; 32]>,
+) -> Result<Value, SnapshotError> {
+    let users = system
+        .get("users")
+        .and_then(Value::as_array)
+        .filter(|users| !users.is_empty())
+        .ok_or(SnapshotError::Unsupported)?;
+    let mut clean = Vec::with_capacity(users.len());
+    for (index, user) in users.iter().enumerate() {
+        let username = user
+            .get("username")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or(SnapshotError::Unsupported)?;
+        let mut entry = serde_json::json!({"username": username});
+        copy_fields(user, &mut entry, &["level"], Value::is_u64)?;
+        copy_fields(
+            user,
+            &mut entry,
+            &["enabled", "first_login"],
+            Value::is_boolean,
+        )?;
+        copy_fields(user, &mut entry, &["type"], |value| {
+            matches!(value.as_str(), Some("admin" | "read-only"))
+        })?;
+        for field in ["password", "password_hash", "authorized_keys", "ssh_key"] {
+            if let Some(value) = user.get(field) {
+                if matches!(field, "password" | "password_hash") && !value.is_string() {
+                    return Err(SnapshotError::Unsupported);
+                }
+                let path = format!("/system/users/{index}/{field}");
+                let tag = redact(value, device, &path, key)?;
+                tags.insert(path, tag);
+                entry[field] = Value::String(MARKER.into());
+            }
+        }
+        clean.push(entry);
+    }
+    let mut config = serde_json::json!({"users": clean});
+    copy_fields(system, &mut config, &["name"], Value::is_string)?;
+    Ok(config)
+}
+
+fn scrub_snmp(snmp: &Value) -> Result<Value, SnapshotError> {
+    let enabled = snmp
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or(SnapshotError::Unsupported)?;
+    let mut config = serde_json::json!({"enabled": enabled});
+    copy_fields(
+        snmp,
+        &mut config,
+        &[
+            "use_hw_uptime",
+            "v2_ro_enabled",
+            "v2_rw_enabled",
+            "v3_ro_enabled",
+            "v3_rw_enabled",
+        ],
+        Value::is_boolean,
+    )?;
+    for version in ["v2", "v3"] {
+        if let Some(group) = snmp.get(version) {
+            config[version] = scrub_snmp_version(group, version)?;
+        }
+    }
+    Ok(config)
+}
+
+fn scrub_snmp_version(group: &Value, version: &str) -> Result<Value, SnapshotError> {
+    let group = group.as_object().ok_or(SnapshotError::Unsupported)?;
+    let mut config = serde_json::json!({});
+    for access in ["ro", "rw"] {
+        if let Some(profile) = group.get(access) {
+            if !profile.is_object() {
+                return Err(SnapshotError::Unsupported);
+            }
+            let mut clean = serde_json::json!({});
+            copy_fields(profile, &mut clean, &["enabled"], Value::is_boolean)?;
+            if version == "v3" {
+                copy_fields(profile, &mut clean, &["user"], Value::is_string)?;
+            }
+            config[access] = clean;
+        }
+    }
+    Ok(config)
+}
+
+fn copy_fields(
+    source: &Value,
+    destination: &mut Value,
+    fields: &[&str],
+    valid: fn(&Value) -> bool,
+) -> Result<(), SnapshotError> {
+    for &field in fields {
+        if let Some(value) = source.get(field) {
+            if !valid(value) {
+                return Err(SnapshotError::Unsupported);
+            }
+            destination[field] = value.clone();
+        }
+    }
+    Ok(())
 }
 
 fn scrub_network(source: &Value) -> Result<Value, SnapshotError> {

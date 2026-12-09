@@ -1,24 +1,34 @@
 use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
+use zeroize::Zeroizing;
 
-use crate::{auth::Admin, bootstrap::storage::MIGRATIONS, snapshots::Decision};
+use crate::{
+    auth::Admin,
+    bootstrap::storage::MIGRATIONS,
+    snapshots::{Decision, SnapshotError},
+};
 
 use super::SecretStore;
 
 const EXPORT: &str = include_str!("../../../tests/fixtures/tachyon/management_zone_dhcp.json");
 
-fn export(config: Value) -> Map<String, Value> {
-    let mut value: Map<String, Value> = serde_json::from_str(EXPORT).unwrap();
-    value.insert("system".into(), config);
+fn export(network_config: &str, system: Value) -> Value {
+    let mut value: Value = serde_json::from_str(network_config).unwrap();
+    value["system"] = system;
+    value["services"] = json!({"snmp": {
+        "enabled": true,
+        "v2": {"ro": {"enabled": true, "community": "fixture-community"}},
+        "v3": {"rw": {"enabled": false, "user": "fixture-snmp-user"}},
+        "use_hw_uptime": false,
+    }});
     value
 }
 
-async fn save(
-    store: &SecretStore,
-    at: i64,
-    export: Map<String, Value>,
-) -> Result<Decision, crate::snapshots::SnapshotError> {
+async fn save(store: &SecretStore, at: i64, export: Value) -> Result<Decision, SnapshotError> {
+    let Value::Object(export) = export else {
+        unreachable!();
+    };
     let _write = store.writes.lock().await;
     let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
     let decision = store.save_config_snapshot(&mut tx, 1, at, export).await?;
@@ -54,34 +64,42 @@ async fn seed_device(store: &SecretStore) {
     .unwrap();
 }
 
-#[tokio::test]
-async fn snapshots_deduplicate_across_rotation_and_backup_rejects_damage() {
-    let root = tempfile::tempdir().unwrap();
+async fn verified_store(root: &std::path::Path, admin: &Admin) -> (SecretStore, Zeroizing<String>) {
     let pool = SqlitePool::connect_with(
         SqliteConnectOptions::new()
-            .filename(root.path().join("manager.db"))
+            .filename(root.join("manager.db"))
             .create_if_missing(true),
     )
     .await
     .unwrap();
     MIGRATIONS.run(&pool).await.unwrap();
-    let store = SecretStore::open(pool, root.path().join("keys"), root.path().join("backups"))
+    let store = SecretStore::open(pool, root.join("keys"), root.join("backups"))
         .await
         .unwrap();
     let key = store.setup(false).await.unwrap();
-    let admin = Admin::for_test();
-    store.verify(&key, &admin).await.unwrap();
+    store.verify(&key, admin).await.unwrap();
     seed_device(&store).await;
+    (store, key)
+}
 
-    assert!(save(&store, 0, Map::new()).await.is_err());
+#[tokio::test]
+async fn snapshots_deduplicate_across_rotation_and_backup_rejects_damage() {
+    let root = tempfile::tempdir().unwrap();
+    let admin = Admin::for_test();
+    let (store, key) = verified_store(root.path(), &admin).await;
+
+    assert!(save(&store, 0, json!({})).await.is_err());
     let marker = "fixture-password-hash";
-    let original = export(json!({
-        "users": [{"password": marker, "username": "fixture-user", "unknown": marker}],
-    }));
+    let original = export(
+        EXPORT,
+        json!({
+            "users": [{"password": marker, "username": "fixture-user", "unknown": marker}],
+        }),
+    );
     let first = save(&store, 1, original.clone()).await.unwrap();
     assert!(first.changed);
     store.rotate_recovery(1, &admin).await.unwrap();
-    let repeat = save(&store, 2, original).await.unwrap();
+    let repeat = save(&store, 2, original.clone()).await.unwrap();
     assert!(!repeat.changed);
     assert_eq!(first.id, repeat.id);
 
@@ -101,38 +119,15 @@ async fn snapshots_deduplicate_across_rotation_and_backup_rejects_damage() {
     let clear = std::str::from_utf8(&plaintext).unwrap();
     assert!(clear.contains("[redacted]"));
     assert!(!clear.contains(marker));
+    assert!(!clear.contains("fixture-community"));
     assert!(!clear.contains("unknown"));
 
-    let changed = save(
-        &store,
-        3,
-        export(json!({"users": [{"username": "fixture-user", "password": "second-fixture-hash"}]})),
-    )
-    .await
-    .unwrap();
+    let mut updated = original;
+    updated["system"]["users"][0]["password"] = json!("second-fixture-hash");
+    let changed = save(&store, 3, updated).await.unwrap();
     assert!(changed.changed);
     assert_ne!(changed.id, first.id);
     assert_eq!(changed.config_hash, first.config_hash);
-    let renamed = save(
-        &store,
-        4,
-        export(json!({
-            "name": "second-name",
-            "users": [{"username": "fixture-user", "password": "second-fixture-hash"}],
-        })),
-    )
-    .await
-    .unwrap();
-    assert!(renamed.changed);
-    assert_ne!(renamed.config_hash, first.config_hash);
-    let mut partial = export(Value::Null);
-    partial.get_mut("network").unwrap()["zones"]["wan"]["management"] = json!({});
-    assert!(save(&store, 5, partial).await.is_err());
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM config_snapshots")
-        .fetch_one(&store.database)
-        .await
-        .unwrap();
-    assert_eq!(count, 3);
 
     store.export(2, admin.clone()).await.unwrap();
     assert_eq!(
@@ -146,4 +141,106 @@ async fn snapshots_deduplicate_across_rotation_and_backup_rejects_damage() {
         .unwrap();
     store.export(3, admin).await.unwrap();
     assert!(store.validate_backup(3, Some(key)).await.is_err());
+}
+
+#[tokio::test]
+async fn incomplete_exports_keep_the_latest_snapshot_and_last_success() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, _) = verified_store(root.path(), &Admin::for_test()).await;
+    let original = export(
+        EXPORT,
+        json!({"users": [{"username": "fixture-user", "level": 0, "password": "fixture-hash"}]}),
+    );
+    let first = save(&store, 1, original.clone()).await.unwrap();
+
+    for (container, field) in [
+        ("", "system"),
+        ("/system", "users"),
+        ("", "services"),
+        ("/services", "snmp"),
+        ("/services/snmp", "enabled"),
+        ("/network/zones/wan", "management"),
+    ] {
+        let mut partial = original.clone();
+        partial
+            .pointer_mut(container)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(
+            matches!(
+                save(&store, 2, partial).await,
+                Err(SnapshotError::Unsupported)
+            ),
+            "{container}/{field}"
+        );
+    }
+    for (path, malformed) in [
+        ("/system/users", json!({})),
+        ("/system/users", json!([])),
+        ("/system/users/0/level", json!("admin")),
+        ("/system/users/0/password", json!({})),
+        ("/services/snmp/v2", json!([])),
+        ("/services/snmp/v3/rw", json!(false)),
+        ("/services/snmp/v2/ro/enabled", json!("true")),
+        ("/network/zones/wan/management", json!({})),
+    ] {
+        let mut partial = original.clone();
+        *partial.pointer_mut(path).unwrap() = malformed;
+        assert!(
+            matches!(
+                save(&store, 2, partial).await,
+                Err(SnapshotError::Unsupported)
+            ),
+            "{path}"
+        );
+    }
+    let snapshots: Vec<(i64, i64, String)> =
+        sqlx::query_as("SELECT id, captured_at, config_hash FROM config_snapshots")
+            .fetch_all(&store.database)
+            .await
+            .unwrap();
+    assert_eq!(snapshots, [(first.id, 1, first.config_hash)]);
+    let last_success: i64 =
+        sqlx::query_scalar("SELECT last_success_at FROM config_backup_status WHERE device_id = 1")
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    assert_eq!(last_success, 1);
+}
+
+#[tokio::test]
+async fn each_public_account_or_snmp_change_creates_a_version() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, _) = verified_store(root.path(), &Admin::for_test()).await;
+    let mut config = export(
+        include_str!("../../../tests/fixtures/tachyon/management_separate_static.json"),
+        json!({"name": "fixture-device", "users": [{
+            "username": "fixture-user",
+            "password": "fixture-password-hash",
+            "level": 0,
+            "enabled": true,
+            "first_login": false,
+        }]}),
+    );
+    let mut prior = save(&store, 1, config.clone()).await.unwrap();
+    for (path, value) in [
+        ("/system/name", json!("renamed-fixture")),
+        ("/system/users/0/level", json!(9)),
+        ("/system/users/0/enabled", json!(false)),
+        ("/system/users/0/first_login", json!(true)),
+        ("/services/snmp/enabled", json!(false)),
+        ("/services/snmp/v2/ro/enabled", json!(false)),
+        ("/services/snmp/v3/rw/enabled", json!(true)),
+        ("/services/snmp/v3/rw/user", json!("other-snmp-user")),
+        ("/services/snmp/use_hw_uptime", json!(true)),
+    ] {
+        *config.pointer_mut(path).unwrap() = value;
+        let next = save(&store, 2, config.clone()).await.unwrap();
+        assert!(next.changed, "{path}");
+        assert_ne!(next.id, prior.id, "{path}");
+        assert_ne!(next.config_hash, prior.config_hash, "{path}");
+        prior = next;
+    }
 }

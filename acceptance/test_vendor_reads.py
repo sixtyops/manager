@@ -287,7 +287,7 @@ def test_tachyon_poll_faults(read_tachyon, device_tls):
     assert result == {"config_read": True}
     assert traffic.logins == 1 and traffic.reads == [SYSTEM, WIRELESS, CONFIG]
 
-    result, traffic = poll("config_expiry", config_export=True)
+    result, traffic = poll("config_expiry", config_export=True, budget=4000)
     assert result == {"config_read": True}
     assert traffic.logins == 2 and traffic.reads == [SYSTEM, WIRELESS, CONFIG] * 2
 
