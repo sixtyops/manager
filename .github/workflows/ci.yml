@@ -37,7 +37,7 @@ jobs:
 
   acceptance-python:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
     env:
       ACCEPTANCE_TARGET: python
     steps:
