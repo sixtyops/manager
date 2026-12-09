@@ -1,11 +1,3 @@
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "The poll worker and pin route call these services in later slices"
-    )
-)]
-
 use sqlx::{Sqlite, Transaction};
 
 use crate::{
@@ -29,6 +21,12 @@ pub(crate) enum PollResult {
     TrustPending(Fingerprint),
     CertificateChanged(Option<Fingerprint>),
     Failed(ReadError),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PollCommit {
+    pub applied: bool,
+    pub verified: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -100,7 +98,7 @@ impl Inventory {
     }
 
     /// Commit a poll result and close its claim in the same transaction.
-    /// Returns true when the result updated inventory.
+    /// Report whether the result updated inventory and verified the device.
     ///
     /// When the commit cannot be confirmed, retain the operation key and
     /// reconcile it with `read_poll_commit` before retrying the poll.
@@ -112,8 +110,8 @@ impl Inventory {
         observed_at: i64,
         result: &PollResult,
         read_clock: impl FnOnce() -> ClockReading,
-    ) -> Result<bool, ObservationError> {
-        let _write = if matches!(result, PollResult::Verified(_)) {
+    ) -> Result<PollCommit, ObservationError> {
+        let write = if matches!(result, PollResult::Verified(_)) {
             Some(self.store.writes.lock().await)
         } else {
             None
@@ -151,7 +149,7 @@ impl Inventory {
             .finish_poll(&mut tx, lease, fence.device_id, proof.is_some(), read_clock)
             .await?
         else {
-            return Ok(false);
+            return Ok(PollCommit::default());
         };
         if let Some((device, _)) = proof {
             self.store
@@ -170,23 +168,26 @@ impl Inventory {
             )
             .await?;
         }
-        let applied = match tx.commit().await {
-            Ok(()) => current.is_some(),
-            Err(error) => match self.read_poll_commit::<A>(fence.device_id, &key).await {
-                Ok(Some(applied)) => applied,
-                readback => {
-                    return Err(ObservationError::UnconfirmedCommit {
-                        operation_key: key,
-                        source: readback.err().unwrap_or(error),
-                    });
-                }
-            },
-        };
+        tx.commit()
+            .await
+            .map_err(|source| ObservationError::UnconfirmedCommit {
+                operation_key: key,
+                source,
+            })?;
+        drop(write);
         queue.forget_poll(lease).await;
+        let applied = current.is_some();
         if applied {
-            self.revision.send_replace(());
+            self.publish_poll_observation();
         }
-        Ok(applied)
+        Ok(PollCommit {
+            applied,
+            verified: proof.is_some(),
+        })
+    }
+
+    pub(crate) fn publish_poll_observation(&self) {
+        self.revision.send_replace(());
     }
 
     async fn write_poll_observation(
@@ -235,12 +236,12 @@ impl Inventory {
     }
 
     /// Read the device and job in one snapshot after a lost commit response.
-    /// A terminal job confirms whether the result reached inventory.
+    /// A terminal job confirms whether the poll verified the device.
     pub(crate) async fn read_poll_commit<A: ClaimAudit>(
         &self,
         id: i64,
         key: &str,
-    ) -> sqlx::Result<Option<bool>> {
+    ) -> sqlx::Result<Option<PollCommit>> {
         let mut tx = self.store.database.begin().await?;
         let observed: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ? AND last_poll_operation_key = ?)",
@@ -249,9 +250,12 @@ impl Inventory {
         .bind(key)
         .fetch_one(&mut *tx)
         .await?;
-        let terminal = Queue::<A>::poll_is_terminal(&mut tx, key, id).await?;
+        let verified = Queue::<A>::poll_succeeded(&mut tx, key, id).await?;
         tx.rollback().await?;
-        Ok(terminal.then_some(observed))
+        Ok(verified.map(|verified| PollCommit {
+            applied: observed,
+            verified,
+        }))
     }
 
     /// Approve the exact pending certificate with the authenticated admin's audit identity.

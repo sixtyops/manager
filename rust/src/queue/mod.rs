@@ -14,7 +14,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::Mutex;
 
 pub(crate) mod backup;
-mod poll;
+pub(crate) mod poll;
 
 use self::windows::{Admission, Decision, WindowError, WindowSettings};
 

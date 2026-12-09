@@ -1,0 +1,219 @@
+use std::{
+    future::{Future, poll_fn},
+    task::Poll,
+};
+
+use tokio::{net::TcpListener, sync::RwLock};
+
+use crate::{
+    auth::Admin,
+    bootstrap::{
+        HTTP_DRAIN_TIMEOUT, drain, inventory::Inventory, serve_until_shutdown, storage::MIGRATIONS,
+    },
+};
+
+use super::*;
+
+async fn fixture() -> (tempfile::TempDir, sqlx::SqlitePool, Backups) {
+    let directory = tempfile::tempdir().unwrap();
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(directory.path().join("manager.db"))
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    MIGRATIONS.run(&pool).await.unwrap();
+    let root = directory.path();
+    let store = SecretStore::open(pool.clone(), root.join("keys"), root.join("backups"))
+        .await
+        .unwrap();
+    let recovery = store.setup(false).await.unwrap();
+    store.verify(&recovery, &Admin::for_test()).await.unwrap();
+    let version = store.stage_secret("test-radio", b"{}").await.unwrap();
+    store.verify_secret("test-radio", version).await.unwrap();
+    sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'Backup test')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id,
+                              secret_version, pinned_fingerprint, verified_serial)
+         VALUES (1, '127.0.0.1', 1, 'tachyon', 'TNA-301', 'ap', 'test-radio', ?, zeroblob(32), 'test')",
+    )
+    .bind(version)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let queue = Arc::new(Queue::new(pool.clone(), ClaimWriter, clock).await.unwrap());
+    (directory, pool, Backups::new(store, queue))
+}
+
+#[tokio::test]
+async fn shutdown_refuses_a_backup_waiting_for_the_claim_transaction() {
+    let (_directory, pool, backups) = fixture().await;
+    let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let now = clock();
+    let request = LeaseRequest::new("backup-test", now, now.utc_ms + 10_000).unwrap();
+    let key = "backup:1:1:shutdown";
+    let mut claim = std::pin::pin!(backups.claim(1, "1", key, &request));
+    poll_fn(|cx| {
+        assert!(claim.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+
+    backups.stop_admission(Instant::now());
+    assert!(matches!(claim.await, Err(Error::Busy)));
+    writer.rollback().await.unwrap();
+
+    assert_eq!(backups.status(key).await.unwrap(), BackupStatus::Missing);
+    backups.drain().await;
+}
+
+#[tokio::test]
+async fn shutdown_releases_backup_gate_when_result_storage_stalls() {
+    let (_directory, pool, backups) = fixture().await;
+    let now = clock();
+    let request = LeaseRequest::new("backup-test", now, now.utc_ms + LEASE_MS).unwrap();
+    let key = "backup:1:1:storage-stall";
+    let lease = backups.claim(1, "1", key, &request).await.unwrap().unwrap();
+    let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let device = target(&mut pool.acquire().await.unwrap(), ip)
+        .await
+        .unwrap()
+        .unwrap();
+    let write = backups.store.writes.lock().await;
+    let gate = Arc::new(RwLock::new(()));
+    let permit = Arc::new(Arc::clone(&gate).read_owned().await);
+    let inventory = Inventory::new(backups.store.clone(), watch::channel(()).0);
+    let (storage_waiting, storage_wait) = tokio::sync::oneshot::channel();
+    let worker = backups.clone();
+    backups.tasks.lock().await.spawn(async move {
+        let _permit = permit;
+        let actor = InventoryActor::for_test();
+        let mut complete =
+            std::pin::pin!(worker.complete(&lease, ip, &device, &actor, key, Ok(sample_export()),));
+        poll_fn(|cx| {
+            assert!(complete.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        storage_waiting.send(()).unwrap();
+        assert!(!complete.await.unwrap());
+    });
+
+    let stopped_at = std::cell::OnceCell::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_until_shutdown(
+        listener,
+        axum::Router::new(),
+        async {
+            storage_wait.await.unwrap();
+            let now = Instant::now();
+            stopped_at.set(now).unwrap();
+            backups.stop_admission(now);
+        },
+        drain(&pool, &pool, &inventory, &backups, &gate),
+        HTTP_DRAIN_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let elapsed = stopped_at.get().unwrap().elapsed();
+    assert!(
+        (DRAIN_BUDGET..DRAIN_BUDGET + Duration::from_secs(1)).contains(&elapsed),
+        "Shutdown took {elapsed:?} while backup storage was blocked."
+    );
+    assert!(pool.is_closed());
+    drop(write);
+
+    let readback = sqlx::SqlitePool::connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let result: Option<String> = sqlx::query_scalar(
+        "SELECT result FROM queue_backup_jobs JOIN queue_jobs ON job_id = queue_jobs.id
+         WHERE operation_key = ?",
+    )
+    .bind(key)
+    .fetch_one(&readback)
+    .await
+    .unwrap();
+    assert_eq!(result, None);
+}
+
+fn sample_export() -> Map<String, Value> {
+    let mut export: Map<String, Value> = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/tachyon/management_zone_dhcp.json"
+    ))
+    .unwrap();
+    export.insert("system".into(), json!({"users": [{"username": "admin"}]}));
+    export.insert("services".into(), json!({"snmp": {"enabled": false}}));
+    export
+}
+
+#[tokio::test]
+async fn backup_audit_failure_rolls_back_snapshot_result_and_site_release() {
+    let (_directory, pool, backups) = fixture().await;
+    let now = clock();
+    let request = LeaseRequest::new("backup-test", now, now.utc_ms + 10_000).unwrap();
+    let key = "backup:1:1:test";
+    let lease = backups
+        .queue
+        .claim_backup(1, "1", key, &request, clock)
+        .await
+        .unwrap()
+        .unwrap();
+    let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let device = target(&mut pool.acquire().await.unwrap(), ip)
+        .await
+        .unwrap()
+        .unwrap();
+    let export = sample_export();
+    let actor = InventoryActor::for_test();
+    sqlx::query(
+        "CREATE TRIGGER reject_backup_audit BEFORE INSERT ON audit_events
+         WHEN NEW.action = 'backup.saved' BEGIN SELECT RAISE(ABORT, 'test'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        backups
+            .finish(&lease, ip, &device, &actor, key, Ok(export.clone()))
+            .await,
+        Err(Error::Database(_))
+    ));
+    assert_eq!(backups.status(key).await.unwrap(), BackupStatus::Pending);
+    let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM config_snapshots")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    sqlx::query("DROP TRIGGER reject_backup_audit")
+        .execute(&pool)
+        .await
+        .unwrap();
+    backups
+        .finish(&lease, ip, &device, &actor, key, Ok(export))
+        .await
+        .unwrap();
+    let BackupStatus::Finished(result) = backups.status(key).await.unwrap() else {
+        panic!("backup result did not commit");
+    };
+    let BackupOutcome::Saved(decision) = serde_json::from_str(&result).unwrap() else {
+        panic!("backup did not save a snapshot");
+    };
+    let ip = ip.to_string();
+    let snapshot = backups
+        .store
+        .config_snapshot(&ip, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(snapshot).unwrap()["config_hash"],
+        decision.config_hash
+    );
+}

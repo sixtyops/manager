@@ -3,8 +3,24 @@ name: Rust CI
 on:
   pull_request:
     branches: [main]
+    paths:
+      - 'rust/**'
+      - 'acceptance/**'
+      - 'tests/**'
+      - 'requirements.txt'
+      - '.github/workflows/ci-rust.yml'
   push:
     branches: [main]
+    paths:
+      - 'rust/**'
+      - 'acceptance/**'
+      - 'tests/**'
+      - 'requirements.txt'
+      - '.github/workflows/ci-rust.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -24,6 +40,9 @@ jobs:
           rustup target add x86_64-unknown-linux-musl
           sudo apt-get update
           sudo apt-get install -y musl-tools
+      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
+        with:
+          workspaces: rust
       - run: cargo fmt --all -- --check
       - run: >-
           cargo clippy --workspace --all-targets --all-features --locked --

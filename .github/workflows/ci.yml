@@ -9,6 +9,7 @@ on:
       - '*.md'
       - '.context/**'
       - 'LICENSE'
+      - 'rust/**'
   pull_request:
     branches: [main]
     paths-ignore:
@@ -17,6 +18,7 @@ on:
       - '*.md'
       - '.context/**'
       - 'LICENSE'
+      - 'rust/**'
 
 concurrency:
   group: ci-${{ github.ref }}

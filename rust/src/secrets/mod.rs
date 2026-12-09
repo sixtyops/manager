@@ -105,6 +105,25 @@ impl SecretStore {
         id: &str,
         pending_version: Option<i64>,
     ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        self.read_device_secret(id, pending_version, None).await
+    }
+
+    pub(crate) async fn secret_for_poll(
+        &self,
+        id: &str,
+        version: i64,
+        pending: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        self.read_device_secret(id, pending.then_some(version), Some(version))
+            .await
+    }
+
+    async fn read_device_secret(
+        &self,
+        id: &str,
+        pending_version: Option<i64>,
+        exact_version: Option<i64>,
+    ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
         let read_slot = self.slot_readers.read().await;
         let mut tx = self.database.begin().await?;
         let (active_generation, keyring) = self.verified_keyring(&mut tx).await?;
@@ -112,12 +131,15 @@ impl SecretStore {
         let (version, generation, token): (i64, i64, String) = sqlx::query_as(
             "SELECT version, generation, ciphertext FROM secret_versions WHERE secret_id = ?
              AND ((? IS NULL AND state = 'verified') OR (version = ? AND state = 'pending'
-                  AND version = (SELECT MAX(version) FROM secret_versions WHERE secret_id = ?)))",
+                  AND version = (SELECT MAX(version) FROM secret_versions WHERE secret_id = ?)))
+             AND (? IS NULL OR version = ?)",
         )
         .bind(id)
         .bind(pending_version)
         .bind(pending_version)
         .bind(id)
+        .bind(exact_version)
+        .bind(exact_version)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::Unavailable)?;

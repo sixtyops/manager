@@ -1,5 +1,6 @@
 """Serve fake HTTPS devices with shared TLS and a fixed connection limit."""
 
+import hashlib
 import http.server
 import selectors
 import socket
@@ -11,7 +12,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, suppress
-from ipaddress import IPv4Address
+from ipaddress import ip_address
 from pathlib import Path
 
 PORT = 443
@@ -26,7 +27,11 @@ class _Listener(socketserver.TCPServer):
     request_queue_size = MAX_CONNECTIONS
 
 
-def _tls_context() -> ssl.SSLContext:
+class _IPv6Listener(_Listener):
+    address_family = socket.AF_INET6
+
+
+def _tls_context() -> tuple[ssl.SSLContext, str]:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     with tempfile.TemporaryDirectory(prefix="manager-fake-tls-") as directory:
         cert = Path(directory) / "device.crt"
@@ -34,10 +39,11 @@ def _tls_context() -> ssl.SSLContext:
         subprocess.run([
             "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
             "-keyout", str(key), "-out", str(cert), "-days", "1",
-            "-subj", "/CN=localhost",
+            "-subj", "/CN=localhost", "-addext", "basicConstraints=critical,CA:FALSE",
         ], check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         context.load_cert_chain(cert, key)
-    return context
+        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+    return context, fingerprint
 
 
 def _disconnect(connection):
@@ -52,7 +58,7 @@ def _handle(server, connection, address):
         server.finish_request(connection, address)
 
 
-def _serve(selector, context, stopping, workers):
+def _serve(selector, context, stopping, workers, connection_timeout):
     active = {}
     try:
         while not stopping.is_set():
@@ -79,12 +85,12 @@ def _serve(selector, context, stopping, workers):
                         connection, server_side=True, do_handshake_on_connect=False,
                     )
                 try:
-                    client.settimeout(CONNECTION_TIMEOUT)
+                    client.settimeout(connection_timeout)
                     future = workers.submit(_handle, server, client, address)
                 except BaseException:
                     client.close()
                     raise
-                active[future] = client, time.monotonic() + CONNECTION_TIMEOUT
+                active[future] = client, time.monotonic() + connection_timeout
     finally:
         for client, _ in active.values():
             _disconnect(client)
@@ -96,17 +102,20 @@ def _serve(selector, context, stopping, workers):
 
 
 @contextmanager
-def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandler]]):
-    context = _tls_context()
+def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandler]],
+                       *, connection_timeout=CONNECTION_TIMEOUT):
+    context, fingerprint = _tls_context()
     stopping = threading.Event()
     errors = []
 
     with ExitStack() as stack:
         selector = stack.enter_context(selectors.DefaultSelector())
         for ip, handler in handlers.items():
-            if not IPv4Address(ip).is_loopback:
-                raise ValueError(f"Fake devices require an IPv4 loopback address: {ip}")
-            server = stack.enter_context(_Listener((ip, PORT), handler))
+            address = ip_address(ip)
+            if not address.is_loopback:
+                raise ValueError(f"Fake devices require a loopback address: {ip}")
+            listener = _IPv6Listener if address.version == 6 else _Listener
+            server = stack.enter_context(listener((ip, PORT), handler))
             server.socket.setblocking(False)
             selector.register(server, selectors.EVENT_READ, server)
 
@@ -115,14 +124,14 @@ def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandl
 
         def run():
             try:
-                _serve(selector, context, stopping, workers)
+                _serve(selector, context, stopping, workers, connection_timeout)
             except Exception as error:
                 errors.append(error)
 
         thread = threading.Thread(target=run, name="fake-device-listeners", daemon=True)
         thread.start()
         try:
-            yield
+            yield fingerprint
         finally:
             stopping.set()
             thread.join(timeout=STOP_TIMEOUT + SELECT_TIMEOUT + 1)
