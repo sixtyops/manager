@@ -1,18 +1,18 @@
 """Trace scheduled firmware jobs through fake Tachyon devices."""
 
-import sqlite3
+import socket
 import sys
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 import pytest
 
 from .auth import complete_setup, login
 from .fakes import serve_fake_devices
-from .fakes.firmware_network import loopback_address, offline_firmware_target
 from .fakes.tachyon_firmware import BOOTBANK, REBOOT, UPDATE, firmware_handler
+from .firmware_support import FirmwareClock, loopback_address, offline_firmware_target
 
 
 AP = "192.0.2.1"
@@ -26,10 +26,10 @@ MULTI_DEVICE = pytest.mark.skipif(sys.platform == "darwin", reason="Requires mul
 
 
 @contextmanager
-def fleet(target, password, handlers):
+def fleet(target, password, handlers, *, clock=None):
     with (
         serve_fake_devices({loopback_address(ip): handler for ip, handler in handlers.items()}),
-        offline_firmware_target(target, handlers) as launch,
+        offline_firmware_target(target, handlers, clock=clock) as launch,
         launch.start() as manager,
         manager.client() as client,
     ):
@@ -49,17 +49,20 @@ def upload(client, filename, content=b"offline test image"):
     assert client.post("/api/upload-firmware", files={"file": (filename, content)}).status_code == 200
 
 
-def save_schedule(client, *, zone="UTC", **settings):
-    now = datetime.now(ZoneInfo(zone))
-    response = client.post("/api/settings/save", json={
-        "timezone": zone, "schedule_enabled": "true",
+def save_settings(client, **settings):
+    response = client.post("/api/settings/save", json=settings, timeout=10)
+    assert response.status_code == 200
+
+
+def configure_schedule(client, now, **settings):
+    save_settings(client, **{
+        "timezone": "UTC", "schedule_enabled": "false",
         "schedule_days": "mon,tue,wed,thu,fri,sat,sun",
         "schedule_start_hour": str(now.hour), "schedule_end_hour": str((now.hour + 3) % 24),
         "weather_check_enabled": "false", "temperature_unit": "c",
         "firmware_canary_hold_days": "6", "firmware_window_ramp_minutes": "[120,120]",
         "selected_firmware_30x": RADIO_IMAGE, **settings,
-    }, timeout=10)
-    assert response.status_code == 200, response.text
+    })
 
 
 class ScheduledTimingUnavailable(AssertionError):
@@ -73,10 +76,19 @@ SCHEDULED_TIMING_BUG = pytest.mark.known_bug(
 )
 
 
-def scheduled_job(client):
-    status = client.get("/api/scheduler/status").raise_for_status().json()
-    assert status["current_job_id"], (status["state"], status["block_reason"])
-    return status["current_job_id"]
+def run_schedule(client, timeout=20):
+    assert client.get("/api/job-history").raise_for_status().json()["total"] == 0
+    save_settings(client, schedule_enabled="true")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        jobs = client.get("/api/job-history").raise_for_status().json()["jobs"]
+        if jobs:
+            job, = jobs
+            job_id = job["job_id"]
+            assert job_id
+            return completed_job(client, job_id)
+        time.sleep(0.1)
+    pytest.fail(f"Scheduled firmware job did not reach history within {timeout} seconds.")
 
 
 def completed_job(client, job_id, timeout=20):
@@ -93,10 +105,34 @@ def writes(requests):
     return [event for event in requests if event[1] != "GET"]
 
 
-def check_scheduled_start(devices, requests):
+def check_scheduled_start(devices, requests, expected_ips):
+    assert set(devices) == set(expected_ips)
     if any(row["deferral_reason"] == "timing_unavailable" for row in devices.values()):
+        for row in devices.values():
+            assert (row["status"], row["deferral_reason"], row["error"]) == (
+                "pending", "timing_unavailable", None,
+            )
         assert writes(requests) == []
         raise ScheduledTimingUnavailable("Scheduled job deferred before its first write.")
+
+
+def check_bank_read(requests, ip, before=None):
+    install = requests.index((ip, "POST", UPDATE, None))
+    end = requests.index((before, "POST", REBOOT, None)) if before else len(requests)
+    assert (ip, "GET", BOOTBANK, ((2, VERSION), (1, "1.0.0"))) in requests[install + 1:end]
+
+
+def test_firmware_proxy_closes_stalled_tls_tunnel(target):
+    with socket.socket() as connection:
+        connection.settimeout(2)
+        with offline_firmware_target(target, []) as launch:
+            proxy = urlsplit(launch.start_command[1].split("=", 1)[1])
+            connection.connect((proxy.hostname, proxy.port))
+            connection.sendall(b"CONNECT timeapi.io:443 HTTP/1.1\r\nHost: timeapi.io:443\r\n\r\n")
+            with connection.makefile("rb") as response:
+                assert response.readline().split()[1] == b"200"
+                assert response.readline() == b"\r\n"
+        assert connection.recv(1) == b""
 
 
 @MULTI_DEVICE
@@ -116,13 +152,17 @@ def test_fw03_scheduled_uploads_are_serial_and_use_one_bank(target, admin_passwo
         add_device(client, SWITCH, "switch")
         upload(client, RADIO_IMAGE)
         upload(client, SWITCH_IMAGE)
-        save_schedule(client, selected_firmware_tns100=SWITCH_IMAGE, bank_mode="both")
+        configure_schedule(
+            client, datetime.now(timezone.utc), selected_firmware_tns100=SWITCH_IMAGE,
+            bank_mode="both",
+        )
         preview = client.get("/api/scheduler/preview").raise_for_status().json()
         assert [(row["ip"], row["role"]) for row in preview["devices"] if row["needs_update"]] == [
             (CPE, "cpe"), (AP, "ap"), (SWITCH, "switch"),
         ]
-        devices = completed_job(client, scheduled_job(client), timeout=215)
-        check_scheduled_start(devices, requests)
+        assert preview["schedule_enabled"] is False
+        devices = run_schedule(client, timeout=210)
+        check_scheduled_start(devices, requests, (CPE, AP, SWITCH))
         assert {ip: row["status"] for ip, row in devices.items()} == {
             CPE: "success", AP: "success", SWITCH: "success",
         }
@@ -133,12 +173,9 @@ def test_fw03_scheduled_uploads_are_serial_and_use_one_bank(target, admin_passwo
                 ("POST", REBOOT, None), ("PUT", UPDATE, image), ("POST", UPDATE, None),
             )
         ]
-        for ip, next_ip in ((CPE, AP), (AP, SWITCH)):
-            install = requests.index((ip, "POST", UPDATE, None))
-            next_start = requests.index((next_ip, "POST", REBOOT, None))
-            assert (ip, "GET", BOOTBANK, ((2, VERSION), (1, "1.0.0"))) in requests[
-                install + 1:next_start
-            ]
+        check_bank_read(requests, CPE, before=AP)
+        check_bank_read(requests, AP, before=SWITCH)
+        check_bank_read(requests, SWITCH)
 
 
 @pytest.mark.parametrize("reject", [False, True], ids=["single-bank", "failed-upload"])
@@ -166,7 +203,7 @@ def test_manual_switch_flash_records_result(target, admin_password, reject):
         else:
             assert result["status"] == "success", result["progress_message"]
             expected.append((AP, "POST", UPDATE, None))
-            assert (AP, "GET", BOOTBANK, ((2, VERSION), (1, "1.0.0"))) in requests
+            check_bank_read(requests, AP)
         assert writes(requests) == expected
 
 
@@ -174,29 +211,29 @@ def test_manual_switch_flash_records_result(target, admin_password, reject):
 @SCHEDULED_TIMING_BUG
 def test_cutoff_allows_active_recovery_but_blocks_another_start(target, admin_password):
     requests = []
+    start = datetime.now(timezone.utc).replace(hour=10, minute=5, second=0, microsecond=0)
+    clock = FirmwareClock(target, start)
 
     def expire_cutoff():
-        with sqlite3.connect(target.db_path) as database:
-            assert database.execute(
-                "UPDATE firmware_window_timing SET cutoff_utc = ? WHERE family = 'tns-100'",
-                (datetime.now(timezone.utc).isoformat(),),
-            ).rowcount == 1
+        clock.advance(timedelta(minutes=121))
 
     handlers = {
         AP: firmware_handler(AP, requests, model="TNS-100", on_upload=expire_cutoff),
         SWITCH: firmware_handler(SWITCH, requests, model="TNS-100"),
     }
-    with fleet(target, admin_password, handlers) as client:
+    with fleet(target, admin_password, handlers, clock=clock) as client:
         add_device(client, AP, "switch")
         add_device(client, SWITCH, "switch")
         upload(client, RADIO_IMAGE)
         upload(client, SWITCH_IMAGE)
-        save_schedule(client, selected_firmware_tns100=SWITCH_IMAGE)
-        devices = completed_job(client, scheduled_job(client))
-        check_scheduled_start(devices, requests)
+        configure_schedule(client, clock.now(), selected_firmware_tns100=SWITCH_IMAGE)
+        devices = run_schedule(client)
+        check_scheduled_start(devices, requests, (AP, SWITCH))
         assert devices[AP]["status"] == "success"
+        assert devices[SWITCH]["status"] == "pending"
         assert devices[SWITCH]["deferral_reason"] == "cutoff_reached"
         assert writes(requests) == [
             (AP, "POST", REBOOT, None), (AP, "PUT", UPDATE, SWITCH_IMAGE),
             (AP, "POST", UPDATE, None),
         ]
+        check_bank_read(requests, AP)
