@@ -93,7 +93,7 @@ mod backup;
 #[path = "write.rs"]
 mod write;
 
-pub use write::{NTP_SERVER, NtpChange, dry_run_ntp};
+pub use write::NTP_SERVER;
 pub(crate) use write::{prepare_ntp, read_ntp_document};
 
 pub(crate) const fn ntp_evidence(_: &str, released: Option<&'static str>) -> Option<&'static str> {

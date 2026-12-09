@@ -592,14 +592,20 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
 
 
     if scenario == "verified":
-        assert_bench_recovers_lost_ntp_readback(tmp_path, before, desired, serial, credentials)
+        for interruption in ("lost-readback", "restore-claim"):
+            directory = tmp_path / interruption
+            directory.mkdir()
+            assert_bench_restores_ntp(directory, before, desired, serial, credentials, interruption)
 
 
-def assert_bench_recovers_lost_ntp_readback(tmp_path, before, desired, serial, credentials):
+def assert_bench_restores_ntp(tmp_path, before, desired, serial, credentials, interruption):
+    from contextlib import closing
     from datetime import UTC, datetime
     import json
     import os
+    import sqlite3
     import subprocess
+    from threading import Event
 
     from acceptance.fakes.tachyon import FakeTachyonConfig
     from acceptance.target import REPO
@@ -611,7 +617,21 @@ def assert_bench_recovers_lost_ntp_readback(tmp_path, before, desired, serial, c
     )
     cargo_target = os.environ.get("CARGO_TARGET_DIR", "target")
     command = [str(REPO / "rust" / cargo_target / "debug" / "examples" / "tachyon_ntp_bench")]
-    fake = FakeTachyonConfig(before, "acceptance-ntp-1", [], lose_readback=True)
+    recover_attempt = interruption == "lost-readback"
+    fake = FakeTachyonConfig(before, "acceptance-ntp-1", [], lose_readback=recover_attempt)
+    restore_claimed = Event()
+
+    class Handler(fake.handler()):
+        def do_GET(self):
+            if (not recover_attempt and not restore_claimed.is_set()
+                    and self.path == "/cgi.lua/config"
+                    and fake.events.count(("read", desired)) == 2):
+                restore_claimed.set()
+                self.connection.settimeout(5)
+                self.rfile.read(1)
+                return
+            super().do_GET()
+
     context, pin = _device_tls(tmp_path / "bench-tls", ca="FALSE")
     access_file = tmp_path.resolve() / "access"
     private_input = tmp_path / "bench-input.json"
@@ -619,11 +639,12 @@ def assert_bench_recovers_lost_ntp_readback(tmp_path, before, desired, serial, c
     name = "ntp-resume"
     reservation = f"AP IP: {ip}\nAP serial: {serial}\nAP owner reservation: {ip} {serial} {name}\n"
 
-    with _device(context, fake.handler()) as address:
+    workspace = tmp_path / "workspace"
+    with _device(context, Handler) as address:
         hour = datetime.now(UTC).hour
         private_input.touch(mode=0o600)
         private_input.write_text(json.dumps(credentials | {
-            "workspace": str(tmp_path / "workspace"), "run_name": name,
+            "workspace": str(workspace), "run_name": name,
             "access_file": str(access_file), "address": address, "pin": pin,
             "model": "TNA-301", "firmware": fake.firmware, "serial": serial,
             "manager_password": "synthetic-manager-password",
@@ -640,20 +661,46 @@ def assert_bench_recovers_lost_ntp_readback(tmp_path, before, desired, serial, c
         access_file.touch(mode=0o600)
         access_file.write_text(reservation.replace(name, "different-run"))
         assert bench().returncode == 1
-        assert not (tmp_path / "workspace").exists()
+        assert not workspace.exists()
         assert fake.events == []
 
         access_file.write_text(reservation)
-        interrupted = bench()
-        assert interrupted.returncode == 1
-        assert fake.events[-3:] == [
-            ("dry_run", desired), ("write", desired), ("lost_readback", None),
-        ]
+        if recover_attempt:
+            interrupted = bench()
+            assert interrupted.returncode == 1
+            assert fake.events[-3:] == [
+                ("dry_run", desired), ("write", desired), ("lost_readback", None),
+            ]
+        else:
+            with subprocess.Popen(command, stdin=subprocess.PIPE, text=True) as process:
+                try:
+                    process.stdin.write(f"{private_input}\n")
+                    process.stdin.flush()
+                    assert restore_claimed.wait(timeout=10)
+                finally:
+                    process.kill()
+                    process.wait(timeout=5)
+            stale_restore = age_bench_observation(workspace)
         assert fake.config == desired
 
         resumed = bench("--resume")
         assert resumed.returncode == 0, resumed.stdout + resumed.stderr
-        assert "Reconciled the open attempt" in resumed.stdout
+        if recover_attempt:
+            assert "Reconciled the open attempt" in resumed.stdout
+        else:
+            plan = json.loads((workspace / "plan.json").read_text())
+            assert plan["restore"] != stale_restore
+            with closing(sqlite3.connect(workspace / "data/manager.db")) as db:
+                assert db.execute(
+                    "SELECT cancelled_at IS NOT NULL FROM config_job_admission WHERE job_id = ?",
+                    (stale_restore,),
+                ).fetchone() == (1,)
+                assert db.execute(
+                    "SELECT count(*) FROM queue_jobs WHERE state = 'claimed'"
+                ).fetchone() == (0,)
+                assert db.execute(
+                    "SELECT count(*) FROM config_write_attempts WHERE outcome IS NULL"
+                ).fetchone() == (0,)
         assert fake.events[-4:] == [
             ("dry_run", before), ("write", before), ("read", before), ("read", before),
         ]
@@ -662,3 +709,38 @@ def assert_bench_recovers_lost_ntp_readback(tmp_path, before, desired, serial, c
         confirmed = bench("--resume")
         assert confirmed.returncode == 0, confirmed.stdout + confirmed.stderr
         assert fake.events[count:] == [("read", before)]
+
+
+def age_bench_observation(workspace):
+    from contextlib import closing
+    import json
+    import sqlite3
+
+    path = workspace / "plan.json"
+    plan = json.loads(path.read_text())
+    job = plan["restore"]
+    plan["observed_at"] -= 270
+    with closing(sqlite3.connect(workspace / "data/manager.db")) as db, db:
+        assert db.execute(
+            "SELECT state FROM queue_jobs WHERE id = ?", (job,),
+        ).fetchone() == ("claimed",)
+        assert db.execute(
+            "SELECT count(*) FROM config_write_attempts WHERE job_id = ?", (job,),
+        ).fetchone() == (0,)
+        assert db.execute(
+            "UPDATE queue_site_leases SET expires_at = expires_at - 270000 WHERE job_id = ?",
+            (job,),
+        ).rowcount == 1
+        db.execute(
+            "UPDATE devices SET last_seen_at = ?, observed_at = ?, next_poll_at = ? WHERE id = ?",
+            (plan["observed_at"], plan["observed_at"], plan["observed_at"], plan["device"]),
+        )
+        # Move completed polls back three cycles so the resumed poll has a new key.
+        db.execute(
+            """UPDATE queue_jobs SET operation_key = replace(operation_key,
+                   ':' || (created_at / 90000) || ':', ':' || (created_at / 90000 - 3) || ':'),
+                   created_at = created_at - 270000, updated_at = updated_at - 270000
+               WHERE id IN (SELECT job_id FROM queue_poll_jobs)"""
+        )
+    path.write_text(json.dumps(plan))
+    return job

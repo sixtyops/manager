@@ -18,7 +18,7 @@ include!("ntp_support/modules.rs");
 mod reservation;
 
 pub mod tachyon {
-    pub use super::tachyon_reader::{NTP_SERVER, dry_run_ntp, poll, read_config};
+    pub use super::tachyon_reader::{NTP_SERVER, poll, read_config};
     pub(crate) use super::tachyon_reader::{prepare_ntp, read_ntp_document};
 
     pub(crate) fn ntp_port_allowed(address: std::net::SocketAddr) -> bool {
@@ -443,9 +443,7 @@ impl Bench<'_> {
         let state = self.job(job).await?;
         if state["attempt"]["state"] == "recovery_pending" {
             self.recover(plan.site, job).await?;
-        } else if plan.restore.is_none()
-            && matches!(state["state"].as_str(), Some("queued" | "claimed"))
-        {
+        } else if matches!(state["state"].as_str(), Some("queued" | "claimed")) {
             self.session
                 .request(
                     Method::POST,
@@ -469,6 +467,19 @@ impl Bench<'_> {
             return Err(io::Error::other("AP config differs from both saved states").into());
         }
         require_time(self.input.start_hour, self.input.end_hour, RESTORE_MS)?;
+        let prior = if let Some(job) = plan.restore {
+            let state = self.job(job).await?;
+            match state["state"].as_str() {
+                Some("held" | "cancelled") => job,
+                _ => {
+                    return Err(
+                        io::Error::other("The restore job state differs from the AP").into(),
+                    );
+                }
+            }
+        } else {
+            0
+        };
         if clock().utc_ms / 1000 - plan.observed_at >= 120 {
             let (identity, observed_at) = self
                 .session
@@ -481,20 +492,6 @@ impl Bench<'_> {
             }
             plan.observed_at = observed_at.as_second();
         }
-        let prior = if let Some(job) = plan.restore {
-            let state = self.job(job).await?;
-            match state["state"].as_str() {
-                Some("queued" | "claimed") => return self.dispatch_restore(plan).await,
-                Some("held" | "cancelled") => job,
-                _ => {
-                    return Err(
-                        io::Error::other("The restore job state differs from the AP").into(),
-                    );
-                }
-            }
-        } else {
-            0
-        };
         plan.restore = Some(
             approve(
                 &self.session,
