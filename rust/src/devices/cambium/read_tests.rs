@@ -275,6 +275,7 @@ async fn uses_the_lockout_minutes_left_marker() {
         ("locked", 3),
         ("locked_joined", 3),
         ("locked_singular", 7),
+        ("locked_zero", 1),
         ("locked_no_timer", 1),
     ] {
         let fake = Fake::start("SM", fault);

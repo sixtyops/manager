@@ -350,7 +350,7 @@ fn login_refusal(bytes: &[u8], json: Option<&Json>) -> Option<PollError> {
         });
     }
     if let Some((_, timer)) = message.split_once("account is locked") {
-        let minutes = lockout_minutes(timer).unwrap_or(1);
+        let minutes = lockout_minutes(timer).unwrap_or(1).max(1);
         return Some(PollError::AccountLocked {
             retry_after: Duration::from_secs(u64::from(minutes) * 60),
         });

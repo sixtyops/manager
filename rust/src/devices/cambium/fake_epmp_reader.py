@@ -24,6 +24,7 @@ lockouts = {
     "locked": "Account is locked, 3 minutes left",
     "locked_joined": "ACCOUNT IS LOCKED, try 8 failed. 3minutes left",
     "locked_singular": "Account is locked, 7 minute left",
+    "locked_zero": "Account is locked, 0 minutes left",
     "locked_no_timer": "Account is locked",
 }
 password_changes = {
