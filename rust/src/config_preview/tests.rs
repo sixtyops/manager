@@ -51,7 +51,8 @@ async fn preview_reads_an_exact_secret_and_separates_offline_stale_and_unobserve
 
     let run = |payload| async {
         let request = serde_json::from_value(payload).unwrap();
-        let response = preview(State(store.clone()), Ok(Json(request)))
+        let admin = Extension(Admin::for_test());
+        let response = preview(State(store.clone()), admin, Ok(Json(request)))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);

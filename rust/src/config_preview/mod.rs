@@ -5,7 +5,7 @@ mod window;
 mod tests;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{State, rejection::JsonRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -16,10 +16,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    auth::standards::{
-        self,
-        capability::{ChangeClass, schema::Draft},
-        scope::Scope,
+    auth::{
+        Admin,
+        standards::{
+            self,
+            capability::{ChangeClass, schema::Draft},
+            scope::Scope,
+        },
     },
     recovery::SecretStore,
 };
@@ -67,13 +70,14 @@ impl IntoResponse for Error {
     }
 }
 
-fn complete(class: ChangeClass, status: StatusCode, response: Value) -> Response {
-    tracing::info!(?class, "preview.completed");
+fn complete(request_id: &str, class: ChangeClass, status: StatusCode, response: Value) -> Response {
+    tracing::info!(request_id, ?class, "preview.completed");
     (status, Json(response)).into_response()
 }
 
-fn invalid(message: &str) -> Response {
+fn invalid(request_id: &str, message: &str) -> Response {
     complete(
+        request_id,
         ChangeClass::Unknown,
         StatusCode::BAD_REQUEST,
         json!({
@@ -86,15 +90,18 @@ fn invalid(message: &str) -> Response {
 
 async fn preview(
     State(store): State<SecretStore>,
+    Extension(admin): Extension<Admin>,
     body: Result<Json<Request>, JsonRejection>,
 ) -> Result<Response, Error> {
+    let request_id = admin.request_id();
     let Ok(Json(request)) = body else {
         return Ok(invalid(
+            request_id,
             "Submit a scope, an apply method, and a standard or template.",
         ));
     };
     if request.scope.validate().is_err() {
-        return Ok(invalid("Check the preview scope."));
+        return Ok(invalid(request_id, "Check the preview scope."));
     }
     if request.apply_method.is_empty()
         || request.apply_method.len() > 64
@@ -103,7 +110,7 @@ async fn preview(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
     {
-        return Ok(invalid("Check the apply method."));
+        return Ok(invalid(request_id, "Check the apply method."));
     }
     let fields = match &request.payload {
         Payload::Standard(fields) => Draft::standard(fields).map(|_| fields.as_object()),
@@ -113,8 +120,8 @@ async fn preview(
     };
     let fields = match fields {
         Ok(Some(fields)) => fields,
-        Ok(None) => return Ok(invalid("Submit a nonempty fields object.")),
-        Err(error) => return Ok(invalid(&error.to_string())),
+        Ok(None) => return Ok(invalid(request_id, "Submit a nonempty fields object.")),
+        Err(error) => return Ok(invalid(request_id, &error.to_string())),
     };
     let _slot = store.slot_readers.read().await;
     let mut tx = store.database.begin().await?;
@@ -139,6 +146,7 @@ async fn preview(
         ("eligible", "capability_evidence")
     };
     Ok(complete(
+        request_id,
         class,
         StatusCode::OK,
         json!({

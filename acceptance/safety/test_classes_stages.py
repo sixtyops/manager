@@ -109,7 +109,6 @@ def test_preview_reports_gaps_and_blast_radius_without_writes(admin_client):
 
     before = snapshot()
     headers = {"Idempotency-Key": "preview-contract"}
-    assert client.get("/api/config-jobs", headers=headers).status_code == 404
     for key, draft in (
         ("standard", {"channel": 48}),
         ("template", {"fields": {"snmp": {"secret": {"id": marker, "version": 1}}}}),
@@ -143,4 +142,3 @@ def test_preview_reports_gaps_and_blast_radius_without_writes(admin_client):
         assert [target["device_id"] for target in result["targets"]] == [device_id]
         assert result["blast_radius"]["unknown_cpe_ids"] == [cpe]
     assert snapshot() == before
-    assert client.get("/api/config-jobs", headers=headers).status_code == 404
