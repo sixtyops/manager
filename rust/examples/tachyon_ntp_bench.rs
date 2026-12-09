@@ -39,6 +39,7 @@ pub mod tachyon {
 
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::{
+    cell::Cell,
     fs::{self, File},
     io,
     net::SocketAddr,
@@ -53,10 +54,102 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use read_contract::{Credential, ExpectedIdentity, Fingerprint, Role, Target};
-use session::{DISPATCH_LEASE_MS, Error, IO_BUDGET, Session, clock, deadline, schedule};
+use read_contract::{Credential, ExpectedIdentity, Fingerprint, ReadError, Role, Target};
+use session::{
+    DISPATCH_LEASE_MS, DispatchStep, Error, IO_BUDGET, Session, clock, deadline, schedule,
+};
 
 static BENCH_EVIDENCE: OnceLock<(String, String)> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+enum Step {
+    None,
+    InputRead,
+    ReservationVerified,
+    SavedPlanLoaded,
+    SessionOpened,
+    DeviceRegistered,
+    IdentityVerified,
+    BaselineRead,
+    JobApproved,
+    PlanSaved,
+    Dispatch(DispatchStep),
+    DryRunPassed,
+    PreflightPassed,
+    WriteVerified,
+    AttemptReconciled,
+    RestoreJobApproved,
+    RestorePlanSaved,
+    RestoreWriteVerified,
+}
+
+impl Step {
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::InputRead => "input read",
+            Self::ReservationVerified => "reservation verified",
+            Self::SavedPlanLoaded => "saved plan loaded",
+            Self::SessionOpened => "Manager session opened",
+            Self::DeviceRegistered => "site and device registered",
+            Self::IdentityVerified => "AP identity verified",
+            Self::BaselineRead => "baseline read",
+            Self::JobApproved => "write job approved",
+            Self::PlanSaved => "write plan saved",
+            Self::Dispatch(DispatchStep::LeaseClaimed) => "dispatch lease claimed",
+            Self::Dispatch(DispatchStep::ContextLoaded) => "dispatch context loaded",
+            Self::DryRunPassed => "dry run passed",
+            Self::PreflightPassed => "bench preflight passed",
+            Self::WriteVerified => "write verified",
+            Self::AttemptReconciled => "attempt reconciled",
+            Self::RestoreJobApproved => "restore job approved",
+            Self::RestorePlanSaved => "restore plan saved",
+            Self::RestoreWriteVerified => "restore write verified",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum BenchError {
+    #[error("invalid arguments")]
+    Arguments,
+    #[error("reservation check failed")]
+    Reservation,
+    #[error("maintenance window has insufficient time")]
+    Window,
+    #[error("dry run failed")]
+    DryRun,
+    #[error("config document changed")]
+    DocumentChanged,
+    #[error("dispatch lease has insufficient time")]
+    LeaseBudget,
+    #[error("write readback unconfirmed")]
+    Readback,
+}
+
+fn failure_message(error: &(dyn std::error::Error + 'static), step: Step) -> String {
+    use queue::QueueError;
+
+    let step = step.name();
+    if let Some(error) = error.downcast_ref::<BenchError>() {
+        return format!("Bench failed ({error}). Last completed step: {step}.");
+    }
+    let kind = match error.downcast_ref::<QueueError>() {
+        Some(QueueError::TransitionRejected) => "queue transition rejected",
+        Some(QueueError::Storage(_)) => "queue storage error",
+        Some(QueueError::Commit(_)) => "queue commit error",
+        Some(QueueError::Window(_)) => "invalid queue window",
+        Some(_) => "queue error",
+        None if error.is::<ReadError>() => "device read error",
+        None if error.is::<recovery::StoreError>() => "recovery store error",
+        None if error.is::<sqlx::Error>() => "database error",
+        None if error.is::<serde_json::Error>() => "JSON error",
+        None if error.is::<queue::windows::WindowError>() => "invalid bench window",
+        None if error.is::<io::Error>() => "I/O or bench state error",
+        None => "bench error",
+    };
+    format!("Bench failed ({kind}). Last completed step: {step}.")
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,29 +206,25 @@ fn input() -> Result<Input, Error> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
-    let Ok(input) = input() else {
-        eprintln!("Bench refused. Check the private input file and Manager-dev owner reservation.");
-        return std::process::ExitCode::FAILURE;
-    };
-    let resume = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => false,
-        [arg] if arg == "--resume" => true,
-        _ => {
-            eprintln!("Use --resume to open a saved bench workspace.");
-            return std::process::ExitCode::FAILURE;
-        }
-    };
-    if reservation::check(&input).is_err() {
-        eprintln!("Bench refused. Check the protected reservation for this AP and run.");
-        return std::process::ExitCode::FAILURE;
-    }
-    if run(&input, resume).await.is_err() {
-        eprintln!(
-            "Bench failed. Check the last completed step and keep the workspace for recovery."
-        );
+    let step = Cell::new(Step::None);
+    if let Err(error) = run_command(&step).await {
+        eprintln!("{}", failure_message(error.as_ref(), step.get()));
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
+}
+
+async fn run_command(step: &Cell<Step>) -> Result<(), Error> {
+    let input = input()?;
+    step.set(Step::InputRead);
+    let resume = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [arg] if arg == "--resume" => true,
+        _ => return Err(BenchError::Arguments.into()),
+    };
+    reservation::check(&input).map_err(|_| BenchError::Reservation)?;
+    step.set(Step::ReservationVerified);
+    run(&input, resume, step).await
 }
 
 async fn open(input: &Input, resume: bool) -> Result<Session, Error> {
@@ -258,11 +347,12 @@ fn require_time(start_hour: i8, end_hour: i8, budget_ms: i64) -> Result<(), Erro
     {
         return Ok(());
     }
-    Err(io::Error::other("The bench window has too little time for verified dispatch").into())
+    Err(BenchError::Window.into())
 }
 
 struct Bench<'a> {
     input: &'a Input,
+    step: &'a Cell<Step>,
     session: Session,
     identity: ExpectedIdentity,
     credential: Credential<'a>,
@@ -292,6 +382,7 @@ impl Bench<'_> {
     async fn prepare(&self, binding: [u8; 32]) -> Result<Plan, Error> {
         let input = self.input;
         let (site, device) = register(&self.session, input).await?;
+        self.step.set(Step::DeviceRegistered);
         let (identity, observed_at) = self
             .session
             .observe((device, site), &self.target(), &self.credential)
@@ -301,6 +392,7 @@ impl Bench<'_> {
                 io::Error::other("The observed firmware differs from the reservation").into(),
             );
         }
+        self.step.set(Step::IdentityVerified);
         println!("Verified certificate, AP identity, and running firmware.");
         let original = self.read().await?;
         let original_server = original
@@ -309,19 +401,22 @@ impl Bench<'_> {
             .filter(|value| *value != input.server)
             .ok_or_else(|| io::Error::other("Use a different temporary NTP server"))?
             .to_owned();
-        preview(&self.session, device, &original_server).await?;
         let mut desired = original.clone();
         *desired
             .pointer_mut(tachyon::NTP_SERVER)
             .ok_or_else(|| io::Error::other("The baseline has no first NTP server"))? =
             Value::String(input.server.clone());
+        self.step.set(Step::BaselineRead);
+        preview(&self.session, device, &original_server).await?;
+        let write = approve(&self.session, device, &input.server, "bench-write").await?;
+        self.step.set(Step::JobApproved);
         Ok(Plan {
             binding,
             site,
             device,
             original_server,
             observed_at: observed_at.as_second(),
-            write: approve(&self.session, device, &input.server, "bench-write").await?,
+            write,
             restore: None,
             baseline: self.config_digest(original),
             temporary: self.config_digest(desired),
@@ -349,7 +444,8 @@ impl Bench<'_> {
             )
         };
         require_time(input.start_hour, input.end_hour, window_ms)?;
-        reservation::check(input)?;
+        reservation::check(input).map_err(|_| BenchError::Reservation)?;
+        let preflight = Cell::new(Err(BenchError::DryRun));
         if !self
             .session
             .dispatch(
@@ -360,20 +456,41 @@ impl Bench<'_> {
                 &input.firmware,
                 server,
                 clock,
+                |step| self.step.set(Step::Dispatch(step)),
                 |export, desired, lease| {
-                    self.config_digest(export.clone()) == before
-                        && self.config_digest(desired.clone()) == after
-                        && reservation::check(input).is_ok()
-                        && require_time(input.start_hour, input.end_hour, window_ms).is_ok()
-                        && lease.remaining_budget(clock().monotonic) >= IO_BUDGET
+                    self.step.set(Step::DryRunPassed);
+                    let result = if self.config_digest(export.clone()) != before
+                        || self.config_digest(desired.clone()) != after
+                    {
+                        Err(BenchError::DocumentChanged)
+                    } else if reservation::check(input).is_err() {
+                        Err(BenchError::Reservation)
+                    } else if require_time(input.start_hour, input.end_hour, window_ms).is_err() {
+                        Err(BenchError::Window)
+                    } else if lease.remaining_budget(clock().monotonic) < IO_BUDGET {
+                        Err(BenchError::LeaseBudget)
+                    } else {
+                        self.step.set(Step::PreflightPassed);
+                        Ok(())
+                    };
+                    let passed = result.is_ok();
+                    preflight.set(result);
+                    passed
                 },
             )
             .await?
         {
-            return Err(
-                io::Error::other("Dispatch could not confirm the change. Use --resume.").into(),
-            );
+            return Err(preflight
+                .into_inner()
+                .err()
+                .unwrap_or(BenchError::Readback)
+                .into());
         }
+        self.step.set(if restore {
+            Step::RestoreWriteVerified
+        } else {
+            Step::WriteVerified
+        });
         println!("Executor verified the AP dry run, write, and full readback.");
         Ok(())
     }
@@ -418,7 +535,7 @@ impl Bench<'_> {
                 }
             }
         };
-        reservation::check(self.input)?;
+        reservation::check(self.input).map_err(|_| BenchError::Reservation)?;
         if !self
             .session
             .queue
@@ -434,6 +551,7 @@ impl Bench<'_> {
         {
             return Err(io::Error::other("Readback did not reconcile the open attempt").into());
         }
+        self.step.set(Step::AttemptReconciled);
         println!("Reconciled the open attempt from full AP readback.");
         Ok(())
     }
@@ -501,7 +619,9 @@ impl Bench<'_> {
             )
             .await?,
         );
+        self.step.set(Step::RestoreJobApproved);
         plan.save(self.input)?;
+        self.step.set(Step::RestorePlanSaved);
         self.dispatch_restore(plan).await
     }
 
@@ -517,7 +637,7 @@ impl Bench<'_> {
     }
 }
 
-async fn run(input: &Input, resume: bool) -> Result<(), Error> {
+async fn run(input: &Input, resume: bool, step: &Cell<Step>) -> Result<(), Error> {
     let binding = digest(
         json!([
             input.run_name,
@@ -537,18 +657,21 @@ async fn run(input: &Input, resume: bool) -> Result<(), Error> {
         if plan.binding != binding {
             return Err(io::Error::other("The input differs from the saved bench plan").into());
         }
+        step.set(Step::SavedPlanLoaded);
         Some(plan)
     } else {
         require_time(input.start_hour, input.end_hour, ROUND_TRIP_MS)?;
         None
     };
     let session = open(input, resume).await?;
+    step.set(Step::SessionOpened);
     let (_, _, comparison_key) = session
         .store
         .snapshot_keys(&mut *session.queue.pool().acquire().await?)
         .await?;
     let bench = Bench {
         input,
+        step,
         session,
         comparison_key,
         identity: ExpectedIdentity {
@@ -564,12 +687,13 @@ async fn run(input: &Input, resume: bool) -> Result<(), Error> {
     BENCH_EVIDENCE
         .set((input.model.clone(), input.firmware.clone()))
         .map_err(|_| io::Error::other("Bench evidence is already set"))?;
-    reservation::check(input)?;
+    reservation::check(input).map_err(|_| BenchError::Reservation)?;
     if let Some(mut plan) = plan {
         bench.resume(&mut plan).await
     } else {
         let mut plan = bench.prepare(binding).await?;
         plan.save(input)?;
+        step.set(Step::PlanSaved);
         bench.dispatch(&plan, false).await?;
         bench.restore(&mut plan).await
     }
@@ -636,4 +760,20 @@ async fn approve(session: &Session, device: i64, server: &str, key: &str) -> Res
         )
         .await?;
     id(&approved, "job_id")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_message_omits_nested_error_details() {
+        let details = "192.0.2.1 fixture-serial fixture-password fixture-pin fixture-config";
+        let error: Error =
+            queue::QueueError::Storage(sqlx::Error::Io(io::Error::other(details))).into();
+        assert_eq!(
+            failure_message(error.as_ref(), Step::Dispatch(DispatchStep::LeaseClaimed)),
+            "Bench failed (queue storage error). Last completed step: dispatch lease claimed."
+        );
+    }
 }

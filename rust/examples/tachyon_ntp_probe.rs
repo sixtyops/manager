@@ -196,6 +196,7 @@ async fn step(input: Input) -> Result<Value, ProbeError> {
             FIRMWARE,
             "time.new.example",
             dispatch_clock,
+            |_| {},
             |_, _, _| true,
         )
         .await;

@@ -42,6 +42,12 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub const DISPATCH_LEASE_MS: i64 = 30_000;
 pub const IO_BUDGET: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy)]
+pub enum DispatchStep {
+    LeaseClaimed,
+    ContextLoaded,
+}
+
 pub fn clock() -> ClockReading {
     ClockReading {
         utc_ms: Timestamp::now().as_millisecond(),
@@ -302,6 +308,7 @@ impl Session {
         firmware: &str,
         server: &str,
         dispatch_clock: impl Fn() -> ClockReading,
+        on_step: impl Fn(DispatchStep),
         check: impl FnOnce(&Value, &Value, &crate::queue::Lease) -> bool,
     ) -> Result<bool, Error> {
         let now = clock();
@@ -313,7 +320,9 @@ impl Session {
         else {
             return Err(io::Error::other("Could not claim the approved job").into());
         };
+        on_step(DispatchStep::LeaseClaimed);
         let (digest, restore_epoch) = self.queue.dispatch_context(&lease).await?;
+        on_step(DispatchStep::ContextLoaded);
         let fence = DispatchFence {
             ap_id: device,
             intent_digest: &digest,
