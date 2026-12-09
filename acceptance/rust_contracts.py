@@ -33,6 +33,7 @@ REQUIRED_TESTS = (
     "acceptance/safety/test_recovery_key.py::test_verified_secret_survives_restart_and_exports_encrypted",
     "acceptance/safety/test_recovery_key.py::test_online_rotation_survives_restart",
     "acceptance/safety/test_standards_scope.py::test_scope_inheritance",
+    "acceptance/safety/test_standards_scope.py::test_ap_group_writes_require_admin_and_current_revision",
     "acceptance/safety/test_standards_scope.py::test_override_removal_and_same_scope_conflict",
 )
 

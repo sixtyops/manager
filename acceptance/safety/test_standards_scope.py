@@ -142,7 +142,14 @@ def test_scope_inheritance(admin_client):
     assert_source(cpe_scope, "model", cpe_model, cpe_model_ntp)
     cpe_site_ntp = save_ntp("site", cpe_site, 26)
     assert_source(cpe_scope, "site", cpe_site, cpe_site_ntp)
-    # Part 2 adds the AP-group precedence step between site and AP.
+    group = create_group(admin_client, "Shared AP policy")
+    group_id = group["id"]
+    group_ntp = save_ntp("ap_group", group_id, 29)
+    assert_source(cpe_scope, "site", cpe_site, cpe_site_ntp)
+    member = f"{GROUPS}/{group_id}/members/{ap}"
+    assert admin_client.put(member, json={"revision": group["revision"]}).status_code == 200
+    assert_source(ap_scope, "ap_group", group_id, group_ntp)
+    assert_source(cpe_scope, "ap_group", group_id, group_ntp)
     ap_ntp = save_ntp("ap", ap, 27)
     assert_source(ap_scope, "ap", ap, ap_ntp)
     assert_source(cpe_scope, "ap", ap, ap_ntp)
@@ -221,3 +228,78 @@ def test_override_removal_and_same_scope_conflict(manager, admin_client, admin_p
         assert secret_id not in json.dumps(data)
     fields["snmp"]["secret"]["version"] += 1
     assert save(admin_client, "global", "all", fields).status_code == 409
+
+
+GROUPS = "/api/standards/ap-groups"
+
+
+def create_group(client, name):
+    response = client.post(GROUPS, json={"name": name})
+    assert response.status_code == 201
+    return response.json()
+
+
+@pytest.mark.known_bug(
+    reason="Python returns HTTP 404 from POST /api/recovery/setup.",
+    issue=ISSUE_RECOVERY,
+    raises=RecoverySetupNotFound,
+)
+def test_ap_group_writes_require_admin_and_current_revision(manager, admin_client, admin_password):
+    ap_site, _, ap, cpe = create_inventory(admin_client)
+    group = create_group(admin_client, "North")
+    other = create_group(admin_client, "South")
+    group_id = group["id"]
+    assert group == {"id": group_id, "name": "North", "revision": 1}
+    path = f"{GROUPS}/{group_id}"
+    member = f"{path}/members/{ap}"
+    stale = {"revision": 1}
+
+    assert admin_client.post(GROUPS, json={"name": "North"}).status_code == 409
+    assert admin_client.put(f"{path}/members/{cpe}", json=stale).status_code == 409
+    assert admin_client.put(member, json=stale).json()["revision"] == 2
+    assert admin_client.put(
+        f"{GROUPS}/{other['id']}/members/{ap}", json=stale
+    ).status_code == 409
+    assert admin_client.get(GROUPS).json() == [dict(group, revision=2), other]
+    assert admin_client.delete(f"/api/devices/{cpe}").status_code == 200
+    assert admin_client.delete(f"/api/devices/{ap}").status_code == 409
+    assert admin_client.request("DELETE", path, json={"revision": 2}).status_code == 409
+
+    assert admin_client.post(
+        "/api/users", json={"username": "operator", "role": "operator", "password": admin_password}
+    ).status_code == 200
+    with manager.client() as operator:
+        assert operator.get(path).status_code == 401
+        login(operator, "operator", admin_password)
+        assert operator.get(path).json() == dict(group, revision=2, ap_ids=[ap])
+        assert operator.post(GROUPS, json={"name": "West"}).status_code == 403
+        assert operator.put(path, json={"revision": 2, "name": "West"}).status_code == 403
+        assert operator.request("DELETE", path, json={"revision": 2}).status_code == 403
+        assert operator.put(member, json={"revision": 2}).status_code == 403
+        assert operator.request("DELETE", member, json={"revision": 2}).status_code == 403
+
+    assert admin_client.put(path, json={"name": "West", **stale}).status_code == 409
+    assert admin_client.put(path, json={"name": "West", "revision": 2}).json() == {
+        "name": "West", "id": group_id, "revision": 3
+    }
+    assert admin_client.request("DELETE", member, json={"revision": 2}).status_code == 409
+
+    assert save(admin_client, "site", ap_site, {"ntp": "192.0.2.20"}).status_code == 201
+    saved = save(admin_client, "ap_group", group_id, {"ntp": "192.0.2.21"})
+    assert saved.status_code == 201
+    assert read(admin_client, f"device:{ap}")["source_level"]["ntp"] == "ap_group"
+    assert admin_client.request("DELETE", member, json={"revision": 3}).json()["revision"] == 4
+    assert read(admin_client, f"device:{ap}")["source_level"]["ntp"] == "site"
+    assert admin_client.request("DELETE", path, json={"revision": 4}).status_code == 409
+
+    assignment = saved.json()["assignments"]["ntp"]
+    removed = admin_client.request(
+        "DELETE",
+        f"/api/standards/assignments/{assignment['id']}",
+        json={"revision": assignment["revision"]},
+    )
+    assert removed.status_code == 204
+    assert admin_client.request("DELETE", path, json={"revision": 3}).status_code == 409
+    assert admin_client.request("DELETE", path, json={"revision": 4}).status_code == 204
+    assert admin_client.get(path).status_code == 404
+    assert save(admin_client, "ap_group", group_id, {"ntp": "192.0.2.21"}).status_code == 409

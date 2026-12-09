@@ -6,16 +6,17 @@
 
 **Detail**
 
-The six levels, in increasing precedence, are `global`, `vendor`, `model`,
-`site`, `ap`, and `cpe`. Use `all` for the global ID, the inventory name
+The seven levels, in increasing precedence, are `global`, `vendor`, `model`,
+`site`, `ap_group`, `ap`, and `cpe`. Use `all` for the global ID, the inventory name
 for the vendor ID, and `vendor:model` for the model ID. Within the vendor
 component of a model ID, encode `%` as `%25` and `:` as `%3A`.
 For example, use `ACME%3AWest:X1` for vendor `ACME:West` and model `X1`.
 Manager returns 400 for a model ID with a different encoding.
-Use the inventory integer IDs as decimal strings for sites, APs, and CPEs.
-A CPE uses its own vendor, model, and site and its parent AP's ID.
+Send site, AP group, AP, and CPE IDs as decimal strings in scope selectors.
+A CPE uses its own vendor, model, and site. It takes its AP and AP group
+scopes from its parent AP.
 Manager reads inventory and assignments in one SQLite snapshot.
-It resolves fields on demand. AP groups belong to part 2.
+It resolves fields on demand.
 
 ## Reads and writes
 
@@ -59,3 +60,30 @@ audit row with the actor, UTC time, assignment ID, scope, field, and revision.
 A rejected request or identical create produces no success row.
 Events contain no values or secret references. These routes write Manager
 metadata only.
+
+
+## AP groups
+
+**Key points.** An AP can belong to one group. Each group has one revision for its name and membership. The same sign-in, administrator and origin rules apply.
+
+**Detail**
+
+- `GET /api/standards/ap-groups` lists groups by ID. Each group contains
+  `id`, `name`, and `revision`. Add `/{id}` to read one group and its
+  `ap_ids`. An unknown group returns 404.
+- `POST /api/standards/ap-groups` takes `{"name":"North"}` and returns
+  201 with the group at revision 1. Names are unique.
+- `PUT /api/standards/ap-groups/{id}` takes
+  `{"revision":1,"name":"West"}`. It returns 200 with the new revision.
+- Use `PUT` to add or `DELETE` to remove an AP at
+  `/api/standards/ap-groups/{id}/members/{ap}`. Send the current group
+  revision as `{"revision":2}`. Both methods return 200 with the new
+  group revision. To move an AP, remove it from its current group first.
+- `DELETE /api/standards/ap-groups/{id}` takes the current group revision
+  and returns 204. Remove the group's assignments and members before
+  deleting the group. Remove an AP's membership before deleting the AP.
+
+Manager returns 409 for a stale revision, a duplicate name, or a conflicting
+reference or membership. Read the group and effective field source after an
+uncertain write. Manager stores one audit event per committed change with the
+actor, group ID, revision, and AP ID for a membership change.

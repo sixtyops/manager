@@ -1,3 +1,4 @@
+mod groups;
 mod scope;
 mod web;
 
@@ -19,7 +20,9 @@ enum Error {
     Input,
     #[error("The device does not exist.")]
     Missing,
-    #[error("The assignment conflicts with a saved value, revision, or reference.")]
+    #[error("The AP group does not exist.")]
+    GroupMissing,
+    #[error("The change conflicts with a saved value, revision, or reference.")]
     Conflict,
     #[error("The standards database is unavailable.")]
     Database(#[source] sqlx::Error),
@@ -33,7 +36,7 @@ impl From<sqlx::Error> for Error {
     fn from(error: sqlx::Error) -> Self {
         if error
             .as_database_error()
-            .is_some_and(sqlx::error::DatabaseError::is_foreign_key_violation)
+            .is_some_and(|error| error.is_foreign_key_violation() || error.is_unique_violation())
         {
             return Self::Conflict;
         }
@@ -286,7 +289,7 @@ mod tests {
     use super::*;
     use crate::{auth::password, bootstrap::storage::Database};
 
-    async fn admin_session(db: &SqlitePool) -> Result<String, AuthError> {
+    pub(super) async fn admin_session(db: &SqlitePool) -> Result<String, AuthError> {
         let token = password::random_id()?;
         let user: i64 = sqlx::query_scalar(
             "INSERT INTO users (username, password_hash, role)
