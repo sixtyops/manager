@@ -4,6 +4,7 @@ import json
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .tachyon import FakeTachyon
 
@@ -14,7 +15,8 @@ BOOTBANK = "/cgi.lua/bootbank"
 
 
 def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
-                     peer=None, reject_upload=lambda: False, on_upload=lambda: None):
+                     peer=None, reject_upload=lambda: False, on_upload=lambda: None,
+                     write_attempts=None):
     base = FakeTachyon(ip, version).handler()
     active, backup = [1, version], [2, version]
     uptime = 2**30
@@ -38,7 +40,20 @@ def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
         ("/cgi.lua/status", "wireless,zones"): json.dumps(wireless).encode(),
     })
 
+    reads = {path for path, _ in base.replies} | {BOOTBANK}
+
     class FirmwareHandler(base):
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            path = urlsplit(self.path).path
+            if write_attempts is not None and not (
+                (self.command == "GET" and path in reads)
+                or (self.command == "POST" and path == "/cgi.lua/login")
+            ):
+                write_attempts.append((ip, self.command, path))
+            return True
+
         def do_GET(self):
             banks = (tuple(active), tuple(backup)) if self.path == BOOTBANK else None
             requests.append((ip, "GET", self.path, banks))

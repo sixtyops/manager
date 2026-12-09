@@ -1,8 +1,6 @@
 """Check artifact approval and eligibility over the public API."""
 
 from hashlib import sha256
-from http.client import HTTPConnection
-from urllib.parse import urlsplit
 
 import pytest
 
@@ -28,21 +26,21 @@ def upload(client, name, content, digest=None):
     })
 
 
-def oversized_request(client, manager):
-    request = client.build_request("POST", UPLOAD)
-    url = urlsplit(manager.url)
-    connection = HTTPConnection(url.hostname, url.port, timeout=3)
-    try:
-        connection.putrequest("POST", UPLOAD)
-        connection.putheader("Origin", manager.url)
-        connection.putheader("Cookie", request.headers["cookie"])
-        connection.putheader("Content-Type", "multipart/form-data; boundary=firmware")
-        connection.putheader("Content-Length", str(501 * 1024 * 1024))
-        connection.endheaders()
-        with connection.getresponse() as response:
-            return response.status
-    finally:
-        connection.close()
+def firmware_body(data, digest, *, preamble=b"", checksum_header=b""):
+    yield preamble + (
+        f'--firmware\r\nContent-Disposition: form-data; name="file"; filename="{IMAGE}"\r\n\r\n'
+    ).encode()
+    yield from data
+    yield (
+        b'\r\n--firmware\r\nContent-Disposition: form-data; name="sha256"\r\n'
+        + checksum_header + b"\r\n" + digest.encode() + b"\r\n--firmware--\r\n"
+    )
+
+
+def stream_upload(client, data, digest, **framing):
+    return client.post(UPLOAD, content=firmware_body(data, digest, **framing), headers={
+        "Content-Type": "multipart/form-data; boundary=firmware",
+    }, timeout=35)
 
 
 def assert_eligibility(client, facts, expected):
@@ -51,7 +49,13 @@ def assert_eligibility(client, facts, expected):
     assert response.json() == {"eligible": expected}
 
 
-def register_fake(client, loopback):
+def register_fake(client, loopback, target_name):
+    if target_name == "python":
+        client.post("/api/aps", data={
+            "ip": loopback, "username": "test-radio", "password": "test-radio-password",
+        }).raise_for_status()
+        return None
+
     recovery = client.post("/api/recovery/setup", json={}).raise_for_status().json()
     verified = client.post("/api/recovery/verify", json={"recovery_key": recovery["recovery_key"]})
     assert verified.status_code == 200
@@ -75,21 +79,28 @@ def restore(client, recovery_key, backup_id):
     raises=UnverifiedUpload,
 )
 def test_tachyon_single_bank_requires_approved_image_and_running_version(
-    manager, admin_client, admin_password,
+    target, manager, admin_client, admin_password,
 ):
     client = admin_client
-    history = []
+    writes = []
     loopback = "127.0.0.1"
-    with serve_fake_devices({loopback: firmware_handler(loopback, history, version=RUNNING)}):
+    fake = firmware_handler(loopback, [], version=RUNNING, write_attempts=writes)
+    with serve_fake_devices({loopback: fake}):
+        recovery_key = register_fake(client, loopback, target.name)
         content = b"offline test image"
         digest = sha256(content).hexdigest()
         wrong_checksum = upload(client, IMAGE, content, "0" * 64)
+        assert writes == []
         if wrong_checksum.status_code == 200:
             raise UnverifiedUpload("The server accepted a mismatched SHA-256.")
         assert wrong_checksum.status_code == 400
-        assert oversized_request(client, manager) == 413
+        mib = b"x" * (1024 * 1024)
+        assert stream_upload(client, (mib,) * 500 + (b"x",), digest).status_code == 413
+        assert stream_upload(client, (content,), digest, preamble=b"x" * 8192 + b"\r\n").status_code == 400
+        header = b"X-Filler: " + b"x" * 8192 + b"\r\n"
+        assert stream_upload(client, (content,), digest, checksum_header=header).status_code == 400
         assert upload(client, IMAGE, b"").status_code == 400
-        recovery_key = register_fake(client, loopback)
+        assert writes == []
 
         facts = {
             "sha256": digest, "vendor": "tachyon", "model": "TNA-301",
@@ -139,5 +150,10 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
         assert_eligibility(client, facts, False)
         restore(client, recovery_key, after)
         login(client, "admin", admin_password)
+        assert_eligibility(client, facts, False)
+        assert client.post(APPROVE, json=facts).json() == {"approved": True}
         assert_eligibility(client, facts, True)
-    assert history == []
+        audit = client.get("/api/audit", params={"action": "firmware.approve"}).raise_for_status().json()
+        assert audit["total"] == 2
+        assert {item["actor"] for item in audit["items"]} == {"admin"}
+        assert writes == []

@@ -211,13 +211,9 @@ async fn replace_rows(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
         ).execute(&mut *conn).await?;
     }
     if version >= 16 {
-        sqlx::raw_sql(
+        sqlx::query(
             "INSERT INTO main.firmware_artifacts (id, sha256, filename, size)
-                 SELECT id, sha256, filename, size FROM backup.firmware_artifacts;
-             INSERT INTO main.firmware_approvals
-                 (id, sha256, vendor, model, running_version, target_version)
-                 SELECT id, sha256, vendor, model, running_version, target_version
-                 FROM backup.firmware_approvals;",
+                 SELECT id, sha256, filename, size FROM backup.firmware_artifacts",
         )
         .execute(&mut *conn)
         .await?;

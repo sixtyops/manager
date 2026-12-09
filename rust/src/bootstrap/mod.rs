@@ -82,9 +82,7 @@ pub async fn serve() -> Result<(), StartupError> {
             .await?;
     let admission = crate::admission::Service::open(database.pool()).await?;
     let queue_pool = admission.pool().clone();
-    let firmware = crate::firmware::Store::open(database.pool().clone(), &config.db_path)
-        .await
-        .map_err(StartupError::DatabasePath)?;
+    let firmware = crate::firmware::Store::open(recovery.clone(), &config.db_path).await?;
     let listener = TcpListener::bind(bind_address)
         .await
         .map_err(StartupError::Bind)?;

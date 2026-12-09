@@ -23,12 +23,18 @@ job must read the device's identity and running version again before it
 uses this decision. Upload and approval retries for the same input leave one
 record and one audit entry per action.
 
-Manager stores blobs in the private `<db_path>.firmware` directory. Uploads
-have a 500 MiB file limit and a 30-second body deadline. The directory holds
-up to 4 GiB and 4,096 installed blobs, plus one temporary upload. Manager accepts one firmware file operation at
-a time and removes abandoned staging files at startup. Committed blobs
-remain available to earlier database backups.
+Each route can return HTTP 429 while another firmware file operation is
+active. Wait briefly, then retry the same request. Resend both multipart
+fields when retrying an upload.
 
-Database backups include metadata and approvals. Preserve the blob directory
-with the database backups to restore eligibility on a different server.
-An absent or changed blob makes the image ineligible.
+Manager stores blobs in the private `<db_path>.firmware` directory. Uploads
+have a 500 MiB file limit, a small multipart framing budget, and a 30-second
+body deadline. The directory holds up to 4 GiB and 4,096 installed blobs,
+plus one temporary upload. Manager removes abandoned staging files at
+startup and reclaims blobs with no references in live metadata or retained
+Manager backups.
+
+Database backups include image metadata and checksums. Keep the blob
+directory with the backups. Restore clears all approvals. An administrator
+must approve each image again through the API. Manager records each new
+approval in the audit log. An absent or changed blob makes an image ineligible.

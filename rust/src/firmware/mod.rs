@@ -9,9 +9,7 @@ use std::{
 
 use axum::{
     Extension, Form, Json, Router,
-    extract::{
-        DefaultBodyLimit, FromRequest, Multipart, Request, State, multipart::MultipartError,
-    },
+    extract::{Multipart, Request, State, multipart::MultipartError},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -30,9 +28,16 @@ use tokio::{
     time::timeout,
 };
 
-use crate::auth::{Admin, AuthError, InventoryActor};
+use crate::{
+    auth::{Admin, AuthError, InventoryActor},
+    recovery::{SecretStore, StoreError},
+};
 
+use self::framing::Framing;
+
+mod framing;
 mod policy;
+mod reclaim;
 
 const MAX_IMAGE: usize = 500 * 1024 * 1024;
 const MAX_BODY: usize = MAX_IMAGE + 4096;
@@ -106,18 +111,25 @@ pub(crate) struct Store {
     database: SqlitePool,
     directory: Arc<Path>,
     io_permit: Arc<Semaphore>,
+    recovery: SecretStore,
 }
 
 impl Store {
-    pub(crate) async fn open(database: SqlitePool, database_path: &Path) -> io::Result<Self> {
+    pub(crate) async fn open(
+        recovery: SecretStore,
+        database_path: &Path,
+    ) -> Result<Self, StoreError> {
         let mut directory = database_path.as_os_str().to_owned();
         directory.push(".firmware");
         let directory = spawn_blocking(move || prepare(Path::new(&directory))).await??;
-        Ok(Self {
-            database,
+        let store = Self {
+            database: recovery.database.clone(),
             directory: directory.into(),
             io_permit: Arc::new(Semaphore::new(1)),
-        })
+            recovery,
+        };
+        store.reclaim(None).await?;
+        Ok(store)
     }
 
     async fn intact(&self, digest: &str, size: i64) -> io::Result<bool> {
@@ -166,16 +178,6 @@ fn prepare(directory: &Path) -> io::Result<PathBuf> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let directory = directory.canonicalize()?;
-    for entry in fs::read_dir(&directory)? {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .as_encoded_bytes()
-            .starts_with(STAGING.as_bytes())
-        {
-            fs::remove_file(entry.path())?;
-        }
-    }
     if let Some(parent) = directory.parent() {
         fs::File::open(parent)?.sync_all()?;
     }
@@ -214,7 +216,7 @@ pub(crate) fn upload_router(store: Store) -> Router {
 async fn upload(
     State(store): State<Store>,
     Extension(actor): Extension<InventoryActor>,
-    mut request: Request,
+    request: Request,
 ) -> Result<Json<Value>, Error> {
     if !actor.can_write() {
         return Err(AuthError::Forbidden.into());
@@ -229,17 +231,34 @@ async fn upload(
         return Err(Error::TooLarge);
     }
     let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
-    DefaultBodyLimit::max(MAX_BODY).apply(&mut request);
-    let multipart = Multipart::from_request(request, &store)
-        .await
-        .map_err(|_| Error::InvalidUpload)?;
-    let (staged, filename, digest, size) = timeout(DEADLINE, receive(multipart, &store.directory))
-        .await
-        .map_err(|_| Error::Timeout)??;
-    let path = store.directory.join(&digest);
+    let (framing, multipart) = Framing::multipart(request).await?;
+    let (staged, filename, digest, size) =
+        timeout(DEADLINE, receive(multipart, &framing, &store.directory))
+            .await
+            .map_err(|_| Error::Timeout)??;
+    if let Err(error) = publish(&store, &actor, staged, &filename, &digest, size).await {
+        if let Err(cleanup) = store.reclaim(Some(digest)).await {
+            tracing::error!(error = ?cleanup, "firmware.cleanup_failed");
+        }
+        return Err(error);
+    }
+    Ok(Json(
+        json!({ "filename": filename, "size": size, "sha256": digest }),
+    ))
+}
+
+async fn publish(
+    store: &Store,
+    actor: &InventoryActor,
+    staged: TempPath,
+    filename: &str,
+    digest: &str,
+    size: i64,
+) -> Result<(), Error> {
+    let path = store.directory.join(digest);
     let directory = Arc::clone(&store.directory);
     let installed = spawn_blocking(move || install(staged, &directory, &path)).await??;
-    if !installed && !check_blob(&store, &digest, size).await? {
+    if !installed && !check_blob(store, digest, size).await? {
         return Err(Error::Missing);
     }
     let mut tx = store.database.begin().await?;
@@ -247,8 +266,8 @@ async fn upload(
         "INSERT INTO firmware_artifacts (sha256, filename, size) VALUES (?, ?, ?)
          ON CONFLICT (sha256) DO NOTHING RETURNING id",
     )
-    .bind(&digest)
-    .bind(&filename)
+    .bind(digest)
+    .bind(filename)
     .bind(size)
     .fetch_optional(&mut *tx)
     .await?;
@@ -257,7 +276,7 @@ async fn upload(
     } else {
         let existing: String =
             sqlx::query_scalar("SELECT filename FROM firmware_artifacts WHERE sha256 = ?")
-                .bind(&digest)
+                .bind(digest)
                 .fetch_one(&mut *tx)
                 .await?;
         if existing != filename {
@@ -265,9 +284,7 @@ async fn upload(
         }
     }
     tx.commit().await?;
-    Ok(Json(
-        json!({ "filename": filename, "size": size, "sha256": digest }),
-    ))
+    Ok(())
 }
 
 fn install(staged: TempPath, directory: &Path, path: &Path) -> Result<bool, Error> {
@@ -296,11 +313,17 @@ fn install(staged: TempPath, directory: &Path, path: &Path) -> Result<bool, Erro
 
 async fn receive(
     mut body: Multipart,
+    framing: &Framing,
     dir: &Path,
 ) -> Result<(TempPath, String, String, i64), Error> {
     let mut upload = None;
     let mut checksum = None;
-    while let Some(mut field) = body.next_field().await? {
+    loop {
+        framing.read_headers();
+        let Some(mut field) = body.next_field().await? else {
+            break;
+        };
+        framing.stream_field();
         match field.name() {
             Some("file") if upload.is_none() => {
                 let filename = field

@@ -349,3 +349,43 @@ async fn abrupt_restore_exit_reopens_the_committed_slot() {
         assert!(reopened.secret_for_device("radio", None).await.is_ok());
     }
 }
+
+#[tokio::test]
+async fn restore_keeps_firmware_checksums_and_clears_approvals() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path()).await;
+    let admin = Admin::for_test();
+    let key = store.setup(false).await.unwrap();
+    store.verify(&key, &admin).await.unwrap();
+    seed_admin(&store).await;
+    let digest = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO firmware_artifacts (sha256, filename, size) VALUES (?, 'test.bin', 1)",
+    )
+    .bind(&digest)
+    .execute(&store.database)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO firmware_approvals (sha256, vendor, model, running_version, target_version)
+         VALUES (?, 'tachyon', 'TNA-301', '1.12.3.55002', '1.15.1.55177')",
+    )
+    .bind(&digest)
+    .execute(&store.database)
+    .await
+    .unwrap();
+    store.export(1, admin.clone()).await.unwrap();
+    store.activate(1, 2, Some(key), &admin).await.unwrap();
+    let restored = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT sha256, filename, size FROM firmware_artifacts",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(restored, (digest, "test.bin".into(), 1));
+    let approvals: i64 = sqlx::query_scalar("SELECT count(*) FROM firmware_approvals")
+        .fetch_one(&store.database)
+        .await
+        .unwrap();
+    assert_eq!(approvals, 0);
+}
