@@ -39,14 +39,14 @@ The harness removes the workspace after it stops Manager.
 
 For Rust, build the binary from `rust/` with `cargo build --locked`. Set
 `ACCEPTANCE_TARGET=rust` and give `ACCEPTANCE_START_COMMAND` the absolute
-path to the binary. The Rust target runs the two implemented health tests.
+path to the binary. The Rust gate runs the required health and authentication tests.
 The harness sets `MANAGER_HOST`, `MANAGER_PORT`, and `MANAGER_DB_PATH`
 for the process.
 
 ```sh
 ACCEPTANCE_TARGET=rust \
 ACCEPTANCE_START_COMMAND="$PWD/rust/target/debug/sixtyops-manager" \
-python -m pytest -v acceptance
+python -m acceptance.rust_contracts
 ```
 
 The harness splits the command into arguments without a shell. It substitutes

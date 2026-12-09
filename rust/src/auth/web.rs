@@ -1,0 +1,319 @@
+use std::net::SocketAddr;
+
+use axum::{
+    Form, Json, Router,
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use sqlx::SqlitePool;
+use url::{Origin, Url};
+
+use super::{AuthError, AuthService, Login, NewUser, SESSION_TTL, Setup};
+
+const SECURITY_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const STYLE: &str = include_str!("../../../static/common.css");
+const SETUP: &str = r#"
+<form method="post" action="/setup">
+  <div class="form-group"><label for="new_password">New password</label>
+  <input id="new_password" name="new_password" type="password" autocomplete="new-password" minlength="12" required></div>
+  <div class="form-group"><label for="confirm_password">Confirm password</label>
+  <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" minlength="12" required></div>
+  <button class="btn-primary">Set password</button>
+</form>"#;
+const LOGIN: &str = r#"
+<form method="post" action="/login">
+  <div class="form-group"><label for="username">Username</label>
+  <input id="username" name="username" autocomplete="username" required></div>
+  <div class="form-group"><label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required></div>
+  <button class="btn-primary">Sign in</button>
+</form>"#;
+const LOGOUT: &str =
+    r#"<form method="post" action="/logout"><button class="btn-primary">Sign out</button></form>"#;
+
+#[derive(Clone)]
+struct Web {
+    auth: AuthService,
+    origin: Origin,
+    secure: bool,
+}
+
+pub(crate) fn router(db: SqlitePool, public_origin: &Url) -> Router {
+    let web = Web {
+        auth: AuthService::new(db),
+        origin: public_origin.origin(),
+        secure: public_origin.scheme() == "https",
+    };
+    Router::new()
+        .route("/", get(home))
+        .route("/setup", get(setup_page).post(setup))
+        .route("/login", get(login_page).post(login))
+        .route("/logout", post(logout))
+        .route("/api/users/me", get(me))
+        .route("/api/users", get(list_users).post(create_user))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(middleware::from_fn_with_state(web.clone(), protect))
+        .with_state(web)
+}
+
+async fn protect(State(web): State<Web>, req: Request, next: Next) -> Response {
+    let mut response = if !req.method().is_safe() && !matches_origin(req.headers(), &web.origin) {
+        AuthError::Origin.into_response()
+    } else {
+        next.run(req).await
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(SECURITY_POLICY),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+fn matches_origin(headers: &HeaderMap, expected: &Origin) -> bool {
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        return origin.as_bytes() == expected.ascii_serialization().as_bytes();
+    }
+    headers
+        .get(header::REFERER)
+        .and_then(|referer| Url::parse(referer.to_str().ok()?).ok())
+        .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.origin() == *expected)
+}
+
+fn session(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .find_map(|pair| pair.trim().strip_prefix("session_id="))
+        .filter(|token| token.len() == 43)
+}
+
+impl Web {
+    fn cookie_response(
+        &self,
+        token: &str,
+        max_age: i64,
+        location: &'static str,
+    ) -> Result<Response, AuthError> {
+        let secure = if self.secure { "; Secure" } else { "" };
+        let cookie = HeaderValue::from_str(&format!(
+            "session_id={token}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}"
+        ))
+        .map_err(|_| AuthError::Crypto)?;
+        Ok(([(header::SET_COOKIE, cookie)], Redirect::to(location)).into_response())
+    }
+}
+
+struct Submission<T> {
+    input: T,
+    form: bool,
+}
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Submission<T> {
+    type Rejection = AuthError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let form = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/x-www-form-urlencoded"));
+        let input = if form {
+            Form::<T>::from_request(req, state)
+                .await
+                .map_err(|_| AuthError::Input)?
+                .0
+        } else {
+            Json::<T>::from_request(req, state)
+                .await
+                .map_err(|_| AuthError::Input)?
+                .0
+        };
+        Ok(Self { input, form })
+    }
+}
+
+async fn setup_page(State(web): State<Web>) -> Result<Response, AuthError> {
+    if web.auth.configured().await? {
+        return Ok(found("/login"));
+    }
+    Ok(page("Create admin password", SETUP, None).into_response())
+}
+
+async fn login_page(State(web): State<Web>) -> Result<Response, AuthError> {
+    if !web.auth.configured().await? {
+        return Ok(found("/setup"));
+    }
+    Ok(page("Sign in", LOGIN, None).into_response())
+}
+
+async fn home(State(web): State<Web>, headers: HeaderMap) -> Result<Response, AuthError> {
+    match web.auth.me(session(&headers)).await {
+        Ok(_) => Ok(page("SixtyOps Manager", LOGOUT, None).into_response()),
+        Err(AuthError::Unauthenticated) => Ok(found("/login")),
+        Err(error) => Err(error),
+    }
+}
+
+async fn setup(
+    State(web): State<Web>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    submission: Submission<Setup>,
+) -> Response {
+    match web.auth.setup(submission.input, peer.ip()).await {
+        Ok(()) => Redirect::to("/login").into_response(),
+        Err(AuthError::Configured) if submission.form => found("/login"),
+        Err(error) if submission.form => page_error("Create admin password", SETUP, &error),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn login(
+    State(web): State<Web>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    submission: Submission<Login>,
+) -> Result<Response, AuthError> {
+    match web.auth.login(submission.input, peer.ip()).await {
+        Ok(token) => web.cookie_response(&token, SESSION_TTL, "/"),
+        Err(error) if submission.form => Ok(page_error("Sign in", LOGIN, &error)),
+        Err(error) => Err(error),
+    }
+}
+
+async fn logout(State(web): State<Web>, headers: HeaderMap) -> Result<Response, AuthError> {
+    web.auth.logout(session(&headers)).await?;
+    web.cookie_response("", 0, "/login")
+}
+
+async fn me(State(web): State<Web>, headers: HeaderMap) -> Result<impl IntoResponse, AuthError> {
+    let user = web.auth.me(session(&headers)).await?;
+    Ok(Json(
+        json!({ "username": user.username, "role": user.role }),
+    ))
+}
+
+async fn list_users(
+    State(web): State<Web>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, AuthError> {
+    let users = web.auth.list_users(session(&headers)).await?;
+    Ok(Json(
+        json!({ "users": users, "oidc_admin_group_configured": false }),
+    ))
+}
+
+async fn create_user(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    input: Result<Json<NewUser>, axum::extract::rejection::JsonRejection>,
+) -> Result<impl IntoResponse, AuthError> {
+    let input = input.map(|Json(input)| input).map_err(|_| AuthError::Input);
+    let user = web.auth.create_user(session(&headers), input).await?;
+    Ok(Json(
+        json!({ "id": user.id, "username": user.username, "role": user.role }),
+    ))
+}
+
+fn found(location: &'static str) -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, location)]).into_response()
+}
+
+fn page(title: &str, form: &str, error: Option<&AuthError>) -> Html<String> {
+    let error = error.map_or_else(String::new, |error| {
+        format!(r#"<p class="error-message visible" role="alert">{error}</p>"#)
+    });
+    Html(format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title>
+<style>{STYLE}</style></head><body><main class="auth-card">
+<h1>{title}</h1>{error}{form}</main></body></html>"#
+    ))
+}
+
+fn page_error(title: &str, form: &str, error: &AuthError) -> Response {
+    (
+        error.status(),
+        error.response_headers(),
+        page(title, form, Some(error)),
+    )
+        .into_response()
+}
+
+impl AuthError {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Input | Self::PasswordLength | Self::PasswordMismatch => StatusCode::BAD_REQUEST,
+            Self::Duplicate | Self::Configured => StatusCode::CONFLICT,
+            Self::Unauthenticated | Self::BadCredentials => StatusCode::UNAUTHORIZED,
+            Self::Forbidden | Self::Origin => StatusCode::FORBIDDEN,
+            Self::Limited(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::Crypto | Self::Storage(_) => {
+                tracing::error!("auth.unavailable");
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        }
+    }
+
+    fn response_headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Self::Limited(seconds) = self {
+            headers.insert(header::RETRY_AFTER, HeaderValue::from(*seconds));
+        }
+        headers
+    }
+}
+
+impl IntoResponse for AuthError {
+    fn into_response(self) -> Response {
+        (
+            self.status(),
+            self.response_headers(),
+            Json(json!({ "detail": self.to_string() })),
+        )
+            .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_mutations_require_the_configured_origin() -> Result<(), url::ParseError> {
+        let origin = Url::parse("https://manager.example:8443")?.origin();
+        let mut headers = HeaderMap::new();
+        assert!(!matches_origin(&headers, &origin));
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://manager.example:8443/login"),
+        );
+        assert!(matches_origin(&headers, &origin));
+        for invalid in [
+            "null",
+            "http://manager.example:8443",
+            "https://manager.example",
+            "https://untrusted.example",
+        ] {
+            headers.insert(header::ORIGIN, HeaderValue::from_static(invalid));
+            assert!(!matches_origin(&headers, &origin));
+        }
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://manager.example:8443"),
+        );
+        assert!(matches_origin(&headers, &origin));
+        Ok(())
+    }
+}

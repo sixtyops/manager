@@ -1,6 +1,7 @@
 use std::{
     future::{Future, IntoFuture},
     io,
+    net::SocketAddr,
     time::Duration,
 };
 
@@ -12,7 +13,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::{ConfigError, config::Config, health};
+use crate::{ConfigError, auth, config::Config, health};
 
 pub(crate) mod storage;
 
@@ -56,6 +57,7 @@ pub enum StartupError {
 /// Returns an error if startup or HTTP service fails, or if the drain deadline expires.
 pub async fn serve() -> Result<(), StartupError> {
     let config = Config::load().await?;
+    let public_origin = config.public_origin()?;
 
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -67,7 +69,8 @@ pub async fn serve() -> Result<(), StartupError> {
         .map_err(StartupError::Bind)?;
     let app = Router::new()
         .route("/healthz", get(health::check))
-        .with_state(database);
+        .with_state(database.clone())
+        .merge(auth::router(database.pool().clone(), &public_origin));
     let shutdown = async move {
         #[cfg(unix)]
         tokio::select! {
@@ -87,11 +90,14 @@ async fn serve_until_shutdown(
     drain_timeout: Duration,
 ) -> Result<(), StartupError> {
     let (start_drain, drain_requested) = oneshot::channel();
-    let server = axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = drain_requested.await;
-        })
-        .into_future();
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = drain_requested.await;
+    })
+    .into_future();
     tokio::pin!(server);
 
     tokio::select! {

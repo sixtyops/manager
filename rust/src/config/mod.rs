@@ -7,12 +7,14 @@ use std::{
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::fs;
+use url::Url;
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Config {
     host: IpAddr,
     port: u16,
+    public_origin: Option<String>,
     pub(crate) db_path: PathBuf,
 }
 
@@ -21,6 +23,7 @@ impl Default for Config {
         Self {
             host: Ipv4Addr::LOCALHOST.into(),
             port: 8000,
+            public_origin: None,
             db_path: PathBuf::from("data/manager.db"),
         }
     }
@@ -33,7 +36,7 @@ pub enum ConfigError {
     #[error("Cannot read the Manager TOML file: {0}")]
     Read(#[source] std::io::Error),
     /// The TOML settings did not match the supported fields and types.
-    #[error("Invalid Manager TOML. Check the host, port, and db_path settings.")]
+    #[error("Invalid Manager TOML. Check the host, port, public_origin, and db_path settings.")]
     Parse,
     /// The named environment variable contained an invalid value.
     #[error("Invalid value for {0}")]
@@ -44,6 +47,9 @@ pub enum ConfigError {
     /// The effective database path was empty.
     #[error("Set the Manager database path.")]
     DatabasePath,
+    /// The public origin was not an HTTP or HTTPS origin.
+    #[error("Set MANAGER_PUBLIC_ORIGIN to the HTTP or HTTPS origin of Manager.")]
+    PublicOrigin,
 }
 
 impl Config {
@@ -68,6 +74,9 @@ impl Config {
         if let Some(path) = env_value("MANAGER_DB_PATH")? {
             config.db_path = PathBuf::from(path);
         }
+        if let Some(origin) = env_value("MANAGER_PUBLIC_ORIGIN")? {
+            config.public_origin = Some(origin);
+        }
         if config.port == 0 {
             return Err(ConfigError::Port);
         }
@@ -75,6 +84,23 @@ impl Config {
             return Err(ConfigError::DatabasePath);
         }
         Ok(config)
+    }
+
+    pub(crate) fn public_origin(&self) -> Result<Url, ConfigError> {
+        let direct = format!("http://{}", self.bind_address());
+        let origin = Url::parse(self.public_origin.as_deref().unwrap_or(&direct))
+            .map_err(|_| ConfigError::PublicOrigin)?;
+        if !matches!(origin.scheme(), "http" | "https")
+            || origin.host().is_none()
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+            || origin.path() != "/"
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+        {
+            return Err(ConfigError::PublicOrigin);
+        }
+        Ok(origin)
     }
 
     pub(crate) fn bind_address(&self) -> SocketAddr {

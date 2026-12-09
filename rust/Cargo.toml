@@ -26,14 +26,20 @@ publish = false
 workspace = true
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+argon2 = "0.5"
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "tokio"] }
+base64 = "0.22"
+getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
 sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "runtime-tokio", "sqlite-bundled"] }
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"

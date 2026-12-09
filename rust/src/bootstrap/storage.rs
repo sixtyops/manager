@@ -15,7 +15,7 @@ static MIGRATIONS: Migrator = sqlx::migrate!();
 pub(crate) struct Database(SqlitePool);
 
 impl Database {
-    pub(super) async fn open(path: &Path) -> Result<Self, StartupError> {
+    pub(crate) async fn open(path: &Path) -> Result<Self, StartupError> {
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -40,6 +40,10 @@ impl Database {
             .map_err(StartupError::Migrate)?;
         transaction.commit().await.map_err(StartupError::Connect)?;
         Ok(Self(database))
+    }
+
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.0
     }
 
     pub(crate) async fn is_available(&self) -> bool {

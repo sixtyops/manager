@@ -4,12 +4,17 @@ import pytest
 
 
 REQUIRED_TESTS = (
+    "acceptance/test_auth.py::test_first_run_setup",
+    "acceptance/test_auth.py::test_login_rejects_bad_password_and_authenticates_admin",
+    "acceptance/test_auth.py::test_logout_revokes_the_session",
+    "acceptance/test_auth.py::test_non_admin_can_sign_in_but_cannot_list_users[operator]",
+    "acceptance/test_auth.py::test_non_admin_can_sign_in_but_cannot_list_users[viewer]",
     "acceptance/test_health.py::test_healthy",
     "acceptance/test_health.py::test_health_turns_degraded_when_database_is_unavailable",
 )
 
 
-class HealthResults:
+class ContractResults:
     def __init__(self):
         self.reports = {nodeid: {} for nodeid in REQUIRED_TESTS}
 
@@ -27,13 +32,13 @@ class HealthResults:
 
 def main():
     if os.environ.get("ACCEPTANCE_TARGET") != "rust":
-        raise SystemExit("Set ACCEPTANCE_TARGET=rust for the Rust health gate.")
+        raise SystemExit("Set ACCEPTANCE_TARGET=rust for the Rust acceptance gate.")
 
-    results = HealthResults()
+    results = ContractResults()
     exit_code = pytest.main(["-v", *REQUIRED_TESTS], plugins=[results])
     missing = results.missing_passes()
     for nodeid in missing:
-        print(f"Required Rust health test did not pass: {nodeid}")
+        print(f"Required Rust acceptance test did not pass: {nodeid}")
     return exit_code or (pytest.ExitCode.TESTS_FAILED if missing else pytest.ExitCode.OK)
 
 
