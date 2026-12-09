@@ -46,6 +46,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt
+      - run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
       - run: python -m pytest -v -rx acceptance
 
   docker-build:

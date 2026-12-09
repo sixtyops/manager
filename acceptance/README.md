@@ -11,6 +11,23 @@ ACCEPTANCE_TARGET=python python -m pytest -v -rx acceptance
 The Python job in CI uses this command. Allow one minute for the tests after
 dependency installation. Plain `pytest` runs the repository tests in `tests/`.
 
+## Run the fake device tests
+
+The Tachyon fake uses HTTPS on port 443. Use a test host with
+`127.0.0.1:443` available. Linux CI permits the runner to bind port 443 and
+runs both the one-AP and two-AP tests. A bind failure fails the test.
+
+On macOS, use an administrator shell command to bind port 443. From the
+repository root, use the absolute path to your Python virtual environment.
+
+```sh
+sudo env ACCEPTANCE_TARGET=python PYTHONDONTWRITEBYTECODE=1 \
+  /absolute/path/to/venv/bin/python -m pytest -p no:cacheprovider -v -rx acceptance
+```
+
+The one-AP test uses `127.0.0.1:443`. The two-AP test skips on macOS because
+it needs a second loopback address.
+
 ## Start a target
 
 The harness defaults to Python. It runs the Uvicorn command from `dev.sh` on a
@@ -43,7 +60,9 @@ tries up to two more times with fresh ports.
 
 The process gets a private home directory. The harness passes a local proxy
 that refuses external HTTP requests for clients that honor proxy settings.
-Start fake devices on loopback. Register their addresses through the API.
+Start fake devices on loopback. Pass their addresses to
+`target.start(fake_device_ips=...)` for proxy bypass. Register the addresses
+through the API.
 Use local targets and test data.
 
 ## Add a test
