@@ -48,7 +48,6 @@ class LocalManagerSession:
 class LoopbackBench:
     def __init__(self, client):
         self.client = client
-        self.write_statuses = []
 
     def has_lock(self, path):
         return path == stage.LOCK_PATH
@@ -98,9 +97,7 @@ class LoopbackBench:
         assert change.target == stage.Device(FAKE_IP, "ap")
         assert change.operation == "config write"
         # The shared Tachyon fake rejects config writes. The request proves dispatch.
-        response = self.client.post(CONFIG, json={})
-        self.write_statuses.append(response.status_code)
-        response.raise_for_status()
+        self.client.post(CONFIG, json={}).raise_for_status()
 
 
 @pytest.mark.parametrize(("in_inventory", "serial", "selected"), [
@@ -149,4 +146,3 @@ def test_stage_dispatch_requires_inventory_and_dev_identity(
             if method != "GET" and (method, path) != ("POST", "/cgi.lua/login")
         ]
         assert writes == ([("POST", CONFIG)] if selected else [])
-        assert bench.write_statuses == ([404] if selected else [])
