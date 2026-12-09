@@ -148,6 +148,7 @@ pub async fn serve() -> Result<(), StartupError> {
             app,
             async {
                 shutdown.await;
+                backups.stop_admission();
                 stop_poll.send_replace(true);
             },
             async {
@@ -157,6 +158,7 @@ pub async fn serve() -> Result<(), StartupError> {
             HTTP_DRAIN_TIMEOUT,
         )
         .await;
+        backups.stop_admission();
         stop_poll.send_replace(true);
         result
     };

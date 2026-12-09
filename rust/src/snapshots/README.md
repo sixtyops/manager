@@ -17,7 +17,9 @@ An admin or operator can POST `/api/configs/{ip}/poll` with an
 letters, digits, hyphens, or underscores. Manager scopes it to the signed-in
 user and the device.
 
-Manager returns 202 with a `status_url` and `Location` header. GET that URL
+Manager returns 200 with the stored result when a POST repeats a completed
+operation. For new or pending work it returns 202 with a `status_url` and
+`Location` header. GET that URL
 with the same account. It returns 202 while the read runs and 200 with
 `success` when it finishes. A successful result includes `id`, `changed`,
 and `config_hash`. A failed read returns a safe `code` and keeps the previous

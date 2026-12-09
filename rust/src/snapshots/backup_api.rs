@@ -46,8 +46,10 @@ async fn start(
     }
     let ip = ip.to_canonical();
     let (id, key) = operation_key(&backups, &actor, ip, operation).await?;
-    backups.start(ip, id, actor, key, gate).await?;
-    Ok(accepted(ip, operation))
+    match backups.start(ip, id, actor, key, gate).await? {
+        Some(result) => finished(&result),
+        None => Ok(accepted(ip, operation)),
+    }
 }
 
 async fn status(
@@ -60,14 +62,22 @@ async fn status(
     Ok(match backups.status(&key).await? {
         BackupStatus::Pending => accepted(ip, &operation),
         BackupStatus::Missing => reply(StatusCode::NOT_FOUND, "Config backup operation not found."),
-        BackupStatus::Retryable => reply(StatusCode::CONFLICT, "Retry the backup with the same idempotency key."),
-        BackupStatus::Finished(result) => match serde_json::from_str(&result)? {
-            BackupOutcome::Saved(decision) => Json(json!({
-                "success": true, "changed": decision.changed, "config_hash": decision.config_hash, "id": decision.id,
-            })).into_response(),
-            BackupOutcome::Failed { code } => Json(json!({"success": false, "code": code})).into_response(),
-        },
+        BackupStatus::Retryable => reply(
+            StatusCode::CONFLICT,
+            "Retry the backup with the same idempotency key.",
+        ),
+        BackupStatus::Finished(result) => return finished(&result),
     })
+}
+
+fn finished(result: &str) -> Result<Response, Error> {
+    let body = match serde_json::from_str(result)? {
+        BackupOutcome::Saved(decision) => json!({
+            "success": true, "changed": decision.changed, "config_hash": decision.config_hash, "id": decision.id,
+        }),
+        BackupOutcome::Failed { code } => json!({"success": false, "code": code}),
+    };
+    Ok(Json(body).into_response())
 }
 
 async fn operation_key(

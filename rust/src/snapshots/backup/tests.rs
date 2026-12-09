@@ -2,8 +2,7 @@ use crate::{auth::Admin, bootstrap::storage::MIGRATIONS};
 
 use super::*;
 
-#[tokio::test]
-async fn backup_audit_failure_rolls_back_snapshot_result_and_site_release() {
+async fn fixture() -> (tempfile::TempDir, sqlx::SqlitePool, Backups) {
     let directory = tempfile::tempdir().unwrap();
     let pool = sqlx::SqlitePool::connect_with(
         sqlx::sqlite::SqliteConnectOptions::new()
@@ -35,11 +34,44 @@ async fn backup_audit_failure_rolls_back_snapshot_result_and_site_release() {
     .await
     .unwrap();
     let queue = Arc::new(Queue::new(pool.clone(), ClaimWriter, clock).await.unwrap());
-    let backups = Backups::new(store, queue.clone());
+    (directory, pool, Backups::new(store, queue))
+}
+
+#[tokio::test]
+async fn shutdown_refuses_a_backup_waiting_for_the_claim_transaction() {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+
+    let (_directory, pool, backups) = fixture().await;
+    let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let now = clock();
+    let request = LeaseRequest::new("backup-test", now, now.utc_ms + 10_000).unwrap();
+    let key = "backup:1:1:shutdown";
+    let mut claim = std::pin::pin!(backups.claim(1, "1", key, &request));
+    poll_fn(|cx| {
+        assert!(claim.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+
+    backups.stop_admission();
+    assert!(matches!(claim.await, Err(Error::Busy)));
+    writer.rollback().await.unwrap();
+
+    assert_eq!(backups.status(key).await.unwrap(), BackupStatus::Missing);
+    backups.drain().await;
+}
+
+#[tokio::test]
+async fn backup_audit_failure_rolls_back_snapshot_result_and_site_release() {
+    let (_directory, pool, backups) = fixture().await;
     let now = clock();
     let request = LeaseRequest::new("backup-test", now, now.utc_ms + 10_000).unwrap();
     let key = "backup:1:1:test";
-    let lease = queue
+    let lease = backups
+        .queue
         .claim_backup(1, "1", key, &request, clock)
         .await
         .unwrap()

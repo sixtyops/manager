@@ -12,7 +12,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, suppress
-from ipaddress import IPv4Address
+from ipaddress import ip_address
 from pathlib import Path
 
 PORT = 443
@@ -25,6 +25,10 @@ STOP_TIMEOUT = 3
 class _Listener(socketserver.TCPServer):
     allow_reuse_address = True
     request_queue_size = MAX_CONNECTIONS
+
+
+class _IPv6Listener(_Listener):
+    address_family = socket.AF_INET6
 
 
 def _tls_context() -> tuple[ssl.SSLContext, str]:
@@ -54,7 +58,7 @@ def _handle(server, connection, address):
         server.finish_request(connection, address)
 
 
-def _serve(selector, context, stopping, workers):
+def _serve(selector, context, stopping, workers, connection_timeout):
     active = {}
     try:
         while not stopping.is_set():
@@ -81,12 +85,12 @@ def _serve(selector, context, stopping, workers):
                         connection, server_side=True, do_handshake_on_connect=False,
                     )
                 try:
-                    client.settimeout(CONNECTION_TIMEOUT)
+                    client.settimeout(connection_timeout)
                     future = workers.submit(_handle, server, client, address)
                 except BaseException:
                     client.close()
                     raise
-                active[future] = client, time.monotonic() + CONNECTION_TIMEOUT
+                active[future] = client, time.monotonic() + connection_timeout
     finally:
         for client, _ in active.values():
             _disconnect(client)
@@ -98,7 +102,8 @@ def _serve(selector, context, stopping, workers):
 
 
 @contextmanager
-def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandler]]):
+def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandler]],
+                       *, connection_timeout=CONNECTION_TIMEOUT):
     context, fingerprint = _tls_context()
     stopping = threading.Event()
     errors = []
@@ -106,9 +111,11 @@ def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandl
     with ExitStack() as stack:
         selector = stack.enter_context(selectors.DefaultSelector())
         for ip, handler in handlers.items():
-            if not IPv4Address(ip).is_loopback:
-                raise ValueError(f"Fake devices require an IPv4 loopback address: {ip}")
-            server = stack.enter_context(_Listener((ip, PORT), handler))
+            address = ip_address(ip)
+            if not address.is_loopback:
+                raise ValueError(f"Fake devices require a loopback address: {ip}")
+            listener = _IPv6Listener if address.version == 6 else _Listener
+            server = stack.enter_context(listener((ip, PORT), handler))
             server.socket.setblocking(False)
             selector.register(server, selectors.EVENT_READ, server)
 
@@ -117,7 +124,7 @@ def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandl
 
         def run():
             try:
-                _serve(selector, context, stopping, workers)
+                _serve(selector, context, stopping, workers, connection_timeout)
             except Exception as error:
                 errors.append(error)
 

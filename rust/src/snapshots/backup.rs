@@ -7,7 +7,7 @@ use std::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::{
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, Semaphore, watch},
     task::JoinSet,
     time::timeout_at,
 };
@@ -77,6 +77,7 @@ pub(crate) struct Backups {
     queue: Arc<Queue<ClaimWriter>>,
     workers: Arc<Semaphore>,
     tasks: Arc<Mutex<JoinSet<()>>>,
+    stopping: watch::Sender<bool>,
 }
 
 fn clock() -> ClockReading {
@@ -93,11 +94,16 @@ impl Backups {
             queue,
             workers: Arc::new(Semaphore::new(4)),
             tasks: Arc::new(Mutex::new(JoinSet::new())),
+            stopping: watch::channel(false).0,
         }
     }
 
-    pub(crate) async fn drain(&self) {
+    pub(crate) fn stop_admission(&self) {
+        self.stopping.send_replace(true);
         self.workers.close();
+    }
+
+    pub(crate) async fn drain(&self) {
         let mut tasks = self.tasks.lock().await;
         while let Some(result) = tasks.join_next().await {
             report_task(&result);
@@ -116,6 +122,21 @@ impl Backups {
         Ok(self.queue.backup_status(key, clock).await?)
     }
 
+    async fn claim(
+        &self,
+        id: i64,
+        site: &str,
+        key: &str,
+        request: &LeaseRequest<'_>,
+    ) -> Result<Option<Lease>, Error> {
+        let mut stopping = self.stopping.subscribe();
+        tokio::select! {
+            biased;
+            _ = stopping.wait_for(|stopping| *stopping) => Err(Error::Busy),
+            claim = self.queue.claim_backup(id, site, key, request, clock) => Ok(claim?),
+        }
+    }
+
     pub(super) async fn start(
         self,
         ip: IpAddr,
@@ -123,9 +144,11 @@ impl Backups {
         actor: InventoryActor,
         key: String,
         gate: SharedWritePermit,
-    ) -> Result<(), Error> {
-        if admitted(&self.status(&key).await?) {
-            return Ok(());
+    ) -> Result<Option<String>, Error> {
+        match self.status(&key).await? {
+            BackupStatus::Finished(result) => return Ok(Some(result)),
+            BackupStatus::Pending => return Ok(None),
+            BackupStatus::Missing | BackupStatus::Retryable => {}
         }
         let device = target(&mut *self.store.database.acquire().await?, ip)
             .await?
@@ -138,19 +161,18 @@ impl Backups {
         let now = clock();
         let request = LeaseRequest::new(&owner, now, now.utc_ms + LEASE_MS)?;
         let lease = match self
-            .queue
-            .claim_backup(id, &device.site_id.to_string(), &key, &request, clock)
+            .claim(id, &device.site_id.to_string(), &key, &request)
             .await
         {
             Ok(Some(lease)) => lease,
-            Ok(None) | Err(QueueError::Commit(_)) => {
-                return if admitted(&self.status(&key).await?) {
-                    Ok(())
-                } else {
-                    Err(Error::Busy)
+            Ok(None) | Err(Error::Queue(QueueError::Commit(_))) => {
+                return match self.status(&key).await? {
+                    BackupStatus::Finished(result) => Ok(Some(result)),
+                    BackupStatus::Pending => Ok(None),
+                    BackupStatus::Missing | BackupStatus::Retryable => Err(Error::Busy),
                 };
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         };
 
         let now = Instant::now();
@@ -188,7 +210,7 @@ impl Backups {
                 );
             }
         });
-        Ok(())
+        Ok(None)
     }
 
     async fn read(
@@ -331,10 +353,6 @@ fn report_task(result: &Result<(), tokio::task::JoinError>) {
     if result.is_err() {
         tracing::error!("backup.worker_failed");
     }
-}
-
-fn admitted(status: &BackupStatus) -> bool {
-    matches!(status, BackupStatus::Finished(_) | BackupStatus::Pending)
 }
 
 async fn target(conn: &mut sqlx::SqliteConnection, ip: IpAddr) -> sqlx::Result<Option<Device>> {
