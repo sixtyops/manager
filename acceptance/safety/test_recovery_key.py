@@ -454,14 +454,7 @@ def test_backup_alone_cannot_recover_secrets(target, request):
             assert_live_state(client, manager)
         check_validation(client, backup_id, key, 1, markers)
 
-        older = alter_backup(restore_workspace, first_backup, (
-            "DROP VIEW inventory_device_state",
-            "DROP TABLE standard_assignments",
-            "DROP TABLE devices",
-            "DROP TABLE sites",
-            "DROP TABLE recovery_rotations",
-            "DELETE FROM _sqlx_migrations WHERE version > 4",
-        ))
+        older = version_four_backup(restore_workspace, first_backup)
         check_validation(client, upload_backup(client, older), key, 1, markers)
 
         for statement in (
@@ -523,6 +516,31 @@ def upload_backup(client, backup):
     )
     assert response.status_code == 201
     return response.json()["backup_id"]
+
+
+def version_four_backup(workspace, backup):
+    tables = (
+        "_sqlx_migrations", "settings", "users", "sessions", "audit_events",
+        "queue_jobs", "queue_site_leases", "recovery_keyring", "secret_versions",
+        "backup_exports",
+    )
+    placeholders = ", ".join("?" for _ in tables)
+    with backup_database(backup) as db:
+        drops = db.execute(
+            f"""
+            SELECT printf('DROP %s "%w"', type, name)
+            FROM sqlite_schema
+            WHERE type IN ('view', 'table')
+              AND name NOT GLOB 'sqlite_*'
+              AND name NOT IN ({placeholders})
+            ORDER BY type DESC
+            """,
+            tables,
+        ).fetchall()
+    return alter_backup(workspace, backup, (
+        *(statement for (statement,) in drops),
+        "DELETE FROM _sqlx_migrations WHERE version > 4",
+    ))
 
 
 def alter_backup(workspace, backup, statements):
