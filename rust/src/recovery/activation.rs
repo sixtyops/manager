@@ -112,6 +112,9 @@ impl SecretStore {
         now: i64,
     ) -> Result<(), RestoreError> {
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        if !crate::executor::prepare_restore(&mut tx).await? {
+            return Err(RestoreError::ActiveAttempt);
+        }
         replace_rows(&mut tx, now).await?;
         sqlx::query(
             "INSERT INTO recovery_restores (operation_id, backup_id, generation) VALUES (?, ?, ?)",

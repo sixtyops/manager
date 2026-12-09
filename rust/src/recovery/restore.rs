@@ -30,6 +30,8 @@ pub(super) enum RestoreError {
     InvalidBackup,
     #[error("Use a new operation ID for a different backup.")]
     OperationConflict,
+    #[error("Resolve the active configuration attempt before restoring Manager.")]
+    ActiveAttempt,
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -108,6 +110,9 @@ async fn validate_file(path: &Path, key: &str, now: i64) -> Result<RecoveryRow, 
     let mut conn = SqliteConnection::connect_with(&options).await?;
     attach(&mut conn, path).await?;
     validate_schema(&mut conn).await?;
+    if crate::executor::backup_has_active(&mut conn).await? {
+        return Err(RestoreError::InvalidBackup);
+    }
     let integrity: String = sqlx::query_scalar("PRAGMA backup.integrity_check(1)")
         .fetch_one(&mut conn)
         .await?;
@@ -338,7 +343,14 @@ mod tests {
             Migrator::with_migrations(
                 MIGRATIONS
                     .iter()
-                    .filter(|migration| migration.version != 12)
+                    .filter(|migration| !matches!(migration.version, 12 | 20))
+                    .cloned()
+                    .collect(),
+            ),
+            Migrator::with_migrations(
+                MIGRATIONS
+                    .iter()
+                    .take_while(|migration| migration.version < 20)
                     .cloned()
                     .collect(),
             ),

@@ -21,10 +21,10 @@ use self::windows::{Admission, Decision, WindowError, WindowSettings};
 #[path = "../windows/mod.rs"]
 pub mod windows;
 
-#[path = "../admission/permit.rs"]
+#[path = "../executor/permit.rs"]
 mod permit;
 pub use crate::admission::ClaimWriter;
-pub use permit::{AttemptOutcome, DispatchPermit};
+pub use permit::{AttemptOutcome, DispatchFence, DispatchPermit};
 
 const MAX_QUEUED_JOBS: i64 = 10_000;
 

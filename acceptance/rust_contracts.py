@@ -57,6 +57,8 @@ REQUIRED_TESTS = (
     "acceptance/safety/test_executor_stop.py::test_failure_hold_requires_admin_and_rejects_missing_id",
     "acceptance/safety/test_recovery_key.py::test_queue_lease_restart",
     "acceptance/safety/test_queue_windows.py::test_site_lease_honors_dst_and_cutoff",
+    "acceptance/safety/test_executor_stop.py::test_executor_cancel_roles_and_restart",
+    "acceptance/safety/test_executor_stop.py::test_executor_restore_discards_cancelled_and_queued_jobs",
 )
 
 

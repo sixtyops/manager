@@ -85,7 +85,7 @@ pub(super) async fn activate(
             return Err(message(StatusCode::BAD_REQUEST, &error.to_string()));
         }
         Err(RestoreError::Store(error)) => return Err(store_response(error)),
-        Err(error @ RestoreError::OperationConflict) => {
+        Err(error @ (RestoreError::OperationConflict | RestoreError::ActiveAttempt)) => {
             return Err(message(StatusCode::CONFLICT, &error.to_string()));
         }
     };

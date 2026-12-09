@@ -214,3 +214,78 @@ def test_failure_hold_requires_admin_and_rejects_missing_id(manager, admin_passw
         assert operator.get(hold_path).status_code == 403
         assert operator.post(resolve).status_code == 403
         assert admin.post(resolve).status_code == 404
+
+
+@pytest.mark.known_bug(
+    reason="Python has no durable configuration job cancellation API.",
+    issue=ISSUE_EXECUTOR,
+)
+def test_executor_cancel_roles_and_restart(target, admin_password):
+    with target.start() as manager, manager.client() as admin, manager.client() as submitter:
+        complete_setup(admin, admin_password)
+        login(admin, "admin", admin_password)
+        for username in ("submitter", "other"):
+            created = admin.post("/api/users", json={
+                "username": username, "password": admin_password, "role": "operator",
+            })
+            assert created.status_code == 200
+        login(submitter, "submitter", admin_password)
+        payload = {"device_id": "acceptance-device", "changes": {"ntp": "192.0.2.13"}}
+        key = {"Idempotency-Key": "cancelled-intent"}
+        first = submitter.post("/api/config-jobs", json=payload, headers=key)
+        assert first.status_code == 202
+        job_id = first.json()["job_id"]
+        job = f"/api/config-jobs/{job_id}"
+        assert submitter.get(job).json() == {"job_id": job_id, "state": "queued"}
+        with manager.client() as other:
+            login(other, "other", admin_password)
+            assert other.post(f"{job}/cancel").status_code == 403
+
+        for _ in range(2):
+            assert submitter.post(f"{job}/cancel").status_code == 204
+        second = submitter.post("/api/config-jobs", json=payload)
+        assert second.status_code == 202
+        assert admin.post(f"/api/config-jobs/{second.json()['job_id']}/cancel").status_code == 204
+
+    with target.start() as manager, manager.client() as client:
+        login(client, "submitter", admin_password)
+        cancelled = {"job_id": job_id, "state": "cancelled"}
+        assert client.get(job).json() == cancelled
+        assert client.get("/api/config-jobs", headers=key).json() == cancelled
+        replay = client.post("/api/config-jobs", json=payload, headers=key)
+        assert replay.status_code == 202
+        assert replay.json()["job_id"] == job_id
+        assert client.get(job).json() == cancelled
+
+
+@pytest.mark.known_bug(
+    reason="Python has no configuration job cancellation or backup activation API.",
+    issue=ISSUE_EXECUTOR,
+)
+def test_executor_restore_discards_cancelled_and_queued_jobs(manager, admin_password):
+    with manager.client() as client:
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
+        setup = client.post("/api/recovery/setup", json={})
+        assert setup.status_code == 201
+        key = {"recovery_key": setup.json()["recovery_key"]}
+        assert client.post("/api/recovery/verify", json=key).status_code == 200
+
+        jobs = []
+        for _ in range(2):
+            response = client.post("/api/config-jobs", json={
+                "device_id": "acceptance-device", "changes": {"ntp": "192.0.2.13"},
+            })
+            assert response.status_code == 202
+            jobs.append(f"/api/config-jobs/{response.json()['job_id']}")
+        assert client.post(f"{jobs[0]}/cancel").status_code == 204
+        backup = client.post("/api/backups", json={})
+        assert backup.status_code == 201
+        restore = client.post("/api/recovery/restore", json={
+            "backup_id": backup.json()["backup_id"], **key,
+        })
+        assert restore.status_code == 200
+
+        login(client, "admin", admin_password)
+        for job in jobs:
+            assert client.get(job).status_code == 404
