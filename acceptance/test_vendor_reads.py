@@ -76,7 +76,7 @@ def _device_tls(directory, *, ca):
     return context, list(hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).digest())
 
 
-def _fault_handler(fault, traffic, credentials, firmware, read_delay):
+def _fault_handler(fault, traffic, credentials, firmware, read_delay, disconnect_on):
     class Handler(FakeTachyon(IP, firmware=firmware).handler()):
         def do_POST(self):
             payload = self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -101,7 +101,9 @@ def _fault_handler(fault, traffic, credentials, firmware, read_delay):
                 self.send_error(401)
             elif fault == "json_expiry" and len(traffic.reads) == 1:
                 self.reply(b'{"statusCode":401}')
-            elif fault == "retry" and len(traffic.reads) == 1:
+            elif self.path == disconnect_on or (fault == "retry" and len(traffic.reads) == 1):
+                self.close_connection = True
+            elif fault == "unavailable":
                 self.send_error(503)
             elif fault == "timeout":
                 time.sleep(0.6)
@@ -187,10 +189,10 @@ def test_tachyon_poll_faults(read_tachyon, device_tls):
 
     def poll(
         fault=None, *, approved_pin=pin, tls=context, expected=verified,
-        firmware=OBSERVED["firmware"], read_delay=0, budget=1500,
+        firmware=OBSERVED["firmware"], read_delay=0, budget=1500, disconnect_on=None,
     ):
         traffic = Traffic()
-        handler = _fault_handler(fault, traffic, credentials, firmware, read_delay)
+        handler = _fault_handler(fault, traffic, credentials, firmware, read_delay, disconnect_on)
         with _device(tls, handler) as address:
             result = read_tachyon({
                 "address": address, "approved_pin": approved_pin, "expected": expected,
@@ -216,6 +218,16 @@ def test_tachyon_poll_faults(read_tachyon, device_tls):
         assert result["observed_at"].endswith("Z")
         assert traffic.logins == logins and traffic.reads == reads, fault
 
+    for failed_read, preceding_reads in ((SYSTEM, []), (WIRELESS, [SYSTEM])):
+        result, traffic = poll(disconnect_on=failed_read, budget=3000)
+        assert result == {"error": "transport"}, failed_read
+        assert traffic.logins == 1 and traffic.reads == preceding_reads + [failed_read] * 3
+
+    for fault in ("html", "invalid_json", "unavailable"):
+        result, traffic = poll(fault)
+        assert result == {"error": "invalid_response"}, fault
+        assert traffic.logins == 1 and traffic.reads == [SYSTEM], fault
+
     result, traffic = poll(approved_pin=None)
     assert result == {"pending_pin": pin}
     assert traffic.logins == 0 and not traffic.reads
@@ -235,8 +247,6 @@ def test_tachyon_poll_faults(read_tachyon, device_tls):
         ("repeated_expiry", "session_expired", 2),
         ("timeout", "deadline", 1),
         ("redirect", "redirect", 1),
-        ("html", "invalid_response", 1),
-        ("invalid_json", "invalid_response", 1),
         ("oversized", "response_too_large", 1),
         ("role_mismatch", "identity_mismatch", 1),
     ):

@@ -11,7 +11,7 @@ use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, SET_COOKIE};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use tokio::time::{sleep, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::read_contract::{Credential, Identity, ReadError, ReadOutcome, Role, Target};
 use tls::{PinVerifier, Refusal};
@@ -61,7 +61,8 @@ pub async fn poll(
     target: Target<'_>,
     credential: &Credential<'_>,
 ) -> Result<ReadOutcome, ReadError> {
-    timeout_at(target.deadline, async {
+    let deadline = target.deadline;
+    timeout_at(deadline, async {
         let (client, verifier) = tls::client(target.approved_pin)?;
         let base = format!("https://{}", target.address);
         if target.approved_pin.is_none() {
@@ -75,10 +76,10 @@ pub async fn poll(
         }
 
         let mut cookie = login(&client, &base, credential, &verifier).await?;
-        let identity = match read_identity(&client, &base, &cookie, &verifier).await {
+        let identity = match read_identity(&client, &base, &cookie, &verifier, deadline).await {
             Err(ReadError::SessionExpired) => {
                 cookie = login(&client, &base, credential, &verifier).await?;
-                read_identity(&client, &base, &cookie, &verifier).await?
+                read_identity(&client, &base, &cookie, &verifier, deadline).await?
             }
             result => result?,
         };
@@ -127,9 +128,11 @@ async fn read_identity(
     base: &str,
     cookie: &HeaderValue,
     verifier: &PinVerifier,
+    deadline: Instant,
 ) -> Result<Identity, ReadError> {
-    let system: SystemStatus = status(client, base, "system", cookie, verifier).await?;
-    let wireless: WirelessStatus = status(client, base, "wireless,zones", cookie, verifier).await?;
+    let system: SystemStatus = status(client, base, "system", cookie, verifier, deadline).await?;
+    let wireless: WirelessStatus =
+        status(client, base, "wireless,zones", cookie, verifier, deadline).await?;
     let role = match wireless.wireless.vaps.as_slice() {
         [vap, ..]
             if wireless
@@ -164,12 +167,22 @@ async fn status<T: serde::de::DeserializeOwned>(
     kind: &str,
     cookie: &HeaderValue,
     verifier: &PinVerifier,
+    deadline: Instant,
 ) -> Result<T, ReadError> {
     let url = format!("{base}/cgi.lua/status?type={kind}");
+    let mut backoff = [Duration::from_millis(200), Duration::from_millis(400)].into_iter();
     loop {
+        if Instant::now() >= deadline {
+            return Err(ReadError::Deadline);
+        }
         let request = client.get(&url).header(COOKIE, cookie.clone());
         match reply(request, verifier, true).await {
-            Err(ReadError::Transport) => sleep(Duration::from_millis(50)).await,
+            Err(ReadError::Transport) => {
+                let Some(delay) = backoff.next() else {
+                    return Err(ReadError::Transport);
+                };
+                sleep_until((Instant::now() + delay).min(deadline)).await;
+            }
             Err(error) => return Err(error),
             Ok((body, _)) => {
                 return serde_json::from_value(Value::Object(body))
@@ -194,9 +207,6 @@ async fn reply(
     }
     if status == StatusCode::UNAUTHORIZED {
         return Err(auth_error(authenticated));
-    }
-    if matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
-        return Err(ReadError::Transport);
     }
     if status != StatusCode::OK {
         return Err(ReadError::InvalidResponse);
