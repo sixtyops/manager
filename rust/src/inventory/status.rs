@@ -1,4 +1,5 @@
 use serde::Serialize;
+use sqlx::SqliteConnection;
 
 use super::{Inventory, InventoryError};
 
@@ -26,10 +27,7 @@ impl Inventory {
     ///
     /// A missing device or a future observation returns an error. Older and
     /// duplicate observations succeed without replacing the current result.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "B4 calls this service to save poll results")
-    )]
+    #[cfg(test)]
     pub(crate) async fn record_status(
         &self,
         id: i64,
@@ -43,12 +41,28 @@ impl Inventory {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or(InventoryError::Missing)?;
-        if !(0..=now).contains(&observed_at) {
+        Self::validate_observed_at(observed_at, now)?;
+        if previous.is_none_or(|previous| previous < observed_at) {
+            Self::write_status(&mut tx, id, online, observed_at).await?;
+            tx.commit().await?;
+            self.revision.send_replace(());
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_observed_at(at: i64, now: i64) -> Result<(), InventoryError> {
+        if !(0..=now).contains(&at) {
             return Err(InventoryError::Input);
         }
-        if previous.is_some_and(|previous| previous >= observed_at) {
-            return Ok(());
-        }
+        Ok(())
+    }
+
+    pub(super) async fn write_status(
+        conn: &mut SqliteConnection,
+        id: i64,
+        online: bool,
+        observed_at: i64,
+    ) -> sqlx::Result<()> {
         let status = if online {
             Status::Online
         } else {
@@ -63,10 +77,8 @@ impl Inventory {
         .bind(online)
         .bind(observed_at)
         .bind(id)
-        .execute(&mut *tx)
+        .execute(conn)
         .await?;
-        tx.commit().await?;
-        self.revision.send_replace(());
         Ok(())
     }
 }

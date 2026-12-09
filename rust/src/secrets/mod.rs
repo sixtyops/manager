@@ -52,13 +52,24 @@ impl SecretStore {
     pub async fn verify_secret(&self, id: &str, version: i64) -> Result<(), StoreError> {
         let _write = self.writes.lock().await;
         let mut tx = self.database.begin_with("BEGIN IMMEDIATE").await?;
-        self.verified_keyring(&mut tx).await?;
+        self.verify_secret_in(&mut tx, id, version).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn verify_secret_in(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &str,
+        version: i64,
+    ) -> Result<(), StoreError> {
+        self.verified_keyring(tx).await?;
         let latest: Option<(i64, String)> = sqlx::query_as(
             "SELECT version, state FROM secret_versions WHERE secret_id = ?
              ORDER BY version DESC LIMIT 1",
         )
         .bind(id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         match latest {
             Some((current, state)) if current == version && state == "verified" => return Ok(()),
@@ -71,7 +82,7 @@ impl SecretStore {
         )
         .bind(id)
         .bind(version)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(
             "UPDATE secret_versions SET state = 'verified'
@@ -79,9 +90,8 @@ impl SecretStore {
         )
         .bind(id)
         .bind(version)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        tx.commit().await?;
         Ok(())
     }
 

@@ -1,6 +1,8 @@
 //! Storage for scrubbed device configuration versions.
 
+mod history;
 mod scrub;
+pub(crate) mod web;
 
 use std::future::poll_fn;
 

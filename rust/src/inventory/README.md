@@ -41,6 +41,29 @@ Inventory and topology report `online`, `offline`, or `unknown`.
 It is null until Manager reaches the device. Status becomes `unknown` 180
 seconds after the last observation. Manager retains the last successful time.
 
+Changing the registered IP address, vendor, model, or role clears the device's
+saved status, verified identity, and certificate pin. Vendor and model
+comparisons ignore ASCII case. Site, parent, and credential changes keep the
+verified identity and pin. Each edit invalidates an in-flight observation.
+
+### Tachyon observation and trust contract
+
+An administrator approves the leaf certificate SHA-256 pin in
+`devices.pinned_fingerprint`. Manager saves the approval and its audit row
+in the same transaction. A fingerprint in `devices.pending_fingerprint`
+still needs approval. Manager clears the approved pin when the device
+presents a different certificate. Restore keeps the observed fingerprint as
+pending. An administrator must approve the pin again.
+
+`devices.verified_serial` stores the serial from an authenticated read.
+Manager saves the serial only while the poll claim and device snapshot
+are current. A failed read retains the last verified serial. A config
+backup claim requires both the approved pin and the verified serial.
+
+Use the Queue instance created at bootstrap for the poll worker. The
+worker shares this instance with the other queue users so they enforce
+the same site leases.
+
 ### Topology WebSocket
 
 Connect to `GET /ws` with an active session cookie. A browser must send

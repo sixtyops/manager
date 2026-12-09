@@ -6,6 +6,7 @@ use std::{
     future::Future,
     io,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -119,7 +120,10 @@ impl<'a> LeaseRequest<'a> {
             owner: self.owner.into(),
             expires_at: self.expires_at,
             generation,
-            deadline: self.deadline,
+            deadline: LeaseDeadline {
+                instant: self.deadline,
+                poll_key: None,
+            },
         }
     }
 }
@@ -131,7 +135,13 @@ pub struct Lease {
     owner: String,
     expires_at: i64,
     generation: i64,
-    deadline: Instant,
+    deadline: LeaseDeadline,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LeaseDeadline {
+    instant: Instant,
+    poll_key: Option<Arc<str>>,
 }
 
 impl Lease {
@@ -150,7 +160,7 @@ impl Lease {
     /// Return the time left on the original monotonic deadline, or zero at expiry.
     #[must_use]
     pub fn remaining_budget(&self, now: Instant) -> Duration {
-        self.deadline.saturating_duration_since(now)
+        self.deadline.instant.saturating_duration_since(now)
     }
 
     /// Return the site lease generation.
@@ -227,7 +237,7 @@ pub enum QueueError {
 pub struct Queue<A> {
     pool: SqlitePool,
     audit: A,
-    deadlines: Mutex<HashMap<String, HashMap<i64, Instant>>>,
+    deadlines: Mutex<HashMap<String, HashMap<i64, LeaseDeadline>>>,
     _directory_lock: File,
 }
 
@@ -248,18 +258,27 @@ impl<A: ClaimAudit> Queue<A> {
         let directory_lock = lock_data_directory(pool.connect_options().get_filename()).await?;
         // Wait for any pending SQLite commit from the previous adapter.
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let leases = sqlx::query_as::<_, (String, i64, i64)>(
-            "SELECT site_id, generation, expires_at FROM queue_site_leases WHERE job_id IS NOT NULL",
+        let leases = sqlx::query_as::<_, (String, i64, i64, Option<String>)>(
+            "SELECT lease.site_id, lease.generation, lease.expires_at,
+                 CASE WHEN poll.job_id IS NOT NULL THEN job.operation_key END
+             FROM queue_site_leases AS lease JOIN queue_jobs AS job ON job.id = lease.job_id
+             LEFT JOIN queue_poll_jobs AS poll ON poll.job_id = job.id",
         )
         .fetch_all(&mut *tx)
         .await?;
         tx.rollback().await?;
         let now = read_clock();
         let mut deadlines = HashMap::with_capacity(leases.len());
-        for (site_id, generation, expires_at) in leases {
+        for (site_id, generation, expires_at, poll_key) in leases {
             deadlines.insert(
                 site_id,
-                HashMap::from([(generation, restore_deadline(expires_at, now)?)]),
+                HashMap::from([(
+                    generation,
+                    LeaseDeadline {
+                        instant: restore_deadline(expires_at, now)?,
+                        poll_key: poll_key.map(Arc::from),
+                    },
+                )]),
             );
         }
         Ok(Self {
@@ -276,7 +295,7 @@ impl<A: ClaimAudit> Queue<A> {
             .await
             .get(site_id)
             .and_then(|site| site.get(&generation))
-            .copied()
+            .map(|deadline| deadline.instant)
             .ok_or(QueueError::MissingDeadline)
     }
 
@@ -550,7 +569,7 @@ impl<A: ClaimAudit> Queue<A> {
         let mut deadlines = self.deadlines.lock().await;
         let site = deadlines.entry(lease.site_id.clone()).or_default();
         site.retain(|prior, _| Some(*prior) == current);
-        site.insert(lease.generation, lease.deadline);
+        site.insert(lease.generation, lease.deadline.clone());
     }
 
     /// Read a current claim with the original request and the queue's deadline.
@@ -591,10 +610,8 @@ impl<A: ClaimAudit> Queue<A> {
         if !live {
             return Ok(None);
         }
-        let lease = Lease {
-            deadline,
-            ..request.lease(site_id, job_id, generation)
-        };
+        let mut lease = request.lease(site_id, job_id, generation);
+        lease.deadline.instant = deadline;
         Ok(Some(match state.as_str() {
             "claimed" => Claim::Ready(lease),
             "dispatching" => Claim::DispatchRecorded(lease),
@@ -705,7 +722,7 @@ impl<A: ClaimAudit> Queue<A> {
         let mut deadlines = self.deadlines.lock().await;
         if deadlines
             .get(&lease.site_id)
-            .is_some_and(|site| site.contains_key(&lease.generation))
+            .is_some_and(|site| site.get(&lease.generation) == Some(&lease.deadline))
         {
             deadlines.remove(&lease.site_id);
         }
