@@ -121,7 +121,7 @@ impl<A: ClaimAudit> Queue<A> {
     /// # Errors
     ///
     /// Returns `Full` if pending jobs occupy all slots, or a database error.
-    /// After `Commit`, use [Self::job_id] to check if the enqueue took effect.
+    /// After `Commit`, use [`Self::job_id`] to check if the enqueue took effect.
     pub async fn enqueue(
         &self,
         operation_key: &str,
@@ -175,7 +175,7 @@ impl<A: ClaimAudit> Queue<A> {
     /// Claim work for one site. Recovery takes priority over queued jobs.
     ///
     /// Use a fresh owner token for each claim request. After `Commit`, check
-    /// [Self::current_claim] with that token before acting. Returns `None` if
+    /// [`Self::current_claim`] with that token before acting. Returns `None` if
     /// the site has a current lease or has no work.
     ///
     /// # Errors
