@@ -7445,6 +7445,15 @@ async def run_update_job(job: UpdateJob, concurrency: int):
     _release_firmware_job_owner(job.job_id)
 
 
+@app.get("/api/active-jobs", tags=["jobs"])
+async def get_active_jobs_api(session: dict = Depends(require_auth)):
+    """List active firmware jobs for clients that must serialize updates."""
+    return {"jobs": [
+        {"job_id": row["job_id"], "status": row["status"]}
+        for row in db.get_active_jobs()
+    ]}
+
+
 @app.get("/api/job/{job_id}", tags=["jobs"])
 async def get_job_status(job_id: str, session: dict = Depends(require_auth)):
     """Get status of an update job."""

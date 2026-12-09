@@ -66,6 +66,16 @@ ssh <dev host alias> 'setsid nohup flock -w 300 /var/lock/sixtyops-dev-hardware.
 
 Confirm that the lock is held with `flock -n /var/lock/sixtyops-dev-hardware.lock -c true`; it must fail while the holder runs. Release the lock by stopping the printed PID and its child on the dev host. Then confirm that `flock -n /var/lock/sixtyops-dev-hardware.lock -c true` succeeds. A local background holder does not stay alive across agent tool calls.
 
+The lab-update wrapper does not use that helper. It holds the lock in its SSH
+session. It keeps the session input open until the lane ends. The lock ends
+when the wrapper closes that input or the SSH session ends. Do not assume that
+an SSH loss releases the lock at once. The lane requires a fresh reply from
+the remote lock holder before each device step and again before submission.
+Before each write, the lane checks
+`GET /api/active-jobs` and stops if Manager reports an active job or the
+request fails. This check requires Manager dev build 1.5.0-dev1 or later, which
+provides `GET /api/active-jobs`; the lane fails closed on older builds.
+
 After each write, read back firmware, active bank, both bank versions,
 connected CPE count, and config section names twice. Judge the write from
 these read-backs. On 2026-11-01, two lab bank writes returned success and the
@@ -283,12 +293,11 @@ read-only customer-router signals and their current limits.
 
 **Key points:** The `devtest` local admin on SixtyOps Manager dev belongs to the bench.
 
-## Read-only bench wrapper
+## Bench wrapper
 
 **Key points:** The owner runs `scripts/bench/run-readonly-bench.sh` to get
-read-only bench evidence on an exact commit. The wrapper reads private access
-files and never prints their values. The wrapper does not change device
-firmware or configuration.
+bench evidence on an exact commit. The wrapper reads private access files and
+never prints their values.
 
 **Detail:**
 
@@ -300,9 +309,24 @@ cd <checkout-under-test>
 SIXTYOPS_BENCH_MANAGER_ACCESS_FILE=<manager-file> \
 SIXTYOPS_BENCH_AP_ACCESS_FILE=<ap-file> \
   <main-checkout>/scripts/bench/run-readonly-bench.sh <full-commit-sha> \
-  [--mode integration|local-poll|session-proof|local-switch|firmware-stop] \
-  [--duration-min 35] [--stop-id N]
+  [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] \
+  [--duration-min 35] [--stop-id N] [--firmware-file NAME] [--bank-mode one] \
+  [--target ap|cpe|both]
 ```
+
+The `lab-update` mode writes firmware to the configured lab AP and, when
+selected, only the CPEs reported by that AP. It needs operator approval. Use
+`--target ap` by default, `--target cpe` for its connected CPEs, or
+`--target both` to update the AP first. The AP must report one or two connected
+CPEs. Approve their addresses with the existing `303L SM IP` and `303X SM IP`
+fields in the private AP access file. Set at least one field. The set values
+must match the AP peer list. Set `SIXTYOPS_BENCH_DEV_HOST_ALIAS` to the
+recorded SSH alias. The test plan updates the lab AP first, then its approved
+client CPEs.
+After each write, take two live read-backs before the next write. The lane
+holds the shared dev hardware lock through job completion, read-backs, and
+local poll. It uses one bank only. The lane runs `local-poll` to record AP
+versions and fingerprints.
 
 Guards, in this order:
 
@@ -316,7 +340,8 @@ Guards, in this order:
    lines in a subshell. It does not `source` the files. It refuses duplicate
    keys, keys in the wrong file, and values shorter than 3 characters because
    the filter does not replace such short values.
-4. The integration and AP modes send output through `scripts/bench/redact.py`.
+4. The integration, AP, and `lab-update` modes send output through
+   `scripts/bench/redact.py`.
    The filter replaces every access-file value and IPv4 address. The switch
    mode emits fixed result fields only. The log and summary go to
    `SIXTYOPS_BENCH_SUMMARY_DIR`. The default is
@@ -324,11 +349,12 @@ Guards, in this order:
 
 The Manager file accepts `Manager URL`, `Manager CA file`, `Manager username`,
 and `Manager password`. The AP file accepts `TNS-100 IP`, `AP IP`, `303L SM IP`,
-`303X SM IP`, `Shared device username`, and `Shared device password`.
-`integration` and `firmware-stop` require both files. AP modes require only the
-AP file. Existing one-file setups can keep using `SIXTYOPS_BENCH_ACCESS_FILE`;
-that file may contain keys from both groups. Do not set the legacy variable
-with either separate-file variable.
+`303X SM IP`, `Shared device username`, and `Shared device password`. The
+`lab-update` mode uses `303L SM IP` and `303X SM IP` as its approved CPE list.
+`integration`, `firmware-stop`, and `lab-update` require both files. Other
+AP-only modes need only the AP file. Existing one-file setups can keep using
+`SIXTYOPS_BENCH_ACCESS_FILE`; that file may contain keys from both groups. Do
+not set the legacy variable with either separate-file variable.
 
 Modes:
 

@@ -13,7 +13,7 @@ from readonly_stop import _manager_ssl_context
 
 
 def main(mode="integration"):
-    if mode not in ("integration", "firmware-stop"):
+    if mode not in ("integration", "firmware-stop", "lab-update"):
         return 1
     base = os.environ.get("SIXTYOPS_TEST_URL", "")
     ca = os.environ.get("SIXTYOPS_TEST_CA_FILE", "")
