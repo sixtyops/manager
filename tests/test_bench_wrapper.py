@@ -591,13 +591,13 @@ def test_lab_update_validates_host_holds_and_releases_lock(
     state = tmp_path / "lock-held"
     python_stub = tmp_path / "python"
     calls = tmp_path / "python-calls"
-    python_stub.write_text("#!/bin/sh\ncase \"$1\" in *lab_update.py|*readonly_poll.py) echo \"$1\" >> \"$PYTHON_CALLS\" ;; esac\ncase \"$1\" in *lab_update.py) [ -e \"$LOCK_STATE\" ] || exit 90; printf '%s\\n%s\\n' \"$SIXTYOPS_BENCH_SM_303L_IP\" \"$SIXTYOPS_BENCH_SM_303X_IP\" > \"$APPROVAL_OUT\"; if [ \"$JOB_RUNNING\" = 1 ]; then echo 'lab-update: FAIL: job still running; closing the SSH lock session'; exit 75; fi; [ \"$HELPER_FAIL\" = 1 ] && exit 1 ;; esac\nexit 0\n")
+    python_stub.write_text("#!/bin/sh\ncase \"$1\" in *lab_update.py|*readonly_poll.py) echo \"$1\" >> \"$PYTHON_CALLS\" ;; esac\ncase \"$1\" in *lab_update.py) [ -e \"$LOCK_STATE\" ] || exit 90; echo lock-probe || exit 91; read -r reply || exit 92; exec >&2; [ \"$reply\" = lock-probe ] || exit 93; printf '%s\\n%s\\n' \"$SIXTYOPS_BENCH_SM_303L_IP\" \"$SIXTYOPS_BENCH_SM_303X_IP\" > \"$APPROVAL_OUT\"; if [ \"$JOB_RUNNING\" = 1 ]; then echo 'lab-update: FAIL: job still running; closing the SSH lock session'; exit 75; fi; [ \"$HELPER_FAIL\" = 1 ] && exit 1 ;; esac\nexit 0\n")
     python_stub.chmod(0o755)
     ssh_stub = bin_dir / "ssh"
     ssh_stub.write_text("#!/bin/sh\nif [ \"$1\" = -T ] && [ \"$3\" = hostname ]; then echo \"$SSH_HOSTNAME\"; exit 0; fi\n"
-                        "if [ \"$1\" = -T ] && [ \"$3\" = 'flock -n /var/lock/sixtyops-dev-hardware.lock -c \"echo ACQUIRED; cat >/dev/null\"' ]; then "
+                        "if [ \"$1\" = -T ] && [ \"$3\" = 'flock -n /var/lock/sixtyops-dev-hardware.lock -c \"echo ACQUIRED; cat\"' ]; then "
                         "echo \"$3\" > \"$LOCK_COMMAND\"; if [ \"$HOLDER_CONFIRMS\" != 1 ]; then echo DENIED; exit 1; fi; "
-                        "touch \"$LOCK_STATE\"; echo ACQUIRED; cat >/dev/null; rm -f \"$LOCK_STATE\"; exit 0; fi\n")
+                        "touch \"$LOCK_STATE\"; trap 'rm -f \"$LOCK_STATE\"' EXIT; trap 'exit 0' TERM; echo ACQUIRED; cat; exit 0; fi\n")
     ssh_stub.chmod(0o755)
     bench_env = {**base_env, "PATH": f"{bin_dir}:/usr/bin:/bin", "PYTHON_CALLS": str(calls),
                  "LOCK_STATE": str(state), "LOCK_BUSY": "0",
@@ -643,7 +643,7 @@ def test_lab_update_validates_host_holds_and_releases_lock(
         assert approved_values == ["192.0.2.45"]
         assert "192.0.2.45" not in output
     if host_matches and holder_confirms and not job_running:
-        assert "cat >/dev/null" in (tmp_path / "lock-command").read_text()
+        assert "echo ACQUIRED; cat" in (tmp_path / "lock-command").read_text()
 
 
 @pytest.mark.parametrize("approval_lines", [

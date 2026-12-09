@@ -273,9 +273,19 @@ fi
 
 dev_lock_pid=""
 dev_lock_host=""
+dev_lock_helper_read_fd=""
+dev_lock_helper_write_fd=""
 dev_lock_read_fd=""
 dev_lock_write_fd=""
 stop_dev_hardware_lock() {
+  if [ -n "$dev_lock_helper_write_fd" ]; then
+    exec {dev_lock_helper_write_fd}>&-
+  fi
+  if [ -n "$dev_lock_helper_read_fd" ]; then
+    exec {dev_lock_helper_read_fd}<&-
+  fi
+  dev_lock_helper_write_fd=""
+  dev_lock_helper_read_fd=""
   if [ -n "$dev_lock_write_fd" ]; then
     exec {dev_lock_write_fd}>&-
   fi
@@ -283,6 +293,9 @@ stop_dev_hardware_lock() {
     exec {dev_lock_read_fd}<&-
   fi
   if [ "$dev_lock_pid" != 0 ] && [ -n "$dev_lock_pid" ]; then
+    if [ "${1:-}" = 75 ]; then
+      kill "$dev_lock_pid" 2>/dev/null || true
+    fi
     wait "$dev_lock_pid" 2>/dev/null || true
   fi
   dev_lock_pid=""
@@ -300,19 +313,22 @@ acquire_dev_hardware_lock() {
   [[ $lock_host =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
   dev_lock_host=$lock_host
   coproc DEV_LOCK_SESSION {
-    exec ssh -T "$dev_lock_host" 'flock -n /var/lock/sixtyops-dev-hardware.lock -c "echo ACQUIRED; cat >/dev/null"' 2>/dev/null
+    exec ssh -T "$dev_lock_host" 'flock -n /var/lock/sixtyops-dev-hardware.lock -c "echo ACQUIRED; cat"' 2>/dev/null
   }
   dev_lock_pid=${DEV_LOCK_SESSION_PID:-0}
   dev_lock_read_fd=${DEV_LOCK_SESSION[0]:-}
   dev_lock_write_fd=${DEV_LOCK_SESSION[1]:-}
   if [ -n "$dev_lock_read_fd" ] && IFS= read -r -t 5 lock_result <&"$dev_lock_read_fd" && [ "$lock_result" = ACQUIRED ]; then
-    return 0
+    # Duplicate the coprocess pipes so the helper can inherit them.
+    if exec {dev_lock_helper_read_fd}<&"$dev_lock_read_fd" {dev_lock_helper_write_fd}>&"$dev_lock_write_fd"; then
+      return 0
+    fi
   fi
   stop_dev_hardware_lock
   return 1
 }
 release_dev_hardware_lock() {
-  stop_dev_hardware_lock
+  stop_dev_hardware_lock "$@"
 }
 
 # 4. Parse the access file and run one mode in a subshell. The credential
@@ -456,10 +472,12 @@ set +e
       else
         lab_job_unresolved=1
         job_unresolved_reported=0
-        trap 'if [ "$lab_job_unresolved" = 1 ]; then if [ "$job_unresolved_reported" = 0 ]; then echo "lab-update: FAIL: job still running; closing the SSH lock session"; fi; fi; release_dev_hardware_lock >/dev/null 2>&1 || true' EXIT
+        trap 'if [ "$lab_job_unresolved" = 1 ]; then if [ "$job_unresolved_reported" = 0 ]; then echo "lab-update: FAIL: job still running; closing the SSH lock session"; fi; fi; release_dev_hardware_lock "${status:-75}" >/dev/null 2>&1 || true' EXIT
         echo "== lane: lab-update (operator-approved lab AP write)"
-        env "${unset_args[@]}" "$python" "$bench_dir/lab_update.py" --repo "$code_dir" --firmware-file "$firmware_file" --bank-mode "$bank_mode" --target "$target" --lock-pid "$dev_lock_pid" 2>&1 \
-          | "$python" "$bench_dir/redact.py"
+        env "${unset_args[@]}" "$python" "$bench_dir/lab_update.py" --repo "$code_dir" --firmware-file "$firmware_file" --bank-mode "$bank_mode" --target "$target" --lock-stdio \
+          2>&1 <&"$dev_lock_helper_read_fd" >&"$dev_lock_helper_write_fd" \
+          {dev_lock_helper_read_fd}<&- {dev_lock_helper_write_fd}>&- \
+          | "$python" "$bench_dir/redact.py" {dev_lock_helper_read_fd}<&- {dev_lock_helper_write_fd}>&-
         status=${PIPESTATUS[0]}
         if [ "$status" = 75 ]; then
           job_unresolved_reported=1

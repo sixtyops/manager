@@ -440,17 +440,37 @@ def test_failed_readback_prevents_next_device_update():
             if call[0] == "POST"] == [ap_ip]
 
 
-@pytest.mark.parametrize("drop_during_checks", [False, True])
-def test_lock_session_loss_prevents_second_device_update(monkeypatch, drop_during_checks):
+@pytest.mark.parametrize(("drop_during_checks", "loss_mode"), [
+    (False, "silent"), (True, "silent"), (True, "wrong"), (True, "eof"),
+])
+def test_lock_session_loss_prevents_second_device_update(
+        monkeypatch, tmp_path, drop_during_checks, loss_mode):
     ap_ip, cpe_ip = "192.0.2.44", "192.0.2.45"
     session = FakeSession(["completed", "completed"])
     original_json = session.json
 
-    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
-                          stdin=subprocess.PIPE) as lock_session:
+    loss_marker = tmp_path / "lock-lost"
+    echo_program = """
+import os
+from pathlib import Path
+import sys
+
+marker = Path(sys.argv[1])
+mode = sys.argv[2]
+for line in sys.stdin.buffer:
+    if not marker.exists():
+        sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+    elif mode == "wrong":
+        sys.stdout.buffer.write(b"wrong\\n")
+        sys.stdout.buffer.flush()
+    elif mode == "eof":
+        os.close(sys.stdout.fileno())
+"""
+    with subprocess.Popen([sys.executable, "-c", echo_program, str(loss_marker), loss_mode],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as lock_session:
         def drop_lock():
-            lock_session.stdin.close()
-            lock_session.wait(timeout=5)
+            loss_marker.touch()
 
         def readback(**kwargs):
             if not drop_during_checks:
@@ -466,7 +486,9 @@ def test_lock_session_loss_prevents_second_device_update(monkeypatch, drop_durin
         with pytest.raises(lab_update.LockSessionLost):
             run_lane(session=session, ap_ip=ap_ip, cpe_ips=[cpe_ip], target="both",
                      firmware_file="release.bin", bank_mode="one", readback=readback,
-                     require_lock=lambda: lab_update.require_lock_session(lock_session.pid))
+                     require_lock=lambda: lab_update.require_lock_session(
+                         lock_session.stdout.fileno(), lock_session.stdin.fileno(), timeout=1))
+        assert lock_session.poll() is None
 
     assert [parse_qs(call[2]["body"])["ip"][0] for call in session.calls
             if call[:2] == ("POST", "/api/update-device")] == [ap_ip]

@@ -7,6 +7,8 @@ import ipaddress
 import logging
 import os
 import re
+import secrets
+import select
 import sys
 import time
 from pathlib import Path
@@ -29,16 +31,27 @@ class SubmissionStateUnknown(ClientError):
 
 
 class LockSessionLost(ClientError):
-    """The SSH process that holds the hardware lock has exited."""
+    """The remote hardware lock holder did not confirm the challenge."""
 
 
-def require_lock_session(pid: int) -> None:
-    if pid <= 0:
-        raise LockSessionLost("lab-update: FAIL: SSH lock session unavailable")
+def require_lock_session(read_fd: int, write_fd: int, timeout: float = 10) -> None:
+    challenge = secrets.token_hex(16).encode("ascii") + b"\n"
+    deadline = time.monotonic() + timeout
+    message = "lab-update: FAIL: SSH lock session unavailable"
     try:
-        os.kill(pid, 0)
-    except OSError as exc:
-        raise LockSessionLost("lab-update: FAIL: SSH lock session unavailable") from exc
+        if os.write(write_fd, challenge) != len(challenge):
+            raise LockSessionLost(message)
+        response = b""
+        while len(response) < len(challenge):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([read_fd], [], [], remaining)[0]:
+                raise LockSessionLost(message)
+            data = os.read(read_fd, len(challenge) - len(response))
+            response += data
+            if not data or not challenge.startswith(response):
+                raise LockSessionLost(message)
+    except (OSError, ValueError) as exc:
+        raise LockSessionLost(message) from exc
 
 
 def parse_approved_cpe_ips(value: str) -> list[str]:
@@ -427,11 +440,15 @@ def main() -> int:
     parser.add_argument("--firmware-file", required=True)
     parser.add_argument("--bank-mode", choices=("one",), default="one")
     parser.add_argument("--target", choices=("ap", "cpe", "both"), default="ap")
-    parser.add_argument("--lock-pid", type=int, required=True)
+    parser.add_argument("--lock-stdio", action="store_true", required=True)
     args = parser.parse_args()
 
+    # Keep the lock pipe and send all diagnostic output to the redactor.
+    lock_write_fd = os.dup(sys.stdout.fileno())
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+
     def require_lock():
-        require_lock_session(args.lock_pid)
+        require_lock_session(sys.stdin.fileno(), lock_write_fd)
 
     sys.path.insert(0, str(Path(args.repo).resolve()))
     required = ("SIXTYOPS_TEST_URL", "SIXTYOPS_TEST_CA_FILE", "SIXTYOPS_TEST_USER",

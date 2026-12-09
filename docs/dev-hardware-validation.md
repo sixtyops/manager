@@ -69,7 +69,9 @@ Confirm that the lock is held with `flock -n /var/lock/sixtyops-dev-hardware.loc
 The lab-update wrapper does not use that helper. It holds the lock in its SSH
 session. It keeps the session input open until the lane ends. The lock ends
 when the wrapper closes that input or the SSH session ends. Do not assume that
-an SSH loss releases the lock at once. Before each write, the lane checks
+an SSH loss releases the lock at once. The lane requires a fresh reply from
+the remote lock holder before each device step and again before submission.
+Before each write, the lane checks
 `GET /api/active-jobs` and stops if Manager reports an active job or the
 request fails. This check requires Manager dev build 1.5.0-dev1 or later, which
 provides `GET /api/active-jobs`; the lane fails closed on older builds.
