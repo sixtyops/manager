@@ -197,3 +197,50 @@ async fn usable_store(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> 
     }
     Ok(false)
 }
+
+#[cfg(test)]
+mod tests {
+    use sqlx::migrate::Migrator;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn accepts_catalogs_created_by_embedded_migrations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        for migrations in [
+            Migrator::with_migrations(
+                MIGRATIONS
+                    .iter()
+                    .take_while(|migration| migration.version <= 4)
+                    .cloned()
+                    .collect(),
+            ),
+            Migrator::with_migrations(MIGRATIONS.iter().cloned().collect()),
+        ] {
+            let backup = tempfile::NamedTempFile::new_in(directory.path())?;
+            let mut source = SqliteConnection::connect_with(
+                &SqliteConnectOptions::new().filename(backup.path()),
+            )
+            .await?;
+            migrations.run(&mut source).await?;
+            source.close().await?;
+
+            let mut uri =
+                Url::from_file_path(backup.path()).map_err(|()| RestoreError::InvalidBackup)?;
+            uri.set_query(Some("mode=ro&immutable=1"));
+            let mut scratch = SqliteConnection::connect_with(
+                &SqliteConnectOptions::new()
+                    .in_memory(true)
+                    .pragma("trusted_schema", "OFF"),
+            )
+            .await?;
+            sqlx::query("ATTACH DATABASE ? AS backup")
+                .bind(uri.as_str())
+                .execute(&mut scratch)
+                .await?;
+            validate_schema(&mut scratch).await?;
+        }
+        Ok(())
+    }
+}
