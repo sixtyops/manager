@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use axum::{
     Extension, Json,
-    extract::State,
+    extract::{State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -212,13 +212,24 @@ pub(super) async fn restore_epoch(conn: &mut SqliteConnection) -> sqlx::Result<i
         .await
 }
 
+async fn active_admin_id(conn: &mut SqliteConnection, username: &str) -> Result<i64, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM users WHERE username = ? AND role = 'admin' AND enabled = 1",
+    )
+    .bind(username)
+    .fetch_optional(conn)
+    .await?
+    .ok_or(AuthError::Forbidden)?)
+}
+
 pub(super) async fn approve(
     State(state): State<Service>,
     Extension(service): Extension<admission::Service>,
     Extension(admin): Extension<Admin>,
     headers: HeaderMap,
-    Json(Submission { draft, proof }): Json<Submission>,
+    body: Result<Json<Submission>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), Error> {
+    let Json(Submission { draft, proof }) = body.map_err(|_| AuthError::Input)?;
     let key = admission::key(&headers)?.ok_or(AuthError::Input)?;
     let fields = draft.fields().map_err(|_| AuthError::Input)?;
     let intent_digest = digest(&serde_json::to_value(&draft)?);
@@ -233,13 +244,7 @@ pub(super) async fn approve(
         tx.commit().await?;
         return Err(Error::Stopped);
     }
-    let actor_id: i64 = sqlx::query_scalar(
-        "SELECT id FROM users WHERE username = ? AND role = 'admin' AND enabled = 1",
-    )
-    .bind(username)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(AuthError::Forbidden)?;
+    let actor_id = active_admin_id(&mut tx, username).await?;
     if let Some((id, prior)) = admission::lookup(&mut tx, actor_id, &key).await? {
         if prior != intent_digest {
             return Err(Error::Conflict);

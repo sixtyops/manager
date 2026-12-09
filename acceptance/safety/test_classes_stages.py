@@ -44,9 +44,15 @@ def test_unknown_change_class_has_no_apply_path(admin_client):
     assert plan["change_class"] == "Unknown"
 
     headers = {"Idempotency-Key": "unknown-change-contract"}
-    response = client.post(
-        "/api/config-jobs/approve", headers=headers, json={"draft": draft, "proof": plan["proof"]},
-    )
+    path = "/api/config-jobs/approve"
+    marker = "synthetic-approval-marker"
+    malformed = client.post(path, headers=headers, json={"draft": marker})
+    if marker in malformed.text:
+        pytest.fail("Approval returned the malformed value.", pytrace=False)
+    assert malformed.status_code == 400
+    assert malformed.json() == {"detail": "Check the submitted fields."}
+
+    response = client.post(path, headers=headers, json={"draft": draft, "proof": plan["proof"]})
     assert response.status_code == 422
     assert response.json()["change_class"] == "Unknown"
     assert client.get("/api/config-jobs", headers=headers).status_code == 404
@@ -138,7 +144,7 @@ def test_preview_reports_gaps_and_blast_radius_without_writes(admin_client):
             "ap_ids": [ap], "cpe_count": 1, "offline_cpe_ids": [], "unknown_cpe_ids": [cpe],
         }
         for gap in result["capability_gaps"]:
-            assert "missing_profile" in gap["reasons"]
+            assert "firmware_unobserved" in gap["reasons"]
             assert ("secret_unavailable" in gap["reasons"]) == (key == "template")
         assert {(gap["vendor"], gap["model"]) for gap in result["capability_gaps"]} == {
             ("acme", "ap-1"), ("ACME:West", "X1"),

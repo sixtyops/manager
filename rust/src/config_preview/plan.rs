@@ -18,6 +18,8 @@ use crate::{
 
 use super::Error;
 
+const FIRMWARE_FRESHNESS_SECONDS: i64 = 180;
+
 pub(super) struct Plan {
     pub(super) targets: Vec<Target>,
     pub(super) gaps: Vec<Value>,
@@ -64,6 +66,7 @@ struct Observation {
     #[sqlx(flatten)]
     device: Device,
     status: String,
+    firmware: Option<String>,
 }
 
 impl Impact {
@@ -86,12 +89,15 @@ async fn observations(
 ) -> sqlx::Result<Vec<Observation>> {
     sqlx::query_as(
         "SELECT d.id, d.vendor, d.model, d.site_id, d.parent_device_id, m.group_id,
-                CASE WHEN s.expires_at > ? THEN d.measured_status ELSE 'unknown' END AS status
+                CASE WHEN s.expires_at > ?1 THEN d.measured_status ELSE 'unknown' END AS status,
+                CASE WHEN d.last_seen_at > ?1 - ?2 AND d.last_seen_at <= ?1
+                     THEN NULLIF(d.firmware_version, '') END AS firmware
          FROM devices d JOIN inventory_device_state s ON s.id = d.id
          LEFT JOIN ap_group_memberships m ON m.ap_id = coalesce(d.parent_device_id, d.id)
-         WHERE d.role = ? AND d.id > ? ORDER BY d.id LIMIT 128",
+         WHERE d.role = ?3 AND d.id > ?4 ORDER BY d.id LIMIT 128",
     )
     .bind(now.as_second())
+    .bind(FIRMWARE_FRESHNESS_SECONDS)
     .bind(role)
     .bind(after)
     .fetch_all(conn)
@@ -137,14 +143,14 @@ pub(super) async fn read(
                 let assignments = scope::assignments(conn, device).await?;
                 let (effective, overridden) = overlay(&assignments, scope, fields)?;
                 let (target_class, reasons) =
-                    assess(store, conn, &keys, device, method, &effective, &overridden).await?;
+                    assess(store, conn, &keys, row, method, &effective, &overridden).await?;
                 let mut revisions: Vec<_> = assignments.iter().map(Assignment::identity).collect();
                 revisions.sort_unstable();
                 let target = Target {
                     device_id: device.id,
                     vendor: device.vendor.clone(),
                     model: device.model.clone(),
-                    firmware: None,
+                    firmware: row.firmware.clone(),
                     apply_method: method.into(),
                     class: target_class,
                     held: target_class == ChangeClass::Unknown,
@@ -195,7 +201,7 @@ async fn assess(
     store: &SecretStore,
     conn: &mut SqliteConnection,
     keys: &OnceCell<Option<(i64, fernet::MultiFernet)>>,
-    device: &Device,
+    observation: &Observation,
     method: &str,
     effective: &Value,
     overridden: &[Value],
@@ -253,25 +259,32 @@ async fn assess(
             unavailable = true;
         }
     }
-    let assessment = capability::assess(
-        Key {
-            vendor: &device.vendor,
-            model: &device.model,
-            firmware: "",
-            apply_method: method,
-        },
-        &effective,
-        &overridden,
-        |id, version| {
-            passwords
-                .get(&(id, version))
-                .map(|value| Zeroizing::new(value.to_vec()))
-        },
-    );
-    let mut reasons = vec![json!("firmware_unobserved")];
-    reasons.extend(assessment.gaps.iter().map(|gap| json!(gap)));
+    let (class, mut reasons) = if let Some(firmware) = &observation.firmware {
+        let assessment = capability::assess(
+            Key {
+                vendor: &observation.device.vendor,
+                model: &observation.device.model,
+                firmware,
+                apply_method: method,
+            },
+            &effective,
+            &overridden,
+            |id, version| {
+                passwords
+                    .get(&(id, version))
+                    .map(|value| Zeroizing::new(value.to_vec()))
+            },
+        );
+        (
+            assessment.class,
+            assessment.gaps.iter().map(|gap| json!(gap)).collect(),
+        )
+    } else {
+        (ChangeClass::Unknown, vec![json!("firmware_unobserved")])
+    };
     if unavailable {
         reasons.push(json!("secret_unavailable"));
+        return Ok((ChangeClass::Unknown, reasons));
     }
-    Ok((ChangeClass::Unknown, reasons))
+    Ok((class, reasons))
 }

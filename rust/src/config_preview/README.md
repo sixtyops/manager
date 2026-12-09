@@ -61,7 +61,8 @@ Preview overlays fields at the submitted scope. It checks effective fields
 and the values they override at broader scopes. A CPE uses its own vendor,
 model, and site, plus its parent's AP and AP group scopes.
 
-This build has no stored firmware observation and returns `firmware: null`.
+Preview uses firmware from the last successful poll for 180 seconds.
+Missing or expired firmware returns `firmware: null` and holds the target.
 The evidence table is empty, so every target remains `Unknown`. A storage
 failure returns HTTP 503. The completion trace includes the class and the
 administrator request ID. It omits draft data.
