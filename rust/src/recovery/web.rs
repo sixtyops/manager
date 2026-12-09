@@ -24,7 +24,7 @@ pub(crate) fn router(store: SecretStore) -> Router {
         .route("/api/recovery/setup", post(setup))
         .route("/api/recovery/verify", post(verify))
         .route("/api/recovery/rotate", post(rotate))
-        .route("/api/recovery/restore", post(restore::restore))
+        .route("/api/recovery/restore/validate", post(restore::validate))
         .route("/api/secrets", post(stage_secret))
         .route("/api/backups", post(export))
         .route("/api/backups/{id}/download", get(download))
@@ -80,9 +80,6 @@ async fn status(State(store): State<SecretStore>) -> Result<impl IntoResponse, A
     let mut result = json!({ "status": status });
     if let Some(id) = store.current_rotation_id().await? {
         result["rotation_operation_id"] = json!(id);
-    }
-    if let Some(restored) = store.last_restore().await? {
-        result["last_restore"] = json!(restored);
     }
     Ok(Json(result))
 }

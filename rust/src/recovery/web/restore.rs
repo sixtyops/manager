@@ -20,32 +20,35 @@ use super::{
 const MAX_UPLOAD: usize = 64 * 1024 * 1024;
 
 #[derive(Deserialize)]
-pub(super) struct Restore {
+pub(super) struct ValidateBackup {
     backup_id: i64,
-    operation_id: Option<i64>,
     recovery_key: Option<Zeroizing<String>>,
 }
 
-pub(super) async fn restore(
+pub(super) async fn validate(
     State(store): State<SecretStore>,
-    Extension(admin): Extension<Admin>,
-    body: Input<Restore>,
+    body: Input<ValidateBackup>,
 ) -> Result<impl IntoResponse, Response> {
     let request = input(body).map_err(IntoResponse::into_response)?;
-    let operation_id =
-        operation_id_or_generate(request.operation_id).map_err(IntoResponse::into_response)?;
-    let result = store
-        .restore(
-            request.backup_id,
-            operation_id,
-            request.recovery_key,
-            &admin,
-        )
+    let _permit = store
+        .backup_permit
+        .try_acquire()
+        .map_err(|_| backup_busy())?;
+    let generation = store
+        .validate_backup(request.backup_id, request.recovery_key)
         .await
-        .map_err(restore_error)?;
-    let mut body = json!(result);
-    body["status"] = json!("complete");
-    Ok(Json(body))
+        .map_err(|error| {
+            tracing::info!(backup_id = request.backup_id, "recovery.restore_rejected");
+            match error {
+                RestoreError::Store(error) => store_response(error),
+                error => message(StatusCode::BAD_REQUEST, &error.to_string()),
+            }
+        })?;
+    Ok(Json(json!({
+        "status": "validated",
+        "backup_id": request.backup_id,
+        "generation": generation,
+    })))
 }
 
 pub(super) async fn backup(
@@ -98,9 +101,9 @@ pub(super) async fn backup(
 
 async fn upload(store: &SecretStore, mut multipart: Multipart) -> Result<i64, Response> {
     let _permit = store
-        .upload_permit
+        .backup_permit
         .try_acquire()
-        .map_err(|_| message(StatusCode::CONFLICT, "Wait for the current backup upload."))?;
+        .map_err(|_| backup_busy())?;
     let mut field = multipart
         .next_field()
         .await
@@ -148,13 +151,11 @@ fn store_response(error: StoreError) -> Response {
     ApiError::from(error).into_response()
 }
 
-fn restore_error(error: RestoreError) -> Response {
-    match error {
-        RestoreError::Auth(error) => error.into_response(),
-        RestoreError::Store(error) => store_response(error),
-        RestoreError::OperationConflict => message(StatusCode::CONFLICT, &error.to_string()),
-        error => message(StatusCode::BAD_REQUEST, &error.to_string()),
-    }
+fn backup_busy() -> Response {
+    message(
+        StatusCode::CONFLICT,
+        "Wait for the current backup upload or validation.",
+    )
 }
 
 fn upload_error(status: StatusCode) -> Response {

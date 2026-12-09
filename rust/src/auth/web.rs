@@ -87,11 +87,9 @@ async fn require_admin(
     next: Next,
 ) -> Result<Response, AuthError> {
     let mut conn = web.auth.db.acquire().await?;
-    let token = session(req.headers());
-    let user = authenticate(&mut conn, token, true).await?;
-    let admin = Admin::new(user.username, token)?;
+    let user = authenticate(&mut conn, session(req.headers()), true).await?;
     drop(conn);
-    req.extensions_mut().insert(admin);
+    req.extensions_mut().insert(Admin::new(user.username)?);
     Ok(next.run(req).await)
 }
 

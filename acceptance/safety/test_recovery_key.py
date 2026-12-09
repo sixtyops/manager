@@ -162,8 +162,9 @@ def poll_health(manager):
 
 
 def reject_restore(client, backup_id, key_fields, message, markers):
-    response = client.post("/api/recovery/restore", json={"backup_id": backup_id, **key_fields})
-    assert response.status_code == 400
+    response = client.post("/api/recovery/restore/validate", json={"backup_id": backup_id, **key_fields})
+    if response.status_code != 400:
+        pytest.fail(f"Expected 400 from backup validation, got {response.status_code}.", pytrace=False)
     if response.json()["message"] != message:
         pytest.fail("Restore returned the wrong recovery error.", pytrace=False)
     assert_redacted(response.content, markers)
@@ -401,7 +402,7 @@ def assert_export_opens(backup, recovery_key, generation, versions):
 
 
 @pytest.mark.known_bug(
-    reason="Python has no recovery key setup or staged restore of an encrypted database backup.",
+    reason="Python has no recovery key setup or staged backup validation.",
     issue=ISSUE_RECOVERY,
     raises=RecoveryAPIUnavailable,
 )
@@ -409,143 +410,111 @@ def test_backup_alone_cannot_recover_secrets(target, request):
     _, source, recovery_key = request.getfixturevalue("recovery_source")
     admin_password = request.getfixturevalue("admin_password")
     unrelated_key = Fernet.generate_key()
+    wrong_key = {"recovery_key": unrelated_key.decode("ascii")}
+    key = {"recovery_key": recovery_key}
     markers = save_markers(source)
-    password = next(iter(markers.values()))
     site = source.post("/api/sites", json={"name": "Backup site"})
     assert site.status_code == 200
     device = source.post("/api/devices", json={
         "site_id": site.json()["id"], "ip": "192.0.2.1", "role": "ap",
-        "model": "TNA-303X", "vendor": "tachyon", "username": "admin", "password": password,
+        "model": "TNA-303X", "vendor": "tachyon", "username": "admin",
+        "password": next(iter(markers.values())),
     })
     assert device.status_code == 200
-    assert source.put("/api/settings", json={"temperature_unit": "f"}).status_code == 200
-    source_devices = source.get("/api/aps").json()
-    assert source.post("/api/users", json={
-        "username": "backup-viewer", "role": "viewer", "password": secrets.token_urlsafe(24),
-    }).status_code == 200
-    source_backup_id, backup = download_backup(source)
-    assert_redacted(backup, markers)
-    assert_key_absent(backup, recovery_key)
-    with backup_database(backup) as db:
+    assert source.put("/api/settings", json={"temperature_unit": "c"}).status_code == 200
+    first_id, first_backup = download_backup(source)
+    assert_redacted(first_backup, markers)
+    assert_key_absent(first_backup, recovery_key)
+    with backup_database(first_backup) as db:
         (wrapped_keyring,) = db.execute("SELECT wrapped_keyring FROM recovery_keyring").fetchone()
     with pytest.raises(InvalidToken):
         Fernet(unrelated_key).decrypt(wrapped_keyring)
+    check_validation(source, first_id, key, 1, markers)
 
-    old_store = markers | save_markers(source, start=len(markers), count=1)
-    wrong_key = {"recovery_key": unrelated_key.decode("ascii")}
-    reject_restore(source, source_backup_id, wrong_key, WRONG_KEY, old_store)
-    ap_id = device.json()["id"]
-    scope = {"level": "ap", "id": str(ap_id)}
-    saved = source.post("/api/standards", json={
-        "scope": scope,
-        "fields": {
-            "ntp": "192.0.2.2",
-            "password": {"secret": {"id": next(iter(markers)), "version": 1}},
-        },
-    })
-    assert saved.status_code == 201
     rotate(source)
     _, rotated = download_backup(source)
-    assert {name for name, _ in encrypted_versions(rotated)}.issuperset(old_store)
-
-    restore_workspace = target.work_dir / "restore"
+    restore_workspace = target.work_dir / "validate"
     restore_workspace.mkdir()
     restore_target = replace(target, work_dir=restore_workspace)
-    backup = alter_backup(restore_workspace, backup, "before standards")
 
     with restore_target.start() as manager, manager.client() as client:
         complete_setup(client, admin_password)
         login(client, "admin", admin_password)
-        assert client.put("/api/settings", json={"temperature_unit": "c"}).status_code == 200
-        assert client.post("/api/users", json={
-            "username": "live-viewer", "role": "viewer", "password": secrets.token_urlsafe(24),
-        }).status_code == 200
+        assert client.put("/api/settings", json={"temperature_unit": "f"}).status_code == 200
         saved = client.post("/api/standards", json={
             "scope": {"level": "global", "id": "all"}, "fields": {"ntp": "192.0.2.99"},
         })
         assert saved.status_code == 201
-        with closing(sqlite3.connect(manager.db_path)) as db, db:
-            db.execute("INSERT INTO queue_jobs VALUES (1, 'live-job', '1', 'claimed', 1, 1)")
-            db.execute("INSERT INTO queue_site_leases VALUES ('1', 1, 'worker', 99, 1)")
-            db.execute("INSERT INTO audit_events (action, request_id) VALUES ('live.event', 'live')")
-            db.execute("""
-                CREATE TRIGGER fail_restore BEFORE INSERT ON audit_events
-                WHEN NEW.action = 'recovery.restore_completed'
-                BEGIN SELECT RAISE(ABORT, 'synthetic commit failure'); END
-            """)
 
-        uploaded = client.post(
-            "/api/backups",
-            files={"backup": ("backup.db", backup, "application/vnd.sqlite3")},
-        )
-        assert uploaded.status_code == 201
-        backup_id = uploaded.json()["backup_id"]
+        backup_id = upload_backup(client, first_backup)
         assert client.get(f"/api/backups/{backup_id}/download").status_code == 404
+        assert client.post("/api/recovery/restore", json={"backup_id": backup_id, **key}).status_code == 404
         for fields, message in (({}, MISSING_KEY), (wrong_key, WRONG_KEY)):
             reject_restore(client, backup_id, fields, message, markers)
-        request = {"backup_id": backup_id, "recovery_key": recovery_key, "operation_id": 1130}
-        assert client.post("/api/recovery/restore", json=request).status_code == 503
-        assert client.get("/api/settings").json()["settings"]["temperature_unit"] == "c"
-        assert client.get("/api/aps").json() == {"aps": []}
-        standards = client.get("/api/standards", params={"scope": "global:all"})
-        assert standards.json()["fields"] == {"ntp": "192.0.2.99"}
-        with closing(sqlite3.connect(manager.db_path)) as db, db:
-            assert db.execute("SELECT count(*) FROM secret_versions").fetchone() == (0,)
-            assert db.execute("SELECT count(*) FROM queue_site_leases").fetchone() == (1,)
-            db.execute("DROP TRIGGER fail_restore")
+            assert_live_state(client, manager)
+        check_validation(client, backup_id, key, 1, markers)
 
-        restored = client.post("/api/recovery/restore", json=request)
-        assert restored.status_code == 200
-        result = restored.json()
-        assert result["status"] == "complete"
-        assert result["generation"] == 1
-        assert_redacted(restored.content, markers)
-        assert_key_absent(restored.content, recovery_key)
-        assert client.get("/api/users/me").status_code == 401
-        login(client, "admin", admin_password)
-        assert client.get("/api/settings").json()["settings"]["temperature_unit"] == "f"
-        assert client.get("/api/aps").json() == source_devices
-        standards = client.get("/api/standards", params={"scope": "global:all"})
-        assert standards.json()["fields"] == {}
-        users = {user["username"] for user in client.get("/api/users").json()["users"]}
-        assert users == {"admin", "backup-viewer"}
-        assert client.post("/api/recovery/restore", json=request).json() == result
-        _, restored_backup = download_backup(client)
-        assert encrypted_versions(restored_backup) == encrypted_versions(backup)
-        with backup_database(restored_backup) as db:
-            assert db.execute("SELECT count(*) FROM queue_jobs").fetchone() == (0,)
-            assert db.execute("SELECT count(*) FROM queue_site_leases").fetchone() == (0,)
-            events = db.execute("SELECT action, actor FROM audit_events ORDER BY id").fetchall()
-        assert events.count(("recovery.restore_completed", "admin")) == 1
-        assert events.count(("recovery.restore_rejected", "admin")) == 2
-        assert ("live.event", None) in events
-        assert ("device.created", "admin") not in events
+        older = alter_backup(restore_workspace, first_backup, (
+            "DROP VIEW inventory_device_state",
+            "DROP TABLE standard_assignments",
+            "DROP TABLE devices",
+            "DROP TABLE sites",
+            "DROP TABLE recovery_rotations",
+            "DELETE FROM _sqlx_migrations WHERE version > 4",
+        ))
+        check_validation(client, upload_backup(client, older), key, 1, markers)
 
-    with restore_target.start() as manager, manager.client() as client:
-        login(client, "admin", admin_password)
-        assert client.get("/api/recovery/status").json()["last_restore"]["generation"] == 1
-        for corrupt in ("legacy", "foreign keys", "ciphertext"):
-            altered = alter_backup(restore_workspace, rotated, corrupt)
+        for statement in (
+            "CREATE TABLE bundled_keys (key TEXT)",
+            "UPDATE devices SET site_id = 987654",
+            "UPDATE secret_versions SET ciphertext = 'invalid'",
+            "DROP TABLE standard_assignments",
+            "DROP VIEW inventory_device_state",
+            "DELETE FROM _sqlx_migrations WHERE version = 7",
+            "UPDATE users SET password_hash = 'invalid' WHERE role = 'admin'",
+            "UPDATE users SET password_hash = replace(password_hash, 'argon2id', 'unsupported') "
+            "WHERE role = 'admin'",
+            "UPDATE users SET username = 'invalid name' WHERE role = 'admin'",
+            "UPDATE users SET enabled = 0 WHERE role = 'admin'",
+        ):
+            altered = alter_backup(restore_workspace, rotated, (statement,))
             bad_id = upload_backup(client, altered)
-            reject_restore(client, bad_id, {"recovery_key": recovery_key}, WRONG_KEY, old_store)
-        assert client.get("/api/recovery/status").json()["last_restore"]["generation"] == 1
-        rotated_id = upload_backup(client, rotated)
-        result = client.post(
-            "/api/recovery/restore", json={"backup_id": rotated_id, "recovery_key": recovery_key}
-        )
-        assert result.status_code == 200
-        assert result.json()["generation"] == 2
+            reject_restore(client, bad_id, key, WRONG_KEY, markers)
+            assert_live_state(client, manager)
+
+        staged_id = upload_backup(client, rotated)
+        check_validation(client, staged_id, key, 2, markers)
+        assert_live_state(client, manager)
 
     with restore_target.start() as manager, manager.client() as client:
         login(client, "admin", admin_password)
-        _, restored_backup = download_backup(client)
-        assert_redacted(restored_backup, old_store)
-        assert_key_absent(restored_backup, recovery_key)
-        assert encrypted_versions(restored_backup) == encrypted_versions(rotated)
-        standards = client.get("/api/standards", params={"scope": f"ap:{ap_id}"})
-        assert standards.status_code == 200
-        assert standards.json()["fields"] == {"ntp": "192.0.2.2", "password": {"redacted": True}}
-        assert_redacted(standards.content, old_store)
+        response = client.post(
+            "/api/recovery/restore/validate", json={"backup_id": staged_id, **key}
+        )
+        assert response.status_code == 404
+        assert_live_state(client, manager)
+
+
+def check_validation(client, backup_id, key, generation, markers):
+    response = client.post("/api/recovery/restore/validate", json={"backup_id": backup_id, **key})
+    if response.status_code != 200:
+        pytest.fail(f"Expected 200 from backup validation, got {response.status_code}.", pytrace=False)
+    assert_redacted(response.content, markers)
+    assert_key_absent(response.content, key["recovery_key"])
+    assert response.json() == {
+        "status": "validated", "backup_id": backup_id, "generation": generation,
+    }
+
+
+def assert_live_state(client, manager):
+    assert client.get("/api/users/me").json() == {"username": "admin", "role": "admin"}
+    assert client.get("/api/settings").json()["settings"]["temperature_unit"] == "f"
+    assert client.get("/api/aps").json() == {"aps": []}
+    assert client.get("/api/recovery/status").json() == {"status": "unconfigured"}
+    standards = client.get("/api/standards", params={"scope": "global:all"})
+    assert standards.json()["fields"] == {"ntp": "192.0.2.99"}
+    with closing(sqlite3.connect(manager.db_path)) as db:
+        assert db.execute("SELECT count(*) FROM secret_versions").fetchone() == (0,)
 
 
 def upload_backup(client, backup):
@@ -556,21 +525,46 @@ def upload_backup(client, backup):
     return response.json()["backup_id"]
 
 
-def alter_backup(workspace, backup, fault):
+def alter_backup(workspace, backup, statements):
     with TemporaryDirectory(dir=workspace) as directory:
         path = Path(directory, "fault.db")
         path.write_bytes(backup)
         with closing(sqlite3.connect(path)) as db, db:
-            if fault == "before standards":
-                db.execute("DROP TABLE standard_assignments")
-                db.execute("DELETE FROM _sqlx_migrations WHERE version = 8")
-            elif fault == "legacy":
-                db.execute("CREATE TABLE bundled_keys (key TEXT)")
-            elif fault == "foreign keys":
-                db.execute("UPDATE devices SET site_id = 987654")
-            else:
-                db.execute("UPDATE secret_versions SET ciphertext = 'invalid'")
+            for statement in statements:
+                db.execute(statement)
+            db.commit()
+            db.execute("VACUUM")
         return path.read_bytes()
+
+
+@pytest.mark.known_bug(
+    reason="Python has no recovery key setup or multipart backup upload.",
+    issue=ISSUE_RECOVERY,
+    raises=RecoveryAPIUnavailable,
+)
+def test_restore_upload_limits(recovery_source):
+    _, client, _ = recovery_source
+    unsupported = client.post(
+        "/api/backups", headers={"Content-Type": "application/octet-stream"}, content=b"backup"
+    )
+    assert unsupported.status_code == 415
+
+    def oversized_backup():
+        yield (
+            b'--backup-boundary\r\nContent-Disposition: form-data; '
+            b'name="backup"; filename="large.db"\r\n\r\n'
+        )
+        block = b"0" * (1024 * 1024)
+        for _ in range(64):
+            yield block
+        yield b"\r\n--backup-boundary--\r\n"
+
+    oversized = client.post(
+        "/api/backups",
+        headers={"Content-Type": "multipart/form-data; boundary=backup-boundary"},
+        content=oversized_backup(),
+    )
+    assert oversized.status_code == 413
 
 
 @pytest.mark.skip(

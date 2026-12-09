@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use argon2::{
-    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
-    password_hash::{Error, SaltString},
+    Algorithm, Argon2, MIN_SALT_LEN, Params, PasswordHash, PasswordHasher, PasswordVerifier,
+    Version,
+    password_hash::{Error, Salt, SaltString},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
@@ -62,6 +63,25 @@ pub(super) async fn verify(
     })
     .await
     .map_err(|_| AuthError::Crypto)?
+}
+
+pub(super) fn supported_hash(stored: &str) -> bool {
+    let Ok(hash) = PasswordHash::new(stored) else {
+        return false;
+    };
+    let Some(salt) = hash.salt else {
+        return false;
+    };
+    let mut decoded = [0; Salt::MAX_LENGTH];
+    hash.hash.is_some()
+        && Algorithm::try_from(hash.algorithm).is_ok()
+        && hash
+            .version
+            .is_none_or(|version| Version::try_from(version).is_ok())
+        && Params::try_from(&hash).is_ok()
+        && salt
+            .decode_b64(&mut decoded)
+            .is_ok_and(|bytes| bytes.len() >= MIN_SALT_LEN)
 }
 
 pub(super) fn random_id() -> Result<String, AuthError> {

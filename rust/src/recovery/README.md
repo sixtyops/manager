@@ -70,35 +70,27 @@ versions. SQLite commits the ciphertext, wrapped keyring, result, and audit
 event together. Secret reads use the last committed generation during the
 rewrite. After restart, Manager uses the committed generation.
 
-## Staged restore
+## Backup validation
 
-**Key points.** Restore an encrypted Manager export with its saved recovery
-key. Export the current installation before you restore a backup.
+**Key points.** Validate an encrypted Manager export with its saved recovery
+key. Validation leaves the live store unchanged. Activation follows in a
+separate change.
 
 **Detail.** Send `POST /api/backups` with `multipart/form-data` and one file
 field named `backup`. Manager returns 201 with `backup_id`. The request limit
 is 64 MiB, including the multipart envelope. Manager returns 413 if the
 request exceeds the limit and 415 for an unsupported request media type.
-Manager returns 409 while another backup upload is active.
 The JSON export request still uses `POST /api/backups`.
 
-Manager keeps the most recent upload in private staging until the next upload
-or restart. Use its backup ID, or the ID of a published local export, in
-`POST /api/recovery/restore`. Send JSON with `backup_id`, `recovery_key`,
-and an optional positive `operation_id`. A completed restore returns 200
-with `status: "complete"`, `operation_id`, `backup_id`, and `generation`.
-If you lose the response, sign in again and check `last_restore` in
-`GET /api/recovery/status` before you retry. Use the same operation ID to
-read the result with the current saved recovery key.
+Manager keeps the newest upload in private staging until the next successful
+upload or restart. Use the staged backup ID or a local export ID in
+`POST /api/recovery/restore/validate`. Send JSON with `backup_id` and
+`recovery_key`. A valid backup returns 200 with `status: "validated"`,
+`backup_id`, and `generation`. Manager returns 409 when another upload or
+validation is active.
 
-Manager checks the backup schema, foreign keys, and SQLite integrity.
-Manager authenticates the keyring and every secret version. A missing key,
-wrong key, or invalid backup returns 400 with a recovery message. Manager
-records the rejection without recording the key.
-
-One transaction replaces settings, users, inventory, secret versions, and
-standard assignments. Older exports without assignments restore an empty
-set of assignments.
-It revokes sessions, clears jobs and leases, and appends one restore event to
-the live audit history. A failed transaction preserves the active data.
-Use an administrator account from the backup to sign in after restore.
+Manager checks each schema object against the backup's declared migrations.
+It checks SQLite integrity and foreign keys. The backup must have an enabled
+administrator with a valid username and a supported password hash. Manager
+authenticates the keyring and every secret version. A missing key, wrong key,
+or invalid backup returns 400. The rejection trace contains the backup ID.
