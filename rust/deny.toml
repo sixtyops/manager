@@ -13,6 +13,8 @@ allow = [
     "Zlib",
 ]
 
+exceptions = [{ crate = "fernet@0.2.2", allow = ["MPL-2.0"] }]
+
 [licenses.private]
 # Set publish = false on Manager workspace packages under the root Elastic License 2.0.
 ignore = true

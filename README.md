@@ -174,6 +174,21 @@ pytest -v
 
 Live dev validation is documented in [docs/dev-hardware-validation.md](docs/dev-hardware-validation.md). The merge-gating lane uses explicit shared-dev credentials and dedicated lab-device IPs; it does not assume `admin/admin`.
 
+### Rust 2.0 development backups
+
+The Rust service keeps its recovery key in `keys/` beside the default
+database directory, `data/`. Set `key_dir` in the Manager TOML file or use
+`MANAGER_KEY_DIR` to override it. Create the parent directory first for a
+custom path. Manager creates the key directory with mode `0700`. It refuses
+to start if the directory is inside the database directory or permits group
+or world access.
+
+Back up the key directory separately from the database directory. Keep
+the key backup private. If an earlier Rust development build stored the
+key in `data/manager.db.keys/`, stop Manager and move that directory to the
+configured key path before you restart. For a custom database path, the old
+key directory was the database path with `.keys` appended.
+
 ## Development Workflow
 
 All work happens on feature branches off `main`:
