@@ -10,6 +10,7 @@ use tokio::{fs, time::timeout};
 use super::StartupError;
 
 static MIGRATIONS: Migrator = sqlx::migrate!();
+const MANAGER_APPLICATION_ID: i64 = 0x5349_4f50;
 
 #[derive(Clone)]
 pub(crate) struct Database(SqlitePool);
@@ -33,27 +34,24 @@ impl Database {
             .connect_with(options)
             .await
             .map_err(StartupError::Connect)?;
-        let has_migration_history: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations')",
+        let application_id: i64 = sqlx::query_scalar("PRAGMA application_id")
+            .fetch_one(&database).await.map_err(StartupError::Connect)?;
+        let has_user_tables: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 7) != 'sqlite_')",
         )
         .fetch_one(&database)
         .await
         .map_err(StartupError::Connect)?;
-        if !has_migration_history {
-            let has_tables: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
-            )
-            .fetch_one(&database)
-            .await
-            .map_err(StartupError::Connect)?;
-            if has_tables {
-                return Err(StartupError::ForeignDatabase);
-            }
+        if application_id != MANAGER_APPLICATION_ID && (application_id != 0 || has_user_tables) {
+            return Err(StartupError::ForeignDatabase);
         }
-        MIGRATIONS
-            .run(&database)
-            .await
-            .map_err(StartupError::Migrate)?;
+        let mut transaction = database.begin().await.map_err(StartupError::Connect)?;
+        MIGRATIONS.run(&mut *transaction).await.map_err(StartupError::Migrate)?;
+        if application_id == 0 {
+            sqlx::query(&format!("PRAGMA application_id = {MANAGER_APPLICATION_ID}"))
+                .execute(&mut *transaction).await.map_err(StartupError::Connect)?;
+        }
+        transaction.commit().await.map_err(StartupError::Connect)?;
         Ok(Self(database))
     }
 
@@ -86,7 +84,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_database_with_tables_but_no_migration_history() -> sqlx::Result<()> {
+    async fn refuses_foreign_database_even_with_empty_sqlx_history() -> sqlx::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("foreign.db");
         let database = SqlitePoolOptions::new()
@@ -99,12 +97,40 @@ mod tests {
         sqlx::query("CREATE TABLE devices (id INTEGER PRIMARY KEY)")
             .execute(&database)
             .await?;
+        sqlx::query("CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, success BOOLEAN NOT NULL, checksum BLOB NOT NULL, execution_time BIGINT NOT NULL)")
+            .execute(&database).await?;
         database.close().await;
 
         assert!(matches!(
             Database::open(&path).await,
             Err(StartupError::ForeignDatabase)
         ));
+        let verify = SqlitePoolOptions::new().connect_with(SqliteConnectOptions::new().filename(&path)).await?;
+        let tables: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type='table'").fetch_one(&verify).await?;
+        assert_eq!(tables, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_sqlite_prefix_lookalike_table_and_preserves_schema() -> sqlx::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("foreign.db");
+        let db = SqlitePoolOptions::new().connect_with(SqliteConnectOptions::new().filename(&path).create_if_missing(true)).await?;
+        sqlx::query("CREATE TABLE sqliteX (id INTEGER)").execute(&db).await?;
+        db.close().await;
+        assert!(matches!(Database::open(&path).await, Err(StartupError::ForeignDatabase)));
+        let db = SqlitePoolOptions::new().connect_with(SqliteConnectOptions::new().filename(&path)).await?;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sqliteX'").fetch_one(&db).await?;
+        assert_eq!(count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn marks_fresh_database_and_reopens_manager_database() -> sqlx::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("manager.db");
+        Database::open(&path).await?;
+        Database::open(&path).await?;
         Ok(())
     }
 }
