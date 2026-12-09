@@ -1,0 +1,134 @@
+"""Add unverified reader cases to the local Wave fake."""
+
+import hashlib
+import json
+import ssl
+import subprocess
+import sys
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from time import sleep
+
+root = Path(__file__).resolve().parents[5]
+sys.path.insert(0, str(root))
+
+from acceptance.fakes.wave import API, CONFIG, LOGIN, FakeWave
+
+PUBLIC = f"{API}/public/device"
+DEVICE = f"{API}/device"
+LOGOUT = f"{API}/user/logout"
+AP_EXPORT = Path(__file__).with_name("ap-export.json").read_bytes()
+HOST = "127.0.0.1"
+
+
+def handler(mode, traffic):
+    base = FakeWave(
+        HOST,
+        configuration_read=mode,
+        slow_login=mode == "slow_login",
+        session_ttl=0 if mode == "always_expired" else 60,
+        firmware="2.4.0" if mode == "stale" else "2.3.4",
+    ).handler()
+    active_token = None
+    config_reads = 0
+    model = "Wave-AP" if mode == "ap" else "Wave-Nano"
+    identity = {"family": "wave", "model": model}
+
+    class Handler(base):
+        def dispatch(self):
+            with traffic.open("a") as log:
+                log.write(f"{self.command} {self.path}\n")
+            if self.path == CONFIG and mode == "slow_export":
+                sleep(0.8)
+            super().dispatch()
+
+        do_GET = do_POST = dispatch
+
+        def route(self, body):
+            nonlocal active_token
+            request = self.command, self.path
+            match request:
+                case ("GET", path) if path == PUBLIC:
+                    public = {**identity, "family": "airmax"} if mode == "wrong_family" else identity
+                    return self.reply({"identification": public})
+                case ("POST", path) if path == LOGIN:
+                    if mode == "locked":
+                        return self.reply({"error": 1}, 423)
+                    if mode == "limited":
+                        return self.reply({"statusCode": 429, "error": 1})
+                    if mode == "change_password":
+                        return self.reply(
+                            {"passwordChangeRequired": True}, token="first-login-fixture-token",
+                        )
+                    if mode == "html_login":
+                        return self.reply(b"<html>Sign in</html>", content_type="text/html")
+                    return super().route(body)
+                case ("POST", path) if path == LOGOUT:
+                    if active_token is None or self.headers.get("x-auth-token") != active_token:
+                        return self.reply({"error": "unexpected logout token"}, 403)
+                    if mode in {"logout_failed", "expired_logout_failed"}:
+                        return self.reply({"error": 1}, 503)
+                    if mode == "logout_html":
+                        return self.reply(b"<html>Sign in</html>", content_type="text/html")
+                    active_token = None
+                    return self.reply(b"", 204)
+                case ("GET", path) if path in (DEVICE, CONFIG):
+                    return super().route(body)
+                case _:
+                    return self.reply({"error": "unexpected request"}, 405)
+
+        def reply(self, value, status=200, *, token=None, **options):
+            nonlocal active_token, config_reads
+            if token is not None:
+                active_token = token
+            if status == 200 and self.path == DEVICE:
+                value["identification"].update(identity)
+                value["identification"]["serialNumber"] = "FIXTURE-SERIAL"
+                if mode == "bad_firmware":
+                    value["identification"]["firmwareVersion"] = " "
+                if mode == "changed_model":
+                    value["identification"]["model"] = "Wave-LR"
+            if status == 200 and self.path == CONFIG:
+                if mode == "ap":
+                    value = AP_EXPORT
+                elif mode in {"stale", "expired_logout_failed"} and config_reads == 0:
+                    status, value = 401, {"error": "expired"}
+                elif mode == "html_export":
+                    value = b"<html>Sign in</html>"
+                    options["content_type"] = "text/html"
+                elif mode == "incomplete":
+                    value = {"system": value["system"]}
+                elif mode == "ptp":
+                    value["wireless"]["interfaces"][0]["ptpMode"] = True
+                elif mode == "oversized":
+                    value = b" " * (1024 * 1024 + 1)
+                config_reads += 1
+            try:
+                return super().reply(value, status, token=token, **options)
+            except (ConnectionError, ssl.SSLEOFError):
+                pass
+
+    return Handler
+
+
+def main():
+    mode, directory = sys.argv[1:]
+    directory = Path(directory)
+    cert, key = directory / "cert.pem", directory / "key.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-subj", "/CN=Fake Wave", "-addext", "basicConstraints=critical,CA:FALSE",
+         "-keyout", str(key), "-out", str(cert)],
+        check=True, capture_output=True, timeout=10,
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).digest()
+    with ThreadingHTTPServer((HOST, 0), handler(mode, directory / "traffic")) as server:
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        print(json.dumps([f"{HOST}:{server.server_port}", list(pin)]), flush=True)
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
