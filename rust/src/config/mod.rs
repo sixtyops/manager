@@ -1,0 +1,91 @@
+use std::{
+    env::{self, VarError},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+};
+
+use serde::Deserialize;
+use thiserror::Error;
+use tokio::fs;
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Config {
+    host: IpAddr,
+    port: u16,
+    pub(crate) db_path: PathBuf,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            host: Ipv4Addr::LOCALHOST.into(),
+            port: 8000,
+            db_path: PathBuf::from("data/manager.db"),
+        }
+    }
+}
+
+/// Why Manager could not load its startup settings.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// Reading the configured TOML file failed.
+    #[error("Cannot read the Manager TOML file: {0}")]
+    Read(#[source] std::io::Error),
+    /// The TOML settings did not match the supported fields and types.
+    #[error("Invalid Manager TOML. Check the host, port, and db_path settings.")]
+    Parse,
+    /// The named environment variable contained an invalid value.
+    #[error("Invalid value for {0}")]
+    Override(&'static str),
+    /// The effective port was zero.
+    #[error("Set the Manager port to a value from 1 to 65535.")]
+    Port,
+    /// The effective database path was empty.
+    #[error("Set the Manager database path.")]
+    DatabasePath,
+}
+
+impl Config {
+    pub(crate) async fn load() -> Result<Self, ConfigError> {
+        let mut config = if let Some(path) = env_value("MANAGER_CONFIG")? {
+            let input = fs::read_to_string(path).await.map_err(ConfigError::Read)?;
+            toml::from_str(&input).map_err(|_| ConfigError::Parse)?
+        } else {
+            Self::default()
+        };
+
+        if let Some(host) = env_value("MANAGER_HOST")? {
+            config.host = host
+                .parse()
+                .map_err(|_| ConfigError::Override("MANAGER_HOST"))?;
+        }
+        if let Some(port) = env_value("MANAGER_PORT")? {
+            config.port = port
+                .parse()
+                .map_err(|_| ConfigError::Override("MANAGER_PORT"))?;
+        }
+        if let Some(path) = env_value("MANAGER_DB_PATH")? {
+            config.db_path = PathBuf::from(path);
+        }
+        if config.port == 0 {
+            return Err(ConfigError::Port);
+        }
+        if config.db_path.as_os_str().is_empty() {
+            return Err(ConfigError::DatabasePath);
+        }
+        Ok(config)
+    }
+
+    pub(crate) fn bind_address(&self) -> SocketAddr {
+        SocketAddr::new(self.host, self.port)
+    }
+}
+
+fn env_value(key: &'static str) -> Result<Option<String>, ConfigError> {
+    match env::var(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => Err(ConfigError::Override(key)),
+    }
+}
