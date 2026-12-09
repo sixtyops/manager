@@ -409,12 +409,22 @@ def test_backup_alone_cannot_recover_secrets(target, recovery_source, admin_pass
     _, source, recovery_key = recovery_source
     unrelated_key = Fernet.generate_key()
     markers = save_markers(source)
-    use_markers(source, markers)
+    password = next(iter(markers.values()))
+    site = source.post("/api/sites", json={"name": "Backup site"})
+    assert site.status_code == 200
+    device = source.post("/api/devices", json={
+        "site_id": site.json()["id"], "ip": "192.0.2.1", "role": "ap",
+        "model": "TNA-303X", "vendor": "tachyon", "username": "admin", "password": password,
+    })
+    assert device.status_code == 200
     assert source.put("/api/settings", json={"temperature_unit": "f"}).status_code == 200
+    source_devices = source.get("/api/aps").json()
+    assert source.post("/api/users", json={
+        "username": "backup-viewer", "role": "viewer", "password": secrets.token_urlsafe(24),
+    }).status_code == 200
     source_backup_id, backup = download_backup(source)
     assert_redacted(backup, markers)
-    if recovery_key.encode() in backup or urlsafe_b64decode(recovery_key) in backup:
-        pytest.fail("The database backup exposed its recovery key.", pytrace=False)
+    assert_key_absent(backup, recovery_key)
     with backup_database(backup) as db:
         (wrapped_keyring,) = db.execute("SELECT wrapped_keyring FROM recovery_keyring").fetchone()
     with pytest.raises(InvalidToken):
@@ -423,53 +433,117 @@ def test_backup_alone_cannot_recover_secrets(target, recovery_source, admin_pass
     old_store = markers | save_markers(source, start=len(markers), count=1)
     wrong_key = {"recovery_key": unrelated_key.decode("ascii")}
     reject_restore(source, source_backup_id, wrong_key, WRONG_KEY, old_store)
-    use_markers(source, old_store)
-    audit = source.get("/api/audit")
-    assert audit.status_code == 200
-    assert_redacted(audit.content, old_store)
-    recovery_rows = [row for row in audit.json()["items"] if row["action"] == "recovery_restore"]
-    assert recovery_rows
-    assert all(row.get("result") and row.get("actor") for row in recovery_rows)
+    rotate(source)
+    _, rotated = download_backup(source)
+    assert {name for name, _ in encrypted_versions(rotated)}.issuperset(old_store)
 
     restore_workspace = target.work_dir / "restore"
     restore_workspace.mkdir()
     restore_target = replace(target, work_dir=restore_workspace)
-    with restore_target.start(fake_device_ips=(DEVICE_IP,)) as manager, manager.client() as client:
+
+    with restore_target.start() as manager, manager.client() as client:
         complete_setup(client, admin_password)
         login(client, "admin", admin_password)
-        saved = client.put("/api/settings", json={"temperature_unit": "c"})
-        assert saved.status_code == 200
+        assert client.put("/api/settings", json={"temperature_unit": "c"}).status_code == 200
+        assert client.post("/api/users", json={
+            "username": "live-viewer", "role": "viewer", "password": secrets.token_urlsafe(24),
+        }).status_code == 200
+        with closing(sqlite3.connect(manager.db_path)) as db, db:
+            db.execute("INSERT INTO queue_jobs VALUES (1, 'live-job', '1', 'claimed', 1, 1)")
+            db.execute("INSERT INTO queue_site_leases VALUES ('1', 1, 'worker', 99, 1)")
+            db.execute("INSERT INTO audit_events (action, request_id) VALUES ('live.event', 'live')")
+            db.execute("""
+                CREATE TRIGGER fail_restore BEFORE INSERT ON audit_events
+                WHEN NEW.action = 'recovery.restore_completed'
+                BEGIN SELECT RAISE(ABORT, 'synthetic commit failure'); END
+            """)
+
         uploaded = client.post(
             "/api/backups",
             files={"backup": ("backup.db", backup, "application/vnd.sqlite3")},
         )
         assert uploaded.status_code == 201
         backup_id = uploaded.json()["backup_id"]
+        assert client.get(f"/api/backups/{backup_id}/download").status_code == 404
+        for fields, message in (({}, MISSING_KEY), (wrong_key, WRONG_KEY)):
+            reject_restore(client, backup_id, fields, message, markers)
+        request = {"backup_id": backup_id, "recovery_key": recovery_key, "operation_id": 1130}
+        assert client.post("/api/recovery/restore", json=request).status_code == 503
+        assert client.get("/api/settings").json()["settings"]["temperature_unit"] == "c"
+        assert client.get("/api/aps").json() == {"aps": []}
+        with closing(sqlite3.connect(manager.db_path)) as db, db:
+            assert db.execute("SELECT count(*) FROM secret_versions").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM queue_site_leases").fetchone() == (1,)
+            db.execute("DROP TRIGGER fail_restore")
 
-        for key_fields, message in (
-            ({}, MISSING_KEY),
-            (wrong_key, WRONG_KEY),
-        ):
-            reject_restore(client, backup_id, key_fields, message, markers)
-            for secret_id in markers:
-                unreadable = client.get(f"/api/secrets/{secret_id}")
-                assert unreadable.status_code in {404, 423}
-                assert_redacted(unreadable.content, markers)
-            listing = client.get("/api/secrets")
-            assert listing.status_code in {200, 423}
-            assert_redacted(listing.content, markers)
-            settings = client.get("/api/settings")
-            assert settings.status_code == 200
-            assert settings.json()["settings"]["temperature_unit"] == "c"
-
-        restored = client.post(
-            "/api/recovery/restore", json={"backup_id": backup_id, "recovery_key": recovery_key}
-        )
+        restored = client.post("/api/recovery/restore", json=request)
         assert restored.status_code == 200
-        assert restored.json()["status"] == "complete"
+        result = restored.json()
+        assert result["status"] == "complete"
+        assert result["generation"] == 1
         assert_redacted(restored.content, markers)
+        assert_key_absent(restored.content, recovery_key)
+        assert client.get("/api/users/me").status_code == 401
         login(client, "admin", admin_password)
-        use_markers(client, markers)
+        assert client.get("/api/settings").json()["settings"]["temperature_unit"] == "f"
+        assert client.get("/api/aps").json() == source_devices
+        users = {user["username"] for user in client.get("/api/users").json()["users"]}
+        assert users == {"admin", "backup-viewer"}
+        assert client.post("/api/recovery/restore", json=request).json() == result
+        _, restored_backup = download_backup(client)
+        assert encrypted_versions(restored_backup) == encrypted_versions(backup)
+        with backup_database(restored_backup) as db:
+            assert db.execute("SELECT count(*) FROM queue_jobs").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM queue_site_leases").fetchone() == (0,)
+            events = db.execute("SELECT action, actor FROM audit_events ORDER BY id").fetchall()
+        assert events.count(("recovery.restore_completed", "admin")) == 1
+        assert events.count(("recovery.restore_rejected", "admin")) == 2
+        assert ("live.event", None) in events
+        assert ("device.created", "admin") not in events
+
+    with restore_target.start() as manager, manager.client() as client:
+        login(client, "admin", admin_password)
+        assert client.get("/api/recovery/status").json()["last_restore"]["generation"] == 1
+        for corrupt in ("legacy", "foreign keys", "ciphertext"):
+            altered = alter_backup(restore_workspace, rotated, corrupt)
+            bad_id = upload_backup(client, altered)
+            reject_restore(client, bad_id, {"recovery_key": recovery_key}, WRONG_KEY, old_store)
+        assert client.get("/api/recovery/status").json()["last_restore"]["generation"] == 1
+        rotated_id = upload_backup(client, rotated)
+        result = client.post(
+            "/api/recovery/restore", json={"backup_id": rotated_id, "recovery_key": recovery_key}
+        )
+        assert result.status_code == 200
+        assert result.json()["generation"] == 2
+
+    with restore_target.start() as manager, manager.client() as client:
+        login(client, "admin", admin_password)
+        _, restored_backup = download_backup(client)
+        assert_redacted(restored_backup, old_store)
+        assert_key_absent(restored_backup, recovery_key)
+        assert encrypted_versions(restored_backup) == encrypted_versions(rotated)
+
+
+def upload_backup(client, backup):
+    response = client.post(
+        "/api/backups", files={"backup": ("backup.db", backup, "application/vnd.sqlite3")}
+    )
+    assert response.status_code == 201
+    return response.json()["backup_id"]
+
+
+def alter_backup(workspace, backup, fault):
+    with TemporaryDirectory(dir=workspace) as directory:
+        path = Path(directory, "fault.db")
+        path.write_bytes(backup)
+        with closing(sqlite3.connect(path)) as db, db:
+            if fault == "legacy":
+                db.execute("CREATE TABLE bundled_keys (key TEXT)")
+            elif fault == "foreign keys":
+                db.execute("UPDATE devices SET site_id = 987654")
+            else:
+                db.execute("UPDATE secret_versions SET ciphertext = 'invalid'")
+        return path.read_bytes()
 
 
 @pytest.mark.skip(

@@ -164,7 +164,7 @@ fn secret_payload(id: &str, version: i64, generation: i64, value: &[u8]) -> Zero
     payload
 }
 
-fn decrypt_secret(
+pub(crate) fn decrypt_secret(
     keyring: &MultiFernet,
     id: &str,
     version: i64,

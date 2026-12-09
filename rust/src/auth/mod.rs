@@ -163,7 +163,7 @@ impl AuthService {
         let (id, username, hash) = account.map_or((0, None, None), |(id, username, hash)| {
             (id, Some(username), Some(hash))
         });
-        let valid = password::verify(input.password, hash, permit).await?;
+        let valid = password::verify(input.password, hash.clone(), permit).await?;
         let audit = Audit::new()?;
         if !valid {
             let mut conn = self.db.acquire().await?;
@@ -203,14 +203,21 @@ impl AuthService {
         .bind(EXPIRED_SESSION_BATCH)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
-            "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, unixepoch() + ?)",
+        let session = sqlx::query(
+            "INSERT INTO sessions (token_hash, user_id, expires_at)
+             SELECT ?, id, unixepoch() + ? FROM users
+             WHERE id = ? AND username = ? AND password_hash = ? AND enabled",
         )
         .bind(password::digest(&token).as_slice())
-        .bind(id)
         .bind(SESSION_TTL)
+        .bind(id)
+        .bind(actor)
+        .bind(hash)
         .execute(&mut *tx)
         .await?;
+        if session.rows_affected() == 0 {
+            return Err(AuthError::BadCredentials);
+        }
         audit
             .record(&mut tx, Some(actor), "session.created", None)
             .await?;
@@ -359,14 +366,31 @@ struct Audit(String);
 pub(crate) struct Admin {
     actor: String,
     audit: Audit,
+    session_hash: Option<[u8; 32]>,
 }
 
 impl Admin {
-    fn new(actor: String) -> Result<Self, AuthError> {
+    fn new(actor: String, token: Option<&str>) -> Result<Self, AuthError> {
         Ok(Self {
             actor,
             audit: Audit::new()?,
+            session_hash: token.map(password::digest),
         })
+    }
+
+    pub(crate) async fn require_current(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<(), AuthError> {
+        let user: User = sqlx::query_as(ACTIVE_USER)
+            .bind(self.session_hash.as_ref().map(<[u8; 32]>::as_slice))
+            .fetch_optional(conn)
+            .await?
+            .ok_or(AuthError::Unauthenticated)?;
+        if user.role != Role::Admin || user.username != self.actor {
+            return Err(AuthError::Forbidden);
+        }
+        Ok(())
     }
 
     pub(crate) async fn record(
@@ -382,7 +406,7 @@ impl Admin {
 
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
-        Self::new("test-admin".into()).unwrap()
+        Self::new("test-admin".into(), None).unwrap()
     }
 }
 

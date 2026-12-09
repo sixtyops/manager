@@ -1,6 +1,7 @@
 //! Recovery setup and the private store for device secrets.
 
 mod files;
+mod restore;
 mod rotation;
 pub(crate) mod web;
 
@@ -53,6 +54,7 @@ pub struct SecretStore {
     pub(crate) database: SqlitePool,
     pub(crate) writes: Arc<Mutex<()>>,
     pub(crate) backup_dir: PathBuf,
+    upload: Arc<Mutex<restore::StagedUpload>>,
     key_dir: PathBuf,
     #[cfg(test)]
     rotation_pause: Option<Arc<tokio::sync::Barrier>>,
@@ -88,12 +90,19 @@ impl SecretStore {
             database,
             writes: Arc::new(Mutex::new(())),
             backup_dir,
+            upload: Arc::default(),
             key_dir,
             #[cfg(test)]
             rotation_pause: None,
         };
         store.reconcile_slots().await?;
         store.reconcile_exports().await?;
+        prune_files(
+            store.backup_dir.clone(),
+            Some(restore::UPLOAD_PREFIX),
+            |_| false,
+        )
+        .await?;
         if let Some(row) = recovery_row(&mut *store.database.acquire().await?).await? {
             store.service_keyring(&row).await?;
         }

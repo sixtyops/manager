@@ -1,3 +1,5 @@
+mod restore;
+
 use axum::{
     Extension, Json, Router,
     body::Body,
@@ -14,6 +16,7 @@ use zeroize::Zeroizing;
 use crate::auth::{Admin, AuthError};
 
 use super::{RecoveryStatus, SecretStore, StoreError};
+use restore::backup as export;
 
 pub(crate) fn router(store: SecretStore) -> Router {
     Router::new()
@@ -21,6 +24,7 @@ pub(crate) fn router(store: SecretStore) -> Router {
         .route("/api/recovery/setup", post(setup))
         .route("/api/recovery/verify", post(verify))
         .route("/api/recovery/rotate", post(rotate))
+        .route("/api/recovery/restore", post(restore::restore))
         .route("/api/secrets", post(stage_secret))
         .route("/api/backups", post(export))
         .route("/api/backups/{id}/download", get(download))
@@ -77,6 +81,9 @@ async fn status(State(store): State<SecretStore>) -> Result<impl IntoResponse, A
     if let Some(id) = store.current_rotation_id().await? {
         result["rotation_operation_id"] = json!(id);
     }
+    if let Some(restored) = store.last_restore().await? {
+        result["last_restore"] = json!(restored);
+    }
     Ok(Json(result))
 }
 
@@ -127,16 +134,6 @@ async fn stage_secret(
         StatusCode::CREATED,
         Json(json!({ "secret_id": secret.name, "version": version })),
     ))
-}
-
-async fn export(
-    State(store): State<SecretStore>,
-    Extension(admin): Extension<Admin>,
-    body: Input<Export>,
-) -> Result<impl IntoResponse, ApiError> {
-    let operation_id = operation_id_or_generate(input(body)?.operation_id)?;
-    let backup_id = store.export(operation_id, admin).await?;
-    Ok((StatusCode::CREATED, Json(json!({ "backup_id": backup_id }))))
 }
 
 fn operation_id_or_generate(provided: Option<i64>) -> Result<i64, AuthError> {
