@@ -15,11 +15,6 @@ use tokio::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-#[cfg(test)]
-use crate::cambium;
-#[cfg(not(test))]
-#[path = "../devices/cambium/read.rs"]
-mod cambium;
 #[path = "../devices/ubiquiti/read.rs"]
 mod wave_reader;
 
@@ -30,6 +25,7 @@ use crate::{
         observation::{ObservationError, PollResult},
         poll_targets::PollDevice,
     },
+    cambium,
     queue::{Lease, LeaseRequest, Queue, QueueError, poll::PollClaim},
     read_contract::{Credential, Fingerprint, ReadError, ReadOutcome, Target},
     tachyon,
@@ -469,9 +465,11 @@ impl PollVendor {
                 .map_err(|error| match error {
                     PollError::Read(error) => error,
                     PollError::IncompleteExport => ReadError::InvalidResponse,
-                    PollError::PasswordChangeRequired
-                    | PollError::AccountLocked { .. }
-                    | PollError::SessionLimit { .. } => ReadError::Authentication,
+                    PollError::PasswordChangeRequired => ReadError::Authentication,
+                    PollError::AccountLocked { retry_after }
+                    | PollError::SessionLimit { retry_after } => {
+                        ReadError::RetryAfter { delay: retry_after }
+                    }
                 }),
             Self::Tachyon => cancel_on_stop(stop, tachyon::poll(target, credential)).await?,
             Self::Wave => {

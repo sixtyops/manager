@@ -1,6 +1,6 @@
 //! Inputs and outcomes for a single read-only device poll.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -69,6 +69,8 @@ pub enum ReadError {
     Redirect,
     #[error("authentication_failed")]
     Authentication,
+    #[error("authentication_limited")]
+    RetryAfter { delay: Duration },
     #[error("session_expired")]
     SessionExpired,
     #[error("invalid_response")]
