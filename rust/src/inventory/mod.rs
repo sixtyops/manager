@@ -1,13 +1,17 @@
+mod realtime;
+mod status;
+mod topology;
 mod web;
 
 #[cfg(test)]
 mod tests;
 
-use std::net::IpAddr;
+use std::{net::IpAddr, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 use thiserror::Error;
+use tokio::sync::{Semaphore, watch};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -18,7 +22,7 @@ use crate::{
 pub(super) use web::router;
 
 #[derive(Debug, Error)]
-enum InventoryError {
+pub(crate) enum InventoryError {
     #[error("Check the submitted inventory fields.")]
     Input,
     #[error("Only administrators and operators can change inventory.")]
@@ -27,6 +31,8 @@ enum InventoryError {
     Missing,
     #[error("An inventory field conflicts with a saved record or reference.")]
     Conflict,
+    #[error("The WebSocket subscriber limit was reached.")]
+    Subscribers,
     #[error("The inventory database is unavailable.")]
     Database(#[source] sqlx::Error),
     #[error(transparent)]
@@ -52,7 +58,7 @@ impl From<sqlx::Error> for InventoryError {
     }
 }
 
-#[derive(Deserialize, Serialize, sqlx::FromRow)]
+#[derive(Deserialize, PartialEq, Serialize, sqlx::FromRow)]
 struct SiteFields {
     name: Option<String>,
     location: Option<String>,
@@ -60,7 +66,7 @@ struct SiteFields {
     longitude: Option<f64>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(PartialEq, Serialize, sqlx::FromRow)]
 struct Site {
     id: i64,
     #[serde(flatten)]
@@ -68,7 +74,7 @@ struct Site {
     fields: SiteFields,
 }
 
-#[derive(Deserialize, Serialize, sqlx::Type)]
+#[derive(Deserialize, Eq, PartialEq, Serialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(rename_all = "lowercase")]
 enum Role {
@@ -98,6 +104,10 @@ struct Device {
     model: String,
     role: Role,
     parent_device_id: Option<i64>,
+    status: status::Status,
+    last_seen_at: Option<i64>,
+    #[serde(skip)]
+    expires_at: Option<i64>,
 }
 
 enum Change {
@@ -108,14 +118,33 @@ enum Change {
 }
 
 #[derive(Clone)]
-struct Inventory(SecretStore);
+pub(crate) struct Inventory {
+    store: SecretStore,
+    revision: watch::Sender<()>,
+    subscribers: Arc<Semaphore>,
+}
 
 impl Inventory {
+    pub(crate) fn new(store: SecretStore) -> Self {
+        Self {
+            store,
+            revision: watch::Sender::new(()),
+            subscribers: Arc::new(Semaphore::new(usize::from(realtime::MAX_SUBSCRIBERS))),
+        }
+    }
+
+    pub(crate) async fn drain_subscribers(&self) {
+        let _all = self
+            .subscribers
+            .acquire_many(u32::from(realtime::MAX_SUBSCRIBERS))
+            .await;
+    }
+
     async fn sites(&self, limit: i64, offset: i64) -> Result<Vec<Site>, InventoryError> {
         Ok(sqlx::query_as("SELECT id, name, location, latitude, longitude FROM sites ORDER BY id LIMIT ? OFFSET ?")
             .bind(limit)
             .bind(offset)
-            .fetch_all(&self.0.database)
+            .fetch_all(&self.store.database)
             .await?)
     }
 
@@ -127,7 +156,7 @@ impl Inventory {
         offset: i64,
     ) -> Result<Vec<Device>, InventoryError> {
         Ok(sqlx::query_as(
-            "SELECT id, ip, site_id, vendor, model, role, parent_device_id FROM devices
+            "SELECT * FROM inventory_device_state
              WHERE role = ? AND (? IS NULL OR site_id = ?) ORDER BY id LIMIT ? OFFSET ?",
         )
         .bind(role)
@@ -135,7 +164,7 @@ impl Inventory {
         .bind(site)
         .bind(limit)
         .bind(offset)
-        .fetch_all(&self.0.database)
+        .fetch_all(&self.store.database)
         .await?)
     }
 
@@ -143,7 +172,7 @@ impl Inventory {
         if !actor.can_write() {
             return Err(InventoryError::Forbidden);
         }
-        let mut tx = self.0.database.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.store.database.begin_with("BEGIN IMMEDIATE").await?;
         let (id, action) = match change {
             Change::SaveSite(id, fields) => (
                 save_site(&mut tx, id, fields).await?,
@@ -181,6 +210,7 @@ impl Inventory {
         };
         actor.record(&mut tx, action, id).await?;
         tx.commit().await?;
+        self.revision.send_replace(());
         Ok(id)
     }
 
@@ -212,7 +242,7 @@ impl Inventory {
                 .await?
         };
         let version = if let Some(value) = credentials {
-            Some(self.0.stage_secret_in(tx, &secret_id, &value).await?)
+            Some(self.store.stage_secret_in(tx, &secret_id, &value).await?)
         } else {
             None
         };

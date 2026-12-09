@@ -16,7 +16,7 @@ use tokio::{
 use crate::{ConfigError, auth, config::Config, health, recovery};
 
 #[path = "../inventory/mod.rs"]
-mod inventory;
+pub(crate) mod inventory;
 pub(crate) mod storage;
 
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -79,14 +79,15 @@ pub async fn serve() -> Result<(), StartupError> {
     let listener = TcpListener::bind(bind_address)
         .await
         .map_err(StartupError::Bind)?;
+    let inventory = inventory::Inventory::new(recovery.clone());
     let app = Router::new()
         .route("/healthz", get(health::check))
         .with_state(database.clone())
         .merge(auth::router(
             database.pool().clone(),
             &public_origin,
-            recovery::web::router(recovery.clone()),
-            inventory::router(recovery),
+            recovery::web::router(recovery),
+            inventory::router(inventory.clone()),
         ));
     let shutdown = async move {
         #[cfg(unix)]
@@ -101,7 +102,10 @@ pub async fn serve() -> Result<(), StartupError> {
         listener,
         app,
         shutdown,
-        async { database.pool().close().await },
+        async {
+            database.pool().close().await;
+            inventory.drain_subscribers().await;
+        },
         HTTP_DRAIN_TIMEOUT,
     )
     .await

@@ -10,13 +10,15 @@ use serde_json::{Value, json};
 
 use crate::{
     auth::{InventoryActor, Submission},
-    recovery::{SecretStore, StoreError},
+    recovery::StoreError,
 };
 
 use super::{Change, DeviceInput, Inventory, InventoryError, SiteFields};
 
-pub(crate) fn router(store: SecretStore) -> Router {
+pub(crate) fn router(inventory: Inventory) -> Router {
     Router::new()
+        .route("/ws", get(super::realtime::upgrade))
+        .route("/api/topology", get(topology))
         .route("/api/sites", get(sites).post(create_site))
         .route(
             "/api/sites/{id}",
@@ -30,7 +32,7 @@ pub(crate) fn router(store: SecretStore) -> Router {
         .route("/api/aps", get(devices).layer(Extension(("ap", "aps"))))
         .route("/api/cpes", get(devices).layer(Extension(("cpe", "cpes"))))
         .route("/api/switches", get(switches))
-        .with_state(Inventory(store))
+        .with_state(inventory)
 }
 
 #[derive(Deserialize)]
@@ -148,6 +150,7 @@ impl IntoResponse for InventoryError {
             Self::Input => StatusCode::BAD_REQUEST,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::Missing => StatusCode::NOT_FOUND,
+            Self::Subscribers => StatusCode::SERVICE_UNAVAILABLE,
             Self::Conflict | Self::Secret(StoreError::Unverified) => StatusCode::CONFLICT,
             Self::Database(_) | Self::Secret(_) | Self::Audit(_) => {
                 tracing::error!("inventory.unavailable");
@@ -156,4 +159,8 @@ impl IntoResponse for InventoryError {
         };
         (status, Json(json!({ "detail": self.to_string() }))).into_response()
     }
+}
+
+async fn topology(State(inventory): State<Inventory>) -> Result<Json<Value>, InventoryError> {
+    Ok(Json(inventory.topology().await?.snapshot()))
 }
