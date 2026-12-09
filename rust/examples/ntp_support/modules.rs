@@ -11,6 +11,10 @@ mod admission {
 mod audit;
 #[path = "../../src/auth/mod.rs"]
 mod auth;
+#[allow(
+    unfulfilled_lint_expectations,
+    reason = "The examples call the pin approval service before the release router does"
+)]
 mod bootstrap {
     include!("../../src/bootstrap/mod.rs");
 
