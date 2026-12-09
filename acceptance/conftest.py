@@ -11,10 +11,20 @@ from .auth import complete_setup, login
 from .fakes import FakeTachyon, serve_fake_devices
 from .target import REPO, configured_target
 
+RUST_TESTS = {
+    "acceptance/test_health.py::test_healthy",
+    "acceptance/test_health.py::test_health_turns_degraded_when_database_is_unavailable",
+}
 
-def pytest_collection_modifyitems(items):
+
+def pytest_collection_modifyitems(config, items):
+    target_name = os.environ.get("ACCEPTANCE_TARGET", "python")
+    deselected = []
     for item in items:
         if not item.path.is_relative_to(Path(__file__).parent):
+            continue
+        if target_name == "rust" and item.nodeid not in RUST_TESTS:
+            deselected.append(item)
             continue
         timeout = item.get_closest_marker("timeout")
         timeout_args = timeout.args[:1] if timeout else ()
@@ -31,10 +41,14 @@ def pytest_collection_modifyitems(items):
             isinstance(issue, str) and re.fullmatch(r"https://github\.com/[^/]+/[^/]+/issues/\d+", issue)
         ):
             raise pytest.UsageError(f"{item.nodeid} needs a known_bug reason and a GitHub issue URL.")
-        if os.environ.get("ACCEPTANCE_TARGET", "python") == "python":
+        if target_name == "python":
             item.add_marker(pytest.mark.xfail(
                 reason=f"{reason} ({issue})", strict=True, raises=marker.kwargs.get("raises"),
             ))
+
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = [item for item in items if item not in deselected]
 
 
 @pytest.fixture

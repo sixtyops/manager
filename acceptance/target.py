@@ -112,6 +112,12 @@ class Target:
             }
 
             command = self.start_command
+            if self.name == "rust":
+                env.update(
+                    MANAGER_HOST=HOST,
+                    MANAGER_PORT=str(port),
+                    MANAGER_DB_PATH=str(self.db_path),
+                )
             pass_fds = ()
             if command is None:
                 fd = listener.fileno()

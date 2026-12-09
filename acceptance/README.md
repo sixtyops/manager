@@ -37,14 +37,15 @@ files and a new port. The workspace is outside the checkout and pytest's
 base temp directory. Restarts can reuse the workspace within one test.
 The harness removes the workspace after it stops Manager.
 
-For another launch command, set `ACCEPTANCE_START_COMMAND`. For Rust, set
-`ACCEPTANCE_TARGET=rust` and supply the command for the local build. This
-example shows the command format. Replace the path and flags with those of the
-build under test.
+For Rust, build the binary from `rust/` with `cargo build --locked`. Set
+`ACCEPTANCE_TARGET=rust` and give `ACCEPTANCE_START_COMMAND` the absolute
+path to the binary. The Rust target runs the two implemented health tests.
+The harness sets `MANAGER_HOST`, `MANAGER_PORT`, and `MANAGER_DB_PATH`
+for the process.
 
 ```sh
 ACCEPTANCE_TARGET=rust \
-ACCEPTANCE_START_COMMAND='/path/to/manager serve --host {host} --port {port} --data-dir {data_dir}' \
+ACCEPTANCE_START_COMMAND="$PWD/rust/target/debug/sixtyops-manager" \
 python -m pytest -v acceptance
 ```
 
