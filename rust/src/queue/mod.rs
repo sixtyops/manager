@@ -21,10 +21,10 @@ use self::windows::{Admission, Decision, WindowError, WindowSettings};
 #[path = "../windows/mod.rs"]
 pub mod windows;
 
-#[path = "../admission/permit.rs"]
+#[path = "../executor/permit.rs"]
 mod permit;
 pub use crate::admission::ClaimWriter;
-pub use permit::{AttemptOutcome, DispatchPermit};
+pub use permit::{AttemptOutcome, DispatchFence, DispatchPermit};
 
 const MAX_QUEUED_JOBS: i64 = 10_000;
 
@@ -512,7 +512,13 @@ impl<A: ClaimAudit> Queue<A> {
 
         let lease = Self::grant_lease(&mut tx, site_id, job_id, request).await?;
         let generation = lease.generation;
-        Self::store_claim_window(&mut tx, job_id, admission).await?;
+        Self::store_claim_window(
+            &mut tx,
+            job_id,
+            admission,
+            scheduled.map(|(_, settings)| settings.ordinal),
+        )
+        .await?;
         self.audit
             .record_claim(
                 &mut tx,

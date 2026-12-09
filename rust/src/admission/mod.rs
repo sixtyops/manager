@@ -295,17 +295,6 @@ async fn admit(
     Ok((StatusCode::ACCEPTED, Json(json!({"job_id": id}))))
 }
 
-async fn status(pool: &SqlitePool, id: i64) -> Result<Json<Value>, Error> {
-    let state: String = sqlx::query_scalar(
-        "SELECT state FROM queue_jobs JOIN config_job_admission ON job_id = id WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?
-    .ok_or(Error::Missing)?;
-    Ok(Json(json!({"job_id": id, "state": state})))
-}
-
 async fn by_id(
     State(service): State<Service>,
     Extension(actor): Extension<InventoryActor>,
@@ -314,7 +303,9 @@ async fn by_id(
     if !actor.can_write() {
         return Err(Error::Forbidden);
     }
-    status(service.pool(), id).await
+    crate::executor::status(service.pool(), id)
+        .await?
+        .ok_or(Error::Missing)
 }
 
 async fn by_key(
@@ -331,7 +322,9 @@ async fn by_key(
         .await?
         .ok_or(Error::Missing)?;
     drop(conn);
-    status(service.pool(), id).await
+    crate::executor::status(service.pool(), id)
+        .await?
+        .ok_or(Error::Missing)
 }
 
 pub(crate) fn router(service: Service) -> Router {

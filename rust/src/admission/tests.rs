@@ -1,11 +1,41 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+
+#[path = "../executor/tests.rs"]
+mod executor;
+
+fn clock() -> ClockReading {
+    ClockReading {
+        utc_ms: 1_607_562_000_000,
+        monotonic: Instant::now(),
+    }
+}
+
+const WINDOW: WindowSettings<'static> = WindowSettings {
+    enabled: true,
+    zone: ScheduleZone::Named(jiff::tz::TimeZone::UTC),
+    days: &[
+        jiff::civil::Weekday::Wednesday,
+        jiff::civil::Weekday::Thursday,
+    ],
+    start_hour: 22,
+    end_hour: 4,
+    ramp_minutes: &[120],
+    ordinal: std::num::NonZeroUsize::MIN.saturating_add(1),
+    stored_cutoff: None,
+};
+
+const FENCE: DispatchFence<'static> = DispatchFence {
+    ap_id: 1,
+    intent_digest: &[1],
+    restore_epoch: 0,
+};
 use crate::{
     auth::Admin,
     bootstrap::storage::Database,
     queue::{
-        AttemptOutcome, Claim, Lease, LeaseRequest, ScheduledClaim, Transition,
+        AttemptOutcome, DispatchFence, Lease, LeaseRequest, ScheduledClaim, Transition,
         windows::{ScheduleZone, WindowSettings},
     },
 };
@@ -17,7 +47,10 @@ async fn setup() -> (tempfile::TempDir, Service) {
         .unwrap();
     let service = Service::open(database.pool()).await.unwrap();
     sqlx::raw_sql(
-        "INSERT INTO sites (id, name) VALUES (1, 'lab');
+        "INSERT INTO settings VALUES ('schedule_enabled', 'true'), ('schedule_days', 'wed,thu'),
+             ('schedule_start_hour', '22'), ('schedule_end_hour', '4'), ('timezone', 'UTC'),
+             ('firmware_window_ramp_minutes', '[120]');
+         INSERT INTO sites (id, name) VALUES (1, 'lab');
          INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture'),
                                             ('fixture-2', 1, 'verified', 1, 'fixture');
          INSERT INTO devices (id, ip, site_id, vendor, model, role, parent_device_id,
@@ -45,7 +78,7 @@ async fn insert_job(service: &Service, request: &str, targets: &str) -> i64 {
     sqlx::query(
         "INSERT INTO config_job_admission
          (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids)
-         VALUES (?, 1, 'operator', ?, X'01', '{\"site_id\":\"1\",\"stages\":[\"site\"]}', ?)",
+         VALUES (?, 1, 'test-operator', ?, X'01', '{\"site_id\":\"1\",\"stages\":[\"site\"]}', ?)",
     )
     .bind(id)
     .bind(request)
@@ -58,12 +91,13 @@ async fn insert_job(service: &Service, request: &str, targets: &str) -> i64 {
 }
 
 async fn claim(service: &Service) -> Lease {
-    let now = clock();
-    let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000).unwrap();
-    let Some(Claim::Ready(lease)) = service.queue.claim("1", &request, clock).await.unwrap() else {
-        panic!("Expected a ready claim")
-    };
-    lease
+    let job_id = sqlx::query_scalar(
+        "SELECT id FROM queue_jobs WHERE state IN ('claimed', 'queued') ORDER BY state = 'queued', id LIMIT 1",
+    )
+    .fetch_one(service.pool())
+    .await
+    .unwrap();
+    overnight_claim(service, job_id, clock()).await
 }
 
 async fn state(service: &Service, lease: &Lease) -> String {
@@ -122,12 +156,12 @@ async fn stop_racing_permit_serializes_dispatch_and_blocks_all_later_grants() {
     let admin = Admin::for_test();
     let (stopped, permit) = tokio::join!(
         stop::update(service.pool(), &admin, true, Some("maintenance")),
-        service.queue.grant_permit(&lease, 1, clock),
+        service.queue.grant_permit(&lease, 1, &FENCE, clock),
     );
     stopped.unwrap();
     assert!(permit.is_ok() || matches!(permit, Err(QueueError::TransitionRejected)));
     assert!(matches!(
-        service.queue.grant_permit(&lease, 1, clock).await,
+        service.queue.grant_permit(&lease, 1, &FENCE, clock).await,
         Err(QueueError::TransitionRejected)
     ));
     let (before, after): (i64, i64) = sqlx::query_as(
@@ -147,7 +181,7 @@ async fn empty_target_set_and_unfenced_dispatch_cannot_grant_permits() {
     let (_directory, service) = setup().await;
     let lease = admitted_claim(&service, "[]").await;
     assert!(matches!(
-        service.queue.grant_permit(&lease, 1, clock).await,
+        service.queue.grant_permit(&lease, 1, &FENCE, clock).await,
         Err(QueueError::TransitionRejected)
     ));
     assert!(matches!(
@@ -177,7 +211,7 @@ async fn configuration_write_cannot_bypass_admission_or_permits() {
         .unwrap();
     let lease = claim(&service).await;
     assert!(matches!(
-        service.queue.grant_permit(&lease, 1, clock).await,
+        service.queue.grant_permit(&lease, 1, &FENCE, clock).await,
         Err(QueueError::TransitionRejected)
     ));
     service
@@ -199,7 +233,7 @@ async fn configuration_write_cannot_bypass_admission_or_permits() {
     assert_eq!(state(&service, &admitted).await, "claimed");
     let _permit = service
         .queue
-        .grant_permit(&admitted, 1, clock)
+        .grant_permit(&admitted, 1, &FENCE, clock)
         .await
         .unwrap();
 }
@@ -226,7 +260,7 @@ async fn stop_before_permit_rejects_even_a_live_eligible_claim() {
         .unwrap();
     let lease = claim(&service).await;
     assert!(matches!(
-        service.queue.grant_permit(&lease, 1, clock).await,
+        service.queue.grant_permit(&lease, 1, &FENCE, clock).await,
         Err(QueueError::TransitionRejected)
     ));
     let starts: i64 = sqlx::query_scalar(
@@ -239,14 +273,22 @@ async fn stop_before_permit_rejects_even_a_live_eligible_claim() {
     stop::update(service.pool(), &Admin::for_test(), false, None)
         .await
         .unwrap();
-    let _permit = service.queue.grant_permit(&lease, 1, clock).await.unwrap();
+    let _permit = service
+        .queue
+        .grant_permit(&lease, 1, &FENCE, clock)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn permit_before_stop_completes_with_its_result_audit() {
     let (_directory, service) = setup().await;
     let lease = admitted_claim(&service, "[1]").await;
-    let _permit = service.queue.grant_permit(&lease, 1, clock).await.unwrap();
+    let _permit = service
+        .queue
+        .grant_permit(&lease, 1, &FENCE, clock)
+        .await
+        .unwrap();
     stop::update(
         service.pool(),
         &Admin::for_test(),
@@ -298,7 +340,7 @@ async fn permit_audit_failure_rolls_back_dispatch_intent() {
     .await
     .unwrap();
     assert!(matches!(
-        service.queue.grant_permit(&lease, 1, clock).await,
+        service.queue.grant_permit(&lease, 1, &FENCE, clock).await,
         Err(QueueError::Storage(_))
     ));
     assert_eq!(state(&service, &lease).await, "claimed");
@@ -306,10 +348,14 @@ async fn permit_audit_failure_rolls_back_dispatch_intent() {
         .execute(service.pool())
         .await
         .unwrap();
-    let permit = service.queue.grant_permit(&lease, 1, clock).await.unwrap();
+    let permit = service
+        .queue
+        .grant_permit(&lease, 1, &FENCE, clock)
+        .await
+        .unwrap();
     assert_eq!((permit.job_id(), permit.target_id()), (lease.job_id(), 1));
     assert!(matches!(
-        service.queue.grant_permit(&lease, 1, clock).await,
+        service.queue.grant_permit(&lease, 1, &FENCE, clock).await,
         Err(QueueError::TransitionRejected)
     ));
 }
@@ -318,7 +364,11 @@ async fn permit_audit_failure_rolls_back_dispatch_intent() {
 async fn stop_holds_remaining_targets_after_an_attempt_finishes() {
     let (_directory, service) = setup().await;
     let lease = admitted_claim(&service, "[1,2]").await;
-    let _permit = service.queue.grant_permit(&lease, 1, clock).await.unwrap();
+    let _permit = service
+        .queue
+        .grant_permit(&lease, 1, &FENCE, clock)
+        .await
+        .unwrap();
     stop::update(
         service.pool(),
         &Admin::for_test(),
@@ -349,7 +399,11 @@ async fn stop_holds_remaining_targets_after_an_attempt_finishes() {
 async fn result_audit_failure_preserves_the_fence_and_pending_attempt() {
     let (_directory, service) = setup().await;
     let lease = admitted_claim(&service, "[1,2]").await;
-    let _permit = service.queue.grant_permit(&lease, 1, clock).await.unwrap();
+    let _permit = service
+        .queue
+        .grant_permit(&lease, 1, &FENCE, clock)
+        .await
+        .unwrap();
     sqlx::query(
         "CREATE TRIGGER reject_result BEFORE INSERT ON audit_events
          WHEN json_extract(NEW.detail_json, '$.result') = 'result'
@@ -392,10 +446,14 @@ async fn result_audit_failure_preserves_the_fence_and_pending_attempt() {
     let next = claim(&service).await;
     assert_eq!(next.job_id(), lease.job_id());
     assert!(matches!(
-        service.queue.grant_permit(&next, 1, clock).await,
+        service.queue.grant_permit(&next, 1, &FENCE, clock).await,
         Err(QueueError::TransitionRejected)
     ));
-    let _permit = service.queue.grant_permit(&next, 2, clock).await.unwrap();
+    let _permit = service
+        .queue
+        .grant_permit(&next, 2, &FENCE, clock)
+        .await
+        .unwrap();
     assert!(matches!(
         service
             .queue
@@ -412,22 +470,10 @@ async fn result_audit_failure_preserves_the_fence_and_pending_attempt() {
 }
 
 async fn overnight_claim(service: &Service, job_id: i64, now: ClockReading) -> Lease {
-    use jiff::civil::Weekday::{Thursday, Wednesday};
-
-    let settings = WindowSettings {
-        enabled: true,
-        zone: ScheduleZone::Named(jiff::tz::TimeZone::UTC),
-        days: &[Wednesday, Thursday],
-        start_hour: 22,
-        end_hour: 4,
-        ramp_minutes: &[120],
-        ordinal: std::num::NonZeroUsize::new(2).unwrap(),
-        stored_cutoff: None,
-    };
     let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000).unwrap();
     let ScheduledClaim::Ready { lease, .. } = service
         .queue
-        .claim_scheduled("1", job_id, &request, || now, &settings)
+        .claim_scheduled("1", job_id, &request, || now, &WINDOW)
         .await
         .unwrap()
     else {
@@ -482,7 +528,7 @@ async fn failed_window_stays_closed_and_later_window_requires_resolution_after_r
     let lease = overnight_claim(&service, first, failed_window).await;
     let _permit = service
         .queue
-        .grant_permit(&lease, 1, || failed_window)
+        .grant_permit(&lease, 1, &FENCE, || failed_window)
         .await
         .unwrap();
     service
@@ -516,7 +562,7 @@ async fn failed_window_stays_closed_and_later_window_requires_resolution_after_r
     assert!(matches!(
         service
             .queue
-            .grant_permit(&lease, 2, || failed_window)
+            .grant_permit(&lease, 2, &FENCE, || failed_window)
             .await,
         Err(QueueError::TransitionRejected)
     ));
@@ -529,7 +575,10 @@ async fn failed_window_stays_closed_and_later_window_requires_resolution_after_r
     let retry = now("2020-12-10T01:05:00Z");
     let lease = overnight_claim(&service, next, retry).await;
     assert!(matches!(
-        service.queue.grant_permit(&lease, 2, || retry).await,
+        service
+            .queue
+            .grant_permit(&lease, 2, &FENCE, || retry)
+            .await,
         Err(QueueError::TransitionRejected)
     ));
     let later = ClockReading {
@@ -538,7 +587,10 @@ async fn failed_window_stays_closed_and_later_window_requires_resolution_after_r
     };
     let later_claim = overnight_claim(&service, next, later).await;
     assert!(matches!(
-        service.queue.grant_permit(&later_claim, 2, || later).await,
+        service
+            .queue
+            .grant_permit(&later_claim, 2, &FENCE, || later)
+            .await,
         Err(QueueError::TransitionRejected)
     ));
     assert_failure_hold_resolves_once(service.pool(), hold.0).await;
@@ -550,7 +602,10 @@ async fn failed_window_stays_closed_and_later_window_requires_resolution_after_r
     };
     let lease = overnight_claim(&service, next, retry).await;
     assert!(matches!(
-        service.queue.grant_permit(&lease, 2, || retry).await,
+        service
+            .queue
+            .grant_permit(&lease, 2, &FENCE, || retry)
+            .await,
         Err(QueueError::TransitionRejected)
     ));
     let later = ClockReading {
@@ -561,7 +616,7 @@ async fn failed_window_stays_closed_and_later_window_requires_resolution_after_r
     assert!(
         service
             .queue
-            .grant_permit(&lease, 2, || later)
+            .grant_permit(&lease, 2, &FENCE, || later)
             .await
             .is_ok()
     );

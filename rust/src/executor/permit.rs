@@ -1,30 +1,45 @@
 use super::{
-    ClaimAudit, ClockReading, Lease, MAX_QUEUED_JOBS, Queue, QueueError,
-    windows::{Decision, WindowError},
+    ClaimAudit, ClockReading, Lease, MAX_QUEUED_JOBS, Queue, QueueError, windows::Decision,
 };
 use crate::{admission::audit, stop};
 use sqlx::{SqliteConnection, SqlitePool};
 
-const DAY_MS: i64 = 86_400_000;
+#[path = "schedule.rs"]
+mod schedule;
+
+/// The approved intent and AP ownership observed before requesting dispatch.
+pub struct DispatchFence<'a> {
+    pub ap_id: i64,
+    pub intent_digest: &'a [u8],
+    /// Read before any preflight observations.
+    pub restore_epoch: i64,
+}
 
 /// Proof that Manager committed one dispatch intent for a target.
 #[must_use]
 pub struct DispatchPermit {
-    job_id: i64,
-    target_id: i64,
+    job: i64,
+    target: i64,
+    attempt: i64,
 }
 
 impl DispatchPermit {
+    /// The start audit ID also identifies the durable attempt.
+    #[must_use]
+    pub fn attempt_id(&self) -> i64 {
+        self.attempt
+    }
+
     /// The job that owns the attempt.
     #[must_use]
     pub fn job_id(&self) -> i64 {
-        self.job_id
+        self.job
     }
 
     /// The only target this permit authorizes.
     #[must_use]
     pub fn target_id(&self) -> i64 {
-        self.target_id
+        self.target
     }
 }
 
@@ -48,20 +63,27 @@ impl<A: ClaimAudit> Queue<A> {
         conn: &mut SqliteConnection,
         job_id: i64,
         admission: Option<Decision>,
+        ordinal: Option<std::num::NonZeroUsize>,
     ) -> sqlx::Result<()> {
-        let (date, cutoff) = match admission {
-            Some(Decision::Admit(window)) => (
+        let (date, cutoff, ordinal) = match (admission, ordinal) {
+            (Some(Decision::Admit(window)), Some(ordinal)) => (
                 Some(window.start_date.to_string()),
                 Some(window.cutoff_utc_ms),
+                Some(
+                    i64::try_from(ordinal.get())
+                        .map_err(|error| sqlx::Error::Encode(Box::new(error)))?,
+                ),
             ),
-            _ => (None, None),
+            _ => (None, None, None),
         };
         sqlx::query(
-            "UPDATE config_job_admission SET claim_window_start_date = ?, claim_window_cutoff_at = ?
+            "UPDATE config_job_admission SET claim_window_start_date = ?, claim_window_cutoff_at = ?,
+                 claim_window_ordinal = ?
              WHERE job_id = ?",
         )
         .bind(date)
         .bind(cutoff)
+        .bind(ordinal)
         .bind(job_id)
         .execute(conn)
         .await?;
@@ -89,17 +111,30 @@ impl<A: ClaimAudit> Queue<A> {
         .ok_or(QueueError::Full)
     }
 
+    /// Read the activation epoch before preflight. A restore invalidates earlier observations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if SQLite cannot read the epoch.
+    pub async fn restore_epoch(&self) -> Result<i64, QueueError> {
+        Ok(
+            sqlx::query_scalar("SELECT COALESCE(max(id), 0) FROM recovery_restores")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
     /// Commit one dispatch intent under a live lease in an open window.
     ///
     /// # Errors
     ///
-    /// Return an error if Stop or a failure hold blocks the permit, the fence
-    /// or target fails, or SQLite cannot commit the intent and start audit
-    /// together. Read back uncertain dispatch state after a commit error.
+    /// Returns an error when a safety check fails or SQLite cannot commit.
+    /// Read back uncertain dispatch state after a commit error.
     pub async fn grant_permit(
         &self,
         lease: &Lease,
         target_id: i64,
+        fence: &DispatchFence<'_>,
         read_clock: impl FnOnce() -> ClockReading,
     ) -> Result<DispatchPermit, QueueError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -107,44 +142,50 @@ impl<A: ClaimAudit> Queue<A> {
             return Err(QueueError::TransitionRejected);
         }
         let now = read_clock();
-        let instant =
-            jiff::Timestamp::from_millisecond(now.utc_ms).map_err(|_| WindowError::DateRange)?;
-        let utc_date = jiff::tz::TimeZone::UTC.to_datetime(instant).date();
-        let utc_day_end = (now.utc_ms.div_euclid(DAY_MS) + 1) * DAY_MS;
-        let (window_date, window_cutoff): (String, i64) = sqlx::query_as(
-            "SELECT COALESCE(a.claim_window_start_date, ?7), COALESCE(a.claim_window_cutoff_at, ?8)
+        let Decision::Admit(window) =
+            schedule::admission(&mut tx, lease.job_id, now.utc_ms).await?
+        else {
+            return Err(QueueError::TransitionRejected);
+        };
+        let window_date = window.start_date.to_string();
+        let window_cutoff: i64 = sqlx::query_scalar(
+            "SELECT min(a.claim_window_cutoff_at, ?8)
              FROM config_job_admission a
              JOIN queue_jobs j ON j.id = a.job_id
-             JOIN queue_site_leases l ON l.job_id = j.id AND l.site_id = j.site_id
              JOIN devices d ON d.id = ?1 AND CAST(d.site_id AS TEXT) = j.site_id
-             WHERE j.state = 'claimed' AND l.site_id = ?2 AND l.job_id = ?3
-               AND l.owner = ?4 AND l.generation = ?5 AND l.expires_at = ?6
-               AND a.dispatch_audit_id IS NULL
-               AND ?9 < COALESCE(a.claim_window_cutoff_at, ?8)
+             JOIN devices ap ON ap.id = COALESCE(d.parent_device_id, d.id)
+                            AND ap.site_id = d.site_id AND ap.role = 'ap'
+             WHERE j.state = 'claimed' AND j.id = ?2 AND j.site_id = ?3 AND ap.id = ?4
+               AND a.intent_digest = ?5 AND a.cancelled_at IS NULL AND a.dispatch_audit_id IS NULL
+               AND ?6 = (SELECT COALESCE(max(id), 0) FROM recovery_restores)
+               AND a.claim_window_start_date = ?7
+               AND ?9 < min(a.claim_window_cutoff_at, ?8)
                AND EXISTS (SELECT 1 FROM json_each(a.target_ids) WHERE value = ?1)
                AND NOT EXISTS (
+                   SELECT 1 FROM config_write_attempts w
+                   WHERE w.outcome IS NULL AND (w.ap_id = ap.id OR w.ap_id IS NULL)
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM config_write_attempts w WHERE w.target_id = ?1 AND w.outcome IS NULL
+               )
+               AND NOT EXISTS (
                    SELECT 1 FROM config_failure_holds h
-                   WHERE h.resolved_at IS NULL OR h.window_cutoff_at > ?9
-                      OR h.window_start_date >= COALESCE(a.claim_window_start_date, ?7)
+                   WHERE h.resolved_at IS NULL OR h.window_cutoff_at > ?9 OR h.window_start_date >= ?7
                )",
         )
         .bind(target_id)
-        .bind(&lease.site_id)
         .bind(lease.job_id)
-        .bind(&lease.owner)
-        .bind(lease.generation)
-        .bind(lease.expires_at)
-        .bind(utc_date.to_string())
-        .bind(utc_day_end)
+        .bind(&lease.site_id)
+        .bind(fence.ap_id)
+        .bind(fence.intent_digest)
+        .bind(fence.restore_epoch)
+        .bind(&window_date)
+        .bind(window.cutoff_utc_ms)
         .bind(now.utc_ms)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(QueueError::TransitionRejected)?;
-        if now.monotonic
-            >= self
-                .lease_deadline(&lease.site_id, lease.generation)
-                .await?
-        {
+        if !self.fence_is_live(&mut tx, lease, now.monotonic).await? {
             return Err(QueueError::TransitionRejected);
         }
         sqlx::query_scalar::<_, i64>(
@@ -155,6 +196,20 @@ impl<A: ClaimAudit> Queue<A> {
         .fetch_one(&mut *tx)
         .await?;
         let attempt_id = audit::record_attempt(&mut tx, lease.job_id, target_id, None).await?;
+        sqlx::query(
+            "INSERT INTO config_write_attempts
+                (id, job_id, target_id, ap_id, lease_generation, intent_digest, started_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(attempt_id)
+        .bind(lease.job_id)
+        .bind(target_id)
+        .bind(fence.ap_id)
+        .bind(lease.generation)
+        .bind(fence.intent_digest)
+        .bind(now.utc_ms)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE config_job_admission SET dispatch_target_id = ?, dispatch_audit_id = ?,
                  dispatch_window_start_date = ?, dispatch_window_cutoff_at = ?
@@ -169,8 +224,9 @@ impl<A: ClaimAudit> Queue<A> {
         .await?;
         tx.commit().await.map_err(QueueError::Commit)?;
         Ok(DispatchPermit {
-            job_id: lease.job_id,
-            target_id,
+            job: lease.job_id,
+            target: target_id,
+            attempt: attempt_id,
         })
     }
 
@@ -215,6 +271,26 @@ impl<A: ClaimAudit> Queue<A> {
             return Err(QueueError::TransitionRejected);
         }
 
+        let result = match outcome {
+            AttemptOutcome::Succeeded => "succeeded",
+            AttemptOutcome::Failed => "failed",
+            AttemptOutcome::NoEffect => "no_effect",
+        };
+        let updated = sqlx::query(
+            "UPDATE config_write_attempts SET finished_at = ?, outcome = ?
+             WHERE id = ? AND job_id = ? AND target_id = ? AND outcome IS NULL",
+        )
+        .bind(now.utc_ms)
+        .bind(result)
+        .bind(attempt_id)
+        .bind(lease.job_id)
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(QueueError::TransitionRejected);
+        }
+
         if matches!(outcome, AttemptOutcome::Failed) {
             sqlx::query(
                 "INSERT INTO config_failure_holds
@@ -230,26 +306,25 @@ impl<A: ClaimAudit> Queue<A> {
             .await?;
         }
 
-        let remaining: i64 = sqlx::query_scalar(
+        let (remaining, cancelled): (i64, bool) = sqlx::query_as(
             "UPDATE config_job_admission SET dispatch_target_id = NULL, dispatch_audit_id = NULL,
                  dispatch_window_start_date = NULL, dispatch_window_cutoff_at = NULL,
                  target_ids = CASE WHEN ? THEN json_remove(target_ids, (
                      SELECT '$[' || key || ']' FROM json_each(target_ids) WHERE value = ?
                  )) ELSE target_ids END
-             WHERE job_id = ? RETURNING json_array_length(target_ids)",
+             WHERE job_id = ? RETURNING json_array_length(target_ids), cancelled_at IS NOT NULL",
         )
         .bind(matches!(outcome, AttemptOutcome::Succeeded))
         .bind(target_id)
         .bind(lease.job_id)
         .fetch_one(&mut *tx)
         .await?;
-        let (result, state) = match outcome {
-            AttemptOutcome::Failed => ("failed", "failed"),
-            AttemptOutcome::Succeeded if remaining == 0 => ("succeeded", "done"),
-            AttemptOutcome::Succeeded => ("succeeded", "claimed"),
-            AttemptOutcome::NoEffect => ("no_effect", "claimed"),
+        let state = match outcome {
+            AttemptOutcome::Failed => "failed",
+            AttemptOutcome::Succeeded if remaining == 0 => "done",
+            AttemptOutcome::Succeeded | AttemptOutcome::NoEffect => "claimed",
         };
-        let state = if state == "claimed" && stop::stopped(&mut tx).await? {
+        let state = if state == "claimed" && (cancelled || stop::stopped(&mut tx).await?) {
             "held"
         } else {
             state

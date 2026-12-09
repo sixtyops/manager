@@ -1,0 +1,361 @@
+use super::*;
+
+use std::convert::Infallible;
+
+use axum::{ServiceExt, body::Body, extract::Request};
+
+async fn send(
+    mut app: impl ServiceExt<Request, Response = Response, Error = Infallible>,
+    request: Request,
+) -> StatusCode {
+    app.call(request).await.unwrap().status()
+}
+
+async fn cancel(service: &Service, lease: &Lease) -> StatusCode {
+    let request = Request::post(format!("/api/config-jobs/{}/cancel", lease.job_id()))
+        .extension(InventoryActor::for_test())
+        .body(Body::empty())
+        .unwrap();
+    send(crate::executor::router(service.pool().clone()), request).await
+}
+
+#[tokio::test]
+async fn cancel_before_permit_retires_claim_without_starting_an_attempt() {
+    let (_directory, service) = setup().await;
+    let lease = admitted_claim(&service, "[1]").await;
+    assert_eq!(cancel(&service, &lease).await, StatusCode::NO_CONTENT);
+
+    assert!(matches!(
+        service.queue.grant_permit(&lease, 1, &FENCE, clock).await,
+        Err(QueueError::TransitionRejected)
+    ));
+    let next = insert_job(&service, "next", "[1]").await;
+    assert_eq!(claim(&service).await.job_id(), next);
+    let status = crate::executor::status(service.pool(), lease.job_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status.0,
+        json!({"job_id": lease.job_id(), "state": "cancelled"})
+    );
+}
+
+#[tokio::test]
+async fn permit_before_cancel_preserves_recovery_and_stops_remaining_targets() {
+    let (_directory, service) = setup().await;
+    let lease = admitted_claim(&service, "[1,2]").await;
+    let permit = service
+        .queue
+        .grant_permit(&lease, 1, &FENCE, clock)
+        .await
+        .unwrap();
+    assert_eq!(cancel(&service, &lease).await, StatusCode::NO_CONTENT);
+
+    let status = crate::executor::status(service.pool(), lease.job_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status.0,
+        json!({"job_id": lease.job_id(), "state": "dispatching", "cancel_requested": true,
+               "attempt": {"id": permit.attempt_id(), "state": "recovery_pending"}})
+    );
+    let ordered: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_events WHERE action = 'config_job.cancel' AND id > ?)",
+    )
+    .bind(permit.attempt_id())
+    .fetch_one(service.pool())
+    .await
+    .unwrap();
+    assert!(ordered);
+    service
+        .queue
+        .record_outcome(&lease, AttemptOutcome::Succeeded, clock)
+        .await
+        .unwrap();
+    let status = crate::executor::status(service.pool(), lease.job_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status.0,
+        json!({"job_id": lease.job_id(), "state": "cancelled",
+               "attempt": {"id": permit.attempt_id(), "state": "succeeded"}})
+    );
+}
+
+#[tokio::test]
+async fn rejects_stale_lease_ap_approval_epoch_and_window() {
+    let (_directory, service) = setup().await;
+    let stale = admitted_claim(&service, "[2]").await;
+    let now = ClockReading {
+        monotonic: clock().monotonic + Duration::from_secs(61),
+        ..clock()
+    };
+    let lease = overnight_claim(&service, stale.job_id(), now).await;
+    assert!(lease.generation() > stale.generation());
+    assert!(matches!(
+        service.queue.grant_permit(&stale, 2, &FENCE, || now).await,
+        Err(QueueError::TransitionRejected)
+    ));
+    for fence in [
+        DispatchFence { ap_id: 2, ..FENCE },
+        DispatchFence {
+            intent_digest: &[2],
+            ..FENCE
+        },
+        DispatchFence {
+            restore_epoch: 1,
+            ..FENCE
+        },
+    ] {
+        assert!(matches!(
+            service.queue.grant_permit(&lease, 2, &fence, || now).await,
+            Err(QueueError::TransitionRejected)
+        ));
+    }
+    let permit = service
+        .queue
+        .grant_permit(&lease, 2, &FENCE, || now)
+        .await
+        .unwrap();
+    assert_eq!(permit.target_id(), 2);
+}
+
+#[tokio::test]
+async fn permit_rechecks_schedule_changes_committed_after_claim() {
+    let (_directory, service) = setup().await;
+    let lease = admitted_claim(&service, "[1]").await;
+
+    for (key, value) in [("schedule_end_hour", "23"), ("schedule_enabled", "false")] {
+        sqlx::query("UPDATE settings SET value = ? WHERE key = ?")
+            .bind(value)
+            .bind(key)
+            .execute(service.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            service.queue.grant_permit(&lease, 1, &FENCE, clock).await,
+            Err(QueueError::TransitionRejected)
+        ));
+        sqlx::query(
+            "UPDATE settings SET value = CASE key WHEN 'schedule_end_hour' THEN '4' ELSE 'true' END
+             WHERE key = ?",
+        )
+        .bind(key)
+        .execute(service.pool())
+        .await
+        .unwrap();
+    }
+    assert!(
+        service
+            .queue
+            .grant_permit(&lease, 1, &FENCE, clock)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn pending_attempt_reserves_cpe_after_it_moves_to_another_site() {
+    let (_directory, service) = setup().await;
+    let old = admitted_claim(&service, "[2]").await;
+    let permit = service
+        .queue
+        .grant_permit(&old, 2, &FENCE, clock)
+        .await
+        .unwrap();
+    let job = insert_job(&service, "moved", "[2]").await;
+    sqlx::raw_sql(
+        "INSERT INTO sites (id, name) VALUES (2, 'second site');
+         INSERT INTO secret_versions VALUES ('fixture-3', 1, 'verified', 1, 'fixture');
+         INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+         VALUES (3, '192.0.2.3', 2, 'tachyon', 'fixture', 'ap', 'fixture-3', 1);
+         UPDATE devices SET site_id = 2, parent_device_id = 3 WHERE id = 2;
+         UPDATE queue_jobs SET site_id = '2' WHERE state = 'queued';",
+    )
+    .execute(service.pool())
+    .await
+    .unwrap();
+    let now = clock();
+    let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000).unwrap();
+    let ScheduledClaim::Ready { lease, .. } = service
+        .queue
+        .claim_scheduled("2", job, &request, || now, &WINDOW)
+        .await
+        .unwrap()
+    else {
+        panic!("Expected a scheduled claim at the new site")
+    };
+    let fence = DispatchFence { ap_id: 3, ..FENCE };
+    assert!(matches!(
+        service.queue.grant_permit(&lease, 2, &fence, clock).await,
+        Err(QueueError::TransitionRejected)
+    ));
+    let error = sqlx::query(
+        "INSERT INTO config_write_attempts
+             (id, job_id, target_id, ap_id, lease_generation, intent_digest, started_at)
+         SELECT (SELECT max(id) FROM audit_events), ?, target_id, 3, ?, intent_digest, started_at
+         FROM config_write_attempts WHERE id = ?",
+    )
+    .bind(job)
+    .bind(lease.generation())
+    .bind(permit.attempt_id())
+    .execute(service.pool())
+    .await
+    .unwrap_err();
+    assert!(error.as_database_error().is_some_and(|error| {
+        error.message() == "Target already has an unresolved write attempt"
+    }));
+    service
+        .queue
+        .record_outcome(&old, AttemptOutcome::Succeeded, clock)
+        .await
+        .unwrap();
+    assert!(
+        service
+            .queue
+            .grant_permit(&lease, 2, &fence, clock)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn outcome_requires_an_unresolved_attempt_before_clearing_the_marker() {
+    let (_directory, service) = setup().await;
+    let lease = admitted_claim(&service, "[1]").await;
+    let permit = service
+        .queue
+        .grant_permit(&lease, 1, &FENCE, clock)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM config_write_attempts WHERE id = ?")
+        .bind(permit.attempt_id())
+        .execute(service.pool())
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        service
+            .queue
+            .record_outcome(&lease, AttemptOutcome::Failed, clock)
+            .await,
+        Err(QueueError::TransitionRejected)
+    ));
+    let status = crate::executor::status(service.pool(), lease.job_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status.0,
+        json!({"job_id": lease.job_id(), "state": "dispatching",
+               "attempt": {"id": permit.attempt_id(), "state": "recovery_pending"}})
+    );
+}
+
+#[tokio::test]
+async fn migrated_attempts_block_permits_until_recovery_finishes()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::bootstrap::storage::MIGRATIONS;
+    use sqlx::{migrate::Migrator, sqlite::SqliteConnectOptions};
+
+    let directory = tempfile::tempdir()?;
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(directory.path().join("manager.db"))
+            .create_if_missing(true),
+    )
+    .await?;
+    let prior = Migrator::with_migrations(
+        MIGRATIONS
+            .iter()
+            .take_while(|migration| migration.version < 20)
+            .cloned()
+            .collect(),
+    );
+    prior.run(&pool).await?;
+    sqlx::raw_sql(
+        "INSERT INTO settings VALUES ('schedule_enabled', 'true'), ('schedule_days', 'wed,thu'),
+             ('schedule_start_hour', '22'), ('schedule_end_hour', '4'), ('timezone', 'UTC'),
+             ('firmware_window_ramp_minutes', '[120]');
+         INSERT INTO sites (id, name) VALUES (2, 'current site');
+         INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture'),
+             ('fixture-2', 1, 'verified', 1, 'fixture'), ('fixture-4', 1, 'verified', 1, 'fixture');
+         INSERT INTO devices (id, ip, site_id, vendor, model, role, parent_device_id,
+                              secret_id, secret_version)
+         VALUES (1, '192.0.2.1', 2, 'tachyon', 'fixture', 'ap', NULL, 'fixture', 1),
+                (2, '192.0.2.2', 2, 'tachyon', 'fixture', 'cpe', 1, 'fixture-2', 1),
+                (4, '192.0.2.4', 2, 'tachyon', 'fixture', 'ap', NULL, 'fixture-4', 1);
+         INSERT INTO audit_events (id, actor, request_id, action)
+         VALUES (1, 'operator', 'a', 'write'), (2, 'operator', 'b', 'write'),
+                (3, 'operator', 'c', 'write');
+         INSERT INTO queue_jobs VALUES (1, 'config:a', '1', 'dispatching', 0, 0),
+             (2, 'config:b', '3', 'dispatching', 0, 0),
+             (3, 'config:c', '4', 'dispatching', 0, 0), (4, 'config:d', '2', 'queued', 0, 0);
+         INSERT INTO config_job_admission
+             (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids,
+              dispatch_target_id, dispatch_audit_id, dispatch_window_start_date,
+              dispatch_window_cutoff_at)
+         VALUES (1, 1, 'operator', 'a', X'01', '{}', '[2]', 2, 1, '2020-12-09', 1),
+                (2, 1, 'operator', 'b', X'01', '{}', '[99]', 99, 2, '2020-12-09', 1),
+                (3, 1, 'operator', 'c', X'01', '{}', '[1]', 1, 3, '2020-12-09', 1),
+                (4, 1, 'operator', 'd', X'01', '{}', '[1,4]', NULL, NULL, NULL, NULL);",
+    )
+    .execute(&pool)
+    .await?;
+    MIGRATIONS.run(&pool).await?;
+    let reservations: Vec<Option<i64>> =
+        sqlx::query_scalar("SELECT ap_id FROM config_write_attempts ORDER BY id")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(reservations, [Some(1), None, Some(1)]);
+    assert!(!crate::executor::prepare_restore(&mut *pool.acquire().await?).await?);
+
+    let queue = Queue::new(pool.clone(), ClaimWriter, clock).await?;
+    let now = clock();
+    let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000)?;
+    let ScheduledClaim::Ready { lease, .. } = queue
+        .claim_scheduled("2", 4, &request, || now, &WINDOW)
+        .await?
+    else {
+        panic!("Expected a claim at the current site")
+    };
+    let other_ap = DispatchFence { ap_id: 4, ..FENCE };
+    assert!(matches!(
+        queue.grant_permit(&lease, 4, &other_ap, clock).await,
+        Err(QueueError::TransitionRejected)
+    ));
+
+    for (site, job) in [("3", 2), ("4", 3), ("1", 1)] {
+        let ScheduledClaim::Recover(recovery) = queue
+            .claim_scheduled(site, job, &request, || now, &WINDOW)
+            .await?
+        else {
+            panic!("Expected to reclaim the legacy attempt for recovery")
+        };
+        queue
+            .record_outcome(&recovery, AttemptOutcome::Succeeded, clock)
+            .await?;
+        if job != 1 {
+            assert!(matches!(
+                queue.grant_permit(&lease, 1, &FENCE, clock).await,
+                Err(QueueError::TransitionRejected)
+            ));
+        }
+    }
+    assert_eq!(
+        queue
+            .grant_permit(&lease, 1, &FENCE, clock)
+            .await?
+            .target_id(),
+        1
+    );
+    let status = crate::executor::status(&pool, 1).await?.unwrap();
+    assert_eq!(
+        status.0,
+        json!({"job_id": 1, "state": "done", "attempt": {"id": 1, "state": "succeeded"}})
+    );
+    Ok(())
+}

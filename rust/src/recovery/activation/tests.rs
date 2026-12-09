@@ -27,8 +27,9 @@ use crate::{
         storage::Database,
     },
     queue::{
-        AttemptOutcome, Claim, ClaimAudit, ClaimEvent, ClockReading, Lease, LeaseRequest, Queue,
-        QueueError,
+        AttemptOutcome, ClaimAudit, ClaimEvent, ClockReading, DispatchFence, Lease, LeaseRequest,
+        Queue, QueueError, ScheduledClaim,
+        windows::{ScheduleZone, WindowSettings},
     },
     read_contract::ReadError,
 };
@@ -87,7 +88,10 @@ async fn restore_fixture(store: &SecretStore, admin: &Admin) -> Zeroizing<String
         .unwrap();
     store.verify_secret("radio", 1).await.unwrap();
     sqlx::raw_sql(
-        "INSERT INTO sites (id, name) VALUES (1, 'lab');
+        "INSERT INTO settings VALUES ('schedule_enabled', 'true'), ('schedule_days', 'thu,fri'),
+             ('schedule_start_hour', '0'), ('schedule_end_hour', '4'), ('timezone', 'UTC'),
+             ('firmware_window_ramp_minutes', '[120]');
+         INSERT INTO sites (id, name) VALUES (1, 'lab');
          INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
              VALUES (1, '192.0.2.1', 1, 'tachyon', 'fixture', 'ap', 'radio', 1);",
     )
@@ -97,7 +101,7 @@ async fn restore_fixture(store: &SecretStore, admin: &Admin) -> Zeroizing<String
     key
 }
 
-async fn insert_config_job(store: &SecretStore, request: &str, now: ClockReading) {
+async fn insert_config_job(store: &SecretStore, request: &str, now: ClockReading) -> i64 {
     let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let job = Queue::<FixtureAudit>::insert_admitted(&mut tx, request, "1", now.utc_ms)
         .await
@@ -113,20 +117,47 @@ async fn insert_config_job(store: &SecretStore, request: &str, now: ClockReading
     .await
     .unwrap();
     tx.commit().await.unwrap();
+    job
 }
 
-async fn claim(queue: &Queue<FixtureAudit>, now: ClockReading) -> Lease {
+static WINDOW: WindowSettings<'static> = WindowSettings {
+    enabled: true,
+    zone: ScheduleZone::Named(jiff::tz::TimeZone::UTC),
+    days: &[jiff::civil::Weekday::Thursday, jiff::civil::Weekday::Friday],
+    start_hour: 0,
+    end_hour: 4,
+    ramp_minutes: &[120],
+    ordinal: std::num::NonZeroUsize::MIN,
+    stored_cutoff: None,
+};
+
+async fn claim(queue: &Queue<FixtureAudit>, job_id: i64, now: ClockReading) -> Lease {
     let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000).unwrap();
-    let Some(Claim::Ready(lease)) = queue.claim("1", &request, || now).await.unwrap() else {
+    let ScheduledClaim::Ready { lease, .. } = queue
+        .claim_scheduled("1", job_id, &request, || now, &WINDOW)
+        .await
+        .unwrap()
+    else {
         panic!("Expected a ready claim")
     };
     lease
 }
 
+async fn fence(queue: &Queue<FixtureAudit>) -> DispatchFence<'static> {
+    DispatchFence {
+        ap_id: 1,
+        intent_digest: &[1],
+        restore_epoch: queue.restore_epoch().await.unwrap(),
+    }
+}
+
 async fn fail_job(store: &SecretStore, queue: &Queue<FixtureAudit>, now: ClockReading) {
-    insert_config_job(store, "first", now).await;
-    let lease = claim(queue, now).await;
-    let _permit = queue.grant_permit(&lease, 1, || now).await.unwrap();
+    let job = insert_config_job(store, "first", now).await;
+    let lease = claim(queue, job, now).await;
+    let _permit = queue
+        .grant_permit(&lease, 1, &fence(queue).await, || now)
+        .await
+        .unwrap();
     queue
         .record_outcome(&lease, AttemptOutcome::Failed, || now)
         .await
@@ -149,6 +180,64 @@ fn window_clocks() -> (ClockReading, ClockReading) {
 }
 
 #[tokio::test]
+async fn restore_refuses_pending_attempts_and_clears_resolved_history() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path()).await;
+    let admin = Admin::for_test();
+    let key = restore_fixture(&store, &admin).await;
+    store.export(11, admin.clone()).await.unwrap();
+
+    let (now, _) = window_clocks();
+    let queue = Queue::new(store.database.clone(), FixtureAudit, || now)
+        .await
+        .unwrap();
+    let stale = fence(&queue).await;
+    let job = insert_config_job(&store, "active", now).await;
+    let lease = claim(&queue, job, now).await;
+    let permit = queue.grant_permit(&lease, 1, &stale, || now).await.unwrap();
+    store.export(12, admin.clone()).await.unwrap();
+    assert!(matches!(
+        store.activate(11, 13, Some(key.clone()), &admin).await,
+        Err(RestoreError::ActiveAttempt)
+    ));
+    assert!(store.last_restore().await.unwrap().is_none());
+    assert_eq!(
+        crate::executor::status(&store.database, job)
+            .await
+            .unwrap()
+            .unwrap()
+            .0["attempt"]["id"],
+        permit.attempt_id()
+    );
+    queue
+        .record_outcome(&lease, AttemptOutcome::Succeeded, || now)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        store.activate(12, 13, Some(key.clone()), &admin).await,
+        Err(RestoreError::InvalidBackup)
+    ));
+    store.export(14, admin.clone()).await.unwrap();
+    store.activate(14, 13, Some(key), &admin).await.unwrap();
+    assert!(
+        crate::executor::status(&store.database, job)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let job = insert_config_job(&store, "after-restore", now).await;
+    let lease = claim(&queue, job, now).await;
+    assert!(matches!(
+        queue.grant_permit(&lease, 1, &stale, || now).await,
+        Err(QueueError::TransitionRejected)
+    ));
+    let fresh = fence(&queue).await;
+    assert!(queue.grant_permit(&lease, 1, &fresh, || now).await.is_ok());
+}
+
+#[tokio::test]
 async fn restore_keeps_unresolved_hold_in_failed_and_later_windows() {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path()).await;
@@ -168,11 +257,13 @@ async fn restore_keeps_unresolved_hold_in_failed_and_later_windows() {
     store.activate(11, 12, Some(key), &admin).await.unwrap();
 
     assert_eq!(queue.job_id("discarded").await.unwrap(), None);
-    insert_config_job(&store, "after-restore", failed_window).await;
+    let job = insert_config_job(&store, "after-restore", failed_window).await;
     for now in [failed_window, later_window] {
-        let lease = claim(&queue, now).await;
+        let lease = claim(&queue, job, now).await;
         assert!(matches!(
-            queue.grant_permit(&lease, 1, || now).await,
+            queue
+                .grant_permit(&lease, 1, &fence(&queue).await, || now)
+                .await,
             Err(QueueError::TransitionRejected)
         ));
     }
@@ -198,14 +289,21 @@ async fn restore_keeps_resolved_hold_and_its_failed_window_closed() {
 
     store.activate(11, 12, Some(key), &admin).await.unwrap();
 
-    insert_config_job(&store, "after-restore", failed_window).await;
-    let lease = claim(&queue, failed_window).await;
+    let job = insert_config_job(&store, "after-restore", failed_window).await;
+    let lease = claim(&queue, job, failed_window).await;
     assert!(matches!(
-        queue.grant_permit(&lease, 1, || failed_window).await,
+        queue
+            .grant_permit(&lease, 1, &fence(&queue).await, || failed_window)
+            .await,
         Err(QueueError::TransitionRejected)
     ));
-    let lease = claim(&queue, later_window).await;
-    assert!(queue.grant_permit(&lease, 1, || later_window).await.is_ok());
+    let lease = claim(&queue, job, later_window).await;
+    assert!(
+        queue
+            .grant_permit(&lease, 1, &fence(&queue).await, || later_window)
+            .await
+            .is_ok()
+    );
 }
 
 async fn send_request(

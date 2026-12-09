@@ -102,6 +102,7 @@ pub async fn serve() -> Result<(), StartupError> {
                 .merge(crate::firmware::router(firmware.clone())),
             inventory::router(inventory.clone())
                 .merge(crate::stop::read_router(queue_pool.clone()))
+                .merge(crate::executor::router(queue_pool.clone()))
                 .merge(crate::admission::router(admission))
                 .merge(crate::firmware::upload_router(firmware))
                 .merge(snapshots::web::router(recovery)),

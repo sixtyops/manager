@@ -18,7 +18,7 @@ Supply `Idempotency-Key` to retry admission safely. While Stop is clear, the sam
 
 An admin sets Stop with `POST /api/config/stop` and a `reason`. Repeated calls preserve the first actor, reason, and UTC timestamp. Read the current state with `GET /api/config/stop`. To clear Stop, send `{"stopped":false}` to the same POST endpoint. Held jobs stay held. While Stop is set, submissions return HTTP 409. A committed permit can finish after Stop. A job with zero eligible targets cannot receive a permit.
 
-The first failed attempt closes its dispatch window and blocks permits in later windows until an admin resolves the hold. The hold survives restart. Scheduled permits use the maintenance window's local start date and cutoff. Unscheduled permits use the UTC date and the next UTC midnight.
+The first failed attempt closes its dispatch window and blocks permits in later windows until an admin resolves the hold. The hold survives restart. Every permit requires a scheduled claim. Manager checks the persisted schedule when it grants a permit and enforces the earlier of the claim and current cutoffs.
 
 As an admin, call `GET /api/config/failure-hold` to read the oldest unresolved hold, or `null` when all holds are resolved. The hold includes its ID, window start date, job ID, device ID, and failure code. The failure time and cutoff are UTC Unix milliseconds.
 

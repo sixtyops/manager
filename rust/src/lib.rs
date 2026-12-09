@@ -6,6 +6,7 @@ mod auth;
 mod bootstrap;
 mod config;
 mod config_preview;
+mod executor;
 mod firmware;
 mod health;
 pub mod queue;
