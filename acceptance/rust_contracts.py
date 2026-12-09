@@ -4,6 +4,19 @@ import pytest
 
 
 REQUIRED_TESTS = (
+    "acceptance/test_inventory.py::test_settings_read_and_write",
+    "acceptance/test_settings.py::test_settings_survive_restart",
+    "acceptance/test_settings.py::test_settings_can_return_to_auto_timezone",
+    "acceptance/test_settings.py::test_invalid_scheduler_settings_reject_the_patch[unknown-time-zone]",
+    "acceptance/test_settings.py::test_invalid_scheduler_settings_reject_the_patch[non-numeric-site-id]",
+    "acceptance/test_settings.py::test_invalid_scheduler_settings_reject_the_patch[zero-site-id]",
+    "acceptance/test_settings.py::test_invalid_scheduler_settings_reject_the_patch[out-of-range-site-id]",
+    "acceptance/test_settings.py::test_invalid_scheduler_settings_reject_the_patch[site-ids-as-ap-addresses]",
+    "acceptance/test_settings.py::test_invalid_scheduler_settings_reject_the_patch[invalid-ap-address]",
+    "acceptance/test_settings.py::test_invalid_scheduler_settings_reject_the_patch[missing-ap-address]",
+    "acceptance/test_settings.py::test_invalid_scheduler_settings_reject_the_patch[ap-addresses-as-site-ids]",
+    "acceptance/test_settings.py::test_settings_webhook_stays_out_of_responses",
+    "acceptance/test_health.py::test_health_checks_database_on_each_request",
     "acceptance/test_auth.py::test_first_run_setup",
     "acceptance/test_auth.py::test_concurrent_first_run_setup",
     "acceptance/test_auth.py::test_login_rejects_bad_password_and_authenticates_admin",
