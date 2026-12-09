@@ -157,8 +157,8 @@ impl<A: ClaimAudit> Queue<A> {
             return Err(QueueError::TransitionRejected);
         };
         let window_date = window.start_date.to_string();
-        let window_cutoff: i64 = sqlx::query_scalar(
-            "SELECT min(a.claim_window_cutoff_at, ?8)
+        let (window_cutoff, reserved_ap_id): (i64, i64) = sqlx::query_as(
+            "SELECT min(a.claim_window_cutoff_at, ?8), ap.id
              FROM config_job_admission a
              JOIN queue_jobs j ON j.id = a.job_id
              JOIN devices d ON d.id = ?1 AND CAST(d.site_id AS TEXT) = j.site_id
@@ -199,7 +199,7 @@ impl<A: ClaimAudit> Queue<A> {
         }
         let observed_at = jiff::Timestamp::from_millisecond(now.utc_ms)
             .map_err(|_| QueueError::TransitionRejected)?;
-        let applicable = match approval::check_permit(
+        let firmware_fresh_until_ms = match approval::check_permit(
             config_store,
             &mut tx,
             lease.job_id,
@@ -208,8 +208,8 @@ impl<A: ClaimAudit> Queue<A> {
         )
         .await
         {
-            Ok(()) => true,
-            Err(QueueError::TransitionRejected) => false,
+            Ok(deadline) => Some(deadline),
+            Err(QueueError::TransitionRejected) => None,
             Err(error) => return Err(error),
         };
         let ready = read_clock();
@@ -220,7 +220,7 @@ impl<A: ClaimAudit> Queue<A> {
         {
             return Err(QueueError::TransitionRejected);
         }
-        if !applicable {
+        if firmware_fresh_until_ms.is_none_or(|deadline| ready.utc_ms >= deadline) {
             sqlx::query("UPDATE queue_jobs SET state = 'held', updated_at = ? WHERE id = ?")
                 .bind(ready.utc_ms)
                 .bind(lease.job_id)
@@ -247,7 +247,7 @@ impl<A: ClaimAudit> Queue<A> {
         .bind(attempt_id)
         .bind(lease.job_id)
         .bind(target_id)
-        .bind(fence.ap_id)
+        .bind(reserved_ap_id)
         .bind(lease.generation)
         .bind(fence.intent_digest)
         .bind(now.utc_ms)

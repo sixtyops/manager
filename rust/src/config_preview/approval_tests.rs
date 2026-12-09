@@ -31,6 +31,7 @@ fn approved_revision_holds_on_changed_scope_class_or_inputs() {
         targets: vec![target],
         gaps: vec![],
         impact: Impact::default(),
+        firmware_fresh_until_ms: Some(180_000),
     };
     let window = (
         json!({"start_date": "1970-01-01", "cutoff_utc_ms": 1000}),

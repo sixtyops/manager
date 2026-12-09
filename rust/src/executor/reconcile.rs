@@ -7,6 +7,7 @@ use crate::recovery::SecretStore;
 
 impl<A: ClaimAudit> Queue<A> {
     /// Persist a permit before calling the private write adapter.
+    /// The committed attempt reserves the target's AP until reconciliation records an outcome.
     /// Follow an acknowledgement with reconciliation.
     ///
     /// Returns true if the adapter received an acknowledgement within the lease

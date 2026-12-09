@@ -24,6 +24,7 @@ pub(super) struct Plan {
     pub(super) targets: Vec<Target>,
     pub(super) gaps: Vec<Value>,
     pub(super) impact: Impact,
+    pub(super) firmware_fresh_until_ms: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -67,6 +68,7 @@ struct Observation {
     device: Device,
     status: String,
     firmware: Option<String>,
+    last_seen_at: Option<i64>,
 }
 
 impl Impact {
@@ -91,7 +93,8 @@ async fn observations(
         "SELECT d.id, d.vendor, d.model, d.site_id, d.parent_device_id, m.group_id,
                 CASE WHEN s.expires_at > ?1 THEN d.measured_status ELSE 'unknown' END AS status,
                 CASE WHEN d.last_seen_at > ?1 - ?2 AND d.last_seen_at <= ?1
-                     THEN NULLIF(d.firmware_version, '') END AS firmware
+                     THEN NULLIF(d.firmware_version, '') END AS firmware,
+                d.last_seen_at
          FROM devices d JOIN inventory_device_state s ON s.id = d.id
          LEFT JOIN ap_group_memberships m ON m.ap_id = coalesce(d.parent_device_id, d.id)
          WHERE d.role = ?3 AND d.id > ?4 ORDER BY d.id LIMIT 128",
@@ -116,6 +119,7 @@ pub(super) async fn read(
     let mut targets = Vec::new();
     let mut gaps = Vec::new();
     let mut selected_aps = BTreeSet::new();
+    let mut firmware_fresh_until_ms: Option<i64> = None;
     let keys = OnceCell::new();
 
     for role in ["ap", "cpe"] {
@@ -136,6 +140,11 @@ pub(super) async fn read(
                 }
                 if !selected {
                     continue;
+                }
+                if let Some(seen) = row.last_seen_at.filter(|_| row.firmware.is_some()) {
+                    let deadline = (seen + FIRMWARE_FRESHNESS_SECONDS) * 1_000;
+                    firmware_fresh_until_ms =
+                        Some(firmware_fresh_until_ms.map_or(deadline, |prior| prior.min(deadline)));
                 }
                 impact
                     .ap_ids
@@ -171,6 +180,7 @@ pub(super) async fn read(
         targets,
         gaps,
         impact,
+        firmware_fresh_until_ms,
     })
 }
 

@@ -330,6 +330,7 @@ fn accepted(id: i64) -> (StatusCode, Json<Value>) {
 }
 
 /// Recompute the current scope and class in the permit transaction.
+/// Return the exclusive firmware freshness deadline in UTC milliseconds.
 /// Hold when approval is missing, stale, or ineligible.
 /// Acquire the secret-slot read guard before opening the transaction.
 pub(crate) async fn check_permit(
@@ -338,7 +339,7 @@ pub(crate) async fn check_permit(
     job_id: i64,
     target_id: i64,
     now: Timestamp,
-) -> Result<(), QueueError> {
+) -> Result<i64, QueueError> {
     let intent: String =
         sqlx::query_scalar("SELECT intent_json FROM config_job_admission WHERE job_id = ?")
             .bind(job_id)
@@ -372,7 +373,9 @@ pub(crate) async fn check_permit(
         restore_epoch(conn).await?,
         now,
     )
-    .map_err(|_| QueueError::TransitionRejected)
+    .map_err(|_| QueueError::TransitionRejected)?;
+    plan.firmware_fresh_until_ms
+        .ok_or(QueueError::TransitionRejected)
 }
 
 #[cfg(test)]
