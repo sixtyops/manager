@@ -40,6 +40,7 @@ class FakeEPMP:
         }
         self.pending = None
         self.flash = "idle"
+        self.flash_polls_remaining = 0
         self.session = 0
         self.expires = self.hold_until = None
         self.lock = Lock()
@@ -110,6 +111,7 @@ class FakeEPMP:
             if self.flash != "idle":
                 return {"success": 0}, 409
             self.flash = "uploaded" if modern else "flashing"
+            self.flash_polls_remaining = 2
             return {"success": 1}, 200
         if modern and endpoint in {"upgrade_sw_image_local", status}:
             if form.get("type") != "device" or form.get("debug") != "true":
@@ -121,6 +123,9 @@ class FakeEPMP:
                 return {"success": 1}, 200
         if endpoint == status:
             if self.flash == "flashing":
+                if self.flash_polls_remaining:
+                    self.flash_polls_remaining -= 1
+                    return {"success": 1, "status": 0}, 200
                 self.inactive = self.image_version
                 self.flash = "ready"
             return {"success": 1, "status": 7 if self.flash == "ready" else 0}, 200
