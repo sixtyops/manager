@@ -84,7 +84,7 @@ def test_monitor_uses_firmware_hold_term_in_ui_text():
     text = re.sub(r"(drawerCanaryHoldDays|firmware_canary_hold_days)", "", template)
 
     assert "canary" not in text.lower()
-    assert "Firmware Hold unavailable. Updates remain held." in template
+    assert "Manager could not check the firmware hold, so scheduled updates for this model are paused." in template
 
 
 def test_resolved_queue_failure_moves_first_in_later_window(mock_db):

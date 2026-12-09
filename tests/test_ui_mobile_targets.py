@@ -26,7 +26,7 @@ def test_phone_block_raises_text_and_targets():
     assert 'height: 44px; transform: translate(-50%, -50%);' in block
     assert re.search(r'\.tree-table input\[type="checkbox"\],\s*\.config-section-body input\[type="checkbox"\] \{[^}]*width: 44px; height: 44px;', block)
     for selector in ('.btn', '.cfg-save-btn', '.fleet-chip', '.user-btn', '.sh-segmented .sh-view-tab',
-                     '.drawer-fw-chip', '.drawer-fw-del', '.drawer-fw-meta a', '.dropdown-item'):
+                     '.drawer-fw-item', '.drawer-fw-status', '.drawer-fw-meta a', '.dropdown-item'):
         assert selector in block
     # These selectors outrank the phone .btn and .drawer-day-btn rules.
     assert '.drawer-day-btn, .drawer-day-btn.active { padding: 3px 0; font-size: 1rem; }' in block

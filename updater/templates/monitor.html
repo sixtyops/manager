@@ -1974,123 +1974,127 @@
             gap: 4px;
         }
 
+        /* Firmware list (#1013): one 44 px row per version, grouped by model.
+           A phone shows one column; a wide drawer shows groups side by side. */
         .drawer-fw-list {
             flex: 1;
-            display: flex;
-            flex-direction: column;
-            gap: 3px;
-            font-size: var(--text-sm);
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 12px;
             min-height: 32px;
         }
-
-        .drawer-fw-row {
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            gap: 6px;
+        @media (min-width: 769px) {
+            .drawer-fw-list { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
         }
+        .drawer-fw-group { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 
         .drawer-fw-type-label {
             font-size: var(--text-xs);
             color: var(--text-dim);
             text-transform: uppercase;
             font-weight: 600;
-            min-width: 48px;
-            flex-shrink: 0;
         }
 
-        .drawer-fw-chip {
-            display: inline-flex;
-            align-items: center;
-            flex-shrink: 0;
-            white-space: nowrap;
-            gap: 4px;
-            padding: 3px 8px;
-            background: var(--border-light);
-            border: 1px solid transparent;
+        .drawer-fw-items {
+            overflow: hidden;
+            border: 1px solid var(--border);
             border-radius: var(--radius-sm);
+            background: var(--bg-card);
+        }
+
+        /* Row: pin button (check and version) | status word | 44 px remove
+           column. The three are sibling buttons. */
+        .drawer-fw-item {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto 44px;
+            align-items: center;
+            height: 44px;
+            border-top: 1px solid var(--border-light);
             color: var(--text-subtle);
             font-family: var(--font-mono);
-            font-size: var(--text-sm);
+            font-size: var(--text-base);
+        }
+        .drawer-fw-pick {
+            display: grid;
+            grid-template-columns: 16px minmax(0, 1fr);
+            align-items: center;
+            min-width: 0;
+            height: 44px;
+            padding: 0 0 0 4px;
+            border: 0;
+            background: none;
+            color: inherit;
+            font: inherit;
+            text-align: left;
             cursor: pointer;
-            transition: all var(--tr-fast);
         }
+        .drawer-fw-items > :first-child { border-top: 0; }
+        .drawer-fw-item:hover { background: var(--border-light); }
 
-        .drawer-fw-chip:hover {
-            background: var(--border);
-        }
+        /* Pinned row: check and light teal fill. Status words keep their colours. */
+        .drawer-fw-item.active { background: #E6F4F1; }
+        .drawer-fw-item.active:hover { background: var(--primary-bg); }
+        .drawer-fw-item.active .drawer-fw-pick::before { content: "✓"; grid-column: 1; color: var(--primary-fill); font-family: var(--font-sans); font-weight: 700; }
+        .drawer-fw-item.active .drawer-fw-ver { color: var(--primary-text); font-weight: 700; }
 
-        /* Hover-revealed remove control on each firmware pill (#221). Visible
-           affordance — not a hidden right-click — matching the app's delete UX. */
-        .drawer-fw-del {
-            margin-left: 2px;
+        .drawer-fw-ver { grid-column: 2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+        /* Status: one word. A tap opens the detail line. */
+        .drawer-fw-status {
+            grid-column: 2;
+            min-width: 44px;
+            height: 44px;
+            padding: 0 10px;
+            border: 0;
+            background: none;
             font-family: var(--font-sans);
-            font-weight: 700;
-            line-height: 1;
-            color: var(--state-neutral-text);
-            opacity: 0;
-            transition: opacity var(--tr-fast), color var(--tr-fast);
+            font-size: var(--text-sm);
+            font-weight: 600;
+            text-decoration: underline dotted;
+            text-underline-offset: 3px;
+            cursor: pointer;
         }
-        .drawer-fw-chip:hover .drawer-fw-del { opacity: 0.6; }
-        .drawer-fw-del:hover { opacity: 1; color: var(--danger, #dc2626); }
+        /* Blocked and Waiting are badges: a light fill behind the word only. */
+        .drawer-fw-status.blocked, .drawer-fw-status.incomplete { color: var(--danger-text); }
+        .drawer-fw-status.blocked > span { padding: 2px 6px; border-radius: 4px; background: var(--danger-bg); }
+        .drawer-fw-status.waiting { color: var(--warning-text); }
+        .drawer-fw-status.waiting > span { padding: 2px 6px; border-radius: 4px; background: var(--warning-bg); }
+        .drawer-fw-status.duplicate { color: var(--state-neutral-text); }
+        .drawer-fw-status.beta { color: var(--info-text); }
+        /* Teal, not green: green marks only device health. */
+        .drawer-fw-status.ready { color: var(--primary-text); }
 
-        /* Per-file health flags (#222) */
-        .drawer-fw-warn {
-            font-size: var(--text-2xs);
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: 0.03em;
-            color: var(--danger, #dc2626);
-        }
-        .drawer-fw-dup {
-            font-size: var(--text-2xs);
-            text-transform: uppercase;
-            letter-spacing: 0.03em;
+        /* Remove mark: fixed 44 px column on every row, so all marks line up. */
+        .drawer-fw-del {
+            grid-column: 3;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            width: 44px;
+            height: 44px;
+            padding: 0;
+            border: 0;
+            background: none;
+            font-size: 1rem;
             color: var(--text-muted);
+            cursor: pointer;
         }
+        .drawer-fw-item.active .drawer-fw-del { color: var(--text-subtle); }
+        .drawer-fw-del:hover { color: var(--danger-text); }
 
-        .drawer-fw-chip.active:hover {
-            background: var(--primary-fill-hover);
-        }
+        .drawer-fw-pick:focus-visible,
+        .drawer-fw-status:focus-visible,
+        .drawer-fw-del:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 
-        .drawer-fw-chip.active::before { content: "✓"; font-family: var(--font-sans); }
-        .drawer-fw-chip.active {
-            background: var(--primary-fill);
-            color: #FFFFFF;
-            border: 1px solid var(--primary-fill);
-            font-weight: 600;
-        }
-
-        .drawer-fw-beta-label {
-            font-size: var(--text-2xs);
-            font-weight: 600;
-            text-transform: uppercase;
-            color: #b45309;
-            letter-spacing: 0.03em;
-        }
-
-        .drawer-fw-chip.beta {
-            border: 1px dashed var(--warning-hover);
-        }
-
-        .drawer-fw-chip.beta.active {
-            border-color: var(--primary-text);
-        }
-
-        .drawer-fw-chip.quarantine {
-            opacity: 0.65;
-        }
-
-        .drawer-fw-quarantine-label {
-            font-size: var(--text-2xs);
-            font-weight: 600;
-            text-transform: uppercase;
-            color: var(--warning-text);
-            letter-spacing: 0.03em;
-        }
-
-        .drawer-fw-chip.quarantine.active .drawer-fw-quarantine-label {
-            color: var(--primary-text);
+        /* Detail line under the row. It does not cover the next row. */
+        .drawer-fw-detail {
+            padding: 8px 12px 8px 22px;
+            border-top: 1px solid var(--border-light);
+            background: var(--bg-subtle);
+            color: var(--text);
+            font-family: var(--font-sans);
+            font-size: var(--text-sm);
+            line-height: 1.4;
         }
 
         .drawer-fw-empty {
@@ -2945,15 +2949,11 @@
             .drawer-day-btn, .drawer-day-btn.active { padding: 3px 0; font-size: 1rem; }
             .drawer-days { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
             .status-bar-actions .btn, .status-bar-inline-actions .btn { font-size: 1rem; }
-            /* Updates drawer: firmware chips, the remove mark and the Check Now
-               link. A chip wraps inside the column, so a 320 px screen does not
-               scroll sideways. Touch has no hover, so the remove mark stays
-               visible. Its negative margins keep the chip at 44 pt. */
-            .drawer-fw-chip { min-height: 44px; max-width: 100%; flex-wrap: wrap; white-space: normal; font-size: 1rem; }
-            .drawer-fw-del {
-                display: inline-flex; align-items: center; justify-content: center;
-                min-width: 44px; min-height: 44px; margin: -3px -8px -3px 0; opacity: 0.6;
-            }
+            /* Updates drawer: firmware rows stay 44 px. The 15 px version and
+               13 px status fit one line at 375 px; the 360 px rule shrinks them. */
+            .drawer-fw-item { font-size: 0.9375rem; }
+            .drawer-fw-status { font-size: 0.8125rem; }
+            .drawer-fw-detail { font-size: 0.875rem; }
             .drawer-fw-meta a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 8px; font-size: 1rem; }
             .dropdown-item { min-height: 44px; font-size: 1rem; }
 
@@ -3009,6 +3009,13 @@
             .config-section-body input[type="checkbox"]:focus-visible { outline: none; }
             .tree-table input[type="checkbox"]:focus-visible::before,
             .config-section-body input[type="checkbox"]:focus-visible::before { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+        }
+
+        @media (max-width: 360px) {
+            /* 14 px version, 12 px status and 8 px status padding keep the
+               longest version and "Waiting" on one line at 320 px. */
+            .drawer-fw-item { font-size: 0.875rem; }
+            .drawer-fw-status { font-size: 0.75rem; padding: 0 8px; }
         }
     </style>
 </head>
@@ -9549,54 +9556,87 @@
             let html = '';
             const hasBeta = drawerFwFiles.some(f => f.channel === 'beta');
             if (drawerBetaEnabled && !hasBeta) {
-                html += `<div style="margin-bottom:8px;font-size:11px;color:var(--text-muted);font-style:italic;">No current beta firmware available. Using latest stable.</div>`;
+                html += `<div style="grid-column:1/-1;font-size:11px;color:var(--text-muted);font-style:italic;">No current beta firmware available. Using latest stable.</div>`;
             }
             for (const type of typeOrder) {
                 if (!groups[type] || groups[type].length === 0) continue;
-                html += `<div class="drawer-fw-row">`;
+                html += `<div class="drawer-fw-group">`;
                 html += `<span class="drawer-fw-type-label">${typeLabels[type]}</span>`;
+                html += `<div class="drawer-fw-items">`;
                 // "Latest" tracks the newest available firmware (and follows the beta
                 // toggle). It's the default; picking a specific version below pins it.
                 if (type !== 'unknown') {
                     const latestActive = !drawerFwSelected[type];
-                    html += `<span class="drawer-fw-chip${latestActive ? ' active' : ''}" onclick="selectDrawerFw('','${type}')" title="Always use the newest available firmware">Latest</span>`;
+                    html += `<div class="drawer-fw-item${latestActive ? ' active' : ''}"><button type="button" class="drawer-fw-pick" aria-pressed="${latestActive}" onclick="selectDrawerFw('','${type}')" title="Always use the newest available firmware"><span class="drawer-fw-ver">Latest</span></button></div>`;
                 }
                 for (const f of groups[type]) {
                     const versionLabel = fwVersionLabel(f.name);
-                    const isBeta = f.channel === 'beta';
                     const isActive = drawerFwSelected[type] === f.name;
                     const escapedName = f.name.replace(/'/g, "\\'");
-                    const effectiveHold = f.effective_hold || { held: true, available: false };
-                    const inHold = effectiveHold.held === true;
-                    html += `<span class="drawer-fw-chip${isActive ? ' active' : ''}${isBeta ? ' beta' : ''}${inHold ? ' quarantine' : ''}" onclick="selectDrawerFw('${escapedName}','${type}')"`;
-                    if (inHold) {
-                        const reason = effectiveHold.available
-                            ? (effectiveHold.clears_at ? `Held until ${effectiveHold.clears_at.slice(0, 10)}` : 'Firmware Hold is active')
-                            : 'Firmware Hold unavailable. Updates remain held.';
-                        html += ` title="${reason}"`;
+                    const st = drawerFwStatus(f);
+                    html += `<div class="drawer-fw-item${isActive ? ' active' : ''}">`;
+                    html += `<button type="button" class="drawer-fw-pick" aria-pressed="${isActive}" onclick="selectDrawerFw('${escapedName}','${type}')"${st.word ? '' : ` title="${st.detail}"`}><span class="drawer-fw-ver">${versionLabel}</span></button>`;
+                    if (st.word) {
+                        html += `<button type="button" class="drawer-fw-status ${st.word.toLowerCase()}" aria-expanded="false" title="${st.detail}" onclick="toggleDrawerFwDetail(this,event)"><span>${st.word}</span></button>`;
                     }
-                    html += `>`;
-                    html += `${versionLabel}`;
-                    if (isBeta) html += `<span class="drawer-fw-beta-label">beta</span>`;
-                    if (inHold) {
-                        html += `<span class="drawer-fw-quarantine-label">${effectiveHold.available ? 'Held' : 'Hold unavailable'}</span>`;
-                    } else if (effectiveHold.available && effectiveHold.cleared_by_device) {
-                        html += `<span class="drawer-fw-quarantine-label">Cleared by confirmed device</span>`;
-                    } else if (effectiveHold.available && effectiveHold.clears_at) {
-                        html += `<span class="drawer-fw-quarantine-label">Cleared ${effectiveHold.clears_at.slice(0, 10)}</span>`;
-                    }
-                    if (f.incomplete) {
-                        html += `<span class="drawer-fw-warn" title="Looks incomplete: much smaller than the other firmware for this model, likely a truncated download. Re-download or remove it.">&#9888; incomplete</span>`;
-                    } else if (f.duplicate) {
-                        html += `<span class="drawer-fw-dup" title="Another file with the same version is already on disk.">dup</span>`;
-                    }
-                    html += `<span class="drawer-fw-del" title="Remove this firmware file" onclick="deleteDrawerFw('${escapedName}','${type}',event)">&times;</span>`;
-                    html += `</span>`;
+                    html += `<button type="button" class="drawer-fw-del" aria-label="Remove firmware ${versionLabel}" title="Remove this firmware file" onclick="deleteDrawerFw('${escapedName}','${type}',event)">&times;</button>`;
+                    html += `</div>`;
+                    if (st.word) html += `<div class="drawer-fw-detail" role="status" hidden>${st.detail}</div>`;
                 }
-                html += `</div>`;
+                html += `</div></div>`;
             }
             container.innerHTML = html;
             renderFwMeta();
+        }
+
+        // One status word per firmware row (#1013). The first word that applies
+        // wins; the tap detail lists every sentence that applies. Returns
+        // { word, detail } or { word: null, detail } when no word applies.
+        function drawerFwStatus(f) {
+            const hold = f.effective_hold || { held: true, available: false };
+            const words = [], detail = [];
+            if (f.incomplete) {
+                words.push('Incomplete');
+                detail.push('This file is much smaller than other firmware for this model, so the download may be cut off. Remove it and download it again.');
+            }
+            if (!hold.available && hold.reason === 'family_unselected') {
+                detail.push('Stored only. Scheduled updates use the pinned version (or Latest). Tap this row to pin it.');
+            } else if (!hold.available) {
+                words.push('Blocked');
+                detail.push('Manager could not check the firmware hold, so scheduled updates for this model are paused. You cannot fix this here. Ask the Manager owner to check the Manager log.');
+            } else if (hold.held) {
+                words.push('Waiting');
+                detail.push(hold.clears_at
+                    ? `New version. Installs after ${hold.clears_at.slice(0, 10)}.`
+                    : 'New version. Installs after the Firmware Hold ends.');
+            }
+            if (f.duplicate) {
+                words.push('Duplicate');
+                detail.push('Another file with the same version is already stored.');
+            }
+            if (f.channel === 'beta') {
+                words.push('Beta');
+                detail.push('Tachyon test build. Not installed unless beta firmware is on.');
+            }
+            if (hold.available && !hold.held) {
+                words.push('Ready');
+                if (hold.cleared_by_device) {
+                    detail.push('Installs in scheduled updates (a working device already runs it).');
+                } else {
+                    const days = document.getElementById('drawerCanaryHoldDays')?.value || '6';
+                    detail.push(`Installs in scheduled updates (waited ${days} days).`);
+                }
+            }
+            return { word: words[0] || null, detail: detail.join(' ') };
+        }
+
+        // A tap on the status word shows its detail line and never pins the row.
+        function toggleDrawerFwDetail(btn, ev) {
+            ev.stopPropagation();
+            const detail = btn.closest('.drawer-fw-item').nextElementSibling;
+            const open = btn.getAttribute('aria-expanded') !== 'true';
+            btn.setAttribute('aria-expanded', String(open));
+            if (detail && detail.classList.contains('drawer-fw-detail')) detail.hidden = !open;
         }
 
         function selectDrawerFw(filename, type) {
