@@ -50,6 +50,8 @@ class ProcessMeter:
         matches = [process for process in processes if (process / "cwd").resolve() == work_dir]
         assert len(matches) == 1, "Expected one Manager process in the target workspace"
         self.process = matches[0]
+
+    def start(self):
         self.start_ticks = self.cpu_ticks()
         self.started = time.monotonic()
 
@@ -58,7 +60,9 @@ class ProcessMeter:
         return sum(map(int, stat[11:15]))
 
     def result(self):
-        seconds = time.monotonic() - self.started
-        cpu = (self.cpu_ticks() - self.start_ticks) / os.sysconf("SC_CLK_TCK")
+        ticks = self.cpu_ticks()
+        end = time.monotonic()
+        seconds = end - self.started
+        cpu = (ticks - self.start_ticks) / os.sysconf("SC_CLK_TCK")
         rss = int(proc_field(self.process / "status", "VmHWM").split()[0])
-        return {"wall_s": seconds, "cpu_s": cpu, "cpu_cores": cpu / seconds, "peak_rss_kib": rss}
+        return end, {"wall_s": seconds, "cpu_s": cpu, "cpu_cores": cpu / seconds, "peak_rss_kib": rss}
