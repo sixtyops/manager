@@ -52,7 +52,10 @@ def test_scope_inheritance(manager, admin_password):
         complete_setup(client, admin_password)
         login(client, "admin", admin_password)
 
-        scopes = (
+        # Each device has metadata for every lower level. Set the expected
+        # level last in the hierarchy and leave all higher levels unset.
+        # This makes each row prove one precedence step and its source.
+        cases = (
             ("global", "all"),
             ("vendor", "acme"),
             ("model", "acme:ap-1"),
@@ -61,20 +64,37 @@ def test_scope_inheritance(manager, admin_password):
             ("ap", "acceptance-ap"),
             ("cpe", "acceptance-cpe"),
         )
-        for index, (level, scope_id) in enumerate(scopes, start=20):
-            scope = {"level": level, "id": scope_id}
-            address = f"192.0.2.{index}"
-            saved = client.post(
-                "/api/standards", json={"scope": scope, "fields": {"ntp": address}}
-            )
-            assert saved.status_code == 201
+        for index, (level, scope_id) in enumerate(cases):
+            scopes = [("global", "all")]
+            if index >= 1:
+                scopes.append(("vendor", "acme"))
+            if index >= 2:
+                scopes.append(("model", "acme:ap-1"))
+            if index >= 3:
+                scopes.append(("site", "acceptance-site"))
+            if index >= 4:
+                scopes.append(("ap_group", "acceptance-group"))
+            if index >= 5:
+                scopes.append(("ap", "acceptance-ap"))
+            if level == "cpe":
+                # CPE metadata has its own vendor and model, independent of AP.
+                scopes[1] = ("vendor", "cpeco")
+                scopes[2] = ("model", "cpeco:cpe-1")
+            scopes.append((level, scope_id))
+            expected = None
+            for value_index, (scope_level, target_id) in enumerate(scopes, start=20):
+                address = f"192.0.2.{value_index}"
+                saved = client.post(
+                    "/api/standards",
+                    json={"scope": {"level": scope_level, "id": target_id},
+                          "fields": {"ntp": address}},
+                )
+                assert saved.status_code == 201
+                if scope_level == level:
+                    expected = address
 
-        # Device reads must resolve all applicable layers, including device metadata.
-        for device_id, expected, source in (
-            ("acceptance-ap", "192.0.2.25", "ap"),
-            ("acceptance-cpe", "192.0.2.26", "cpe"),
-        ):
+            device_id = "acceptance-cpe" if level == "cpe" else "acceptance-ap"
             resolved = client.get(f"/api/standards?scope=device:{device_id}")
             assert resolved.status_code == 200
             assert resolved.json()["fields"]["ntp"] == expected
-            assert resolved.json()["source_level"]["ntp"] == source
+            assert resolved.json()["source_level"]["ntp"] == level
