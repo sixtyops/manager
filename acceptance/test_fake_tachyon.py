@@ -9,6 +9,12 @@ def test_polls_fake_tachyon_online_with_firmware(target, admin_password, fake_ta
         rust_target = __import__("os").environ.get("ACCEPTANCE_TARGET") == "rust"
         site_id = None
         if rust_target:
+            recovery = client.post("/api/recovery/setup", json={})
+            assert recovery.status_code == 201
+            verified = client.post("/api/recovery/verify", json={
+                "recovery_key": recovery.json()["recovery_key"],
+            })
+            assert verified.status_code == 200
             site_id = client.post("/api/sites", json={"name": "Fake Tachyon acceptance"}).json()["id"]
         for device in fake_tachyons:
             fields = {"ip": device.ip, "username": "admin", "password": "fake-password"}
