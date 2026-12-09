@@ -19,6 +19,9 @@ use super::{
     settings::{Patch, Settings, SettingsService},
 };
 
+#[path = "../standards/mod.rs"]
+mod standards;
+
 const SECURITY_POLICY: &str =
     "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const SETUP: &str = r#"
@@ -73,6 +76,7 @@ pub(crate) fn router(
             inventory_routes
                 .route_layer(middleware::from_fn_with_state(web.clone(), require_session)),
         )
+        .merge(standards::router(web.clone()))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn_with_state(web, protect))
 }
