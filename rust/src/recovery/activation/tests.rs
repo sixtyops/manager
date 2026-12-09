@@ -729,6 +729,7 @@ async fn old_poll_cannot_complete_restored_claim_with_reused_ids() {
             )
             .await
             .unwrap()
+            .applied
     );
     assert!(
         inventory
@@ -742,5 +743,6 @@ async fn old_poll_cannot_complete_restored_claim_with_reused_ids() {
             )
             .await
             .unwrap()
+            .applied
     );
 }

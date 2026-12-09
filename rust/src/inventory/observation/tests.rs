@@ -97,6 +97,7 @@ impl Fixture {
             .record_poll_status(&self.queue, lease, &self.fence, at, &result, || now)
             .await
             .unwrap()
+            .applied
     }
 
     async fn approve(&mut self, pin: &Fingerprint) {
@@ -161,6 +162,21 @@ async fn verified_poll_can_follow_pin_discovery_in_the_same_second() {
     .await
     .unwrap();
     assert_eq!(saved, ("online".into(), at, "radio".into()));
+    let id = fixture.fence.device_id;
+    let revision = fixture.fence.revision;
+    let cycle = now.utc_ms.div_euclid(90_000);
+    let key = format!("poll:{id}:{revision}:{cycle}:0");
+    assert_eq!(
+        fixture
+            .inventory
+            .read_poll_commit::<TestAudit>(id, &key)
+            .await
+            .unwrap(),
+        Some(PollCommit {
+            applied: true,
+            verified: true
+        }),
+    );
 }
 
 #[tokio::test]
@@ -403,7 +419,13 @@ async fn readback_requires_the_job_key_and_current_device_result() {
             )
             .await
     );
-    assert_eq!(readback(id, &key).await.unwrap(), Some(true));
+    assert_eq!(
+        readback(id, &key).await.unwrap(),
+        Some(PollCommit {
+            applied: true,
+            verified: false
+        }),
+    );
     assert_eq!(readback(id + 1, &key).await.unwrap(), None);
     assert_eq!(readback(id, "different-key").await.unwrap(), None);
 }

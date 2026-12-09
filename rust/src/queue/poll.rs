@@ -277,18 +277,18 @@ impl<A: ClaimAudit> Queue<A> {
         Ok(key)
     }
 
-    pub(crate) async fn poll_is_terminal(
+    pub(crate) async fn poll_succeeded(
         conn: &mut SqliteConnection,
         key: &str,
         device: i64,
-    ) -> sqlx::Result<bool> {
+    ) -> sqlx::Result<Option<bool>> {
         sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM queue_jobs JOIN queue_poll_jobs ON id = job_id
-             WHERE operation_key = ? AND device_id = ? AND state IN ('done', 'failed'))",
+            "SELECT state = 'done' FROM queue_jobs JOIN queue_poll_jobs ON id = job_id
+             WHERE operation_key = ? AND device_id = ? AND state IN ('done', 'failed')",
         )
         .bind(key)
         .bind(device)
-        .fetch_one(conn)
+        .fetch_optional(conn)
         .await
     }
 

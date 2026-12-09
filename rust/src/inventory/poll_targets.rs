@@ -59,6 +59,19 @@ impl Inventory {
             .await
     }
 
+    pub(crate) async fn pollable_target_count(&self) -> sqlx::Result<i64> {
+        let sql = tachyon_poll_sql!(
+            "SELECT count(*) FROM devices d WHERE ",
+            " AND pending_fingerprint IS NULL AND EXISTS (
+                 SELECT 1 FROM secret_versions s
+                 WHERE s.secret_id = d.secret_id AND s.version = d.secret_version
+                   AND s.state IN ('pending', 'verified'))"
+        );
+        sqlx::query_scalar(sql)
+            .fetch_one(&self.store.database)
+            .await
+    }
+
     pub(crate) async fn poll_device(
         &self,
         id: i64,

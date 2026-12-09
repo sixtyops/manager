@@ -32,6 +32,47 @@ const READ_BUDGET: Duration = Duration::from_secs(3);
 const READBACK_BUDGET: Duration = Duration::from_millis(250);
 const DRAIN_BUDGET: Duration = Duration::from_secs(4);
 
+const STALE_AFTER: Duration = Duration::from_hours(6);
+const STALE_REPEAT: Duration = Duration::from_hours(1);
+const STALE_CHECK_INTERVAL: Duration = Duration::from_mins(1);
+const STALE_COUNT_BUDGET: Duration = Duration::from_secs(1);
+
+struct PollStaleness {
+    last_success: Instant,
+    last_alert: Option<Instant>,
+}
+
+impl PollStaleness {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_success: now,
+            last_alert: None,
+        }
+    }
+
+    fn succeeded(&mut self, now: Instant) {
+        self.last_success = now;
+        self.last_alert = None;
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        now.duration_since(self.last_success) >= STALE_AFTER
+            && self
+                .last_alert
+                .is_none_or(|last| now.duration_since(last) >= STALE_REPEAT)
+    }
+
+    fn report(&mut self, now: Instant, target_count: i64) -> bool {
+        if target_count == 0 || !self.is_due(now) {
+            return false;
+        }
+        let hours = now.duration_since(self.last_success).as_secs() / 3_600;
+        tracing::error!(name: "poll.stale", hours, target_count, "poll.stale");
+        self.last_alert = Some(now);
+        true
+    }
+}
+
 pub(crate) async fn run(
     queue: Arc<Queue<ClaimWriter>>,
     inventory: Inventory,
@@ -49,22 +90,40 @@ pub(crate) async fn run(
     prune.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut readback = interval(Duration::from_secs(1));
     readback.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut stale_tick = interval(STALE_CHECK_INTERVAL);
+    stale_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut staleness = PollStaleness::new(Instant::now());
     let task_stop = stop.clone();
     let maintenance = async {
         loop {
             tokio::select! {
                 biased;
                 Some(result) = tasks.join_next_with_id() => {
-                    let (task, readback) = result.unwrap_or_else(|error| {
+                    let (task, outcome) = result.unwrap_or_else(|error| {
                         tracing::error!("poll.task_failed");
-                        (error.id(), None)
+                        (error.id(), PollOutcome::Unverified)
                     });
-                    if let (Some(device), Some(readback)) = (active.remove(&task), readback) {
-                        pending.push_back((device, readback));
+                    if let Some(device) = active.remove(&task) {
+                        match outcome {
+                            PollOutcome::Verified => staleness.succeeded(Instant::now()),
+                            PollOutcome::Readback(readback) => pending.push_back((device, readback)),
+                            PollOutcome::Unverified => {}
+                        }
                     }
                 }
                 _ = readback.tick(), if !pending.is_empty() => {
-                    reconcile_next(&queue, &inventory, &mut pending).await;
+                    if reconcile_next(&queue, &inventory, &mut pending).await {
+                        staleness.succeeded(Instant::now());
+                    }
+                }
+                _ = stale_tick.tick() => {
+                    if staleness.is_due(Instant::now())
+                        && let Ok(Ok(target_count)) = tokio::time::timeout(
+                            STALE_COUNT_BUDGET, inventory.pollable_target_count(),
+                        ).await
+                    {
+                        staleness.report(Instant::now(), target_count);
+                    }
                 }
                 _ = prune.tick() => {
                     if queue.prune_polls(clock()).await.is_err() {
@@ -84,7 +143,7 @@ pub(crate) async fn run(
                                 readback
                             } else {
                                 tracing::warn!(device_id = id, "poll.storage_failed");
-                                None
+                                PollOutcome::Unverified
                             }
                         });
                         active.insert(task.id(), id);
@@ -144,6 +203,12 @@ async fn drain<T: Send + 'static>(mut tasks: JoinSet<T>, deadline: Instant) {
     }
 }
 
+enum PollOutcome {
+    Unverified,
+    Verified,
+    Readback(PollReadback),
+}
+
 enum PollReadback {
     Claim { revision: i64, lease: Lease },
     Result { key: String, lease: Lease },
@@ -153,9 +218,9 @@ async fn reconcile_next(
     queue: &Queue<ClaimWriter>,
     inventory: &Inventory,
     pending: &mut VecDeque<(i64, PollReadback)>,
-) {
+) -> bool {
     let Some((id, readback)) = pending.pop_front() else {
-        return;
+        return false;
     };
     let lookup = async {
         match &readback {
@@ -165,22 +230,23 @@ async fn reconcile_next(
                 }
             }
             PollReadback::Result { key, lease } => {
-                if let Some(applied) = inventory.read_poll_commit::<ClaimWriter>(id, key).await? {
+                if let Some(commit) = inventory.read_poll_commit::<ClaimWriter>(id, key).await? {
                     queue.forget_poll(lease).await;
-                    if applied {
+                    if commit.applied {
                         inventory.publish_poll_observation();
                     }
+                    return Ok(commit.verified);
                 }
             }
         }
-        Ok::<_, sqlx::Error>(())
+        Ok::<_, sqlx::Error>(false)
     };
-    if !matches!(
-        tokio::time::timeout(READBACK_BUDGET, lookup).await,
-        Ok(Ok(()))
-    ) {
+    if let Ok(Ok(verified)) = tokio::time::timeout(READBACK_BUDGET, lookup).await {
+        verified
+    } else {
         tracing::warn!(device_id = id, "poll.readback_failed");
         pending.push_back((id, readback));
+        false
     }
 }
 
@@ -190,10 +256,10 @@ async fn poll_device(
     gate: &RwLock<()>,
     stop: &mut watch::Receiver<bool>,
     (id, revision, site): (i64, i64, i64),
-) -> Result<Option<PollReadback>, ObservationError> {
+) -> Result<PollOutcome, ObservationError> {
     let (_restore_permit, claim) = tokio::select! {
         biased;
-        _ = stop.wait_for(|stopping| *stopping) => return Ok(None),
+        _ = stop.wait_for(|stopping| *stopping) => return Ok(PollOutcome::Unverified),
         claim = async {
             let permit = gate.read().await;
             let now = clock();
@@ -204,17 +270,20 @@ async fn poll_device(
     };
     let lease = match claim {
         PollClaim::Ready(lease) => lease,
-        PollClaim::Skipped => return Ok(None),
+        PollClaim::Skipped => return Ok(PollOutcome::Unverified),
         PollClaim::Unconfirmed(lease, _source) => {
-            return Ok(Some(PollReadback::Claim { revision, lease }));
+            return Ok(PollOutcome::Readback(PollReadback::Claim {
+                revision,
+                lease,
+            }));
         }
     };
     let deadline = read_deadline(&lease, Instant::now());
     let Ok(device) = timeout_at_read(deadline, inventory.poll_device(id, revision)).await else {
-        return Ok(None);
+        return Ok(PollOutcome::Unverified);
     };
     let Some(device) = device? else {
-        return Ok(None);
+        return Ok(PollOutcome::Unverified);
     };
 
     let (at, result) = observe(inventory, &device, deadline).await;
@@ -222,20 +291,21 @@ async fn poll_device(
         .record_poll_status(queue, &lease, &device.fence(), at, &result, clock)
         .await
     {
-        Ok(true) => tracing::info!(
-            device_id = id,
-            verified = matches!(result, PollResult::Verified(_)),
-            "poll.completed"
-        ),
-        Ok(false) => {}
+        Ok(commit) => {
+            if commit.applied {
+                tracing::info!(device_id = id, verified = commit.verified, "poll.completed");
+            }
+            Ok(if commit.verified {
+                PollOutcome::Verified
+            } else {
+                PollOutcome::Unverified
+            })
+        }
         Err(ObservationError::UnconfirmedCommit {
             operation_key: key, ..
-        }) => {
-            return Ok(Some(PollReadback::Result { key, lease }));
-        }
-        Err(error) => return Err(error),
+        }) => Ok(PollOutcome::Readback(PollReadback::Result { key, lease })),
+        Err(error) => Err(error),
     }
-    Ok(None)
 }
 
 fn read_deadline(lease: &Lease, now: Instant) -> Instant {

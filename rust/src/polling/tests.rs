@@ -173,11 +173,13 @@ async fn failed_claim_readback_keeps_the_device_fenced_and_releases_restore() {
             .is_err()
     );
     drop(held);
-    let readback = timeout(Duration::from_secs(1), &mut attempt)
+    let PollOutcome::Readback(readback) = timeout(Duration::from_secs(1), &mut attempt)
         .await
         .unwrap()
         .unwrap()
-        .unwrap();
+    else {
+        panic!("expected an uncertain claim");
+    };
 
     service.pool().close().await;
     let _restore_permit = timeout(Duration::from_secs(1), &mut restore).await.unwrap();
@@ -195,7 +197,7 @@ async fn unsupported_model_is_excluded_from_scan_claim_and_reader_input() {
     assert!(inventory.poll_device(1, 0).await.unwrap().is_none());
 
     let (_stop, mut receiver) = watch::channel(false);
-    assert!(
+    assert!(matches!(
         poll_device(
             service.queue(),
             &inventory,
@@ -204,9 +206,10 @@ async fn unsupported_model_is_excluded_from_scan_claim_and_reader_input() {
             (1, 0, 1)
         )
         .await
-        .unwrap()
-        .is_none()
-    );
+        .unwrap(),
+        PollOutcome::Unverified,
+    ));
+    assert_eq!(inventory.pollable_target_count().await.unwrap(), 0);
     let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM queue_poll_jobs")
         .fetch_one(database.pool())
         .await
@@ -265,10 +268,13 @@ async fn unresolved_claims_reserve_poll_slots_and_fence_deleted_devices() {
         let reserved = reserve_polls(due.clone(), &active, &pending, &mut cursor);
         assert_eq!(reserved.len(), MAX_POLL_SLOTS - pending.len());
         assert_eq!(reserved.first().map(|(id, _, _)| *id), Some(id));
-        let readback = poll_device(queue, &inventory, &gate, &mut receiver, (id, 0, 1))
-            .await
-            .unwrap()
-            .unwrap();
+        let PollOutcome::Readback(readback) =
+            poll_device(queue, &inventory, &gate, &mut receiver, (id, 0, 1))
+                .await
+                .unwrap()
+        else {
+            panic!("expected an uncertain claim");
+        };
         assert!(matches!(readback, PollReadback::Claim { .. }));
         pending.push_back((id, readback));
     }
@@ -296,4 +302,46 @@ async fn unresolved_claims_reserve_poll_slots_and_fence_deleted_devices() {
         reserve_polls(due, &active, &pending, &mut cursor),
         [(extra, 0, 1)]
     );
+}
+
+#[test]
+fn stale_alert_respects_the_threshold_rate_limit_and_recovery() {
+    let start = Instant::now();
+    let mut now = start;
+    let mut staleness = PollStaleness::new(now);
+
+    now += STALE_AFTER.checked_sub(Duration::from_secs(1)).unwrap();
+    assert!(!staleness.report(now, 3));
+    now += Duration::from_secs(1);
+    assert!(!staleness.report(now, 0));
+    assert!(staleness.report(now, 3));
+    assert!(!staleness.report(now, 3));
+
+    now += STALE_REPEAT.checked_sub(Duration::from_secs(1)).unwrap();
+    assert!(!staleness.report(now, 3));
+    now += Duration::from_secs(1);
+    assert!(staleness.report(now, 3));
+
+    staleness.succeeded(now);
+    assert_eq!(staleness.last_alert, None);
+    now += STALE_REPEAT;
+    assert!(!staleness.report(now, 3));
+    now += STALE_AFTER.checked_sub(STALE_REPEAT).unwrap();
+    assert!(staleness.report(now, 3));
+}
+
+#[tokio::test]
+async fn target_count_includes_backoff_and_excludes_pending_trust() {
+    let (_root, database, _service, inventory) = poll_fixture("TNA-303X").await;
+    sqlx::query("UPDATE devices SET next_poll_at = unixepoch() + 120")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(inventory.due_polls(0).await.unwrap(), []);
+    assert_eq!(inventory.pollable_target_count().await.unwrap(), 1);
+    sqlx::query("UPDATE devices SET pending_fingerprint = zeroblob(32)")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(inventory.pollable_target_count().await.unwrap(), 0);
 }

@@ -23,6 +23,12 @@ pub(crate) enum PollResult {
     Failed(ReadError),
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PollCommit {
+    pub applied: bool,
+    pub verified: bool,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ObservationError {
     #[error(transparent)]
@@ -92,7 +98,7 @@ impl Inventory {
     }
 
     /// Commit a poll result and close its claim in the same transaction.
-    /// Returns true when the result updated inventory.
+    /// Report whether the result updated inventory and verified the device.
     ///
     /// When the commit cannot be confirmed, retain the operation key and
     /// reconcile it with `read_poll_commit` before retrying the poll.
@@ -104,7 +110,7 @@ impl Inventory {
         observed_at: i64,
         result: &PollResult,
         read_clock: impl FnOnce() -> ClockReading,
-    ) -> Result<bool, ObservationError> {
+    ) -> Result<PollCommit, ObservationError> {
         let write = if matches!(result, PollResult::Verified(_)) {
             Some(self.store.writes.lock().await)
         } else {
@@ -143,7 +149,7 @@ impl Inventory {
             .finish_poll(&mut tx, lease, fence.device_id, proof.is_some(), read_clock)
             .await?
         else {
-            return Ok(false);
+            return Ok(PollCommit::default());
         };
         if let Some((device, _)) = proof {
             self.store
@@ -174,7 +180,10 @@ impl Inventory {
         if applied {
             self.publish_poll_observation();
         }
-        Ok(applied)
+        Ok(PollCommit {
+            applied,
+            verified: proof.is_some(),
+        })
     }
 
     pub(crate) fn publish_poll_observation(&self) {
@@ -227,12 +236,12 @@ impl Inventory {
     }
 
     /// Read the device and job in one snapshot after a lost commit response.
-    /// A terminal job confirms whether the result reached inventory.
+    /// A terminal job confirms whether the poll verified the device.
     pub(crate) async fn read_poll_commit<A: ClaimAudit>(
         &self,
         id: i64,
         key: &str,
-    ) -> sqlx::Result<Option<bool>> {
+    ) -> sqlx::Result<Option<PollCommit>> {
         let mut tx = self.store.database.begin().await?;
         let observed: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ? AND last_poll_operation_key = ?)",
@@ -241,9 +250,12 @@ impl Inventory {
         .bind(key)
         .fetch_one(&mut *tx)
         .await?;
-        let terminal = Queue::<A>::poll_is_terminal(&mut tx, key, id).await?;
+        let verified = Queue::<A>::poll_succeeded(&mut tx, key, id).await?;
         tx.rollback().await?;
-        Ok(terminal.then_some(observed))
+        Ok(verified.map(|verified| PollCommit {
+            applied: observed,
+            verified,
+        }))
     }
 
     /// Approve the exact pending certificate with the authenticated admin's audit identity.
