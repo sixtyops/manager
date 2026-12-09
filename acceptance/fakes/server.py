@@ -78,8 +78,12 @@ def _serve(selector, context, stopping, workers):
                     client = context.wrap_socket(
                         connection, server_side=True, do_handshake_on_connect=False,
                     )
-                client.settimeout(CONNECTION_TIMEOUT)
-                future = workers.submit(_handle, server, client, address)
+                try:
+                    client.settimeout(CONNECTION_TIMEOUT)
+                    future = workers.submit(_handle, server, client, address)
+                except BaseException:
+                    client.close()
+                    raise
                 active[future] = client, time.monotonic() + CONNECTION_TIMEOUT
     finally:
         for client, _ in active.values():
