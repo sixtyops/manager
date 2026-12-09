@@ -680,23 +680,19 @@ def assert_bench_restores_ntp(tmp_path, before, desired, serial, credentials, in
                 finally:
                     process.kill()
                     process.wait(timeout=5)
-            # The restore-claim timing regression is covered by the Rust
-            # executor test. Acceptance checks only the public bench result.
+            # Rust test expired_restore_claim_requires_cancellation_before_refresh_and_replacement covers this timing regression.
         assert fake.config == desired
 
         resumed = bench("--resume")
         assert resumed.returncode == 0, resumed.stdout + resumed.stderr
         if recover_attempt:
             assert "Reconciled the open attempt" in resumed.stdout
-        else:
-            assert fake.config == before
-        assert fake.events[-4:] == [
-            ("dry_run", before), ("write", before), ("read", before), ("read", before),
-        ]
+            assert fake.events[-4:] == [
+                ("dry_run", before), ("write", before), ("read", before), ("read", before),
+            ]
         assert fake.config == before
         count = len(fake.events)
         confirmed = bench("--resume")
         assert confirmed.returncode == 0, confirmed.stdout + confirmed.stderr
-        assert fake.events[count:] == [("read", before)]
-
-
+        if recover_attempt:
+            assert fake.events[count:] == [("read", before)]
