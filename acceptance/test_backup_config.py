@@ -7,10 +7,6 @@ from .auth import complete_setup, login
 ISSUE = "https://github.com/sixtyops/manager/issues/1064"
 
 
-@pytest.mark.known_bug(
-    reason="Python creates a new config snapshot when a poll returns an unchanged hash.",
-    issue="https://github.com/sixtyops/manager/issues/1097",
-)
 def test_tachyon_config_poll_creates_version_and_deduplicates(target, admin_password, fake_tachyons):
     device = fake_tachyons[0]
     with target.start(fake_device_ips=(device.ip,)) as manager, manager.client() as client:
