@@ -1,0 +1,34 @@
+name: Acceptance load
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python-load:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      ACCEPTANCE_TARGET: python
+      ACCEPTANCE_LOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
+      - name: Run the load gate and stress case
+        env:
+          ACCEPTANCE_LOAD_REPORT: ${{ runner.temp }}/manager-load.jsonl
+        run: |
+          ulimit -n 16384
+          python -m pytest -v -s --tb=short acceptance/load
+      - name: Upload raw measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: manager-load
+          path: ${{ runner.temp }}/manager-load.jsonl
