@@ -137,14 +137,14 @@ impl SecretStore {
             return Err(StoreError::AlreadyConfigured);
         }
         let recovery_key = Zeroizing::new(Fernet::generate_key());
-        let wrapper = Fernet::new(&recovery_key).ok_or(StoreError::Authentication)?;
+        let cipher = Fernet::new(&recovery_key).ok_or(StoreError::Authentication)?;
         let keyring = Keyring {
             generation: 1,
             keys: vec![Zeroizing::new(Fernet::generate_key())],
         };
         let serialized =
             Zeroizing::new(serde_json::to_vec(&keyring).map_err(|_| StoreError::Authentication)?);
-        let wrapped = wrapper.encrypt(&serialized);
+        let wrapped_keyring = cipher.encrypt(&serialized);
         let slot = files::write_slot(self.key_dir.clone(), recovery_key.clone()).await?;
         sqlx::query(
             "INSERT INTO recovery_keyring VALUES (1, 1, ?, 1, ?, 0)
@@ -152,7 +152,7 @@ impl SecretStore {
                          wrapped_keyring = excluded.wrapped_keyring",
         )
         .bind(slot)
-        .bind(wrapped)
+        .bind(wrapped_keyring)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
