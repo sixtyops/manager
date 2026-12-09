@@ -112,6 +112,7 @@ def check_scheduled_start(devices, requests, expected_ips):
             assert (row["status"], row["deferral_reason"], row["error"]) == (
                 "pending", "timing_unavailable", None,
             )
+            assert row["new_version"] is None
         assert writes(requests) == []
         raise ScheduledTimingUnavailable("Scheduled job deferred before its first write.")
 

@@ -11,8 +11,10 @@ from .firmware_support import FirmwareClock, firmware_snapshot, offline_firmware
 from .test_firmware_hold import new_job_id
 from .test_firmware_queue import (
     RADIO_IMAGE,
+    SCHEDULED_TIMING_BUG,
     SWITCH_IMAGE,
     VERSION,
+    ScheduledTimingUnavailable,
     check_scheduled_start,
     completed_job,
     configure_schedule,
@@ -45,17 +47,19 @@ def assert_target_time(client, clock):
 
 
 def legacy_status(client):
-    rollout = read(client, "/api/scheduler/status").get("rollout")
-    if rollout is None:
-        return None
-    return rollout
+    return read(client, "/api/scheduler/status").get("rollout")
+
+
+class LegacyRolloutIdentityUnavailable(AssertionError):
+    pass
 
 
 @pytest.mark.parametrize("membership", [
-    pytest.param(True, id="FW-01-membership"),
+    pytest.param(True, id="FW-01-membership", marks=SCHEDULED_TIMING_BUG),
     pytest.param(False, id="FW-04-paused", marks=pytest.mark.known_bug(
         reason="Python scheduler status omits the legacy rollout ID and firmware file.",
         issue="https://github.com/sixtyops/manager/issues/1098",
+        raises=LegacyRolloutIdentityUnavailable,
     )),
 ])
 @pytest.mark.timeout(120)
@@ -100,7 +104,8 @@ def test_scheduler_uses_live_inventory_independently_of_legacy_rollout(
         before = legacy_status(client)
         if membership:
             assert before is None
-        elif before is not None:
+        else:
+            assert before is not None
             assert (before["status"], before["pause_reason"]) == ("paused", legacy["pause_reason"])
         preview = read(client, "/api/scheduler/preview")
         assert [
@@ -115,27 +120,44 @@ def test_scheduler_uses_live_inventory_independently_of_legacy_rollout(
         job_id = new_job_id(client, set())
         devices = completed_job(client, job_id, timeout=75)
         expected_ips = {FIRST, THIRD} if membership else {FIRST}
-        assert set(devices) == expected_ips
         assert history_ids(client) == {job_id}
         assert read(client, f"/api/job/{job_id}")["firmware_names"]["tna-30x"] == RADIO_IMAGE
         after = legacy_status(client)
-        assert (after is None) == (before is None)
         assert read(client, STOPS) == []
-        assert {ip: (row["status"], row["new_version"]) for ip, row in devices.items()} == {
-            ip: ("success", VERSION) for ip in expected_ips
-        }
-        assert writes(requests) == [
-            (ip, method, path, detail) for ip in sorted(expected_ips)
-            for method, path, detail in (
-                ("POST", REBOOT, None),
-                ("PUT", UPDATE, RADIO_IMAGE),
-                ("POST", UPDATE, None),
-            )
-        ]
-        if not membership:
-            assert (after["id"], after["firmware_file"]) == (7, legacy["firmware_file"])
+        missing_identity = False
+        if membership:
+            assert after is None
+        else:
+            assert after is not None
+            assert (after["status"], after["pause_reason"]) == ("paused", legacy["pause_reason"])
+            identity = {key: legacy[key] for key in ("id", "firmware_file")}
+            before_identity = {key: before[key] for key in identity if key in before}
+            after_identity = {key: after[key] for key in identity if key in after}
+            missing_identity = not before_identity and not after_identity
+            if not missing_identity:
+                assert before_identity == after_identity == identity
+        try:
+            check_scheduled_start(devices, requests, expected_ips)
+        except ScheduledTimingUnavailable:
+            if not missing_identity:
+                raise
+        else:
+            assert {ip: (row["status"], row["new_version"]) for ip, row in devices.items()} == {
+                ip: ("success", VERSION) for ip in expected_ips
+            }
+            assert writes(requests) == [
+                (ip, method, path, detail) for ip in sorted(expected_ips)
+                for method, path, detail in (
+                    ("POST", REBOOT, None),
+                    ("PUT", UPDATE, RADIO_IMAGE),
+                    ("POST", UPDATE, None),
+                )
+            ]
+        if missing_identity:
+            raise LegacyRolloutIdentityUnavailable("Scheduler status omits the legacy rollout identity.")
 
 
+@SCHEDULED_TIMING_BUG
 @pytest.mark.timeout(150)
 def test_fw05_first_failed_upload_stops_the_admitted_queue_across_restart(target, admin_password):
     clock = FirmwareClock(target, START, freeze_python=True)
