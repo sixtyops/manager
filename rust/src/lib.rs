@@ -12,3 +12,11 @@ mod system_backup;
 
 pub use bootstrap::{StartupError, serve};
 pub use config::ConfigError;
+
+#[cfg(test)]
+#[path = "devices/read_contract/mod.rs"]
+mod read_contract;
+
+#[cfg(test)]
+#[path = "devices/cambium/read.rs"]
+mod cambium;

@@ -1,0 +1,13 @@
+
+{
+  "success": 1,
+  "device_props": {
+    "systemConfigDeviceName": "fake-epmp",
+    "wirelessInterfaceMode": "AP_OR_SM",
+    "wirelessInterfacePTPMode": "PTP_MODE",
+    "wirelessInterfaceProtocolMode": "1"
+  },
+  "template_props": {
+    "config_id": "0"
+  }
+}
