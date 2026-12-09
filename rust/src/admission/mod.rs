@@ -123,7 +123,7 @@ impl Intent {
                         .iter()
                         .all(|stage| matches!(stage.as_str(), "ap" | "cpe" | "site" | "fleet")) =>
             {
-                site_id.normalize()?
+                site_id.normalize()?;
             }
             _ => return Err(AuthError::Input),
         }
