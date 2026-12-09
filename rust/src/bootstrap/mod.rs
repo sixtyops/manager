@@ -85,7 +85,8 @@ pub async fn serve() -> Result<(), StartupError> {
         .merge(auth::router(
             database.pool().clone(),
             &public_origin,
-            recovery::web::router(recovery.clone()),
+            recovery::web::router(recovery.clone())
+                .merge(crate::audit::router(database.pool().clone())),
             inventory::router(recovery),
         ));
     let shutdown = async move {
