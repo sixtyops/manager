@@ -25,7 +25,7 @@ pub(crate) async fn record(
     actor: &str,
     request_id: &str,
     action: &str,
-    job_id: Option<i64>,
+    target_id: Option<i64>,
     outcome: Outcome,
 ) -> sqlx::Result<()> {
     sqlx::query_scalar::<_, i64>(
@@ -35,7 +35,7 @@ pub(crate) async fn record(
     .bind(actor)
     .bind(request_id)
     .bind(action)
-    .bind(job_id.map(|id| id.to_string()))
+    .bind(target_id.map(|id| id.to_string()))
     .bind(outcome.detail())
     .fetch_one(conn)
     .await?;

@@ -16,6 +16,8 @@ use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool, sqlite::SqlitePoolOptions};
 
 pub(crate) mod audit;
+mod failure_hold;
+pub(crate) use failure_hold::admin_router as failure_hold_router;
 
 use self::audit::Outcome;
 use crate::{

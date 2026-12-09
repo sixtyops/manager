@@ -50,6 +50,7 @@ REQUIRED_TESTS = (
     "acceptance/safety/test_executor_stop.py::test_stop_survives_restart_and_audits_refused_writes",
     "acceptance/safety/test_executor_stop.py::test_stop_racing_admission",
     "acceptance/safety/test_executor_stop.py::test_admission_replay_and_stop_persist",
+    "acceptance/safety/test_executor_stop.py::test_failure_hold_resolution_requires_admin_and_is_audited",
 )
 
 

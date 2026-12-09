@@ -95,6 +95,7 @@ pub async fn serve() -> Result<(), StartupError> {
             &public_origin,
             recovery::web::router(recovery)
                 .merge(crate::audit::router(database.pool().clone()))
+                .merge(crate::admission::failure_hold_router(queue_pool.clone()))
                 .merge(crate::stop::write_router(queue_pool.clone())),
             inventory::router(inventory.clone())
                 .merge(crate::stop::read_router(queue_pool.clone()))

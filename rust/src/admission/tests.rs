@@ -4,7 +4,10 @@ use super::*;
 use crate::{
     auth::Admin,
     bootstrap::storage::Database,
-    queue::{AttemptOutcome, Claim, Lease, LeaseRequest, Transition},
+    queue::{
+        AttemptOutcome, Claim, Lease, LeaseRequest, ScheduledClaim, Transition,
+        windows::{ScheduleZone, WindowSettings},
+    },
 };
 
 async fn setup() -> (tempfile::TempDir, Service) {
@@ -29,18 +32,29 @@ async fn setup() -> (tempfile::TempDir, Service) {
 }
 
 async fn admitted_claim(service: &Service, targets: &str) -> Lease {
+    insert_job(service, "request", targets).await;
+    claim(service).await
+}
+
+async fn insert_job(service: &Service, request: &str, targets: &str) -> i64 {
     let now = clock();
     let mut tx = service.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let id = Queue::<ClaimWriter>::insert_admitted(&mut tx, "request", "1", now.utc_ms)
+    let id = Queue::<ClaimWriter>::insert_admitted(&mut tx, request, "1", now.utc_ms)
         .await
         .unwrap();
     sqlx::query(
         "INSERT INTO config_job_admission
          (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids)
-         VALUES (?, 1, 'operator', 'request', X'01', '{\"site_id\":\"1\",\"stages\":[\"site\"]}', ?)",
-    ).bind(id).bind(targets).execute(&mut *tx).await.unwrap();
+         VALUES (?, 1, 'operator', ?, X'01', '{\"site_id\":\"1\",\"stages\":[\"site\"]}', ?)",
+    )
+    .bind(id)
+    .bind(request)
+    .bind(targets)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
-    claim(service).await
+    id
 }
 
 async fn claim(service: &Service) -> Lease {
@@ -347,11 +361,16 @@ async fn result_audit_failure_preserves_the_fence_and_pending_attempt() {
     assert!(matches!(
         service
             .queue
-            .record_outcome(&lease, AttemptOutcome::Succeeded, clock)
+            .record_outcome(&lease, AttemptOutcome::Failed, clock)
             .await,
         Err(QueueError::Storage(_))
     ));
     assert_eq!(state(&service, &lease).await, "dispatching");
+    let holds: i64 = sqlx::query_scalar("SELECT count(*) FROM config_failure_holds")
+        .fetch_one(service.pool())
+        .await
+        .unwrap();
+    assert_eq!(holds, 0);
     let pending: (i64, i64, String) = sqlx::query_as(
         "SELECT l.generation, a.dispatch_target_id, a.target_ids FROM config_job_admission a
          JOIN queue_site_leases l ON l.job_id = a.job_id WHERE a.job_id = ?",
@@ -390,4 +409,130 @@ async fn result_audit_failure_preserves_the_fence_and_pending_attempt() {
         .await
         .unwrap();
     assert_eq!(state(&service, &next).await, "failed");
+}
+
+async fn overnight_claim(service: &Service, job_id: i64, now: ClockReading) -> Lease {
+    use jiff::civil::Weekday::{Thursday, Wednesday};
+
+    let settings = WindowSettings {
+        enabled: true,
+        zone: ScheduleZone::Named(jiff::tz::TimeZone::UTC),
+        days: &[Wednesday, Thursday],
+        start_hour: 22,
+        end_hour: 4,
+        ramp_minutes: &[120],
+        ordinal: std::num::NonZeroUsize::new(2).unwrap(),
+        stored_cutoff: None,
+    };
+    let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000).unwrap();
+    let ScheduledClaim::Ready { lease, .. } = service
+        .queue
+        .claim_scheduled("1", job_id, &request, || now, &settings)
+        .await
+        .unwrap()
+    else {
+        panic!("Expected a scheduled claim")
+    };
+    lease
+}
+
+#[tokio::test]
+async fn failed_window_stays_closed_and_later_window_requires_resolution_after_restart() {
+    let (directory, service) = setup().await;
+    let first = insert_job(&service, "first", "[1]").await;
+    let next = insert_job(&service, "next", "[2]").await;
+    let now = |instant: &str| ClockReading {
+        utc_ms: instant.parse::<jiff::Timestamp>().unwrap().as_millisecond(),
+        monotonic: Instant::now(),
+    };
+    let failed_window = now("2020-12-10T01:00:00Z");
+    let lease = overnight_claim(&service, first, failed_window).await;
+    let _permit = service
+        .queue
+        .grant_permit(&lease, 1, || failed_window)
+        .await
+        .unwrap();
+    service
+        .queue
+        .record_outcome(&lease, AttemptOutcome::Failed, || failed_window)
+        .await
+        .unwrap();
+    let hold: (i64, String, i64, i64, i64, String) = sqlx::query_as(
+        "SELECT id, window_start_date, job_id, device_id, failed_at, failure_code
+         FROM config_failure_holds",
+    )
+    .fetch_one(service.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        hold,
+        (
+            1,
+            "2020-12-09".into(),
+            first,
+            1,
+            failed_window.utc_ms,
+            "attempt_failed".into()
+        )
+    );
+    let lease = overnight_claim(&service, next, failed_window).await;
+    assert!(matches!(
+        service
+            .queue
+            .grant_permit(&lease, 2, || failed_window)
+            .await,
+        Err(QueueError::TransitionRejected)
+    ));
+    drop(service);
+
+    let database = Database::open(&directory.path().join("data/manager.db"))
+        .await
+        .unwrap();
+    let service = Service::open(database.pool()).await.unwrap();
+    let retry = now("2020-12-10T01:05:00Z");
+    let lease = overnight_claim(&service, next, retry).await;
+    assert!(matches!(
+        service.queue.grant_permit(&lease, 2, || retry).await,
+        Err(QueueError::TransitionRejected)
+    ));
+    let later = ClockReading {
+        monotonic: retry.monotonic + Duration::from_secs(61),
+        ..now("2020-12-10T22:00:00Z")
+    };
+    let later_claim = overnight_claim(&service, next, later).await;
+    assert!(matches!(
+        service.queue.grant_permit(&later_claim, 2, || later).await,
+        Err(QueueError::TransitionRejected)
+    ));
+    let status = failure_hold::resolve(
+        State(service.pool().clone()),
+        Extension(Admin::for_test()),
+        Path(hold.0),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Use a fresh claim in the failed window to isolate the hold from lease expiry.
+    let retry = ClockReading {
+        monotonic: later.monotonic + Duration::from_secs(61),
+        ..retry
+    };
+    let lease = overnight_claim(&service, next, retry).await;
+    assert!(matches!(
+        service.queue.grant_permit(&lease, 2, || retry).await,
+        Err(QueueError::TransitionRejected)
+    ));
+    let later = ClockReading {
+        monotonic: retry.monotonic + Duration::from_secs(61),
+        ..later
+    };
+    let lease = overnight_claim(&service, next, later).await;
+    assert!(
+        service
+            .queue
+            .grant_permit(&lease, 2, || later)
+            .await
+            .is_ok()
+    );
 }
