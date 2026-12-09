@@ -61,7 +61,4 @@ jobs:
         env:
           ACCEPTANCE_TARGET: rust
           ACCEPTANCE_START_COMMAND: ${{ github.workspace }}/rust/target/x86_64-unknown-linux-musl/release/sixtyops-manager
-        run: >-
-          python -m pytest -v
-          acceptance/test_health.py::test_healthy
-          acceptance/test_health.py::test_health_turns_degraded_when_database_is_unavailable
+        run: python -m acceptance.rust_health

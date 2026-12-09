@@ -1,11 +1,11 @@
-use std::{fs, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 use sqlx::{
     SqlitePool,
     migrate::Migrator,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
-use tokio::time::timeout;
+use tokio::{fs, time::timeout};
 
 use super::StartupError;
 
@@ -20,7 +20,9 @@ impl Database {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            fs::create_dir_all(parent).map_err(StartupError::CreateDatabaseDirectory)?;
+            fs::create_dir_all(parent)
+                .await
+                .map_err(StartupError::CreateDatabaseDirectory)?;
         }
         let options = SqliteConnectOptions::new()
             .filename(path)

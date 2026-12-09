@@ -9,12 +9,8 @@ import pytest
 
 from .auth import complete_setup, login
 from .fakes import FakeTachyon, serve_fake_devices
+from .rust_health import REQUIRED_TESTS
 from .target import REPO, configured_target
-
-RUST_TESTS = {
-    "acceptance/test_health.py::test_healthy",
-    "acceptance/test_health.py::test_health_turns_degraded_when_database_is_unavailable",
-}
 
 
 def pytest_collection_modifyitems(config, items):
@@ -23,7 +19,7 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if not item.path.is_relative_to(Path(__file__).parent):
             continue
-        if target_name == "rust" and item.nodeid not in RUST_TESTS:
+        if target_name == "rust" and item.nodeid not in REQUIRED_TESTS:
             deselected.append(item)
             continue
         timeout = item.get_closest_marker("timeout")

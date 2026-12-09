@@ -1,12 +1,12 @@
 use std::{
     env::{self, VarError},
-    fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
 };
 
 use serde::Deserialize;
 use thiserror::Error;
+use tokio::fs;
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -47,9 +47,9 @@ pub enum ConfigError {
 }
 
 impl Config {
-    pub(crate) fn load() -> Result<Self, ConfigError> {
+    pub(crate) async fn load() -> Result<Self, ConfigError> {
         let mut config = if let Some(path) = env_value("MANAGER_CONFIG")? {
-            let input = fs::read_to_string(path).map_err(ConfigError::Read)?;
+            let input = fs::read_to_string(path).await.map_err(ConfigError::Read)?;
             toml::from_str(&input).map_err(|_| ConfigError::Parse)?
         } else {
             Self::default()
