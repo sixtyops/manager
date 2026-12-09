@@ -11,7 +11,7 @@ use serde::Deserialize;
 use tokio::{
     sync::{RwLock, watch},
     task::{Id, JoinSet},
-    time::{Instant, MissedTickBehavior, interval, sleep_until, timeout_at},
+    time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout_at},
 };
 use zeroize::Zeroizing;
 
@@ -37,36 +37,34 @@ const STALE_REPEAT: Duration = Duration::from_hours(1);
 const STALE_CHECK_INTERVAL: Duration = Duration::from_mins(1);
 const STALE_COUNT_BUDGET: Duration = Duration::from_secs(1);
 
+#[derive(Default)]
 struct PollStaleness {
-    last_success: Instant,
+    period_start: Option<Instant>,
     last_alert: Option<Instant>,
 }
 
 impl PollStaleness {
-    fn new(now: Instant) -> Self {
-        Self {
-            last_success: now,
-            last_alert: None,
-        }
-    }
-
     fn succeeded(&mut self, now: Instant) {
-        self.last_success = now;
-        self.last_alert = None;
-    }
-
-    fn is_due(&self, now: Instant) -> bool {
-        now.duration_since(self.last_success) >= STALE_AFTER
-            && self
-                .last_alert
-                .is_none_or(|last| now.duration_since(last) >= STALE_REPEAT)
+        if let Some(start) = &mut self.period_start {
+            *start = now;
+            self.last_alert = None;
+        }
     }
 
     fn report(&mut self, now: Instant, target_count: i64) -> bool {
-        if target_count == 0 || !self.is_due(now) {
+        if target_count == 0 {
+            *self = Self::default();
             return false;
         }
-        let hours = now.duration_since(self.last_success).as_secs() / 3_600;
+        let elapsed = now.duration_since(*self.period_start.get_or_insert(now));
+        if elapsed < STALE_AFTER
+            || self
+                .last_alert
+                .is_some_and(|last| now.duration_since(last) < STALE_REPEAT)
+        {
+            return false;
+        }
+        let hours = elapsed.as_secs() / 3_600;
         tracing::error!(name: "poll.stale", hours, target_count, "poll.stale");
         self.last_alert = Some(now);
         true
@@ -90,9 +88,9 @@ pub(crate) async fn run(
     prune.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut readback = interval(Duration::from_secs(1));
     readback.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut stale_tick = interval(STALE_CHECK_INTERVAL);
+    let mut stale_tick = interval_at(Instant::now() + STALE_CHECK_INTERVAL, STALE_CHECK_INTERVAL);
     stale_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut staleness = PollStaleness::new(Instant::now());
+    let mut staleness = PollStaleness::default();
     let task_stop = stop.clone();
     let maintenance = async {
         loop {
@@ -117,10 +115,9 @@ pub(crate) async fn run(
                     }
                 }
                 _ = stale_tick.tick() => {
-                    if staleness.is_due(Instant::now())
-                        && let Ok(Ok(target_count)) = tokio::time::timeout(
-                            STALE_COUNT_BUDGET, inventory.pollable_target_count(),
-                        ).await
+                    if let Ok(Ok(target_count)) = tokio::time::timeout(
+                        STALE_COUNT_BUDGET, inventory.pollable_target_count(),
+                    ).await
                     {
                         staleness.report(Instant::now(), target_count);
                     }

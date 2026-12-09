@@ -306,14 +306,13 @@ async fn unresolved_claims_reserve_poll_slots_and_fence_deleted_devices() {
 
 #[test]
 fn stale_alert_respects_the_threshold_rate_limit_and_recovery() {
-    let start = Instant::now();
-    let mut now = start;
-    let mut staleness = PollStaleness::new(now);
+    let mut now = Instant::now();
+    let mut staleness = PollStaleness::default();
 
+    assert!(!staleness.report(now, 3));
     now += STALE_AFTER.checked_sub(Duration::from_secs(1)).unwrap();
     assert!(!staleness.report(now, 3));
     now += Duration::from_secs(1);
-    assert!(!staleness.report(now, 0));
     assert!(staleness.report(now, 3));
     assert!(!staleness.report(now, 3));
 
@@ -328,6 +327,24 @@ fn stale_alert_respects_the_threshold_rate_limit_and_recovery() {
     assert!(!staleness.report(now, 3));
     now += STALE_AFTER.checked_sub(STALE_REPEAT).unwrap();
     assert!(staleness.report(now, 3));
+}
+
+#[test]
+fn first_pollable_target_gets_six_hours_after_an_empty_period() {
+    let mut now = Instant::now();
+    let mut staleness = PollStaleness::default();
+    assert!(!staleness.report(now, 0));
+
+    for _ in 0..2 {
+        now += Duration::from_hours(7);
+        assert!(!staleness.report(now, 0));
+        assert!(!staleness.report(now, 1));
+        now += STALE_AFTER.checked_sub(Duration::from_secs(1)).unwrap();
+        assert!(!staleness.report(now, 1));
+        now += Duration::from_secs(1);
+        assert!(staleness.report(now, 1));
+        assert!(!staleness.report(now, 0));
+    }
 }
 
 #[tokio::test]
