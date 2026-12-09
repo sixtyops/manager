@@ -22,3 +22,4 @@ CREATE TABLE audit_events (
     target TEXT,
     detail_json TEXT NOT NULL DEFAULT '{}'
 );
+CREATE INDEX sessions_expires_at ON sessions (expires_at);
