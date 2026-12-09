@@ -13,7 +13,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::{ConfigError, auth, config::Config, health};
+use crate::{ConfigError, auth, config::Config, health, recovery};
 
 pub(crate) mod storage;
 
@@ -34,6 +34,9 @@ pub enum StartupError {
     /// SQLite could not verify or apply a migration.
     #[error("Database migration failed: {0}")]
     Migrate(#[source] sqlx::migrate::MigrateError),
+    /// Manager could not reopen the recovery store.
+    #[error("Cannot open the recovery store: {0}")]
+    Recovery(#[from] recovery::StoreError),
     /// Manager could not register a shutdown signal.
     #[error("Cannot register the shutdown signal: {0}")]
     Signal(#[source] io::Error),
@@ -50,7 +53,7 @@ pub enum StartupError {
 
 /// Load configuration, migrate SQLite, and serve HTTP until shutdown.
 ///
-/// Startup can create the database directory and write migrations to SQLite.
+/// Startup can create storage directories and write migrations to SQLite.
 ///
 /// # Errors
 ///
@@ -58,19 +61,30 @@ pub enum StartupError {
 pub async fn serve() -> Result<(), StartupError> {
     let config = Config::load().await?;
     let public_origin = config.public_origin()?;
+    let bind_address = config.bind_address();
 
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(StartupError::Signal)?;
 
     let database = storage::Database::open(&config.db_path).await?;
-    let listener = TcpListener::bind(config.bind_address())
+    config.validate_key_directory().await?;
+    let mut backup_dir = config.db_path.as_os_str().to_owned();
+    backup_dir.push(".backups");
+    let recovery =
+        recovery::SecretStore::open(database.pool().clone(), config.key_dir, backup_dir.into())
+            .await?;
+    let listener = TcpListener::bind(bind_address)
         .await
         .map_err(StartupError::Bind)?;
     let app = Router::new()
         .route("/healthz", get(health::check))
         .with_state(database.clone())
-        .merge(auth::router(database.pool().clone(), &public_origin));
+        .merge(auth::router(
+            database.pool().clone(),
+            &public_origin,
+            recovery::web::router(recovery),
+        ));
     let shutdown = async move {
         #[cfg(unix)]
         tokio::select! {

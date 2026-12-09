@@ -14,7 +14,7 @@ use sqlx::SqlitePool;
 use url::{Origin, Url};
 
 use super::{
-    AuthError, AuthService, Login, NewUser, SESSION_TTL, Setup,
+    Admin, AuthError, AuthService, Login, NewUser, SESSION_TTL, Setup, authenticate,
     settings::{Patch, Settings, SettingsService},
 };
 
@@ -46,7 +46,7 @@ struct Web {
     secure: bool,
 }
 
-pub(crate) fn router(db: SqlitePool, public_origin: &Url) -> Router {
+pub(crate) fn router(db: SqlitePool, public_origin: &Url, admin_routes: Router) -> Router {
     let web = Web {
         auth: AuthService::new(db.clone()),
         settings: SettingsService::new(db),
@@ -61,9 +61,22 @@ pub(crate) fn router(db: SqlitePool, public_origin: &Url) -> Router {
         .route("/api/users/me", get(me))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/settings", get(read_settings).put(update_settings))
+        .with_state(web.clone())
+        .merge(admin_routes.route_layer(middleware::from_fn_with_state(web.clone(), require_admin)))
         .layer(DefaultBodyLimit::max(16 * 1024))
-        .layer(middleware::from_fn_with_state(web.clone(), protect))
-        .with_state(web)
+        .layer(middleware::from_fn_with_state(web, protect))
+}
+
+async fn require_admin(
+    State(web): State<Web>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, AuthError> {
+    let mut conn = web.auth.db.acquire().await?;
+    let user = authenticate(&mut conn, session(req.headers()), true).await?;
+    drop(conn);
+    req.extensions_mut().insert(Admin::new(user.username)?);
+    Ok(next.run(req).await)
 }
 
 async fn protect(State(web): State<Web>, req: Request, next: Next) -> Response {
