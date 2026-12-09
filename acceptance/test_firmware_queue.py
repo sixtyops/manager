@@ -112,6 +112,7 @@ def check_scheduled_start(devices, requests, expected_ips):
             assert (row["status"], row["deferral_reason"], row["error"]) == (
                 "pending", "timing_unavailable", None,
             )
+            assert row["new_version"] is None
         assert writes(requests) == []
         raise ScheduledTimingUnavailable("Scheduled job deferred before its first write.")
 
@@ -135,46 +136,72 @@ def test_firmware_proxy_closes_stalled_tls_tunnel(target):
         assert connection.recv(1) == b""
 
 
-@MULTI_DEVICE
 @SCHEDULED_TIMING_BUG
 @pytest.mark.timeout(225)
 def test_fw03_scheduled_uploads_are_serial_and_use_one_bank(target, admin_password):
+    first_ap, second_ap = "192.0.2.9", "192.0.2.10"
     requests = []
+    clock = FirmwareClock(target, datetime(2026, 1, 12, 10, 5, tzinfo=timezone.utc),
+                          freeze_python=True)
     handlers = {
-        AP: firmware_handler(AP, requests),
+        second_ap: firmware_handler(second_ap, requests),
         SWITCH: firmware_handler(SWITCH, requests, model="TNS-100"),
         CPE: firmware_handler(CPE, requests),
         PARENT: firmware_handler(PARENT, requests, version=VERSION, peer=CPE),
+        first_ap: firmware_handler(first_ap, requests),
     }
-    with fleet(target, admin_password, handlers) as client:
+    with (
+        offline_firmware_target(target, (), clock=clock, device_handlers=handlers) as launch,
+        launch.start() as manager,
+        manager.client() as client,
+    ):
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
         add_device(client, PARENT)
-        add_device(client, AP)
+        add_device(client, second_ap)
         add_device(client, SWITCH, "switch")
+        add_device(client, first_ap)
         upload(client, RADIO_IMAGE)
-        upload(client, SWITCH_IMAGE)
+        upload(client, SWITCH_IMAGE, b"offline switch image")
         configure_schedule(
-            client, datetime.now(timezone.utc), selected_firmware_tns100=SWITCH_IMAGE,
+            client, clock.now(), selected_firmware_tns100=SWITCH_IMAGE,
             bank_mode="both",
         )
+        reported = client.get("/api/time").raise_for_status().json()
+        assert datetime.fromisoformat(reported["iso"]) == clock.now()
         preview = client.get("/api/scheduler/preview").raise_for_status().json()
-        assert [(row["ip"], row["role"]) for row in preview["devices"] if row["needs_update"]] == [
-            (CPE, "cpe"), (AP, "ap"), (SWITCH, "switch"),
+        assert [(row["ip"], row["role"], row["needs_update"]) for row in preview["devices"]] == [
+            (CPE, "cpe", True), (PARENT, "ap", False), (first_ap, "ap", True),
+            (second_ap, "ap", True), (SWITCH, "switch", True),
         ]
         assert preview["schedule_enabled"] is False
-        devices = run_schedule(client, timeout=210)
-        check_scheduled_start(devices, requests, (CPE, AP, SWITCH))
-        assert {ip: row["status"] for ip, row in devices.items()} == {
-            CPE: "success", AP: "success", SWITCH: "success",
+        devices = run_schedule(client, timeout=200)
+        history = client.get("/api/job-history").raise_for_status().json()
+        summary, = history["jobs"]
+        assert history["total"] == 1
+        job = client.get(f"/api/job/{summary['job_id']}").raise_for_status().json()
+        assert job["job_id"] == summary["job_id"]
+        assert job["bank_mode"] == "one"
+        assert job["firmware_names"]["tna-30x"] == RADIO_IMAGE
+        assert job["firmware_names"]["tns-100"] == SWITCH_IMAGE
+        assert job["ap_cpe_map"] == {PARENT: [CPE]}
+        assert job["device_roles"] == {CPE: "cpe", first_ap: "ap", second_ap: "ap", SWITCH: "switch"}
+        assert devices[CPE]["parent_ap"] == PARENT
+        queue = (CPE, first_ap, second_ap, SWITCH)
+        check_scheduled_start(devices, requests, queue)
+        assert {ip: (row["status"], row["new_version"]) for ip, row in devices.items()} == {
+            ip: ("success", VERSION) for ip in queue
         }
         assert writes(requests) == [
-            (ip, method, path, detail)
-            for ip, image in ((CPE, RADIO_IMAGE), (AP, RADIO_IMAGE), (SWITCH, SWITCH_IMAGE))
+            (ip, method, path, detail) for ip, image in zip(
+                queue, (RADIO_IMAGE, RADIO_IMAGE, RADIO_IMAGE, SWITCH_IMAGE),
+            )
             for method, path, detail in (
                 ("POST", REBOOT, None), ("PUT", UPDATE, image), ("POST", UPDATE, None),
             )
         ]
-        check_bank_read(requests, CPE, before=AP)
-        check_bank_read(requests, AP, before=SWITCH)
+        for ip, next_ip in zip(queue, queue[1:]):
+            check_bank_read(requests, ip, before=next_ip)
         check_bank_read(requests, SWITCH)
 
 
