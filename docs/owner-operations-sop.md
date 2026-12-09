@@ -372,7 +372,7 @@ configuration and each loop status; do not dump credential files or environments
 
 **Key points:** Use the current review-loop and dev-host procedures.
 
-**Detail:** Worker GitHub label edits do not wake the review loop; the owner re-adds `agent:review`. Set bench session-proof timeout to at least 600 seconds. The dev host lock holder must run detached on the host through the `devlock` helper. The sign-off packet usually arrives in about five minutes. When a safety reviewer requires live-write approval, use the approved
+**Detail:** Worker GitHub label edits do not wake the review loop; the owner re-adds `agent:review`. Set bench session-proof timeout to at least 600 seconds. Use the shared bench reservation in the dev hardware procedure. The sign-off packet usually arrives in about five minutes. When a safety reviewer requires live-write approval, use the approved
 `ask-operator` workflow and set `needs live-write`. Do not send a direct Signal
 message. Standing lab and dev-host approval is recorded in
 [dev-hardware-validation.md](dev-hardware-validation.md#lab-firmware-authority).
@@ -383,11 +383,8 @@ The operator or the Manager owner under [AGENTS.md authority](../AGENTS.md#host-
 may run these procedures. A worker may run them only when the owner assigns the
 worker a named run.
 
-Use the same shared lock as CI for each dev host run from the owner host. Keep
-one background, non-interactive holder with
-`ssh <dev host alias> 'exec flock -w 300 /var/lock/sixtyops-dev-hardware.lock sleep <seconds>'`;
-use one background, non-interactive process under a non-root account, and
-release the lock at the end.
+Follow [Reserve the shared bench](dev-hardware-validation.md#reserve-the-shared-bench)
+before starting a dev host write run. Release the lock at the end of the run.
 
 Before any device write, save and verify the device config snapshot through
 Manager so a restore can be proved by comparison.

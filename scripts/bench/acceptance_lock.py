@@ -31,8 +31,13 @@ def exchange(read_fd, write_fd, command, data=None):
 
 def serve(path):
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    if path.exists():
-        return
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        print("Bench recovery is pending. Resolve the recovery record before starting a write.", file=sys.stderr)
+        return 1
     pending = False
     print("ACQUIRED", flush=True)
     for line in iter(lambda: sys.stdin.buffer.readline(4097), b""):
@@ -89,4 +94,4 @@ if __name__ == "__main__":
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink() or directory.stat().st_mode & 0o077 or directory.stat().st_uid != os.getuid():
         sys.exit(1)
-    serve(directory / "dev-hardware-recovery.jsonl")
+    sys.exit(serve(directory / "dev-hardware-recovery.jsonl"))

@@ -56,21 +56,12 @@ named run may follow these steps without per-run operator approval. Use this
 section as the approval source in the run brief.
 
 Use only firmware images in the Manager store for that model. Change one
-device at a time. Hold the shared dev hardware lock with a detached process on
-the dev host. The owner's lock helper starts this holder over one SSH call and
-prints its PID:
+device at a time. Follow [Reserve the shared bench](#reserve-the-shared-bench)
+before any firmware integration write.
 
-```sh
-ssh <dev host alias> 'setsid nohup flock -w 300 /var/lock/sixtyops-dev-hardware.lock sleep <seconds> >/dev/null 2>&1 < /dev/null & echo $!'
-```
-
-Confirm that the lock is held with `flock -n /var/lock/sixtyops-dev-hardware.lock -c true`; it must fail while the holder runs. Release the lock by stopping the printed PID and its child on the dev host. Then confirm that `flock -n /var/lock/sixtyops-dev-hardware.lock -c true` succeeds. A local background holder does not stay alive across agent tool calls.
-
-The lab-update wrapper does not use that helper. It holds the lock in its SSH
-session. It keeps the session input open until the lane ends. The lock ends
-when the wrapper closes that input or the SSH session ends. Do not assume that
-an SSH loss releases the lock at once. The lane requires a fresh reply from
-the remote lock holder before each device step and again before submission.
+The lab-update and hardware-acceptance wrappers use the same lock and recovery
+check. Lab-update requires a fresh reply from the remote lock holder before
+each device step and again before submission.
 Before each write, the lane checks
 `GET /api/active-jobs` and stops if Manager reports an active job or the
 request fails. This check requires Manager dev build 1.5.0-dev1 or later, which
@@ -84,6 +75,26 @@ read-backs confirmed them, so the false failure in
 each change in the owner artifacts. This approval covers dedicated test lab
 devices and the dev host environment. It does not cover production devices,
 stable releases, dev releases, or other hosts.
+
+### Reserve the shared bench
+
+Use the same dev host account as lab-update and hardware-acceptance. The
+recovery record belongs to that account. From a current Manager checkout, run
+this command in a dedicated terminal. Set `dev_host` to the approved SSH alias.
+
+```sh
+holder=$(base64 < scripts/bench/acceptance_lock.py | tr -d '\n')
+ssh -T "$dev_host" "flock -n /var/lock/sixtyops-dev-hardware.lock python3 -c 'import base64;exec(base64.b64decode(\"$holder\"))'"
+```
+
+Start work only after the holder prints `ACQUIRED`. If it exits or fails to
+print `ACQUIRED`, stop. An unresolved recovery record blocks all new bench
+writes, even when the lock file is free.
+
+Keep the terminal and SSH input open while the write and its read-backs run.
+If the session drops, stop before the next write and verify the device state.
+After the run and any required restore, send EOF with Ctrl+D in the lock
+terminal. Wait for SSH to exit.
 
 ### Power-cycle a lab AP through the switch
 
@@ -100,16 +111,8 @@ The TNS-100 controls PoE with `ethernet.ports.<port>.poe`. The live Ethernet
 status is available from `GET /cgi.lua/status?type=ethernet`. For the port,
 check `poe_out`, `poe_fault`, and `link`.
 
-Hold the shared dev hardware lock with a detached process on the dev host:
-
-```sh
-ssh <dev host alias> 'setsid nohup flock -w 300 /var/lock/sixtyops-dev-hardware.lock sleep <seconds> >/dev/null 2>&1 < /dev/null & echo $!'
-```
-
-Confirm that the lock is held with
-`flock -n /var/lock/sixtyops-dev-hardware.lock -c true`; it must fail while the
-holder runs. Release the lock by stopping the printed PID and its child, then
-confirm that the same `flock -n` command succeeds.
+Follow [Reserve the shared bench](#reserve-the-shared-bench) before changing
+PoE.
 
 Use `TachyonClient.get_config()` to read the full config. Change only
 `ethernet.ports.<port>.poe` and pass the full config to
@@ -195,6 +198,8 @@ AP roles. Run write tests on this lab one at a time. Before each
 write run, confirm that the lab AP and switch are enabled in the dev host
 inventory, keep autoupdate and schedule settings off,
 and verify a full private backup.
+
+Before starting the blocking lane, follow [Reserve the shared bench](#reserve-the-shared-bench).
 
 Blocking lane:
 

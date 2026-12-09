@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from scripts.bench import acceptance_lock
+
 REPO = Path(__file__).resolve().parents[1]
 WRAPPER = REPO / "scripts" / "bench" / "run-readonly-bench.sh"
 READONLY_TESTS = REPO / "scripts" / "bench" / "readonly-tests.txt"
@@ -326,6 +328,52 @@ def test_live_wrapper_refuses_candidate_bench_changes_or_missing_reservation(tmp
         None: "requires --owner-reservation RUN",
     }.get(changed_path, "live bench code or pytest hooks differ from merged origin/main")
     assert expected in result.stderr
+
+
+@pytest.mark.parametrize("writer", ["firmware integration", "PoE", "lab-update", "hardware-acceptance"])
+def test_bench_writer_refuses_after_recovery_holder_dies(tmp_path, writer):
+    ssh = tmp_path / "ssh"
+    ssh.write_text(
+        f"#!{sys.executable}\n"
+        "import fcntl, os, shlex, sys\n"
+        "flock, option, path, python, *args = shlex.split(sys.argv[3])\n"
+        "assert (flock, option, path, python) == "
+        "('flock', '-n', '/var/lock/sixtyops-dev-hardware.lock', 'python3')\n"
+        "fd = os.open(os.path.join(os.environ['HOME'], 'bench.lock'), os.O_CREAT | os.O_RDWR, 0o600)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "os.set_inheritable(fd, True)\n"
+        "os.execv(sys.executable, [sys.executable, *args])\n"
+    )
+    ssh.chmod(0o700)
+    env = {**os.environ, "HOME": str(tmp_path), "PATH": f"{tmp_path}:{os.environ['PATH']}",
+           "dev_host": "fake-host", "bench_dir": str(WRAPPER.parent)}
+    docs = (REPO / "docs/dev-hardware-validation.md").read_text()
+    manual_command = docs.split("### Reserve the shared bench", 1)[1].split("```sh\n", 1)[1].split("```", 1)[0]
+    with subprocess.Popen(["bash", "-c", manual_command.replace("ssh -T", "exec ssh -T")],
+                          cwd=REPO, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
+        try:
+            assert holder.stdout.readline() == b"ACQUIRED\n"
+            assert acceptance_lock.exchange(holder.stdout.fileno(), holder.stdin.fileno(),
+                                            "reserve", {"snapshot": 1})
+        finally:
+            holder.kill()
+            holder.wait(timeout=5)
+
+    if writer in ("firmware integration", "PoE"):
+        section = "### Lab firmware authority" if writer == "firmware integration" else "### Power-cycle"
+        procedure = docs.split(section, 1)[1].split("\n### ", 1)[0]
+        assert "(#reserve-the-shared-bench)" in procedure
+        command = manual_command
+    else:
+        wrapper = WRAPPER.read_text()
+        lock_functions = wrapper.split('dev_lock_pid=""', 1)[1].split("redacted_status() {", 1)[0]
+        lane = wrapper.split(f"\n    {writer})\n", 1)[1].split(";;", 1)[0]
+        assert 'acquire_dev_hardware_lock "$SIXTYOPS_BENCH_DEV_HOST_ALIAS"' in lane
+        command = 'dev_lock_pid=""' + lock_functions + '\nacquire_dev_hardware_lock "$dev_host"'
+    result = subprocess.run(["bash", "-c", command], cwd=REPO, env=env, input="",
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1
+    assert "ACQUIRED" not in result.stdout
 
 
 def _access_file(path, contents, mode=0o600):
