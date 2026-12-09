@@ -1,0 +1,317 @@
+use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
+use serde_json::{Value, json};
+use sqlx::{SqlitePool, migrate::Migrator, sqlite::SqliteConnectOptions};
+use zeroize::Zeroizing;
+
+use crate::{
+    auth::Admin,
+    bootstrap::storage::MIGRATIONS,
+    snapshots::{Decision, SnapshotError},
+};
+
+use super::SecretStore;
+
+const EXPORT: &str = include_str!("../../../tests/fixtures/tachyon/management_zone_dhcp.json");
+
+fn export(network_config: &str, system: Value) -> Value {
+    let mut value: Value = serde_json::from_str(network_config).unwrap();
+    value["system"] = system;
+    value["services"] = json!({"snmp": {
+        "enabled": true,
+        "v2": {"ro": {"enabled": true, "community": "fixture-community"}},
+        "v3": {"rw": {"enabled": false, "user": "fixture-snmp-user"}},
+        "use_hw_uptime": false,
+    }});
+    value
+}
+
+async fn save(store: &SecretStore, at: i64, export: Value) -> Result<Decision, SnapshotError> {
+    let Value::Object(export) = export else {
+        unreachable!();
+    };
+    let _write = store.writes.lock().await;
+    let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
+    let decision = store.save_config_snapshot(&mut tx, 1, at, export).await?;
+    tx.commit().await?;
+    Ok(decision)
+}
+
+async fn seed_device(store: &SecretStore) {
+    let salt = SaltString::encode_b64(b"fixture-salt").unwrap();
+    let hash = Argon2::default()
+        .hash_password(b"fixture-password", &salt)
+        .unwrap();
+    sqlx::query("INSERT INTO users (username, password_hash, role) VALUES ('admin', ?, 'admin')")
+        .bind(hash.to_string())
+        .execute(&store.database)
+        .await
+        .unwrap();
+    let version = store
+        .stage_secret("inventory.fixture", b"{}")
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'Site')")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+         VALUES (1, '192.0.2.1', 1, 'tachyon', 'TNA-301', 'ap', 'inventory.fixture', ?)",
+    )
+    .bind(version)
+    .execute(&store.database)
+    .await
+    .unwrap();
+}
+
+async fn verified_store(root: &std::path::Path, admin: &Admin) -> (SecretStore, Zeroizing<String>) {
+    verified_store_with_schema(root, admin, &MIGRATIONS).await
+}
+
+async fn verified_store_with_schema(
+    root: &std::path::Path,
+    admin: &Admin,
+    migrations: &Migrator,
+) -> (SecretStore, Zeroizing<String>) {
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(root.join("manager.db"))
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    migrations.run(&pool).await.unwrap();
+    let store = SecretStore::open(pool, root.join("keys"), root.join("backups"))
+        .await
+        .unwrap();
+    let key = store.setup(false).await.unwrap();
+    store.verify(&key, admin).await.unwrap();
+    seed_device(&store).await;
+    (store, key)
+}
+
+#[tokio::test]
+async fn restore_recovers_snapshot_history_and_last_success() {
+    let root = tempfile::tempdir().unwrap();
+    let admin = Admin::for_test();
+    let (store, key) = verified_store(root.path(), &admin).await;
+    let first = export(EXPORT, json!({"users": [{"username": "first"}]}));
+    let second = export(EXPORT, json!({"users": [{"username": "second"}]}));
+    let first_id = save(&store, 10, first.clone()).await.unwrap().id;
+    let second_id = save(&store, 20, second.clone()).await.unwrap().id;
+    assert!(!save(&store, 30, second.clone()).await.unwrap().changed);
+    let backup = store.export(1, admin.clone()).await.unwrap();
+    assert!(save(&store, 40, first).await.unwrap().changed);
+
+    store.activate(backup, 2, Some(key), &admin).await.unwrap();
+
+    let history: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT id, captured_at FROM config_snapshots WHERE device_id = 1 ORDER BY id",
+    )
+    .fetch_all(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(history, [(first_id, 10), (second_id, 20)]);
+    let last_success: i64 =
+        sqlx::query_scalar("SELECT last_success_at FROM config_backup_status WHERE device_id = 1")
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    assert_eq!(last_success, 30);
+    let repeated = save(&store, 50, second).await.unwrap();
+    assert!(!repeated.changed);
+    assert_eq!(repeated.id, second_id);
+}
+
+#[tokio::test]
+async fn restore_from_before_snapshot_migration_clears_live_history_and_status() {
+    let root = tempfile::tempdir().unwrap();
+    let admin = Admin::for_test();
+    let old_schema = Migrator::with_migrations(
+        MIGRATIONS
+            .iter()
+            .take_while(|migration| migration.version < 15)
+            .cloned()
+            .collect(),
+    );
+    let (store, key) = verified_store_with_schema(root.path(), &admin, &old_schema).await;
+    let backup = store.export(1, admin.clone()).await.unwrap();
+    MIGRATIONS.run(&store.database).await.unwrap();
+    let config = export(EXPORT, json!({"users": [{"username": "first"}]}));
+    assert!(save(&store, 10, config.clone()).await.unwrap().changed);
+
+    store.activate(backup, 2, Some(key), &admin).await.unwrap();
+
+    let (snapshots, statuses): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM config_snapshots),
+                (SELECT count(*) FROM config_backup_status)",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!((snapshots, statuses), (0, 0));
+    assert!(save(&store, 20, config).await.unwrap().changed);
+}
+
+#[tokio::test]
+async fn snapshots_deduplicate_across_rotation_and_backup_rejects_damage() {
+    let root = tempfile::tempdir().unwrap();
+    let admin = Admin::for_test();
+    let (store, key) = verified_store(root.path(), &admin).await;
+
+    assert!(save(&store, 0, json!({})).await.is_err());
+    let marker = "fixture-password-hash";
+    let original = export(
+        EXPORT,
+        json!({
+            "users": [{"password": marker, "username": "fixture-user", "unknown": marker}],
+        }),
+    );
+    let first = save(&store, 1, original.clone()).await.unwrap();
+    assert!(first.changed);
+    store.rotate_recovery(1, &admin).await.unwrap();
+    let repeat = save(&store, 2, original.clone()).await.unwrap();
+    assert!(!repeat.changed);
+    assert_eq!(first.id, repeat.id);
+
+    let (captured, generation, ciphertext): (i64, i64, String) = sqlx::query_as(
+        "SELECT captured_at, generation, ciphertext FROM config_snapshots WHERE id = ?",
+    )
+    .bind(first.id)
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(captured, 1);
+    assert_eq!(generation, 2);
+    let mut connection = store.database.acquire().await.unwrap();
+    let (_, keyring) = store.verified_keyring(&mut connection).await.unwrap();
+    drop(connection);
+    let plaintext = keyring.decrypt(&ciphertext).unwrap();
+    let clear = std::str::from_utf8(&plaintext).unwrap();
+    assert!(clear.contains("[redacted]"));
+    assert!(!clear.contains(marker));
+    assert!(!clear.contains("fixture-community"));
+    assert!(!clear.contains("unknown"));
+
+    let mut updated = original;
+    updated["system"]["users"][0]["password"] = json!("second-fixture-hash");
+    let changed = save(&store, 3, updated).await.unwrap();
+    assert!(changed.changed);
+    assert_ne!(changed.id, first.id);
+    assert_eq!(changed.config_hash, first.config_hash);
+
+    store.export(2, admin.clone()).await.unwrap();
+    assert_eq!(
+        store.validate_backup(2, Some(key.clone())).await.unwrap(),
+        2
+    );
+    sqlx::query("UPDATE config_snapshots SET ciphertext = 'corrupt' WHERE id = ?")
+        .bind(first.id)
+        .execute(&store.database)
+        .await
+        .unwrap();
+    store.export(3, admin).await.unwrap();
+    assert!(store.validate_backup(3, Some(key)).await.is_err());
+}
+
+#[tokio::test]
+async fn incomplete_exports_keep_the_latest_snapshot_and_last_success() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, _) = verified_store(root.path(), &Admin::for_test()).await;
+    let original = export(
+        EXPORT,
+        json!({"users": [{"username": "fixture-user", "level": 0, "password": "fixture-hash"}]}),
+    );
+    let first = save(&store, 1, original.clone()).await.unwrap();
+
+    for (container, field) in [
+        ("", "system"),
+        ("/system", "users"),
+        ("", "services"),
+        ("/services", "snmp"),
+        ("/services/snmp", "enabled"),
+        ("/network/zones/wan", "management"),
+    ] {
+        let mut partial = original.clone();
+        partial
+            .pointer_mut(container)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(
+            matches!(
+                save(&store, 2, partial).await,
+                Err(SnapshotError::Unsupported)
+            ),
+            "{container}/{field}"
+        );
+    }
+    for (path, malformed) in [
+        ("/system/users", json!({})),
+        ("/system/users", json!([])),
+        ("/system/users/0/level", json!("admin")),
+        ("/system/users/0/password", json!({})),
+        ("/services/snmp/v2", json!([])),
+        ("/services/snmp/v3/rw", json!(false)),
+        ("/services/snmp/v2/ro/enabled", json!("true")),
+        ("/network/zones/wan/management", json!({})),
+    ] {
+        let mut partial = original.clone();
+        *partial.pointer_mut(path).unwrap() = malformed;
+        assert!(
+            matches!(
+                save(&store, 2, partial).await,
+                Err(SnapshotError::Unsupported)
+            ),
+            "{path}"
+        );
+    }
+    let snapshots: Vec<(i64, i64, String)> =
+        sqlx::query_as("SELECT id, captured_at, config_hash FROM config_snapshots")
+            .fetch_all(&store.database)
+            .await
+            .unwrap();
+    assert_eq!(snapshots, [(first.id, 1, first.config_hash)]);
+    let last_success: i64 =
+        sqlx::query_scalar("SELECT last_success_at FROM config_backup_status WHERE device_id = 1")
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    assert_eq!(last_success, 1);
+}
+
+#[tokio::test]
+async fn each_public_account_or_snmp_change_creates_a_version() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, _) = verified_store(root.path(), &Admin::for_test()).await;
+    let mut config = export(
+        include_str!("../../../tests/fixtures/tachyon/management_separate_static.json"),
+        json!({"name": "fixture-device", "users": [{
+            "username": "fixture-user",
+            "password": "fixture-password-hash",
+            "level": 0,
+            "enabled": true,
+            "first_login": false,
+        }]}),
+    );
+    let mut prior = save(&store, 1, config.clone()).await.unwrap();
+    for (path, value) in [
+        ("/system/name", json!("renamed-fixture")),
+        ("/system/users/0/level", json!(9)),
+        ("/system/users/0/enabled", json!(false)),
+        ("/system/users/0/first_login", json!(true)),
+        ("/services/snmp/enabled", json!(false)),
+        ("/services/snmp/v2/ro/enabled", json!(false)),
+        ("/services/snmp/v3/rw/enabled", json!(true)),
+        ("/services/snmp/v3/rw/user", json!("other-snmp-user")),
+        ("/services/snmp/use_hw_uptime", json!(true)),
+    ] {
+        *config.pointer_mut(path).unwrap() = value;
+        let next = save(&store, 2, config.clone()).await.unwrap();
+        assert!(next.changed, "{path}");
+        assert_ne!(next.id, prior.id, "{path}");
+        assert_ne!(next.config_hash, prior.config_hash, "{path}");
+        prior = next;
+    }
+}

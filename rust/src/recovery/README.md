@@ -92,8 +92,9 @@ validation is active.
 Manager checks each schema object against the backup's declared migrations.
 It checks SQLite integrity and foreign keys. The backup must have an enabled
 administrator with a valid username and a supported password hash. Manager
-authenticates the keyring and every secret version. A missing key, wrong key,
-or invalid backup returns 400. The rejection trace contains the backup ID.
+authenticates the keyring, every secret version, and every config snapshot.
+A missing key, wrong key, or invalid backup returns 400. The rejection trace
+contains the backup ID.
 
 ## Restore activation
 
@@ -112,10 +113,10 @@ Manager drains active HTTP writes before activation. New writes wait and
 check authorization when the gate opens. After admission, Manager allows
 30 seconds to receive the body of a write request. Backup uploads use
 their own deadline. An expired request returns 408 and releases the gate.
-One transaction replaces settings,
-users, sites, devices, secret versions, standard assignments, AP groups,
-and group memberships. An older backup without one of these tables
-restores an empty set for that table.
+One transaction replaces settings, users, sites, devices, secret versions,
+standard assignments, AP groups, group memberships, config snapshots, and
+config backup status. An older backup without one of these tables restores
+an empty set for that table.
 
 Manager revokes all sessions, clears jobs and leases, and appends one event
 to the live audit history. Restore clears the last device observation and

@@ -3,6 +3,10 @@
 #[cfg(test)]
 #[path = "read_tests.rs"]
 mod tests;
+#[expect(
+    clippy::duplicate_mod,
+    reason = "Cambium reuses the Tachyon TLS source in the test build."
+)]
 #[path = "../tachyon/read/tls.rs"]
 mod tls;
 

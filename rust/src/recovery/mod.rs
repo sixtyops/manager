@@ -10,6 +10,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use fernet::{Fernet, MultiFernet};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
 use thiserror::Error;
 use tokio::sync::{Mutex, Semaphore};
@@ -220,6 +221,27 @@ impl SecretStore {
         Ok((row.generation, self.service_keyring(&row).await?))
     }
 
+    pub(crate) async fn snapshot_keys(
+        &self,
+        connection: &mut SqliteConnection,
+    ) -> Result<(i64, MultiFernet, Zeroizing<[u8; 32]>), StoreError> {
+        let row = recovery_row(connection)
+            .await?
+            .filter(|row| row.verified)
+            .ok_or(StoreError::Unverified)?;
+        let recovery_key = files::read_slot(&self.key_dir, &row.key_slot).await?;
+        let keyring = unwrap_keyring(&row, &recovery_key)?;
+        let comparison_key = Sha256::new()
+            .chain_update(b"manager.snapshot-comparison.v1:")
+            .chain_update(recovery_key.as_bytes())
+            .finalize();
+        Ok((
+            row.generation,
+            keyring,
+            Zeroizing::new(comparison_key.into()),
+        ))
+    }
+
     async fn service_keyring(&self, row: &RecoveryRow) -> Result<MultiFernet, StoreError> {
         let key = files::read_slot(&self.key_dir, &row.key_slot).await?;
         unwrap_keyring(row, &key)
@@ -264,5 +286,8 @@ fn unwrap_keyring(row: &RecoveryRow, key: &str) -> Result<MultiFernet, StoreErro
     Ok(MultiFernet::new(keys))
 }
 
+#[cfg(test)]
+#[path = "../snapshots/tests.rs"]
+mod snapshot_tests;
 #[cfg(test)]
 mod tests;
