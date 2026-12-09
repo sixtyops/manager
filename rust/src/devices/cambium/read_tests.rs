@@ -45,7 +45,7 @@ impl Fake {
         let stdout = process.0.stdout.take().expect("fake stdout");
         let (sender, lines) = mpsc::channel();
         thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().take(2) {
+            for line in BufReader::new(stdout).lines() {
                 if sender.send(line).is_err() {
                     break;
                 }
@@ -134,6 +134,48 @@ async fn logs_out_after_a_read_timeout() {
         .await;
     assert!(matches!(result, Err(PollError::Read(ReadError::Deadline))));
     fake.assert_traffic(VERIFIED_TRAFFIC);
+}
+
+#[tokio::test]
+async fn releases_an_active_status_session_on_shutdown() {
+    let expected = registered(Role::Cpe);
+    let fake = Fake::start("SM", "slow_status");
+    let pin = fake.discover(&expected).await;
+    let (stop, mut receiver) = watch::channel(false);
+    let address = fake.address;
+    let Fake { process, lines, .. } = fake;
+    let signal = tokio::task::spawn_blocking(move || {
+        let marker = lines
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fake must report the active session")
+            .expect("read fake status marker");
+        assert_eq!(marker, "reading status");
+        stop.send_replace(true);
+        lines
+    });
+    let target = Target {
+        address,
+        approved_pin: Some(pin),
+        expected: &expected,
+        deadline: Instant::now() + Duration::from_secs(10),
+    };
+    let credential = Credential {
+        username: "fixture",
+        password: "fixture",
+    };
+    let result = timeout(
+        Duration::from_secs(6),
+        poll_status(target, &credential, &mut receiver),
+    )
+    .await
+    .expect("shutdown must finish before the read deadline");
+    assert!(matches!(result, Err(PollError::Read(ReadError::Deadline))));
+    let fake = Fake {
+        process,
+        lines: signal.await.expect("signal shutdown"),
+        address,
+    };
+    fake.assert_traffic(&["sku", "login", "get_param", "logout"]);
 }
 
 #[tokio::test]

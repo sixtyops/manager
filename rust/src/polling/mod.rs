@@ -15,6 +15,11 @@ use tokio::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(test)]
+use crate::cambium;
+#[cfg(not(test))]
+#[path = "../devices/cambium/read.rs"]
+mod cambium;
 #[path = "../devices/ubiquiti/read.rs"]
 mod wave_reader;
 
@@ -295,11 +300,10 @@ async fn poll_device(
         return Ok(PollOutcome::Unverified);
     };
 
-    let (at, result) = tokio::select! {
-        biased;
-        _ = stop.wait_for(|stopping| *stopping) => return Ok(PollOutcome::Unverified),
-        observed = observe(inventory, &device, deadline) => observed,
-    };
+    let (at, result) = observe(inventory, &device, deadline, stop).await;
+    if *stop.borrow() || stop.has_changed().is_err() {
+        return Ok(PollOutcome::Unverified);
+    }
     match inventory
         .record_poll_status(queue, &lease, &device.fence(), at, &result, clock)
         .await
@@ -339,6 +343,17 @@ async fn timeout_at_read<T>(
     }
 }
 
+async fn cancel_on_stop<T>(
+    stop: &mut watch::Receiver<bool>,
+    read: impl Future<Output = T>,
+) -> Result<T, ReadError> {
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopping| *stopping) => Err(ReadError::Deadline),
+        result = read => Ok(result),
+    }
+}
+
 #[derive(Deserialize)]
 struct DeviceCredential {
     username: Zeroizing<String>,
@@ -349,8 +364,9 @@ async fn observe(
     inventory: &Inventory,
     device: &PollDevice,
     deadline: Instant,
+    stop: &mut watch::Receiver<bool>,
 ) -> (i64, PollResult) {
-    let result = match read(inventory, device, deadline).await {
+    let result = match read(inventory, device, deadline, stop).await {
         Ok(ReadOutcome::Verified {
             identity,
             observed_at,
@@ -359,7 +375,7 @@ async fn observe(
         }
         Ok(ReadOutcome::TrustPending(pin)) => PollResult::TrustPending(pin),
         Err(ReadError::CertificateChanged) => {
-            let pending = match read_target(device, deadline, None, None).await {
+            let pending = match read_target(device, deadline, None, None, stop).await {
                 Ok(ReadOutcome::TrustPending(pin)) => Some(pin),
                 _ => None,
             };
@@ -374,6 +390,7 @@ async fn read(
     inventory: &Inventory,
     device: &PollDevice,
     deadline: Instant,
+    stop: &mut watch::Receiver<bool>,
 ) -> Result<ReadOutcome, ReadError> {
     let pin = device
         .pinned_fingerprint
@@ -382,14 +399,17 @@ async fn read(
         .transpose()
         .map_err(|_| ReadError::Tls)?;
     let secret = if pin.is_some() {
-        let payload = timeout_at_read(deadline, inventory.poll_credential(device))
-            .await?
-            .map_err(|_| ReadError::Authentication)?;
+        let payload = cancel_on_stop(
+            stop,
+            timeout_at_read(deadline, inventory.poll_credential(device)),
+        )
+        .await??
+        .map_err(|_| ReadError::Authentication)?;
         Some(serde_json::from_slice(&payload).map_err(|_| ReadError::Authentication)?)
     } else {
         None
     };
-    read_target(device, deadline, pin, secret.as_ref()).await
+    read_target(device, deadline, pin, secret.as_ref(), stop).await
 }
 
 async fn read_target(
@@ -397,6 +417,7 @@ async fn read_target(
     deadline: Instant,
     approved_pin: Option<Fingerprint>,
     secret: Option<&DeviceCredential>,
+    stop: &mut watch::Receiver<bool>,
 ) -> Result<ReadOutcome, ReadError> {
     let ip = device.ip.parse().map_err(|_| ReadError::InvalidResponse)?;
     let credential = Credential {
@@ -410,12 +431,13 @@ async fn read_target(
         deadline,
     };
     let vendor = PollVendor::from_inventory(&device.vendor)?;
-    timeout_at_read(deadline, vendor.poll(target, &credential)).await?
+    timeout_at_read(deadline, vendor.poll(target, &credential, stop)).await?
 }
 
 enum PollVendor {
     Tachyon,
     Wave,
+    Cambium,
 }
 
 impl PollVendor {
@@ -424,6 +446,8 @@ impl PollVendor {
             Ok(Self::Tachyon)
         } else if vendor.eq_ignore_ascii_case("ubiquiti") {
             Ok(Self::Wave)
+        } else if vendor.eq_ignore_ascii_case("cambium") {
+            Ok(Self::Cambium)
         } else {
             Err(ReadError::InvalidResponse)
         }
@@ -433,32 +457,46 @@ impl PollVendor {
         self,
         target: Target<'_>,
         credential: &Credential<'_>,
+        stop: &mut watch::Receiver<bool>,
     ) -> Result<ReadOutcome, ReadError> {
         use wave_reader::{WaveReadError, WaveReadOutcome};
 
+        use cambium::PollError;
+
         match self {
-            Self::Tachyon => tachyon::poll(target, credential).await,
-            Self::Wave => match wave_reader::poll(target, credential).await {
-                Ok(WaveReadOutcome::TrustPending(pin)) => Ok(ReadOutcome::TrustPending(pin)),
-                Ok(WaveReadOutcome::Verified {
-                    identity,
-                    observed_at,
-                    mut native_export,
-                }) => {
-                    native_export.zeroize();
-                    Ok(ReadOutcome::Verified {
+            Self::Cambium => cambium::poll_status(target, credential, stop)
+                .await
+                .map_err(|error| match error {
+                    PollError::Read(error) => error,
+                    PollError::IncompleteExport => ReadError::InvalidResponse,
+                    PollError::PasswordChangeRequired
+                    | PollError::AccountLocked { .. }
+                    | PollError::SessionLimit { .. } => ReadError::Authentication,
+                }),
+            Self::Tachyon => cancel_on_stop(stop, tachyon::poll(target, credential)).await?,
+            Self::Wave => {
+                match cancel_on_stop(stop, wave_reader::poll(target, credential)).await? {
+                    Ok(WaveReadOutcome::TrustPending(pin)) => Ok(ReadOutcome::TrustPending(pin)),
+                    Ok(WaveReadOutcome::Verified {
                         identity,
                         observed_at,
-                    })
+                        mut native_export,
+                    }) => {
+                        native_export.zeroize();
+                        Ok(ReadOutcome::Verified {
+                            identity,
+                            observed_at,
+                        })
+                    }
+                    Err(WaveReadError::Read(error)) => Err(error),
+                    Err(WaveReadError::LogoutFailed) => Err(ReadError::InvalidResponse),
+                    Err(
+                        WaveReadError::PasswordChangeRequired
+                        | WaveReadError::AccountLocked
+                        | WaveReadError::LoginLimited,
+                    ) => Err(ReadError::Authentication),
                 }
-                Err(WaveReadError::Read(error)) => Err(error),
-                Err(WaveReadError::LogoutFailed) => Err(ReadError::InvalidResponse),
-                Err(
-                    WaveReadError::PasswordChangeRequired
-                    | WaveReadError::AccountLocked
-                    | WaveReadError::LoginLimited,
-                ) => Err(ReadError::Authentication),
-            },
+            }
         }
     }
 }
