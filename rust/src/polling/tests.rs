@@ -212,25 +212,38 @@ async fn failed_claim_readback_keeps_the_device_fenced_and_releases_restore() {
 }
 
 #[tokio::test]
-async fn unsupported_model_is_excluded_from_scan_claim_and_reader_input() {
+async fn unsupported_targets_are_excluded_from_scan_claim_and_reader_input() {
     let (_root, database, service, inventory) = poll_fixture("TNA-399").await;
-    assert_eq!(inventory.due_polls(0).await.unwrap(), []);
-    assert!(inventory.poll_device(1, 0).await.unwrap().is_none());
+    for (vendor, model) in [
+        ("Tachyon", "TNA-399"),
+        ("Ubiquiti", "Wave-LR"),
+        ("Ubiquiti", "Wave-Nano"),
+        ("Other", "Wave-AP"),
+    ] {
+        sqlx::query("UPDATE devices SET vendor = ?, model = ? WHERE id = 1")
+            .bind(vendor)
+            .bind(model)
+            .execute(database.pool())
+            .await
+            .unwrap();
+        assert_eq!(inventory.due_polls(0).await.unwrap(), []);
+        assert_eq!(inventory.pollable_target_count().await.unwrap(), 0);
+        assert!(inventory.poll_device(1, 0).await.unwrap().is_none());
 
-    let (_stop, mut receiver) = watch::channel(false);
-    assert!(matches!(
-        poll_device(
-            service.queue(),
-            &inventory,
-            &RwLock::new(()),
-            &mut receiver,
-            (1, 0, 1)
-        )
-        .await
-        .unwrap(),
-        PollOutcome::Unverified,
-    ));
-    assert_eq!(inventory.pollable_target_count().await.unwrap(), 0);
+        let (_stop, mut receiver) = watch::channel(false);
+        assert!(matches!(
+            poll_device(
+                service.queue(),
+                &inventory,
+                &RwLock::new(()),
+                &mut receiver,
+                (1, 0, 1)
+            )
+            .await
+            .unwrap(),
+            PollOutcome::Unverified,
+        ));
+    }
     let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM queue_poll_jobs")
         .fetch_one(database.pool())
         .await
@@ -382,4 +395,28 @@ async fn target_count_includes_backoff_and_excludes_pending_trust() {
         .await
         .unwrap();
     assert_eq!(inventory.pollable_target_count().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn stale_alert_counts_supported_wave_and_excludes_unsupported_models() {
+    let (_root, database, _service, inventory) = poll_fixture("Wave-AP").await;
+    sqlx::query("UPDATE devices SET vendor = 'Ubiquiti'")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(inventory.pollable_target_count().await.unwrap(), 1);
+
+    let mut now = Instant::now();
+    let mut staleness = PollStaleness::default();
+    assert!(!staleness.report(now, inventory.pollable_target_count().await.unwrap()));
+    now += STALE_AFTER;
+    assert!(staleness.report(now, inventory.pollable_target_count().await.unwrap()));
+
+    sqlx::query("UPDATE devices SET model = 'Wave-LR'")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(inventory.pollable_target_count().await.unwrap(), 0);
+    now += STALE_AFTER;
+    assert!(!staleness.report(now, inventory.pollable_target_count().await.unwrap()));
 }

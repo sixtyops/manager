@@ -13,7 +13,10 @@ use tokio::{
     task::{Id, JoinSet},
     time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout_at},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
+
+#[path = "../devices/ubiquiti/read.rs"]
+mod wave_reader;
 
 use crate::{
     admission::{ClaimWriter, clock},
@@ -406,7 +409,58 @@ async fn read_target(
         expected: &device.expected(),
         deadline,
     };
-    timeout_at_read(deadline, tachyon::poll(target, &credential)).await?
+    let vendor = PollVendor::from_inventory(&device.vendor)?;
+    timeout_at_read(deadline, vendor.poll(target, &credential)).await?
+}
+
+enum PollVendor {
+    Tachyon,
+    Wave,
+}
+
+impl PollVendor {
+    fn from_inventory(vendor: &str) -> Result<Self, ReadError> {
+        if vendor.eq_ignore_ascii_case("tachyon") {
+            Ok(Self::Tachyon)
+        } else if vendor.eq_ignore_ascii_case("ubiquiti") {
+            Ok(Self::Wave)
+        } else {
+            Err(ReadError::InvalidResponse)
+        }
+    }
+
+    async fn poll(
+        self,
+        target: Target<'_>,
+        credential: &Credential<'_>,
+    ) -> Result<ReadOutcome, ReadError> {
+        use wave_reader::{WaveReadError, WaveReadOutcome};
+
+        match self {
+            Self::Tachyon => tachyon::poll(target, credential).await,
+            Self::Wave => match wave_reader::poll(target, credential).await {
+                Ok(WaveReadOutcome::TrustPending(pin)) => Ok(ReadOutcome::TrustPending(pin)),
+                Ok(WaveReadOutcome::Verified {
+                    identity,
+                    observed_at,
+                    mut native_export,
+                }) => {
+                    native_export.zeroize();
+                    Ok(ReadOutcome::Verified {
+                        identity,
+                        observed_at,
+                    })
+                }
+                Err(WaveReadError::Read(error)) => Err(error),
+                Err(WaveReadError::LogoutFailed) => Err(ReadError::InvalidResponse),
+                Err(
+                    WaveReadError::PasswordChangeRequired
+                    | WaveReadError::AccountLocked
+                    | WaveReadError::LoginLimited,
+                ) => Err(ReadError::Authentication),
+            },
+        }
+    }
 }
 
 #[cfg(test)]

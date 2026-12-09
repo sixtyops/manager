@@ -15,6 +15,7 @@ LOGIN = f"{API}/user/login"
 CONFIG = f"{API}/system/airos/configuration"
 UPGRADE = f"{API}/system/upgrade"
 REBOOT = f"{API}/system/reboot"
+LOGOUT = f"{API}/user/logout"
 SUCCESS = {"error": 0, "statusCode": 200}
 
 
@@ -50,6 +51,8 @@ class FakeWave:
     slow_login: bool = False
     unconfirmed_activation: bool = False
     verified: bool = False
+    poll_role: str | None = None
+    serial: str = "FIXTURE-SERIAL"
 
     def handler(self):
         device = self
@@ -59,6 +62,11 @@ class FakeWave:
             "system": {"hostname": "fake-wave"},
             "wireless": {"interfaces": [{"apMode": False, "ptpMode": False}]},
         }
+        if self.poll_role is not None:
+            ap = self.poll_role == "ap"
+            identity["model"] = "Wave-AP" if ap else "Wave-Nano"
+            configuration["wireless"]["interfaces"][0]["apMode"] = ap
+            configuration.update(network={}, services={})
         running = self.firmware
         stale = None
         token = None
@@ -113,6 +121,10 @@ class FakeWave:
                 if token is None or self.headers.get("x-auth-token") != token or monotonic() >= expires_at:
                     return self.reply({"error": "unauthorized"}, 401)
 
+                if request == ("POST", LOGOUT) and device.poll_role is not None:
+                    token = None
+                    return self.reply(b"", 204)
+
                 if request == ("GET", CONFIG):
                     if device.configuration_read == "empty":
                         return self.reply(b"")
@@ -136,7 +148,10 @@ class FakeWave:
                 if request == ("GET", f"{API}/device"):
                     version = stale if stale is not None else running
                     stale = None
-                    return self.reply({"identification": {**identity, "firmwareVersion": version}})
+                    identification = {**identity, "firmwareVersion": version}
+                    if device.poll_role is not None:
+                        identification["serialNumber"] = device.serial
+                    return self.reply({"identification": identification})
                 if request == ("POST", f"{UPGRADE}/discard"):
                     if self.headers.get("Content-Length") is None:
                         return self.reply({"error": "content length required"}, 411)

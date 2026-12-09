@@ -1,5 +1,9 @@
 //! Read Ubiquiti Wave identity and native configuration over pinned HTTPS.
 
+#[allow(
+    clippy::duplicate_mod,
+    reason = "The standalone reader tests and the poller share the pinned TLS source."
+)]
 #[path = "../tachyon/read/tls.rs"]
 mod tls;
 
@@ -366,6 +370,7 @@ fn parse_json_object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
 }
 
 #[cfg(test)]
+#[allow(dead_code, reason = "Used by the standalone Wave reader tests")]
 pub(super) fn test_client(pin: Fingerprint) -> Result<Client> {
     Ok(tls::client(Some(pin))?.0)
 }

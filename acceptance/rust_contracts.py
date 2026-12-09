@@ -8,6 +8,8 @@ REQUIRED_TESTS = (
     "acceptance/test_backup_config.py::test_tachyon_config_poll_creates_version_and_deduplicates",
     "acceptance/test_snapshot_history.py::test_viewer_can_read_empty_snapshot_history",
     "acceptance/test_vendor_reads.py::test_tachyon_poll_faults",
+    "acceptance/test_vendor_reads.py::test_wave_poll[ap]",
+    "acceptance/test_vendor_reads.py::test_wave_poll[cpe]",
     "acceptance/test_inventory.py::test_settings_read_and_write",
     "acceptance/test_settings.py::test_settings_survive_restart",
     "acceptance/test_settings.py::test_settings_can_return_to_auto_timezone",

@@ -2,7 +2,7 @@ use sqlx::{Sqlite, Transaction};
 
 use crate::{
     auth::Admin,
-    queue::{ClaimAudit, ClockReading, Lease, Queue, QueueError},
+    queue::{ClaimAudit, ClockReading, Lease, Queue, QueueError, poll::poll_target_sql},
     read_contract::{self, Fingerprint, Identity, ReadError},
 };
 
@@ -117,19 +117,21 @@ impl Inventory {
             None
         };
         let mut tx = self.store.database.begin_with("BEGIN IMMEDIATE").await?;
-        let current: Option<CurrentDevice> = sqlx::query_as(
+        let sql = poll_target_sql!(
             "SELECT model, role, secret_id, verified_serial, observed_at,
                  pinned_fingerprint IS NOT NULL AS pinned, unixepoch() AS now
              FROM devices WHERE id = ? AND poll_revision = ? AND site_id = ?
-                 AND ip = ? AND secret_version = ? AND vendor = 'tachyon' COLLATE NOCASE",
-        )
-        .bind(fence.device_id)
-        .bind(fence.revision)
-        .bind(fence.site_id)
-        .bind(fence.ip)
-        .bind(fence.secret_version)
-        .fetch_optional(&mut *tx)
-        .await?;
+                 AND ip = ? AND secret_version = ? AND ",
+            ""
+        );
+        let current: Option<CurrentDevice> = sqlx::query_as(sql)
+            .bind(fence.device_id)
+            .bind(fence.revision)
+            .bind(fence.site_id)
+            .bind(fence.ip)
+            .bind(fence.secret_version)
+            .fetch_optional(&mut *tx)
+            .await?;
         if let Some(device) = &current {
             Self::validate_observed_at(observed_at, device.now)?;
         }
@@ -266,17 +268,20 @@ impl Inventory {
         pin: &Fingerprint,
     ) -> Result<(), InventoryError> {
         let mut tx = self.store.database.begin_with("BEGIN IMMEDIATE").await?;
-        let updated = sqlx::query(
+        let sql = poll_target_sql!(
             "UPDATE devices SET pinned_fingerprint = ?1, pending_fingerprint = NULL,
                  pin_approved_by = ?2, pin_approved_at = unixepoch(),
                  poll_revision = poll_revision + 1, next_poll_at = 0
-             WHERE id = ?3 AND vendor = 'tachyon' COLLATE NOCASE AND pending_fingerprint = ?1",
-        )
-        .bind(pin.as_slice())
-        .bind(admin.name())
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+             WHERE id = ?3 AND pending_fingerprint = ?1
+                 AND (vendor = 'tachyon' COLLATE NOCASE OR ",
+            ")"
+        );
+        let updated = sqlx::query(sql)
+            .bind(pin.as_slice())
+            .bind(admin.name())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         if updated.rows_affected() == 0 {
             return Err(InventoryError::Conflict);
         }

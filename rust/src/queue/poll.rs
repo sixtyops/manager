@@ -4,18 +4,20 @@ use sqlx::SqliteConnection;
 
 use super::{ClaimAudit, ClockReading, Lease, LeaseRequest, Queue, QueueError};
 
-macro_rules! tachyon_poll_sql {
+macro_rules! poll_target_sql {
     ($before:literal, $after:literal) => {
         concat!(
             $before,
-            "vendor = 'tachyon' COLLATE NOCASE
-             AND model COLLATE NOCASE IN ('TNA-301', 'TNA-303X')
-             AND role IN ('ap', 'cpe')",
+            "((vendor = 'tachyon' COLLATE NOCASE
+               AND model COLLATE NOCASE IN ('TNA-301', 'TNA-303X') AND role IN ('ap', 'cpe'))
+              OR (vendor = 'ubiquiti' COLLATE NOCASE
+               AND ((model = 'Wave-AP' COLLATE NOCASE AND role = 'ap')
+                    OR (model = 'Wave-Nano' COLLATE NOCASE AND role = 'cpe'))))",
             $after
         )
     };
 }
-pub(crate) use tachyon_poll_sql;
+pub(crate) use poll_target_sql;
 
 pub(crate) enum PollClaim {
     Skipped,
@@ -92,7 +94,7 @@ impl<A: ClaimAudit> Queue<A> {
             .fetch_one(&mut *tx)
             .await?;
         let key = format!("poll:{device}:{revision}:{cycle}:{epoch}");
-        let sql = tachyon_poll_sql!(
+        let sql = poll_target_sql!(
             "INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
              SELECT ?1, ?2, 'claimed', ?3, ?3
              FROM devices WHERE id = ?4 AND CAST(site_id AS TEXT) = ?2 AND poll_revision = ?5
