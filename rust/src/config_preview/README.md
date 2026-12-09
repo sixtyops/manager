@@ -65,3 +65,22 @@ This build has no stored firmware observation and returns `firmware: null`.
 The evidence table is empty, so every target remains `Unknown`. A storage
 failure returns HTTP 503. The completion trace includes the class and the
 administrator request ID. It omits draft data.
+
+## Approval
+
+Send `{"draft": <preview request>, "proof": <preview proof>}` to
+`POST /api/config-jobs/approve` with an administrator session, the Manager
+origin, and an `Idempotency-Key`. Use the same draft and key to retry an
+uncertain response. Read the job through `GET /api/config-jobs` with the
+same key.
+
+An eligible preview can return a proof for its forecast window. The proof
+binds the administrator, normalized draft, targets, topology, standards
+revisions, capability evidence, class, and window. Restart Manager, restore
+data, or change a bound input, and the administrator must preview again.
+
+An Unknown draft returns HTTP 422 with `change_class: "Unknown"`. A missing,
+expired, or stale proof for an eligible draft returns HTTP 409. Stop also
+returns HTTP 409. An approval can create one job for targets in one site.
+Manager stores the approved revision with the job and records the audit in
+the same transaction. All real targets currently have class Unknown.

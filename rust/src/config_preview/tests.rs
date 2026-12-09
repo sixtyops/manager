@@ -2,6 +2,7 @@ use axum::body::to_bytes;
 use sqlx::sqlite::SqlitePoolOptions;
 
 use super::*;
+use crate::recovery::SecretStore;
 
 #[tokio::test]
 async fn preview_reads_an_exact_secret_and_separates_offline_stale_and_unobserved_cpes() {
@@ -49,10 +50,11 @@ async fn preview_reads_an_exact_secret_and_separates_offline_stale_and_unobserve
          PRAGMA query_only = ON;",
     ).execute(&pool).await.unwrap();
 
+    let service = approval::Service::new(store).unwrap();
     let run = |payload| async {
         let request = serde_json::from_value(payload).unwrap();
         let admin = Extension(Admin::for_test());
-        let response = preview(State(store.clone()), admin, Ok(Json(request)))
+        let response = preview(State(service.clone()), admin, Ok(Json(request)))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);

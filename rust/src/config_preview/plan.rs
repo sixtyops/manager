@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     auth::standards::{
+        Assignment,
         capability::{self, ChangeClass, Key, schema::Draft},
         scope::{self, Device, Scope},
     },
@@ -17,8 +18,41 @@ use crate::{
 
 use super::Error;
 
+pub(super) struct Plan {
+    pub(super) targets: Vec<Target>,
+    pub(super) gaps: Vec<Value>,
+    pub(super) impact: Impact,
+}
+
+#[derive(Serialize)]
+pub(super) struct Target {
+    pub(super) device_id: i64,
+    pub(super) vendor: String,
+    pub(super) model: String,
+    pub(super) firmware: Option<String>,
+    pub(super) apply_method: String,
+    pub(super) class: ChangeClass,
+    pub(super) held: bool,
+    #[serde(skip)]
+    pub(super) scopes: [Option<String>; 7],
+    #[serde(skip)]
+    pub(super) revisions: Vec<(i64, i64)>,
+}
+
+impl Plan {
+    pub(super) fn class(&self) -> ChangeClass {
+        self.targets
+            .iter()
+            .map(|target| target.class)
+            .max()
+            .unwrap_or(ChangeClass::Unknown)
+    }
+}
+
 #[derive(Default, Serialize)]
 pub(super) struct Impact {
+    #[serde(skip)]
+    pub(super) topology: Vec<(i64, [Option<String>; 7])>,
     ap_ids: BTreeSet<i64>,
     cpe_count: usize,
     offline_cpe_ids: Vec<i64>,
@@ -35,6 +69,7 @@ struct Observation {
 impl Impact {
     fn include_cpe(&mut self, cpe: &Observation) {
         self.cpe_count += 1;
+        self.topology.push((cpe.device.id, cpe.device.scopes()));
         match cpe.status.as_str() {
             "offline" => self.offline_cpe_ids.push(cpe.device.id),
             "online" => {}
@@ -70,11 +105,10 @@ pub(super) async fn read(
     method: &str,
     fields: &Map<String, Value>,
     now: Timestamp,
-) -> Result<(Vec<Value>, Vec<Value>, Impact, ChangeClass), Error> {
+) -> Result<Plan, Error> {
     let mut impact = Impact::default();
     let mut targets = Vec::new();
     let mut gaps = Vec::new();
-    let mut class = None;
     let mut selected_aps = BTreeSet::new();
     let keys = OnceCell::new();
 
@@ -100,38 +134,49 @@ pub(super) async fn read(
                 impact
                     .ap_ids
                     .insert(device.parent_device_id.unwrap_or(device.id));
-                let (effective, overridden) = overlay(conn, device, scope, fields).await?;
+                let assignments = scope::assignments(conn, device).await?;
+                let (effective, overridden) = overlay(&assignments, scope, fields)?;
                 let (target_class, reasons) =
                     assess(store, conn, &keys, device, method, &effective, &overridden).await?;
-                let mut target = json!({
-                    "device_id": device.id, "vendor": device.vendor, "model": device.model,
-                    "firmware": null, "apply_method": method,
-                });
+                let mut revisions: Vec<_> = assignments.iter().map(Assignment::identity).collect();
+                revisions.sort_unstable();
+                let target = Target {
+                    device_id: device.id,
+                    vendor: device.vendor.clone(),
+                    model: device.model.clone(),
+                    firmware: None,
+                    apply_method: method.into(),
+                    class: target_class,
+                    held: target_class == ChangeClass::Unknown,
+                    scopes: device.scopes(),
+                    revisions,
+                };
                 if !reasons.is_empty() {
-                    let mut gap = target.clone();
-                    gap["reasons"] = json!(reasons);
-                    gaps.push(gap);
+                    gaps.push(json!({
+                        "device_id": device.id, "vendor": device.vendor, "model": device.model,
+                        "firmware": target.firmware, "apply_method": method, "reasons": reasons,
+                    }));
                 }
-                target["class"] = json!(target_class);
-                target["held"] = json!(target_class == ChangeClass::Unknown);
                 targets.push(target);
-                class = class.max(Some(target_class));
             }
         }
     }
-    Ok((targets, gaps, impact, class.unwrap_or(ChangeClass::Unknown)))
+    Ok(Plan {
+        targets,
+        gaps,
+        impact,
+    })
 }
 
-async fn overlay(
-    conn: &mut SqliteConnection,
-    device: &Device,
+fn overlay(
+    assignments: &[Assignment],
     scope: &Scope,
     fields: &Map<String, Value>,
 ) -> Result<(Value, Vec<Value>), Error> {
     let mut layers: [Map<String, Value>; 7] = std::array::from_fn(|_| Map::new());
-    for assignment in scope::assignments(conn, device).await? {
+    for assignment in assignments {
         let value = assignment.preview_value()?;
-        layers[scope::precedence(&assignment.scope_level)].insert(assignment.field, value);
+        layers[scope::precedence(&assignment.scope_level)].insert(assignment.field.clone(), value);
     }
     layers[scope::precedence(&scope.level)].extend(fields.clone());
     let mut effective = Map::new();

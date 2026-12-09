@@ -215,7 +215,7 @@ impl IntoResponse for Error {
     }
 }
 
-fn key(headers: &HeaderMap) -> Result<Option<Vec<u8>>, AuthError> {
+pub(crate) fn key(headers: &HeaderMap) -> Result<Option<Vec<u8>>, AuthError> {
     let mut values = headers.get_all("idempotency-key").iter();
     let Some(key) = values.next() else {
         return Ok(None);
@@ -227,7 +227,7 @@ fn key(headers: &HeaderMap) -> Result<Option<Vec<u8>>, AuthError> {
     Ok(Some(Sha256::digest(key).to_vec()))
 }
 
-async fn lookup(
+pub(crate) async fn lookup(
     conn: &mut SqliteConnection,
     actor_id: i64,
     key: &[u8],

@@ -101,6 +101,10 @@ pub(crate) struct Assignment {
 }
 
 impl Assignment {
+    pub(crate) fn identity(&self) -> (i64, i64) {
+        (self.id, self.revision)
+    }
+
     pub(crate) fn preview_value(&self) -> Result<Value, Error> {
         match &self.value_json {
             Some(value) => Ok(serde_json::from_str(value)?),

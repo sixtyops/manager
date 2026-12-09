@@ -1,3 +1,4 @@
+pub(crate) mod approval;
 mod plan;
 mod window;
 
@@ -12,30 +13,31 @@ use axum::{
     routing::post,
 };
 use jiff::Timestamp;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{
-    auth::{
-        Admin,
-        standards::{
-            self,
-            capability::{ChangeClass, schema::Draft},
-            scope::Scope,
-        },
+use crate::auth::{
+    Admin,
+    standards::{
+        self,
+        capability::{ChangeClass, schema::Draft},
+        scope::Scope,
     },
-    recovery::SecretStore,
 };
 
 use self::plan::Impact;
 
-pub(crate) fn router(store: SecretStore) -> Router {
+pub(crate) fn router(state: approval::Service, admission: crate::admission::Service) -> Router {
     Router::new()
         .route("/api/config-jobs/preview", post(preview))
-        .with_state(store)
+        .route(
+            "/api/config-jobs/approve",
+            post(approval::approve).layer(Extension(admission)),
+        )
+        .with_state(state)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     scope: Scope,
@@ -44,7 +46,7 @@ struct Request {
     payload: Payload,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Payload {
     Standard(Value),
@@ -57,6 +59,8 @@ enum Error {
     Database(#[from] sqlx::Error),
     #[error("The standards could not be read.")]
     Standards(#[from] standards::Error),
+    #[error("The preview could not be encoded.")]
+    Encoding(#[from] serde_json::Error),
 }
 
 impl IntoResponse for Error {
@@ -89,7 +93,7 @@ fn invalid(request_id: &str, message: &str) -> Response {
 }
 
 async fn preview(
-    State(store): State<SecretStore>,
+    State(state): State<approval::Service>,
     Extension(admin): Extension<Admin>,
     body: Result<Json<Request>, JsonRejection>,
 ) -> Result<Response, Error> {
@@ -100,35 +104,18 @@ async fn preview(
             "Submit a scope, an apply method, and a standard or template.",
         ));
     };
-    if request.scope.validate().is_err() {
-        return Ok(invalid(request_id, "Check the preview scope."));
-    }
-    if request.apply_method.is_empty()
-        || request.apply_method.len() > 64
-        || !request
-            .apply_method
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
-    {
-        return Ok(invalid(request_id, "Check the apply method."));
-    }
-    let fields = match &request.payload {
-        Payload::Standard(fields) => Draft::standard(fields).map(|_| fields.as_object()),
-        Payload::Template(template) => {
-            Draft::template(template).map(|_| template["fields"].as_object())
-        }
+    let fields = match request.fields() {
+        Ok(fields) => fields,
+        Err(message) => return Ok(invalid(request_id, &message)),
     };
-    let fields = match fields {
-        Ok(Some(fields)) => fields,
-        Ok(None) => return Ok(invalid(request_id, "Submit a nonempty fields object.")),
-        Err(error) => return Ok(invalid(request_id, &error.to_string())),
-    };
+    let store = &state.store;
     let _slot = store.slot_readers.read().await;
     let mut tx = store.database.begin().await?;
     let now = Timestamp::now();
     let window = window::read(&mut tx, now).await?;
-    let (targets, capability_gaps, blast_radius, class) = plan::read(
-        &store,
+    let epoch = approval::restore_epoch(&mut tx).await?;
+    let plan = plan::read(
+        store,
         &mut tx,
         &request.scope,
         &request.apply_method,
@@ -138,21 +125,49 @@ async fn preview(
     .await?;
     tx.commit().await?;
 
-    let (state, reason) = if targets.is_empty() {
+    let class = plan.class();
+    let (status, reason) = if plan.targets.is_empty() {
         ("held", "no_matching_targets")
     } else if class == ChangeClass::Unknown {
         ("held", "capability_gaps")
     } else {
         ("eligible", "capability_evidence")
     };
+    let proof = state.proof(admin.username(), &request, &plan, &window, epoch)?;
     Ok(complete(
         request_id,
         class,
         StatusCode::OK,
         json!({
-            "state": state, "schema_errors": [], "capability_gaps": capability_gaps,
-            "targets": targets, "blast_radius": blast_radius, "window": window,
-            "change_class": class, "reason": reason,
+            "state": status, "schema_errors": [], "capability_gaps": plan.gaps,
+            "targets": plan.targets, "blast_radius": plan.impact, "window": window.0,
+            "change_class": class, "reason": reason, "proof": proof,
         }),
     ))
+}
+
+impl Request {
+    fn fields(&self) -> Result<&serde_json::Map<String, Value>, String> {
+        if self.scope.validate().is_err() {
+            return Err("Check the preview scope.".into());
+        }
+        if self.apply_method.is_empty()
+            || self.apply_method.len() > 64
+            || !self
+                .apply_method
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
+        {
+            return Err("Check the apply method.".into());
+        }
+        let fields = match &self.payload {
+            Payload::Standard(fields) => Draft::standard(fields).map(|_| fields.as_object()),
+            Payload::Template(template) => {
+                Draft::template(template).map(|_| template["fields"].as_object())
+            }
+        };
+        fields
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Submit a nonempty fields object.".into())
+    }
 }

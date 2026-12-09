@@ -40,6 +40,9 @@ pub enum StartupError {
     /// Manager could not open the configuration queue.
     #[error("Cannot open the configuration queue: {0}")]
     Queue(#[from] crate::queue::QueueError),
+    /// Manager could not initialize preview proof authentication.
+    #[error("Cannot initialize configuration approval.")]
+    Approval,
     /// Manager could not reopen the recovery store.
     #[error("Cannot open the recovery store: {0}")]
     Recovery(#[from] recovery::StoreError),
@@ -82,6 +85,8 @@ pub async fn serve() -> Result<(), StartupError> {
             .await?;
     let admission = crate::admission::Service::open(database.pool()).await?;
     let queue_pool = admission.pool().clone();
+    let config_preview = crate::config_preview::approval::Service::new(recovery.clone())
+        .map_err(|_| StartupError::Approval)?;
     let firmware = crate::firmware::Store::open(recovery.clone(), &config.db_path).await?;
     let listener = TcpListener::bind(bind_address)
         .await
@@ -95,7 +100,10 @@ pub async fn serve() -> Result<(), StartupError> {
             database.pool().clone(),
             &public_origin,
             recovery::web::router(recovery.clone())
-                .merge(crate::config_preview::router(recovery.clone()))
+                .merge(crate::config_preview::router(
+                    config_preview,
+                    admission.clone(),
+                ))
                 .merge(crate::audit::router(database.pool().clone()))
                 .merge(crate::admission::failure_hold_router(queue_pool.clone()))
                 .merge(crate::stop::write_router(queue_pool.clone()))
