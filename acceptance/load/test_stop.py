@@ -127,8 +127,12 @@ def submit_refusals(manager, client, targets):
     assert responses == [409] * len(targets)
 
 
+def audit_rows(client):
+    return json_response(client.get("/api/audit", params={"limit": AUDIT_LIMIT}, timeout=10))["items"]
+
+
 def check_audit(client, fleet, active_target, refused_targets, *, recovery):
-    rows = json_response(client.get("/api/audit", params={"limit": AUDIT_LIMIT}, timeout=10))["items"]
+    rows = audit_rows(client)
     audit_ids = [row["id"] for row in rows]
     assert audit_ids == sorted(set(audit_ids), reverse=True), "Audit must return the newest rows first"
     stop, = [row for row in rows if row["action"] == "stop" and row["result"] == "accepted"]
@@ -179,6 +183,7 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
     fleet = Fleet(2_000)
     barrier = DeviceBarrier(fleet)
     reason = "Load gate Stop"
+    stop_id = None
     monkeypatch.setattr(server, "CONNECTION_TIMEOUT", 60)
     with serve_fake_devices(barrier.handlers()):
         try:
@@ -205,11 +210,19 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
                 assert barrier.poll_in_flight.wait(10), "No health poll overlapped the admitted jobs"
                 stop_manager(client, target.name, fleet, reason)
                 assert not barrier.expired.is_set(), "Stop must take effect while both requests wait"
-                if not recover_through_restart:
+                if recover_through_restart:
+                    assert job_state(client, first) == "running", "The first job must be in flight at shutdown"
+                    rows = audit_rows(client)
+                    writes = [row for row in rows if row["action"] == "write"]
+                    assert [str(row["target"]) for row in writes if row["result"] == "start"] == [active_target], (
+                        "Only the first job may have a write permit at shutdown"
+                    )
+                    assert not any(
+                        row["result"] == "result" and str(row["target"]) == active_target for row in writes
+                    ), "The first job must have no write result at shutdown"
+                else:
                     barrier.release.set()
-                submit_refusals(manager, client, targets[:16])
-                stop_id = None
-                if not recover_through_restart:
+                    submit_refusals(manager, client, targets[:16])
                     wait_for_jobs(client, first, waiting)
                     stop_id = check_audit(client, fleet, active_target, targets[:16], recovery="release")
         finally:
@@ -224,6 +237,8 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
             assert state["reason"] == reason
             assert fleet.health_started.wait(30), "Fleet did not resume polling after restart"
 
+            if recover_through_restart:
+                submit_refusals(manager, client, targets[:16])
             submit_refusals(manager, client, targets[16:])
             wait_for_jobs(client, first, waiting)
             recovery = "in_flight_restart" if recover_through_restart else "restart_after_release"
