@@ -24,59 +24,7 @@ pub(super) fn scrub(
         return Err(SnapshotError::Unsupported);
     }
     let source = Value::Object(export);
-    let wan = source
-        .pointer("/network/zones/wan")
-        .and_then(Value::as_object)
-        .ok_or(SnapshotError::Unsupported)?;
-    let management = wan
-        .get("management")
-        .and_then(Value::as_object)
-        .ok_or(SnapshotError::Unsupported)?;
-    let ip = management
-        .get("ip")
-        .and_then(Value::as_object)
-        .ok_or(SnapshotError::Unsupported)?;
-    if !matches!(
-        wan.get("mode").and_then(Value::as_str),
-        Some("dhcp" | "static")
-    ) || !matches!(
-        management.get("proto").and_then(Value::as_str),
-        Some("802.1q" | "802.1ad")
-    ) || management
-        .get("use_zone_ip")
-        .and_then(Value::as_bool)
-        .is_none()
-        || !management
-            .get("vlan")
-            .and_then(Value::as_u64)
-            .is_some_and(|vlan| vlan <= 4094)
-        || ip.get("enabled").and_then(Value::as_bool).is_none()
-    {
-        return Err(SnapshotError::Unsupported);
-    }
-    let needs_address = ip.get("enabled").and_then(Value::as_bool) == Some(true);
-    match ip.get("ipaddr").and_then(Value::as_str) {
-        Some(address) if address.parse::<IpAddr>().is_ok() => {}
-        Some("") | None if !needs_address && ip.get("ipaddr").is_none_or(Value::is_string) => {}
-        _ => return Err(SnapshotError::Unsupported),
-    }
-    let mut config = serde_json::json!({"network":{"zones":{"wan":{
-        "mode": wan["mode"], "management": {
-            "proto": management["proto"], "use_zone_ip": management["use_zone_ip"],
-            "vlan": management["vlan"], "ip": {"enabled": ip["enabled"]},
-        }
-    }}}});
-    if let Some(mac) = wan.get("macaddr").and_then(Value::as_str)
-        && mac.len() == 17
-        && mac
-            .split(':')
-            .all(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
-        config["network"]["zones"]["wan"]["macaddr"] = Value::String(mac.into());
-    }
-    if let Some(address) = ip.get("ipaddr") {
-        config["network"]["zones"]["wan"]["management"]["ip"]["ipaddr"] = address.clone();
-    }
+    let mut config = scrub_network(&source)?;
 
     let mut tags = BTreeMap::new();
     if let Some(system) = source.get("system") {
@@ -131,6 +79,63 @@ pub(super) fn scrub(
     }
     config.sort_all_objects();
     Ok(Payload { config, tags })
+}
+
+fn scrub_network(source: &Value) -> Result<Value, SnapshotError> {
+    let wan = source
+        .pointer("/network/zones/wan")
+        .and_then(Value::as_object)
+        .ok_or(SnapshotError::Unsupported)?;
+    let management = wan
+        .get("management")
+        .and_then(Value::as_object)
+        .ok_or(SnapshotError::Unsupported)?;
+    let ip = management
+        .get("ip")
+        .and_then(Value::as_object)
+        .ok_or(SnapshotError::Unsupported)?;
+    if !matches!(
+        wan.get("mode").and_then(Value::as_str),
+        Some("dhcp" | "static")
+    ) || !matches!(
+        management.get("proto").and_then(Value::as_str),
+        Some("802.1q" | "802.1ad")
+    ) || management
+        .get("use_zone_ip")
+        .and_then(Value::as_bool)
+        .is_none()
+        || management
+            .get("vlan")
+            .and_then(Value::as_u64)
+            .is_none_or(|vlan| vlan > 4094)
+        || ip.get("enabled").and_then(Value::as_bool).is_none()
+    {
+        return Err(SnapshotError::Unsupported);
+    }
+    let needs_address = ip.get("enabled").and_then(Value::as_bool) == Some(true);
+    match ip.get("ipaddr").and_then(Value::as_str) {
+        Some(address) if address.parse::<IpAddr>().is_ok() => {}
+        Some("") | None if !needs_address && ip.get("ipaddr").is_none_or(Value::is_string) => {}
+        _ => return Err(SnapshotError::Unsupported),
+    }
+    let mut config = serde_json::json!({"network":{"zones":{"wan":{
+        "mode": wan["mode"], "management": {
+            "proto": management["proto"], "use_zone_ip": management["use_zone_ip"],
+            "vlan": management["vlan"], "ip": {"enabled": ip["enabled"]},
+        }
+    }}}});
+    if let Some(mac) = wan.get("macaddr").and_then(Value::as_str)
+        && mac.len() == 17
+        && mac
+            .split(':')
+            .all(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        config["network"]["zones"]["wan"]["macaddr"] = Value::String(mac.into());
+    }
+    if let Some(address) = ip.get("ipaddr") {
+        config["network"]["zones"]["wan"]["management"]["ip"]["ipaddr"] = address.clone();
+    }
+    Ok(config)
 }
 
 fn redact(
