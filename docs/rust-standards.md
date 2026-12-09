@@ -163,6 +163,13 @@ over the general advice in the [vendored skill](../.claude/skills/rust-best-prac
 
 ## Names and documentation
 
+## API-first
+
+- Map each UI action to one documented public API call. Make the UI use that call; do not add a UI-only path.
+- Provide a read-only validate/preview call for standards and custom templates. Return schema errors, capability gaps by vendor, model, and firmware, blast radius, and change class.
+- Route every API change, whether made by a user or agent, through the same write executor, safety layer, jobs, and audit as a UI change. Record the actor as the user or API token.
+- Keep any future MCP server as a thin layer over this API with no independent logic.
+
 - Use standard Rust casing. Name modules and types for their domain role and functions for their action.
   The name must tell readers where behavior belongs and what a call does.
 - Use domain types for identifiers and quantities that must stay distinct. Name scalar units when a domain type adds no value.
