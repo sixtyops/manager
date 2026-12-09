@@ -52,7 +52,7 @@ class Target:
         return self.data_dir / "sixtyops.db"
 
     @contextmanager
-    def start(self, *, seed_db: Path | None = None):
+    def start(self, *, seed_db: Path | None = None, fake_device_ips: tuple[str, ...] = ()):
         self.data_dir.mkdir(exist_ok=True)
         if seed_db is not None:
             if self.db_path.exists():
@@ -72,7 +72,7 @@ class Target:
         attempts = CUSTOM_START_ATTEMPTS if self.start_command else 1
         for attempt in range(attempts):
             log_offset = log_path.stat().st_size if log_path.exists() else 0
-            with self._launch(log_path, used_ports) as (process, manager):
+            with self._launch(log_path, used_ports, fake_device_ips) as (process, manager):
                 try:
                     self._wait_until_ready(process, manager)
                 except TargetExited:
@@ -83,7 +83,7 @@ class Target:
                 return
 
     @contextmanager
-    def _launch(self, log_path: Path, used_ports: set[int]):
+    def _launch(self, log_path: Path, used_ports: set[int], fake_device_ips: tuple[str, ...]):
         with ExitStack() as sockets, socket.socket() as proxy:
             while True:
                 listener = sockets.enter_context(socket.socket())
@@ -108,7 +108,7 @@ class Target:
                 "http_proxy": refused_proxy,
                 "https_proxy": refused_proxy,
                 "all_proxy": refused_proxy,
-                "no_proxy": f"{HOST},localhost,::1",
+                "no_proxy": ",".join(dict.fromkeys((HOST, "localhost", "::1", *fake_device_ips))),
             }
 
             command = self.start_command

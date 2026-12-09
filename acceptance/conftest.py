@@ -1,14 +1,15 @@
 import os
 import re
 import secrets
+import sys
 import tempfile
 from pathlib import Path
 
 import pytest
 
 from .auth import complete_setup, login
+from .fakes import FakeTachyon, serve_fake_devices
 from .target import REPO, configured_target
-from .fakes import FakeTachyon
 
 
 def pytest_collection_modifyitems(items):
@@ -68,14 +69,16 @@ def admin_client(manager, admin_password):
         yield client
 
 
-@pytest.fixture
-def fake_tachyon(tmp_path):
-    """A fixture-backed Tachyon AP with a test-local certificate."""
-    try:
-        device = FakeTachyon(tmp_path / "fake-tachyon")
-    except PermissionError:
-        pytest.skip("This host cannot bind the fake device to loopback port 443.")
-    try:
-        yield device
-    finally:
-        device.close()
+@pytest.fixture(params=[
+    pytest.param(1, id="one-ap"),
+    pytest.param(2, id="two-aps", marks=pytest.mark.skipif(
+        sys.platform == "darwin", reason="Additional loopback addresses need macOS routing setup.",
+    )),
+])
+def fake_tachyons(request):
+    devices = [
+        FakeTachyon(ip=f"127.0.0.{number}", firmware=f"1.0.{number - 1}")
+        for number in range(1, request.param + 1)
+    ]
+    with serve_fake_devices({device.ip: device.handler() for device in devices}):
+        yield devices

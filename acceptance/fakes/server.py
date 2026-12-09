@@ -1,42 +1,128 @@
-"""A low-overhead HTTPS server for simulated devices."""
+"""Serve fake HTTPS devices with shared TLS and a fixed connection limit."""
 
 import http.server
+import selectors
+import socket
+import socketserver
 import ssl
 import subprocess
+import tempfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager, suppress
+from ipaddress import IPv4Address
 from pathlib import Path
 
+PORT = 443
+MAX_CONNECTIONS = 8
+CONNECTION_TIMEOUT = 2
+SELECT_TIMEOUT = 0.05
+STOP_TIMEOUT = 3
 
-class FakeServer:
-    def __init__(self, workspace: Path, handler: type[http.server.BaseHTTPRequestHandler], *, host="127.0.0.1", port=443):
-        self.workspace = workspace
-        self.workspace.mkdir(parents=True, exist_ok=True)
-        cert, key = workspace / "device.crt", workspace / "device.key"
+
+class _Listener(socketserver.TCPServer):
+    allow_reuse_address = True
+    request_queue_size = MAX_CONNECTIONS
+
+
+def _tls_context() -> ssl.SSLContext:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    with tempfile.TemporaryDirectory(prefix="manager-fake-tls-") as directory:
+        cert = Path(directory) / "device.crt"
+        key = Path(directory) / "device.key"
         subprocess.run([
             "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
             "-keyout", str(key), "-out", str(cert), "-days", "1",
             "-subj", "/CN=localhost",
-        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.server = http.server.ThreadingHTTPServer((host, port), handler)
-        self.server.daemon_threads = True
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ], check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         context.load_cert_chain(cert, key)
-        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
+    return context
 
-    @property
-    def url(self) -> str:
-        host, port = self.server.server_address
-        return f"https://{host}:{port}"
 
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
+def _disconnect(connection):
+    with suppress(OSError):
+        # Interrupt the transport while the worker still owns the TLS state.
+        socket.socket.shutdown(connection, socket.SHUT_RDWR)
 
-    def __enter__(self):
-        return self
 
-    def __exit__(self, *_args):
-        self.close()
+def _handle(server, connection, address):
+    with connection, suppress(OSError):
+        connection.do_handshake()
+        server.finish_request(connection, address)
+
+
+def _serve(selector, context, stopping, workers):
+    active = {}
+    try:
+        while not stopping.is_set():
+            for future, (connection, deadline) in list(active.items()):
+                if future.done():
+                    del active[future]
+                    future.result()
+                elif time.monotonic() >= deadline:
+                    _disconnect(connection)
+
+            if len(active) >= MAX_CONNECTIONS:
+                stopping.wait(SELECT_TIMEOUT)
+                continue
+            for key, _ in selector.select(SELECT_TIMEOUT):
+                if stopping.is_set() or len(active) >= MAX_CONNECTIONS:
+                    break
+                server = key.data
+                try:
+                    connection, address = server.get_request()
+                except (BlockingIOError, ConnectionAbortedError):
+                    continue
+                with connection:
+                    client = context.wrap_socket(
+                        connection, server_side=True, do_handshake_on_connect=False,
+                    )
+                client.settimeout(CONNECTION_TIMEOUT)
+                future = workers.submit(_handle, server, client, address)
+                active[future] = client, time.monotonic() + CONNECTION_TIMEOUT
+    finally:
+        for client, _ in active.values():
+            _disconnect(client)
+        _, pending = wait(active, timeout=STOP_TIMEOUT)
+        if pending:
+            raise RuntimeError("Fake device connections did not stop before the deadline.")
+        for future in active:
+            future.result()
+
+
+@contextmanager
+def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandler]]):
+    context = _tls_context()
+    stopping = threading.Event()
+    errors = []
+
+    with ExitStack() as stack:
+        selector = stack.enter_context(selectors.DefaultSelector())
+        for ip, handler in handlers.items():
+            if not IPv4Address(ip).is_loopback:
+                raise ValueError(f"Fake devices require an IPv4 loopback address: {ip}")
+            server = stack.enter_context(_Listener((ip, PORT), handler))
+            server.socket.setblocking(False)
+            selector.register(server, selectors.EVENT_READ, server)
+
+        workers = ThreadPoolExecutor(max_workers=MAX_CONNECTIONS)
+        stack.callback(workers.shutdown, wait=False)
+
+        def run():
+            try:
+                _serve(selector, context, stopping, workers)
+            except Exception as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=run, name="fake-device-listeners", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stopping.set()
+            thread.join(timeout=STOP_TIMEOUT + SELECT_TIMEOUT + 1)
+            if thread.is_alive():
+                raise RuntimeError("The fake device server did not stop before the deadline.")
+            if errors:
+                raise errors[0]
