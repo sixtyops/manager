@@ -214,8 +214,9 @@ Verify installed provider, model, and reasoning IDs before launch.
 
 Give an architect's design to a coding worker for implementation.
 
-For Manager review-round caps or disputed findings, ask Astra once, record the
-ruling on the PR, and continue without asking Isaac (Isaac, 2026-12-09).
+For Manager review-round caps or disputed findings, ask Astra once and record the
+ruling on the PR. The operator decides disputes that involve major product or
+safety decisions.
 
 ## Writing and style
 
