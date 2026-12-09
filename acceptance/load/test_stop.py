@@ -1,15 +1,18 @@
 """Check write admission after Stop while the full fleet is polling."""
 
 import os
+import signal
 import sys
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from threading import Event
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from acceptance import target as target_harness
 from acceptance.auth import complete_setup, login
 from acceptance.fakes import serve_fake_devices, server
 
@@ -131,6 +134,11 @@ def audit_rows(client):
     return json_response(client.get("/api/audit", params={"limit": AUDIT_LIMIT}, timeout=10))["items"]
 
 
+def kill_manager(process):
+    os.killpg(process.pid, signal.SIGKILL)
+    assert process.wait(timeout=5) == -signal.SIGKILL, "Manager must exit from SIGKILL"
+
+
 def check_audit(client, fleet, active_target, refused_targets, *, recovery):
     rows = audit_rows(client)
     audit_ids = [row["id"] for row in rows]
@@ -151,18 +159,18 @@ def check_audit(client, fleet, active_target, refused_targets, *, recovery):
     assert not permits
     assert [str(row["target"]) for row in starts] == [active_target]
     assert device_writes == 1, "Only the write started before Stop may reach the fake"
-    assert any(
-        row["id"] > stop["id"] and row["action"] == "write"
+    results = [
+        row for row in rows if row["id"] > stop["id"] and row["action"] == "write"
         and row["result"] == "result" and str(row["target"]) == active_target
-        for row in rows
-    ), "The write already in flight must record its result"
+    ]
+    assert results, "The write already in flight must record its result"
     refusals = Counter(
         (str(row["target"]), row["actor"]) for row in rows
         if row["id"] > stop["id"] and row["action"] == "write"
         and row["result"] == "refused" and str(row["target"]) != active_target
     )
     assert refusals == Counter((target, "admin") for target in refused_targets)
-    return stop["id"]
+    return stop["id"], results
 
 
 def stop_manager(client, target_name, fleet, reason):
@@ -187,7 +195,11 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
     monkeypatch.setattr(server, "CONNECTION_TIMEOUT", 60)
     with serve_fake_devices(barrier.handlers()):
         try:
-            with target.start(fake_device_ips=fleet.ips) as manager, manager.client() as client:
+            with (
+                monkeypatch.context() as shutdown,
+                target.start(fake_device_ips=fleet.ips) as manager,
+                manager.client() as client,
+            ):
                 complete_setup(client, admin_password)
                 login(client, "admin", admin_password)
                 fleet.seed(client, target_name=target.name)
@@ -220,15 +232,21 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
                     assert not any(
                         row["result"] == "result" and str(row["target"]) == active_target for row in writes
                     ), "The first job must have no write result at shutdown"
+                    shutdown.setattr(target_harness, "_stop_process", kill_manager)
                 else:
                     barrier.release.set()
                     submit_refusals(manager, client, targets[:16])
                     wait_for_jobs(client, first, waiting)
-                    stop_id = check_audit(client, fleet, active_target, targets[:16], recovery="release")
+                    stop_id, _ = check_audit(client, fleet, active_target, targets[:16], recovery="release")
+            if recover_through_restart:
+                exited_at = datetime.now(UTC)
         finally:
             barrier.release.set()
 
         assert not barrier.expired.is_set(), "The test must control when the device replies"
+        if recover_through_restart:
+            # Allow for audit timestamps with one-second resolution.
+            time.sleep(1)
         fleet.health_started.clear()
         with target.start(fake_device_ips=fleet.ips) as manager, manager.client() as client:
             login(client, "admin", admin_password)
@@ -242,6 +260,13 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
             submit_refusals(manager, client, targets[16:])
             wait_for_jobs(client, first, waiting)
             recovery = "in_flight_restart" if recover_through_restart else "restart_after_release"
-            restarted_stop_id = check_audit(client, fleet, active_target, targets, recovery=recovery)
+            restarted_stop_id, results = check_audit(client, fleet, active_target, targets, recovery=recovery)
+            if recover_through_restart:
+                first_results = [row for row in results if row.get("job_id") == first]
+                assert len(first_results) == 1, "The first job must have one write result"
+                recorded_at = datetime.fromisoformat(first_results[0]["created_at"])
+                if recorded_at.tzinfo is None:
+                    recorded_at = recorded_at.replace(tzinfo=UTC)
+                assert recorded_at > exited_at, "The first job's write result must follow the confirmed exit"
             if stop_id is not None:
                 assert restarted_stop_id == stop_id
