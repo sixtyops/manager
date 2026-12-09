@@ -151,7 +151,8 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
         "DELETE FROM main.queue_site_leases;
          DELETE FROM main.config_job_admission
              WHERE job_id NOT IN (SELECT job_id FROM main.config_failure_holds);
-         UPDATE main.config_job_admission SET key_digest = NULL;
+         UPDATE main.config_job_admission
+             SET key_digest = NULL, intent_json = json_remove(intent_json, '$.v', '$.approved_revision');
          DELETE FROM main.queue_jobs
              WHERE id NOT IN (SELECT job_id FROM main.config_failure_holds);
          DELETE FROM main.sessions;

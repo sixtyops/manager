@@ -46,10 +46,24 @@ struct Revision {
     cutoff: i64,
 }
 
+const APPROVAL_VERSION: u32 = 1;
+
 #[derive(Deserialize, Serialize)]
-struct Approved {
+struct ApprovalEnvelope {
+    v: u32,
     draft: Request,
     approved_revision: Revision,
+}
+
+impl ApprovalEnvelope {
+    fn decode(intent: &str) -> Result<Self, QueueError> {
+        let approved: Self =
+            serde_json::from_str(intent).map_err(|_| QueueError::TransitionRejected)?;
+        if approved.v != APPROVAL_VERSION {
+            return Err(QueueError::TransitionRejected);
+        }
+        Ok(approved)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -272,7 +286,8 @@ pub(super) async fn approve(
     let targets: Vec<_> = plan.targets.iter().map(|target| target.device_id).collect();
     let id = Queue::<ClaimWriter>::insert_admitted(&mut tx, request_id, site, now.as_millisecond())
         .await?;
-    let intent = Approved {
+    let intent = ApprovalEnvelope {
+        v: APPROVAL_VERSION,
         draft,
         approved_revision: approved,
     };
@@ -312,9 +327,12 @@ fn accepted(id: i64) -> (StatusCode, Json<Value>) {
 /// Recompute the current scope and class in the permit transaction.
 /// Hold when approval is missing, stale, or ineligible.
 /// Acquire the secret-slot read guard before opening the transaction.
-#[expect(
-    dead_code,
-    reason = "The executor owner integrates this check in the permit transaction"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "The executor integrates this check after B5c part 2"
+    )
 )]
 pub(crate) async fn check_permit(
     store: &SecretStore,
@@ -328,10 +346,11 @@ pub(crate) async fn check_permit(
             .bind(job_id)
             .fetch_one(&mut *conn)
             .await?;
-    let Approved {
+    let ApprovalEnvelope {
         draft,
         approved_revision,
-    } = serde_json::from_str(&intent).map_err(|_| QueueError::TransitionRejected)?;
+        ..
+    } = ApprovalEnvelope::decode(&intent)?;
     let fields = draft.fields().map_err(|_| QueueError::TransitionRejected)?;
     let plan = super::plan::read(store, conn, &draft.scope, &draft.apply_method, fields, now)
         .await

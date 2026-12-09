@@ -332,6 +332,20 @@ async fn restore_keeps_unresolved_hold_in_failed_and_later_windows() {
         .await
         .unwrap();
     fail_job(&store, &queue, failed_window).await;
+    let failed_job = queue.job_id("config:first").await.unwrap().unwrap();
+    let intent = serde_json::json!({
+        "v": 1,
+        "draft": {
+            "scope": {"level": "ap", "id": "1"}, "apply_method": "live", "standard": {"channel": 11},
+        },
+        "approved_revision": {"draft": vec![0; 32], "plan": vec![0; 32], "cutoff": 1_607_572_800_000_i64},
+    });
+    sqlx::query("UPDATE config_job_admission SET intent_json = ? WHERE job_id = ?")
+        .bind(intent.to_string())
+        .bind(failed_job)
+        .execute(&store.database)
+        .await
+        .unwrap();
     queue
         .enqueue("discarded", "1", failed_window.utc_ms)
         .await
@@ -339,6 +353,16 @@ async fn restore_keeps_unresolved_hold_in_failed_and_later_windows() {
 
     store.activate(11, 12, Some(key), &admin).await.unwrap();
 
+    let retained: String =
+        sqlx::query_scalar("SELECT intent_json FROM config_job_admission WHERE job_id = ?")
+            .bind(failed_job)
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    let retained: serde_json::Value = serde_json::from_str(&retained).unwrap();
+    assert!(retained.get("v").is_none());
+    assert!(retained.get("approved_revision").is_none());
+    assert_eq!(retained["draft"]["standard"]["channel"], 11);
     assert_eq!(queue.job_id("discarded").await.unwrap(), None);
     let job = insert_config_job(&store, "after-restore", failed_window).await;
     for now in [failed_window, later_window] {

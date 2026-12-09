@@ -82,5 +82,7 @@ data, or change a bound input, and the administrator must preview again.
 An Unknown draft returns HTTP 422 with `change_class: "Unknown"`. A missing,
 expired, or stale proof for an eligible draft returns HTTP 409. Stop also
 returns HTTP 409. An approval can create one job for targets in one site.
-Manager stores the approved revision with the job and records the audit in
-the same transaction. All real targets currently have class Unknown.
+Manager stores the approved revision with the job in a versioned envelope.
+It records the audit in the same transaction. A restore clears approvals.
+An unsupported envelope version cannot pass dispatch revalidation.
+All real targets currently have class Unknown.
