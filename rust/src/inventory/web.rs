@@ -1,3 +1,5 @@
+mod ap_poll;
+
 use axum::{
     Extension, Form, Json, Router,
     extract::{Path, State},
@@ -29,6 +31,8 @@ pub(crate) fn router(store: SecretStore) -> Router {
             axum::routing::put(edit_device).delete(delete_device),
         )
         .route("/api/aps", get(devices).layer(Extension(("ap", "aps"))))
+        .route("/api/aps", post(ap_poll::register))
+        .route("/api/devices/{id}/trust", post(ap_poll::approve))
         .route("/api/cpes", get(devices).layer(Extension(("cpe", "cpes"))))
         .route("/api/switches", get(switches))
         .with_state(Inventory::new(store))

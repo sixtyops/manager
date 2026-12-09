@@ -168,3 +168,57 @@ async fn status_keeps_last_success_and_becomes_unknown_when_stale() {
     assert_eq!(offline.devices[&id].status, Status::Offline);
     assert_eq!(offline.devices[&id].last_seen_at, Some(now - 2));
 }
+
+#[tokio::test]
+async fn an_old_credential_claim_cannot_replace_inventory_status() {
+    use crate::{
+        polling::clock,
+        queue::{LeaseRequest, PollAudit, Queue},
+        read_contract::{Identity, Role as DeviceRole},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let (inventory, actor, site_id) = inventory(&root).await;
+    let id = inventory
+        .change(&actor, Change::SaveDevice(None, device(site_id)))
+        .await
+        .unwrap();
+    let queue = Queue::new(inventory.store.database.clone(), PollAudit, clock)
+        .await
+        .unwrap();
+    let devices = inventory.due_polls(0).await.unwrap();
+    let snapshot = &devices[0];
+    let now = clock();
+    let request = LeaseRequest::new("test", now, now.utc_ms + 10_000).unwrap();
+    let lease = queue
+        .claim_poll(id, snapshot.revision, &site_id.to_string(), &request, clock)
+        .await
+        .unwrap()
+        .unwrap();
+    inventory
+        .change(&actor, Change::SaveDevice(Some(id), device(site_id)))
+        .await
+        .unwrap();
+    let result = PollResult::Verified {
+        identity: Identity {
+            model: "test".into(),
+            serial: "stale-serial".into(),
+            role: DeviceRole::Ap,
+            firmware: "stale-version".into(),
+        },
+        timestamp: now.utc_ms / 1000,
+    };
+    assert!(
+        !inventory
+            .record_poll_status(&queue, &lease, snapshot, &result)
+            .await
+            .unwrap()
+    );
+    assert!(!inventory.poll_has_observation(id).await.unwrap());
+    let state: String = sqlx::query_scalar("SELECT state FROM queue_jobs WHERE id = ?")
+        .bind(lease.job_id())
+        .fetch_one(&inventory.store.database)
+        .await
+        .unwrap();
+    assert_eq!(state, "failed");
+}

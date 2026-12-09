@@ -24,7 +24,7 @@ IP = "127.0.0.1"
 SYSTEM = "/cgi.lua/status?type=system"
 WIRELESS = "/cgi.lua/status?type=wireless,zones"
 REGISTERED = {"model": "TNA-301", "role": "ap"}
-OBSERVED = REGISTERED | {"serial": "<SERIAL_AP>", "firmware": "1.0.0"}
+OBSERVED = REGISTERED | {"serial": f"acceptance-{IP}", "firmware": "1.0.0"}
 
 
 @dataclass
@@ -139,7 +139,7 @@ def _fault_handler(fault, traffic, credentials, firmware, read_delay, disconnect
                 body["wireless"]["vaps"][0]["operationMode"] = mode
                 self.reply(json.dumps(body).encode())
             else:
-                super().do_GET()
+                self.reply(self.replies[("/cgi.lua/status", "system")])
 
         def do_HEAD(self):
             traffic.unexpected.append(self.path)

@@ -32,6 +32,8 @@ base64 = "0.22"
 fernet = { version = "=0.2.2", default-features = false, features = ["rustcrypto"] }
 getrandom = "0.4"
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -48,6 +50,4 @@ url = "2"
 zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["io-util"] }

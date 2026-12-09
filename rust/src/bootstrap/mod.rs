@@ -2,6 +2,7 @@ use std::{
     future::{Future, IntoFuture},
     io,
     net::SocketAddr,
+    sync::Arc,
     time::Duration,
 };
 
@@ -39,6 +40,9 @@ pub enum StartupError {
     /// Manager could not reopen the recovery store.
     #[error("Cannot open the recovery store: {0}")]
     Recovery(#[from] recovery::StoreError),
+    /// Manager could not open the durable work queue.
+    #[error("Cannot open the Manager queue: {0}")]
+    Queue(#[from] crate::queue::QueueError),
     /// Manager could not register a shutdown signal.
     #[error("Cannot register the shutdown signal: {0}")]
     Signal(#[source] io::Error),
@@ -79,6 +83,15 @@ pub async fn serve() -> Result<(), StartupError> {
     let listener = TcpListener::bind(bind_address)
         .await
         .map_err(StartupError::Bind)?;
+    let queue = Arc::new(
+        crate::queue::Queue::new(
+            database.pool().clone(),
+            crate::queue::PollAudit,
+            crate::polling::clock,
+        )
+        .await?,
+    );
+    let poll_store = recovery.clone();
     let app = Router::new()
         .route("/healthz", get(health::check))
         .with_state(database.clone())
@@ -98,14 +111,27 @@ pub async fn serve() -> Result<(), StartupError> {
         #[cfg(not(unix))]
         log_signal_error(tokio::signal::ctrl_c().await);
     };
-    serve_until_shutdown(
+    let (stop_polling, poll_shutdown) = oneshot::channel();
+    let (poll_drained, wait_for_polls) = oneshot::channel();
+    let shutdown = async move {
+        shutdown.await;
+        let _ = stop_polling.send(());
+    };
+    let polling = async {
+        crate::polling::run(queue, poll_store, poll_shutdown).await;
+        let _ = poll_drained.send(());
+    };
+    let server = serve_until_shutdown(
         listener,
         app,
         shutdown,
-        async { database.pool().close().await },
+        async {
+            let _ = wait_for_polls.await;
+            database.pool().close().await;
+        },
         HTTP_DRAIN_TIMEOUT,
-    )
-    .await
+    );
+    tokio::join!(server, polling).0
 }
 
 async fn serve_until_shutdown(

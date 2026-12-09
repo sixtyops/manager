@@ -1,3 +1,4 @@
+mod poll;
 mod status;
 mod topology;
 mod web;
@@ -17,6 +18,7 @@ use crate::{
     recovery::{SecretStore, StoreError},
 };
 
+pub(crate) use poll::{PollCommitError, PollDevice, PollResult};
 pub(super) use web::router;
 
 #[derive(Debug, Error)]
@@ -102,11 +104,17 @@ struct Device {
     parent_device_id: Option<i64>,
     status: status::Status,
     last_seen_at: Option<i64>,
+    last_seen: Option<String>,
+    verified_serial: Option<String>,
+    firmware_version: Option<String>,
+    last_error: Option<String>,
+    pending_fingerprint: Option<String>,
 }
 
 enum Change {
     SaveSite(Option<i64>, SiteFields),
     SaveDevice(Option<i64>, DeviceInput),
+    RegisterAp(DeviceInput, Option<crate::read_contract::Fingerprint>),
     DeleteSite(i64),
     DeleteDevice(i64),
 }
@@ -171,6 +179,15 @@ impl Inventory {
                     "device.created"
                 },
             ),
+            Change::RegisterAp(input, pin) => {
+                let id = self.save_device(&mut tx, None, input).await?;
+                if let Some(pin) = pin {
+                    let admin = actor.admin_name().ok_or(InventoryError::Forbidden)?;
+                    Self::set_poll_pin(&mut tx, id, &pin, admin).await?;
+                    actor.record(&mut tx, "device.pin_approved", id).await?;
+                }
+                (id, "device.created")
+            }
             Change::DeleteSite(id) | Change::DeleteDevice(id) => {
                 let (query, action) = if matches!(change, Change::DeleteSite(_)) {
                     ("DELETE FROM sites WHERE id = ?", "site.deleted")
@@ -227,8 +244,17 @@ impl Inventory {
             None
         };
         let query = if id.is_some() {
-            "UPDATE devices SET ip = ?, site_id = ?, vendor = ?, model = ?, role = ?,
-             parent_device_id = ?, secret_version = COALESCE(?, secret_version) WHERE id = ?
+            "UPDATE devices SET ip = ?1, site_id = ?2, vendor = ?3, model = ?4, role = ?5,
+             parent_device_id = ?6, secret_version = COALESCE(?7, secret_version),
+             poll_revision = poll_revision + 1, next_poll_at = 0,
+             pinned_fingerprint = CASE WHEN ip = ?1 AND vendor = ?3 AND model = ?4 AND role = ?5
+                                       THEN pinned_fingerprint END,
+             pending_fingerprint = CASE WHEN ip = ?1 AND vendor = ?3 AND model = ?4 AND role = ?5
+                                        THEN pending_fingerprint END,
+             pin_approved_by = CASE WHEN ip = ?1 AND vendor = ?3 AND model = ?4 AND role = ?5
+                                    THEN pin_approved_by END,
+             pin_approved_at = CASE WHEN ip = ?1 AND vendor = ?3 AND model = ?4 AND role = ?5
+                                    THEN pin_approved_at END WHERE id = ?8
              RETURNING id"
         } else {
             "INSERT INTO devices (ip, site_id, vendor, model, role, parent_device_id,

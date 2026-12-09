@@ -27,7 +27,25 @@ read back the record in its inventory list by ID before you retry.
 
 Verify the recovery key before you add or change credentials. Manager saves
 the pending secret version, device record, and audit entry in one transaction.
-Manager does not contact the device during inventory changes.
+The poll worker reads a device after its inventory change commits.
+
+## Tachyon polling and trust
+
+Register a Tachyon AP with `POST /api/aps`. Send `ip`, `site_id`,
+`model`, `username`, and `password`. An admin can supply
+`fingerprint` as the 64 hexadecimal digits of the device certificate's
+SHA-256 digest. Manager returns `id` and `ip`. HTTP 200 means the first
+poll result is saved. HTTP 202 means the result is pending.
+
+Read `GET /api/aps` for `status`, `last_seen_at`, `last_seen` (UTC in
+ISO 8601 format), `last_error`, `verified_serial`, and `firmware_version`.
+Manager keeps the last good firmware and time after a failed poll.
+
+If the device has a `pending_fingerprint`, verify it against a trusted
+source. An admin can approve it with `POST /api/devices/{id}/trust`.
+Send the verified `fingerprint`. HTTP 204 means Manager saved the
+approval. HTTP 409 means the supplied fingerprint is no longer pending
+for that device. Manager pauses authenticated reads while trust is pending.
 
 ## Topology and status
 

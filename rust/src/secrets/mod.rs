@@ -52,13 +52,24 @@ impl SecretStore {
     pub async fn verify_secret(&self, id: &str, version: i64) -> Result<(), StoreError> {
         let _write = self.writes.lock().await;
         let mut tx = self.database.begin_with("BEGIN IMMEDIATE").await?;
-        self.verified_keyring(&mut tx).await?;
+        self.verify_secret_in(&mut tx, id, version).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn verify_secret_in(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &str,
+        version: i64,
+    ) -> Result<(), StoreError> {
+        self.verified_keyring(tx).await?;
         let latest: Option<(i64, String)> = sqlx::query_as(
             "SELECT version, state FROM secret_versions WHERE secret_id = ?
              ORDER BY version DESC LIMIT 1",
         )
         .bind(id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         match latest {
             Some((current, state)) if current == version && state == "verified" => return Ok(()),
@@ -71,7 +82,7 @@ impl SecretStore {
         )
         .bind(id)
         .bind(version)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(
             "UPDATE secret_versions SET state = 'verified'
@@ -79,9 +90,8 @@ impl SecretStore {
         )
         .bind(id)
         .bind(version)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -95,17 +105,39 @@ impl SecretStore {
         id: &str,
         pending_version: Option<i64>,
     ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        self.read_device_secret(id, pending_version, None).await
+    }
+
+    pub(crate) async fn secret_for_poll(
+        &self,
+        id: &str,
+        version: i64,
+        pending: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        self.read_device_secret(id, pending.then_some(version), Some(version))
+            .await
+    }
+
+    async fn read_device_secret(
+        &self,
+        id: &str,
+        pending_version: Option<i64>,
+        exact_version: Option<i64>,
+    ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
         let mut tx = self.database.begin().await?;
         let (active_generation, keyring) = self.verified_keyring(&mut tx).await?;
         let (version, generation, token): (i64, i64, String) = sqlx::query_as(
             "SELECT version, generation, ciphertext FROM secret_versions WHERE secret_id = ?
              AND ((? IS NULL AND state = 'verified') OR (version = ? AND state = 'pending'
-                  AND version = (SELECT MAX(version) FROM secret_versions WHERE secret_id = ?)))",
+                  AND version = (SELECT MAX(version) FROM secret_versions WHERE secret_id = ?)))
+             AND (? IS NULL OR version = ?)",
         )
         .bind(id)
         .bind(pending_version)
         .bind(pending_version)
         .bind(id)
+        .bind(exact_version)
+        .bind(exact_version)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::Unavailable)?;

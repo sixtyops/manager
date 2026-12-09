@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import dataclass
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -37,6 +38,10 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_GET(self):
+        cookie = SimpleCookie(self.headers.get("Cookie", "")).get("token")
+        if cookie is None or cookie.value != "fake-token":
+            self.send_error(401)
+            return
         url = urlsplit(self.path)
         kind = parse_qs(url.query).get("type", [""])[0]
         body = self.replies.get((url.path, kind))
@@ -51,8 +56,12 @@ class FakeTachyon:
     ip: str
     firmware: str = "1.0.0"
 
+    model = "TNA-301"
+
     def handler(self) -> type[BaseHTTPRequestHandler]:
         system = _capture("ap_system")
+        system["system"]["model"] = self.model
+        system["system"]["serial"] = f"acceptance-{self.ip}"
         system["system"]["version"] = {"firmux": self.firmware}
         banks = _capture("cpe_bootbank")["reads"][0]["response"]
         banks["active"]["firmux"] = self.firmware
@@ -60,6 +69,8 @@ class FakeTachyon:
         wireless = _capture("ap_wireless_status")
         # The AP-only fixture has no CPE endpoints to poll.
         wireless["wireless"]["peers"] = []
+        for vap in wireless["wireless"]["vaps"]:
+            vap["operationMode"] = "ap"
         status_path = "/cgi.lua/status"
         replies = {
             (status_path, "system"): system,

@@ -339,6 +339,10 @@ impl InventoryActor {
         })
     }
 
+    pub(crate) fn admin_name(&self) -> Option<&str> {
+        (self.0.role == Role::Admin).then_some(&self.0.username)
+    }
+
     pub(crate) fn can_write(&self) -> bool {
         matches!(self.0.role, Role::Admin | Role::Operator)
     }

@@ -34,7 +34,7 @@ def _tls_context() -> ssl.SSLContext:
         subprocess.run([
             "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
             "-keyout", str(key), "-out", str(cert), "-days", "1",
-            "-subj", "/CN=localhost",
+            "-subj", "/CN=localhost", "-addext", "basicConstraints=critical,CA:FALSE",
         ], check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         context.load_cert_chain(cert, key)
     return context

@@ -33,6 +33,7 @@ pub struct Identity {
     pub firmware: String,
 }
 
+#[derive(Clone, Copy)]
 pub struct Target<'a> {
     pub address: SocketAddr,
     pub approved_pin: Option<Fingerprint>,
