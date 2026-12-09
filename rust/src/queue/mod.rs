@@ -12,6 +12,8 @@ use std::{
 use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::Mutex;
 
+mod poll;
+
 use self::windows::{Admission, Decision, WindowError, WindowSettings};
 
 #[path = "../windows/mod.rs"]
@@ -113,6 +115,7 @@ impl<'a> LeaseRequest<'a> {
             owner: self.owner.into(),
             expires_at: self.expires_at,
             generation,
+            deadline: self.deadline,
         }
     }
 }
@@ -124,6 +127,7 @@ pub struct Lease {
     owner: String,
     expires_at: i64,
     generation: i64,
+    deadline: Instant,
 }
 
 impl Lease {
@@ -137,6 +141,12 @@ impl Lease {
     #[must_use]
     pub fn expires_at(&self) -> i64 {
         self.expires_at
+    }
+
+    /// Return the time left on the original monotonic deadline, or zero at expiry.
+    #[must_use]
+    pub fn remaining_budget(&self, now: Instant) -> Duration {
+        self.deadline.saturating_duration_since(now)
     }
 
     /// Return the site lease generation.
@@ -253,18 +263,14 @@ impl<A: ClaimAudit> Queue<A> {
         })
     }
 
-    async fn lease_is_live(
-        &self,
-        site_id: &str,
-        generation: i64,
-        now: Instant,
-    ) -> Result<bool, QueueError> {
-        let deadlines = self.deadlines.lock().await;
-        let deadline = deadlines
+    async fn lease_deadline(&self, site_id: &str, generation: i64) -> Result<Instant, QueueError> {
+        self.deadlines
+            .lock()
+            .await
             .get(site_id)
             .and_then(|site| site.get(&generation))
-            .ok_or(QueueError::MissingDeadline)?;
-        Ok(now < *deadline)
+            .copied()
+            .ok_or(QueueError::MissingDeadline)
     }
 
     /// Return the original job ID for a repeated operation key.
@@ -385,12 +391,38 @@ impl<A: ClaimAudit> Queue<A> {
     ) -> sqlx::Result<Option<(i64, String)>> {
         sqlx::query_as(
             "SELECT id, state FROM queue_jobs
-             WHERE site_id = ? AND state IN ('queued', 'claimed', 'dispatching', 'uncertain')
+             WHERE site_id = ? AND NOT EXISTS (SELECT 1 FROM queue_poll_jobs WHERE job_id = queue_jobs.id)
+               AND state IN ('queued', 'claimed', 'dispatching', 'uncertain')
              ORDER BY state = 'queued', id LIMIT 1",
         )
         .bind(site_id)
         .fetch_optional(connection)
         .await
+    }
+
+    async fn available_site(
+        &self,
+        conn: &mut SqliteConnection,
+        site_id: &str,
+        request: &LeaseRequest<'_>,
+        now: ClockReading,
+    ) -> Result<Option<Option<i64>>, QueueError> {
+        if now.monotonic >= request.deadline {
+            return Err(QueueError::InvalidLease);
+        }
+        let current = sqlx::query_scalar(
+            "SELECT generation FROM queue_site_leases
+             WHERE site_id = ? AND job_id IS NOT NULL",
+        )
+        .bind(site_id)
+        .fetch_optional(conn)
+        .await?;
+        if let Some(generation) = current
+            && now.monotonic < self.lease_deadline(site_id, generation).await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(current))
     }
 
     async fn claim_inner(
@@ -402,28 +434,23 @@ impl<A: ClaimAudit> Queue<A> {
     ) -> Result<(Option<Claim>, Option<Decision>), QueueError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = read_clock();
-        if now.monotonic >= request.deadline {
-            return Err(QueueError::InvalidLease);
-        }
-        let current = sqlx::query_scalar(
-            "SELECT generation FROM queue_site_leases
-             WHERE site_id = ? AND job_id IS NOT NULL",
-        )
-        .bind(site_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(generation) = current
-            && self
-                .lease_is_live(site_id, generation, now.monotonic)
-                .await?
-        {
+        let Some(current) = self.available_site(&mut tx, site_id, request, now).await? else {
             tx.rollback().await?;
             return Ok((None, None));
-        }
+        };
+        let retired = if current.is_some() {
+            Self::retire_expired_poll(&mut tx, site_id, now.utc_ms).await?
+        } else {
+            false
+        };
         let now = now.utc_ms;
 
         let Some((job_id, state)) = Self::next_claim_candidate(&mut tx, site_id).await? else {
-            tx.rollback().await?;
+            if retired {
+                tx.commit().await.map_err(QueueError::Commit)?;
+            } else {
+                tx.rollback().await?;
+            }
             return Ok((None, None));
         };
 
@@ -450,6 +477,42 @@ impl<A: ClaimAudit> Queue<A> {
             .execute(&mut *tx)
             .await?;
 
+        let lease = Self::grant_lease(&mut tx, site_id, job_id, request).await?;
+        let generation = lease.generation;
+        self.audit
+            .record_claim(
+                &mut tx,
+                ClaimEvent {
+                    site_id,
+                    job_id,
+                    generation,
+                    claimed_at: now,
+                },
+            )
+            .await?;
+        self.remember_deadline(&lease, current).await;
+        tx.commit().await.map_err(QueueError::Commit)?;
+        tracing::info!(
+            event = "lease.claimed",
+            site_id,
+            job_id,
+            generation,
+            stage = state
+        );
+        let claim = if recover {
+            Claim::Recover(lease)
+        } else {
+            Claim::Ready(lease)
+        };
+        Ok((Some(claim), admission))
+    }
+
+    async fn grant_lease(
+        conn: &mut SqliteConnection,
+        site_id: &str,
+        job_id: i64,
+        request: &LeaseRequest<'_>,
+    ) -> Result<Lease, QueueError> {
         let generation = sqlx::query_scalar(
             "INSERT INTO queue_site_leases (site_id, job_id, owner, expires_at, generation)
              VALUES (?, ?, ?, ?, 1)
@@ -464,42 +527,18 @@ impl<A: ClaimAudit> Queue<A> {
         .bind(job_id)
         .bind(request.owner)
         .bind(request.expires_at)
-        .fetch_one(&mut *tx)
+        .fetch_one(conn)
         .await?;
-        self.audit
-            .record_claim(
-                &mut tx,
-                ClaimEvent {
-                    site_id,
-                    job_id,
-                    generation,
-                    claimed_at: now,
-                },
-            )
-            .await?;
+        Ok(request.lease(site_id, job_id, generation))
+    }
+
+    async fn remember_deadline(&self, lease: &Lease, current: Option<i64>) {
         // Keep both possible deadlines until SQLite confirms which generation
         // survived an interrupted commit.
-        {
-            let mut deadlines = self.deadlines.lock().await;
-            let site = deadlines.entry(site_id.into()).or_default();
-            site.retain(|prior, _| Some(*prior) == current);
-            site.insert(generation, request.deadline);
-        }
-        tx.commit().await.map_err(QueueError::Commit)?;
-        tracing::info!(
-            event = "lease.claimed",
-            site_id,
-            job_id,
-            generation,
-            stage = state
-        );
-        let lease = request.lease(site_id, job_id, generation);
-        let claim = if recover {
-            Claim::Recover(lease)
-        } else {
-            Claim::Ready(lease)
-        };
-        Ok((Some(claim), admission))
+        let mut deadlines = self.deadlines.lock().await;
+        let site = deadlines.entry(lease.site_id.clone()).or_default();
+        site.retain(|prior, _| Some(*prior) == current);
+        site.insert(lease.generation, lease.deadline);
     }
 
     /// Read a current claim with the original request and the queue's deadline.
@@ -521,7 +560,8 @@ impl<A: ClaimAudit> Queue<A> {
         let row = sqlx::query_as::<_, (i64, i64, String)>(
             "SELECT job.id, lease.generation, job.state
              FROM queue_site_leases AS lease JOIN queue_jobs AS job ON job.id = lease.job_id
-             WHERE lease.site_id = ? AND lease.owner = ? AND lease.expires_at = ?",
+             WHERE lease.site_id = ? AND lease.owner = ? AND lease.expires_at = ?
+               AND NOT EXISTS (SELECT 1 FROM queue_poll_jobs WHERE job_id = job.id)",
         )
         .bind(site_id)
         .bind(request.owner)
@@ -533,19 +573,54 @@ impl<A: ClaimAudit> Queue<A> {
             tx.rollback().await?;
             return Ok(None);
         };
-        let live = self
-            .lease_is_live(site_id, generation, read_clock().monotonic)
-            .await?;
+        let deadline = self.lease_deadline(site_id, generation).await?;
+        let live = read_clock().monotonic < deadline;
         tx.rollback().await?;
         if !live {
             return Ok(None);
         }
-        let lease = request.lease(site_id, job_id, generation);
+        let lease = Lease {
+            deadline,
+            ..request.lease(site_id, job_id, generation)
+        };
         Ok(Some(match state.as_str() {
             "claimed" => Claim::Ready(lease),
             "dispatching" => Claim::DispatchRecorded(lease),
             _ => Claim::Recover(lease),
         }))
+    }
+
+    async fn fence_is_live(
+        &self,
+        conn: &mut SqliteConnection,
+        lease: &Lease,
+        now: Instant,
+    ) -> Result<bool, QueueError> {
+        let generation: Option<i64> = sqlx::query_scalar(
+            "SELECT generation FROM queue_site_leases
+             WHERE site_id = ? AND job_id = ? AND owner = ? AND generation = ?",
+        )
+        .bind(&lease.site_id)
+        .bind(lease.job_id)
+        .bind(&lease.owner)
+        .bind(lease.generation)
+        .fetch_optional(conn)
+        .await?;
+        match generation {
+            Some(generation) => Ok(now < self.lease_deadline(&lease.site_id, generation).await?),
+            None => Ok(false),
+        }
+    }
+
+    async fn release_site(conn: &mut SqliteConnection, site: &str) -> sqlx::Result<()> {
+        sqlx::query(
+            "UPDATE queue_site_leases SET job_id = NULL, owner = NULL, expires_at = NULL
+                 WHERE site_id = ?",
+        )
+        .bind(site)
+        .execute(conn)
+        .await?;
+        Ok(())
     }
 
     /// Apply a state change with the owner, generation, and expiry fence.
@@ -574,26 +649,12 @@ impl<A: ClaimAudit> Queue<A> {
         };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = read_clock();
-        let generation = sqlx::query_scalar(
-            "SELECT generation FROM queue_site_leases
-             WHERE site_id = ? AND job_id = ? AND owner = ? AND generation = ?",
-        )
-        .bind(&lease.site_id)
-        .bind(lease.job_id)
-        .bind(&lease.owner)
-        .bind(lease.generation)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(QueueError::TransitionRejected)?;
-        if !self
-            .lease_is_live(&lease.site_id, generation, now.monotonic)
-            .await?
-        {
+        if !self.fence_is_live(&mut tx, lease, now.monotonic).await? {
             return Err(QueueError::TransitionRejected);
         }
         let result = sqlx::query(
             "UPDATE queue_jobs SET state = ?1, updated_at = ?2
-             WHERE id = ?3 AND site_id = ?4
+             WHERE id = ?3 AND site_id = ?4 AND NOT EXISTS (SELECT 1 FROM queue_poll_jobs WHERE job_id = queue_jobs.id)
                AND CASE state
                    WHEN 'claimed' THEN ?1 IN ('dispatching', 'queued', 'done', 'failed')
                    WHEN 'dispatching' THEN ?1 IN ('uncertain', 'done', 'failed')
@@ -614,20 +675,14 @@ impl<A: ClaimAudit> Queue<A> {
             return Err(QueueError::TransitionRejected);
         }
         if release {
-            sqlx::query(
-                "UPDATE queue_site_leases SET job_id = NULL, owner = NULL, expires_at = NULL
-                 WHERE site_id = ?",
-            )
-            .bind(&lease.site_id)
-            .execute(&mut *tx)
-            .await?;
+            Self::release_site(&mut tx, &lease.site_id).await?;
         }
         tx.commit().await.map_err(QueueError::Commit)?;
         if release {
             let mut deadlines = self.deadlines.lock().await;
             if deadlines
                 .get(&lease.site_id)
-                .is_some_and(|site| site.contains_key(&generation))
+                .is_some_and(|site| site.contains_key(&lease.generation))
             {
                 deadlines.remove(&lease.site_id);
             }

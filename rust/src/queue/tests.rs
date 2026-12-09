@@ -86,6 +86,127 @@ impl TestClock {
     }
 }
 
+async fn add_poll_device(pool: &SqlitePool) -> sqlx::Result<i64> {
+    let site =
+        sqlx::query_scalar::<_, i64>("INSERT INTO sites (name) VALUES ('Test site') RETURNING id")
+            .fetch_one(pool)
+            .await?;
+    sqlx::query(
+        "INSERT INTO secret_versions (secret_id, version, state, generation, ciphertext)
+         VALUES ('test-ap', 1, 'pending', 1, 'test')",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query_scalar(
+        "INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+         VALUES (1, '192.0.2.10', ?, 'tachyon', 'TNA-303X', 'ap', 'test-ap', 1)
+         RETURNING site_id",
+    )
+    .bind(site)
+    .fetch_one(pool)
+    .await
+}
+
+#[tokio::test]
+async fn poll_budget_accounts_for_time_spent_claiming_the_site() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("poller", clock.at(100), 400)?;
+
+    let lease = queue
+        .claim_poll(1, 0, &site, &request, || clock.at(380))
+        .await?
+        .ok_or(TestError::NoReadyClaim)?;
+
+    assert_eq!(
+        lease.remaining_budget(clock.at(390).monotonic),
+        Duration::from_millis(10)
+    );
+    assert_eq!(
+        lease.remaining_budget(clock.at(400).monotonic),
+        Duration::ZERO
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn write_claim_waits_for_poll_expiry_then_skips_the_poll_job() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    let clock = TestClock(Instant::now());
+    let poll_request = LeaseRequest::new("poller", clock.at(100), 400)?;
+    let writer = LeaseRequest::new("writer", clock.at(100), 500)?;
+    let write_job = queue.enqueue("write", &site, 100).await?;
+    let poll = queue
+        .claim_poll(1, 0, &site, &poll_request, || clock.at(100))
+        .await?
+        .ok_or(TestError::NoReadyClaim)?;
+
+    assert!(
+        queue
+            .claim(&site, &writer, || clock.at(399))
+            .await?
+            .is_none()
+    );
+    assert!(
+        queue
+            .current_claim(&site, &poll_request, || clock.at(399))
+            .await?
+            .is_none()
+    );
+    assert!(matches!(
+        queue
+            .transition(&poll, || clock.at(399), Transition::RecordDispatch)
+            .await,
+        Err(QueueError::TransitionRejected)
+    ));
+
+    let write = ready(queue.claim(&site, &writer, || clock.at(400)).await?)?;
+    assert_eq!(write.job_id(), write_job);
+    assert!(write.generation() > poll.generation());
+    let state: String = sqlx::query_scalar("SELECT state FROM queue_jobs WHERE id = ?")
+        .bind(poll.job_id())
+        .fetch_one(&queue.pool)
+        .await?;
+    assert_eq!(state, "failed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn poll_claim_leaves_pending_write_recovery_for_the_writer() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    let clock = TestClock(Instant::now());
+    let writer = LeaseRequest::new("writer", clock.at(100), 400)?;
+    let poller = LeaseRequest::new("poller", clock.at(100), 500)?;
+    let write_job = queue.enqueue("write", &site, 100).await?;
+    let write = ready(queue.claim(&site, &writer, || clock.at(100)).await?)?;
+    queue
+        .transition(&write, || clock.at(101), Transition::RecordDispatch)
+        .await?;
+
+    assert!(
+        queue
+            .claim_poll(1, 0, &site, &poller, || clock.at(399))
+            .await?
+            .is_none()
+    );
+    assert!(
+        queue
+            .claim_poll(1, 0, &site, &poller, || clock.at(400))
+            .await?
+            .is_none()
+    );
+
+    let Some(Claim::Recover(recovery)) = queue.claim(&site, &poller, || clock.at(400)).await?
+    else {
+        return Err(TestError::NoRecoveryClaim);
+    };
+    assert_eq!(recovery.job_id(), write_job);
+    Ok(())
+}
+
 #[tokio::test]
 async fn racing_workers_share_one_job_and_one_lease_across_restart() -> Result<(), TestError> {
     let (directory, first) = setup().await?;
