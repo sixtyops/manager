@@ -4,6 +4,7 @@
 mod tls;
 
 use std::error::Error;
+use std::io::{self, ErrorKind};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -269,16 +270,29 @@ fn network_error(error: &reqwest::Error, verifier: &PinVerifier) -> ReadError {
     if verifier.refusal.get().is_some() {
         return ReadError::Tls;
     }
-    let mut source: Option<&(dyn Error + 'static)> = Some(error);
+    let mut transient = error.is_timeout();
+    let mut source = error.source();
     while let Some(cause) = source {
-        if cause.is::<rustls::Error>()
-            || cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::InvalidData)
-        {
+        if cause.is::<rustls::Error>() {
             return ReadError::Tls;
         }
         source = cause.source();
+        if let Some(io) = cause.downcast_ref::<io::Error>() {
+            if let Some(inner) = io.get_ref() {
+                source = Some(inner);
+            }
+            transient |= matches!(
+                io.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset | ErrorKind::TimedOut
+            ) || (error.is_request() && io.kind() == ErrorKind::UnexpectedEof);
+        } else if error.is_request() && source.is_none() {
+            // Reqwest exposes a clean HTTP/1 close before the response as a Hyper leaf error.
+            transient |= cause.to_string() == "connection closed before message completed";
+        }
     }
-    ReadError::Transport
+    if transient {
+        ReadError::Transport
+    } else {
+        ReadError::InvalidResponse
+    }
 }

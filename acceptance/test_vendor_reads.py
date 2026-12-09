@@ -103,6 +103,10 @@ def _fault_handler(fault, traffic, credentials, firmware, read_delay, disconnect
                 self.reply(b'{"statusCode":401}')
             elif self.path == disconnect_on or (fault == "retry" and len(traffic.reads) == 1):
                 self.close_connection = True
+            elif fault == "retry_clean_close" and len(traffic.reads) == 1:
+                self.close_connection = True
+                with suppress(OSError):
+                    self.connection.unwrap()
             elif fault == "unavailable":
                 self.send_error(503)
             elif fault == "timeout":
@@ -115,6 +119,9 @@ def _fault_handler(fault, traffic, credentials, firmware, read_delay, disconnect
                 self.reply(b"<!doctype html><title>Login</title>")
             elif fault == "invalid_json":
                 self.reply(b'{"system":')
+            elif fault == "malformed_http":
+                self.wfile.write(b"HTTP/1.1 XYZ Invalid\r\n\r\n")
+                self.close_connection = True
             elif fault == "oversized":
                 self.send_response(200)
                 self.end_headers()
@@ -210,6 +217,7 @@ def test_tachyon_poll_faults(read_tachyon, device_tls):
     for fault, reads, logins in (
         (None, [SYSTEM, WIRELESS], 1),
         ("retry", [SYSTEM, SYSTEM, WIRELESS], 1),
+        ("retry_clean_close", [SYSTEM, SYSTEM, WIRELESS], 1),
         ("expiry", [SYSTEM, WIRELESS, SYSTEM, WIRELESS], 2),
         ("json_expiry", [SYSTEM, SYSTEM, WIRELESS], 2),
     ):
@@ -223,7 +231,7 @@ def test_tachyon_poll_faults(read_tachyon, device_tls):
         assert result == {"error": "transport"}, failed_read
         assert traffic.logins == 1 and traffic.reads == preceding_reads + [failed_read] * 3
 
-    for fault in ("html", "invalid_json", "unavailable"):
+    for fault in ("html", "invalid_json", "malformed_http", "unavailable"):
         result, traffic = poll(fault)
         assert result == {"error": "invalid_response"}, fault
         assert traffic.logins == 1 and traffic.reads == [SYSTEM], fault
