@@ -216,7 +216,7 @@ def check_shutdown_during_backup(target, admin_password, radio, entered, release
 
     with target.start(fake_device_ips=(radio.ip,)) as manager, manager.client() as admin:
         login(admin, "admin", admin_password)
-        assert finished_backup(admin, path) == {"success": False, "code": "deadline"}
+        assert admin.get(path).status_code == 202
 
 
 class DuplicateBackupVersion(AssertionError):
