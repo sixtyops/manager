@@ -124,6 +124,44 @@ def test_integration_login_without_ca_uses_verified_system_trust(monkeypatch):
     assert manager_login.main("integration") == 0
 
 
+def test_lab_update_login_precheck_accepts_the_mode_with_the_manager_ca(monkeypatch):
+    class Headers:
+        def get_all(self, name, default=None):
+            return {"Location": ["/"], "Set-Cookie": ["session_id=synthetic-session-cookie; Path=/"]}.get(name, default or [])
+
+    class Response:
+        status = 303
+        headers = Headers()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(manager_login, "_manager_ssl_context", lambda *args: object())
+    monkeypatch.setattr(manager_login.http.client, "HTTPSConnection", Connection)
+    monkeypatch.setenv("SIXTYOPS_TEST_URL", "https://manager.example")
+    monkeypatch.setenv("SIXTYOPS_TEST_CA_FILE", "/tmp/verified-ca.pem")
+    monkeypatch.setenv("SIXTYOPS_TEST_USER", "devtest")
+    monkeypatch.setenv("SIXTYOPS_TEST_PASS", "private-value")
+
+    assert manager_login.main("lab-update") == 0
+
+
 def test_firmware_stop_login_requires_ca_before_sending_password(monkeypatch):
     monkeypatch.setenv("SIXTYOPS_TEST_URL", "https://manager.example")
     monkeypatch.setenv("SIXTYOPS_TEST_CA_FILE", "")

@@ -38,6 +38,9 @@
   "GET /": [
     "require_auth"
   ],
+  "GET /api/active-jobs": [
+    "require_auth"
+  ],
   "GET /api/aps": [
     "require_inventory_read"
   ],
@@ -367,6 +370,14 @@
     "require_role:admin,operator"
   ],
   "POST /api/update-device": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/update-device/bench-preview": [
+    "require_auth",
+    "require_role:admin,operator"
+  ],
+  "POST /api/update-device/bench-write": [
     "require_auth",
     "require_role:admin,operator"
   ],

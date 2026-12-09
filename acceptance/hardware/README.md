@@ -7,29 +7,38 @@ uses a local Manager process for inventory and records requests at the fake.
 The fake rejects the config write from the selected dev case.
 The live case skips by default and in CI.
 
-For a named run, use the host, private access source, and existing lock in the
-[dev hardware SOP](../../docs/dev-hardware-validation.md). The trusted bench
-must supply the `manager_dev_bench` pytest fixture. Set
-`ACCEPTANCE_DEV_HARDWARE=1` in that runner and select
-`acceptance/hardware/test_live.py`. The fixture must deliver these operations:
+For a named run, use the reviewed checkout and the private access files in the
+[dev hardware SOP](../../docs/dev-hardware-validation.md). The bench wrapper
+checks the dev hostname and holds the shared lock before pytest starts.
 
-- `ready` confirms capabilities and checks for unresolved recovery records.
-  `has_lock(path)`, `idle`, and `approved` confirm ownership of the existing
-  lock, writer state, and protected lab scope. Device addresses come from
-  Manager dev. The stage requires automatic changes to be off.
-- `read` obtains a fresh device state and verifies hardware identity. Report
-  transport failures with `OSError`. Reject unknown identity or scope. The
-  stage saves and verifies the backup through Manager's config history API.
-- `expected_states` returns the states after the config write and single-bank
-  firmware write, plus one state per firmware rollback step. `prepare_restore`
-  verifies and saves the backup reference, starting state, and rollback plan.
-- `dry_run` validates the exact change without dispatch and reports all
-  possible targets. `write` enforces that plan and lock ownership at dispatch.
-  Return `WriteResult.APPLIED` or `WriteResult.FAILED` only with proof that the
-  writer has stopped and the lock holder still owns the write.
-- `record` returns `True` after it saves the status to the private bench audit.
-  Keep the write intent open until the stage records `starting state verified`.
-  Do not log addresses, credentials, config contents, or raw responses.
+```sh
+scripts/bench/run-readonly-bench.sh <full-commit-sha> --mode hardware-acceptance
+```
+
+In the private AP access file, set the existing AP address, device login, and
+approved peers. Add these fields from the protected lab inventory:
+
+- `AP serial` and `AP certificate SHA256` identify the lab AP. Use lowercase
+  hex for the certificate fingerprint.
+- `AP candidate version` selects the update build. The two starting banks
+  must have distinct builds. The candidate must differ from both.
+- `AP firmware artifacts` maps each of the three exact builds to a filename
+  and approved SHA-256. Use JSON such as
+  `{"1.2.3.4":["tna-30x-1.2.3-r4.bin","<sha256>"]}`.
+  Register the approved files in Manager before the named run.
+
+The fixture uses Manager dev inventory to select the AP. It matches the live
+certificate and serial, checks the connected peer list, and verifies the
+starting config against Manager's saved snapshot. The config case changes
+the AP location and restores the snapshot. It uses the AP's dry-run API for
+each config write.
+
+The firmware case uses the lab-update lane's single-AP path in Manager.
+The preview checks admission, the artifact digest, and the exact write
+scope. Dispatch requires a matching stage dry run and rechecks the artifact.
+The restore plan returns the AP to the original active build, loads the
+original inactive build into its bank, and then returns to the original
+active bank. Every flash uses one bank. Connected CPEs receive no writes.
 
 ## Deadlines and lock ownership
 
@@ -61,11 +70,12 @@ checks before each restore write. If ownership, writer state, identity, or
 scope is unknown, or if the audit fails, the stage stops and retains the
 recovery record.
 
-## Pending
+If the client disconnects during a pending change, the SSH holder keeps the
+lock and its private recovery record at
+`~/.local/state/sixtyops-bench/dev-hardware-recovery.jsonl` on the dev lock host.
+Both updated bench lanes refuse a replacement holder while the record exists.
+Use operator-led recovery to verify the writer and both firmware banks and
+restore the starting config before clearing the record and releasing the lock.
 
-- Connect the bench adapter to the lab-update lane and its active-jobs API
-  after [#1048](https://github.com/sixtyops/manager/pull/1048) merges. Verify
-  single-device dispatch, the firmware dry run, and restore of both banks.
-
-Track the adapter and the named Python and Rust live runs in
+Track the named Python and Rust live runs in
 [#1101](https://github.com/sixtyops/manager/issues/1101).

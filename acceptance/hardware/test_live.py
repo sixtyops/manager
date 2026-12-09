@@ -3,7 +3,16 @@ import os
 import pytest
 
 from .deadline import DeadlineExceeded
+from .dev_bench import from_environment
 from .stage import Refused, run
+
+
+@pytest.fixture
+def manager_dev_bench():
+    try:
+        return from_environment()
+    except (KeyError, ValueError, TypeError, Refused):
+        pytest.fail("Protected dev hardware inputs are unavailable", pytrace=False)
 
 
 @pytest.mark.skipif(
@@ -12,11 +21,9 @@ from .stage import Refused, run
     reason="Manager dev hardware requires a named bench run outside CI",
 )
 @pytest.mark.timeout(7200)
-def test_manager_dev_hardware(request):
+def test_manager_dev_hardware(manager_dev_bench):
     try:
-        run(request.getfixturevalue("manager_dev_bench"))
-    except pytest.FixtureLookupError:
-        pytest.fail("The trusted dev bench must supply the manager_dev_bench fixture", pytrace=False)
+        run(manager_dev_bench, connection=manager_dev_bench.connect)
     except DeadlineExceeded:
         pytest.fail("Dev hardware check exceeded its deadline. Check the recovery record.", pytrace=False)
     except Refused as error:

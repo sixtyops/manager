@@ -280,11 +280,11 @@ def exercise(session, bench, device):
         require(applied, "Write reported failure and starting state is restored")
 
 
-def run(bench):
+def run(bench, *, connection=None):
     with bounded(CHECK_SECONDS):
         require(bench.has_lock(LOCK_PATH) is True, "Dev hardware lock unavailable")
         require(bench.ready() is True, "Bench dry-run or restore capability unavailable")
-    with connect() as session:
+    with (connection or connect)() as session:
         with bounded(CHECK_SECONDS):
             admit(session, bench)
             selected = [device for device in inventory(session).values()

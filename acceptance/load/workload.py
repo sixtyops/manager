@@ -1,0 +1,175 @@
+"""Generate isolated Tachyon identities and seed Manager through its APIs."""
+
+import base64
+import hashlib
+import json
+import os
+import secrets
+import time
+from datetime import datetime, timedelta, timezone
+from http.cookies import SimpleCookie
+from itertools import count
+from ipaddress import IPv4Address
+from threading import Event, Lock
+from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
+
+from cryptography.fernet import Fernet
+
+from acceptance.fakes import FakeTachyon
+
+from .polls import Polls
+
+HEALTH_WORKERS = 4
+FIRMWARE = "9.9.9"
+ARTIFACT = f"TNA-30x-{FIRMWARE}.bin"
+
+
+def json_response(response):
+    assert response.status_code == 200, f"{response.request.url.path}: HTTP {response.status_code}"
+    return response.json()
+
+
+class Fleet:
+    def __init__(self, size):
+        self.ips = tuple(str(IPv4Address("127.1.0.1") + i) for i in range(size))
+        self.ip_set = set(self.ips)
+        self.sites = {ip: f"Load site {i // 100:03}" for i, ip in enumerate(self.ips)}
+        self.device_writes = 0
+        self.lock = Lock()
+        self.health_started = Event()
+        self.polls = Polls()
+        self.tokens = count()
+        self.warmed = set()
+        self.refresh_config = Event()
+
+    def handlers(self):
+        base = FakeTachyon(self.ips[0]).handler()
+        fleet = self
+        updated_config = json.loads(base.replies["/cgi.lua/config", ""])
+        updated_config["network"]["zones"]["wan"]["management"]["vlan"] += 1
+        updated_config = json.dumps(updated_config).encode()
+
+        class MeasuredTachyon(base):
+            def session(self):
+                cookies = SimpleCookie(self.headers.get("Cookie", ""))
+                token = cookies["token"].value if "token" in cookies else None
+                return self.server.server_address[0], token
+
+            def do_GET(self):
+                ip, token = self.session()
+                backup = self.path == "/cgi.lua/config"
+                with fleet.lock:
+                    fleet.polls.start(ip, token, time.monotonic(), backup=backup)
+                    if not backup:
+                        fleet.health_started.set()
+                time.sleep(0.002)
+                if backup and fleet.refresh_config.is_set():
+                    self.reply(updated_config)
+                else:
+                    super().do_GET()
+
+            def reply(self, body, *, cookie=None):
+                url = urlsplit(self.path)
+                kind = parse_qs(url.query).get("type", [""])[0]
+                if (url.path, kind) == ("/cgi.lua/status", "wireless,zones"):
+                    ip, token = self.session()
+                    with fleet.lock:
+                        super().reply(body, cookie=cookie)
+                        fleet.polls.finish(ip, token, time.monotonic())
+                        fleet.warmed.add(ip)
+                else:
+                    super().reply(body, cookie=cookie)
+
+            def do_POST(self):
+                with fleet.lock:
+                    if self.path == "/cgi.lua/login":
+                        ip = self.server.server_address[0]
+                        token = f"fake-token-{next(fleet.tokens)}"
+                        fleet.polls.logins[ip, token] = time.monotonic()
+                    else:
+                        fleet.device_writes += 1
+                        token = None
+                if token is None:
+                    super().do_POST()
+                else:
+                    self.reply(b"{}", cookie=f"token={token}; Path=/")
+
+        handlers = {}
+        for index, ip in enumerate(self.ips):
+            replies = base.replies.copy()
+            key = ("/cgi.lua/status", "system")
+            reply = json.loads(replies[key])
+            reply["system"]["serial"] = f"LOAD-{index:06}"
+            reply["system"]["general"] = {"location": self.sites[ip], "name": f"Load AP {index:05}"}
+            replies[key] = json.dumps(reply).encode()
+            handlers[ip] = type("LoadTachyon", (MeasuredTachyon,), {"replies": replies})
+        return handlers
+
+    def seed(self, client, *, target_name="python"):
+        upload = json_response(client.post("/api/upload-firmware", files={
+            "file": (ARTIFACT, b"acceptance fixture for queue preview"),
+        }))
+        assert upload["filename"] == ARTIFACT
+        now = datetime.now(timezone.utc)
+        settings = json_response(client.put("/api/settings", json={
+            "timezone": "UTC",
+            "config_enforce_hour": (now.hour + 4) % 24,
+            "config_auto_enforce": "false",
+            "poller_concurrency": HEALTH_WORKERS,
+            "schedule_enabled": "false",
+            "selected_firmware_30x": ARTIFACT,
+        }))
+        assert settings["success"] is True
+
+        if target_name == "python":
+            self.previous_backup = now - timedelta(hours=23, minutes=30)
+            self.seed_aged_backups(client)
+        else:
+            self.seed_inventory(client)
+
+    def make_backups_due(self, client, now):
+        # Keep at least 30 minutes in the due hour, including near midnight UTC.
+        zone = "Asia/Dhaka" if now.minute < 30 else "Asia/Kolkata"
+        local = now.astimezone(ZoneInfo(zone))
+        settings = json_response(client.put("/api/settings", json={
+            "timezone": zone,
+            "config_enforce_hour": local.hour,
+        }))
+        assert settings["success"] is True
+
+    def seed_inventory(self, client):
+        sites = {
+            name: json_response(client.post("/api/sites", data={"name": name}))["id"]
+            for name in sorted(set(self.sites.values()))
+        }
+        for ip in self.ips:
+            added = json_response(client.post("/api/aps", data={
+                "ip": ip, "username": "admin", "password": "fake-password",
+                "tower_site_id": sites[self.sites[ip]],
+            }, timeout=20))
+            assert added["ip"] == ip
+        self.previous_hash = None
+        self.previous_backup = datetime.now(timezone.utc)
+
+    def seed_aged_backups(self, client):
+        salt = os.urandom(16)
+        passphrase = secrets.token_urlsafe(24)
+        key = hashlib.pbkdf2_hmac("sha256", passphrase.encode(), salt, 480_000)
+        cipher = Fernet(base64.urlsafe_b64encode(key))
+        encrypted = cipher.encrypt(b"fake-password").decode()
+        csv = f"# salt={base64.b64encode(salt).decode()}\nip,username,password\n"
+        csv += "".join(f"{ip},admin,{encrypted}\n" for ip in self.ips)
+        prior = b'{"previous_config":true}'
+        config = cipher.encrypt(prior).decode()
+        self.previous_hash = hashlib.sha256(prior).hexdigest()
+        backup_time = self.previous_backup.replace(tzinfo=None).isoformat()
+        csv += "# section=device_configs\nip,fetched_at,config_hash,config_json,kind\n"
+        csv += "".join(f"{ip},{backup_time},{self.previous_hash},{config},poll\n" for ip in self.ips)
+        result = json_response(client.post("/api/backup/import", data={"passphrase": passphrase},
+                                           files={"file": ("fleet.csv", csv)}, timeout=240))
+        for section in ("devices", "device_configs"):
+            imported = result[section]
+            assert imported["added"] == len(self.ips)
+            assert imported.get("updated", 0) == imported["failed"] == imported["skipped"] == 0
+            assert imported["errors"] == []

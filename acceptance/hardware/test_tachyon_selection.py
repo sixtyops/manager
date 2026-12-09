@@ -39,9 +39,6 @@ class LocalManagerSession:
 
     def json(self, method, path):
         response = self.client.request(method, path)
-        # The isolated run starts no jobs. Remove this fallback when #1048 lands.
-        if method == "GET" and path == "/api/active-jobs" and response.status_code == 404:
-            return {"jobs": []}
         return response.raise_for_status().json()
 
 

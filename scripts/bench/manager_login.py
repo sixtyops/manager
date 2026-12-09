@@ -19,7 +19,7 @@ def checked_session(mode):
     base = os.environ.get("SIXTYOPS_TEST_URL", "").rstrip("/")
     ca = os.environ.get("SIXTYOPS_TEST_CA_FILE", "")
     url = urlsplit(base)
-    if mode not in ("integration", "firmware-stop"):
+    if mode not in ("integration", "firmware-stop", "lab-update"):
         raise ClientError("Invalid bench login mode")
     if url.scheme != "https" or not url.hostname or url.username or url.query or url.fragment:
         raise ClientError("Invalid Manager HTTPS origin")
