@@ -2,12 +2,16 @@
 
 import os
 import sys
+import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from acceptance.auth import complete_setup, login
-from acceptance.fakes import serve_fake_devices
+from acceptance.fakes import serve_fake_devices, server
 
 from .measure import record
 from .workload import Fleet, json_response
@@ -20,82 +24,209 @@ pytestmark = [
 
 STOP_ISSUE = "https://github.com/sixtyops/manager/issues/1074"
 AUDIT_LIMIT = 100
+CONFIG_PATH = "/cgi.lua/config"
+PENDING_STATES = {"queued", "running"}
+SETTLED_STATES = {"completed", "failed", "cancelled", "refused", "held"}
 
 
 class StopUnavailable(Exception):
     pass
 
 
-def check_refusals(manager, client, fleet, targets, *, phase):
-    def submit(device_id):
+class DeviceBarrier:
+    def __init__(self, fleet):
+        self.fleet = fleet
+        self.write_ip = fleet.ips[0]
+        self.write_in_flight = Event()
+        self.watch_polls = Event()
+        self.poll_in_flight = Event()
+        self.release = Event()
+        self.expired = Event()
+
+    def hold(self):
+        if not self.release.wait(45):
+            self.expired.set()
+
+    def handlers(self):
+        handlers = self.fleet.handlers()
+        barrier = self
+        write_base = handlers[self.write_ip]
+
+        class WriteHandler(write_base):
+            def do_POST(self):
+                if self.path != CONFIG_PATH:
+                    return super().do_POST()
+                config = self.rfile.read(int(self.headers["Content-Length"]))
+                with barrier.fleet.lock:
+                    barrier.fleet.device_writes += 1
+                    self.replies[CONFIG_PATH, ""] = config
+                    barrier.write_in_flight.set()
+                barrier.hold()
+                self.reply(b'{"success":true}')
+
+        def with_poll_barrier(base):
+            class PollHandler(base):
+                def reply(self, body, *, cookie=None):
+                    hold = False
+                    url = urlsplit(self.path)
+                    if url.path == "/cgi.lua/status" and parse_qs(url.query).get("type") == ["wireless,zones"]:
+                        with barrier.fleet.lock:
+                            hold = barrier.watch_polls.is_set()
+                            if hold:
+                                barrier.watch_polls.clear()
+                                barrier.poll_in_flight.set()
+                    if hold:
+                        barrier.hold()
+                    super().reply(body, cookie=cookie)
+
+            return PollHandler
+
+        return {
+            ip: WriteHandler if ip == self.write_ip else with_poll_barrier(base)
+            for ip, base in handlers.items()
+        }
+
+
+def submit(client, device_id, *, ntp="192.0.2.1"):
+    return client.post(
+        "/api/config-jobs",
+        json={"device_id": device_id, "changes": {"ntp": ntp}},
+        timeout=10,
+    )
+
+
+def admit(client, device_id, ntp):
+    response = submit(client, device_id, ntp=ntp)
+    assert response.status_code == 202, "Manager must admit the job before Stop"
+    job_id = response.json()["job_id"]
+    assert job_id
+    return job_id
+
+
+def job_state(client, job_id):
+    return json_response(client.get(f"/api/config-jobs/{job_id}", timeout=10))["state"]
+
+
+def wait_for_jobs(client, *job_ids):
+    pending = set(job_ids)
+    deadline = time.monotonic() + 30
+    while pending:
+        pending = {job_id for job_id in pending if job_state(client, job_id) not in SETTLED_STATES}
+        assert not pending or time.monotonic() < deadline, f"Jobs did not settle: {pending}"
+        if pending:
+            time.sleep(0.1)
+
+
+def submit_refusals(manager, client, targets):
+    def status(device_id):
         with manager.client(cookies=client.cookies) as worker:
-            return worker.post(
-                "/api/config-jobs",
-                json={"device_id": device_id, "changes": {"ntp": "192.0.2.1"}},
-                timeout=20,
-            ).status_code
+            return submit(worker, device_id).status_code
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        responses = list(pool.map(submit, targets))
+        responses = list(pool.map(status, targets))
+    assert responses == [409] * len(targets)
 
-    rows = json_response(client.get("/api/audit", params={"limit": AUDIT_LIMIT}, timeout=20))["items"]
+
+def check_audit(client, fleet, active_target, refused_targets, *, recovery):
+    rows = json_response(client.get("/api/audit", params={"limit": AUDIT_LIMIT}, timeout=10))["items"]
     audit_ids = [row["id"] for row in rows]
     assert audit_ids == sorted(set(audit_ids), reverse=True), "Audit must return the newest rows first"
-    stop, = [row for row in rows if row["action"] == "stop"
-             and row["result"] == "accepted" and row["actor"] == "admin"]
-    writes = [row for row in rows if row["id"] > stop["id"] and row["action"] == "write"]
-    permits = [row for row in writes if row["result"] != "refused"]
+    stop, = [row for row in rows if row["action"] == "stop" and row["result"] == "accepted"]
+    assert stop["actor"] == "admin"
+    starts = [row for row in rows if row["action"] == "write" and row["result"] == "start"]
+    permits = [row for row in starts if row["id"] > stop["id"]]
+    with fleet.lock:
+        device_writes = fleet.device_writes
     record({
         "devices": len(fleet.ips),
-        "stop_phase": phase,
-        "write_attempts_after_stop": len(responses),
+        "stop_recovery": recovery,
+        "write_attempts_after_stop": len(refused_targets),
         "new_write_permits_after_stop": len(permits),
-        "device_writes": fleet.device_writes,
+        "device_writes": device_writes,
     })
-    assert responses == [409] * len(targets)
     assert not permits
-    assert fleet.device_writes == 0
-    assert all(row["actor"] == "admin" for row in writes)
-    return stop["id"], sorted(str(row["target"]) for row in writes)
+    assert [str(row["target"]) for row in starts] == [active_target]
+    assert device_writes == 1, "Only the write started before Stop may reach the fake"
+    assert any(
+        row["id"] > stop["id"] and row["action"] == "write"
+        and row["result"] == "result" and str(row["target"]) == active_target
+        for row in rows
+    ), "The write already in flight must record its result"
+    refusals = Counter(
+        (str(row["target"]), row["actor"]) for row in rows
+        if row["id"] > stop["id"] and row["action"] == "write"
+        and row["result"] == "refused" and str(row["target"]) != active_target
+    )
+    assert refusals == Counter((target, "admin") for target in refused_targets)
+    return stop["id"]
 
 
+def stop_manager(client, target_name, fleet, reason):
+    response = client.post("/api/config/stop", json={"reason": reason}, timeout=10)
+    if target_name == "python" and response.status_code == 404:
+        record({"devices": len(fleet.ips), "stop_http": 404, "new_write_permits_after_stop": None})
+        raise StopUnavailable
+    assert json_response(response)["stopped"] is True
+
+
+@pytest.mark.parametrize("recover_through_restart", [False, True], ids=["release", "restart"])
 @pytest.mark.known_bug(
     reason="Python has no global config Stop or write-permit audit API.",
     issue=STOP_ISSUE,
     raises=StopUnavailable,
 )
-def test_no_new_write_permits_after_stop(target, admin_password):
+def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, recover_through_restart):
     fleet = Fleet(2_000)
+    barrier = DeviceBarrier(fleet)
     reason = "Load gate Stop"
-    with serve_fake_devices(fleet.handlers()):
-        with target.start(fake_device_ips=fleet.ips) as manager, manager.client() as client:
-            complete_setup(client, admin_password)
-            login(client, "admin", admin_password)
-            fleet.seed(client, target_name=target.name)
-            assert fleet.health_started.wait(30), "Fleet did not start polling before Stop"
-            stopped = client.post("/api/config/stop", json={"reason": reason}, timeout=20)
-            if stopped.status_code == 404:
-                record({"devices": len(fleet.ips), "stop_http": stopped.status_code,
-                        "new_write_permits_after_stop": None})
-                raise StopUnavailable
-            assert json_response(stopped)["stopped"] is True
-            aps = json_response(client.get("/api/aps", timeout=20))["aps"]
-            assert {ap["ip"] for ap in aps} == fleet.ip_set
-            targets = [str(ap["id"]) for ap in aps[:32]]
-            assert len(set(targets)) == 32
-            stop_id, refusals = check_refusals(manager, client, fleet, targets[:16], phase="before_restart")
-            assert refusals == sorted(targets[:16])
+    monkeypatch.setattr(server, "CONNECTION_TIMEOUT", 60)
+    with serve_fake_devices(barrier.handlers()):
+        try:
+            with target.start(fake_device_ips=fleet.ips) as manager, manager.client() as client:
+                complete_setup(client, admin_password)
+                login(client, "admin", admin_password)
+                fleet.seed(client, target_name=target.name)
+                assert fleet.health_started.wait(30), "Fleet did not start polling"
+                if target.name == "python" and client.get("/api/config/stop", timeout=10).status_code == 404:
+                    stop_manager(client, target.name, fleet, reason)
+                    pytest.fail("Stop POST exists but Stop state is unavailable")
 
+                aps = json_response(client.get("/api/aps", timeout=20))["aps"]
+                assert {ap["ip"] for ap in aps} == fleet.ip_set
+                active_target = str(next(ap["id"] for ap in aps if ap["ip"] == barrier.write_ip))
+                targets = [str(ap["id"]) for ap in aps if ap["ip"] != barrier.write_ip][:32]
+                assert len(set(targets)) == 32
+                first = admit(client, active_target, "192.0.2.1")
+                assert barrier.write_in_flight.wait(30), "The first job did not reach the fake"
+                waiting = admit(client, active_target, "192.0.2.2")
+                assert waiting != first
+                assert job_state(client, waiting) in PENDING_STATES
+                barrier.watch_polls.set()
+                assert barrier.poll_in_flight.wait(10), "No health poll overlapped the admitted jobs"
+                stop_manager(client, target.name, fleet, reason)
+                assert not barrier.expired.is_set(), "Stop must take effect while both requests wait"
+                if not recover_through_restart:
+                    barrier.release.set()
+                submit_refusals(manager, client, targets[:16])
+                stop_id = None
+                if not recover_through_restart:
+                    wait_for_jobs(client, first, waiting)
+                    stop_id = check_audit(client, fleet, active_target, targets[:16], recovery="release")
+        finally:
+            barrier.release.set()
+
+        assert not barrier.expired.is_set(), "The test must control when the device replies"
         fleet.health_started.clear()
         with target.start(fake_device_ips=fleet.ips) as manager, manager.client() as client:
             login(client, "admin", admin_password)
-            state = json_response(client.get("/api/config/stop", timeout=20))
+            state = json_response(client.get("/api/config/stop", timeout=10))
             assert state["stopped"] is True
             assert state["reason"] == reason
             assert fleet.health_started.wait(30), "Fleet did not resume polling after restart"
 
-            restarted_stop_id, refusals = check_refusals(
-                manager, client, fleet, targets[16:], phase="after_restart",
-            )
-            assert restarted_stop_id == stop_id
-            assert refusals == sorted(targets)
+            submit_refusals(manager, client, targets[16:])
+            wait_for_jobs(client, first, waiting)
+            recovery = "in_flight_restart" if recover_through_restart else "restart_after_release"
+            restarted_stop_id = check_audit(client, fleet, active_target, targets, recovery=recovery)
+            if stop_id is not None:
+                assert restarted_stop_id == stop_id

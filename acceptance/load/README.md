@@ -1,8 +1,12 @@
 # Manager load gate
 
-Run **Acceptance load** from GitHub Actions. The same job runs each night on
-`ubuntu-24.04`. The job uploads raw measurements as `manager-load.jsonl`.
+Run **Acceptance load** manually from GitHub Actions. The job runs on
+`ubuntu-24.04` and uploads raw measurements as `manager-load.jsonl`.
 The load cases require `ACCEPTANCE_LOAD=1` and Linux.
+
+A nightly run is out of scope. The scheduled-job gate requires an alert when
+there has been no successful run within a set time.
+[Scheduled-job gate](https://github.com/isolson/agentic-processes/blob/master/docs/safety-and-bench-checks.md#scheduled-job-gate)
 
 To run on an isolated Linux host with port 443 available, install the acceptance
 dependencies and allow the test process to bind port 443. Use this command from
@@ -30,11 +34,12 @@ reads it back during the observation window.
 | Backups | Seed a Python backup aged 23 hours and 30 minutes for each device. Make scheduled backups due during the observation window. Require a new snapshot within 24 hours of the old timestamp. |
 | Queue and polling | Require one held firmware candidate per identity in the preview. Allow up to four concurrent device health polls. |
 | SQLite | Write and read back a site change during polling. Require each write within five seconds and zero SQLite busy or lock errors in the Manager log. |
-| Stop | Set Stop while the 2,000-device fleet polls. Submit 16 writes after confirmation and 16 after restart. Require one audit refusal per request, zero new permits and zero device writes. |
+| Stop | Hold a fake AP's write response while a second job for that AP waits and another AP polls. Set Stop, then release the response or restart Manager with the write in flight. Require zero new permits and no additional device writes. Submit 16 writes after confirmation and 16 after restart. Require one audit refusal per request. |
 
-The two fleet sizes report the same counters. The 2,000-device case enforces
-all limits. The 10,000-device case enforces the resource ceilings and reports
-coverage, timing, queue, and contention results for capacity planning.
+The two fleet sizes report the same counters. At 2,000 devices, the Python
+run records the health budget miss and the missing Stop API as strict
+expected failures. The 10,000-device case enforces the resource ceilings and
+reports coverage, timing, queue, and contention results for capacity planning.
 
 ## Python 1.x baseline
 
