@@ -1,9 +1,10 @@
 use std::{
     fs, io,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -12,6 +13,7 @@ use std::{
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+static LOOPBACK_STARTUP: Mutex<()> = Mutex::new(());
 
 fn manager(workspace: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sixtyops-manager"));
@@ -21,6 +23,16 @@ fn manager(workspace: &Path) -> Command {
 
 fn reserve_port() -> io::Result<TcpListener> {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+}
+
+fn request_health(address: SocketAddr) -> io::Result<String> {
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(100))?;
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut status = String::new();
+    BufReader::new(stream).read_line(&mut status)?;
+    Ok(status)
 }
 
 struct ManagerProcess(Child);
@@ -39,19 +51,16 @@ impl ManagerProcess {
                 "Manager exited before serving health: {}",
                 self.read_stdout()?
             );
-            if let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(100))
+            if let Ok(status) = request_health(address)
+                && !status.is_empty()
             {
-                stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-                stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-                stream.write_all(
-                    b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                )?;
-                let mut response = String::new();
-                stream.read_to_string(&mut response)?;
-                assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+                assert!(status.starts_with("HTTP/1.1 200 "), "{status}");
                 return Ok(());
             }
-            assert!(Instant::now() < deadline, "Manager never bound {address}");
+            assert!(
+                Instant::now() < deadline,
+                "Manager did not serve health at {address}"
+            );
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -116,6 +125,7 @@ fn invalid_configuration_stops_startup_before_storage() -> io::Result<()> {
 
 #[test]
 fn startup_applies_defaults_then_toml_then_prefixed_environment() -> io::Result<()> {
+    let _loopback = LOOPBACK_STARTUP.lock().unwrap();
     let defaults = tempfile::tempdir()?;
     let toml = tempfile::tempdir()?;
     let environment = tempfile::tempdir()?;
@@ -161,9 +171,10 @@ fn startup_applies_defaults_then_toml_then_prefixed_environment() -> io::Result<
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn restart_checks_persisted_migration_checksum_before_bind()
+#[test]
+fn restart_checks_persisted_migration_checksum_before_bind()
 -> Result<(), Box<dyn std::error::Error>> {
+    let _loopback = LOOPBACK_STARTUP.lock().unwrap();
     let workspace = tempfile::tempdir()?;
     let config = workspace.path().join("manager.toml");
     let database_path = workspace.path().join("db/manager.db");
@@ -184,14 +195,21 @@ async fn restart_checks_persisted_migration_checksum_before_bind()
     restarted.wait_for_health(port)?;
     restarted.terminate()?;
 
-    let mut database =
-        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(database_path))
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut database = SqliteConnection::connect_with(
+                &SqliteConnectOptions::new().filename(database_path),
+            )
             .await?;
-    let changed = sqlx::query("UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = 1")
-        .execute(&mut database)
-        .await?;
-    assert_eq!(changed.rows_affected(), 1);
-    database.close().await?;
+            let changed =
+                sqlx::query("UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = 1")
+                    .execute(&mut database)
+                    .await?;
+            assert_eq!(changed.rows_affected(), 1);
+            database.close().await
+        })?;
 
     // Occupy the port so any attempt to bind first would fail before migration.
     let occupied = reserve_port()?;
