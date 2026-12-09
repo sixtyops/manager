@@ -325,6 +325,64 @@ async fn manual_completion_after_scan_prevents_scheduled_export() {
 }
 
 #[tokio::test]
+async fn scheduled_failure_after_midnight_scan_prevents_another_export() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use crate::queue::backup::DAILY_INTERVAL_MS;
+
+    let (_directory, pool, mut backups) = fixture().await;
+    sqlx::query("UPDATE devices SET pin_approved_at = 0 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let day = 20_800;
+    let midnight = day * DAILY_INTERVAL_MS;
+    let utc_ms = Arc::new(AtomicI64::new(midnight - 1_000));
+    let backup_clock = Arc::clone(&utc_ms);
+    backups.utc_ms = Arc::new(move || backup_clock.load(Ordering::Relaxed));
+
+    let yesterday_key = format!("backup:1:0:daily-{}", day - 1);
+    let reading = backups.clock();
+    let request = LeaseRequest::new("scheduled-test", reading, reading.utc_ms + LEASE_MS).unwrap();
+    let lease = backups
+        .claim(1, "1", &yesterday_key, &request)
+        .await
+        .unwrap()
+        .unwrap();
+
+    utc_ms.store(midnight, Ordering::Relaxed);
+    let due = backups.due_backups(0, midnight).await.unwrap();
+    assert_eq!(due, [(1, "127.0.0.1".into())]);
+
+    utc_ms.store(midnight + 1_000, Ordering::Relaxed);
+    let ip = "127.0.0.1".parse().unwrap();
+    let device = target(&mut pool.acquire().await.unwrap(), ip)
+        .await
+        .unwrap()
+        .unwrap();
+    backups
+        .finish(
+            &lease,
+            ip,
+            &device,
+            "system:backup-scheduler",
+            &yesterday_key,
+            Err(BackupFailure::ReadFailed),
+        )
+        .await
+        .unwrap();
+    backups.queue.forget_backup(&lease).await;
+
+    let (id, ip) = &due[0];
+    let permit = Arc::new(Arc::new(RwLock::new(())).read_owned().await);
+    assert!(matches!(
+        backups.start_scheduled(*id, ip, midnight, permit).await,
+        Err(Error::Busy)
+    ));
+    assert!(backups.tasks.lock().await.is_empty());
+}
+
+#[tokio::test]
 async fn result_expiring_between_claim_and_prune_survives_a_backward_clock_step() {
     use crate::queue::backup::DAILY_INTERVAL_MS;
 

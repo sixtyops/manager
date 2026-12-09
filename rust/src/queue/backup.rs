@@ -93,7 +93,13 @@ impl<A: ClaimAudit> Queue<A> {
         if scheduled
             && sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS (SELECT 1 FROM config_backup_status
-                                WHERE device_id = ? AND last_success_at > ?)",
+                                WHERE device_id = ?1 AND last_success_at > ?2)
+                     OR EXISTS (
+                         SELECT 1 FROM queue_jobs q JOIN queue_backup_jobs b ON b.job_id = q.id
+                         WHERE q.operation_key >= ('backup:' || ?1 || ':0:daily-')
+                           AND q.operation_key < ('backup:' || ?1 || ':0:daily.')
+                           AND q.updated_at > ?2 AND b.result IS NOT NULL
+                     )",
             )
             .bind(device)
             .bind(now.utc_ms.saturating_sub(DAILY_INTERVAL_MS))
