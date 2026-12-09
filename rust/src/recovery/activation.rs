@@ -172,6 +172,18 @@ async fn replace_rows(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
                  FROM backup.devices;",
         ).execute(&mut *conn).await?;
     }
+    if version >= 15 {
+        sqlx::raw_sql(
+            "INSERT INTO main.config_snapshots
+                 (id, device_id, captured_at, schema_version, config_hash, generation, ciphertext)
+                 SELECT id, device_id, captured_at, schema_version, config_hash, generation, ciphertext
+                 FROM backup.config_snapshots;
+             INSERT INTO main.config_backup_status (device_id, last_success_at)
+                 SELECT device_id, last_success_at FROM backup.config_backup_status;",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
     if version >= 13 {
         sqlx::raw_sql(
             "INSERT INTO main.ap_groups (id, name, revision)

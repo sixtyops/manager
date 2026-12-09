@@ -1,6 +1,6 @@
 use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
 use serde_json::{Value, json};
-use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
+use sqlx::{SqlitePool, migrate::Migrator, sqlite::SqliteConnectOptions};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -65,6 +65,14 @@ async fn seed_device(store: &SecretStore) {
 }
 
 async fn verified_store(root: &std::path::Path, admin: &Admin) -> (SecretStore, Zeroizing<String>) {
+    verified_store_with_schema(root, admin, &MIGRATIONS).await
+}
+
+async fn verified_store_with_schema(
+    root: &std::path::Path,
+    admin: &Admin,
+    migrations: &Migrator,
+) -> (SecretStore, Zeroizing<String>) {
     let pool = SqlitePool::connect_with(
         SqliteConnectOptions::new()
             .filename(root.join("manager.db"))
@@ -72,7 +80,7 @@ async fn verified_store(root: &std::path::Path, admin: &Admin) -> (SecretStore, 
     )
     .await
     .unwrap();
-    MIGRATIONS.run(&pool).await.unwrap();
+    migrations.run(&pool).await.unwrap();
     let store = SecretStore::open(pool, root.join("keys"), root.join("backups"))
         .await
         .unwrap();
@@ -80,6 +88,69 @@ async fn verified_store(root: &std::path::Path, admin: &Admin) -> (SecretStore, 
     store.verify(&key, admin).await.unwrap();
     seed_device(&store).await;
     (store, key)
+}
+
+#[tokio::test]
+async fn restore_recovers_snapshot_history_and_last_success() {
+    let root = tempfile::tempdir().unwrap();
+    let admin = Admin::for_test();
+    let (store, key) = verified_store(root.path(), &admin).await;
+    let first = export(EXPORT, json!({"users": [{"username": "first"}]}));
+    let second = export(EXPORT, json!({"users": [{"username": "second"}]}));
+    let first_id = save(&store, 10, first.clone()).await.unwrap().id;
+    let second_id = save(&store, 20, second.clone()).await.unwrap().id;
+    assert!(!save(&store, 30, second.clone()).await.unwrap().changed);
+    let backup = store.export(1, admin.clone()).await.unwrap();
+    assert!(save(&store, 40, first).await.unwrap().changed);
+
+    store.activate(backup, 2, Some(key), &admin).await.unwrap();
+
+    let history: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT id, captured_at FROM config_snapshots WHERE device_id = 1 ORDER BY id",
+    )
+    .fetch_all(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(history, [(first_id, 10), (second_id, 20)]);
+    let last_success: i64 =
+        sqlx::query_scalar("SELECT last_success_at FROM config_backup_status WHERE device_id = 1")
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    assert_eq!(last_success, 30);
+    let repeated = save(&store, 50, second).await.unwrap();
+    assert!(!repeated.changed);
+    assert_eq!(repeated.id, second_id);
+}
+
+#[tokio::test]
+async fn restore_from_before_snapshot_migration_clears_live_history_and_status() {
+    let root = tempfile::tempdir().unwrap();
+    let admin = Admin::for_test();
+    let old_schema = Migrator::with_migrations(
+        MIGRATIONS
+            .iter()
+            .take_while(|migration| migration.version < 15)
+            .cloned()
+            .collect(),
+    );
+    let (store, key) = verified_store_with_schema(root.path(), &admin, &old_schema).await;
+    let backup = store.export(1, admin.clone()).await.unwrap();
+    MIGRATIONS.run(&store.database).await.unwrap();
+    let config = export(EXPORT, json!({"users": [{"username": "first"}]}));
+    assert!(save(&store, 10, config.clone()).await.unwrap().changed);
+
+    store.activate(backup, 2, Some(key), &admin).await.unwrap();
+
+    let (snapshots, statuses): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM config_snapshots),
+                (SELECT count(*) FROM config_backup_status)",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!((snapshots, statuses), (0, 0));
+    assert!(save(&store, 20, config).await.unwrap().changed);
 }
 
 #[tokio::test]
