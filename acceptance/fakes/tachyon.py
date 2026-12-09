@@ -50,6 +50,7 @@ class _Handler(BaseHTTPRequestHandler):
 class FakeTachyon:
     ip: str
     firmware: str = "1.0.0"
+    fingerprint: str = ""
 
     def handler(self) -> type[BaseHTTPRequestHandler]:
         system = _capture("ap_system")

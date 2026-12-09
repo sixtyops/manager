@@ -6,11 +6,20 @@ def test_polls_fake_tachyon_online_with_firmware(target, admin_password, fake_ta
     with target.start(fake_device_ips=ips) as manager, manager.client() as client:
         complete_setup(client, admin_password)
         login(client, "admin", admin_password)
+        rust_target = __import__("os").environ.get("ACCEPTANCE_TARGET") == "rust"
+        site_id = None
+        if rust_target:
+            site_id = client.post("/api/sites", json={"name": "Fake Tachyon acceptance"}).json()["id"]
         for device in fake_tachyons:
-            added = client.post("/api/aps", data={
-                "ip": device.ip, "username": "admin", "password": "fake-password",
-            })
+            fields = {"ip": device.ip, "username": "admin", "password": "fake-password"}
+            if rust_target:
+                fields.update(site_id=site_id, vendor="tachyon", model="TNA-301", role="ap")
+            added = client.post("/api/aps", data=fields)
             assert added.status_code == 200
+            if rust_target:
+                approved = client.post(f"/api/devices/{added.json()['id']}/pin-approval",
+                                       json={"fingerprint": device.fingerprint})
+                assert approved.status_code == 204
 
         response = client.get("/api/aps")
         assert response.status_code == 200
