@@ -6,7 +6,7 @@ use crate::auth::Admin;
 
 use super::{
     RecoveryRow, SecretStore, StoreError, files, recovery_row,
-    restore::{RestoreError, attach, validate},
+    restore::{RestoreError, attach, backup_result_cutoff, has_backup_jobs, validate},
     unwrap_keyring,
 };
 
@@ -72,7 +72,8 @@ impl SecretStore {
             return Ok(result);
         }
         let (path, _upload) = self.backup_path(backup_id).await?;
-        let row = validate(&path, &key).await?;
+        let cutoff = backup_result_cutoff();
+        let row = validate(&path, &key, cutoff).await?;
         let result = Restored {
             operation_id,
             backup_id,
@@ -87,7 +88,9 @@ impl SecretStore {
             .execute(&mut *conn)
             .await?;
         attach(&mut conn, &path).await?;
-        let replaced = self.replace(&mut conn, row, key, &result, admin).await;
+        let replaced = self
+            .replace(&mut conn, row, key, &result, admin, cutoff)
+            .await;
         if let Err(error) = conn.close().await {
             tracing::error!(%error, "recovery.connection_close_failed");
         }
@@ -105,9 +108,10 @@ impl SecretStore {
         key: Zeroizing<String>,
         result: &Restored,
         admin: &Admin,
+        cutoff: i64,
     ) -> Result<(), RestoreError> {
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
-        replace_rows(&mut tx).await?;
+        replace_rows(&mut tx, cutoff).await?;
         sqlx::query(
             "INSERT INTO recovery_restores (operation_id, backup_id, generation) VALUES (?, ?, ?)",
         )
@@ -136,7 +140,7 @@ impl SecretStore {
     }
 }
 
-async fn replace_rows(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+async fn replace_rows(conn: &mut SqliteConnection, cutoff: i64) -> Result<(), sqlx::Error> {
     // Keep live Stop and failure holds. Keep the failed jobs that the holds reference.
     // Clear replay keys because restored users can reuse the same numeric IDs.
     sqlx::raw_sql(
@@ -206,6 +210,7 @@ async fn replace_rows(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
         .execute(&mut *conn)
         .await?;
     }
+    restore_backup_results(conn, cutoff).await?;
     if version >= 13 {
         sqlx::raw_sql(
             "INSERT INTO main.ap_groups (id, name, revision)
@@ -223,6 +228,36 @@ async fn replace_rows(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
                  SELECT id, scope_level, scope_id, field, value_json, secret_id, secret_version, revision, actor, at
                  FROM backup.standard_assignments",
         ).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+async fn restore_backup_results(
+    conn: &mut SqliteConnection,
+    cutoff: i64,
+) -> Result<(), sqlx::Error> {
+    if has_backup_jobs(conn).await? {
+        sqlx::query(
+            "INSERT INTO main.queue_jobs (operation_key, site_id, state, created_at, updated_at)
+             SELECT q.operation_key, q.site_id, q.state, q.created_at, q.updated_at
+             FROM backup.queue_jobs q JOIN backup.queue_backup_jobs b ON b.job_id = q.id
+             JOIN main.devices d ON d.id = b.device_id
+             WHERE q.state IN ('done', 'failed') AND b.result IS NOT NULL AND q.updated_at > ?",
+        )
+        .bind(cutoff)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO main.queue_backup_jobs (job_id, device_id, result)
+             SELECT restored.id, b.device_id, b.result
+             FROM backup.queue_backup_jobs b JOIN backup.queue_jobs q ON q.id = b.job_id
+             JOIN main.queue_jobs restored ON restored.operation_key = q.operation_key
+             JOIN main.devices d ON d.id = b.device_id
+             WHERE q.state IN ('done', 'failed') AND b.result IS NOT NULL AND q.updated_at > ?",
+        )
+        .bind(cutoff)
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }

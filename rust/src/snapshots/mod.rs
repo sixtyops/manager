@@ -27,7 +27,8 @@ pub enum SnapshotError {
 }
 
 /// Metadata from a saved or deduplicated capture.
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Decision {
     pub id: i64,
     pub changed: bool,

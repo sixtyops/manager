@@ -10,7 +10,12 @@ use thiserror::Error;
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::{auth::usable_login, bootstrap::storage::MIGRATIONS, secrets::decrypt_secret};
+use crate::{
+    auth::usable_login,
+    bootstrap::storage::MIGRATIONS,
+    queue::backup::{BackupOutcome, MAX_BACKUP_RECORDS, retry_cutoff, valid_key},
+    secrets::decrypt_secret,
+};
 
 use super::{RecoveryRow, SecretStore, StoreError, unwrap_keyring};
 
@@ -48,7 +53,9 @@ impl SecretStore {
             .filter(|key| !key.is_empty())
             .ok_or(RestoreError::MissingKey)?;
         let (path, _upload) = self.backup_path(backup_id).await?;
-        Ok(validate(&path, &key).await?.generation)
+        Ok(validate(&path, &key, backup_result_cutoff())
+            .await?
+            .generation)
     }
 
     pub(super) async fn backup_path(
@@ -82,13 +89,21 @@ pub(super) async fn attach(conn: &mut SqliteConnection, path: &Path) -> Result<(
     Ok(())
 }
 
-pub(super) async fn validate(path: &Path, key: &str) -> Result<RecoveryRow, RestoreError> {
-    validate_file(path, key)
+pub(super) fn backup_result_cutoff() -> i64 {
+    retry_cutoff(jiff::Timestamp::now().as_millisecond())
+}
+
+pub(super) async fn validate(
+    path: &Path,
+    key: &str,
+    cutoff: i64,
+) -> Result<RecoveryRow, RestoreError> {
+    validate_file(path, key, cutoff)
         .await
         .map_err(|_| RestoreError::InvalidBackup)
 }
 
-async fn validate_file(path: &Path, key: &str) -> Result<RecoveryRow, RestoreError> {
+async fn validate_file(path: &Path, key: &str, cutoff: i64) -> Result<RecoveryRow, RestoreError> {
     let options = SqliteConnectOptions::new()
         .in_memory(true)
         .pragma("trusted_schema", "OFF");
@@ -134,7 +149,51 @@ async fn validate_file(path: &Path, key: &str) -> Result<RecoveryRow, RestoreErr
     crate::snapshots::validate_backup(&mut conn, row.generation, &keyring)
         .await
         .map_err(|_| RestoreError::InvalidBackup)?;
+    if has_backup_jobs(&mut conn).await? {
+        validate_backup_jobs(&mut conn, cutoff).await?;
+    }
     Ok(row)
+}
+
+pub(super) async fn has_backup_jobs(conn: &mut SqliteConnection) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM backup._sqlx_migrations WHERE version = 18)")
+        .fetch_one(conn)
+        .await
+}
+
+async fn validate_backup_jobs(
+    conn: &mut SqliteConnection,
+    cutoff: i64,
+) -> Result<(), RestoreError> {
+    let mut rows = sqlx::query_as::<_, (i64, String, String, String, Option<String>)>(
+        "SELECT b.device_id, q.operation_key, q.state, b.result, s.config_hash
+         FROM backup.queue_backup_jobs b JOIN backup.queue_jobs q ON q.id = b.job_id
+         JOIN backup.devices d ON d.id = b.device_id
+         LEFT JOIN backup.config_snapshots s
+           ON s.device_id = b.device_id AND s.id = json_extract(b.result, '$.id')
+         WHERE q.state IN ('done', 'failed') AND b.result IS NOT NULL AND q.updated_at > ?",
+    )
+    .bind(cutoff)
+    .fetch(conn);
+    let mut count = 0;
+    while let Some((device, key, state, result, hash)) = poll_fn(|cx| rows.as_mut().poll_next(cx))
+        .await
+        .transpose()?
+    {
+        count += 1;
+        let outcome: BackupOutcome =
+            serde_json::from_str(&result).map_err(|_| RestoreError::InvalidBackup)?;
+        // Snapshot validation has already authenticated the device, ID and hash.
+        if count > MAX_BACKUP_RECORDS
+            || !valid_key(device, &key)
+            || outcome.state() != state
+            || matches!(outcome, BackupOutcome::Saved(saved)
+                if saved.id <= 0 || hash.as_deref() != Some(&saved.config_hash))
+        {
+            return Err(RestoreError::InvalidBackup);
+        }
+    }
+    Ok(())
 }
 
 async fn validate_schema(conn: &mut SqliteConnection) -> Result<(), RestoreError> {
@@ -165,12 +224,16 @@ async fn validate_schema(conn: &mut SqliteConnection) -> Result<(), RestoreError
         .map(|(version, _, _)| *version)
         .filter(|version| *version >= 4)
         .ok_or(RestoreError::InvalidBackup)?;
-    // Backups made before Stop shipped can contain migrations newer than 0012.
-    let has_stop = applied.iter().any(|(version, _, _)| *version == 12);
+    // Migrations 0012 and 0018 landed after newer migrations.
     let declared: Vec<_> = migrations
         .iter()
         .take_while(|migration| migration.version <= last_version)
-        .filter(|migration| migration.version != 12 || has_stop)
+        .filter(|migration| {
+            !matches!(migration.version, 12 | 18)
+                || applied
+                    .iter()
+                    .any(|(version, _, _)| *version == migration.version)
+        })
         .collect();
     if declared.len() != applied.len()
         || declared
@@ -253,6 +316,13 @@ mod tests {
                 MIGRATIONS
                     .iter()
                     .filter(|migration| migration.version != 12)
+                    .cloned()
+                    .collect(),
+            ),
+            Migrator::with_migrations(
+                MIGRATIONS
+                    .iter()
+                    .filter(|migration| migration.version != 18)
                     .cloned()
                     .collect(),
             ),

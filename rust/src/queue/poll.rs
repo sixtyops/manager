@@ -29,10 +29,14 @@ impl<A: ClaimAudit> Queue<A> {
             return Ok(None);
         };
         let retired = if current.is_some() {
-            Self::retire_expired_poll(&mut tx, site_id, now.utc_ms).await?
+            Self::retire_expired_read(&mut tx, site_id, now.utc_ms).await?
         } else {
             false
         };
+        if !self.read_permit_available(&mut tx, device, now).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         let cycle = now.utc_ms.div_euclid(90_000);
         // Restore keeps its local history and clears the queue in the same transaction.
         let epoch: i64 = sqlx::query_scalar("SELECT coalesce(max(id), 0) FROM recovery_restores")
@@ -75,26 +79,58 @@ impl<A: ClaimAudit> Queue<A> {
         Ok(Some(lease))
     }
 
-    pub(super) async fn retire_expired_poll(
+    pub(super) async fn read_permit_available(
+        &self,
+        conn: &mut SqliteConnection,
+        device: i64,
+        now: ClockReading,
+    ) -> Result<bool, QueueError> {
+        let leases: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT l.site_id, l.generation FROM queue_site_leases l
+             WHERE l.job_id IS NOT NULL AND (
+                 EXISTS (SELECT 1 FROM queue_poll_jobs WHERE job_id = l.job_id AND device_id = ?)
+                 OR EXISTS (SELECT 1 FROM queue_backup_jobs WHERE job_id = l.job_id AND device_id = ?)
+             )",
+        )
+        .bind(device)
+        .bind(device)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (site, generation) in leases {
+            if now.monotonic < self.lease_deadline(&site, generation).await? {
+                return Ok(false);
+            }
+            Self::retire_expired_read(conn, &site, now.utc_ms).await?;
+        }
+        Ok(true)
+    }
+
+    pub(super) async fn retire_expired_read(
         conn: &mut SqliteConnection,
         site: &str,
         now: i64,
     ) -> sqlx::Result<bool> {
-        if let Some(job) = sqlx::query_scalar::<_, i64>(
+        let retired: Option<(i64, bool)> = sqlx::query_as(
             "UPDATE queue_jobs SET state = 'failed', updated_at = ?
              WHERE id = (SELECT job_id FROM queue_site_leases WHERE site_id = ?)
-               AND id IN (SELECT job_id FROM queue_poll_jobs) RETURNING id",
+               AND (id IN (SELECT job_id FROM queue_poll_jobs)
+                    OR id IN (SELECT job_id FROM queue_backup_jobs))
+             RETURNING id, id IN (SELECT job_id FROM queue_poll_jobs)",
         )
         .bind(now)
         .bind(site)
         .fetch_optional(&mut *conn)
-        .await?
-        {
-            Self::release_site(conn, site).await?;
+        .await?;
+        let Some((job, poll)) = retired else {
+            return Ok(false);
+        };
+        Self::release_site(conn, site).await?;
+        if poll {
             tracing::debug!(job, "poll.lease_expired");
-            return Ok(true);
+        } else {
+            tracing::debug!(job, "backup.lease_expired");
         }
-        Ok(false)
+        Ok(true)
     }
 }
 

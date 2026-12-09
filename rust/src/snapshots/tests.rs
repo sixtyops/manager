@@ -407,3 +407,180 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Value {
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     serde_json::from_str(&response.text().await.unwrap()).unwrap()
 }
+
+#[tokio::test]
+async fn restore_validates_backup_results_and_preserves_successful_replay() {
+    use std::{future::ready, time::Instant};
+
+    use crate::queue::{
+        ClaimAudit, ClaimEvent, ClockReading, LeaseRequest, Queue,
+        backup::{BackupOutcome, BackupStatus, retry_cutoff},
+    };
+
+    struct NoAudit;
+
+    impl ClaimAudit for NoAudit {
+        fn record_claim(
+            &self,
+            _: &mut sqlx::SqliteConnection,
+            _: ClaimEvent<'_>,
+        ) -> impl Future<Output = sqlx::Result<()>> + Send {
+            ready(Ok(()))
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let admin = Admin::for_test();
+    let (store, recovery_key) = verified_store(root.path(), &admin).await;
+    let now = ClockReading {
+        utc_ms: jiff::Timestamp::now().as_millisecond(),
+        monotonic: Instant::now(),
+    };
+    let queue = Queue::new(store.database.clone(), NoAudit, || now)
+        .await
+        .unwrap();
+    let operation = "backup:1:1:restore";
+    let request = LeaseRequest::new("first", now, now.utc_ms + 1_000).unwrap();
+    let lease = queue
+        .claim_backup(1, "1", operation, &request, || now)
+        .await
+        .unwrap()
+        .unwrap();
+    let config = export(EXPORT, json!({"users": [{"username": "first"}]}));
+    let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let decision = store
+        .save_config_snapshot(&mut tx, 1, now.utc_ms, config.as_object().unwrap().clone())
+        .await
+        .unwrap();
+    let success = serde_json::to_string(&BackupOutcome::Saved(Decision {
+        id: decision.id,
+        changed: decision.changed,
+        config_hash: decision.config_hash.clone(),
+    }))
+    .unwrap();
+    queue
+        .finish_backup(&mut tx, &lease, &BackupOutcome::Saved(decision), now)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    sqlx::query(
+        "INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
+         VALUES ('backup:1:1:old', '1', 'failed', ?1, ?1)",
+    )
+    .bind(retry_cutoff(now.utc_ms))
+    .execute(&store.database)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO queue_backup_jobs SELECT id, 1, ? FROM queue_jobs WHERE operation_key = 'backup:1:1:old'")
+        .bind(r#"{"state":"failed","code":"deadline"}"#)
+        .execute(&store.database)
+        .await
+        .unwrap();
+
+    let good = store.export(1, admin.clone()).await.unwrap();
+    assert_eq!(
+        store
+            .validate_backup(good, Some(recovery_key.clone()))
+            .await
+            .unwrap(),
+        1
+    );
+
+    assert_invalid_backup_results(
+        &store,
+        &admin,
+        &recovery_key,
+        lease.job_id(),
+        operation,
+        &success,
+    )
+    .await;
+
+    store
+        .activate(good, 10, Some(recovery_key), &admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        queue.backup_status(operation, || now).await.unwrap(),
+        BackupStatus::Finished(success)
+    );
+    assert!(
+        queue
+            .claim_backup(1, "1", operation, &request, || now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(queue.job_id("backup:1:1:old").await.unwrap(), None);
+    assert_eq!(
+        queue.backup_status("backup:1:1:old", || now).await.unwrap(),
+        BackupStatus::Missing
+    );
+}
+
+async fn assert_invalid_backup_results(
+    store: &SecretStore,
+    admin: &Admin,
+    recovery_key: &Zeroizing<String>,
+    job_id: i64,
+    operation: &str,
+    success: &str,
+) {
+    let other_version = store.stage_secret("second-device", b"{}").await.unwrap();
+    sqlx::query(
+        "INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+         VALUES (2, '192.0.2.2', 1, 'tachyon', 'TNA-301', 'ap', 'second-device', ?)",
+    )
+    .bind(other_version)
+    .execute(&store.database)
+    .await
+    .unwrap();
+
+    for (backup_id, device, key, result) in [
+        (2, 1, "backup:2:1:restore", success.to_owned()),
+        (3, 2, "backup:2:1:restore", success.to_owned()),
+        (
+            4,
+            1,
+            operation,
+            format!(
+                r#"{{"state":"saved","id":999,"changed":true,"config_hash":"{}"}}"#,
+                "a".repeat(64)
+            ),
+        ),
+        (
+            5,
+            1,
+            operation,
+            format!(
+                r#"{{"state":"saved","id":1,"changed":true,"config_hash":"{}"}}"#,
+                "0".repeat(64)
+            ),
+        ),
+    ] {
+        sqlx::query("UPDATE queue_jobs SET operation_key = ? WHERE id = ?")
+            .bind(key)
+            .bind(job_id)
+            .execute(&store.database)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE queue_backup_jobs SET device_id = ?, result = ? WHERE job_id = ?")
+            .bind(device)
+            .bind(result)
+            .bind(job_id)
+            .execute(&store.database)
+            .await
+            .unwrap();
+        let damaged = store.export(backup_id, admin.clone()).await.unwrap();
+        assert!(
+            matches!(
+                store
+                    .validate_backup(damaged, Some(recovery_key.clone()))
+                    .await,
+                Err(super::restore::RestoreError::InvalidBackup)
+            ),
+            "backup {backup_id}"
+        );
+    }
+}
