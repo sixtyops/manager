@@ -21,6 +21,8 @@ use crate::{
 
 pub(super) use web::router;
 
+const MAX_SUBSCRIBERS: u32 = 32;
+
 #[derive(Debug, Error)]
 pub(crate) enum InventoryError {
     #[error("Check the submitted inventory fields.")]
@@ -125,8 +127,12 @@ impl Inventory {
         Self {
             store,
             revision: watch::channel(()).0,
-            subscribers: std::sync::Arc::new(tokio::sync::Semaphore::new(32)),
+            subscribers: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SUBSCRIBERS as usize)),
         }
+    }
+
+    pub(super) async fn drain_subscribers(&self) {
+        let _all_permits = self.subscribers.acquire_many(MAX_SUBSCRIBERS).await;
     }
 
     async fn sites(&self, limit: i64, offset: i64) -> Result<Vec<Site>, InventoryError> {

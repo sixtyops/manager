@@ -30,6 +30,7 @@ argon2 = "0.5"
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "multipart", "tokio", "ws"] }
 base64 = "0.22"
 fernet = { version = "=0.2.2", default-features = false, features = ["rustcrypto"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 getrandom = "0.4"
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 rustix = { version = "1", features = ["fs", "process"] }

@@ -1,10 +1,4 @@
-use std::{
-    collections::BTreeSet,
-    future::{Future, ready},
-    ops::Bound::Excluded,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeSet, future::Future, ops::Bound::Excluded, sync::Arc, time::Duration};
 
 use axum::{
     Extension,
@@ -14,6 +8,10 @@ use axum::{
     },
     http::StatusCode,
     response::Response,
+};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
 };
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -36,13 +34,15 @@ pub(super) async fn upgrade(
     Ok(upgrade
         .max_message_size(1024)
         .max_frame_size(1024)
-        .on_upgrade(move |mut socket| async move {
+        .on_upgrade(move |socket| async move {
             let _permit = permit;
+            let (writer, reader) = socket.split();
             tokio::select! {
                 biased;
                 () = inventory.store.database.close_event() => {}
                 () = session.invalidated() => {}
-                result = stream(&inventory, &session, &mut socket) => {
+                () = disconnected(reader) => {}
+                result = stream(&inventory, &session, writer) => {
                     if result.is_err() {
                         tracing::warn!("inventory.websocket.read_failed");
                     }
@@ -54,7 +54,7 @@ pub(super) async fn upgrade(
 async fn stream(
     inventory: &Inventory,
     session: &SocketSession,
-    socket: &mut WebSocket,
+    mut writer: SplitSink<WebSocket, Message>,
 ) -> Result<(), InventoryError> {
     let mut revision = inventory.revision.subscribe();
     let mut delivery = Delivery::default();
@@ -62,16 +62,16 @@ async fn stream(
         drop(revision.borrow_and_update());
         let sampled_at = Instant::now();
         let now = Timestamp::now();
-        let read = read_until(socket, async {
+        let read = async {
             if session.validate().await.is_err() {
                 return Ok(None);
             }
             inventory.topology_at(now).await.map(Some)
-        });
+        };
         let current = if let Some(deadline) = delivery.deadline {
-            timeout_at(deadline, read).await.ok().flatten()
+            timeout_at(deadline, read).await.ok()
         } else {
-            read.await
+            Some(read.await)
         };
         let Some(current) = current.transpose()?.flatten() else {
             return Ok(());
@@ -81,7 +81,9 @@ async fn stream(
             sampled_at + Duration::from_millis(u64::try_from(millis).unwrap_or_default())
         });
         let caught_up = delivery
-            .update(current, socket, || revision.has_changed().unwrap_or(false))
+            .update(current, &mut writer, || {
+                revision.has_changed().unwrap_or(false)
+            })
             .await;
         match caught_up {
             None => return Ok(()),
@@ -90,16 +92,9 @@ async fn stream(
         }
         let reconcile = Instant::now() + MAX_LAG;
         let wake = expires.map_or(reconcile, |expiry| expiry.min(reconcile));
-        if read_until(socket, async {
-            tokio::select! {
-                _ = revision.changed() => {}
-                () = sleep_until(wake) => {}
-            }
-        })
-        .await
-        .is_none()
-        {
-            return Ok(());
+        tokio::select! {
+            _ = revision.changed() => {}
+            () = sleep_until(wake) => {}
         }
     }
 }
@@ -181,15 +176,10 @@ fn snapshot(topology: &Topology) -> Value {
     json!({"type": "topology_update", "topology": topology.snapshot()})
 }
 
-async fn read_until<T>(socket: &mut WebSocket, work: impl Future<Output = T>) -> Option<T> {
-    tokio::pin!(work);
-    loop {
-        tokio::select! {
-            result = &mut work => return Some(result),
-            message = socket.recv() => match message {
-                None | Some(Err(_) | Ok(Message::Close(_))) => return None,
-                Some(Ok(_)) => {}
-            }
+async fn disconnected(mut reader: SplitStream<WebSocket>) {
+    while let Some(Ok(message)) = reader.next().await {
+        if matches!(message, Message::Close(_)) {
+            return;
         }
     }
 }
@@ -199,17 +189,8 @@ trait FrameWriter {
     -> impl Future<Output = bool> + Send;
 }
 
-impl FrameWriter for WebSocket {
+impl FrameWriter for SplitSink<WebSocket, Message> {
     async fn write_frame(&mut self, event: Value, deadline: Instant) -> bool {
-        tokio::select! {
-            biased;
-            message = self.recv() => {
-                if matches!(message, None | Some(Err(_) | Ok(Message::Close(_)))) {
-                    return false;
-                }
-            }
-            () = ready(()) => {}
-        }
         send_before(deadline, self.send(Message::Text(event.to_string().into()))).await
     }
 }
