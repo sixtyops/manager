@@ -230,13 +230,13 @@ async fn mutate(
         .await?;
     }
     tx.commit().await?;
-    let changed = changes.clone().next().is_some();
+    let wrote_rows = changes.clone().next().is_some();
     for row in changes {
         tracing::info!(%action, %request_id, %actor,
             scope_level = %row.scope_level, scope_id = %row.scope_id,
             field = %row.field, revision = row.revision, "standards.changed");
     }
-    Ok((response, changed))
+    Ok((response, wrote_rows))
 }
 
 async fn save(
