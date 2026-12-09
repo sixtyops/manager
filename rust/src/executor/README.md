@@ -19,4 +19,14 @@ lease, and restore epoch. Start audit and attempt storage commit together.
 Database restore refuses unresolved attempts in the running service and in the
 source backup. Activation clears terminal attempt records and keeps the audit.
 
-This slice has no dispatch worker or vendor write adapter.
+Recovery reads the target under the active lease or a replacement lease.
+Readback confirms the approved state, proves the attempt had no effect and
+cannot still apply, or leaves the attempt pending. A retry uses a fresh claim
+and permit. The executor bounds I/O with the monotonic lease deadline.
+
+The executor recovery example runs one step at a time against a loopback
+fake. Acceptance starts and stops Manager around each example run and
+checks job status through HTTP.
+Build it with `cargo build --locked --example executor_recovery_probe`.
+Set `ACCEPTANCE_EXECUTOR_RECOVERY_COMMAND` to use a prebuilt example.
+Rust CI checks that the release executable omits the example's clock marker.

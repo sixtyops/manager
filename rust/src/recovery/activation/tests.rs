@@ -154,12 +154,17 @@ async fn fence(queue: &Queue<FixtureAudit>) -> DispatchFence<'static> {
 async fn fail_job(store: &SecretStore, queue: &Queue<FixtureAudit>, now: ClockReading) {
     let job = insert_config_job(store, "first", now).await;
     let lease = claim(queue, job, now).await;
-    let _permit = queue
+    let permit = queue
         .grant_permit(&lease, 1, &fence(queue).await, || now)
         .await
         .unwrap();
     queue
-        .record_outcome(&lease, AttemptOutcome::Failed, || now)
+        .record_outcome(
+            &lease,
+            (permit.target_id(), permit.attempt_id()),
+            AttemptOutcome::Failed,
+            || now,
+        )
         .await
         .unwrap();
 }
@@ -210,7 +215,12 @@ async fn restore_refuses_pending_attempts_and_clears_resolved_history() {
         permit.attempt_id()
     );
     queue
-        .record_outcome(&lease, AttemptOutcome::Succeeded, || now)
+        .record_outcome(
+            &lease,
+            (permit.target_id(), permit.attempt_id()),
+            AttemptOutcome::Succeeded,
+            || now,
+        )
         .await
         .unwrap();
 
@@ -235,6 +245,79 @@ async fn restore_refuses_pending_attempts_and_clears_resolved_history() {
     ));
     let fresh = fence(&queue).await;
     assert!(queue.grant_permit(&lease, 1, &fresh, || now).await.is_ok());
+}
+
+#[tokio::test]
+async fn delayed_readback_cannot_complete_replacement_attempt_after_restore() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path()).await;
+    let admin = Admin::for_test();
+    let key = restore_fixture(&store, &admin).await;
+    store.export(11, admin.clone()).await.unwrap();
+
+    let (now, _) = window_clocks();
+    let queue = Queue::new(store.database.clone(), FixtureAudit, || now)
+        .await
+        .unwrap();
+    let job = insert_config_job(&store, "first", now).await;
+    let lease = claim(&queue, job, now).await;
+    let first = queue
+        .grant_permit(&lease, 1, &fence(&queue).await, || now)
+        .await
+        .unwrap();
+    let mut replacement_attempt = None;
+    let delayed = queue
+        .reconcile_config(
+            &lease,
+            || now,
+            async |target, attempt| {
+                assert_eq!((target, attempt), (1, first.attempt_id()));
+                assert!(
+                    queue
+                        .reconcile_config(
+                            &lease,
+                            || now,
+                            async |_, _| Some(AttemptOutcome::Succeeded)
+                        )
+                        .await
+                        .unwrap()
+                );
+                store.activate(11, 12, Some(key), &admin).await.unwrap();
+
+                let replacement_job = insert_config_job(&store, "replacement", now).await;
+                let replacement = claim(&queue, replacement_job, now).await;
+                assert_eq!(replacement.job_id(), lease.job_id());
+                assert_eq!(replacement.generation(), lease.generation());
+                assert_eq!(replacement.expires_at(), lease.expires_at());
+                let permit = queue
+                    .grant_permit(&replacement, target, &fence(&queue).await, || now)
+                    .await
+                    .unwrap();
+                assert_ne!(permit.attempt_id(), attempt);
+                replacement_attempt = Some(permit.attempt_id());
+                Some(AttemptOutcome::Succeeded)
+            },
+        )
+        .await;
+    assert!(matches!(delayed, Err(QueueError::TransitionRejected)));
+
+    let status = crate::executor::status(&store.database, job)
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    assert_eq!(status["state"], "dispatching");
+    assert_eq!(status["attempt"]["state"], "recovery_pending");
+    let replacement_attempt = replacement_attempt.unwrap();
+    assert_eq!(status["attempt"]["id"], replacement_attempt);
+    let unresolved: bool = sqlx::query_scalar(
+        "SELECT outcome IS NULL AND finished_at IS NULL FROM config_write_attempts WHERE id = ?",
+    )
+    .bind(replacement_attempt)
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert!(unresolved);
 }
 
 #[tokio::test]
