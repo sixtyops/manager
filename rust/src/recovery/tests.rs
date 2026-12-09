@@ -4,11 +4,7 @@ use std::{
     path::Path,
 };
 
-use sqlx::{
-    Connection,
-    migrate::Migrator,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode},
-};
+use sqlx::{Connection, migrate::Migrator, sqlite::SqliteConnectOptions};
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 
@@ -17,11 +13,10 @@ use super::*;
 pub(super) const MARKER: &[u8] = b"module-test-secret-marker";
 static MIGRATIONS: Migrator = sqlx::migrate!();
 
-pub(super) async fn database(path: &Path) -> SqlitePool {
+async fn database(path: &Path) -> SqlitePool {
     let pool = SqlitePool::connect_with(
         SqliteConnectOptions::new()
             .filename(path)
-            .journal_mode(SqliteJournalMode::Wal)
             .create_if_missing(true),
     )
     .await
@@ -319,7 +314,7 @@ pub(super) async fn reject_audit(pool: &SqlitePool) {
     .unwrap();
 }
 
-pub(super) async fn allow_audit(pool: &SqlitePool) {
+async fn allow_audit(pool: &SqlitePool) {
     sqlx::query("DROP TRIGGER reject_audit")
         .execute(pool)
         .await

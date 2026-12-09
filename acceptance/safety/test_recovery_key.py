@@ -333,27 +333,25 @@ def test_online_rotation_survives_restart(target, admin_password):
         if setup.status_code == 404:
             raise RecoveryAPIUnavailable("The recovery key setup API is absent.")
         assert setup.status_code == 201
-        old_key = setup.json()["recovery_key"]
-        assert client.post("/api/recovery/verify", json={"recovery_key": old_key}).status_code == 200
-        markers = save_markers(client)
+        recovery_key = setup.json()["recovery_key"]
+        assert client.post(
+            "/api/recovery/verify", json={"recovery_key": recovery_key}
+        ).status_code == 200
+        markers = save_markers(client, count=17)
         secret_id = next(iter(markers))
-        replacement = "acceptance-rotation-replacement-marker"
-        payload = {"name": secret_id, "value": replacement, "operation_id": 1}
-        response = client.post("/api/secrets", json=payload)
+        pending = "acceptance-rotation-pending-marker"
+        response = client.post("/api/secrets", json={"name": secret_id, "value": pending})
         assert response.status_code == 201
-        assert_redacted(response.content, {secret_id: replacement})
+        assert_redacted(response.content, {secret_id: pending})
         assert response.json()["version"] == 2
         _, before = download_backup(client)
-        assert_redacted(before, {secret_id: replacement})
 
         rejected = client.post("/api/recovery/rotate", json={"operation_id": 1, "new_key": "invalid"})
         assert rejected.status_code == 400
-        with poll_health(manager):
-            result = rotate(client)
-        new_key = result["recovery_key"]
+        result = rotate(client)
+        if set(result) != {"status", "operation_id", "generation"}:
+            pytest.fail("Rotation returned fields beyond the committed result.", pytrace=False)
         assert result["generation"] == 2
-        if new_key == old_key:
-            pytest.fail("Rotation reused the recovery key.", pytrace=False)
 
     with target.start() as manager, manager.client() as client:
         login(client, "admin", admin_password)
@@ -361,45 +359,45 @@ def test_online_rotation_survives_restart(target, admin_password):
         assert status.status_code == 200
         operation_id = status.json()["rotation_operation_id"]
         assert operation_id == result["operation_id"]
-        replay = rotate(client, operation_id)
-        assert replay["generation"] == 2
-        if replay["recovery_key"] != new_key:
-            pytest.fail("Replay did not return the committed recovery key.", pytrace=False)
-        repeated = client.post("/api/secrets", json=payload)
-        assert repeated.status_code == 201
-        assert repeated.json()["version"] == 2
+        if rotate(client, operation_id) != result:
+            pytest.fail("Replay did not return the committed rotation result.", pytrace=False)
         _, after = download_backup(client)
 
     assert_reencrypted(before, after, markers)
-    assert_redacted(after, {secret_id: replacement})
-    for key in (old_key, new_key):
-        assert_key_absent(after, key)
-    with backup_database(before) as db:
-        (old_wrapped,) = db.execute("SELECT wrapped_keyring FROM recovery_keyring").fetchone()
-    with backup_database(after) as db:
-        (wrapped,) = db.execute("SELECT wrapped_keyring FROM recovery_keyring").fetchone()
-        events = db.execute(
-            "SELECT action, actor, COALESCE(target, '') FROM audit_events "
-            "WHERE action IN ('recovery.rotation_completed', 'secret.rotation_staged') ORDER BY id"
-        ).fetchall()
-    assert events == [
-        ("secret.rotation_staged", "admin", f"{secret_id}:2"),
-        ("recovery.rotation_completed", "admin", "2"),
-    ]
-    with pytest.raises(InvalidToken):
-        Fernet(old_key).decrypt(wrapped)
-    previous = json.loads(Fernet(old_key).decrypt(old_wrapped))
-    keyring = json.loads(Fernet(new_key).decrypt(wrapped))
-    if set(previous["keys"]) & set(keyring["keys"]):
+    versions = {(name, 1): marker for name, marker in markers.items()}
+    versions[secret_id, 2] = pending
+    previous_keys = assert_export_opens(before, recovery_key, 1, versions)
+    current_keys = assert_export_opens(after, recovery_key, 2, versions)
+    if previous_keys & current_keys:
         pytest.fail("The current keyring still contains a retired data key.", pytrace=False)
-    assert keyring["generation"] == result["generation"]
+
+    with backup_database(after) as db:
+        events = db.execute(
+            "SELECT action, actor, target FROM audit_events "
+            "WHERE action = 'recovery.rotation_completed'"
+        ).fetchall()
+    assert events == [("recovery.rotation_completed", "admin", "2")]
+
+
+def assert_export_opens(backup, recovery_key, generation, versions):
+    assert_key_absent(backup, recovery_key)
+    assert_redacted(backup, versions)
+    with backup_database(backup) as db:
+        (wrapped,) = db.execute("SELECT wrapped_keyring FROM recovery_keyring").fetchone()
+    try:
+        keyring = json.loads(Fernet(recovery_key).decrypt(wrapped))
+    except InvalidToken:
+        pytest.fail("The saved recovery key did not unlock the export.", pytrace=False)
+    assert keyring["generation"] == generation
     for data_key in keyring["keys"]:
-        assert_key_absent(after, data_key)
-    for (name, version), (generation, ciphertext) in encrypted_versions(after).items():
-        assert generation == keyring["generation"]
-        marker = replacement if version == 2 else markers[name]
-        if not any(opens_secret(key, ciphertext, marker) for key in keyring["keys"]):
-            pytest.fail("The new recovery key did not unlock a secret version.", pytrace=False)
+        assert_key_absent(backup, data_key)
+    encrypted = encrypted_versions(backup)
+    assert encrypted.keys() == versions.keys()
+    for version, (stored_generation, ciphertext) in encrypted.items():
+        assert stored_generation == generation
+        if not any(opens_secret(key, ciphertext, versions[version]) for key in keyring["keys"]):
+            pytest.fail("The exported keyring did not unlock a secret version.", pytrace=False)
+    return set(keyring["keys"])
 
 
 @pytest.mark.known_bug(

@@ -10,7 +10,7 @@ use fernet::{Fernet, MultiFernet};
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 use thiserror::Error;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 use crate::auth::Admin;
@@ -52,9 +52,10 @@ pub enum RecoveryStatus {
 pub struct SecretStore {
     pub(crate) database: SqlitePool,
     pub(crate) writes: Arc<Mutex<()>>,
-    pub(crate) key_slot_readers: Arc<RwLock<()>>,
     pub(crate) backup_dir: PathBuf,
     key_dir: PathBuf,
+    #[cfg(test)]
+    rotation_pause: Option<Arc<tokio::sync::Barrier>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -86,9 +87,10 @@ impl SecretStore {
         let store = Self {
             database,
             writes: Arc::new(Mutex::new(())),
-            key_slot_readers: Arc::new(RwLock::new(())),
             backup_dir,
             key_dir,
+            #[cfg(test)]
+            rotation_pause: None,
         };
         store.reconcile_slots().await?;
         store.reconcile_exports().await?;

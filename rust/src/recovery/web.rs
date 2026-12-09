@@ -47,7 +47,6 @@ struct Verify {
 struct Secret {
     name: String,
     value: Zeroizing<String>,
-    operation_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -68,17 +67,14 @@ fn input<T>(body: Input<T>) -> Result<T, ApiError> {
         .map_err(|_| AuthError::Input.into())
 }
 
-async fn status(
-    State(store): State<SecretStore>,
-    Extension(admin): Extension<Admin>,
-) -> Result<impl IntoResponse, ApiError> {
+async fn status(State(store): State<SecretStore>) -> Result<impl IntoResponse, ApiError> {
     let status = match store.status().await? {
         RecoveryStatus::Unconfigured => "unconfigured",
         RecoveryStatus::Unverified => "unverified",
         RecoveryStatus::Verified => "verified",
     };
     let mut result = json!({ "status": status });
-    if let Some(id) = store.current_rotation_id(&admin).await? {
+    if let Some(id) = store.current_rotation_id().await? {
         result["rotation_operation_id"] = json!(id);
     }
     Ok(Json(result))
@@ -112,7 +108,6 @@ async fn rotate(
 
 async fn stage_secret(
     State(store): State<SecretStore>,
-    Extension(admin): Extension<Admin>,
     body: Input<Secret>,
 ) -> Result<impl IntoResponse, ApiError> {
     let secret = input(body)?;
@@ -126,12 +121,7 @@ async fn stage_secret(
         return Err(AuthError::Input.into());
     }
     let version = store
-        .stage_secret_for_admin(
-            &secret.name,
-            secret.value.as_bytes(),
-            secret.operation_id,
-            &admin,
-        )
+        .stage_secret(&secret.name, secret.value.as_bytes())
         .await?;
     Ok((
         StatusCode::CREATED,

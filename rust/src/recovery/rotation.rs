@@ -1,49 +1,23 @@
 use fernet::Fernet;
 use serde::Serialize;
-use sqlx::SqliteConnection;
 use zeroize::Zeroizing;
 
 use crate::auth::Admin;
 
-use super::{
-    Keyring, RecoveryRow, SecretStore, StoreError, files, prune_files, recovery_row,
-    unwrap_keyring, wrap_keyring,
-};
+use super::{Keyring, SecretStore, StoreError, files, recovery_row, unwrap_keyring, wrap_keyring};
 
 #[derive(Serialize)]
 pub(super) struct Rotation {
     status: &'static str,
     operation_id: i64,
-    pub(super) generation: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) recovery_key: Option<Zeroizing<String>>,
-}
-
-impl Rotation {
-    fn complete(
-        operation_id: i64,
-        generation: i64,
-        recovery_key: Option<Zeroizing<String>>,
-    ) -> Self {
-        Self {
-            status: "complete",
-            operation_id,
-            generation,
-            recovery_key,
-        }
-    }
+    generation: i64,
 }
 
 impl SecretStore {
-    pub(super) async fn current_rotation_id(
-        &self,
-        admin: &Admin,
-    ) -> Result<Option<i64>, StoreError> {
+    pub(super) async fn current_rotation_id(&self) -> Result<Option<i64>, StoreError> {
         Ok(sqlx::query_scalar(
-            "SELECT operation_id FROM recovery_rotations JOIN recovery_keyring USING (generation)
-             WHERE actor = ?",
+            "SELECT operation_id FROM recovery_rotations JOIN recovery_keyring USING (generation)",
         )
-        .bind(admin.actor())
         .fetch_optional(&self.database)
         .await?)
     }
@@ -62,53 +36,51 @@ impl SecretStore {
             .await?
             .filter(|row| row.verified)
             .ok_or(StoreError::Unverified)?;
-        let committed: Option<i64> = sqlx::query_scalar(
-            "SELECT generation FROM recovery_rotations WHERE actor = ? AND operation_id = ?",
-        )
-        .bind(admin.actor())
-        .bind(operation_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(generation) = committed {
-            let key = if generation == row.generation {
-                let key = files::read_slot(&self.key_dir, &row.key_slot).await?;
-                unwrap_keyring(&row, &key)?;
-                Some(key)
-            } else {
-                None
-            };
-            return Ok(Rotation::complete(operation_id, generation, key));
-        }
+        let committed: Option<i64> =
+            sqlx::query_scalar("SELECT generation FROM recovery_rotations WHERE operation_id = ?")
+                .bind(operation_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let generation = if let Some(generation) = committed {
+            generation
+        } else {
+            let generation = self.rewrite_generation(&mut tx, &row).await?;
+            sqlx::query("INSERT INTO recovery_rotations (operation_id, generation) VALUES (?, ?)")
+                .bind(operation_id)
+                .bind(generation)
+                .execute(&mut *tx)
+                .await?;
+            admin
+                .record(&mut tx, "recovery.rotation_completed", generation)
+                .await?;
 
-        let result = self
-            .prepare_rotation(&mut tx, &row, operation_id, admin)
-            .await?;
+            #[cfg(test)]
+            if let Some(pause) = &self.rotation_pause {
+                pause.wait().await;
+                pause.wait().await;
+            }
+
+            generation
+        };
         tx.commit().await?;
-
-        // A reader can still be loading the key for its pre-commit SQLite snapshot.
-        let _readers = self.key_slot_readers.write().await;
-        if prune_files(self.key_dir.clone(), None, move |name| name == row.key_slot)
-            .await
-            .is_err()
-        {
-            tracing::warn!("Manager could not remove the previous recovery key slot.");
-        }
-        Ok(result)
+        Ok(Rotation {
+            status: "complete",
+            operation_id,
+            generation,
+        })
     }
 
-    async fn prepare_rotation(
+    async fn rewrite_generation(
         &self,
-        conn: &mut SqliteConnection,
-        row: &RecoveryRow,
-        operation_id: i64,
-        admin: &Admin,
-    ) -> Result<Rotation, StoreError> {
-        let previous = self.service_keyring(row).await?;
+        conn: &mut sqlx::SqliteConnection,
+        row: &super::RecoveryRow,
+    ) -> Result<i64, StoreError> {
+        let recovery_key = files::read_slot(&self.key_dir, &row.key_slot).await?;
+        let previous = unwrap_keyring(row, &recovery_key)?;
         let generation = row
             .generation
             .checked_add(1)
             .ok_or(StoreError::Unavailable)?;
-        let recovery_key = Zeroizing::new(Fernet::generate_key());
         let data_key = Zeroizing::new(Fernet::generate_key());
         let next = Fernet::new(&data_key).ok_or(StoreError::Authentication)?;
         let wrapped = wrap_keyring(
@@ -122,31 +94,13 @@ impl SecretStore {
         crate::secrets::reencrypt_versions(conn, row.generation, &previous, generation, &next)
             .await?;
         sqlx::query(
-            "INSERT INTO recovery_rotations (actor, operation_id, generation) VALUES (?, ?, ?)",
+            "UPDATE recovery_keyring SET generation = ?, wrapped_keyring = ? WHERE singleton = 1",
         )
-        .bind(admin.actor())
-        .bind(operation_id)
-        .bind(generation)
-        .execute(&mut *conn)
-        .await?;
-        admin
-            .record(conn, "recovery.rotation_completed", generation)
-            .await?;
-        let slot = files::write_slot(self.key_dir.clone(), recovery_key.clone()).await?;
-        sqlx::query(
-            "UPDATE recovery_keyring SET key_slot = ?, generation = ?, wrapped_keyring = ?
-             WHERE singleton = 1",
-        )
-        .bind(slot)
         .bind(generation)
         .bind(wrapped)
-        .execute(&mut *conn)
+        .execute(conn)
         .await?;
-        Ok(Rotation::complete(
-            operation_id,
-            generation,
-            Some(recovery_key),
-        ))
+        Ok(generation)
     }
 }
 

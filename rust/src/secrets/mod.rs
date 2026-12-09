@@ -2,10 +2,7 @@ use fernet::{Fernet, MultiFernet};
 use sqlx::{Sqlite, SqliteConnection, Transaction};
 use zeroize::Zeroizing;
 
-use crate::{
-    auth::Admin,
-    recovery::{SecretStore, StoreError},
-};
+use crate::recovery::{SecretStore, StoreError};
 
 impl SecretStore {
     /// Stage a secret and return its version. Verify the version after device proof.
@@ -14,68 +11,9 @@ impl SecretStore {
     ///
     /// Returns an error if recovery is unavailable or SQLite cannot commit the version.
     pub async fn stage_secret(&self, id: &str, value: &[u8]) -> Result<i64, StoreError> {
-        self.stage_version(id, value, None, None).await
-    }
-
-    pub(crate) async fn stage_secret_for_admin(
-        &self,
-        id: &str,
-        value: &[u8],
-        operation_id: Option<i64>,
-        admin: &Admin,
-    ) -> Result<i64, StoreError> {
-        let operation = match operation_id {
-            Some(id) if id <= 0 => return Err(StoreError::InvalidOperation),
-            Some(id) => Some((admin.actor(), id)),
-            None => None,
-        };
-        self.stage_version(id, value, operation, Some(admin)).await
-    }
-
-    async fn stage_version(
-        &self,
-        id: &str,
-        value: &[u8],
-        operation: Option<(&str, i64)>,
-        admin: Option<&Admin>,
-    ) -> Result<i64, StoreError> {
         let _write = self.writes.lock().await;
         let mut tx = self.database.begin_with("BEGIN IMMEDIATE").await?;
-        let (generation, keyring) = self.verified_keyring(&mut tx).await?;
-        if let Some((actor, operation_id)) = operation
-            && let Some(version) = sqlx::query_scalar(
-                "SELECT version FROM secret_write_results
-                 WHERE actor = ? AND secret_id = ? AND operation_id = ?",
-            )
-            .bind(actor)
-            .bind(id)
-            .bind(operation_id)
-            .fetch_optional(&mut *tx)
-            .await?
-        {
-            return Ok(version);
-        }
-        let version = insert_pending_version(&mut tx, id, value, generation, &keyring).await?;
-        if let Some((actor, operation_id)) = operation {
-            sqlx::query("INSERT INTO secret_write_results VALUES (?, ?, ?, ?)")
-                .bind(actor)
-                .bind(id)
-                .bind(operation_id)
-                .bind(version)
-                .execute(&mut *tx)
-                .await?;
-        }
-        if let Some(admin) = admin
-            && version > 1
-        {
-            admin
-                .record_target(
-                    &mut tx,
-                    "secret.rotation_staged",
-                    &format!("{id}:{version}"),
-                )
-                .await?;
-        }
+        let version = self.stage_secret_in(&mut tx, id, value).await?;
         tx.commit().await?;
         Ok(version)
     }
@@ -88,7 +26,22 @@ impl SecretStore {
         value: &[u8],
     ) -> Result<i64, StoreError> {
         let (generation, keyring) = self.verified_keyring(tx).await?;
-        insert_pending_version(tx, id, value, generation, &keyring).await
+        let version: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM secret_versions WHERE secret_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+        let payload = secret_payload(id, version, generation, value);
+        let ciphertext = keyring.encrypt(&payload);
+        sqlx::query("INSERT INTO secret_versions VALUES (?, ?, 'pending', ?, ?)")
+            .bind(id)
+            .bind(version)
+            .bind(generation)
+            .bind(ciphertext)
+            .execute(&mut **tx)
+            .await?;
+        Ok(version)
     }
 
     /// Verify the latest pending version after the caller proves it works.
@@ -142,10 +95,8 @@ impl SecretStore {
         id: &str,
         pending_version: Option<i64>,
     ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
-        let readers = self.key_slot_readers.read().await;
         let mut tx = self.database.begin().await?;
         let (active_generation, keyring) = self.verified_keyring(&mut tx).await?;
-        drop(readers);
         let (version, generation, token): (i64, i64, String) = sqlx::query_as(
             "SELECT version, generation, ciphertext FROM secret_versions WHERE secret_id = ?
              AND ((? IS NULL AND state = 'verified') OR (version = ? AND state = 'pending'
@@ -164,31 +115,6 @@ impl SecretStore {
         }
         decrypt_secret(&keyring, id, version, generation, &token)
     }
-}
-
-async fn insert_pending_version(
-    conn: &mut SqliteConnection,
-    id: &str,
-    value: &[u8],
-    generation: i64,
-    keyring: &MultiFernet,
-) -> Result<i64, StoreError> {
-    let version: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(version), 0) + 1 FROM secret_versions WHERE secret_id = ?",
-    )
-    .bind(id)
-    .fetch_one(&mut *conn)
-    .await?;
-    let payload = secret_payload(id, version, generation, value);
-    let ciphertext = keyring.encrypt(&payload);
-    sqlx::query("INSERT INTO secret_versions VALUES (?, ?, 'pending', ?, ?)")
-        .bind(id)
-        .bind(version)
-        .bind(generation)
-        .bind(ciphertext)
-        .execute(conn)
-        .await?;
-    Ok(version)
 }
 
 pub(crate) async fn reencrypt_versions(

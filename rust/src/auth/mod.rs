@@ -369,27 +369,14 @@ impl Admin {
         })
     }
 
-    pub(crate) fn actor(&self) -> &str {
-        &self.actor
-    }
-
     pub(crate) async fn record(
         &self,
         conn: &mut SqliteConnection,
         action: &str,
         target: i64,
     ) -> Result<(), sqlx::Error> {
-        self.record_target(conn, action, &target.to_string()).await
-    }
-
-    pub(crate) async fn record_target(
-        &self,
-        conn: &mut SqliteConnection,
-        action: &str,
-        target: &str,
-    ) -> Result<(), sqlx::Error> {
         self.audit
-            .record(conn, Some(&self.actor), action, Some(target))
+            .record(conn, Some(&self.actor), action, Some(&target.to_string()))
             .await
     }
 

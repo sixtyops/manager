@@ -1,13 +1,20 @@
-use std::{fs, path::Path, process::Command, time::Duration};
+use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
+
+use tokio::{sync::Barrier, time::timeout};
 
 use super::*;
-use crate::recovery::tests::{MARKER, allow_audit, database, reject_audit};
+use crate::{
+    bootstrap::storage::Database,
+    recovery::tests::{MARKER, reject_audit},
+};
 
-const REPLACEMENT: &[u8] = b"rotation-test-replacement";
+const PENDING: &[u8] = b"rotation-test-pending";
+const WAIT: Duration = Duration::from_secs(5);
 
 async fn open(path: &Path) -> SecretStore {
+    let database = Database::open(&path.join("data/manager.db")).await.unwrap();
     SecretStore::open(
-        database(&path.join("manager.db")).await,
+        database.pool().clone(),
         path.join("keys"),
         path.join("backups"),
     )
@@ -22,7 +29,24 @@ async fn seed(store: &SecretStore, admin: &Admin) {
         let version = store.stage_secret("radio", value).await.unwrap();
         store.verify_secret("radio", version).await.unwrap();
     }
-    store.stage_secret("radio", REPLACEMENT).await.unwrap();
+    store.stage_secret("radio", PENDING).await.unwrap();
+}
+
+async fn assert_device_reads(store: &SecretStore) {
+    for (requested, expected) in [(None, MARKER), (Some(3), PENDING)] {
+        let value = timeout(WAIT, store.secret_for_device("radio", requested))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(value.as_slice() == expected);
+    }
+}
+
+async fn generations(store: &SecretStore) -> Vec<i64> {
+    sqlx::query_scalar("SELECT generation FROM secret_versions ORDER BY version")
+        .fetch_all(&store.database)
+        .await
+        .unwrap()
 }
 
 async fn rotation_audits(store: &SecretStore) -> i64 {
@@ -34,6 +58,13 @@ async fn rotation_audits(store: &SecretStore) -> i64 {
     .unwrap()
 }
 
+fn only_slot(store: &SecretStore) -> std::path::PathBuf {
+    let mut slots = fs::read_dir(&store.key_dir).unwrap();
+    let slot = slots.next().unwrap().unwrap().path();
+    assert!(slots.next().is_none());
+    slot
+}
+
 #[tokio::test]
 async fn abrupt_exit_during_rotation_preserves_the_committed_generation() {
     for (phase, generation) in [("before-commit", 1), ("after-commit", 2)] {
@@ -41,6 +72,7 @@ async fn abrupt_exit_during_rotation_preserves_the_committed_generation() {
         let store = open(root.path()).await;
         let admin = Admin::for_test();
         seed(&store, &admin).await;
+        let slot = only_slot(&store);
         store.database.close().await;
 
         let outcome = Command::new(std::env::current_exe().unwrap())
@@ -50,34 +82,22 @@ async fn abrupt_exit_during_rotation_preserves_the_committed_generation() {
             .output()
             .unwrap();
         assert_eq!(outcome.status.code(), Some(81));
-        assert_eq!(fs::read_dir(root.path().join("keys")).unwrap().count(), 2);
+        assert_eq!(only_slot(&store), slot);
 
         let reopened = open(root.path()).await;
-        assert_eq!(fs::read_dir(&reopened.key_dir).unwrap().count(), 1);
-        for (requested, expected) in [(None, MARKER), (Some(3), REPLACEMENT)] {
-            assert!(
-                reopened
-                    .secret_for_device("radio", requested)
-                    .await
-                    .unwrap()
-                    .as_slice()
-                    == expected
-            );
-        }
-        let generations: Vec<i64> =
-            sqlx::query_scalar("SELECT generation FROM secret_versions ORDER BY version")
-                .fetch_all(&reopened.database)
-                .await
-                .unwrap();
-        assert_eq!(generations, [generation; 3]);
+        assert_device_reads(&reopened).await;
+        assert_eq!(generations(&reopened).await, [generation; 3]);
         assert_eq!(rotation_audits(&reopened).await, generation - 1);
 
-        let result = reopened.rotate_recovery(7, &admin).await.unwrap();
-        assert_eq!(result.generation, 2);
-        assert!(result.recovery_key.is_some());
+        for _ in 0..2 {
+            let result = reopened.rotate_recovery(7, &admin).await.unwrap();
+            assert_eq!(result.generation, 2);
+        }
+        reopened.rotate_recovery(8, &admin).await.unwrap();
         let replay = reopened.rotate_recovery(7, &admin).await.unwrap();
-        assert_eq!(replay.recovery_key, result.recovery_key);
-        assert_eq!(rotation_audits(&reopened).await, 1);
+        assert_eq!(replay.generation, 2);
+        assert_eq!(rotation_audits(&reopened).await, 2);
+        assert_eq!(only_slot(&reopened), slot);
     }
 }
 
@@ -86,140 +106,59 @@ async fn exit_during_rotation() {
     let Some(path) = std::env::var_os("MANAGER_ROTATION_TEST_PATH") else {
         return;
     };
-    let store = open(Path::new(&path)).await;
-    let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let row = recovery_row(&mut tx).await.unwrap().unwrap();
-    store
-        .prepare_rotation(&mut tx, &row, 7, &Admin::for_test())
-        .await
-        .unwrap();
-    if std::env::var("MANAGER_ROTATION_TEST_PHASE").unwrap() == "after-commit" {
-        tx.commit().await.unwrap();
+    let mut store = open(Path::new(&path)).await;
+    let admin = Admin::for_test();
+    if std::env::var("MANAGER_ROTATION_TEST_PHASE").unwrap() == "before-commit" {
+        let pause = Arc::new(Barrier::new(2));
+        store.rotation_pause = Some(pause.clone());
+        tokio::select! {
+            result = store.rotate_recovery(7, &admin) => panic!("Rotation returned early: {:?}", result.err()),
+            reached = timeout(WAIT, pause.wait()) => {
+                reached.unwrap();
+                std::process::exit(81);
+            }
+        }
     }
+    store.rotate_recovery(7, &admin).await.unwrap();
     std::process::exit(81);
 }
 
 #[tokio::test]
-async fn rotation_keeps_snapshot_readers_online_and_retires_the_old_slot() {
+async fn device_reads_complete_before_rotation_can_commit() {
     let root = tempfile::tempdir().unwrap();
-    let store = open(root.path()).await;
+    let mut store = open(root.path()).await;
     let admin = Admin::for_test();
     seed(&store, &admin).await;
+    let pause = Arc::new(Barrier::new(2));
+    store.rotation_pause = Some(pause.clone());
 
-    reject_audit(&store.database).await;
-    assert!(store.rotate_recovery(7, &admin).await.is_err());
-    assert_eq!(rotation_audits(&store).await, 0);
-    allow_audit(&store.database).await;
-
-    let reader = store.key_slot_readers.read().await;
-    let mut snapshot = store.database.begin().await.unwrap();
-    let old_row = recovery_row(&mut snapshot).await.unwrap().unwrap();
-    let rotate = tokio::spawn({
-        let store = store.clone();
-        let admin = admin.clone();
-        async move { store.rotate_recovery(7, &admin).await }
-    });
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while rotation_audits(&store).await == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    let probe = async {
+        pause.wait().await;
+        assert_device_reads(&store).await;
+        assert_eq!(generations(&store).await, [1; 3]);
+        pause.wait().await;
+    };
+    let (result, ()) = timeout(WAIT, async {
+        tokio::join!(store.rotate_recovery(7, &admin), probe)
     })
     .await
     .unwrap();
-    assert!(!rotate.is_finished());
-    let keyring = store.service_keyring(&old_row).await.unwrap();
-    let token: String =
-        sqlx::query_scalar("SELECT ciphertext FROM secret_versions WHERE version = 2")
-            .fetch_one(&mut *snapshot)
-            .await
-            .unwrap();
-    assert!(Zeroizing::new(keyring.decrypt(&token).unwrap()).ends_with(MARKER));
-    drop(reader);
-    rotate.await.unwrap().unwrap();
-    assert!(!store.key_dir.join(&old_row.key_slot).exists());
-    assert!(
-        store
-            .secret_for_device("radio", None)
-            .await
-            .unwrap()
-            .as_slice()
-            == MARKER
-    );
-    store.rotate_recovery(8, &admin).await.unwrap();
-    let replay = store.rotate_recovery(7, &admin).await.unwrap();
-    assert_eq!(replay.generation, 2);
-    assert!(replay.recovery_key.is_none());
-    assert_eq!(rotation_audits(&store).await, 2);
+    assert_eq!(result.unwrap().generation, 2);
+    assert_device_reads(&store).await;
+    assert_eq!(generations(&store).await, [2; 3]);
 }
 
 #[tokio::test]
-async fn secret_replacement_commits_once_and_keeps_the_verified_version_until_proof() {
+async fn rotation_rolls_back_if_the_audit_fails() {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path()).await;
     let admin = Admin::for_test();
     seed(&store, &admin).await;
-
     reject_audit(&store.database).await;
-    assert!(
-        store
-            .stage_secret_for_admin("radio", REPLACEMENT, Some(3), &admin)
-            .await
-            .is_err()
-    );
-    assert!(
-        store
-            .secret_for_device("radio", Some(3))
-            .await
-            .unwrap()
-            .as_slice()
-            == REPLACEMENT
-    );
-    allow_audit(&store.database).await;
-    for _ in 0..2 {
-        let version = store
-            .stage_secret_for_admin("radio", REPLACEMENT, Some(3), &admin)
-            .await
-            .unwrap();
-        assert_eq!(version, 4);
-    }
-    let audit: Vec<(String, String)> = sqlx::query_as(
-        "SELECT actor, target FROM audit_events WHERE action = 'secret.rotation_staged'",
-    )
-    .fetch_all(&store.database)
-    .await
-    .unwrap();
-    assert_eq!(audit, [("test-admin".to_owned(), "radio:4".to_owned())]);
 
-    store.database.close().await;
-    let store = open(root.path()).await;
-    assert!(
-        store
-            .secret_for_device("radio", None)
-            .await
-            .unwrap()
-            .as_slice()
-            == MARKER
-    );
-    assert!(
-        store
-            .secret_for_device("radio", Some(4))
-            .await
-            .unwrap()
-            .as_slice()
-            == REPLACEMENT
-    );
-    assert!(matches!(
-        store.verify_secret("radio", 3).await,
-        Err(StoreError::Unavailable)
-    ));
-    store.verify_secret("radio", 4).await.unwrap();
-    assert!(
-        store
-            .secret_for_device("radio", None)
-            .await
-            .unwrap()
-            .as_slice()
-            == REPLACEMENT
-    );
+    assert!(store.rotate_recovery(7, &admin).await.is_err());
+    assert_eq!(store.current_rotation_id().await.unwrap(), None);
+    assert_eq!(rotation_audits(&store).await, 0);
+    assert_eq!(generations(&store).await, [1; 3]);
+    assert_device_reads(&store).await;
 }
