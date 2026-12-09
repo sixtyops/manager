@@ -32,6 +32,14 @@ pub(super) fn scrub(
     let mut tags = BTreeMap::new();
     config["system"] = scrub_system(&source["system"], device, key, &mut tags)?;
     config["services"]["snmp"] = scrub_snmp(&source["services"]["snmp"])?;
+    if let Some(server) = source.pointer(crate::tachyon::NTP_SERVER).filter(|value| {
+        crate::auth::standards::capability::schema::Draft::standard(
+            &serde_json::json!({"ntp": value}),
+        )
+        .is_ok()
+    }) {
+        config["services"]["ntp"] = serde_json::json!({"servers": [server]});
+    }
     for path in [
         "/services/snmp/community",
         "/services/snmp/v2_ro_community",

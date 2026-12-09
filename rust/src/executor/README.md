@@ -30,3 +30,16 @@ checks job status through HTTP.
 Build it with `cargo build --locked --example executor_recovery_probe`.
 Set `ACCEPTANCE_EXECUTOR_RECOVERY_COMMAND` to use a prebuilt example.
 Rust CI checks that the release executable omits the example's clock marker.
+
+The Tachyon adapter replaces the first existing NTP server. The permit
+transaction links a scrubbed `pre_push` snapshot. The result transaction links
+`post_push` only after an authenticated read matches the full expected
+document. The attempt stores an encrypted document digest so recovery can
+verify the result after restart. Missing or different readback leaves the AP
+reserved. Manager sends no repeat write. The job response includes each
+snapshot ID and its capture time in UTC milliseconds. The admin audit shows
+the job and attempt IDs on both write records.
+
+The firmware evidence slots ship empty. The acceptance example uses its own
+firmware value and restricts its device connection to loopback. Rust CI checks
+the release binary for that value and the example's input marker.

@@ -61,13 +61,19 @@ pub(crate) async fn record_attempt(
     conn: &mut SqliteConnection,
     job_id: i64,
     target_id: i64,
-    result: Option<(i64, &'static str)>,
+    result: Option<(i64, &'static str, bool)>,
 ) -> sqlx::Result<i64> {
     let detail = match result {
         None => json!({"result": "started", "target_id": target_id}),
-        Some((attempt_id, outcome)) => json!({
-            "result": "result", "attempt_id": attempt_id, "target_id": target_id, "outcome": outcome
-        }),
+        Some((attempt_id, outcome, no_write)) => {
+            let mut detail = json!({
+                "result": "result", "attempt_id": attempt_id, "target_id": target_id, "outcome": outcome
+            });
+            if no_write {
+                detail["write_performed"] = json!(false);
+            }
+            detail
+        }
     };
     sqlx::query_scalar(
         "INSERT INTO audit_events (actor, request_id, action, target, detail_json)

@@ -339,6 +339,7 @@ pub(crate) async fn check_permit(
     job_id: i64,
     target_id: i64,
     now: Timestamp,
+    tachyon_ntp: Option<(&str, &str)>,
 ) -> Result<i64, QueueError> {
     let intent: String =
         sqlx::query_scalar("SELECT intent_json FROM config_job_admission WHERE job_id = ?")
@@ -358,10 +359,17 @@ pub(crate) async fn check_permit(
             _ => QueueError::TransitionRejected,
         })?;
     let window = super::window::read(conn, now).await?;
-    if !plan
+    let target = plan
         .targets
         .iter()
-        .any(|target| target.device_id == target_id)
+        .find(|target| target.device_id == target_id)
+        .ok_or(QueueError::TransitionRejected)?;
+    let requires_capture =
+        draft.apply_method == crate::auth::standards::capability::TACHYON_NTP_METHOD;
+    if requires_capture != tachyon_ntp.is_some()
+        || tachyon_ntp.is_some_and(|(firmware, server)| {
+            target.firmware.as_deref() != Some(firmware) || target.ntp.as_deref() != Some(server)
+        })
     {
         return Err(QueueError::TransitionRejected);
     }

@@ -404,3 +404,144 @@ def test_executor_restore_discards_cancelled_and_queued_jobs(manager, admin_pass
         login(client, "admin", admin_password)
         for job in jobs:
             assert client.get(job).status_code == 404
+
+
+@pytest.mark.parametrize("scenario", ["verified", "collateral-change", "already-set"])
+@pytest.mark.known_bug(
+    reason="Python returns HTTP 404 from POST /api/config-jobs/preview.",
+    issue=ISSUE_EXECUTOR,
+    raises=ConfigQueueUnavailable,
+)
+def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_path, scenario):
+    from copy import deepcopy
+    from dataclasses import replace
+    from datetime import UTC, datetime
+    import json
+    import os
+    import shlex
+    import subprocess
+
+    from acceptance.fakes.tachyon import FakeTachyonConfig, _capture
+    from acceptance.safety.queue_claim import create_site
+    from acceptance.target import REPO
+    from acceptance.test_inventory import verify_inventory_recovery
+    from acceptance.test_vendor_reads import _device, _device_tls
+
+    before = _capture("management_zone_dhcp") | {
+        "system": {"users": [{"username": "fake-admin", "password_hash": "synthetic-marker"}]},
+        "services": {
+            "snmp": {"enabled": False},
+            "ntp": {"enabled": True, "servers": ["time.old.example", "time.backup.example"]},
+        },
+        "unknown": {"unchanged": 7},
+    }
+    collateral = scenario == "collateral-change"
+    no_write = scenario == "already-set"
+    if no_write:
+        before["services"]["ntp"]["servers"][0] = "time.new.example"
+    desired = deepcopy(before)
+    desired["services"]["ntp"]["servers"][0] = "time.new.example"
+    fake = FakeTachyonConfig(before, "acceptance-ntp-1", [], collateral_change=collateral)
+    hour = datetime.now(UTC).hour
+    start_hour, end_hour = (hour - 1) % 24, (hour + 2) % 24
+    draft = {
+        "apply_method": "read-modify-write",
+        "standard": {"ntp": "time.new.example"},
+    }
+
+    with target.start() as manager, manager.client() as client:
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
+        if client.post("/api/config-jobs/preview", json={}).status_code == 404:
+            raise ConfigQueueUnavailable("Python has no configuration preview API.")
+        verify_inventory_recovery(client)
+        site = create_site(client, "Loopback NTP")
+        credentials = {"username": "loopback-admin", "password": "synthetic-loopback-password"}
+        registered = client.post("/api/devices", json=credentials | {
+            "site_id": site, "ip": "127.0.0.1", "role": "ap",
+            "vendor": "tachyon", "model": "TNA-301",
+        })
+        assert registered.status_code == 200
+        device = registered.json()["id"]
+        draft["scope"] = {"level": "ap", "id": str(device)}
+        assert client.put("/api/settings", json={
+            "schedule_enabled": "true", "timezone": "UTC",
+            "schedule_days": "mon,tue,wed,thu,fri,sat,sun",
+            "schedule_start_hour": str(start_hour), "schedule_end_hour": str(end_hour),
+            "firmware_window_ramp_minutes": "[120]",
+        }).status_code == 200
+
+    command = shlex.split(os.environ.get("ACCEPTANCE_TACHYON_NTP_COMMAND", ""))
+    if not command:
+        subprocess.run(
+            ["cargo", "build", "--locked", "--example", "tachyon_ntp_probe"],
+            cwd=REPO / "rust", check=True, timeout=300,
+        )
+        cargo_target = os.environ.get("CARGO_TARGET_DIR", "target")
+        executable = REPO / "rust" / cargo_target / "debug" / "examples" / "tachyon_ntp_probe"
+        command = [str(executable)]
+    probe = replace(target, start_command=command + ["--serve"])
+    context, pin = _device_tls(tmp_path / "ntp", ca="FALSE")
+
+    with _device(context, fake.handler()) as address:
+        inputs = credentials | {
+            "database": str(target.db_path), "target_id": device, "site_id": site,
+            "fake": address, "pin": pin,
+            "start_hour": start_hour, "end_hour": end_hour,
+        }
+
+        def run_probe(**extra):
+            result = subprocess.run(
+                command, input=json.dumps(inputs | extra),
+                text=True, capture_output=True, timeout=15,
+            )
+            if result.returncode:
+                pytest.fail(result.stderr.replace(credentials["password"], "[redacted]"), pytrace=False)
+            return json.loads(result.stdout)
+
+        assert run_probe() == {"state": "observed"}
+        with restarted_client(target, admin_password) as client:
+            held = client.post("/api/config-jobs/preview", json=draft)
+            assert held.status_code == 200
+            assert held.json()["change_class"] == "Unknown"
+            assert held.json()["targets"][0]["firmware"] == fake.firmware
+        with restarted_client(probe, admin_password) as client:
+            preview = client.post("/api/config-jobs/preview", json=draft)
+            assert preview.status_code == 200
+            assert preview.json()["change_class"] == "Safe"
+            approval = client.post("/api/config-jobs/approve",
+                                   headers={"Idempotency-Key": "tachyon-ntp"},
+                                   json={"draft": draft, "proof": preview.json()["proof"]})
+            assert approval.status_code == 202
+            job_id = approval.json()["job_id"]
+        assert run_probe(job_id=job_id) == {"verified": not collateral}
+
+    readback = desired | {"extra": "unexpected"} if collateral else desired
+    expected_events = [("read", before), ("read", readback)]
+    if not no_write:
+        expected_events.insert(1, ("write", desired))
+    assert fake.events == expected_events
+    with restarted_client(target, admin_password) as client:
+        status = job_status(client, {"job_id": job_id})
+        attempt = status["attempt"]
+        if collateral:
+            assert status["state"] == "dispatching"
+            assert attempt["state"] == "recovery_pending"
+            assert "pre_push" in attempt and "post_push" not in attempt
+            return
+        assert status["state"] == "done"
+        assert attempt["state"] == "succeeded"
+        for role, expected in (("pre_push", before), ("post_push", desired)):
+            snapshot = client.get(f"/api/configs/127.0.0.1/snapshot/{attempt[role]['id']}")
+            assert snapshot.status_code == 200
+            config = snapshot.json()["config_json"]
+            assert config["system"]["users"][0]["password_hash"] == "[redacted]"
+            assert config["services"]["ntp"]["servers"][0] == expected["services"]["ntp"]["servers"][0]
+        audit = write_audit(client)
+        rows = [row for row in audit if row.get("attempt_id") == attempt["id"]]
+        assert [(row["job_id"], row["result"]) for row in rows] == [
+            (job_id, "result"), (job_id, "started"),
+        ]
+        if no_write:
+            assert rows[0]["write_performed"] is False
+            assert attempt["pre_push"]["id"] == attempt["post_push"]["id"]

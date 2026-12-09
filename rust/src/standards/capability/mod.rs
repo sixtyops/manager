@@ -98,8 +98,37 @@ struct Profile {
     association_modes: &'static [(AssociationMode, bool)],
 }
 
-// Every real target stays Unknown until verified bench evidence supplies a sanitized profile.
-const PROFILES: &[Profile] = &[];
+pub(crate) const TACHYON_NTP_METHOD: &str = "read-modify-write";
+
+// Set each firmware only after the bench proves that exact model and firmware.
+pub(crate) const TACHYON_NTP_EVIDENCE_FIRMWARE: Option<&str> = None;
+const TACHYON_303X_NTP_EVIDENCE_FIRMWARE: Option<&str> = None;
+
+const TACHYON_NTP_FIRMWARE: [(&str, Option<&str>); 2] = [
+    ("TNA-301", crate::tachyon::NTP_EVIDENCE_FIRMWARE),
+    ("TNA-303X", TACHYON_303X_NTP_EVIDENCE_FIRMWARE),
+];
+
+fn tachyon_ntp_profile(key: Key<'_>) -> Option<Profile> {
+    let (model, firmware) = TACHYON_NTP_FIRMWARE
+        .into_iter()
+        .find(|(model, _)| key.model == *model)?;
+    let firmware = firmware?;
+    let profile = Profile {
+        key: Key {
+            vendor: "tachyon",
+            model,
+            firmware,
+            apply_method: TACHYON_NTP_METHOD,
+        },
+        method_minimum: ChangeClass::Safe,
+        fields: &[(Field::Ntp, Support::Classified(ChangeClass::Safe))],
+        accounts: None,
+        passwords: &[],
+        association_modes: &[],
+    };
+    (profile.key == key).then_some(profile)
+}
 
 /// A capability gap for the selected target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -146,7 +175,8 @@ pub fn assess(
             password,
         );
     }
-    assess_with_profiles(PROFILES, key, effective, overridden, password)
+    let profile = tachyon_ntp_profile(key);
+    assess_with_profiles(profile.as_slice(), key, effective, overridden, password)
 }
 
 fn assess_with_profiles(

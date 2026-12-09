@@ -72,3 +72,48 @@ class FakeTachyon:
         return type("TachyonHandler", (_Handler,), {
             "replies": {key: json.dumps(body).encode() for key, body in replies.items()},
         })
+
+
+@dataclass
+class FakeTachyonConfig:
+    config: dict
+    firmware: str
+    events: list
+    collateral_change: bool = False
+
+    def handler(self):
+        fake = self
+
+        class Handler(FakeTachyon("127.0.0.1", fake.firmware).handler()):
+            def setup(self):
+                self.request.settimeout(2)
+                super().setup()
+
+            def do_POST(self):
+                if self.path == "/cgi.lua/login":
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                    return super().do_POST()
+                if self.path != "/cgi.lua/config":
+                    return self.send_error(404)
+                if self.headers.get("Cookie") != "token=fake-token":
+                    return self.send_error(401)
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.events.append(("write", payload))
+                fake.config = payload
+                if fake.collateral_change:
+                    fake.config = payload | {"extra": "unexpected"}
+                self.reply(b'{"success":true}')
+
+            def do_GET(self):
+                if self.headers.get("Cookie") != "token=fake-token":
+                    return self.send_error(401)
+                if self.path == "/cgi.lua/config":
+                    fake.events.append(("read", fake.config))
+                    return self.reply(json.dumps(fake.config).encode())
+                if self.path == "/cgi.lua/status?type=wireless,zones":
+                    body = json.loads(self.replies[("/cgi.lua/status", "wireless,zones")])
+                    body["wireless"]["vaps"][0]["operationMode"] = "ap"
+                    return self.reply(json.dumps(body).encode())
+                return super().do_GET()
+
+        return Handler

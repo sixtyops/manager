@@ -40,6 +40,8 @@ pub(super) struct Target {
     pub(super) scopes: [Option<String>; 7],
     #[serde(skip)]
     pub(super) revisions: Vec<(i64, i64)>,
+    #[serde(skip)]
+    pub(super) ntp: Option<String>,
 }
 
 impl Plan {
@@ -165,6 +167,10 @@ pub(super) async fn read(
                     held: target_class == ChangeClass::Unknown,
                     scopes: device.scopes(),
                     revisions,
+                    ntp: effective
+                        .get("ntp")
+                        .and_then(Value::as_str)
+                        .map(String::from),
                 };
                 if !reasons.is_empty() {
                     gaps.push(json!({

@@ -16,7 +16,8 @@ use crate::{
 pub(crate) async fn status(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Json<Value>>> {
     let row: Option<JobStatus> = sqlx::query_as(
         "SELECT j.state, a.cancelled_at IS NOT NULL AS cancelled, a.dispatch_audit_id,
-                w.id AS attempt_id, w.outcome
+                w.id AS attempt_id, w.outcome,
+                w.pre_push_id, w.pre_push_at, w.post_push_id, w.post_push_at
          FROM config_job_admission a JOIN queue_jobs j ON j.id = a.job_id
          LEFT JOIN config_write_attempts w ON w.id = (
              SELECT max(id) FROM config_write_attempts WHERE job_id = a.job_id
@@ -35,6 +36,10 @@ struct JobStatus {
     dispatch_audit_id: Option<i64>,
     attempt_id: Option<i64>,
     outcome: Option<String>,
+    pre_push_id: Option<i64>,
+    pre_push_at: Option<i64>,
+    post_push_id: Option<i64>,
+    post_push_at: Option<i64>,
 }
 
 impl JobStatus {
@@ -49,6 +54,12 @@ impl JobStatus {
             job["attempt"] = json!({"id": id, "state": "recovery_pending"});
         } else if let (Some(id), Some(outcome)) = (self.attempt_id, self.outcome) {
             job["attempt"] = json!({"id": id, "state": outcome});
+        }
+        if let Some(id) = self.pre_push_id {
+            job["attempt"]["pre_push"] = json!({"id": id, "captured_at": self.pre_push_at});
+        }
+        if let Some(id) = self.post_push_id {
+            job["attempt"]["post_push"] = json!({"id": id, "captured_at": self.post_push_at});
         }
         if self.cancelled && self.dispatch_audit_id.is_some() {
             job["cancel_requested"] = json!(true);

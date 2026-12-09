@@ -10,6 +10,11 @@ mod reconcile;
 #[path = "schedule.rs"]
 mod schedule;
 
+#[path = "tachyon.rs"]
+mod tachyon;
+
+use tachyon::{PostPush, PrePush};
+
 /// The approved intent and AP ownership observed before requesting dispatch.
 pub struct DispatchFence<'a> {
     pub ap_id: i64,
@@ -133,10 +138,6 @@ impl<A: ClaimAudit> Queue<A> {
     ///
     /// Returns an error when a safety check fails or SQLite cannot commit.
     /// Read back uncertain dispatch state after a commit error.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep permit validation and writes in one transaction"
-    )]
     pub(crate) async fn grant_permit(
         &self,
         config_store: &SecretStore,
@@ -144,6 +145,23 @@ impl<A: ClaimAudit> Queue<A> {
         target_id: i64,
         fence: &DispatchFence<'_>,
         read_clock: impl Fn() -> ClockReading,
+    ) -> Result<DispatchPermit, QueueError> {
+        self.grant_with_capture(config_store, lease, target_id, fence, read_clock, None)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Commit permit, snapshot and reservation together"
+    )]
+    async fn grant_with_capture(
+        &self,
+        config_store: &SecretStore,
+        lease: &Lease,
+        target_id: i64,
+        fence: &DispatchFence<'_>,
+        read_clock: impl Fn() -> ClockReading,
+        capture: Option<PrePush<'_>>,
     ) -> Result<DispatchPermit, QueueError> {
         let _slot = config_store.slot_readers.read().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -205,12 +223,32 @@ impl<A: ClaimAudit> Queue<A> {
             lease.job_id,
             target_id,
             observed_at,
+            capture.as_ref().map(|pre| (pre.firmware, pre.server)),
         )
         .await
         {
             Ok(deadline) => Some(deadline),
             Err(QueueError::TransitionRejected) => None,
             Err(error) => return Err(error),
+        };
+        let (pre_push, proof) = if let (Some(pre), Some(_)) = (&capture, firmware_fresh_until_ms) {
+            if !tachyon::matches_inventory(&mut tx, target_id, pre.target, pre.firmware).await? {
+                return Err(QueueError::TransitionRejected);
+            }
+            let (cipher, digest) =
+                tachyon::proof(config_store, &mut tx, pre.target, pre.firmware, pre.desired)
+                    .await?;
+            let Some(export) = pre.before.as_object() else {
+                return Err(QueueError::TransitionRejected);
+            };
+            let snapshot =
+                tachyon::snapshot(config_store, &mut tx, target_id, now.utc_ms, export.clone())
+                    .await?;
+            let mut verification = digest.to_vec();
+            verification.push(u8::from(pre.before == pre.desired));
+            (Some(snapshot), Some(cipher.encrypt(&verification)))
+        } else {
+            (None, None)
         };
         let ready = read_clock();
         if ready.utc_ms >= window_cutoff
@@ -241,8 +279,9 @@ impl<A: ClaimAudit> Queue<A> {
         let attempt_id = audit::record_attempt(&mut tx, lease.job_id, target_id, None).await?;
         sqlx::query(
             "INSERT INTO config_write_attempts
-                (id, job_id, target_id, ap_id, lease_generation, intent_digest, started_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (id, job_id, target_id, ap_id, lease_generation, intent_digest, started_at,
+                 pre_push_id, pre_push_at, config_proof)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(attempt_id)
         .bind(lease.job_id)
@@ -251,6 +290,9 @@ impl<A: ClaimAudit> Queue<A> {
         .bind(lease.generation)
         .bind(fence.intent_digest)
         .bind(now.utc_ms)
+        .bind(pre_push)
+        .bind(pre_push.map(|_| now.utc_ms))
+        .bind(proof)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -311,6 +353,27 @@ impl<A: ClaimAudit> Queue<A> {
         outcome: AttemptOutcome,
         read_clock: impl FnOnce() -> ClockReading,
     ) -> Result<(), QueueError> {
+        self.record_with_capture(lease, observed_attempt, outcome, read_clock, None)
+            .await
+            .map(|_| ())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Commit result, snapshot and lease release together"
+    )]
+    async fn record_with_capture(
+        &self,
+        lease: &Lease,
+        observed_attempt: (i64, i64),
+        outcome: AttemptOutcome,
+        read_clock: impl FnOnce() -> ClockReading,
+        capture: Option<PostPush<'_>>,
+    ) -> Result<bool, QueueError> {
+        let _slot = match &capture {
+            Some(post) => Some(post.store.slot_readers.read().await),
+            None => None,
+        };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = read_clock();
         let (target_id, attempt_id) = Self::pending_attempt(&mut tx, lease).await?;
@@ -323,17 +386,59 @@ impl<A: ClaimAudit> Queue<A> {
             return Err(QueueError::TransitionRejected);
         }
 
+        let encrypted: Option<String> =
+            sqlx::query_scalar("SELECT config_proof FROM config_write_attempts WHERE id = ?")
+                .bind(attempt_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(QueueError::TransitionRejected)?;
+        let (post_push, no_write) = match (capture, encrypted) {
+            (Some(post), Some(encrypted)) => {
+                if !tachyon::matches_inventory(&mut tx, target_id, post.target, post.firmware)
+                    .await?
+                {
+                    return Ok(false);
+                }
+                let (cipher, digest) = tachyon::proof(
+                    post.store,
+                    &mut tx,
+                    post.target,
+                    post.firmware,
+                    &post.document,
+                )
+                .await?;
+                let Ok(expected) = cipher.decrypt(&encrypted) else {
+                    return Ok(false);
+                };
+                let Some((&no_write, expected_digest)) = expected.split_last() else {
+                    return Ok(false);
+                };
+                if expected_digest != digest {
+                    return Ok(false);
+                }
+                let serde_json::Value::Object(export) = post.document else {
+                    return Ok(false);
+                };
+                let snapshot =
+                    tachyon::snapshot(post.store, &mut tx, target_id, now.utc_ms, export).await?;
+                (Some(snapshot), no_write == 1)
+            }
+            (None, None) => (None, false),
+            _ => return Err(QueueError::TransitionRejected),
+        };
         let result = match outcome {
             AttemptOutcome::Succeeded => "succeeded",
             AttemptOutcome::Failed => "failed",
             AttemptOutcome::NoEffect => "no_effect",
         };
         let updated = sqlx::query(
-            "UPDATE config_write_attempts SET finished_at = ?, outcome = ?
+            "UPDATE config_write_attempts SET finished_at = ?, outcome = ?, post_push_id = ?, post_push_at = ?
              WHERE id = ? AND job_id = ? AND target_id = ? AND outcome IS NULL",
         )
         .bind(now.utc_ms)
         .bind(result)
+        .bind(post_push)
+        .bind(post_push.map(|_| now.utc_ms))
         .bind(attempt_id)
         .bind(lease.job_id)
         .bind(target_id)
@@ -388,9 +493,15 @@ impl<A: ClaimAudit> Queue<A> {
             .execute(&mut *tx)
             .await?;
         Self::release_site(&mut tx, &lease.site_id).await?;
-        audit::record_attempt(&mut tx, lease.job_id, target_id, Some((attempt_id, result))).await?;
+        audit::record_attempt(
+            &mut tx,
+            lease.job_id,
+            target_id,
+            Some((attempt_id, result, no_write)),
+        )
+        .await?;
         tx.commit().await.map_err(QueueError::Commit)?;
         self.retire_deadline(lease).await;
-        Ok(())
+        Ok(true)
     }
 }
