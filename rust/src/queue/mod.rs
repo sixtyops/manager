@@ -13,6 +13,7 @@ use std::{
 use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::Mutex;
 
+pub(crate) mod backup;
 mod poll;
 
 use self::windows::{Admission, Decision, WindowError, WindowSettings};
@@ -313,7 +314,7 @@ impl<A: ClaimAudit> Queue<A> {
         site_id: &str,
         now: i64,
     ) -> Result<i64, QueueError> {
-        if operation_key.starts_with("config:") {
+        if operation_key.starts_with("config:") || operation_key.starts_with("backup:") {
             return Err(QueueError::AdmissionRequired);
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -423,6 +424,7 @@ impl<A: ClaimAudit> Queue<A> {
         sqlx::query_as(
             "SELECT id, state FROM queue_jobs
              WHERE site_id = ? AND NOT EXISTS (SELECT 1 FROM queue_poll_jobs WHERE job_id = queue_jobs.id)
+               AND NOT EXISTS (SELECT 1 FROM queue_backup_jobs WHERE job_id = queue_jobs.id)
                AND state IN ('queued', 'claimed', 'dispatching', 'uncertain')
              ORDER BY state = 'queued', id LIMIT 1",
         )
@@ -470,7 +472,7 @@ impl<A: ClaimAudit> Queue<A> {
             return Ok((None, None));
         };
         let retired = if current.is_some() {
-            Self::retire_expired_poll(&mut tx, site_id, now.utc_ms).await?
+            Self::retire_expired_read(&mut tx, site_id, now.utc_ms).await?
         } else {
             false
         };
@@ -593,7 +595,8 @@ impl<A: ClaimAudit> Queue<A> {
             "SELECT job.id, lease.generation, job.state
              FROM queue_site_leases AS lease JOIN queue_jobs AS job ON job.id = lease.job_id
              WHERE lease.site_id = ? AND lease.owner = ? AND lease.expires_at = ?
-               AND NOT EXISTS (SELECT 1 FROM queue_poll_jobs WHERE job_id = job.id)",
+               AND NOT EXISTS (SELECT 1 FROM queue_poll_jobs WHERE job_id = job.id)
+               AND NOT EXISTS (SELECT 1 FROM queue_backup_jobs WHERE job_id = job.id)",
         )
         .bind(site_id)
         .bind(request.owner)
@@ -686,6 +689,7 @@ impl<A: ClaimAudit> Queue<A> {
         let result = sqlx::query(
             "UPDATE queue_jobs SET state = ?1, updated_at = ?2
              WHERE id = ?3 AND site_id = ?4 AND NOT EXISTS (SELECT 1 FROM queue_poll_jobs WHERE job_id = queue_jobs.id)
+               AND NOT EXISTS (SELECT 1 FROM queue_backup_jobs WHERE job_id = queue_jobs.id)
                AND CASE state
                    WHEN 'claimed' THEN ?1 IN ('dispatching', 'queued', 'done', 'failed')
                    WHEN 'dispatching' THEN ?1 IN ('uncertain', 'done', 'failed')

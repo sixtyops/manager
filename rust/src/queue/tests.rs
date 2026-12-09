@@ -771,3 +771,315 @@ async fn scheduled_claim_leaves_readback_available_outside_the_window() -> Resul
     assert_eq!(lease.generation(), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn backup_and_poll_share_the_device_permit_after_a_site_move() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let original_site = add_poll_device(&queue.pool).await?.to_string();
+    let new_site: i64 =
+        sqlx::query_scalar("INSERT INTO sites (name) VALUES ('New site') RETURNING id")
+            .fetch_one(&queue.pool)
+            .await?;
+    let clock = TestClock(Instant::now());
+    let first = LeaseRequest::new("poll", clock.at(0), 100)?;
+    assert!(
+        queue
+            .claim_poll(1, 0, &original_site, &first, || clock.at(0))
+            .await?
+            .is_some()
+    );
+
+    sqlx::query("UPDATE devices SET site_id = ?, poll_revision = 1 WHERE id = 1")
+        .bind(new_site)
+        .execute(&queue.pool)
+        .await?;
+    let request = LeaseRequest::new("backup", clock.at(10), 200)?;
+    let key = "backup:1:1:move";
+    let site = new_site.to_string();
+    assert!(
+        queue
+            .claim_backup(1, &site, key, &request, || clock.at(10))
+            .await?
+            .is_none()
+    );
+    assert!(
+        queue
+            .claim_poll(1, 1, &site, &request, || clock.at(10))
+            .await?
+            .is_none()
+    );
+    assert!(
+        queue
+            .claim_backup(1, &site, key, &request, || clock.at(100))
+            .await?
+            .is_some()
+    );
+
+    sqlx::query("UPDATE devices SET site_id = ?, poll_revision = 2 WHERE id = 1")
+        .bind(&original_site)
+        .execute(&queue.pool)
+        .await?;
+    let poll = LeaseRequest::new("second-poll", clock.at(110), 300)?;
+    assert!(
+        queue
+            .claim_poll(1, 2, &original_site, &poll, || clock.at(110))
+            .await?
+            .is_none()
+    );
+    assert!(
+        queue
+            .claim_backup(1, &original_site, "backup:1:1:other", &poll, || clock
+                .at(110))
+            .await?
+            .is_none()
+    );
+    assert!(
+        queue
+            .claim_poll(1, 2, &original_site, &poll, || clock.at(200))
+            .await?
+            .is_some()
+    );
+    assert_eq!(
+        queue.backup_status(key, || clock.at(200)).await?,
+        backup::BackupStatus::Retryable
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_backup_allows_same_key_retry_and_fences_stale_completion() -> Result<(), TestError>
+{
+    use backup::{BackupFailure, BackupOutcome, BackupStatus, retry_latest};
+
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    let key = "backup:1:1:retry";
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("first", clock.at(0), 100)?;
+    let expired = queue
+        .claim_backup(1, &site, key, &request, || clock.at(0))
+        .await?
+        .ok_or(TestError::NoReadyClaim)?;
+    assert_eq!(
+        queue.backup_status(key, || clock.at(99)).await?,
+        BackupStatus::Pending
+    );
+    let jumped = ClockReading {
+        utc_ms: -1000,
+        monotonic: clock.at(100).monotonic,
+    };
+    assert_eq!(
+        queue.backup_status(key, || jumped).await?,
+        BackupStatus::Retryable
+    );
+
+    let request = LeaseRequest::new("second", clock.at(100), 200)?;
+    let lease = queue
+        .claim_backup(1, &site, key, &request, || clock.at(100))
+        .await?
+        .ok_or(TestError::NoReadyClaim)?;
+    let mut tx = queue.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let result = BackupOutcome::Failed {
+        code: BackupFailure::ReadFailed,
+    };
+    assert!(matches!(
+        queue
+            .finish_backup(&mut tx, &expired, &result, clock.at(101))
+            .await,
+        Err(QueueError::TransitionRejected)
+    ));
+    queue
+        .finish_backup(&mut tx, &lease, &result, clock.at(101))
+        .await?;
+    assert_eq!(
+        queue.lease_deadline(&site, lease.generation()).await?,
+        clock.at(200).monotonic
+    );
+    tx.rollback().await?;
+    assert_eq!(
+        queue.backup_status(key, || clock.at(101)).await?,
+        BackupStatus::Pending
+    );
+    let mut tx = queue.pool.begin_with("BEGIN IMMEDIATE").await?;
+    queue
+        .finish_backup(&mut tx, &lease, &result, clock.at(101))
+        .await?;
+    tx.commit().await?;
+    queue.forget_backup(&expired).await;
+    assert!(
+        queue
+            .lease_deadline(&site, lease.generation())
+            .await
+            .is_ok()
+    );
+    queue.forget_backup(&lease).await;
+    assert!(matches!(
+        queue.lease_deadline(&site, lease.generation()).await,
+        Err(QueueError::MissingDeadline)
+    ));
+
+    let replay = queue.backup_status(key, || clock.at(102)).await?;
+    assert_eq!(
+        replay,
+        BackupStatus::Finished(r#"{"state":"failed","code":"read_failed"}"#.into())
+    );
+    assert!(
+        queue
+            .claim_backup(1, &site, key, &request, || clock.at(102))
+            .await?
+            .is_none()
+    );
+    assert_eq!(queue.backup_status(key, || clock.at(102)).await?, replay);
+    let at_skew_limit = 101 - retry_latest(0);
+    assert_eq!(
+        queue.backup_status(key, || clock.at(at_skew_limit)).await?,
+        replay
+    );
+    assert_eq!(
+        queue
+            .backup_status(key, || clock.at(at_skew_limit - 1))
+            .await?,
+        BackupStatus::Missing
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_capacity_preserves_replay_until_the_retry_window_ends() -> Result<(), TestError> {
+    use backup::{BackupStatus, MAX_BACKUP_RECORDS, retry_cutoff};
+
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    sqlx::query(
+        "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM ids WHERE n < ?)
+         INSERT INTO queue_jobs (id, operation_key, site_id, state, created_at, updated_at)
+         SELECT n, 'backup:1:1:' || n, ?, 'failed', 0, 0 FROM ids",
+    )
+    .bind(MAX_BACKUP_RECORDS)
+    .bind(&site)
+    .execute(&queue.pool)
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO queue_backup_jobs (job_id, device_id, result)
+           SELECT id, 1, '{"state":"failed","code":"read_failed"}' FROM queue_jobs"#,
+    )
+    .execute(&queue.pool)
+    .await?;
+
+    let expiry = -retry_cutoff(0);
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("backup", clock.at(expiry - 1), expiry + 100)?;
+    let key = "backup:1:1:1";
+    assert!(matches!(
+        queue.backup_status(key, || clock.at(expiry - 1)).await?,
+        BackupStatus::Finished(_)
+    ));
+    assert!(
+        queue
+            .claim_backup(1, &site, "backup:1:1:new", &request, || clock
+                .at(expiry - 1))
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        queue.backup_status(key, || clock.at(expiry)).await?,
+        BackupStatus::Missing
+    );
+    assert!(
+        queue
+            .claim_backup(1, &site, key, &request, || clock.at(expiry))
+            .await?
+            .is_some()
+    );
+    let records: i64 = sqlx::query_scalar("SELECT count(*) FROM queue_backup_jobs")
+        .fetch_one(&queue.pool)
+        .await?;
+    assert_eq!(records, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_at_capacity_reclaims_an_expired_lease_at_another_site() -> Result<(), TestError> {
+    use backup::{BackupStatus, MAX_BACKUP_RECORDS};
+
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    let other_site: i64 =
+        sqlx::query_scalar("INSERT INTO sites (name) VALUES ('Other site') RETURNING id")
+            .fetch_one(&queue.pool)
+            .await?;
+    sqlx::query(
+        "INSERT INTO secret_versions (secret_id, version, state, generation, ciphertext)
+         VALUES ('other-ap', 1, 'pending', 1, 'test')",
+    )
+    .execute(&queue.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+         VALUES (2, '192.0.2.11', ?, 'tachyon', 'TNA-303X', 'ap', 'other-ap', 1)",
+    )
+    .bind(other_site)
+    .execute(&queue.pool)
+    .await?;
+    sqlx::query(
+        "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM ids WHERE n < ?)
+         INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
+         SELECT 'backup:1:1:' || n, ?, 'failed', 0, 0 FROM ids",
+    )
+    .bind(MAX_BACKUP_RECORDS - 1)
+    .bind(&site)
+    .execute(&queue.pool)
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO queue_backup_jobs (job_id, device_id, result)
+           SELECT id, 1, '{"state":"failed","code":"read_failed"}' FROM queue_jobs"#,
+    )
+    .execute(&queue.pool)
+    .await?;
+
+    let clock = TestClock(Instant::now());
+    let first = LeaseRequest::new("first", clock.at(0), 100)?;
+    let old_key = "backup:1:1:abandoned";
+    let old = queue
+        .claim_backup(1, &site, old_key, &first, || clock.at(0))
+        .await?
+        .ok_or(TestError::NoReadyClaim)?;
+    let second = LeaseRequest::new("second", clock.at(10), 200)?;
+    let new_site = other_site.to_string();
+    let new_key = "backup:2:1:new";
+    let forward_jump = ClockReading {
+        utc_ms: 200,
+        monotonic: clock.at(99).monotonic,
+    };
+    assert!(
+        queue
+            .claim_backup(2, &new_site, new_key, &second, || forward_jump)
+            .await?
+            .is_none()
+    );
+    let backward_jump = ClockReading {
+        utc_ms: -1000,
+        monotonic: clock.at(100).monotonic,
+    };
+    assert!(
+        queue
+            .claim_backup(2, &new_site, new_key, &second, || backward_jump)
+            .await?
+            .is_some()
+    );
+    assert!(matches!(
+        queue.lease_deadline(&site, old.generation()).await,
+        Err(QueueError::MissingDeadline)
+    ));
+    assert!(matches!(
+        queue
+            .backup_status("backup:1:1:1", || clock.at(100))
+            .await?,
+        BackupStatus::Finished(_)
+    ));
+    let records: i64 = sqlx::query_scalar("SELECT count(*) FROM queue_backup_jobs")
+        .fetch_one(&queue.pool)
+        .await?;
+    assert_eq!(records, MAX_BACKUP_RECORDS);
+    Ok(())
+}
