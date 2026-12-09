@@ -19,7 +19,7 @@ use tokio::sync::{Semaphore, broadcast};
 
 use limits::Limits;
 pub(crate) use socket::SocketSession;
-pub(crate) use web::{Submission, router};
+pub(crate) use web::{Submission, router, standards};
 
 const SESSION_TTL: i64 = 86_400;
 const EXPIRED_SESSION_BATCH: i64 = 100;

@@ -3,21 +3,24 @@
     not(test),
     expect(
         dead_code,
-        reason = "Read-only preview consumes this policy in B8b part 2"
+        reason = "Some evidence variants have no constructor until verified profiles ship"
     )
 )]
 
 pub mod schema;
 
+use serde::Serialize;
 use zeroize::Zeroizing;
 
 use self::schema::{Account, AssociationMode, Checks, Draft, Field};
 
 /// Classes in order of increasing risk. Unknown holds the target.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum ChangeClass {
     Safe,
+    #[serde(rename = "Brief CPE drop")]
     BriefCpeDrop,
+    #[serde(rename = "Can break CPE link")]
     CanBreakCpeLink,
     Unknown,
 }
@@ -43,7 +46,8 @@ enum AccountShape {
 }
 
 /// ASCII character classes that an account password can require.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CharacterClass {
     Uppercase,
     Lowercase,
@@ -98,7 +102,8 @@ struct Profile {
 const PROFILES: &[Profile] = &[];
 
 /// A capability gap for the selected target.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Gap {
     MissingProfile,
     InvalidProfile,
@@ -178,7 +183,7 @@ fn assess_with_profiles(
             }
         }
         match checks {
-            Checks::None => {}
+            Checks::None | Checks::Secret(_) => {}
             Checks::Accounts(accounts) => {
                 if let Err(gap) = profile.check_accounts(accounts, &mut password) {
                     gaps.push(gap);

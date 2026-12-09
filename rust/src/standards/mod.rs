@@ -1,6 +1,6 @@
 pub mod capability;
 mod groups;
-mod scope;
+pub(crate) mod scope;
 mod web;
 
 use std::collections::BTreeMap;
@@ -16,7 +16,7 @@ use self::scope::Scope;
 pub(super) use web::router;
 
 #[derive(Debug, Error)]
-enum Error {
+pub(crate) enum Error {
     #[error("Check the submitted standards fields.")]
     Input,
     #[error("The device does not exist.")]
@@ -89,15 +89,26 @@ fn encode(value: &Value) -> Result<StoredValue, Error> {
 }
 
 #[derive(sqlx::FromRow)]
-struct Assignment {
+pub(crate) struct Assignment {
     id: i64,
-    field: String,
-    scope_level: String,
+    pub(crate) field: String,
+    pub(crate) scope_level: String,
     scope_id: String,
     revision: i64,
     value_json: Option<String>,
     secret_id: Option<String>,
     secret_version: Option<i64>,
+}
+
+impl Assignment {
+    pub(crate) fn preview_value(&self) -> Result<Value, Error> {
+        match &self.value_json {
+            Some(value) => Ok(serde_json::from_str(value)?),
+            None => {
+                Ok(json!({ "secret": { "id": self.secret_id, "version": self.secret_version } }))
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
