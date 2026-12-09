@@ -2,7 +2,7 @@
 
 ## Drafts
 
-**Key points.** Validate a standard's fields or a rendered template in memory. Then assess the effective fields for each target.
+**Key points.** Validate a standard's fields or a rendered template in memory. Then assess the effective and overridden values for each target.
 
 **Detail**
 
@@ -36,15 +36,19 @@ a list with at least two. Evidence covers each mode separately.
 
 **Detail**
 
-For classified fields, take the highest field class and the method minimum.
-Class order is Safe, Brief CPE drop, Can break CPE link, and Unknown. The
-assessment returns Unknown with a gap for each field that lacks evidence or
-fails a capability check. Confirmed lack of support has its own gap. The same
-capability rules apply to every scope. A narrower assignment can change a
-value but has no way to edit the target's evidence, field class, or method
-minimum.
+Pass the effective draft and all values that scope resolution replaced for
+the target to `assess`. Include values from intermediate scopes as well as
+the broadest scope. The same capability rules apply to each value. Take the
+highest field class and the method minimum across the assessment. Class order
+is Safe, Brief CPE drop, Can break CPE link, and Unknown. Missing evidence or
+a failed capability check returns Unknown with a gap. A narrower assignment
+cannot clear an inherited hold or lower its class.
 
-Test profiles use synthetic values. The shipped table starts empty pending
-verified apply evidence. A read-only device export alone does not establish
-the effect of an apply method. The policy returns a class and gaps. Preview
-and dispatch are later parts of [#1162](https://github.com/sixtyops/manager/issues/1162).
+A matching profile with duplicate fields, association modes, or
+password rules for the same account kind returns Unknown with `InvalidProfile`.
+The shipped table is empty. Every real target stays Unknown with
+`MissingProfile` until verified apply evidence from the Manager dev bench
+supports adding a sanitized profile for that target. A read-only device export
+alone does not establish the effect of an apply method. Tests use synthetic
+profiles. Preview and dispatch are later parts of
+[#1162](https://github.com/sixtyops/manager/issues/1162).

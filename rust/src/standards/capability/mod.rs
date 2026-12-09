@@ -94,13 +94,14 @@ struct Profile {
     association_modes: &'static [(AssociationMode, bool)],
 }
 
-// Add exact profiles when verified apply evidence is available.
+// Every real target stays Unknown until verified bench evidence supplies a sanitized profile.
 const PROFILES: &[Profile] = &[];
 
 /// A capability gap for the selected target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Gap {
     MissingProfile,
+    InvalidProfile,
     UnknownMethodClass,
     UnknownField(Field),
     UnsupportedField(Field),
@@ -121,20 +122,23 @@ pub struct Assessment {
     pub gaps: Vec<Gap>,
 }
 
-/// Assess effective values after scope resolution against shipped evidence.
+/// Assess effective values and every value they override against shipped evidence.
+/// For each applicable broader scope, include values that a narrower scope replaced.
 /// Load exact password versions from B6. An unavailable version holds the target.
 pub fn assess(
     key: Key<'_>,
-    draft: &Draft,
+    effective: &Draft,
+    overridden: &[Draft],
     password: impl FnMut(&str, i64) -> Option<Zeroizing<Vec<u8>>>,
 ) -> Assessment {
-    assess_with_profiles(PROFILES, key, draft, password)
+    assess_with_profiles(PROFILES, key, effective, overridden, password)
 }
 
 fn assess_with_profiles(
     profiles: &[Profile],
     key: Key<'_>,
-    draft: &Draft,
+    effective: &Draft,
+    overridden: &[Draft],
     mut password: impl FnMut(&str, i64) -> Option<Zeroizing<Vec<u8>>>,
 ) -> Assessment {
     let mut matches = profiles.iter().filter(|profile| profile.key == key);
@@ -144,13 +148,22 @@ fn assess_with_profiles(
             gaps: vec![Gap::MissingProfile],
         };
     };
+    if profile.has_duplicate_entries() {
+        return Assessment {
+            class: ChangeClass::Unknown,
+            gaps: vec![Gap::InvalidProfile],
+        };
+    }
 
     let mut class = profile.method_minimum;
     let mut gaps = Vec::new();
     if class == ChangeClass::Unknown {
         gaps.push(Gap::UnknownMethodClass);
     }
-    for (field, checks) in &draft.fields {
+    for (field, checks) in std::iter::once(effective)
+        .chain(overridden)
+        .flat_map(|draft| &draft.fields)
+    {
         match profile.fields.iter().find(|(name, _)| name == field) {
             Some((_, Support::Classified(field_class))) if *field_class != ChangeClass::Unknown => {
                 class = class.max(*field_class);
@@ -190,7 +203,20 @@ fn assess_with_profiles(
     Assessment { class, gaps }
 }
 
+fn has_duplicate_keys<K: Eq, V>(entries: &[(K, V)]) -> bool {
+    entries
+        .iter()
+        .enumerate()
+        .any(|(index, (key, _))| entries[..index].iter().any(|(earlier, _)| earlier == key))
+}
+
 impl Profile {
+    fn has_duplicate_entries(&self) -> bool {
+        has_duplicate_keys(self.fields)
+            || has_duplicate_keys(self.association_modes)
+            || has_duplicate_keys(self.passwords)
+    }
+
     fn check_accounts(
         &self,
         accounts: &[Account],

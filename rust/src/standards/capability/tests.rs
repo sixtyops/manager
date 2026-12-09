@@ -76,15 +76,15 @@ fn highest_field_and_exact_method_minimum_set_class() -> Result<(), SchemaError>
     let high = Draft::standard(&json!({"ntp": "192.0.2.10", "channel": 11}))?;
 
     assert_eq!(
-        assess_with_profiles(&profiles, KEY, &safe, |_, _| None).class,
+        assess_with_profiles(&profiles, KEY, &safe, &[], |_, _| None).class,
         ChangeClass::Safe
     );
     assert_eq!(
-        assess_with_profiles(&profiles, restart, &safe, |_, _| None).class,
+        assess_with_profiles(&profiles, restart, &safe, &[], |_, _| None).class,
         ChangeClass::BriefCpeDrop
     );
     assert_eq!(
-        assess_with_profiles(&profiles, restart, &high, |_, _| None).class,
+        assess_with_profiles(&profiles, restart, &high, &[], |_, _| None).class,
         ChangeClass::CanBreakCpeLink
     );
     Ok(())
@@ -117,13 +117,13 @@ fn missing_and_conflicting_evidence_hold_the_target() -> Result<(), SchemaError>
         },
     ] {
         assert_eq!(
-            assess_with_profiles(&[PROFILE], key, &draft, |_, _| None),
+            assess_with_profiles(&[PROFILE], key, &draft, &[], |_, _| None),
             held
         );
     }
-    assert_eq!(assess(KEY, &draft, |_, _| None), held);
+    assert_eq!(assess(KEY, &draft, &[], |_, _| None), held);
     assert_eq!(
-        assess_with_profiles(&[PROFILE, PROFILE], KEY, &draft, |_, _| None),
+        assess_with_profiles(&[PROFILE, PROFILE], KEY, &draft, &[], |_, _| None),
         held
     );
     let unknown_method = Profile {
@@ -131,12 +131,51 @@ fn missing_and_conflicting_evidence_hold_the_target() -> Result<(), SchemaError>
         ..PROFILE
     };
     assert_eq!(
-        assess_with_profiles(&[unknown_method], KEY, &draft, |_, _| None),
+        assess_with_profiles(&[unknown_method], KEY, &draft, &[], |_, _| None),
         Assessment {
             class: ChangeClass::Unknown,
             gaps: vec![Gap::UnknownMethodClass]
         },
     );
+    Ok(())
+}
+
+#[test]
+fn duplicate_profile_entries_hold_the_target() -> Result<(), SchemaError> {
+    const RULE: PasswordRule = PasswordRule {
+        min_bytes: 8,
+        max_bytes: 16,
+        required: &[],
+    };
+    let draft = Draft::standard(&json!({"ntp": "192.0.2.10"}))?;
+    for profile in [
+        Profile {
+            fields: &[
+                (Field::Ntp, Support::Classified(ChangeClass::Safe)),
+                (Field::Ntp, Support::Unsupported),
+            ],
+            ..PROFILE
+        },
+        Profile {
+            association_modes: &[
+                (AssociationMode::Locked, true),
+                (AssociationMode::Locked, false),
+            ],
+            ..PROFILE
+        },
+        Profile {
+            passwords: &[("admin", RULE), ("admin", RULE)],
+            ..PROFILE
+        },
+    ] {
+        assert_eq!(
+            assess_with_profiles(&[profile], KEY, &draft, &[], |_, _| None),
+            Assessment {
+                class: ChangeClass::Unknown,
+                gaps: vec![Gap::InvalidProfile],
+            },
+        );
+    }
     Ok(())
 }
 
@@ -147,7 +186,7 @@ fn omitted_and_explicitly_unknown_fields_hold_the_target() -> Result<(), SchemaE
         "syslog": "192.0.2.10"
     }))?;
     assert_eq!(
-        assess_with_profiles(&[PROFILE], KEY, &draft, |_, _| None),
+        assess_with_profiles(&[PROFILE], KEY, &draft, &[], |_, _| None),
         Assessment {
             class: ChangeClass::Unknown,
             gaps: vec![
@@ -161,33 +200,50 @@ fn omitted_and_explicitly_unknown_fields_hold_the_target() -> Result<(), SchemaE
 
 #[test]
 fn scope_value_override_preserves_support_and_class() -> Result<(), SchemaError> {
-    for channel in [11, 6] {
-        let draft = Draft::standard(&json!({"channel": channel}))?;
-        assert_eq!(
-            assess_with_profiles(&[PROFILE], KEY, &draft, |_, _| None),
-            Assessment {
-                class: ChangeClass::CanBreakCpeLink,
-                gaps: vec![]
-            },
-        );
-    }
+    let inherited = Draft::standard(&json!({"channel": 11}))?;
+    let draft = Draft::standard(&json!({"channel": 6}))?;
+    assert_eq!(
+        assess_with_profiles(&[PROFILE], KEY, &draft, &[inherited], |_, _| None),
+        Assessment {
+            class: ChangeClass::CanBreakCpeLink,
+            gaps: vec![]
+        },
+    );
 
     for server in ["192.0.2.10", "192.0.2.11"] {
         let value = json!({"server": server, "secret": {"id": "fixture-radius", "version": 1}});
         let admin = Draft::standard(&json!({"admin_radius": &value}))?;
         let subscriber = Draft::standard(&json!({"subscriber_radius": &value}))?;
         assert_eq!(
-            assess_with_profiles(&[PROFILE], KEY, &admin, |_, _| None).class,
+            assess_with_profiles(&[PROFILE], KEY, &admin, &[], |_, _| None).class,
             ChangeClass::Safe
         );
         assert_eq!(
-            assess_with_profiles(&[PROFILE], KEY, &subscriber, |_, _| None),
+            assess_with_profiles(&[PROFILE], KEY, &subscriber, &[], |_, _| None),
             Assessment {
                 class: ChangeClass::Unknown,
                 gaps: vec![Gap::UnsupportedField(Field::SubscriberRadius)]
             },
         );
     }
+    Ok(())
+}
+
+#[test]
+fn narrower_association_override_preserves_inherited_hold() -> Result<(), SchemaError> {
+    let inherited = Draft::standard(&json!({
+        "association": {"mode": "roam_with_priority", "access_points": ["ap-1", "ap-2"]}
+    }))?;
+    let draft = Draft::standard(&json!({
+        "association": {"mode": "locked", "access_points": ["ap-1"]}
+    }))?;
+    assert_eq!(
+        assess_with_profiles(&[PROFILE], KEY, &draft, &[inherited], |_, _| None),
+        Assessment {
+            class: ChangeClass::Unknown,
+            gaps: vec![Gap::UnsupportedAssociationMode],
+        },
+    );
     Ok(())
 }
 
@@ -215,7 +271,7 @@ fn association_modes_require_independent_evidence() -> Result<(), SchemaError> {
             &json!({"fields": {"association": {"mode": mode, "access_points": aps}}}),
         )?;
         assert_eq!(
-            assess_with_profiles(&[PROFILE], KEY, &draft, |_, _| None),
+            assess_with_profiles(&[PROFILE], KEY, &draft, &[], |_, _| None),
             Assessment { class, gaps }
         );
     }
@@ -242,7 +298,7 @@ fn account_shape_and_password_rules_are_independent() -> Result<(), SchemaError>
         ..PROFILE
     };
     assert_eq!(
-        assess_with_profiles(&[many], KEY, &draft, load).class,
+        assess_with_profiles(&[many], KEY, &draft, &[], load).class,
         ChangeClass::Safe
     );
     for profile in [
@@ -252,7 +308,7 @@ fn account_shape_and_password_rules_are_independent() -> Result<(), SchemaError>
             ..PROFILE
         },
     ] {
-        let result = assess_with_profiles(&[profile], KEY, &draft, load);
+        let result = assess_with_profiles(&[profile], KEY, &draft, &[], load);
         assert_eq!(
             result,
             Assessment {
@@ -277,7 +333,7 @@ fn account_shape_and_password_rules_are_independent() -> Result<(), SchemaError>
         ),
         (None, Gap::PasswordUnavailable),
     ] {
-        let result = assess_with_profiles(std::slice::from_ref(&many), KEY, &draft, |_, _| {
+        let result = assess_with_profiles(std::slice::from_ref(&many), KEY, &draft, &[], |_, _| {
             password.map(|bytes| Zeroizing::new(bytes.to_vec()))
         });
         assert_eq!(
@@ -314,7 +370,12 @@ fn standard_and_template_reject_bad_shapes_without_echoing_input() {
             SchemaError::InvalidField(Field::Association),
         ),
     ] {
-        assert_eq!(Draft::standard(&payload).err(), Some(error));
+        let actual = Draft::standard(&payload).err();
+        assert!(actual.as_ref().is_some_and(|error| {
+            !format!("{error}").contains("test-marker")
+                && !format!("{error:?}").contains("test-marker")
+        }));
+        assert_eq!(actual, Some(error));
     }
     assert_eq!(
         Draft::template(&json!({"fields": {"channel": 0}})).err(),
