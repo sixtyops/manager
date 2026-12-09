@@ -1,0 +1,377 @@
+//! Durable queue and site leases. Timestamps use UTC Unix milliseconds.
+
+use std::{future::Future, time::Duration};
+
+use sqlx::{SqliteConnection, SqlitePool, sqlite::SqliteConnectOptions};
+
+const MAX_PENDING_JOBS: i64 = 10_000;
+
+/// Records `lease.claimed` in the same SQLite transaction as the claim.
+pub trait ClaimAudit {
+    /// Insert one audit row on this connection. Use only database I/O.
+    ///
+    /// # Errors
+    ///
+    /// Return a database error if the insert fails. The queue rolls back the claim.
+    fn record_claim(
+        &self,
+        connection: &mut SqliteConnection,
+        claim: ClaimEvent<'_>,
+    ) -> impl Future<Output = sqlx::Result<()>> + Send;
+}
+
+/// Safe fields for a lease claim audit row.
+pub struct ClaimEvent<'a> {
+    pub site_id: &'a str,
+    pub job_id: i64,
+    pub generation: i64,
+    pub claimed_at: i64,
+}
+
+/// A fence for one job at one site. Only the queue issues leases.
+pub struct Lease {
+    site_id: String,
+    job_id: i64,
+    owner: String,
+    expires_at: i64,
+    generation: i64,
+}
+
+impl Lease {
+    /// Return the durable job ID.
+    #[must_use]
+    pub fn job_id(&self) -> i64 {
+        self.job_id
+    }
+
+    /// Return the lease expiry.
+    #[must_use]
+    pub fn expires_at(&self) -> i64 {
+        self.expires_at
+    }
+
+    /// Return the site lease generation.
+    #[must_use]
+    pub fn generation(&self) -> i64 {
+        self.generation
+    }
+}
+
+/// The work permitted by the recorded state. Dispatch requires a committed transition.
+pub enum Claim {
+    Ready(Lease),
+    Recover(Lease),
+    DispatchRecorded(Lease),
+}
+
+/// A fenced job state change.
+#[derive(Clone, Copy)]
+pub enum Transition {
+    /// Commit intent before the executor sends a device write.
+    RecordDispatch,
+    /// Release the site and require readback before a new write.
+    RequireRecovery,
+    /// Confirm that an earlier write had no effect and cannot take effect later.
+    ConfirmNoEffect,
+    /// Release a claim with no outstanding dispatch.
+    Requeue,
+    /// Record a known successful result.
+    Complete,
+    /// Record a known failed result.
+    Fail,
+    /// Hold the job for review after the result is known.
+    Hold,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum QueueError {
+    #[error("Queue has reached its pending job limit")]
+    Full,
+    #[error("Lease requires an owner and an expiry later than the claim time")]
+    InvalidLease,
+    #[error("Lease is stale or the job state rejects this transition")]
+    TransitionRejected,
+    #[error("Queue database operation failed")]
+    Storage(#[from] sqlx::Error),
+    #[error("Queue commit failed. Read back state before retrying")]
+    Commit(#[source] sqlx::Error),
+}
+
+/// SQLite adapter for Manager's queue. The service applies migrations before use.
+pub struct Queue<A> {
+    pool: SqlitePool,
+    audit: A,
+}
+
+impl<A: ClaimAudit> Queue<A> {
+    /// Connect to Manager's database with a five-second SQLite busy timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if SQLite cannot open the database.
+    pub async fn connect(options: SqliteConnectOptions, audit: A) -> Result<Self, QueueError> {
+        let pool = SqlitePool::connect_with(options.busy_timeout(Duration::from_secs(5))).await?;
+        Ok(Self { pool, audit })
+    }
+
+    /// Return the original job ID for a repeated operation key.
+    ///
+    /// A claimed or held job keeps its slot so it can return to the queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Full` if pending jobs occupy all slots, or a database error.
+    /// After `Commit`, use [Self::job_id] to check if the enqueue took effect.
+    pub async fn enqueue(
+        &self,
+        operation_key: &str,
+        site_id: &str,
+        now: i64,
+    ) -> Result<i64, QueueError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(job_id) =
+            sqlx::query_scalar("SELECT id FROM queue_jobs WHERE operation_key = ?")
+                .bind(operation_key)
+                .fetch_optional(&mut *tx)
+                .await?
+        {
+            tx.rollback().await?;
+            return Ok(job_id);
+        }
+
+        let job_id = sqlx::query_scalar(
+            "INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
+             SELECT ?, ?, 'queued', ?, ? WHERE (
+                 SELECT count(*) FROM queue_jobs
+                 WHERE state IN ('queued', 'claimed', 'dispatching', 'uncertain', 'held')
+             ) < ? RETURNING id",
+        )
+        .bind(operation_key)
+        .bind(site_id)
+        .bind(now)
+        .bind(now)
+        .bind(MAX_PENDING_JOBS)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(QueueError::Full)?;
+        tx.commit().await.map_err(QueueError::Commit)?;
+        Ok(job_id)
+    }
+
+    /// Look up a committed job ID by operation key.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if the lookup fails.
+    pub async fn job_id(&self, operation_key: &str) -> Result<Option<i64>, QueueError> {
+        Ok(
+            sqlx::query_scalar("SELECT id FROM queue_jobs WHERE operation_key = ?")
+                .bind(operation_key)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Claim work for one site. Recovery takes priority over queued jobs.
+    ///
+    /// Use a fresh owner token for each claim request. After `Commit`, check
+    /// [Self::current_claim] with that token before acting. Returns `None` if
+    /// the site has a current lease or has no work.
+    ///
+    /// # Errors
+    ///
+    /// Invalid leases, storage errors, and audit errors leave the prior queue state intact.
+    pub async fn claim(
+        &self,
+        site_id: &str,
+        owner: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<Option<Claim>, QueueError> {
+        if owner.is_empty() || expires_at <= now {
+            return Err(QueueError::InvalidLease);
+        }
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let candidate = sqlx::query_as::<_, (i64, String)>(
+            "SELECT id, state FROM queue_jobs
+             WHERE site_id = ? AND state IN ('queued', 'claimed', 'dispatching', 'uncertain')
+               AND NOT EXISTS (
+                   SELECT 1 FROM queue_site_leases WHERE site_id = ? AND expires_at > ?
+               )
+             ORDER BY state = 'queued', id LIMIT 1",
+        )
+        .bind(site_id)
+        .bind(site_id)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((job_id, state)) = candidate else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+
+        let recover = matches!(state.as_str(), "dispatching" | "uncertain");
+        let state = if recover { "uncertain" } else { "claimed" };
+        sqlx::query("UPDATE queue_jobs SET state = ?, updated_at = ? WHERE id = ?")
+            .bind(state)
+            .bind(now)
+            .bind(job_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let generation = sqlx::query_scalar(
+            "INSERT INTO queue_site_leases (site_id, job_id, owner, expires_at, generation)
+             VALUES (?, ?, ?, ?, 1)
+             ON CONFLICT(site_id) DO UPDATE SET
+                 job_id = excluded.job_id,
+                 owner = excluded.owner,
+                 expires_at = excluded.expires_at,
+                 generation = queue_site_leases.generation + 1
+             RETURNING generation",
+        )
+        .bind(site_id)
+        .bind(job_id)
+        .bind(owner)
+        .bind(expires_at)
+        .fetch_one(&mut *tx)
+        .await?;
+        self.audit
+            .record_claim(
+                &mut tx,
+                ClaimEvent {
+                    site_id,
+                    job_id,
+                    generation,
+                    claimed_at: now,
+                },
+            )
+            .await?;
+        tx.commit().await.map_err(QueueError::Commit)?;
+        tracing::info!(
+            event = "lease.claimed",
+            site_id,
+            job_id,
+            generation,
+            stage = state
+        );
+        let lease = Lease {
+            site_id: site_id.into(),
+            job_id,
+            owner: owner.into(),
+            expires_at,
+            generation,
+        };
+        Ok(Some(if recover {
+            Claim::Recover(lease)
+        } else {
+            Claim::Ready(lease)
+        }))
+    }
+
+    /// Read a current claim by its request token.
+    ///
+    /// `DispatchRecorded` means a write can be outstanding. Require recovery
+    /// before another dispatch. A read does not extend the lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if the lookup fails.
+    pub async fn current_claim(
+        &self,
+        site_id: &str,
+        owner: &str,
+        now: i64,
+    ) -> Result<Option<Claim>, QueueError> {
+        let row = sqlx::query_as::<_, (i64, i64, i64, String)>(
+            "SELECT job.id, lease.expires_at, lease.generation, job.state
+             FROM queue_site_leases AS lease JOIN queue_jobs AS job ON job.id = lease.job_id
+             WHERE lease.site_id = ? AND lease.owner = ? AND lease.expires_at > ?",
+        )
+        .bind(site_id)
+        .bind(owner)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|(job_id, expires_at, generation, state)| {
+            let lease = Lease {
+                site_id: site_id.into(),
+                job_id,
+                owner: owner.into(),
+                expires_at,
+                generation,
+            };
+            match state.as_str() {
+                "claimed" => Claim::Ready(lease),
+                "dispatching" => Claim::DispatchRecorded(lease),
+                _ => Claim::Recover(lease),
+            }
+        }))
+    }
+
+    /// Apply a state change with the owner, generation, and expiry fence.
+    ///
+    /// Use the current UTC time for each transition. Uncertain dispatch
+    /// requires readback at the device.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TransitionRejected` if the fence or state fails, or a database
+    /// error. On a commit error, read back the claim before another dispatch.
+    pub async fn transition(
+        &self,
+        lease: &Lease,
+        now: i64,
+        transition: Transition,
+    ) -> Result<(), QueueError> {
+        let (state, release) = match transition {
+            Transition::RecordDispatch => ("dispatching", false),
+            Transition::RequireRecovery => ("uncertain", true),
+            Transition::ConfirmNoEffect => ("claimed", false),
+            Transition::Requeue => ("queued", true),
+            Transition::Complete => ("done", true),
+            Transition::Fail => ("failed", true),
+            Transition::Hold => ("held", true),
+        };
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query(
+            "UPDATE queue_jobs SET state = ?1, updated_at = ?2
+             WHERE id = ?3 AND site_id = ?4
+               AND CASE state
+                   WHEN 'claimed' THEN ?1 IN ('dispatching', 'queued', 'done', 'failed', 'held')
+                   WHEN 'dispatching' THEN ?1 IN ('uncertain', 'done', 'failed', 'held')
+                   WHEN 'uncertain' THEN ?1 IN ('claimed', 'uncertain', 'done', 'failed', 'held')
+               END
+               AND EXISTS (
+                   SELECT 1 FROM queue_site_leases
+                   WHERE site_id = ?4 AND job_id = ?3
+                     AND owner = ?5 AND generation = ?6 AND expires_at > ?2
+               )",
+        )
+        .bind(state)
+        .bind(now)
+        .bind(lease.job_id)
+        .bind(&lease.site_id)
+        .bind(&lease.owner)
+        .bind(lease.generation)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(QueueError::TransitionRejected);
+        }
+        if release {
+            sqlx::query(
+                "UPDATE queue_site_leases SET job_id = NULL, owner = NULL, expires_at = NULL
+                 WHERE site_id = ?",
+            )
+            .bind(&lease.site_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await.map_err(QueueError::Commit)
+    }
+}
+
+#[cfg(test)]
+mod tests;
