@@ -137,11 +137,13 @@ impl SecretStore {
 }
 
 async fn replace_rows(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+    // Keep live Stop and failure holds. Keep the failed jobs that the holds reference.
     sqlx::raw_sql(
-        "DELETE FROM main.config_failure_holds;
-         DELETE FROM main.config_job_admission;
-         DELETE FROM main.queue_site_leases;
-         DELETE FROM main.queue_jobs;
+        "DELETE FROM main.queue_site_leases;
+         DELETE FROM main.config_job_admission
+             WHERE job_id NOT IN (SELECT job_id FROM main.config_failure_holds);
+         DELETE FROM main.queue_jobs
+             WHERE id NOT IN (SELECT job_id FROM main.config_failure_holds);
          DELETE FROM main.sessions;
          DELETE FROM main.standard_assignments;
          DELETE FROM main.ap_group_memberships;
