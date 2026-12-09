@@ -1,3 +1,7 @@
+use std::fs::{self, File};
+
+use tracing::instrument::WithSubscriber;
+
 use super::*;
 use crate::{auth::password, bootstrap::storage::Database};
 
@@ -70,7 +74,20 @@ async fn settings_patch_preserves_other_rows_and_audits_each_change_once() -> Te
 
     let mut patch = temperature();
     patch.insert("timezone".into(), "UTC".into());
-    service.update(token, Ok(patch.clone())).await?;
+    let marker = "synthetic-webhook-marker-1135";
+    patch.insert(
+        SLACK_WEBHOOK.into(),
+        format!("https://hooks.slack.com/services/TEST/TEST/{marker}").into(),
+    );
+    let trace_path = dir.path().join("trace.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(File::create(&trace_path)?)
+        .finish();
+    service
+        .update(token, Ok(patch.clone()))
+        .with_subscriber(subscriber)
+        .await?;
     service.update(token, Ok(patch)).await?;
     service
         .update(
@@ -78,18 +95,27 @@ async fn settings_patch_preserves_other_rows_and_audits_each_change_once() -> Te
             Ok(BTreeMap::from([("temperature_unit".into(), "f".into())])),
         )
         .await?;
-    let audit: Vec<(String, String)> = sqlx::query_as(
-        "SELECT actor, request_id FROM audit_events WHERE action = 'settings.update' ORDER BY id",
+    let audit: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT actor, request_id, target, detail_json FROM audit_events
+         WHERE action = 'settings.update' ORDER BY id",
     )
     .fetch_all(db.pool())
     .await?;
     assert_eq!(audit.len(), 2);
     assert!(
-        audit
-            .iter()
-            .all(|(actor, id)| actor == "admin" && !id.is_empty())
+        audit.iter().all(|(actor, id, target, _)| actor == "admin"
+            && !id.is_empty()
+            && target == "settings")
     );
     assert_ne!(audit[0].1, audit[1].1);
+    assert!(!format!("{audit:?}").contains(marker));
+    let trace = fs::read_to_string(trace_path)?;
+    assert!(!trace.contains(marker));
+    assert!(
+        trace
+            .lines()
+            .any(|line| line.contains("settings.changed") && line.contains(&audit[0].1))
+    );
     let settings = service.read(token).await?;
     assert_eq!(
         settings.settings.get("timezone").map(String::as_str),

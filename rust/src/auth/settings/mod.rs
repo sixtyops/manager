@@ -206,11 +206,12 @@ fn normalize(key: &str, value: &Value) -> Result<String, AuthError> {
         }
         "timezone" => {
             value.is_string()
-                && IANA_ZONES
-                    .lines()
-                    .filter(|line| !line.starts_with('#'))
-                    .flat_map(str::split_ascii_whitespace)
-                    .any(|zone| zone == text)
+                && (text == "auto"
+                    || IANA_ZONES
+                        .lines()
+                        .filter(|line| !line.starts_with('#'))
+                        .flat_map(str::split_ascii_whitespace)
+                        .any(|zone| zone == text))
         }
         SLACK_WEBHOOK => {
             value.is_string()

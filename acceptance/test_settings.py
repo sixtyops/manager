@@ -1,6 +1,3 @@
-import sqlite3
-from contextlib import closing
-
 import pytest
 
 from .auth import complete_setup, login
@@ -38,55 +35,91 @@ def test_settings_survive_restart(target, admin_password):
         assert {key: settings[key] for key in updates} == updates
 
 
-@pytest.mark.known_bug(
-    reason="settings accepts unknown time zones and malformed scheduler scopes",
+def test_settings_can_return_to_auto_timezone(admin_client):
+    for patch in (
+        {"timezone": "America/Chicago", "temperature_unit": "c"},
+        {"timezone": "auto"},
+    ):
+        saved = admin_client.put("/api/settings", json=patch)
+        assert saved.status_code == 200
+        assert saved.json()["success"] is True
+
+        current = admin_client.get("/api/settings")
+        assert current.status_code == 200
+        assert current.json()["settings"]["timezone"] == patch["timezone"]
+
+
+class UnknownTimeZoneAccepted(Exception):
+    pass
+
+
+class InvalidSchedulerScopeAccepted(Exception):
+    pass
+
+
+invalid_scope_bug = pytest.mark.known_bug(
+    reason="Python saves malformed scheduler scopes",
     issue="https://github.com/sixtyops/manager/issues/1128",
-    raises=AssertionError,
+    raises=InvalidSchedulerScopeAccepted,
 )
-def test_invalid_scheduler_settings_reject_the_patch(admin_client):
-    saved = admin_client.put("/api/settings", json={
+
+
+@pytest.mark.parametrize(("scope", "patch"), [
+    pytest.param(
+        "sites", {"timezone": "America/No_Such_City"}, id="unknown-time-zone",
+        marks=pytest.mark.known_bug(
+            reason="Python saves unknown time zones",
+            issue="https://github.com/sixtyops/manager/issues/1128",
+            raises=UnknownTimeZoneAccepted,
+        ),
+    ),
+    pytest.param("sites", {"schedule_scope_data": "1,west"},
+                 id="non-numeric-site-id", marks=invalid_scope_bug),
+    pytest.param("sites", {"schedule_scope_data": "0"},
+                 id="zero-site-id", marks=invalid_scope_bug),
+    pytest.param("sites", {"schedule_scope_data": "9223372036854775808"},
+                 id="out-of-range-site-id", marks=invalid_scope_bug),
+    pytest.param("sites", {"schedule_scope": "aps"},
+                 id="site-ids-as-ap-addresses", marks=invalid_scope_bug),
+    pytest.param("aps", {"schedule_scope_data": "192.0.2.31,not-an-ip"},
+                 id="invalid-ap-address", marks=invalid_scope_bug),
+    pytest.param("aps", {"schedule_scope_data": "192.0.2.31,"},
+                 id="missing-ap-address", marks=invalid_scope_bug),
+    pytest.param("aps", {"schedule_scope": "sites"},
+                 id="ap-addresses-as-site-ids", marks=invalid_scope_bug),
+])
+def test_invalid_scheduler_settings_reject_the_patch(admin_client, scope, patch):
+    seed = {
         "temperature_unit": "f",
         "timezone": "America/Chicago",
-        "schedule_scope": "sites",
-        "schedule_scope_data": "1, 23",
-    })
+        "schedule_scope": scope,
+        "schedule_scope_data": "1, 23" if scope == "sites" else "192.0.2.31, 2001:db8::1",
+    }
+    saved = admin_client.put("/api/settings", json=seed)
     assert saved.status_code == 200
-    initial = admin_client.get("/api/settings").json()["settings"]
+    assert saved.json()["success"] is True
+    before = admin_client.get("/api/settings")
+    assert before.status_code == 200
+    initial = before.json()["settings"]
+    assert {key: initial[key] for key in seed} == seed
 
-    def assert_rejected(patch, settings):
-        response = admin_client.put("/api/settings", json={"temperature_unit": "c", **patch})
-        assert response.status_code == 400
-        assert admin_client.get("/api/settings").json()["settings"] == settings
+    updates = {"temperature_unit": "c", **patch}
+    response = admin_client.put("/api/settings", json=updates)
+    after = admin_client.get("/api/settings")
+    assert after.status_code == 200
+    current = after.json()["settings"]
+    if response.status_code == 200:
+        assert response.json()["success"] is True
+        assert current == (initial | updates)
+        if "timezone" in patch:
+            raise UnknownTimeZoneAccepted("Manager saved an unknown time zone.")
+        raise InvalidSchedulerScopeAccepted("Manager saved an invalid scheduler scope.")
 
-    for patch in (
-        {"timezone": "America/No_Such_City"},
-        {"schedule_scope_data": "1,west"},
-        {"schedule_scope_data": "0"},
-        {"schedule_scope_data": "9223372036854775808"},
-        {"schedule_scope": "aps"},
-    ):
-        assert_rejected(patch, initial)
-
-    saved = admin_client.put("/api/settings", json={
-        "schedule_scope": "aps",
-        "schedule_scope_data": "192.0.2.31, 2001:db8::1",
-    })
-    assert saved.status_code == 200
-    current = admin_client.get("/api/settings").json()["settings"]
-    assert current["schedule_scope"] == "aps"
-    assert current["schedule_scope_data"] == "192.0.2.31, 2001:db8::1"
-
-    assert_rejected({"schedule_scope_data": "192.0.2.31,not-an-ip"}, current)
-    assert_rejected({"schedule_scope_data": "192.0.2.31,"}, current)
-    assert_rejected({"schedule_scope": "sites"}, current)
+    assert response.status_code == 400
+    assert current == initial
 
 
-@pytest.mark.known_bug(
-    reason="Python does not audit settings updates",
-    issue="https://github.com/sixtyops/manager/issues/1096",
-    raises=AssertionError,
-)
-def test_settings_webhook_stays_out_of_responses_audit_and_trace(target, manager, admin_client):
+def test_settings_webhook_stays_out_of_responses(admin_client):
     marker = "synthetic-webhook-marker-1135"
     webhook = f"https://hooks.slack.com/services/TEST/TEST/{marker}"
     saved = admin_client.put("/api/settings", json={
@@ -100,27 +133,3 @@ def test_settings_webhook_stays_out_of_responses_audit_and_trace(target, manager
     assert current.status_code == 200
     assert marker not in current.text
     assert current.json()["settings"]["slack_webhook_url"] == "********"
-
-    if target.name == "python":
-        response = admin_client.get("/api/audit-log", params={"action": "settings.update"})
-        assert response.status_code == 200
-        audit = response.json()["entries"]
-        assert audit
-    else:
-        with closing(sqlite3.connect(manager.db_path)) as database:
-            database.row_factory = sqlite3.Row
-            audit = [dict(row) for row in database.execute(
-                "SELECT * FROM audit_events WHERE action = ?", ("settings.update",)
-            )]
-        assert len(audit) == 1
-        assert audit[0]["target"] == "settings"
-        assert audit[0]["actor"] == "admin"
-        assert audit[0]["request_id"]
-
-    assert marker not in str(audit)
-    trace = (target.work_dir / "manager.log").read_text()
-    assert marker not in trace
-    assert any(
-        "settings.changed" in line and audit[0]["request_id"] in line
-        for line in trace.splitlines()
-    )
