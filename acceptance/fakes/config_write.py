@@ -38,6 +38,8 @@ class FakeConfigWrite:
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = 2
+
             def log_message(self, *_args):
                 pass
 

@@ -284,7 +284,7 @@ async fn stop_before_permit_rejects_even_a_live_eligible_claim() {
 async fn permit_before_stop_completes_with_its_result_audit() {
     let (_directory, service) = setup().await;
     let lease = admitted_claim(&service, "[1]").await;
-    let _permit = service
+    let permit = service
         .queue
         .grant_permit(&lease, 1, &FENCE, clock)
         .await
@@ -307,7 +307,12 @@ async fn permit_before_stop_completes_with_its_result_audit() {
     ));
     service
         .queue
-        .record_outcome(&lease, AttemptOutcome::Succeeded, clock)
+        .record_outcome(
+            &lease,
+            (permit.target_id(), permit.attempt_id()),
+            AttemptOutcome::Succeeded,
+            clock,
+        )
         .await
         .unwrap();
     assert_eq!(state(&service, &lease).await, "done");
@@ -364,7 +369,7 @@ async fn permit_audit_failure_rolls_back_dispatch_intent() {
 async fn stop_holds_remaining_targets_after_an_attempt_finishes() {
     let (_directory, service) = setup().await;
     let lease = admitted_claim(&service, "[1,2]").await;
-    let _permit = service
+    let permit = service
         .queue
         .grant_permit(&lease, 1, &FENCE, clock)
         .await
@@ -379,7 +384,12 @@ async fn stop_holds_remaining_targets_after_an_attempt_finishes() {
     .unwrap();
     service
         .queue
-        .record_outcome(&lease, AttemptOutcome::Succeeded, clock)
+        .record_outcome(
+            &lease,
+            (permit.target_id(), permit.attempt_id()),
+            AttemptOutcome::Succeeded,
+            clock,
+        )
         .await
         .unwrap();
     assert_eq!(state(&service, &lease).await, "held");
@@ -399,7 +409,7 @@ async fn stop_holds_remaining_targets_after_an_attempt_finishes() {
 async fn result_audit_failure_preserves_the_fence_and_pending_attempt() {
     let (_directory, service) = setup().await;
     let lease = admitted_claim(&service, "[1,2]").await;
-    let _permit = service
+    let permit = service
         .queue
         .grant_permit(&lease, 1, &FENCE, clock)
         .await
@@ -415,7 +425,12 @@ async fn result_audit_failure_preserves_the_fence_and_pending_attempt() {
     assert!(matches!(
         service
             .queue
-            .record_outcome(&lease, AttemptOutcome::Failed, clock)
+            .record_outcome(
+                &lease,
+                (permit.target_id(), permit.attempt_id()),
+                AttemptOutcome::Failed,
+                clock
+            )
             .await,
         Err(QueueError::Storage(_))
     ));
@@ -440,7 +455,12 @@ async fn result_audit_failure_preserves_the_fence_and_pending_attempt() {
         .unwrap();
     service
         .queue
-        .record_outcome(&lease, AttemptOutcome::Succeeded, clock)
+        .record_outcome(
+            &lease,
+            (permit.target_id(), permit.attempt_id()),
+            AttemptOutcome::Succeeded,
+            clock,
+        )
         .await
         .unwrap();
     let next = claim(&service).await;
@@ -449,7 +469,7 @@ async fn result_audit_failure_preserves_the_fence_and_pending_attempt() {
         service.queue.grant_permit(&next, 1, &FENCE, clock).await,
         Err(QueueError::TransitionRejected)
     ));
-    let _permit = service
+    let next_permit = service
         .queue
         .grant_permit(&next, 2, &FENCE, clock)
         .await
@@ -457,13 +477,23 @@ async fn result_audit_failure_preserves_the_fence_and_pending_attempt() {
     assert!(matches!(
         service
             .queue
-            .record_outcome(&lease, AttemptOutcome::Succeeded, clock)
+            .record_outcome(
+                &lease,
+                (permit.target_id(), permit.attempt_id()),
+                AttemptOutcome::Succeeded,
+                clock
+            )
             .await,
         Err(QueueError::TransitionRejected)
     ));
     service
         .queue
-        .record_outcome(&next, AttemptOutcome::Failed, clock)
+        .record_outcome(
+            &next,
+            (next_permit.target_id(), next_permit.attempt_id()),
+            AttemptOutcome::Failed,
+            clock,
+        )
         .await
         .unwrap();
     assert_eq!(state(&service, &next).await, "failed");
@@ -515,6 +545,21 @@ async fn assert_failure_hold_resolves_once(pool: &SqlitePool, hold_id: i64) {
     );
 }
 
+async fn fail_config_attempt(service: &Service, job: i64, now: ClockReading) {
+    let lease = overnight_claim(service, job, now).await;
+    let queue = &service.queue;
+    let permit = queue.grant_permit(&lease, 1, &FENCE, || now).await.unwrap();
+    queue
+        .record_outcome(
+            &lease,
+            (permit.target_id(), permit.attempt_id()),
+            AttemptOutcome::Failed,
+            || now,
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn failed_window_stays_closed_and_later_window_requires_resolution_after_restart() {
     let (directory, service) = setup().await;
@@ -525,17 +570,7 @@ async fn failed_window_stays_closed_and_later_window_requires_resolution_after_r
         monotonic: Instant::now(),
     };
     let failed_window = now("2020-12-10T01:00:00Z");
-    let lease = overnight_claim(&service, first, failed_window).await;
-    let _permit = service
-        .queue
-        .grant_permit(&lease, 1, &FENCE, || failed_window)
-        .await
-        .unwrap();
-    service
-        .queue
-        .record_outcome(&lease, AttemptOutcome::Failed, || failed_window)
-        .await
-        .unwrap();
+    fail_config_attempt(&service, first, failed_window).await;
     let hold: (i64, String, i64, i64, i64, i64, String) = sqlx::query_as(
         "SELECT id, window_start_date, window_cutoff_at, job_id, device_id, failed_at, failure_code
          FROM config_failure_holds WHERE resolved_at IS NULL",

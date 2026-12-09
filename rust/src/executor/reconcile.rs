@@ -66,7 +66,8 @@ impl<A: ClaimAudit> Queue<A> {
         else {
             return Ok(false);
         };
-        self.record_outcome(lease, outcome, clock).await?;
+        self.record_outcome(lease, (target, attempt), outcome, clock)
+            .await?;
         Ok(true)
     }
 }

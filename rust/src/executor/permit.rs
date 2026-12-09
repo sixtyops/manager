@@ -262,21 +262,23 @@ impl<A: ClaimAudit> Queue<A> {
     ///
     /// # Errors
     ///
-    /// A stale fence or missing attempt rejects the outcome. A storage or
-    /// audit error rolls back the result. Read back state on a commit error.
+    /// Rejects a stale fence or a mismatch with the observed target and attempt.
+    /// A storage or audit error rolls back the result. Read back state on a commit error.
     pub(crate) async fn record_outcome(
         &self,
         lease: &Lease,
+        observed_attempt: (i64, i64),
         outcome: AttemptOutcome,
         read_clock: impl FnOnce() -> ClockReading,
     ) -> Result<(), QueueError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = read_clock();
         let (target_id, attempt_id) = Self::pending_attempt(&mut tx, lease).await?;
-        if now.monotonic
-            >= self
-                .lease_deadline(&lease.site_id, lease.generation)
-                .await?
+        if (target_id, attempt_id) != observed_attempt
+            || now.monotonic
+                >= self
+                    .lease_deadline(&lease.site_id, lease.generation)
+                    .await?
         {
             return Err(QueueError::TransitionRejected);
         }

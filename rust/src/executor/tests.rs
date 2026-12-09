@@ -71,7 +71,12 @@ async fn permit_before_cancel_preserves_recovery_and_stops_remaining_targets() {
     assert!(ordered);
     service
         .queue
-        .record_outcome(&lease, AttemptOutcome::Succeeded, clock)
+        .record_outcome(
+            &lease,
+            (permit.target_id(), permit.attempt_id()),
+            AttemptOutcome::Succeeded,
+            clock,
+        )
         .await
         .unwrap();
     let status = crate::executor::status(service.pool(), lease.job_id())
@@ -210,7 +215,12 @@ async fn pending_attempt_reserves_cpe_after_it_moves_to_another_site() {
     }));
     service
         .queue
-        .record_outcome(&old, AttemptOutcome::Succeeded, clock)
+        .record_outcome(
+            &old,
+            (permit.target_id(), permit.attempt_id()),
+            AttemptOutcome::Succeeded,
+            clock,
+        )
         .await
         .unwrap();
     assert!(
@@ -231,6 +241,18 @@ async fn outcome_requires_an_unresolved_attempt_before_clearing_the_marker() {
         .grant_permit(&lease, 1, &FENCE, clock)
         .await
         .unwrap();
+    assert!(matches!(
+        service
+            .queue
+            .record_outcome(
+                &lease,
+                (2, permit.attempt_id()),
+                AttemptOutcome::Failed,
+                clock
+            )
+            .await,
+        Err(QueueError::TransitionRejected)
+    ));
     sqlx::query("DELETE FROM config_write_attempts WHERE id = ?")
         .bind(permit.attempt_id())
         .execute(service.pool())
@@ -240,7 +262,12 @@ async fn outcome_requires_an_unresolved_attempt_before_clearing_the_marker() {
     assert!(matches!(
         service
             .queue
-            .record_outcome(&lease, AttemptOutcome::Failed, clock)
+            .record_outcome(
+                &lease,
+                (permit.target_id(), permit.attempt_id()),
+                AttemptOutcome::Failed,
+                clock
+            )
             .await,
         Err(QueueError::TransitionRejected)
     ));
@@ -328,7 +355,7 @@ async fn migrated_attempts_block_permits_until_recovery_finishes()
         Err(QueueError::TransitionRejected)
     ));
 
-    for (site, job) in [("3", 2), ("4", 3), ("1", 1)] {
+    for (site, job, observed) in [("3", 2, (99, 2)), ("4", 3, (1, 3)), ("1", 1, (2, 1))] {
         let ScheduledClaim::Recover(recovery) = queue
             .claim_scheduled(site, job, &request, || now, &WINDOW)
             .await?
@@ -336,7 +363,7 @@ async fn migrated_attempts_block_permits_until_recovery_finishes()
             panic!("Expected to reclaim the legacy attempt for recovery")
         };
         queue
-            .record_outcome(&recovery, AttemptOutcome::Succeeded, clock)
+            .record_outcome(&recovery, observed, AttemptOutcome::Succeeded, clock)
             .await?;
         if job != 1 {
             assert!(matches!(
