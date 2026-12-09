@@ -14,9 +14,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool, sqlite::SqlitePoolOptions};
+use tokio::sync::watch;
 
 pub(crate) mod audit;
+mod events;
 mod failure_hold;
+pub(crate) use events::active_job;
 pub(crate) use failure_hold::admin_router as failure_hold_router;
 
 use self::audit::Outcome;
@@ -29,9 +32,11 @@ use crate::{
 #[derive(Clone)]
 pub(crate) struct Service {
     queue: Arc<Queue<ClaimWriter>>,
+    pub(crate) job_revision: watch::Sender<()>,
 }
 
-struct ClaimWriter;
+/// Writes the Manager audit entry in the lease claim transaction.
+pub struct ClaimWriter;
 
 impl ClaimAudit for ClaimWriter {
     async fn record_claim(
@@ -70,7 +75,10 @@ impl Service {
             .connect_with(options)
             .await?;
         let queue = Arc::new(Queue::new(pool.clone(), ClaimWriter, clock).await?);
-        Ok(Self { queue })
+        Ok(Self {
+            queue,
+            job_revision: watch::channel(()).0,
+        })
     }
 
     pub(crate) fn pool(&self) -> &SqlitePool {
@@ -250,13 +258,13 @@ async fn admit(
         tx.commit().await?;
         return Err(Error::Stopped);
     }
-    let id = if let Some(key) = &key
+    let (id, inserted) = if let Some(key) = &key
         && let Some((id, prior)) = lookup(&mut tx, actor_id, key).await?
     {
         if prior != digest {
             return Err(Error::Conflict);
         }
-        id
+        (id, false)
     } else {
         let (site_id, targets) = intent.targets(&mut tx).await?;
         let id =
@@ -278,9 +286,12 @@ async fn admit(
             Outcome::Accepted,
         )
         .await?;
-        id
+        (id, true)
     };
     tx.commit().await?;
+    if inserted {
+        service.job_revision.send_replace(());
+    }
     Ok((StatusCode::ACCEPTED, Json(json!({"job_id": id}))))
 }
 

@@ -45,7 +45,7 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C linker-flavor=ld.lld
         run: |
-          cargo build --release --locked --target x86_64-unknown-linux-musl
+          cargo build --release --locked --bin sixtyops-manager --target x86_64-unknown-linux-musl
           binary=target/x86_64-unknown-linux-musl/release/sixtyops-manager
           readelf -lWd "$binary" > "$RUNNER_TEMP/manager-elf.txt"
           if grep -Ew 'INTERP|NEEDED' "$RUNNER_TEMP/manager-elf.txt"; then
@@ -61,4 +61,9 @@ jobs:
         env:
           ACCEPTANCE_TARGET: rust
           ACCEPTANCE_START_COMMAND: ${{ github.workspace }}/rust/target/x86_64-unknown-linux-musl/release/sixtyops-manager
-        run: python -m acceptance.rust_contracts
+        run: |
+          if grep -aqF invalid_acceptance_queue_claim_clock_input "$ACCEPTANCE_START_COMMAND"; then
+            echo "The Manager binary contains the acceptance clock input"
+            exit 1
+          fi
+          python -m acceptance.rust_contracts

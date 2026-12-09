@@ -85,7 +85,7 @@ pub async fn serve() -> Result<(), StartupError> {
     let listener = TcpListener::bind(bind_address)
         .await
         .map_err(StartupError::Bind)?;
-    let inventory = inventory::Inventory::new(recovery.clone());
+    let inventory = inventory::Inventory::new(recovery.clone(), admission.job_revision.clone());
     let gate = std::sync::Arc::new(RwLock::new(()));
     let app = Router::new()
         .route("/healthz", get(health::check))

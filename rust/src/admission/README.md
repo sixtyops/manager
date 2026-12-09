@@ -10,6 +10,10 @@
 
 Send a device ID and a `changes` object, or a site ID and a `stages` list, to `POST /api/config-jobs`. The response returns HTTP 202 with `job_id`. Read that job with `GET /api/config-jobs/{id}`.
 
+On `/ws`, Manager sends `topology_update` first. It then sends `job_started` for the latest active configuration job, if one exists. An open connection receives the latest job after a new admission commits. Several commits can share one notification.
+
+The event includes `job_id`, `device_count`, `firmware_names`, `ap_cpe_map`, `device_roles`, `device_parent`, and `bank_mode`. The device maps use IP addresses. Configuration jobs report an empty firmware list and `single` bank mode. A job with zero eligible targets reports a count of zero and empty maps.
+
 Supply `Idempotency-Key` to retry admission safely. While Stop is clear, the same actor and intent return the original job ID. A changed intent returns HTTP 409. To check an uncertain result, send the same header to `GET /api/config-jobs`. Requests without a key can create multiple jobs.
 
 An admin sets Stop with `POST /api/config/stop` and a `reason`. Repeated calls preserve the first actor, reason, and UTC timestamp. Read the current state with `GET /api/config/stop`. To clear Stop, send `{"stopped":false}` to the same POST endpoint. Held jobs stay held. While Stop is set, submissions return HTTP 409. A committed permit can finish after Stop. A job with zero eligible targets cannot receive a permit.

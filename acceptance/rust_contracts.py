@@ -30,6 +30,7 @@ REQUIRED_TESTS = (
     "acceptance/test_sites.py::test_site_crud",
     "acceptance/test_topology.py::test_topology_shape",
     "acceptance/test_ws.py::test_connect_sends_topology",
+    "acceptance/test_ws.py::test_active_job_event",
     "acceptance/test_ws.py::test_connect_rejects_unauthenticated_client",
     "acceptance/test_ws.py::test_rust_topology_changes_reach_viewer_and_operator",
     "acceptance/test_ws.py::test_rust_ws_origin_and_logout",
@@ -51,6 +52,8 @@ REQUIRED_TESTS = (
     "acceptance/safety/test_executor_stop.py::test_stop_racing_admission",
     "acceptance/safety/test_executor_stop.py::test_admission_replay_and_stop_persist",
     "acceptance/safety/test_executor_stop.py::test_failure_hold_requires_admin_and_rejects_missing_id",
+    "acceptance/safety/test_recovery_key.py::test_queue_lease_restart",
+    "acceptance/safety/test_queue_windows.py::test_site_lease_honors_dst_and_cutoff",
 )
 
 

@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use crate::auth::SocketSession;
+use crate::{admission::active_job, auth::SocketSession};
 
 use super::{Device, Inventory, InventoryError, topology::Topology};
 
@@ -57,23 +57,28 @@ async fn stream(
     mut writer: SplitSink<WebSocket, Message>,
 ) -> Result<(), InventoryError> {
     let mut revision = inventory.revision.subscribe();
+    let mut jobs = inventory.job_revision.subscribe();
+    let mut last_job = None;
     let mut delivery = Delivery::default();
     loop {
         drop(revision.borrow_and_update());
+        drop(jobs.borrow_and_update());
         let sampled_at = Instant::now();
         let now = Timestamp::now();
         let read = async {
             if session.validate().await.is_err() {
                 return Ok(None);
             }
-            inventory.topology_at(now).await.map(Some)
+            let topology = inventory.topology_at(now).await?;
+            let job = active_job(&inventory.store.database, last_job).await?;
+            Ok::<_, InventoryError>(Some((topology, job)))
         };
         let current = if let Some(deadline) = delivery.deadline {
             timeout_at(deadline, read).await.ok()
         } else {
             Some(read.await)
         };
-        let Some(current) = current.transpose()?.flatten() else {
+        let Some((current, job)) = current.transpose()?.flatten() else {
             return Ok(());
         };
         let expires = current.expires_at.map(|expiry| {
@@ -85,15 +90,25 @@ async fn stream(
                 revision.has_changed().unwrap_or(false)
             })
             .await;
-        match caught_up {
-            None => return Ok(()),
-            Some(false) => continue,
-            Some(true) => delivery.caught_up(),
+        let Some(caught_up) = caught_up else {
+            return Ok(());
+        };
+        if let Some((id, frame)) = job {
+            let deadline = lag_deadline(&mut delivery.deadline, Instant::now());
+            if !writer.write_frame(frame, deadline).await {
+                return Ok(());
+            }
+            last_job = Some(id);
         }
+        if !caught_up || jobs.has_changed().unwrap_or(false) {
+            continue;
+        }
+        delivery.caught_up();
         let reconcile = Instant::now() + MAX_LAG;
         let wake = expires.map_or(reconcile, |expiry| expiry.min(reconcile));
         tokio::select! {
             _ = revision.changed() => {}
+            _ = jobs.changed() => {}
             () = sleep_until(wake) => {}
         }
     }

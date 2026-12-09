@@ -119,14 +119,16 @@ enum Change {
 pub(crate) struct Inventory {
     store: SecretStore,
     revision: watch::Sender<()>,
+    job_revision: watch::Sender<()>,
     subscribers: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl Inventory {
-    pub(crate) fn new(store: SecretStore) -> Self {
+    pub(crate) fn new(store: SecretStore, job_revision: watch::Sender<()>) -> Self {
         Self {
             store,
             revision: watch::channel(()).0,
+            job_revision,
             subscribers: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SUBSCRIBERS as usize)),
         }
     }

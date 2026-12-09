@@ -566,3 +566,50 @@ async fn failed_window_stays_closed_and_later_window_requires_resolution_after_r
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn job_revision_coalesces_commits_and_ignores_key_replay() {
+    let (_directory, service) = setup().await;
+    let mut revision = service.job_revision.subscribe();
+    for key in ["first", "latest"] {
+        let mut headers = HeaderMap::new();
+        headers.insert("idempotency-key", key.parse().unwrap());
+        admit(
+            State(service.clone()),
+            Extension(InventoryActor::for_test()),
+            headers,
+            Json(serde_json::from_value(json!({"site_id": 1, "stages": ["site"]})).unwrap()),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(revision.has_changed().unwrap());
+    drop(revision.borrow_and_update());
+    let (id, event) = active_job(service.pool(), None).await.unwrap().unwrap();
+    assert_eq!(id, 2);
+    assert_eq!(
+        event,
+        json!({
+            "type": "job_started",
+            "job_id": id,
+            "device_count": 2,
+            "firmware_names": [],
+            "ap_cpe_map": {"192.0.2.1": ["192.0.2.2"]},
+            "device_roles": {"192.0.2.1": "ap", "192.0.2.2": "cpe"},
+            "device_parent": {"192.0.2.2": "192.0.2.1"},
+            "bank_mode": "single",
+        }),
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert("idempotency-key", "latest".parse().unwrap());
+    admit(
+        State(service.clone()),
+        Extension(InventoryActor::for_test()),
+        headers,
+        Json(serde_json::from_value(json!({"site_id": 1, "stages": ["site"]})).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert!(!revision.has_changed().unwrap());
+    assert_eq!(active_job(service.pool(), Some(id)).await.unwrap(), None);
+}
