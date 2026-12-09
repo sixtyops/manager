@@ -325,6 +325,16 @@ fn validate_password(password: &str) -> Result<(), AuthError> {
 pub(crate) struct InventoryActor(User);
 
 impl InventoryActor {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self(User {
+            id: 1,
+            username: "test-operator".into(),
+            role: Role::Operator,
+            enabled: true,
+        })
+    }
+
     pub(crate) fn can_write(&self) -> bool {
         matches!(self.0.role, Role::Admin | Role::Operator)
     }

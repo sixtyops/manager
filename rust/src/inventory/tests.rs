@@ -1,0 +1,135 @@
+use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
+use tempfile::TempDir;
+
+use super::*;
+use crate::auth::Admin;
+
+async fn inventory(root: &TempDir) -> (Inventory, InventoryActor, i64) {
+    let database = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(root.path().join("manager.db"))
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    sqlx::migrate!().run(&database).await.unwrap();
+    let store = SecretStore::open(
+        database,
+        root.path().join("keys"),
+        root.path().join("backups"),
+    )
+    .await
+    .unwrap();
+    let key = store.setup(false).await.unwrap();
+    store.verify(&key, &Admin::for_test()).await.unwrap();
+
+    let inventory = Inventory(store);
+    let actor = InventoryActor::for_test();
+    let site = SiteFields {
+        name: Some("Test site".into()),
+        location: None,
+        latitude: None,
+        longitude: None,
+    };
+    let site_id = inventory
+        .change(&actor, Change::SaveSite(None, site))
+        .await
+        .unwrap();
+    (inventory, actor, site_id)
+}
+
+fn device(site_id: i64) -> DeviceInput {
+    DeviceInput {
+        ip: IpAddr::from([192, 0, 2, 31]),
+        site_id,
+        vendor: "tachyon".into(),
+        model: "test".into(),
+        role: Role::Ap,
+        parent_device_id: None,
+        username: Some(Zeroizing::new("synthetic-user".into())),
+        password: Some(Zeroizing::new("synthetic-password".into())),
+    }
+}
+
+#[tokio::test]
+async fn device_changes_commit_one_audit_event_each() {
+    let root = tempfile::tempdir().unwrap();
+    let (inventory, actor, site_id) = inventory(&root).await;
+    let database = &inventory.0.database;
+    let id = inventory
+        .change(&actor, Change::SaveDevice(None, device(site_id)))
+        .await
+        .unwrap();
+
+    let mut edit = device(site_id);
+    edit.ip = IpAddr::from([192, 0, 2, 32]);
+    edit.username = None;
+    edit.password = None;
+    inventory
+        .change(&actor, Change::SaveDevice(Some(id), edit))
+        .await
+        .unwrap();
+
+    let version: i64 = sqlx::query_scalar(
+        "SELECT s.version FROM devices d JOIN secret_versions s
+         ON s.secret_id = d.secret_id AND s.version = d.secret_version WHERE d.id = ?",
+    )
+    .bind(id)
+    .fetch_one(database)
+    .await
+    .unwrap();
+    assert_eq!(version, 1);
+    let version_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secret_versions")
+        .fetch_one(database)
+        .await
+        .unwrap();
+    assert_eq!(version_count, 1);
+
+    for _ in 0..2 {
+        inventory
+            .change(&actor, Change::DeleteDevice(id))
+            .await
+            .unwrap();
+    }
+    let audit: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT actor, action, target FROM audit_events WHERE action LIKE 'device.%' ORDER BY id",
+    )
+    .fetch_all(database)
+    .await
+    .unwrap();
+    let expected = ["device.created", "device.updated", "device.deleted"]
+        .map(|action| ("test-operator".into(), action.into(), id.to_string()));
+    assert_eq!(audit, expected);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn failed_create_audit_rolls_back_device_and_secret_version() {
+    let root = tempfile::tempdir().unwrap();
+    let (inventory, actor, site_id) = inventory(&root).await;
+    let database = &inventory.0.database;
+    sqlx::query(
+        "CREATE TRIGGER fail_inventory_audit BEFORE INSERT ON audit_events
+         WHEN NEW.action = 'device.created'
+         BEGIN SELECT RAISE(ABORT, 'test audit failure'); END",
+    )
+    .execute(database)
+    .await
+    .unwrap();
+
+    let result = inventory
+        .change(&actor, Change::SaveDevice(None, device(site_id)))
+        .await;
+    assert!(matches!(result, Err(InventoryError::Audit(_))));
+
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM devices),
+                (SELECT COUNT(*) FROM secret_versions),
+                (SELECT COUNT(*) FROM audit_events WHERE action LIKE 'device.%')",
+    )
+    .fetch_one(database)
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0, 0));
+    database.close().await;
+}

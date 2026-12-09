@@ -29,10 +29,7 @@ pub(crate) fn router(store: SecretStore) -> Router {
         )
         .route("/api/aps", get(devices).layer(Extension(("ap", "aps"))))
         .route("/api/cpes", get(devices).layer(Extension(("cpe", "cpes"))))
-        .route(
-            "/api/switches",
-            get(devices).layer(Extension(("switch", "switches"))),
-        )
+        .route("/api/switches", get(switches))
         .with_state(Inventory(store))
 }
 
@@ -72,6 +69,11 @@ async fn devices(
     let (limit, offset) = page.bounds()?;
     let devices = inventory.devices(role, page.site_id, limit, offset).await?;
     Ok(Json(json!({ (key): devices })))
+}
+
+async fn switches(Form(page): Form<Page>) -> Result<Json<Value>, InventoryError> {
+    page.bounds()?;
+    Ok(Json(json!({ "switches": [] })))
 }
 
 async fn create_site(

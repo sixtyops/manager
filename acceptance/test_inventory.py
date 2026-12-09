@@ -1,13 +1,20 @@
+import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 
 from .auth import login
 
 
+class InventoryCredentialLeak(AssertionError):
+    pass
+
+
 @pytest.mark.known_bug(
     reason="inventory list exposes device credentials",
     issue="https://github.com/sixtyops/manager/issues/1096",
+    raises=InventoryCredentialLeak,
 )
 def test_inventory_lists_redact_credentials(target, manager, admin_client):
     credentials = {
@@ -32,7 +39,7 @@ def test_inventory_lists_redact_credentials(target, manager, admin_client):
         })
         assert cpe.status_code == 200
     else:
-        with sqlite3.connect(manager.db_path) as database:
+        with closing(sqlite3.connect(manager.db_path)) as database, database:
             database.execute(
                 "INSERT INTO devices (ip, vendor, role, username, password) VALUES (?, ?, ?, ?, ?)",
                 ("192.0.2.31", "tachyon", "ap", credentials["ap_username"], credentials["ap_password"]),
@@ -48,20 +55,23 @@ def test_inventory_lists_redact_credentials(target, manager, admin_client):
             )
     aps = admin_client.get("/api/aps")
     assert aps.status_code == 200
-    rows = aps.json()["aps"]
+    ap_payload = aps.json()
+    rows = ap_payload["aps"]
     assert isinstance(rows, list)
     assert any(row["ip"] == "192.0.2.31" for row in rows)
 
     cpes = admin_client.get("/api/cpes")
     assert cpes.status_code == 200
-    cpe_rows = cpes.json()["cpes"]
+    cpe_payload = cpes.json()
+    cpe_rows = cpe_payload["cpes"]
     assert isinstance(cpe_rows, list)
     assert any(row["ip"] == "192.0.2.32" for row in cpe_rows)
-    credential_values = set(credentials.values())
+    response_bodies = (aps.text, cpes.text, json.dumps([ap_payload, cpe_payload]))
     credential_keys = {"username", "password", "passwd", "credential", "credentials"}
-    for row in [*rows, *cpe_rows]:
-        assert credential_values.isdisjoint(str(value) for value in row.values())
-        assert credential_keys.isdisjoint(row)
+    if any(value in body for body in response_bodies for value in credentials.values()) or any(
+        not credential_keys.isdisjoint(row) for row in [*rows, *cpe_rows]
+    ):
+        raise InventoryCredentialLeak("Inventory response exposed device credentials.")
 
 
 def verify_inventory_recovery(client):
@@ -75,7 +85,7 @@ def verify_inventory_recovery(client):
 
 def test_rust_inventory_roles_paging_and_atomic_writes(target, manager, admin_client, admin_password):
     if target.name != "rust":
-        pytest.skip("This contract checks the Rust inventory transaction and audit schema.")
+        pytest.skip("This contract checks the Rust inventory API.")
 
     for role in ("operator", "viewer"):
         assert admin_client.post("/api/users", json={
@@ -116,34 +126,25 @@ def test_rust_inventory_roles_paging_and_atomic_writes(target, manager, admin_cl
         assert [(row["id"], row["ip"]) for row in rows] == [(device_id, "192.0.2.32")]
         assert operator.delete(f"/api/sites/{site_id}").status_code == 409
 
-        with sqlite3.connect(manager.db_path) as database:
-            database.execute("""
-                CREATE TRIGGER fail_inventory_audit BEFORE INSERT ON audit_events
-                WHEN NEW.action = 'device.created'
-                BEGIN SELECT RAISE(ABORT, 'test audit failure'); END
-            """)
-        rejected = operator.post("/api/devices", json={
-            **fields, "username": "second-user", "password": "second-password",
-        })
-        assert rejected.status_code == 503
-        assert len(viewer.get("/api/aps").json()["aps"]) == 1
-        with sqlite3.connect(manager.db_path) as database:
-            assert database.execute("SELECT COUNT(*) FROM secret_versions").fetchone() == (1,)
-            assert database.execute("""
-                SELECT actor, action, target FROM audit_events
-                WHERE action IN ('device.created', 'device.updated') ORDER BY id
-            """).fetchall() == [
-                ("operator", "device.created", str(device_id)),
-                ("operator", "device.updated", str(device_id)),
-            ]
-
         assert operator.delete(path).status_code == 200
         assert operator.delete(path).status_code == 200
         assert viewer.get("/api/aps").json()["aps"] == []
-        with sqlite3.connect(manager.db_path) as database:
-            assert database.execute("""
-                SELECT COUNT(*) FROM audit_events WHERE action = 'device.deleted'
-            """).fetchone() == (1,)
+
+        ids = []
+        for host in range(1, 102):
+            added = operator.post("/api/devices", json={
+                **fields, "ip": f"192.0.2.{host}",
+                "username": "test-user", "password": "test-password",
+            })
+            assert added.status_code == 200
+            ids.append(added.json()["id"])
+
+        first_page = viewer.get("/api/aps")
+        next_page = viewer.get("/api/aps?offset=100")
+        assert first_page.status_code == next_page.status_code == 200
+        assert len(set(ids)) == 101
+        assert [row["id"] for row in first_page.json()["aps"]] == ids[:100]
+        assert [row["id"] for row in next_page.json()["aps"]] == ids[100:]
 
 
 def test_settings_read_and_write(admin_client):
