@@ -140,7 +140,10 @@ impl<A: ClaimAudit> Queue<A> {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(QueueError::TransitionRejected)?;
-        if now.monotonic >= self.lease_deadline(&lease.site_id, lease.generation).await?
+        if now.monotonic
+            >= self
+                .lease_deadline(&lease.site_id, lease.generation)
+                .await?
         {
             return Err(QueueError::TransitionRejected);
         }
@@ -204,7 +207,10 @@ impl<A: ClaimAudit> Queue<A> {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(QueueError::TransitionRejected)?;
-        if now.monotonic >= self.lease_deadline(&lease.site_id, lease.generation).await?
+        if now.monotonic
+            >= self
+                .lease_deadline(&lease.site_id, lease.generation)
+                .await?
         {
             return Err(QueueError::TransitionRejected);
         }

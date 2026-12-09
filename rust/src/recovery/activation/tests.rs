@@ -1,4 +1,5 @@
 use std::{
+    convert::Infallible,
     env, fs,
     future::ready,
     path::Path,
@@ -7,8 +8,17 @@ use std::{
 };
 
 use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
+use axum::{
+    ServiceExt,
+    body::{Body, to_bytes},
+    extract::Request,
+    http::StatusCode,
+    response::Response,
+};
+use sha2::{Digest, Sha256};
 
 use crate::{
+    admission, auth,
     bootstrap::storage::Database,
     queue::{
         AttemptOutcome, Claim, ClaimAudit, ClaimEvent, ClockReading, Lease, LeaseRequest, Queue,
@@ -189,6 +199,92 @@ async fn restore_keeps_resolved_hold_and_its_failed_window_closed() {
     ));
     let lease = claim(&queue, later_window).await;
     assert!(queue.grant_permit(&lease, 1, || later_window).await.is_ok());
+}
+
+async fn send_request(
+    mut app: impl ServiceExt<Request, Response = Response, Error = Infallible>,
+    request: Request,
+) -> Response {
+    app.call(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn restored_operator_can_reuse_a_retained_jobs_key() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path()).await;
+    let admin = Admin::for_test();
+    let recovery_key = restore_fixture(&store, &admin).await;
+    sqlx::query(
+        "INSERT INTO users (id, username, password_hash, role)
+         SELECT 2, 'restored-operator', password_hash, 'operator' FROM users WHERE username = 'admin'",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    store.export(11, admin.clone()).await.unwrap();
+    sqlx::query("UPDATE users SET username = 'previous-operator' WHERE id = 2")
+        .execute(&store.database)
+        .await
+        .unwrap();
+
+    let (now, _) = window_clocks();
+    let queue = Queue::new(store.database.clone(), FixtureAudit, || now)
+        .await
+        .unwrap();
+    fail_job(&store, &queue, now).await;
+    let failed_job = queue.job_id("config:first").await.unwrap().unwrap();
+    drop(queue);
+    let key = "fixture-operation";
+    let intent = r#"{"site_id":"1","stages":["site"]}"#;
+    sqlx::query(
+        "UPDATE config_job_admission
+         SET actor_id = 2, actor = 'previous-operator', key_digest = ?, intent_digest = ?, intent_json = ?
+         WHERE job_id = ?",
+    )
+    .bind(Sha256::digest(key).as_slice())
+    .bind(Sha256::digest(intent).as_slice())
+    .bind(intent)
+    .bind(failed_job)
+    .execute(&store.database)
+    .await
+    .unwrap();
+
+    store
+        .activate(11, 12, Some(recovery_key), &admin)
+        .await
+        .unwrap();
+    let session = "a".repeat(43);
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, user_id, expires_at)
+         SELECT ?, id, unixepoch() + 60 FROM users WHERE id = 2 AND username = 'restored-operator'",
+    )
+    .bind(Sha256::digest(&session).as_slice())
+    .execute(&store.database)
+    .await
+    .unwrap();
+    let service = admission::Service::open(&store.database).await.unwrap();
+    let origin = "http://localhost";
+    let app = auth::router(
+        store.database.clone(),
+        &origin.parse().unwrap(),
+        crate::recovery::web::router(store.clone()),
+        admission::router(service),
+    );
+    let response = send_request(
+        app,
+        Request::post("/api/config-jobs")
+            .header("origin", origin)
+            .header("cookie", format!("session_id={session}"))
+            .header("content-type", "application/json")
+            .header("idempotency-key", key)
+            .body(Body::from(intent))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_ne!(body["job_id"].as_i64().unwrap(), failed_job);
 }
 
 #[tokio::test]
