@@ -1,17 +1,15 @@
 //! Local process entry point for the Tachyon reader acceptance test.
 
-#[path = "../src/devices/read_contract/mod.rs"]
-mod read_contract;
-#[path = "../src/devices/tachyon/read.rs"]
-mod tachyon;
-
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use read_contract::{Credential, ExpectedIdentity, Fingerprint, ReadOutcome, Target};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sixtyops_manager::{
+    read_contract::{Credential, ExpectedIdentity, Fingerprint, ReadOutcome, Target},
+    tachyon,
+};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
@@ -21,6 +19,8 @@ struct Input {
     approved_pin: Option<Fingerprint>,
     expected: ExpectedIdentity,
     budget_ms: u64,
+    #[serde(default)]
+    config_export: bool,
     username: Zeroizing<String>,
     password: Zeroizing<String>,
 }
@@ -45,6 +45,12 @@ async fn run(input: Input) -> Value {
         username: &input.username,
         password: &input.password,
     };
+    if input.config_export {
+        return match tachyon::read_config(target, &credential).await {
+            Ok(_) => json!({"config_read": true}),
+            Err(error) => json!({"error": error.to_string()}),
+        };
+    }
     match tachyon::poll(target, &credential).await {
         Ok(ReadOutcome::Verified {
             identity,

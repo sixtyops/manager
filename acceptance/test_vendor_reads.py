@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 IP = "127.0.0.1"
 SYSTEM = "/cgi.lua/status?type=system"
 WIRELESS = "/cgi.lua/status?type=wireless,zones"
+CONFIG = "/cgi.lua/config"
 REGISTERED = {"model": "TNA-301", "role": "ap"}
 OBSERVED = REGISTERED | {"serial": "<SERIAL_AP>", "firmware": "1.0.0"}
 
@@ -88,7 +89,7 @@ def _fault_handler(fault, traffic, credentials, firmware, read_delay, disconnect
             self.reply(b"{}", cookie=f"token=session-{traffic.logins}; Path=/")
 
         def do_GET(self):
-            if self.path not in (SYSTEM, WIRELESS):
+            if self.path not in (SYSTEM, WIRELESS, CONFIG):
                 traffic.unexpected.append(self.path)
                 self.send_error(404)
                 return
@@ -101,6 +102,12 @@ def _fault_handler(fault, traffic, credentials, firmware, read_delay, disconnect
                 self.send_error(401)
             elif fault == "json_expiry" and len(traffic.reads) == 1:
                 self.reply(b'{"statusCode":401}')
+            elif self.path == CONFIG and fault == "config_expiry" and traffic.logins == 1:
+                self.send_error(401)
+            elif self.path == CONFIG and fault == "config_oversized":
+                self.send_response(200)
+                self.send_header("Content-Length", str(256 * 1024 + 1))
+                self.end_headers()
             elif self.path == disconnect_on or (fault == "retry" and len(traffic.reads) == 1):
                 self.close_connection = True
             elif fault == "retry_clean_close" and len(traffic.reads) == 1:
@@ -197,6 +204,7 @@ def test_tachyon_poll_faults(read_tachyon, device_tls):
     def poll(
         fault=None, *, approved_pin=pin, tls=context, expected=verified,
         firmware=OBSERVED["firmware"], read_delay=0, budget=1500, disconnect_on=None,
+        config_export=False,
     ):
         traffic = Traffic()
         handler = _fault_handler(fault, traffic, credentials, firmware, read_delay, disconnect_on)
@@ -204,6 +212,7 @@ def test_tachyon_poll_faults(read_tachyon, device_tls):
             result = read_tachyon({
                 "address": address, "approved_pin": approved_pin, "expected": expected,
                 "budget_ms": budget, **credentials,
+                **({"config_export": True} if config_export else {}),
             })
         assert not traffic.unexpected
         return result, traffic
@@ -273,3 +282,19 @@ def test_tachyon_poll_faults(read_tachyon, device_tls):
     for key, wrong in (("model", "TNA-302"), ("verified_serial", "wrong")):
         result, _ = poll(expected=verified | {key: wrong})
         assert result == {"error": "identity_mismatch"}, key
+
+    result, traffic = poll(config_export=True)
+    assert result == {"config_read": True}
+    assert traffic.logins == 1 and traffic.reads == [SYSTEM, WIRELESS, CONFIG]
+
+    result, traffic = poll("config_expiry", config_export=True, budget=4000)
+    assert result == {"config_read": True}
+    assert traffic.logins == 2 and traffic.reads == [SYSTEM, WIRELESS, CONFIG] * 2
+
+    result, traffic = poll("config_oversized", config_export=True)
+    assert result == {"error": "response_too_large"}
+    assert traffic.reads == [SYSTEM, WIRELESS, CONFIG]
+
+    result, traffic = poll(config_export=True, expected=REGISTERED)
+    assert result == {"error": "identity_mismatch"}
+    assert traffic.logins == 0 and not traffic.reads

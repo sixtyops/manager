@@ -86,6 +86,11 @@ optional `verified_serial`. Write one JSON object to standard output with
 `identity` (model, serial, role, and running firmware) and `observed_at`,
 a `pending_pin`, or an `error` code.
 
+Set the optional `config_export` boolean to `true` to read the config export.
+It defaults to `false`. This read requires an approved pin and a verified
+serial. The probe returns `{"config_read": true}` on success or an `error`
+code on failure. The probe omits the export from its output.
+
 ## Add a test
 
 - Use `manager.client()` for HTTP. Each client has its own cookies. Use

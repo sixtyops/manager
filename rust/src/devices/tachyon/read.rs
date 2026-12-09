@@ -76,27 +76,8 @@ pub async fn poll(
             };
         }
 
-        let mut cookie = login(&client, &base, credential, &verifier).await?;
-        let identity = match read_identity(&client, &base, &cookie, &verifier, deadline).await {
-            Err(ReadError::SessionExpired) => {
-                cookie = login(&client, &base, credential, &verifier).await?;
-                read_identity(&client, &base, &cookie, &verifier, deadline).await?
-            }
-            result => result?,
-        };
-        let expected = target.expected;
-        if !identity.model.eq_ignore_ascii_case(&expected.model)
-            || identity.role != expected.role
-            || expected
-                .verified_serial
-                .as_ref()
-                .is_some_and(|serial| serial != &identity.serial)
-            || identity.model.is_empty()
-            || identity.serial.is_empty()
-            || identity.firmware.is_empty()
-        {
-            return Err(ReadError::IdentityMismatch);
-        }
+        let (identity, _) =
+            read_session(&client, &base, credential, &verifier, &target, false).await?;
         Ok(ReadOutcome::Verified {
             identity,
             observed_at: Timestamp::now(),
@@ -104,6 +85,60 @@ pub async fn poll(
     })
     .await
     .map_err(|_| ReadError::Deadline)?
+}
+
+#[path = "backup.rs"]
+mod backup;
+
+pub use backup::read_config;
+
+async fn read_session(
+    client: &Client,
+    base: &str,
+    credential: &Credential<'_>,
+    verifier: &PinVerifier,
+    target: &Target<'_>,
+    export: bool,
+) -> Result<(Identity, Option<Map<String, Value>>), ReadError> {
+    for attempt in 0..2 {
+        let cookie = login(client, base, credential, verifier).await?;
+        let read = async {
+            let identity = read_identity(client, base, &cookie, verifier, target.deadline).await?;
+            let expected = target.expected;
+            if !identity.model.eq_ignore_ascii_case(&expected.model)
+                || identity.role != expected.role
+                || expected
+                    .verified_serial
+                    .as_ref()
+                    .is_some_and(|serial| serial != &identity.serial)
+                || identity.model.is_empty()
+                || identity.serial.is_empty()
+                || identity.firmware.is_empty()
+            {
+                return Err(ReadError::IdentityMismatch);
+            }
+            let config = if export {
+                Some(
+                    read_json(
+                        client,
+                        &format!("{base}/cgi.lua/config"),
+                        &cookie,
+                        verifier,
+                        target.deadline,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            Ok((identity, config))
+        };
+        match read.await {
+            Err(ReadError::SessionExpired) if attempt == 0 => {}
+            result => return result,
+        }
+    }
+    Err(ReadError::SessionExpired)
 }
 
 async fn login(
@@ -171,12 +206,22 @@ async fn status<T: serde::de::DeserializeOwned>(
     deadline: Instant,
 ) -> Result<T, ReadError> {
     let url = format!("{base}/cgi.lua/status?type={kind}");
+    read_json(client, &url, cookie, verifier, deadline).await
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(
+    client: &Client,
+    url: &str,
+    cookie: &HeaderValue,
+    verifier: &PinVerifier,
+    deadline: Instant,
+) -> Result<T, ReadError> {
     let mut backoff = [Duration::from_millis(200), Duration::from_millis(400)].into_iter();
     loop {
         if Instant::now() >= deadline {
             return Err(ReadError::Deadline);
         }
-        let request = client.get(&url).header(COOKIE, cookie.clone());
+        let request = client.get(url).header(COOKIE, cookie.clone());
         match reply(request, verifier, true).await {
             Err(ReadError::Transport) => {
                 let Some(delay) = backoff.next() else {

@@ -93,6 +93,7 @@ impl SecretStore {
 
         crate::secrets::reencrypt_versions(conn, row.generation, &previous, generation, &next)
             .await?;
+        crate::snapshots::rotate(conn, row.generation, &previous, generation, &next).await?;
         sqlx::query(
             "UPDATE recovery_keyring SET generation = ?, wrapped_keyring = ? WHERE singleton = 1",
         )

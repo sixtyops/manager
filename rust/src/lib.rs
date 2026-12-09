@@ -6,9 +6,14 @@ mod bootstrap;
 mod config;
 mod health;
 pub mod queue;
+#[path = "devices/read_contract/mod.rs"]
+pub mod read_contract;
 pub mod recovery;
 mod secrets;
+pub mod snapshots;
 mod system_backup;
+#[path = "devices/tachyon/read.rs"]
+pub mod tachyon;
 
 pub use bootstrap::{StartupError, serve};
 pub use config::ConfigError;
