@@ -29,6 +29,7 @@ use crate::{
 
 const MAX_POLL_SLOTS: usize = 4;
 const READ_BUDGET: Duration = Duration::from_secs(15);
+const POLL_LEASE_MILLIS: i64 = 20_000;
 const POLL_COMMIT_MARGIN: Duration = Duration::from_secs(5);
 const POLL_LEASE_BUDGET: Duration = READ_BUDGET.saturating_add(POLL_COMMIT_MARGIN);
 const READBACK_BUDGET: Duration = Duration::from_millis(250);
@@ -262,7 +263,8 @@ async fn poll_device(
         claim = async {
             let permit = gate.read().await;
             let now = clock();
-            let request = LeaseRequest::new("status-poller", now, now.utc_ms + POLL_LEASE_BUDGET.as_millis() as i64)?;
+            let lease_ms = i64::try_from(POLL_LEASE_BUDGET.as_millis()).unwrap_or(POLL_LEASE_MILLIS);
+            let request = LeaseRequest::new("status-poller", now, now.utc_ms + lease_ms)?;
             let lease = queue.try_claim_poll(id, revision, &site.to_string(), &request, clock).await?;
             Ok::<_, QueueError>((permit, lease))
         } => claim?,

@@ -90,7 +90,7 @@ async fn read_uses_the_remaining_lease_and_skips_io_after_expiry() {
             monotonic: after_claim.into_std().checked_sub(elapsed).unwrap(),
             ..start
         },
-        start.utc_ms + POLL_LEASE_BUDGET.as_millis() as i64,
+        start.utc_ms + POLL_LEASE_MILLIS,
     )
     .unwrap();
     let lease = service
@@ -121,12 +121,7 @@ async fn read_gets_full_budget_when_claim_is_new() {
     let (_root, _database, service, _inventory) = poll_fixture("TNA-303X").await;
     let start = clock();
     let after_claim = Instant::now();
-    let request = LeaseRequest::new(
-        "test-poll",
-        start,
-        start.utc_ms + POLL_LEASE_BUDGET.as_millis() as i64,
-    )
-    .unwrap();
+    let request = LeaseRequest::new("test-poll", start, start.utc_ms + POLL_LEASE_MILLIS).unwrap();
     let lease = service
         .queue()
         .claim_poll(1, 0, "1", &request, || ClockReading {
