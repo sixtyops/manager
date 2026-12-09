@@ -28,3 +28,15 @@ read back the record in its inventory list by ID before you retry.
 Verify the recovery key before you add or change credentials. Manager saves
 the pending secret version, device record, and audit entry in one transaction.
 Manager does not contact the device during inventory changes.
+
+## Topology and status
+
+With a Manager session, read all sites and their APs with
+`GET /api/topology`. Each AP has a `cpes` list. A CPE whose AP is in another
+site appears in its site's `unlinked_cpes` list. Use the same device ID across
+inventory and topology.
+
+Inventory and topology report `online`, `offline`, or `unknown`.
+`last_seen_at` is the UTC Unix second of the last successful observation.
+It is null until Manager reaches the device. Status becomes `unknown` 180
+seconds after the last observation. Manager retains the last successful time.

@@ -23,7 +23,7 @@ async fn inventory(root: &TempDir) -> (Inventory, InventoryActor, i64) {
     let key = store.setup(false).await.unwrap();
     store.verify(&key, &Admin::for_test()).await.unwrap();
 
-    let inventory = Inventory(store);
+    let inventory = Inventory::new(store);
     let actor = InventoryActor::for_test();
     let site = SiteFields {
         name: Some("Test site".into()),
@@ -55,7 +55,7 @@ fn device(site_id: i64) -> DeviceInput {
 async fn device_changes_commit_one_audit_event_each() {
     let root = tempfile::tempdir().unwrap();
     let (inventory, actor, site_id) = inventory(&root).await;
-    let database = &inventory.0.database;
+    let database = &inventory.store.database;
     let id = inventory
         .change(&actor, Change::SaveDevice(None, device(site_id)))
         .await
@@ -107,7 +107,7 @@ async fn device_changes_commit_one_audit_event_each() {
 async fn failed_create_audit_rolls_back_device_and_secret_version() {
     let root = tempfile::tempdir().unwrap();
     let (inventory, actor, site_id) = inventory(&root).await;
-    let database = &inventory.0.database;
+    let database = &inventory.store.database;
     sqlx::query(
         "CREATE TRIGGER fail_inventory_audit BEFORE INSERT ON audit_events
          WHEN NEW.action = 'device.created'
@@ -132,4 +132,39 @@ async fn failed_create_audit_rolls_back_device_and_secret_version() {
     .unwrap();
     assert_eq!(counts, (0, 0, 0));
     database.close().await;
+}
+
+#[tokio::test]
+async fn status_keeps_last_success_and_becomes_unknown_when_stale() {
+    use super::status::Status;
+
+    let root = tempfile::tempdir().unwrap();
+    let (inventory, actor, site_id) = inventory(&root).await;
+    let id = inventory
+        .change(&actor, Change::SaveDevice(None, device(site_id)))
+        .await
+        .unwrap();
+    let now: i64 = sqlx::query_scalar("SELECT unixepoch()")
+        .fetch_one(&inventory.store.database)
+        .await
+        .unwrap();
+
+    let initial = inventory.topology().await.unwrap();
+    assert_eq!(initial.devices[&id].status, Status::Unknown);
+    assert_eq!(initial.devices[&id].last_seen_at, None);
+
+    inventory.record_status(id, true, now - 181).await.unwrap();
+    let stale = inventory.topology().await.unwrap();
+    assert_eq!(stale.devices[&id].status, Status::Unknown);
+    assert_eq!(stale.devices[&id].last_seen_at, Some(now - 181));
+
+    inventory.record_status(id, true, now - 2).await.unwrap();
+    let online = inventory.topology().await.unwrap();
+    assert_eq!(online.devices[&id].status, Status::Online);
+
+    inventory.record_status(id, false, now - 1).await.unwrap();
+    inventory.record_status(id, true, now - 2).await.unwrap();
+    let offline = inventory.topology().await.unwrap();
+    assert_eq!(offline.devices[&id].status, Status::Offline);
+    assert_eq!(offline.devices[&id].last_seen_at, Some(now - 2));
 }

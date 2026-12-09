@@ -129,13 +129,13 @@ impl SecretStore {
         };
         // Discard the connection with its read-only attachment and schema settings.
         conn.close_on_drop();
-        let (row, inventory) = validate(&mut conn, path, &key)
+        let (row, inventory, standards) = validate(&mut conn, path, &key)
             .await
             .map_err(|_| RestoreError::InvalidBackup)?;
 
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
         admin.require_current(&mut tx).await?;
-        replace_rows(&mut tx, inventory).await?;
+        replace_rows(&mut tx, inventory, standards).await?;
         sqlx::query(
             "INSERT INTO recovery_restores (operation_id, backup_id, generation) VALUES (?, ?, ?)",
         )
@@ -168,7 +168,7 @@ async fn validate(
     conn: &mut SqliteConnection,
     path: &Path,
     key: &str,
-) -> Result<(RecoveryRow, bool), RestoreError> {
+) -> Result<(RecoveryRow, bool, bool), RestoreError> {
     let mut uri = Url::from_file_path(path).map_err(|()| RestoreError::InvalidBackup)?;
     uri.set_query(Some("mode=ro&immutable=1"));
     sqlx::query("PRAGMA trusted_schema = OFF")
@@ -211,7 +211,7 @@ async fn validate(
         return Err(RestoreError::InvalidBackup);
     }
 
-    let (compatible, inventory): (bool, bool) = sqlx::query_as(
+    let (compatible, inventory, standards): (bool, bool, bool) = sqlx::query_as(
         "SELECT
             NOT EXISTS (
                 SELECT version, checksum FROM backup._sqlx_migrations WHERE success
@@ -219,7 +219,8 @@ async fn validate(
             )
             AND (SELECT count(*) FROM backup._sqlx_migrations WHERE success AND version BETWEEN 1 AND 4) = 4
             AND (SELECT count(*) FROM backup.sqlite_schema WHERE name IN ('sites', 'devices')) IN (0, 2),
-            EXISTS (SELECT 1 FROM backup.sqlite_schema WHERE name = 'devices')",
+            EXISTS (SELECT 1 FROM backup.sqlite_schema WHERE name = 'devices'),
+            EXISTS (SELECT 1 FROM backup.sqlite_schema WHERE name = 'standard_assignments')",
     )
     .fetch_one(&mut *conn)
     .await?;
@@ -255,14 +256,19 @@ async fn validate(
         decrypt_secret(&keyring, &id, version, generation, &ciphertext)
             .map_err(|_| RestoreError::InvalidBackup)?;
     }
-    Ok((row, inventory))
+    Ok((row, inventory, standards))
 }
 
-async fn replace_rows(conn: &mut SqliteConnection, inventory: bool) -> Result<(), sqlx::Error> {
+async fn replace_rows(
+    conn: &mut SqliteConnection,
+    inventory: bool,
+    standards: bool,
+) -> Result<(), sqlx::Error> {
     let mut statements = vec![
         "DELETE FROM main.queue_site_leases",
         "DELETE FROM main.queue_jobs",
         "DELETE FROM main.sessions",
+        "DELETE FROM main.standard_assignments",
         "DELETE FROM main.devices",
         "DELETE FROM main.sites",
         "DELETE FROM main.users",
@@ -284,6 +290,14 @@ async fn replace_rows(conn: &mut SqliteConnection, inventory: bool) -> Result<()
                  SELECT id, ip, site_id, vendor, model, role, parent_device_id, secret_id, secret_version
                  FROM backup.devices",
         ]);
+    }
+    if standards {
+        statements.push(
+            "INSERT INTO main.standard_assignments
+                 (id, scope_level, scope_id, field, value_json, secret_id, secret_version, revision, actor, at)
+                 SELECT id, scope_level, scope_id, field, value_json, secret_id, secret_version, revision, actor, at
+                 FROM backup.standard_assignments",
+        );
     }
     for statement in statements {
         sqlx::query(statement).execute(&mut *conn).await?;

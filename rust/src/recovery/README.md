@@ -96,7 +96,9 @@ Manager authenticates the keyring and every secret version. A missing key,
 wrong key, or invalid backup returns 400 with a recovery message. Manager
 records the rejection without recording the key.
 
-One transaction replaces settings, users, inventory, and secret versions.
+One transaction replaces settings, users, inventory, secret versions, and
+standard assignments. Older exports without assignments restore an empty
+set of assignments.
 It revokes sessions, clears jobs and leases, and appends one restore event to
 the live audit history. A failed transaction preserves the active data.
 Use an administrator account from the backup to sign in after restore.

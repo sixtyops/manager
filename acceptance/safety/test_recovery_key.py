@@ -434,6 +434,16 @@ def test_backup_alone_cannot_recover_secrets(target, request):
     old_store = markers | save_markers(source, start=len(markers), count=1)
     wrong_key = {"recovery_key": unrelated_key.decode("ascii")}
     reject_restore(source, source_backup_id, wrong_key, WRONG_KEY, old_store)
+    ap_id = device.json()["id"]
+    scope = {"level": "ap", "id": str(ap_id)}
+    saved = source.post("/api/standards", json={
+        "scope": scope,
+        "fields": {
+            "ntp": "192.0.2.2",
+            "password": {"secret": {"id": next(iter(markers)), "version": 1}},
+        },
+    })
+    assert saved.status_code == 201
     rotate(source)
     _, rotated = download_backup(source)
     assert {name for name, _ in encrypted_versions(rotated)}.issuperset(old_store)
@@ -441,6 +451,7 @@ def test_backup_alone_cannot_recover_secrets(target, request):
     restore_workspace = target.work_dir / "restore"
     restore_workspace.mkdir()
     restore_target = replace(target, work_dir=restore_workspace)
+    backup = alter_backup(restore_workspace, backup, "before standards")
 
     with restore_target.start() as manager, manager.client() as client:
         complete_setup(client, admin_password)
@@ -449,6 +460,10 @@ def test_backup_alone_cannot_recover_secrets(target, request):
         assert client.post("/api/users", json={
             "username": "live-viewer", "role": "viewer", "password": secrets.token_urlsafe(24),
         }).status_code == 200
+        saved = client.post("/api/standards", json={
+            "scope": {"level": "global", "id": "all"}, "fields": {"ntp": "192.0.2.99"},
+        })
+        assert saved.status_code == 201
         with closing(sqlite3.connect(manager.db_path)) as db, db:
             db.execute("INSERT INTO queue_jobs VALUES (1, 'live-job', '1', 'claimed', 1, 1)")
             db.execute("INSERT INTO queue_site_leases VALUES ('1', 1, 'worker', 99, 1)")
@@ -472,6 +487,8 @@ def test_backup_alone_cannot_recover_secrets(target, request):
         assert client.post("/api/recovery/restore", json=request).status_code == 503
         assert client.get("/api/settings").json()["settings"]["temperature_unit"] == "c"
         assert client.get("/api/aps").json() == {"aps": []}
+        standards = client.get("/api/standards", params={"scope": "global:all"})
+        assert standards.json()["fields"] == {"ntp": "192.0.2.99"}
         with closing(sqlite3.connect(manager.db_path)) as db, db:
             assert db.execute("SELECT count(*) FROM secret_versions").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM queue_site_leases").fetchone() == (1,)
@@ -488,6 +505,8 @@ def test_backup_alone_cannot_recover_secrets(target, request):
         login(client, "admin", admin_password)
         assert client.get("/api/settings").json()["settings"]["temperature_unit"] == "f"
         assert client.get("/api/aps").json() == source_devices
+        standards = client.get("/api/standards", params={"scope": "global:all"})
+        assert standards.json()["fields"] == {}
         users = {user["username"] for user in client.get("/api/users").json()["users"]}
         assert users == {"admin", "backup-viewer"}
         assert client.post("/api/recovery/restore", json=request).json() == result
@@ -523,6 +542,10 @@ def test_backup_alone_cannot_recover_secrets(target, request):
         assert_redacted(restored_backup, old_store)
         assert_key_absent(restored_backup, recovery_key)
         assert encrypted_versions(restored_backup) == encrypted_versions(rotated)
+        standards = client.get("/api/standards", params={"scope": f"ap:{ap_id}"})
+        assert standards.status_code == 200
+        assert standards.json()["fields"] == {"ntp": "192.0.2.2", "password": {"redacted": True}}
+        assert_redacted(standards.content, old_store)
 
 
 def upload_backup(client, backup):
@@ -538,7 +561,10 @@ def alter_backup(workspace, backup, fault):
         path = Path(directory, "fault.db")
         path.write_bytes(backup)
         with closing(sqlite3.connect(path)) as db, db:
-            if fault == "legacy":
+            if fault == "before standards":
+                db.execute("DROP TABLE standard_assignments")
+                db.execute("DELETE FROM _sqlx_migrations WHERE version = 8")
+            elif fault == "legacy":
                 db.execute("CREATE TABLE bundled_keys (key TEXT)")
             elif fault == "foreign keys":
                 db.execute("UPDATE devices SET site_id = 987654")

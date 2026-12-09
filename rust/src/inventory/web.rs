@@ -17,6 +17,7 @@ use super::{Change, DeviceInput, Inventory, InventoryError, SiteFields};
 
 pub(crate) fn router(store: SecretStore) -> Router {
     Router::new()
+        .route("/api/topology", get(topology))
         .route("/api/sites", get(sites).post(create_site))
         .route(
             "/api/sites/{id}",
@@ -30,7 +31,7 @@ pub(crate) fn router(store: SecretStore) -> Router {
         .route("/api/aps", get(devices).layer(Extension(("ap", "aps"))))
         .route("/api/cpes", get(devices).layer(Extension(("cpe", "cpes"))))
         .route("/api/switches", get(switches))
-        .with_state(Inventory(store))
+        .with_state(Inventory::new(store))
 }
 
 #[derive(Deserialize)]
@@ -156,4 +157,8 @@ impl IntoResponse for InventoryError {
         };
         (status, Json(json!({ "detail": self.to_string() }))).into_response()
     }
+}
+
+async fn topology(State(inventory): State<Inventory>) -> Result<Json<Value>, InventoryError> {
+    Ok(Json(inventory.topology().await?.snapshot()))
 }
