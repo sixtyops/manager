@@ -332,13 +332,6 @@ fn accepted(id: i64) -> (StatusCode, Json<Value>) {
 /// Recompute the current scope and class in the permit transaction.
 /// Hold when approval is missing, stale, or ineligible.
 /// Acquire the secret-slot read guard before opening the transaction.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "The executor integrates this check after B5c part 2"
-    )
-)]
 pub(crate) async fn check_permit(
     store: &SecretStore,
     conn: &mut SqliteConnection,
@@ -385,3 +378,6 @@ pub(crate) async fn check_permit(
 #[cfg(test)]
 #[path = "approval_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::approve_fixture_job;

@@ -87,3 +87,8 @@ Manager stores the approved revision with the job in a versioned envelope.
 It records the audit in the same transaction. A restore clears approvals.
 An unsupported envelope version cannot pass dispatch revalidation.
 All real targets currently have class Unknown.
+
+Before each dispatch, the executor recomputes the plan under the permit
+transaction. A missing approval or a changed revision holds the job. A closed
+window defers dispatch. Recovery can still read back an outstanding attempt
+after the approval expires or the window closes.

@@ -285,3 +285,58 @@ async fn approval_proof_stores_versioned_revision_and_one_audit_row() {
         )]
     );
 }
+
+pub(crate) async fn approve_fixture_job(store: &SecretStore, job: i64, now_ms: i64) {
+    use crate::auth::standards::capability::APPROVAL_FIXTURE_KEY;
+
+    let now = Timestamp::from_millisecond(now_ms).unwrap();
+    let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let site: String = sqlx::query_scalar("SELECT site_id FROM queue_jobs WHERE id = ?")
+        .bind(job)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE devices SET vendor = ?, model = ?, firmware_version = ?, last_seen_at = ?
+         WHERE site_id = ?",
+    )
+    .bind(APPROVAL_FIXTURE_KEY.vendor)
+    .bind(APPROVAL_FIXTURE_KEY.model)
+    .bind(APPROVAL_FIXTURE_KEY.firmware)
+    .bind(now.as_second())
+    .bind(&site)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let draft: Request = serde_json::from_value(json!({
+        "scope": {"level": "site", "id": site},
+        "apply_method": APPROVAL_FIXTURE_KEY.apply_method,
+        "standard": {"channel": 11},
+    }))
+    .unwrap();
+    let plan = super::super::plan::read(
+        store,
+        &mut tx,
+        &draft.scope,
+        &draft.apply_method,
+        draft.fields().unwrap(),
+        now,
+    )
+    .await
+    .unwrap();
+    let window = super::super::window::read(&mut tx, now).await.unwrap();
+    let epoch = restore_epoch(&mut tx).await.unwrap();
+    let envelope = ApprovalEnvelope {
+        v: APPROVAL_VERSION,
+        approved_revision: revision(&draft, &plan, &window, epoch).unwrap(),
+        draft,
+    };
+    sqlx::query("UPDATE config_job_admission SET intent_json = ? WHERE job_id = ?")
+        .bind(serde_json::to_string(&envelope).unwrap())
+        .bind(job)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}

@@ -1,7 +1,7 @@
 use super::{
     ClaimAudit, ClockReading, Lease, MAX_QUEUED_JOBS, Queue, QueueError, windows::Decision,
 };
-use crate::{admission::audit, stop};
+use crate::{admission::audit, config_preview::approval, recovery::SecretStore, stop};
 use sqlx::{SqliteConnection, SqlitePool};
 
 #[path = "reconcile.rs"]
@@ -133,13 +133,19 @@ impl<A: ClaimAudit> Queue<A> {
     ///
     /// Returns an error when a safety check fails or SQLite cannot commit.
     /// Read back uncertain dispatch state after a commit error.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep permit validation and writes in one transaction"
+    )]
     pub(crate) async fn grant_permit(
         &self,
+        config_store: &SecretStore,
         lease: &Lease,
         target_id: i64,
         fence: &DispatchFence<'_>,
-        read_clock: impl FnOnce() -> ClockReading,
+        read_clock: impl Fn() -> ClockReading,
     ) -> Result<DispatchPermit, QueueError> {
+        let _slot = config_store.slot_readers.read().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if stop::stopped(&mut tx).await? {
             return Err(QueueError::TransitionRejected);
@@ -189,6 +195,40 @@ impl<A: ClaimAudit> Queue<A> {
         .await?
         .ok_or(QueueError::TransitionRejected)?;
         if !self.fence_is_live(&mut tx, lease, now.monotonic).await? {
+            return Err(QueueError::TransitionRejected);
+        }
+        let observed_at = jiff::Timestamp::from_millisecond(now.utc_ms)
+            .map_err(|_| QueueError::TransitionRejected)?;
+        let applicable = match approval::check_permit(
+            config_store,
+            &mut tx,
+            lease.job_id,
+            target_id,
+            observed_at,
+        )
+        .await
+        {
+            Ok(()) => true,
+            Err(QueueError::TransitionRejected) => false,
+            Err(error) => return Err(error),
+        };
+        let ready = read_clock();
+        if ready.utc_ms >= window_cutoff
+            || schedule::admission(&mut tx, lease.job_id, ready.utc_ms).await?
+                != Decision::Admit(window)
+            || !self.fence_is_live(&mut tx, lease, ready.monotonic).await?
+        {
+            return Err(QueueError::TransitionRejected);
+        }
+        if !applicable {
+            sqlx::query("UPDATE queue_jobs SET state = 'held', updated_at = ? WHERE id = ?")
+                .bind(ready.utc_ms)
+                .bind(lease.job_id)
+                .execute(&mut *tx)
+                .await?;
+            Self::release_site(&mut tx, &lease.site_id).await?;
+            tx.commit().await.map_err(QueueError::Commit)?;
+            self.retire_deadline(lease).await;
             return Err(QueueError::TransitionRejected);
         }
         sqlx::query_scalar::<_, i64>(
