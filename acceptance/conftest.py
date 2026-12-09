@@ -8,6 +8,7 @@ import pytest
 
 from .auth import complete_setup, login
 from .target import REPO, configured_target
+from .fakes import FakeTachyon
 
 
 def pytest_collection_modifyitems(items):
@@ -65,3 +66,16 @@ def admin_client(manager, admin_password):
         complete_setup(client, admin_password)
         login(client, "admin", admin_password)
         yield client
+
+
+@pytest.fixture
+def fake_tachyon(tmp_path):
+    """A fixture-backed Tachyon AP with a test-local certificate."""
+    try:
+        device = FakeTachyon(tmp_path / "fake-tachyon")
+    except PermissionError:
+        pytest.skip("This host cannot bind the fake device to loopback port 443.")
+    try:
+        yield device
+    finally:
+        device.close()
