@@ -193,7 +193,7 @@ def test_settled_write_restores_after_read_back_expires(lab, monkeypatch):
 
 
 @pytest.mark.parametrize("fault", ["transport", "deadline"])
-def test_recovers_after_active_jobs_read_back_failure(lab, monkeypatch, fault):
+def test_stops_after_active_jobs_read_back_failure(lab, monkeypatch, fault):
     bench, _, connect, device, original = lab
     with connect() as session:
         request = session.json.side_effect
@@ -212,17 +212,12 @@ def test_recovers_after_active_jobs_read_back_failure(lab, monkeypatch, fault):
         return request(method, path)
 
     session.json.side_effect = get
-    if fault == "deadline":
-        with pytest.raises(stage.Refused, match="read-back expired and starting state is restored"):
-            stage.run(bench)
-        bench.record.assert_any_call(device, "config write", "read-back expired")
-    else:
+    with pytest.raises(stage.Refused, match="ownership or writer state is unknown"):
         stage.run(bench)
-        bench.record.assert_any_call(device, "config write", "read-back passed")
-        bench.record.assert_any_call(device, "firmware write", "starting state verified")
     assert failed
-    bench.record.assert_any_call(device, "config write", "starting state verified")
-    assert bench.read(device, deadline=monotonic() + 1) == original
+    bench.write.assert_called_once()
+    bench.record.assert_called_with(device, "config write", "read-back started")
+    assert bench.read(device, deadline=monotonic() + 1) != original
 
 
 def test_continues_firmware_restore_after_step_read_back_expires(lab, monkeypatch):

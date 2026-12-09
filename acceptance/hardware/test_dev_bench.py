@@ -18,6 +18,9 @@ from scripts.bench import acceptance_lock, lab_update
 
 AP = stage.Device(FAKE_IP, "ap")
 RESERVATION = "offline-round-trip"
+CPE_IP = "127.0.0.2"
+CPE_MAC = "02:00:00:00:02:02"
+WIRELESS = "/cgi.lua/status", "wireless,zones"
 
 
 def ap_access_file(tmp_path, reservation, *, serial=DEV_SERIAL):
@@ -42,7 +45,10 @@ def holder(path):
 class ManagerFake:
     def __init__(self, handler, *, managed_child=False):
         self.handler = handler
-        self.managed_child = managed_child
+        self.children = ([{"ip": CPE_IP, "ap_ip": FAKE_IP, "mac": CPE_MAC, "auth_status": "ok"}]
+                         if managed_child else [])
+        self.management_reads = 0
+        self.management_available = True
         self.snapshot = None
         self.ap_present = True
         self.jobs = []
@@ -62,7 +68,7 @@ class ManagerFake:
         if path == "/api/aps":
             return {"aps": [{"ip": FAKE_IP, "enabled": 1}] if self.ap_present else []}
         if path == "/api/cpes":
-            return {"cpes": [{"ip": "127.0.0.2", "ap_ip": FAKE_IP}] if self.managed_child else []}
+            return {"cpes": self.children}
         if path == "/api/switches":
             return {"switches": []}
         if path == f"/api/configs/{FAKE_IP}/poll":
@@ -74,7 +80,18 @@ class ManagerFake:
             return {"history": [self.snapshot]}
         if path == f"/api/configs/{FAKE_IP}/snapshot/1":
             return self.snapshot
+        if method == "POST" and path == f"/api/configs/{CPE_IP}/poll":
+            self.management_reads += 1
+            if not self.management_available:
+                raise stage.manager_login.ClientError("CPE read unavailable")
+            return {"success": True, "config_hash": "fake-cpe-config-hash"}
         pytest.fail(f"Unexpected Manager request {method} {path}")
+
+
+def set_peers(handler, *peers):
+    wireless = json.loads(handler.replies[WIRELESS])
+    wireless["wireless"]["peers"] = [{"ipv4": ip, "mac": mac} for ip, mac in peers]
+    handler.replies[WIRELESS] = encode(wireless)
 
 
 def radio_fixture(*, peer=False, lose_reply=False):
@@ -83,10 +100,7 @@ def radio_fixture(*, peer=False, lose_reply=False):
     config = {"system": {"location": "Starting location"}}
     parent.replies[CONFIG, ""] = encode(config)
     if peer:
-        path = "/cgi.lua/status", "wireless,zones"
-        wireless = json.loads(parent.replies[path])
-        wireless["wireless"]["peers"] = [{"ipv4": "127.0.0.2"}]
-        parent.replies[path] = encode(wireless)
+        set_peers(parent, (CPE_IP, CPE_MAC))
     writes = []
     dry_runs = []
 
@@ -124,12 +138,12 @@ def certificate_fingerprint():
 
 
 @pytest.mark.parametrize("fault", [
-    None, "connected peer", "managed child", "wrong serial", "wrong certificate",
+    None, "unknown peer", "managed child", "wrong serial", "wrong certificate",
     "unvalidated", "firmware", "lost reply", "AP removed", "firmware writer",
     "config writer", "writer check failed", "reservation removed",
 ])
 def test_adapter_uses_exact_ap_plan(tmp_path, fault, monkeypatch):
-    handler, config_writes = radio_fixture(peer=fault == "connected peer", lose_reply=fault == "lost reply")
+    handler, config_writes = radio_fixture(peer=fault == "unknown peer", lose_reply=fault == "lost reply")
     journal = tmp_path / "recovery"
     with serve_fake_devices({FAKE_IP: handler}), holder(journal) as lock:
         assert lock.stdout.readline() == b"ACQUIRED\n"
@@ -140,7 +154,7 @@ def test_adapter_uses_exact_ap_plan(tmp_path, fault, monkeypatch):
                                 serial=radio.serial)
         bench = DevBench(radio, lock.stdout.fileno(), lock.stdin.fileno(),
                          owner_reservation=RESERVATION, ap_access_file=access)
-        bench.session = ManagerFake(handler, managed_child=fault == "managed child")
+        bench.session = ManagerFake(handler, managed_child=fault in ("managed child", "firmware"))
         monkeypatch.setattr(stage, "READ_POLL_SECONDS", 0)
         deadline = monotonic() + 10
         def connection():
@@ -177,6 +191,7 @@ def test_adapter_uses_exact_ap_plan(tmp_path, fault, monkeypatch):
             with pytest.raises(stage.Refused, match="no passing dry run"):
                 bench.write(stage.Change(AP, "config write", None, None), deadline=deadline)
         elif fault == "firmware":
+            set_peers(handler, (CPE_IP, CPE_MAC))
             with pytest.raises(stage.FirmwarePlanUnavailable, match="two-bank restore plan"):
                 stage.run(bench, connection=connection, plans=(stage.firmware_plan,))
             state = bench.read(AP, deadline=deadline)
@@ -186,8 +201,8 @@ def test_adapter_uses_exact_ap_plan(tmp_path, fault, monkeypatch):
                 bench.write(change, deadline=deadline)
         elif fault:
             message = {
-                "connected peer": "connected CPE peers",
-                "managed child": "managed CPE children",
+                "unknown peer": "Unknown CPE peer in AP read-back",
+                "managed child": "Unknown CPE peer in Manager dev inventory",
                 "wrong serial": "No approved Tachyon AP",
                 "wrong certificate": "Protected AP certificate differs",
                 "lost reply": "Write completion is unknown",
@@ -204,6 +219,71 @@ def test_adapter_uses_exact_ap_plan(tmp_path, fault, monkeypatch):
             return
         assert not journal.exists()
         assert config_writes == ([] if fault else ["Manager dev acceptance", "Starting location"])
+
+
+@pytest.mark.parametrize(("fault", "refusal"), [
+    (None, None),
+    ("returns", None),
+    ("missing", "read-back expired"),
+    ("missing after restore", "read-back expired"),
+    ("unknown", "Unknown CPE peer"),
+    ("reparented", "CPE peer reparented"),
+    ("identity changed", "Unknown CPE peer"),
+    ("unreachable", "read-back expired"),
+])
+def test_adapter_verifies_cpe_witnesses(tmp_path, monkeypatch, fault, refusal):
+    handler, writes = radio_fixture(peer=True)
+    journal = tmp_path / "recovery"
+    with serve_fake_devices({FAKE_IP: handler}) as fingerprint, holder(journal) as lock:
+        assert lock.stdout.readline() == b"ACQUIRED\n"
+        radio = Radio(FAKE_IP, DEV_SERIAL, fingerprint, "fake-user", "fake-password")
+        access = ap_access_file(tmp_path, f"AP owner reservation: {FAKE_IP} {DEV_SERIAL} {RESERVATION}\n")
+        bench = DevBench(radio, lock.stdout.fileno(), lock.stdin.fileno(),
+                         owner_reservation=RESERVATION, ap_access_file=access)
+        session = bench.session = ManagerFake(handler, managed_child=True)
+        exchange = acceptance_lock.exchange
+        read_counts = []
+        elapsed = 0
+
+        def witness_fault(read_fd, write_fd, command, data=None):
+            if command == "audit" and data["status"] == "read-back started":
+                read_counts.append(session.management_reads)
+                if data["operation"] == "config write":
+                    if fault in ("returns", "missing", "reparented"):
+                        set_peers(handler)
+                    if fault == "reparented":
+                        session.children[0]["ap_ip"] = "127.0.0.3"
+                    if fault == "unknown":
+                        set_peers(handler, (CPE_IP, CPE_MAC), ("127.0.0.3", "02:00:00:00:02:03"))
+                    if fault == "identity changed":
+                        set_peers(handler, (CPE_IP, "02:00:00:00:02:03"))
+                    if fault == "unreachable":
+                        session.management_available = False
+                elif fault == "missing after restore":
+                    set_peers(handler)
+            if command == "audit" and data["status"] == "read-back passed":
+                assert session.management_reads - read_counts[-1] == 2
+            return exchange(read_fd, write_fd, command, data)
+
+        def wait_for_peer(_seconds):
+            nonlocal elapsed
+            if fault == "returns":
+                set_peers(handler, (CPE_IP, CPE_MAC))
+            if fault in ("missing", "unreachable") or fault == "missing after restore" and len(read_counts) == 2:
+                elapsed += stage.READ_BACK_SECONDS
+
+        monkeypatch.setattr(acceptance_lock, "exchange", witness_fault)
+        monkeypatch.setattr(stage, "monotonic", lambda: monotonic() + elapsed)
+        monkeypatch.setattr(stage, "sleep", wait_for_peer)
+        with (pytest.raises(stage.Refused, match=refusal) if refusal else nullcontext()):
+            stage.run(bench, connection=lambda: nullcontext(session), plans=(stage.config_plan,))
+        assert len(read_counts) == (2 if not refusal or fault == "missing after restore" else 1)
+        assert writes == ["Manager dev acceptance"] + (["Starting location"] if len(read_counts) == 2 else [])
+        assert bench.has_lock(stage.LOCK_PATH)
+        assert journal.exists() == bool(refusal)
+        record = journal if refusal else next(tmp_path.glob("verified-*"))
+        saved = json.loads(record.read_text().splitlines()[0])
+        assert saved["cpe_witnesses"] == {CPE_IP: CPE_MAC.replace(":", "")}
 
 
 @pytest.mark.parametrize("entry,mode,accepted", [

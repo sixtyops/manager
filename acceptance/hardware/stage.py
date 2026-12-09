@@ -120,8 +120,12 @@ def admit(session, bench, device=None):
     )
     require(bench.idle() is True, "Dev hardware writers are active or unknown")
     if device is not None:
-        require(inventory(session).get(device.ip) == device, "Device left Manager dev inventory")
-        require(bench.approved(device) is True, "Device is outside the approved lab scope")
+        admit_device(session, bench, device)
+
+
+def admit_device(session, bench, device):
+    require(inventory(session).get(device.ip) == device, "Device left Manager dev inventory")
+    require(bench.approved(device) is True, "Device is outside the approved lab scope")
 
 
 def backup(session, device, state):
@@ -143,8 +147,13 @@ class ReadUnavailable(Refused):
 
 
 def observe(session, bench, device, *, limit=inf):
+    try:
+        with bounded(CHECK_SECONDS, limit=limit):
+            admit(session, bench)
+    except (manager_login.ClientError, OSError):
+        raise Refused("Dev hardware ownership or writer state is unknown") from None
     with bounded(CHECK_SECONDS, limit=limit):
-        admit(session, bench, device)
+        admit_device(session, bench, device)
     try:
         with bounded(READ_SECONDS, limit=limit) as deadline:
             state = bench.read(device, deadline=deadline)
@@ -219,6 +228,8 @@ def write(session, bench, change, *, limit=inf):
     verified = read_back(session, bench, change, (change.after,), deadline=read_deadline)
     with bounded(CHECK_SECONDS, limit=limit):
         record(bench, change, "read-back passed" if verified else "read-back expired")
+    require(verified is not None or not change.before.peers,
+            "AP and CPE read-back expired. Check the recovery record.")
     return result is WriteResult.APPLIED, verified
 
 
