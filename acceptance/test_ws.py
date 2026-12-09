@@ -20,7 +20,7 @@ def test_connect_sends_topology(manager, admin_password):
         event = json.loads(ws.recv(timeout=3))
         assert event["type"] == "topology_update"
         topology = event["topology"]
-        assert isinstance(topology["sites"], list)
+        assert topology["sites"] == []
         assert isinstance(topology["total_aps"], int)
         assert topology["total_aps"] == 0
         assert isinstance(topology["total_cpes"], int)
