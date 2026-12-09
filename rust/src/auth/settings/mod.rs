@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, net::IpAddr};
 
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 use url::Url;
 
 use super::{Audit, AuthError, authenticate};
@@ -10,8 +10,11 @@ use super::{Audit, AuthError, authenticate};
 #[cfg(test)]
 mod tests;
 
-const CHANGED: &str = "settings.changed";
+const UPDATE_ACTION: &str = "settings.update";
+const SCOPE: &str = "schedule_scope";
+const SCOPE_DATA: &str = "schedule_scope_data";
 const SLACK_WEBHOOK: &str = "slack_webhook_url";
+const IANA_ZONES: &str = include_str!("iana_zones.txt");
 
 pub(super) type Patch = BTreeMap<String, Value>;
 
@@ -73,8 +76,11 @@ impl SettingsService {
         }
         let values = patch
             .iter()
-            .map(|(key, value)| normalize(key, value).map(|value| (key, value)))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|(key, value)| normalize(key, value).map(|value| (key.as_str(), value)))
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        if values.contains_key(SCOPE) || values.contains_key(SCOPE_DATA) {
+            validate_scope(&mut tx, &values).await?;
+        }
 
         let mut changed = false;
         for (key, value) in values {
@@ -92,7 +98,12 @@ impl SettingsService {
         let audit = if changed {
             let audit = Audit::new()?;
             audit
-                .record(&mut tx, Some(&actor.username), CHANGED, Some("settings"))
+                .record(
+                    &mut tx,
+                    Some(&actor.username),
+                    UPDATE_ACTION,
+                    Some("settings"),
+                )
                 .await?;
             Some(audit)
         } else {
@@ -104,6 +115,34 @@ impl SettingsService {
         }
         Ok(())
     }
+}
+
+async fn validate_scope(
+    conn: &mut SqliteConnection,
+    values: &BTreeMap<&str, String>,
+) -> Result<(), AuthError> {
+    let (scope, data): (String, String) = sqlx::query_as(
+        "SELECT
+             COALESCE(?, (SELECT value FROM settings WHERE key = ?), 'all'),
+             COALESCE(?, (SELECT value FROM settings WHERE key = ?), '')",
+    )
+    .bind(values.get(SCOPE))
+    .bind(SCOPE)
+    .bind(values.get(SCOPE_DATA))
+    .bind(SCOPE_DATA)
+    .fetch_one(conn)
+    .await?;
+
+    let mut entries = data.split(',').map(str::trim);
+    let valid = match scope.as_str() {
+        "all" => true,
+        "sites" => entries.all(|id| {
+            id.bytes().all(|byte| byte.is_ascii_digit()) && id.parse::<i64>().is_ok_and(|id| id > 0)
+        }),
+        "aps" => entries.all(|ip| ip.parse::<IpAddr>().is_ok()),
+        _ => false,
+    };
+    valid.then_some(()).ok_or(AuthError::Input)
 }
 
 fn known_key(key: &str) -> bool {
@@ -120,8 +159,8 @@ fn known_key(key: &str) -> bool {
             | "weather_check_enabled"
             | "min_temperature_c"
             | "temperature_unit"
-            | "schedule_scope"
-            | "schedule_scope_data"
+            | SCOPE
+            | SCOPE_DATA
             | "firmware_beta_enabled"
             | "firmware_canary_hold_days"
             | "firmware_update_cooldown_days"
@@ -146,7 +185,7 @@ fn normalize(key: &str, value: &Value) -> Result<String, AuthError> {
         | "autoupdate_enabled" => matches!(text.as_str(), "true" | "false"),
         "temperature_unit" => matches!(text.as_str(), "auto" | "c" | "f"),
         "bank_mode" => matches!(text.as_str(), "one" | "both"),
-        "schedule_scope" => matches!(text.as_str(), "all" | "sites" | "aps"),
+        SCOPE => matches!(text.as_str(), "all" | "sites" | "aps"),
         "schedule_start_hour" | "schedule_end_hour" => valid_integer(&text, 0, 23),
         "firmware_canary_hold_days" => valid_integer(&text, 6, 365),
         "firmware_update_cooldown_days" => valid_integer(&text, 0, 365),
@@ -167,12 +206,11 @@ fn normalize(key: &str, value: &Value) -> Result<String, AuthError> {
         }
         "timezone" => {
             value.is_string()
-                && text.split('/').all(|part| {
-                    !part.is_empty()
-                        && part
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
-                })
+                && IANA_ZONES
+                    .lines()
+                    .filter(|line| !line.starts_with('#'))
+                    .flat_map(str::split_ascii_whitespace)
+                    .any(|zone| zone == text)
         }
         SLACK_WEBHOOK => {
             value.is_string()
@@ -189,7 +227,7 @@ fn normalize(key: &str, value: &Value) -> Result<String, AuthError> {
                             && url.path().starts_with("/services/")
                     }))
         }
-        "zip_code" | "schedule_scope_data" => value.is_string(),
+        "zip_code" | SCOPE_DATA => value.is_string(),
         _ => false,
     };
     valid.then_some(text).ok_or(AuthError::Input)

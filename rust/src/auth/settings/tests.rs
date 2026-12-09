@@ -79,7 +79,7 @@ async fn settings_patch_preserves_other_rows_and_audits_each_change_once() -> Te
         )
         .await?;
     let audit: Vec<(String, String)> = sqlx::query_as(
-        "SELECT actor, request_id FROM audit_events WHERE action = 'settings.changed' ORDER BY id",
+        "SELECT actor, request_id FROM audit_events WHERE action = 'settings.update' ORDER BY id",
     )
     .fetch_all(db.pool())
     .await?;
@@ -133,7 +133,7 @@ async fn invalid_patch_and_audit_failure_leave_settings_unchanged() -> TestResul
 
     sqlx::query(
         "CREATE TRIGGER reject_settings_audit BEFORE INSERT ON audit_events
-         WHEN NEW.action = 'settings.changed'
+         WHEN NEW.action = 'settings.update'
          BEGIN SELECT RAISE(ABORT, 'audit test failure'); END",
     )
     .execute(db.pool())
