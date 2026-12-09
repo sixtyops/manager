@@ -15,7 +15,8 @@ Snapshot details include scrubbed `config_json`. Capture times use UTC Unix
 milliseconds. Manager returns 404 if the device has no matching snapshot.
 
 Each successful backup keeps the newest 50 versions. Older versions remain
-while an attempt links to them or a backup result can still be replayed.
+while an attempt or a stored backup result links to them. The queue removes
+expired results when it processes a backup claim.
 
 ## Daily backup
 

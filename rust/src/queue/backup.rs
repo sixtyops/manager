@@ -8,6 +8,7 @@ use crate::snapshots::Decision;
 use super::{ClaimAudit, ClaimEvent, ClockReading, Lease, LeaseRequest, Queue, QueueError};
 
 pub(crate) const MAX_BACKUP_RECORDS: i64 = 10_000;
+pub(crate) const DAILY_INTERVAL_MS: i64 = 86_400_000;
 const RETRY_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 const CLOCK_SKEW_MS: i64 = 5 * 60 * 1_000;
 
@@ -86,8 +87,22 @@ impl<A: ClaimAudit> Queue<A> {
         if !valid_key(device, key) {
             return Err(QueueError::TransitionRejected);
         }
+        let scheduled = key.starts_with(&format!("backup:{device}:0:"));
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = read_clock();
+        if scheduled
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM config_backup_status
+                                WHERE device_id = ? AND last_success_at > ?)",
+            )
+            .bind(device)
+            .bind(now.utc_ms.saturating_sub(DAILY_INTERVAL_MS))
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         let Some(current) = self.available_site(&mut tx, site, request, now).await? else {
             tx.rollback().await?;
             return Ok(None);

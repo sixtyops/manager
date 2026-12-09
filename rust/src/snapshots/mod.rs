@@ -19,6 +19,9 @@ use zeroize::Zeroizing;
 
 use crate::recovery::{SecretStore, StoreError};
 
+#[doc(hidden)]
+pub use crate::bootstrap::serve_with_backup_clock;
+
 /// The export could not be accepted or stored.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
@@ -161,7 +164,7 @@ impl SecretStore {
         .bind(captured_at)
         .execute(&mut **tx)
         .await?;
-        retention::prune(tx, device_id, captured_at).await?;
+        retention::prune(tx, device_id).await?;
         Ok(Decision {
             id,
             changed: deduplicated.is_none(),

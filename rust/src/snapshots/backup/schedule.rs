@@ -5,9 +5,10 @@ use tokio::{
     time::{MissedTickBehavior, interval},
 };
 
-use super::{Backups, Error, clock};
+use crate::{bootstrap::write_gate::SharedWritePermit, queue::backup::DAILY_INTERVAL_MS};
 
-const DAY_MS: i64 = 86_400_000;
+use super::{Backups, Error};
+
 const FIRST_BACKUP_DELAY_SECS: i64 = 3_600;
 
 impl Backups {
@@ -39,9 +40,34 @@ impl Backups {
             return Ok(());
         };
         let permit = Arc::new(permit);
-        let now = clock().utc_ms;
-        let cutoff = now - DAY_MS;
-        let due: Vec<(i64, String)> = sqlx::query_as(
+        let now = self.clock().utc_ms;
+        let due = self.due_backups(*cursor, now).await?;
+        if due.is_empty() {
+            *cursor = 0;
+        }
+        for (id, ip) in due {
+            if self.workers.available_permits() == 0 {
+                break;
+            }
+            *cursor = id;
+            if let Err(error) = self
+                .start_scheduled(id, &ip, now, Arc::clone(&permit))
+                .await
+                && !matches!(error, Error::Busy | Error::Unverified)
+            {
+                tracing::warn!(device_id = id, "backup.schedule_admission_failed");
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn due_backups(
+        &self,
+        cursor: i64,
+        now: i64,
+    ) -> sqlx::Result<Vec<(i64, String)>> {
+        let cutoff = now.saturating_sub(DAILY_INTERVAL_MS);
+        sqlx::query_as(
             "SELECT d.id, d.ip FROM devices d
              JOIN secret_versions s ON s.secret_id = d.secret_id AND s.version = d.secret_version
              LEFT JOIN config_backup_status b ON b.device_id = d.id
@@ -57,40 +83,29 @@ impl Backups {
                )
              ORDER BY d.id LIMIT 32",
         )
-        .bind(*cursor)
+        .bind(cursor)
         .bind(now.div_euclid(1_000) - FIRST_BACKUP_DELAY_SECS)
         .bind(cutoff)
         .bind(cutoff)
         .fetch_all(&self.store.database)
-        .await?;
-        if due.is_empty() {
-            *cursor = 0;
-        }
-        for (id, ip) in due {
-            if self.workers.available_permits() == 0 {
-                break;
-            }
-            *cursor = id;
-            let Ok(ip) = ip.parse() else {
-                tracing::warn!(device_id = id, "backup.schedule_invalid_target");
-                continue;
-            };
-            let key = format!("backup:{id}:0:daily-{}", now.div_euclid(DAY_MS));
-            match self
-                .clone()
-                .start(
-                    ip,
-                    id,
-                    "system:backup-scheduler".into(),
-                    key,
-                    Arc::clone(&permit),
-                )
-                .await
-            {
-                Ok(_) | Err(Error::Busy | Error::Unverified) => {}
-                Err(_) => tracing::warn!(device_id = id, "backup.schedule_admission_failed"),
-            }
-        }
+        .await
+    }
+
+    pub(super) async fn start_scheduled(
+        &self,
+        id: i64,
+        ip: &str,
+        now: i64,
+        permit: SharedWritePermit,
+    ) -> Result<(), Error> {
+        let Ok(ip) = ip.parse() else {
+            tracing::warn!(device_id = id, "backup.schedule_invalid_target");
+            return Ok(());
+        };
+        let key = format!("backup:{id}:0:daily-{}", now.div_euclid(DAILY_INTERVAL_MS));
+        self.clone()
+            .start(ip, id, "system:backup-scheduler".into(), key, permit)
+            .await?;
         Ok(())
     }
 }

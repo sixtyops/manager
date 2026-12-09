@@ -71,6 +71,13 @@ pub enum StartupError {
 ///
 /// Returns an error if startup or HTTP service fails, or if the drain deadline expires.
 pub async fn serve() -> Result<(), StartupError> {
+    serve_with_backup_clock(|| jiff::Timestamp::now().as_millisecond()).await
+}
+
+#[doc(hidden)]
+pub async fn serve_with_backup_clock(
+    backup_utc_ms: impl Fn() -> i64 + Send + Sync + 'static,
+) -> Result<(), StartupError> {
     let config = Config::load().await?;
     let public_origin = config.public_origin()?;
     let bind_address = config.bind_address();
@@ -91,8 +98,11 @@ pub async fn serve() -> Result<(), StartupError> {
     let config_preview = crate::config_preview::approval::Service::new(recovery.clone())
         .map_err(|_| StartupError::Approval)?;
     let poll_queue = Arc::clone(admission.queue());
-    let backups =
-        snapshots::backup_api::Backups::new(recovery.clone(), Arc::clone(admission.queue()));
+    let backups = snapshots::backup_api::Backups::new(
+        recovery.clone(),
+        Arc::clone(admission.queue()),
+        backup_utc_ms,
+    );
     let firmware = crate::firmware::Store::open(recovery.clone(), &config.db_path).await?;
     let listener = TcpListener::bind(bind_address)
         .await

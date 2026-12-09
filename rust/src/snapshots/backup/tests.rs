@@ -6,6 +6,7 @@ use std::{
 use tokio::{net::TcpListener, sync::RwLock};
 
 use crate::{
+    admission::clock,
     auth::Admin,
     bootstrap::{
         HTTP_DRAIN_TIMEOUT, drain, inventory::Inventory, serve_until_shutdown, storage::MIGRATIONS,
@@ -46,7 +47,11 @@ async fn fixture() -> (tempfile::TempDir, sqlx::SqlitePool, Backups) {
     .await
     .unwrap();
     let queue = Arc::new(Queue::new(pool.clone(), ClaimWriter, clock).await.unwrap());
-    (directory, pool, Backups::new(store, queue))
+    (
+        directory,
+        pool,
+        Backups::new(store, queue, || clock().utc_ms),
+    )
 }
 
 #[tokio::test]
@@ -247,7 +252,7 @@ async fn pruning_keeps_attempt_snapshot_links() {
     .await
     .unwrap();
     if link_columns == 0 {
-        crate::snapshots::retention::prune(&mut tx, 1, 1)
+        crate::snapshots::retention::prune(&mut tx, 1)
             .await
             .unwrap();
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM config_snapshots")
@@ -270,7 +275,7 @@ async fn pruning_keeps_attempt_snapshot_links() {
         .await
         .unwrap();
 
-    crate::snapshots::retention::prune(&mut tx, 1, 1)
+    crate::snapshots::retention::prune(&mut tx, 1)
         .await
         .unwrap();
     let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM config_snapshots ORDER BY id")
@@ -278,4 +283,145 @@ async fn pruning_keeps_attempt_snapshot_links() {
         .await
         .unwrap();
     assert_eq!(ids, (1..=53).filter(|id| *id != 3).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn manual_completion_after_scan_prevents_scheduled_export() {
+    let (_directory, pool, backups) = fixture().await;
+    sqlx::query("UPDATE devices SET pin_approved_at = 0 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let now = backups.clock().utc_ms;
+    let due = backups.due_backups(0, now).await.unwrap();
+    assert_eq!(due, [(1, "127.0.0.1".into())]);
+
+    let reading = backups.clock();
+    let request = LeaseRequest::new("manual-test", reading, reading.utc_ms + LEASE_MS).unwrap();
+    let manual = "backup:1:1:manual";
+    let lease = backups
+        .claim(1, "1", manual, &request)
+        .await
+        .unwrap()
+        .unwrap();
+    let ip = "127.0.0.1".parse().unwrap();
+    let device = target(&mut pool.acquire().await.unwrap(), ip)
+        .await
+        .unwrap()
+        .unwrap();
+    backups
+        .finish(&lease, ip, &device, "operator", manual, Ok(sample_export()))
+        .await
+        .unwrap();
+    backups.queue.forget_backup(&lease).await;
+
+    let (id, ip) = &due[0];
+    let permit = Arc::new(Arc::new(RwLock::new(())).read_owned().await);
+    assert!(matches!(
+        backups.start_scheduled(*id, ip, now, permit).await,
+        Err(Error::Busy)
+    ));
+    assert!(backups.tasks.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn result_expiring_between_claim_and_prune_survives_a_backward_clock_step() {
+    use crate::queue::backup::DAILY_INTERVAL_MS;
+
+    let (_directory, pool, backups) = fixture().await;
+    let at = |utc_ms| ClockReading {
+        utc_ms,
+        monotonic: MonotonicInstant::now(),
+    };
+    let saved_at = clock().utc_ms;
+    let original = "backup:1:1:original";
+    let request = LeaseRequest::new("original-test", at(saved_at), saved_at + LEASE_MS).unwrap();
+    let lease = backups
+        .queue
+        .claim_backup(1, "1", original, &request, || at(saved_at))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let decision = backups
+        .store
+        .save_config_snapshot(&mut tx, 1, saved_at, sample_export())
+        .await
+        .unwrap();
+    let original_id = decision.id;
+    let outcome = BackupOutcome::Saved(decision);
+    let expected = BackupStatus::Finished(serde_json::to_string(&outcome).unwrap());
+    backups
+        .queue
+        .finish_backup(&mut tx, &lease, &outcome, at(saved_at))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    backups.queue.forget_backup(&lease).await;
+
+    let expires = saved_at + DAILY_INTERVAL_MS;
+    let created = expires - 1;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let mut export = sample_export();
+    for version in 1..50 {
+        export["system"]["name"] = json!(format!("version-{version}"));
+        backups
+            .store
+            .save_config_snapshot(&mut tx, 1, created, export.clone())
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let request = LeaseRequest::new("new-test", at(created), created + LEASE_MS).unwrap();
+    let lease = backups
+        .queue
+        .claim_backup(1, "1", "backup:1:1:new", &request, || at(created))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    export["system"]["name"] = json!("newest");
+    let decision = backups
+        .store
+        .save_config_snapshot(&mut tx, 1, expires, export)
+        .await
+        .unwrap();
+    backups
+        .queue
+        .finish_backup(
+            &mut tx,
+            &lease,
+            &BackupOutcome::Saved(decision),
+            at(expires),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    backups.queue.forget_backup(&lease).await;
+
+    assert_eq!(
+        backups
+            .queue
+            .backup_status(original, || at(expires))
+            .await
+            .unwrap(),
+        BackupStatus::Missing
+    );
+    assert_eq!(
+        backups
+            .queue
+            .backup_status(original, || at(created))
+            .await
+            .unwrap(),
+        expected
+    );
+    assert!(
+        backups
+            .store
+            .config_snapshot("127.0.0.1", Some(original_id))
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

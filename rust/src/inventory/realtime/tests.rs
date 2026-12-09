@@ -42,6 +42,7 @@ impl SocketServer {
         let backups = crate::snapshots::backup_api::Backups::new(
             inventory.store.clone(),
             admission.queue().clone(),
+            || crate::admission::clock().utc_ms,
         );
         let origin = format!("http://{address}").parse().unwrap();
         let app = auth::router(
