@@ -61,13 +61,25 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
 
 pub(crate) async fn prune_files(
     directory: PathBuf,
+    staging_prefix: Option<&'static str>,
     obsolete: impl Fn(&str) -> bool + Send + 'static,
 ) -> Result<(), StoreError> {
     spawn_blocking(move || {
         let mut changed = false;
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
-            if entry.file_name().to_str().is_some_and(&obsolete) {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if staging_prefix.is_some_and(|prefix| name.starts_with(prefix)) {
+                if entry.file_type()?.is_dir() {
+                    fs::remove_dir_all(entry.path())?;
+                } else {
+                    fs::remove_file(entry.path())?;
+                }
+                changed = true;
+            } else if obsolete(name) {
                 fs::remove_file(entry.path())?;
                 changed = true;
             }

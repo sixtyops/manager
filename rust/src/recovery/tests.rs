@@ -164,6 +164,9 @@ async fn restart_uses_the_committed_service_key_and_rejects_unsafe_permissions()
     ] {
         fs::write(orphan, []).unwrap();
     }
+    let interrupted = store.backup_dir.join(".export-interrupted-dir");
+    fs::create_dir(&interrupted).unwrap();
+    fs::write(interrupted.join("snapshot.db"), []).unwrap();
     drop(key);
     drop(store);
     pool.close().await;
@@ -208,6 +211,37 @@ async fn restart_uses_the_committed_service_key_and_rejects_unsafe_permissions()
     ));
     fs::remove_file(slot).unwrap();
     assert!(open(&root, pool).await.is_err());
+}
+
+#[tokio::test]
+async fn export_publishes_a_private_readable_sqlite_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(&root, database(&root.path().join("manager.db")).await)
+        .await
+        .unwrap();
+    let key = store.setup(false).await.unwrap();
+    store.verify(&key, &TestAudit(false)).await.unwrap();
+
+    let backup_id = store.export(1, TestAudit(false)).await.unwrap();
+    let file = store.open_export(backup_id).await.unwrap();
+    assert_eq!(
+        file.metadata().await.unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read_dir(&store.backup_dir).unwrap().count(), 1);
+
+    let mut snapshot = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(store.backup_dir.join("backup-1.db"))
+            .read_only(true),
+    )
+    .await
+    .unwrap();
+    let action: String = sqlx::query_scalar("SELECT action FROM test_audit")
+        .fetch_one(&mut snapshot)
+        .await
+        .unwrap();
+    assert_eq!(action, "recovery.key_verified");
 }
 
 #[tokio::test]

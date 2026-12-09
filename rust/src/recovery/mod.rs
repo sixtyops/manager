@@ -175,7 +175,7 @@ impl SecretStore {
         let active: Option<String> = sqlx::query_scalar("SELECT key_slot FROM recovery_keyring")
             .fetch_optional(&self.database)
             .await?;
-        prune_files(self.key_dir.clone(), move |name| {
+        prune_files(self.key_dir.clone(), None, move |name| {
             files::is_key_slot(name) && active.as_deref() != Some(name)
         })
         .await
