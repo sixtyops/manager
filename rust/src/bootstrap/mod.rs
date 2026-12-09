@@ -37,6 +37,9 @@ pub enum StartupError {
     /// SQLite could not verify or apply a migration.
     #[error("Database migration failed: {0}")]
     Migrate(#[source] sqlx::migrate::MigrateError),
+    /// Manager could not open the configuration queue.
+    #[error("Cannot open the configuration queue: {0}")]
+    Queue(#[from] crate::queue::QueueError),
     /// Manager could not reopen the recovery store.
     #[error("Cannot open the recovery store: {0}")]
     Recovery(#[from] recovery::StoreError),
@@ -77,6 +80,8 @@ pub async fn serve() -> Result<(), StartupError> {
     let recovery =
         recovery::SecretStore::open(database.pool().clone(), config.key_dir, backup_dir.into())
             .await?;
+    let admission = crate::admission::Service::open(database.pool()).await?;
+    let queue_pool = admission.pool().clone();
     let listener = TcpListener::bind(bind_address)
         .await
         .map_err(StartupError::Bind)?;
@@ -88,8 +93,13 @@ pub async fn serve() -> Result<(), StartupError> {
         .merge(auth::router(
             database.pool().clone(),
             &public_origin,
-            recovery::web::router(recovery).merge(crate::audit::router(database.pool().clone())),
-            inventory::router(inventory.clone()),
+            recovery::web::router(recovery)
+                .merge(crate::audit::router(database.pool().clone()))
+                .merge(crate::admission::failure_hold_router(queue_pool.clone()))
+                .merge(crate::stop::write_router(queue_pool.clone())),
+            inventory::router(inventory.clone())
+                .merge(crate::stop::read_router(queue_pool.clone()))
+                .merge(crate::admission::router(admission)),
         ));
     let app = app.layer(axum::middleware::from_fn_with_state(
         gate.clone(),
@@ -108,7 +118,7 @@ pub async fn serve() -> Result<(), StartupError> {
         listener,
         app,
         shutdown,
-        drain(database.pool(), &inventory, &gate),
+        drain(database.pool(), &queue_pool, &inventory, &gate),
         HTTP_DRAIN_TIMEOUT,
     )
     .await
@@ -149,10 +159,15 @@ async fn serve_until_shutdown(
     }
 }
 
-async fn drain(database: &sqlx::SqlitePool, inventory: &inventory::Inventory, gate: &RwLock<()>) {
+async fn drain(
+    database: &sqlx::SqlitePool,
+    queue_pool: &sqlx::SqlitePool,
+    inventory: &inventory::Inventory,
+    gate: &RwLock<()>,
+) {
     let close_database = async {
         let _drained = gate.write().await;
-        database.close().await;
+        tokio::join!(database.close(), queue_pool.close());
     };
     tokio::join!(close_database, inventory.drain_subscribers());
 }

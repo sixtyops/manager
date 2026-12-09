@@ -160,12 +160,19 @@ async fn validate_schema(conn: &mut SqliteConnection) -> Result<(), RestoreError
     .bind(limit)
     .fetch_all(&mut *conn)
     .await?;
-    let declared = migrations
-        .get(..applied.len())
-        .ok_or(RestoreError::InvalidBackup)?;
-    if declared
+    let last_version = applied
         .last()
-        .is_none_or(|migration| migration.version < 4)
+        .map(|(version, _, _)| *version)
+        .filter(|version| *version >= 4)
+        .ok_or(RestoreError::InvalidBackup)?;
+    // Backups made before Stop shipped can contain migrations newer than 0012.
+    let has_stop = applied.iter().any(|(version, _, _)| *version == 12);
+    let declared: Vec<_> = migrations
+        .iter()
+        .take_while(|migration| migration.version <= last_version)
+        .filter(|migration| migration.version != 12 || has_stop)
+        .collect();
+    if declared.len() != applied.len()
         || declared
             .iter()
             .zip(&applied)
@@ -239,6 +246,13 @@ mod tests {
                 MIGRATIONS
                     .iter()
                     .take_while(|migration| migration.version <= 4)
+                    .cloned()
+                    .collect(),
+            ),
+            Migrator::with_migrations(
+                MIGRATIONS
+                    .iter()
+                    .filter(|migration| migration.version != 12)
                     .cloned()
                     .collect(),
             ),

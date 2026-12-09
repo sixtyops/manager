@@ -1,5 +1,6 @@
 //! Manager startup and HTTP service.
 
+mod admission;
 mod audit;
 mod auth;
 mod bootstrap;
@@ -11,6 +12,7 @@ pub mod read_contract;
 pub mod recovery;
 mod secrets;
 pub mod snapshots;
+mod stop;
 mod system_backup;
 #[path = "devices/tachyon/read.rs"]
 pub mod tachyon;

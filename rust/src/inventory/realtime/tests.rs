@@ -38,6 +38,7 @@ impl SocketServer {
         let address = listener.local_addr().unwrap();
         let (shutdown, requested) = oneshot::channel();
         let database = inventory.store.database.clone();
+        let admission = crate::admission::Service::open(&database).await.unwrap();
         let origin = format!("http://{address}").parse().unwrap();
         let app = auth::router(
             database.clone(),
@@ -50,7 +51,7 @@ impl SocketServer {
                 listener,
                 app,
                 async { requested.await.unwrap() },
-                drain(&database, &inventory, &RwLock::new(())),
+                drain(&database, admission.pool(), &inventory, &RwLock::new(())),
                 HTTP_DRAIN_TIMEOUT,
             )
             .await

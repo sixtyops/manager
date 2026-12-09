@@ -1,8 +1,30 @@
-use std::{env, fs, path::Path, process::Command};
+use std::{
+    convert::Infallible,
+    env, fs,
+    future::ready,
+    path::Path,
+    process::Command,
+    time::{Duration, Instant},
+};
 
 use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
+use axum::{
+    ServiceExt,
+    body::{Body, to_bytes},
+    extract::Request,
+    http::StatusCode,
+    response::Response,
+};
+use sha2::{Digest, Sha256};
 
-use crate::bootstrap::storage::Database;
+use crate::{
+    admission, auth,
+    bootstrap::storage::Database,
+    queue::{
+        AttemptOutcome, Claim, ClaimAudit, ClaimEvent, ClockReading, Lease, LeaseRequest, Queue,
+        QueueError,
+    },
+};
 
 use super::*;
 
@@ -21,6 +43,248 @@ async fn open(root: &Path) -> SecretStore {
     )
     .await
     .unwrap()
+}
+
+async fn seed_admin(store: &SecretStore) {
+    let salt = SaltString::encode_b64(&[7; 16]).unwrap();
+    let hash = Argon2::default()
+        .hash_password(b"fixture-password", &salt)
+        .unwrap()
+        .to_string();
+    sqlx::query("INSERT INTO users (username, password_hash, role) VALUES ('admin', ?, 'admin')")
+        .bind(hash)
+        .execute(&store.database)
+        .await
+        .unwrap();
+}
+
+struct FixtureAudit;
+
+impl ClaimAudit for FixtureAudit {
+    fn record_claim(
+        &self,
+        _conn: &mut SqliteConnection,
+        _event: ClaimEvent<'_>,
+    ) -> impl Future<Output = sqlx::Result<()>> + Send {
+        ready(Ok(()))
+    }
+}
+
+async fn restore_fixture(store: &SecretStore, admin: &Admin) -> Zeroizing<String> {
+    let key = store.setup(false).await.unwrap();
+    store.verify(&key, admin).await.unwrap();
+    seed_admin(store).await;
+    store
+        .stage_secret("radio", b"fixture-secret")
+        .await
+        .unwrap();
+    store.verify_secret("radio", 1).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO sites (id, name) VALUES (1, 'lab');
+         INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+             VALUES (1, '192.0.2.1', 1, 'tachyon', 'fixture', 'ap', 'radio', 1);",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    key
+}
+
+async fn insert_config_job(store: &SecretStore, request: &str, now: ClockReading) {
+    let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let job = Queue::<FixtureAudit>::insert_admitted(&mut tx, request, "1", now.utc_ms)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO config_job_admission
+             (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids)
+         VALUES (?, 1, 'operator', ?, X'01', '{}', '[1]')",
+    )
+    .bind(job)
+    .bind(request)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn claim(queue: &Queue<FixtureAudit>, now: ClockReading) -> Lease {
+    let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000).unwrap();
+    let Some(Claim::Ready(lease)) = queue.claim("1", &request, || now).await.unwrap() else {
+        panic!("Expected a ready claim")
+    };
+    lease
+}
+
+async fn fail_job(store: &SecretStore, queue: &Queue<FixtureAudit>, now: ClockReading) {
+    insert_config_job(store, "first", now).await;
+    let lease = claim(queue, now).await;
+    let _permit = queue.grant_permit(&lease, 1, || now).await.unwrap();
+    queue
+        .record_outcome(&lease, AttemptOutcome::Failed, || now)
+        .await
+        .unwrap();
+}
+
+fn window_clocks() -> (ClockReading, ClockReading) {
+    let failed_window = ClockReading {
+        utc_ms: "2020-12-10T01:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond(),
+        monotonic: Instant::now(),
+    };
+    let later_window = ClockReading {
+        utc_ms: failed_window.utc_ms + 86_400_000,
+        monotonic: failed_window.monotonic + Duration::from_hours(24),
+    };
+    (failed_window, later_window)
+}
+
+#[tokio::test]
+async fn restore_keeps_unresolved_hold_in_failed_and_later_windows() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path()).await;
+    let admin = Admin::for_test();
+    let key = restore_fixture(&store, &admin).await;
+    store.export(11, admin.clone()).await.unwrap();
+    let (failed_window, later_window) = window_clocks();
+    let queue = Queue::new(store.database.clone(), FixtureAudit, || failed_window)
+        .await
+        .unwrap();
+    fail_job(&store, &queue, failed_window).await;
+    queue
+        .enqueue("discarded", "1", failed_window.utc_ms)
+        .await
+        .unwrap();
+
+    store.activate(11, 12, Some(key), &admin).await.unwrap();
+
+    assert_eq!(queue.job_id("discarded").await.unwrap(), None);
+    insert_config_job(&store, "after-restore", failed_window).await;
+    for now in [failed_window, later_window] {
+        let lease = claim(&queue, now).await;
+        assert!(matches!(
+            queue.grant_permit(&lease, 1, || now).await,
+            Err(QueueError::TransitionRejected)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn restore_keeps_resolved_hold_and_its_failed_window_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path()).await;
+    let admin = Admin::for_test();
+    let key = restore_fixture(&store, &admin).await;
+    let (failed_window, later_window) = window_clocks();
+    let queue = Queue::new(store.database.clone(), FixtureAudit, || failed_window)
+        .await
+        .unwrap();
+    fail_job(&store, &queue, failed_window).await;
+    store.export(11, admin.clone()).await.unwrap();
+    sqlx::query("UPDATE config_failure_holds SET resolved_at = ?")
+        .bind(failed_window.utc_ms)
+        .execute(&store.database)
+        .await
+        .unwrap();
+
+    store.activate(11, 12, Some(key), &admin).await.unwrap();
+
+    insert_config_job(&store, "after-restore", failed_window).await;
+    let lease = claim(&queue, failed_window).await;
+    assert!(matches!(
+        queue.grant_permit(&lease, 1, || failed_window).await,
+        Err(QueueError::TransitionRejected)
+    ));
+    let lease = claim(&queue, later_window).await;
+    assert!(queue.grant_permit(&lease, 1, || later_window).await.is_ok());
+}
+
+async fn send_request(
+    mut app: impl ServiceExt<Request, Response = Response, Error = Infallible>,
+    request: Request,
+) -> Response {
+    app.call(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn restored_operator_can_reuse_a_retained_jobs_key() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path()).await;
+    let admin = Admin::for_test();
+    let recovery_key = restore_fixture(&store, &admin).await;
+    sqlx::query(
+        "INSERT INTO users (id, username, password_hash, role)
+         SELECT 2, 'restored-operator', password_hash, 'operator' FROM users WHERE username = 'admin'",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    store.export(11, admin.clone()).await.unwrap();
+    sqlx::query("UPDATE users SET username = 'previous-operator' WHERE id = 2")
+        .execute(&store.database)
+        .await
+        .unwrap();
+
+    let (now, _) = window_clocks();
+    let queue = Queue::new(store.database.clone(), FixtureAudit, || now)
+        .await
+        .unwrap();
+    fail_job(&store, &queue, now).await;
+    let failed_job = queue.job_id("config:first").await.unwrap().unwrap();
+    drop(queue);
+    let key = "fixture-operation";
+    let intent = r#"{"site_id":"1","stages":["site"]}"#;
+    sqlx::query(
+        "UPDATE config_job_admission
+         SET actor_id = 2, actor = 'previous-operator', key_digest = ?, intent_digest = ?, intent_json = ?
+         WHERE job_id = ?",
+    )
+    .bind(Sha256::digest(key).as_slice())
+    .bind(Sha256::digest(intent).as_slice())
+    .bind(intent)
+    .bind(failed_job)
+    .execute(&store.database)
+    .await
+    .unwrap();
+
+    store
+        .activate(11, 12, Some(recovery_key), &admin)
+        .await
+        .unwrap();
+    let session = "a".repeat(43);
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, user_id, expires_at)
+         SELECT ?, id, unixepoch() + 60 FROM users WHERE id = 2 AND username = 'restored-operator'",
+    )
+    .bind(Sha256::digest(&session).as_slice())
+    .execute(&store.database)
+    .await
+    .unwrap();
+    let service = admission::Service::open(&store.database).await.unwrap();
+    let origin = "http://localhost";
+    let app = auth::router(
+        store.database.clone(),
+        &origin.parse().unwrap(),
+        crate::recovery::web::router(store.clone()),
+        admission::router(service),
+    );
+    let response = send_request(
+        app,
+        Request::post("/api/config-jobs")
+            .header("origin", origin)
+            .header("cookie", format!("session_id={session}"))
+            .header("content-type", "application/json")
+            .header("idempotency-key", key)
+            .body(Body::from(intent))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_ne!(body["job_id"].as_i64().unwrap(), failed_job);
 }
 
 #[tokio::test]
@@ -50,18 +314,7 @@ async fn abrupt_restore_exit_reopens_the_committed_slot() {
         let admin = Admin::for_test();
         let key = store.setup(false).await.unwrap();
         store.verify(&key, &admin).await.unwrap();
-        let salt = SaltString::encode_b64(&[7; 16]).unwrap();
-        let hash = Argon2::default()
-            .hash_password(b"fixture-password", &salt)
-            .unwrap()
-            .to_string();
-        sqlx::query(
-            "INSERT INTO users (username, password_hash, role) VALUES ('admin', ?, 'admin')",
-        )
-        .bind(hash)
-        .execute(&store.database)
-        .await
-        .unwrap();
+        seed_admin(&store).await;
         store
             .stage_secret("radio", b"fixture-secret")
             .await
