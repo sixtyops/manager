@@ -35,7 +35,9 @@ impl Database {
             .await
             .map_err(StartupError::Connect)?;
         let application_id: i64 = sqlx::query_scalar("PRAGMA application_id")
-            .fetch_one(&database).await.map_err(StartupError::Connect)?;
+            .fetch_one(&database)
+            .await
+            .map_err(StartupError::Connect)?;
         let has_user_tables: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 7) != 'sqlite_')",
         )
@@ -46,10 +48,15 @@ impl Database {
             return Err(StartupError::ForeignDatabase);
         }
         let mut transaction = database.begin().await.map_err(StartupError::Connect)?;
-        MIGRATIONS.run(&mut *transaction).await.map_err(StartupError::Migrate)?;
+        MIGRATIONS
+            .run(&mut *transaction)
+            .await
+            .map_err(StartupError::Migrate)?;
         if application_id == 0 {
             sqlx::query(&format!("PRAGMA application_id = {MANAGER_APPLICATION_ID}"))
-                .execute(&mut *transaction).await.map_err(StartupError::Connect)?;
+                .execute(&mut *transaction)
+                .await
+                .map_err(StartupError::Connect)?;
         }
         transaction.commit().await.map_err(StartupError::Connect)?;
         Ok(Self(database))
@@ -105,8 +112,13 @@ mod tests {
             Database::open(&path).await,
             Err(StartupError::ForeignDatabase)
         ));
-        let verify = SqlitePoolOptions::new().connect_with(SqliteConnectOptions::new().filename(&path)).await?;
-        let tables: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type='table'").fetch_one(&verify).await?;
+        let verify = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(&path))
+            .await?;
+        let tables: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type='table'")
+                .fetch_one(&verify)
+                .await?;
         assert_eq!(tables, 2);
         Ok(())
     }
@@ -115,12 +127,29 @@ mod tests {
     async fn rejects_sqlite_prefix_lookalike_table_and_preserves_schema() -> sqlx::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("foreign.db");
-        let db = SqlitePoolOptions::new().connect_with(SqliteConnectOptions::new().filename(&path).create_if_missing(true)).await?;
-        sqlx::query("CREATE TABLE sqliteX (id INTEGER)").execute(&db).await?;
+        let db = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true),
+            )
+            .await?;
+        sqlx::query("CREATE TABLE sqliteX (id INTEGER)")
+            .execute(&db)
+            .await?;
         db.close().await;
-        assert!(matches!(Database::open(&path).await, Err(StartupError::ForeignDatabase)));
-        let db = SqlitePoolOptions::new().connect_with(SqliteConnectOptions::new().filename(&path)).await?;
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sqliteX'").fetch_one(&db).await?;
+        assert!(matches!(
+            Database::open(&path).await,
+            Err(StartupError::ForeignDatabase)
+        ));
+        let db = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(&path))
+            .await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='sqliteX'",
+        )
+        .fetch_one(&db)
+        .await?;
         assert_eq!(count, 1);
         Ok(())
     }
