@@ -391,6 +391,10 @@ impl Admin {
         })
     }
 
+    pub(crate) fn name(&self) -> &str {
+        &self.actor
+    }
+
     pub(crate) async fn record(
         &self,
         conn: &mut SqliteConnection,

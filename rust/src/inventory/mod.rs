@@ -1,3 +1,4 @@
+pub(crate) mod observation;
 mod realtime;
 mod status;
 mod topology;
@@ -241,9 +242,13 @@ impl Inventory {
         } else {
             None
         };
+        if let Some(id) = id {
+            Self::reset_replaced_device(tx, id, &input).await?;
+        }
         let query = if id.is_some() {
             "UPDATE devices SET ip = ?, site_id = ?, vendor = ?, model = ?, role = ?,
-             parent_device_id = ?, secret_version = COALESCE(?, secret_version) WHERE id = ?
+             parent_device_id = ?, secret_version = COALESCE(?, secret_version),
+             poll_revision = poll_revision + 1, next_poll_at = 0 WHERE id = ?
              RETURNING id"
         } else {
             "INSERT INTO devices (ip, site_id, vendor, model, role, parent_device_id,
