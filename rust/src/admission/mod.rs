@@ -56,7 +56,7 @@ impl ClaimAudit for ClaimWriter {
     }
 }
 
-fn clock() -> ClockReading {
+pub(crate) fn clock() -> ClockReading {
     ClockReading {
         utc_ms: jiff::Timestamp::now().as_millisecond(),
         monotonic: Instant::now(),
@@ -79,6 +79,10 @@ impl Service {
             queue,
             job_revision: watch::channel(()).0,
         })
+    }
+
+    pub(crate) fn queue(&self) -> &Arc<Queue<ClaimWriter>> {
+        &self.queue
     }
 
     pub(crate) fn pool(&self) -> &SqlitePool {

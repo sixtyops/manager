@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use sqlx::SqliteConnection;
 
@@ -12,8 +12,8 @@ impl<A: ClaimAudit> Queue<A> {
     /// Read both clocks after SQLite grants the write lock.
     ///
     /// # Errors
-    /// Returns an error if the lease expired or SQLite fails. After a commit
-    /// error, read back the poll job by operation key before retrying.
+    /// Returns an error if the lease expired or SQLite rejects the claim.
+    /// If the claim commit fails, wait for readback before allowing a retry.
     pub async fn claim_poll(
         &self,
         device: i64,
@@ -47,7 +47,7 @@ impl<A: ClaimAudit> Queue<A> {
             "INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
              SELECT ?1, ?2, 'claimed', ?3, ?3
              FROM devices WHERE id = ?4 AND CAST(site_id AS TEXT) = ?2 AND poll_revision = ?5
-               AND next_poll_at <= ?3 / 1000 AND pending_fingerprint IS NULL
+               AND vendor = 'tachyon' COLLATE NOCASE AND next_poll_at <= ?3 / 1000 AND pending_fingerprint IS NULL
                AND NOT EXISTS (SELECT 1 FROM queue_jobs
                    WHERE site_id = ?2 AND state IN ('claimed', 'dispatching', 'uncertain'))
              ON CONFLICT(operation_key) DO NOTHING RETURNING id",
@@ -75,8 +75,79 @@ impl<A: ClaimAudit> Queue<A> {
         let mut lease = Self::grant_lease(&mut tx, site_id, job_id, request).await?;
         lease.deadline.poll_key = Some(Arc::from(key));
         self.remember_deadline(&lease, current).await;
-        tx.commit().await.map_err(QueueError::Commit)?;
+        if let Err(source) = tx.commit().await {
+            loop {
+                if let Ok(state) = self.read_poll_claim(device, revision, &lease).await {
+                    let Some(current) = state else {
+                        self.forget_poll(&lease).await;
+                        return Err(QueueError::Commit(source));
+                    };
+                    let live = !lease.remaining_budget(std::time::Instant::now()).is_zero();
+                    return Ok((current && live).then_some(lease));
+                }
+                tracing::warn!(device_id = device, "poll.claim_readback_failed");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
         Ok(Some(lease))
+    }
+
+    pub(super) async fn read_poll_claim(
+        &self,
+        device: i64,
+        revision: i64,
+        lease: &Lease,
+    ) -> sqlx::Result<Option<bool>> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM devices d WHERE d.id = p.device_id
+                AND d.poll_revision = ?1 AND CAST(d.site_id AS TEXT) = l.site_id)
+             FROM queue_poll_jobs p JOIN queue_jobs j ON j.id = p.job_id
+             JOIN queue_site_leases l ON l.job_id = j.id AND l.site_id = j.site_id
+             WHERE p.device_id = ?2 AND j.operation_key = ?3 AND j.state = 'claimed'
+               AND l.site_id = ?4 AND l.generation = ?5 AND l.owner = ?6 AND l.expires_at = ?7",
+        )
+        .bind(revision)
+        .bind(device)
+        .bind(lease.deadline.poll_key.as_deref())
+        .bind(&lease.site_id)
+        .bind(lease.generation)
+        .bind(&lease.owner)
+        .bind(lease.expires_at)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    pub(crate) async fn prune_polls(&self, now: ClockReading) -> Result<(), QueueError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let claims: Vec<(String, i64, String)> = sqlx::query_as(
+            "SELECT l.site_id, l.generation, j.operation_key FROM queue_site_leases l
+             JOIN queue_poll_jobs p ON p.job_id = l.job_id JOIN queue_jobs j ON j.id = p.job_id
+             ORDER BY l.expires_at LIMIT 16",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut retired = Vec::new();
+        for (site, generation, key) in claims {
+            if now.monotonic >= self.lease_deadline(&site, generation).await? {
+                Self::retire_expired_read(&mut tx, &site, now.utc_ms).await?;
+                retired.push((site, generation, key));
+            }
+        }
+        sqlx::query(
+            "DELETE FROM queue_jobs WHERE id IN (
+                SELECT id FROM queue_jobs JOIN queue_poll_jobs ON job_id = id
+                WHERE updated_at < ? AND state IN ('done', 'failed')
+                ORDER BY updated_at LIMIT 256
+             )",
+        )
+        .bind(now.utc_ms.saturating_sub(180_000))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await.map_err(QueueError::Commit)?;
+        for (site, generation, key) in retired {
+            self.forget_poll_key(&site, generation, &key).await;
+        }
+        Ok(())
     }
 
     pub(super) async fn read_permit_available(
@@ -134,10 +205,6 @@ impl<A: ClaimAudit> Queue<A> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The poll worker will call these services")
-)]
 impl<A: ClaimAudit> Queue<A> {
     pub(crate) async fn finish_poll(
         &self,
@@ -186,13 +253,24 @@ impl<A: ClaimAudit> Queue<A> {
     }
 
     pub(crate) async fn forget_poll(&self, lease: &Lease) {
+        if let Some(key) = lease.deadline.poll_key.as_deref() {
+            self.forget_poll_key(&lease.site_id, lease.generation, key)
+                .await;
+        }
+    }
+
+    async fn forget_poll_key(&self, site_id: &str, generation: i64, key: &str) {
         let mut deadlines = self.deadlines.lock().await;
-        if let Some(site) = deadlines.get_mut(&lease.site_id) {
-            if site.get(&lease.generation) == Some(&lease.deadline) {
-                site.remove(&lease.generation);
+        if let Some(site) = deadlines.get_mut(site_id) {
+            if site
+                .get(&generation)
+                .and_then(|entry| entry.poll_key.as_deref())
+                == Some(key)
+            {
+                site.remove(&generation);
             }
             if site.is_empty() {
-                deadlines.remove(&lease.site_id);
+                deadlines.remove(site_id);
             }
         }
     }

@@ -1,11 +1,3 @@
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "The poll worker and pin route call these services in later slices"
-    )
-)]
-
 use sqlx::{Sqlite, Transaction};
 
 use crate::{
@@ -113,7 +105,7 @@ impl Inventory {
         result: &PollResult,
         read_clock: impl FnOnce() -> ClockReading,
     ) -> Result<bool, ObservationError> {
-        let _write = if matches!(result, PollResult::Verified(_)) {
+        let write = if matches!(result, PollResult::Verified(_)) {
             Some(self.store.writes.lock().await)
         } else {
             None
@@ -170,17 +162,26 @@ impl Inventory {
             )
             .await?;
         }
-        let applied = match tx.commit().await {
-            Ok(()) => current.is_some(),
-            Err(error) => match self.read_poll_commit::<A>(fence.device_id, &key).await {
-                Ok(Some(applied)) => applied,
-                readback => {
-                    return Err(ObservationError::UnconfirmedCommit {
-                        operation_key: key,
-                        source: readback.err().unwrap_or(error),
-                    });
+        let commit = tx.commit().await;
+        drop(write);
+        let applied = if let Err(source) = commit {
+            loop {
+                match self.read_poll_commit::<A>(fence.device_id, &key).await {
+                    Ok(Some(applied)) => break applied,
+                    Ok(None) => {
+                        return Err(ObservationError::UnconfirmedCommit {
+                            operation_key: key,
+                            source,
+                        });
+                    }
+                    Err(_) => {
+                        tracing::warn!(device_id = fence.device_id, "poll.result_readback_failed");
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
                 }
-            },
+            }
+        } else {
+            current.is_some()
         };
         queue.forget_poll(lease).await;
         if applied {
@@ -255,6 +256,13 @@ impl Inventory {
     }
 
     /// Approve the exact pending certificate with the authenticated admin's audit identity.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "The pin approval route calls this service in a later slice"
+        )
+    )]
     pub(crate) async fn approve_poll_pin(
         &self,
         admin: &Admin,

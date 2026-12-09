@@ -1,0 +1,92 @@
+use crate::{
+    read_contract::{ExpectedIdentity, Role},
+    recovery::StoreError,
+};
+use zeroize::Zeroizing;
+
+use super::{Inventory, observation::PollFence};
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct PollDevice {
+    id: i64,
+    revision: i64,
+    site_id: i64,
+    pub ip: String,
+    model: String,
+    role: super::Role,
+    secret_id: String,
+    secret_version: i64,
+    pending_secret: bool,
+    verified_serial: Option<String>,
+    pub pinned_fingerprint: Option<Vec<u8>>,
+}
+
+impl PollDevice {
+    pub(crate) fn fence(&self) -> PollFence<'_> {
+        PollFence {
+            device_id: self.id,
+            revision: self.revision,
+            site_id: self.site_id,
+            ip: &self.ip,
+            secret_version: self.secret_version,
+        }
+    }
+
+    pub(crate) fn expected(&self) -> ExpectedIdentity {
+        ExpectedIdentity {
+            model: self.model.clone(),
+            role: match self.role {
+                super::Role::Ap => Role::Ap,
+                super::Role::Cpe => Role::Cpe,
+            },
+            verified_serial: self.verified_serial.clone(),
+        }
+    }
+}
+
+impl Inventory {
+    pub(crate) async fn due_polls(&self, after: i64) -> sqlx::Result<Vec<(i64, i64, i64)>> {
+        sqlx::query_as(
+            "SELECT id, poll_revision, site_id FROM devices
+             WHERE id > ? AND vendor = 'tachyon' COLLATE NOCASE
+               AND pending_fingerprint IS NULL AND next_poll_at <= unixepoch()
+             ORDER BY id LIMIT 16",
+        )
+        .bind(after)
+        .fetch_all(&self.store.database)
+        .await
+    }
+
+    pub(crate) async fn poll_device(
+        &self,
+        id: i64,
+        revision: i64,
+    ) -> sqlx::Result<Option<PollDevice>> {
+        sqlx::query_as(
+            "SELECT d.id, d.ip, d.site_id, d.poll_revision AS revision, d.model, d.role,
+                    d.secret_id, d.secret_version, s.state = 'pending' AS pending_secret,
+                    d.verified_serial, d.pinned_fingerprint
+             FROM devices d JOIN secret_versions s
+               ON s.secret_id = d.secret_id AND s.version = d.secret_version
+             WHERE d.id = ? AND d.poll_revision = ? AND d.vendor = 'tachyon' COLLATE NOCASE
+               AND d.pending_fingerprint IS NULL AND s.state IN ('pending', 'verified')",
+        )
+        .bind(id)
+        .bind(revision)
+        .fetch_optional(&self.store.database)
+        .await
+    }
+
+    pub(crate) async fn poll_credential(
+        &self,
+        device: &PollDevice,
+    ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        self.store
+            .secret_for_poll(
+                &device.secret_id,
+                device.secret_version,
+                device.pending_secret,
+            )
+            .await
+    }
+}

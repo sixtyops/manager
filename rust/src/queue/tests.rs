@@ -131,6 +131,84 @@ async fn poll_budget_accounts_for_time_spent_claiming_the_site() -> Result<(), T
 }
 
 #[tokio::test]
+async fn poll_claim_readback_matches_device_and_operation_key() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("poller", clock.at(100), 400)?;
+    sqlx::raw_sql(
+        "CREATE TABLE commit_check (
+             site_id INTEGER REFERENCES sites(id) DEFERRABLE INITIALLY DEFERRED
+         );
+         CREATE TRIGGER reject_poll_claim AFTER INSERT ON queue_poll_jobs
+         BEGIN INSERT INTO commit_check VALUES (-1); END;",
+    )
+    .execute(&queue.pool)
+    .await?;
+    assert!(matches!(
+        queue
+            .claim_poll(1, 0, &site, &request, || clock.at(100))
+            .await,
+        Err(QueueError::Commit(_))
+    ));
+
+    sqlx::query("DROP TRIGGER reject_poll_claim")
+        .execute(&queue.pool)
+        .await?;
+    let mut lease = queue
+        .claim_poll(1, 0, &site, &request, || clock.at(100))
+        .await?
+        .ok_or(TestError::NoReadyClaim)?;
+    assert_eq!(queue.read_poll_claim(1, 0, &lease).await?, Some(true));
+    assert_eq!(queue.read_poll_claim(1, 1, &lease).await?, Some(false));
+    assert_eq!(queue.read_poll_claim(2, 0, &lease).await?, None);
+    lease.deadline.poll_key = Some("different-key".into());
+    assert_eq!(queue.read_poll_claim(1, 0, &lease).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_retires_a_deleted_devices_poll_at_monotonic_expiry() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("poller", clock.at(100), 400)?;
+    let lease = queue
+        .claim_poll(1, 0, &site, &request, || clock.at(100))
+        .await?
+        .ok_or(TestError::NoReadyClaim)?;
+    sqlx::query("DELETE FROM devices WHERE id = 1")
+        .execute(&queue.pool)
+        .await?;
+
+    let state = || {
+        sqlx::query_scalar::<_, String>("SELECT state FROM queue_jobs WHERE id = ?")
+            .bind(lease.job_id())
+            .fetch_optional(&queue.pool)
+    };
+    queue
+        .prune_polls(ClockReading {
+            utc_ms: 50_000,
+            ..clock.at(399)
+        })
+        .await?;
+    assert_eq!(state().await?.as_deref(), Some("claimed"));
+
+    queue.prune_polls(clock.at(400)).await?;
+    assert_eq!(state().await?.as_deref(), Some("failed"));
+    let active: Option<i64> =
+        sqlx::query_scalar("SELECT job_id FROM queue_site_leases WHERE site_id = ?")
+            .bind(site)
+            .fetch_one(&queue.pool)
+            .await?;
+    assert!(active.is_none());
+
+    queue.prune_polls(clock.at(180_401)).await?;
+    assert_eq!(state().await?, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn write_claim_waits_for_poll_expiry_then_skips_the_poll_job() -> Result<(), TestError> {
     let (_directory, queue) = setup().await?;
     let site = add_poll_device(&queue.pool).await?.to_string();
