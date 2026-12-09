@@ -9,7 +9,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use read_contract::{Credential, Fingerprint, Identity, ReadOutcome, Target};
+use read_contract::{Credential, ExpectedIdentity, Fingerprint, ReadOutcome, Target};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 struct Input {
     address: SocketAddr,
     approved_pin: Option<Fingerprint>,
-    expected: Identity,
+    expected: ExpectedIdentity,
     budget_ms: u64,
     username: Zeroizing<String>,
     password: Zeroizing<String>,

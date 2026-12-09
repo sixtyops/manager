@@ -84,9 +84,11 @@ pub async fn poll(
         };
         let expected = target.expected;
         if !identity.model.eq_ignore_ascii_case(&expected.model)
-            || identity.serial != expected.serial
             || identity.role != expected.role
-            || identity.firmware != expected.firmware
+            || expected
+                .verified_serial
+                .as_ref()
+                .is_some_and(|serial| serial != &identity.serial)
             || identity.model.is_empty()
             || identity.serial.is_empty()
             || identity.firmware.is_empty()

@@ -4,14 +4,16 @@ import hashlib
 import json
 import os
 import secrets
+import shlex
 import ssl
 import subprocess
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -21,7 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 IP = "127.0.0.1"
 SYSTEM = "/cgi.lua/status?type=system"
 WIRELESS = "/cgi.lua/status?type=wireless,zones"
-EXPECTED = {"model": "TNA-301", "serial": "<SERIAL_AP>", "role": "ap", "firmware": "1.0.0"}
+REGISTERED = {"model": "TNA-301", "role": "ap"}
+OBSERVED = REGISTERED | {"serial": "<SERIAL_AP>", "firmware": "1.0.0"}
 
 
 @dataclass
@@ -31,14 +34,32 @@ class Traffic:
     unexpected: list = field(default_factory=list)
 
 
-@pytest.fixture
-def read_probe():
+def _reader_command():
+    command = os.environ.get("ACCEPTANCE_READER_COMMAND")
+    if command is not None:
+        return shlex.split(command)
     subprocess.run(
         ["cargo", "build", "--locked", "--example", "tachyon_read_probe"],
         cwd=ROOT / "rust", check=True, timeout=300, capture_output=True,
     )
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
-    return ROOT / "rust" / target / "debug" / "examples" / "tachyon_read_probe"
+    return [str(ROOT / "rust" / target / "debug" / "examples" / "tachyon_read_probe")]
+
+
+@pytest.fixture
+def read_tachyon():
+    command = _reader_command()
+
+    def read(payload):
+        result = subprocess.run(
+            command, text=True, capture_output=True, check=True, timeout=5,
+            input=json.dumps(payload),
+        )
+        if payload["password"] in result.stdout + result.stderr:
+            pytest.fail("Reader printed the fake password", pytrace=False)
+        return json.loads(result.stdout)
+
+    return read
 
 
 def _device_tls(directory, *, ca):
@@ -55,8 +76,8 @@ def _device_tls(directory, *, ca):
     return context, list(hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).digest())
 
 
-def _fault_handler(fault, traffic, credentials):
-    class Handler(FakeTachyon(IP).handler()):
+def _fault_handler(fault, traffic, credentials, firmware, read_delay):
+    class Handler(FakeTachyon(IP, firmware=firmware).handler()):
         def do_POST(self):
             payload = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if self.path != "/cgi.lua/login" or json.loads(payload) != credentials:
@@ -84,11 +105,6 @@ def _fault_handler(fault, traffic, credentials):
                 self.send_error(503)
             elif fault == "timeout":
                 time.sleep(0.6)
-            elif fault == "shared_deadline" and self.path == SYSTEM:
-                time.sleep(0.22)
-                super().do_GET()
-            elif fault == "shared_deadline":
-                time.sleep(0.22)
             elif fault == "redirect":
                 self.send_response(307)
                 self.send_header("Location", "/unexpected")
@@ -101,7 +117,14 @@ def _fault_handler(fault, traffic, credentials):
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b" " * (256 * 1024 + 1))
-            elif self.path == WIRELESS:
+            else:
+                if read_delay:
+                    time.sleep(read_delay)
+                with suppress(ConnectionError, ssl.SSLEOFError):
+                    self.reply_status()
+
+        def reply_status(self):
+            if self.path == WIRELESS:
                 mode = "sta" if fault == "role_mismatch" else "ap"
                 body = json.loads(self.replies[("/cgi.lua/status", "wireless,zones")])
                 body["wireless"]["vaps"][0]["operationMode"] = mode
@@ -118,37 +141,69 @@ def _fault_handler(fault, traffic, credentials):
 
 @contextmanager
 def _device(context, handler):
-    with ThreadingHTTPServer((IP, 0), handler) as server:
-        if context is not None:
-            server.socket = context.wrap_socket(server.socket, server_side=True)
+    class DeviceServer(ThreadingHTTPServer):
+        daemon_threads = False
+
+        def get_request(self):
+            connection, address = super().get_request()
+            connection.settimeout(3)
+            if context is not None:
+                connection = context.wrap_socket(
+                    connection, server_side=True, do_handshake_on_connect=False,
+                )
+            return connection, address
+
+        def finish_request(self, connection, address):
+            if context is not None:
+                try:
+                    connection.do_handshake()
+                except OSError:
+                    return
+            super().finish_request(connection, address)
+
+    with DeviceServer((IP, 0), handler) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()
         try:
             yield f"{IP}:{server.server_port}"
         finally:
             server.shutdown()
-            thread.join(timeout=1)
+            thread.join()
+
+
+@pytest.fixture
+def device_tls():
+    with TemporaryDirectory(prefix="tachyon-reader-") as directory:
+        context, pin = _device_tls(Path(directory) / "valid", ca="FALSE")
+        invalid_context, invalid_pin = _device_tls(Path(directory) / "invalid", ca="TRUE")
+    return context, pin, invalid_context, invalid_pin
 
 
 @pytest.mark.skipif(os.environ.get("ACCEPTANCE_TARGET") != "rust", reason="Requires the Rust reader")
-def test_tachyon_poll_faults(read_probe, tmp_path):
-    context, pin = _device_tls(tmp_path / "valid", ca="FALSE")
-    invalid_context, invalid_pin = _device_tls(tmp_path / "invalid", ca="TRUE")
+def test_tachyon_poll_faults(read_tachyon, device_tls):
+    context, pin, invalid_context, invalid_pin = device_tls
     credentials = {"username": "fake-user", "password": secrets.token_hex(16)}
+    verified = REGISTERED | {"verified_serial": OBSERVED["serial"]}
 
-    def poll(fault=None, *, approved_pin=pin, tls=context, expected=EXPECTED, budget=1500):
+    def poll(
+        fault=None, *, approved_pin=pin, tls=context, expected=verified,
+        firmware=OBSERVED["firmware"], read_delay=0, budget=1500,
+    ):
         traffic = Traffic()
-        with _device(tls, _fault_handler(fault, traffic, credentials)) as address:
-            result = subprocess.run(
-                [str(read_probe)], text=True, capture_output=True, check=True, timeout=3,
-                input=json.dumps({
-                    "address": address, "approved_pin": approved_pin, "expected": expected,
-                    "budget_ms": budget, **credentials,
-                }),
-            )
-        assert credentials["password"] not in result.stdout + result.stderr
+        handler = _fault_handler(fault, traffic, credentials, firmware, read_delay)
+        with _device(tls, handler) as address:
+            result = read_tachyon({
+                "address": address, "approved_pin": approved_pin, "expected": expected,
+                "budget_ms": budget, **credentials,
+            })
         assert not traffic.unexpected
-        return json.loads(result.stdout), traffic
+        return result, traffic
+
+    result, _ = poll(expected=REGISTERED)
+    assert result.get("identity") == OBSERVED
+    verified_from_first_poll = REGISTERED | {"verified_serial": result["identity"]["serial"]}
+    result, _ = poll(expected=verified_from_first_poll, firmware="1.1.0")
+    assert result.get("identity") == OBSERVED | {"firmware": "1.1.0"}
 
     for fault, reads, logins in (
         (None, [SYSTEM, WIRELESS], 1),
@@ -157,7 +212,7 @@ def test_tachyon_poll_faults(read_probe, tmp_path):
         ("json_expiry", [SYSTEM, SYSTEM, WIRELESS], 2),
     ):
         result, traffic = poll(fault)
-        assert result.get("identity") == EXPECTED, (fault, result)
+        assert result.get("identity") == OBSERVED, (fault, result)
         assert result["observed_at"].endswith("Z")
         assert traffic.logins == logins and traffic.reads == reads, fault
 
@@ -179,7 +234,6 @@ def test_tachyon_poll_faults(read_probe, tmp_path):
     for fault, error, logins in (
         ("repeated_expiry", "session_expired", 2),
         ("timeout", "deadline", 1),
-        ("shared_deadline", "deadline", 1),
         ("redirect", "redirect", 1),
         ("html", "invalid_response", 1),
         ("invalid_json", "invalid_response", 1),
@@ -189,9 +243,15 @@ def test_tachyon_poll_faults(read_probe, tmp_path):
         result, traffic = poll(fault, budget=350 if error == "deadline" else 1500)
         assert result == {"error": error}, fault
         assert traffic.logins == logins, fault
-        if fault == "shared_deadline":
-            assert traffic.reads == [SYSTEM, WIRELESS]
 
-    for key, wrong in (("model", "TNA-302"), ("serial", "wrong"), ("firmware", "9.0.0")):
-        result, _ = poll(expected=EXPECTED | {key: wrong})
+    # Each 1.1-second reply leaves 600 ms for TLS and scheduling on its own.
+    result, traffic = poll(read_delay=1.1, budget=1700)
+    assert result == {"error": "deadline"}
+    assert traffic.logins == 1 and traffic.reads == [SYSTEM, WIRELESS]
+    result, traffic = poll(read_delay=1.1, budget=3500)
+    assert result.get("identity") == OBSERVED
+    assert traffic.logins == 1 and traffic.reads == [SYSTEM, WIRELESS]
+
+    for key, wrong in (("model", "TNA-302"), ("verified_serial", "wrong")):
+        result, _ = poll(expected=verified | {key: wrong})
         assert result == {"error": "identity_mismatch"}, key

@@ -16,8 +16,16 @@ pub enum Role {
     Cpe,
 }
 
-/// The device facts that a poll must confirm.
-#[derive(Deserialize, Serialize)]
+/// The identity checks for a poll. The first poll has no verified serial.
+#[derive(Deserialize)]
+pub struct ExpectedIdentity {
+    pub model: String,
+    pub role: Role,
+    pub verified_serial: Option<String>,
+}
+
+/// The device facts observed in a verified poll.
+#[derive(Serialize)]
 pub struct Identity {
     pub model: String,
     pub serial: String,
@@ -28,7 +36,7 @@ pub struct Identity {
 pub struct Target<'a> {
     pub address: SocketAddr,
     pub approved_pin: Option<Fingerprint>,
-    pub expected: &'a Identity,
+    pub expected: &'a ExpectedIdentity,
     pub deadline: Instant,
 }
 

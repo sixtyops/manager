@@ -66,6 +66,26 @@ Start fake devices on loopback. Pass their addresses to
 through the API.
 Use local targets and test data.
 
+## Run the Tachyon reader contract
+
+The Rust gate builds and runs the local `tachyon_read_probe` example by
+default. To use a supplied reader, set `ACCEPTANCE_READER_COMMAND`. The
+harness splits the command into arguments without a shell.
+
+```sh
+ACCEPTANCE_TARGET=rust \
+ACCEPTANCE_READER_COMMAND=/absolute/path/to/tachyon_read_probe \
+python -m pytest -v acceptance/test_vendor_reads.py
+```
+
+The command reads one JSON object from standard input and exits after one
+poll. The object includes a loopback `address`, a nullable `approved_pin`
+(32 SHA-256 bytes), `username`, `password`, and `budget_ms` for the whole
+poll. The `expected` object includes `model`, `role` (`ap` or `cpe`), and an
+optional `verified_serial`. Write one JSON object to standard output with
+`identity` (model, serial, role, and running firmware) and `observed_at`,
+a `pending_pin`, or an `error` code.
+
 ## Add a test
 
 - Use `manager.client()` for HTTP. Each client has its own cookies. Use
