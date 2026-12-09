@@ -177,7 +177,7 @@ async fn read_identity(
                 .iter()
                 .all(|other| other.mode.eq_ignore_ascii_case(&vap.mode)) =>
         {
-            if vap.mode.eq_ignore_ascii_case("ap") {
+            if vap.mode.eq_ignore_ascii_case("ap") || vap.mode.eq_ignore_ascii_case("master") {
                 Role::Ap
             } else if vap.mode.eq_ignore_ascii_case("sta")
                 || vap.mode.eq_ignore_ascii_case("station")

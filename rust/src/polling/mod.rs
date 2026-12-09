@@ -28,9 +28,9 @@ use crate::{
 };
 
 const MAX_POLL_SLOTS: usize = 4;
-const READ_BUDGET: Duration = Duration::from_secs(3);
+const READ_BUDGET: Duration = Duration::from_secs(15);
 const READBACK_BUDGET: Duration = Duration::from_millis(250);
-const DRAIN_BUDGET: Duration = Duration::from_secs(4);
+const DRAIN_BUDGET: Duration = Duration::from_secs(16);
 
 const STALE_AFTER: Duration = Duration::from_hours(6);
 const STALE_REPEAT: Duration = Duration::from_hours(1);
