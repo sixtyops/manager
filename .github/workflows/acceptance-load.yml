@@ -2,24 +2,57 @@ name: Acceptance load
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: Acceptance target
+        type: choice
+        options:
+          - python
+          - rust
+        default: python
+        required: true
 
 permissions:
   contents: read
 
 jobs:
-  python-load:
+  acceptance-load:
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     env:
-      ACCEPTANCE_TARGET: python
+      ACCEPTANCE_TARGET: ${{ inputs.target }}
       ACCEPTANCE_LOAD: '1'
     steps:
       - uses: actions/checkout@v4
+      - name: Install the pinned Rust toolchain and musl compiler
+        if: inputs.target == 'rust'
+        run: |
+          rustup show active-toolchain
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Build the static Rust binary
+        if: inputs.target == 'rust'
+        working-directory: rust
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C linker-flavor=ld.lld
+        run: |
+          cargo build --release --locked --bin sixtyops-manager --target x86_64-unknown-linux-musl
+          binary=target/x86_64-unknown-linux-musl/release/sixtyops-manager
+          readelf -lWd "$binary" > "$RUNNER_TEMP/manager-elf.txt"
+          if grep -Ew 'INTERP|NEEDED' "$RUNNER_TEMP/manager-elf.txt"; then
+            exit 1
+          fi
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt
       - run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
+      - name: Set the Rust start command
+        if: inputs.target == 'rust'
+        run: echo "ACCEPTANCE_START_COMMAND=$GITHUB_WORKSPACE/rust/target/x86_64-unknown-linux-musl/release/sixtyops-manager" >> "$GITHUB_ENV"
       - name: Run the load gate and stress case
         env:
           ACCEPTANCE_LOAD_REPORT: ${{ runner.temp }}/manager-load.jsonl
@@ -30,5 +63,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: manager-load
+          name: manager-load-${{ inputs.target }}
           path: ${{ runner.temp }}/manager-load.jsonl
