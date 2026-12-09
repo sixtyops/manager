@@ -13,6 +13,9 @@ All work in this repository serves the Treehouse north star ([sixtyops/treehouse
 
 Judge each change by one test: does it remove a human step or a failure that customers notice? A router change needs a plan that a human approved.
 
+For architecture decisions, target 2,000 devices on one server and growth to
+10,000 by adding worker servers, with low CPU and memory use (Isaac, 2026-12-08).
+
 ## Agent rules
 
 Follow this file. These rules match `AGENT_LOOP_REPO_RULES` in
@@ -211,6 +214,9 @@ Verify installed provider, model, and reasoning IDs before launch.
 
 Give an architect's design to a coding worker for implementation.
 
+For Manager review-round caps or disputed findings, ask Astra once, record the
+ruling on the PR, and continue without asking Isaac (Isaac, 2026-12-09).
+
 ## Writing and style
 
 Use Simplified Technical English (STE): result first, short sentences, active
@@ -230,6 +236,8 @@ Do not claim to load a missing or unread skill.
 Do not use the operator's personal name in replies, code, comments, docs, commit
 messages, or PR text. Use "the operator" for the role. Functional account links
 and legal attribution may retain required identifiers.
+In operator-facing messages and GitHub text, call the installs "treehouse prod
+sixtyops manager" and "sixtyops manager dev" (Isaac, 2026-11-20).
 Write each issue or PR reference as a Markdown link with `#NNN` as its text.
 
 ## UI work and skills
