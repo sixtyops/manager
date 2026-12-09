@@ -5,7 +5,7 @@ use crate::bootstrap::storage::Database;
 async fn concurrent_setup_creates_one_admin_and_one_audit_event()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let db = Database::open(&dir.path().join("manager.db")).await?;
+    let db = Database::open(&dir.path().join("data/manager.db")).await?;
     let auth = AuthService::new(db.pool().clone());
     let ip = IpAddr::from([127, 0, 0, 1]);
     let input = || -> Result<Setup, AuthError> {
@@ -36,7 +36,7 @@ async fn concurrent_setup_creates_one_admin_and_one_audit_event()
 #[tokio::test]
 async fn expired_session_stops_authorizing_requests() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let db = Database::open(&dir.path().join("manager.db")).await?;
+    let db = Database::open(&dir.path().join("data/manager.db")).await?;
     let auth = AuthService::new(db.pool().clone());
     let ip = IpAddr::from([127, 0, 0, 1]);
     let password = password::random_id()?;
@@ -65,6 +65,15 @@ async fn expired_session_stops_authorizing_requests() -> Result<(), Box<dyn std:
         auth.me(Some(&token)).await,
         Err(AuthError::Unauthenticated)
     ));
+    sqlx::query(
+        "WITH RECURSIVE batch(n) AS (
+            SELECT 1 UNION ALL SELECT n + 1 FROM batch WHERE n < 100
+         )
+         INSERT INTO sessions (token_hash, user_id, expires_at)
+         SELECT randomblob(32), users.id, 0 FROM batch CROSS JOIN users",
+    )
+    .execute(&auth.db)
+    .await?;
     let active = auth
         .login(
             Login {
@@ -75,9 +84,10 @@ async fn expired_session_stops_authorizing_requests() -> Result<(), Box<dyn std:
         )
         .await?;
     assert!(auth.me(Some(&active)).await.is_ok());
-    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
-        .fetch_one(&auth.db)
-        .await?;
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sessions WHERE expires_at <= unixepoch()")
+            .fetch_one(&auth.db)
+            .await?;
     assert_eq!(sessions, 1);
     let audit_events: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'session.created'")
@@ -91,7 +101,7 @@ async fn expired_session_stops_authorizing_requests() -> Result<(), Box<dyn std:
 async fn failed_lockout_audit_leaves_the_last_attempt_available()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let db = Database::open(&dir.path().join("manager.db")).await?;
+    let db = Database::open(&dir.path().join("data/manager.db")).await?;
     let auth = AuthService::new(db.pool().clone());
     let ip = IpAddr::from([127, 0, 0, 1]);
     let invalid_login = || -> Result<Login, AuthError> {

@@ -43,8 +43,8 @@ pub enum StartupError {
     /// The listener stopped due to an I/O error.
     #[error("The Manager listener failed: {0}")]
     Serve(#[source] io::Error),
-    /// Active HTTP connections did not close before the shutdown deadline.
-    #[error("The HTTP shutdown deadline expired.")]
+    /// Active HTTP or database work did not finish before the shutdown deadline.
+    #[error("The Manager shutdown deadline expired.")]
     ShutdownDeadline,
 }
 
@@ -80,13 +80,21 @@ pub async fn serve() -> Result<(), StartupError> {
         #[cfg(not(unix))]
         log_signal_error(tokio::signal::ctrl_c().await);
     };
-    serve_until_shutdown(listener, app, shutdown, HTTP_DRAIN_TIMEOUT).await
+    serve_until_shutdown(
+        listener,
+        app,
+        shutdown,
+        async { database.pool().close().await },
+        HTTP_DRAIN_TIMEOUT,
+    )
+    .await
 }
 
 async fn serve_until_shutdown(
     listener: TcpListener,
     app: Router,
     shutdown: impl Future<Output = ()>,
+    close_database: impl Future<Output = ()>,
     drain_timeout: Duration,
 ) -> Result<(), StartupError> {
     let (start_drain, drain_requested) = oneshot::channel();
@@ -105,7 +113,12 @@ async fn serve_until_shutdown(
         () = shutdown => {
             let deadline = Instant::now() + drain_timeout;
             let _ = start_drain.send(());
-            timeout_at(deadline, server)
+            timeout_at(deadline, async {
+                server.await?;
+                // Closing the pool waits for finalization tasks that still hold a connection.
+                close_database.await;
+                Ok(())
+            })
                 .await
                 .map_err(|_| StartupError::ShutdownDeadline)?
                 .map_err(StartupError::Serve)
@@ -145,6 +158,7 @@ mod tests {
             listener,
             app,
             async { shutdown_requested.await.unwrap() },
+            std::future::ready(()),
             Duration::from_millis(100),
         );
         let stalled_request = async {

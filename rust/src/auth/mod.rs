@@ -19,6 +19,7 @@ use limits::Limits;
 pub(crate) use web::router;
 
 const SESSION_TTL: i64 = 86_400;
+const EXPIRED_SESSION_BATCH: i64 = 100;
 const ACTIVE_USER: &str = "SELECT u.id, u.username, u.role, u.enabled
     FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > unixepoch() AND u.enabled";
@@ -164,25 +165,26 @@ impl AuthService {
         let valid = password::verify(input.password, hash, permit).await?;
         let audit = Audit::new()?;
         if !valid {
+            let mut conn = self.db.acquire().await?;
             audit
-                .record(
-                    &mut *self.db.acquire().await?,
-                    None,
-                    "session.rejected",
-                    username.as_deref(),
-                )
+                .record(&mut conn, None, "session.rejected", username.as_deref())
                 .await?;
             let lockout = self.limits()?.reject(ip, &name, attempt)?;
             if let Some(lockout) = lockout {
-                audit
-                    .record(
-                        &mut *self.db.acquire().await?,
-                        None,
-                        "auth.lockout",
-                        username.as_deref(),
-                    )
-                    .await?;
-                self.limits()?.lock_name(&name, lockout)?;
+                let auth = self.clone();
+                // The task keeps the reservation and connection if the request is cancelled.
+                tokio::spawn(async move {
+                    let result = audit
+                        .record(&mut conn, None, "auth.lockout", username.as_deref())
+                        .await
+                        .and_then(|()| auth.limits()?.lock_name(&name, lockout));
+                    if result.is_err() {
+                        tracing::error!(request_id = %audit.0, "auth.lockout_failed");
+                    }
+                    result
+                })
+                .await
+                .map_err(|_| AuthError::Crypto)??;
             }
             return Err(AuthError::BadCredentials);
         }
@@ -190,9 +192,15 @@ impl AuthService {
         let actor = username.as_deref().ok_or(AuthError::Crypto)?;
         let token = password::random_id()?;
         let mut tx = self.db.begin().await?;
-        sqlx::query("DELETE FROM sessions WHERE expires_at <= unixepoch()")
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "DELETE FROM sessions WHERE rowid IN (
+                 SELECT rowid FROM sessions WHERE expires_at <= unixepoch()
+                 ORDER BY expires_at LIMIT ?
+             )",
+        )
+        .bind(EXPIRED_SESSION_BATCH)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, unixepoch() + ?)",
         )

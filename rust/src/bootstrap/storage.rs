@@ -64,17 +64,14 @@ async fn prepare_database_path(path: &Path) -> io::Result<()> {
         .create(parent)
         .await?;
     let directory = fs::symlink_metadata(parent).await?;
-    let mode = directory.permissions().mode() & 0o7777;
-    if !directory.is_dir() || mode & 0o022 != 0 {
-        return Err(io::Error::other(
-            "Use a private database directory with mode 0700.",
+    if !directory.is_dir() || directory.permissions().mode() & 0o7777 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Use a private database directory with mode 0700: {}.",
+                parent.display()
+            ),
         ));
-    }
-    if mode != 0o700 {
-        if fs::read_dir(parent).await?.next_entry().await?.is_some() {
-            return Err(io::Error::other("Set the database directory mode to 0700."));
-        }
-        fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).await?;
     }
 
     // SQLite uses the database mode when it creates the WAL and shared memory files.
@@ -91,8 +88,12 @@ async fn prepare_database_path(path: &Path) -> io::Result<()> {
     }
     let database = fs::symlink_metadata(path).await?;
     if !database.is_file() || database.permissions().mode() & 0o7777 != 0o600 {
-        return Err(io::Error::other(
-            "Use a regular database file with mode 0600.",
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Use a regular database file with mode 0600: {}.",
+                path.display()
+            ),
         ));
     }
     Ok(())
@@ -139,6 +140,34 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_existing_shared_directory_without_changing_its_mode() -> io::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let directory = workspace.path().join("data");
+        fs::create_dir(&directory).await?;
+        fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).await?;
+        let path = directory.join("manager.db");
+        let error = prepare_database_path(&path).await.unwrap_err();
+        assert!(error.to_string().contains("directory with mode 0700"));
+        assert_eq!(directory.metadata()?.permissions().mode() & 0o777, 0o755);
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_existing_shared_database_without_changing_its_mode() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("data/manager.db");
+        prepare_database_path(&path).await?;
+        fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).await?;
+        let error = prepare_database_path(&path).await.unwrap_err();
+        assert!(error.to_string().contains("file with mode 0600"));
+        assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o644);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn migrations_verify_applied_checksum() -> sqlx::Result<()> {
         let database = SqlitePoolOptions::new()
@@ -160,7 +189,7 @@ mod tests {
     #[tokio::test]
     async fn marks_fresh_database_and_reopens_manager_database() -> sqlx::Result<()> {
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("manager.db");
+        let path = directory.path().join("data/manager.db");
         assert!(Database::open(&path).await.is_ok());
         assert!(Database::open(&path).await.is_ok());
         Ok(())

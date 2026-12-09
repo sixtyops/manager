@@ -309,7 +309,87 @@ impl IntoResponse for AuthError {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+        time::Duration,
+    };
+
     use super::*;
+    use crate::{auth::password, bootstrap::storage::Database};
+
+    #[tokio::test]
+    async fn cancelled_login_finishes_dispatched_lockout() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("data/manager.db");
+        let database = Database::open(&path).await?;
+        let auth = AuthService::new(database.pool().clone());
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let other_ip = IpAddr::from([127, 0, 0, 2]);
+        let name = "admin";
+        let password = password::random_id()?;
+        auth.setup(
+            Setup {
+                new_password: password.clone(),
+                confirm_password: password.clone(),
+            },
+            ip,
+        )
+        .await?;
+        for _ in 0..9 {
+            let mut limits = auth.limits()?;
+            let attempt = limits.reserve(ip, name.into())?;
+            assert!(limits.reject(ip, name, attempt)?.is_none());
+        }
+        let web = Web {
+            auth: auth.clone(),
+            origin: Url::parse("http://127.0.0.1")?.origin(),
+            secure: false,
+        };
+        {
+            let mut request = std::pin::pin!(login(
+                State(web),
+                ConnectInfo(SocketAddr::from((ip, 12345))),
+                HeaderMap::new(),
+                Submission {
+                    input: Login {
+                        username: name.into(),
+                        password: password::random_id()?,
+                    },
+                    form: false,
+                },
+            ));
+            // Poll on one thread so cancellation happens before the detached task can run.
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                poll_fn(|cx| {
+                    assert!(request.as_mut().poll(cx).is_pending());
+                    if matches!(
+                        auth.limits()?.reserve(other_ip, name.into()),
+                        Err(AuthError::Limited(1))
+                    ) {
+                        Poll::Ready(Ok::<_, AuthError>(()))
+                    } else {
+                        Poll::Pending
+                    }
+                }),
+            )
+            .await??;
+        }
+        tokio::time::timeout(Duration::from_secs(5), database.pool().close()).await?;
+        assert!(matches!(
+            auth.login(Login { username: name.into(), password }, other_ip).await,
+            Err(AuthError::Limited(seconds)) if seconds > 1
+        ));
+        let database = Database::open(&path).await?;
+        let lockouts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'auth.lockout'")
+                .fetch_one(database.pool())
+                .await?;
+        assert_eq!(lockouts, 1);
+        Ok(())
+    }
 
     #[test]
     fn https_uses_one_forwarded_address_from_a_loopback_peer() -> Result<(), AuthError> {
