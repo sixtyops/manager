@@ -17,7 +17,7 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 
 use limits::Limits;
-pub(crate) use web::router;
+pub(crate) use web::{Submission, router};
 
 const SESSION_TTL: i64 = 86_400;
 const EXPIRED_SESSION_BATCH: i64 = 100;
@@ -66,7 +66,7 @@ enum Role {
     Viewer,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Clone, Serialize, sqlx::FromRow)]
 struct User {
     id: i64,
     username: String,
@@ -319,6 +319,37 @@ fn validate_password(password: &str) -> Result<(), AuthError> {
         return Err(AuthError::PasswordLength);
     }
     Ok(())
+}
+
+#[derive(Clone)]
+pub(crate) struct InventoryActor(User);
+
+impl InventoryActor {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self(User {
+            id: 1,
+            username: "test-operator".into(),
+            role: Role::Operator,
+            enabled: true,
+        })
+    }
+
+    pub(crate) fn can_write(&self) -> bool {
+        matches!(self.0.role, Role::Admin | Role::Operator)
+    }
+
+    pub(crate) async fn record(
+        &self,
+        conn: &mut SqliteConnection,
+        action: &str,
+        id: i64,
+    ) -> Result<(), AuthError> {
+        Audit::new()?
+            .record(conn, Some(&self.0.username), action, Some(&id.to_string()))
+            .await?;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]

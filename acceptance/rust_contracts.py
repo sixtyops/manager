@@ -24,6 +24,9 @@ REQUIRED_TESTS = (
     "acceptance/test_auth.py::test_non_admin_can_sign_in_but_cannot_list_users[operator]",
     "acceptance/test_auth.py::test_non_admin_can_sign_in_but_cannot_list_users[viewer]",
     "acceptance/test_health.py::test_healthy",
+    "acceptance/test_inventory.py::test_inventory_lists_redact_credentials",
+    "acceptance/test_inventory.py::test_rust_inventory_roles_paging_and_atomic_writes",
+    "acceptance/test_sites.py::test_site_crud",
     "acceptance/test_health.py::test_health_turns_degraded_when_database_is_unavailable",
     "acceptance/safety/test_recovery_key.py::test_verified_secret_survives_restart_and_exports_encrypted",
 )

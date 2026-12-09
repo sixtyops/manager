@@ -14,7 +14,8 @@ use sqlx::SqlitePool;
 use url::{Origin, Url};
 
 use super::{
-    Admin, AuthError, AuthService, Login, NewUser, SESSION_TTL, Setup, authenticate,
+    Admin, AuthError, AuthService, InventoryActor, Login, NewUser, SESSION_TTL, Setup,
+    authenticate,
     settings::{Patch, Settings, SettingsService},
 };
 
@@ -46,7 +47,12 @@ struct Web {
     secure: bool,
 }
 
-pub(crate) fn router(db: SqlitePool, public_origin: &Url, admin_routes: Router) -> Router {
+pub(crate) fn router(
+    db: SqlitePool,
+    public_origin: &Url,
+    admin_routes: Router,
+    inventory_routes: Router,
+) -> Router {
     let web = Web {
         auth: AuthService::new(db.clone()),
         settings: SettingsService::new(db),
@@ -63,6 +69,10 @@ pub(crate) fn router(db: SqlitePool, public_origin: &Url, admin_routes: Router) 
         .route("/api/settings", get(read_settings).put(update_settings))
         .with_state(web.clone())
         .merge(admin_routes.route_layer(middleware::from_fn_with_state(web.clone(), require_admin)))
+        .merge(
+            inventory_routes
+                .route_layer(middleware::from_fn_with_state(web.clone(), require_session)),
+        )
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn_with_state(web, protect))
 }
@@ -76,6 +86,16 @@ async fn require_admin(
     let user = authenticate(&mut conn, session(req.headers()), true).await?;
     drop(conn);
     req.extensions_mut().insert(Admin::new(user.username)?);
+    Ok(next.run(req).await)
+}
+
+async fn require_session(
+    State(web): State<Web>,
+    mut req: Request,
+    next: Next,
+) -> Result<Response, AuthError> {
+    let user = web.auth.me(session(req.headers())).await?;
+    req.extensions_mut().insert(InventoryActor(user));
     Ok(next.run(req).await)
 }
 
@@ -150,8 +170,8 @@ impl Web {
     }
 }
 
-struct Submission<T> {
-    input: T,
+pub(crate) struct Submission<T> {
+    pub(crate) input: T,
     form: bool,
 }
 
