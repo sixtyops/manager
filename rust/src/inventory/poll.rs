@@ -49,13 +49,27 @@ impl Inventory {
                     d.verified_serial, d.pinned_fingerprint
              FROM devices d JOIN secret_versions s
                ON s.secret_id = d.secret_id AND s.version = d.secret_version
-             WHERE d.id > ? AND lower(d.vendor) = 'tachyon' AND d.pending_fingerprint IS NULL
-               AND d.next_poll_at <= unixepoch() AND s.state IN ('pending', 'verified')
+             WHERE d.id > ? AND lower(d.vendor) = 'tachyon' AND lower(d.model) GLOB 'tna-[0-9]*'
+               AND d.pending_fingerprint IS NULL AND d.next_poll_at <= unixepoch()
+               AND s.state IN ('pending', 'verified')
              ORDER BY d.id LIMIT 16",
         )
         .bind(after)
         .fetch_all(&self.store.database)
         .await
+    }
+
+    pub(crate) async fn poll_credential(
+        &self,
+        device: &PollDevice,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, StoreError> {
+        self.store
+            .secret_for_poll(
+                &device.secret_id,
+                device.secret_version,
+                device.pending_secret,
+            )
+            .await
     }
 
     pub(crate) async fn record_poll_status(
@@ -138,6 +152,9 @@ impl Inventory {
         }
         tx.commit().await?;
         queue.forget_poll(lease).await;
+        if current {
+            self.revision.send_replace(());
+        }
         Ok(current)
     }
 

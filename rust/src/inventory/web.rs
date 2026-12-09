@@ -12,14 +12,15 @@ use serde_json::{Value, json};
 
 use crate::{
     auth::{InventoryActor, Submission},
-    recovery::{SecretStore, StoreError},
+    recovery::StoreError,
 };
 
 use super::{Change, DeviceInput, Inventory, InventoryError, SiteFields};
 
-pub(crate) fn router(store: SecretStore) -> Router {
+pub(crate) fn router(inventory: Inventory) -> Router {
     Router::new()
         .route("/api/topology", get(topology))
+        .route("/ws", get(super::realtime::upgrade))
         .route("/api/sites", get(sites).post(create_site))
         .route(
             "/api/sites/{id}",
@@ -35,7 +36,7 @@ pub(crate) fn router(store: SecretStore) -> Router {
         .route("/api/devices/{id}/trust", post(ap_poll::approve))
         .route("/api/cpes", get(devices).layer(Extension(("cpe", "cpes"))))
         .route("/api/switches", get(switches))
-        .with_state(Inventory::new(store))
+        .with_state(inventory)
 }
 
 #[derive(Deserialize)]

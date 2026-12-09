@@ -1,4 +1,5 @@
 mod poll;
+mod realtime;
 mod status;
 mod topology;
 mod web;
@@ -11,6 +12,7 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 use thiserror::Error;
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -20,6 +22,8 @@ use crate::{
 
 pub(crate) use poll::{PollCommitError, PollDevice, PollResult};
 pub(super) use web::router;
+
+const MAX_SUBSCRIBERS: u32 = 32;
 
 #[derive(Debug, Error)]
 pub(crate) enum InventoryError {
@@ -56,7 +60,7 @@ impl From<sqlx::Error> for InventoryError {
     }
 }
 
-#[derive(Deserialize, Serialize, sqlx::FromRow)]
+#[derive(Deserialize, PartialEq, Serialize, sqlx::FromRow)]
 struct SiteFields {
     name: Option<String>,
     location: Option<String>,
@@ -64,7 +68,7 @@ struct SiteFields {
     longitude: Option<f64>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(PartialEq, Serialize, sqlx::FromRow)]
 struct Site {
     id: i64,
     #[serde(flatten)]
@@ -122,11 +126,21 @@ enum Change {
 #[derive(Clone)]
 pub(crate) struct Inventory {
     store: SecretStore,
+    revision: watch::Sender<()>,
+    subscribers: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl Inventory {
     pub(crate) fn new(store: SecretStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            revision: watch::channel(()).0,
+            subscribers: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SUBSCRIBERS as usize)),
+        }
+    }
+
+    pub(super) async fn drain_subscribers(&self) {
+        let _all_permits = self.subscribers.acquire_many(MAX_SUBSCRIBERS).await;
     }
 
     async fn sites(&self, limit: i64, offset: i64) -> Result<Vec<Site>, InventoryError> {
@@ -208,6 +222,7 @@ impl Inventory {
         };
         actor.record(&mut tx, action, id).await?;
         tx.commit().await?;
+        self.revision.send_replace(());
         Ok(id)
     }
 

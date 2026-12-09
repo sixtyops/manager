@@ -98,6 +98,23 @@ async fn require_session(
     mut req: Request,
     next: Next,
 ) -> Result<Response, AuthError> {
+    if req.uri().path() == "/ws" {
+        if req.headers().contains_key(header::ORIGIN) && !matches_origin(req.headers(), &web.origin)
+        {
+            return Err(AuthError::Origin);
+        }
+        let token = session(req.headers()).ok_or(AuthError::Forbidden)?;
+        let socket = web
+            .auth
+            .socket_session(token)
+            .await
+            .map_err(|err| match err {
+                AuthError::Unauthenticated => AuthError::Forbidden,
+                err => err,
+            })?;
+        req.extensions_mut().insert(socket);
+        return Ok(next.run(req).await);
+    }
     let user = web.auth.me(session(req.headers())).await?;
     req.extensions_mut().insert(InventoryActor(user));
     Ok(next.run(req).await)

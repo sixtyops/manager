@@ -1,6 +1,7 @@
 mod limits;
 mod password;
 mod settings;
+mod socket;
 mod web;
 
 #[cfg(test)]
@@ -14,9 +15,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 use thiserror::Error;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, broadcast};
 
 use limits::Limits;
+pub(crate) use socket::SocketSession;
 pub(crate) use web::{Submission, router};
 
 const SESSION_TTL: i64 = 86_400;
@@ -98,6 +100,7 @@ struct AuthService {
     db: SqlitePool,
     limits: Arc<Mutex<Limits>>,
     hash_slots: Arc<Semaphore>,
+    revocations: broadcast::Sender<[u8; 32]>,
 }
 
 impl AuthService {
@@ -106,6 +109,7 @@ impl AuthService {
             db,
             limits: Arc::default(),
             hash_slots: Arc::new(Semaphore::new(2)),
+            revocations: broadcast::channel(32).0,
         }
     }
 
@@ -222,13 +226,14 @@ impl AuthService {
 
     async fn logout(&self, token: Option<&str>) -> Result<(), AuthError> {
         let Some(token) = token else { return Ok(()) };
+        let digest = password::digest(token);
         let mut tx = self.db.begin().await?;
         let actor = sqlx::query_scalar::<_, String>(
             "UPDATE sessions SET revoked_at = unixepoch()
              WHERE token_hash = ? AND revoked_at IS NULL
              RETURNING (SELECT username FROM users WHERE id = sessions.user_id)",
         )
-        .bind(password::digest(token).as_slice())
+        .bind(digest.as_slice())
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(actor) = actor {
@@ -237,6 +242,7 @@ impl AuthService {
                 .record(&mut tx, Some(&actor), "session.revoked", None)
                 .await?;
             tx.commit().await?;
+            let _ = self.revocations.send(digest);
             tracing::info!(name: "session.revoked", request_id = %audit.0, actor, "session.revoked");
         }
         Ok(())

@@ -13,7 +13,6 @@ use crate::{
     bootstrap::inventory::{Inventory, PollDevice, PollResult},
     queue::{ClockReading, LeaseRequest, PollAudit, Queue},
     read_contract::{Credential, ExpectedIdentity, ReadError, ReadOutcome, Role, Target},
-    recovery::SecretStore,
     tachyon,
 };
 
@@ -29,10 +28,9 @@ pub(crate) fn clock() -> ClockReading {
 
 pub(crate) async fn run(
     queue: Arc<Queue<PollAudit>>,
-    store: SecretStore,
+    inventory: Inventory,
     mut shutdown: oneshot::Receiver<()>,
 ) {
-    let inventory = Inventory::new(store.clone());
     let mut tasks = JoinSet::new();
     let mut active = HashMap::new();
     let mut cursor = 0;
@@ -65,7 +63,7 @@ pub(crate) async fn run(
                     break;
                 }
                 if let Ok(devices) = due {
-                    admit(&mut tasks, &mut active, &queue, &store, devices, &mut cursor);
+                    admit(&mut tasks, &mut active, &queue, &inventory, devices, &mut cursor);
                 } else {
                     tracing::warn!("poll.scan_failed");
                 }
@@ -91,7 +89,7 @@ fn admit(
     tasks: &mut JoinSet<()>,
     active: &mut HashMap<Id, i64>,
     queue: &Arc<Queue<PollAudit>>,
-    store: &SecretStore,
+    inventory: &Inventory,
     devices: Vec<PollDevice>,
     cursor: &mut i64,
 ) {
@@ -108,9 +106,9 @@ fn admit(
         }
         let id = device.id;
         let queue = Arc::clone(queue);
-        let store = store.clone();
+        let inventory = inventory.clone();
         let task = tasks.spawn(async move {
-            if run_poll(&queue, &store, device).await.is_err() {
+            if run_poll(&queue, &inventory, &device).await.is_err() {
                 tracing::warn!(device_id = id, "poll.storage_failed");
             }
         });
@@ -128,8 +126,8 @@ enum PollError {
 
 async fn run_poll(
     queue: &Queue<PollAudit>,
-    store: &SecretStore,
-    device: PollDevice,
+    inventory: &Inventory,
+    device: &PollDevice,
 ) -> Result<(), PollError> {
     let now = clock();
     let request = LeaseRequest::new("status-poller", now, now.utc_ms + 10_000)?;
@@ -140,10 +138,10 @@ async fn run_poll(
     else {
         return Ok(());
     };
-    let result = observe(store, &device).await;
+    let result = observe(inventory, device).await;
     let verified = matches!(result, PollResult::Verified { .. });
-    if Inventory::new(store.clone())
-        .record_poll_status(queue, &lease, &device, &result)
+    if inventory
+        .record_poll_status(queue, &lease, device, &result)
         .await?
     {
         tracing::info!(device_id = device.id, verified, "poll.completed");
@@ -157,7 +155,7 @@ struct DeviceCredential {
     password: Zeroizing<String>,
 }
 
-async fn observe(store: &SecretStore, device: &PollDevice) -> PollResult {
+async fn observe(inventory: &Inventory, device: &PollDevice) -> PollResult {
     let Ok(ip) = device.ip.parse() else {
         return PollResult::Failed("invalid_address".into());
     };
@@ -185,14 +183,7 @@ async fn observe(store: &SecretStore, device: &PollDevice) -> PollResult {
         password: "",
     };
     let first = if approved_pin.is_some() {
-        let Ok(secret) = store
-            .secret_for_poll(
-                &device.secret_id,
-                device.secret_version,
-                device.pending_secret,
-            )
-            .await
-        else {
+        let Ok(secret) = inventory.poll_credential(device).await else {
             return PollResult::Failed("credential_unavailable".into());
         };
         let Ok(credential) = serde_json::from_slice::<DeviceCredential>(&secret) else {

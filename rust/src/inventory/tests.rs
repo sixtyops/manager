@@ -4,7 +4,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::auth::Admin;
 
-async fn inventory(root: &TempDir) -> (Inventory, InventoryActor, i64) {
+pub(super) async fn inventory(root: &TempDir) -> (Inventory, InventoryActor, i64) {
     let database = SqlitePool::connect_with(
         SqliteConnectOptions::new()
             .filename(root.path().join("manager.db"))
@@ -38,12 +38,12 @@ async fn inventory(root: &TempDir) -> (Inventory, InventoryActor, i64) {
     (inventory, actor, site_id)
 }
 
-fn device(site_id: i64) -> DeviceInput {
+pub(super) fn device(site_id: i64) -> DeviceInput {
     DeviceInput {
         ip: IpAddr::from([192, 0, 2, 31]),
         site_id,
         vendor: "tachyon".into(),
-        model: "test".into(),
+        model: "TNA-301".into(),
         role: Role::Ap,
         parent_device_id: None,
         username: Some(Zeroizing::new("synthetic-user".into())),
@@ -201,7 +201,7 @@ async fn an_old_credential_claim_cannot_replace_inventory_status() {
         .unwrap();
     let result = PollResult::Verified {
         identity: Identity {
-            model: "test".into(),
+            model: "TNA-301".into(),
             serial: "stale-serial".into(),
             role: DeviceRole::Ap,
             firmware: "stale-version".into(),

@@ -35,6 +35,14 @@ pub(super) async fn register(
     body: Submission<Registration>,
 ) -> Result<(StatusCode, Json<Value>), InventoryError> {
     let fields = body.input;
+    let model = fields.model.trim().as_bytes();
+    if !model
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"TNA-"))
+        || !model.get(4).is_some_and(u8::is_ascii_digit)
+    {
+        return Err(InventoryError::Input);
+    }
     let pin = fields.fingerprint.as_deref().map(parse_pin).transpose()?;
     let ip = fields.ip.to_canonical();
     let device = DeviceInput {

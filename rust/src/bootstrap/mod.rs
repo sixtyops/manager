@@ -91,16 +91,15 @@ pub async fn serve() -> Result<(), StartupError> {
         )
         .await?,
     );
-    let poll_store = recovery.clone();
+    let inventory = inventory::Inventory::new(recovery.clone());
     let app = Router::new()
         .route("/healthz", get(health::check))
         .with_state(database.clone())
         .merge(auth::router(
             database.pool().clone(),
             &public_origin,
-            recovery::web::router(recovery.clone())
-                .merge(crate::audit::router(database.pool().clone())),
-            inventory::router(recovery),
+            recovery::web::router(recovery).merge(crate::audit::router(database.pool().clone())),
+            inventory::router(inventory.clone()),
         ));
     let shutdown = async move {
         #[cfg(unix)]
@@ -118,7 +117,7 @@ pub async fn serve() -> Result<(), StartupError> {
         let _ = stop_polling.send(());
     };
     let polling = async {
-        crate::polling::run(queue, poll_store, poll_shutdown).await;
+        crate::polling::run(queue, inventory.clone(), poll_shutdown).await;
         let _ = poll_drained.send(());
     };
     let server = serve_until_shutdown(
@@ -127,7 +126,7 @@ pub async fn serve() -> Result<(), StartupError> {
         shutdown,
         async {
             let _ = wait_for_polls.await;
-            database.pool().close().await;
+            drain(database.pool(), &inventory).await;
         },
         HTTP_DRAIN_TIMEOUT,
     );
@@ -138,7 +137,7 @@ async fn serve_until_shutdown(
     listener: TcpListener,
     app: Router,
     shutdown: impl Future<Output = ()>,
-    close_database: impl Future<Output = ()>,
+    drain_services: impl Future<Output = ()>,
     drain_timeout: Duration,
 ) -> Result<(), StartupError> {
     let (start_drain, drain_requested) = oneshot::channel();
@@ -159,8 +158,7 @@ async fn serve_until_shutdown(
             let _ = start_drain.send(());
             timeout_at(deadline, async {
                 server.await?;
-                // Closing the pool waits for finalization tasks that still hold a connection.
-                close_database.await;
+                drain_services.await;
                 Ok(())
             })
                 .await
@@ -168,6 +166,10 @@ async fn serve_until_shutdown(
                 .map_err(StartupError::Serve)
         }
     }
+}
+
+async fn drain(database: &sqlx::SqlitePool, inventory: &inventory::Inventory) {
+    tokio::join!(database.close(), inventory.drain_subscribers());
 }
 
 fn log_signal_error(result: io::Result<()>) {
