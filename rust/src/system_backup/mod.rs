@@ -1,21 +1,43 @@
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
 
 use tempfile::Builder;
 use tokio::{fs::File, task::spawn_blocking};
 
-use crate::recovery::{Audit, AuditEvent, SecretStore, StoreError, sqlite_path, sync_directory};
+use crate::recovery::{Audit, AuditEvent, SecretStore, StoreError, prune_files, sync_directory};
 
 impl SecretStore {
     /// Export a consistent SQLite snapshot. Retry with the same positive operation ID.
+    /// Once admitted, publication continues if the caller disconnects.
     ///
     /// # Errors
     ///
     /// Returns an error if recovery is unverified or the export cannot be committed.
-    pub async fn export(&self, operation_id: i64, audit: &impl Audit) -> Result<i64, StoreError> {
+    pub async fn export(
+        &self,
+        operation_id: i64,
+        audit: impl Audit + Send + 'static,
+    ) -> Result<i64, StoreError> {
         if operation_id <= 0 {
             return Err(StoreError::InvalidOperation);
         }
-        let _write = self.writes.lock().await;
+        let write = self.writes.clone().lock_owned().await;
+        let store = self.clone();
+        tokio::spawn(async move {
+            let _write = write;
+            let result = store.publish_export(operation_id, audit).await;
+            if result.is_err() {
+                store.reconcile_exports().await?;
+            }
+            result
+        })
+        .await?
+    }
+
+    async fn publish_export(
+        &self,
+        operation_id: i64,
+        audit: impl Audit,
+    ) -> Result<i64, StoreError> {
         if self.backup_exists(operation_id).await? {
             self.open_export(operation_id).await?;
             return Ok(operation_id);
@@ -28,14 +50,21 @@ impl SecretStore {
             spawn_blocking(move || Builder::new().prefix(".export-").tempfile_in(directory))
                 .await??;
         sqlx::query("VACUUM INTO ?")
-            .bind(sqlite_path(staging.path())?)
+            .bind(
+                staging
+                    .path()
+                    .to_str()
+                    .ok_or(StoreError::InvalidDirectory)?,
+            )
             .execute(&self.database)
             .await?;
-        let destination = backup_path(&self.backup_dir, operation_id);
+        let directory = self.backup_dir.clone();
         spawn_blocking(move || {
             staging.as_file().sync_all()?;
-            staging.persist(&destination).map_err(|error| error.error)?;
-            sync_directory(destination.parent().unwrap_or(Path::new(".")))
+            staging
+                .persist_noclobber(directory.join(backup_name(operation_id)))
+                .map_err(|error| error.error)?;
+            sync_directory(&directory)
         })
         .await??;
 
@@ -65,7 +94,21 @@ impl SecretStore {
         if !self.backup_exists(backup_id).await? {
             return Err(StoreError::Unavailable);
         }
-        Ok(File::open(backup_path(&self.backup_dir, backup_id)).await?)
+        Ok(File::open(self.backup_dir.join(backup_name(backup_id))).await?)
+    }
+
+    pub(crate) async fn reconcile_exports(&self) -> Result<(), StoreError> {
+        let committed: HashSet<_> =
+            sqlx::query_scalar::<_, i64>("SELECT operation_id FROM backup_exports")
+                .fetch_all(&self.database)
+                .await?
+                .into_iter()
+                .map(backup_name)
+                .collect();
+        prune_files(self.backup_dir.clone(), move |name| {
+            name.starts_with(".export-") || (is_backup_name(name) && !committed.contains(name))
+        })
+        .await
     }
 
     async fn backup_exists(&self, backup_id: i64) -> Result<bool, sqlx::Error> {
@@ -76,6 +119,12 @@ impl SecretStore {
     }
 }
 
-fn backup_path(directory: &Path, id: i64) -> PathBuf {
-    directory.join(format!("backup-{id}.db"))
+fn backup_name(id: i64) -> String {
+    format!("backup-{id}.db")
+}
+
+fn is_backup_name(name: &str) -> bool {
+    name.strip_prefix("backup-")
+        .and_then(|name| name.strip_suffix(".db"))
+        .is_some_and(|id| id.parse::<i64>().is_ok_and(|id| id > 0))
 }

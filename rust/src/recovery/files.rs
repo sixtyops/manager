@@ -59,6 +59,27 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
+pub(crate) async fn prune_files(
+    directory: PathBuf,
+    obsolete: impl Fn(&str) -> bool + Send + 'static,
+) -> Result<(), StoreError> {
+    spawn_blocking(move || {
+        let mut changed = false;
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(&obsolete) {
+                fs::remove_file(entry.path())?;
+                changed = true;
+            }
+        }
+        if changed {
+            sync_directory(&directory)?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
 pub(super) async fn write_slot(
     directory: PathBuf,
     key: Zeroizing<String>,
@@ -75,8 +96,8 @@ pub(super) async fn write_slot(
             .and_then(|name| name.to_str())
             .ok_or(StoreError::InvalidDirectory)?
             .to_owned();
-        file.keep().map_err(|error| error.error)?;
         sync_directory(&directory)?;
+        file.keep().map_err(|error| error.error)?;
         Ok(slot)
     })
     .await?
@@ -86,9 +107,7 @@ pub(super) async fn read_slot(
     directory: &Path,
     slot: &str,
 ) -> Result<Zeroizing<String>, StoreError> {
-    if !slot.strip_prefix(SLOT_PREFIX).is_some_and(|suffix| {
-        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
-    }) {
+    if !is_key_slot(slot) {
         return Err(StoreError::Authentication);
     }
     let path = directory.join(slot);
@@ -114,4 +133,10 @@ pub(super) async fn read_slot(
         Ok(Zeroizing::new(key.to_owned()))
     })
     .await?
+}
+
+pub(super) fn is_key_slot(slot: &str) -> bool {
+    slot.strip_prefix(SLOT_PREFIX).is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
 }

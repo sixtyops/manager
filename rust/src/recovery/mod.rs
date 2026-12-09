@@ -2,10 +2,7 @@
 
 mod files;
 
-use std::{
-    future::Future,
-    path::{Path, PathBuf},
-};
+use std::{future::Future, path::PathBuf, sync::Arc};
 
 use fernet::{Fernet, MultiFernet};
 use serde::{Deserialize, Serialize};
@@ -14,7 +11,7 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
-pub(crate) use files::sync_directory;
+pub(crate) use files::{prune_files, sync_directory};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -61,9 +58,10 @@ pub trait Audit {
     ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
 }
 
+#[derive(Clone)]
 pub struct SecretStore {
     pub(crate) database: SqlitePool,
-    pub(crate) writes: Mutex<()>,
+    pub(crate) writes: Arc<Mutex<()>>,
     pub(crate) backup_dir: PathBuf,
     key_dir: PathBuf,
 }
@@ -96,10 +94,12 @@ impl SecretStore {
         let (key_dir, backup_dir) = files::prepare_directories(key_dir, backup_dir).await?;
         let store = Self {
             database,
-            writes: Mutex::new(()),
+            writes: Arc::new(Mutex::new(())),
             backup_dir,
             key_dir,
         };
+        store.reconcile_slots().await?;
+        store.reconcile_exports().await?;
         if let Some(row) = recovery_row(&mut *store.database.acquire().await?).await? {
             store.service_keyring(&row).await?;
         }
@@ -122,12 +122,24 @@ impl SecretStore {
     }
 
     /// Create setup and return the recovery key once. Reset requires explicit confirmation.
+    /// Once admitted, setup and its file cleanup continue if the caller disconnects.
     ///
     /// # Errors
     ///
     /// Returns an error if setup exists or if the file or database write fails.
     pub async fn setup(&self, reset_unverified: bool) -> Result<Zeroizing<String>, StoreError> {
-        let _write = self.writes.lock().await;
+        let write = self.writes.clone().lock_owned().await;
+        let store = self.clone();
+        tokio::spawn(async move {
+            let _write = write;
+            let result = store.create_setup(reset_unverified).await;
+            store.reconcile_slots().await?;
+            result
+        })
+        .await?
+    }
+
+    async fn create_setup(&self, reset_unverified: bool) -> Result<Zeroizing<String>, StoreError> {
         let mut tx = self.database.begin_with("BEGIN IMMEDIATE").await?;
         let previous = recovery_row(&mut tx).await?;
         if previous
@@ -157,6 +169,16 @@ impl SecretStore {
         .await?;
         tx.commit().await?;
         Ok(recovery_key)
+    }
+
+    async fn reconcile_slots(&self) -> Result<(), StoreError> {
+        let active: Option<String> = sqlx::query_scalar("SELECT key_slot FROM recovery_keyring")
+            .fetch_optional(&self.database)
+            .await?;
+        prune_files(self.key_dir.clone(), move |name| {
+            files::is_key_slot(name) && active.as_deref() != Some(name)
+        })
+        .await
     }
 
     /// Authenticate the supplied key and commit verification with its audit event.
@@ -233,10 +255,6 @@ fn unwrap_keyring(row: &RecoveryRow, key: &str) -> Result<MultiFernet, StoreErro
         .collect::<Option<Vec<_>>>()
         .ok_or(StoreError::Authentication)?;
     Ok(MultiFernet::new(keys))
-}
-
-pub(crate) fn sqlite_path(path: &Path) -> Result<&str, StoreError> {
-    path.to_str().ok_or(StoreError::InvalidDirectory)
 }
 
 #[cfg(test)]

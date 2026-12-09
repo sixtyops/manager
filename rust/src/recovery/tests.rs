@@ -1,4 +1,8 @@
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::Path,
+};
 
 use sqlx::{Connection, migrate::Migrator, sqlite::SqliteConnectOptions};
 use tempfile::TempDir;
@@ -66,7 +70,7 @@ async fn verification_gates_writes_and_setup_reset_cannot_replace_verified_key()
         Err(StoreError::Unverified)
     ));
     assert!(matches!(
-        store.export(1, &TestAudit(false)).await,
+        store.export(1, TestAudit(false)).await,
         Err(StoreError::Unverified)
     ));
     assert!(matches!(
@@ -74,7 +78,31 @@ async fn verification_gates_writes_and_setup_reset_cannot_replace_verified_key()
         Err(StoreError::AlreadyConfigured)
     ));
 
+    let only_slot = || {
+        let mut slots = fs::read_dir(&store.key_dir).unwrap();
+        let slot = slots.next().unwrap().unwrap().path();
+        assert!(slots.next().is_none());
+        slot
+    };
+    let old_slot = only_slot();
+    sqlx::query(
+        "CREATE TRIGGER reject_reset BEFORE UPDATE ON recovery_keyring
+         BEGIN SELECT RAISE(ABORT, 'test write failure'); END",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store.setup(true).await,
+        Err(StoreError::Database(_))
+    ));
+    assert_eq!(only_slot(), old_slot);
+    sqlx::query("DROP TRIGGER reject_reset")
+        .execute(&store.database)
+        .await
+        .unwrap();
     let key = store.setup(true).await.unwrap();
+    assert_ne!(only_slot(), old_slot);
     for wrong in ["", abandoned.as_str()] {
         assert!(matches!(
             store.verify(wrong, &TestAudit(false)).await,
@@ -126,12 +154,26 @@ async fn restart_uses_the_committed_service_key_and_rejects_unsafe_permissions()
             .as_slice()
             == MARKER
     );
+    store.export(1, TestAudit(false)).await.unwrap();
+    let published = store.backup_dir.join("backup-1.db");
+    let published_inode = published.metadata().unwrap().ino();
+    for orphan in [
+        store.key_dir.join("key-orphan"),
+        store.backup_dir.join(".export-interrupted"),
+        store.backup_dir.join("backup-2.db"),
+    ] {
+        fs::write(orphan, []).unwrap();
+    }
     drop(key);
     drop(store);
     pool.close().await;
 
     let pool = database(&db_path).await;
     let reopened = open(&root, pool.clone()).await.unwrap();
+    assert_eq!(fs::read_dir(&reopened.key_dir).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&reopened.backup_dir).unwrap().count(), 1);
+    assert_eq!(published.metadata().unwrap().ino(), published_inode);
+    reopened.open_export(1).await.unwrap();
     assert!(
         reopened
             .secret_for_device("radio", None)
@@ -191,13 +233,24 @@ async fn export_contains_ciphertext_and_requires_the_recovery_key() {
             == MARKER
     );
 
-    assert!(store.export(3, &TestAudit(true)).await.is_err());
+    let leftover = store.backup_dir.join("backup-3.db");
+    fs::write(&leftover, []).unwrap();
+    assert!(matches!(
+        store.export(3, TestAudit(false)).await,
+        Err(StoreError::File(_))
+    ));
+    assert_eq!(fs::read_dir(&store.backup_dir).unwrap().count(), 0);
+    assert!(matches!(
+        store.export(3, TestAudit(true)).await,
+        Err(StoreError::Database(_))
+    ));
+    assert_eq!(fs::read_dir(&store.backup_dir).unwrap().count(), 0);
     assert!(matches!(
         store.open_export(3).await,
         Err(StoreError::Unavailable)
     ));
-    assert_eq!(store.export(3, &TestAudit(false)).await.unwrap(), 3);
-    assert_eq!(store.export(3, &TestAudit(true)).await.unwrap(), 3);
+    assert_eq!(store.export(3, TestAudit(false)).await.unwrap(), 3);
+    assert_eq!(store.export(3, TestAudit(true)).await.unwrap(), 3);
     let mut bytes = Vec::new();
     store
         .open_export(3)
@@ -237,4 +290,66 @@ async fn export_contains_ciphertext_and_requires_the_recovery_key() {
         .unwrap();
     let plaintext = Zeroizing::new(keyring.decrypt(&token).unwrap());
     assert!(plaintext.ends_with(MARKER));
+}
+
+struct PauseBeforeCommit {
+    reached_audit: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+impl Audit for Arc<PauseBeforeCommit> {
+    async fn record(
+        &self,
+        connection: &mut SqliteConnection,
+        event: AuditEvent,
+    ) -> Result<(), sqlx::Error> {
+        self.reached_audit.notify_one();
+        self.resume.notified().await;
+        TestAudit(false).record(connection, event).await
+    }
+}
+
+#[tokio::test]
+async fn cancelled_export_keeps_publication_locked_until_commit() {
+    let timeout = std::time::Duration::from_secs(5);
+    let root = tempfile::tempdir().unwrap();
+    let store = open(&root, database(&root.path().join("manager.db")).await)
+        .await
+        .unwrap();
+    let key = store.setup(false).await.unwrap();
+    store.verify(&key, &TestAudit(false)).await.unwrap();
+    let audit = Arc::new(PauseBeforeCommit {
+        reached_audit: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    });
+    let first = tokio::spawn({
+        let store = store.clone();
+        let audit = audit.clone();
+        async move { store.export(7, audit).await }
+    });
+    tokio::time::timeout(timeout, audit.reached_audit.notified())
+        .await
+        .unwrap();
+    let path = store.backup_dir.join("backup-7.db");
+    let inode = path.metadata().unwrap().ino();
+    assert!(matches!(
+        store.open_export(7).await,
+        Err(StoreError::Unavailable)
+    ));
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let mut retry = std::pin::pin!(store.export(7, TestAudit(true)));
+    tokio::select! {
+        biased;
+        result = &mut retry => panic!("Retry finished before publication committed: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    audit.resume.notify_one();
+    assert_eq!(
+        tokio::time::timeout(timeout, retry).await.unwrap().unwrap(),
+        7
+    );
+    store.open_export(7).await.unwrap();
+    assert_eq!(path.metadata().unwrap().ino(), inode);
 }

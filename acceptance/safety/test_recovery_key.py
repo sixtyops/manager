@@ -3,7 +3,7 @@
 import json
 import secrets
 import sqlite3
-from base64 import urlsafe_b64decode
+from base64 import b64encode, urlsafe_b64decode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
@@ -64,9 +64,9 @@ def use_markers(client, markers):
                 if self.headers.get("Cookie") != token:
                     self.send_error(401)
                     return
-                super().do_GET()
                 if self.path == "/cgi.lua/config":
                     config_read.set()
+                super().do_GET()
 
         with serve_fake_devices({DEVICE_IP: RecoveryDevice}):
             added = client.post(
@@ -82,6 +82,19 @@ def use_markers(client, markers):
 def assert_redacted(content, markers):
     if any(marker.encode() in content for marker in markers.values()):
         pytest.fail("A public response exposed a synthetic secret marker.", pytrace=False)
+
+
+def assert_key_absent(content, encoded_key):
+    raw = urlsafe_b64decode(encoded_key)
+    variants = (
+        raw,
+        encoded_key.encode().rstrip(b"="),
+        b64encode(raw).rstrip(b"="),
+        raw.hex().encode(),
+        raw.hex().upper().encode(),
+    )
+    if any(variant in content for variant in variants):
+        pytest.fail("A response exposed unwrapped key material.", pytrace=False)
 
 
 def rotate(client):
@@ -165,6 +178,68 @@ def recovery_source(target, admin_password):
         verified = client.post("/api/recovery/verify", json={"recovery_key": recovery_key})
         assert verified.status_code == 200
         yield manager, client, recovery_key
+
+
+@pytest.mark.known_bug(
+    reason="Python has no recovery key setup API.",
+    issue=ISSUE_RECOVERY,
+    raises=RecoveryAPIUnavailable,
+)
+def test_verified_secret_survives_restart_and_exports_encrypted(target, admin_password):
+    with target.start(fake_device_ips=(DEVICE_IP,)) as manager, manager.client() as client:
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
+        probe = {"name": "before-verify", "value": "test-value"}
+        before_setup = client.post("/api/secrets", json=probe)
+        setup = client.post("/api/recovery/setup", json={})
+        if setup.status_code == 404:
+            raise RecoveryAPIUnavailable("The recovery key setup API is absent.")
+        assert setup.status_code == 201
+        assert "no-store" in setup.headers["cache-control"].lower()
+        recovery_key = setup.json()["recovery_key"]
+        assert before_setup.status_code in {409, 423}
+        assert client.post("/api/secrets", json=probe).status_code in {409, 423}
+        assert client.post("/api/backups", json={}).status_code in {409, 423}
+        for verified in (False, True):
+            if verified:
+                response = client.post("/api/recovery/verify", json={"recovery_key": recovery_key})
+                assert response.status_code == 200
+                assert_key_absent(response.content, recovery_key)
+            repeated = client.post("/api/recovery/setup", json={})
+            assert repeated.status_code == 409
+            if recovery_key.encode() in repeated.content:
+                pytest.fail("Setup returned the recovery key again.", pytrace=False)
+        markers = save_markers(client, count=1)
+
+    with target.start(fake_device_ips=(DEVICE_IP,)) as manager, manager.client() as client:
+        login(client, "admin", admin_password)
+        use_markers(client, markers)
+        _, backup = download_backup(client)
+
+    assert_redacted(backup, markers)
+    assert_key_absent(backup, recovery_key)
+    with backup_database(backup) as db:
+        (wrapped_keyring,) = db.execute("SELECT wrapped_keyring FROM recovery_keyring").fetchone()
+    keyring = json.loads(Fernet(recovery_key).decrypt(wrapped_keyring))
+    versions = encrypted_versions(backup)
+    assert {secret_id for secret_id, _ in versions} == set(markers)
+    for data_key in keyring["keys"]:
+        assert_key_absent(backup, data_key)
+    for (secret_id, _), (generation, ciphertext) in versions.items():
+        assert generation == keyring["generation"]
+        if not any(
+            opens_secret(data_key, ciphertext, markers[secret_id])
+            for data_key in keyring["keys"]
+        ):
+            pytest.fail("The saved recovery key did not unlock the exported secret.", pytrace=False)
+
+
+def opens_secret(data_key, ciphertext, marker):
+    try:
+        plaintext = Fernet(data_key).decrypt(ciphertext)
+    except InvalidToken:
+        return False
+    return plaintext.endswith(marker.encode())
 
 
 @pytest.mark.known_bug(
