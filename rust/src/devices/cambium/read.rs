@@ -191,19 +191,32 @@ impl Radio<'_> {
         let status = response.status();
         let cookie = session_cookie(&response);
         let cookie = if status.is_redirection() {
-            let stok = response
+            let location = response
                 .headers()
                 .get(LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|path| path.strip_prefix(SESSION_PATH))
-                .and_then(|path| {
-                    path.strip_suffix("/admin")
-                        .or_else(|| path.strip_suffix("/admin/"))
-                })
-                .filter(|token| safe_token(token))
-                .ok_or(ReadError::Redirect)?
-                .to_owned();
-            *session = cookie.map(|cookie| Session { stok, cookie });
+                .and_then(|value| value.to_str().ok());
+            let Some(stok) = location.and_then(redirect_token) else {
+                if let Some(cookie) = cookie {
+                    // Use the destination only to recover the token for pinned logout.
+                    let stok = location
+                        .and_then(|location| response.url().join(location).ok())
+                        .and_then(|url| redirect_token(url.path()).map(str::to_owned));
+                    let stok = match stok {
+                        Some(stok) => Some(stok),
+                        None => body(response, MAX_STATUS)
+                            .await
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<Json>(&bytes).ok())
+                            .and_then(|json| login_body_token(&json).map(str::to_owned)),
+                    };
+                    *session = stok.map(|stok| Session { stok, cookie });
+                }
+                return Err(ReadError::Redirect.into());
+            };
+            *session = cookie.map(|cookie| Session {
+                stok: stok.to_owned(),
+                cookie,
+            });
             None
         } else {
             cookie
@@ -211,10 +224,7 @@ impl Radio<'_> {
         let bytes = body(response, MAX_STATUS).await?;
         let json = serde_json::from_slice::<Json>(&bytes).ok();
         if !status.is_redirection() {
-            let stok = json
-                .as_ref()
-                .and_then(|fields| fields.get("stok")?.as_str())
-                .filter(|token| safe_token(token));
+            let stok = json.as_ref().and_then(login_body_token);
             *session = stok.zip(cookie).map(|(stok, cookie)| Session {
                 stok: stok.to_owned(),
                 cookie,
@@ -426,6 +436,20 @@ fn password_change_value(value: &Value) -> bool {
         Value::Array(values) => values.iter().any(password_change_value),
         _ => false,
     }
+}
+
+fn redirect_token(path: &str) -> Option<&str> {
+    let path = path.strip_prefix(SESSION_PATH)?;
+    path.strip_suffix("/admin")
+        .or_else(|| path.strip_suffix("/admin/"))
+        .filter(|token| safe_token(token))
+}
+
+fn login_body_token(fields: &Json) -> Option<&str> {
+    fields
+        .get("stok")?
+        .as_str()
+        .filter(|token| safe_token(token))
 }
 
 fn safe_token(token: &str) -> bool {

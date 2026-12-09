@@ -67,6 +67,12 @@ class ReaderDevice(FakeEPMP):
         if fault == "offsite_redirect":
             headers["Location"] = "https://127.0.0.1:1/unexpected"
             return b"", 302, content_type, headers
+        if fault == "offsite_redirect_path_token":
+            headers["Location"] = f"https://127.0.0.1:1{LUCI}/;stok={payload['stok']}/admin/"
+            return b"", 302, content_type, headers
+        if fault == "offsite_redirect_body_token":
+            headers["Location"] = "https://127.0.0.1:1/unexpected"
+            return payload, 302, content_type, headers
         if fault == "missing_cookie":
             headers = None
         return payload, status, content_type, headers
@@ -175,6 +181,9 @@ with ThreadingHTTPServer((device.ip, 0), Handler) as server:
         release_reply.set()
         server.shutdown()
         thread.join()
-        if fault in {"slow_login_body", "oversized_login_body", "slow_export"}:
+        if fault in {
+            "slow_login_body", "oversized_login_body", "slow_export",
+            "offsite_redirect_path_token", "offsite_redirect_body_token",
+        }:
             assert device.expires is None, "logout must release the session"
         print(json.dumps(traffic), flush=True)

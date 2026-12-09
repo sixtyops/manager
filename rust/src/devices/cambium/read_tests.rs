@@ -269,6 +269,20 @@ async fn stops_after_authentication_refusal() {
 }
 
 #[tokio::test]
+async fn logs_out_when_refusing_a_login_redirect_with_a_session() {
+    let expected = registered(Role::Cpe);
+    for fault in ["offsite_redirect_path_token", "offsite_redirect_body_token"] {
+        let fake = Fake::start("SM", fault);
+        let pin = fake.discover(&expected).await;
+        assert!(matches!(
+            fake.poll(&expected, Some(pin)).await,
+            Err(PollError::Read(ReadError::Redirect))
+        ));
+        fake.assert_traffic(&["sku", "login", "logout"]);
+    }
+}
+
+#[tokio::test]
 async fn uses_the_lockout_minutes_left_marker() {
     let expected = registered(Role::Cpe);
     for (fault, minutes) in [
