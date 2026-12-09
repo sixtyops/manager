@@ -18,6 +18,7 @@ use super::{Change, DeviceInput, Inventory, InventoryError, SiteFields};
 pub(crate) fn router(store: SecretStore) -> Router {
     Router::new()
         .route("/api/topology", get(topology))
+        .route("/ws", get(super::realtime::upgrade))
         .route("/api/sites", get(sites).post(create_site))
         .route(
             "/api/sites/{id}",

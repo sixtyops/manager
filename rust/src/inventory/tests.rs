@@ -4,7 +4,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::auth::Admin;
 
-async fn inventory(root: &TempDir) -> (Inventory, InventoryActor, i64) {
+pub(super) async fn inventory(root: &TempDir) -> (Inventory, InventoryActor, i64) {
     let database = SqlitePool::connect_with(
         SqliteConnectOptions::new()
             .filename(root.path().join("manager.db"))
@@ -38,7 +38,7 @@ async fn inventory(root: &TempDir) -> (Inventory, InventoryActor, i64) {
     (inventory, actor, site_id)
 }
 
-fn device(site_id: i64) -> DeviceInput {
+pub(super) fn device(site_id: i64) -> DeviceInput {
     DeviceInput {
         ip: IpAddr::from([192, 0, 2, 31]),
         site_id,

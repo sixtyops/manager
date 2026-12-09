@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::{Device, Inventory, InventoryError, Role, Site};
@@ -8,29 +9,53 @@ pub(super) struct Topology {
     pub(super) sites: Vec<Site>,
     pub(super) devices: BTreeMap<i64, Device>,
     pub(super) at: String,
+    pub(super) expires_at: Option<i64>,
 }
 
 impl Inventory {
     pub(super) async fn topology(&self) -> Result<Topology, InventoryError> {
+        self.topology_at(Timestamp::now()).await
+    }
+
+    pub(super) async fn topology_at(&self, now: Timestamp) -> Result<Topology, InventoryError> {
         let mut tx = self.store.database.begin().await?;
         let sites =
             sqlx::query_as("SELECT id, name, location, latitude, longitude FROM sites ORDER BY id")
                 .fetch_all(&mut *tx)
                 .await?;
-        let devices: Vec<Device> =
-            sqlx::query_as("SELECT * FROM inventory_device_state ORDER BY id")
-                .fetch_all(&mut *tx)
-                .await?;
-        let at = sqlx::query_scalar("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
-            .fetch_one(&mut *tx)
-            .await?;
+        let rows: Vec<TopologyDevice> = sqlx::query_as(
+            "SELECT s.id, s.ip, s.site_id, s.vendor, s.model, s.role, s.parent_device_id,
+                    s.last_seen_at, s.expires_at,
+                    CASE WHEN s.expires_at > ? THEN d.measured_status ELSE 'unknown' END AS status
+             FROM inventory_device_state s JOIN devices d ON d.id = s.id ORDER BY s.id",
+        )
+        .bind(now.as_second())
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
-        let devices = devices
+        let expires_at = rows
+            .iter()
+            .filter_map(|row| row.expires_at)
+            .filter(|expiry| *expiry > now.as_second())
+            .min();
+        let devices = rows
             .into_iter()
-            .map(|device| (device.id, device))
+            .map(|row| (row.device.id, row.device))
             .collect();
-        Ok(Topology { sites, devices, at })
+        Ok(Topology {
+            sites,
+            devices,
+            at: now.to_string(),
+            expires_at,
+        })
     }
+}
+
+#[derive(sqlx::FromRow)]
+struct TopologyDevice {
+    #[sqlx(flatten)]
+    device: Device,
+    expires_at: Option<i64>,
 }
 
 impl Topology {

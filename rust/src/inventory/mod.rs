@@ -1,3 +1,4 @@
+mod realtime;
 mod status;
 mod topology;
 mod web;
@@ -10,6 +11,7 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 use thiserror::Error;
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -54,7 +56,7 @@ impl From<sqlx::Error> for InventoryError {
     }
 }
 
-#[derive(Deserialize, Serialize, sqlx::FromRow)]
+#[derive(Deserialize, PartialEq, Serialize, sqlx::FromRow)]
 struct SiteFields {
     name: Option<String>,
     location: Option<String>,
@@ -62,7 +64,7 @@ struct SiteFields {
     longitude: Option<f64>,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(PartialEq, Serialize, sqlx::FromRow)]
 struct Site {
     id: i64,
     #[serde(flatten)]
@@ -114,11 +116,17 @@ enum Change {
 #[derive(Clone)]
 pub(crate) struct Inventory {
     store: SecretStore,
+    revision: watch::Sender<()>,
+    subscribers: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl Inventory {
     pub(crate) fn new(store: SecretStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            revision: watch::channel(()).0,
+            subscribers: std::sync::Arc::new(tokio::sync::Semaphore::new(32)),
+        }
     }
 
     async fn sites(&self, limit: i64, offset: i64) -> Result<Vec<Site>, InventoryError> {
@@ -191,6 +199,7 @@ impl Inventory {
         };
         actor.record(&mut tx, action, id).await?;
         tx.commit().await?;
+        self.revision.send_replace(());
         Ok(id)
     }
 
