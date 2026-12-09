@@ -107,7 +107,7 @@ impl Drop for ManagerProcess {
 #[test]
 fn invalid_configuration_stops_startup_before_storage() -> io::Result<()> {
     let workspace = tempfile::tempdir()?;
-    let database_path = workspace.path().join("data/sixtyops.db");
+    let database_path = workspace.path().join("data/manager.db");
     let mut process = ManagerProcess::start(
         manager(workspace.path())
             .env("MANAGER_PORT", "0")
@@ -146,7 +146,7 @@ fn startup_applies_defaults_then_toml_then_prefixed_environment() -> io::Result<
         manager(defaults.path()).env("MANAGER_PORT", default_port.to_string()),
     )?;
     default_process.wait_for_health(default_port)?;
-    assert!(defaults.path().join("data/sixtyops.db").is_file());
+    assert!(defaults.path().join("data/manager.db").is_file());
     drop(default_process);
 
     drop(toml_socket);

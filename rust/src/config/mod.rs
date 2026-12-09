@@ -21,7 +21,7 @@ impl Default for Config {
         Self {
             host: Ipv4Addr::LOCALHOST.into(),
             port: 8000,
-            db_path: PathBuf::from("data/sixtyops.db"),
+            db_path: PathBuf::from("data/manager.db"),
         }
     }
 }

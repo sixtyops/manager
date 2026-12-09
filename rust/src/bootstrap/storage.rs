@@ -33,6 +33,23 @@ impl Database {
             .connect_with(options)
             .await
             .map_err(StartupError::Connect)?;
+        let has_migration_history: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations')",
+        )
+        .fetch_one(&database)
+        .await
+        .map_err(StartupError::Connect)?;
+        if !has_migration_history {
+            let has_tables: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
+            )
+            .fetch_one(&database)
+            .await
+            .map_err(StartupError::Connect)?;
+            if has_tables {
+                return Err(StartupError::ForeignDatabase);
+            }
+        }
         MIGRATIONS
             .run(&database)
             .await
@@ -65,6 +82,22 @@ mod tests {
             MIGRATIONS.run(&database).await,
             Err(sqlx::migrate::MigrateError::VersionMismatch(1))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refuses_database_with_tables_but_no_migration_history() -> sqlx::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("foreign.db");
+        let database = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(&path).create_if_missing(true))
+            .await?;
+        sqlx::query("CREATE TABLE devices (id INTEGER PRIMARY KEY)")
+            .execute(&database)
+            .await?;
+        database.close().await;
+
+        assert!(matches!(Database::open(&path).await, Err(StartupError::ForeignDatabase)));
         Ok(())
     }
 }
