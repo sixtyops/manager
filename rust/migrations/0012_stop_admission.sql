@@ -18,7 +18,10 @@ CREATE TABLE config_job_admission (
     request_id TEXT NOT NULL,
     key_digest BLOB,
     intent_digest BLOB NOT NULL,
+    intent_json TEXT NOT NULL CHECK (json_valid(intent_json)),
     target_ids TEXT NOT NULL CHECK (json_valid(target_ids)),
     dispatch_target_id INTEGER,
+    dispatch_audit_id INTEGER REFERENCES audit_events (id),
+    CHECK ((dispatch_target_id IS NULL) = (dispatch_audit_id IS NULL)),
     UNIQUE (actor_id, key_digest)
 ) STRICT;

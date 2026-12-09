@@ -15,8 +15,10 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool, sqlite::SqlitePoolOptions};
 
+pub(crate) mod audit;
+
+use self::audit::Outcome;
 use crate::{
-    audit::{self, Outcome},
     auth::{self, AuthError, InventoryActor},
     queue::{ClaimAudit, ClaimEvent, ClockReading, Queue, QueueError},
     stop,
@@ -114,7 +116,7 @@ enum Intent {
 }
 
 impl Intent {
-    fn fingerprint(&mut self) -> Result<Vec<u8>, AuthError> {
+    fn normalize(&mut self) -> Result<String, AuthError> {
         match self {
             Self::Device { device_id, changes } if !changes.is_empty() => device_id.normalize()?,
             Self::Site { site_id, stages }
@@ -129,7 +131,7 @@ impl Intent {
         }
         let mut value = serde_json::to_value(self).map_err(|_| AuthError::Input)?;
         value.sort_all_objects();
-        Ok(Sha256::digest(value.to_string()).to_vec())
+        Ok(value.to_string())
     }
 
     async fn targets(&self, conn: &mut SqliteConnection) -> sqlx::Result<(String, String)> {
@@ -235,7 +237,8 @@ async fn admit(
     }
     let (actor_id, username) = actor.identity();
     let key = key(&headers)?;
-    let digest = intent.fingerprint()?;
+    let intent_json = intent.normalize()?;
+    let digest = Sha256::digest(intent_json.as_bytes()).to_vec();
     let request_id = auth::request_id()?;
     let mut tx = service.pool().begin_with("BEGIN IMMEDIATE").await?;
     if stop::stopped(&mut tx).await? {
@@ -258,9 +261,11 @@ async fn admit(
             Queue::<ClaimWriter>::insert_admitted(&mut tx, &request_id, &site_id, clock().utc_ms)
                 .await?;
         sqlx::query(
-            "INSERT INTO config_job_admission (job_id, actor_id, actor, request_id, key_digest, intent_digest, target_ids)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        ).bind(id).bind(actor_id).bind(username).bind(&request_id).bind(key).bind(digest).bind(targets)
+            "INSERT INTO config_job_admission
+             (job_id, actor_id, actor, request_id, key_digest, intent_digest, intent_json, target_ids)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ).bind(id).bind(actor_id).bind(username).bind(&request_id).bind(key).bind(digest)
+            .bind(intent_json).bind(targets)
             .execute(&mut *tx).await?;
         audit::record(
             &mut tx,

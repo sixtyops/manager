@@ -49,7 +49,7 @@ REQUIRED_TESTS = (
     "acceptance/safety/test_executor_stop.py::test_config_writes_use_the_common_executor",
     "acceptance/safety/test_executor_stop.py::test_stop_survives_restart_and_audits_refused_writes",
     "acceptance/safety/test_executor_stop.py::test_stop_racing_admission",
-    "acceptance/safety/test_executor_stop.py::test_admission_replay_and_stop_redaction",
+    "acceptance/safety/test_executor_stop.py::test_admission_replay_and_stop_persist",
 )
 
 

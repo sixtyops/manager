@@ -21,7 +21,7 @@ pub mod windows;
 
 #[path = "../admission/permit.rs"]
 mod permit;
-pub use permit::DispatchPermit;
+pub use permit::{AttemptOutcome, DispatchPermit};
 
 const MAX_QUEUED_JOBS: i64 = 10_000;
 
@@ -184,7 +184,8 @@ pub enum ScheduledClaim {
 /// A fenced job state change.
 #[derive(Clone, Copy)]
 pub enum Transition {
-    /// Commit intent before the executor sends a device write.
+    /// Simulate dispatch for a queue test fixture.
+    #[cfg(test)]
     RecordDispatch,
     /// Release the site and require readback before a new write.
     RequireRecovery,
@@ -208,6 +209,8 @@ pub enum QueueError {
     MissingDeadline,
     #[error("Queue has reached its queued job limit")]
     Full,
+    #[error("Configuration writes require admission")]
+    AdmissionRequired,
     #[error("Lease requires an owner and a valid expiry in the future")]
     InvalidLease,
     #[error("Lease is stale or the job state rejects this transition")]
@@ -277,11 +280,12 @@ impl<A: ClaimAudit> Queue<A> {
             .ok_or(QueueError::MissingDeadline)
     }
 
-    /// Return the original job ID for a repeated operation key.
+    /// Enqueue non-write work. Return the original job ID for a repeated key.
     ///
     /// # Errors
     ///
-    /// Returns `Full` if queued jobs occupy all slots, or a database error.
+    /// Returns `AdmissionRequired` for a configuration operation key,
+    /// `Full` if queued jobs occupy all slots, or a database error.
     /// After `Commit`, use [`Self::job_id`] to check if the enqueue took effect.
     pub async fn enqueue(
         &self,
@@ -289,6 +293,9 @@ impl<A: ClaimAudit> Queue<A> {
         site_id: &str,
         now: i64,
     ) -> Result<i64, QueueError> {
+        if operation_key.starts_with("config:") {
+            return Err(QueueError::AdmissionRequired);
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(job_id) =
             sqlx::query_scalar("SELECT id FROM queue_jobs WHERE operation_key = ?")
@@ -644,6 +651,7 @@ impl<A: ClaimAudit> Queue<A> {
         transition: Transition,
     ) -> Result<(), QueueError> {
         let (state, release) = match transition {
+            #[cfg(test)]
             Transition::RecordDispatch => ("dispatching", false),
             Transition::RequireRecovery => ("uncertain", true),
             Transition::ConfirmNoEffect => ("claimed", false),
@@ -664,8 +672,8 @@ impl<A: ClaimAudit> Queue<A> {
                    WHEN 'dispatching' THEN ?1 IN ('uncertain', 'done', 'failed')
                    WHEN 'uncertain' THEN ?1 IN ('claimed', 'uncertain', 'done', 'failed')
                END
-               AND (?1 != 'dispatching' OR (
-                   (SELECT stopped_at IS NULL FROM config_stop WHERE singleton = 1)
+               AND (?1 = 'uncertain' OR (
+                   operation_key NOT GLOB 'config:*'
                    AND NOT EXISTS (SELECT 1 FROM config_job_admission WHERE job_id = ?3)
                ))
                AND (?1 != 'queued' OR (
@@ -687,15 +695,19 @@ impl<A: ClaimAudit> Queue<A> {
         }
         tx.commit().await.map_err(QueueError::Commit)?;
         if release {
-            let mut deadlines = self.deadlines.lock().await;
-            if deadlines
-                .get(&lease.site_id)
-                .is_some_and(|site| site.contains_key(&lease.generation))
-            {
-                deadlines.remove(&lease.site_id);
-            }
+            self.retire_deadline(lease).await;
         }
         Ok(())
+    }
+
+    async fn retire_deadline(&self, lease: &Lease) {
+        let mut deadlines = self.deadlines.lock().await;
+        if deadlines
+            .get(&lease.site_id)
+            .is_some_and(|site| site.contains_key(&lease.generation))
+        {
+            deadlines.remove(&lease.site_id);
+        }
     }
 }
 

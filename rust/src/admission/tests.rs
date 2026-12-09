@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     auth::Admin,
     bootstrap::storage::Database,
-    queue::{Claim, Lease, LeaseRequest, Transition},
+    queue::{AttemptOutcome, Claim, Lease, LeaseRequest, Transition},
 };
 
 async fn setup() -> (tempfile::TempDir, Service) {
@@ -15,9 +15,12 @@ async fn setup() -> (tempfile::TempDir, Service) {
     let service = Service::open(database.pool()).await.unwrap();
     sqlx::raw_sql(
         "INSERT INTO sites (id, name) VALUES (1, 'lab');
-         INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture');
-         INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
-         VALUES (1, '192.0.2.1', 1, 'tachyon', 'fixture', 'ap', 'fixture', 1);",
+         INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture'),
+                                            ('fixture-2', 1, 'verified', 1, 'fixture');
+         INSERT INTO devices (id, ip, site_id, vendor, model, role, parent_device_id,
+                              secret_id, secret_version)
+         VALUES (1, '192.0.2.1', 1, 'tachyon', 'fixture', 'ap', NULL, 'fixture', 1),
+                (2, '192.0.2.2', 1, 'tachyon', 'fixture', 'cpe', 1, 'fixture-2', 1);",
     )
     .execute(service.pool())
     .await
@@ -25,28 +28,42 @@ async fn setup() -> (tempfile::TempDir, Service) {
     (directory, service)
 }
 
-async fn claim(service: &Service, targets: &str) -> Option<Lease> {
+async fn admitted_claim(service: &Service, targets: &str) -> Lease {
     let now = clock();
-    let id = service
-        .queue
-        .enqueue("fixture", "1", now.utc_ms)
+    let mut tx = service.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let id = Queue::<ClaimWriter>::insert_admitted(&mut tx, "request", "1", now.utc_ms)
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO config_job_admission (job_id, actor_id, actor, request_id, intent_digest, target_ids)
-         VALUES (?, 1, 'operator', 'request', X'01', ?)",
-    ).bind(id).bind(targets).execute(service.pool()).await.unwrap();
+        "INSERT INTO config_job_admission
+         (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids)
+         VALUES (?, 1, 'operator', 'request', X'01', '{\"site_id\":\"1\",\"stages\":[\"site\"]}', ?)",
+    ).bind(id).bind(targets).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    claim(service).await
+}
+
+async fn claim(service: &Service) -> Lease {
+    let now = clock();
     let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000).unwrap();
-    match service.queue.claim("1", &request, clock).await.unwrap() {
-        Some(Claim::Ready(lease)) => Some(lease),
-        _ => None,
-    }
+    let Some(Claim::Ready(lease)) = service.queue.claim("1", &request, clock).await.unwrap() else {
+        panic!("Expected a ready claim")
+    };
+    lease
+}
+
+async fn state(service: &Service, lease: &Lease) -> String {
+    sqlx::query_scalar("SELECT state FROM queue_jobs WHERE id = ?")
+        .bind(lease.job_id())
+        .fetch_one(service.pool())
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
 async fn stop_racing_permit_serializes_dispatch_and_blocks_all_later_grants() {
     let (_directory, service) = setup().await;
-    let lease = claim(&service, "[1]").await.unwrap();
+    let lease = admitted_claim(&service, "[1]").await;
     let admin = Admin::for_test();
     let (stopped, permit) = tokio::join!(
         stop::update(service.pool(), &admin, true, Some("maintenance")),
@@ -73,7 +90,7 @@ async fn stop_racing_permit_serializes_dispatch_and_blocks_all_later_grants() {
 #[tokio::test]
 async fn empty_target_set_and_unfenced_dispatch_cannot_grant_permits() {
     let (_directory, service) = setup().await;
-    let lease = claim(&service, "[]").await.unwrap();
+    let lease = admitted_claim(&service, "[]").await;
     assert!(matches!(
         service.queue.grant_permit(&lease, 1, clock).await,
         Err(QueueError::TransitionRejected)
@@ -88,9 +105,136 @@ async fn empty_target_set_and_unfenced_dispatch_cannot_grant_permits() {
 }
 
 #[tokio::test]
+async fn configuration_write_cannot_bypass_admission_or_permits() {
+    let (_directory, service) = setup().await;
+    assert!(matches!(
+        service
+            .queue
+            .enqueue("config:request", "1", clock().utc_ms)
+            .await,
+        Err(QueueError::AdmissionRequired)
+    ));
+    assert_eq!(service.queue.job_id("config:request").await.unwrap(), None);
+    service
+        .queue
+        .enqueue("poll:fixture", "1", clock().utc_ms)
+        .await
+        .unwrap();
+    let lease = claim(&service).await;
+    assert!(matches!(
+        service.queue.grant_permit(&lease, 1, clock).await,
+        Err(QueueError::TransitionRejected)
+    ));
+    service
+        .queue
+        .transition(&lease, clock, Transition::Complete)
+        .await
+        .unwrap();
+    let admitted = admitted_claim(&service, "[1]").await;
+    for transition in [
+        Transition::RecordDispatch,
+        Transition::Complete,
+        Transition::Fail,
+    ] {
+        assert!(matches!(
+            service.queue.transition(&admitted, clock, transition).await,
+            Err(QueueError::TransitionRejected)
+        ));
+    }
+    assert_eq!(state(&service, &admitted).await, "claimed");
+    let _permit = service
+        .queue
+        .grant_permit(&admitted, 1, clock)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stop_before_permit_rejects_even_a_live_eligible_claim() {
+    let (_directory, service) = setup().await;
+    let lease = admitted_claim(&service, "[1]").await;
+    stop::update(
+        service.pool(),
+        &Admin::for_test(),
+        true,
+        Some("maintenance"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state(&service, &lease).await, "held");
+
+    // Restore an eligible claim in the fixture to isolate the permit's Stop check.
+    sqlx::query("UPDATE queue_jobs SET state = 'queued' WHERE id = ?")
+        .bind(lease.job_id())
+        .execute(service.pool())
+        .await
+        .unwrap();
+    let lease = claim(&service).await;
+    assert!(matches!(
+        service.queue.grant_permit(&lease, 1, clock).await,
+        Err(QueueError::TransitionRejected)
+    ));
+    let starts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE json_extract(detail_json, '$.result') = 'started'",
+    )
+    .fetch_one(service.pool())
+    .await
+    .unwrap();
+    assert_eq!(starts, 0);
+    stop::update(service.pool(), &Admin::for_test(), false, None)
+        .await
+        .unwrap();
+    let _permit = service.queue.grant_permit(&lease, 1, clock).await.unwrap();
+}
+
+#[tokio::test]
+async fn permit_before_stop_completes_with_its_result_audit() {
+    let (_directory, service) = setup().await;
+    let lease = admitted_claim(&service, "[1]").await;
+    let _permit = service.queue.grant_permit(&lease, 1, clock).await.unwrap();
+    stop::update(
+        service.pool(),
+        &Admin::for_test(),
+        true,
+        Some("maintenance"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state(&service, &lease).await, "dispatching");
+    assert!(matches!(
+        service
+            .queue
+            .transition(&lease, clock, Transition::Complete)
+            .await,
+        Err(QueueError::TransitionRejected)
+    ));
+    service
+        .queue
+        .record_outcome(&lease, AttemptOutcome::Succeeded, clock)
+        .await
+        .unwrap();
+    assert_eq!(state(&service, &lease).await, "done");
+    let ordered: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_events r
+         JOIN audit_events s ON s.id = json_extract(r.detail_json, '$.attempt_id')
+         JOIN audit_events stop ON stop.action = 'stop'
+         WHERE s.id < stop.id AND stop.id < r.id AND s.target = r.target
+           AND s.actor = r.actor AND s.request_id = r.request_id
+           AND json_extract(s.detail_json, '$.result') = 'started'
+           AND json_extract(r.detail_json, '$.result') = 'result'
+           AND json_extract(r.detail_json, '$.outcome') = 'succeeded'
+           AND json_extract(r.detail_json, '$.target_id') = 1)",
+    )
+    .fetch_one(service.pool())
+    .await
+    .unwrap();
+    assert!(ordered);
+}
+
+#[tokio::test]
 async fn permit_audit_failure_rolls_back_dispatch_intent() {
     let (_directory, service) = setup().await;
-    let lease = claim(&service, "[1]").await.unwrap();
+    let lease = admitted_claim(&service, "[1]").await;
     sqlx::query(
         "CREATE TRIGGER reject_start BEFORE INSERT ON audit_events WHEN NEW.action = 'write'
          BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END",
@@ -102,20 +246,107 @@ async fn permit_audit_failure_rolls_back_dispatch_intent() {
         service.queue.grant_permit(&lease, 1, clock).await,
         Err(QueueError::Storage(_))
     ));
-    let state: String = sqlx::query_scalar("SELECT state FROM queue_jobs WHERE id = ?")
-        .bind(lease.job_id())
-        .fetch_one(service.pool())
-        .await
-        .unwrap();
-    assert_eq!(state, "claimed");
+    assert_eq!(state(&service, &lease).await, "claimed");
     sqlx::query("DROP TRIGGER reject_start")
         .execute(service.pool())
         .await
         .unwrap();
     let permit = service.queue.grant_permit(&lease, 1, clock).await.unwrap();
-    assert_eq!((permit.job_id, permit.target_id), (lease.job_id(), 1));
+    assert_eq!((permit.job_id(), permit.target_id()), (lease.job_id(), 1));
     assert!(matches!(
         service.queue.grant_permit(&lease, 1, clock).await,
         Err(QueueError::TransitionRejected)
     ));
+}
+
+#[tokio::test]
+async fn stop_holds_remaining_targets_after_an_attempt_finishes() {
+    let (_directory, service) = setup().await;
+    let lease = admitted_claim(&service, "[1,2]").await;
+    let _permit = service.queue.grant_permit(&lease, 1, clock).await.unwrap();
+    stop::update(
+        service.pool(),
+        &Admin::for_test(),
+        true,
+        Some("maintenance"),
+    )
+    .await
+    .unwrap();
+    service
+        .queue
+        .record_outcome(&lease, AttemptOutcome::Succeeded, clock)
+        .await
+        .unwrap();
+    assert_eq!(state(&service, &lease).await, "held");
+    let now = clock();
+    let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000).unwrap();
+    assert!(
+        service
+            .queue
+            .claim("1", &request, clock)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn result_audit_failure_preserves_the_fence_and_pending_attempt() {
+    let (_directory, service) = setup().await;
+    let lease = admitted_claim(&service, "[1,2]").await;
+    let _permit = service.queue.grant_permit(&lease, 1, clock).await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_result BEFORE INSERT ON audit_events
+         WHEN json_extract(NEW.detail_json, '$.result') = 'result'
+         BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END",
+    )
+    .execute(service.pool())
+    .await
+    .unwrap();
+    assert!(matches!(
+        service
+            .queue
+            .record_outcome(&lease, AttemptOutcome::Succeeded, clock)
+            .await,
+        Err(QueueError::Storage(_))
+    ));
+    assert_eq!(state(&service, &lease).await, "dispatching");
+    let pending: (i64, i64, String) = sqlx::query_as(
+        "SELECT l.generation, a.dispatch_target_id, a.target_ids FROM config_job_admission a
+         JOIN queue_site_leases l ON l.job_id = a.job_id WHERE a.job_id = ?",
+    )
+    .bind(lease.job_id())
+    .fetch_one(service.pool())
+    .await
+    .unwrap();
+    assert_eq!(pending, (lease.generation(), 1, "[1,2]".into()));
+    sqlx::query("DROP TRIGGER reject_result")
+        .execute(service.pool())
+        .await
+        .unwrap();
+    service
+        .queue
+        .record_outcome(&lease, AttemptOutcome::Succeeded, clock)
+        .await
+        .unwrap();
+    let next = claim(&service).await;
+    assert_eq!(next.job_id(), lease.job_id());
+    assert!(matches!(
+        service.queue.grant_permit(&next, 1, clock).await,
+        Err(QueueError::TransitionRejected)
+    ));
+    let _permit = service.queue.grant_permit(&next, 2, clock).await.unwrap();
+    assert!(matches!(
+        service
+            .queue
+            .record_outcome(&lease, AttemptOutcome::Succeeded, clock)
+            .await,
+        Err(QueueError::TransitionRejected)
+    ));
+    service
+        .queue
+        .record_outcome(&next, AttemptOutcome::Failed, clock)
+        .await
+        .unwrap();
+    assert_eq!(state(&service, &next).await, "failed");
 }

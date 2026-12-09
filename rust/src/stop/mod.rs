@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::{
-    audit::{self, Outcome},
+    admission::audit::{self, Outcome},
     auth::{Admin, AuthError},
 };
 
