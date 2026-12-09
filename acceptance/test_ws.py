@@ -130,6 +130,17 @@ def test_rust_topology_changes_reach_viewer_and_operator(
                 }
 
 
+        with connect(_ws_url(manager), additional_headers=viewer_headers, open_timeout=3) as ws:
+            raw = ws.recv(timeout=3)
+            assert fields["username"] not in raw
+            assert fields["password"] not in raw
+            current = json.loads(raw)
+            assert current["type"] == "topology_update"
+            device, = current["topology"]["sites"][0]["aps"]
+            assert device["id"] == device_id
+            assert device["status"] == "unknown"
+
+
 def test_rust_ws_origin_and_logout(target, manager, admin_client):
     if target.name != "rust":
         pytest.skip("This contract checks Rust WebSocket session enforcement.")
