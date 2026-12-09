@@ -2,10 +2,9 @@
 
 Run the offline refusal tests with `python -m pytest -v acceptance/hardware`.
 The Tachyon fake needs loopback port 443. See the
-[acceptance suite setup](../README.md#run-the-fake-device-tests). The offline stage
-uses a local Manager process for inventory and records requests at the fake.
-The fake rejects the config write from the selected dev case.
-The live case skips by default and in CI.
+[acceptance suite setup](../README.md#run-the-fake-device-tests). The offline suite
+uses a local Manager process and records requests at the fake. The named hardware
+cases skip by default and in CI.
 
 For a named run, use the reviewed checkout and the private access files in the
 [dev hardware SOP](../../docs/dev-hardware-validation.md). The bench wrapper
@@ -15,30 +14,22 @@ checks the dev hostname and holds the shared lock before pytest starts.
 scripts/bench/run-readonly-bench.sh <full-commit-sha> --mode hardware-acceptance
 ```
 
-In the private AP access file, set the existing AP address, device login, and
-approved peers. Add these fields from the protected lab inventory:
+In the private AP access file, set the AP address and device login. Set
+`AP serial` and `AP certificate SHA256` from the protected lab inventory.
+Use lowercase hex for the certificate fingerprint.
 
-- `AP serial` and `AP certificate SHA256` identify the lab AP. Use lowercase
-  hex for the certificate fingerprint.
-- `AP candidate version` selects the update build. The two starting banks
-  must have distinct builds. The candidate must differ from both.
-- `AP firmware artifacts` maps each of the three exact builds to a filename
-  and approved SHA-256. Use JSON such as
-  `{"1.2.3.4":["tna-30x-1.2.3-r4.bin","<sha256>"]}`.
-  Register the approved files in Manager before the named run.
+The config case selects the AP from Manager dev inventory. The adapter uses
+the lab-update lock challenge, verifies the live certificate and serial, and
+refuses an AP with any managed CPE children or connected CPE peers. It checks
+the starting config against Manager's saved snapshot. It changes only the AP
+location through the existing Tachyon config API. It sends the exact dry-run
+payload for each write, restores the starting config, and reads back the config
+hash, active bank, and both bank builds.
 
-The fixture uses Manager dev inventory to select the AP. It matches the live
-certificate and serial, checks the connected peer list, and verifies the
-starting config against Manager's saved snapshot. The config case changes
-the AP location and restores the snapshot. It uses the AP's dry-run API for
-each config write.
-
-The firmware case uses the lab-update lane's single-AP path in Manager.
-The preview checks admission, the artifact digest, and the exact write
-scope. Dispatch requires a matching stage dry run and rechecks the artifact.
-The restore plan returns the AP to the original active build, loads the
-original inactive build into its bank, and then returns to the original
-active bank. Every flash uses one bank. Connected CPEs receive no writes.
+The Python firmware case has a strict expected failure. Its update API lacks
+an AP-only dry run and a verified two-bank restore plan. The adapter refuses
+firmware dispatch. The named Rust run needs to prove an AP-only dry run, the
+exact build change, and restoration of both builds and the active bank.
 
 ## Deadlines and lock ownership
 

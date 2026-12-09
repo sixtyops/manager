@@ -135,48 +135,6 @@ def no_active_jobs(session) -> bool:
     return True
 
 
-def acceptance_firmware(session, *, ip, serial, filename, digest, bank_version,
-                        deadline, require_lock, dry_run):
-    if time.monotonic() >= deadline:
-        raise ClientError("Firmware plan deadline expired")
-    require_lock()
-    fields = {"ip": ip, "firmware_file": filename, "bank_mode": "one",
-              "bench_serial": serial, "bench_firmware_sha256": digest}
-    operation = "bench-preview" if dry_run else "bench-write"
-    submitted = _json(session.send(
-        "POST", f"/api/update-device/{operation}", body=urlencode(fields),
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-    ))
-    if dry_run:
-        if submitted != {"targets": [ip], "bank_mode": "one", "version": bank_version}:
-            raise ClientError("Firmware dry run differs from the AP plan")
-        return True
-
-    job = submitted.get("job_id")
-    if (type(submitted.get("device_count")) is not int or submitted["device_count"] != 1
-            or not isinstance(job, str) or not re.fullmatch(r"[0-9a-f]{8}", job)):
-        raise SubmissionStateUnknown("Firmware submission is unconfirmed")
-    while time.monotonic() < deadline:
-        require_lock()
-        try:
-            state = session.json("GET", f"/api/job/{job}")
-        except ClientError:
-            state = {}
-        if state.get("status") == "completed":
-            devices = state.get("devices")
-            if (state.get("job_id") != job or state.get("bank_mode") != "one"
-                    or state.get("ap_cpe_map") != {ip: []} or not isinstance(devices, dict)
-                    or set(devices) != {ip} or devices[ip].get("role") != "ap"
-                    or not state.get("completed_at") or type(state.get("cancelled")) is not bool
-                    or devices[ip].get("status") not in
-                    ("success", "failed", "skipped", "cancelled", "deferred")):
-                raise SubmissionStateUnknown("Firmware job scope or settlement is unconfirmed")
-            require_lock()
-            return devices[ip]["status"] == "success" and not state["cancelled"]
-        time.sleep(min(1, max(0, deadline - time.monotonic())))
-    raise JobStillRunning("Firmware job settlement is unconfirmed")
-
-
 def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
                firmware_file: str, bank_mode: str, username: str, password: str,
                pre_snapshots: dict, approved_cpe_ips: list[str], deadline: float,

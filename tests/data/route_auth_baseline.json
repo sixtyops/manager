@@ -373,14 +373,6 @@
     "require_auth",
     "require_role:admin,operator"
   ],
-  "POST /api/update-device/bench-preview": [
-    "require_auth",
-    "require_role:admin,operator"
-  ],
-  "POST /api/update-device/bench-write": [
-    "require_auth",
-    "require_role:admin,operator"
-  ],
   "POST /api/updates/apply": [
     "require_auth",
     "require_role:admin"

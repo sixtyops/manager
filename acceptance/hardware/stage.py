@@ -238,49 +238,55 @@ def restore(session, bench, change, restores, state):
     require(restored, "Restore reported failure and starting state is verified")
 
 
-def exercise(session, bench, device):
-    original = observe(session, bench, device)
-    with bounded(CHECK_SECONDS) as deadline:
-        snapshot_id = backup(session, device, original)
-        configured, upgraded, rollback_states = bench.expected_states(
-            device, original, snapshot_id, deadline=deadline,
-        )
+def config_plan(bench, device, original, snapshot_id, *, deadline):
+    configured = bench.expected_config(device, original, snapshot_id, deadline=deadline)
+    require(configured.config_hash and configured.config_hash != original.config_hash
+            and configured.serial == original.serial and configured.peers == original.peers
+            and configured.banks == original.banks and configured.active_bank == original.active_bank,
+            "Config plan cannot preserve starting state")
+    return (Change(device, "config write", original, configured),
+            (Change(device, "config restore", configured, original),))
+
+
+def firmware_plan(bench, device, original, snapshot_id, *, deadline):
+    upgraded, rollback_states = bench.expected_firmware(device, original, snapshot_id, deadline=deadline)
     require(rollback_states, "Firmware restore plan unavailable")
     rolled_back = rollback_states[-1]
     require(
-        configured.config_hash != original.config_hash
-        and configured.banks == original.banks and configured.active_bank == original.active_bank
-        and upgraded.active_bank == 3 - original.active_bank
+        upgraded.active_bank == 3 - original.active_bank
         and upgraded.banks[original.active_bank - 1] == original.banks[original.active_bank - 1]
         and upgraded.banks[upgraded.active_bank - 1] not in original.banks
         and rolled_back.banks == original.banks and rolled_back.active_bank == original.active_bank
         and all(state.serial == original.serial and state.peers == original.peers and state.config_hash
-                for state in (configured, upgraded, *rollback_states)),
-        "Config or firmware plan cannot preserve starting state",
+                for state in (upgraded, *rollback_states)),
+        "Firmware plan cannot preserve starting state",
     )
-    config_restore = Change(device, "config restore", configured, original)
-    firmware_restore = tuple(
+    restores = tuple(
         Change(device, "firmware restore", before, after)
         for before, after in pairwise((upgraded, *rollback_states))
     )
     if rolled_back != original:
-        firmware_restore += (Change(device, "config restore after firmware", rolled_back, original),)
-    with bounded(CHECK_SECONDS) as deadline:
-        require(bench.prepare_restore(snapshot_id, (config_restore, *firmware_restore), deadline=deadline)
-                is True, "Restore plan unavailable")
-        require(bench.record(device, "backup", "ready") is True, "Bench audit failed")
-    phases = (
-        (Change(device, "config write", original, configured), (config_restore,)),
-        (Change(device, "firmware write", original, upgraded), firmware_restore),
-    )
-    for change, restores in phases:
+        restores += (Change(device, "config restore after firmware", rolled_back, original),)
+    return Change(device, "firmware write", original, upgraded), restores
+
+
+def exercise(session, bench, device, plans):
+    original = observe(session, bench, device)
+    with bounded(CHECK_SECONDS):
+        snapshot_id = backup(session, device, original)
+    for plan in plans:
+        with bounded(CHECK_SECONDS) as deadline:
+            change, restores = plan(bench, device, original, snapshot_id, deadline=deadline)
+            require(bench.prepare_restore(snapshot_id, restores, deadline=deadline) is True,
+                    "Restore plan unavailable")
+            require(bench.record(device, "backup", "ready") is True, "Bench audit failed")
         applied, verified = write(session, bench, change)
         restore(session, bench, change, restores, verified)
         require(verified is not None, "Change read-back expired and starting state is restored")
         require(applied, "Write reported failure and starting state is restored")
 
 
-def run(bench, *, connection=None):
+def run(bench, *, connection=None, plans=(config_plan, firmware_plan)):
     with bounded(CHECK_SECONDS):
         require(bench.has_lock(LOCK_PATH) is True, "Dev hardware lock unavailable")
         require(bench.ready() is True, "Bench dry-run or restore capability unavailable")
@@ -291,4 +297,4 @@ def run(bench, *, connection=None):
                         if device and device.role == "ap" and bench.approved(device) is True]
             require(selected, "No approved Tachyon AP in Manager dev inventory")
         for device in selected:
-            exercise(session, bench, device)
+            exercise(session, bench, device, plans)

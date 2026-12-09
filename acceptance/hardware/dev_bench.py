@@ -97,13 +97,17 @@ class Radio:
         return token, state
 
 
+class FirmwarePlanUnavailable(stage.Refused):
+    pass
+
+
+FIRMWARE_GAP = "The Python firmware API lacks an AP-only dry run and a verified two-bank restore plan"
+
+
 class DevBench:
-    def __init__(self, radio, peers, firmware, candidate, read_fd, write_fd):
+    def __init__(self, radio, read_fd, write_fd):
         self.radio = radio
         self.ap = stage.Device(radio.ip, "ap")
-        self.peers = frozenset(str(IPv4Address(ip)) for ip in peers)
-        self.firmware = MappingProxyType({build: tuple(image) for build, image in firmware.items()})
-        self.candidate = candidate
         self.fds = (read_fd, write_fd)
         self.session = None
         self.next_changes = []
@@ -137,27 +141,29 @@ class DevBench:
         return self.settled
 
     def approved(self, device):
-        if device == self.ap:
-            try:
-                with stage.bounded(stage.READ_SECONDS) as deadline:
-                    token = self.radio.login(deadline)
-                    return self.radio.identity(token, deadline) == self.radio.serial
-            except OSError:
-                raise stage.manager_login.ClientError("AP identity read unavailable") from None
-        return device == stage.Device(device.ip, "cpe", self.ap.ip) and device.ip in self.peers
+        if device != self.ap:
+            return False
+        stage.require(lab_update.lab_cpe_inventory_matches(self.session, self.ap.ip, []),
+                      "The bench AP has managed CPE children or unknown inventory")
+        try:
+            with stage.bounded(stage.READ_SECONDS) as deadline:
+                token = self.radio.login(deadline)
+                return self.radio.identity(token, deadline) == self.radio.serial
+        except OSError:
+            raise stage.manager_login.ClientError("AP identity read unavailable") from None
 
     def read(self, device, *, deadline):
         stage.require(device == self.ap, "Read is outside the AP scope")
-        _, state = self.radio.snapshot(deadline)
-        if state.peers < self.peers:
-            raise OSError("Approved peers have not returned")
-        stage.require(state.peers == self.peers, "Protected peer scope differs")
+        _, state = self.ap_snapshot(deadline)
         return state
 
-    def expected_states(self, device, original, snapshot_id, *, deadline):
-        stage.require(device == self.ap and original.banks[0] != original.banks[1]
-                      and self.candidate not in original.banks,
-                      "The bench requires two distinct starting builds and a third build for the update")
+    def ap_snapshot(self, deadline):
+        token, state = self.radio.snapshot(deadline)
+        stage.require(not state.peers, "The bench AP has connected CPE peers")
+        return token, state
+
+    def expected_config(self, device, original, snapshot_id, *, deadline):
+        stage.require(device == self.ap and not original.peers, "Config plan is outside the AP scope")
         snapshot = self.session.json("GET", f"/api/configs/{device.ip}/snapshot/{snapshot_id}")
         config = snapshot["config_json"]
         base = encode(config)
@@ -170,44 +176,24 @@ class DevBench:
         changed = encode(config)
         configured = replace(original, config_hash=sha256(changed).hexdigest())
         self.configs = MappingProxyType({original.config_hash: base, configured.config_hash: changed})
-        states = []
-        state = original
-        active, inactive = original.banks[original.active_bank - 1], original.banks[2 - original.active_bank]
-        for build in (self.candidate, active, inactive, active):
-            bank = 3 - state.active_bank
-            versions = list(state.banks)
-            versions[bank - 1] = build
-            state = replace(state, active_bank=bank, banks=tuple(versions))
-            states.append(state)
-        return configured, states[0], tuple(states[1:])
+        return configured
 
-    def firmware_request(self, change, deadline, *, dry_run):
-        build = change.after.banks[change.after.active_bank - 1]
-        stage.require(build in self.firmware, "Approved firmware artifact is missing")
-        filename, digest = self.firmware[build]
-        stage.require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*[.]bin", filename)
-                      and re.fullmatch(r"[0-9a-f]{64}", digest), "Invalid approved firmware artifact")
-        return lab_update.acceptance_firmware(
-            self.session, ip=self.ap.ip, serial=self.radio.serial, filename=filename,
-            digest=digest, bank_version=build, deadline=deadline, require_lock=self.lock,
-            dry_run=dry_run,
-        )
+    def expected_firmware(self, device, original, snapshot_id, *, deadline):
+        raise FirmwarePlanUnavailable(FIRMWARE_GAP)
 
     def prepare_restore(self, snapshot_id, changes, *, deadline):
-        config_restore, *firmware = changes
+        stage.require(len(changes) == 1 and changes[0].target == self.ap
+                      and changes[0].operation == "config restore",
+                      "Restore plan is outside the AP config scope")
+        config_restore = changes[0]
         original = config_restore.after
-        stage.require(len(firmware) == 3 and firmware[-1].after == original
-                      and all(change.target == self.ap for change in changes),
-                      "Two-bank restore plan is incomplete")
         config_write = stage.Change(self.ap, "config write", original, config_restore.before)
-        firmware_write = stage.Change(self.ap, "firmware write", original, firmware[0].before)
-        for change in (firmware_write, *firmware):
-            self.firmware_request(change, deadline, dry_run=True)
-        token, state = self.radio.snapshot(deadline)
+        stage.admit(self.session, self, self.ap)
+        token, state = self.ap_snapshot(deadline)
         self.lock()
         stage.require(state == original and self.config_request(config_restore, token, deadline, dry_run=True),
                       "Starting config dry run refused")
-        self.next_changes = [[config_write, config_restore], [firmware_write, *firmware]]
+        self.next_changes = [config_write, config_restore]
         self.snapshot_id = snapshot_id
         return True
 
@@ -220,11 +206,12 @@ class DevBench:
         return result["success"]
 
     def check_change(self, change, deadline):
-        stage.require(self.next_changes and self.next_changes[0]
-                      and self.next_changes[0][0] == change and self.settled,
+        if change.operation.startswith("firmware"):
+            raise FirmwarePlanUnavailable(FIRMWARE_GAP)
+        stage.require(self.next_changes and self.next_changes[0] == change and self.settled,
                       "Change is outside the prepared restore plan")
         stage.admit(self.session, self, self.ap)
-        token, state = self.radio.snapshot(deadline)
+        token, state = self.ap_snapshot(deadline)
         stage.require(state == change.before, "AP state differs from the prepared change")
         self.lock()
         return token
@@ -232,10 +219,7 @@ class DevBench:
     def dry_run(self, change, *, deadline):
         self.validated = None
         token = self.check_change(change, deadline)
-        firmware = change.operation.startswith("firmware")
-        accepted = (self.firmware_request(change, deadline, dry_run=True) if firmware
-                    else self.config_request(change, token, deadline, dry_run=True))
-        if not accepted:
+        if not self.config_request(change, token, deadline, dry_run=True):
             return ()
         self.validated = change
         return (self.ap,)
@@ -251,22 +235,19 @@ class DevBench:
             self.pending = True
         stage.require(self.record(self.ap, change.operation, "dispatch"), "Bench audit failed")
         self.lock()
-        applied = (self.firmware_request(change, deadline, dry_run=False)
-                   if change.operation.startswith("firmware")
-                   else self.config_request(change, token, deadline, dry_run=False))
+        applied = self.config_request(change, token, deadline, dry_run=False)
         self.lock()
-        self.next_changes[0].pop(0)
+        self.next_changes.pop(0)
         self.settled = True
         return stage.WriteResult.APPLIED if applied else stage.WriteResult.FAILED
 
     def recovery_plan(self):
         def summary(state):
             return [state.config_hash, state.active_bank, list(state.banks)]
-        changes = self.next_changes[0]
-        builds = {step.after.banks[step.after.active_bank - 1]
-                  for step in changes if step.operation.startswith("firmware")}
-        return {"snapshot": self.snapshot_id, "artifacts": {build: self.firmware[build] for build in builds},
-                "changes": [[step.operation, summary(step.before), summary(step.after)] for step in changes]}
+        return {
+            "snapshot": self.snapshot_id,
+            "changes": [[step.operation, summary(step.before), summary(step.after)] for step in self.next_changes],
+        }
 
     def record(self, device, operation, status):
         stage.require(device == self.ap, "Audit is outside the AP scope")
@@ -278,7 +259,7 @@ class DevBench:
             if not acceptance_lock.exchange(*self.fds, "verified", entry):
                 return False
             self.pending = False
-            self.next_changes.pop(0)
+            self.next_changes.clear()
         elif self.pending:
             if not acceptance_lock.exchange(*self.fds, "audit", entry):
                 return False
@@ -291,7 +272,5 @@ def from_environment():
     radio = Radio(value("SIXTYOPS_BENCH_AP_IP"), value("SIXTYOPS_BENCH_AP_SERIAL"),
                   value("SIXTYOPS_BENCH_AP_CERT_SHA256"), value("SIXTYOPS_BENCH_AP_USER"),
                   value("SIXTYOPS_BENCH_AP_PASS"))
-    peers = [os.environ.get(key) for key in ("SIXTYOPS_BENCH_SM_303L_IP", "SIXTYOPS_BENCH_SM_303X_IP")]
-    return DevBench(radio, filter(None, peers), json.loads(value("SIXTYOPS_BENCH_AP_IMAGES")),
-                    value("SIXTYOPS_BENCH_AP_CANDIDATE"), int(value("SIXTYOPS_BENCH_LOCK_READ_FD")),
+    return DevBench(radio, int(value("SIXTYOPS_BENCH_LOCK_READ_FD")),
                     int(value("SIXTYOPS_BENCH_LOCK_WRITE_FD")))

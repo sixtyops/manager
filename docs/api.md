@@ -331,20 +331,6 @@ Start a firmware update for a single device (AP, CPE, or switch).
 - **Body** (form): `ip`, `firmware_file`, `firmware_file_303l` (optional), `firmware_file_tns100` (optional), `bank_mode`
 - **Response**: `{ "job_id": "...", "device_count": 1 }`
 
-### `POST /api/update-device/bench-preview`
-Check an AP firmware change without starting a job. Requires the admin role.
-Manager verifies that the AP is enabled, no writers are active, automatic changes are off, and the artifact matches the expected SHA-256.
-
-Send form fields `ip`, `firmware_file`, `bank_mode=one`, `bench_serial`, and
-`bench_firmware_sha256`. The response contains `targets` with one AP address,
-`bank_mode`, and the exact firmware `version`.
-
-### `POST /api/update-device/bench-write`
-Start the previewed firmware change for one AP. Requires the admin role.
-Send the same form fields as the preview. Manager repeats the preview checks
-and checks the expected serial before it writes to the AP. The job excludes
-CPEs. The response contains `job_id` and `device_count` when Manager starts a job.
-
 ### `GET /api/active-jobs`
 List active firmware jobs with their job IDs and status.
 

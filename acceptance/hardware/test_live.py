@@ -3,8 +3,8 @@ import os
 import pytest
 
 from .deadline import DeadlineExceeded
-from .dev_bench import from_environment
-from .stage import Refused, run
+from .dev_bench import FIRMWARE_GAP, FirmwarePlanUnavailable, from_environment
+from .stage import Refused, config_plan, firmware_plan, run
 
 
 @pytest.fixture
@@ -21,9 +21,19 @@ def manager_dev_bench():
     reason="Manager dev hardware requires a named bench run outside CI",
 )
 @pytest.mark.timeout(7200)
-def test_manager_dev_hardware(manager_dev_bench):
+@pytest.mark.parametrize("plan", [
+    pytest.param(config_plan, id="config"),
+    pytest.param(firmware_plan, id="firmware", marks=pytest.mark.known_bug(
+        reason=FIRMWARE_GAP,
+        issue="https://github.com/sixtyops/manager/issues/1101",
+        raises=FirmwarePlanUnavailable,
+    )),
+])
+def test_manager_dev_hardware(manager_dev_bench, plan):
     try:
-        run(manager_dev_bench, connection=manager_dev_bench.connect)
+        run(manager_dev_bench, connection=manager_dev_bench.connect, plans=(plan,))
+    except FirmwarePlanUnavailable:
+        raise
     except DeadlineExceeded:
         pytest.fail("Dev hardware check exceeded its deadline. Check the recovery record.", pytrace=False)
     except Refused as error:

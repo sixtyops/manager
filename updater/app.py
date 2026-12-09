@@ -21,7 +21,7 @@ from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from time import monotonic
-from typing import Annotated, Dict, Optional, Set
+from typing import Dict, Optional, Set
 
 import aiofiles
 import bcrypt
@@ -3780,7 +3780,6 @@ class UpdateJob:
     device_roles: Dict[str, str] = field(default_factory=dict)  # IP -> "ap"/"cpe"
     device_parent: Dict[str, str] = field(default_factory=dict)  # CPE IP -> parent AP IP
     recovery_locators: Dict[str, dict] = field(default_factory=dict)
-    bench_firmware_sha256: str = ""
     recovery_only_devices: set[str] = field(default_factory=set)
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
@@ -5709,8 +5708,6 @@ async def start_update(
     return {"job_id": job_id, "device_count": len(job.devices)}
 
 
-@app.post("/api/update-device/bench-preview", tags=["jobs"])
-@app.post("/api/update-device/bench-write", tags=["jobs"])
 @app.post("/api/update-device", tags=["jobs"])
 @_serialize_firmware_job_admission()
 async def update_single_device_endpoint(
@@ -5719,10 +5716,7 @@ async def update_single_device_endpoint(
     firmware_file_303l: str = Form(""),
     firmware_file_tns100: str = Form(""),
     bank_mode: str = Form("one"),
-    bench_serial: Annotated[str, Form()] = "",
-    bench_firmware_sha256: Annotated[str, Form()] = "",
     session: dict = Depends(require_role("admin", "operator")),
-    request: Request = None,
 ):
     """Start a firmware update for a single device (AP, CPE, or switch)."""
     if bank_mode not in ("one", "both"):
@@ -5820,42 +5814,6 @@ async def update_single_device_endpoint(
             # Create a dummy AP entry in ap_cpe_map so the job structure works
             ap_cpe_map[cpe["ap_ip"]] = [ip]
 
-    bench_path = request.url.path.rsplit("/", 1)[-1] if request else ""
-    bench = bench_path in ("bench-preview", "bench-write")
-    if not bench and (bench_serial or bench_firmware_sha256):
-        raise HTTPException(400, "Use the bench firmware route")
-    if bench:
-        if session.get("role") != "admin":
-            raise HTTPException(403, "Bench firmware requires an admin")
-        if (device_roles != {ip: "ap"} or ap_cpe_map != {ip: []}
-                or device_record.get("vendor") != "tachyon" or not device_record.get("enabled")
-                or not bench_serial or bank_mode != "one"
-                or safe_fw != firmware_file or firmware_file_303l or firmware_file_tns100
-                or not re.fullmatch(r"[0-9a-f]{64}", bench_firmware_sha256)):
-            raise HTTPException(409, "Bench firmware scope unavailable")
-        settings = db.get_all_settings()
-        if (db.get_active_jobs() or _config_pushing_ips
-                or any(settings.get(key) not in (False, "false")
-                       for key in ("schedule_enabled", "autoupdate_enabled", "config_auto_enforce"))):
-            raise HTTPException(409, "Bench requires idle writers")
-        _check_firmware_window_admission(window_key)
-        artifact = firmware_file_health(FIRMWARE_DIR, safe_fw)
-        if (not artifact.deployable or artifact.platform != "tna-30x" or not artifact.version
-                or firmware_path.suffix != ".bin"):
-            raise HTTPException(409, "Bench AP firmware artifact is unavailable")
-        if db.get_firmware_sha256(safe_fw) != bench_firmware_sha256:
-            raise HTTPException(409, "Bench firmware digest differs")
-
-        def artifact_digest():
-            with firmware_path.open("rb") as stream:
-                return hashlib.file_digest(stream, "sha256").hexdigest()
-
-        if await asyncio.to_thread(artifact_digest) != bench_firmware_sha256:
-            raise HTTPException(409, "Bench firmware content differs")
-        if bench_path == "bench-preview":
-            return {"targets": [ip], "bank_mode": bank_mode,
-                    "version": artifact.version}
-
     # Explicit single-device update: push the chosen firmware unless the device
     # is provably already on that exact build (so we don't force a needless
     # reboot). Report the no-op as a neutral state, not a failure.
@@ -5923,10 +5881,6 @@ async def update_single_device_endpoint(
         status="running",
         window_key=window_key,
     )
-
-    if bench:
-        job.bench_firmware_sha256 = bench_firmware_sha256
-        job.recovery_locators[ip] = {"serial": bench_serial, "ip": ip, "original_ip": ip}
 
     role = device_roles[ip]
     job.devices[ip] = DeviceStatus(
@@ -6545,7 +6499,7 @@ async def _update_single_device(job: "UpdateJob", ip: str, pass_number: int = 1)
 
     if driver_cls:
         # Verify firmware file integrity before uploading to device
-        expected_sha256 = job.bench_firmware_sha256 or db.get_firmware_sha256(Path(fw_path).name)
+        expected_sha256 = db.get_firmware_sha256(Path(fw_path).name)
         if expected_sha256:
             try:
                 def _hash_file():
@@ -6579,8 +6533,6 @@ async def _update_single_device(job: "UpdateJob", ip: str, pass_number: int = 1)
             config_json = _canonical_config_json(config)
             config_hash = hashlib.sha256(config_json.encode()).hexdigest()
             info = await client.get_device_info()
-            if job.bench_firmware_sha256 and getattr(info, "serial", None) != expected_serial:
-                raise RuntimeError("Bench AP serial changed before firmware work")
             expected_serial = expected_serial or getattr(info, "serial", None)
             expected_version = getattr(info, "current_version", None)
             model = device_status.model or getattr(info, "model", None)

@@ -46,7 +46,8 @@ def lab(monkeypatch):
     bench.has_lock.return_value = bench.ready.return_value = bench.idle.return_value = True
     bench.approved.side_effect = lambda candidate: candidate == device
     bench.read.side_effect = lambda _, **kwargs: state
-    bench.expected_states.return_value = configured, upgraded, (original,)
+    bench.expected_config.return_value = configured
+    bench.expected_firmware.return_value = upgraded, (original,)
     bench.prepare_restore.return_value = bench.record.return_value = True
     bench.dry_run.return_value = (device,)
     bench.write.side_effect = apply
@@ -71,13 +72,11 @@ def test_round_trip_checks_and_restores_each_change(lab):
 
 def test_firmware_rollback_recovers_changed_config(lab):
     bench, _, _, device, original = lab
-    configured, upgraded, _ = bench.expected_states.return_value
+    upgraded, _ = bench.expected_firmware.return_value
     migrated = replace(upgraded, config_hash="migrated")
-    bench.expected_states.return_value = (
-        configured, migrated, (
-            replace(migrated, active_bank=1),
-            replace(original, config_hash="migrated"),
-        ),
+    bench.expected_firmware.return_value = migrated, (
+        replace(migrated, active_bank=1),
+        replace(original, config_hash="migrated"),
     )
     stage.run(bench)
     assert [call.args[0].operation for call in bench.dry_run.call_args_list].count("firmware restore") == 2
@@ -209,11 +208,11 @@ def test_recovers_after_active_jobs_read_back_failure(lab, monkeypatch, fault):
 
 def test_continues_firmware_restore_after_step_read_back_expires(lab, monkeypatch):
     bench, _, _, device, original = lab
-    configured, upgraded, _ = bench.expected_states.return_value
+    upgraded, _ = bench.expected_firmware.return_value
     upgraded = replace(upgraded, config_hash="migrated")
     first_restore = replace(upgraded, active_bank=original.active_bank)
     second_restore = replace(first_restore, banks=original.banks)
-    bench.expected_states.return_value = configured, upgraded, (first_restore, second_restore)
+    bench.expected_firmware.return_value = upgraded, (first_restore, second_restore)
     initial_read = bench.read.side_effect
     monkeypatch.setattr(stage, "READ_BACK_SECONDS", 0.05)
     stalled = False

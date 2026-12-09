@@ -76,10 +76,8 @@ class LoopbackBench:
             bank_versions, frozenset(),
         )
 
-    def expected_states(self, device, original, snapshot_id, *, deadline):
-        configured = replace(original, config_hash="offline-config-change")
-        upgraded = replace(original, active_bank=2, banks=(original.banks[0], "offline-upgrade"))
-        return configured, upgraded, (original,)
+    def expected_config(self, device, original, snapshot_id, *, deadline):
+        return replace(original, config_hash="offline-config-change")
 
     def prepare_restore(self, snapshot_id, changes, *, deadline):
         return True
@@ -134,7 +132,7 @@ def test_stage_dispatch_requires_inventory_and_dev_identity(
         start = len(requests)
         refusal = "Write completion is unknown" if selected else "No approved Tachyon AP"
         with pytest.raises(stage.Refused, match=refusal):
-            stage.run(bench)
+            stage.run(bench, plans=(stage.config_plan,))
 
         stage_requests = requests[start:]
         assert (("GET", SYSTEM) in stage_requests) is in_inventory
