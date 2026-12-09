@@ -176,5 +176,9 @@ over the general advice in the [vendored skill](../.claude/skills/rust-best-prac
   The compiler and code reviewers can detect unit or identifier mix-ups.
 - Document public contracts with rustdoc. Include applicable errors, side effects, cancellation behavior, and safety requirements.
   A caller can use the interface without inspecting its implementation.
-- Write comments for invariants and design constraints. Use doctests for public examples that can run.
-  Comments explain decisions and doctests keep examples current.
+- Prefer clear names, small functions, types, and tests over explanatory comments. Delete a comment that restates what the code does.
+  Code that explains itself cannot drift from its comment.
+- Keep a comment only when it states a reason the code cannot show: a safety or `unsafe` invariant, a protocol or device quirk, or a link to a spec or issue. Keep the rustdoc that a public contract needs. Use doctests for public examples that can run.
+  These comments carry facts that a reader cannot get from the code.
+- Reviewers flag each comment that restates the code as NON-BLOCKING and ask to delete it or replace it with a better name, type, or test.
+  The review loop enforces the rule on every PR.
