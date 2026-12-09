@@ -24,6 +24,7 @@ pub(in super::super) fn router(web: Web) -> Router {
                 .route("/api/standards/assignments/{id}", put(edit).delete(remove))
                 .route_layer(middleware::from_fn_with_state(web.clone(), require_admin)),
         )
+        .merge(super::groups::router(&web))
         .with_state(web)
 }
 
@@ -86,7 +87,7 @@ impl IntoResponse for Error {
         let status = match self {
             Self::Auth(error) => return error.into_response(),
             Self::Input => StatusCode::BAD_REQUEST,
-            Self::Missing => StatusCode::NOT_FOUND,
+            Self::Missing | Self::GroupMissing => StatusCode::NOT_FOUND,
             Self::Conflict => StatusCode::CONFLICT,
             Self::Database(_) | Self::Value(_) => {
                 tracing::error!("standards.unavailable");
