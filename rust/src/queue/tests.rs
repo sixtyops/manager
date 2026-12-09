@@ -526,3 +526,83 @@ async fn utc_adjustments_do_not_change_when_a_running_lease_expires() -> Result<
     assert_eq!(recovery.generation(), lease.generation() + 1);
     Ok(())
 }
+
+fn window_settings(enabled: bool) -> WindowSettings<'static> {
+    WindowSettings {
+        enabled,
+        zone: windows::ScheduleZone::Named(chrono_tz::UTC),
+        days: &[chrono::Weekday::Mon],
+        start_hour: 10,
+        end_hour: 13,
+        ramp_minutes: &[30, 120],
+        ordinal: std::num::NonZeroUsize::MIN,
+        stored_cutoff: None,
+    }
+}
+
+#[tokio::test]
+async fn scheduled_claim_defers_at_cutoff_without_taking_a_lease() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let local_start = 1_768_212_000_000; // 2026-01-12 10:00 UTC
+    let cutoff = local_start + 30 * 60_000;
+    let base = Instant::now();
+    let clock = |utc_ms| ClockReading {
+        utc_ms,
+        monotonic: base,
+    };
+    let request = LeaseRequest::new("worker", clock(local_start), cutoff + 60_000)?;
+    let settings = window_settings(true);
+    let job_id = queue.enqueue("scheduled", "site", local_start).await?;
+
+    assert!(matches!(
+        queue
+            .claim_scheduled(
+                "site",
+                &request,
+                || clock(local_start),
+                &window_settings(false)
+            )
+            .await?,
+        ScheduledClaim::Disabled
+    ));
+
+    let next_monday = local_start + 7 * 24 * 60 * 60_000;
+    assert!(matches!(
+        queue.claim_scheduled("site", &request, || clock(cutoff), &settings).await?,
+        ScheduledClaim::Deferred { next_start_utc_ms } if next_start_utc_ms == next_monday
+    ));
+
+    let claim = queue
+        .claim_scheduled("site", &request, || clock(cutoff - 1), &settings)
+        .await?;
+    let ScheduledClaim::Ready { lease, window } = claim else {
+        return Err(TestError::NoReadyClaim);
+    };
+    assert_eq!(lease.generation(), 1);
+    assert_eq!(lease.job_id(), job_id);
+    assert_eq!(window.cutoff_utc_ms, cutoff);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_claim_leaves_readback_available_outside_the_window() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("first", clock.at(0), 50)?;
+    let job_id = queue.enqueue("scheduled", "site", 0).await?;
+    let lease = ready(queue.claim("site", &request, || clock.at(0)).await?)?;
+    queue
+        .transition(&lease, || clock.at(1), Transition::RecordDispatch)
+        .await?;
+
+    let request = LeaseRequest::new("second", clock.at(50), 100)?;
+    let claim = queue
+        .claim_scheduled("site", &request, || clock.at(50), &window_settings(true))
+        .await?;
+    let ScheduledClaim::Recover(lease) = claim else {
+        return Err(TestError::NoRecoveryClaim);
+    };
+    assert_eq!(lease.job_id(), job_id);
+    assert_eq!(lease.generation(), 2);
+    Ok(())
+}
