@@ -23,6 +23,44 @@ const LUCI: &str = "/cgi-bin/luci";
 const SESSION_PATH: &str = "/cgi-bin/luci/;stok=";
 const MAX_STATUS: usize = 256 * 1024;
 const MAX_EXPORT: usize = 1024 * 1024;
+// Require the shared settings from the 4600 5.10.4 and 4616 5.11.1 known-good values maps.
+const REQUIRED_EXPORT_SETTINGS: &[&str] = &[
+    "cambiumDeviceAgentCNSURL",
+    "cambiumDeviceAgentEnable",
+    "cambiumDeviceAgentMGMTRoutingEnable",
+    "cambiumDeviceAgentZeroTouchEnable",
+    "cambiumGPSConfigPrioritizeUSB",
+    "cambiumGPSConfigResetTimeout",
+    "cambiumSSHServerEnable",
+    "cambiumTelnetServerEnable",
+    "mgmtIFEnable",
+    "mgmtIFIPAddressMode",
+    "mgmtIFNetmask",
+    "mgmtIFVLAN",
+    "mgmtVLANEnable",
+    "mgmtVLANVID",
+    "networkBridgeIPAddressMode",
+    "networkBridgeNetmask",
+    "networkLanNetmask",
+    "networkMode",
+    "networkWanNetmask",
+    "snmpProtocolVersion",
+    "snmpRemoteAccess",
+    "syslogServerIPFirst",
+    "syslogServerLogCLISH",
+    "syslogServerLogDA",
+    "syslogServerLogMask",
+    "syslogServerLogToWeb",
+    "syslogServerPortFirst",
+    "syslogServerTypeFirst",
+    "systemConfigMinAntGain",
+    "systemConfigPreheatStopTemp",
+    "systemConfigPreheatStopTimeout",
+    "systemNtpServerIPMode",
+    "wirelessDeviceCountryCode",
+    "wirelessInterfaceScanFrequencyBandwidth",
+    "wirelessInterfaceTDDAntennaGain",
+];
 type Json = Map<String, Value>;
 
 pub struct Poll {
@@ -96,18 +134,16 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
             let reserve = (deadline.saturating_duration_since(Instant::now()) / 4)
                 .min(Duration::from_secs(1));
             let read_deadline = deadline - reserve;
-            let (session, refusal) = timeout_at(read_deadline, radio.login(credential))
-                .await
-                .map_err(|_| ReadError::Deadline)??;
-            let result = if let Some(error) = refusal {
-                Err(error)
-            } else {
-                timeout_at(
-                    read_deadline,
-                    radio.read(&session, &target, model, firmware),
-                )
-                .await
-                .unwrap_or(Err(ReadError::Deadline.into()))
+            let mut session = None;
+            let result = timeout_at(read_deadline, async {
+                radio.login(credential, &mut session).await?;
+                let session = session.as_ref().ok_or(ReadError::Authentication)?;
+                radio.read(session, &target, model, firmware).await
+            })
+            .await
+            .unwrap_or(Err(ReadError::Deadline.into()));
+            let Some(session) = session else {
+                return result;
             };
             let logout = radio.logout(&session).await;
             if !retry && matches!(result, Err(PollError::Read(ReadError::SessionExpired))) {
@@ -141,7 +177,8 @@ impl Radio<'_> {
     async fn login(
         &self,
         credential: &Credential<'_>,
-    ) -> Result<(Session, Option<PollError>), PollError> {
+        session: &mut Option<Session>,
+    ) -> Result<(), PollError> {
         let login = self
             .client
             .post(format!("{}{LUCI}", self.base))
@@ -149,35 +186,43 @@ impl Radio<'_> {
         let response = self.send(login).await?;
         let status = response.status();
         let cookie = session_cookie(&response);
-        let location = response
-            .headers()
-            .get(LOCATION)
-            .and_then(|value| value.to_str().ok());
-        let redirected = location
-            .and_then(|path| path.strip_prefix(SESSION_PATH))
-            .and_then(|path| {
-                path.strip_suffix("/admin")
-                    .or_else(|| path.strip_suffix("/admin/"))
-            })
-            .map(str::to_owned);
-        if status.is_redirection() && redirected.is_none() {
-            return Err(ReadError::Redirect.into());
-        }
+        let cookie = if status.is_redirection() {
+            let stok = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|path| path.strip_prefix(SESSION_PATH))
+                .and_then(|path| {
+                    path.strip_suffix("/admin")
+                        .or_else(|| path.strip_suffix("/admin/"))
+                })
+                .filter(|token| safe_token(token))
+                .ok_or(ReadError::Redirect)?
+                .to_owned();
+            *session = cookie.map(|cookie| Session { stok, cookie });
+            None
+        } else {
+            cookie
+        };
         let bytes = body(response, MAX_STATUS).await?;
         let json = serde_json::from_slice::<Json>(&bytes).ok();
-        let refusal = login_refusal(&bytes, json.as_ref());
-        let stok = if status.is_redirection() {
-            redirected
-        } else if status == StatusCode::OK {
-            json.as_ref()
+        if !status.is_redirection() {
+            let stok = json
+                .as_ref()
                 .and_then(|fields| fields.get("stok")?.as_str())
-                .map(str::to_owned)
+                .filter(|token| safe_token(token));
+            *session = stok.zip(cookie).map(|(stok, cookie)| Session {
+                stok: stok.to_owned(),
+                cookie,
+            });
+        }
+        if let Some(error) = login_refusal(&bytes, json.as_ref()) {
+            return Err(error);
+        }
+        if status == StatusCode::OK || status.is_redirection() {
+            Ok(())
         } else {
-            None
-        };
-        match (stok.filter(|token| safe_token(token)), cookie) {
-            (Some(stok), Some(cookie)) => Ok((Session { stok, cookie }, refusal)),
-            _ => Err(refusal.unwrap_or_else(|| ReadError::Authentication.into())),
+            Err(ReadError::Authentication.into())
         }
     }
 
@@ -260,6 +305,12 @@ impl Radio<'_> {
             .get("success")
             .is_some_and(|value| !flag(Some(value), 1))
             || property_map(&export, "template_props").is_none()
+            || REQUIRED_EXPORT_SETTINGS.iter().any(|key| {
+                !matches!(
+                    exported.get(*key),
+                    Some(Value::String(_) | Value::Number(_))
+                )
+            })
             || radio_role(exported) != Some(role)
             || props
                 .get("systemConfigDeviceName")
@@ -295,13 +346,38 @@ fn login_refusal(bytes: &[u8], json: Option<&Json>) -> Option<PollError> {
         });
     }
     if let Some((_, timer)) = message.split_once("account is locked") {
-        let mut words = timer.split_ascii_whitespace();
-        let minutes = words.find_map(|word| word.parse::<u32>().ok()).unwrap_or(1);
+        let minutes = lockout_minutes(timer).unwrap_or(1);
         return Some(PollError::AccountLocked {
-            retry_after: Duration::from_secs(u64::from(minutes.max(1)) * 60),
+            retry_after: Duration::from_secs(u64::from(minutes) * 60),
         });
     }
-    if [
+    if json.map_or_else(|| password_change_message(&message), password_change_fields) {
+        return Some(PollError::PasswordChangeRequired);
+    }
+    json.filter(|fields| flag(fields.get("success"), 0) || flag(fields.get("statusCode"), 401))
+        .map(|_| ReadError::Authentication.into())
+}
+
+fn lockout_minutes(timer: &str) -> Option<u32> {
+    timer.match_indices("minute").find_map(|(index, marker)| {
+        let after = &timer[index + marker.len()..];
+        if !after
+            .strip_prefix('s')
+            .unwrap_or(after)
+            .trim_start()
+            .starts_with("left")
+        {
+            return None;
+        }
+        let before = timer[..index].trim_end();
+        let digits = before.rsplit(|ch: char| !ch.is_ascii_digit()).next()?;
+        digits.parse().ok()
+    })
+}
+
+fn password_change_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
         "password_change_required",
         "must change password",
         "change your password",
@@ -312,24 +388,40 @@ fn login_refusal(bytes: &[u8], json: Option<&Json>) -> Option<PollError> {
     ]
     .iter()
     .any(|marker| message.contains(marker))
-        || json.is_some_and(|fields| {
-            [
-                "changePassword",
-                "newPasswordRequired",
-                "password_change_required",
-            ]
-            .iter()
-            .any(|key| {
-                fields
-                    .get(*key)
-                    .is_some_and(|value| value.as_bool() == Some(true) || flag(Some(value), 1))
-            })
-        })
-    {
-        return Some(PollError::PasswordChangeRequired);
+}
+
+fn password_change_fields(fields: &Json) -> bool {
+    fields.iter().any(|(key, value)| {
+        if key == "stok" {
+            return false;
+        }
+        let is_flag = [
+            "changePassword",
+            "newPasswordRequired",
+            "password_change_required",
+            "password_expired",
+        ]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name));
+        (is_flag
+            && (value.as_bool() == Some(true)
+                || flag(Some(value), 1)
+                || value.as_str().is_some_and(|text| {
+                    ["true", "yes", "on", "1"]
+                        .iter()
+                        .any(|flag| text.trim().eq_ignore_ascii_case(flag))
+                })))
+            || password_change_value(value)
+    })
+}
+
+fn password_change_value(value: &Value) -> bool {
+    match value {
+        Value::String(text) => password_change_message(text),
+        Value::Object(fields) => password_change_fields(fields),
+        Value::Array(values) => values.iter().any(password_change_value),
+        _ => false,
     }
-    json.filter(|fields| flag(fields.get("success"), 0) || flag(fields.get("statusCode"), 401))
-        .map(|_| ReadError::Authentication.into())
 }
 
 fn safe_token(token: &str) -> bool {
@@ -340,12 +432,21 @@ fn safe_token(token: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+fn safe_cookie_name(name: &str) -> bool {
+    name.strip_prefix("sysauth_").is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix.len() <= 128
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    })
+}
+
 fn session_cookie(response: &Response) -> Option<HeaderValue> {
     let mut cookies = response.headers().get_all(SET_COOKIE).iter().filter_map(|value| {
         let pair = value.to_str().ok()?.split(';').next()?;
         let (name, value) = pair.split_once('=')?;
-        let suffix = name.strip_prefix("sysauth_")?;
-        if !safe_token(suffix) || value.is_empty()
+        if !safe_cookie_name(name) || value.is_empty()
             || !value.bytes().all(|byte| matches!(byte, b'!' | b'#'..=b'+' | b'-'..=b':' | b'<'..=b'[' | b']'..=b'~'))
         {
             return None;

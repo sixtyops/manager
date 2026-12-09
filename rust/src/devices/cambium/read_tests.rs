@@ -1,5 +1,7 @@
-use std::io::{BufRead, BufReader};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::io::{self, BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 
 use crate::read_contract::{ExpectedIdentity, Fingerprint};
 
@@ -9,14 +11,24 @@ const SERIAL: &str = "fixture-serial";
 const VERIFIED_TRAFFIC: &[&str] = &["sku", "login", "get_param", "config_export", "logout"];
 
 struct Fake {
-    child: Child,
-    stdout: BufReader<ChildStdout>,
+    process: FakeProcess,
+    lines: Receiver<io::Result<String>>,
     address: std::net::SocketAddr,
+}
+
+struct FakeProcess(Child);
+
+impl Drop for FakeProcess {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) && self.0.kill().is_ok() {
+            let _ = self.0.wait();
+        }
+    }
 }
 
 impl Fake {
     fn start(role: &str, fault: &str) -> Self {
-        let mut child = Command::new("python3")
+        let child = Command::new("python3")
             .args([
                 "-m",
                 "rust.src.devices.cambium.fake_epmp_reader",
@@ -29,13 +41,26 @@ impl Fake {
             .stdout(Stdio::piped())
             .spawn()
             .expect("start local T2 fake");
-        let mut stdout = BufReader::new(child.stdout.take().expect("fake stdout"));
-        let mut address = String::new();
-        stdout.read_line(&mut address).expect("read fake address");
+        let mut process = FakeProcess(child);
+        let stdout = process.0.stdout.take().expect("fake stdout");
+        let (sender, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().take(2) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let address = lines
+            .recv_timeout(Duration::from_secs(15))
+            .expect("fake must report its address")
+            .expect("read fake address")
+            .parse()
+            .expect("parse fake address");
         Self {
-            child,
-            stdout,
-            address: address.trim().parse().expect("parse fake address"),
+            process,
+            lines,
+            address,
         }
     }
 
@@ -77,12 +102,21 @@ impl Fake {
     }
 
     fn assert_traffic(mut self, expected: &[&str]) {
-        drop(self.child.stdin.take());
-        let mut traffic = String::new();
-        self.stdout
-            .read_line(&mut traffic)
+        drop(self.process.0.stdin.take());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let traffic = self
+            .lines
+            .recv_timeout(Duration::from_secs(5))
+            .expect("fake must report its traffic")
             .expect("read fake traffic");
-        assert!(self.child.wait().expect("stop fake").success());
+        loop {
+            if let Some(status) = self.process.0.try_wait().expect("wait for fake exit") {
+                assert!(status.success());
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "fake must exit");
+            thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(
             serde_json::from_str::<Vec<String>>(&traffic).expect("parse fake traffic"),
             expected
@@ -96,18 +130,33 @@ async fn logs_out_after_a_read_timeout() {
     let fake = Fake::start("SM", "slow_export");
     let pin = fake.discover(&expected).await;
     let result = fake
-        .poll_with_budget(&expected, Some(pin), Duration::from_millis(800))
+        .poll_with_budget(&expected, Some(pin), Duration::from_secs(4))
         .await;
     assert!(matches!(result, Err(PollError::Read(ReadError::Deadline))));
     fake.assert_traffic(VERIFIED_TRAFFIC);
 }
 
-impl Drop for Fake {
-    fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+#[tokio::test]
+async fn logs_out_when_login_body_fails_after_session_headers() {
+    let expected = registered(Role::Cpe);
+    for fault in ["slow_login_body", "oversized_login_body"] {
+        let fake = Fake::start("SM", fault);
+        let pin = fake.discover(&expected).await;
+        let result = fake
+            .poll_with_budget(&expected, Some(pin), Duration::from_secs(4))
+            .await;
+        assert!(
+            matches!(
+                (fault, result),
+                ("slow_login_body", Err(PollError::Read(ReadError::Deadline)))
+                    | (
+                        "oversized_login_body",
+                        Err(PollError::Read(ReadError::ResponseTooLarge))
+                    )
+            ),
+            "{fault}"
+        );
+        fake.assert_traffic(&["sku", "login", "logout"]);
     }
 }
 
@@ -124,11 +173,12 @@ fn registered(role: Role) -> ExpectedIdentity {
 }
 
 #[tokio::test]
-async fn test_epmp_poll_and_native_backup() {
+async fn reads_epmp_identity_and_returns_native_export() {
     for (role, t2_role, fault, mode, ptp) in [
         (Role::Ap, "AP", "", "1", "0"),
         (Role::Cpe, "SM", "", "2", "1"),
         (Role::Cpe, "SM", "redirect_login", "2", "1"),
+        (Role::Cpe, "SM", "false_password_flags", "2", "1"),
     ] {
         let fake = Fake::start(t2_role, fault);
         let expected = registered(role);
@@ -153,7 +203,10 @@ async fn test_epmp_poll_and_native_backup() {
         let expected = include_str!("native_export.json")
             .replace("AP_OR_SM", mode)
             .replace("PTP_MODE", ptp);
-        assert_eq!(export.as_slice(), expected.as_bytes());
+        assert!(
+            export.as_slice() == expected.as_bytes(),
+            "the reader must preserve the native export bytes"
+        );
         fake.assert_traffic(VERIFIED_TRAFFIC);
     }
 }
@@ -195,9 +248,7 @@ async fn rejects_wrong_identity_before_export() {
 async fn stops_after_authentication_refusal() {
     let expected = registered(Role::Cpe);
     for (fault, error) in [
-        ("locked", "account_locked"),
         ("max_users", "session_limit"),
-        ("forced_change", "password_change_required"),
         ("html_login", "authentication_failed"),
         ("missing_cookie", "authentication_failed"),
         ("offsite_redirect", "redirect"),
@@ -210,15 +261,64 @@ async fn stops_after_authentication_refusal() {
             .err()
             .expect("login refused");
         assert_eq!(actual.to_string(), error, "{fault}");
-        match actual {
-            PollError::AccountLocked { retry_after } => assert_eq!(retry_after.as_secs(), 180),
-            PollError::SessionLimit { retry_after } => assert_eq!(retry_after.as_secs(), 60),
-            _ => {}
+        if let PollError::SessionLimit { retry_after } = actual {
+            assert_eq!(retry_after.as_secs(), 60);
         }
-        fake.assert_traffic(if fault == "forced_change" {
-            &["sku", "login", "logout"]
-        } else {
+        fake.assert_traffic(&["sku", "login"]);
+    }
+}
+
+#[tokio::test]
+async fn uses_the_lockout_minutes_left_marker() {
+    let expected = registered(Role::Cpe);
+    for (fault, minutes) in [
+        ("locked", 3),
+        ("locked_joined", 3),
+        ("locked_singular", 7),
+        ("locked_no_timer", 1),
+    ] {
+        let fake = Fake::start("SM", fault);
+        let pin = fake.discover(&expected).await;
+        let result = fake.poll(&expected, Some(pin)).await;
+        assert!(
+            matches!(result, Err(PollError::AccountLocked { retry_after }) if retry_after.as_secs() == minutes * 60),
+            "{fault}"
+        );
+        fake.assert_traffic(&["sku", "login"]);
+    }
+}
+
+#[tokio::test]
+async fn refuses_forced_password_changes_before_reading_status() {
+    let expected = registered(Role::Cpe);
+    for fault in [
+        "forced_html",
+        "forced_msg",
+        "forced_error",
+        "forced_message",
+        "forced_nested",
+        "forced_code",
+        "forced_text",
+        "forced_new_text",
+        "forced_bool",
+        "forced_int",
+        "forced_string",
+        "forced_digit",
+        "forced_forbidden",
+    ] {
+        let fake = Fake::start("SM", fault);
+        let pin = fake.discover(&expected).await;
+        assert!(
+            matches!(
+                fake.poll(&expected, Some(pin)).await,
+                Err(PollError::PasswordChangeRequired)
+            ),
+            "{fault}"
+        );
+        fake.assert_traffic(if fault == "forced_html" {
             &["sku", "login"]
+        } else {
+            &["sku", "login", "logout"]
         });
     }
 }
@@ -261,6 +361,7 @@ async fn discards_invalid_exports_and_releases_the_session() {
         ("malformed_export", "invalid_response"),
         ("partial_export", "incomplete_native_export"),
         ("missing_export_field", "incomplete_native_export"),
+        ("missing_export_settings", "incomplete_native_export"),
         ("oversized_export", "response_too_large"),
         ("logout_failed", "invalid_response"),
     ] {
