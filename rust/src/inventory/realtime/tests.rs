@@ -8,7 +8,7 @@ use axum::http::header;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::oneshot,
+    sync::{RwLock, oneshot},
     task::JoinHandle,
     time::timeout,
 };
@@ -50,7 +50,7 @@ impl SocketServer {
                 listener,
                 app,
                 async { requested.await.unwrap() },
-                drain(&database, &inventory),
+                drain(&database, &inventory, &RwLock::new(())),
                 HTTP_DRAIN_TIMEOUT,
             )
             .await

@@ -95,8 +95,10 @@ impl SecretStore {
         id: &str,
         pending_version: Option<i64>,
     ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        let read_slot = self.slot_readers.read().await;
         let mut tx = self.database.begin().await?;
         let (active_generation, keyring) = self.verified_keyring(&mut tx).await?;
+        drop(read_slot);
         let (version, generation, token): (i64, i64, String) = sqlx::query_as(
             "SELECT version, generation, ciphertext FROM secret_versions WHERE secret_id = ?
              AND ((? IS NULL AND state = 'verified') OR (version = ? AND state = 'pending'

@@ -1,5 +1,6 @@
 //! Recovery setup and the private store for device secrets.
 
+mod activation;
 mod files;
 mod restore;
 mod rotation;
@@ -57,6 +58,7 @@ pub struct SecretStore {
     upload: Arc<Mutex<restore::StagedUpload>>,
     backup_permit: Arc<Semaphore>,
     key_dir: PathBuf,
+    pub(crate) slot_readers: Arc<tokio::sync::RwLock<()>>,
     #[cfg(test)]
     rotation_pause: Option<Arc<tokio::sync::Barrier>>,
 }
@@ -94,6 +96,7 @@ impl SecretStore {
             upload: Arc::default(),
             backup_permit: Arc::new(Semaphore::new(1)),
             key_dir,
+            slot_readers: Arc::default(),
             #[cfg(test)]
             rotation_pause: None,
         };

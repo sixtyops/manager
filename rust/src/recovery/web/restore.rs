@@ -51,6 +51,42 @@ pub(super) async fn validate(
     })))
 }
 
+#[derive(Deserialize)]
+pub(super) struct ActivateBackup {
+    backup_id: i64,
+    operation_id: Option<i64>,
+    recovery_key: Option<Zeroizing<String>>,
+}
+
+pub(super) async fn activate(
+    State(store): State<SecretStore>,
+    Extension(admin): Extension<Admin>,
+    body: Input<ActivateBackup>,
+) -> Result<impl IntoResponse, Response> {
+    let request = input(body).map_err(IntoResponse::into_response)?;
+    let operation_id =
+        operation_id_or_generate(request.operation_id).map_err(IntoResponse::into_response)?;
+    let result = store
+        .activate(
+            request.backup_id,
+            operation_id,
+            request.recovery_key,
+            &admin,
+        )
+        .await
+        .map_err(|error| match error {
+            RestoreError::Store(error) => store_response(error),
+            RestoreError::OperationConflict => message(StatusCode::CONFLICT, &error.to_string()),
+            error => {
+                tracing::info!(backup_id = request.backup_id, "recovery.restore_rejected");
+                message(StatusCode::BAD_REQUEST, &error.to_string())
+            }
+        })?;
+    let mut response = json!(result);
+    response["status"] = json!("complete");
+    Ok(Json(response))
+}
+
 pub(super) async fn backup(
     State(store): State<SecretStore>,
     Extension(admin): Extension<Admin>,

@@ -18,6 +18,8 @@ use crate::auth::{Admin, AuthError};
 use super::{RecoveryStatus, SecretStore, StoreError};
 use restore::backup as export;
 
+pub(crate) const ACTIVATE_PATH: &str = "/api/recovery/restore";
+
 pub(crate) fn router(store: SecretStore) -> Router {
     Router::new()
         .route("/api/recovery/status", get(status))
@@ -25,6 +27,7 @@ pub(crate) fn router(store: SecretStore) -> Router {
         .route("/api/recovery/verify", post(verify))
         .route("/api/recovery/rotate", post(rotate))
         .route("/api/recovery/restore/validate", post(restore::validate))
+        .route(ACTIVATE_PATH, post(restore::activate))
         .route("/api/secrets", post(stage_secret))
         .route("/api/backups", post(export))
         .route("/api/backups/{id}/download", get(download))
@@ -80,6 +83,9 @@ async fn status(State(store): State<SecretStore>) -> Result<impl IntoResponse, A
     let mut result = json!({ "status": status });
     if let Some(id) = store.current_rotation_id().await? {
         result["rotation_operation_id"] = json!(id);
+    }
+    if let Some(restore) = store.last_restore().await? {
+        result["last_restore"] = json!(restore);
     }
     Ok(Json(result))
 }

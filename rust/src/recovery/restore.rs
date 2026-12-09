@@ -1,4 +1,8 @@
-use std::{future::poll_fn, path::Path, sync::Arc};
+use std::{
+    future::poll_fn,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use sqlx::{Connection, SqliteConnection, migrate::Migrate, sqlite::SqliteConnectOptions};
 use tempfile::TempPath;
@@ -19,6 +23,8 @@ pub(super) enum RestoreError {
     MissingKey,
     #[error("Check the recovery key and backup integrity.")]
     InvalidBackup,
+    #[error("Use a new operation ID for a different backup.")]
+    OperationConflict,
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -41,6 +47,14 @@ impl SecretStore {
         let key = key
             .filter(|key| !key.is_empty())
             .ok_or(RestoreError::MissingKey)?;
+        let (path, _upload) = self.backup_path(backup_id).await?;
+        Ok(validate(&path, &key).await?.generation)
+    }
+
+    pub(super) async fn backup_path(
+        &self,
+        backup_id: i64,
+    ) -> Result<(PathBuf, Option<Arc<TempPath>>), StoreError> {
         let upload = self
             .upload
             .lock()
@@ -48,30 +62,38 @@ impl SecretStore {
             .as_ref()
             .filter(|(id, _)| *id == backup_id)
             .map(|(_, path)| Arc::clone(path));
-        let export;
-        let path: &Path = if let Some(path) = &upload {
-            path.as_ref().as_ref()
+        let path = if let Some(upload) = &upload {
+            let path: &Path = upload.as_ref().as_ref();
+            path.to_owned()
         } else {
-            export = self.export_path(backup_id).await?;
-            &export
+            self.export_path(backup_id).await?
         };
-        validate(path, &key)
-            .await
-            .map_err(|_| RestoreError::InvalidBackup)
+        Ok((path, upload))
     }
 }
 
-async fn validate(path: &Path, key: &str) -> Result<i64, RestoreError> {
+pub(super) async fn attach(conn: &mut SqliteConnection, path: &Path) -> Result<(), RestoreError> {
     let mut uri = Url::from_file_path(path).map_err(|()| RestoreError::InvalidBackup)?;
     uri.set_query(Some("mode=ro&immutable=1"));
+    sqlx::query("ATTACH DATABASE ? AS backup")
+        .bind(uri.as_str())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn validate(path: &Path, key: &str) -> Result<RecoveryRow, RestoreError> {
+    validate_file(path, key)
+        .await
+        .map_err(|_| RestoreError::InvalidBackup)
+}
+
+async fn validate_file(path: &Path, key: &str) -> Result<RecoveryRow, RestoreError> {
     let options = SqliteConnectOptions::new()
         .in_memory(true)
         .pragma("trusted_schema", "OFF");
     let mut conn = SqliteConnection::connect_with(&options).await?;
-    sqlx::query("ATTACH DATABASE ? AS backup")
-        .bind(uri.as_str())
-        .execute(&mut conn)
-        .await?;
+    attach(&mut conn, path).await?;
     validate_schema(&mut conn).await?;
     let integrity: String = sqlx::query_scalar("PRAGMA backup.integrity_check(1)")
         .fetch_one(&mut conn)
@@ -108,7 +130,7 @@ async fn validate(path: &Path, key: &str) -> Result<i64, RestoreError> {
         decrypt_secret(&keyring, &id, version, generation, &ciphertext)
             .map_err(|_| RestoreError::InvalidBackup)?;
     }
-    Ok(row.generation)
+    Ok(row)
 }
 
 async fn validate_schema(conn: &mut SqliteConnection) -> Result<(), RestoreError> {
