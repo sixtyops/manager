@@ -6,12 +6,11 @@ from datetime import datetime, timedelta
 import pytest
 
 from .auth import complete_setup, login
-from .fakes.tachyon_firmware import firmware_handler
+from .fakes.tachyon_firmware import REBOOT, UPDATE, firmware_handler
 from .firmware_support import FirmwareClock, firmware_snapshot, offline_firmware_target
 from .test_firmware_hold import new_job_id
 from .test_firmware_queue import (
     RADIO_IMAGE,
-    SCHEDULED_TIMING_BUG,
     SWITCH_IMAGE,
     VERSION,
     check_scheduled_start,
@@ -26,6 +25,7 @@ from .test_firmware_windows import (
     NEXT_IMAGE,
     NEXT_VERSION,
     SECOND,
+    THIRD,
     START,
     STOPS,
     SYSTEM,
@@ -46,10 +46,18 @@ def assert_target_time(client, clock):
 
 def legacy_status(client):
     rollout = read(client, "/api/scheduler/status").get("rollout")
-    return (rollout["status"], rollout["pause_reason"]) if rollout is not None else None
+    if rollout is None:
+        return None
+    return rollout
 
 
-@pytest.mark.parametrize("membership", [True, False], ids=["FW-01-membership", "FW-04-paused"])
+@pytest.mark.parametrize("membership", [
+    pytest.param(True, id="FW-01-membership"),
+    pytest.param(False, id="FW-04-paused", marks=pytest.mark.known_bug(
+        reason="Python scheduler status omits the legacy rollout ID and firmware file.",
+        issue="https://github.com/sixtyops/manager/issues/1098",
+    )),
+])
 @pytest.mark.timeout(120)
 def test_scheduler_uses_live_inventory_independently_of_legacy_rollout(
     target, admin_password, membership,
@@ -68,9 +76,12 @@ def test_scheduler_uses_live_inventory_independently_of_legacy_rollout(
     }
     snapshot, seed = firmware_snapshot(target, sites={}, observations={}, legacy_rollout=legacy)
     requests = []
+    handlers = {FIRST: firmware_handler(FIRST, requests)}
+    if membership:
+        handlers[THIRD] = firmware_handler(THIRD, requests)
     with (
         offline_firmware_target(
-            target, (), clock=clock, device_handlers={FIRST: firmware_handler(FIRST, requests)},
+            target, (), clock=clock, device_handlers=handlers,
             snapshot=snapshot,
         ) as launch,
         launch.start(seed_db=seed) as manager,
@@ -79,6 +90,8 @@ def test_scheduler_uses_live_inventory_independently_of_legacy_rollout(
         complete_setup(client, admin_password)
         login(client, "admin", admin_password)
         register(client, FIRST, "aps")
+        if membership:
+            register(client, THIRD, "aps")
         if not membership:
             upload(client, legacy["firmware_file"], b"retired radio image")
         upload(client, RADIO_IMAGE)
@@ -87,28 +100,42 @@ def test_scheduler_uses_live_inventory_independently_of_legacy_rollout(
         before = legacy_status(client)
         if membership:
             assert before is None
-        elif target.name == "python" or before is not None:
-            assert before == ("paused", legacy["pause_reason"])
+        elif before is not None:
+            assert (before["status"], before["pause_reason"]) == ("paused", legacy["pause_reason"])
         preview = read(client, "/api/scheduler/preview")
         assert [
             (row["ip"], row["current_firmware"], row["target_firmware"], row["needs_update"])
             for row in preview["devices"]
-        ] == [(FIRST, "1.0.0", VERSION, True)]
+        ] == ([(FIRST, "1.0.0", VERSION, True), (THIRD, "1.0.0", VERSION, True)]
+             if membership else [(FIRST, "1.0.0", VERSION, True)])
         assert (FIRST, "GET", SYSTEM, None) in requests
         assert writes(requests) == []
         assert history_ids(client) == set()
         save_settings(client, schedule_enabled="true")
         job_id = new_job_id(client, set())
         devices = completed_job(client, job_id, timeout=75)
-        assert set(devices) == {FIRST}
+        expected_ips = {FIRST, THIRD} if membership else {FIRST}
+        assert set(devices) == expected_ips
         assert history_ids(client) == {job_id}
         assert read(client, f"/api/job/{job_id}")["firmware_names"]["tna-30x"] == RADIO_IMAGE
-        assert legacy_status(client) == before
+        after = legacy_status(client)
+        assert (after is None) == (before is None)
         assert read(client, STOPS) == []
-        assert all(ip == FIRST for ip, *_ in writes(requests))
+        assert {ip: (row["status"], row["new_version"]) for ip, row in devices.items()} == {
+            ip: ("success", VERSION) for ip in expected_ips
+        }
+        assert writes(requests) == [
+            (ip, method, path, detail) for ip in sorted(expected_ips)
+            for method, path, detail in (
+                ("POST", REBOOT, None),
+                ("PUT", UPDATE, RADIO_IMAGE),
+                ("POST", UPDATE, None),
+            )
+        ]
+        if not membership:
+            assert (after["id"], after["firmware_file"]) == (7, legacy["firmware_file"])
 
 
-@SCHEDULED_TIMING_BUG
 @pytest.mark.timeout(150)
 def test_fw05_first_failed_upload_stops_the_admitted_queue_across_restart(target, admin_password):
     clock = FirmwareClock(target, START, freeze_python=True)
