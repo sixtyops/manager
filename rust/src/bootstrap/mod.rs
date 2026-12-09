@@ -31,7 +31,9 @@ pub enum StartupError {
     #[error("Cannot connect to the Manager database: {0}")]
     Connect(#[source] sqlx::Error),
     /// The configured database contains tables without Manager migration history.
-    #[error("Refusing to use database: it contains tables but has no _sqlx_migrations table. Choose a new Rust database file.")]
+    #[error(
+        "Refusing to use database: it contains tables but has no _sqlx_migrations table. Choose a new Rust database file."
+    )]
     ForeignDatabase,
     /// SQLite could not verify or apply a migration.
     #[error("Database migration failed: {0}")]

@@ -90,14 +90,21 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("foreign.db");
         let database = SqlitePoolOptions::new()
-            .connect_with(SqliteConnectOptions::new().filename(&path).create_if_missing(true))
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true),
+            )
             .await?;
         sqlx::query("CREATE TABLE devices (id INTEGER PRIMARY KEY)")
             .execute(&database)
             .await?;
         database.close().await;
 
-        assert!(matches!(Database::open(&path).await, Err(StartupError::ForeignDatabase)));
+        assert!(matches!(
+            Database::open(&path).await,
+            Err(StartupError::ForeignDatabase)
+        ));
         Ok(())
     }
 }
