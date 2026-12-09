@@ -1,71 +1,170 @@
 """Unverified Ubiquiti Wave fake endpoints for acceptance tests."""
 
 import json
-from dataclasses import dataclass, field
+import socket
+from dataclasses import dataclass
+from email import policy
+from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler
+from threading import Lock
+from time import monotonic, sleep
+from uuid import uuid4
+
+API = "/api/v1.0"
+LOGIN = f"{API}/user/login"
+CONFIG = f"{API}/system/airos/configuration"
+UPGRADE = f"{API}/system/upgrade"
+REBOOT = f"{API}/system/reboot"
+SUCCESS = {"error": 0, "statusCode": 200}
+
+
+def json_object(body):
+    try:
+        value = json.loads(body)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def multipart_image(content_type, body):
+    message = BytesParser(policy=policy.default).parsebytes(
+        f"Content-Type: {content_type}\r\n\r\n".encode() + body
+    )
+    if message.get_content_type() == "multipart/form-data" and not message.defects:
+        for part in message.iter_parts():
+            if (part.get_content_disposition() == "form-data"
+                    and part.get_param("name", header="content-disposition") == "file"
+                    and part.get_filename()):
+                return part.get_payload(decode=True)
+    return None
 
 
 @dataclass
 class FakeWave:
     ip: str
-    firmware: str = "1.0.0"
-    token: str = "fake-wave-token"
-    upgrade_state: str = "complete"
-    stale_version_after_reboot: bool = True
+    firmware: str = "2.3.4"
+    target_version: str = "2.4.0"
+    session_ttl: float = 60
+    configuration_read: str = "normal"
+    disconnect_after_apply: bool = False
+    slow_login: bool = False
+    unconfirmed_activation: bool = False
     verified: bool = False
-    rebooted: bool = False
-    _pre_reboot_firmware: str = field(init=False)
-
-    def __post_init__(self):
-        self._pre_reboot_firmware = self.firmware
 
     def handler(self):
         device = self
+        lock = Lock()
+        identity = {"family": "wave", "model": "Wave-Nano"}
+        configuration = {
+            "system": {"hostname": "fake-wave"},
+            "wireless": {"interfaces": [{"apMode": False, "ptpMode": False}]},
+        }
+        running = self.firmware
+        stale = None
+        token = None
+        expires_at = 0
+        upgrade = {"status": "idle"}
+        incomplete = False
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
                 pass
 
-            def reply(self, value, status=200):
-                body = json.dumps(value).encode()
+            def reply(self, value, status=200, *, content_type="application/json", token=None):
+                body = value if isinstance(value, bytes) else json.dumps(value).encode()
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Connection", "close")
+                if token is not None:
+                    self.send_header("x-auth-token", token)
                 self.end_headers()
                 self.wfile.write(body)
 
-            def authorized(self):
-                return self.headers.get("x-auth-token") == device.token
+            def dispatch(self):
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    return self.reply({"error": "invalid content length"}, 400)
+                if not 0 <= length <= 65535:
+                    return self.reply({"error": "body too large"}, 413)
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    return self.reply({"error": "incomplete body"}, 400)
+                if self.command == "POST" and self.path == LOGIN and device.slow_login:
+                    sleep(0.4)
+                with lock:
+                    self.route(body)
 
-            def do_POST(self):
-                if self.path == "/api/auth/login":
-                    self.reply({"token": device.token})
-                elif not self.authorized():
-                    self.reply({"error": "unauthorized"}, 401)
-                elif self.path == "/api/system/upgrade":
-                    self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                    device.rebooted = True
-                    self.reply({"accepted": True})
-                elif self.path == "/api/system/reboot":
-                    device.rebooted = True
-                    self.reply({"accepted": True})
-                else:
-                    self.send_error(404)
+            do_GET = do_POST = do_PUT = dispatch
 
-            def do_GET(self):
-                if not self.authorized():
-                    self.reply({"error": "unauthorized"}, 401)
-                elif self.path == "/api/configuration":
-                    self.reply({"device": {"name": "fake-wave"}, "firmware": device.version()})
-                elif self.path == "/api/system/upgrade/status":
-                    self.reply({"status": device.upgrade_state})
-                else:
-                    self.send_error(404)
+            def route(self, body):
+                nonlocal token, expires_at, configuration, incomplete, running, stale, upgrade
+                request = self.command, self.path
+                if request == ("GET", f"{API}/public/device"):
+                    return self.reply({"identification": identity})
+                if request == ("POST", LOGIN):
+                    if (self.headers.get_content_type() != "application/json"
+                            or json_object(body) != {"username": "admin", "password": "fake"}):
+                        return self.reply(b"<html>Login failed</html>", content_type="text/html")
+                    token = uuid4().hex
+                    expires_at = monotonic() + device.session_ttl
+                    return self.reply({}, token=token)
+                if token is None or self.headers.get("x-auth-token") != token or monotonic() >= expires_at:
+                    return self.reply({"error": "unauthorized"}, 401)
+
+                if request == ("GET", CONFIG):
+                    if device.configuration_read == "empty":
+                        return self.reply(b"")
+                    if device.configuration_read == "malformed":
+                        return self.reply(b"{")
+                    if incomplete:
+                        incomplete = False
+                        return self.reply({"system": configuration["system"]})
+                    return self.reply(configuration)
+                if request == ("PUT", CONFIG):
+                    update = json_object(body)
+                    if not update or not all(isinstance(section, dict) for section in update.values()):
+                        return self.reply({"error": "expected nested configuration"}, 400)
+                    configuration.update(update)
+                    incomplete = device.configuration_read == "incomplete"
+                    if device.disconnect_after_apply:
+                        socket.socket.shutdown(self.connection, socket.SHUT_RDWR)
+                        return
+                    return self.reply(SUCCESS)
+
+                if request == ("GET", f"{API}/device"):
+                    version = stale if stale is not None else running
+                    stale = None
+                    return self.reply({"identification": {**identity, "firmwareVersion": version}})
+                if request == ("POST", f"{UPGRADE}/discard"):
+                    if self.headers.get("Content-Length") is None:
+                        return self.reply({"error": "content length required"}, 411)
+                    if body:
+                        return self.reply({"error": "expected empty body"}, 400)
+                    upgrade = {"status": "idle"}
+                    return self.reply(SUCCESS)
+                if request == ("POST", f"{UPGRADE}/direct"):
+                    image = multipart_image(self.headers.get("Content-Type", ""), body)
+                    if not image:
+                        return self.reply({"error": "expected multipart file"}, 400)
+                    if image == b"wave-image":
+                        upgrade = {"status": "finished", "progressPercent": 100,
+                                   "metadata": {"version": device.target_version}}
+                    else:
+                        upgrade = {"status": "failed", "failureReason": "FIRMWARE_INCOMPATIBLE"}
+                    return self.reply(SUCCESS)
+                if request == ("GET", UPGRADE):
+                    return self.reply(upgrade)
+                if request == ("POST", REBOOT):
+                    if json_object(body) != {"timeout": 0}:
+                        return self.reply({"error": "expected timeout 0"}, 400)
+                    token = None
+                    if upgrade["status"] == "finished":
+                        if not device.unconfirmed_activation:
+                            stale, running = running, device.target_version
+                        upgrade = {"status": "idle"}
+                    return self.reply(SUCCESS)
+                self.send_error(404)
 
         return Handler
-
-    def version(self):
-        if self.rebooted and self.stale_version_after_reboot:
-            return self._pre_reboot_firmware
-        return self.firmware
