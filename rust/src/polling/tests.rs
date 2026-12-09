@@ -152,16 +152,7 @@ async fn poll_fixture(model: &str) -> (tempfile::TempDir, Database, Service, Inv
 #[tokio::test]
 async fn failed_claim_readback_keeps_the_device_fenced_and_releases_restore() {
     let (_root, database, service, inventory) = poll_fixture("TNA-303X").await;
-    sqlx::raw_sql(
-        "CREATE TABLE commit_check (
-             site_id INTEGER REFERENCES sites(id) DEFERRABLE INITIALLY DEFERRED
-         );
-         CREATE TRIGGER reject_poll_claim AFTER INSERT ON queue_poll_jobs
-         BEGIN INSERT INTO commit_check VALUES (-1); END;",
-    )
-    .execute(database.pool())
-    .await
-    .unwrap();
+    reject_poll_commits(&database).await;
 
     let held = exhaust(service.pool()).await;
     let gate = RwLock::new(());
@@ -221,4 +212,88 @@ async fn unsupported_model_is_excluded_from_scan_claim_and_reader_input() {
         .await
         .unwrap();
     assert_eq!(jobs, 0);
+}
+
+async fn reject_poll_commits(database: &Database) {
+    sqlx::raw_sql(
+        "CREATE TABLE commit_check (
+             site_id INTEGER REFERENCES sites(id) DEFERRABLE INITIALLY DEFERRED
+         );
+         CREATE TRIGGER reject_poll_claim AFTER INSERT ON queue_poll_jobs
+         BEGIN INSERT INTO commit_check VALUES (-1); END;",
+    )
+    .execute(database.pool())
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unresolved_claims_reserve_poll_slots_and_fence_deleted_devices() {
+    let (_root, database, service, inventory) = poll_fixture("TNA-303X").await;
+    reject_poll_commits(&database).await;
+    let queue = service.queue();
+    let gate = RwLock::new(());
+    let (_stop, mut receiver) = watch::channel(false);
+    let active = HashMap::new();
+    let mut pending = VecDeque::new();
+
+    let extra = i64::try_from(MAX_POLL_SLOTS).unwrap() + 1;
+    for id in 2..=extra {
+        let secret = format!("test-ap-{id}");
+        sqlx::query(
+            "INSERT INTO secret_versions (secret_id, version, state, generation, ciphertext)
+             VALUES (?, 1, 'pending', 1, 'test')",
+        )
+        .bind(&secret)
+        .execute(database.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+             VALUES (?, ?, 1, 'Tachyon', 'TNA-303X', 'ap', ?, 1)",
+        )
+        .bind(id)
+        .bind(format!("invalid address {id}"))
+        .bind(secret)
+        .execute(database.pool())
+        .await
+        .unwrap();
+    }
+    let due = inventory.due_polls(0).await.unwrap();
+    let mut cursor = 0;
+    for id in 1..extra {
+        let reserved = reserve_polls(due.clone(), &active, &pending, &mut cursor);
+        assert_eq!(reserved.len(), MAX_POLL_SLOTS - pending.len());
+        assert_eq!(reserved.first().map(|(id, _, _)| *id), Some(id));
+        let readback = poll_device(queue, &inventory, &gate, &mut receiver, (id, 0, 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(readback, PollReadback::Claim { .. }));
+        pending.push_back((id, readback));
+    }
+
+    sqlx::query("DELETE FROM devices WHERE id = 1")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    let held = exhaust(service.pool()).await;
+    for _ in 0..MAX_POLL_SLOTS {
+        reconcile_next(queue, &inventory, &mut pending).await;
+        assert_eq!(
+            reserve_polls(due.clone(), &active, &pending, &mut cursor),
+            []
+        );
+    }
+    assert_eq!(pending.len(), MAX_POLL_SLOTS);
+    assert_eq!(pending.front().map(|(id, _)| *id), Some(1));
+
+    drop(held);
+    reconcile_next(queue, &inventory, &mut pending).await;
+    assert_eq!(pending.len(), MAX_POLL_SLOTS - 1);
+    let due = inventory.due_polls(0).await.unwrap();
+    assert_eq!(
+        reserve_polls(due, &active, &pending, &mut cursor),
+        [(extra, 0, 1)]
+    );
 }

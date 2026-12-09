@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use tokio::{
     sync::{RwLock, watch},
-    task::JoinSet,
+    task::{Id, JoinSet},
     time::{Instant, MissedTickBehavior, interval, sleep_until, timeout_at},
 };
 use zeroize::Zeroizing;
@@ -27,7 +27,7 @@ use crate::{
     tachyon,
 };
 
-const MAX_ACTIVE: usize = 4;
+const MAX_POLL_SLOTS: usize = 4;
 const READ_BUDGET: Duration = Duration::from_secs(3);
 const READBACK_BUDGET: Duration = Duration::from_millis(250);
 const DRAIN_BUDGET: Duration = Duration::from_secs(4);
@@ -40,7 +40,7 @@ pub(crate) async fn run(
 ) {
     let mut tasks = JoinSet::new();
     let mut active = HashMap::new();
-    // Keep devices fenced during readback with all poll slots available.
+    // A poll holds its slot until it finishes or its readback resolves.
     let mut pending = VecDeque::new();
     let mut cursor = 0;
     let mut scan = interval(Duration::from_millis(250));
@@ -71,24 +71,12 @@ pub(crate) async fn run(
                         tracing::warn!("poll.prune_failed");
                     }
                 }
-                _ = scan.tick(), if tasks.len() < MAX_ACTIVE => {
+                _ = scan.tick(), if active.len() + pending.len() < MAX_POLL_SLOTS => {
                     let Ok(due) = inventory.due_polls(cursor).await else {
                         tracing::warn!("poll.scan_failed");
                         continue;
                     };
-                    if due.is_empty() {
-                        cursor = 0;
-                    }
-                    for (id, revision, site) in due {
-                        if tasks.len() == MAX_ACTIVE {
-                            break;
-                        }
-                        cursor = id;
-                        if active.values().any(|active_id| *active_id == id)
-                            || pending.iter().any(|(device, _)| *device == id)
-                        {
-                            continue;
-                        }
+                    for (id, revision, site) in reserve_polls(due, &active, &pending, &mut cursor) {
                         let (queue, inventory, gate) = (queue.clone(), inventory.clone(), gate.clone());
                         let mut stop = task_stop.clone();
                         let task = tasks.spawn(async move {
@@ -112,6 +100,32 @@ pub(crate) async fn run(
     }
 
     drain(tasks, Instant::now() + DRAIN_BUDGET).await;
+}
+
+fn reserve_polls(
+    mut due: Vec<(i64, i64, i64)>,
+    active: &HashMap<Id, i64>,
+    pending: &VecDeque<(i64, PollReadback)>,
+    cursor: &mut i64,
+) -> Vec<(i64, i64, i64)> {
+    let mut available = MAX_POLL_SLOTS.saturating_sub(active.len() + pending.len());
+    if due.is_empty() {
+        *cursor = 0;
+    }
+    due.retain(|(id, _, _)| {
+        if available == 0 {
+            return false;
+        }
+        *cursor = *id;
+        if active.values().any(|active_id| active_id == id)
+            || pending.iter().any(|(device, _)| device == id)
+        {
+            return false;
+        }
+        available -= 1;
+        true
+    });
+    due
 }
 
 async fn drain<T: Send + 'static>(mut tasks: JoinSet<T>, deadline: Instant) {
