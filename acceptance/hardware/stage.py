@@ -1,16 +1,26 @@
 """Run the dev hardware acceptance case through the bench interfaces."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from ipaddress import IPv4Address
 from itertools import pairwise
+from math import inf
 import os
+from time import monotonic, sleep
 
 from scripts.bench import manager_login
-from scripts.bench.trusted_api.client import Session
+
+from .deadline import DeadlineExceeded, bounded
 
 DEV_ORIGIN = "https://sixtyops-dev.infra.treehouse.mn"
 LOCK_PATH = "/var/lock/sixtyops-dev-hardware.lock"
+CHECK_SECONDS = 30
+READ_SECONDS = 10
+READ_BACK_SECONDS = 60
+READ_POLL_SECONDS = 0.25
+WRITE_SECONDS = 600
+RECOVERY_SECONDS = 1800
 
 
 class Refused(RuntimeError):
@@ -51,13 +61,29 @@ class Change:
     after: State
 
 
+@contextmanager
 def connect():
     require(os.environ.get("SIXTYOPS_TEST_URL", "").rstrip("/") == DEV_ORIGIN,
             "Manager dev origin required")
-    require(manager_login.main("firmware-stop") == 0, "Manager dev bench login refused")
-    session = Session(DEV_ORIGIN, os.environ["SIXTYOPS_TEST_CA_FILE"])
-    session.login(os.environ["SIXTYOPS_TEST_USER"], os.environ["SIXTYOPS_TEST_PASS"], "admin")
-    return session
+    session = None
+    try:
+        try:
+            with bounded(CHECK_SECONDS):
+                session = manager_login.checked_session("firmware-stop")
+                username = os.environ["SIXTYOPS_TEST_USER"]
+                manager_login.login(session, username, os.environ["SIXTYOPS_TEST_PASS"])
+                require(session.json("GET", "/api/users/me") == {"username": username, "role": "admin"},
+                        "Manager dev bench admin identity required")
+        except Exception:
+            raise Refused("Manager dev bench login refused") from None
+        yield session
+    finally:
+        if session is not None and session.cookie:
+            try:
+                with bounded(CHECK_SECONDS):
+                    session.logout()
+            except Exception:
+                raise Refused("Manager dev session revocation unconfirmed") from None
 
 
 def inventory(session):
@@ -105,56 +131,116 @@ def backup(session, device, state):
     return snapshot["id"]
 
 
-def observe(session, bench, device):
-    admit(session, bench, device)
-    state = bench.read(device)
+class ReadUnavailable(Refused):
+    pass
+
+
+def observe(session, bench, device, *, limit=inf):
+    with bounded(CHECK_SECONDS, limit=limit):
+        admit(session, bench, device)
+    try:
+        with bounded(READ_SECONDS, limit=limit) as deadline:
+            state = bench.read(device, deadline=deadline)
+    except OSError:
+        raise ReadUnavailable("Device read-back unavailable") from None
     require(
         isinstance(state, State) and state.serial and state.config_hash
         and type(state.active_bank) is int and state.active_bank in (1, 2)
         and len(state.banks) == 2 and all(state.banks) and isinstance(state.peers, frozenset),
         "Device read-back is incomplete",
     )
-    devices = inventory(session)
-    require(devices.get(device.ip) == device, "Device left Manager dev inventory during read-back")
-    for ip in state.peers:
-        peer = devices.get(ip)
-        require(
-            peer == Device(ip, "cpe", device.ip) and bench.approved(peer) is True,
-            "Connected device is outside the approved Manager dev inventory",
-        )
+    with bounded(CHECK_SECONDS, limit=limit):
+        devices = inventory(session)
+        require(devices.get(device.ip) == device, "Device left Manager dev inventory during read-back")
+        for ip in state.peers:
+            peer = devices.get(ip)
+            require(
+                peer == Device(ip, "cpe", device.ip) and bench.approved(peer) is True,
+                "Connected device is outside the approved Manager dev inventory",
+            )
+        require(bench.has_lock(LOCK_PATH) is True, "Dev hardware lock unavailable")
     return state
 
 
-def write(session, bench, change):
+def read_back(session, bench, change, allowed, *, limit):
+    deadline = min(monotonic() + READ_BACK_SECONDS, limit)
+    previous = None
+    while monotonic() < deadline:
+        try:
+            state = observe(session, bench, change.target, limit=deadline)
+        except ReadUnavailable:
+            state = None
+        if state is not None:
+            require(state.serial == change.before.serial and state.peers == change.before.peers,
+                    "Device identity or scope changed during read-back")
+            if state == previous and state in allowed:
+                return state
+        previous = state
+        sleep(max(0, min(READ_POLL_SECONDS, deadline - monotonic())))
+    return None
+
+
+def record(bench, change, status):
+    require(bench.record(change.target, change.operation, status) is True, "Bench audit failed")
+
+
+def write(session, bench, change, *, limit=inf):
     device = change.target
-    operation = change.operation
-    require(observe(session, bench, device) == change.before, "Device state changed before dry run")
-    bench.record(device, operation, "dry run started")
-    require(bench.dry_run(change) == (device,), "Dry run refused or includes other devices")
-    bench.record(device, operation, "dry run passed")
-    require(observe(session, bench, device) == change.before, "Device state changed after dry run")
-    bench.record(device, operation, "write intent")
+    require(observe(session, bench, device, limit=limit) == change.before,
+            "Device state changed before dry run")
+    with bounded(CHECK_SECONDS, limit=limit) as deadline:
+        record(bench, change, "dry run started")
+        require(bench.dry_run(change, deadline=deadline) == (device,),
+                "Dry run refused or includes other devices")
+        record(bench, change, "dry run passed")
+    require(observe(session, bench, device, limit=limit) == change.before,
+            "Device state changed after dry run")
+    with bounded(CHECK_SECONDS, limit=limit):
+        record(bench, change, "write intent")
+        require(bench.has_lock(LOCK_PATH) is True, "Dev hardware lock unavailable")
     try:
-        result = bench.write(change)
+        with bounded(WRITE_SECONDS, limit=limit) as deadline:
+            result = bench.write(change, deadline=deadline)
+    except DeadlineExceeded:
+        raise Refused("Write deadline expired. Check the recovery record.") from None
     except Exception:
-        result = None
-    try:
-        outcome = result.value if isinstance(result, WriteResult) else "write unconfirmed"
-        bench.record(device, operation, outcome)
-        bench.record(device, operation, "read-back started")
-    finally:
-        first = observe(session, bench, device)
-        second = observe(session, bench, device)
-    require(first == second == change.after, "Device read-back differs from the plan")
-    bench.record(device, operation, "read-back passed")
-    require(isinstance(result, WriteResult), "Write completion is unknown")
-    return result is WriteResult.APPLIED
+        raise Refused("Write completion is unknown. Check the recovery record.") from None
+    require(isinstance(result, WriteResult), "Write completion is unknown. Check the recovery record.")
+    with bounded(CHECK_SECONDS, limit=limit):
+        record(bench, change, result.value)
+        record(bench, change, "read-back started")
+    verified = read_back(session, bench, change, (change.after,), limit=limit)
+    with bounded(CHECK_SECONDS, limit=limit):
+        record(bench, change, "read-back passed" if verified else "read-back expired")
+    return result is WriteResult.APPLIED, verified
+
+
+def restore(session, bench, change, restores, state):
+    deadline = monotonic() + RECOVERY_SECONDS
+    if state is None:
+        allowed = (change.before, *(step.before for step in restores))
+        state = read_back(session, bench, change, allowed, limit=deadline)
+        require(state is not None, "No verified state in the saved restore plan")
+    restored = True
+    if state != change.before:
+        start = next(i for i, step in enumerate(restores) if step.before == state)
+        for step in restores[start:]:
+            applied, verified = write(session, bench, step, limit=deadline)
+            restored = restored and applied
+            require(verified is not None, "Restore read-back expired. Check the recovery record.")
+    with bounded(CHECK_SECONDS, limit=deadline):
+        admit(session, bench, change.target)
+        record(bench, change, "starting state verified")
+    require(restored, "Restore reported failure and starting state is verified")
 
 
 def exercise(session, bench, device):
     original = observe(session, bench, device)
-    snapshot_id = backup(session, device, original)
-    configured, upgraded, rollback_states = bench.expected_states(device, original, snapshot_id)
+    with bounded(CHECK_SECONDS) as deadline:
+        snapshot_id = backup(session, device, original)
+        configured, upgraded, rollback_states = bench.expected_states(
+            device, original, snapshot_id, deadline=deadline,
+        )
     require(rollback_states, "Firmware restore plan unavailable")
     rolled_back = rollback_states[-1]
     require(
@@ -175,32 +261,30 @@ def exercise(session, bench, device):
     )
     if rolled_back != original:
         firmware_restore += (Change(device, "config restore after firmware", rolled_back, original),)
-    require(bench.prepare_restore(snapshot_id, (config_restore, *firmware_restore)) is True,
-            "Restore plan unavailable")
-    bench.record(device, "backup", "ready")
+    with bounded(CHECK_SECONDS) as deadline:
+        require(bench.prepare_restore(snapshot_id, (config_restore, *firmware_restore), deadline=deadline)
+                is True, "Restore plan unavailable")
+        require(bench.record(device, "backup", "ready") is True, "Bench audit failed")
     phases = (
         (Change(device, "config write", original, configured), (config_restore,)),
         (Change(device, "firmware write", original, upgraded), firmware_restore),
     )
     for change, restores in phases:
-        try:
-            applied = write(session, bench, change)
-            for restore in restores:
-                require(write(session, bench, restore), "Restore reported failure")
-            require(applied, "Write reported failure and starting state is restored")
-        except Exception:
-            bench.record(device, change.operation, "stopped - check recovery record")
-            raise
-    bench.record(device, "restore", "starting state verified")
+        applied, verified = write(session, bench, change)
+        restore(session, bench, change, restores, verified)
+        require(verified is not None, "Change read-back expired and starting state is restored")
+        require(applied, "Write reported failure and starting state is restored")
 
 
 def run(bench):
-    require(bench.has_lock(LOCK_PATH) is True, "Dev hardware lock unavailable")
-    require(bench.ready() is True, "Bench dry-run or restore capability unavailable")
-    session = connect()
-    admit(session, bench)
-    selected = [device for device in inventory(session).values()
-                if device and device.role == "ap" and bench.approved(device) is True]
-    require(selected, "No approved Tachyon AP in Manager dev inventory")
-    for device in selected:
-        exercise(session, bench, device)
+    with bounded(CHECK_SECONDS):
+        require(bench.has_lock(LOCK_PATH) is True, "Dev hardware lock unavailable")
+        require(bench.ready() is True, "Bench dry-run or restore capability unavailable")
+    with connect() as session:
+        with bounded(CHECK_SECONDS):
+            admit(session, bench)
+            selected = [device for device in inventory(session).values()
+                        if device and device.role == "ap" and bench.approved(device) is True]
+            require(selected, "No approved Tachyon AP in Manager dev inventory")
+        for device in selected:
+            exercise(session, bench, device)

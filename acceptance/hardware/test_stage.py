@@ -1,13 +1,20 @@
+from contextlib import nullcontext
 from dataclasses import replace
+from email.message import Message
+import json
+from time import monotonic, sleep
 from unittest.mock import Mock
 
 import pytest
 
 from . import stage
 
+real_connect = stage.connect
+
 
 @pytest.fixture
 def lab(monkeypatch):
+    monkeypatch.setattr(stage, "READ_POLL_SECONDS", 0.001)
     ip = "192.0.2.4"
     device = stage.Device(ip, "ap")
     original = stage.State("lab-serial", "initial", 1, ("1.0", "0.9"), frozenset())
@@ -27,10 +34,10 @@ def lab(monkeypatch):
     }
     session = Mock()
     session.json.side_effect = lambda method, path: responses[path]
-    connect = Mock(return_value=session)
+    connect = Mock(side_effect=lambda: nullcontext(session))
     monkeypatch.setattr(stage, "connect", connect)
 
-    def apply(change):
+    def apply(change, *, deadline):
         nonlocal state
         state = change.after
         return stage.WriteResult.APPLIED
@@ -38,9 +45,9 @@ def lab(monkeypatch):
     bench = Mock()
     bench.has_lock.return_value = bench.ready.return_value = bench.idle.return_value = True
     bench.approved.side_effect = lambda candidate: candidate == device
-    bench.read.side_effect = lambda _: state
+    bench.read.side_effect = lambda _, **kwargs: state
     bench.expected_states.return_value = configured, upgraded, (original,)
-    bench.prepare_restore.return_value = True
+    bench.prepare_restore.return_value = bench.record.return_value = True
     bench.dry_run.return_value = (device,)
     bench.write.side_effect = apply
     return bench, responses, connect, device, original
@@ -53,13 +60,13 @@ def test_round_trip_checks_and_restores_each_change(lab):
     assert [call.args[0].operation for call in bench.write.call_args_list] == [
         "config write", "config restore", "firmware write", "firmware restore",
     ]
-    assert bench.read(device) == original
+    assert bench.read(device, deadline=monotonic() + 1) == original
     for operation in ("config write", "config restore", "firmware write", "firmware restore"):
         entries = [call.args[2] for call in bench.record.call_args_list if call.args[1] == operation]
         assert entries == [
             "dry run started", "dry run passed", "write intent", "confirmed success",
             "read-back started", "read-back passed",
-        ]
+        ] + (["starting state verified"] if operation.endswith("write") else [])
 
 
 def test_firmware_rollback_recovers_changed_config(lab):
@@ -75,7 +82,7 @@ def test_firmware_rollback_recovers_changed_config(lab):
     stage.run(bench)
     assert [call.args[0].operation for call in bench.dry_run.call_args_list].count("firmware restore") == 2
     assert bench.write.call_args.args[0].operation == "config restore after firmware"
-    assert bench.read(device) == original
+    assert bench.read(device, deadline=monotonic() + 1) == original
 
 
 @pytest.mark.parametrize("reason", ["absent", "duplicate", "disabled", "unapproved", "new peer"])
@@ -123,7 +130,7 @@ def test_refuses_firmware_jobs_and_inventory_drift(lab):
         stage.run(bench)
     settings["schedule_enabled"] = "false"
 
-    def remove_device(_):
+    def remove_device(_, **kwargs):
         responses["/api/aps"]["aps"].clear()
         return (device,)
 
@@ -142,32 +149,143 @@ def test_refuses_dry_run_with_wrong_scope(lab, extra_target):
     bench.write.assert_not_called()
 
 
-def test_lost_write_reply_reads_back_without_another_write(lab):
+def test_settled_write_restores_after_read_back_expires(lab, monkeypatch):
+    bench, _, _, device, original = lab
+    initial_read = bench.read.side_effect
+    monkeypatch.setattr(stage, "READ_BACK_SECONDS", 0.03)
+    failed_reads = 0
+
+    def read(candidate, *, deadline):
+        nonlocal failed_reads
+        if (bench.write.call_count == 1 and
+                bench.record.call_args.args[2] == "read-back started"):
+            failed_reads += 1
+            raise TimeoutError()
+        return initial_read(candidate, deadline=deadline)
+
+    bench.read.side_effect = read
+    with pytest.raises(stage.Refused, match="read-back expired and starting state is restored"):
+        stage.run(bench)
+    assert failed_reads > 1
+    assert [call.args[0].operation for call in bench.write.call_args_list] == [
+        "config write", "config restore",
+    ]
+    bench.record.assert_any_call(device, "config write", "starting state verified")
+    assert bench.read(device, deadline=monotonic() + 1) == original
+
+
+@pytest.mark.parametrize("fault", ["writer", "identity", "scope", "audit", "lease", "busy", "unplanned"])
+def test_keeps_recovery_record_when_restore_is_unsafe(lab, monkeypatch, fault):
+    bench, responses, _, device, original = lab
+    apply = bench.write.side_effect
+    monkeypatch.setattr(stage, "READ_BACK_SECONDS", 0.025)
+
+    def dispatch(change, *, deadline):
+        apply(change, deadline=deadline)
+        if fault == "writer":
+            raise TimeoutError()
+        if fault == "identity":
+            bench.read.side_effect = lambda *_args, **_kwargs: replace(change.after, serial="other")
+        if fault == "scope":
+            responses["/api/aps"]["aps"].clear()
+        if fault == "audit":
+            bench.record.return_value = False
+        if fault == "lease":
+            bench.has_lock.return_value = False
+        if fault == "busy":
+            bench.idle.return_value = False
+        if fault == "unplanned":
+            bench.read.side_effect = lambda *_args, **_kwargs: replace(original, config_hash="other")
+        return stage.WriteResult.APPLIED
+
+    bench.write.side_effect = dispatch
+    with pytest.raises((stage.Refused, stage.DeadlineExceeded)):
+        stage.run(bench)
+    bench.write.assert_called_once()
+    assert [call.args[2] for call in bench.record.call_args_list].count("write intent") == 1
+    assert all(call.args[2] != "starting state verified" for call in bench.record.call_args_list)
+    bench.prepare_restore.assert_called_once()
+
+
+def test_stalled_write_leaves_recovery_pending(lab, monkeypatch):
+    bench, _, _, device, _ = lab
+    monkeypatch.setattr(stage, "WRITE_SECONDS", 0.025)
+
+    def stall(_, *, deadline):
+        assert 0 < deadline - monotonic() <= stage.WRITE_SECONDS
+        sleep(5)
+        pytest.fail("Write exceeded its deadline")
+
+    bench.write.side_effect = stall
+    with pytest.raises(stage.Refused, match="Write deadline expired"):
+        stage.run(bench)
+    bench.write.assert_called_once()
+    bench.record.assert_called_with(device, "config write", "write intent")
+
+
+def test_recovery_deadline_bounds_restore_write(lab, monkeypatch):
     bench, _, _, device, _ = lab
     apply = bench.write.side_effect
+    monkeypatch.setattr(stage, "RECOVERY_SECONDS", 0.1)
 
-    def lose_reply(change):
-        apply(change)
-        raise TimeoutError("synthetic response lost")
+    def dispatch(change, *, deadline):
+        if change.operation == "config restore":
+            assert 0 < deadline - monotonic() <= stage.RECOVERY_SECONDS
+            sleep(5)
+            pytest.fail("Restore exceeded its deadline")
+        return apply(change, deadline=deadline)
 
-    bench.write.side_effect = lose_reply
-    with pytest.raises(stage.Refused, match="Write completion is unknown"):
+    bench.write.side_effect = dispatch
+    with pytest.raises(stage.Refused, match="Write deadline expired"):
         stage.run(bench)
-    assert bench.write.call_count == 1
-    bench.record.assert_any_call(device, "config write", "read-back passed")
+    assert bench.write.call_count == 2
+    bench.record.assert_called_with(device, "config restore", "write intent")
 
 
-def test_wrong_origin_and_rejected_login_stop_before_session(monkeypatch):
-    login = Mock(return_value=1)
-    session = Mock()
-    monkeypatch.setattr(stage.manager_login, "main", login)
-    monkeypatch.setattr(stage, "Session", session)
-    monkeypatch.setenv("SIXTYOPS_TEST_URL", "https://not-dev.invalid")
-    with pytest.raises(stage.Refused, match="origin"):
-        stage.connect()
-    login.assert_not_called()
+@pytest.mark.parametrize("failure", [None, "stage", "identity", "redirect"])
+def test_run_uses_one_checked_session_and_revokes_it(lab, monkeypatch, failure):
+    bench, responses, _, _, _ = lab
+    checked_context = object()
+    load_ca = Mock(return_value=checked_context)
+    monkeypatch.setattr(stage.manager_login, "_manager_ssl_context", load_ca)
     monkeypatch.setenv("SIXTYOPS_TEST_URL", stage.DEV_ORIGIN)
-    with pytest.raises(stage.Refused, match="login refused"):
-        stage.connect()
-    login.assert_called_once_with("firmware-stop")
-    session.assert_not_called()
+    monkeypatch.setenv("SIXTYOPS_TEST_CA_FILE", "/tmp/synthetic-ca.pem")
+    monkeypatch.setenv("SIXTYOPS_TEST_USER", "synthetic-user")
+    monkeypatch.setenv("SIXTYOPS_TEST_PASS", "synthetic-password")
+    routes = []
+
+    def request(base, method, path, *, context, **kwargs):
+        assert context is checked_context and base == stage.DEV_ORIGIN
+        routes.append((method, path))
+        headers = Message()
+        if path == "/login":
+            headers["Location"] = "/wrong" if failure == "redirect" else "/"
+            headers["Set-Cookie"] = "session_id=synthetic-session-cookie; Path=/"
+            return headers
+        assert kwargs["headers"]["Cookie"] == "session_id=synthetic-session-cookie"
+        if path == "/logout":
+            headers["Location"] = "/login"
+            return headers
+        if path == "/api/users/me":
+            role = "operator" if failure == "identity" else "admin"
+            return json.dumps({"username": "synthetic-user", "role": role}).encode()
+        return json.dumps(responses[path]).encode()
+
+    monkeypatch.setattr(stage.manager_login, "_request", request)
+    monkeypatch.setattr(stage, "connect", real_connect)
+    if failure == "stage":
+        responses["/api/aps"]["aps"].clear()
+    with pytest.raises(stage.Refused) if failure else nullcontext():
+        stage.run(bench)
+    assert routes.count(("POST", "/login")) == 1
+    assert routes[-1] == ("POST", "/logout")
+    load_ca.assert_called_once()
+
+
+def test_wrong_origin_stops_before_login(monkeypatch):
+    checked_session = Mock()
+    monkeypatch.setattr(stage.manager_login, "checked_session", checked_session)
+    monkeypatch.setenv("SIXTYOPS_TEST_URL", "https://not-dev.invalid")
+    with pytest.raises(stage.Refused, match="origin"), stage.connect():
+        pytest.fail("Connected to an unapproved origin")
+    checked_session.assert_not_called()
