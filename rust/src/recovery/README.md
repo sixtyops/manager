@@ -78,7 +78,8 @@ key. Validation leaves the live store unchanged.
 **Detail.** Send `POST /api/backups` with `multipart/form-data` and one file
 field named `backup`. Manager returns 201 with `backup_id`. The request limit
 is 64 MiB, including the multipart envelope. Manager returns 413 if the
-request exceeds the limit and 415 for an unsupported request media type.
+request exceeds the limit, 408 if the upload exceeds 60 seconds, and 415
+for an unsupported request media type.
 The JSON export request still uses `POST /api/backups`.
 
 Manager keeps the newest upload in private staging until the next successful
@@ -108,7 +109,10 @@ again and check `last_restore` in `GET /api/recovery/status`. Use the same
 operation ID and current saved key to read the result again.
 
 Manager drains active HTTP writes before activation. New writes wait and
-check authorization when the gate opens. One transaction replaces settings,
+check authorization when the gate opens. After admission, Manager allows
+30 seconds to receive the body of a write request. Backup uploads use
+their own deadline. An expired request returns 408 and releases the gate.
+One transaction replaces settings,
 users, sites, devices, secret versions, standard assignments, AP groups,
 and group memberships. An older backup without one of these tables
 restores an empty set for that table.
@@ -118,3 +122,7 @@ to the live audit history. Restore clears the last device observation and
 last-seen time. A device shows an unknown status until a new observation.
 Manager syncs the new key slot before SQLite commits. A failed transaction
 preserves the live store. On restart, Manager opens the slot SQLite selected.
+
+A missing key, wrong key, or invalid backup returns 400 and preserves live
+data and sessions. Manager records `recovery.restore_rejected` in a separate
+transaction with the administrator, request ID, and backup ID.

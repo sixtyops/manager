@@ -27,6 +27,19 @@ impl SecretStore {
         .await?)
     }
 
+    pub(super) async fn record_restore_rejection(
+        &self,
+        admin: &Admin,
+        backup_id: i64,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.database.begin().await?;
+        admin
+            .record(&mut tx, "recovery.restore_rejected", backup_id)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub(super) async fn activate(
         &self,
         backup_id: i64,

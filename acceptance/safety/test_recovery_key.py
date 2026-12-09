@@ -11,6 +11,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 import pytest
@@ -680,7 +681,7 @@ def test_restore_activates_backup_and_drains_writers(target, admin_password, rec
     workspace = target.work_dir / "activation"
     workspace.mkdir()
     destination = replace(target, work_dir=workspace)
-    with destination.start() as manager, manager.client() as client:
+    with destination.start() as manager, manager.client() as client, manager.client() as viewer:
         complete_setup(client, admin_password)
         login(client, "admin", admin_password)
         setup = client.post("/api/recovery/setup", json={})
@@ -690,24 +691,53 @@ def test_restore_activates_backup_and_drains_writers(target, admin_password, rec
         assert client.put("/api/settings", json={"temperature_unit": "f"}).status_code == 200
         assert client.post(GROUPS, json={"name": "Live group"}).status_code == 201
         assert client.post("/api/users", json=dict(backup_user, username="live-viewer")).status_code == 200
+        login(viewer, "live-viewer", admin_password)
         with closing(sqlite3.connect(manager.db_path)) as db, db:
             db.execute("INSERT INTO queue_jobs VALUES (1, 'queued', 'site', 'claimed', 0, 0)")
             db.execute("INSERT INTO queue_site_leases VALUES ('site', 1, 'owner', 1, 1)")
-            audit_before = db.execute("SELECT * FROM audit_events ORDER BY id").fetchall()
 
+        slots = workspace / "keys"
+        (old_slot,) = slots.glob("key-*")
+        invalid_id = upload_backup(client, b"invalid SQLite backup")
+        invalid = {"backup_id": invalid_id, "operation_id": 123, "recovery_key": recovery_key}
+        response = client.post(RESTORE, json=invalid)
+        assert response.status_code == 400
+        assert response.json() == {"message": WRONG_KEY}
         backup_id = upload_backup(client, second)
         fields = {"backup_id": backup_id, "operation_id": 123}
         request = dict(fields, recovery_key=recovery_key)
-        slots = workspace / "keys"
-        (old_slot,) = slots.glob("key-*")
-
         for payload, message in ((fields, MISSING_KEY), (dict(fields, recovery_key=live_key), WRONG_KEY)):
             response = client.post(RESTORE, json=payload)
             assert response.status_code == 400
             assert response.json() == {"message": message}
             assert_redacted(response.content, markers)
 
+        assert client.get("/api/users/me").json() == {"username": "admin", "role": "admin"}
+        assert viewer.get("/api/users/me").json() == {"username": "live-viewer", "role": "viewer"}
+        assert client.get("/api/recovery/status").json() == {"status": "verified"}
+        assert client.get("/api/settings").json()["settings"]["temperature_unit"] == "f"
+        assert client.get(GROUPS).json()[0]["name"] == "Live group"
+        assert list(slots.glob("key-*")) == [old_slot]
+
+        rejected = client.get("/api/audit", params={"action": "recovery.restore_rejected"})
+        assert rejected.status_code == 200
+        assert rejected.json()["total"] == 3
+        entries = rejected.json()["items"]
+        assert [(entry["action"], entry["actor"]) for entry in entries] == [
+            ("recovery.restore_rejected", "admin"),
+        ] * 3
+        assert_key_absent(rejected.content, recovery_key)
+        assert_key_absent(rejected.content, live_key)
+        audit_before = client.get("/api/audit").json()
         with closing(sqlite3.connect(manager.db_path)) as db, db:
+            rows = db.execute(
+                "SELECT id, request_id, target, detail_json FROM audit_events "
+                "WHERE action = 'recovery.restore_rejected' ORDER BY id DESC"
+            ).fetchall()
+            assert [row[0] for row in rows] == [entry["id"] for entry in entries]
+            assert len({row[1] for row in rows if row[1]}) == 3
+            assert [row[2] for row in rows] == [str(backup_id), str(backup_id), str(invalid_id)]
+            assert all(json.loads(row[3]) == {} for row in rows)
             db.execute(
                 "CREATE TRIGGER reject_restore BEFORE INSERT ON audit_events "
                 "WHEN new.action = 'recovery.restore_completed' "
@@ -717,19 +747,20 @@ def test_restore_activates_backup_and_drains_writers(target, admin_password, rec
         assert list(slots.glob("key-*")) == [old_slot]
         assert client.get("/api/settings").json()["settings"]["temperature_unit"] == "f"
         assert client.get(GROUPS).json()[0]["name"] == "Live group"
+        assert client.get("/api/audit").json() == audit_before
         with closing(sqlite3.connect(manager.db_path)) as db, db:
-            assert db.execute("SELECT * FROM audit_events ORDER BY id").fetchall() == audit_before
             assert db.execute("SELECT count(*) FROM queue_jobs").fetchone() == (1,)
             assert db.execute("SELECT count(*) FROM recovery_restores").fetchone() == (0,)
             db.execute("DROP TRIGGER reject_restore")
 
-        response = restore_with_waiting_writers(manager, client, request)
+        response = restore_with_waiting_writers(manager, client, request, workspace / "manager.log")
         assert response.status_code == 200
         assert_redacted(response.content, markers)
         assert_key_absent(response.content, recovery_key)
         receipt = dict(fields, generation=2)
         assert response.json() == dict(receipt, status="complete")
         assert client.get("/api/users/me").status_code == 401
+        assert viewer.get("/api/users/me").status_code == 401
         (active_slot,) = slots.glob("key-*")
         assert active_slot != old_slot
 
@@ -755,11 +786,11 @@ def test_restore_activates_backup_and_drains_writers(target, admin_password, rec
             assert db.execute("SELECT measured_status, observed_at, last_seen_at FROM devices").fetchone() == (
                 None, None, None,
             )
-            audit_after = db.execute("SELECT * FROM audit_events ORDER BY id").fetchall()
-            assert audit_after[:len(audit_before)] == audit_before
             assert db.execute(
                 "SELECT target FROM audit_events WHERE action = 'recovery.restore_completed'"
             ).fetchall() == [(str(backup_id),)]
+        audit_after = client.get("/api/audit").json()
+        assert audit_after["items"][-audit_before["total"]:] == audit_before["items"]
 
         first_id = upload_backup(client, first)
         assert client.post(RESTORE, json=dict(request, backup_id=first_id)).status_code == 409
@@ -780,37 +811,65 @@ def test_restore_activates_backup_and_drains_writers(target, admin_password, rec
     assert_key_absent(diagnostics, live_key)
 
 
-def restore_with_waiting_writers(manager, client, request):
-    session = client.cookies
-
-    def change_settings():
-        with manager.client(cookies=session) as writer:
-            return writer.put("/api/settings", json={"temperature_unit": "f"})
-
-    address = urlsplit(manager.url)
-    writer = HTTPConnection(address.hostname, address.port, timeout=3)
+def restore_with_waiting_writers(manager, client, request, log_path):
     body = b'{"name":"Pre-restore write"}'
-    with closing(writer), ThreadPoolExecutor(max_workers=2) as executor:
-        writer.putrequest("POST", "/api/sites")
-        writer.putheader("Cookie", "session_id=" + session["session_id"])
+    with log_path.open("rb") as log, ThreadPoolExecutor(max_workers=2) as executor:
+        log.seek(0, 2)
+        with paused_json(manager, client, "/api/sites", body) as writer:
+            restore = executor.submit(client.post, RESTORE, json=request, timeout=15)
+            wait_for_gate(log, exclusive=True)
+            waiting = executor.submit(change_settings, manager, client.cookies)
+            wait_for_gate(log, exclusive=False)
+            writer.send(body)
+            assert writer.getresponse().status == 200
+        assert waiting.result().status_code == 401
+        return restore.result()
+
+
+@pytest.mark.known_bug(
+    reason="Python has no encrypted backup activation.",
+    issue=ISSUE_RECOVERY,
+    raises=RecoveryAPIUnavailable,
+)
+def test_stalled_restore_body_releases_write_gate(target, recovery_source):
+    manager, client, _ = recovery_source
+    with (target.work_dir / "manager.log").open("rb") as log, ThreadPoolExecutor() as executor:
+        log.seek(0, 2)
+        with paused_json(manager, client, RESTORE, b'{"backup_id":1}') as restore:
+            waiting = executor.submit(change_settings, manager, client.cookies)
+            wait_for_gate(log, exclusive=False)
+            assert restore.getresponse().status == 408
+        assert waiting.result().status_code == 200
+        assert client.get("/api/settings").json()["settings"]["temperature_unit"] == "f"
+
+
+def change_settings(manager, cookies):
+    with manager.client(cookies=cookies) as writer:
+        return writer.put("/api/settings", json={"temperature_unit": "f"}, timeout=40)
+
+
+def wait_for_gate(log, *, exclusive):
+    flag = b"exclusive=true" if exclusive else b"exclusive=false"
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        if any(b"http.write_gate_waiting" in line and flag in line for line in log):
+            return
+        sleep(0.01)
+    pytest.fail("The request did not queue at the write gate.", pytrace=False)
+
+
+@contextmanager
+def paused_json(manager, client, path, body):
+    address = urlsplit(manager.url)
+    with closing(HTTPConnection(address.hostname, address.port, timeout=40)) as writer:
+        writer.putrequest("POST", path)
+        writer.putheader("Cookie", "session_id=" + client.cookies["session_id"])
         writer.putheader("Origin", manager.url)
         writer.putheader("Content-Type", "application/json")
         writer.putheader("Content-Length", str(len(body)))
         writer.putheader("Expect", "100-continue")
         writer.endheaders()
-        # The inventory handler reads the body only after authorization.
         with writer.sock.makefile("rb") as incoming:
             assert incoming.readline() == b"HTTP/1.1 100 Continue\r\n"
             assert incoming.readline() == b"\r\n"
-        try:
-            restore = executor.submit(client.post, RESTORE, json=request)
-            with pytest.raises(TimeoutError):
-                restore.result(timeout=0.2)
-            waiting = executor.submit(change_settings)
-            with pytest.raises(TimeoutError):
-                waiting.result(timeout=0.2)
-        finally:
-            writer.send(body)
-        assert writer.getresponse().status == 200
-        assert waiting.result().status_code == 401
-        return restore.result()
+        yield writer

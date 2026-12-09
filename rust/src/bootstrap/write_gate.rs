@@ -1,16 +1,34 @@
-use std::sync::Arc;
+use std::{
+    future::{Future, poll_fn},
+    io,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use axum::{
+    body::{Body, Bytes, HttpBody},
     extract::{Request, State},
     http::{Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use tokio::sync::RwLock;
+use tokio::{
+    io::{AsyncRead, ReadBuf},
+    sync::RwLock,
+    time::{Sleep, sleep},
+};
+use tokio_util::io::ReaderStream;
+
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) async fn admit(
     State(gate): State<Arc<RwLock<()>>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if request.method().is_safe() {
@@ -19,15 +37,31 @@ pub(super) async fn admit(
     let activation = request.method() == Method::POST
         && request.uri().path() == crate::recovery::web::ACTIVATE_PATH;
     let permit = if activation {
-        (Some(gate.write_owned().await), None)
+        (Some(wait_for_permit(gate.write_owned(), true).await), None)
     } else {
-        (None, Some(gate.read_owned().await))
+        (None, Some(wait_for_permit(gate.read_owned(), false).await))
     };
+
+    let expired = Arc::new(AtomicBool::new(false));
+    if !request.body().is_end_stream() && !crate::recovery::web::is_backup_upload(&request) {
+        let body = std::mem::take(request.body_mut());
+        let reader = DeadlineBody {
+            body,
+            remaining: Bytes::new(),
+            deadline: Box::pin(sleep(BODY_TIMEOUT)),
+            expired: Arc::clone(&expired),
+        };
+        *request.body_mut() = Body::from_stream(ReaderStream::new(reader));
+    }
 
     // The task keeps admission until the handler finishes, even if the client disconnects.
     match tokio::spawn(async move {
         let _permit = permit;
-        next.run(request).await
+        let mut response = next.run(request).await;
+        if expired.load(Ordering::Relaxed) {
+            *response.status_mut() = StatusCode::REQUEST_TIMEOUT;
+        }
+        response
     })
     .await
     {
@@ -36,5 +70,49 @@ pub(super) async fn admit(
             tracing::error!(%error, "http.write_task_failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+async fn wait_for_permit<T>(permit: impl Future<Output = T>, exclusive: bool) -> T {
+    let mut permit = std::pin::pin!(permit);
+    let mut queued = false;
+    poll_fn(|cx| {
+        let result = permit.as_mut().poll(cx);
+        if result.is_pending() && !queued {
+            tracing::info!(exclusive, "http.write_gate_waiting");
+            queued = true;
+        }
+        result
+    })
+    .await
+}
+
+struct DeadlineBody {
+    body: Body,
+    remaining: Bytes,
+    deadline: Pin<Box<Sleep>>,
+    expired: Arc<AtomicBool>,
+}
+
+impl AsyncRead for DeadlineBody {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.deadline.as_mut().poll(cx).is_ready() {
+            self.expired.store(true, Ordering::Relaxed);
+            return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
+        while self.remaining.is_empty() {
+            match std::task::ready!(Pin::new(&mut self.body).poll_frame(cx)) {
+                Some(Ok(frame)) => self.remaining = frame.into_data().unwrap_or_default(),
+                Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
+                None => return Poll::Ready(Ok(())),
+            }
+        }
+        let length = buffer.remaining().min(self.remaining.len());
+        buffer.put_slice(&self.remaining.split_to(length));
+        Poll::Ready(Ok(()))
     }
 }

@@ -17,7 +17,9 @@ use crate::auth::{Admin, AuthError};
 
 use super::{RecoveryStatus, SecretStore, StoreError};
 use restore::backup as export;
+pub(crate) use restore::is_backup_upload;
 
+const BACKUPS_PATH: &str = "/api/backups";
 pub(crate) const ACTIVATE_PATH: &str = "/api/recovery/restore";
 
 pub(crate) fn router(store: SecretStore) -> Router {
@@ -29,7 +31,7 @@ pub(crate) fn router(store: SecretStore) -> Router {
         .route("/api/recovery/restore/validate", post(restore::validate))
         .route(ACTIVATE_PATH, post(restore::activate))
         .route("/api/secrets", post(stage_secret))
-        .route("/api/backups", post(export))
+        .route(BACKUPS_PATH, post(export))
         .route("/api/backups/{id}/download", get(download))
         .with_state(store)
 }
