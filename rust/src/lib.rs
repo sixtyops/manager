@@ -5,6 +5,7 @@ mod audit;
 mod auth;
 mod bootstrap;
 mod config;
+mod firmware;
 mod health;
 pub mod queue;
 #[path = "devices/read_contract/mod.rs"]

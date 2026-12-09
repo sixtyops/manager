@@ -1,0 +1,464 @@
+use std::{
+    fs::{self, DirBuilder},
+    io,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    Extension, Form, Json, Router,
+    extract::{Multipart, Request, State, multipart::MultipartError},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
+use tempfile::TempPath;
+use thiserror::Error;
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::Semaphore,
+    task::spawn_blocking,
+    time::timeout,
+};
+
+use crate::{
+    auth::{Admin, AuthError, InventoryActor},
+    recovery::{SecretStore, StoreError, sync_directory},
+};
+
+use self::framing::Framing;
+
+mod framing;
+mod policy;
+mod reclaim;
+
+const MAX_IMAGE: usize = 500 * 1024 * 1024;
+const MAX_BODY: usize = MAX_IMAGE + 4096;
+const MAX_STORAGE: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_BLOBS: usize = 4096;
+const STAGING: &str = ".upload-";
+const DEADLINE: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Error)]
+enum Error {
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+    #[error("Send one file and its SHA-256 checksum.")]
+    InvalidUpload,
+    #[error("Firmware exceeds the upload size limit.")]
+    TooLarge,
+    #[error("The file does not match the SHA-256 checksum.")]
+    Checksum,
+    #[error("Firmware storage is full.")]
+    Full,
+    #[error("Firmware storage is busy. Try again.")]
+    Busy,
+    #[error("Firmware I/O timed out. Try again.")]
+    Timeout,
+    #[error("This image is unavailable.")]
+    Missing,
+    #[error("The image does not match the vendor, model or version.")]
+    Incompatible,
+    #[error("This checksum belongs to a file with a different name.")]
+    FilenameConflict,
+    #[error("Cannot access firmware storage.")]
+    Io(#[from] io::Error),
+    #[error("Cannot access firmware records.")]
+    Database(#[from] sqlx::Error),
+    #[error("Cannot finish firmware file work.")]
+    Task(#[from] tokio::task::JoinError),
+}
+
+impl From<MultipartError> for Error {
+    fn from(error: MultipartError) -> Self {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Self::TooLarge
+        } else {
+            Self::InvalidUpload
+        }
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let status = match self {
+            Self::Auth(error) => return error.into_response(),
+            Self::InvalidUpload | Self::Checksum | Self::Incompatible => StatusCode::BAD_REQUEST,
+            Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Full => StatusCode::INSUFFICIENT_STORAGE,
+            Self::Busy => StatusCode::TOO_MANY_REQUESTS,
+            Self::Timeout => StatusCode::REQUEST_TIMEOUT,
+            Self::Missing => StatusCode::NOT_FOUND,
+            Self::FilenameConflict => StatusCode::CONFLICT,
+            Self::Io(_) | Self::Database(_) | Self::Task(_) => {
+                tracing::error!(error = ?self, "firmware.storage_failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        (status, Json(json!({ "detail": self.to_string() }))).into_response()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Store {
+    database: SqlitePool,
+    directory: Arc<Path>,
+    io_permit: Arc<Semaphore>,
+}
+
+impl Store {
+    pub(crate) async fn open(
+        recovery: SecretStore,
+        database_path: &Path,
+    ) -> Result<Self, StoreError> {
+        let mut directory = database_path.as_os_str().to_owned();
+        directory.push(".firmware");
+        let directory = spawn_blocking(move || prepare(Path::new(&directory))).await??;
+        let store = Self {
+            database: recovery.database,
+            directory: directory.into(),
+            io_permit: Arc::new(Semaphore::new(1)),
+        };
+        store.reclaim(None).await?;
+        Ok(store)
+    }
+
+    async fn intact(&self, digest: &str, size: i64) -> io::Result<bool> {
+        let path = self.directory.join(digest);
+        let metadata = match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_file() || i64::try_from(metadata.len()).ok() != Some(size) {
+            return Ok(false);
+        }
+        let mut file = File::open(path).await?.take(MAX_IMAGE as u64 + 1);
+        let mut buffer = vec![0; 64 * 1024];
+        let mut hash = Sha256::new();
+        loop {
+            let length = file.read(&mut buffer).await?;
+            if length == 0 {
+                return Ok(hex_digest(hash) == digest);
+            }
+            hash.update(&buffer[..length]);
+        }
+    }
+}
+
+fn hex_digest(hash: Sha256) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    hash.finalize()
+        .into_iter()
+        .flat_map(|byte| [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0xf)]])
+        .map(char::from)
+        .collect()
+}
+
+fn prepare(directory: &Path) -> io::Result<PathBuf> {
+    match DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = directory.symlink_metadata()?;
+    if !metadata.is_dir()
+        || metadata.mode() & 0o7777 != 0o700
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let directory = directory.canonicalize()?;
+    if let Some(parent) = directory.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    fs::File::open(&directory)?.sync_all()?;
+    Ok(directory)
+}
+
+#[derive(sqlx::FromRow)]
+struct Artifact {
+    filename: String,
+    size: i64,
+}
+
+impl Artifact {
+    async fn find(db: &SqlitePool, digest: &str) -> Result<Option<Self>, sqlx::Error> {
+        sqlx::query_as("SELECT filename, size FROM firmware_artifacts WHERE sha256 = ?")
+            .bind(digest)
+            .fetch_optional(db)
+            .await
+    }
+}
+
+pub(crate) fn router(store: Store) -> Router {
+    Router::new()
+        .route("/api/firmware/approve", post(approve))
+        .route("/api/firmware/eligibility", get(eligibility))
+        .with_state(store)
+}
+
+pub(crate) fn upload_router(store: Store) -> Router {
+    Router::new()
+        .route("/api/upload-firmware", post(upload))
+        .with_state(store)
+}
+
+async fn upload(
+    State(store): State<Store>,
+    Extension(actor): Extension<InventoryActor>,
+    request: Request,
+) -> Result<Json<Value>, Error> {
+    if !actor.can_write() {
+        return Err(AuthError::Forbidden.into());
+    }
+    if request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .is_some_and(|length| length > MAX_BODY as u64)
+    {
+        return Err(Error::TooLarge);
+    }
+    let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
+    let (framing, multipart) = Framing::multipart(request).await?;
+    let (staged, filename, digest, size) =
+        timeout(DEADLINE, receive(multipart, &framing, &store.directory))
+            .await
+            .map_err(|_| Error::Timeout)??;
+    // The HTTP write gate drains uploads before restore clears their markers.
+    if let Err(error) = publish(&store, &actor, staged, &filename, &digest, size).await {
+        if let Err(cleanup) = store.reclaim(Some(&digest)).await {
+            tracing::error!(error = ?cleanup, "firmware.cleanup_failed");
+        }
+        return Err(error);
+    }
+    Ok(Json(
+        json!({ "filename": filename, "size": size, "sha256": digest }),
+    ))
+}
+
+async fn publish(
+    store: &Store,
+    actor: &InventoryActor,
+    staged: TempPath,
+    filename: &str,
+    digest: &str,
+    size: i64,
+) -> Result<(), Error> {
+    let path = store.directory.join(digest);
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(_) => {
+            if !check_blob(store, digest, size).await? {
+                return Err(Error::Missing);
+            }
+            let directory = Arc::clone(&store.directory);
+            spawn_blocking(move || sync_directory(&directory)).await??;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            store.mark_upload(digest).await?;
+            let directory = Arc::clone(&store.directory);
+            spawn_blocking(move || install(staged, &directory, &path)).await??;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let mut tx = store.database.begin().await?;
+    let id = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO firmware_artifacts (sha256, filename, size) VALUES (?, ?, ?)
+         ON CONFLICT (sha256) DO NOTHING RETURNING id",
+    )
+    .bind(digest)
+    .bind(filename)
+    .bind(size)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(id) = id {
+        actor.record(&mut tx, "firmware.upload", id).await?;
+    } else {
+        let existing: String =
+            sqlx::query_scalar("SELECT filename FROM firmware_artifacts WHERE sha256 = ?")
+                .bind(digest)
+                .fetch_one(&mut *tx)
+                .await?;
+        if existing != filename {
+            return Err(Error::FilenameConflict);
+        }
+    }
+    sqlx::query("DELETE FROM firmware_pending_uploads WHERE sha256 = ?")
+        .bind(digest)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+fn install(staged: TempPath, directory: &Path, path: &Path) -> Result<(), Error> {
+    let mut remaining = MAX_STORAGE;
+    for (index, entry) in fs::read_dir(directory)?.enumerate() {
+        let entry = entry?;
+        // The staged file already counts toward the storage limit.
+        remaining = remaining
+            .checked_sub(entry.metadata()?.len())
+            .ok_or(Error::Full)?;
+        if index >= MAX_BLOBS {
+            return Err(Error::Full);
+        }
+    }
+    staged
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    sync_directory(directory)?;
+    Ok(())
+}
+
+async fn receive(
+    mut body: Multipart,
+    framing: &Framing,
+    dir: &Path,
+) -> Result<(TempPath, String, String, i64), Error> {
+    let mut upload = None;
+    let mut checksum = None;
+    loop {
+        framing.read_headers();
+        let Some(mut field) = body.next_field().await? else {
+            break;
+        };
+        framing.stream_field();
+        match field.name() {
+            Some("file") if upload.is_none() => {
+                let filename = field
+                    .file_name()
+                    .filter(|name| policy::filename(name))
+                    .ok_or(Error::InvalidUpload)?
+                    .to_owned();
+                let directory = dir.to_owned();
+                let (file, path) = spawn_blocking(move || {
+                    tempfile::Builder::new()
+                        .prefix(STAGING)
+                        .tempfile_in(directory)
+                })
+                .await??
+                .into_parts();
+                let mut file = File::from_std(file);
+                let mut hash = Sha256::new();
+                let mut size = 0;
+                while let Some(bytes) = field.chunk().await? {
+                    size += bytes.len();
+                    if size > MAX_IMAGE {
+                        return Err(Error::TooLarge);
+                    }
+                    file.write_all(&bytes).await?;
+                    hash.update(&bytes);
+                }
+                if size == 0 {
+                    return Err(Error::InvalidUpload);
+                }
+                file.flush().await?;
+                file.sync_all().await?;
+                let size = i64::try_from(size).map_err(|_| Error::TooLarge)?;
+                upload = Some((path, filename, hex_digest(hash), size));
+            }
+            Some("sha256") if checksum.is_none() => {
+                let mut bytes = Vec::with_capacity(64);
+                while let Some(chunk) = field.chunk().await? {
+                    if chunk.len() > 64 - bytes.len() {
+                        return Err(Error::InvalidUpload);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                checksum = String::from_utf8(bytes)
+                    .ok()
+                    .filter(|value| policy::digest(value));
+                if checksum.is_none() {
+                    return Err(Error::InvalidUpload);
+                }
+            }
+            _ => return Err(Error::InvalidUpload),
+        }
+    }
+    let upload = upload.ok_or(Error::InvalidUpload)?;
+    match checksum {
+        Some(checksum) if checksum == upload.2 => Ok(upload),
+        Some(_) => Err(Error::Checksum),
+        None => Err(Error::InvalidUpload),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Match {
+    sha256: String,
+    vendor: String,
+    model: String,
+    running_version: String,
+    target_version: String,
+}
+
+async fn check_blob(store: &Store, digest: &str, size: i64) -> Result<bool, Error> {
+    Ok(timeout(DEADLINE, store.intact(digest, size))
+        .await
+        .map_err(|_| Error::Timeout)??)
+}
+
+async fn approve(
+    State(store): State<Store>,
+    Extension(admin): Extension<Admin>,
+    Json(input): Json<Match>,
+) -> Result<Json<Value>, Error> {
+    let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
+    let image = Artifact::find(&store.database, &input.sha256)
+        .await?
+        .ok_or(Error::Missing)?;
+    if !policy::compatible(&input, &image.filename) {
+        return Err(Error::Incompatible);
+    }
+    if !check_blob(&store, &input.sha256, image.size).await? {
+        return Err(Error::Missing);
+    }
+    let mut tx = store.database.begin().await?;
+    let approval = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO firmware_approvals (sha256, vendor, model, running_version, target_version)
+         VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id",
+    )
+    .bind(&input.sha256)
+    .bind(&input.vendor)
+    .bind(&input.model)
+    .bind(&input.running_version)
+    .bind(&input.target_version)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(id) = approval {
+        admin.record(&mut tx, "firmware.approve", id).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({ "approved": true })))
+}
+
+async fn eligibility(
+    State(store): State<Store>,
+    Form(input): Form<Match>,
+) -> Result<Json<Value>, Error> {
+    let image: Option<Artifact> = sqlx::query_as(
+        "SELECT a.filename, a.size FROM firmware_artifacts a JOIN firmware_approvals p USING (sha256)
+         WHERE a.sha256 = ? AND p.vendor = ? AND p.model = ?
+           AND p.running_version = ? AND p.target_version = ?",
+    ).bind(&input.sha256).bind(&input.vendor).bind(&input.model)
+        .bind(&input.running_version).bind(&input.target_version)
+        .fetch_optional(&store.database).await?;
+    let eligible = match image {
+        Some(image) if policy::compatible(&input, &image.filename) => {
+            let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
+            check_blob(&store, &input.sha256, image.size).await?
+        }
+        _ => false,
+    };
+    Ok(Json(json!({ "eligible": eligible })))
+}

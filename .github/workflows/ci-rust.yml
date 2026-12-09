@@ -56,6 +56,7 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt
         working-directory: .
+      - run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
       - name: Run the Rust acceptance contracts
         working-directory: .
         env:
