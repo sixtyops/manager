@@ -23,7 +23,7 @@ pub(super) async fn inventory(root: &TempDir) -> (Inventory, InventoryActor, i64
     let key = store.setup(false).await.unwrap();
     store.verify(&key, &Admin::for_test()).await.unwrap();
 
-    let inventory = Inventory::new(store);
+    let inventory = Inventory::new(store, watch::channel(()).0);
     let actor = InventoryActor::for_test();
     let site = SiteFields {
         name: Some("Test site".into()),

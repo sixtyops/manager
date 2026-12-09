@@ -21,6 +21,11 @@ from acceptance.auth import complete_setup, login
 from acceptance.fakes.server import serve_fake_devices
 from acceptance.fakes.tachyon import FakeTachyon
 
+from .queue_claim import (
+    ConfigQueueUnavailable, admit, assert_claim_count, assert_job_state, claim, create_site,
+    saved_schedule, utc_ms,
+)
+
 ISSUE_RECOVERY = "https://github.com/sixtyops/manager/issues/1083"
 ISSUE_LEASE = "https://github.com/sixtyops/manager/issues/1077"
 
@@ -595,13 +600,45 @@ def test_restore_upload_limits(recovery_source):
     assert oversized.status_code == 413
 
 
-@pytest.mark.skip(
-    reason=f"Pending {ISSUE_LEASE}: the issue and test map do not define the exact "
-    "state, lease_generation, or stage after lease expiry and restart.",
+@pytest.mark.known_bug(
+    reason="Python has no public configuration queue with durable site leases.",
+    issue=ISSUE_LEASE,
+    raises=ConfigQueueUnavailable,
 )
-def test_queue_lease_restart():
-    pass
+def test_queue_lease_restart(target, admin_password):
+    key = "restart-claim"
+    with target.start() as manager, manager.client() as client:
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
+        site = create_site(client, "Lease restart")
+        job = admit(client, site, key)
+        schedule = saved_schedule(client)
 
+    expiry = "2027-03-07T08:01:00Z"
+    first = claim(target, schedule, site, job, "2027-03-07T08:00:00Z", expiry)
+    assert first == {
+        "state": "claimed", "job_id": job, "generation": 1,
+        "cutoff_utc_ms": utc_ms("2027-03-07T09:45:00Z"),
+    }
+
+    with target.start() as manager, manager.client() as client:
+        login(client, "admin", admin_password)
+        assert admit(client, site, key) == job
+        assert_job_state(client, job, "claimed")
+        assert_claim_count(client, 1)
+
+    replacement_expiry = "2027-03-07T08:02:00Z"
+    assert claim(target, schedule, site, job, "2027-03-07T08:00:59Z", replacement_expiry) == {
+        "state": "unavailable",
+    }
+    assert claim(target, schedule, site, job, expiry, replacement_expiry) == {
+        **first, "generation": first["generation"] + 1,
+    }
+
+    with target.start() as manager, manager.client() as client:
+        login(client, "admin", admin_password)
+        assert_job_state(client, job, "claimed")
+        assert_claim_count(client, 2)
 
 @pytest.mark.known_bug(
     reason="Python has no recovery key setup or secret store redaction contract.",

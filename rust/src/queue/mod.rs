@@ -22,6 +22,7 @@ pub mod windows;
 
 #[path = "../admission/permit.rs"]
 mod permit;
+pub use crate::admission::ClaimWriter;
 pub use permit::{AttemptOutcome, DispatchPermit};
 
 const MAX_QUEUED_JOBS: i64 = 10_000;

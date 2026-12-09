@@ -91,6 +91,23 @@ It defaults to `false`. This read requires an approved pin and a verified
 serial. The probe returns `{"config_read": true}` on success or an `error`
 code on failure. The probe omits the export from its output.
 
+## Run the scheduled queue claim contract
+
+The Rust gate builds the `queue_claim_probe` example on demand. Set
+`ACCEPTANCE_QUEUE_CLAIM_COMMAND` to use a prebuilt probe. Like the reader
+command, this command accepts arguments without a shell.
+
+Create jobs and save the schedule through HTTP. Read the saved schedule back
+before stopping Manager. Pass the workspace database path, site and job IDs,
+schedule, and UTC claim and expiry times to the probe as JSON on standard
+input. The probe uses the same queue lock, claim transaction, and audit writer
+as Manager. It returns one JSON object with the claim result. Restart Manager
+to read the job state and claim audit through HTTP.
+
+Build the probe with `cargo build --locked --example queue_claim_probe` from
+`rust/`. The release build selects only the Manager binary. Rust CI checks
+that the binary omits the probe's clock input marker.
+
 ## Add a test
 
 - Use `manager.client()` for HTTP. Each client has its own cookies. Use

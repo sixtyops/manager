@@ -42,27 +42,31 @@ def test_active_job_event(manager, admin_password):
     with manager.client() as client:
         complete_setup(client, admin_password)
         login(client, "admin", admin_password)
-        response = client.post(
-            "/api/config-jobs",
-            json={"site_id": "acceptance-site", "stages": ["ap"]},
-        )
-        assert response.status_code == 202
+        cookie = "; ".join(f"{key}={value}" for key, value in client.cookies.items())
+        headers = {"Cookie": cookie}
 
-    with connect(_ws_url(manager), additional_headers={"Cookie": "; ".join(
-        f"{key}={value}" for key, value in client.cookies.items()
-    )}, open_timeout=3) as ws:
-        events = [json.loads(ws.recv(timeout=3)) for _ in range(2)]
-        event = next(item for item in events if item["type"] == "job_started")
-        assert event == {
-            "type": "job_started",
-            "job_id": response.json()["job_id"],
-            "device_count": 0,
-            "firmware_names": [],
-            "ap_cpe_map": {},
-            "device_roles": {},
-            "device_parent": {},
-            "bank_mode": "single",
-        }
+        with connect(_ws_url(manager), additional_headers=headers, open_timeout=3) as ws:
+            assert json.loads(ws.recv(timeout=3))["type"] == "topology_update"
+            response = client.post(
+                "/api/config-jobs",
+                json={"site_id": "acceptance-site", "stages": ["ap"]},
+            )
+            assert response.status_code == 202
+            event = {
+                "type": "job_started",
+                "job_id": response.json()["job_id"],
+                "device_count": 0,
+                "firmware_names": [],
+                "ap_cpe_map": {},
+                "device_roles": {},
+                "device_parent": {},
+                "bank_mode": "single",
+            }
+            assert json.loads(ws.recv(timeout=3)) == event
+
+        with connect(_ws_url(manager), additional_headers=headers, open_timeout=3) as ws:
+            assert json.loads(ws.recv(timeout=3))["type"] == "topology_update"
+            assert json.loads(ws.recv(timeout=3)) == event
 
 
 def test_connect_rejects_unauthenticated_client(manager):
