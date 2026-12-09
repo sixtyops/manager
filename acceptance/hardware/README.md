@@ -14,11 +14,17 @@ the live controller from the merged main archive. Set
 test dependencies installed outside the checkout. Use the private access
 files from the [dev hardware SOP](../../docs/dev-hardware-validation.md).
 
-The owner must reserve the AP in the private AP access file for the named
-run. Confirm all manual pushes and rollbacks on that AP have finished.
+The owner must reserve the AP in the private AP access file for the named run.
+Set `AP owner reservation: <AP IP> <AP serial> <run-name>` with one space
+between values. Use the values from `AP IP` and `AP serial` in that file.
+Confirm that all manual pushes and rollbacks on the AP are complete.
 Exclude new manual pushes and rollbacks through restore and read-back,
-including operator-led recovery if needed. Pass the reservation name as
-`--owner-reservation`. The journal records the name and AP before dispatch.
+including operator-led recovery if needed. Pass the run name as
+`--owner-reservation`.
+
+The wrapper checks the reservation before SSH. The adapter checks it before
+connecting and before each config POST. The journal records the run name
+and AP before dispatch.
 The bench refuses active firmware jobs, running config enforcement, or an
 unavailable writer check.
 

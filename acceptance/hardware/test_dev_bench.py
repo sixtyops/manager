@@ -12,12 +12,20 @@ import pytest
 
 from ..fakes import serve_fake_devices
 from . import stage
-from .dev_bench import DevBench, Radio, encode
+from .dev_bench import DevBench, Radio, encode, from_environment
 from .test_tachyon_selection import CONFIG, DEV_SERIAL, FAKE_IP, LocalManagerSession, recording_handler
 from scripts.bench import acceptance_lock, lab_update
 
 AP = stage.Device(FAKE_IP, "ap")
 RESERVATION = "offline-round-trip"
+
+
+def ap_access_file(tmp_path, reservation, *, serial=DEV_SERIAL):
+    path = tmp_path.resolve() / "ap.env"
+    path.write_text(f"AP IP: {FAKE_IP}\nAP serial: {serial}\n{reservation}")
+    path.chmod(0o600)
+    return path
+
 
 @contextmanager
 def holder(path):
@@ -118,7 +126,7 @@ def certificate_fingerprint():
 @pytest.mark.parametrize("fault", [
     None, "connected peer", "managed child", "wrong serial", "wrong certificate",
     "unvalidated", "firmware", "lost reply", "AP removed", "firmware writer",
-    "config writer", "writer check failed",
+    "config writer", "writer check failed", "reservation removed",
 ])
 def test_adapter_uses_exact_ap_plan(tmp_path, fault, monkeypatch):
     handler, config_writes = radio_fixture(peer=fault == "connected peer", lose_reply=fault == "lost reply")
@@ -128,7 +136,10 @@ def test_adapter_uses_exact_ap_plan(tmp_path, fault, monkeypatch):
         fingerprint = "0" * 64 if fault == "wrong certificate" else certificate_fingerprint()
         radio = Radio(FAKE_IP, "other" if fault == "wrong serial" else DEV_SERIAL,
                       fingerprint, "fake-user", "fake-password")
-        bench = DevBench(radio, lock.stdout.fileno(), lock.stdin.fileno(), owner_reservation=RESERVATION)
+        access = ap_access_file(tmp_path, f"AP owner reservation: {FAKE_IP} {radio.serial} {RESERVATION}\n",
+                                serial=radio.serial)
+        bench = DevBench(radio, lock.stdout.fileno(), lock.stdin.fileno(),
+                         owner_reservation=RESERVATION, ap_access_file=access)
         bench.session = ManagerFake(handler, managed_child=fault == "managed child")
         monkeypatch.setattr(stage, "READ_POLL_SECONDS", 0)
         deadline = monotonic() + 10
@@ -141,13 +152,16 @@ def test_adapter_uses_exact_ap_plan(tmp_path, fault, monkeypatch):
             "config writer": {"enforce_running": True},
             "writer check failed": {"writer_check_failed": True},
         }
-        if fault in late_faults:
+        if fault in late_faults or fault == "reservation removed":
             exchange = acceptance_lock.exchange
 
             def change_during_dispatch(read_fd, write_fd, command, data=None):
                 confirmed = exchange(read_fd, write_fd, command, data)
                 if confirmed and command == "audit" and data["status"] == "dispatch":
-                    vars(bench.session).update(late_faults[fault])
+                    if fault == "reservation removed":
+                        access.unlink()
+                    else:
+                        vars(bench.session).update(late_faults[fault])
                 return confirmed
 
             monkeypatch.setattr(acceptance_lock, "exchange", change_during_dispatch)
@@ -192,9 +206,36 @@ def test_adapter_uses_exact_ap_plan(tmp_path, fault, monkeypatch):
         assert config_writes == ([] if fault else ["Manager dev acceptance", "Starting location"])
 
 
-def test_missing_owner_reservation_refuses_before_connecting():
-    with pytest.raises(stage.Refused, match="owner reservation"):
-        DevBench(radio=None, read_fd=-1, write_fd=-1)
+@pytest.mark.parametrize("entry,mode,accepted", [
+    ("", 0o600, False),
+    (f"{FAKE_IP} {DEV_SERIAL} another-run", 0o600, False),
+    (f"192.0.2.20 {DEV_SERIAL} {RESERVATION}", 0o600, False),
+    (f"{FAKE_IP} other-serial {RESERVATION}", 0o600, False),
+    (f"{FAKE_IP} {DEV_SERIAL} {RESERVATION}", 0o644, False),
+    (f"{FAKE_IP} {DEV_SERIAL} {RESERVATION}", 0o600, True),
+])
+def test_adapter_requires_protected_reservation(tmp_path, monkeypatch, entry, mode, accepted):
+    access = ap_access_file(tmp_path, f"AP owner reservation: {entry}\n" if entry else "")
+    access.chmod(mode)
+    for key, value in {
+        "AP_IP": FAKE_IP,
+        "AP_SERIAL": DEV_SERIAL,
+        "AP_CERT_SHA256": "0" * 64,
+        "AP_USER": "fake-user",
+        "AP_PASS": "fake-password",
+        "AP_ACCESS_FILE": str(access),
+        "OWNER_RESERVATION": RESERVATION,
+        "LOCK_READ_FD": "-1",
+        "LOCK_WRITE_FD": "-1",
+    }.items():
+        monkeypatch.setenv(f"SIXTYOPS_BENCH_{key}", value)
+    if accepted:
+        bench = from_environment()
+        assert bench.ap == AP
+        assert bench.owner_reservation == RESERVATION
+    else:
+        with pytest.raises(stage.Refused, match="owner reservation"):
+            from_environment()
 
 
 def test_pending_holder_keeps_record_and_replacement_refuses(tmp_path):
@@ -230,7 +271,9 @@ def test_python_config_round_trip_uses_existing_api(target, admin_password, tmp_
         client.post("/api/aps", data={"ip": FAKE_IP, "username": "admin",
                                       "password": "fake-password"}).raise_for_status()
         radio = Radio(FAKE_IP, DEV_SERIAL, certificate_fingerprint(), "fake-user", "fake-password")
-        bench = DevBench(radio, lock.stdout.fileno(), lock.stdin.fileno(), owner_reservation=RESERVATION)
+        access = ap_access_file(tmp_path, f"AP owner reservation: {FAKE_IP} {DEV_SERIAL} {RESERVATION}\n")
+        bench = DevBench(radio, lock.stdout.fileno(), lock.stdin.fileno(),
+                         owner_reservation=RESERVATION, ap_access_file=access)
         bench.session = LocalManagerSession(client)
         stage.run(bench, connection=lambda: nullcontext(bench.session), plans=(stage.config_plan,))
         assert client.get("/api/active-jobs").json() == {"jobs": []}

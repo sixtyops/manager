@@ -8,8 +8,10 @@ from http.cookies import SimpleCookie
 from ipaddress import IPv4Address
 import json
 import os
+from pathlib import Path
 import re
 import ssl
+import stat
 from time import monotonic
 from types import MappingProxyType
 
@@ -27,6 +29,37 @@ def version(value):
     stage.require(match is not None, "Exact firmware build unavailable")
     revision = match[2] or match[3]
     return f"{match[1]}.{revision}" if revision else match[1]
+
+
+def require_owner_reservation(access_file, radio, run_name):
+    stage.require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}", run_name),
+                  "A named owner reservation for the bench AP is required")
+    expected = {
+        b"AP IP": radio.ip.encode(),
+        b"AP serial": radio.serial.encode(),
+        b"AP owner reservation": f"{radio.ip} {radio.serial} {run_name}".encode(),
+    }
+    matched = set()
+    message = "The protected owner reservation does not match the selected AP and run"
+    try:
+        path = Path(access_file).absolute()
+        stage.require(not any(part.is_symlink() for part in (path, *path.parents))
+                      and not path.resolve().is_relative_to(Path(__file__).resolve().parents[2]),
+                      message)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with open(path, "rb", opener=lambda name, _: os.open(name, flags)) as source:
+            info = os.fstat(source.fileno())
+            stage.require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                          and stat.S_IMODE(info.st_mode) in (0o400, 0o600), message)
+            for line in source:
+                key, sep, value = line.partition(b":")
+                key = key.strip()
+                if key in expected:
+                    stage.require(sep and key not in matched and expected[key] == value.strip(), message)
+                    matched.add(key)
+    except (OSError, ValueError):
+        raise stage.Refused(message) from None
+    stage.require(matched == expected.keys(), message)
 
 
 class Radio:
@@ -98,12 +131,12 @@ class Radio:
 
 
 class DevBench:
-    def __init__(self, radio, read_fd, write_fd, *, owner_reservation=""):
-        stage.require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}", owner_reservation),
-                      "A named owner reservation for the bench AP is required")
+    def __init__(self, radio, read_fd, write_fd, *, owner_reservation, ap_access_file):
+        require_owner_reservation(ap_access_file, radio, owner_reservation)
         self.radio = radio
         self.ap = stage.Device(radio.ip, "ap")
         self.owner_reservation = owner_reservation
+        self.ap_access_file = ap_access_file
         self.fds = (read_fd, write_fd)
         self.session = None
         self.next_changes = []
@@ -195,6 +228,7 @@ class DevBench:
         return True
 
     def config_request(self, change, token, deadline, *, dry_run):
+        require_owner_reservation(self.ap_access_file, self.radio, self.owner_reservation)
         path = "/cgi.lua/config" + ("?dry_run=true" if dry_run else "")
         result, _ = self.radio.request("POST", path, deadline, token=token,
                                        body=self.configs[change.after.config_hash])
@@ -273,4 +307,5 @@ def from_environment():
                   value("SIXTYOPS_BENCH_AP_PASS"))
     return DevBench(radio, int(value("SIXTYOPS_BENCH_LOCK_READ_FD")),
                     int(value("SIXTYOPS_BENCH_LOCK_WRITE_FD")),
-                    owner_reservation=os.environ.get("SIXTYOPS_BENCH_OWNER_RESERVATION", ""))
+                    owner_reservation=os.environ.get("SIXTYOPS_BENCH_OWNER_RESERVATION", ""),
+                    ap_access_file=value("SIXTYOPS_BENCH_AP_ACCESS_FILE"))

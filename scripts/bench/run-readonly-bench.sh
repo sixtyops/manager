@@ -382,6 +382,7 @@ set +e
   unset SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_SM_303L_IP SIXTYOPS_BENCH_SM_303X_IP
   unset SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS
   unset SIXTYOPS_BENCH_AP_SERIAL SIXTYOPS_BENCH_AP_CERT_SHA256
+  reserved_ap_run=""
   redact_n=0
   seen_keys="|"
   parse_access_source() {
@@ -397,7 +398,7 @@ set +e
         "Manager URL" | "Manager CA file" | "Manager username" | "Manager password")
           [ "$source_kind" = manager ] || [ "$source_kind" = legacy ] || { echo "run-readonly-bench: REFUSED: a key is in the wrong access source" >&2; return 2; }
           ;;
-        "AP IP" | "TNS-100 IP" | "303L SM IP" | "303X SM IP" | "Shared device username" | "Shared device password" | "AP serial" | "AP certificate SHA256")
+        "AP IP" | "TNS-100 IP" | "303L SM IP" | "303X SM IP" | "Shared device username" | "Shared device password" | "AP serial" | "AP certificate SHA256" | "AP owner reservation")
           [ "$source_kind" = ap ] || [ "$source_kind" = legacy ] || { echo "run-readonly-bench: REFUSED: a key is in the wrong access source" >&2; return 2; }
           ;;
         *) echo "run-readonly-bench: REFUSED: an access source has an unsupported key" >&2; return 2 ;;
@@ -414,6 +415,7 @@ set +e
         "AP IP") export SIXTYOPS_TEST_AP_IP="$value" SIXTYOPS_TEST_CONFIG_AP_IP="$value" SIXTYOPS_BENCH_AP_IP="$value" ;;
         "AP serial") export SIXTYOPS_BENCH_AP_SERIAL="$value" ;;
         "AP certificate SHA256") export SIXTYOPS_BENCH_AP_CERT_SHA256="$value" ;;
+        "AP owner reservation") reserved_ap_run="$value" ;;
         "TNS-100 IP") export SIXTYOPS_TEST_SWITCH_IP="$value" ;;
         "303L SM IP") export SIXTYOPS_BENCH_SM_303L_IP="$value" ;;
         "303X SM IP") export SIXTYOPS_BENCH_SM_303X_IP="$value" ;;
@@ -460,6 +462,12 @@ set +e
   if [ -n "$missing" ]; then
     echo "run-readonly-bench: REFUSED: required access fields are missing" >&2
     exit 2
+  fi
+  if [ "$mode" = hardware-acceptance ]; then
+    [ "$reserved_ap_run" = "$SIXTYOPS_BENCH_AP_IP $SIXTYOPS_BENCH_AP_SERIAL $owner_reservation" ] \
+      || refuse "the protected owner reservation does not match the selected AP and run"
+    ap_access_dir=$(physical_dir "$(dirname "$ap_access_file")") || refuse "the AP access source is unavailable"
+    export SIXTYOPS_BENCH_AP_ACCESS_FILE="$ap_access_dir/${ap_access_file##*/}"
   fi
   if [ "$mode" = lab-update ] && [ -z "${SIXTYOPS_BENCH_SM_303L_IP:-}" ] && [ -z "${SIXTYOPS_BENCH_SM_303X_IP:-}" ]; then
     echo "run-readonly-bench: REFUSED: lab-update requires at least one approved SM IP" >&2

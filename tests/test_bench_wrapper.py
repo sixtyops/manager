@@ -258,14 +258,18 @@ def test_wrapper_refuses_short_access_value(tmp_path):
     assert "bench-user" not in output
 
 
-def _make_bench_repo(tmp_path):
+def _make_bench_repo(tmp_path, *, live_wrapper=False):
     base_env = {"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME": str(tmp_path)}
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "README").write_text("bench\n")
+    if live_wrapper:
+        wrapper = repo / WRAPPER.relative_to(REPO)
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_bytes(WRAPPER.read_bytes())
     for cmd in (
         ["git", "init", "-q"],
-        ["git", "add", "README"],
+        ["git", "add", "."],
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
         ["git", "update-ref", "refs/remotes/origin/main", "HEAD"],
     ):
@@ -285,7 +289,7 @@ def _make_bench_repo(tmp_path):
     None,
 ])
 def test_live_wrapper_refuses_candidate_bench_changes_or_missing_reservation(tmp_path, changed_path):
-    env, repo, _ = _make_bench_repo(tmp_path)
+    env, repo, _ = _make_bench_repo(tmp_path, live_wrapper=True)
 
     def git(*args):
         return subprocess.run(["git", *args], cwd=repo, env=env, check=True,
@@ -296,11 +300,6 @@ def test_live_wrapper_refuses_candidate_bench_changes_or_missing_reservation(tmp
         git("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
             "commit", "-q", "-m", "bench fixture")
 
-    wrapper = repo / WRAPPER.relative_to(REPO)
-    wrapper.parent.mkdir(parents=True)
-    wrapper.write_bytes(WRAPPER.read_bytes())
-    commit()
-    git("update-ref", "refs/remotes/origin/main", "HEAD")
     reservation = []
     invoked_wrapper = WRAPPER
     if changed_path == "invoked wrapper":
@@ -332,6 +331,50 @@ def _access_file(path, contents, mode=0o600):
     path.write_text(contents)
     path.chmod(mode)
     return path
+
+
+@pytest.mark.parametrize("entry,accepted", [
+    ("", False),
+    ("192.0.2.20 fake-serial another-run", False),
+    ("192.0.2.21 fake-serial offline-proof", False),
+    ("192.0.2.20 other-serial offline-proof", False),
+    ("192.0.2.20 fake-serial offline-proof", True),
+])
+def test_live_wrapper_checks_protected_reservation_before_ssh(tmp_path, entry, accepted):
+    tmp_path = tmp_path.resolve()
+    env, repo, head = _make_bench_repo(tmp_path, live_wrapper=True)
+    manager = _access_file(tmp_path / "manager.env",
+                           "Manager URL: https://sixtyops-dev.infra.treehouse.mn\n"
+                           "Manager CA file: /tmp/ca.pem\nManager username: fake-user\n"
+                           "Manager password: fake-manager-pass\n")
+    ap = _access_file(tmp_path / "ap.env",
+                      "AP IP: 192.0.2.20\nAP serial: fake-serial\nAP certificate SHA256: fake-cert\n"
+                      "Shared device username: fake-user\nShared device password: fake-ap-pass\n"
+                      + (f"AP owner reservation: {entry}\n" if entry else ""))
+    ssh_stub = tmp_path / "ssh"
+    ssh_stub.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$SSH_CALLS"\nexit 1\n')
+    ssh_stub.chmod(0o755)
+    calls = tmp_path / "ssh-calls"
+    result = subprocess.run(
+        [str(WRAPPER), head, "--mode", "hardware-acceptance", "--owner-reservation", "offline-proof"],
+        cwd=repo, capture_output=True, text=True, timeout=10,
+        env={**env, "PATH": f"{tmp_path}:{env['PATH']}", "SSH_CALLS": str(calls),
+             "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE": str(manager),
+             "SIXTYOPS_BENCH_AP_ACCESS_FILE": str(ap),
+             "SIXTYOPS_BENCH_DEV_HOST_ALIAS": "fake-host",
+             "SIXTYOPS_BENCH_PYTHON": "/usr/bin/true",
+             "SIXTYOPS_BENCH_SUMMARY_DIR": str(tmp_path / "out")},
+    )
+    output = result.stdout + result.stderr
+    if accepted:
+        assert result.returncode == 1, output
+        assert calls.read_text().splitlines() == ["-T fake-host hostname"]
+    else:
+        assert result.returncode == 2, output
+        assert "the protected owner reservation does not match the selected AP and run" in output
+        assert not calls.exists()
+    assert "fake-ap-pass" not in output
+    assert "fake-manager-pass" not in output
 
 
 def _run_local_poll(tmp_path, *, manager=None, ap=None, legacy=None, python_stub=None, env_extra=None):
