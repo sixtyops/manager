@@ -1,15 +1,16 @@
-"""Run the read-only Tachyon probe against a local device over HTTPS."""
+"""Check vendor reads against local HTTPS devices."""
 
 import hashlib
 import json
 import os
 import secrets
 import shlex
+import sqlite3
 import ssl
 import subprocess
 import threading
 import time
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -17,7 +18,10 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
+from .auth import complete_setup, login
 from .fakes.tachyon import FakeTachyon
+from .fakes.wave import API as WAVE_API, FakeWave
+from .test_inventory import verify_inventory_recovery
 
 ROOT = Path(__file__).resolve().parents[1]
 IP = "127.0.0.1"
@@ -156,7 +160,7 @@ def _fault_handler(fault, traffic, credentials, firmware, read_delay, disconnect
 
 
 @contextmanager
-def _device(context, handler):
+def _device(context, handler, *, port=0):
     class DeviceServer(ThreadingHTTPServer):
         daemon_threads = False
 
@@ -177,7 +181,7 @@ def _device(context, handler):
                     return
             super().finish_request(connection, address)
 
-    with DeviceServer((IP, 0), handler) as server:
+    with DeviceServer((IP, port), handler) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()
         try:
@@ -305,3 +309,87 @@ def test_tachyon_poll_faults(read_tachyon, device_tls):
     result, traffic = poll(config_export=True, expected=REGISTERED)
     assert result == {"error": "identity_mismatch"}
     assert traffic.logins == 0 and not traffic.reads
+
+
+def _wait_for_poll(read, ready):
+    deadline = time.monotonic() + 10
+    result = read()
+    while not ready(result) and time.monotonic() < deadline:
+        time.sleep(0.05)
+        result = read()
+    assert ready(result), result
+    return result
+
+
+@pytest.mark.skipif(os.environ.get("ACCEPTANCE_TARGET") != "rust", reason="Requires the Rust poller")
+@pytest.mark.parametrize("role, model", [("ap", "Wave-AP"), ("cpe", "Wave-Nano")], ids=["ap", "cpe"])
+def test_wave_poll(target, admin_password, tmp_path, role, model):
+    tls, fingerprint = _device_tls(tmp_path / "tls", ca="FALSE")
+    pin = bytes(fingerprint)
+    wave = FakeWave(IP, poll_role=role)
+    requests = []
+
+    class Handler(wave.handler()):
+        def dispatch(self):
+            requests.append((self.command, self.path))
+            super().dispatch()
+
+        do_GET = do_POST = do_PUT = dispatch
+
+    with (_device(tls, Handler, port=443), target.start(fake_device_ips=(IP,)) as manager,
+          manager.client() as client, closing(sqlite3.connect(manager.db_path)) as db):
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
+        verify_inventory_recovery(client)
+        site = client.post("/api/sites", json={"name": "Wave site"})
+        assert site.status_code == 200
+        fields = {
+            "site_id": site.json()["id"], "vendor": "Ubiquiti",
+            "username": "admin", "password": "fake",
+        }
+        if role == "cpe":
+            parent = client.post("/api/devices", json={
+                **fields, "ip": "192.0.2.1", "model": "Unsupported parent", "role": "ap",
+            })
+            assert parent.status_code == 200
+            fields["parent_device_id"] = parent.json()["id"]
+        registered = client.post("/api/devices", json={**fields, "ip": IP, "role": role, "model": model})
+        assert registered.status_code == 200
+        device_id = registered.json()["id"]
+
+        # Pin approval and verified identity have no public HTTP fields yet.
+        def observation():
+            return db.execute(
+                "SELECT pending_fingerprint, last_error, verified_serial, firmware_version "
+                "FROM devices WHERE id = ?", (device_id,),
+            ).fetchone()
+
+        assert _wait_for_poll(observation, lambda row: row[0] is not None) == (
+            pin, "trust_pending", None, None,
+        )
+        assert not requests
+        with db:
+            assert db.execute(
+                "UPDATE devices SET pinned_fingerprint = pending_fingerprint, "
+                "pending_fingerprint = NULL, pin_approved_by = 'admin', pin_approved_at = unixepoch(), "
+                "poll_revision = poll_revision + 1, next_poll_at = 0 "
+                "WHERE id = ? AND pending_fingerprint = ?", (device_id, pin),
+            ).rowcount == 1
+
+        key = {"ap": "aps", "cpe": "cpes"}[role]
+
+        def status():
+            response = client.get(f"/api/{key}")
+            assert response.status_code == 200
+            return next(row for row in response.json()[key] if row["id"] == device_id)
+
+        online = _wait_for_poll(status, lambda row: row["status"] == "online")
+        assert online["last_seen_at"] > 0
+        assert observation() == (None, None, wave.serial, wave.firmware)
+        assert requests == [
+            ("GET", f"{WAVE_API}/public/device"),
+            ("POST", f"{WAVE_API}/user/login"),
+            ("GET", f"{WAVE_API}/device"),
+            ("GET", f"{WAVE_API}/system/airos/configuration"),
+            ("POST", f"{WAVE_API}/user/logout"),
+        ]
