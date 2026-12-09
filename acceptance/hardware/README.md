@@ -1,6 +1,10 @@
 # Manager dev hardware acceptance
 
 Run the offline refusal tests with `python -m pytest -v acceptance/hardware`.
+The Tachyon fake needs loopback port 443. See the
+[acceptance suite setup](../README.md#run-the-fake-device-tests). The offline stage
+uses a local Manager process for inventory and records requests at the fake.
+The fake rejects the config write from the selected dev case.
 The live case skips by default and in CI.
 
 For a named run, use the host, private access source, and existing lock in the
@@ -62,8 +66,6 @@ recovery record.
 - Connect the bench adapter to the lab-update lane and its active-jobs API
   after [#1048](https://github.com/sixtyops/manager/pull/1048) merges. Verify
   single-device dispatch, the firmware dry run, and restore of both banks.
-- Verify refusal at the device interface with the T2 Tachyon fake after
-  [#1095](https://github.com/sixtyops/manager/issues/1095) lands.
 
-Track both items and the named Python and Rust live runs in
+Track the adapter and the named Python and Rust live runs in
 [#1101](https://github.com/sixtyops/manager/issues/1101).
