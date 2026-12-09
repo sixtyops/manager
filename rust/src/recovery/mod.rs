@@ -288,6 +288,6 @@ fn unwrap_keyring(row: &RecoveryRow, key: &str) -> Result<MultiFernet, StoreErro
 
 #[cfg(test)]
 #[path = "../snapshots/tests.rs"]
-mod snapshot_tests;
+pub(crate) mod snapshot_tests;
 #[cfg(test)]
 mod tests;

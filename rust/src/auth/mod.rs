@@ -349,6 +349,28 @@ impl InventoryActor {
         matches!(self.0.role, Role::Admin | Role::Operator)
     }
 
+    pub(crate) fn id(&self) -> i64 {
+        self.0.id
+    }
+
+    pub(crate) async fn record_backup(
+        &self,
+        conn: &mut SqliteConnection,
+        action: &str,
+        device: i64,
+        operation: &str,
+    ) -> Result<(), AuthError> {
+        Audit(operation.to_owned())
+            .record(
+                conn,
+                Some(&self.0.username),
+                action,
+                Some(&device.to_string()),
+            )
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn record(
         &self,
         conn: &mut SqliteConnection,

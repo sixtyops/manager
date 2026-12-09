@@ -13,7 +13,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::{ConfigError, auth, config::Config, health, recovery};
+use crate::{ConfigError, auth, config::Config, health, recovery, snapshots};
 
 #[path = "../inventory/mod.rs"]
 pub(crate) mod inventory;
@@ -40,6 +40,9 @@ pub enum StartupError {
     /// Manager could not reopen the recovery store.
     #[error("Cannot open the recovery store: {0}")]
     Recovery(#[from] recovery::StoreError),
+    /// Manager could not open the durable queue.
+    #[error("Cannot open the durable queue: {0}")]
+    Queue(#[from] crate::queue::QueueError),
     /// Manager could not register a shutdown signal.
     #[error("Cannot register the shutdown signal: {0}")]
     Signal(#[source] io::Error),
@@ -81,6 +84,7 @@ pub async fn serve() -> Result<(), StartupError> {
         .await
         .map_err(StartupError::Bind)?;
     let inventory = inventory::Inventory::new(recovery.clone());
+    let backups = snapshots::web::Backups::open(recovery.clone()).await?;
     let gate = std::sync::Arc::new(RwLock::new(()));
     let app = Router::new()
         .route("/healthz", get(health::check))
@@ -89,7 +93,7 @@ pub async fn serve() -> Result<(), StartupError> {
             database.pool().clone(),
             &public_origin,
             recovery::web::router(recovery).merge(crate::audit::router(database.pool().clone())),
-            inventory::router(inventory.clone()),
+            inventory::router(inventory.clone()).merge(snapshots::web::router(backups)),
         ));
     let app = app.layer(axum::middleware::from_fn_with_state(
         gate.clone(),

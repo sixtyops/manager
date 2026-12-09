@@ -1,6 +1,8 @@
 //! Storage for scrubbed device configuration versions.
 
+mod poll;
 mod scrub;
+pub(crate) mod web;
 
 use std::future::poll_fn;
 
@@ -25,7 +27,7 @@ pub enum SnapshotError {
 }
 
 /// Metadata from a saved or deduplicated capture.
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
 pub struct Decision {
     pub id: i64,
     pub changed: bool,
@@ -206,12 +208,36 @@ pub(crate) async fn validate_backup(
             "SELECT id, device_id, captured_at, schema_version, config_hash, generation, ciphertext
              FROM backup.config_snapshots",
         )
-        .fetch(conn);
+        .fetch(&mut *conn);
         while let Some(row) = poll_fn(|cx| rows.as_mut().poll_next(cx))
             .await
             .transpose()?
         {
             row.decrypt(generation, keys)?;
+        }
+    }
+    let has_backup_jobs: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM backup.sqlite_schema WHERE name = 'queue_backup_jobs')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if has_backup_jobs {
+        let mut results = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT state, result FROM backup.queue_backup_jobs AS b
+             JOIN backup.queue_jobs AS q ON q.id = b.job_id",
+        )
+        .fetch(&mut *conn);
+        while let Some((state, result)) = poll_fn(|cx| results.as_mut().poll_next(cx))
+            .await
+            .transpose()?
+        {
+            match result {
+                None if state == "claimed" => {}
+                Some(result)
+                    if poll::Outcome::parse(&result)
+                        .is_some_and(|value| value.state() == state) => {}
+                _ => return Err(StoreError::Authentication),
+            }
         }
     }
     Ok(())

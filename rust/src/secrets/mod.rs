@@ -95,6 +95,16 @@ impl SecretStore {
         id: &str,
         pending_version: Option<i64>,
     ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        self.device_secret_version(id, pending_version)
+            .await
+            .map(|(_, value)| value)
+    }
+
+    pub(crate) async fn device_secret_version(
+        &self,
+        id: &str,
+        pending_version: Option<i64>,
+    ) -> Result<(i64, Zeroizing<Vec<u8>>), StoreError> {
         let read_slot = self.slot_readers.read().await;
         let mut tx = self.database.begin().await?;
         let (active_generation, keyring) = self.verified_keyring(&mut tx).await?;
@@ -115,7 +125,10 @@ impl SecretStore {
         if generation != active_generation {
             return Err(StoreError::Authentication);
         }
-        decrypt_secret(&keyring, id, version, generation, &token)
+        Ok((
+            version,
+            decrypt_secret(&keyring, id, version, generation, &token)?,
+        ))
     }
 }
 

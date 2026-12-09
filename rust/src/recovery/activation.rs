@@ -184,6 +184,20 @@ async fn replace_rows(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
         .execute(&mut *conn)
         .await?;
     }
+    if version >= 18 {
+        sqlx::raw_sql(
+            "INSERT INTO main.queue_jobs (id, operation_key, site_id, state, created_at, updated_at)
+                 SELECT q.id, q.operation_key, q.site_id, q.state, q.created_at, q.updated_at
+                 FROM backup.queue_jobs AS q JOIN backup.queue_backup_jobs AS b ON b.job_id = q.id
+                 JOIN main.devices AS d ON d.id = b.device_id
+                 WHERE q.state IN ('done', 'failed') AND b.result IS NOT NULL;
+             INSERT INTO main.queue_backup_jobs (job_id, device_id, result)
+                 SELECT b.job_id, b.device_id, b.result FROM backup.queue_backup_jobs AS b
+                 JOIN main.queue_jobs AS q ON q.id = b.job_id;",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
     if version >= 13 {
         sqlx::raw_sql(
             "INSERT INTO main.ap_groups (id, name, revision)

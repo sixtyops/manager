@@ -27,7 +27,7 @@ impl<A: ClaimAudit> Queue<A> {
             return Ok(None);
         };
         let retired = if current.is_some() {
-            Self::retire_expired_poll(&mut tx, site_id, now.utc_ms).await?
+            Self::retire_expired_read(&mut tx, site_id, now.utc_ms).await?
         } else {
             false
         };
@@ -68,7 +68,18 @@ impl<A: ClaimAudit> Queue<A> {
         Ok(Some(lease))
     }
 
-    pub(super) async fn retire_expired_poll(
+    pub(super) async fn retire_expired_read(
+        conn: &mut SqliteConnection,
+        site: &str,
+        now: i64,
+    ) -> sqlx::Result<bool> {
+        if Self::retire_expired_backup(conn, site).await? {
+            return Ok(true);
+        }
+        Self::retire_expired_poll(conn, site, now).await
+    }
+
+    async fn retire_expired_poll(
         conn: &mut SqliteConnection,
         site: &str,
         now: i64,

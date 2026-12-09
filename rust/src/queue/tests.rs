@@ -771,3 +771,92 @@ async fn scheduled_claim_leaves_readback_available_outside_the_window() -> Resul
     assert_eq!(lease.generation(), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn backup_cannot_finish_at_expiry_or_enter_write_recovery() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    let clock = TestClock(Instant::now());
+    let first = LeaseRequest::new("first", clock.at(100), 200)?;
+    let next = LeaseRequest::new("next", clock.at(100), 300)?;
+    let key = "backup:1:1:operation";
+    let lease = queue
+        .claim_backup(1, &site, key, &first, || clock.at(100))
+        .await?
+        .ok_or(TestError::NoReadyClaim)?;
+
+    assert!(
+        queue
+            .claim_poll(1, 0, &site, &next, || clock.at(199))
+            .await?
+            .is_none()
+    );
+    assert!(queue.claim(&site, &next, || clock.at(199)).await?.is_none());
+    assert!(
+        queue
+            .current_claim(&site, &first, || clock.at(199))
+            .await?
+            .is_none()
+    );
+    assert!(matches!(
+        queue
+            .transition(&lease, || clock.at(199), Transition::RecordDispatch)
+            .await,
+        Err(QueueError::TransitionRejected)
+    ));
+    let mut tx = queue.pool.begin_with("BEGIN IMMEDIATE").await?;
+    assert!(matches!(
+        queue
+            .finish_backup(&mut tx, &lease, "{}", true, clock.at(200))
+            .await,
+        Err(QueueError::TransitionRejected)
+    ));
+    tx.rollback().await?;
+
+    let retry = queue
+        .claim_backup(1, &site, key, &next, || clock.at(200))
+        .await?
+        .ok_or(TestError::NoReadyClaim)?;
+    assert!(retry.generation() > lease.generation());
+    let mut tx = queue.pool.begin_with("BEGIN IMMEDIATE").await?;
+    queue
+        .finish_backup(&mut tx, &retry, "{}", true, clock.at(201))
+        .await?;
+    tx.commit().await?;
+
+    assert_eq!(queue.backup_result(key).await?, Some(Some("{}".into())));
+    assert!(
+        queue
+            .claim_backup(1, &site, key, &next, || clock.at(202))
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn backup_does_not_take_an_expired_write_for_recovery() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    let clock = TestClock(Instant::now());
+    let writer = LeaseRequest::new("writer", clock.at(100), 200)?;
+    let backup = LeaseRequest::new("backup", clock.at(100), 300)?;
+    let job = queue.enqueue("write", &site, 100).await?;
+    let write = ready(queue.claim(&site, &writer, || clock.at(100)).await?)?;
+    queue
+        .transition(&write, || clock.at(199), Transition::RecordDispatch)
+        .await?;
+
+    assert!(
+        queue
+            .claim_backup(1, &site, "backup:1:1:operation", &backup, || clock.at(200))
+            .await?
+            .is_none()
+    );
+    let Some(Claim::Recover(recovery)) = queue.claim(&site, &backup, || clock.at(200)).await?
+    else {
+        return Err(TestError::NoRecoveryClaim);
+    };
+    assert_eq!(recovery.job_id(), job);
+    Ok(())
+}

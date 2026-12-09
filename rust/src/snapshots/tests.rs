@@ -11,9 +11,10 @@ use crate::{
 
 use super::SecretStore;
 
-const EXPORT: &str = include_str!("../../../tests/fixtures/tachyon/management_zone_dhcp.json");
+pub(crate) const EXPORT: &str =
+    include_str!("../../../tests/fixtures/tachyon/management_zone_dhcp.json");
 
-fn export(network_config: &str, system: Value) -> Value {
+pub(crate) fn export(network_config: &str, system: Value) -> Value {
     let mut value: Value = serde_json::from_str(network_config).unwrap();
     value["system"] = system;
     value["services"] = json!({"snmp": {
@@ -64,7 +65,10 @@ async fn seed_device(store: &SecretStore) {
     .unwrap();
 }
 
-async fn verified_store(root: &std::path::Path, admin: &Admin) -> (SecretStore, Zeroizing<String>) {
+pub(crate) async fn verified_store(
+    root: &std::path::Path,
+    admin: &Admin,
+) -> (SecretStore, Zeroizing<String>) {
     verified_store_with_schema(root, admin, &MIGRATIONS).await
 }
 
@@ -100,6 +104,16 @@ async fn restore_recovers_snapshot_history_and_last_success() {
     let first_id = save(&store, 10, first.clone()).await.unwrap().id;
     let second_id = save(&store, 20, second.clone()).await.unwrap().id;
     assert!(!save(&store, 30, second.clone()).await.unwrap().changed);
+    sqlx::raw_sql(
+        "INSERT INTO queue_jobs (id, operation_key, site_id, state, created_at, updated_at)
+         VALUES (1, 'backup:1:1:complete', '1', 'failed', 30, 30),
+                (2, 'backup:1:1:in-flight', '1', 'claimed', 30, 30);
+         INSERT INTO queue_backup_jobs (job_id, device_id, result)
+         VALUES (1, 1, json_object('state', 'failed', 'code', 'read_failed')), (2, 1, NULL);",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
     let backup = store.export(1, admin.clone()).await.unwrap();
     assert!(save(&store, 40, first).await.unwrap().changed);
 
@@ -118,6 +132,14 @@ async fn restore_recovers_snapshot_history_and_last_success() {
             .await
             .unwrap();
     assert_eq!(last_success, 30);
+    let jobs: Vec<String> = sqlx::query_scalar(
+        "SELECT operation_key FROM queue_jobs JOIN queue_backup_jobs ON job_id = id",
+    )
+    .fetch_all(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(jobs, ["backup:1:1:complete"]);
+
     let repeated = save(&store, 50, second).await.unwrap();
     assert!(!repeated.changed);
     assert_eq!(repeated.id, second_id);
