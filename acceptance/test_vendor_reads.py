@@ -350,7 +350,7 @@ def test_wave_poll(target, admin_password, tmp_path, role, model):
 
 @pytest.mark.skipif(os.environ.get("ACCEPTANCE_TARGET") != "rust", reason="Requires the Rust poller")
 @pytest.mark.parametrize("role, model", [("ap", "ePMP 4600"), ("cpe", "ePMP 4616")], ids=["ap", "cpe"])
-def test_epmp_poll(target, admin_password, tmp_path, role, model):
+def test_epmp_poll(target, admin_password, role, model):
     radio = FakeEPMP(IP, role={"ap": "AP", "cpe": "SM"}[role], serial="epmp-fixture")
     requests = []
 
@@ -366,10 +366,8 @@ def test_epmp_poll(target, admin_password, tmp_path, role, model):
                 assert form == {"act": "config_regular", "debug": "true"}
             return super().dispatch(form, image)
 
-    _check_vendor_poll(
-        target, admin_password, tmp_path, Handler, requests,
-        "Cambium", role, model, radio.serial, radio.running,
-    )
+    _check_vendor_poll(target, admin_password, Handler, requests, "Cambium", role, model,
+                       radio.serial, radio.running)
     assert requests == [
         ("GET", "/js/cambium_sku.js"),
         ("POST", "login"),
@@ -380,9 +378,18 @@ def test_epmp_poll(target, admin_password, tmp_path, role, model):
 
 
 def _check_vendor_poll(
-    target, admin_password, tmp_path, handler, requests, vendor, role, model, serial, firmware
+    target, admin_password, handler, requests, vendor, role, model, serial, firmware
 ):
-    tls, fingerprint = _device_tls(tmp_path / "tls", ca="FALSE")
+    with TemporaryDirectory() as tls_dir:
+        tls, fingerprint = _device_tls(Path(tls_dir), ca="FALSE")
+    _check_epmp_poll_with_tls(target, admin_password, tls, fingerprint, handler,
+                              requests, vendor, role, model, serial, firmware)
+
+
+def _check_epmp_poll_with_tls(
+    target, admin_password, tls, fingerprint, handler, requests, vendor, role, model,
+    serial, firmware
+):
     pin = bytes(fingerprint)
     with (_device(tls, handler, port=443), target.start(fake_device_ips=(IP,)) as manager,
           manager.client() as client, closing(sqlite3.connect(manager.db_path)) as db):
@@ -405,7 +412,7 @@ def _check_vendor_poll(
         assert registered.status_code == 200
         device_id = registered.json()["id"]
 
-        # Pin approval and verified identity have no public HTTP fields yet.
+        # Pin approval uses the public contract added in https://github.com/sixtyops/manager/issues/1144.
         def observation():
             return db.execute(
                 "SELECT pending_fingerprint, last_error, verified_serial, firmware_version "

@@ -101,19 +101,15 @@ struct Radio<'a> {
     verifier: &'a PinVerifier,
 }
 
-/// Read one ePMP device while the caller holds its poll permit.
-/// Drive the future to completion so it can release the session within the deadline.
-/// Defer later polls for the delay returned with a lockout or session limit.
-///
-/// # Errors
-///
-/// Returns a redacted error for transport, authentication, identity, export, or cleanup failure.
 #[cfg(test)]
 async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Poll, PollError> {
     let (_stop, mut receiver) = watch::channel(false);
     read_poll(target, credential, true, &mut receiver).await
 }
 
+/// Read one ePMP device while the caller holds its site lease and poll permit.
+/// Drive the future to completion so it can release a known session within the deadline.
+/// Defer later polls for the delay returned with a lockout or session limit.
 pub(crate) async fn poll_status(
     target: Target<'_>,
     credential: &Credential<'_>,
