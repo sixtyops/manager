@@ -146,10 +146,10 @@ def assert_restore_waits_for_backup(manager, operator, radio, entered, release):
         assert operator.get(path).status_code == 202
         assert start_backup(operator, radio.ip, "stalled-export") == path
         with manager.client() as guest, ThreadPoolExecutor(max_workers=1) as pool:
-            restore = pool.submit(guest.post, "/api/recovery/restore", json={}, timeout=5)
+            restore = pool.submit(guest.post, "/api/recovery/restore", json={}, timeout=25)
             with pytest.raises(TimeoutError):
                 restore.result(timeout=0.2)
-            assert restore.result(timeout=4.5).status_code == 401
+            assert restore.result(timeout=20.5).status_code == 401
         assert finished_backup(operator, path) == {"success": False, "code": "deadline"}
     finally:
         release.set()

@@ -196,9 +196,9 @@ impl Backups {
             report_task(&result);
         }
         tasks.spawn(async move {
+            let _gate = gate;
             let _worker = worker;
             let result = timeout_at(deadline, async {
-                drop(gate);
                 let export = tokio::select! {
                     biased;
                     _ = stopping.wait_for(|stopping| *stopping) => None,
