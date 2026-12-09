@@ -419,6 +419,7 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
     import json
     import os
     import shlex
+    import sqlite3
     import subprocess
 
     from acceptance.fakes.tachyon import FakeTachyonConfig, _capture
@@ -463,6 +464,7 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
         })
         assert registered.status_code == 200
         device = registered.json()["id"]
+        session = client.cookies["session_id"]
         draft["scope"] = {"level": "ap", "id": str(device)}
         assert client.put("/api/settings", json={
             "schedule_enabled": "true", "timezone": "UTC",
@@ -499,22 +501,42 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
                 pytest.fail(result.stderr.replace(credentials["password"], "[redacted]"), pytrace=False)
             return json.loads(result.stdout)
 
-        assert run_probe() == {"state": "observed"}
+        observation = run_probe(cookie=f"session_id={session}")
+        assert observation["state"] == "observed"
+        serial = observation["serial"]
+
+        def approve(key):
+            with restarted_client(probe, admin_password) as client:
+                preview = client.post("/api/config-jobs/preview", json=draft)
+                assert preview.status_code == 200
+                assert preview.json()["change_class"] == "Safe"
+                approval = client.post("/api/config-jobs/approve",
+                                       headers={"Idempotency-Key": key},
+                                       json={"draft": draft, "proof": preview.json()["proof"]})
+                assert approval.status_code == 202
+                return approval.json()["job_id"]
+
         with restarted_client(target, admin_password) as client:
             held = client.post("/api/config-jobs/preview", json=draft)
             assert held.status_code == 200
             assert held.json()["change_class"] == "Unknown"
             assert held.json()["targets"][0]["firmware"] == fake.firmware
-        with restarted_client(probe, admin_password) as client:
-            preview = client.post("/api/config-jobs/preview", json=draft)
-            assert preview.status_code == 200
-            assert preview.json()["change_class"] == "Safe"
-            approval = client.post("/api/config-jobs/approve",
-                                   headers={"Idempotency-Key": "tachyon-ntp"},
-                                   json={"draft": draft, "proof": preview.json()["proof"]})
-            assert approval.status_code == 202
-            job_id = approval.json()["job_id"]
-        assert run_probe(job_id=job_id) == {"verified": not collateral}
+
+        if scenario == "verified":
+            stale = approve("tachyon-ntp-freshness-boundary")
+            result = run_probe(job_id=stale, serial=serial,
+                               freshness_deadline_ms=(observation["observed_at"] + 180) * 1000)
+            assert result == {"verified": False}
+            assert fake.events == [("read", before)]
+            fake.events.clear()
+            with restarted_client(target, admin_password) as client:
+                assert job_status(client, {"job_id": stale}) == {"job_id": stale, "state": "held"}
+                assert client.get("/api/configs/127.0.0.1").json() == {"history": []}
+            with sqlite3.connect(target.db_path) as conn:
+                assert conn.execute("SELECT count(*) FROM config_backup_status").fetchone() == (0,)
+
+        job_id = approve("tachyon-ntp")
+        assert run_probe(job_id=job_id, serial=serial) == {"verified": not collateral}
 
     readback = desired | {"extra": "unexpected"} if collateral else desired
     expected_events = [("read", before), ("read", readback)]
@@ -528,6 +550,8 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
             assert status["state"] == "dispatching"
             assert attempt["state"] == "recovery_pending"
             assert "pre_push" in attempt and "post_push" not in attempt
+            assert client.delete(f"/api/devices/{device}").status_code == 409
+            assert job_status(client, {"job_id": job_id}) == status
             return
         assert status["state"] == "done"
         assert attempt["state"] == "succeeded"
@@ -545,3 +569,9 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
         if no_write:
             assert rows[0]["write_performed"] is False
             assert attempt["pre_push"]["id"] == attempt["post_push"]["id"]
+        assert client.delete(f"/api/devices/{device}").status_code == 200
+        assert client.get("/api/configs/127.0.0.1").json() == {"history": []}
+        assert job_status(client, {"job_id": job_id})["attempt"] == {
+            "id": attempt["id"], "state": "succeeded",
+        }
+        assert [row for row in write_audit(client) if row.get("attempt_id") == attempt["id"]] == rows

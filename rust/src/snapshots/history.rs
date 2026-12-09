@@ -19,6 +19,29 @@ pub(super) struct Snapshot<'a> {
 }
 
 impl SecretStore {
+    /// Remove snapshots captured before the retention cutoff in Unix milliseconds.
+    /// Keep snapshots linked to any configuration write attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if retention cannot finish.
+    pub async fn prune_config_snapshots(
+        &self,
+        device_id: i64,
+        cutoff_ms: i64,
+    ) -> Result<u64, SnapshotError> {
+        Ok(sqlx::query(
+            "DELETE FROM config_snapshots AS s WHERE s.device_id = ? AND s.captured_at < ?
+             AND NOT EXISTS (SELECT 1 FROM config_write_attempts WHERE pre_push_id = s.id)
+             AND NOT EXISTS (SELECT 1 FROM config_write_attempts WHERE post_push_id = s.id)",
+        )
+        .bind(device_id)
+        .bind(cutoff_ms)
+        .execute(&self.database)
+        .await?
+        .rows_affected())
+    }
+
     pub(super) async fn config_history(
         &self,
         ip: &str,

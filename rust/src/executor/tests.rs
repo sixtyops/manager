@@ -547,7 +547,7 @@ async fn migrated_attempts_block_permits_until_recovery_finishes()
 }
 
 #[tokio::test]
-async fn linked_pre_push_survives_retention_and_blocks_restore() {
+async fn retention_keeps_both_attempt_snapshots_and_prunes_unlinked_history() {
     let (_directory, service, store) = setup().await;
     let lease = admitted_claim(&service, &store, "[1]").await;
     let permit = service
@@ -555,40 +555,50 @@ async fn linked_pre_push_survives_retention_and_blocks_restore() {
         .grant_permit(&store, &lease, 1, &FENCE, clock)
         .await
         .unwrap();
+    let mut snapshots = Vec::new();
+    for _ in 0..3 {
+        snapshots.push(
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO config_snapshots
+             (device_id, captured_at, schema_version, config_hash, generation, ciphertext)
+             VALUES (1, 1, 1, ?, 1, '') RETURNING id",
+            )
+            .bind("0".repeat(64))
+            .fetch_one(service.pool())
+            .await
+            .unwrap(),
+        );
+    }
     let mut tx = service.pool().begin().await.unwrap();
-    let snapshot: i64 = sqlx::query_scalar(
-        "INSERT INTO config_snapshots
-         (device_id, captured_at, schema_version, config_hash, generation, ciphertext)
-         VALUES (1, 1, 1, ?, 1, '') RETURNING id",
-    )
-    .bind("0".repeat(64))
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
     sqlx::query("UPDATE config_write_attempts SET pre_push_id = ?, pre_push_at = 1 WHERE id = ?")
-        .bind(snapshot)
+        .bind(snapshots[0])
         .bind(permit.attempt_id())
         .execute(&mut *tx)
         .await
         .unwrap();
-    let prune = sqlx::query("DELETE FROM config_snapshots WHERE id = ?")
-        .bind(snapshot)
-        .execute(&mut *tx)
-        .await;
-    assert!(
-        prune
-            .unwrap_err()
-            .as_database_error()
-            .unwrap()
-            .is_foreign_key_violation()
-    );
     assert!(!crate::executor::prepare_restore(&mut tx).await.unwrap());
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT pre_push_id FROM config_write_attempts WHERE id = ?")
-            .bind(permit.attempt_id())
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap(),
-        snapshot
-    );
+    tx.commit().await.unwrap();
+    service
+        .queue
+        .record_outcome(
+            &lease,
+            (1, permit.attempt_id()),
+            AttemptOutcome::Succeeded,
+            clock,
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE config_write_attempts SET post_push_id = ?, post_push_at = 1 WHERE id = ?")
+        .bind(snapshots[1])
+        .bind(permit.attempt_id())
+        .execute(service.pool())
+        .await
+        .unwrap();
+
+    assert_eq!(store.prune_config_snapshots(1, 2).await.unwrap(), 1);
+    let retained = sqlx::query_scalar::<_, i64>("SELECT id FROM config_snapshots ORDER BY id")
+        .fetch_all(service.pool())
+        .await
+        .unwrap();
+    assert_eq!(retained, snapshots[..2]);
 }

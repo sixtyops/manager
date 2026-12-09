@@ -162,11 +162,7 @@ pub(super) async fn matches_inventory(
         Role::Ap => "ap",
         Role::Cpe => "cpe",
     };
-    let port_allowed = target.address.port() == 443
-        || (crate::tachyon::NTP_EVIDENCE_FIRMWARE
-            != crate::auth::standards::capability::TACHYON_NTP_EVIDENCE_FIRMWARE
-            && target.address.ip().is_loopback());
-    if !port_allowed {
+    if !crate::tachyon::ntp_port_allowed(target.address) {
         return Ok(false);
     }
     Ok(sqlx::query_scalar(

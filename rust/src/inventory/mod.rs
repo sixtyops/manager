@@ -192,6 +192,16 @@ impl Inventory {
                 let (query, action) = if matches!(change, Change::DeleteSite(_)) {
                     ("DELETE FROM sites WHERE id = ?", "site.deleted")
                 } else {
+                    let reserved: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM config_write_attempts
+                         WHERE outcome IS NULL AND (target_id = ?1 OR ap_id = ?1))",
+                    )
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if reserved {
+                        return Err(InventoryError::Conflict);
+                    }
                     ("DELETE FROM devices WHERE id = ?", "device.deleted")
                 };
                 if sqlx::query(query)

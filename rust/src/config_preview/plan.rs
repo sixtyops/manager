@@ -68,6 +68,7 @@ pub(super) struct Impact {
 struct Observation {
     #[sqlx(flatten)]
     device: Device,
+    role: String,
     status: String,
     firmware: Option<String>,
     last_seen_at: Option<i64>,
@@ -92,7 +93,7 @@ async fn observations(
     now: Timestamp,
 ) -> sqlx::Result<Vec<Observation>> {
     sqlx::query_as(
-        "SELECT d.id, d.vendor, d.model, d.site_id, d.parent_device_id, m.group_id,
+        "SELECT d.id, d.vendor, d.model, d.site_id, d.parent_device_id, m.group_id, d.role,
                 CASE WHEN s.expires_at > ?1 THEN d.measured_status ELSE 'unknown' END AS status,
                 CASE WHEN d.last_seen_at > ?1 - ?2 AND d.last_seen_at <= ?1
                      THEN NULLIF(d.firmware_version, '') END AS firmware,
@@ -280,6 +281,7 @@ async fn assess(
             Key {
                 vendor: &observation.device.vendor,
                 model: &observation.device.model,
+                role: &observation.role,
                 firmware,
                 apply_method: method,
             },

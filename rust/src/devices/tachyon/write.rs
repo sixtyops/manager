@@ -10,7 +10,43 @@ use crate::{
 
 use super::{read_session, reply, tls};
 
-pub(crate) const NTP_SERVER: &str = "/services/ntp/servers/0";
+/// JSON Pointer for the first Tachyon NTP server.
+pub const NTP_SERVER: &str = "/services/ntp/servers/0";
+
+/// The old and new values of the only field the adapter changes.
+pub struct NtpChange {
+    pub before: String,
+    pub after: String,
+}
+
+/// Read a fresh pinned export and compute the first-server change.
+/// Return `None` if the server already matches. This call leaves the config intact.
+///
+/// # Errors
+///
+/// Returns a safe read error for a failed identity check, export, or deadline.
+pub async fn dry_run_ntp(
+    target: &Target<'_>,
+    credential: &Credential<'_>,
+    firmware: &str,
+    server: &str,
+) -> Result<Option<NtpChange>, ReadError> {
+    let document = tokio::time::timeout_at(
+        target.deadline,
+        read_ntp_document(target, credential, firmware),
+    )
+    .await
+    .map_err(|_| ReadError::Deadline)??;
+    let desired = replace_server(&document, server)?;
+    let before = document
+        .pointer(NTP_SERVER)
+        .and_then(Value::as_str)
+        .ok_or(ReadError::InvalidResponse)?;
+    Ok((document != desired).then(|| NtpChange {
+        before: before.into(),
+        after: server.into(),
+    }))
+}
 
 pub(crate) struct PreparedNtp {
     session: Session,

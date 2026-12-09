@@ -93,8 +93,16 @@ mod backup;
 #[path = "write.rs"]
 mod write;
 
-pub(crate) use crate::auth::standards::capability::TACHYON_NTP_EVIDENCE_FIRMWARE as NTP_EVIDENCE_FIRMWARE;
-pub(crate) use write::{NTP_SERVER, prepare_ntp, read_ntp_document};
+pub use write::{NTP_SERVER, NtpChange, dry_run_ntp};
+pub(crate) use write::{prepare_ntp, read_ntp_document};
+
+pub(crate) const fn ntp_evidence(_: &str, released: Option<&'static str>) -> Option<&'static str> {
+    released
+}
+
+pub(crate) fn ntp_port_allowed(address: std::net::SocketAddr) -> bool {
+    address.port() == 443
+}
 
 pub use backup::read_config;
 

@@ -2,7 +2,7 @@ use super::{
     ClaimAudit, ClockReading, Lease, MAX_QUEUED_JOBS, Queue, QueueError, windows::Decision,
 };
 use crate::{admission::audit, config_preview::approval, recovery::SecretStore, stop};
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{Acquire, SqliteConnection, SqlitePool};
 
 #[path = "reconcile.rs"]
 mod reconcile;
@@ -132,6 +132,29 @@ impl<A: ClaimAudit> Queue<A> {
         )
     }
 
+    /// Load the saved approval digest and restore epoch for a claimed job.
+    /// Call before reading the target for dispatch. The permit rechecks the fence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the approval is missing or SQLite cannot read the fence.
+    pub async fn dispatch_context(&self, lease: &Lease) -> Result<([u8; 32], i64), QueueError> {
+        let (digest, epoch): (Vec<u8>, i64) = sqlx::query_as(
+            "SELECT intent_digest, (SELECT COALESCE(max(id), 0) FROM recovery_restores)
+             FROM config_job_admission WHERE job_id = ?",
+        )
+        .bind(lease.job_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(QueueError::TransitionRejected)?;
+        Ok((
+            digest
+                .try_into()
+                .map_err(|_| QueueError::TransitionRejected)?,
+            epoch,
+        ))
+    }
+
     /// Commit one dispatch intent under a live lease in an open window.
     ///
     /// # Errors
@@ -231,19 +254,32 @@ impl<A: ClaimAudit> Queue<A> {
             Err(QueueError::TransitionRejected) => None,
             Err(error) => return Err(error),
         };
+        let mut pre_push_tx = tx.begin().await?;
         let (pre_push, proof) = if let (Some(pre), Some(_)) = (&capture, firmware_fresh_until_ms) {
-            if !tachyon::matches_inventory(&mut tx, target_id, pre.target, pre.firmware).await? {
+            if !tachyon::matches_inventory(&mut pre_push_tx, target_id, pre.target, pre.firmware)
+                .await?
+            {
                 return Err(QueueError::TransitionRejected);
             }
-            let (cipher, digest) =
-                tachyon::proof(config_store, &mut tx, pre.target, pre.firmware, pre.desired)
-                    .await?;
+            let (cipher, digest) = tachyon::proof(
+                config_store,
+                &mut pre_push_tx,
+                pre.target,
+                pre.firmware,
+                pre.desired,
+            )
+            .await?;
             let Some(export) = pre.before.as_object() else {
                 return Err(QueueError::TransitionRejected);
             };
-            let snapshot =
-                tachyon::snapshot(config_store, &mut tx, target_id, now.utc_ms, export.clone())
-                    .await?;
+            let snapshot = tachyon::snapshot(
+                config_store,
+                &mut pre_push_tx,
+                target_id,
+                now.utc_ms,
+                export.clone(),
+            )
+            .await?;
             let mut verification = digest.to_vec();
             verification.push(u8::from(pre.before == pre.desired));
             (Some(snapshot), Some(cipher.encrypt(&verification)))
@@ -252,13 +288,16 @@ impl<A: ClaimAudit> Queue<A> {
         };
         let ready = read_clock();
         if ready.utc_ms >= window_cutoff
-            || schedule::admission(&mut tx, lease.job_id, ready.utc_ms).await?
+            || schedule::admission(&mut pre_push_tx, lease.job_id, ready.utc_ms).await?
                 != Decision::Admit(window)
-            || !self.fence_is_live(&mut tx, lease, ready.monotonic).await?
+            || !self
+                .fence_is_live(&mut pre_push_tx, lease, ready.monotonic)
+                .await?
         {
             return Err(QueueError::TransitionRejected);
         }
         if firmware_fresh_until_ms.is_none_or(|deadline| ready.utc_ms >= deadline) {
+            pre_push_tx.rollback().await?;
             sqlx::query("UPDATE queue_jobs SET state = 'held', updated_at = ? WHERE id = ?")
                 .bind(ready.utc_ms)
                 .bind(lease.job_id)
@@ -269,6 +308,7 @@ impl<A: ClaimAudit> Queue<A> {
             self.retire_deadline(lease).await;
             return Err(QueueError::TransitionRejected);
         }
+        pre_push_tx.commit().await?;
         sqlx::query_scalar::<_, i64>(
             "UPDATE queue_jobs SET state = 'dispatching', updated_at = ? WHERE id = ? RETURNING id",
         )

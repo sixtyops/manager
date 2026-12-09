@@ -6,6 +6,7 @@ const KEY: Key<'_> = Key {
     vendor: "Fixture Vendor",
     model: "Fixture AP",
     firmware: "1.2.3",
+    role: "ap",
     apply_method: "live",
 };
 
@@ -391,14 +392,49 @@ pub(crate) const APPROVAL_FIXTURE_KEY: Key<'static> = Key {
     vendor: "approval-fixture",
     model: "test-ap",
     firmware: "1.2.3",
+    role: "ap",
     apply_method: "live",
 };
 
-pub(super) const APPROVAL_FIXTURE_PROFILES: &[Profile] = &[Profile {
+const APPROVAL_FIXTURE_PROFILE: Profile = Profile {
     key: APPROVAL_FIXTURE_KEY,
     method_minimum: ChangeClass::Safe,
     fields: &[(Field::Channel, Support::Classified(ChangeClass::Safe))],
     accounts: None,
     passwords: &[],
     association_modes: &[],
-}];
+};
+
+pub(super) const APPROVAL_FIXTURE_PROFILES: &[Profile] = &[
+    APPROVAL_FIXTURE_PROFILE,
+    Profile {
+        key: Key {
+            role: "cpe",
+            ..APPROVAL_FIXTURE_KEY
+        },
+        ..APPROVAL_FIXTURE_PROFILE
+    },
+];
+
+#[test]
+fn tachyon_ap_evidence_holds_a_cpe_with_the_same_model_and_firmware() -> Result<(), SchemaError> {
+    let draft = Draft::standard(&json!({"ntp": "192.0.2.10"}))?;
+    let ap = Key {
+        vendor: "tachyon",
+        model: "TNA-301",
+        role: "ap",
+        firmware: "bench-fixture",
+        apply_method: TACHYON_NTP_METHOD,
+    };
+    for (key, expected) in [
+        (ap, ChangeClass::Safe),
+        (Key { role: "cpe", ..ap }, ChangeClass::Unknown),
+    ] {
+        let profile = tachyon_ntp_profile(key, Some("bench-fixture"));
+        assert_eq!(
+            assess_with_profiles(profile.as_slice(), key, &draft, &[], |_, _| None).class,
+            expected
+        );
+    }
+    Ok(())
+}

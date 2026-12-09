@@ -30,6 +30,7 @@ pub enum ChangeClass {
 pub struct Key<'a> {
     pub vendor: &'a str,
     pub model: &'a str,
+    pub role: &'a str,
     pub firmware: &'a str,
     pub apply_method: &'a str,
 }
@@ -104,20 +105,18 @@ pub(crate) const TACHYON_NTP_METHOD: &str = "read-modify-write";
 pub(crate) const TACHYON_NTP_EVIDENCE_FIRMWARE: Option<&str> = None;
 const TACHYON_303X_NTP_EVIDENCE_FIRMWARE: Option<&str> = None;
 
-const TACHYON_NTP_FIRMWARE: [(&str, Option<&str>); 2] = [
-    ("TNA-301", crate::tachyon::NTP_EVIDENCE_FIRMWARE),
-    ("TNA-303X", TACHYON_303X_NTP_EVIDENCE_FIRMWARE),
-];
-
-fn tachyon_ntp_profile(key: Key<'_>) -> Option<Profile> {
-    let (model, firmware) = TACHYON_NTP_FIRMWARE
-        .into_iter()
-        .find(|(model, _)| key.model == *model)?;
+fn tachyon_ntp_profile(key: Key<'_>, firmware: Option<&'static str>) -> Option<Profile> {
+    let model = match key.model {
+        "TNA-301" => "TNA-301",
+        "TNA-303X" => "TNA-303X",
+        _ => return None,
+    };
     let firmware = firmware?;
     let profile = Profile {
         key: Key {
             vendor: "tachyon",
             model,
+            role: "ap",
             firmware,
             apply_method: TACHYON_NTP_METHOD,
         },
@@ -166,7 +165,10 @@ pub fn assess(
     password: impl FnMut(&str, i64) -> Option<Zeroizing<Vec<u8>>>,
 ) -> Assessment {
     #[cfg(test)]
-    if key == APPROVAL_FIXTURE_KEY {
+    if tests::APPROVAL_FIXTURE_PROFILES
+        .iter()
+        .any(|profile| profile.key == key)
+    {
         return assess_with_profiles(
             tests::APPROVAL_FIXTURE_PROFILES,
             key,
@@ -175,7 +177,12 @@ pub fn assess(
             password,
         );
     }
-    let profile = tachyon_ntp_profile(key);
+    let released = match key.model {
+        "TNA-301" => TACHYON_NTP_EVIDENCE_FIRMWARE,
+        "TNA-303X" => TACHYON_303X_NTP_EVIDENCE_FIRMWARE,
+        _ => None,
+    };
+    let profile = tachyon_ntp_profile(key, crate::tachyon::ntp_evidence(key.model, released));
     assess_with_profiles(profile.as_slice(), key, effective, overridden, password)
 }
 
