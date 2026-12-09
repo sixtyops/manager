@@ -386,3 +386,19 @@ fn standard_and_template_reject_bad_shapes_without_echoing_input() {
         Some(SchemaError::Template)
     );
 }
+
+pub(crate) const APPROVAL_FIXTURE_KEY: Key<'static> = Key {
+    vendor: "approval-fixture",
+    model: "test-ap",
+    firmware: "1.2.3",
+    apply_method: "live",
+};
+
+pub(super) const APPROVAL_FIXTURE_PROFILES: &[Profile] = &[Profile {
+    key: APPROVAL_FIXTURE_KEY,
+    method_minimum: ChangeClass::Safe,
+    fields: &[(Field::Channel, Support::Classified(ChangeClass::Safe))],
+    accounts: None,
+    passwords: &[],
+    association_modes: &[],
+}];

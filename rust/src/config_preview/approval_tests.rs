@@ -86,8 +86,7 @@ fn approved_revision_holds_on_changed_scope_class_or_inputs() {
     ));
 }
 
-#[tokio::test]
-async fn admitted_intent_without_current_envelope_cannot_pass_dispatch_check() {
+async fn open_store() -> (tempfile::TempDir, SecretStore) {
     let dir = tempfile::tempdir().unwrap();
     let db = crate::bootstrap::storage::Database::open(&dir.path().join("data/manager.db"))
         .await
@@ -99,8 +98,14 @@ async fn admitted_intent_without_current_envelope_cannot_pass_dispatch_check() {
     )
     .await
     .unwrap();
+    (dir, store)
+}
+
+#[tokio::test]
+async fn admitted_intent_without_current_envelope_cannot_pass_dispatch_check() {
+    let (_dir, store) = open_store().await;
     let now = Timestamp::UNIX_EPOCH;
-    let mut tx = db.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let draft: Request = serde_json::from_value(json!({
         "scope": {"level": "ap", "id": "1"}, "apply_method": "live", "standard": {"channel": 11},
     }))
@@ -152,4 +157,131 @@ async fn admitted_intent_without_current_envelope_cannot_pass_dispatch_check() {
         .await
         .unwrap();
     assert_eq!(attempts, 0);
+}
+
+async fn seed_applicable_target(store: &SecretStore, admin: &Admin, now: Timestamp) {
+    use crate::auth::standards::capability::APPROVAL_FIXTURE_KEY;
+    let hour = jiff::tz::TimeZone::UTC.to_datetime(now).hour();
+    sqlx::query(
+        "INSERT INTO settings (key, value) VALUES
+           ('schedule_enabled', 'true'), ('schedule_days', 'mon,tue,wed,thu,fri,sat,sun'),
+           ('timezone', 'UTC'), ('schedule_start_hour', ?), ('schedule_end_hour', ?)",
+    )
+    .bind(((hour + 1) % 24).to_string())
+    .bind(((hour + 2) % 24).to_string())
+    .execute(&store.database)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO sites (id, name) VALUES (1, 'test');
+         INSERT INTO secret_versions VALUES ('radio', 1, 'pending', 1, '');",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO users VALUES (1, ?, '', 'admin', 1)")
+        .bind(admin.username())
+        .execute(&store.database)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO devices
+           (id, ip, site_id, vendor, model, role, secret_id, secret_version,
+            firmware_version, last_seen_at)
+         VALUES (1, '192.0.2.1', 1, ?, ?, 'ap', 'radio', 1, ?, ?)",
+    )
+    .bind(APPROVAL_FIXTURE_KEY.vendor)
+    .bind(APPROVAL_FIXTURE_KEY.model)
+    .bind(APPROVAL_FIXTURE_KEY.firmware)
+    .bind(now.as_second())
+    .execute(&store.database)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn approval_proof_stores_versioned_revision_and_one_audit_row() {
+    let (_dir, store) = open_store().await;
+    let admin = Admin::for_test();
+    let now = Timestamp::now();
+    seed_applicable_target(&store, &admin, now).await;
+    let service = admission::Service::open(&store.database).await.unwrap();
+    let state = Service::new(store.clone()).unwrap();
+    let draft_json = json!({
+        "scope": {"level": "ap", "id": "1"}, "apply_method": "live", "standard": {"channel": 11},
+    });
+    let draft: Request = serde_json::from_value(draft_json.clone()).unwrap();
+    let mut conn = store.database.acquire().await.unwrap();
+    let plan = super::super::plan::read(
+        &store,
+        &mut conn,
+        &draft.scope,
+        &draft.apply_method,
+        draft.fields().unwrap(),
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.class(), ChangeClass::Safe);
+    let window = super::super::window::read(&mut conn, now).await.unwrap();
+    let epoch = restore_epoch(&mut conn).await.unwrap();
+    drop(conn);
+    let expected = revision(&draft, &plan, &window, epoch).unwrap();
+
+    let submit = |proof| async {
+        let mut headers = HeaderMap::new();
+        headers.insert("idempotency-key", "approval-fixture".parse().unwrap());
+        approve(
+            State(state.clone()),
+            Extension(service.clone()),
+            Extension(admin.clone()),
+            headers,
+            Ok(Json(Submission {
+                draft: serde_json::from_value(draft_json.clone()).unwrap(),
+                proof,
+            })),
+        )
+        .await
+    };
+    let wrong_actor = state
+        .proof("other-admin", &draft, &plan, &window, epoch)
+        .unwrap();
+    assert!(matches!(submit(wrong_actor).await, Err(Error::Stale)));
+    let proof = state
+        .proof(admin.username(), &draft, &plan, &window, epoch)
+        .unwrap();
+    assert!(proof.is_some());
+    let (status, Json(response)) = submit(proof.clone()).await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let id = response["job_id"].as_i64().unwrap();
+    assert_eq!(submit(proof).await.unwrap().1.0, response);
+
+    let (intent, targets): (String, String) =
+        sqlx::query_as("SELECT intent_json, target_ids FROM config_job_admission WHERE job_id = ?")
+            .bind(id)
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    let envelope = ApprovalEnvelope::decode(&intent).unwrap();
+    assert_eq!(envelope.v, APPROVAL_VERSION);
+    assert_eq!(serde_json::to_value(envelope.draft).unwrap(), draft_json);
+    assert_eq!(envelope.approved_revision.draft, expected.draft);
+    assert_eq!(envelope.approved_revision.plan, expected.plan);
+    assert_eq!(envelope.approved_revision.cutoff, expected.cutoff);
+    assert_eq!(targets, "[1]");
+
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT actor, target, detail_json FROM audit_events WHERE action = 'write'",
+    )
+    .fetch_all(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        [(
+            admin.username().into(),
+            id.to_string(),
+            r#"{"result":"accepted"}"#.into()
+        )]
+    );
 }
