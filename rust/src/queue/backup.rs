@@ -1,5 +1,7 @@
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
-use sqlx::{Sqlite, Transaction};
+use sqlx::{Sqlite, SqliteConnection, Transaction};
 
 use crate::snapshots::Decision;
 
@@ -7,9 +9,14 @@ use super::{ClaimAudit, ClaimEvent, ClockReading, Lease, LeaseRequest, Queue, Qu
 
 pub(crate) const MAX_BACKUP_RECORDS: i64 = 10_000;
 const RETRY_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
+const CLOCK_SKEW_MS: i64 = 5 * 60 * 1_000;
 
 pub(crate) fn retry_cutoff(now: i64) -> i64 {
     now.saturating_sub(RETRY_WINDOW_MS)
+}
+
+pub(crate) fn retry_latest(now: i64) -> i64 {
+    now.saturating_add(CLOCK_SKEW_MS)
 }
 
 pub(crate) fn valid_key(device: i64, key: &str) -> bool {
@@ -102,6 +109,7 @@ impl<A: ClaimAudit> Queue<A> {
         .bind(retry_cutoff(now.utc_ms))
         .execute(&mut *tx)
         .await?;
+        let reclaimed = self.reclaim_backup_slot(&mut tx, key, now).await?;
         let job_id = sqlx::query_scalar(
             "INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
              SELECT ?1, ?2, 'claimed', ?3, ?3 FROM devices
@@ -128,6 +136,7 @@ impl<A: ClaimAudit> Queue<A> {
         .await?;
         let Some(job_id) = job_id else {
             tx.commit().await.map_err(QueueError::Commit)?;
+            self.forget_reclaimed_backup(reclaimed).await;
             return Ok(None);
         };
         sqlx::query("INSERT INTO queue_backup_jobs (job_id, device_id) VALUES (?, ?) ON CONFLICT DO NOTHING")
@@ -149,7 +158,50 @@ impl<A: ClaimAudit> Queue<A> {
             .await?;
         self.remember_deadline(&lease, current).await;
         tx.commit().await.map_err(QueueError::Commit)?;
+        self.forget_reclaimed_backup(reclaimed).await;
         Ok(Some(lease))
+    }
+
+    async fn reclaim_backup_slot(
+        &self,
+        conn: &mut SqliteConnection,
+        key: &str,
+        now: ClockReading,
+    ) -> Result<Option<(String, i64, Instant)>, QueueError> {
+        // At capacity, reuse one abandoned slot and keep all completed results.
+        let candidates: Vec<(i64, Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT q.id, l.site_id, l.generation
+             FROM queue_backup_jobs b JOIN queue_jobs q ON q.id = b.job_id
+             LEFT JOIN queue_site_leases l ON l.site_id = q.site_id AND l.job_id = q.id
+             WHERE (SELECT count(*) FROM queue_backup_jobs) >= ?
+               AND NOT EXISTS (SELECT 1 FROM queue_jobs WHERE operation_key = ?)
+               AND b.result IS NULL
+               AND ((q.state = 'failed' AND l.job_id IS NULL)
+                    OR (q.state = 'claimed' AND l.job_id IS NOT NULL))
+             ORDER BY q.id",
+        )
+        .bind(MAX_BACKUP_RECORDS)
+        .bind(key)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (job_id, site, generation) in candidates {
+            let expired = if let (Some(site), Some(generation)) = (site, generation) {
+                let deadline = self.lease_deadline(&site, generation).await?;
+                if now.monotonic < deadline {
+                    continue;
+                }
+                Self::release_site(conn, &site).await?;
+                Some((site, generation, deadline))
+            } else {
+                None
+            };
+            sqlx::query("DELETE FROM queue_jobs WHERE id = ?")
+                .bind(job_id)
+                .execute(&mut *conn)
+                .await?;
+            return Ok(expired);
+        }
+        Ok(None)
     }
 
     pub(crate) async fn backup_status(
@@ -158,27 +210,29 @@ impl<A: ClaimAudit> Queue<A> {
         read_clock: impl FnOnce() -> ClockReading,
     ) -> Result<BackupStatus, QueueError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row: Option<(Option<String>, i64, String, Option<i64>)> = sqlx::query_as(
-            "SELECT b.result, q.updated_at, q.site_id, l.generation
+        let now = read_clock();
+        let row: Option<(Option<String>, String, Option<i64>)> = sqlx::query_as(
+            "SELECT b.result, q.site_id, l.generation
              FROM queue_backup_jobs b JOIN queue_jobs q ON q.id = b.job_id
              LEFT JOIN queue_site_leases l ON l.site_id = q.site_id AND l.job_id = q.id
-             WHERE q.operation_key = ?",
+             WHERE q.operation_key = ?1
+               AND ((b.result IS NULL AND l.generation IS NOT NULL)
+                    OR (q.updated_at > ?2 AND q.updated_at <= ?3 AND q.created_at <= ?3))",
         )
         .bind(key)
+        .bind(retry_cutoff(now.utc_ms))
+        .bind(retry_latest(now.utc_ms))
         .fetch_optional(&mut *tx)
         .await?;
-        let now = read_clock();
         let status = match row {
-            Some((None, _, site, Some(generation))) => {
+            Some((None, site, Some(generation))) => {
                 if now.monotonic < self.lease_deadline(&site, generation).await? {
                     BackupStatus::Pending
                 } else {
                     BackupStatus::Retryable
                 }
             }
-            Some((result, updated, _, _)) if updated > retry_cutoff(now.utc_ms) => {
-                result.map_or(BackupStatus::Retryable, BackupStatus::Finished)
-            }
+            Some((result, _, _)) => result.map_or(BackupStatus::Retryable, BackupStatus::Finished),
             _ => BackupStatus::Missing,
         };
         tx.rollback().await?;
@@ -187,6 +241,7 @@ impl<A: ClaimAudit> Queue<A> {
 
     /// Record the result and release the permit in the caller's write transaction.
     /// The caller must roll back on error and stop device I/O before the lease deadline.
+    /// Call `forget_backup` after commit or readback confirms completion.
     pub(crate) async fn finish_backup(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
@@ -216,5 +271,33 @@ impl<A: ClaimAudit> Queue<A> {
             .await?;
         Self::release_site(tx, &lease.site_id).await?;
         Ok(())
+    }
+
+    /// Remove the deadline after the caller confirms completion.
+    pub(crate) async fn forget_backup(&self, lease: &Lease) {
+        self.forget_backup_deadline(&lease.site_id, lease.generation, lease.deadline.instant)
+            .await;
+    }
+
+    async fn forget_reclaimed_backup(&self, expired: Option<(String, i64, Instant)>) {
+        if let Some((site, generation, deadline)) = expired {
+            self.forget_backup_deadline(&site, generation, deadline)
+                .await;
+        }
+    }
+
+    async fn forget_backup_deadline(&self, site: &str, generation: i64, deadline: Instant) {
+        let mut deadlines = self.deadlines.lock().await;
+        if let Some(entries) = deadlines.get_mut(site) {
+            if entries
+                .get(&generation)
+                .is_some_and(|entry| entry.instant == deadline && entry.poll_key.is_none())
+            {
+                entries.remove(&generation);
+            }
+            if entries.is_empty() {
+                deadlines.remove(site);
+            }
+        }
     }
 }

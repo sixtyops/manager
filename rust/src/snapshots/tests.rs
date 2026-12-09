@@ -414,7 +414,7 @@ async fn restore_validates_backup_results_and_preserves_successful_replay() {
 
     use crate::queue::{
         ClaimAudit, ClaimEvent, ClockReading, LeaseRequest, Queue,
-        backup::{BackupOutcome, BackupStatus, retry_cutoff},
+        backup::{BackupOutcome, BackupStatus},
     };
 
     struct NoAudit;
@@ -463,21 +463,9 @@ async fn restore_validates_backup_results_and_preserves_successful_replay() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    queue.forget_backup(&lease).await;
 
-    sqlx::query(
-        "INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
-         VALUES ('backup:1:1:old', '1', 'failed', ?1, ?1)",
-    )
-    .bind(retry_cutoff(now.utc_ms))
-    .execute(&store.database)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO queue_backup_jobs SELECT id, 1, ? FROM queue_jobs WHERE operation_key = 'backup:1:1:old'")
-        .bind(r#"{"state":"failed","code":"deadline"}"#)
-        .execute(&store.database)
-        .await
-        .unwrap();
-
+    seed_expired_backup_history(&store, now.utc_ms).await;
     let good = store.export(1, admin.clone()).await.unwrap();
     assert_eq!(
         store
@@ -494,6 +482,15 @@ async fn restore_validates_backup_results_and_preserves_successful_replay() {
         lease.job_id(),
         operation,
         &success,
+    )
+    .await;
+    assert_invalid_backup_state_and_times(
+        &store,
+        &admin,
+        &recovery_key,
+        lease.job_id(),
+        &success,
+        now.utc_ms,
     )
     .await;
 
@@ -513,10 +510,93 @@ async fn restore_validates_backup_results_and_preserves_successful_replay() {
             .is_none()
     );
     assert_eq!(queue.job_id("backup:1:1:old").await.unwrap(), None);
+    assert_eq!(queue.job_id("backup:1:1:expired").await.unwrap(), None);
     assert_eq!(
         queue.backup_status("backup:1:1:old", || now).await.unwrap(),
         BackupStatus::Missing
     );
+}
+
+async fn seed_expired_backup_history(store: &SecretStore, now: i64) {
+    use crate::queue::backup::retry_cutoff;
+
+    sqlx::query(
+        "INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
+         VALUES ('backup:1:1:old', '1', 'failed', ?1, ?1),
+                ('backup:1:1:expired', '1', 'failed', ?2, ?2)",
+    )
+    .bind(retry_cutoff(now))
+    .bind(now)
+    .execute(&store.database)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO queue_backup_jobs
+         SELECT id, 1, CASE operation_key WHEN 'backup:1:1:old' THEN ? END FROM queue_jobs
+         WHERE operation_key IN ('backup:1:1:old', 'backup:1:1:expired')",
+    )
+    .bind(r#"{"state":"failed","code":"deadline"}"#)
+    .execute(&store.database)
+    .await
+    .unwrap();
+}
+
+async fn assert_invalid_backup_state_and_times(
+    store: &SecretStore,
+    admin: &Admin,
+    recovery_key: &Zeroizing<String>,
+    job_id: i64,
+    success: &str,
+    now: i64,
+) {
+    use crate::queue::backup::retry_cutoff;
+
+    let future = now + 86_400_000;
+    sqlx::query("UPDATE queue_backup_jobs SET device_id = 1 WHERE job_id = ?")
+        .bind(job_id)
+        .execute(&store.database)
+        .await
+        .unwrap();
+    for (id, state, result, created, updated) in [
+        (6, "done", None, retry_cutoff(now), retry_cutoff(now)),
+        (7, "claimed", Some(success), now, now),
+        (8, "done", Some(success), now, future),
+        (9, "done", Some(success), future, now),
+    ] {
+        sqlx::query("UPDATE queue_jobs SET state = ?, created_at = ?, updated_at = ? WHERE id = ?")
+            .bind(state)
+            .bind(created)
+            .bind(updated)
+            .bind(job_id)
+            .execute(&store.database)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE queue_backup_jobs SET result = ? WHERE job_id = ?")
+            .bind(result)
+            .bind(job_id)
+            .execute(&store.database)
+            .await
+            .unwrap();
+        let backup = store.export(id, admin.clone()).await.unwrap();
+        assert!(
+            matches!(
+                store
+                    .validate_backup(backup, Some(recovery_key.clone()))
+                    .await,
+                Err(super::restore::RestoreError::InvalidBackup)
+            ),
+            "backup {id}"
+        );
+        assert!(
+            matches!(
+                store
+                    .activate(backup, id, Some(recovery_key.clone()), admin)
+                    .await,
+                Err(super::restore::RestoreError::InvalidBackup)
+            ),
+            "backup {id}"
+        );
+    }
 }
 
 async fn assert_invalid_backup_results(

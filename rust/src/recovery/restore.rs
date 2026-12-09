@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use crate::{
     auth::usable_login,
     bootstrap::storage::MIGRATIONS,
-    queue::backup::{BackupOutcome, MAX_BACKUP_RECORDS, retry_cutoff, valid_key},
+    queue::backup::{BackupOutcome, MAX_BACKUP_RECORDS, retry_cutoff, retry_latest, valid_key},
     secrets::decrypt_secret,
 };
 
@@ -53,9 +53,11 @@ impl SecretStore {
             .filter(|key| !key.is_empty())
             .ok_or(RestoreError::MissingKey)?;
         let (path, _upload) = self.backup_path(backup_id).await?;
-        Ok(validate(&path, &key, backup_result_cutoff())
-            .await?
-            .generation)
+        Ok(
+            validate(&path, &key, jiff::Timestamp::now().as_millisecond())
+                .await?
+                .generation,
+        )
     }
 
     pub(super) async fn backup_path(
@@ -89,21 +91,17 @@ pub(super) async fn attach(conn: &mut SqliteConnection, path: &Path) -> Result<(
     Ok(())
 }
 
-pub(super) fn backup_result_cutoff() -> i64 {
-    retry_cutoff(jiff::Timestamp::now().as_millisecond())
-}
-
 pub(super) async fn validate(
     path: &Path,
     key: &str,
-    cutoff: i64,
+    now: i64,
 ) -> Result<RecoveryRow, RestoreError> {
-    validate_file(path, key, cutoff)
+    validate_file(path, key, now)
         .await
         .map_err(|_| RestoreError::InvalidBackup)
 }
 
-async fn validate_file(path: &Path, key: &str, cutoff: i64) -> Result<RecoveryRow, RestoreError> {
+async fn validate_file(path: &Path, key: &str, now: i64) -> Result<RecoveryRow, RestoreError> {
     let options = SqliteConnectOptions::new()
         .in_memory(true)
         .pragma("trusted_schema", "OFF");
@@ -150,7 +148,7 @@ async fn validate_file(path: &Path, key: &str, cutoff: i64) -> Result<RecoveryRo
         .await
         .map_err(|_| RestoreError::InvalidBackup)?;
     if has_backup_jobs(&mut conn).await? {
-        validate_backup_jobs(&mut conn, cutoff).await?;
+        validate_backup_jobs(&mut conn, now).await?;
     }
     Ok(row)
 }
@@ -161,32 +159,57 @@ pub(super) async fn has_backup_jobs(conn: &mut SqliteConnection) -> sqlx::Result
         .await
 }
 
-async fn validate_backup_jobs(
-    conn: &mut SqliteConnection,
-    cutoff: i64,
-) -> Result<(), RestoreError> {
-    let mut rows = sqlx::query_as::<_, (i64, String, String, String, Option<String>)>(
-        "SELECT b.device_id, q.operation_key, q.state, b.result, s.config_hash
+async fn validate_backup_jobs(conn: &mut SqliteConnection, now: i64) -> Result<(), RestoreError> {
+    let mut rows = sqlx::query_as::<
+        _,
+        (
+            i64,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            bool,
+            bool,
+        ),
+    >(
+        "SELECT b.device_id, q.operation_key, q.state, b.result, s.config_hash,
+                q.created_at > ?1 OR q.updated_at > ?1,
+                d.id IS NOT NULL AND q.updated_at > ?2
          FROM backup.queue_backup_jobs b JOIN backup.queue_jobs q ON q.id = b.job_id
-         JOIN backup.devices d ON d.id = b.device_id
+         LEFT JOIN backup.devices d ON d.id = b.device_id
          LEFT JOIN backup.config_snapshots s
-           ON s.device_id = b.device_id AND s.id = json_extract(b.result, '$.id')
-         WHERE q.state IN ('done', 'failed') AND b.result IS NOT NULL AND q.updated_at > ?",
+           ON s.device_id = b.device_id AND s.id = json_extract(b.result, '$.id')",
     )
-    .bind(cutoff)
+    .bind(retry_latest(now))
+    .bind(retry_cutoff(now))
     .fetch(conn);
     let mut count = 0;
-    while let Some((device, key, state, result, hash)) = poll_fn(|cx| rows.as_mut().poll_next(cx))
-        .await
-        .transpose()?
+    while let Some((device, key, state, result, hash, too_new, replay)) =
+        poll_fn(|cx| rows.as_mut().poll_next(cx))
+            .await
+            .transpose()?
     {
-        count += 1;
+        if too_new {
+            return Err(RestoreError::InvalidBackup);
+        }
+        let Some(result) = result else {
+            if !matches!(state.as_str(), "claimed" | "failed") {
+                return Err(RestoreError::InvalidBackup);
+            }
+            continue;
+        };
         let outcome: BackupOutcome =
             serde_json::from_str(&result).map_err(|_| RestoreError::InvalidBackup)?;
+        if outcome.state() != state {
+            return Err(RestoreError::InvalidBackup);
+        }
+        if !replay {
+            continue;
+        }
+        count += 1;
         // Snapshot validation has already authenticated the device, ID and hash.
         if count > MAX_BACKUP_RECORDS
             || !valid_key(device, &key)
-            || outcome.state() != state
             || matches!(outcome, BackupOutcome::Saved(saved)
                 if saved.id <= 0 || hash.as_deref() != Some(&saved.config_hash))
         {
