@@ -162,7 +162,8 @@ impl<A: ClaimAudit> Queue<A> {
                AND ?9 < min(a.claim_window_cutoff_at, ?8)
                AND EXISTS (SELECT 1 FROM json_each(a.target_ids) WHERE value = ?1)
                AND NOT EXISTS (
-                   SELECT 1 FROM config_write_attempts w WHERE w.ap_id = ap.id AND w.outcome IS NULL
+                   SELECT 1 FROM config_write_attempts w
+                   WHERE w.outcome IS NULL AND (w.ap_id = ap.id OR w.ap_id IS NULL)
                )
                AND NOT EXISTS (
                    SELECT 1 FROM config_write_attempts w WHERE w.target_id = ?1 AND w.outcome IS NULL

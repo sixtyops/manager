@@ -256,7 +256,7 @@ async fn outcome_requires_an_unresolved_attempt_before_clearing_the_marker() {
 }
 
 #[tokio::test]
-async fn migration_preserves_a_legacy_attempt_through_result_commit()
+async fn migrated_attempts_block_permits_until_recovery_finishes()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::bootstrap::storage::MIGRATIONS;
     use sqlx::{migrate::Migrator, sqlite::SqliteConnectOptions};
@@ -277,31 +277,81 @@ async fn migration_preserves_a_legacy_attempt_through_result_commit()
     );
     prior.run(&pool).await?;
     sqlx::raw_sql(
-        "INSERT INTO audit_events (id, actor, request_id, action) VALUES (1, 'operator', 'a', 'write');
-         INSERT INTO queue_jobs VALUES (1, 'config:a', '1', 'dispatching', 0, 0);
+        "INSERT INTO settings VALUES ('schedule_enabled', 'true'), ('schedule_days', 'wed,thu'),
+             ('schedule_start_hour', '22'), ('schedule_end_hour', '4'), ('timezone', 'UTC'),
+             ('firmware_window_ramp_minutes', '[120]');
+         INSERT INTO sites (id, name) VALUES (2, 'current site');
+         INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture'),
+             ('fixture-2', 1, 'verified', 1, 'fixture'), ('fixture-4', 1, 'verified', 1, 'fixture');
+         INSERT INTO devices (id, ip, site_id, vendor, model, role, parent_device_id,
+                              secret_id, secret_version)
+         VALUES (1, '192.0.2.1', 2, 'tachyon', 'fixture', 'ap', NULL, 'fixture', 1),
+                (2, '192.0.2.2', 2, 'tachyon', 'fixture', 'cpe', 1, 'fixture-2', 1),
+                (4, '192.0.2.4', 2, 'tachyon', 'fixture', 'ap', NULL, 'fixture-4', 1);
+         INSERT INTO audit_events (id, actor, request_id, action)
+         VALUES (1, 'operator', 'a', 'write'), (2, 'operator', 'b', 'write'),
+                (3, 'operator', 'c', 'write');
+         INSERT INTO queue_jobs VALUES (1, 'config:a', '1', 'dispatching', 0, 0),
+             (2, 'config:b', '3', 'dispatching', 0, 0),
+             (3, 'config:c', '4', 'dispatching', 0, 0), (4, 'config:d', '2', 'queued', 0, 0);
          INSERT INTO config_job_admission
              (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids,
               dispatch_target_id, dispatch_audit_id, dispatch_window_start_date,
               dispatch_window_cutoff_at)
-         VALUES (1, 1, 'operator', 'a', X'01', '{}', '[1]', 1, 1, '2020-12-09', 1);",
+         VALUES (1, 1, 'operator', 'a', X'01', '{}', '[2]', 2, 1, '2020-12-09', 1),
+                (2, 1, 'operator', 'b', X'01', '{}', '[99]', 99, 2, '2020-12-09', 1),
+                (3, 1, 'operator', 'c', X'01', '{}', '[1]', 1, 3, '2020-12-09', 1),
+                (4, 1, 'operator', 'd', X'01', '{}', '[1,4]', NULL, NULL, NULL, NULL);",
     )
     .execute(&pool)
     .await?;
     MIGRATIONS.run(&pool).await?;
+    let reservations: Vec<Option<i64>> =
+        sqlx::query_scalar("SELECT ap_id FROM config_write_attempts ORDER BY id")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(reservations, [Some(1), None, Some(1)]);
     assert!(!crate::executor::prepare_restore(&mut *pool.acquire().await?).await?);
 
     let queue = Queue::new(pool.clone(), ClaimWriter, clock).await?;
     let now = clock();
     let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000)?;
-    let ScheduledClaim::Recover(lease) = queue
-        .claim_scheduled("1", 1, &request, || now, &WINDOW)
+    let ScheduledClaim::Ready { lease, .. } = queue
+        .claim_scheduled("2", 4, &request, || now, &WINDOW)
         .await?
     else {
-        panic!("Expected to reclaim the legacy attempt for recovery")
+        panic!("Expected a claim at the current site")
     };
-    queue
-        .record_outcome(&lease, AttemptOutcome::Succeeded, clock)
-        .await?;
+    let other_ap = DispatchFence { ap_id: 4, ..FENCE };
+    assert!(matches!(
+        queue.grant_permit(&lease, 4, &other_ap, clock).await,
+        Err(QueueError::TransitionRejected)
+    ));
+
+    for (site, job) in [("3", 2), ("4", 3), ("1", 1)] {
+        let ScheduledClaim::Recover(recovery) = queue
+            .claim_scheduled(site, job, &request, || now, &WINDOW)
+            .await?
+        else {
+            panic!("Expected to reclaim the legacy attempt for recovery")
+        };
+        queue
+            .record_outcome(&recovery, AttemptOutcome::Succeeded, clock)
+            .await?;
+        if job != 1 {
+            assert!(matches!(
+                queue.grant_permit(&lease, 1, &FENCE, clock).await,
+                Err(QueueError::TransitionRejected)
+            ));
+        }
+    }
+    assert_eq!(
+        queue
+            .grant_permit(&lease, 1, &FENCE, clock)
+            .await?
+            .target_id(),
+        1
+    );
     let status = crate::executor::status(&pool, 1).await?.unwrap();
     assert_eq!(
         status.0,
