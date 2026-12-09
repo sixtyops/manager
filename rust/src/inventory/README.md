@@ -52,7 +52,8 @@ An administrator approves the leaf certificate SHA-256 pin in
 `devices.pinned_fingerprint`. Manager saves the approval and its audit row
 in the same transaction. A fingerprint in `devices.pending_fingerprint`
 still needs approval. Manager clears the approved pin when the device
-presents a different certificate.
+presents a different certificate. Restore keeps the observed fingerprint as
+pending. An administrator must approve the pin again.
 
 `devices.verified_serial` stores the serial from an authenticated read.
 Manager saves the serial only while the poll claim and device snapshot

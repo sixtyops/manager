@@ -125,6 +125,38 @@ fn proof(serial: &str) -> PollResult {
 }
 
 #[tokio::test]
+async fn verified_poll_can_follow_pin_discovery_in_the_same_second() {
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new(&root).await;
+    let at = fixture.at(0);
+    let pin = [1; 32];
+    let (discovery, now) = fixture.claim(0).await;
+    assert!(
+        fixture
+            .record(&discovery, now, at, PollResult::TrustPending(pin))
+            .await
+    );
+
+    fixture.approve(&pin).await;
+    let (verified, now) = fixture.claim(0).await;
+    assert!(
+        !fixture
+            .record(&discovery, now, at, PollResult::TrustPending(pin))
+            .await
+    );
+    assert!(fixture.record(&verified, now, at, proof("radio")).await);
+
+    let saved: (String, i64, String) = sqlx::query_as(
+        "SELECT measured_status, last_seen_at, verified_serial FROM devices WHERE id = ?",
+    )
+    .bind(fixture.fence.device_id)
+    .fetch_one(&fixture.inventory.store.database)
+    .await
+    .unwrap();
+    assert_eq!(saved, ("online".into(), at, "radio".into()));
+}
+
+#[tokio::test]
 async fn replacement_clears_status_and_trust_and_fences_old_claim() {
     let root = tempfile::tempdir().unwrap();
     let mut fixture = Fixture::new(&root).await;
@@ -321,7 +353,7 @@ async fn readback_requires_the_job_key_and_current_device_result() {
     let fixture = Fixture::new(&root).await;
     let (lease, now) = fixture.claim(0).await;
     let id = fixture.fence.device_id;
-    let key = format!("poll:{id}:0:{}", now.utc_ms.div_euclid(90_000));
+    let key = format!("poll:{id}:0:{}:0", now.utc_ms.div_euclid(90_000));
     let db = &fixture.inventory.store.database;
     sqlx::raw_sql(
         "CREATE TABLE commit_check (

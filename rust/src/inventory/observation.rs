@@ -132,12 +132,15 @@ impl Inventory {
         .bind(fence.secret_version)
         .fetch_optional(&mut *tx)
         .await?;
-        let current = match current {
-            Some(device) if Self::fresh_status(observed_at, device.observed_at, device.now)? => {
-                Some(device)
-            }
-            _ => None,
-        };
+        if let Some(device) = &current {
+            Self::validate_observed_at(observed_at, device.now)?;
+        }
+        // The live claim orders observations that finish in the same second.
+        let current = current.filter(|device| {
+            device
+                .observed_at
+                .is_none_or(|previous| previous <= observed_at)
+        });
         let proof = match (current.as_ref(), result) {
             (Some(device), PollResult::Verified(identity)) if device.verifies(identity) => {
                 Some((device, identity))

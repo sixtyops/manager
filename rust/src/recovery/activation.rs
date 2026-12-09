@@ -181,8 +181,14 @@ async fn replace_rows(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
     if version >= 19 {
         sqlx::query(
             "UPDATE main.devices AS d SET verified_serial = b.verified_serial,
-                 pinned_fingerprint = b.pinned_fingerprint, pending_fingerprint = b.pending_fingerprint,
-                 pin_approved_by = b.pin_approved_by, pin_approved_at = b.pin_approved_at
+                 pending_fingerprint = coalesce(b.pending_fingerprint, b.pinned_fingerprint)
+             FROM backup.devices AS b WHERE b.id = d.id",
+        )
+        .execute(&mut *conn)
+        .await?;
+    } else if version >= 11 {
+        sqlx::query(
+            "UPDATE main.devices AS d SET pending_fingerprint = b.pending_fingerprint
              FROM backup.devices AS b WHERE b.id = d.id",
         )
         .execute(&mut *conn)

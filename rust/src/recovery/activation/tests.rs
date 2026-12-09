@@ -19,11 +19,18 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     admission, auth,
-    bootstrap::storage::Database,
+    bootstrap::{
+        inventory::{
+            Inventory,
+            observation::{PollFence, PollResult},
+        },
+        storage::Database,
+    },
     queue::{
         AttemptOutcome, Claim, ClaimAudit, ClaimEvent, ClockReading, Lease, LeaseRequest, Queue,
         QueueError,
     },
+    read_contract::ReadError,
 };
 
 use super::*;
@@ -323,9 +330,9 @@ async fn abrupt_restore_exit_reopens_the_committed_slot() {
         sqlx::raw_sql(
             "INSERT INTO sites (id, name) VALUES (1, 'Restore test');
              INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version,
-                                  verified_serial, pinned_fingerprint, pin_approved_by)
+                                  verified_serial, pinned_fingerprint, pin_approved_by, pin_approved_at)
                  VALUES (1, '192.0.2.1', 1, 'tachyon', 'Test', 'ap', 'radio', 1,
-                         'radio-serial', zeroblob(32), 'test-admin');",
+                         'radio-serial', zeroblob(32), 'test-admin', unixepoch());",
         )
         .execute(&store.database)
         .await
@@ -333,7 +340,7 @@ async fn abrupt_restore_exit_reopens_the_committed_slot() {
         store.export(11, admin.clone()).await.unwrap();
         sqlx::query(
             "UPDATE devices SET verified_serial = NULL, pinned_fingerprint = NULL,
-                     pin_approved_by = NULL WHERE id = 1",
+                     pin_approved_by = NULL, pin_approved_at = NULL WHERE id = 1",
         )
         .execute(&store.database)
         .await
@@ -364,13 +371,105 @@ async fn abrupt_restore_exit_reopens_the_committed_slot() {
         assert_eq!(reopened.last_restore().await.unwrap().is_some(), restored);
         assert_eq!(fs::read_dir(&reopened.key_dir).unwrap().count(), 1);
         assert!(reopened.secret_for_device("radio", None).await.is_ok());
-        let trust_restored: bool = sqlx::query_scalar(
-            "SELECT coalesce(verified_serial = 'radio-serial' AND pinned_fingerprint = zeroblob(32)
-                 AND pin_approved_by = 'test-admin', 0) FROM devices WHERE id = 1",
+        let (serial, pending): (Option<String>, Option<Vec<u8>>) = sqlx::query_as(
+            "SELECT verified_serial, pending_fingerprint FROM devices WHERE id = 1
+               AND pinned_fingerprint IS NULL AND pin_approved_by IS NULL AND pin_approved_at IS NULL",
         )
         .fetch_one(&reopened.database)
         .await
         .unwrap();
-        assert_eq!(trust_restored, restored);
+        assert_eq!(serial.as_deref(), restored.then_some("radio-serial"));
+        assert_eq!(pending, restored.then(|| vec![0; 32]));
+        if restored {
+            Inventory::new(reopened.clone())
+                .approve_poll_pin(&admin, 1, &[0; 32])
+                .await
+                .unwrap();
+            let approved: bool = sqlx::query_scalar(
+                "SELECT pinned_fingerprint = zeroblob(32) AND pending_fingerprint IS NULL
+                 AND pin_approved_by = 'test-admin' AND pin_approved_at IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM audit_events
+                     WHERE action = 'device.pin_approved' AND target = '1' AND actor = 'test-admin')
+                 FROM devices WHERE id = 1",
+            )
+            .fetch_one(&reopened.database)
+            .await
+            .unwrap();
+            assert!(approved);
+        }
     }
+}
+
+#[tokio::test]
+async fn old_poll_cannot_complete_restored_claim_with_reused_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path()).await;
+    let admin = Admin::for_test();
+    let key = store.setup(false).await.unwrap();
+    store.verify(&key, &admin).await.unwrap();
+    seed_admin(&store).await;
+    store
+        .stage_secret("radio", b"fixture-secret")
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO sites (id, name) VALUES (1, 'Restore test');
+         INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+             VALUES (1, '192.0.2.1', 1, 'tachyon', 'Test', 'ap', 'radio', 1);",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    store.export(11, admin.clone()).await.unwrap();
+
+    let now = ClockReading {
+        utc_ms: jiff::Timestamp::now().as_millisecond(),
+        monotonic: Instant::now(),
+    };
+    let queue = Queue::new(store.database.clone(), FixtureAudit, || now)
+        .await
+        .unwrap();
+    let request = LeaseRequest::new("test-poll", now, now.utc_ms + 10_000).unwrap();
+    let claim = || queue.claim_poll(1, 0, "1", &request, || now);
+    let old = claim().await.unwrap().unwrap();
+    store.activate(11, 12, Some(key), &admin).await.unwrap();
+    let replacement = claim().await.unwrap().unwrap();
+    assert_eq!(old.job_id(), replacement.job_id());
+    assert_eq!(old.generation(), replacement.generation());
+
+    let inventory = Inventory::new(store);
+    let fence = PollFence {
+        device_id: 1,
+        revision: 0,
+        site_id: 1,
+        ip: "192.0.2.1",
+        secret_version: 1,
+    };
+    let at = now.utc_ms / 1000;
+    assert!(
+        !inventory
+            .record_poll_status(
+                &queue,
+                &old,
+                &fence,
+                at,
+                &PollResult::TrustPending([1; 32]),
+                || now
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        inventory
+            .record_poll_status(
+                &queue,
+                &replacement,
+                &fence,
+                at,
+                &PollResult::Failed(ReadError::Transport),
+                || now
+            )
+            .await
+            .unwrap()
+    );
 }

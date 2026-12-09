@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use sqlx::SqliteConnection;
 
 use super::{ClaimAudit, ClockReading, Lease, LeaseRequest, Queue, QueueError};
@@ -32,7 +34,11 @@ impl<A: ClaimAudit> Queue<A> {
             false
         };
         let cycle = now.utc_ms.div_euclid(90_000);
-        let key = format!("poll:{device}:{revision}:{cycle}");
+        // Restore keeps its local history and clears the queue in the same transaction.
+        let epoch: i64 = sqlx::query_scalar("SELECT coalesce(max(id), 0) FROM recovery_restores")
+            .fetch_one(&mut *tx)
+            .await?;
+        let key = format!("poll:{device}:{revision}:{cycle}:{epoch}");
         let job_id = sqlx::query_scalar(
             "INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
              SELECT ?1, ?2, 'claimed', ?3, ?3
@@ -42,7 +48,7 @@ impl<A: ClaimAudit> Queue<A> {
                    WHERE site_id = ?2 AND state IN ('claimed', 'dispatching', 'uncertain'))
              ON CONFLICT(operation_key) DO NOTHING RETURNING id",
         )
-        .bind(key)
+        .bind(&key)
         .bind(site_id)
         .bind(now.utc_ms)
         .bind(device)
@@ -62,7 +68,8 @@ impl<A: ClaimAudit> Queue<A> {
             .bind(device)
             .execute(&mut *tx)
             .await?;
-        let lease = Self::grant_lease(&mut tx, site_id, job_id, request).await?;
+        let mut lease = Self::grant_lease(&mut tx, site_id, job_id, request).await?;
+        lease.deadline.poll_key = Some(Arc::from(key));
         self.remember_deadline(&lease, current).await;
         tx.commit().await.map_err(QueueError::Commit)?;
         Ok(Some(lease))
@@ -110,13 +117,14 @@ impl<A: ClaimAudit> Queue<A> {
         }
         let key = sqlx::query_scalar(
             "UPDATE queue_jobs SET state = ?, updated_at = ?
-             WHERE id = ? AND state = 'claimed'
+             WHERE id = ? AND operation_key = ? AND state = 'claimed'
                AND EXISTS (SELECT 1 FROM queue_poll_jobs WHERE job_id = queue_jobs.id AND device_id = ?)
              RETURNING operation_key",
         )
         .bind(if success { "done" } else { "failed" })
         .bind(now.utc_ms)
         .bind(lease.job_id)
+        .bind(lease.deadline.poll_key.as_deref())
         .bind(device)
         .fetch_optional(&mut *conn)
         .await?;

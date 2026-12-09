@@ -41,7 +41,8 @@ impl Inventory {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or(InventoryError::Missing)?;
-        if Self::fresh_status(observed_at, previous, now)? {
+        Self::validate_observed_at(observed_at, now)?;
+        if previous.is_none_or(|previous| previous < observed_at) {
             Self::write_status(&mut tx, id, online, observed_at).await?;
             tx.commit().await?;
             self.revision.send_replace(());
@@ -49,15 +50,11 @@ impl Inventory {
         Ok(())
     }
 
-    pub(super) fn fresh_status(
-        at: i64,
-        previous: Option<i64>,
-        now: i64,
-    ) -> Result<bool, InventoryError> {
+    pub(super) fn validate_observed_at(at: i64, now: i64) -> Result<(), InventoryError> {
         if !(0..=now).contains(&at) {
             return Err(InventoryError::Input);
         }
-        Ok(previous.is_none_or(|previous| previous < at))
+        Ok(())
     }
 
     pub(super) async fn write_status(
