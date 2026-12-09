@@ -70,6 +70,10 @@ async fn finish_restore_poll(service: &Service, lease: &Lease, now: ClockReading
 #[tokio::test]
 async fn expired_restore_claim_requires_cancellation_before_refresh_and_replacement() {
     let (_directory, service, store) = setup().await;
+    sqlx::query("UPDATE devices SET model = 'TNA-301' WHERE id = 1")
+        .execute(service.pool())
+        .await
+        .unwrap();
     let observed = clock();
     let original_poll = LeaseRequest::new("poller", observed, observed.utc_ms + 15_000).unwrap();
     let poll = service
@@ -80,7 +84,8 @@ async fn expired_restore_claim_requires_cancellation_before_refresh_and_replacem
         .unwrap();
     let original_key = finish_restore_poll(&service, &poll, observed).await;
 
-    let abandoned = admitted_claim(&service, &store, "[1]").await;
+    let restore = insert_job(&service, "abandoned-restore", "[1]").await;
+    let abandoned = overnight_claim(&service, restore, observed).await;
     assert_eq!(state(&service, &abandoned).await, "claimed");
     assert_eq!(attempt_reservations(service.pool()).await, NO_ATTEMPTS);
 
