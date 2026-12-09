@@ -530,8 +530,8 @@ async fn utc_adjustments_do_not_change_when_a_running_lease_expires() -> Result<
 fn window_settings(enabled: bool) -> WindowSettings<'static> {
     WindowSettings {
         enabled,
-        zone: windows::ScheduleZone::Named(chrono_tz::UTC),
-        days: &[chrono::Weekday::Mon],
+        zone: windows::ScheduleZone::Named(jiff::tz::TimeZone::UTC),
+        days: &[jiff::civil::Weekday::Monday],
         start_hour: 10,
         end_hour: 13,
         ramp_minutes: &[30, 120],

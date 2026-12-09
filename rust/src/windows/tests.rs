@@ -1,21 +1,19 @@
 use super::*;
 
 fn at(utc: &str) -> i64 {
-    DateTime::parse_from_rfc3339(utc).map_or_else(
+    utc.parse::<Timestamp>().map_or_else(
         |error| unreachable!("Invalid test timestamp: {error}"),
-        |time| time.timestamp_millis(),
+        Timestamp::as_millisecond,
     )
 }
 
-fn settings(
-    days: &[Weekday],
-    start_hour: u32,
-    end_hour: u32,
-    ordinal: usize,
-) -> WindowSettings<'_> {
+fn settings(days: &[Weekday], start_hour: i8, end_hour: i8, ordinal: usize) -> WindowSettings<'_> {
     WindowSettings {
         enabled: true,
-        zone: ScheduleZone::Named(chrono_tz::America::Chicago),
+        zone: ScheduleZone::Named(
+            TimeZone::get("America/Chicago")
+                .unwrap_or_else(|error| unreachable!("Missing test zone: {error}")),
+        ),
         days,
         start_hour,
         end_hour,
@@ -28,7 +26,7 @@ fn settings(
 
 #[test]
 fn overnight_window_uses_start_date_and_weekday() -> Result<(), WindowError> {
-    let schedule = settings(&[Weekday::Wed], 22, 2, 3);
+    let schedule = settings(&[Weekday::Wednesday], 22, 2, 3);
     let expected = Decision::Admit(Admission {
         start_date: at_date(2026, 6, 10)?,
         cutoff_utc_ms: at("2026-06-11T06:45:00Z"),
@@ -47,7 +45,7 @@ fn overnight_window_uses_start_date_and_weekday() -> Result<(), WindowError> {
 
 #[test]
 fn equal_hours_end_on_the_next_local_day() -> Result<(), WindowError> {
-    let schedule = settings(&[Weekday::Sat], 6, 6, 3);
+    let schedule = settings(&[Weekday::Saturday], 6, 6, 3);
     assert_eq!(
         schedule.admission(at("2026-03-08T10:00:00Z"))?,
         Decision::Admit(Admission {
@@ -60,7 +58,7 @@ fn equal_hours_end_on_the_next_local_day() -> Result<(), WindowError> {
 
 #[test]
 fn spring_forward_preserves_an_overnight_window_and_elapsed_ramp() -> Result<(), WindowError> {
-    let schedule = settings(&[Weekday::Sat], 23, 5, 3);
+    let schedule = settings(&[Weekday::Saturday], 23, 5, 3);
     let expected = Decision::Admit(Admission {
         start_date: at_date(2026, 3, 7)?,
         cutoff_utc_ms: at("2026-03-08T09:45:00Z"),
@@ -68,7 +66,7 @@ fn spring_forward_preserves_an_overnight_window_and_elapsed_ramp() -> Result<(),
     for now in ["2026-03-08T07:59:00Z", "2026-03-08T08:00:00Z"] {
         assert_eq!(schedule.admission(at(now))?, expected);
     }
-    let schedule = settings(&[Weekday::Sun], 1, 5, 2);
+    let schedule = settings(&[Weekday::Sunday], 1, 5, 2);
     assert_eq!(
         schedule.admission(at("2026-03-08T08:30:00Z"))?,
         Decision::Admit(Admission {
@@ -81,7 +79,7 @@ fn spring_forward_preserves_an_overnight_window_and_elapsed_ramp() -> Result<(),
 
 #[test]
 fn spring_gap_shifts_a_missing_start_by_the_offset_change() -> Result<(), WindowError> {
-    let schedule = settings(&[Weekday::Sun], 2, 4, 1);
+    let schedule = settings(&[Weekday::Sunday], 2, 4, 1);
     let start = at("2026-03-08T08:00:00Z");
     assert_eq!(
         schedule.admission(start - 1)?,
@@ -91,7 +89,7 @@ fn spring_gap_shifts_a_missing_start_by_the_offset_change() -> Result<(), Window
     );
     assert!(matches!(schedule.admission(start)?, Decision::Admit(_)));
     assert_eq!(
-        settings(&[Weekday::Sun], 2, 3, 1).admission(start)?,
+        settings(&[Weekday::Sunday], 2, 3, 1).admission(start)?,
         Decision::Wait {
             next_start_utc_ms: at("2026-03-15T07:00:00Z")
         }
@@ -101,7 +99,7 @@ fn spring_gap_shifts_a_missing_start_by_the_offset_change() -> Result<(), Window
 
 #[test]
 fn repeated_hour_keeps_the_same_window_without_resetting_the_ramp() -> Result<(), WindowError> {
-    let schedule = settings(&[Weekday::Sun], 1, 4, 2);
+    let schedule = settings(&[Weekday::Sunday], 1, 4, 2);
     let expected = Decision::Admit(Admission {
         start_date: at_date(2026, 11, 1)?,
         cutoff_utc_ms: at("2026-11-01T08:00:00Z"),
@@ -114,7 +112,7 @@ fn repeated_hour_keeps_the_same_window_without_resetting_the_ramp() -> Result<()
 
 #[test]
 fn persisted_cutoff_only_applies_to_its_start_date() -> Result<(), WindowError> {
-    let mut schedule = settings(&[Weekday::Mon, Weekday::Tue], 10, 13, 1);
+    let mut schedule = settings(&[Weekday::Monday, Weekday::Tuesday], 10, 13, 1);
     schedule.ramp_minutes = &[120];
     let cutoff = at("2026-01-12T16:30:00Z");
     schedule.stored_cutoff = Some(StoredCutoff {
@@ -140,13 +138,13 @@ fn persisted_cutoff_only_applies_to_its_start_date() -> Result<(), WindowError> 
 
 #[test]
 fn unresolved_site_zone_and_malformed_ramp_block_admission() {
-    let mut schedule = settings(&[Weekday::Wed], 22, 2, 1);
+    let mut schedule = settings(&[Weekday::Wednesday], 22, 2, 1);
     schedule.zone = ScheduleZone::Auto(None);
     assert!(matches!(
         schedule.admission(0),
         Err(WindowError::InvalidSettings)
     ));
-    schedule.zone = ScheduleZone::Auto(Some(chrono_tz::UTC));
+    schedule.zone = ScheduleZone::Auto(Some(TimeZone::UTC));
     assert!(matches!(schedule.admission(0), Ok(Decision::Wait { .. })));
     schedule.ramp_minutes = &[120, 30];
     assert!(matches!(
@@ -155,6 +153,6 @@ fn unresolved_site_zone_and_malformed_ramp_block_admission() {
     ));
 }
 
-fn at_date(year: i32, month: u32, day: u32) -> Result<NaiveDate, WindowError> {
-    NaiveDate::from_ymd_opt(year, month, day).ok_or(WindowError::DateRange)
+fn at_date(year: i16, month: i8, day: i8) -> Result<Date, WindowError> {
+    Date::new(year, month, day).map_err(|_| WindowError::DateRange)
 }

@@ -2,10 +2,11 @@
 
 use std::num::NonZeroUsize;
 
-use chrono::{
-    DateTime, Datelike, Days, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone, Weekday,
+use jiff::{
+    Span, Timestamp,
+    civil::{Date, Time, Weekday},
+    tz::TimeZone,
 };
-use chrono_tz::{GapInfo, Tz};
 
 #[cfg(test)]
 mod tests;
@@ -25,16 +26,16 @@ pub enum WindowError {
 #[derive(Clone, Copy)]
 pub struct StoredCutoff {
     /// Date on which the window started in the scheduler time zone.
-    pub start_date: NaiveDate,
+    pub start_date: Date,
     /// Recorded cutoff in UTC Unix milliseconds.
     pub utc_ms: i64,
 }
 
 /// The configured scheduler zone or the result of automatic zone selection.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum ScheduleZone {
-    Named(Tz),
-    Auto(Option<Tz>),
+    Named(TimeZone),
+    Auto(Option<TimeZone>),
 }
 
 /// Settings and durable timing for the selected firmware target.
@@ -43,8 +44,8 @@ pub struct WindowSettings<'a> {
     pub zone: ScheduleZone,
     /// Local weekdays on which a window can start.
     pub days: &'a [Weekday],
-    pub start_hour: u32,
-    pub end_hour: u32,
+    pub start_hour: i8,
+    pub end_hour: i8,
     pub ramp_minutes: &'a [u8],
     /// One-based index of the target's current or next used window.
     pub ordinal: NonZeroUsize,
@@ -55,7 +56,7 @@ pub struct WindowSettings<'a> {
 /// The active window and its exclusive cutoff for new starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Admission {
-    pub start_date: NaiveDate,
+    pub start_date: Date,
     pub cutoff_utc_ms: i64,
 }
 
@@ -80,9 +81,7 @@ impl WindowSettings<'_> {
         if !self.enabled || self.days.is_empty() {
             return Ok(Decision::Disabled);
         }
-        if self.start_hour >= 24
-            || self.end_hour >= 24
-            || self.ramp_minutes.is_empty()
+        if self.ramp_minutes.is_empty()
             || !self.ramp_minutes.is_sorted()
             || !self
                 .ramp_minutes
@@ -91,33 +90,35 @@ impl WindowSettings<'_> {
         {
             return Err(WindowError::InvalidSettings);
         }
-        let zone = match self.zone {
+        let zone = match &self.zone {
             ScheduleZone::Named(zone) | ScheduleZone::Auto(Some(zone)) => zone,
             ScheduleZone::Auto(None) => return Err(WindowError::InvalidSettings),
         };
-        let now = DateTime::from_timestamp_millis(now_ms).ok_or(WindowError::DateRange)?;
-        let local = zone.offset_from_utc_datetime(&now.naive_utc());
-        let today = now
-            .naive_utc()
-            .checked_add_offset(local.fix())
-            .ok_or(WindowError::DateRange)?
-            .date();
-        let yesterday = today.pred_opt().ok_or(WindowError::DateRange)?;
+        let start_time =
+            Time::new(self.start_hour, 0, 0, 0).map_err(|_| WindowError::InvalidSettings)?;
+        let end_time =
+            Time::new(self.end_hour, 0, 0, 0).map_err(|_| WindowError::InvalidSettings)?;
+        let now = Timestamp::from_millisecond(now_ms).map_err(|_| WindowError::DateRange)?;
+        let yesterday = zone
+            .to_datetime(now)
+            .date()
+            .yesterday()
+            .map_err(|_| WindowError::DateRange)?;
         // Two weeks cover a weekly start that falls entirely in a clock gap.
         for offset in 0..=15 {
             let date = yesterday
-                .checked_add_days(Days::new(offset))
-                .ok_or(WindowError::DateRange)?;
+                .checked_add(Span::new().days(offset))
+                .map_err(|_| WindowError::DateRange)?;
             if !self.days.contains(&date.weekday()) {
                 continue;
             }
-            let end_date = if self.end_hour <= self.start_hour {
-                date.succ_opt().ok_or(WindowError::DateRange)?
+            let end_date = if end_time <= start_time {
+                date.tomorrow().map_err(|_| WindowError::DateRange)?
             } else {
                 date
             };
-            let start = boundary(zone, date, self.start_hour)?;
-            let end = boundary(zone, end_date, self.end_hour)?;
+            let start = boundary(zone, date, start_time)?;
+            let end = boundary(zone, end_date, end_time)?;
             let mut cutoff = end - 15 * MINUTE_MS;
             if let Some(minutes) = self.ramp_minutes.get(self.ordinal.get() - 1) {
                 cutoff = cutoff.min(start + i64::from(*minutes) * MINUTE_MS);
@@ -142,22 +143,10 @@ impl WindowSettings<'_> {
     }
 }
 
-fn boundary(zone: Tz, date: NaiveDate, hour: u32) -> Result<i64, WindowError> {
-    let local = date.and_hms_opt(hour, 0, 0).ok_or(WindowError::DateRange)?;
-    match zone.from_local_datetime(&local) {
-        LocalResult::Single(time) => Ok(time.timestamp_millis()),
-        LocalResult::Ambiguous(first, second) => Ok(first.min(second).timestamp_millis()),
-        LocalResult::None => after_gap(zone, local),
-    }
-}
-
-fn after_gap(zone: Tz, local: NaiveDateTime) -> Result<i64, WindowError> {
-    let (_, offset) = GapInfo::new(&local, &zone)
-        .and_then(|gap| gap.begin)
-        .ok_or(WindowError::DateRange)?;
-    // Use the offset before the gap to keep the scheduled minute.
-    local
-        .checked_sub_offset(offset.fix())
-        .map(|utc| utc.and_utc().timestamp_millis())
-        .ok_or(WindowError::DateRange)
+fn boundary(zone: &TimeZone, date: Date, time: Time) -> Result<i64, WindowError> {
+    // Use the pre-transition offset for repeated and skipped local times.
+    zone.to_ambiguous_timestamp(date.to_datetime(time))
+        .compatible()
+        .map(Timestamp::as_millisecond)
+        .map_err(|_| WindowError::DateRange)
 }
