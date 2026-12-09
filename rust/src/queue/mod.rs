@@ -19,6 +19,10 @@ use self::windows::{Admission, Decision, WindowError, WindowSettings};
 #[path = "../windows/mod.rs"]
 pub mod windows;
 
+#[path = "../admission/permit.rs"]
+mod permit;
+pub use permit::DispatchPermit;
+
 const MAX_QUEUED_JOBS: i64 = 10_000;
 
 fn restore_deadline(expires_at: i64, now: ClockReading) -> Result<Instant, QueueError> {
@@ -660,6 +664,10 @@ impl<A: ClaimAudit> Queue<A> {
                    WHEN 'dispatching' THEN ?1 IN ('uncertain', 'done', 'failed')
                    WHEN 'uncertain' THEN ?1 IN ('claimed', 'uncertain', 'done', 'failed')
                END
+               AND (?1 != 'dispatching' OR (
+                   (SELECT stopped_at IS NULL FROM config_stop WHERE singleton = 1)
+                   AND NOT EXISTS (SELECT 1 FROM config_job_admission WHERE job_id = ?3)
+               ))
                AND (?1 != 'queued' OR (
                    SELECT count(*) FROM queue_jobs WHERE state = 'queued'
                ) < ?5)",

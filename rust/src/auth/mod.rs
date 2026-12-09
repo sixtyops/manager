@@ -335,6 +335,10 @@ fn validate_password(password: &str) -> Result<(), AuthError> {
 pub(crate) struct InventoryActor(User);
 
 impl InventoryActor {
+    pub(crate) fn identity(&self) -> (i64, &str) {
+        (self.0.id, &self.0.username)
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self(User {
@@ -372,6 +376,14 @@ pub(crate) struct Admin {
 }
 
 impl Admin {
+    pub(crate) fn username(&self) -> &str {
+        &self.actor
+    }
+
+    pub(crate) fn request_id(&self) -> &str {
+        &self.audit.0
+    }
+
     fn new(actor: String) -> Result<Self, AuthError> {
         Ok(Self {
             actor,
@@ -419,4 +431,8 @@ impl Audit {
         .await?;
         Ok(())
     }
+}
+
+pub(crate) fn request_id() -> Result<String, AuthError> {
+    password::random_id()
 }

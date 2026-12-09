@@ -138,3 +138,59 @@ def test_disconnect_after_accepted_write(manager, admin_password):
 )
 def test_recover_uncertain_write(manager, admin_password):
     raise NotImplementedError("Requires the accept_write_then_disconnect fake-device hook from #1095.")
+
+
+@pytest.mark.known_bug(
+    reason="Python has no durable admission, actor-scoped operation keys, or global Stop.",
+    issue=ISSUE_EXECUTOR,
+)
+def test_admission_replay_and_stop_redaction(target, admin_password):
+    key = {"Idempotency-Key": "acceptance-key"}
+    reason = "acceptance private Stop reason"
+    payload = {"device_id": "unlisted", "changes": {"ntp": "192.0.2.1", "dns": "192.0.2.2"}}
+
+    with target.start() as manager, manager.client() as client:
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
+        admitted = client.post("/api/config-jobs", json=payload, headers=key)
+        assert admitted.status_code == 202
+        job_id = admitted.json()["job_id"]
+        password = "acceptance-second-admin"
+        created = client.post(
+            "/api/users", json={"username": "second", "password": password, "role": "admin"}
+        )
+        assert created.status_code == 200
+        login(client, "second", password)
+        assert client.get("/api/config-jobs", headers=key).status_code == 404
+        stopped = client.post("/api/config/stop", json={"reason": reason})
+        assert stopped.status_code == 200
+        first_stop = stopped.json()
+        assert first_stop["actor"] == "second"
+        assert first_stop["reason"] == reason
+        assert first_stop["stopped_at"]
+
+    with target.start() as manager, manager.client() as client:
+        login(client, "admin", admin_password)
+        assert client.get("/api/config/stop").json() == first_stop
+        assert client.post("/api/config/stop", json={"reason": "replacement"}).json() == first_stop
+        assert client.get("/api/config-jobs", headers=key).json() == {
+            "job_id": job_id, "state": "held",
+        }
+        assert client.post("/api/config-jobs", json=payload, headers=key).status_code == 409
+        assert client.post("/api/config/stop", json={"stopped": False}).json()["stopped"] is False
+        reordered = {"changes": {"dns": "192.0.2.2", "ntp": "192.0.2.1"}, "device_id": "unlisted"}
+        replay = client.post("/api/config-jobs", json=reordered, headers=key)
+        assert replay.status_code == 202
+        assert replay.json()["job_id"] == job_id
+        changed = {"device_id": "unlisted", "changes": {"ntp": "192.0.2.3"}}
+        assert client.post("/api/config-jobs", json=changed, headers=key).status_code == 409
+        assert client.get(f"/api/config-jobs/{job_id}").json()["state"] == "held"
+
+        for endpoint, field in (("/api/audit", "items"), ("/api/audit-log", "entries")):
+            audit = client.get(endpoint, params={"action": "stop", "limit": 1, "offset": 1})
+            assert audit.status_code == 200
+            assert audit.json()["total"] == 2
+            assert audit.json()[field][0]["actor"] == "second"
+            full = client.get(endpoint).text
+            for private in (reason, key["Idempotency-Key"], "192.0.2.1", password):
+                assert private not in full

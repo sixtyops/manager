@@ -138,7 +138,9 @@ impl SecretStore {
 
 async fn replace_rows(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(
-        "DELETE FROM main.queue_site_leases;
+        "DELETE FROM main.config_failure_holds;
+         DELETE FROM main.config_job_admission;
+         DELETE FROM main.queue_site_leases;
          DELETE FROM main.queue_jobs;
          DELETE FROM main.sessions;
          DELETE FROM main.standard_assignments;
