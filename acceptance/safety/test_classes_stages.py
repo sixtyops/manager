@@ -19,7 +19,16 @@ def test_unknown_change_class_has_no_apply_path(manager, admin_password):
 
         classes = client.get("/api/standards/classes")
         assert classes.status_code == 200
-        assert any(item["class"] == "Unknown" for item in classes.json()["items"])
+        unknown = next(
+            item for item in classes.json()["items"] if item["class"] == "Unknown"
+        )
+        assert {
+            "vendor",
+            "model",
+            "firmware",
+            "apply_method",
+            "class",
+        } <= unknown.keys()
 
         apply = client.post(
             "/api/config-jobs",
