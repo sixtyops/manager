@@ -10,6 +10,8 @@ The six levels, in increasing precedence, are `global`, `vendor`, `model`,
 `site`, `ap`, and `cpe`. Use `all` for the global ID, the inventory name
 for the vendor ID, and `vendor:model` for the model ID. Within the vendor
 component of a model ID, encode `%` as `%25` and `:` as `%3A`.
+For example, use `ACME%3AWest:X1` for vendor `ACME:West` and model `X1`.
+Manager returns 400 for a model ID with a different encoding.
 Use the inventory integer IDs as decimal strings for sites, APs, and CPEs.
 A CPE uses its own vendor, model, and site and its parent AP's ID.
 Manager reads inventory and assignments in one SQLite snapshot.

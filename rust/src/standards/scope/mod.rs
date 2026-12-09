@@ -16,14 +16,23 @@ impl Scope {
         let valid = match self.level.as_str() {
             "global" => id == "all",
             "vendor" => !id.is_empty() && id.trim() == id,
-            "model" => id.split_once(':').is_some_and(|(vendor, model)| {
-                !vendor.is_empty() && !model.is_empty() && model.trim() == model
+            "model" => id.split_once(':').is_some_and(|(encoded_vendor, model)| {
+                let vendor = encoded_vendor.replace("%3A", ":").replace("%25", "%");
+                model_id(&vendor, model).is_some_and(|canonical| canonical == id)
             }),
             "site" | "ap" | "cpe" => numeric_id(id).is_ok(),
             _ => false,
         };
         if valid { Ok(()) } else { Err(Error::Input) }
     }
+}
+
+fn model_id(vendor: &str, model: &str) -> Option<String> {
+    if vendor.is_empty() || vendor.trim() != vendor || model.is_empty() || model.trim() != model {
+        return None;
+    }
+    let encoded_vendor = vendor.replace('%', "%25").replace(':', "%3A");
+    Some(format!("{encoded_vendor}:{model}"))
 }
 
 fn numeric_id(raw: &str) -> Result<i64, Error> {
@@ -69,7 +78,7 @@ pub(super) async fn read(
     .fetch_optional(&mut *conn)
     .await?
     .ok_or(Error::Missing)?;
-    let model_vendor = device.vendor.replace('%', "%25").replace(':', "%3A");
+    let model = model_id(&device.vendor, &device.model);
     Ok(sqlx::query_as(
         "WITH scopes(level, id, precedence) AS (
             VALUES ('global', 'all', 1), ('vendor', ?, 2), ('model', ?, 3),
@@ -79,7 +88,7 @@ pub(super) async fn read(
         ON a.scope_level = s.level AND a.scope_id = s.id ORDER BY s.precedence",
     )
     .bind(device.vendor)
-    .bind(format!("{model_vendor}:{}", device.model))
+    .bind(model)
     .bind(device.site_id.to_string())
     .bind(device.parent_device_id.unwrap_or(device.id).to_string())
     .bind(device.parent_device_id.map(|_| device.id.to_string()))

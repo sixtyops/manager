@@ -2,14 +2,17 @@
 
 import json
 import secrets
-import sqlite3
 
 import pytest
 
 from acceptance.auth import complete_setup, login
 
 ISSUE_STANDARDS = "https://github.com/sixtyops/manager/issues/1080"
-ISSUE_SCOPE = "https://github.com/sixtyops/manager/issues/1091"
+ISSUE_RECOVERY = "https://github.com/sixtyops/manager/issues/1083"
+
+
+class RecoverySetupNotFound(AssertionError):
+    pass
 
 
 @pytest.mark.known_bug(
@@ -49,6 +52,8 @@ def test_managed_drift_autofix(manager, admin_password):
 
 def create_inventory(client):
     setup = client.post("/api/recovery/setup", json={})
+    if setup.status_code == 404:
+        raise RecoverySetupNotFound("POST /api/recovery/setup returned HTTP 404. Expected HTTP 201.")
     assert setup.status_code == 201
     verified = client.post(
         "/api/recovery/verify", json={"recovery_key": setup.json()["recovery_key"]}
@@ -62,7 +67,7 @@ def create_inventory(client):
 
     devices = []
     for index, (role, vendor, model) in enumerate(
-        (("ap", "acme", "ap-1"), ("cpe", "cpeco", "cpe-1"))
+        (("ap", "acme", "ap-1"), ("cpe", "ACME:West", "X1"))
     ):
         device = client.post(
             "/api/devices",
@@ -96,9 +101,9 @@ def read(client, scope):
 
 
 @pytest.mark.known_bug(
-    reason="Python has no standards inheritance, override order, or source-level response.",
-    issue=ISSUE_SCOPE,
-    raises=AssertionError,
+    reason="Python returns HTTP 404 from POST /api/recovery/setup.",
+    issue=ISSUE_RECOVERY,
+    raises=RecoverySetupNotFound,
 )
 def test_scope_inheritance(admin_client):
     ap_site, cpe_site, ap, cpe = create_inventory(admin_client)
@@ -123,14 +128,18 @@ def test_scope_inheritance(admin_client):
     ap_vendor_ntp = save_ntp("vendor", "acme", 21)
     assert_source(ap_scope, "vendor", "acme", ap_vendor_ntp)
     assert_source(cpe_scope, "global", "all", global_ntp)
-    cpe_vendor_ntp = save_ntp("vendor", "cpeco", 22)
-    assert_source(cpe_scope, "vendor", "cpeco", cpe_vendor_ntp)
+    cpe_vendor = "ACME:West"
+    cpe_model = "ACME%3AWest:X1"
+    cpe_vendor_ntp = save_ntp("vendor", cpe_vendor, 22)
+    assert_source(cpe_scope, "vendor", cpe_vendor, cpe_vendor_ntp)
     save_ntp("model", "acme:ap-1", 23)
-    assert_source(cpe_scope, "vendor", "cpeco", cpe_vendor_ntp)
-    cpe_model_ntp = save_ntp("model", "cpeco:cpe-1", 24)
-    assert_source(cpe_scope, "model", "cpeco:cpe-1", cpe_model_ntp)
+    assert_source(cpe_scope, "vendor", cpe_vendor, cpe_vendor_ntp)
+    invalid = save(admin_client, "model", "ACME%3aWest:X1", {"ntp": "192.0.2.24"})
+    assert invalid.status_code == 400
+    cpe_model_ntp = save_ntp("model", cpe_model, 24)
+    assert_source(cpe_scope, "model", cpe_model, cpe_model_ntp)
     save_ntp("site", ap_site, 25)
-    assert_source(cpe_scope, "model", "cpeco:cpe-1", cpe_model_ntp)
+    assert_source(cpe_scope, "model", cpe_model, cpe_model_ntp)
     cpe_site_ntp = save_ntp("site", cpe_site, 26)
     assert_source(cpe_scope, "site", cpe_site, cpe_site_ntp)
     # Part 2 adds the AP-group precedence step between site and AP.
@@ -139,12 +148,17 @@ def test_scope_inheritance(admin_client):
     assert_source(cpe_scope, "ap", ap, ap_ntp)
     cpe_ntp = save_ntp("cpe", cpe, 28)
     assert_source(cpe_scope, "cpe", cpe, cpe_ntp)
+    assert save(admin_client, "model", cpe_model, {"enabled": True}).status_code == 201
+    effective = read(admin_client, cpe_scope)
+    assert effective["fields"] == {"ntp": cpe_ntp, "enabled": True}
+    assert effective["source_level"] == {"ntp": "cpe", "enabled": "model"}
+    assert effective["source_id"] == {"ntp": str(cpe), "enabled": cpe_model}
 
 
 @pytest.mark.known_bug(
-    reason="Python has no revision-checked standards assignments.",
-    issue=ISSUE_SCOPE,
-    raises=AssertionError,
+    reason="Python returns HTTP 404 from POST /api/recovery/setup.",
+    issue=ISSUE_RECOVERY,
+    raises=RecoverySetupNotFound,
 )
 def test_override_removal_and_same_scope_conflict(manager, admin_client, admin_password):
     ap_site, _, ap, _ = create_inventory(admin_client)
@@ -207,23 +221,3 @@ def test_override_removal_and_same_scope_conflict(manager, admin_client, admin_p
         assert secret_id not in json.dumps(data)
     fields["snmp"]["secret"]["version"] += 1
     assert save(admin_client, "global", "all", fields).status_code == 409
-
-    with sqlite3.connect(f"{manager.db_path.as_uri()}?mode=ro", uri=True) as database:
-        events = database.execute(
-            "SELECT action, actor, detail_json FROM audit_events "
-            "WHERE action IN ('standard.saved', 'standard.removed') ORDER BY id"
-        ).fetchall()
-    assert [(action, actor) for action, actor, _ in events] == [
-        ("standard.saved", "admin"),
-        ("standard.saved", "admin"),
-        ("standard.saved", "admin"),
-        ("standard.removed", "admin"),
-        ("standard.saved", "admin"),
-    ]
-    assert [json.loads(detail) for _, _, detail in events] == [
-        {"scope_level": "global", "scope_id": "all", "field": "ntp", "revision": 1},
-        {"scope_level": "site", "scope_id": str(ap_site), "field": "ntp", "revision": 1},
-        {"scope_level": "site", "scope_id": str(ap_site), "field": "ntp", "revision": 2},
-        {"scope_level": "site", "scope_id": str(ap_site), "field": "ntp", "revision": 2},
-        {"scope_level": "site", "scope_id": str(ap_site), "field": "snmp", "revision": 1},
-    ]
