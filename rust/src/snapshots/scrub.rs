@@ -1,0 +1,166 @@
+use std::{collections::BTreeMap, net::IpAddr};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use super::SnapshotError;
+
+const MARKER: &str = "[redacted]";
+
+#[derive(Deserialize, Serialize, PartialEq)]
+pub(super) struct Payload {
+    pub(super) config: Value,
+    tags: BTreeMap<String, [u8; 32]>,
+}
+
+pub(super) fn scrub(
+    export: Map<String, Value>,
+    device: i64,
+    key: &[u8; 32],
+) -> Result<Payload, SnapshotError> {
+    if export.contains_key("statusCode") {
+        return Err(SnapshotError::Unsupported);
+    }
+    let source = Value::Object(export);
+    let wan = source
+        .pointer("/network/zones/wan")
+        .and_then(Value::as_object)
+        .ok_or(SnapshotError::Unsupported)?;
+    let management = wan
+        .get("management")
+        .and_then(Value::as_object)
+        .ok_or(SnapshotError::Unsupported)?;
+    let ip = management
+        .get("ip")
+        .and_then(Value::as_object)
+        .ok_or(SnapshotError::Unsupported)?;
+    if !matches!(
+        wan.get("mode").and_then(Value::as_str),
+        Some("dhcp" | "static")
+    ) || !matches!(
+        management.get("proto").and_then(Value::as_str),
+        Some("802.1q" | "802.1ad")
+    ) || management
+        .get("use_zone_ip")
+        .and_then(Value::as_bool)
+        .is_none()
+        || !management
+            .get("vlan")
+            .and_then(Value::as_u64)
+            .is_some_and(|vlan| vlan <= 4094)
+        || ip.get("enabled").and_then(Value::as_bool).is_none()
+    {
+        return Err(SnapshotError::Unsupported);
+    }
+    let needs_address = ip.get("enabled").and_then(Value::as_bool) == Some(true);
+    match ip.get("ipaddr").and_then(Value::as_str) {
+        Some(address) if address.parse::<IpAddr>().is_ok() => {}
+        Some("") | None if !needs_address && ip.get("ipaddr").is_none_or(Value::is_string) => {}
+        _ => return Err(SnapshotError::Unsupported),
+    }
+    let mut config = serde_json::json!({"network":{"zones":{"wan":{
+        "mode": wan["mode"], "management": {
+            "proto": management["proto"], "use_zone_ip": management["use_zone_ip"],
+            "vlan": management["vlan"], "ip": {"enabled": ip["enabled"]},
+        }
+    }}}});
+    if let Some(mac) = wan.get("macaddr").and_then(Value::as_str)
+        && mac.len() == 17
+        && mac
+            .split(':')
+            .all(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        config["network"]["zones"]["wan"]["macaddr"] = Value::String(mac.into());
+    }
+    if let Some(address) = ip.get("ipaddr") {
+        config["network"]["zones"]["wan"]["management"]["ip"]["ipaddr"] = address.clone();
+    }
+
+    let mut tags = BTreeMap::new();
+    if let Some(system) = source.get("system") {
+        let system = system.as_object().ok_or(SnapshotError::Unsupported)?;
+        if let Some(name) = system.get("name") {
+            if !name.is_string() {
+                return Err(SnapshotError::Unsupported);
+            }
+            config["system"]["name"] = name.clone();
+        }
+        if let Some(users) = system.get("users") {
+            let users = users.as_array().ok_or(SnapshotError::Unsupported)?;
+            let mut clean = Vec::with_capacity(users.len());
+            for (index, user) in users.iter().enumerate() {
+                let username = user
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .ok_or(SnapshotError::Unsupported)?;
+                let mut entry = serde_json::json!({"username": username});
+                for field in ["password", "password_hash", "authorized_keys", "ssh_key"] {
+                    if let Some(value) = user.get(field) {
+                        let path = format!("/system/users/{index}/{field}");
+                        let tag = redact(value, device, &path, key)?;
+                        tags.insert(path, tag);
+                        entry[field] = Value::String(MARKER.into());
+                    }
+                }
+                clean.push(entry);
+            }
+            config["system"]["users"] = Value::Array(clean);
+        }
+    }
+    for path in [
+        "/services/snmp/community",
+        "/services/snmp/v2_ro_community",
+        "/services/snmp/v2_rw_community",
+        "/services/snmp/v2/ro/community",
+        "/services/snmp/v2/rw/community",
+        "/services/snmp/v3/ro/password",
+        "/services/snmp/v3/rw/password",
+    ] {
+        if let Some(value) = source.pointer(path) {
+            let tag = redact(value, device, path, key)?;
+            tags.insert(path.into(), tag);
+            let mut destination = &mut config;
+            for field in path[1..].split('/') {
+                destination = &mut destination[field];
+            }
+            *destination = Value::String(MARKER.into());
+        }
+    }
+    config.sort_all_objects();
+    Ok(Payload { config, tags })
+}
+
+fn redact(
+    value: &Value,
+    device: i64,
+    path: &str,
+    key: &[u8; 32],
+) -> Result<[u8; 32], SnapshotError> {
+    let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|_| SnapshotError::Unsupported)?);
+    Ok(bind_tag(key, device, path, &bytes))
+}
+
+fn bind_tag(key: &[u8; 32], device: i64, path: &str, bytes: &[u8]) -> [u8; 32] {
+    let pad = |constant| {
+        let mut pad = Zeroizing::new([constant; 64]);
+        for (byte, key_byte) in pad.iter_mut().zip(key) {
+            *byte ^= key_byte;
+        }
+        pad
+    };
+    let inner = Sha256::new()
+        .chain_update(pad(0x36).as_ref())
+        .chain_update(device.to_be_bytes())
+        .chain_update(path)
+        .chain_update([0])
+        .chain_update(bytes)
+        .finalize();
+    Sha256::new()
+        .chain_update(pad(0x5c).as_ref())
+        .chain_update(inner)
+        .finalize()
+        .into()
+}

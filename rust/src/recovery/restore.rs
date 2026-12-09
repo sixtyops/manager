@@ -130,6 +130,10 @@ async fn validate_file(path: &Path, key: &str) -> Result<RecoveryRow, RestoreErr
         decrypt_secret(&keyring, &id, version, generation, &ciphertext)
             .map_err(|_| RestoreError::InvalidBackup)?;
     }
+    drop(versions);
+    crate::snapshots::validate_backup(&mut conn, row.generation, &keyring)
+        .await
+        .map_err(|_| RestoreError::InvalidBackup)?;
     Ok(row)
 }
 
