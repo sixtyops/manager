@@ -1,3 +1,4 @@
+use sqlx::{Sqlite, Transaction};
 use zeroize::Zeroizing;
 
 use crate::recovery::{SecretStore, StoreError};
@@ -11,12 +12,24 @@ impl SecretStore {
     pub async fn stage_secret(&self, id: &str, value: &[u8]) -> Result<i64, StoreError> {
         let _write = self.writes.lock().await;
         let mut tx = self.database.begin_with("BEGIN IMMEDIATE").await?;
-        let (generation, keyring) = self.verified_keyring(&mut tx).await?;
+        let version = self.stage_secret_in(&mut tx, id, value).await?;
+        tx.commit().await?;
+        Ok(version)
+    }
+
+    /// Stage a secret in the caller's immediate transaction on the Manager database.
+    pub(crate) async fn stage_secret_in(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &str,
+        value: &[u8],
+    ) -> Result<i64, StoreError> {
+        let (generation, keyring) = self.verified_keyring(tx).await?;
         let version: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(version), 0) + 1 FROM secret_versions WHERE secret_id = ?",
         )
         .bind(id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         let mut payload = Zeroizing::new(secret_context(id, version, generation).into_bytes());
         payload.extend_from_slice(value);
@@ -26,9 +39,8 @@ impl SecretStore {
             .bind(version)
             .bind(generation)
             .bind(ciphertext)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        tx.commit().await?;
         Ok(version)
     }
 

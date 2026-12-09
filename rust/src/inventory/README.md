@@ -1,0 +1,30 @@
+# Rust inventory API
+
+Sign in to list inventory. Admins and operators can change inventory. Send
+the Manager origin with each request that changes inventory.
+
+- List sites with `GET /api/sites`. Create a site with `POST /api/sites`.
+  Send `name` and optional `location`, `latitude`, and `longitude`. Manager
+  returns `id` and `name`. Edit fields with `PUT /api/sites/{id}`. Omitted
+  fields keep their saved values. Delete a site with `DELETE /api/sites/{id}`.
+- List devices with `GET /api/aps`, `GET /api/cpes`, or `GET /api/switches`.
+  Each list uses the matching response key. Filter a device list by `site_id`.
+- Register a device with `POST /api/devices`. Send `ip`, `site_id`, `vendor`,
+  `model`, `role` (`ap` or `cpe`), `username`, and `password`. Send
+  `parent_device_id` for a CPE. Manager returns `id` and the normalized `ip`.
+  Switch registration requires a later slice.
+- Edit device fields with `PUT /api/devices/{id}`. Send the full device
+  fields. Omit both credential fields to keep the saved version. Supply both
+  fields to stage a new version. Delete a device with `DELETE /api/devices/{id}`.
+  Manager keeps encrypted secret versions in the secret store.
+- Use JSON or form fields for writes with a body. Edits and deletes return
+  `{"success": true}`. A repeated delete succeeds. Move or remove dependent
+  records before you delete their site or parent AP.
+
+Lists return records in ID order. Use `limit` (default 100, range 1 to 500)
+and `offset` (default 0) to select a page. After an uncertain device edit,
+read back the record in its inventory list by ID before you retry.
+
+Verify the recovery key before you add or change credentials. Manager saves
+the pending secret version, device record, and audit entry in one transaction.
+Manager does not contact the device during inventory changes.

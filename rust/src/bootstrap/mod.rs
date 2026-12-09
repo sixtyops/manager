@@ -15,6 +15,8 @@ use tokio::{
 
 use crate::{ConfigError, auth, config::Config, health, recovery};
 
+#[path = "../inventory/mod.rs"]
+mod inventory;
 pub(crate) mod storage;
 
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -83,7 +85,8 @@ pub async fn serve() -> Result<(), StartupError> {
         .merge(auth::router(
             database.pool().clone(),
             &public_origin,
-            recovery::web::router(recovery),
+            recovery::web::router(recovery.clone()),
+            inventory::router(recovery),
         ));
     let shutdown = async move {
         #[cfg(unix)]
