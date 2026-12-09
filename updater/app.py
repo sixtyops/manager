@@ -5482,6 +5482,9 @@ async def _start_scheduled_update(
     return job_id
 
 
+UPDATE_JOB_CONFLICT = "Another update job is already running. Wait for it to complete or cancel it first."
+
+
 @app.post("/api/start-update", tags=["jobs"])
 @_serialize_firmware_job_admission()
 async def start_update(
@@ -5506,7 +5509,7 @@ async def start_update(
     # Guard: prevent concurrent update jobs (check DB for active jobs, which is cleaned up properly)
     active_db_jobs = db.get_active_jobs()
     if active_db_jobs:
-        raise HTTPException(409, "Another update job is already running. Wait for it to complete or cancel it first.")
+        raise HTTPException(409, UPDATE_JOB_CONFLICT)
 
     ap_ips = []
     for line in ip_list.strip().split("\n"):
@@ -5721,6 +5724,13 @@ async def update_single_device_endpoint(
     """Start a firmware update for a single device (AP, CPE, or switch)."""
     if bank_mode not in ("one", "both"):
         raise HTTPException(400, "bank_mode must be 'one' or 'both'")
+    if db.get_active_jobs():
+        db.log_audit(
+            session["username"], "job.start", "device", ip,
+            json.dumps({"result": "refused", "reason": "active_job"}),
+        )
+        raise HTTPException(409, UPDATE_JOB_CONFLICT)
+
     window_key = await _manual_update_window_key()
     # Validate and check firmware file exists
     safe_fw = validate_firmware_filename(firmware_file)
