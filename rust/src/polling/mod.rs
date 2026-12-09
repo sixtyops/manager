@@ -29,8 +29,10 @@ use crate::{
 
 const MAX_POLL_SLOTS: usize = 4;
 const READ_BUDGET: Duration = Duration::from_secs(15);
+const POLL_COMMIT_MARGIN: Duration = Duration::from_secs(5);
+const POLL_LEASE_BUDGET: Duration = READ_BUDGET.saturating_add(POLL_COMMIT_MARGIN);
 const READBACK_BUDGET: Duration = Duration::from_millis(250);
-const DRAIN_BUDGET: Duration = Duration::from_secs(16);
+const DRAIN_BUDGET: Duration = Duration::from_secs(2);
 
 const STALE_AFTER: Duration = Duration::from_hours(6);
 const STALE_REPEAT: Duration = Duration::from_hours(1);
@@ -260,7 +262,7 @@ async fn poll_device(
         claim = async {
             let permit = gate.read().await;
             let now = clock();
-            let request = LeaseRequest::new("status-poller", now, now.utc_ms + 10_000)?;
+            let request = LeaseRequest::new("status-poller", now, now.utc_ms + POLL_LEASE_BUDGET.as_millis() as i64)?;
             let lease = queue.try_claim_poll(id, revision, &site.to_string(), &request, clock).await?;
             Ok::<_, QueueError>((permit, lease))
         } => claim?,
@@ -276,14 +278,23 @@ async fn poll_device(
         }
     };
     let deadline = read_deadline(&lease, Instant::now());
-    let Ok(device) = timeout_at_read(deadline, inventory.poll_device(id, revision)).await else {
+    let device = tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopping| *stopping) => return Ok(PollOutcome::Unverified),
+        device = timeout_at_read(deadline, inventory.poll_device(id, revision)) => device,
+    };
+    let Ok(device) = device else {
         return Ok(PollOutcome::Unverified);
     };
     let Some(device) = device? else {
         return Ok(PollOutcome::Unverified);
     };
 
-    let (at, result) = observe(inventory, &device, deadline).await;
+    let (at, result) = tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopping| *stopping) => return Ok(PollOutcome::Unverified),
+        observed = observe(inventory, &device, deadline) => observed,
+    };
     match inventory
         .record_poll_status(queue, &lease, &device.fence(), at, &result, clock)
         .await

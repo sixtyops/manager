@@ -82,7 +82,7 @@ async fn read_uses_the_remaining_lease_and_skips_io_after_expiry() {
     let (_root, _database, service, _inventory) = poll_fixture("TNA-303X").await;
 
     let start = clock();
-    let elapsed = Duration::from_millis(9_950);
+    let elapsed = Duration::from_millis(19_950);
     let after_claim = Instant::now();
     let request = LeaseRequest::new(
         "test-poll",
@@ -90,14 +90,14 @@ async fn read_uses_the_remaining_lease_and_skips_io_after_expiry() {
             monotonic: after_claim.into_std().checked_sub(elapsed).unwrap(),
             ..start
         },
-        start.utc_ms + 10_000,
+        start.utc_ms + POLL_LEASE_BUDGET.as_millis() as i64,
     )
     .unwrap();
     let lease = service
         .queue()
         .claim_poll(1, 0, "1", &request, || ClockReading {
             monotonic: after_claim.into_std(),
-            utc_ms: start.utc_ms + 9_950,
+            utc_ms: start.utc_ms + 19_950,
         })
         .await
         .unwrap()
@@ -114,6 +114,32 @@ async fn read_uses_the_remaining_lease_and_skips_io_after_expiry() {
     let result = timeout_at_read(deadline, async { io_started.set(true) }).await;
     assert!(matches!(result, Err(ReadError::Deadline)));
     assert!(!io_started.get());
+}
+
+#[tokio::test]
+async fn read_gets_full_budget_when_claim_is_new() {
+    let (_root, _database, service, _inventory) = poll_fixture("TNA-303X").await;
+    let start = clock();
+    let after_claim = Instant::now();
+    let request = LeaseRequest::new(
+        "test-poll",
+        start,
+        start.utc_ms + POLL_LEASE_BUDGET.as_millis() as i64,
+    )
+    .unwrap();
+    let lease = service
+        .queue()
+        .claim_poll(1, 0, "1", &request, || ClockReading {
+            monotonic: after_claim.into_std(),
+            utc_ms: start.utc_ms,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read_deadline(&lease, after_claim) - after_claim,
+        READ_BUDGET
+    );
 }
 
 async fn poll_fixture(model: &str) -> (tempfile::TempDir, Database, Service, Inventory) {

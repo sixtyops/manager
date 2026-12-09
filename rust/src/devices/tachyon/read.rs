@@ -169,26 +169,19 @@ async fn read_identity(
     let system: SystemStatus = status(client, base, "system", cookie, verifier, deadline).await?;
     let wireless: WirelessStatus =
         status(client, base, "wireless,zones", cookie, verifier, deadline).await?;
-    let role = match wireless.wireless.vaps.as_slice() {
-        [vap, ..]
-            if wireless
-                .wireless
-                .vaps
-                .iter()
-                .all(|other| other.mode.eq_ignore_ascii_case(&vap.mode)) =>
-        {
-            if vap.mode.eq_ignore_ascii_case("ap") || vap.mode.eq_ignore_ascii_case("master") {
-                Role::Ap
-            } else if vap.mode.eq_ignore_ascii_case("sta")
-                || vap.mode.eq_ignore_ascii_case("station")
-            {
-                Role::Cpe
-            } else {
-                return Err(ReadError::IdentityMismatch);
-            }
+    let mut roles = wireless.wireless.vaps.iter().map(|vap| {
+        if vap.mode.eq_ignore_ascii_case("ap") || vap.mode.eq_ignore_ascii_case("master") {
+            Some(Role::Ap)
+        } else if vap.mode.eq_ignore_ascii_case("sta") || vap.mode.eq_ignore_ascii_case("station") {
+            Some(Role::Cpe)
+        } else {
+            None
         }
-        _ => return Err(ReadError::IdentityMismatch),
-    };
+    });
+    let role = roles.next().flatten().ok_or(ReadError::IdentityMismatch)?;
+    if roles.any(|other| other != Some(role)) {
+        return Err(ReadError::IdentityMismatch);
+    }
     Ok(Identity {
         model: system.system.model,
         serial: system.system.serial,
