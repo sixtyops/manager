@@ -1,7 +1,7 @@
 use std::{
     env::{self, VarError},
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use serde::Deserialize;
@@ -16,6 +16,7 @@ pub(crate) struct Config {
     port: u16,
     public_origin: Option<String>,
     pub(crate) db_path: PathBuf,
+    pub(crate) key_dir: PathBuf,
 }
 
 impl Default for Config {
@@ -25,6 +26,7 @@ impl Default for Config {
             port: 8000,
             public_origin: None,
             db_path: PathBuf::from("data/manager.db"),
+            key_dir: PathBuf::from("keys"),
         }
     }
 }
@@ -36,7 +38,9 @@ pub enum ConfigError {
     #[error("Cannot read the Manager TOML file: {0}")]
     Read(#[source] std::io::Error),
     /// The TOML settings did not match the supported fields and types.
-    #[error("Invalid Manager TOML. Check the host, port, public_origin, and db_path settings.")]
+    #[error(
+        "Invalid Manager TOML. Check the host, port, public_origin, db_path, and key_dir settings."
+    )]
     Parse,
     /// The named environment variable contained an invalid value.
     #[error("Invalid value for {0}")]
@@ -47,6 +51,15 @@ pub enum ConfigError {
     /// The effective database path was empty.
     #[error("Set the Manager database path.")]
     DatabasePath,
+    /// The effective key directory was empty.
+    #[error("Set the Manager key directory.")]
+    KeyDirectory,
+    /// Manager could not resolve the key or database directory.
+    #[error("Cannot resolve the Manager key and database directories: {0}")]
+    KeyDirectoryPath(#[source] std::io::Error),
+    /// The key directory would be included in a copy of the database directory.
+    #[error("Set the Manager key directory outside the database directory.")]
+    KeyDirectoryInDatabase,
     /// The public origin was not an HTTP or HTTPS origin.
     #[error("Set MANAGER_PUBLIC_ORIGIN to the HTTP or HTTPS origin of Manager.")]
     PublicOrigin,
@@ -79,6 +92,9 @@ impl Config {
         if let Some(path) = env_value("MANAGER_DB_PATH")? {
             config.db_path = PathBuf::from(path);
         }
+        if let Some(path) = env_value("MANAGER_KEY_DIR")? {
+            config.key_dir = PathBuf::from(path);
+        }
         if let Some(origin) = env_value("MANAGER_PUBLIC_ORIGIN")? {
             config.public_origin = Some(origin);
         }
@@ -88,7 +104,30 @@ impl Config {
         if config.db_path.as_os_str().is_empty() {
             return Err(ConfigError::DatabasePath);
         }
+        if config.key_dir.as_os_str().is_empty() {
+            return Err(ConfigError::KeyDirectory);
+        }
         Ok(config)
+    }
+
+    pub(crate) async fn validate_key_directory(&self) -> Result<(), ConfigError> {
+        let database_dir = fs::canonicalize(parent_directory(&self.db_path))
+            .await
+            .map_err(ConfigError::KeyDirectoryPath)?;
+        let key_dir = match fs::canonicalize(&self.key_dir).await {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::canonicalize(parent_directory(&self.key_dir))
+                    .await
+                    .map_err(ConfigError::KeyDirectoryPath)?
+                    .join(self.key_dir.file_name().ok_or(ConfigError::KeyDirectory)?)
+            }
+            Err(error) => return Err(ConfigError::KeyDirectoryPath(error)),
+        };
+        if key_dir.starts_with(database_dir) {
+            return Err(ConfigError::KeyDirectoryInDatabase);
+        }
+        Ok(())
     }
 
     pub(crate) fn public_origin(&self) -> Result<Url, ConfigError> {
@@ -120,6 +159,12 @@ impl Config {
     pub(crate) fn bind_address(&self) -> SocketAddr {
         SocketAddr::new(self.host, self.port)
     }
+}
+
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 fn env_value(key: &'static str) -> Result<Option<String>, ConfigError> {
