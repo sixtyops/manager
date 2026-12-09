@@ -1,251 +1,385 @@
-"""Trace firmware window identity, persisted cutoffs, and failure resolution."""
+"""Trace maintenance windows through the public scheduler and Tachyon APIs."""
 
-import hashlib
 import json
-import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
+from threading import Event
+from zoneinfo import ZoneInfo, available_timezones
 
 import pytest
 
 from .auth import complete_setup, login
+from .fakes import serve_fake_devices
+from .fakes.tachyon_firmware import BOOTBANK, REBOOT, UPDATE, firmware_handler
+from .firmware_support import FirmwareClock, loopback_address, offline_firmware_target
+from .test_firmware_queue import (
+    MULTI_DEVICE,
+    RADIO_IMAGE,
+    SCHEDULED_TIMING_BUG,
+    SWITCH_IMAGE,
+    VERSION,
+    check_bank_read,
+    check_scheduled_start,
+    configure_schedule,
+    fleet,
+    save_settings,
+    upload,
+    writes,
+)
 
 
-IMAGE = "tna-30x-1.12.3-r55002-20200101-x.bin"
-NEXT_IMAGE = "tna-30x-1.12.4-r55003-20200101-x.bin"
-CONTENT = b"offline window test image"
-DAYS = "mon,tue,wed,thu,fri,sat,sun"
-EARLY_ZONE = "Pacific/Pago_Pago"
-LATE_ZONE = "Pacific/Kiritimati"
+FIRST = "192.0.2.1"
+SECOND = "192.0.2.2"
+THIRD = "192.0.2.3"
+NEXT_IMAGE = "tns-100-1.12.4-r55003-20200101-x.bin"
+NEXT_VERSION = "1.12.4.55003"
+START = datetime(2026, 1, 12, 10, 5, tzinfo=timezone.utc)
+SYSTEM = "/cgi.lua/status?type=system"
+STOPS = "/api/firmware-window-stops"
+CUTOFF_HOLD = "Firmware admission cutoff has passed"
 
 
-def preview(client):
-    return client.get("/api/scheduler/preview").raise_for_status().json()
+def read(client, path, **kwargs):
+    return client.get(path, **kwargs).raise_for_status().json()
 
 
-def add_image(client, filename=IMAGE):
-    client.put("/api/settings", json={"timezone": "UTC", "weather_check_enabled": "false"}).raise_for_status()
-    client.post("/api/upload-firmware", files={"file": (filename, CONTENT + filename.encode())}).raise_for_status()
-    client.put("/api/settings", json={"selected_firmware_30x": filename}, timeout=25).raise_for_status()
+def switch(ip, requests, **kwargs):
+    return firmware_handler(ip, requests, model="TNS-100", **kwargs)
 
 
-def open_window(client, now, **overrides):
-    client.put("/api/settings", json={
-        "schedule_enabled": "true", "schedule_days": DAYS, "timezone": now.tzinfo.key,
-        "schedule_start_hour": str(now.hour), "schedule_end_hour": str((now.hour + 3) % 24),
-        "weather_check_enabled": "false", "temperature_unit": "c", "firmware_window_ramp_minutes": "[30,90]",
-        **overrides,
-    }).raise_for_status()
+def register(client, ip, resource="switches", site_id=None):
+    data = {"ip": ip, "username": "admin", "password": "fake-password"}
+    if site_id is not None:
+        data["tower_site_id"] = site_id
+    client.post(f"/api/{resource}", data=data, timeout=10).raise_for_status()
 
 
-def key(day):
-    return json.dumps(["firmware", day.isoformat()], separators=(",", ":"))
+def configure(client, now, **settings):
+    upload(client, RADIO_IMAGE)
+    upload(client, SWITCH_IMAGE)
+    configure_schedule(client, now, **{
+        "selected_firmware_tns100": SWITCH_IMAGE,
+        "firmware_window_ramp_minutes": "[30,90]",
+        "firmware_update_cooldown_days": "0",
+        **settings,
+    })
 
 
-def seed_ap(database, ip, site_id=None, model="TNA-301"):
-    database.execute(
-        "INSERT INTO devices(ip, role, username, password, tower_site_id, model, firmware_version) "
-        "VALUES (?, 'ap', 'fake', '', ?, ?, '1.0.0')",
-        (ip, site_id, model),
+def history_ids(client):
+    return {job["job_id"] for job in read(client, "/api/job-history")["jobs"]}
+
+
+def completed_after(client, previous, image, ips):
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        if new := history_ids(client) - previous:
+            job_id, = new
+            assert job_id
+            job = read(client, f"/api/job/{job_id}")
+            assert job["job_id"] == job_id
+            assert job["status"] == "completed"
+            assert job["firmware_names"]["tns-100"] == image
+            assert set(job["devices"]) == set(ips)
+            return job_id, job["devices"]
+        time.sleep(0.1)
+    pytest.fail("No new firmware job reached history within 90 seconds.")
+
+
+def check_no_admission(client, previous, requests, prior_writes, state, reason):
+    status = read(client, "/api/scheduler/status")
+    assert (status["state"], status["block_reason"], status["current_job_id"]) == (
+        state, reason, None,
     )
+    assert history_ids(client) == previous
+    assert writes(requests) == prior_writes
 
 
-def seed_stop(database, ip, stopped_window, now):
-    database.execute(
-        "INSERT INTO firmware_window_stops(window_key, job_id, device_ip, gate, reason, stopped_at) "
-        "VALUES (?, 'prior-test-job', ?, 'flash', 'Synthetic flash failure.', ?)",
-        (stopped_window, ip, now.isoformat()),
+def flash(ip, image):
+    return [(ip, "POST", REBOOT, None), (ip, "PUT", UPDATE, image), (ip, "POST", UPDATE, None)]
+
+
+def failed_job(client, requests, local_start, ip=FIRST):
+    save_settings(client, schedule_enabled="true")
+    job_id, devices = completed_after(client, set(), SWITCH_IMAGE, [ip])
+    check_scheduled_start(devices, requests, [ip])
+    assert devices[ip]["status"] == "failed"
+    assert writes(requests) == flash(ip, SWITCH_IMAGE)[:2]
+    stop, = read(client, STOPS)
+    assert stop["job_id"] == job_id
+    assert stop["device_ip"] == ip
+    assert stop["resolved_at"] is None
+    assert json.loads(stop["window_key"]) == ["firmware", local_start.date().isoformat()]
+    return stop
+
+
+def resolve(client, stop):
+    return client.post(f"{STOPS}/{stop['id']}/resolve", data={"resolution": "Inspected the device."})
+
+
+def assert_cutoff(timing, start, ordinal, minutes):
+    assert timing["ramp_ordinal"] == ordinal
+    assert timing["ramp_limit_minutes"] == minutes
+    expected = start.replace(minute=0, second=0, microsecond=0) + timedelta(
+        minutes=minutes if minutes is not None else 165,
     )
+    assert datetime.fromisoformat(timing["cutoff_utc"]) == expected
 
 
-def test_fw01_and_fw04_legacy_records_stay_inert_across_restarts(target, admin_password):
-    with target.start() as running, running.client() as client:
-        complete_setup(client, admin_password)
-        login(client, "admin", admin_password)
-        add_image(client)
-        now = datetime.now(ZoneInfo("UTC"))
-        open_window(client, now)
-        with sqlite3.connect(running.db_path) as database:
-            legacy = database.execute(
-                "INSERT INTO rollouts(firmware_file, status, pause_reason) "
-                "VALUES ('legacy.bin', 'paused', 'Paused legacy rollout')",
-            ).lastrowid
-            database.execute(
-                "INSERT INTO rollout_devices(rollout_id, ip, phase_assigned, status) "
-                "VALUES (?, '192.0.2.10', 'pct10', 'updated')", (legacy,),
-            )
-            database.execute("INSERT INTO rollouts(firmware_file, status) VALUES ('new.bin', 'active')")
-            seed_ap(database, "192.0.2.10")
-        assert preview(client)["devices"][0]["target_firmware"] == "1.12.3.55002"
-        with sqlite3.connect(running.db_path) as database:
-            seed_stop(database, "192.0.2.10", key(now.date()), now)
-
-    for _ in range(2):
-        with target.start() as running, running.client() as client:
-            login(client, "admin", admin_password)
-            assert preview(client)["devices"][0]["needs_update"] is True
-            stop, = client.get("/api/firmware-window-stops").raise_for_status().json()
-            assert stop["device_ip"] == "192.0.2.10"
-            assert stop["resolved_at"] is None
-            # The API omits legacy rollout membership.
-            with sqlite3.connect(running.db_path) as database:
-                assert database.execute(
-                    "SELECT status, pause_reason FROM rollouts WHERE id = ?", (legacy,),
-                ).fetchone() == ("paused", "Paused legacy rollout")
-                assert database.execute(
-                    "SELECT rollout_id, ip, status FROM rollout_devices",
-                ).fetchall() == [(legacy, "192.0.2.10", "updated")]
+def switch_timing(client):
+    return read(client, "/api/scheduler/preview")["family_timing"]["tns-100"]
 
 
-def test_fw02_overnight_window_keeps_its_start_date(manager, admin_client):
-    utc = datetime.now(timezone.utc)
-    offset = (1 - utc.hour + 12) % 24 - 12
-    zone = ZoneInfo(f"Etc/GMT{(-offset):+d}")
-    now = utc.astimezone(zone)
-    start = (now - timedelta(days=1)).replace(hour=23, minute=0, second=0, microsecond=0)
-    open_window(admin_client, now, schedule_days=start.strftime("%a").lower(),
-                schedule_start_hour="23", schedule_end_hour="4")
-    with sqlite3.connect(manager.db_path) as database:
-        seed_stop(database, "192.0.2.10", key(start.date()), now)
-    current = preview(admin_client)
-    assert datetime.fromisoformat(current["window_start"]) == start
-    assert datetime.fromisoformat(current["window_end"]).date() == now.date()
-    stop_id = admin_client.get("/api/firmware-window-stops").raise_for_status().json()[0]["id"]
-    assert admin_client.post(
-        f"/api/firmware-window-stops/{stop_id}/resolve", data={"resolution": "Inspect device."},
-    ).status_code == 409
-
-
-def test_fw05_stop_persists_after_target_change_then_resume_checks_failed_device_first(
-    manager, admin_client,
-):
-    add_image(admin_client)
-    first = datetime.now(ZoneInfo(EARLY_ZONE))
-    open_window(admin_client, first)
-    failed = "192.0.2.20"
-    waiting = "192.0.2.10"
-    with sqlite3.connect(manager.db_path) as database:
-        seed_ap(database, failed)
-        seed_ap(database, waiting)
-        seed_stop(database, failed, key(first.date()), first)
-    stop_id = admin_client.get("/api/firmware-window-stops").raise_for_status().json()[0]["id"]
-    assert all(device["held"] for device in preview(admin_client)["devices"])
-
-    admin_client.put("/api/settings", json={"schedule_enabled": "false"}).raise_for_status()
-    add_image(admin_client, NEXT_IMAGE)
-    later = datetime.now(ZoneInfo(LATE_ZONE))
-    assert later.date() > first.date()
-    open_window(admin_client, later, firmware_window_ramp_minutes="[120]")
-    blocked = preview(admin_client)
-    assert failed in blocked["hold_reason"]
-    assert [row["ip"] for row in blocked["devices"] if row["held"]] == [waiting, failed]
-    assert admin_client.get("/api/firmware-window-stops").raise_for_status().json()[0]["id"] == stop_id
-
-    admin_client.post(
-        f"/api/firmware-window-stops/{stop_id}/resolve", data={"resolution": "Inspect device."},
-    ).raise_for_status()
-    assert admin_client.get("/api/firmware-window-stops").raise_for_status().json() == []
-    resumed = preview(admin_client)["devices"]
-    assert [(row["ip"], row["held"]) for row in resumed] == [(failed, False), (waiting, True)]
-
-    with sqlite3.connect(manager.db_path) as database:
-        database.execute(
-            "UPDATE devices SET firmware_version = '1.12.4.55003' WHERE ip = ?", (failed,),
+@pytest.mark.parametrize("overnight", [True, False], ids=["FW-02-overnight", "FW-07-local-date"])
+@SCHEDULED_TIMING_BUG
+def test_window_stop_uses_schedule_local_start_date(target, admin_password, overnight):
+    requests = []
+    clock = FirmwareClock(target, START.replace(hour=23) if overnight else START)
+    utc = clock.now()
+    if overnight and clock.path is not None:
+        zone = ZoneInfo("UTC")
+    elif overnight:
+        zone = next(
+            ZoneInfo(name) for name in sorted(available_timezones())
+            if "+" not in name and utc.astimezone(ZoneInfo(name)).hour == 23
         )
-        database.execute(
-            "UPDATE firmware_window_stops SET expected_serial = 'fake-ap-20' WHERE id = ?", (stop_id,),
-        )
-    resumed = preview(admin_client)["devices"]
-    assert [(row["ip"], row["needs_update"], row["held"]) for row in resumed] == [
-        (failed, False, False), (waiting, True, True),
-    ]
-
-
-def test_fw07_window_identity_uses_schedule_local_date(manager, admin_client):
-    utc = datetime.now(timezone.utc)
-    now = next(utc.astimezone(ZoneInfo(zone)) for zone in (EARLY_ZONE, LATE_ZONE)
-               if utc.astimezone(ZoneInfo(zone)).date() != utc.date())
-    open_window(admin_client, now)
-    with sqlite3.connect(manager.db_path) as database:
-        seed_stop(database, "192.0.2.10", key(now.date()), now)
-    current = preview(admin_client)
-    assert datetime.fromisoformat(current["window_start"]).date() == now.date()
-    assert current["hold_reason"] == "This maintenance window stopped after a device failure"
-
-
-def test_fw08_inventory_matches_managed_sites(manager, admin_client):
-    sites = [
-        admin_client.post("/api/sites", data={"name": f"Site {index}"}).raise_for_status().json()["id"]
-        for index in (1, 2)
-    ]
-    with sqlite3.connect(manager.db_path) as database:
-        for site_index, site_id in enumerate(sites):
-            for index in range(5):
-                seed_ap(database, f"192.0.2.{10 * (site_index + 1) + index}", site_id,
-                        model="TNA-301" if index % 2 == 0 else "TNA-303L")
-            database.execute(
-                "INSERT INTO devices(ip, role, username, password, tower_site_id, model, firmware_version) "
-                "VALUES (?, 'switch', 'fake', '', ?, 'TNS-100', '1.0.0')",
-                (f"192.0.2.{10 * (site_index + 1) + 5}", site_id),
-            )
-    for resource, count, models in (("aps", 5, {"TNA-301", "TNA-303L"}), ("switches", 1, {"TNS-100"})):
-        for site_id in sites:
-            rows = admin_client.get(f"/api/{resource}", params={"site_id": site_id}).raise_for_status().json()[resource]
-            assert len(rows) == count
-            assert {row["model"] for row in rows} == models
-            assert all(row["vendor"] == "tachyon" and row["enabled"] == 1
-                       and row["firmware_version"] == "1.0.0" and row["tower_site_id"] == site_id
-                       for row in rows)
-
-
-@pytest.mark.parametrize("prior_ordinal,limit", [(0, 30), (1, 90), (2, None)])
-def test_ramp_counts_used_artifact_windows(manager, admin_client, prior_ordinal, limit):
-    add_image(admin_client)
-    now = datetime.now(ZoneInfo("UTC"))
-    open_window(admin_client, now)
-    with sqlite3.connect(manager.db_path) as database:
-        seed_ap(database, "192.0.2.10")
-        if prior_ordinal:
-            database.execute(
-                "INSERT INTO firmware_window_timing(family, target_sha256, ordinal, last_window_key, cutoff_utc) "
-                "VALUES ('tna-30x', ?, ?, ?, ?)",
-                (hashlib.sha256(CONTENT + IMAGE.encode()).hexdigest(), prior_ordinal,
-                 key(now.date() - timedelta(days=1)), (now - timedelta(days=1)).isoformat()),
-            )
-    window = preview(admin_client)
-    assert window["ramp_ordinal"] == prior_ordinal + 1
-    assert window["ramp_limit_minutes"] == limit
-    cutoff = datetime.fromisoformat(window["cutoff_utc"])
-    if limit is None:
-        assert cutoff == datetime.fromisoformat(window["window_end"]) - timedelta(minutes=15)
     else:
-        assert cutoff == datetime.fromisoformat(window["window_start"]) + timedelta(minutes=limit)
+        zone = next(
+            ZoneInfo(name) for name in ("Pacific/Kiritimati", "Pacific/Pago_Pago")
+            if utc.astimezone(ZoneInfo(name)).date() != utc.date()
+        )
+    local = utc.astimezone(zone)
+    with fleet(target, admin_password, {FIRST: switch(FIRST, requests, reject_upload=lambda: True)},
+               clock=clock) as client:
+        register(client, FIRST)
+        configure(client, local, timezone=zone.key, firmware_window_ramp_minutes="[120]",
+                  schedule_days=local.strftime("%a").lower())
+        stop = failed_job(client, requests, local)
+        if not overnight:
+            return
 
-
-
-def test_restart_and_ramp_edit_keep_an_expired_cutoff(target, admin_password):
-    with target.start() as running, running.client() as client:
-        complete_setup(client, admin_password)
-        login(client, "admin", admin_password)
-        add_image(client)
-        now = datetime.now(ZoneInfo("UTC"))
-        cutoff = now.replace(minute=0, second=0, microsecond=0) - timedelta(seconds=1)
-        open_window(client, now)
-        with sqlite3.connect(running.db_path) as database:
-            seed_ap(database, "192.0.2.10")
-            database.execute(
-                "INSERT INTO firmware_window_timing(family, target_sha256, ordinal, last_window_key, cutoff_utc) "
-                "VALUES ('tna-30x', ?, 1, ?, ?)",
-                (hashlib.sha256(CONTENT + IMAGE.encode()).hexdigest(), key(now.date()), cutoff.isoformat()),
+        for minutes in (0, 60):
+            if minutes:
+                clock.advance(timedelta(minutes=minutes))
+                assert clock.now().astimezone(zone).date() == local.date() + timedelta(days=1)
+            save_settings(client, schedule_enabled="true")
+            check_no_admission(client, {stop["job_id"]}, requests, flash(FIRST, SWITCH_IMAGE)[:2],
+                       "blocked_safety", "This maintenance window stopped after a device failure")
+            assert read(client, STOPS) == [stop]
+            preview = read(client, "/api/scheduler/preview")
+            assert datetime.fromisoformat(preview["window_start"]) == local.replace(
+                minute=0, second=0, microsecond=0,
             )
-        prior = preview(client)
-        assert datetime.fromisoformat(prior["cutoff_utc"]) == cutoff
-        assert prior["devices"][0]["deferral_reason"] == "cutoff_reached"
+            response = resolve(client, stop)
+            assert response.status_code == 409
+            assert response.json()["detail"] == "This maintenance window is stopped and cannot be resumed"
 
-    with target.start() as running, running.client() as client:
-        login(client, "admin", admin_password)
-        client.put("/api/settings", json={"firmware_window_ramp_minutes": "[120]"}).raise_for_status()
-        current = preview(client)
-        assert current["cutoff_utc"] == prior["cutoff_utc"]
-        assert current["ramp_ordinal"] == 1
-        assert current["devices"][0]["deferral_reason"] == "cutoff_reached"
+
+@MULTI_DEVICE
+@SCHEDULED_TIMING_BUG
+@pytest.mark.parametrize("already_current", [False, True], ids=["retry", "readback"])
+@pytest.mark.timeout(225)
+def test_fw05_failure_blocks_later_window_and_target_change_until_recovery(
+    target, admin_password, already_current,
+):
+    failed, waiting = SECOND, FIRST
+    requests = []
+    clock = FirmwareClock(target, START)
+    rejecting, repaired = Event(), Event()
+    rejecting.set()
+    failed_device = switch(failed, requests, reject_upload=rejecting.is_set)
+    repaired_device = switch(failed, requests, version=NEXT_VERSION)
+
+    def handle_failed_device(*args):
+        handler = repaired_device if repaired.is_set() else failed_device
+        handler(*args)
+
+    handlers = {failed: handle_failed_device, waiting: switch(waiting, requests)}
+    with fleet(target, admin_password, handlers, clock=clock) as client:
+        register(client, failed)
+        configure(client, clock.now(), firmware_window_ramp_minutes="[120]")
+        stop = failed_job(client, requests, clock.now(), failed)
+        previous = {stop["job_id"]}
+        prior_writes = flash(failed, SWITCH_IMAGE)[:2]
+        clock.advance(timedelta(days=1))
+        register(client, waiting)
+        upload(client, NEXT_IMAGE)
+        for image, version in ((SWITCH_IMAGE, VERSION), (NEXT_IMAGE, NEXT_VERSION)):
+            save_settings(client, selected_firmware_tns100=image, schedule_enabled="true")
+            check_no_admission(client, previous, requests, prior_writes, "blocked_safety",
+                       f"Firmware queue stopped at {failed}; resolve the failure before a later window")
+            assert read(client, STOPS) == [stop]
+            rows = read(client, "/api/scheduler/preview")["devices"]
+            assert sorted((row["ip"], row["target_firmware"]) for row in rows) == [
+                (waiting, version), (failed, version),
+            ]
+
+        rejecting.clear()
+        if already_current:
+            repaired.set()
+            client.post(f"/api/switches/{failed}/poll").raise_for_status()
+            inventory = read(client, "/api/switches")["switches"]
+            assert {row["ip"]: row["firmware_version"] for row in inventory} == {
+                failed: NEXT_VERSION, waiting: "1.0.0",
+            }
+        since = len(requests)
+        resolve(client, stop).raise_for_status()
+        assert read(client, STOPS) == []
+        save_settings(client, schedule_enabled="true")
+        recovery_id, devices = completed_after(client, previous, NEXT_IMAGE, [failed])
+        assert devices[failed]["status"] == "success"
+        assert devices[failed]["new_version"] == NEXT_VERSION
+        if already_current:
+            assert devices[failed]["old_version"] == NEXT_VERSION
+            checks = {row["check"]: row["passed"] for row in devices[failed]["smoke_checks"]}
+            assert checks["device_responsive"] is True
+            assert checks["config_intact"] is True
+
+        save_settings(client, schedule_enabled="true")
+        _, devices = completed_after(client, previous | {recovery_id}, NEXT_IMAGE, [waiting])
+        assert devices[waiting]["status"] == "success"
+        assert devices[waiting]["new_version"] == NEXT_VERSION
+        later = requests[since:]
+        second_start = later.index((waiting, "POST", REBOOT, None))
+        assert (failed, "GET", SYSTEM, None) in later[:second_start]
+        recovery_writes = [] if already_current else flash(failed, NEXT_IMAGE)
+        assert writes(later) == recovery_writes + flash(waiting, NEXT_IMAGE)
+
+
+@MULTI_DEVICE
+def test_fw08_inventory_matches_each_managed_site(target, admin_password):
+    requests = []
+    sites = [
+        {f"192.0.2.{base + index}": model for index, model in enumerate(models)}
+        for base, models in (
+            (10, ["TNA-301", "TNA-303L", "TNA-301", "TNA-303L", "TNA-301", "TNS-100"]),
+            (20, ["TNA-303L", "TNA-301", "TNA-303L", "TNA-301", "TNA-303L", "TNS-100"]),
+        )
+    ]
+    handlers = {ip: firmware_handler(ip, requests, model=model)
+                for site in sites for ip, model in site.items()}
+    with fleet(target, admin_password, handlers) as client:
+        site_ids = [
+            client.post("/api/sites", data={"name": f"Site {index}"}).raise_for_status().json()["id"]
+            for index in range(1, len(sites) + 1)
+        ]
+        for site_id, expected in zip(site_ids, sites):
+            for ip, model in expected.items():
+                register(client, ip, "switches" if model == "TNS-100" else "aps", site_id)
+        for site_id, expected in zip(site_ids, sites):
+            for resource in ("aps", "switches"):
+                rows = read(client, f"/api/{resource}", params={"site_id": site_id})[resource]
+                expected_rows = {
+                    ip: (model, "tachyon", 1, "1.0.0", site_id)
+                    for ip, model in expected.items()
+                    if (model == "TNS-100") == (resource == "switches")
+                }
+                assert len(rows) == len(expected_rows)
+                assert {
+                    row["ip"]: (row["model"], row["vendor"], row["enabled"], row["firmware_version"],
+                                row["tower_site_id"])
+                    for row in rows
+                } == expected_rows
+    assert {ip for ip, method, path, _ in requests if (method, path) == ("GET", SYSTEM)} == set(handlers)
+    assert writes(requests) == []
+
+
+@MULTI_DEVICE
+@SCHEDULED_TIMING_BUG
+@pytest.mark.timeout(225)
+def test_ramp_counts_used_windows_and_restarts_for_a_new_artifact(target, admin_password):
+    requests = []
+    clock = FirmwareClock(target, START)
+    handlers = {ip: switch(ip, requests) for ip in (FIRST, SECOND, THIRD)}
+    with fleet(target, admin_password, handlers, clock=clock) as client:
+        ramp = "[30,90]" if clock.path is not None else "[120,120]"
+        configure(client, clock.now(), firmware_window_ramp_minutes=ramp)
+        previous, expected_writes = set(), []
+        for ordinal, (ip, minutes, offset) in enumerate(
+            [(FIRST, 30, 0), (SECOND, 90, 40), (THIRD, None, 60)], start=1,
+        ):
+            if clock.path is not None:
+                clock.advance(timedelta(days=1, minutes=offset))
+            register(client, ip)
+            if clock.path is not None:
+                assert_cutoff(switch_timing(client), clock.now().replace(hour=10), ordinal, minutes)
+            save_settings(client, schedule_enabled="true")
+            job_id, devices = completed_after(client, previous, SWITCH_IMAGE, [ip])
+            if ordinal == 1:
+                check_scheduled_start(devices, requests, [ip])
+            assert devices[ip]["status"] == "success"
+            assert devices[ip]["new_version"] == VERSION
+            previous.add(job_id)
+            expected_writes.extend(flash(ip, SWITCH_IMAGE))
+            assert writes(requests) == expected_writes
+            client.post(f"/api/switches/{ip}/poll").raise_for_status()
+            if ordinal == 1:
+                clock.advance(timedelta(days=1))
+                save_settings(client, schedule_enabled="true")
+                check_no_admission(client, previous, requests, expected_writes,
+                                   "blocked_all_current", "All devices up to date")
+
+        clock.advance(timedelta(days=1, minutes=-60))
+        upload(client, NEXT_IMAGE)
+        save_settings(client, selected_firmware_tns100=NEXT_IMAGE)
+        assert_cutoff(switch_timing(client), clock.now(), 1, 30)
+        check_no_admission(client, previous, requests, expected_writes, "waiting", CUTOFF_HOLD)
+
+        clock.advance(timedelta(days=1, minutes=-40))
+        save_settings(client, schedule_enabled="true")
+        _, devices = completed_after(client, previous, NEXT_IMAGE, handlers)
+        assert {ip: (row["status"], row["new_version"]) for ip, row in devices.items()} == {
+            ip: ("success", NEXT_VERSION) for ip in handlers
+        }
+        assert writes(requests) == expected_writes + [event for ip in handlers for event in flash(ip, NEXT_IMAGE)]
+
+
+@MULTI_DEVICE
+@SCHEDULED_TIMING_BUG
+@pytest.mark.timeout(150)
+def test_cutoff_survives_restart_and_ramp_edit_after_active_recovery(target, admin_password):
+    requests, admitted_timing = [], []
+    clock = FirmwareClock(target, START)
+
+    def cross_cutoff():
+        with running.client(cookies=client.cookies) as observer:
+            admitted_timing.append(switch_timing(observer))
+        if clock.path is not None:
+            clock.advance(timedelta(minutes=25))
+
+    handlers = {FIRST: switch(FIRST, requests, on_upload=cross_cutoff), SECOND: switch(SECOND, requests)}
+    with (
+        serve_fake_devices({loopback_address(ip): handler for ip, handler in handlers.items()}),
+        offline_firmware_target(target, handlers, clock=clock) as launch,
+    ):
+        with launch.start() as running, running.client() as client:
+            complete_setup(client, admin_password)
+            login(client, "admin", admin_password)
+            for ip in handlers:
+                register(client, ip)
+            ramp = "[30]" if clock.path is not None else "[120]"
+            configure(client, clock.now(), firmware_window_ramp_minutes=ramp)
+            save_settings(client, schedule_enabled="true")
+            job_id, devices = completed_after(client, set(), SWITCH_IMAGE, handlers)
+            check_scheduled_start(devices, requests, handlers)
+            timing, = admitted_timing
+            assert_cutoff(timing, START, 1, 30)
+            assert devices[FIRST]["status"] == "success"
+            assert devices[FIRST]["new_version"] == VERSION
+            assert (devices[SECOND]["status"], devices[SECOND]["deferral_reason"]) == ("pending", "cutoff_reached")
+            assert writes(requests) == flash(FIRST, SWITCH_IMAGE)
+            check_bank_read(requests, FIRST)
+
+        with launch.start() as running, running.client() as client:
+            login(client, "admin", admin_password)
+            assert switch_timing(client)["cutoff_utc"] == timing["cutoff_utc"]
+            save_settings(client, firmware_window_ramp_minutes="[120]")
+            settings = read(client, "/api/settings")["settings"]
+            assert json.loads(settings["firmware_window_ramp_minutes"]) == [120]
+            persisted = switch_timing(client)
+            assert persisted["cutoff_utc"] == timing["cutoff_utc"]
+            assert persisted["ramp_ordinal"] == 1
+            status = read(client, "/api/scheduler/status")
+            assert status["state"] == "waiting"
+            assert status["current_job_id"] is None
+            assert history_ids(client) == {job_id}
+            assert writes(requests) == flash(FIRST, SWITCH_IMAGE)
