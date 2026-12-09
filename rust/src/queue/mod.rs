@@ -512,7 +512,13 @@ impl<A: ClaimAudit> Queue<A> {
 
         let lease = Self::grant_lease(&mut tx, site_id, job_id, request).await?;
         let generation = lease.generation;
-        Self::store_claim_window(&mut tx, job_id, admission).await?;
+        Self::store_claim_window(
+            &mut tx,
+            job_id,
+            admission,
+            scheduled.map(|(_, settings)| settings.ordinal),
+        )
+        .await?;
         self.audit
             .record_claim(
                 &mut tx,

@@ -1,9 +1,11 @@
 use super::{
-    ClaimAudit, ClockReading, Lease, MAX_QUEUED_JOBS, Queue, QueueError,
-    windows::{Decision, WindowSettings},
+    ClaimAudit, ClockReading, Lease, MAX_QUEUED_JOBS, Queue, QueueError, windows::Decision,
 };
 use crate::{admission::audit, stop};
 use sqlx::{SqliteConnection, SqlitePool};
+
+#[path = "schedule.rs"]
+mod schedule;
 
 /// The approved intent and AP ownership observed before requesting dispatch.
 pub struct DispatchFence<'a> {
@@ -11,7 +13,6 @@ pub struct DispatchFence<'a> {
     pub intent_digest: &'a [u8],
     /// Read before any preflight observations.
     pub restore_epoch: i64,
-    pub window: &'a WindowSettings<'a>,
 }
 
 /// Proof that Manager committed one dispatch intent for a target.
@@ -62,20 +63,27 @@ impl<A: ClaimAudit> Queue<A> {
         conn: &mut SqliteConnection,
         job_id: i64,
         admission: Option<Decision>,
+        ordinal: Option<std::num::NonZeroUsize>,
     ) -> sqlx::Result<()> {
-        let (date, cutoff) = match admission {
-            Some(Decision::Admit(window)) => (
+        let (date, cutoff, ordinal) = match (admission, ordinal) {
+            (Some(Decision::Admit(window)), Some(ordinal)) => (
                 Some(window.start_date.to_string()),
                 Some(window.cutoff_utc_ms),
+                Some(
+                    i64::try_from(ordinal.get())
+                        .map_err(|error| sqlx::Error::Encode(Box::new(error)))?,
+                ),
             ),
-            _ => (None, None),
+            _ => (None, None, None),
         };
         sqlx::query(
-            "UPDATE config_job_admission SET claim_window_start_date = ?, claim_window_cutoff_at = ?
+            "UPDATE config_job_admission SET claim_window_start_date = ?, claim_window_cutoff_at = ?,
+                 claim_window_ordinal = ?
              WHERE job_id = ?",
         )
         .bind(date)
         .bind(cutoff)
+        .bind(ordinal)
         .bind(job_id)
         .execute(conn)
         .await?;
@@ -134,7 +142,9 @@ impl<A: ClaimAudit> Queue<A> {
             return Err(QueueError::TransitionRejected);
         }
         let now = read_clock();
-        let Decision::Admit(window) = fence.window.admission(now.utc_ms)? else {
+        let Decision::Admit(window) =
+            schedule::admission(&mut tx, lease.job_id, now.utc_ms).await?
+        else {
             return Err(QueueError::TransitionRejected);
         };
         let window_date = window.start_date.to_string();
@@ -153,6 +163,9 @@ impl<A: ClaimAudit> Queue<A> {
                AND EXISTS (SELECT 1 FROM json_each(a.target_ids) WHERE value = ?1)
                AND NOT EXISTS (
                    SELECT 1 FROM config_write_attempts w WHERE w.ap_id = ap.id AND w.outcome IS NULL
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM config_write_attempts w WHERE w.target_id = ?1 AND w.outcome IS NULL
                )
                AND NOT EXISTS (
                    SELECT 1 FROM config_failure_holds h
@@ -257,6 +270,26 @@ impl<A: ClaimAudit> Queue<A> {
             return Err(QueueError::TransitionRejected);
         }
 
+        let result = match outcome {
+            AttemptOutcome::Succeeded => "succeeded",
+            AttemptOutcome::Failed => "failed",
+            AttemptOutcome::NoEffect => "no_effect",
+        };
+        let updated = sqlx::query(
+            "UPDATE config_write_attempts SET finished_at = ?, outcome = ?
+             WHERE id = ? AND job_id = ? AND target_id = ? AND outcome IS NULL",
+        )
+        .bind(now.utc_ms)
+        .bind(result)
+        .bind(attempt_id)
+        .bind(lease.job_id)
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(QueueError::TransitionRejected);
+        }
+
         if matches!(outcome, AttemptOutcome::Failed) {
             sqlx::query(
                 "INSERT INTO config_failure_holds
@@ -285,11 +318,10 @@ impl<A: ClaimAudit> Queue<A> {
         .bind(lease.job_id)
         .fetch_one(&mut *tx)
         .await?;
-        let (result, state) = match outcome {
-            AttemptOutcome::Failed => ("failed", "failed"),
-            AttemptOutcome::Succeeded if remaining == 0 => ("succeeded", "done"),
-            AttemptOutcome::Succeeded => ("succeeded", "claimed"),
-            AttemptOutcome::NoEffect => ("no_effect", "claimed"),
+        let state = match outcome {
+            AttemptOutcome::Failed => "failed",
+            AttemptOutcome::Succeeded if remaining == 0 => "done",
+            AttemptOutcome::Succeeded | AttemptOutcome::NoEffect => "claimed",
         };
         let state = if state == "claimed" && (cancelled || stop::stopped(&mut tx).await?) {
             "held"
@@ -303,12 +335,6 @@ impl<A: ClaimAudit> Queue<A> {
             .execute(&mut *tx)
             .await?;
         Self::release_site(&mut tx, &lease.site_id).await?;
-        sqlx::query("UPDATE config_write_attempts SET finished_at = ?, outcome = ? WHERE id = ?")
-            .bind(now.utc_ms)
-            .bind(result)
-            .bind(attempt_id)
-            .execute(&mut *tx)
-            .await?;
         audit::record_attempt(&mut tx, lease.job_id, target_id, Some((attempt_id, result))).await?;
         tx.commit().await.map_err(QueueError::Commit)?;
         self.retire_deadline(lease).await;

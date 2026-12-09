@@ -30,7 +30,6 @@ const FENCE: DispatchFence<'static> = DispatchFence {
     ap_id: 1,
     intent_digest: &[1],
     restore_epoch: 0,
-    window: &WINDOW,
 };
 use crate::{
     auth::Admin,
@@ -48,7 +47,10 @@ async fn setup() -> (tempfile::TempDir, Service) {
         .unwrap();
     let service = Service::open(database.pool()).await.unwrap();
     sqlx::raw_sql(
-        "INSERT INTO sites (id, name) VALUES (1, 'lab');
+        "INSERT INTO settings VALUES ('schedule_enabled', 'true'), ('schedule_days', 'wed,thu'),
+             ('schedule_start_hour', '22'), ('schedule_end_hour', '4'), ('timezone', 'UTC'),
+             ('firmware_window_ramp_minutes', '[120]');
+         INSERT INTO sites (id, name) VALUES (1, 'lab');
          INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture'),
                                             ('fixture-2', 1, 'verified', 1, 'fixture');
          INSERT INTO devices (id, ip, site_id, vendor, model, role, parent_device_id,

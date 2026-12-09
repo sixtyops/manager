@@ -88,7 +88,10 @@ async fn restore_fixture(store: &SecretStore, admin: &Admin) -> Zeroizing<String
         .unwrap();
     store.verify_secret("radio", 1).await.unwrap();
     sqlx::raw_sql(
-        "INSERT INTO sites (id, name) VALUES (1, 'lab');
+        "INSERT INTO settings VALUES ('schedule_enabled', 'true'), ('schedule_days', 'thu,fri'),
+             ('schedule_start_hour', '0'), ('schedule_end_hour', '4'), ('timezone', 'UTC'),
+             ('firmware_window_ramp_minutes', '[120]');
+         INSERT INTO sites (id, name) VALUES (1, 'lab');
          INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
              VALUES (1, '192.0.2.1', 1, 'tachyon', 'fixture', 'ap', 'radio', 1);",
     )
@@ -145,7 +148,6 @@ async fn fence(queue: &Queue<FixtureAudit>) -> DispatchFence<'static> {
         ap_id: 1,
         intent_digest: &[1],
         restore_epoch: queue.restore_epoch().await.unwrap(),
-        window: &WINDOW,
     }
 }
 

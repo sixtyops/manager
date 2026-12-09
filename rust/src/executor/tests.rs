@@ -99,10 +99,6 @@ async fn rejects_stale_lease_ap_approval_epoch_and_window() {
         service.queue.grant_permit(&stale, 2, &FENCE, || now).await,
         Err(QueueError::TransitionRejected)
     ));
-    let disabled = WindowSettings {
-        enabled: false,
-        ..WINDOW
-    };
     for fence in [
         DispatchFence { ap_id: 2, ..FENCE },
         DispatchFence {
@@ -111,10 +107,6 @@ async fn rejects_stale_lease_ap_approval_epoch_and_window() {
         },
         DispatchFence {
             restore_epoch: 1,
-            ..FENCE
-        },
-        DispatchFence {
-            window: &disabled,
             ..FENCE
         },
     ] {
@@ -132,11 +124,150 @@ async fn rejects_stale_lease_ap_approval_epoch_and_window() {
 }
 
 #[tokio::test]
-async fn migration_preserves_a_legacy_dispatch_marker() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::bootstrap::storage::MIGRATIONS;
-    use sqlx::{Connection, migrate::Migrator};
+async fn permit_rechecks_schedule_changes_committed_after_claim() {
+    let (_directory, service) = setup().await;
+    let lease = admitted_claim(&service, "[1]").await;
 
-    let mut conn = SqliteConnection::connect("sqlite::memory:").await?;
+    for (key, value) in [("schedule_end_hour", "23"), ("schedule_enabled", "false")] {
+        sqlx::query("UPDATE settings SET value = ? WHERE key = ?")
+            .bind(value)
+            .bind(key)
+            .execute(service.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            service.queue.grant_permit(&lease, 1, &FENCE, clock).await,
+            Err(QueueError::TransitionRejected)
+        ));
+        sqlx::query(
+            "UPDATE settings SET value = CASE key WHEN 'schedule_end_hour' THEN '4' ELSE 'true' END
+             WHERE key = ?",
+        )
+        .bind(key)
+        .execute(service.pool())
+        .await
+        .unwrap();
+    }
+    assert!(
+        service
+            .queue
+            .grant_permit(&lease, 1, &FENCE, clock)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn pending_attempt_reserves_cpe_after_it_moves_to_another_site() {
+    let (_directory, service) = setup().await;
+    let old = admitted_claim(&service, "[2]").await;
+    let permit = service
+        .queue
+        .grant_permit(&old, 2, &FENCE, clock)
+        .await
+        .unwrap();
+    let job = insert_job(&service, "moved", "[2]").await;
+    sqlx::raw_sql(
+        "INSERT INTO sites (id, name) VALUES (2, 'second site');
+         INSERT INTO secret_versions VALUES ('fixture-3', 1, 'verified', 1, 'fixture');
+         INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+         VALUES (3, '192.0.2.3', 2, 'tachyon', 'fixture', 'ap', 'fixture-3', 1);
+         UPDATE devices SET site_id = 2, parent_device_id = 3 WHERE id = 2;
+         UPDATE queue_jobs SET site_id = '2' WHERE state = 'queued';",
+    )
+    .execute(service.pool())
+    .await
+    .unwrap();
+    let now = clock();
+    let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000).unwrap();
+    let ScheduledClaim::Ready { lease, .. } = service
+        .queue
+        .claim_scheduled("2", job, &request, || now, &WINDOW)
+        .await
+        .unwrap()
+    else {
+        panic!("Expected a scheduled claim at the new site")
+    };
+    let fence = DispatchFence { ap_id: 3, ..FENCE };
+    assert!(matches!(
+        service.queue.grant_permit(&lease, 2, &fence, clock).await,
+        Err(QueueError::TransitionRejected)
+    ));
+    let error = sqlx::query(
+        "INSERT INTO config_write_attempts
+             (id, job_id, target_id, ap_id, lease_generation, intent_digest, started_at)
+         SELECT (SELECT max(id) FROM audit_events), ?, target_id, 3, ?, intent_digest, started_at
+         FROM config_write_attempts WHERE id = ?",
+    )
+    .bind(job)
+    .bind(lease.generation())
+    .bind(permit.attempt_id())
+    .execute(service.pool())
+    .await
+    .unwrap_err();
+    assert!(error.as_database_error().is_some_and(|error| {
+        error.message() == "Target already has an unresolved write attempt"
+    }));
+    service
+        .queue
+        .record_outcome(&old, AttemptOutcome::Succeeded, clock)
+        .await
+        .unwrap();
+    assert!(
+        service
+            .queue
+            .grant_permit(&lease, 2, &fence, clock)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn outcome_requires_an_unresolved_attempt_before_clearing_the_marker() {
+    let (_directory, service) = setup().await;
+    let lease = admitted_claim(&service, "[1]").await;
+    let permit = service
+        .queue
+        .grant_permit(&lease, 1, &FENCE, clock)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM config_write_attempts WHERE id = ?")
+        .bind(permit.attempt_id())
+        .execute(service.pool())
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        service
+            .queue
+            .record_outcome(&lease, AttemptOutcome::Failed, clock)
+            .await,
+        Err(QueueError::TransitionRejected)
+    ));
+    let status = crate::executor::status(service.pool(), lease.job_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status.0,
+        json!({"job_id": lease.job_id(), "state": "dispatching",
+               "attempt": {"id": permit.attempt_id(), "state": "recovery_pending"}})
+    );
+}
+
+#[tokio::test]
+async fn migration_preserves_a_legacy_attempt_through_result_commit()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::bootstrap::storage::MIGRATIONS;
+    use sqlx::{migrate::Migrator, sqlite::SqliteConnectOptions};
+
+    let directory = tempfile::tempdir()?;
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(directory.path().join("manager.db"))
+            .create_if_missing(true),
+    )
+    .await?;
     let prior = Migrator::with_migrations(
         MIGRATIONS
             .iter()
@@ -144,7 +275,7 @@ async fn migration_preserves_a_legacy_dispatch_marker() -> Result<(), Box<dyn st
             .cloned()
             .collect(),
     );
-    prior.run(&mut conn).await?;
+    prior.run(&pool).await?;
     sqlx::raw_sql(
         "INSERT INTO audit_events (id, actor, request_id, action) VALUES (1, 'operator', 'a', 'write');
          INSERT INTO queue_jobs VALUES (1, 'config:a', '1', 'dispatching', 0, 0);
@@ -154,9 +285,27 @@ async fn migration_preserves_a_legacy_dispatch_marker() -> Result<(), Box<dyn st
               dispatch_window_cutoff_at)
          VALUES (1, 1, 'operator', 'a', X'01', '{}', '[1]', 1, 1, '2020-12-09', 1);",
     )
-    .execute(&mut conn)
+    .execute(&pool)
     .await?;
-    MIGRATIONS.run(&mut conn).await?;
-    assert!(!crate::executor::prepare_restore(&mut conn).await?);
+    MIGRATIONS.run(&pool).await?;
+    assert!(!crate::executor::prepare_restore(&mut *pool.acquire().await?).await?);
+
+    let queue = Queue::new(pool.clone(), ClaimWriter, clock).await?;
+    let now = clock();
+    let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000)?;
+    let ScheduledClaim::Recover(lease) = queue
+        .claim_scheduled("1", 1, &request, || now, &WINDOW)
+        .await?
+    else {
+        panic!("Expected to reclaim the legacy attempt for recovery")
+    };
+    queue
+        .record_outcome(&lease, AttemptOutcome::Succeeded, clock)
+        .await?;
+    let status = crate::executor::status(&pool, 1).await?.unwrap();
+    assert_eq!(
+        status.0,
+        json!({"job_id": 1, "state": "done", "attempt": {"id": 1, "state": "succeeded"}})
+    );
     Ok(())
 }

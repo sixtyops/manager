@@ -217,7 +217,7 @@ def test_failure_hold_requires_admin_and_rejects_missing_id(manager, admin_passw
 
 
 @pytest.mark.known_bug(
-    reason="Python has no durable configuration job cancellation API.",
+    reason="Python does not serve POST /api/config-jobs.",
     issue=ISSUE_EXECUTOR,
 )
 def test_executor_cancel_roles_and_restart(target, admin_password):
@@ -259,7 +259,7 @@ def test_executor_cancel_roles_and_restart(target, admin_password):
 
 
 @pytest.mark.known_bug(
-    reason="Python has no configuration job cancellation or backup activation API.",
+    reason="Python does not serve POST /api/recovery/setup.",
     issue=ISSUE_EXECUTOR,
 )
 def test_executor_restore_discards_cancelled_and_queued_jobs(manager, admin_password):
