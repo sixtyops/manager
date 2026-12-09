@@ -129,7 +129,6 @@ async fn read_identity(
     let system: SystemStatus = status(client, base, "system", cookie, verifier).await?;
     let wireless: WirelessStatus = status(client, base, "wireless,zones", cookie, verifier).await?;
     let role = match wireless.wireless.vaps.as_slice() {
-        [] => return Err(ReadError::IdentityMismatch),
         [vap, ..]
             if wireless
                 .wireless
