@@ -1,4 +1,16 @@
-use crate::{auth::Admin, bootstrap::storage::MIGRATIONS};
+use std::{
+    future::{Future, poll_fn},
+    task::Poll,
+};
+
+use tokio::{net::TcpListener, sync::RwLock};
+
+use crate::{
+    auth::Admin,
+    bootstrap::{
+        HTTP_DRAIN_TIMEOUT, drain, inventory::Inventory, serve_until_shutdown, storage::MIGRATIONS,
+    },
+};
 
 use super::*;
 
@@ -39,11 +51,6 @@ async fn fixture() -> (tempfile::TempDir, sqlx::SqlitePool, Backups) {
 
 #[tokio::test]
 async fn shutdown_refuses_a_backup_waiting_for_the_claim_transaction() {
-    use std::{
-        future::{Future, poll_fn},
-        task::Poll,
-    };
-
     let (_directory, pool, backups) = fixture().await;
     let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let now = clock();
@@ -56,12 +63,92 @@ async fn shutdown_refuses_a_backup_waiting_for_the_claim_transaction() {
     })
     .await;
 
-    backups.stop_admission();
+    backups.stop_admission(Instant::now());
     assert!(matches!(claim.await, Err(Error::Busy)));
     writer.rollback().await.unwrap();
 
     assert_eq!(backups.status(key).await.unwrap(), BackupStatus::Missing);
     backups.drain().await;
+}
+
+#[tokio::test]
+async fn shutdown_releases_backup_gate_when_result_storage_stalls() {
+    let (_directory, pool, backups) = fixture().await;
+    let now = clock();
+    let request = LeaseRequest::new("backup-test", now, now.utc_ms + LEASE_MS).unwrap();
+    let key = "backup:1:1:storage-stall";
+    let lease = backups.claim(1, "1", key, &request).await.unwrap().unwrap();
+    let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let device = target(&mut pool.acquire().await.unwrap(), ip)
+        .await
+        .unwrap()
+        .unwrap();
+    let write = backups.store.writes.lock().await;
+    let gate = Arc::new(RwLock::new(()));
+    let permit = Arc::new(Arc::clone(&gate).read_owned().await);
+    let inventory = Inventory::new(backups.store.clone(), watch::channel(()).0);
+    let (storage_waiting, storage_wait) = tokio::sync::oneshot::channel();
+    let worker = backups.clone();
+    backups.tasks.lock().await.spawn(async move {
+        let _permit = permit;
+        let actor = InventoryActor::for_test();
+        let mut complete =
+            std::pin::pin!(worker.complete(&lease, ip, &device, &actor, key, Ok(sample_export()),));
+        poll_fn(|cx| {
+            assert!(complete.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        storage_waiting.send(()).unwrap();
+        assert!(!complete.await.unwrap());
+    });
+
+    let stopped_at = std::cell::OnceCell::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_until_shutdown(
+        listener,
+        axum::Router::new(),
+        async {
+            storage_wait.await.unwrap();
+            let now = Instant::now();
+            stopped_at.set(now).unwrap();
+            backups.stop_admission(now);
+        },
+        drain(&pool, &pool, &inventory, &backups, &gate),
+        HTTP_DRAIN_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let elapsed = stopped_at.get().unwrap().elapsed();
+    assert!(
+        (DRAIN_BUDGET..DRAIN_BUDGET + Duration::from_secs(1)).contains(&elapsed),
+        "Shutdown took {elapsed:?} while backup storage was blocked."
+    );
+    assert!(pool.is_closed());
+    drop(write);
+
+    let readback = sqlx::SqlitePool::connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let result: Option<String> = sqlx::query_scalar(
+        "SELECT result FROM queue_backup_jobs JOIN queue_jobs ON job_id = queue_jobs.id
+         WHERE operation_key = ?",
+    )
+    .bind(key)
+    .fetch_one(&readback)
+    .await
+    .unwrap();
+    assert_eq!(result, None);
+}
+
+fn sample_export() -> Map<String, Value> {
+    let mut export: Map<String, Value> = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/tachyon/management_zone_dhcp.json"
+    ))
+    .unwrap();
+    export.insert("system".into(), json!({"users": [{"username": "admin"}]}));
+    export.insert("services".into(), json!({"snmp": {"enabled": false}}));
+    export
 }
 
 #[tokio::test]
@@ -81,12 +168,7 @@ async fn backup_audit_failure_rolls_back_snapshot_result_and_site_release() {
         .await
         .unwrap()
         .unwrap();
-    let mut export: Map<String, Value> = serde_json::from_str(include_str!(
-        "../../../../tests/fixtures/tachyon/management_zone_dhcp.json"
-    ))
-    .unwrap();
-    export.insert("system".into(), json!({"users": [{"username": "admin"}]}));
-    export.insert("services".into(), json!({"snmp": {"enabled": false}}));
+    let export = sample_export();
     let actor = InventoryActor::for_test();
     sqlx::query(
         "CREATE TRIGGER reject_backup_audit BEFORE INSERT ON audit_events

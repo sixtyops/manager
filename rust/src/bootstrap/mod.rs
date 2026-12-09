@@ -23,7 +23,7 @@ mod polling;
 pub(crate) mod storage;
 pub(crate) mod write_gate;
 
-const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The stage at which Manager stopped during startup or service.
 #[derive(Debug, Error)]
@@ -148,7 +148,7 @@ pub async fn serve() -> Result<(), StartupError> {
             app,
             async {
                 shutdown.await;
-                backups.stop_admission();
+                backups.stop_admission(Instant::now());
                 stop_poll.send_replace(true);
             },
             async {
@@ -158,14 +158,14 @@ pub async fn serve() -> Result<(), StartupError> {
             HTTP_DRAIN_TIMEOUT,
         )
         .await;
-        backups.stop_admission();
+        backups.stop_admission(Instant::now());
         stop_poll.send_replace(true);
         result
     };
     tokio::join!(http, worker).0
 }
 
-async fn serve_until_shutdown(
+pub(crate) async fn serve_until_shutdown(
     listener: TcpListener,
     app: Router,
     shutdown: impl Future<Output = ()>,
@@ -200,7 +200,7 @@ async fn serve_until_shutdown(
     }
 }
 
-async fn drain(
+pub(crate) async fn drain(
     database: &sqlx::SqlitePool,
     queue_pool: &sqlx::SqlitePool,
     inventory: &inventory::Inventory,

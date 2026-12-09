@@ -216,7 +216,12 @@ def check_shutdown_during_backup(target, admin_password, radio, entered, release
 
     with target.start(fake_device_ips=(radio.ip,)) as manager, manager.client() as admin:
         login(admin, "admin", admin_password)
-        assert admin.get(path).status_code == 202
+        status = admin.get(path)
+        assert status.status_code in (202, 409)
+        if status.status_code == 202:
+            assert status.json() == {"status_url": path}
+        else:
+            assert status.json()["detail"] == "Retry the backup with the same idempotency key."
 
 
 class DuplicateBackupVersion(AssertionError):

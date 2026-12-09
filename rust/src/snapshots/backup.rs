@@ -1,7 +1,7 @@
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant as MonotonicInstant},
 };
 
 use serde::Deserialize;
@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use tokio::{
     sync::{Mutex, Semaphore, watch},
     task::JoinSet,
-    time::timeout_at,
+    time::{Instant, sleep_until, timeout_at},
 };
 use zeroize::Zeroizing;
 
@@ -79,13 +79,13 @@ pub(crate) struct Backups {
     queue: Arc<Queue<ClaimWriter>>,
     workers: Arc<Semaphore>,
     tasks: Arc<Mutex<JoinSet<()>>>,
-    stopping: watch::Sender<bool>,
+    stopping: watch::Sender<Option<Instant>>,
 }
 
 fn clock() -> ClockReading {
     ClockReading {
         utc_ms: jiff::Timestamp::now().as_millisecond(),
-        monotonic: Instant::now(),
+        monotonic: MonotonicInstant::now(),
     }
 }
 
@@ -96,27 +96,25 @@ impl Backups {
             queue,
             workers: Arc::new(Semaphore::new(4)),
             tasks: Arc::new(Mutex::new(JoinSet::new())),
-            stopping: watch::channel(false).0,
+            stopping: watch::channel(None).0,
         }
     }
 
-    pub(crate) fn stop_admission(&self) {
-        self.stopping.send_replace(true);
+    pub(crate) fn stop_admission(&self, stopped_at: Instant) {
+        self.stopping.send_if_modified(|deadline| {
+            if deadline.is_some() {
+                return false;
+            }
+            *deadline = Some(stopped_at + DRAIN_BUDGET);
+            true
+        });
         self.workers.close();
     }
 
     pub(crate) async fn drain(&self) {
         let mut tasks = self.tasks.lock().await;
-        if tokio::time::timeout(DRAIN_BUDGET, async {
-            while let Some(result) = tasks.join_next().await {
-                report_task(&result);
-            }
-        })
-        .await
-        .is_err()
-        {
-            tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
+        while let Some(result) = tasks.join_next().await {
+            report_task(&result);
         }
     }
 
@@ -142,7 +140,7 @@ impl Backups {
         let mut stopping = self.stopping.subscribe();
         tokio::select! {
             biased;
-            _ = stopping.wait_for(|stopping| *stopping) => Err(Error::Busy),
+            _ = stopping.wait_for(Option::is_some) => Err(Error::Busy),
             claim = self.queue.claim_backup(id, site, key, request, clock) => Ok(claim?),
         }
     }
@@ -185,10 +183,9 @@ impl Backups {
             Err(error) => return Err(error),
         };
 
-        let now = Instant::now();
-        let deadline = tokio::time::Instant::from_std(now + lease.remaining_budget(now));
-        let read_deadline =
-            (tokio::time::Instant::now() + READ_BUDGET).min(deadline - COMMIT_BUDGET);
+        let now = MonotonicInstant::now();
+        let deadline = Instant::from_std(now + lease.remaining_budget(now));
+        let read_deadline = (Instant::now() + READ_BUDGET).min(deadline - COMMIT_BUDGET);
         let mut stopping = self.stopping.subscribe();
         let tracker = Arc::clone(&self.tasks);
         let mut tasks = tracker.lock().await;
@@ -201,24 +198,15 @@ impl Backups {
             let result = timeout_at(deadline, async {
                 let export = tokio::select! {
                     biased;
-                    _ = stopping.wait_for(|stopping| *stopping) => None,
+                    _ = stopping.wait_for(Option::is_some) => None,
                     result = timeout_at(read_deadline, self.read(ip, &device, read_deadline)) =>
                         Some(result.unwrap_or(Err(BackupFailure::Deadline))),
                 };
                 let Some(export) = export else {
                     return Ok(false);
                 };
-                let confirmed = match self.finish(&lease, ip, &device, &actor, &key, export).await {
-                    Ok(()) => true,
-                    Err(Error::Queue(QueueError::Commit(_))) => {
-                        matches!(self.status(&key).await?, BackupStatus::Finished(_))
-                    }
-                    Err(error) => return Err(error),
-                };
-                if confirmed {
-                    self.queue.forget_backup(&lease).await;
-                }
-                Ok::<_, Error>(confirmed)
+                self.complete(&lease, ip, &device, &actor, &key, export)
+                    .await
             })
             .await;
             if !matches!(result, Ok(Ok(true))) {
@@ -236,7 +224,7 @@ impl Backups {
         &self,
         ip: IpAddr,
         device: &Device,
-        deadline: tokio::time::Instant,
+        deadline: Instant,
     ) -> Result<Map<String, Value>, BackupFailure> {
         let bytes = self
             .store
@@ -293,6 +281,45 @@ impl Backups {
             }
             _ => BackupFailure::ReadFailed,
         })
+    }
+
+    async fn complete(
+        &self,
+        lease: &Lease,
+        ip: IpAddr,
+        device: &Device,
+        actor: &InventoryActor,
+        key: &str,
+        export: Result<Map<String, Value>, BackupFailure>,
+    ) -> Result<bool, Error> {
+        let commit = async {
+            let confirmed = match self.finish(lease, ip, device, actor, key, export).await {
+                Ok(()) => true,
+                Err(Error::Queue(QueueError::Commit(_))) => {
+                    matches!(self.status(key).await?, BackupStatus::Finished(_))
+                }
+                Err(error) => return Err(error),
+            };
+            if confirmed {
+                self.queue.forget_backup(lease).await;
+            }
+            Ok(confirmed)
+        };
+        tokio::pin!(commit);
+        let mut stopping = self.stopping.subscribe();
+        let deadline = tokio::select! {
+            biased;
+            Ok(deadline) = stopping.wait_for(Option::is_some) => *deadline,
+            result = &mut commit => return result,
+        };
+        let Some(deadline) = deadline else {
+            return Ok(false);
+        };
+        tokio::select! {
+            biased;
+            () = sleep_until(deadline) => Ok(false),
+            result = &mut commit => result,
+        }
     }
 
     async fn finish(
