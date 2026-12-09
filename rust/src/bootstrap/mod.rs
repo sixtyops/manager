@@ -9,7 +9,7 @@ use axum::{Router, routing::get};
 use thiserror::Error;
 use tokio::{
     net::TcpListener,
-    sync::oneshot,
+    sync::{RwLock, oneshot},
     time::{Instant, timeout_at},
 };
 
@@ -18,6 +18,7 @@ use crate::{ConfigError, auth, config::Config, health, recovery};
 #[path = "../inventory/mod.rs"]
 pub(crate) mod inventory;
 pub(crate) mod storage;
+mod write_gate;
 
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -80,6 +81,7 @@ pub async fn serve() -> Result<(), StartupError> {
         .await
         .map_err(StartupError::Bind)?;
     let inventory = inventory::Inventory::new(recovery.clone());
+    let gate = std::sync::Arc::new(RwLock::new(()));
     let app = Router::new()
         .route("/healthz", get(health::check))
         .with_state(database.clone())
@@ -89,6 +91,10 @@ pub async fn serve() -> Result<(), StartupError> {
             recovery::web::router(recovery).merge(crate::audit::router(database.pool().clone())),
             inventory::router(inventory.clone()),
         ));
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        gate.clone(),
+        write_gate::admit,
+    ));
     let shutdown = async move {
         #[cfg(unix)]
         tokio::select! {
@@ -102,7 +108,7 @@ pub async fn serve() -> Result<(), StartupError> {
         listener,
         app,
         shutdown,
-        drain(database.pool(), &inventory),
+        drain(database.pool(), &inventory, &gate),
         HTTP_DRAIN_TIMEOUT,
     )
     .await
@@ -143,8 +149,12 @@ async fn serve_until_shutdown(
     }
 }
 
-async fn drain(database: &sqlx::SqlitePool, inventory: &inventory::Inventory) {
-    tokio::join!(database.close(), inventory.drain_subscribers());
+async fn drain(database: &sqlx::SqlitePool, inventory: &inventory::Inventory, gate: &RwLock<()>) {
+    let close_database = async {
+        let _drained = gate.write().await;
+        database.close().await;
+    };
+    tokio::join!(close_database, inventory.drain_subscribers());
 }
 
 fn log_signal_error(result: io::Result<()>) {

@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use axum::{
     Extension, Json,
     extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State, rejection::JsonRejection},
-    http::{StatusCode, header},
+    http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -14,7 +14,8 @@ use zeroize::Zeroizing;
 use crate::recovery::restore::{RestoreError, UPLOAD_PREFIX};
 
 use super::{
-    Admin, ApiError, Export, Input, SecretStore, StoreError, input, operation_id_or_generate,
+    Admin, ApiError, BACKUPS_PATH, Export, Input, SecretStore, StoreError, input,
+    operation_id_or_generate,
 };
 
 const MAX_UPLOAD: usize = 64 * 1024 * 1024;
@@ -51,51 +52,97 @@ pub(super) async fn validate(
     })))
 }
 
+#[derive(Deserialize)]
+pub(super) struct ActivateBackup {
+    backup_id: i64,
+    operation_id: Option<i64>,
+    recovery_key: Option<Zeroizing<String>>,
+}
+
+pub(super) async fn activate(
+    State(store): State<SecretStore>,
+    Extension(admin): Extension<Admin>,
+    body: Input<ActivateBackup>,
+) -> Result<impl IntoResponse, Response> {
+    let request = input(body).map_err(IntoResponse::into_response)?;
+    let operation_id =
+        operation_id_or_generate(request.operation_id).map_err(IntoResponse::into_response)?;
+    let result = match store
+        .activate(
+            request.backup_id,
+            operation_id,
+            request.recovery_key,
+            &admin,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(error @ (RestoreError::MissingKey | RestoreError::InvalidBackup)) => {
+            store
+                .record_restore_rejection(&admin, request.backup_id)
+                .await
+                .map_err(store_response)?;
+            return Err(message(StatusCode::BAD_REQUEST, &error.to_string()));
+        }
+        Err(RestoreError::Store(error)) => return Err(store_response(error)),
+        Err(error @ RestoreError::OperationConflict) => {
+            return Err(message(StatusCode::CONFLICT, &error.to_string()));
+        }
+    };
+    let mut response = json!(result);
+    response["status"] = json!("complete");
+    Ok(Json(response))
+}
+
+pub(crate) fn is_backup_upload(request: &Request) -> bool {
+    request.method() == Method::POST
+        && request.uri().path() == BACKUPS_PATH
+        && request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("multipart/form-data"))
+}
+
 pub(super) async fn backup(
     State(store): State<SecretStore>,
     Extension(admin): Extension<Admin>,
     mut request: Request,
 ) -> Result<impl IntoResponse, Response> {
-    let media_type = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim);
-    let backup_id =
-        if media_type.is_some_and(|media| media.eq_ignore_ascii_case("multipart/form-data")) {
-            if request
-                .headers()
-                .get(header::CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<usize>().ok())
-                .is_some_and(|length| length > MAX_UPLOAD)
-            {
-                return Err(upload_error(StatusCode::PAYLOAD_TOO_LARGE));
-            }
-            DefaultBodyLimit::max(MAX_UPLOAD).apply(&mut request);
-            let multipart = Multipart::from_request(request, &store)
-                .await
-                .map_err(|_| invalid_upload())?;
-            timeout(Duration::from_secs(60), upload(&store, multipart))
-                .await
-                .map_err(|_| message(StatusCode::REQUEST_TIMEOUT, "Upload the backup again."))??
-        } else {
-            let body = Json::from_request(request, &store).await;
-            if matches!(body, Err(JsonRejection::MissingJsonContentType(_))) {
-                return Err(message(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "Send JSON or a multipart backup.",
-                ));
-            }
-            let export: Export = input(body).map_err(IntoResponse::into_response)?;
-            let operation_id = operation_id_or_generate(export.operation_id)
-                .map_err(IntoResponse::into_response)?;
-            store
-                .export(operation_id, admin)
-                .await
-                .map_err(store_response)?
-        };
+    let backup_id = if is_backup_upload(&request) {
+        if request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok())
+            .is_some_and(|length| length > MAX_UPLOAD)
+        {
+            return Err(upload_error(StatusCode::PAYLOAD_TOO_LARGE));
+        }
+        DefaultBodyLimit::max(MAX_UPLOAD).apply(&mut request);
+        let multipart = Multipart::from_request(request, &store)
+            .await
+            .map_err(|_| invalid_upload())?;
+        timeout(Duration::from_secs(60), upload(&store, multipart))
+            .await
+            .map_err(|_| message(StatusCode::REQUEST_TIMEOUT, "Upload the backup again."))??
+    } else {
+        let body = Json::from_request(request, &store).await;
+        if matches!(body, Err(JsonRejection::MissingJsonContentType(_))) {
+            return Err(message(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Send JSON or a multipart backup.",
+            ));
+        }
+        let export: Export = input(body).map_err(IntoResponse::into_response)?;
+        let operation_id =
+            operation_id_or_generate(export.operation_id).map_err(IntoResponse::into_response)?;
+        store
+            .export(operation_id, admin)
+            .await
+            .map_err(store_response)?
+    };
     Ok((StatusCode::CREATED, Json(json!({ "backup_id": backup_id }))))
 }
 

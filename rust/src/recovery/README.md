@@ -8,8 +8,8 @@ A backup contains ciphertext and the authenticated keyring.
 
 ## Detail
 
-Manager uses the migrated connection pool and two private directories beside
-the database. It appends `.keys` and `.backups` to the database path.
+Manager uses the migrated connection pool and two private directories.
+It uses the configured key directory and appends `.backups` to the database path.
 Exclude the key directory from installation backups. Manager checks the
 committed key slot at startup. A missing or invalid slot blocks startup.
 
@@ -73,13 +73,13 @@ rewrite. After restart, Manager uses the committed generation.
 ## Backup validation
 
 **Key points.** Validate an encrypted Manager export with its saved recovery
-key. Validation leaves the live store unchanged. Activation follows in a
-separate change.
+key. Validation leaves the live store unchanged.
 
 **Detail.** Send `POST /api/backups` with `multipart/form-data` and one file
 field named `backup`. Manager returns 201 with `backup_id`. The request limit
 is 64 MiB, including the multipart envelope. Manager returns 413 if the
-request exceeds the limit and 415 for an unsupported request media type.
+request exceeds the limit, 408 if the upload exceeds 60 seconds, and 415
+for an unsupported request media type.
 The JSON export request still uses `POST /api/backups`.
 
 Manager keeps the newest upload in private staging until the next successful
@@ -94,3 +94,35 @@ It checks SQLite integrity and foreign keys. The backup must have an enabled
 administrator with a valid username and a supported password hash. Manager
 authenticates the keyring and every secret version. A missing key, wrong key,
 or invalid backup returns 400. The rejection trace contains the backup ID.
+
+## Restore activation
+
+**Key points.** Export the current installation before you restore a backup.
+Sign in with an administrator account from the backup after activation.
+
+**Detail.** Send `POST /api/recovery/restore` with the `backup_id`,
+`recovery_key`, and an optional positive `operation_id`. Manager generates
+an operation ID if you omit it. Manager validates the backup again before
+it replaces live data. A valid restore returns 200 with `status: "complete"`,
+`operation_id`, `backup_id`, and `generation`. After a lost response, sign in
+again and check `last_restore` in `GET /api/recovery/status`. Use the same
+operation ID and current saved key to read the result again.
+
+Manager drains active HTTP writes before activation. New writes wait and
+check authorization when the gate opens. After admission, Manager allows
+30 seconds to receive the body of a write request. Backup uploads use
+their own deadline. An expired request returns 408 and releases the gate.
+One transaction replaces settings,
+users, sites, devices, secret versions, standard assignments, AP groups,
+and group memberships. An older backup without one of these tables
+restores an empty set for that table.
+
+Manager revokes all sessions, clears jobs and leases, and appends one event
+to the live audit history. Restore clears the last device observation and
+last-seen time. A device shows an unknown status until a new observation.
+Manager syncs the new key slot before SQLite commits. A failed transaction
+preserves the live store. On restart, Manager opens the slot SQLite selected.
+
+A missing key, wrong key, or invalid backup returns 400 and preserves live
+data and sessions. Manager records `recovery.restore_rejected` in a separate
+transaction with the administrator, request ID, and backup ID.

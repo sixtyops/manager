@@ -1,0 +1,197 @@
+use serde::Serialize;
+use sqlx::{Connection, SqliteConnection};
+use zeroize::Zeroizing;
+
+use crate::auth::Admin;
+
+use super::{
+    RecoveryRow, SecretStore, StoreError, files, recovery_row,
+    restore::{RestoreError, attach, validate},
+    unwrap_keyring,
+};
+
+#[derive(sqlx::FromRow, Serialize)]
+pub(super) struct Restored {
+    operation_id: i64,
+    backup_id: i64,
+    generation: i64,
+}
+
+impl SecretStore {
+    pub(super) async fn last_restore(&self) -> Result<Option<Restored>, StoreError> {
+        Ok(sqlx::query_as(
+            "SELECT operation_id, backup_id, generation FROM recovery_restores
+             ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&self.database)
+        .await?)
+    }
+
+    pub(super) async fn record_restore_rejection(
+        &self,
+        admin: &Admin,
+        backup_id: i64,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.database.begin().await?;
+        admin
+            .record(&mut tx, "recovery.restore_rejected", backup_id)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn activate(
+        &self,
+        backup_id: i64,
+        operation_id: i64,
+        key: Option<Zeroizing<String>>,
+        admin: &Admin,
+    ) -> Result<Restored, RestoreError> {
+        if backup_id <= 0 || operation_id <= 0 {
+            return Err(StoreError::InvalidOperation.into());
+        }
+        let _write = self.writes.lock().await;
+        let key = key
+            .filter(|key| !key.is_empty())
+            .ok_or(RestoreError::MissingKey)?;
+        if let Some(result) = sqlx::query_as::<_, Restored>(
+            "SELECT operation_id, backup_id, generation FROM recovery_restores
+             WHERE operation_id = ?",
+        )
+        .bind(operation_id)
+        .fetch_optional(&self.database)
+        .await?
+        {
+            if result.backup_id != backup_id {
+                return Err(RestoreError::OperationConflict);
+            }
+            let row = recovery_row(&mut *self.database.acquire().await?)
+                .await?
+                .ok_or(RestoreError::InvalidBackup)?;
+            unwrap_keyring(&row, &key).map_err(|_| RestoreError::InvalidBackup)?;
+            return Ok(result);
+        }
+        let (path, _upload) = self.backup_path(backup_id).await?;
+        let row = validate(&path, &key).await?;
+        let result = Restored {
+            operation_id,
+            backup_id,
+            generation: row.generation,
+        };
+
+        // Let readers load their key before SQLite can select a new slot.
+        let _slots = self.slot_readers.write().await;
+        let mut conn = self.database.acquire().await?;
+        conn.close_on_drop();
+        sqlx::query("PRAGMA trusted_schema = OFF")
+            .execute(&mut *conn)
+            .await?;
+        attach(&mut conn, &path).await?;
+        let replaced = self.replace(&mut conn, row, key, &result, admin).await;
+        if let Err(error) = conn.close().await {
+            tracing::error!(%error, "recovery.connection_close_failed");
+        }
+        if let Err(error) = self.reconcile_slots().await {
+            tracing::error!(%error, "recovery.slot_cleanup_failed");
+        }
+        replaced?;
+        Ok(result)
+    }
+
+    async fn replace(
+        &self,
+        conn: &mut SqliteConnection,
+        row: RecoveryRow,
+        key: Zeroizing<String>,
+        result: &Restored,
+        admin: &Admin,
+    ) -> Result<(), RestoreError> {
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+        replace_rows(&mut tx).await?;
+        sqlx::query(
+            "INSERT INTO recovery_restores (operation_id, backup_id, generation) VALUES (?, ?, ?)",
+        )
+        .bind(result.operation_id)
+        .bind(result.backup_id)
+        .bind(result.generation)
+        .execute(&mut *tx)
+        .await?;
+        let slot = files::write_slot(self.key_dir.clone(), key).await?;
+        #[cfg(test)]
+        tests::checkpoint("slot");
+
+        sqlx::query("INSERT OR REPLACE INTO recovery_keyring VALUES (1, 1, ?, ?, ?, 1)")
+            .bind(slot)
+            .bind(row.generation)
+            .bind(row.wrapped_keyring)
+            .execute(&mut *tx)
+            .await?;
+        admin
+            .record(&mut tx, "recovery.restore_completed", result.backup_id)
+            .await?;
+        tx.commit().await?;
+        #[cfg(test)]
+        tests::checkpoint("commit");
+        Ok(())
+    }
+}
+
+async fn replace_rows(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(
+        "DELETE FROM main.queue_site_leases;
+         DELETE FROM main.queue_jobs;
+         DELETE FROM main.sessions;
+         DELETE FROM main.standard_assignments;
+         DELETE FROM main.ap_group_memberships;
+         DELETE FROM main.ap_groups;
+         DELETE FROM main.devices;
+         DELETE FROM main.sites;
+         DELETE FROM main.users;
+         DELETE FROM main.settings;
+         DELETE FROM main.secret_versions;
+         DELETE FROM main.recovery_rotations;
+         INSERT INTO main.settings (key, value) SELECT key, value FROM backup.settings;
+         INSERT INTO main.users (id, username, password_hash, role, enabled)
+             SELECT id, username, password_hash, role, enabled FROM backup.users;
+         INSERT INTO main.secret_versions (secret_id, version, state, generation, ciphertext)
+             SELECT secret_id, version, state, generation, ciphertext FROM backup.secret_versions;",
+    )
+    .execute(&mut *conn)
+    .await?;
+
+    let version: i64 = sqlx::query_scalar("SELECT max(version) FROM backup._sqlx_migrations")
+        .fetch_one(&mut *conn)
+        .await?;
+    if version >= 5 {
+        sqlx::raw_sql(
+            "INSERT INTO main.sites (id, name, location, latitude, longitude)
+                 SELECT id, name, location, latitude, longitude FROM backup.sites;
+             INSERT INTO main.devices
+                 (id, ip, site_id, vendor, model, role, parent_device_id, secret_id, secret_version)
+                 SELECT id, ip, site_id, vendor, model, role, parent_device_id, secret_id, secret_version
+                 FROM backup.devices;",
+        ).execute(&mut *conn).await?;
+    }
+    if version >= 13 {
+        sqlx::raw_sql(
+            "INSERT INTO main.ap_groups (id, name, revision)
+                 SELECT id, name, revision FROM backup.ap_groups;
+             INSERT INTO main.ap_group_memberships (ap_id, group_id)
+                 SELECT ap_id, group_id FROM backup.ap_group_memberships;",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    if version >= 8 {
+        sqlx::query(
+            "INSERT INTO main.standard_assignments
+                 (id, scope_level, scope_id, field, value_json, secret_id, secret_version, revision, actor, at)
+                 SELECT id, scope_level, scope_id, field, value_json, secret_id, secret_version, revision, actor, at
+                 FROM backup.standard_assignments",
+        ).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
