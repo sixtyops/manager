@@ -1,3 +1,5 @@
+import time
+
 from .auth import complete_setup, login
 
 
@@ -23,9 +25,15 @@ def test_polls_fake_tachyon_online_with_firmware(target, admin_password, fake_ta
             added = client.post("/api/aps", data=fields)
             assert added.status_code == 200
             if rust_target:
-                approved = client.post(f"/api/devices/{added.json()['id']}/pin-approval",
-                                       json={"fingerprint": device.fingerprint})
-                assert approved.status_code == 204
+                approval_path = f"/api/devices/{added.json()['id']}/pin-approval"
+                deadline = time.monotonic() + 10
+                while True:
+                    approved = client.post(approval_path, json={"fingerprint": device.fingerprint})
+                    if approved.status_code == 204:
+                        break
+                    assert approved.status_code == 409
+                    assert time.monotonic() < deadline, approved.text
+                    time.sleep(0.1)
 
         response = client.get("/api/aps")
         assert response.status_code == 200
