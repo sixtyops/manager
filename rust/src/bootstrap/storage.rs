@@ -15,7 +15,7 @@ use tokio::fs;
 
 use super::StartupError;
 
-static MIGRATIONS: Migrator = sqlx::migrate!();
+pub(crate) static MIGRATIONS: Migrator = sqlx::migrate!();
 
 #[derive(Clone)]
 pub(crate) struct Database(SqlitePool);

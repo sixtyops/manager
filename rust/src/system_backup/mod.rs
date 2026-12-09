@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fs, io, os::unix::fs::PermissionsExt};
+use std::{collections::HashSet, fs, io, os::unix::fs::PermissionsExt, path::PathBuf};
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use tempfile::Builder;
@@ -90,10 +90,14 @@ impl SecretStore {
     ///
     /// Returns an error if SQLite has no publication record or the file is unavailable.
     pub async fn open_export(&self, backup_id: i64) -> Result<File, StoreError> {
+        Ok(File::open(self.export_path(backup_id).await?).await?)
+    }
+
+    pub(crate) async fn export_path(&self, backup_id: i64) -> Result<PathBuf, StoreError> {
         if !self.backup_exists(backup_id).await? {
             return Err(StoreError::Unavailable);
         }
-        Ok(File::open(self.backup_dir.join(backup_name(backup_id))).await?)
+        Ok(self.backup_dir.join(backup_name(backup_id)))
     }
 
     pub(crate) async fn reconcile_exports(&self) -> Result<(), StoreError> {

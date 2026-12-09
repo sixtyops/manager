@@ -1,0 +1,199 @@
+use std::{future::poll_fn, path::Path, sync::Arc};
+
+use sqlx::{Connection, SqliteConnection, migrate::Migrate, sqlite::SqliteConnectOptions};
+use tempfile::TempPath;
+use thiserror::Error;
+use url::Url;
+use zeroize::Zeroizing;
+
+use crate::{auth::usable_login, bootstrap::storage::MIGRATIONS, secrets::decrypt_secret};
+
+use super::{RecoveryRow, SecretStore, StoreError, unwrap_keyring};
+
+pub(super) const UPLOAD_PREFIX: &str = ".restore-";
+pub(super) type StagedUpload = Option<(i64, Arc<TempPath>)>;
+
+#[derive(Debug, Error)]
+pub(super) enum RestoreError {
+    #[error("Supply this installation's recovery key.")]
+    MissingKey,
+    #[error("Check the recovery key and backup integrity.")]
+    InvalidBackup,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl From<sqlx::Error> for RestoreError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+impl SecretStore {
+    pub(super) async fn validate_backup(
+        &self,
+        backup_id: i64,
+        key: Option<Zeroizing<String>>,
+    ) -> Result<i64, RestoreError> {
+        if backup_id <= 0 {
+            return Err(StoreError::InvalidOperation.into());
+        }
+        let key = key
+            .filter(|key| !key.is_empty())
+            .ok_or(RestoreError::MissingKey)?;
+        let upload = self
+            .upload
+            .lock()
+            .await
+            .as_ref()
+            .filter(|(id, _)| *id == backup_id)
+            .map(|(_, path)| Arc::clone(path));
+        let export;
+        let path: &Path = if let Some(path) = &upload {
+            path.as_ref().as_ref()
+        } else {
+            export = self.export_path(backup_id).await?;
+            &export
+        };
+        validate(path, &key)
+            .await
+            .map_err(|_| RestoreError::InvalidBackup)
+    }
+}
+
+async fn validate(path: &Path, key: &str) -> Result<i64, RestoreError> {
+    let mut uri = Url::from_file_path(path).map_err(|()| RestoreError::InvalidBackup)?;
+    uri.set_query(Some("mode=ro&immutable=1"));
+    let options = SqliteConnectOptions::new()
+        .in_memory(true)
+        .pragma("trusted_schema", "OFF");
+    let mut conn = SqliteConnection::connect_with(&options).await?;
+    sqlx::query("ATTACH DATABASE ? AS backup")
+        .bind(uri.as_str())
+        .execute(&mut conn)
+        .await?;
+    validate_schema(&mut conn).await?;
+    let integrity: String = sqlx::query_scalar("PRAGMA backup.integrity_check(1)")
+        .fetch_one(&mut conn)
+        .await?;
+    if integrity != "ok"
+        || sqlx::query("PRAGMA backup.foreign_key_check")
+            .fetch_optional(&mut conn)
+            .await?
+            .is_some()
+        || !usable_store(&mut conn).await?
+    {
+        return Err(RestoreError::InvalidBackup);
+    }
+
+    let row: RecoveryRow = sqlx::query_as(
+        "SELECT key_slot, generation, wrapped_keyring, verified
+         FROM backup.recovery_keyring WHERE singleton = 1 AND format = 1 AND verified = 1",
+    )
+    .fetch_one(&mut conn)
+    .await?;
+    let keyring = unwrap_keyring(&row, key).map_err(|_| RestoreError::InvalidBackup)?;
+    let mut versions = sqlx::query_as::<_, (String, i64, i64, String)>(
+        "SELECT secret_id, version, generation, ciphertext FROM backup.secret_versions",
+    )
+    .fetch(&mut conn);
+    while let Some((id, version, generation, ciphertext)) =
+        poll_fn(|cx| versions.as_mut().poll_next(cx))
+            .await
+            .transpose()?
+    {
+        if generation != row.generation {
+            return Err(RestoreError::InvalidBackup);
+        }
+        decrypt_secret(&keyring, &id, version, generation, &ciphertext)
+            .map_err(|_| RestoreError::InvalidBackup)?;
+    }
+    Ok(row.generation)
+}
+
+async fn validate_schema(conn: &mut SqliteConnection) -> Result<(), RestoreError> {
+    conn.ensure_migrations_table(&MIGRATIONS.table_name)
+        .await
+        .map_err(|_| RestoreError::InvalidBackup)?;
+    let ledger_matches: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT type, name, tbl_name, sql FROM backup.sqlite_schema
+             INTERSECT SELECT type, name, tbl_name, sql FROM main.sqlite_schema
+         )",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !ledger_matches {
+        return Err(RestoreError::InvalidBackup);
+    }
+    let migrations = &MIGRATIONS.migrations;
+    let limit = i64::try_from(migrations.len() + 1).map_err(|_| RestoreError::InvalidBackup)?;
+    let applied: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, success = 1, checksum FROM backup._sqlx_migrations ORDER BY version LIMIT ?",
+    )
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await?;
+    let declared = migrations
+        .get(..applied.len())
+        .ok_or(RestoreError::InvalidBackup)?;
+    if declared
+        .last()
+        .is_none_or(|migration| migration.version < 4)
+        || declared
+            .iter()
+            .zip(&applied)
+            .any(|(migration, (version, success, checksum))| {
+                !success
+                    || *version != migration.version
+                    || *checksum != migration.checksum.as_ref()
+            })
+    {
+        return Err(RestoreError::InvalidBackup);
+    }
+    for migration in declared {
+        sqlx::raw_sql(migration.sql.clone())
+            .execute(&mut *conn)
+            .await?;
+    }
+    let matches: bool = sqlx::query_scalar(
+        "WITH expected AS (SELECT type, name, tbl_name, sql FROM main.sqlite_schema),
+              actual AS (SELECT type, name, tbl_name, sql FROM backup.sqlite_schema)
+         SELECT NOT EXISTS (SELECT * FROM expected EXCEPT SELECT * FROM actual)
+            AND NOT EXISTS (SELECT * FROM actual EXCEPT SELECT * FROM expected)",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !matches {
+        return Err(RestoreError::InvalidBackup);
+    }
+    Ok(())
+}
+
+async fn usable_store(conn: &mut SqliteConnection) -> Result<bool, sqlx::Error> {
+    let valid_settings: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (
+            SELECT 1 FROM backup.settings WHERE typeof(key) != 'text' OR typeof(value) != 'text'
+         )",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !valid_settings {
+        return Ok(false);
+    }
+    let mut users = sqlx::query_as::<_, (String, String)>(
+        "SELECT username, password_hash FROM backup.users
+         WHERE role = 'admin' AND enabled = 1
+           AND typeof(username) = 'text' AND typeof(password_hash) = 'text'",
+    )
+    .fetch(conn);
+    while let Some((username, hash)) = poll_fn(|cx| users.as_mut().poll_next(cx))
+        .await
+        .transpose()?
+    {
+        if usable_login(&username, &Zeroizing::new(hash)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}

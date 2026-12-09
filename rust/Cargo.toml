@@ -27,7 +27,7 @@ workspace = true
 
 [dependencies]
 argon2 = "0.5"
-axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "multipart", "tokio"] }
 base64 = "0.22"
 fernet = { version = "=0.2.2", default-features = false, features = ["rustcrypto"] }
 getrandom = "0.4"

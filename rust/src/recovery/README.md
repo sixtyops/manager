@@ -27,7 +27,7 @@ version. Public responses can return the ID and version.
 Export writes a private SQLite snapshot. It syncs the snapshot and directory
 before it records the backup ID and audit event in SQLite. Download looks up
 the committed ID. Retry export with the same operation ID to read back the
-result. B6c must check the restore allowlist and reject legacy archives.
+result.
 
 All recovery calls require an administrator session. Write requests require the
 Manager origin. Responses use `Cache-Control: no-store`.
@@ -69,3 +69,28 @@ service key slot. Manager re-encrypts pending, verified, and retired secret
 versions. SQLite commits the ciphertext, wrapped keyring, result, and audit
 event together. Secret reads use the last committed generation during the
 rewrite. After restart, Manager uses the committed generation.
+
+## Backup validation
+
+**Key points.** Validate an encrypted Manager export with its saved recovery
+key. Validation leaves the live store unchanged. Activation follows in a
+separate change.
+
+**Detail.** Send `POST /api/backups` with `multipart/form-data` and one file
+field named `backup`. Manager returns 201 with `backup_id`. The request limit
+is 64 MiB, including the multipart envelope. Manager returns 413 if the
+request exceeds the limit and 415 for an unsupported request media type.
+The JSON export request still uses `POST /api/backups`.
+
+Manager keeps the newest upload in private staging until the next successful
+upload or restart. Use the staged backup ID or a local export ID in
+`POST /api/recovery/restore/validate`. Send JSON with `backup_id` and
+`recovery_key`. A valid backup returns 200 with `status: "validated"`,
+`backup_id`, and `generation`. Manager returns 409 when another upload or
+validation is active.
+
+Manager checks each schema object against the backup's declared migrations.
+It checks SQLite integrity and foreign keys. The backup must have an enabled
+administrator with a valid username and a supported password hash. Manager
+authenticates the keyring and every secret version. A missing key, wrong key,
+or invalid backup returns 400. The rejection trace contains the backup ID.

@@ -314,6 +314,10 @@ fn valid_username(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
 }
 
+pub(crate) fn usable_login(username: &str, hash: &str) -> bool {
+    valid_username(username) && password::supported_hash(hash)
+}
+
 fn validate_password(password: &str) -> Result<(), AuthError> {
     if password.len() > password::MAX_BYTES || password.chars().take(12).count() < 12 {
         return Err(AuthError::PasswordLength);
