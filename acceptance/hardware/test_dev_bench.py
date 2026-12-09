@@ -29,7 +29,7 @@ def ap_access_file(tmp_path, reservation, *, serial=DEV_SERIAL):
 
 @contextmanager
 def holder(path):
-    script = "from pathlib import Path; from scripts.bench.acceptance_lock import serve; serve(Path(__import__('sys').argv[1]))"
+    script = "from pathlib import Path; from scripts.bench.acceptance_lock import serve; import sys; sys.exit(serve(Path(sys.argv[1])))"
     with subprocess.Popen([sys.executable, "-c", script, str(path)],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as process:
         try:
@@ -251,7 +251,7 @@ def test_pending_holder_keeps_record_and_replacement_refuses(tmp_path):
     assert json.loads(journal.read_text()) == {"snapshot": 1}
     with holder(journal) as replacement:
         assert replacement.stdout.readline() == b""
-        assert replacement.wait(timeout=2) == 0
+        assert replacement.wait(timeout=2) == 1
 
 
 def test_python_config_round_trip_uses_existing_api(target, admin_password, tmp_path):
