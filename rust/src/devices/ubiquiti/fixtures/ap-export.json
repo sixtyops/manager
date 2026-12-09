@@ -1,5 +1,6 @@
 {
   "system": {"hostname": "fixture-wave-ap"},
   "wireless": {"interfaces": [{"apMode": true, "ptpMode": false}]},
-  "network": {"interfaces": {"data": {"mgmtVLAN": 12}}}
+  "network": {"interfaces": {"data": {"mgmtVLAN": 12}}},
+  "services": {"snmpAgent": {"enabled": false}}
 }

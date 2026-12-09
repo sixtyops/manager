@@ -1,0 +1,6 @@
+{
+  "system": {"hostname": "fixture-wave-cpe"},
+  "wireless": {"interfaces": [{"apMode": false, "ptpMode": false}]},
+  "network": {"interfaces": {"data": {"mgmtVLAN": 12}}},
+  "services": {"snmpAgent": {"enabled": false}}
+}

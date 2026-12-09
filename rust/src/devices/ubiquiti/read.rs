@@ -9,6 +9,8 @@ use jiff::Timestamp;
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
 use thiserror::Error;
 use tokio::time::{Instant, timeout_at};
 
@@ -69,8 +71,13 @@ struct Running {
 
 #[derive(Deserialize)]
 struct Export {
+    // Both roles require these four sections. The radio flags determine the role.
     system: System,
     wireless: Wireless,
+    #[serde(rename = "network")]
+    _network: Map<String, Value>,
+    #[serde(rename = "services")]
+    _services: Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +97,13 @@ struct ProtocolStatus {
     error: u16,
     password_change_required: bool,
     must_change_password: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LogoutStatus {
+    status_code: Option<u16>,
+    error: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -235,7 +249,7 @@ impl Reader<'_> {
         })
     }
 
-    async fn get<T: serde::de::DeserializeOwned>(
+    async fn get<T: DeserializeOwned>(
         &self,
         path: &str,
         token: Option<&HeaderValue>,
@@ -258,26 +272,42 @@ impl Reader<'_> {
         if Instant::now() >= self.work_deadline {
             return Err(ReadError::Deadline.into());
         }
-        let response = timeout_at(self.work_deadline, request.send())
+        timeout_at(self.work_deadline, request.send())
             .await
             .map_err(|_| ReadError::Deadline)?
-            .map_err(|_| match self.verifier.refusal.get() {
-                Some(Refusal::Changed) => ReadError::CertificateChanged,
-                Some(_) => ReadError::Tls,
-                None => ReadError::Transport,
-            })?;
+            .map_err(|_| {
+                match self.verifier.refusal.get() {
+                    Some(Refusal::Changed) => ReadError::CertificateChanged,
+                    Some(_) => ReadError::Tls,
+                    None => ReadError::Transport,
+                }
+                .into()
+            })
+    }
+
+    async fn json(response: Response, authenticated: bool, deadline: Instant) -> Result<Vec<u8>> {
         if response.status().is_redirection() {
             return Err(ReadError::Redirect.into());
         }
-        Ok(response)
+        check_status(response.status().as_u16(), authenticated)?;
+        let invalid = if authenticated {
+            ReadError::InvalidResponse
+        } else {
+            ReadError::Authentication
+        };
+        let bytes = Self::body(response, deadline).await?;
+        let status: ProtocolStatus = parse_json_object(&bytes).ok_or(invalid)?;
+        if !authenticated && (status.password_change_required || status.must_change_password) {
+            return Err(WaveReadError::PasswordChangeRequired);
+        }
+        check_status(status.status_code.unwrap_or(200), authenticated)?;
+        if status.error != 0 {
+            return Err(ReadError::Authentication.into());
+        }
+        Ok(bytes)
     }
 
-    async fn json(
-        mut response: Response,
-        authenticated: bool,
-        deadline: Instant,
-    ) -> Result<Vec<u8>> {
-        check_status(response.status().as_u16(), authenticated)?;
+    async fn body(mut response: Response, deadline: Instant) -> Result<Vec<u8>> {
         let bytes = timeout_at(deadline, async {
             if response
                 .content_length()
@@ -296,22 +326,6 @@ impl Reader<'_> {
         })
         .await
         .map_err(|_| ReadError::Deadline)??;
-        let invalid = if authenticated {
-            ReadError::InvalidResponse
-        } else {
-            ReadError::Authentication
-        };
-        if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-            return Err(invalid.into());
-        }
-        let status: ProtocolStatus = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
-        if !authenticated && (status.password_change_required || status.must_change_password) {
-            return Err(WaveReadError::PasswordChangeRequired);
-        }
-        check_status(status.status_code.unwrap_or(200), authenticated)?;
-        if status.error != 0 {
-            return Err(ReadError::Authentication.into());
-        }
         Ok(bytes)
     }
 
@@ -328,13 +342,32 @@ impl Reader<'_> {
             .map_err(|_| WaveReadError::LogoutFailed)?;
         match response.status() {
             StatusCode::NO_CONTENT | StatusCode::UNAUTHORIZED => Ok(()),
-            StatusCode::OK => Self::json(response, true, deadline)
-                .await
-                .map(|_| ())
-                .map_err(|_| WaveReadError::LogoutFailed),
+            StatusCode::OK => {
+                let bytes = Self::body(response, deadline)
+                    .await
+                    .map_err(|_| WaveReadError::LogoutFailed)?;
+                let status: LogoutStatus =
+                    parse_json_object(&bytes).ok_or(WaveReadError::LogoutFailed)?;
+                match (status.status_code, status.error) {
+                    (Some(401), _) | (Some(200), None | Some(0)) | (None, Some(0)) => Ok(()),
+                    _ => Err(WaveReadError::LogoutFailed),
+                }
+            }
             _ => Err(WaveReadError::LogoutFailed),
         }
     }
+}
+
+fn parse_json_object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
+#[cfg(test)]
+pub(super) fn test_client(pin: Fingerprint) -> Result<Client> {
+    Ok(tls::client(Some(pin))?.0)
 }
 
 fn verify_model(observed: &Model, expected: &ExpectedIdentity) -> Result<()> {

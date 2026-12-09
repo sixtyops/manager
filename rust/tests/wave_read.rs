@@ -9,12 +9,13 @@ mod read_contract;
 mod wave;
 
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use read_contract::{Credential, ExpectedIdentity, Fingerprint, Role, Target};
+use reqwest::StatusCode;
 use tempfile::{TempDir, tempdir};
 use tokio::time::Instant;
 use wave::{WaveReadError, WaveReadOutcome, poll};
@@ -26,32 +27,53 @@ const EXPORT: &str = "GET /api/v1.0/system/airos/configuration";
 const LOGOUT: &str = "POST /api/v1.0/user/logout";
 
 struct Fake {
-    child: Child,
+    _child: FakeChild,
     data: TempDir,
     address: SocketAddr,
     pin: Fingerprint,
 }
 
+struct FakeChild(Child);
+
+impl Drop for FakeChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 impl Fake {
-    fn start(mode: &str) -> Self {
+    async fn start(mode: &str) -> Self {
         let data = tempdir().unwrap();
-        let mut child = Command::new("python3")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/devices/ubiquiti/fixtures/serve_wave.py"
-            ))
-            .arg(mode)
-            .arg(data.path())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut ready = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut ready)
-            .unwrap();
-        let (address, pin) = serde_json::from_str(&ready).expect("Wave fake failed to start");
+        let mut child = FakeChild(
+            Command::new("python3")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/devices/ubiquiti/fixtures/serve_wave.py"
+                ))
+                .arg(mode)
+                .arg(data.path())
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let ready_path = data.path().join("ready");
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let ready = loop {
+            assert!(Instant::now() < deadline, "Wave fake readiness timed out");
+            match fs::read(&ready_path) {
+                Ok(ready) => break ready,
+                Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound),
+            }
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "Wave fake exited before readiness"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let (address, pin) = serde_json::from_slice(&ready).expect("Invalid Wave fake readiness");
         Self {
-            child,
+            _child: child,
             data,
             address,
             pin,
@@ -89,13 +111,6 @@ impl Fake {
     }
 }
 
-impl Drop for Fake {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 fn expected(model: &str, role: Role, serial: Option<&str>) -> ExpectedIdentity {
     ExpectedIdentity {
         model: model.into(),
@@ -106,11 +121,21 @@ fn expected(model: &str, role: Role, serial: Option<&str>) -> ExpectedIdentity {
 
 #[tokio::test]
 async fn wave_reads_ap_and_cpe_and_returns_raw_export() {
-    for (mode, model, role) in [
-        ("ap", "Wave-AP", Role::Ap),
-        ("normal", "Wave-Nano", Role::Cpe),
+    for (mode, model, role, fixture) in [
+        (
+            "ap",
+            "Wave-AP",
+            Role::Ap,
+            &include_bytes!("../src/devices/ubiquiti/fixtures/ap-export.json")[..],
+        ),
+        (
+            "logout_json_success",
+            "Wave-Nano",
+            Role::Cpe,
+            &include_bytes!("../src/devices/ubiquiti/fixtures/cpe-export.json")[..],
+        ),
     ] {
-        let fake = Fake::start(mode);
+        let fake = Fake::start(mode).await;
         let result = fake
             .poll(&expected(model, role, None), Some(fake.pin), 2000)
             .await
@@ -128,17 +153,7 @@ async fn wave_reads_ap_and_cpe_and_returns_raw_export() {
         assert!(identity.role == role);
         assert_eq!(identity.firmware, "2.3.4");
         assert!(observed_at <= jiff::Timestamp::now());
-        if mode == "ap" {
-            assert_eq!(
-                native_export,
-                include_bytes!("../src/devices/ubiquiti/fixtures/ap-export.json")
-            );
-        } else {
-            assert_eq!(
-                native_export,
-                br#"{"system": {"hostname": "fake-wave"}, "wireless": {"interfaces": [{"apMode": false, "ptpMode": false}]}}"#
-            );
-        }
+        assert_eq!(native_export, fixture);
         fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT]);
     }
 }
@@ -146,7 +161,7 @@ async fn wave_reads_ap_and_cpe_and_returns_raw_export() {
 #[tokio::test]
 async fn wave_checks_tls_before_http_and_family_before_login() {
     let identity = expected("Wave-Nano", Role::Cpe, None);
-    let fake = Fake::start("wrong_family");
+    let fake = Fake::start("wrong_family").await;
     assert!(matches!(
         fake.poll(&identity, None, 2000).await.unwrap(),
         WaveReadOutcome::TrustPending(pin) if pin == fake.pin
@@ -199,7 +214,7 @@ async fn wave_rechecks_identity_and_export_before_returning_data() {
             export_read,
         ),
     ] {
-        let fake = Fake::start(mode);
+        let fake = Fake::start(mode).await;
         let expected = expected("Wave-Nano", role, Some(serial));
         assert_error(fake.poll(&expected, Some(fake.pin), 2000).await, error);
         fake.check_traffic(traffic);
@@ -210,22 +225,83 @@ async fn wave_rechecks_identity_and_export_before_returning_data() {
         ("empty", "invalid_response"),
         ("malformed", "invalid_response"),
         ("html_export", "invalid_response"),
-        ("incomplete", "invalid_response"),
         ("ptp", "invalid_response"),
         ("oversized", "response_too_large"),
         ("logout_failed", "logout_failed"),
         ("logout_html", "logout_failed"),
+        ("logout_empty_object", "logout_failed"),
     ] {
-        let fake = Fake::start(mode);
+        let fake = Fake::start(mode).await;
         assert_error(fake.poll(&identity, Some(fake.pin), 2000).await, error);
         fake.check_traffic(export_read);
     }
 }
 
 #[tokio::test]
+async fn wave_requires_each_export_section_for_both_roles() {
+    for (name, model, role) in [("ap", "Wave-AP", Role::Ap), ("cpe", "Wave-Nano", Role::Cpe)] {
+        let identity = expected(model, role, Some("FIXTURE-SERIAL"));
+        for section in ["system", "wireless", "network", "services"] {
+            let fake = Fake::start(&format!("{name}_without_{section}")).await;
+            assert_error(
+                fake.poll(&identity, Some(fake.pin), 2000).await,
+                "invalid_response",
+            );
+            fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn wave_refuses_login_redirect_and_logs_out() {
+    let fake = Fake::start("login_redirect").await;
+    let identity = expected("Wave-Nano", Role::Cpe, None);
+    assert_error(fake.poll(&identity, Some(fake.pin), 2000).await, "redirect");
+    fake.check_traffic(&[PUBLIC, LOGIN, LOGOUT]);
+}
+
+#[tokio::test]
+async fn wave_fake_rejects_a_revoked_token() {
+    let fake = Fake::start("normal").await;
+    let client = wave::test_client(fake.pin).unwrap();
+    let base = format!("https://{}/api/v1.0", fake.address);
+    let login = client
+        .post(format!("{base}/user/login"))
+        .header("content-type", "application/json")
+        .body(r#"{"username":"admin","password":"fake"}"#)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .unwrap();
+    let mut token = login.headers().get("x-auth-token").unwrap().clone();
+    token.set_sensitive(true);
+    let request = |method, path| {
+        client
+            .request(method, format!("{base}{path}"))
+            .header("x-auth-token", token.clone())
+            .timeout(Duration::from_secs(2))
+    };
+    let paths = ["/device", "/system/airos/configuration"];
+    for path in paths {
+        let response = request(reqwest::Method::GET, path).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let logout = request(reqwest::Method::POST, "/user/logout")
+        .body("")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    for path in paths {
+        let response = request(reqwest::Method::GET, path).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
 async fn wave_only_retries_an_expired_authenticated_session() {
     let expected = expected("Wave-Nano", Role::Cpe, Some("FIXTURE-SERIAL"));
-    let fake = Fake::start("stale");
+    let fake = Fake::start("stale").await;
     let outcome = fake.poll(&expected, Some(fake.pin), 2000).await.unwrap();
     assert!(
         matches!(outcome, WaveReadOutcome::Verified { identity, .. } if identity.firmware == "2.4.0")
@@ -261,15 +337,15 @@ async fn wave_only_retries_an_expired_authenticated_session() {
             2000,
             &[PUBLIC, LOGIN, LOGOUT],
         ),
-        ("slow_login", "deadline", 240, &[PUBLIC, LOGIN]),
+        ("slow_login", "deadline", 2000, &[PUBLIC, LOGIN]),
         (
             "slow_export",
             "deadline",
-            400,
+            2000,
             &[PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT],
         ),
     ] {
-        let fake = Fake::start(mode);
+        let fake = Fake::start(mode).await;
         assert_error(fake.poll(&expected, Some(fake.pin), budget).await, error);
         fake.check_traffic(traffic);
     }
