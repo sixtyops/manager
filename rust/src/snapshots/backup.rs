@@ -27,8 +27,10 @@ use crate::{
 
 use super::SnapshotError;
 
-const LEASE_MS: i64 = 4_000;
-const COMMIT_BUDGET: Duration = Duration::from_secs(1);
+const READ_BUDGET: Duration = Duration::from_secs(15);
+const LEASE_MS: i64 = 20_000;
+const COMMIT_BUDGET: Duration = Duration::from_secs(5);
+const DRAIN_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
@@ -105,8 +107,16 @@ impl Backups {
 
     pub(crate) async fn drain(&self) {
         let mut tasks = self.tasks.lock().await;
-        while let Some(result) = tasks.join_next().await {
-            report_task(&result);
+        if tokio::time::timeout(DRAIN_BUDGET, async {
+            while let Some(result) = tasks.join_next().await {
+                report_task(&result);
+            }
+        })
+        .await
+        .is_err()
+        {
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
         }
     }
 
@@ -177,6 +187,9 @@ impl Backups {
 
         let now = Instant::now();
         let deadline = tokio::time::Instant::from_std(now + lease.remaining_budget(now));
+        let read_deadline =
+            (tokio::time::Instant::now() + READ_BUDGET).min(deadline - COMMIT_BUDGET);
+        let mut stopping = self.stopping.subscribe();
         let tracker = Arc::clone(&self.tasks);
         let mut tasks = tracker.lock().await;
         while let Some(result) = tasks.try_join_next() {
@@ -185,10 +198,15 @@ impl Backups {
         tasks.spawn(async move {
             let (_gate, _worker) = (gate, worker);
             let result = timeout_at(deadline, async {
-                let read_deadline = deadline - COMMIT_BUDGET;
-                let export = timeout_at(read_deadline, self.read(ip, &device, read_deadline))
-                    .await
-                    .unwrap_or(Err(BackupFailure::Deadline));
+                let export = tokio::select! {
+                    biased;
+                    _ = stopping.wait_for(|stopping| *stopping) => None,
+                    result = timeout_at(read_deadline, self.read(ip, &device, read_deadline)) =>
+                        Some(result.unwrap_or(Err(BackupFailure::Deadline))),
+                };
+                let Some(export) = export else {
+                    return Ok(false);
+                };
                 let confirmed = match self.finish(&lease, ip, &device, &actor, &key, export).await {
                     Ok(()) => true,
                     Err(Error::Queue(QueueError::Commit(_))) => {
