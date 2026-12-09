@@ -1,6 +1,4 @@
-use std::{collections::BTreeMap, time::Duration};
-
-use tokio::time::Instant;
+use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
@@ -10,7 +8,6 @@ pub(super) struct Topology {
     pub(super) sites: Vec<Site>,
     pub(super) devices: BTreeMap<i64, Device>,
     pub(super) at: String,
-    pub(super) expires: Option<Instant>,
 }
 
 impl Inventory {
@@ -24,30 +21,15 @@ impl Inventory {
             sqlx::query_as("SELECT * FROM inventory_device_state ORDER BY id")
                 .fetch_all(&mut *tx)
                 .await?;
-        let (at, now): (String, i64) =
-            sqlx::query_as("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), unixepoch()")
-                .fetch_one(&mut *tx)
-                .await?;
+        let at = sqlx::query_scalar("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
-        let expires = devices
-            .iter()
-            .filter(|device| device.status != super::status::Status::Unknown)
-            .filter_map(|device| device.expires_at)
-            .min()
-            .map(|expiry| {
-                let seconds = u64::try_from(expiry - now).unwrap_or_default();
-                Instant::now() + Duration::from_secs(seconds)
-            });
         let devices = devices
             .into_iter()
             .map(|device| (device.id, device))
             .collect();
-        Ok(Topology {
-            sites,
-            devices,
-            at,
-            expires,
-        })
+        Ok(Topology { sites, devices, at })
     }
 }
 

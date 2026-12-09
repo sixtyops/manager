@@ -1,4 +1,3 @@
-mod realtime;
 mod status;
 mod topology;
 mod web;
@@ -6,12 +5,11 @@ mod web;
 #[cfg(test)]
 mod tests;
 
-use std::{net::IpAddr, sync::Arc};
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 use thiserror::Error;
-use tokio::sync::{Semaphore, watch};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -31,8 +29,6 @@ pub(crate) enum InventoryError {
     Missing,
     #[error("An inventory field conflicts with a saved record or reference.")]
     Conflict,
-    #[error("The WebSocket subscriber limit was reached.")]
-    Subscribers,
     #[error("The inventory database is unavailable.")]
     Database(#[source] sqlx::Error),
     #[error(transparent)]
@@ -58,7 +54,7 @@ impl From<sqlx::Error> for InventoryError {
     }
 }
 
-#[derive(Deserialize, PartialEq, Serialize, sqlx::FromRow)]
+#[derive(Deserialize, Serialize, sqlx::FromRow)]
 struct SiteFields {
     name: Option<String>,
     location: Option<String>,
@@ -66,7 +62,7 @@ struct SiteFields {
     longitude: Option<f64>,
 }
 
-#[derive(PartialEq, Serialize, sqlx::FromRow)]
+#[derive(Serialize, sqlx::FromRow)]
 struct Site {
     id: i64,
     #[serde(flatten)]
@@ -106,8 +102,6 @@ struct Device {
     parent_device_id: Option<i64>,
     status: status::Status,
     last_seen_at: Option<i64>,
-    #[serde(skip)]
-    expires_at: Option<i64>,
 }
 
 enum Change {
@@ -120,24 +114,11 @@ enum Change {
 #[derive(Clone)]
 pub(crate) struct Inventory {
     store: SecretStore,
-    revision: watch::Sender<()>,
-    subscribers: Arc<Semaphore>,
 }
 
 impl Inventory {
     pub(crate) fn new(store: SecretStore) -> Self {
-        Self {
-            store,
-            revision: watch::Sender::new(()),
-            subscribers: Arc::new(Semaphore::new(usize::from(realtime::MAX_SUBSCRIBERS))),
-        }
-    }
-
-    pub(crate) async fn drain_subscribers(&self) {
-        let _all = self
-            .subscribers
-            .acquire_many(u32::from(realtime::MAX_SUBSCRIBERS))
-            .await;
+        Self { store }
     }
 
     async fn sites(&self, limit: i64, offset: i64) -> Result<Vec<Site>, InventoryError> {
@@ -210,7 +191,6 @@ impl Inventory {
         };
         actor.record(&mut tx, action, id).await?;
         tx.commit().await?;
-        self.revision.send_replace(());
         Ok(id)
     }
 

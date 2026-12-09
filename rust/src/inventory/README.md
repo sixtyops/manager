@@ -31,26 +31,12 @@ Manager does not contact the device during inventory changes.
 
 ## Topology and status
 
-Read all sites and their APs with `GET /api/topology`. Each AP has a
-`cpes` list. A CPE whose AP is in another site appears in its site's
-`unlinked_cpes` list. Use the same device ID across inventory and topology.
+With a Manager session, read all sites and their APs with
+`GET /api/topology`. Each AP has a `cpes` list. A CPE whose AP is in another
+site appears in its site's `unlinked_cpes` list. Use the same device ID across
+inventory and topology.
 
 Inventory and topology report `online`, `offline`, or `unknown`.
 `last_seen_at` is the UTC Unix second of the last successful observation.
 It is null until Manager reaches the device. Status becomes `unknown` 180
 seconds after the last observation. Manager retains the last successful time.
-
-Connect to `/ws` with the Manager session cookie. Admins, operators, and
-viewers can subscribe. The first event has type `topology_update` and a
-`topology` object with the same fields as the HTTP response. Site changes
-also send a snapshot. Device changes use these events:
-
-- `topology.changed` contains `device_id`, `parent_id`, `site_id`, and `at`.
-  A removed device has null for `parent_id` and `site_id`.
-- `status.changed` contains `device_id`, `status`, `last_seen_at`, and `at`.
-  Manager sends it on a status change, including expiry.
-
-The event time `at` is the UTC time of the committed state read. A slow
-client receives the latest pending state per device. Manager closes a
-connection that stays behind for more than 30 seconds. Reconnect for a
-fresh snapshot.

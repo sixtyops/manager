@@ -66,7 +66,6 @@ impl Inventory {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        self.revision.send_replace(());
         Ok(())
     }
 }

@@ -79,15 +79,14 @@ pub async fn serve() -> Result<(), StartupError> {
     let listener = TcpListener::bind(bind_address)
         .await
         .map_err(StartupError::Bind)?;
-    let inventory = inventory::Inventory::new(recovery.clone());
     let app = Router::new()
         .route("/healthz", get(health::check))
         .with_state(database.clone())
         .merge(auth::router(
             database.pool().clone(),
             &public_origin,
-            recovery::web::router(recovery),
-            inventory::router(inventory.clone()),
+            recovery::web::router(recovery.clone()),
+            inventory::router(recovery),
         ));
     let shutdown = async move {
         #[cfg(unix)]
@@ -102,10 +101,7 @@ pub async fn serve() -> Result<(), StartupError> {
         listener,
         app,
         shutdown,
-        async {
-            database.pool().close().await;
-            inventory.drain_subscribers().await;
-        },
+        async { database.pool().close().await },
         HTTP_DRAIN_TIMEOUT,
     )
     .await
