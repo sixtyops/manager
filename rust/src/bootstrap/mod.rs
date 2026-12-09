@@ -25,9 +25,9 @@ pub enum StartupError {
     /// A configuration source contained an error.
     #[error("Invalid Manager configuration: {0}")]
     Config(#[from] ConfigError),
-    /// The database directory could not be created.
-    #[error("Cannot create the Manager database directory: {0}")]
-    CreateDatabaseDirectory(#[source] io::Error),
+    /// The database path could not be prepared with private permissions.
+    #[error("Cannot prepare the Manager database path: {0}")]
+    DatabasePath(#[source] io::Error),
     /// SQLite could not open the database.
     #[error("Cannot connect to the Manager database: {0}")]
     Connect(#[source] sqlx::Error),

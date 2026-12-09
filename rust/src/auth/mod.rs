@@ -45,6 +45,8 @@ enum AuthError {
     Forbidden,
     #[error("Send this request from the Manager origin.")]
     Origin,
+    #[error("The HTTPS proxy must send one client IP in X-Forwarded-For.")]
+    ClientIp,
     #[error("Too many attempts. Try again in {0} seconds.")]
     Limited(u64),
     #[error("Authentication is unavailable.")]
@@ -149,7 +151,7 @@ impl AuthService {
         }
         let name = input.username.to_ascii_lowercase();
         let permit = self.hash_slot()?;
-        self.limits()?.check_login(ip, &name)?;
+        let attempt = self.limits()?.reserve(ip, name.clone())?;
         let account = sqlx::query_as::<_, (i64, String, String)>(
             "SELECT id, username, password_hash FROM users WHERE username = ? AND enabled",
         )
@@ -162,22 +164,35 @@ impl AuthService {
         let valid = password::verify(input.password, hash, permit).await?;
         let audit = Audit::new()?;
         if !valid {
-            let locked = self.limits()?.failed_login(ip, name)?;
-            let mut tx = self.db.begin().await?;
             audit
-                .record(&mut tx, None, "session.rejected", username.as_deref())
+                .record(
+                    &mut *self.db.acquire().await?,
+                    None,
+                    "session.rejected",
+                    username.as_deref(),
+                )
                 .await?;
-            if locked {
+            let lockout = self.limits()?.reject(ip, &name, attempt)?;
+            if let Some(lockout) = lockout {
                 audit
-                    .record(&mut tx, None, "auth.lockout", username.as_deref())
+                    .record(
+                        &mut *self.db.acquire().await?,
+                        None,
+                        "auth.lockout",
+                        username.as_deref(),
+                    )
                     .await?;
+                self.limits()?.lock_name(&name, lockout)?;
             }
-            tx.commit().await?;
             return Err(AuthError::BadCredentials);
         }
 
+        let actor = username.as_deref().ok_or(AuthError::Crypto)?;
         let token = password::random_id()?;
         let mut tx = self.db.begin().await?;
+        sqlx::query("DELETE FROM sessions WHERE expires_at <= unixepoch()")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, unixepoch() + ?)",
         )
@@ -187,11 +202,11 @@ impl AuthService {
         .execute(&mut *tx)
         .await?;
         audit
-            .record(&mut tx, username.as_deref(), "session.created", None)
+            .record(&mut tx, Some(actor), "session.created", None)
             .await?;
         tx.commit().await?;
-        tracing::info!(name: "session.created", request_id = %audit.0, "session.created");
-        self.limits()?.clear_login(ip, &name);
+        tracing::info!(name: "session.created", request_id = %audit.0, actor, "session.created");
+        self.limits()?.succeed(ip, &name, attempt);
         Ok(token)
     }
 
@@ -212,7 +227,7 @@ impl AuthService {
                 .record(&mut tx, Some(&actor), "session.revoked", None)
                 .await?;
             tx.commit().await?;
-            tracing::info!(name: "session.revoked", request_id = %audit.0, "session.revoked");
+            tracing::info!(name: "session.revoked", request_id = %audit.0, actor, "session.revoked");
         }
         Ok(())
     }

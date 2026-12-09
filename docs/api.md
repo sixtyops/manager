@@ -40,7 +40,7 @@ Initial password setup page. Accessible without auth on first run only.
 Set or change admin password.
 
 - **Body**: `new_password` (form), `confirm_password` (form), `current_password` (form, required after first run)
-- **Validation**: Minimum 8 characters, passwords must match
+- **Validation**: Minimum 12 characters in Manager 2.0.0. The passwords must match.
 
 ### `GET /setup-wizard`
 Legacy setup URL. Auth required.

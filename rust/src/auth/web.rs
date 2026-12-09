@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     Form, Json, Router,
@@ -15,26 +15,25 @@ use url::{Origin, Url};
 
 use super::{AuthError, AuthService, Login, NewUser, SESSION_TTL, Setup};
 
-const SECURITY_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
-const STYLE: &str = include_str!("../../../static/common.css");
+const SECURITY_POLICY: &str =
+    "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const SETUP: &str = r#"
 <form method="post" action="/setup">
-  <div class="form-group"><label for="new_password">New password</label>
+  <div><label for="new_password">New password</label>
   <input id="new_password" name="new_password" type="password" autocomplete="new-password" minlength="12" required></div>
-  <div class="form-group"><label for="confirm_password">Confirm password</label>
+  <div><label for="confirm_password">Confirm password</label>
   <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" minlength="12" required></div>
-  <button class="btn-primary">Set password</button>
+  <button>Set password</button>
 </form>"#;
 const LOGIN: &str = r#"
 <form method="post" action="/login">
-  <div class="form-group"><label for="username">Username</label>
+  <div><label for="username">Username</label>
   <input id="username" name="username" autocomplete="username" required></div>
-  <div class="form-group"><label for="password">Password</label>
+  <div><label for="password">Password</label>
   <input id="password" name="password" type="password" autocomplete="current-password" required></div>
-  <button class="btn-primary">Sign in</button>
+  <button>Sign in</button>
 </form>"#;
-const LOGOUT: &str =
-    r#"<form method="post" action="/logout"><button class="btn-primary">Sign out</button></form>"#;
+const LOGOUT: &str = r#"<form method="post" action="/logout"><button>Sign out</button></form>"#;
 
 #[derive(Clone)]
 struct Web {
@@ -98,6 +97,22 @@ fn session(headers: &HeaderMap) -> Option<&str> {
         .flat_map(|value| value.split(';'))
         .find_map(|pair| pair.trim().strip_prefix("session_id="))
         .filter(|token| token.len() == 43)
+}
+
+fn client_ip(secure: bool, peer: IpAddr, headers: &HeaderMap) -> Result<IpAddr, AuthError> {
+    if !secure {
+        return Ok(peer.to_canonical());
+    }
+    let mut forwarded = headers.get_all("x-forwarded-for").iter();
+    let ip = forwarded
+        .next()
+        .and_then(|header| header.to_str().ok())
+        .and_then(|address| address.trim().parse::<IpAddr>().ok())
+        .ok_or(AuthError::ClientIp)?;
+    if !peer.is_loopback() || forwarded.next().is_some() {
+        return Err(AuthError::ClientIp);
+    }
+    Ok(ip.to_canonical())
 }
 
 impl Web {
@@ -170,22 +185,26 @@ async fn home(State(web): State<Web>, headers: HeaderMap) -> Result<Response, Au
 async fn setup(
     State(web): State<Web>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     submission: Submission<Setup>,
-) -> Response {
-    match web.auth.setup(submission.input, peer.ip()).await {
+) -> Result<Response, AuthError> {
+    let ip = client_ip(web.secure, peer.ip(), &headers)?;
+    Ok(match web.auth.setup(submission.input, ip).await {
         Ok(()) => Redirect::to("/login").into_response(),
         Err(AuthError::Configured) if submission.form => found("/login"),
         Err(error) if submission.form => page_error("Create admin password", SETUP, &error),
         Err(error) => error.into_response(),
-    }
+    })
 }
 
 async fn login(
     State(web): State<Web>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     submission: Submission<Login>,
 ) -> Result<Response, AuthError> {
-    match web.auth.login(submission.input, peer.ip()).await {
+    let ip = client_ip(web.secure, peer.ip(), &headers)?;
+    match web.auth.login(submission.input, ip).await {
         Ok(token) => web.cookie_response(&token, SESSION_TTL, "/"),
         Err(error) if submission.form => Ok(page_error("Sign in", LOGIN, &error)),
         Err(error) => Err(error),
@@ -232,12 +251,12 @@ fn found(location: &'static str) -> Response {
 
 fn page(title: &str, form: &str, error: Option<&AuthError>) -> Html<String> {
     let error = error.map_or_else(String::new, |error| {
-        format!(r#"<p class="error-message visible" role="alert">{error}</p>"#)
+        format!(r#"<p role="alert">{error}</p>"#)
     });
     Html(format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title>
-<style>{STYLE}</style></head><body><main class="auth-card">
+</head><body><main>
 <h1>{title}</h1>{error}{form}</main></body></html>"#
     ))
 }
@@ -254,7 +273,9 @@ fn page_error(title: &str, form: &str, error: &AuthError) -> Response {
 impl AuthError {
     fn status(&self) -> StatusCode {
         match self {
-            Self::Input | Self::PasswordLength | Self::PasswordMismatch => StatusCode::BAD_REQUEST,
+            Self::Input | Self::PasswordLength | Self::PasswordMismatch | Self::ClientIp => {
+                StatusCode::BAD_REQUEST
+            }
             Self::Duplicate | Self::Configured => StatusCode::CONFLICT,
             Self::Unauthenticated | Self::BadCredentials => StatusCode::UNAUTHORIZED,
             Self::Forbidden | Self::Origin => StatusCode::FORBIDDEN,
@@ -289,6 +310,30 @@ impl IntoResponse for AuthError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn https_uses_one_forwarded_address_from_a_loopback_peer() -> Result<(), AuthError> {
+        let local = IpAddr::from([127, 0, 0, 1]);
+        let remote = IpAddr::from([192, 0, 2, 1]);
+        let mut headers = HeaderMap::new();
+        assert!(matches!(
+            client_ip(true, local, &headers),
+            Err(AuthError::ClientIp)
+        ));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.1"));
+        assert_eq!(client_ip(false, local, &headers)?, local);
+        assert_eq!(client_ip(true, local, &headers)?, remote);
+        assert!(matches!(
+            client_ip(true, remote, &headers),
+            Err(AuthError::ClientIp)
+        ));
+        headers.append("x-forwarded-for", HeaderValue::from_static("192.0.2.2"));
+        assert!(matches!(
+            client_ip(true, local, &headers),
+            Err(AuthError::ClientIp)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn browser_mutations_require_the_configured_origin() -> Result<(), url::ParseError> {

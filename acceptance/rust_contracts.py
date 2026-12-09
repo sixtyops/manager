@@ -5,6 +5,7 @@ import pytest
 
 REQUIRED_TESTS = (
     "acceptance/test_auth.py::test_first_run_setup",
+    "acceptance/test_auth.py::test_concurrent_first_run_setup",
     "acceptance/test_auth.py::test_login_rejects_bad_password_and_authenticates_admin",
     "acceptance/test_auth.py::test_logout_revokes_the_session",
     "acceptance/test_auth.py::test_non_admin_can_sign_in_but_cannot_list_users[operator]",

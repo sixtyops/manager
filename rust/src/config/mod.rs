@@ -7,7 +7,7 @@ use std::{
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::fs;
-use url::Url;
+use url::{Host, Url};
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -50,6 +50,11 @@ pub enum ConfigError {
     /// The public origin was not an HTTP or HTTPS origin.
     #[error("Set MANAGER_PUBLIC_ORIGIN to the HTTP or HTTPS origin of Manager.")]
     PublicOrigin,
+    /// Plain HTTP requires loopback. Remote clients must use HTTPS.
+    #[error(
+        "Manager serves HTTP on loopback only. Bind MANAGER_HOST to 127.0.0.1 or ::1. For remote access, use a TLS reverse proxy on the same host and set MANAGER_PUBLIC_ORIGIN to its HTTPS origin."
+    )]
+    AuthTransport,
 }
 
 impl Config {
@@ -99,6 +104,15 @@ impl Config {
             || origin.fragment().is_some()
         {
             return Err(ConfigError::PublicOrigin);
+        }
+        let local_origin = match origin.host() {
+            Some(Host::Domain("localhost")) => true,
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        };
+        if !self.host.is_loopback() || (origin.scheme() == "http" && !local_origin) {
+            return Err(ConfigError::AuthTransport);
         }
         Ok(origin)
     }
