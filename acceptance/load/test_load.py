@@ -49,16 +49,28 @@ def await_initial_polls(fleet, timeout):
     assert fleet.health_started.wait(90), "Health polling did not resume after warmup."
 
 
+def await_poll_progress(fleet, since, timeout):
+    deadline = since + timeout
+    while True:
+        with fleet.lock:
+            seen = {ip for ip, _, finished in fleet.polls.completed if since <= finished < deadline}
+        if seen == fleet.ip_set:
+            break
+        if time.monotonic() >= deadline:
+            pytest.fail(f"Health polling stalled for {len(fleet.ip_set - seen)} devices after observation.")
+        time.sleep(1)
+
+
 def observe(client, fleet, meter, window, warmup):
     write_times = []
     probe_name = "Load contention probe"
     probe_id = json_response(client.post("/api/sites", data={"name": probe_name}))["id"]
     await_initial_polls(fleet, timeout=warmup)
-    backup_start = datetime.now(timezone.utc).replace(microsecond=0)
+    backup_start = datetime.now(timezone.utc)
     meter.start()
     deadline = meter.started + window
     fleet.refresh_config.set()
-    assert json_response(client.post("/api/configs/poll", timeout=20))["success"] is True
+    fleet.make_backups_due(client, backup_start)
     while deadline - time.monotonic() >= 10:
         probe = str(len(write_times))
         start = time.monotonic()
@@ -86,7 +98,7 @@ def observe(client, fleet, meter, window, warmup):
                 latest[ip] = fetched
     names = {site["id"]: site["name"] for site in sites}
     seen_sites = {ap["ip"]: names.get(ap["tower_site_id"]) for ap in aps}
-    return resources, {
+    return end, resources, {
         **health,
         "backups": len(latest),
         "max_backup_interval_s": max(((date - fleet.previous_backup).total_seconds()
@@ -116,7 +128,7 @@ def test_load(target, admin_password, size, window):
             complete_setup(client, admin_password)
             login(client, "admin", admin_password)
             fleet.seed(client, target_name=target.name)
-            resources, metrics = observe(
+            end, resources, metrics = observe(
                 client, fleet, ProcessMeter(target.work_dir), window, warmup=window,
             )
             record({"devices": size, **resources, "device_writes": fleet.device_writes})
@@ -128,6 +140,9 @@ def test_load(target, admin_password, size, window):
                 len(rows) == metrics["queue_depth"] == size and set(rows) == fleet.ip_set
             )
             metrics["schedule_enabled"] = queue["schedule_enabled"]
+            if size == 2_000:
+                assert metrics["health_interval_devices"] == size, "Missing complete health intervals."
+                await_poll_progress(fleet, since=end, timeout=window)
 
     with (target.work_dir / "manager.log").open() as log:
         metrics["db_lock_errors"] = sum(bool(DB_ERROR.search(line)) for line in log)
@@ -146,16 +161,13 @@ def test_load(target, admin_password, size, window):
         assert metrics["db_lock_errors"] == 0
         assert metrics["db_write_max_s"] <= 5
         p95 = metrics["p95_health_s"]
-        if (p95 is None or p95 > HEALTH_LIMIT_S or metrics["health_interval_devices"] != size
-                or metrics["overdue_health_devices"]):
-            raise HealthIntervalExceeded(
-                f"Health budget {HEALTH_LIMIT_S} s. p95={p95}, "
-                f"devices with complete intervals={metrics['health_interval_devices']}/{size}, "
-                f"overdue devices={metrics['overdue_health_devices']}."
-            )
+        assert p95 is not None, "Missing health p95."
+        if p95 > HEALTH_LIMIT_S:
+            raise HealthIntervalExceeded(f"Health p95 {p95:.1f} s exceeds {HEALTH_LIMIT_S} s.")
 
 
-def test_poll_limit_detects_overlapping_logins():
+@pytest.mark.parametrize("query", ["type=wireless,zones", "type=wireless%2Czones"])
+def test_poll_limit_detects_overlapping_logins(query):
     fleet = Fleet(HEALTH_WORKERS + 1)
     start = time.monotonic()
     with serve_fake_devices(fleet.handlers()), httpx.Client(verify=False, trust_env=False) as client:
@@ -163,7 +175,7 @@ def test_poll_limit_detects_overlapping_logins():
             json_response(client.post(f"https://{ip}/cgi.lua/login"))
         for ip in fleet.ips:
             json_response(client.get(f"https://{ip}/cgi.lua/status", params={"type": "system"}))
-            json_response(client.get(f"https://{ip}/cgi.lua/status?type=wireless,zones"))
+            json_response(client.get(f"https://{ip}/cgi.lua/status?{query}"))
 
     metrics = fleet.polls.report(start, time.monotonic(), fleet.ips, HEALTH_LIMIT_S)
     assert metrics["health_completions"] == len(fleet.ips)

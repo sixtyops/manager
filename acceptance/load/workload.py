@@ -11,6 +11,8 @@ from http.cookies import SimpleCookie
 from itertools import count
 from ipaddress import IPv4Address
 from threading import Event, Lock
+from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
 
 from cryptography.fernet import Fernet
 
@@ -68,7 +70,9 @@ class Fleet:
                     super().do_GET()
 
             def reply(self, body, *, cookie=None):
-                if self.path == "/cgi.lua/status?type=wireless,zones":
+                url = urlsplit(self.path)
+                kind = parse_qs(url.query).get("type", [""])[0]
+                if (url.path, kind) == ("/cgi.lua/status", "wireless,zones"):
                     ip, token = self.session()
                     with fleet.lock:
                         super().reply(body, cookie=cookie)
@@ -111,6 +115,7 @@ class Fleet:
         settings = json_response(client.put("/api/settings", json={
             "timezone": "UTC",
             "config_enforce_hour": (now.hour + 4) % 24,
+            "config_auto_enforce": "false",
             "poller_concurrency": HEALTH_WORKERS,
             "schedule_enabled": "false",
             "selected_firmware_30x": ARTIFACT,
@@ -122,6 +127,16 @@ class Fleet:
             self.seed_aged_backups(client)
         else:
             self.seed_inventory(client)
+
+    def make_backups_due(self, client, now):
+        # Keep at least 30 minutes in the due hour, including near midnight UTC.
+        zone = "Asia/Dhaka" if now.minute < 30 else "Asia/Kolkata"
+        local = now.astimezone(ZoneInfo(zone))
+        settings = json_response(client.put("/api/settings", json={
+            "timezone": zone,
+            "config_enforce_hour": local.hour,
+        }))
+        assert settings["success"] is True
 
     def seed_inventory(self, client):
         sites = {
