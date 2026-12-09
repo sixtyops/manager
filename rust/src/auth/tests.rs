@@ -1,0 +1,146 @@
+use super::*;
+use crate::bootstrap::storage::Database;
+
+#[tokio::test]
+async fn concurrent_setup_creates_one_admin_and_one_audit_event()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(&dir.path().join("data/manager.db")).await?;
+    let auth = AuthService::new(db.pool().clone());
+    let ip = IpAddr::from([127, 0, 0, 1]);
+    let input = || -> Result<Setup, AuthError> {
+        let password = password::random_id()?;
+        Ok(Setup {
+            new_password: password.clone(),
+            confirm_password: password,
+        })
+    };
+    let (first, second) = tokio::join!(auth.setup(input()?, ip), auth.setup(input()?, ip));
+    assert!(matches!(
+        (first, second),
+        (Ok(()), Err(AuthError::Configured)) | (Err(AuthError::Configured), Ok(()))
+    ));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE role = 'admin'")
+        .fetch_one(&auth.db)
+        .await?;
+    assert_eq!(count, 1);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'setup.completed' AND request_id != ''",
+    )
+    .fetch_one(&auth.db)
+    .await?;
+    assert_eq!(count, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_session_stops_authorizing_requests() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(&dir.path().join("data/manager.db")).await?;
+    let auth = AuthService::new(db.pool().clone());
+    let ip = IpAddr::from([127, 0, 0, 1]);
+    let password = password::random_id()?;
+    auth.setup(
+        Setup {
+            new_password: password.clone(),
+            confirm_password: password.clone(),
+        },
+        ip,
+    )
+    .await?;
+    let token = auth
+        .login(
+            Login {
+                username: "admin".into(),
+                password: password.clone(),
+            },
+            ip,
+        )
+        .await?;
+    assert!(auth.me(Some(&token)).await.is_ok());
+    sqlx::query("UPDATE sessions SET expires_at = unixepoch()")
+        .execute(&auth.db)
+        .await?;
+    assert!(matches!(
+        auth.me(Some(&token)).await,
+        Err(AuthError::Unauthenticated)
+    ));
+    sqlx::query(
+        "WITH RECURSIVE batch(n) AS (
+            SELECT 1 UNION ALL SELECT n + 1 FROM batch WHERE n < 100
+         )
+         INSERT INTO sessions (token_hash, user_id, expires_at)
+         SELECT randomblob(32), users.id, 0 FROM batch CROSS JOIN users",
+    )
+    .execute(&auth.db)
+    .await?;
+    let active = auth
+        .login(
+            Login {
+                username: "admin".into(),
+                password,
+            },
+            ip,
+        )
+        .await?;
+    assert!(auth.me(Some(&active)).await.is_ok());
+    let sessions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sessions WHERE expires_at <= unixepoch()")
+            .fetch_one(&auth.db)
+            .await?;
+    assert_eq!(sessions, 1);
+    let audit_events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'session.created'")
+            .fetch_one(&auth.db)
+            .await?;
+    assert_eq!(audit_events, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_lockout_audit_leaves_the_last_attempt_available()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(&dir.path().join("data/manager.db")).await?;
+    let auth = AuthService::new(db.pool().clone());
+    let ip = IpAddr::from([127, 0, 0, 1]);
+    let invalid_login = || -> Result<Login, AuthError> {
+        Ok(Login {
+            username: "admin".into(),
+            password: password::random_id()?,
+        })
+    };
+    for _ in 0..9 {
+        assert!(matches!(
+            auth.login(invalid_login()?, ip).await,
+            Err(AuthError::BadCredentials)
+        ));
+    }
+    sqlx::query(
+        "CREATE TRIGGER reject_lockout BEFORE INSERT ON audit_events
+         WHEN NEW.action = 'auth.lockout' BEGIN SELECT RAISE(ABORT, 'test'); END",
+    )
+    .execute(&auth.db)
+    .await?;
+    assert!(matches!(
+        auth.login(invalid_login()?, ip).await,
+        Err(AuthError::Storage(_))
+    ));
+    sqlx::query("DROP TRIGGER reject_lockout")
+        .execute(&auth.db)
+        .await?;
+    assert!(matches!(
+        auth.login(invalid_login()?, ip).await,
+        Err(AuthError::BadCredentials)
+    ));
+    assert!(matches!(
+        auth.login(invalid_login()?, ip).await,
+        Err(AuthError::Limited(_))
+    ));
+    let lockouts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'auth.lockout'")
+            .fetch_one(&auth.db)
+            .await?;
+    assert_eq!(lockouts, 1);
+    Ok(())
+}

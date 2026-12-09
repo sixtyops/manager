@@ -1,4 +1,6 @@
 import secrets
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
@@ -32,6 +34,32 @@ def test_first_run_setup(manager, admin_password):
         response = client.get("/api/users/me")
         assert response.status_code == 200
         assert response.json()["role"] == "admin"
+
+
+def test_concurrent_first_run_setup(manager):
+    ready = Barrier(2)
+    passwords = [secrets.token_urlsafe(24) for _ in range(2)]
+
+    def submit(password):
+        with manager.client() as client:
+            ready.wait(timeout=3)
+            return client.post("/setup", data={
+                "new_password": password,
+                "confirm_password": password,
+            }).status_code
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        statuses = list(workers.map(submit, passwords))
+    assert sorted(statuses) == [302, 303]
+
+    with manager.client() as client:
+        loser = client.post("/login", data={
+            "username": "admin",
+            "password": passwords[statuses.index(302)],
+        })
+        assert loser.status_code == 401
+        login(client, "admin", passwords[statuses.index(303)])
+        assert client.get("/api/users/me").json() == {"username": "admin", "role": "admin"}
 
 
 def test_login_rejects_bad_password_and_authenticates_admin(manager, admin_password):

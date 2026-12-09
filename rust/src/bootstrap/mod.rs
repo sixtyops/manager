@@ -1,6 +1,7 @@
 use std::{
     future::{Future, IntoFuture},
     io,
+    net::SocketAddr,
     time::Duration,
 };
 
@@ -12,7 +13,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::{ConfigError, config::Config, health};
+use crate::{ConfigError, auth, config::Config, health};
 
 pub(crate) mod storage;
 
@@ -24,9 +25,9 @@ pub enum StartupError {
     /// A configuration source contained an error.
     #[error("Invalid Manager configuration: {0}")]
     Config(#[from] ConfigError),
-    /// The database directory could not be created.
-    #[error("Cannot create the Manager database directory: {0}")]
-    CreateDatabaseDirectory(#[source] io::Error),
+    /// The database path could not be prepared with private permissions.
+    #[error("Cannot prepare the Manager database path: {0}")]
+    DatabasePath(#[source] io::Error),
     /// SQLite could not open the database.
     #[error("Cannot connect to the Manager database: {0}")]
     Connect(#[source] sqlx::Error),
@@ -42,8 +43,8 @@ pub enum StartupError {
     /// The listener stopped due to an I/O error.
     #[error("The Manager listener failed: {0}")]
     Serve(#[source] io::Error),
-    /// Active HTTP connections did not close before the shutdown deadline.
-    #[error("The HTTP shutdown deadline expired.")]
+    /// Active HTTP or database work did not finish before the shutdown deadline.
+    #[error("The Manager shutdown deadline expired.")]
     ShutdownDeadline,
 }
 
@@ -56,6 +57,7 @@ pub enum StartupError {
 /// Returns an error if startup or HTTP service fails, or if the drain deadline expires.
 pub async fn serve() -> Result<(), StartupError> {
     let config = Config::load().await?;
+    let public_origin = config.public_origin()?;
 
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -67,7 +69,8 @@ pub async fn serve() -> Result<(), StartupError> {
         .map_err(StartupError::Bind)?;
     let app = Router::new()
         .route("/healthz", get(health::check))
-        .with_state(database);
+        .with_state(database.clone())
+        .merge(auth::router(database.pool().clone(), &public_origin));
     let shutdown = async move {
         #[cfg(unix)]
         tokio::select! {
@@ -77,21 +80,32 @@ pub async fn serve() -> Result<(), StartupError> {
         #[cfg(not(unix))]
         log_signal_error(tokio::signal::ctrl_c().await);
     };
-    serve_until_shutdown(listener, app, shutdown, HTTP_DRAIN_TIMEOUT).await
+    serve_until_shutdown(
+        listener,
+        app,
+        shutdown,
+        async { database.pool().close().await },
+        HTTP_DRAIN_TIMEOUT,
+    )
+    .await
 }
 
 async fn serve_until_shutdown(
     listener: TcpListener,
     app: Router,
     shutdown: impl Future<Output = ()>,
+    close_database: impl Future<Output = ()>,
     drain_timeout: Duration,
 ) -> Result<(), StartupError> {
     let (start_drain, drain_requested) = oneshot::channel();
-    let server = axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = drain_requested.await;
-        })
-        .into_future();
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = drain_requested.await;
+    })
+    .into_future();
     tokio::pin!(server);
 
     tokio::select! {
@@ -99,7 +113,12 @@ async fn serve_until_shutdown(
         () = shutdown => {
             let deadline = Instant::now() + drain_timeout;
             let _ = start_drain.send(());
-            timeout_at(deadline, server)
+            timeout_at(deadline, async {
+                server.await?;
+                // Closing the pool waits for finalization tasks that still hold a connection.
+                close_database.await;
+                Ok(())
+            })
                 .await
                 .map_err(|_| StartupError::ShutdownDeadline)?
                 .map_err(StartupError::Serve)
@@ -139,6 +158,7 @@ mod tests {
             listener,
             app,
             async { shutdown_requested.await.unwrap() },
+            std::future::ready(()),
             Duration::from_millis(100),
         );
         let stalled_request = async {

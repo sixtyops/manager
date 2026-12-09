@@ -124,6 +124,20 @@ fn invalid_configuration_stops_startup_before_storage() -> io::Result<()> {
 }
 
 #[test]
+fn remote_plaintext_listener_stops_startup_even_with_an_https_origin() -> io::Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let mut process = ManagerProcess::start(
+        manager(workspace.path())
+            .env("MANAGER_HOST", "0.0.0.0")
+            .env("MANAGER_PUBLIC_ORIGIN", "https://manager.example"),
+    )?;
+    assert!(!process.wait_for_exit()?.success());
+    assert!(process.read_stdout()?.contains("use a TLS reverse proxy"));
+    assert!(!workspace.path().join("data").exists());
+    Ok(())
+}
+
+#[test]
 fn startup_applies_defaults_then_toml_then_prefixed_environment() -> io::Result<()> {
     let _loopback = LOOPBACK_STARTUP.lock().unwrap();
     let defaults = tempfile::tempdir()?;

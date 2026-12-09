@@ -1,0 +1,347 @@
+mod limits;
+mod password;
+mod web;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    net::IpAddr,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use serde::{Deserialize, Serialize};
+use sqlx::{SqliteConnection, SqlitePool};
+use thiserror::Error;
+use tokio::sync::Semaphore;
+
+use limits::Limits;
+pub(crate) use web::router;
+
+const SESSION_TTL: i64 = 86_400;
+const EXPIRED_SESSION_BATCH: i64 = 100;
+const ACTIVE_USER: &str = "SELECT u.id, u.username, u.role, u.enabled
+    FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > unixepoch() AND u.enabled";
+const INSERT_USER: &str = "INSERT INTO users (username, password_hash, role)
+    VALUES (?, ?, ?) ON CONFLICT (username) DO NOTHING RETURNING id, username, role, enabled";
+
+#[derive(Debug, Error)]
+enum AuthError {
+    #[error("Check the submitted fields.")]
+    Input,
+    #[error("Use a password with at least 12 characters and at most 1024 bytes.")]
+    PasswordLength,
+    #[error("Enter the same password in both fields.")]
+    PasswordMismatch,
+    #[error("Setup is complete.")]
+    Configured,
+    #[error("This username already exists.")]
+    Duplicate,
+    #[error("Sign in to continue.")]
+    Unauthenticated,
+    #[error("The username or password is incorrect.")]
+    BadCredentials,
+    #[error("This action requires an administrator.")]
+    Forbidden,
+    #[error("Send this request from the Manager origin.")]
+    Origin,
+    #[error("The HTTPS proxy must send one client IP in X-Forwarded-For.")]
+    ClientIp,
+    #[error("Too many attempts. Try again in {0} seconds.")]
+    Limited(u64),
+    #[error("Authentication is unavailable.")]
+    Crypto,
+    #[error("The Manager database is unavailable.")]
+    Storage(#[from] sqlx::Error),
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(rename_all = "lowercase")]
+enum Role {
+    Admin,
+    Operator,
+    Viewer,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct User {
+    id: i64,
+    username: String,
+    role: Role,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct Setup {
+    new_password: String,
+    confirm_password: String,
+}
+
+#[derive(Deserialize)]
+struct Login {
+    username: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct NewUser {
+    username: String,
+    password: String,
+    role: Role,
+}
+
+#[derive(Clone)]
+struct AuthService {
+    db: SqlitePool,
+    limits: Arc<Mutex<Limits>>,
+    hash_slots: Arc<Semaphore>,
+}
+
+impl AuthService {
+    fn new(db: SqlitePool) -> Self {
+        Self {
+            db,
+            limits: Arc::default(),
+            hash_slots: Arc::new(Semaphore::new(2)),
+        }
+    }
+
+    fn limits(&self) -> Result<MutexGuard<'_, Limits>, AuthError> {
+        self.limits.lock().map_err(|_| AuthError::Crypto)
+    }
+
+    async fn configured(&self) -> Result<bool, AuthError> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users)")
+            .fetch_one(&self.db)
+            .await?)
+    }
+
+    async fn setup(&self, input: Setup, ip: IpAddr) -> Result<(), AuthError> {
+        if self.configured().await? {
+            return Err(AuthError::Configured);
+        }
+        self.limits()?.setup(ip)?;
+        validate_password(&input.new_password)?;
+        if input.new_password != input.confirm_password {
+            return Err(AuthError::PasswordMismatch);
+        }
+        let hash = password::hash(input.new_password, self.hash_slot()?).await?;
+        let mut tx = self.db.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO users (username, password_hash, role)
+             SELECT 'admin', ?, 'admin' WHERE NOT EXISTS (SELECT 1 FROM users)",
+        )
+        .bind(hash)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            return Err(AuthError::Configured);
+        }
+        Audit::new()?
+            .record(&mut tx, Some("admin"), "setup.completed", Some("admin"))
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn login(&self, input: Login, ip: IpAddr) -> Result<String, AuthError> {
+        if !valid_username(&input.username) || input.password.len() > password::MAX_BYTES {
+            return Err(AuthError::BadCredentials);
+        }
+        let name = input.username.to_ascii_lowercase();
+        let permit = self.hash_slot()?;
+        let attempt = self.limits()?.reserve(ip, name.clone())?;
+        let account = sqlx::query_as::<_, (i64, String, String)>(
+            "SELECT id, username, password_hash FROM users WHERE username = ? AND enabled",
+        )
+        .bind(&name)
+        .fetch_optional(&self.db)
+        .await?;
+        let (id, username, hash) = account.map_or((0, None, None), |(id, username, hash)| {
+            (id, Some(username), Some(hash))
+        });
+        let valid = password::verify(input.password, hash, permit).await?;
+        let audit = Audit::new()?;
+        if !valid {
+            let mut conn = self.db.acquire().await?;
+            audit
+                .record(&mut conn, None, "session.rejected", username.as_deref())
+                .await?;
+            let lockout = self.limits()?.reject(ip, &name, attempt)?;
+            if let Some(lockout) = lockout {
+                let auth = self.clone();
+                // The task keeps the reservation and connection if the request is cancelled.
+                tokio::spawn(async move {
+                    let result = audit
+                        .record(&mut conn, None, "auth.lockout", username.as_deref())
+                        .await
+                        .and_then(|()| auth.limits()?.lock_name(&name, lockout));
+                    if result.is_err() {
+                        tracing::error!(request_id = %audit.0, "auth.lockout_failed");
+                    }
+                    result
+                })
+                .await
+                .map_err(|_| AuthError::Crypto)??;
+            }
+            return Err(AuthError::BadCredentials);
+        }
+
+        let actor = username.as_deref().ok_or(AuthError::Crypto)?;
+        let token = password::random_id()?;
+        let mut tx = self.db.begin().await?;
+        sqlx::query(
+            "DELETE FROM sessions WHERE rowid IN (
+                 SELECT rowid FROM sessions WHERE expires_at <= unixepoch()
+                 ORDER BY expires_at LIMIT ?
+             )",
+        )
+        .bind(EXPIRED_SESSION_BATCH)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, unixepoch() + ?)",
+        )
+        .bind(password::digest(&token).as_slice())
+        .bind(id)
+        .bind(SESSION_TTL)
+        .execute(&mut *tx)
+        .await?;
+        audit
+            .record(&mut tx, Some(actor), "session.created", None)
+            .await?;
+        tx.commit().await?;
+        tracing::info!(name: "session.created", request_id = %audit.0, actor, "session.created");
+        self.limits()?.succeed(ip, &name, attempt);
+        Ok(token)
+    }
+
+    async fn logout(&self, token: Option<&str>) -> Result<(), AuthError> {
+        let Some(token) = token else { return Ok(()) };
+        let mut tx = self.db.begin().await?;
+        let actor = sqlx::query_scalar::<_, String>(
+            "UPDATE sessions SET revoked_at = unixepoch()
+             WHERE token_hash = ? AND revoked_at IS NULL
+             RETURNING (SELECT username FROM users WHERE id = sessions.user_id)",
+        )
+        .bind(password::digest(token).as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(actor) = actor {
+            let audit = Audit::new()?;
+            audit
+                .record(&mut tx, Some(&actor), "session.revoked", None)
+                .await?;
+            tx.commit().await?;
+            tracing::info!(name: "session.revoked", request_id = %audit.0, actor, "session.revoked");
+        }
+        Ok(())
+    }
+
+    async fn me(&self, token: Option<&str>) -> Result<User, AuthError> {
+        authenticate(&mut *self.db.acquire().await?, token, false).await
+    }
+
+    async fn list_users(&self, token: Option<&str>) -> Result<Vec<User>, AuthError> {
+        let mut tx = self.db.begin().await?;
+        authenticate(&mut tx, token, true).await?;
+        let users = sqlx::query_as("SELECT id, username, role, enabled FROM users ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await?;
+        Ok(users)
+    }
+
+    async fn create_user(
+        &self,
+        token: Option<&str>,
+        input: Result<NewUser, AuthError>,
+    ) -> Result<User, AuthError> {
+        authenticate(&mut *self.db.acquire().await?, token, true).await?;
+        let input = input?;
+        if !valid_username(&input.username) {
+            return Err(AuthError::Input);
+        }
+        validate_password(&input.password)?;
+        let hash = password::hash(input.password, self.hash_slot()?).await?;
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let actor = authenticate(&mut tx, token, true).await?;
+        let user: User = sqlx::query_as(INSERT_USER)
+            .bind(input.username)
+            .bind(hash)
+            .bind(input.role)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(AuthError::Duplicate)?;
+        Audit::new()?
+            .record(
+                &mut tx,
+                Some(&actor.username),
+                "user.created",
+                Some(&user.username),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(user)
+    }
+}
+
+async fn authenticate(
+    conn: &mut SqliteConnection,
+    token: Option<&str>,
+    admin: bool,
+) -> Result<User, AuthError> {
+    let token = token.ok_or(AuthError::Unauthenticated)?;
+    let user: User = sqlx::query_as(ACTIVE_USER)
+        .bind(password::digest(token).as_slice())
+        .fetch_optional(conn)
+        .await?
+        .ok_or(AuthError::Unauthenticated)?;
+    if admin && user.role != Role::Admin {
+        return Err(AuthError::Forbidden);
+    }
+    Ok(user)
+}
+
+fn valid_username(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+fn validate_password(password: &str) -> Result<(), AuthError> {
+    if password.len() > password::MAX_BYTES || password.chars().take(12).count() < 12 {
+        return Err(AuthError::PasswordLength);
+    }
+    Ok(())
+}
+
+struct Audit(String);
+
+impl Audit {
+    fn new() -> Result<Self, AuthError> {
+        Ok(Self(password::random_id()?))
+    }
+
+    async fn record(
+        &self,
+        conn: &mut SqliteConnection,
+        actor: Option<&str>,
+        action: &str,
+        target: Option<&str>,
+    ) -> Result<(), AuthError> {
+        sqlx::query(
+            "INSERT INTO audit_events (actor, request_id, action, target) VALUES (?, ?, ?, ?)",
+        )
+        .bind(actor)
+        .bind(&self.0)
+        .bind(action)
+        .bind(target)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+}

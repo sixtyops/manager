@@ -53,10 +53,12 @@ class Target:
 
     @contextmanager
     def start(self, *, seed_db: Path | None = None, fake_device_ips: tuple[str, ...] = ()):
-        self.data_dir.mkdir(exist_ok=True)
+        self.data_dir.mkdir(mode=0o700 if self.name == "rust" else 0o777, exist_ok=True)
         if seed_db is not None:
             if self.db_path.exists():
                 raise ValueError("Use a fresh data directory for a database seed.")
+            if self.name == "rust":
+                self.db_path.touch(mode=0o600, exist_ok=False)
             shutil.copyfile(seed_db, self.db_path)
 
         if self.name == "python" and not (self.work_dir / "updater").exists():

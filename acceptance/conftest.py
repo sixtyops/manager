@@ -9,7 +9,7 @@ import pytest
 
 from .auth import complete_setup, login
 from .fakes import FakeTachyon, serve_fake_devices
-from .rust_health import REQUIRED_TESTS
+from .rust_contracts import REQUIRED_TESTS
 from .target import REPO, configured_target
 
 
