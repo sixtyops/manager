@@ -1,11 +1,18 @@
 """Black-box contracts for standards drift and scope inheritance."""
 
+import json
+import secrets
+
 import pytest
 
 from acceptance.auth import complete_setup, login
 
 ISSUE_STANDARDS = "https://github.com/sixtyops/manager/issues/1080"
-ISSUE_SCOPE = "https://github.com/sixtyops/manager/issues/1091"
+ISSUE_RECOVERY = "https://github.com/sixtyops/manager/issues/1083"
+
+
+class RecoverySetupNotFound(AssertionError):
+    pass
 
 
 @pytest.mark.known_bug(
@@ -43,58 +50,174 @@ def test_managed_drift_autofix(manager, admin_password):
         assert row["actor"] == "scheduler"
 
 
-@pytest.mark.known_bug(
-    reason="Python has no standards inheritance, override order, or source-level response.",
-    issue=ISSUE_SCOPE,
-)
-def test_scope_inheritance(manager, admin_password):
-    with manager.client() as client:
-        complete_setup(client, admin_password)
-        login(client, "admin", admin_password)
+def create_inventory(client):
+    setup = client.post("/api/recovery/setup", json={})
+    if setup.status_code == 404:
+        raise RecoverySetupNotFound("POST /api/recovery/setup returned HTTP 404. Expected HTTP 201.")
+    assert setup.status_code == 201
+    verified = client.post(
+        "/api/recovery/verify", json={"recovery_key": setup.json()["recovery_key"]}
+    )
+    assert verified.status_code == 200
+    sites = []
+    for name in ("AP site", "CPE site"):
+        site = client.post("/api/sites", json={"name": name})
+        assert site.status_code == 200
+        sites.append(site.json()["id"])
 
-        # Each device has metadata for every lower level. Set the expected
-        # level last in the hierarchy and leave all higher levels unset.
-        # This makes each row prove one precedence step and its source.
-        cases = (
-            ("global", "all"),
-            ("vendor", "acme"),
-            ("model", "acme:ap-1"),
-            ("site", "acceptance-site"),
-            ("ap_group", "acceptance-group"),
-            ("ap", "acceptance-ap"),
-            ("cpe", "acceptance-cpe"),
+    devices = []
+    for index, (role, vendor, model) in enumerate(
+        (("ap", "acme", "ap-1"), ("cpe", "ACME:West", "X1"))
+    ):
+        device = client.post(
+            "/api/devices",
+            json={
+                "ip": f"192.0.2.{30 + index}",
+                "site_id": sites[index],
+                "vendor": vendor,
+                "model": model,
+                "role": role,
+                "parent_device_id": devices[0] if devices else None,
+                "username": "test-user",
+                "password": secrets.token_urlsafe(20),
+            },
         )
-        for index, (level, scope_id) in enumerate(cases):
-            scopes = [("global", "all")]
-            if index >= 1:
-                scopes.append(("vendor", "acme"))
-            if index >= 2:
-                scopes.append(("model", "acme:ap-1"))
-            if index >= 3:
-                scopes.append(("site", "acceptance-site"))
-            if index >= 4:
-                scopes.append(("ap_group", "acceptance-group"))
-            if index >= 5:
-                scopes.append(("ap", "acceptance-ap"))
-            if level == "cpe":
-                # CPE metadata has its own vendor and model, independent of AP.
-                scopes[1] = ("vendor", "cpeco")
-                scopes[2] = ("model", "cpeco:cpe-1")
-            scopes.append((level, scope_id))
-            expected = None
-            for value_index, (scope_level, target_id) in enumerate(scopes, start=20):
-                address = f"192.0.2.{value_index}"
-                saved = client.post(
-                    "/api/standards",
-                    json={"scope": {"level": scope_level, "id": target_id},
-                          "fields": {"ntp": address}},
-                )
-                assert saved.status_code == 201
-                if scope_level == level:
-                    expected = address
+        assert device.status_code == 200
+        devices.append(device.json()["id"])
+    return *sites, *devices
 
-            device_id = "acceptance-cpe" if level == "cpe" else "acceptance-ap"
-            resolved = client.get(f"/api/standards?scope=device:{device_id}")
-            assert resolved.status_code == 200
-            assert resolved.json()["fields"]["ntp"] == expected
-            assert resolved.json()["source_level"]["ntp"] == level
+
+def save(client, level, scope_id, fields):
+    return client.post(
+        "/api/standards",
+        json={"scope": {"level": level, "id": str(scope_id)}, "fields": fields},
+    )
+
+
+def read(client, scope):
+    response = client.get("/api/standards", params={"scope": scope})
+    assert response.status_code == 200
+    return response.json()
+
+
+@pytest.mark.known_bug(
+    reason="Python returns HTTP 404 from POST /api/recovery/setup.",
+    issue=ISSUE_RECOVERY,
+    raises=RecoverySetupNotFound,
+)
+def test_scope_inheritance(admin_client):
+    ap_site, cpe_site, ap, cpe = create_inventory(admin_client)
+    ap_scope = f"device:{ap}"
+    cpe_scope = f"device:{cpe}"
+
+    def save_ntp(level, scope_id, host):
+        value = f"192.0.2.{host}"
+        result = save(admin_client, level, scope_id, {"ntp": value})
+        assert result.status_code == 201
+        return value
+
+    def assert_source(scope, level, scope_id, value):
+        resolved = read(admin_client, scope)
+        assert resolved["fields"]["ntp"] == value
+        assert resolved["source_level"]["ntp"] == level
+        assert resolved["source_id"]["ntp"] == str(scope_id)
+        assert resolved["revision"]["ntp"] == 1
+
+    global_ntp = save_ntp("global", "all", 20)
+    assert_source(ap_scope, "global", "all", global_ntp)
+    ap_vendor_ntp = save_ntp("vendor", "acme", 21)
+    assert_source(ap_scope, "vendor", "acme", ap_vendor_ntp)
+    assert_source(cpe_scope, "global", "all", global_ntp)
+    cpe_vendor = "ACME:West"
+    cpe_model = "ACME%3AWest:X1"
+    cpe_vendor_ntp = save_ntp("vendor", cpe_vendor, 22)
+    assert_source(cpe_scope, "vendor", cpe_vendor, cpe_vendor_ntp)
+    save_ntp("model", "acme:ap-1", 23)
+    assert_source(cpe_scope, "vendor", cpe_vendor, cpe_vendor_ntp)
+    invalid = save(admin_client, "model", "ACME%3aWest:X1", {"ntp": "192.0.2.24"})
+    assert invalid.status_code == 400
+    cpe_model_ntp = save_ntp("model", cpe_model, 24)
+    assert_source(cpe_scope, "model", cpe_model, cpe_model_ntp)
+    save_ntp("site", ap_site, 25)
+    assert_source(cpe_scope, "model", cpe_model, cpe_model_ntp)
+    cpe_site_ntp = save_ntp("site", cpe_site, 26)
+    assert_source(cpe_scope, "site", cpe_site, cpe_site_ntp)
+    # Part 2 adds the AP-group precedence step between site and AP.
+    ap_ntp = save_ntp("ap", ap, 27)
+    assert_source(ap_scope, "ap", ap, ap_ntp)
+    assert_source(cpe_scope, "ap", ap, ap_ntp)
+    cpe_ntp = save_ntp("cpe", cpe, 28)
+    assert_source(cpe_scope, "cpe", cpe, cpe_ntp)
+    assert save(admin_client, "model", cpe_model, {"enabled": True}).status_code == 201
+    effective = read(admin_client, cpe_scope)
+    assert effective["fields"] == {"ntp": cpe_ntp, "enabled": True}
+    assert effective["source_level"] == {"ntp": "cpe", "enabled": "model"}
+    assert effective["source_id"] == {"ntp": str(cpe), "enabled": cpe_model}
+
+
+@pytest.mark.known_bug(
+    reason="Python returns HTTP 404 from POST /api/recovery/setup.",
+    issue=ISSUE_RECOVERY,
+    raises=RecoverySetupNotFound,
+)
+def test_override_removal_and_same_scope_conflict(manager, admin_client, admin_password):
+    ap_site, _, ap, _ = create_inventory(admin_client)
+    scope = f"device:{ap}"
+    explicit_scope = f"site:{ap_site}"
+    fallback = "192.0.2.20"
+    override = "192.0.2.21"
+    assert save(admin_client, "global", "all", {"ntp": fallback}).status_code == 201
+    created = save(admin_client, "site", ap_site, {"ntp": override})
+    assert created.status_code == 201
+    assignment = created.json()["assignments"]["ntp"]
+    path = f"/api/standards/assignments/{assignment['id']}"
+    assert read(admin_client, explicit_scope)["assignments"]["ntp"] == assignment
+
+    repeated = save(admin_client, "site", ap_site, {"ntp": override})
+    assert repeated.status_code == 200
+    assert repeated.json() == created.json()
+    conflict = save(admin_client, "site", ap_site, {"enabled": True, "ntp": fallback})
+    assert conflict.status_code == 409
+    assert read(admin_client, explicit_scope)["fields"] == {"ntp": override}
+    assert admin_client.put(path, json={"value": fallback, "revision": 99}).status_code == 409
+    assert read(admin_client, scope)["fields"] == {"ntp": override}
+
+    edited = admin_client.put(path, json={"value": "192.0.2.22", "revision": 1})
+    assert edited.status_code == 200
+    assert edited.json()["assignments"]["ntp"] == {"id": assignment["id"], "revision": 2}
+    assert read(admin_client, scope)["revision"]["ntp"] == 2
+    assert admin_client.request("DELETE", path, json={"revision": 1}).status_code == 409
+    assert read(admin_client, scope)["source_level"]["ntp"] == "site"
+
+    assert admin_client.post(
+        "/api/users", json={"username": "operator", "role": "operator", "password": admin_password}
+    ).status_code == 200
+    with manager.client() as operator:
+        url = "/api/standards"
+        assert operator.get(url, params={"scope": scope}).status_code == 401
+        login(operator, "operator", admin_password)
+        assert read(operator, scope)["fields"]["ntp"] == "192.0.2.22"
+        assert save(operator, "site", ap_site, {"enabled": True}).status_code == 403
+        assert operator.put(path, json={"value": fallback, "revision": 2}).status_code == 403
+        assert operator.request("DELETE", path, json={"revision": 2}).status_code == 403
+
+    assert admin_client.request("DELETE", path, json={"revision": 2}).status_code == 204
+    resolved = read(admin_client, scope)
+    assert resolved["fields"] == {"ntp": fallback}
+    assert resolved["source_level"] == {"ntp": "global"}
+    assert read(admin_client, explicit_scope)["assignments"] == {}
+
+    secret_id = "test.snmp"
+    staged = admin_client.post(
+        "/api/secrets", json={"name": secret_id, "value": secrets.token_urlsafe(24)}
+    )
+    assert staged.status_code == 201
+    version = staged.json()["version"]
+    fields = {"snmp": {"secret": {"id": secret_id, "version": version}}}
+    saved = save(admin_client, "site", ap_site, fields)
+    assert saved.status_code == 201
+    for data in (saved.json(), read(admin_client, explicit_scope), read(admin_client, scope)):
+        assert data["fields"]["snmp"] == {"redacted": True}
+        assert secret_id not in json.dumps(data)
+    fields["snmp"]["secret"]["version"] += 1
+    assert save(admin_client, "global", "all", fields).status_code == 409
