@@ -21,9 +21,9 @@ pub(crate) mod inventory;
 #[path = "../polling/mod.rs"]
 mod polling;
 pub(crate) mod storage;
-mod write_gate;
+pub(crate) mod write_gate;
 
-const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The stage at which Manager stopped during startup or service.
 #[derive(Debug, Error)]
@@ -91,6 +91,8 @@ pub async fn serve() -> Result<(), StartupError> {
     let config_preview = crate::config_preview::approval::Service::new(recovery.clone())
         .map_err(|_| StartupError::Approval)?;
     let poll_queue = Arc::clone(admission.queue());
+    let backups =
+        snapshots::backup_api::Backups::new(recovery.clone(), Arc::clone(admission.queue()));
     let firmware = crate::firmware::Store::open(recovery.clone(), &config.db_path).await?;
     let listener = TcpListener::bind(bind_address)
         .await
@@ -111,10 +113,12 @@ pub async fn serve() -> Result<(), StartupError> {
                 .merge(crate::audit::router(database.pool().clone()))
                 .merge(crate::admission::failure_hold_router(queue_pool.clone()))
                 .merge(crate::stop::write_router(queue_pool.clone()))
-                .merge(crate::firmware::router(firmware.clone())),
+                .merge(crate::firmware::router(firmware.clone()))
+                .merge(snapshots::backup_api::pin_router(inventory.clone())),
             inventory::router(inventory.clone())
                 .merge(crate::stop::read_router(queue_pool.clone()))
                 .merge(crate::executor::router(queue_pool.clone()))
+                .merge(snapshots::backup_api::router(backups.clone()))
                 .merge(crate::admission::router(admission))
                 .merge(crate::firmware::upload_router(firmware))
                 .merge(snapshots::web::router(recovery)),
@@ -144,22 +148,24 @@ pub async fn serve() -> Result<(), StartupError> {
             app,
             async {
                 shutdown.await;
+                backups.stop_admission(Instant::now());
                 stop_poll.send_replace(true);
             },
             async {
                 let _ = poll_drained.await;
-                drain(database.pool(), &queue_pool, &inventory, &gate).await;
+                drain(database.pool(), &queue_pool, &inventory, &backups, &gate).await;
             },
             HTTP_DRAIN_TIMEOUT,
         )
         .await;
+        backups.stop_admission(Instant::now());
         stop_poll.send_replace(true);
         result
     };
     tokio::join!(http, worker).0
 }
 
-async fn serve_until_shutdown(
+pub(crate) async fn serve_until_shutdown(
     listener: TcpListener,
     app: Router,
     shutdown: impl Future<Output = ()>,
@@ -194,14 +200,16 @@ async fn serve_until_shutdown(
     }
 }
 
-async fn drain(
+pub(crate) async fn drain(
     database: &sqlx::SqlitePool,
     queue_pool: &sqlx::SqlitePool,
     inventory: &inventory::Inventory,
+    backups: &snapshots::backup_api::Backups,
     gate: &RwLock<()>,
 ) {
     let close_database = async {
         let _drained = gate.write().await;
+        backups.drain().await;
         tokio::join!(database.close(), queue_pool.close());
     };
     tokio::join!(close_database, inventory.drain_subscribers());

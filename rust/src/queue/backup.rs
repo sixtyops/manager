@@ -61,10 +61,6 @@ impl BackupOutcome {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The backup worker will read this status")
-)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum BackupStatus {
     Missing,
@@ -73,10 +69,6 @@ pub(crate) enum BackupStatus {
     Finished(String),
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The backup worker will call these services")
-)]
 impl<A: ClaimAudit> Queue<A> {
     pub(crate) async fn claim_backup(
         &self,
