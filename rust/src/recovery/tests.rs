@@ -4,19 +4,24 @@ use std::{
     path::Path,
 };
 
-use sqlx::{Connection, migrate::Migrator, sqlite::SqliteConnectOptions};
+use sqlx::{
+    Connection,
+    migrate::Migrator,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode},
+};
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 
 use super::*;
 
-const MARKER: &[u8] = b"module-test-secret-marker";
+pub(super) const MARKER: &[u8] = b"module-test-secret-marker";
 static MIGRATIONS: Migrator = sqlx::migrate!();
 
-async fn database(path: &Path) -> SqlitePool {
+pub(super) async fn database(path: &Path) -> SqlitePool {
     let pool = SqlitePool::connect_with(
         SqliteConnectOptions::new()
             .filename(path)
+            .journal_mode(SqliteJournalMode::Wal)
             .create_if_missing(true),
     )
     .await
@@ -304,7 +309,7 @@ async fn export_contains_ciphertext_and_requires_the_recovery_key() {
     assert!(plaintext.ends_with(MARKER));
 }
 
-async fn reject_audit(pool: &SqlitePool) {
+pub(super) async fn reject_audit(pool: &SqlitePool) {
     sqlx::query(
         "CREATE TRIGGER reject_audit BEFORE INSERT ON audit_events
          BEGIN SELECT RAISE(ABORT, 'Audit rejected'); END",
@@ -314,7 +319,7 @@ async fn reject_audit(pool: &SqlitePool) {
     .unwrap();
 }
 
-async fn allow_audit(pool: &SqlitePool) {
+pub(super) async fn allow_audit(pool: &SqlitePool) {
     sqlx::query("DROP TRIGGER reject_audit")
         .execute(pool)
         .await
