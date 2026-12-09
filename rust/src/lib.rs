@@ -5,6 +5,7 @@ mod audit;
 mod auth;
 mod bootstrap;
 mod config;
+mod config_preview;
 mod firmware;
 mod health;
 pub mod queue;

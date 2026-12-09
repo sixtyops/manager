@@ -20,7 +20,7 @@ use super::{
 };
 
 #[path = "../standards/mod.rs"]
-mod standards;
+pub(crate) mod standards;
 
 const SECURITY_POLICY: &str =
     "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";

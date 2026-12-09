@@ -1,0 +1,108 @@
+use axum::body::to_bytes;
+use sqlx::sqlite::SqlitePoolOptions;
+
+use super::*;
+
+#[tokio::test]
+async fn preview_reads_an_exact_secret_and_separates_offline_stale_and_unobserved_cpes() {
+    let root = tempfile::tempdir().unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    let store = SecretStore::open(
+        pool.clone(),
+        root.path().join("keys"),
+        root.path().join("backups"),
+    )
+    .await
+    .unwrap();
+    let recovery_key = store.setup(false).await.unwrap();
+    store
+        .verify(&recovery_key, &crate::auth::Admin::for_test())
+        .await
+        .unwrap();
+    let id = "synthetic-reference";
+    let secret = "synthetic-credential";
+    let version = store.stage_secret(id, secret.as_bytes()).await.unwrap();
+    store.verify_secret(id, version).await.unwrap();
+    store.stage_secret(id, b"synthetic-pending").await.unwrap();
+
+    sqlx::raw_sql(
+        "INSERT INTO sites (id, name) VALUES (1, 'test');
+         INSERT INTO secret_versions VALUES
+             ('ap', 1, 'pending', 1, ''), ('offline', 1, 'pending', 1, ''),
+             ('stale', 1, 'pending', 1, ''), ('unobserved', 1, 'pending', 1, ''),
+             ('online', 1, 'pending', 1, '');
+         INSERT INTO devices (id, ip, site_id, vendor, model, role, parent_device_id,
+                              secret_id, secret_version, measured_status, observed_at)
+         VALUES (1, '127.0.0.1', 1, 'test', 'test', 'ap', NULL, 'ap', 1, NULL, NULL),
+                (2, '127.0.0.2', 1, 'test', 'test', 'cpe', 1, 'offline', 1, 'offline', unixepoch()),
+                (3, '127.0.0.3', 1, 'test', 'test', 'cpe', 1, 'stale', 1, 'offline', unixepoch()-180),
+                (4, '127.0.0.4', 1, 'test', 'test', 'cpe', 1, 'unobserved', 1, NULL, NULL),
+                (5, '127.0.0.5', 1, 'test', 'test', 'cpe', 1, 'online', 1, 'online', unixepoch());
+         INSERT INTO standard_assignments (scope_level, scope_id, field, value_json, actor)
+         VALUES ('global', 'all', 'channel', '0', 'fixture'),
+                ('ap', '1', 'channel', '11', 'fixture');
+         PRAGMA query_only = ON;",
+    ).execute(&pool).await.unwrap();
+
+    let run = |payload| async {
+        let request = serde_json::from_value(payload).unwrap();
+        let response = preview(State(store.clone()), Ok(Json(request)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(id));
+        assert!(!String::from_utf8_lossy(&bytes).contains(secret));
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let payload =
+        |scope, standard| json!({"scope": scope, "apply_method": "live", "standard": standard});
+    let blocked = run(payload(
+        json!({"level": "ap", "id": "1"}),
+        json!({"channel": 6}),
+    ))
+    .await;
+    assert_eq!(
+        blocked["capability_gaps"][0]["reasons"],
+        json!(["invalid_saved_assignment"])
+    );
+
+    let global = json!({"level": "global", "id": "all"});
+    let result = run(payload(
+        global.clone(),
+        json!({"channel": 6, "snmp": {
+            "secret": {"id": id, "version": version}
+        }}),
+    ))
+    .await;
+    assert_eq!(
+        result["blast_radius"],
+        json!({
+            "ap_ids": [1], "cpe_count": 4, "offline_cpe_ids": [2], "unknown_cpe_ids": [3, 4]
+        })
+    );
+    assert_eq!(
+        result["capability_gaps"][0]["reasons"],
+        json!(["firmware_unobserved", "missing_profile"])
+    );
+    let pending = run(payload(
+        global,
+        json!({"channel": 6, "snmp": {
+            "secret": {"id": id, "version": version + 1}
+        }}),
+    ))
+    .await;
+    assert_eq!(
+        pending["capability_gaps"][0]["reasons"],
+        json!([
+            "firmware_unobserved",
+            "missing_profile",
+            "secret_unavailable"
+        ])
+    );
+}

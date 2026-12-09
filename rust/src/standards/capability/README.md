@@ -50,5 +50,5 @@ The shipped table is empty. Every real target stays Unknown with
 `MissingProfile` until verified apply evidence from the Manager dev bench
 supports adding a sanitized profile for that target. A read-only device export
 alone does not establish the effect of an apply method. Tests use synthetic
-profiles. Preview and dispatch are later parts of
-[#1162](https://github.com/sixtyops/manager/issues/1162).
+profiles. Use the [configuration preview API](../../config_preview/README.md)
+to validate a draft and see its impact.

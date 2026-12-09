@@ -5,13 +5,13 @@ use super::{Assignment, Error};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Scope {
-    pub(super) level: String,
-    pub(super) id: String,
+pub(crate) struct Scope {
+    pub(crate) level: String,
+    pub(crate) id: String,
 }
 
 impl Scope {
-    pub(super) fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         let id = self.id.as_str();
         let valid = match self.level.as_str() {
             "global" => id == "all",
@@ -43,12 +43,12 @@ fn numeric_id(raw: &str) -> Result<i64, Error> {
 }
 
 #[derive(sqlx::FromRow)]
-struct Device {
-    id: i64,
-    vendor: String,
-    model: String,
+pub(crate) struct Device {
+    pub(crate) id: i64,
+    pub(crate) vendor: String,
+    pub(crate) model: String,
     site_id: i64,
-    parent_device_id: Option<i64>,
+    pub(crate) parent_device_id: Option<i64>,
     group_id: Option<i64>,
 }
 
@@ -81,7 +81,39 @@ pub(super) async fn read(
     .fetch_optional(&mut *conn)
     .await?
     .ok_or(Error::Missing)?;
-    let model = model_id(&device.vendor, &device.model);
+    assignments(conn, &device).await
+}
+
+impl Device {
+    fn scopes(&self) -> [Option<String>; 7] {
+        [
+            Some("all".into()),
+            Some(self.vendor.clone()),
+            model_id(&self.vendor, &self.model),
+            Some(self.site_id.to_string()),
+            self.group_id.map(|id| id.to_string()),
+            Some(self.parent_device_id.unwrap_or(self.id).to_string()),
+            self.parent_device_id.map(|_| self.id.to_string()),
+        ]
+    }
+
+    pub(crate) fn matches(&self, scope: &Scope) -> bool {
+        self.scopes()[precedence(&scope.level)].as_ref() == Some(&scope.id)
+    }
+}
+
+pub(crate) fn precedence(level: &str) -> usize {
+    ["global", "vendor", "model", "site", "ap_group", "ap", "cpe"]
+        .iter()
+        .position(|name| *name == level)
+        .unwrap_or(0)
+}
+
+pub(crate) async fn assignments(
+    conn: &mut SqliteConnection,
+    device: &Device,
+) -> Result<Vec<Assignment>, Error> {
+    let [_, vendor, model, site, group, ap, cpe] = device.scopes();
     Ok(sqlx::query_as(
         "WITH scopes(level, id, precedence) AS (
             VALUES ('global', 'all', 1), ('vendor', ?, 2), ('model', ?, 3),
@@ -90,12 +122,12 @@ pub(super) async fn read(
         SELECT a.* FROM scopes s JOIN standard_assignments a
         ON a.scope_level = s.level AND a.scope_id = s.id ORDER BY s.precedence",
     )
-    .bind(device.vendor)
+    .bind(vendor)
     .bind(model)
-    .bind(device.site_id.to_string())
-    .bind(device.group_id.map(|id| id.to_string()))
-    .bind(device.parent_device_id.unwrap_or(device.id).to_string())
-    .bind(device.parent_device_id.map(|_| device.id.to_string()))
+    .bind(site)
+    .bind(group)
+    .bind(ap)
+    .bind(cpe)
     .fetch_all(conn)
     .await?)
 }

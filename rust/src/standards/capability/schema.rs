@@ -2,14 +2,14 @@
 
 use std::{collections::BTreeSet, net::IpAddr};
 
-use serde::{Deserialize, de::value::StrDeserializer};
+use serde::{Deserialize, Serialize, de::value::StrDeserializer};
 use serde_json::Value;
 use thiserror::Error;
 
 use super::super::SecretRef;
 
 /// Fields shared by standards and supported templates.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {
     Ntp,
@@ -42,6 +42,7 @@ pub struct Draft {
 
 pub(super) enum Checks {
     None,
+    Secret(SecretRef),
     Accounts(Vec<Account>),
     Association(AssociationMode),
 }
@@ -100,6 +101,22 @@ impl Draft {
         Ok(Self { fields })
     }
 
+    pub(crate) fn secret_references(&self) -> impl Iterator<Item = (&str, i64)> {
+        self.fields
+            .iter()
+            .flat_map(|(_, checks)| {
+                let (secret, accounts) = match checks {
+                    Checks::Secret(secret) => (Some(secret), &[][..]),
+                    Checks::Accounts(accounts) => (None, accounts.as_slice()),
+                    _ => (None, &[][..]),
+                };
+                secret
+                    .into_iter()
+                    .chain(accounts.iter().map(|account| &account.secret))
+            })
+            .map(|secret| (secret.id.as_str(), secret.version))
+    }
+
     /// Validate a rendered template containing one `fields` object.
     ///
     /// # Errors
@@ -127,11 +144,12 @@ fn checks(field: Field, value: &Value) -> Option<Checks> {
         Field::Snmp => {
             let object = value.as_object().filter(|object| object.len() == 1)?;
             let reference = SecretRef::deserialize(object.get("secret")?).ok()?;
-            valid_reference(&reference).then_some(Checks::None)
+            valid_reference(&reference).then_some(Checks::Secret(reference))
         }
         Field::AdminRadius | Field::SubscriberRadius => {
             let radius = Radius::deserialize(value).ok()?;
-            (host(&radius.server) && valid_reference(&radius.secret)).then_some(Checks::None)
+            (host(&radius.server) && valid_reference(&radius.secret))
+                .then_some(Checks::Secret(radius.secret))
         }
         Field::Accounts => {
             let accounts = Vec::<Account>::deserialize(value).ok()?;

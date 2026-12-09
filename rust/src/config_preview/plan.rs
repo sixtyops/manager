@@ -1,0 +1,232 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use jiff::Timestamp;
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use sqlx::SqliteConnection;
+use tokio::sync::OnceCell;
+use zeroize::Zeroizing;
+
+use crate::{
+    auth::standards::{
+        capability::{self, ChangeClass, Key, schema::Draft},
+        scope::{self, Device, Scope},
+    },
+    recovery::{SecretStore, StoreError},
+};
+
+use super::Error;
+
+#[derive(Default, Serialize)]
+pub(super) struct Impact {
+    ap_ids: BTreeSet<i64>,
+    cpe_count: usize,
+    offline_cpe_ids: Vec<i64>,
+    unknown_cpe_ids: Vec<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct Observation {
+    #[sqlx(flatten)]
+    device: Device,
+    status: String,
+}
+
+impl Impact {
+    fn include_cpe(&mut self, cpe: &Observation) {
+        self.cpe_count += 1;
+        match cpe.status.as_str() {
+            "offline" => self.offline_cpe_ids.push(cpe.device.id),
+            "online" => {}
+            _ => self.unknown_cpe_ids.push(cpe.device.id),
+        }
+    }
+}
+
+async fn observations(
+    conn: &mut SqliteConnection,
+    role: &str,
+    after: i64,
+    now: Timestamp,
+) -> sqlx::Result<Vec<Observation>> {
+    sqlx::query_as(
+        "SELECT d.id, d.vendor, d.model, d.site_id, d.parent_device_id, m.group_id,
+                CASE WHEN s.expires_at > ? THEN d.measured_status ELSE 'unknown' END AS status
+         FROM devices d JOIN inventory_device_state s ON s.id = d.id
+         LEFT JOIN ap_group_memberships m ON m.ap_id = coalesce(d.parent_device_id, d.id)
+         WHERE d.role = ? AND d.id > ? ORDER BY d.id LIMIT 128",
+    )
+    .bind(now.as_second())
+    .bind(role)
+    .bind(after)
+    .fetch_all(conn)
+    .await
+}
+
+pub(super) async fn read(
+    store: &SecretStore,
+    conn: &mut SqliteConnection,
+    scope: &Scope,
+    method: &str,
+    fields: &Map<String, Value>,
+    now: Timestamp,
+) -> Result<(Vec<Value>, Vec<Value>, Impact, ChangeClass), Error> {
+    let mut impact = Impact::default();
+    let mut targets = Vec::new();
+    let mut gaps = Vec::new();
+    let mut class = None;
+    let mut selected_aps = BTreeSet::new();
+    let keys = OnceCell::new();
+
+    for role in ["ap", "cpe"] {
+        let mut after = 0;
+        loop {
+            let rows = observations(conn, role, after, now).await?;
+            let Some(last) = rows.last() else { break };
+            after = last.device.id;
+            for row in &rows {
+                let device = &row.device;
+                let selected = device.matches(scope);
+                if let Some(parent) = device.parent_device_id {
+                    if selected || selected_aps.contains(&parent) {
+                        impact.include_cpe(row);
+                    }
+                } else if selected {
+                    selected_aps.insert(device.id);
+                }
+                if !selected {
+                    continue;
+                }
+                impact
+                    .ap_ids
+                    .insert(device.parent_device_id.unwrap_or(device.id));
+                let (effective, overridden) = overlay(conn, device, scope, fields).await?;
+                let (target_class, reasons) =
+                    assess(store, conn, &keys, device, method, &effective, &overridden).await?;
+                let mut target = json!({
+                    "device_id": device.id, "vendor": device.vendor, "model": device.model,
+                    "firmware": null, "apply_method": method,
+                });
+                if !reasons.is_empty() {
+                    let mut gap = target.clone();
+                    gap["reasons"] = json!(reasons);
+                    gaps.push(gap);
+                }
+                target["class"] = json!(target_class);
+                target["held"] = json!(target_class == ChangeClass::Unknown);
+                targets.push(target);
+                class = class.max(Some(target_class));
+            }
+        }
+    }
+    Ok((targets, gaps, impact, class.unwrap_or(ChangeClass::Unknown)))
+}
+
+async fn overlay(
+    conn: &mut SqliteConnection,
+    device: &Device,
+    scope: &Scope,
+    fields: &Map<String, Value>,
+) -> Result<(Value, Vec<Value>), Error> {
+    let mut layers: [Map<String, Value>; 7] = std::array::from_fn(|_| Map::new());
+    for assignment in scope::assignments(conn, device).await? {
+        let value = assignment.preview_value()?;
+        layers[scope::precedence(&assignment.scope_level)].insert(assignment.field, value);
+    }
+    layers[scope::precedence(&scope.level)].extend(fields.clone());
+    let mut effective = Map::new();
+    let mut overridden = Vec::new();
+    for layer in layers {
+        for (field, value) in layer {
+            if let Some(previous) = effective.insert(field.clone(), value) {
+                overridden.push(json!({field: previous}));
+            }
+        }
+    }
+    Ok((Value::Object(effective), overridden))
+}
+
+async fn assess(
+    store: &SecretStore,
+    conn: &mut SqliteConnection,
+    keys: &OnceCell<Option<(i64, fernet::MultiFernet)>>,
+    device: &Device,
+    method: &str,
+    effective: &Value,
+    overridden: &[Value],
+) -> Result<(ChangeClass, Vec<Value>), Error> {
+    let Ok(effective) = Draft::standard(effective) else {
+        return Ok((
+            ChangeClass::Unknown,
+            vec![json!("invalid_saved_assignment")],
+        ));
+    };
+    let Ok(overridden) = overridden
+        .iter()
+        .map(Draft::standard)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return Ok((
+            ChangeClass::Unknown,
+            vec![json!("invalid_saved_assignment")],
+        ));
+    };
+    let mut passwords = BTreeMap::new();
+    let mut unavailable = false;
+    let references = std::iter::once(&effective)
+        .chain(&overridden)
+        .flat_map(Draft::secret_references)
+        .collect::<BTreeSet<_>>();
+    for (id, version) in references {
+        let key = keys
+            .get_or_try_init(|| async {
+                match store.verified_keyring(conn).await {
+                    Ok(key) => Ok(Some(key)),
+                    Err(StoreError::Database(error)) => Err(error),
+                    Err(_) => Ok(None),
+                }
+            })
+            .await?;
+        let Some((generation, keyring)) = key else {
+            unavailable = true;
+            break;
+        };
+        let token: Option<String> = sqlx::query_scalar(
+            "SELECT ciphertext FROM secret_versions
+             WHERE secret_id = ? AND version = ? AND generation = ? AND state = 'verified'",
+        )
+        .bind(id)
+        .bind(version)
+        .bind(generation)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(value) = token.and_then(|token| {
+            crate::secrets::decrypt_secret(keyring, id, version, *generation, &token).ok()
+        }) {
+            passwords.insert((id, version), value);
+        } else {
+            unavailable = true;
+        }
+    }
+    let assessment = capability::assess(
+        Key {
+            vendor: &device.vendor,
+            model: &device.model,
+            firmware: "",
+            apply_method: method,
+        },
+        &effective,
+        &overridden,
+        |id, version| {
+            passwords
+                .get(&(id, version))
+                .map(|value| Zeroizing::new(value.to_vec()))
+        },
+    );
+    let mut reasons = vec![json!("firmware_unobserved")];
+    reasons.extend(assessment.gaps.iter().map(|gap| json!(gap)));
+    if unavailable {
+        reasons.push(json!("secret_unavailable"));
+    }
+    Ok((ChangeClass::Unknown, reasons))
+}
