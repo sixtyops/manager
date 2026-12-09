@@ -76,7 +76,7 @@ async fn abrupt_exit_during_rotation_preserves_the_committed_generation() {
         assert_eq!(result.generation, 2);
         assert!(result.recovery_key.is_some());
         let replay = reopened.rotate_recovery(7, &admin).await.unwrap();
-        assert!(replay.recovery_key == result.recovery_key);
+        assert_eq!(replay.recovery_key, result.recovery_key);
         assert_eq!(rotation_audits(&reopened).await, 1);
     }
 }
