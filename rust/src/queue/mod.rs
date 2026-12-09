@@ -415,16 +415,13 @@ impl<A: ClaimAudit> Queue<A> {
         };
 
         let recover = matches!(state.as_str(), "dispatching" | "uncertain");
-        let mut admission = None;
-        if let Some(settings) = settings
-            && !recover
-        {
-            let decision = settings.admission(now)?;
-            if !matches!(decision, Decision::Admit(_)) {
-                tx.rollback().await?;
-                return Ok((None, Some(decision)));
-            }
-            admission = Some(decision);
+        let admission = settings
+            .filter(|_| !recover)
+            .map(|settings| settings.admission(now))
+            .transpose()?;
+        if let Some(Decision::Disabled | Decision::Wait { .. }) = admission {
+            tx.rollback().await?;
+            return Ok((None, admission));
         }
         let state = if recover { "uncertain" } else { "claimed" };
         sqlx::query("UPDATE queue_jobs SET state = ?, updated_at = ? WHERE id = ?")
