@@ -46,6 +46,112 @@ async fn cancel_before_permit_retires_claim_without_starting_an_attempt() {
     );
 }
 
+async fn finish_restore_poll(service: &Service, lease: &Lease, now: ClockReading) -> String {
+    let mut tx = service.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let key = service
+        .queue
+        .finish_poll(&mut tx, lease, 1, true, || now)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "UPDATE devices SET last_seen_at = ?1, observed_at = ?1, next_poll_at = ?1 + 90,
+                            last_poll_operation_key = ?2 WHERE id = 1",
+    )
+    .bind(now.utc_ms / 1_000)
+    .bind(&key)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    key
+}
+
+#[tokio::test]
+async fn expired_restore_claim_requires_cancellation_before_refresh_and_replacement() {
+    let (_directory, service, store) = setup().await;
+    let observed = clock();
+    let original_poll = LeaseRequest::new("poller", observed, observed.utc_ms + 15_000).unwrap();
+    let poll = service
+        .queue
+        .claim_poll(1, 0, "1", &original_poll, || observed)
+        .await
+        .unwrap()
+        .unwrap();
+    let original_key = finish_restore_poll(&service, &poll, observed).await;
+
+    let abandoned = admitted_claim(&service, &store, "[1]").await;
+    assert_eq!(state(&service, &abandoned).await, "claimed");
+    assert_eq!(attempt_reservations(service.pool()).await, NO_ATTEMPTS);
+
+    let resumed = ClockReading {
+        utc_ms: observed.utc_ms + 270_000,
+        monotonic: observed.monotonic + Duration::from_secs(270),
+    };
+    let (expires_at, observed_at): (i64, i64) = sqlx::query_as(
+        "SELECT expires_at, observed_at FROM queue_site_leases, devices
+         WHERE job_id = ? AND devices.id = 1",
+    )
+    .bind(abandoned.job_id())
+    .fetch_one(service.pool())
+    .await
+    .unwrap();
+    assert!(resumed.utc_ms >= expires_at);
+    assert_eq!(resumed.utc_ms / 1_000 - observed_at, 270);
+
+    let refresh = LeaseRequest::new("poller", resumed, resumed.utc_ms + 15_000).unwrap();
+    assert!(
+        service
+            .queue
+            .claim_poll(1, 0, "1", &refresh, || resumed)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(cancel(&service, &abandoned).await, StatusCode::NO_CONTENT);
+    let poll = service
+        .queue
+        .claim_poll(1, 0, "1", &refresh, || resumed)
+        .await
+        .unwrap()
+        .unwrap();
+    let refreshed_key = finish_restore_poll(&service, &poll, resumed).await;
+    assert_ne!(original_key, refreshed_key);
+
+    let replacement = insert_job(&service, "replacement-restore", "[1]").await;
+    assert_ne!(abandoned.job_id(), replacement);
+    approve_fixture_job(&store, replacement, resumed.utc_ms).await;
+    let lease = overnight_claim(&service, replacement, resumed).await;
+    let permit = service
+        .queue
+        .grant_permit(&store, &lease, 1, &FENCE, || resumed)
+        .await
+        .unwrap();
+    service
+        .queue
+        .record_outcome(
+            &lease,
+            (permit.target_id(), permit.attempt_id()),
+            AttemptOutcome::Succeeded,
+            || resumed,
+        )
+        .await
+        .unwrap();
+
+    let (cancelled, claimed, pending): (bool, i64, i64) = sqlx::query_as(
+        "SELECT cancelled_at IS NOT NULL,
+                (SELECT count(*) FROM queue_jobs WHERE state = 'claimed'),
+                (SELECT count(*) FROM config_write_attempts WHERE outcome IS NULL)
+         FROM config_job_admission WHERE job_id = ?",
+    )
+    .bind(abandoned.job_id())
+    .fetch_one(service.pool())
+    .await
+    .unwrap();
+    assert_eq!((cancelled, claimed, pending), (true, 0, 0));
+    assert_eq!(state(&service, &lease).await, "done");
+}
+
 #[tokio::test]
 async fn permit_before_cancel_preserves_recovery_and_stops_remaining_targets() {
     let (_directory, service, store) = setup().await;
