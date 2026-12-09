@@ -1,3 +1,4 @@
+pub mod capability;
 mod groups;
 mod scope;
 mod web;
