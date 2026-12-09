@@ -320,7 +320,24 @@ async fn abrupt_restore_exit_reopens_the_committed_slot() {
             .await
             .unwrap();
         store.verify_secret("radio", 1).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO sites (id, name) VALUES (1, 'Restore test');
+             INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version,
+                                  verified_serial, pinned_fingerprint, pin_approved_by)
+                 VALUES (1, '192.0.2.1', 1, 'tachyon', 'Test', 'ap', 'radio', 1,
+                         'radio-serial', zeroblob(32), 'test-admin');",
+        )
+        .execute(&store.database)
+        .await
+        .unwrap();
         store.export(11, admin.clone()).await.unwrap();
+        sqlx::query(
+            "UPDATE devices SET verified_serial = NULL, pinned_fingerprint = NULL,
+                     pin_approved_by = NULL WHERE id = 1",
+        )
+        .execute(&store.database)
+        .await
+        .unwrap();
         store.rotate_recovery(5, &admin).await.unwrap();
         let old_slot = sqlx::query_scalar::<_, String>("SELECT key_slot FROM recovery_keyring")
             .fetch_one(&store.database)
@@ -347,5 +364,13 @@ async fn abrupt_restore_exit_reopens_the_committed_slot() {
         assert_eq!(reopened.last_restore().await.unwrap().is_some(), restored);
         assert_eq!(fs::read_dir(&reopened.key_dir).unwrap().count(), 1);
         assert!(reopened.secret_for_device("radio", None).await.is_ok());
+        let trust_restored: bool = sqlx::query_scalar(
+            "SELECT coalesce(verified_serial = 'radio-serial' AND pinned_fingerprint = zeroblob(32)
+                 AND pin_approved_by = 'test-admin', 0) FROM devices WHERE id = 1",
+        )
+        .fetch_one(&reopened.database)
+        .await
+        .unwrap();
+        assert_eq!(trust_restored, restored);
     }
 }

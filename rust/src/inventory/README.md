@@ -41,6 +41,11 @@ Inventory and topology report `online`, `offline`, or `unknown`.
 It is null until Manager reaches the device. Status becomes `unknown` 180
 seconds after the last observation. Manager retains the last successful time.
 
+Changing the registered IP address, vendor, model, or role clears the device's
+saved status, verified identity, and certificate pin. Vendor and model
+comparisons ignore ASCII case. Site, parent, and credential changes keep the
+verified identity and pin. Each edit invalidates an in-flight observation.
+
 ### Topology WebSocket
 
 Connect to `GET /ws` with an active session cookie. A browser must send

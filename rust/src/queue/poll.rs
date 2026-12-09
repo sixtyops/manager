@@ -90,3 +90,66 @@ impl<A: ClaimAudit> Queue<A> {
         Ok(false)
     }
 }
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "The poll worker will call these services")
+)]
+impl<A: ClaimAudit> Queue<A> {
+    pub(crate) async fn finish_poll(
+        &self,
+        conn: &mut SqliteConnection,
+        lease: &Lease,
+        device: i64,
+        success: bool,
+        read_clock: impl FnOnce() -> ClockReading,
+    ) -> Result<Option<String>, QueueError> {
+        let now = read_clock();
+        if !self.fence_is_live(conn, lease, now.monotonic).await? {
+            return Ok(None);
+        }
+        let key = sqlx::query_scalar(
+            "UPDATE queue_jobs SET state = ?, updated_at = ?
+             WHERE id = ? AND state = 'claimed'
+               AND EXISTS (SELECT 1 FROM queue_poll_jobs WHERE job_id = queue_jobs.id AND device_id = ?)
+             RETURNING operation_key",
+        )
+        .bind(if success { "done" } else { "failed" })
+        .bind(now.utc_ms)
+        .bind(lease.job_id)
+        .bind(device)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if key.is_some() {
+            Self::release_site(conn, &lease.site_id).await?;
+        }
+        Ok(key)
+    }
+
+    pub(crate) async fn poll_is_terminal(
+        conn: &mut SqliteConnection,
+        key: &str,
+        device: i64,
+    ) -> sqlx::Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM queue_jobs JOIN queue_poll_jobs ON id = job_id
+             WHERE operation_key = ? AND device_id = ? AND state IN ('done', 'failed'))",
+        )
+        .bind(key)
+        .bind(device)
+        .fetch_one(conn)
+        .await
+    }
+
+    pub(crate) async fn forget_poll(&self, lease: &Lease) {
+        let mut deadlines = self.deadlines.lock().await;
+        if let Some(site) = deadlines.get_mut(&lease.site_id) {
+            if site.get(&lease.generation) == Some(&lease.deadline) {
+                site.remove(&lease.generation);
+            }
+            if site.is_empty() {
+                deadlines.remove(&lease.site_id);
+            }
+        }
+    }
+}
