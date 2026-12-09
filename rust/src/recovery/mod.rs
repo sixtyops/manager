@@ -1,8 +1,9 @@
 //! Recovery setup and the private store for device secrets.
 
 mod files;
+pub(crate) mod web;
 
-use std::{future::Future, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use fernet::{Fernet, MultiFernet};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,8 @@ use sqlx::{SqliteConnection, SqlitePool};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
+
+use crate::auth::Admin;
 
 pub(crate) use files::{prune_files, sync_directory};
 
@@ -40,22 +43,6 @@ pub enum RecoveryStatus {
     Unconfigured,
     Unverified,
     Verified,
-}
-
-/// Events contain only stable identifiers. The adapter adds the actor and request ID.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AuditEvent {
-    KeyVerified { generation: i64 },
-    BackupReady { backup_id: i64 },
-}
-
-/// Record an event on the caller's transaction. Return an error if the write fails.
-pub trait Audit {
-    fn record(
-        &self,
-        connection: &mut SqliteConnection,
-        event: AuditEvent,
-    ) -> impl Future<Output = Result<(), sqlx::Error>> + Send;
 }
 
 #[derive(Clone)]
@@ -186,7 +173,7 @@ impl SecretStore {
     /// # Errors
     ///
     /// Returns an error if setup or the service copy is invalid, or the write fails.
-    pub async fn verify(&self, supplied: &str, audit: &impl Audit) -> Result<(), StoreError> {
+    pub(crate) async fn verify(&self, supplied: &str, admin: &Admin) -> Result<(), StoreError> {
         let _write = self.writes.lock().await;
         let mut tx = self.database.begin_with("BEGIN IMMEDIATE").await?;
         let row = recovery_row(&mut tx).await?.ok_or(StoreError::Unverified)?;
@@ -196,13 +183,8 @@ impl SecretStore {
             sqlx::query("UPDATE recovery_keyring SET verified = 1 WHERE singleton = 1")
                 .execute(&mut *tx)
                 .await?;
-            audit
-                .record(
-                    &mut tx,
-                    AuditEvent::KeyVerified {
-                        generation: row.generation,
-                    },
-                )
+            admin
+                .record(&mut tx, "recovery.key_verified", row.generation)
                 .await?;
         }
         tx.commit().await?;

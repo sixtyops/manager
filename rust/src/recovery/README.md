@@ -8,10 +8,10 @@ A backup contains ciphertext and the authenticated keyring.
 
 ## Detail
 
-Use one store per service. Pass the migrated Manager connection pool and two
-separate service-owned directories to the store. The service key directory
-must also be outside any installation-level backup paths. The store checks
-the committed key slot at startup. A missing or invalid slot blocks access.
+Manager uses the migrated connection pool and two private directories beside
+the database. It appends `.keys` and `.backups` to the database path.
+Exclude the key directory from installation backups. Manager checks the
+committed key slot at startup. A missing or invalid slot blocks startup.
 
 Setup creates a new key slot and syncs the file and directory before SQLite
 selects the slot. Setup returns the recovery key once. An explicit reset can
@@ -29,12 +29,23 @@ before it records the backup ID and audit event in SQLite. Download looks up
 the committed ID. Retry export with the same operation ID to read back the
 result. B6c must check the restore allowlist and reject legacy archives.
 
-B2a provides the admin guard and audit table. Wire that guard before exposing
-setup, verification, secret writes, and export over HTTP. Set
-`Cache-Control: no-store` on the setup response. Use the audit adapter in the
-same transaction as verification or export. The adapter supplies the actor
-and request ID. Wire credential use through device adapters. Keep recovery
-keys and secret values out of request logs and audit rows.
+All recovery calls require an administrator session. Write requests require the
+Manager origin. Responses use `Cache-Control: no-store`.
+
+| Call | Request fields | Success |
+| --- | --- | --- |
+| `GET /api/recovery/status` | | 200 with `status` |
+| `POST /api/recovery/setup` | Optional `reset_unverified` | 201 with `recovery_key` |
+| `POST /api/recovery/verify` | `recovery_key` | 200 with `status` |
+| `POST /api/secrets` | `name`, `value` | 201 with `secret_id` and pending `version` |
+| `POST /api/backups` | Optional positive `operation_id` | 201 with `backup_id` |
+| `GET /api/backups/{id}/download` | | 200 with the SQLite file |
+
+Supply an operation ID before the first export request if you need to retry
+after losing the response. Manager generates an ID when the request omits it.
+Verification and export use the authentication audit path to record the
+administrator, request ID, and generation or backup ID. They keep recovery
+keys and secret values out of audit rows.
 
 Fernet 0.2.2 uses MPL-2.0. The crate supplies MultiFernet with RustCrypto for
 the static build. When distributing the binary, provide the crate source and

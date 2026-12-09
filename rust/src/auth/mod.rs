@@ -27,7 +27,7 @@ const INSERT_USER: &str = "INSERT INTO users (username, password_hash, role)
     VALUES (?, ?, ?) ON CONFLICT (username) DO NOTHING RETURNING id, username, role, enabled";
 
 #[derive(Debug, Error)]
-enum AuthError {
+pub(crate) enum AuthError {
     #[error("Check the submitted fields.")]
     Input,
     #[error("Use a password with at least 12 characters and at most 1024 bytes.")]
@@ -177,6 +177,7 @@ impl AuthService {
                     let result = audit
                         .record(&mut conn, None, "auth.lockout", username.as_deref())
                         .await
+                        .map_err(AuthError::from)
                         .and_then(|()| auth.limits()?.lock_name(&name, lockout));
                     if result.is_err() {
                         tracing::error!(request_id = %audit.0, "auth.lockout_failed");
@@ -319,7 +320,39 @@ fn validate_password(password: &str) -> Result<(), AuthError> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct Audit(String);
+
+#[derive(Clone)]
+pub(crate) struct Admin {
+    actor: String,
+    audit: Audit,
+}
+
+impl Admin {
+    fn new(actor: String) -> Result<Self, AuthError> {
+        Ok(Self {
+            actor,
+            audit: Audit::new()?,
+        })
+    }
+
+    pub(crate) async fn record(
+        &self,
+        conn: &mut SqliteConnection,
+        action: &str,
+        target: i64,
+    ) -> Result<(), sqlx::Error> {
+        self.audit
+            .record(conn, Some(&self.actor), action, Some(&target.to_string()))
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::new("test-admin".into()).unwrap()
+    }
+}
 
 impl Audit {
     fn new() -> Result<Self, AuthError> {
@@ -332,7 +365,7 @@ impl Audit {
         actor: Option<&str>,
         action: &str,
         target: Option<&str>,
-    ) -> Result<(), AuthError> {
+    ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO audit_events (actor, request_id, action, target) VALUES (?, ?, ?, ?)",
         )

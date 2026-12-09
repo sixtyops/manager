@@ -186,7 +186,7 @@ def recovery_source(target, admin_password):
     raises=RecoveryAPIUnavailable,
 )
 def test_verified_secret_survives_restart_and_exports_encrypted(target, admin_password):
-    with target.start(fake_device_ips=(DEVICE_IP,)) as manager, manager.client() as client:
+    with target.start() as manager, manager.client() as client:
         complete_setup(client, admin_password)
         login(client, "admin", admin_password)
         probe = {"name": "before-verify", "value": "test-value"}
@@ -210,11 +210,23 @@ def test_verified_secret_survives_restart_and_exports_encrypted(target, admin_pa
             if recovery_key.encode() in repeated.content:
                 pytest.fail("Setup returned the recovery key again.", pytrace=False)
         markers = save_markers(client, count=1)
+        assert_recovery_routes_require_admin(manager, client)
 
-    with target.start(fake_device_ips=(DEVICE_IP,)) as manager, manager.client() as client:
+    with target.start() as manager, manager.client() as client:
         login(client, "admin", admin_password)
-        use_markers(client, markers)
-        _, backup = download_backup(client)
+        assert client.get("/api/recovery/status").json()["status"] == "verified"
+        backup_id, backup = download_backup(client)
+
+    with closing(sqlite3.connect(f"{target.db_path.as_uri()}?mode=ro", uri=True)) as db:
+        events = db.execute(
+            "SELECT action, actor, request_id, target FROM audit_events "
+            "WHERE action IN ('recovery.key_verified', 'backup.ready') ORDER BY id"
+        ).fetchall()
+    assert [(action, actor, subject) for action, actor, _, subject in events] == [
+        ("recovery.key_verified", "admin", "1"),
+        ("backup.ready", "admin", str(backup_id)),
+    ]
+    assert len({request_id for _, _, request_id, _ in events if request_id}) == 2
 
     assert_redacted(backup, markers)
     assert_key_absent(backup, recovery_key)
@@ -232,6 +244,43 @@ def test_verified_secret_survives_restart_and_exports_encrypted(target, admin_pa
             for data_key in keyring["keys"]
         ):
             pytest.fail("The saved recovery key did not unlock the exported secret.", pytrace=False)
+
+
+def assert_recovery_routes_require_admin(manager, admin):
+    password = secrets.token_urlsafe(24)
+    assert admin.post("/api/users", json={
+        "username": "viewer", "role": "viewer", "password": password,
+    }).status_code == 200
+    with manager.client() as client:
+        for status in (401, 403):
+            for path in ("/api/recovery/setup", "/api/recovery/verify", "/api/secrets", "/api/backups"):
+                assert client.post(path, json={}).status_code == status
+            for path in ("/api/recovery/status", "/api/backups/1/download"):
+                assert client.get(path).status_code == status
+            if status == 401:
+                login(client, "viewer", password)
+
+
+@pytest.mark.known_bug(
+    reason="Python has no recovery key setup API.",
+    issue=ISSUE_RECOVERY,
+    raises=RecoveryAPIUnavailable,
+)
+def test_verified_secret_survives_restart_for_device_use(target, admin_password):
+    with target.start(fake_device_ips=(DEVICE_IP,)) as manager, manager.client() as client:
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
+        setup = client.post("/api/recovery/setup", json={})
+        if setup.status_code == 404:
+            raise RecoveryAPIUnavailable("The recovery key setup API is absent.")
+        assert setup.status_code == 201
+        response = client.post("/api/recovery/verify", json={"recovery_key": setup.json()["recovery_key"]})
+        assert response.status_code == 200
+        markers = save_markers(client, count=1)
+
+    with target.start(fake_device_ips=(DEVICE_IP,)) as manager, manager.client() as client:
+        login(client, "admin", admin_password)
+        use_markers(client, markers)
 
 
 def opens_secret(data_key, ciphertext, marker):

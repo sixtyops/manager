@@ -4,7 +4,10 @@ use rustix::fs::{CWD, RenameFlags, renameat_with};
 use tempfile::Builder;
 use tokio::{fs::File, task::spawn_blocking};
 
-use crate::recovery::{Audit, AuditEvent, SecretStore, StoreError, prune_files, sync_directory};
+use crate::{
+    auth::Admin,
+    recovery::{SecretStore, StoreError, prune_files, sync_directory},
+};
 
 const STAGING_PREFIX: &str = ".export-";
 
@@ -15,11 +18,7 @@ impl SecretStore {
     /// # Errors
     ///
     /// Returns an error if recovery is unverified or the export cannot be committed.
-    pub async fn export(
-        &self,
-        operation_id: i64,
-        audit: impl Audit + Send + 'static,
-    ) -> Result<i64, StoreError> {
+    pub(crate) async fn export(&self, operation_id: i64, admin: Admin) -> Result<i64, StoreError> {
         if operation_id <= 0 {
             return Err(StoreError::InvalidOperation);
         }
@@ -27,7 +26,7 @@ impl SecretStore {
         let store = self.clone();
         tokio::spawn(async move {
             let _write = write;
-            let result = store.publish_export(operation_id, audit).await;
+            let result = store.publish_export(operation_id, admin).await;
             if result.is_err() {
                 store.reconcile_exports().await?;
             }
@@ -36,11 +35,7 @@ impl SecretStore {
         .await?
     }
 
-    async fn publish_export(
-        &self,
-        operation_id: i64,
-        audit: impl Audit,
-    ) -> Result<i64, StoreError> {
+    async fn publish_export(&self, operation_id: i64, admin: Admin) -> Result<i64, StoreError> {
         if self.backup_exists(operation_id).await? {
             self.open_export(operation_id).await?;
             return Ok(operation_id);
@@ -84,14 +79,7 @@ impl SecretStore {
             .bind(operation_id)
             .execute(&mut *tx)
             .await?;
-        audit
-            .record(
-                &mut tx,
-                AuditEvent::BackupReady {
-                    backup_id: operation_id,
-                },
-            )
-            .await?;
+        admin.record(&mut tx, "backup.ready", operation_id).await?;
         tx.commit().await?;
         Ok(operation_id)
     }
