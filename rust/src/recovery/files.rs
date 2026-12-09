@@ -1,0 +1,117 @@
+use std::{
+    fs::{self, DirBuilder, File},
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+use rustix::{
+    fs::{Mode, OFlags, open},
+    process::geteuid,
+};
+use tempfile::Builder;
+use tokio::task::spawn_blocking;
+use zeroize::Zeroizing;
+
+use super::StoreError;
+
+const ENCODED_KEY_LEN: usize = 44;
+const SLOT_PREFIX: &str = "key-";
+
+pub(super) async fn prepare_directories(
+    key_dir: PathBuf,
+    backup_dir: PathBuf,
+) -> Result<(PathBuf, PathBuf), StoreError> {
+    spawn_blocking(move || {
+        let key_dir = private_directory(&key_dir)?;
+        let backup_dir = private_directory(&backup_dir)?;
+        if key_dir.starts_with(&backup_dir) || backup_dir.starts_with(&key_dir) {
+            return Err(StoreError::InvalidDirectory);
+        }
+        Ok((key_dir, backup_dir))
+    })
+    .await?
+}
+
+fn private_directory(path: &Path) -> Result<PathBuf, StoreError> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            sync_directory(parent)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_dir()
+        || metadata.uid() != geteuid().as_raw()
+        || metadata.mode() & 0o777 != 0o700
+    {
+        return Err(StoreError::InvalidDirectory);
+    }
+    Ok(path.canonicalize()?)
+}
+
+pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+pub(super) async fn write_slot(
+    directory: PathBuf,
+    key: Zeroizing<String>,
+) -> Result<String, StoreError> {
+    spawn_blocking(move || {
+        let mut file = Builder::new().prefix(SLOT_PREFIX).tempfile_in(&directory)?;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(key.as_bytes())?;
+        file.as_file().sync_all()?;
+        let slot = file
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(StoreError::InvalidDirectory)?
+            .to_owned();
+        file.keep().map_err(|error| error.error)?;
+        sync_directory(&directory)?;
+        Ok(slot)
+    })
+    .await?
+}
+
+pub(super) async fn read_slot(
+    directory: &Path,
+    slot: &str,
+) -> Result<Zeroizing<String>, StoreError> {
+    if !slot.strip_prefix(SLOT_PREFIX).is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    }) {
+        return Err(StoreError::Authentication);
+    }
+    let path = directory.join(slot);
+    spawn_blocking(move || {
+        let descriptor = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        let mut file = File::from(descriptor);
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.uid() != geteuid().as_raw()
+            || metadata.mode() & 0o777 != 0o600
+            || metadata.len() != ENCODED_KEY_LEN as u64
+        {
+            return Err(StoreError::Authentication);
+        }
+        let mut bytes = Zeroizing::new([0; ENCODED_KEY_LEN]);
+        file.read_exact(&mut *bytes)?;
+        let key = std::str::from_utf8(bytes.as_ref()).map_err(|_| StoreError::Authentication)?;
+        Ok(Zeroizing::new(key.to_owned()))
+    })
+    .await?
+}
