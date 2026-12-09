@@ -300,7 +300,7 @@ acquire_dev_hardware_lock() {
   [[ $lock_host =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
   dev_lock_host=$lock_host
   coproc DEV_LOCK_SESSION {
-    ssh -T "$dev_lock_host" 'flock -n /var/lock/sixtyops-dev-hardware.lock -c "echo ACQUIRED; cat >/dev/null"' 2>/dev/null
+    exec ssh -T "$dev_lock_host" 'flock -n /var/lock/sixtyops-dev-hardware.lock -c "echo ACQUIRED; cat >/dev/null"' 2>/dev/null
   }
   dev_lock_pid=${DEV_LOCK_SESSION_PID:-0}
   dev_lock_read_fd=${DEV_LOCK_SESSION[0]:-}
@@ -458,7 +458,7 @@ set +e
         job_unresolved_reported=0
         trap 'if [ "$lab_job_unresolved" = 1 ]; then if [ "$job_unresolved_reported" = 0 ]; then echo "lab-update: FAIL: job still running; closing the SSH lock session"; fi; fi; release_dev_hardware_lock >/dev/null 2>&1 || true' EXIT
         echo "== lane: lab-update (operator-approved lab AP write)"
-        env "${unset_args[@]}" "$python" "$bench_dir/lab_update.py" --repo "$code_dir" --firmware-file "$firmware_file" --bank-mode "$bank_mode" --target "$target" 2>&1 \
+        env "${unset_args[@]}" "$python" "$bench_dir/lab_update.py" --repo "$code_dir" --firmware-file "$firmware_file" --bank-mode "$bank_mode" --target "$target" --lock-pid "$dev_lock_pid" 2>&1 \
           | "$python" "$bench_dir/redact.py"
         status=${PIPESTATUS[0]}
         if [ "$status" = 75 ]; then

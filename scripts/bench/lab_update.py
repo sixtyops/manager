@@ -28,6 +28,19 @@ class SubmissionStateUnknown(ClientError):
     """A write may have reached Manager but has no clear response."""
 
 
+class LockSessionLost(ClientError):
+    """The SSH process that holds the hardware lock has exited."""
+
+
+def require_lock_session(pid: int) -> None:
+    if pid <= 0:
+        raise LockSessionLost("lab-update: FAIL: SSH lock session unavailable")
+    try:
+        os.kill(pid, 0)
+    except OSError as exc:
+        raise LockSessionLost("lab-update: FAIL: SSH lock session unavailable") from exc
+
+
 def parse_approved_cpe_ips(value: str) -> list[str]:
     if not isinstance(value, str) or not value.strip():
         raise ClientError("approved lab CPE list is missing")
@@ -112,12 +125,13 @@ def no_active_jobs(session) -> bool:
 def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
                firmware_file: str, bank_mode: str, username: str, password: str,
                pre_snapshots: dict, approved_cpe_ips: list[str], deadline: float,
-               sleep=time.sleep, clock=time.monotonic) -> tuple[set[str], dict] | None:
+               require_lock, sleep=time.sleep, clock=time.monotonic) -> tuple[set[str], dict] | None:
     if (not re.fullmatch(r"[^/\\]+\.bin", firmware_file)
             or firmware_file in (".", "..")):
         raise ClientError("firmware file must be a .bin filename without a path")
     if bank_mode != "one":
         raise ClientError("only one bank is allowed")
+    require_lock()
     if not no_active_jobs(session):
         return None
     if (not lab_cpe_inventory_matches(session, ap_ip, cpe_ips)
@@ -128,6 +142,7 @@ def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
     if clock() >= deadline:
         print("lab-update: FAIL: update deadline reached before submission")
         return None
+    require_lock()
     global job_may_be_active
     job_may_be_active = True
     try:
@@ -241,7 +256,7 @@ def update_one(*, session, ip: str, ap_ip: str, cpe_ips: list[str],
 
 def run(*, session, ap_ip: str, cpe_ips: list[str], target: str,
         firmware_file: str, bank_mode: str, username: str, password: str,
-        approved_cpe_ips: list[str],
+        approved_cpe_ips: list[str], require_lock,
         readback=None, pre_read=None, deadline: float | None = None,
         sleep=time.sleep, clock=time.monotonic) -> bool:
     global job_may_be_active
@@ -265,16 +280,17 @@ def run(*, session, ap_ip: str, cpe_ips: list[str], target: str,
     readback = readback or readback_twice
     pre_read = pre_read or read_device_snapshot
     pre_snapshots = {}
-    try:
-        for device_ip in [ap_ip, *cpe_ips]:
+    for device_ip in [ap_ip, *cpe_ips]:
+        require_lock()
+        try:
             snapshot = pre_read(session=session, ip=device_ip, ap_ip=ap_ip,
                                 cpe_ips=cpe_ips, username=username, password=password)
             if not isinstance(snapshot, dict) or not _valid_bank(snapshot.get("active_bank")):
                 raise ClientError("pre-update read is incomplete")
             pre_snapshots[device_ip] = snapshot
-    except Exception:
-        print("lab-update: FAIL: pre-update read failed")
-        return False
+        except Exception:
+            print("lab-update: FAIL: pre-update read failed")
+            return False
 
     updated_cpes = set()
     if target == "both":
@@ -282,11 +298,12 @@ def run(*, session, ap_ip: str, cpe_ips: list[str], target: str,
                             cpe_ips=cpe_ips, firmware_file=firmware_file,
                             bank_mode=bank_mode, username=username, password=password,
                             pre_snapshots=pre_snapshots, approved_cpe_ips=approved_cpe_ips,
-                            deadline=deadline, sleep=sleep, clock=clock)
+                            deadline=deadline, require_lock=require_lock, sleep=sleep, clock=clock)
         if result is None:
             return False
         completed_cpes, expected = result
         for device_ip in [ap_ip, *sorted(completed_cpes)]:
+            require_lock()
             if not readback(session=session, ip=device_ip, ap_ip=ap_ip,
                             cpe_ips=cpe_ips, username=username, password=password,
                             expected=expected[device_ip]):
@@ -299,11 +316,12 @@ def run(*, session, ap_ip: str, cpe_ips: list[str], target: str,
                             cpe_ips=cpe_ips, firmware_file=firmware_file,
                             bank_mode=bank_mode, username=username, password=password,
                             pre_snapshots=pre_snapshots, approved_cpe_ips=approved_cpe_ips,
-                            deadline=deadline, sleep=sleep, clock=clock)
+                            deadline=deadline, require_lock=require_lock, sleep=sleep, clock=clock)
         if result is None:
             return False
         completed_cpes, expected = result
         for device_ip in [ip, *sorted(completed_cpes)]:
+            require_lock()
             if not readback(session=session, ip=device_ip, ap_ip=ap_ip,
                             cpe_ips=cpe_ips, username=username, password=password,
                             expected=expected[device_ip]):
@@ -409,7 +427,12 @@ def main() -> int:
     parser.add_argument("--firmware-file", required=True)
     parser.add_argument("--bank-mode", choices=("one",), default="one")
     parser.add_argument("--target", choices=("ap", "cpe", "both"), default="ap")
+    parser.add_argument("--lock-pid", type=int, required=True)
     args = parser.parse_args()
+
+    def require_lock():
+        require_lock_session(args.lock_pid)
+
     sys.path.insert(0, str(Path(args.repo).resolve()))
     required = ("SIXTYOPS_TEST_URL", "SIXTYOPS_TEST_CA_FILE", "SIXTYOPS_TEST_USER",
                 "SIXTYOPS_TEST_PASS", "SIXTYOPS_BENCH_AP_IP")
@@ -417,6 +440,7 @@ def main() -> int:
         print("lab-update: FAIL: required access fields are missing")
         return 1
     try:
+        require_lock()
         deadline = time.monotonic() + MAX_WAIT
         approved_values = [os.environ.get(name, "") for name in
                            ("SIXTYOPS_BENCH_SM_303L_IP", "SIXTYOPS_BENCH_SM_303X_IP")]
@@ -434,13 +458,13 @@ def main() -> int:
         return 0 if run(session=session, ap_ip=ap_ip, cpe_ips=cpe_ips, target=args.target,
                         firmware_file=args.firmware_file, bank_mode=args.bank_mode,
                         approved_cpe_ips=approved_cpe_ips,
-                        deadline=deadline,
+                        deadline=deadline, require_lock=require_lock,
                         username=os.environ["SIXTYOPS_BENCH_AP_USER"],
                         password=os.environ["SIXTYOPS_BENCH_AP_PASS"]) else 1
     except SubmissionStateUnknown as exc:
         print(str(exc))
         return 1
-    except JobStillRunning as exc:
+    except (JobStillRunning, LockSessionLost) as exc:
         print(str(exc))
         return 75
     except Exception:
