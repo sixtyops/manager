@@ -1,0 +1,79 @@
+use std::net::IpAddr;
+
+use axum::{
+    Form, Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{SecretStore, SnapshotError};
+
+pub(crate) fn router(store: SecretStore) -> Router {
+    Router::new()
+        .route("/api/configs/{ip}", get(history))
+        .route("/api/configs/{ip}/latest", get(latest))
+        .route("/api/configs/{ip}/snapshot/{id}", get(snapshot))
+        .with_state(store)
+}
+
+#[derive(Deserialize)]
+struct Page {
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+async fn history(
+    State(store): State<SecretStore>,
+    Path(ip): Path<IpAddr>,
+    Form(page): Form<Page>,
+) -> Result<Json<Value>, SnapshotError> {
+    let ip = ip.to_canonical().to_string();
+    let limit = page.limit.unwrap_or(20).clamp(1, 500);
+    let history = store
+        .config_history(&ip, limit, page.offset.unwrap_or(0))
+        .await?;
+    Ok(Json(json!({ "history": history })))
+}
+
+async fn latest(
+    State(store): State<SecretStore>,
+    Path(ip): Path<IpAddr>,
+) -> Result<Response, SnapshotError> {
+    detail(&store, ip, None).await
+}
+
+async fn snapshot(
+    State(store): State<SecretStore>,
+    Path((ip, id)): Path<(IpAddr, i64)>,
+) -> Result<Response, SnapshotError> {
+    detail(&store, ip, Some(id)).await
+}
+
+async fn detail(
+    store: &SecretStore,
+    ip: IpAddr,
+    id: Option<i64>,
+) -> Result<Response, SnapshotError> {
+    let ip = ip.to_canonical().to_string();
+    let Some(snapshot) = store.config_snapshot(&ip, id).await? else {
+        return Ok(reply(StatusCode::NOT_FOUND, "Config snapshot not found"));
+    };
+    Ok(Json(snapshot).into_response())
+}
+
+fn reply(status: StatusCode, detail: &str) -> Response {
+    (status, Json(json!({ "detail": detail }))).into_response()
+}
+
+impl IntoResponse for SnapshotError {
+    fn into_response(self) -> Response {
+        reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Config snapshot storage is unavailable.",
+        )
+    }
+}

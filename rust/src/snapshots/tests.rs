@@ -315,3 +315,95 @@ async fn each_public_account_or_snmp_change_creates_a_version() {
         prior = next;
     }
 }
+
+#[tokio::test]
+async fn history_reads_paged_metadata_and_scrubbed_device_snapshots() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, _) = verified_store(root.path(), &Admin::for_test()).await;
+    let first = save(
+        &store,
+        10,
+        export(EXPORT, json!({"users": [{"username": "first"}]})),
+    )
+    .await
+    .unwrap();
+    let marker = "fixture-password-hash";
+    let latest = save(
+        &store,
+        20,
+        export(
+            EXPORT,
+            json!({"users": [{"username": "fixture", "password": marker}]}),
+        ),
+    )
+    .await
+    .unwrap();
+
+    let version = store.stage_secret("inventory.second", b"{}").await.unwrap();
+    sqlx::query(
+        "INSERT INTO devices (ip, site_id, vendor, model, role, secret_id, secret_version)
+         VALUES ('192.0.2.2', 1, 'tachyon', 'TNA-301', 'ap', 'inventory.second', ?)",
+    )
+    .bind(version)
+    .execute(&store.database)
+    .await
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = crate::snapshots::web::router(store);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    #[expect(deprecated, reason = "The test uses the workspace ring provider.")]
+    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let base = format!("http://{address}/api/configs");
+    let device = format!("{base}/192.0.2.1");
+
+    let history = get_json(&client, &format!("{device}?limit=1&offset=1")).await;
+    assert_eq!(
+        history,
+        json!({"history": [{
+            "id": first.id, "captured_at": 10, "config_hash": first.config_hash,
+        }]}),
+    );
+
+    let snapshot = get_json(&client, &format!("{device}/latest")).await;
+    assert_eq!(snapshot["id"], latest.id);
+    assert_eq!(snapshot["config_hash"], latest.config_hash);
+    assert_eq!(
+        snapshot["config_json"]["system"]["users"][0]["password"],
+        "[redacted]"
+    );
+    assert!(!snapshot.to_string().contains(marker));
+
+    let snapshot = get_json(&client, &format!("{device}/snapshot/{}", first.id)).await;
+    assert_eq!(snapshot["id"], first.id);
+
+    let wrong_device = client
+        .get(format!("{base}/192.0.2.2/snapshot/{}", latest.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_device.status(), reqwest::StatusCode::NOT_FOUND);
+
+    server.abort();
+    let _ = server.await;
+}
+
+async fn get_json(client: &reqwest::Client, url: &str) -> Value {
+    let response = client.get(url).send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    serde_json::from_str(&response.text().await.unwrap()).unwrap()
+}

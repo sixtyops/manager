@@ -13,7 +13,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::{ConfigError, auth, config::Config, health, recovery};
+use crate::{ConfigError, auth, config::Config, health, recovery, snapshots};
 
 #[path = "../inventory/mod.rs"]
 pub(crate) mod inventory;
@@ -93,13 +93,14 @@ pub async fn serve() -> Result<(), StartupError> {
         .merge(auth::router(
             database.pool().clone(),
             &public_origin,
-            recovery::web::router(recovery)
+            recovery::web::router(recovery.clone())
                 .merge(crate::audit::router(database.pool().clone()))
                 .merge(crate::admission::failure_hold_router(queue_pool.clone()))
                 .merge(crate::stop::write_router(queue_pool.clone())),
             inventory::router(inventory.clone())
                 .merge(crate::stop::read_router(queue_pool.clone()))
-                .merge(crate::admission::router(admission)),
+                .merge(crate::admission::router(admission))
+                .merge(snapshots::web::router(recovery)),
         ));
     let app = app.layer(axum::middleware::from_fn_with_state(
         gate.clone(),
