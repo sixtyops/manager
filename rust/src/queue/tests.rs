@@ -1,5 +1,7 @@
 use std::{cell::Cell, future::poll_fn, path::Path, task::Poll};
 
+use sqlx::sqlite::SqliteConnectOptions;
+
 use super::*;
 
 struct TestAudit;
@@ -39,20 +41,20 @@ enum TestError {
     NoRecoveryClaim,
 }
 
-async fn connect(path: &Path) -> Result<Queue<TestAudit>, QueueError> {
-    Queue::connect(
+async fn connect(path: &Path) -> sqlx::Result<SqlitePool> {
+    SqlitePool::connect_with(
         SqliteConnectOptions::new()
             .filename(path)
-            .create_if_missing(true),
-        TestAudit,
+            .create_if_missing(true)
+            .busy_timeout(Duration::from_secs(5)),
     )
     .await
 }
 
 async fn setup() -> Result<(tempfile::TempDir, Queue<TestAudit>), TestError> {
     let directory = tempfile::tempdir()?;
-    let queue = connect(&directory.path().join("manager.db")).await?;
-    sqlx::migrate!().run(&queue.pool).await?;
+    let pool = connect(&directory.path().join("manager.db")).await?;
+    sqlx::migrate!().run(&pool).await?;
     sqlx::query(
         "CREATE TABLE test_audit (
             site_id TEXT NOT NULL, generation INTEGER NOT NULL,
@@ -60,8 +62,9 @@ async fn setup() -> Result<(tempfile::TempDir, Queue<TestAudit>), TestError> {
             PRIMARY KEY (site_id, generation)
         )",
     )
-    .execute(&queue.pool)
+    .execute(&pool)
     .await?;
+    let queue = Queue::new(pool, TestAudit, || TestClock(Instant::now()).at(0)).await?;
     Ok((directory, queue))
 }
 
@@ -88,10 +91,9 @@ async fn racing_workers_share_one_job_and_one_lease_across_restart() -> Result<(
     let (directory, first) = setup().await?;
     let clock = TestClock(Instant::now());
     let path = directory.path().join("manager.db");
-    let second = connect(&path).await?;
     let (a, b) = tokio::join!(
         first.enqueue("poll:ap-1:cycle-9", "site-1", 50),
-        second.enqueue("poll:ap-1:cycle-9", "site-1", 50)
+        first.enqueue("poll:ap-1:cycle-9", "site-1", 50)
     );
     let job_id = a?;
     assert_eq!(job_id, b?);
@@ -100,7 +102,7 @@ async fn racing_workers_share_one_job_and_one_lease_across_restart() -> Result<(
     let second_request = LeaseRequest::new("worker-b", clock.at(100), 300)?;
     let (a, b) = tokio::join!(
         first.claim("site-1", &first_request, || clock.at(100)),
-        second.claim("site-1", &second_request, || clock.at(100))
+        first.claim("site-1", &second_request, || clock.at(100))
     );
     let (a, b) = (a?, b?);
     assert_ne!(a.is_some(), b.is_some());
@@ -114,9 +116,8 @@ async fn racing_workers_share_one_job_and_one_lease_across_restart() -> Result<(
         .await?;
     assert_eq!(state, "queued");
     first.pool.close().await;
-    second.pool.close().await;
 
-    let restarted = connect(&path).await?;
+    let restarted = Queue::new(connect(&path).await?, TestAudit, || clock.at(198)).await?;
     assert_eq!(restarted.job_id("poll:ap-1:cycle-9").await?, Some(job_id));
     assert_eq!(
         restarted
@@ -127,7 +128,10 @@ async fn racing_workers_share_one_job_and_one_lease_across_restart() -> Result<(
     let request = LeaseRequest::new("worker-c", clock.at(299), 400)?;
     assert!(
         restarted
-            .claim("site-1", &request, || clock.at(299))
+            .claim("site-1", &request, || ClockReading {
+                utc_ms: 350,
+                monotonic: clock.at(299).monotonic,
+            })
             .await?
             .is_none()
     );
@@ -140,7 +144,6 @@ async fn racing_workers_share_one_job_and_one_lease_across_restart() -> Result<(
     assert_eq!(current.generation(), 2);
 
     old.owner.clone_from(&current.owner);
-    old.deadline = current.deadline;
     assert!(matches!(
         restarted
             .transition(&old, || clock.at(301), Transition::Complete)
@@ -184,7 +187,8 @@ async fn expired_dispatch_requires_readback_before_another_dispatch() -> Result<
         Err(QueueError::TransitionRejected)
     ));
     queue.pool.close().await;
-    let restarted = connect(&directory.path().join("manager.db")).await?;
+    let pool = connect(&directory.path().join("manager.db")).await?;
+    let restarted = Queue::new(pool, TestAudit, || clock.at(200)).await?;
 
     let request = LeaseRequest::new("worker-b", clock.at(200), 300)?;
     let Some(Claim::Recover(recovery)) = restarted
@@ -382,14 +386,14 @@ async fn dispatch_rejects_a_lease_that_expires_while_waiting_for_the_write_lock(
     let request = LeaseRequest::new("worker-a", clock.at(101), 200)?;
     let lease = ready(queue.claim("site-a", &request, || clock.at(101)).await?)?;
     let other = connect(&directory.path().join("manager.db")).await?;
-    let lock = other.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let lock = other.begin_with("BEGIN IMMEDIATE").await?;
 
-    let utc_ms = Cell::new(199);
+    let monotonic = Cell::new(clock.at(199).monotonic);
     let dispatch = queue.transition(
         &lease,
         || ClockReading {
-            utc_ms: utc_ms.get(),
-            monotonic: clock.at(199).monotonic,
+            utc_ms: 199,
+            monotonic: monotonic.get(),
         },
         Transition::RecordDispatch,
     );
@@ -399,7 +403,7 @@ async fn dispatch_rejects_a_lease_that_expires_while_waiting_for_the_write_lock(
         Poll::Ready(())
     })
     .await;
-    utc_ms.set(201);
+    monotonic.set(clock.at(201).monotonic);
     lock.rollback().await?;
 
     assert!(matches!(
@@ -415,27 +419,57 @@ async fn dispatch_rejects_a_lease_that_expires_while_waiting_for_the_write_lock(
 }
 
 #[tokio::test]
-async fn a_backward_utc_adjustment_cannot_extend_a_running_lease() -> Result<(), TestError> {
+async fn utc_adjustments_do_not_change_when_a_running_lease_expires() -> Result<(), TestError> {
     let (_directory, queue) = setup().await?;
     let clock = TestClock(Instant::now());
     queue.enqueue("poll-a", "site-a", 100).await?;
     let request = LeaseRequest::new("worker-a", clock.at(101), 200)?;
     let lease = ready(queue.claim("site-a", &request, || clock.at(101)).await?)?;
-    let after_adjustment = || ClockReading {
+    let after_forward_jump = || ClockReading {
+        utc_ms: 300,
+        monotonic: clock.at(199).monotonic,
+    };
+    let replacement = LeaseRequest::new("worker-b", after_forward_jump(), 400)?;
+    assert!(
+        queue
+            .claim("site-a", &replacement, after_forward_jump)
+            .await?
+            .is_none()
+    );
+    assert!(
+        queue
+            .current_claim("site-a", &request, after_forward_jump)
+            .await?
+            .is_some()
+    );
+    queue
+        .transition(&lease, after_forward_jump, Transition::RecordDispatch)
+        .await?;
+
+    let after_backward_jump = || ClockReading {
         utc_ms: 90,
         monotonic: clock.at(201).monotonic,
     };
     assert!(
         queue
-            .current_claim("site-a", &request, after_adjustment)
+            .current_claim("site-a", &request, after_backward_jump)
             .await?
             .is_none()
     );
     assert!(matches!(
         queue
-            .transition(&lease, after_adjustment, Transition::RecordDispatch)
+            .transition(&lease, after_backward_jump, Transition::Complete)
             .await,
         Err(QueueError::TransitionRejected)
     ));
+    let replacement = LeaseRequest::new("worker-b", after_backward_jump(), 300)?;
+    let Some(Claim::Recover(recovery)) = queue
+        .claim("site-a", &replacement, after_backward_jump)
+        .await?
+    else {
+        return Err(TestError::NoRecoveryClaim);
+    };
+    assert_eq!(recovery.job_id(), lease.job_id());
+    assert_eq!(recovery.generation(), lease.generation() + 1);
     Ok(())
 }
