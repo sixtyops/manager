@@ -4,6 +4,7 @@ import pytest
 
 
 REQUIRED_TESTS = (
+    "acceptance/firmware/test_attempt.py::test_tachyon_single_bank_requires_approved_image_and_running_version",
     "acceptance/test_vendor_reads.py::test_tachyon_poll_faults",
     "acceptance/test_inventory.py::test_settings_read_and_write",
     "acceptance/test_settings.py::test_settings_survive_restart",

@@ -147,6 +147,8 @@ async fn replace_rows(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
          DELETE FROM main.queue_jobs
              WHERE id NOT IN (SELECT job_id FROM main.config_failure_holds);
          DELETE FROM main.sessions;
+         DELETE FROM main.firmware_approvals;
+         DELETE FROM main.firmware_artifacts;
          DELETE FROM main.standard_assignments;
          DELETE FROM main.ap_group_memberships;
          DELETE FROM main.ap_groups;
@@ -207,6 +209,18 @@ async fn replace_rows(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
                  SELECT id, scope_level, scope_id, field, value_json, secret_id, secret_version, revision, actor, at
                  FROM backup.standard_assignments",
         ).execute(&mut *conn).await?;
+    }
+    if version >= 16 {
+        sqlx::raw_sql(
+            "INSERT INTO main.firmware_artifacts (id, sha256, filename, size)
+                 SELECT id, sha256, filename, size FROM backup.firmware_artifacts;
+             INSERT INTO main.firmware_approvals
+                 (id, sha256, vendor, model, running_version, target_version)
+                 SELECT id, sha256, vendor, model, running_version, target_version
+                 FROM backup.firmware_approvals;",
+        )
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }

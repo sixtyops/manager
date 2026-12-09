@@ -82,6 +82,9 @@ pub async fn serve() -> Result<(), StartupError> {
             .await?;
     let admission = crate::admission::Service::open(database.pool()).await?;
     let queue_pool = admission.pool().clone();
+    let firmware = crate::firmware::Store::open(database.pool().clone(), &config.db_path)
+        .await
+        .map_err(StartupError::DatabasePath)?;
     let listener = TcpListener::bind(bind_address)
         .await
         .map_err(StartupError::Bind)?;
@@ -96,10 +99,12 @@ pub async fn serve() -> Result<(), StartupError> {
             recovery::web::router(recovery)
                 .merge(crate::audit::router(database.pool().clone()))
                 .merge(crate::admission::failure_hold_router(queue_pool.clone()))
-                .merge(crate::stop::write_router(queue_pool.clone())),
+                .merge(crate::stop::write_router(queue_pool.clone()))
+                .merge(crate::firmware::router(firmware.clone())),
             inventory::router(inventory.clone())
                 .merge(crate::stop::read_router(queue_pool.clone()))
-                .merge(crate::admission::router(admission)),
+                .merge(crate::admission::router(admission))
+                .merge(crate::firmware::upload_router(firmware)),
         ));
     let app = app.layer(axum::middleware::from_fn_with_state(
         gate.clone(),
