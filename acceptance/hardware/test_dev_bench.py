@@ -12,11 +12,12 @@ import pytest
 
 from ..fakes import serve_fake_devices
 from . import stage
-from .dev_bench import DevBench, FirmwarePlanUnavailable, Radio, encode
+from .dev_bench import DevBench, Radio, encode
 from .test_tachyon_selection import CONFIG, DEV_SERIAL, FAKE_IP, LocalManagerSession, recording_handler
 from scripts.bench import acceptance_lock, lab_update
 
 AP = stage.Device(FAKE_IP, "ap")
+RESERVATION = "offline-round-trip"
 
 @contextmanager
 def holder(path):
@@ -35,17 +36,27 @@ class ManagerFake:
         self.handler = handler
         self.managed_child = managed_child
         self.snapshot = None
+        self.ap_present = True
+        self.jobs = []
+        self.enforce_running = False
+        self.writer_check_failed = False
 
     def json(self, method, path):
+        if path == "/api/active-jobs":
+            if self.writer_check_failed:
+                raise stage.manager_login.ClientError("Writer API unavailable")
+            return {"jobs": self.jobs}
+        if path == "/api/config-enforce/status":
+            return {"running": self.enforce_running}
         if path == "/api/settings":
             return {"settings": {key: False for key in
                                  ("schedule_enabled", "autoupdate_enabled", "config_auto_enforce")}}
         if path == "/api/aps":
-            return {"aps": [{"ip": FAKE_IP, "enabled": 1}]}
+            return {"aps": [{"ip": FAKE_IP, "enabled": 1}] if self.ap_present else []}
         if path == "/api/cpes":
             return {"cpes": [{"ip": "127.0.0.2", "ap_ip": FAKE_IP}] if self.managed_child else []}
-        if path in ("/api/switches", "/api/active-jobs"):
-            return {path.split("/")[-1].replace("active-", ""): []}
+        if path == "/api/switches":
+            return {"switches": []}
         if path == f"/api/configs/{FAKE_IP}/poll":
             body = self.handler.replies[CONFIG, ""]
             self.snapshot = {"id": 1, "ip": FAKE_IP, "config_hash": hashlib.sha256(body).hexdigest(),
@@ -79,10 +90,10 @@ def radio_fixture(*, peer=False, lose_reply=False):
                 return super().do_POST()
             body = self.rfile.read(int(self.headers["Content-Length"]))
             if self.path == CONFIG:
+                writes.append(json.loads(body)["system"]["location"])
                 if not dry_runs or body != dry_runs[-1]:
                     self.reply(b'{"success":false}')
                     return
-                writes.append(json.loads(body)["system"]["location"])
                 self.replies[CONFIG, ""] = body
                 if lose_reply:
                     self.close_connection = True
@@ -106,7 +117,8 @@ def certificate_fingerprint():
 
 @pytest.mark.parametrize("fault", [
     None, "connected peer", "managed child", "wrong serial", "wrong certificate",
-    "unvalidated", "firmware", "lost reply",
+    "unvalidated", "firmware", "lost reply", "AP removed", "firmware writer",
+    "config writer", "writer check failed",
 ])
 def test_adapter_uses_exact_ap_plan(tmp_path, fault, monkeypatch):
     handler, config_writes = radio_fixture(peer=fault == "connected peer", lose_reply=fault == "lost reply")
@@ -116,23 +128,47 @@ def test_adapter_uses_exact_ap_plan(tmp_path, fault, monkeypatch):
         fingerprint = "0" * 64 if fault == "wrong certificate" else certificate_fingerprint()
         radio = Radio(FAKE_IP, "other" if fault == "wrong serial" else DEV_SERIAL,
                       fingerprint, "fake-user", "fake-password")
-        bench = DevBench(radio, lock.stdout.fileno(), lock.stdin.fileno())
+        bench = DevBench(radio, lock.stdout.fileno(), lock.stdin.fileno(), owner_reservation=RESERVATION)
         bench.session = ManagerFake(handler, managed_child=fault == "managed child")
         monkeypatch.setattr(stage, "READ_POLL_SECONDS", 0)
         deadline = monotonic() + 10
         def connection():
             return nullcontext(bench.session)
 
+        late_faults = {
+            "AP removed": {"ap_present": False},
+            "firmware writer": {"jobs": [{"job_id": "running", "status": "running"}]},
+            "config writer": {"enforce_running": True},
+            "writer check failed": {"writer_check_failed": True},
+        }
+        if fault in late_faults:
+            exchange = acceptance_lock.exchange
+
+            def change_during_dispatch(read_fd, write_fd, command, data=None):
+                confirmed = exchange(read_fd, write_fd, command, data)
+                if confirmed and command == "audit" and data["status"] == "dispatch":
+                    vars(bench.session).update(late_faults[fault])
+                return confirmed
+
+            monkeypatch.setattr(acceptance_lock, "exchange", change_during_dispatch)
+            with pytest.raises(stage.Refused, match="Write completion is unknown"):
+                stage.run(bench, connection=connection, plans=(stage.config_plan,))
+            reservation, dispatch = map(json.loads, journal.read_text().splitlines())
+            assert reservation["owner_reservation"] == RESERVATION
+            assert reservation["ap"] == FAKE_IP
+            assert dispatch["status"] == "dispatch"
+            assert config_writes == []
+            return
         if fault == "unvalidated":
             with pytest.raises(stage.Refused, match="no passing dry run"):
                 bench.write(stage.Change(AP, "config write", None, None), deadline=deadline)
         elif fault == "firmware":
-            with pytest.raises(FirmwarePlanUnavailable, match="two-bank restore plan"):
+            with pytest.raises(stage.FirmwarePlanUnavailable, match="two-bank restore plan"):
                 stage.run(bench, connection=connection, plans=(stage.firmware_plan,))
             state = bench.read(AP, deadline=deadline)
             change = stage.Change(AP, "firmware write", state, replace(state, active_bank=2))
             bench.validated = change
-            with pytest.raises(FirmwarePlanUnavailable):
+            with pytest.raises(stage.FirmwarePlanUnavailable):
                 bench.write(change, deadline=deadline)
         elif fault:
             message = {
@@ -154,6 +190,11 @@ def test_adapter_uses_exact_ap_plan(tmp_path, fault, monkeypatch):
             return
         assert not journal.exists()
         assert config_writes == ([] if fault else ["Manager dev acceptance", "Starting location"])
+
+
+def test_missing_owner_reservation_refuses_before_connecting():
+    with pytest.raises(stage.Refused, match="owner reservation"):
+        DevBench(radio=None, read_fd=-1, write_fd=-1)
 
 
 def test_pending_holder_keeps_record_and_replacement_refuses(tmp_path):
@@ -189,7 +230,7 @@ def test_python_config_round_trip_uses_existing_api(target, admin_password, tmp_
         client.post("/api/aps", data={"ip": FAKE_IP, "username": "admin",
                                       "password": "fake-password"}).raise_for_status()
         radio = Radio(FAKE_IP, DEV_SERIAL, certificate_fingerprint(), "fake-user", "fake-password")
-        bench = DevBench(radio, lock.stdout.fileno(), lock.stdin.fileno())
+        bench = DevBench(radio, lock.stdout.fileno(), lock.stdin.fileno(), owner_reservation=RESERVATION)
         bench.session = LocalManagerSession(client)
         stage.run(bench, connection=lambda: nullcontext(bench.session), plans=(stage.config_plan,))
         assert client.get("/api/active-jobs").json() == {"jobs": []}

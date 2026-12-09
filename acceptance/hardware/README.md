@@ -6,12 +6,25 @@ The Tachyon fake needs loopback port 443. See the
 uses a local Manager process and records requests at the fake. The named hardware
 cases skip by default and in CI.
 
-For a named run, use the reviewed checkout and the private access files in the
-[dev hardware SOP](../../docs/dev-hardware-validation.md). The bench wrapper
-checks the dev hostname and holds the shared lock before pytest starts.
+For a named run, fetch `origin/main` and invoke the wrapper from a trusted
+merged main checkout. Run it from the root of the clean checkout under test.
+The wrapper refuses differences in the bench code or pytest hooks and runs
+the live controller from the merged main archive. Set
+`SIXTYOPS_BENCH_PYTHON` to the absolute path of a trusted Python with the
+test dependencies installed outside the checkout. Use the private access
+files from the [dev hardware SOP](../../docs/dev-hardware-validation.md).
+
+The owner must reserve the AP in the private AP access file for the named
+run. Confirm all manual pushes and rollbacks on that AP have finished.
+Exclude new manual pushes and rollbacks through restore and read-back,
+including operator-led recovery if needed. Pass the reservation name as
+`--owner-reservation`. The journal records the name and AP before dispatch.
+The bench refuses active firmware jobs, running config enforcement, or an
+unavailable writer check.
 
 ```sh
-scripts/bench/run-readonly-bench.sh <full-commit-sha> --mode hardware-acceptance
+<trusted-main>/scripts/bench/run-readonly-bench.sh <full-commit-sha> \
+  --mode hardware-acceptance --owner-reservation <run-name>
 ```
 
 In the private AP access file, set the AP address and device login. Set
@@ -24,7 +37,8 @@ refuses an AP with any managed CPE children or connected CPE peers. It checks
 the starting config against Manager's saved snapshot. It changes only the AP
 location through the existing Tachyon config API. It sends the exact dry-run
 payload for each write, restores the starting config, and reads back the config
-hash, active bank, and both bank builds.
+hash, active bank, and both bank builds. It rechecks AP scope and writer state
+after the dispatch audit and before each config POST that applies a change.
 
 The Python firmware case has a strict expected failure. Its update API lacks
 an AP-only dry run and a verified two-bank restore plan. The adapter refuses

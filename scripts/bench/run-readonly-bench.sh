@@ -13,7 +13,7 @@ fi
 #
 # Usage, from the root of the checkout under test:
 #   /path/to/run-readonly-bench.sh <full-commit-sha> \
-#     [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both]
+#     [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both] [--owner-reservation RUN]
 #
 # Run this script from a trusted checkout of main. It tests the checkout in
 # the current directory, so the commit under test does not need to contain it.
@@ -49,7 +49,7 @@ refuse() {
 }
 
 usage() {
-  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both]" >&2
+  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both] [--owner-reservation RUN]" >&2
   exit 2
 }
 
@@ -96,6 +96,7 @@ stop_id=""
 firmware_file=""
 bank_mode=one
 target=ap
+owner_reservation=""
 while [ $# -gt 0 ]; do
   case $1 in
     --mode)
@@ -129,6 +130,11 @@ while [ $# -gt 0 ]; do
       target=$2
       shift
       ;;
+    --owner-reservation)
+      [ $# -ge 2 ] || usage
+      owner_reservation=$2
+      shift
+      ;;
     *) refuse "unknown option" ;;
   esac
   shift
@@ -159,14 +165,7 @@ fi
 [[ $duration_min =~ ^[1-9][0-9]{0,2}$ ]] || refuse "--duration-min must be a whole number from 1 to 999"
 
 bench_dir=$(physical_dir "$(dirname "$0")")
-READONLY_TESTS=()
-while IFS= read -r test_file; do
-  [ -n "$test_file" ] && READONLY_TESTS+=("$test_file")
-done < "$bench_dir/readonly-tests.txt"
-DESELECT=()
-while IFS= read -r test_node; do
-  [ -n "$test_node" ] && DESELECT+=("$test_node")
-done < "$bench_dir/readonly-deselect.txt"
+wrapper="$bench_dir/${0##*/}"
 
 # 1. Exact-head proof. This runs before the script reads the access file.
 [[ $expected_sha =~ ^[0-9a-f]{40}$ ]] || refuse "the SHA must be a full 40-character lowercase commit ID"
@@ -178,8 +177,32 @@ head_sha=$(git rev-parse HEAD)
 [ -z "$(git status --porcelain)" ] || refuse "the working tree has changes or untracked files"
 
 base=$(git merge-base origin/main HEAD 2>/dev/null) || refuse "cannot find the merge base with origin/main"
+source_sha=$head_sha
+if [ "$mode" = hardware-acceptance ]; then
+  source_sha=$(git rev-parse --verify 'origin/main^{commit}') || refuse "merged origin/main is unavailable"
+  git diff --quiet --no-ext-diff --no-textconv "$source_sha" "$head_sha" -- \
+    acceptance scripts/bench scripts/__init__.py conftest.py pyproject.toml \
+    || refuse "live bench code or pytest hooks differ from merged origin/main"
+  git show "$source_sha:scripts/bench/run-readonly-bench.sh" | cmp -s - "$wrapper" \
+    || refuse "the live wrapper differs from merged origin/main"
+  [[ $owner_reservation =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$ ]] \
+    || refuse "hardware acceptance requires --owner-reservation RUN"
+elif [ -n "$owner_reservation" ]; then
+  refuse "--owner-reservation is only valid with hardware-acceptance"
+fi
 # shellcheck disable=SC2086
 git diff --quiet "$base" HEAD -- $PROTECTED_PATHS || refuse "the commit changes test infrastructure; the operator must run it manually"
+
+if [ "$mode" = integration ]; then
+  READONLY_TESTS=()
+  while IFS= read -r test_file; do
+    [ -n "$test_file" ] && READONLY_TESTS+=("$test_file")
+  done < "$bench_dir/readonly-tests.txt"
+  DESELECT=()
+  while IFS= read -r test_node; do
+    [ -n "$test_node" ] && DESELECT+=("$test_node")
+  done < "$bench_dir/readonly-deselect.txt"
+fi
 
 # 2. Validate every supplied source. Do not print paths or file contents.
 manager_access_file=${SIXTYOPS_BENCH_MANAGER_ACCESS_FILE:-}
@@ -239,17 +262,27 @@ if [ "$mode" = local-switch ] || [ "$mode" = firmware-stop ]; then
   done
 fi
 
-if [ -n "${SIXTYOPS_BENCH_PYTHON:-}" ]; then
+if [ "$mode" = hardware-acceptance ]; then
+  python=${SIXTYOPS_BENCH_PYTHON:-}
+  [[ $python = /* && -x $python ]] || refuse "set SIXTYOPS_BENCH_PYTHON to the trusted Python outside the checkout"
+  python_dir=$(physical_dir "$(dirname "$python")")
+  python_binary=$(realpath "$python") || refuse "cannot resolve the trusted Python"
+  case "$python_dir/:$python_binary" in
+    "$repo"/* | *:"$repo"/*) refuse "the live Python must be outside the checkout" ;;
+  esac
+  (cd / && "$python" -I -c "import pytest, pytest_timeout") 2>/dev/null \
+    || refuse "pytest and pytest-timeout are required in the trusted Python"
+elif [ -n "${SIXTYOPS_BENCH_PYTHON:-}" ]; then
   python=$SIXTYOPS_BENCH_PYTHON
 elif [ -x "$repo/.venv/bin/python" ]; then
   python="$repo/.venv/bin/python"
 else
   python=$(command -v python3) || refuse "python3 is not available"
 fi
-if [ "$mode" = integration ] || [ "$mode" = hardware-acceptance ]; then
+if [ "$mode" = integration ]; then
   "$python" -c "import pytest, pytest_timeout" 2>/dev/null || refuse "pytest and pytest-timeout are required (pip install -r requirements.txt)"
 fi
-# The local modes run an exact copy of the commit in a temporary directory.
+# The local modes use a temporary archive. Live acceptance uses merged main.
 # updater.database creates data/sixtyops.db on import, so the copy gets a
 # fresh database and key, and the checkout stays unchanged. The script
 # deletes the copy at exit.
@@ -267,8 +300,11 @@ if [ "$mode" != integration ]; then
   code_dir="$work_dir/src"
   archive_file="$work_dir/source.tar"
   mkdir "$code_dir"
-  git archive HEAD > "$archive_file"
+  git archive "$source_sha" > "$archive_file"
   tar -x -f "$archive_file" -C "$code_dir"
+  if [ "$mode" = hardware-acceptance ]; then
+    bench_dir="$code_dir/scripts/bench"
+  fi
   if [ "$mode" != local-switch ] && [ "$mode" != firmware-stop ] && [ "$mode" != hardware-acceptance ]; then
     (cd "$code_dir" && "$python" -c "from updater import database; database.init_db(); import updater.poller" >/dev/null 2>&1) || refuse "the commit dependencies are not installed for this Python (set SIXTYOPS_BENCH_PYTHON)"
   fi
@@ -478,12 +514,17 @@ set +e
       else
         trap 'release_dev_hardware_lock 75' EXIT
         (
-          cd "$code_dir"
-          export ACCEPTANCE_DEV_HARDWARE=1 ACCEPTANCE_TARGET=python
+          cd "$code_dir" || exit 2
+          export ACCEPTANCE_DEV_HARDWARE=1
+          export SIXTYOPS_BENCH_OWNER_RESERVATION="$owner_reservation"
           export SIXTYOPS_BENCH_LOCK_READ_FD="$dev_lock_helper_read_fd"
           export SIXTYOPS_BENCH_LOCK_WRITE_FD="$dev_lock_helper_write_fd"
-          env "${unset_args[@]}" "$python" -m pytest -q -s acceptance/hardware/test_live.py
-        ) 2>&1 | "$python" "$bench_dir/redact.py" {dev_lock_helper_read_fd}<&- {dev_lock_helper_write_fd}>&-
+          env "${unset_args[@]}" -u PYTEST_ADDOPTS -u PYTEST_PLUGINS -u ACCEPTANCE_TARGET \
+            PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$python" -I -c \
+            'import os, sys, pytest; sys.path.insert(0, os.getcwd()); raise SystemExit(pytest.main(sys.argv[1:]))' \
+            -c pyproject.toml --confcutdir "$code_dir" -p pytest_timeout -p no:cacheprovider \
+            -q -s acceptance/hardware/test_live.py
+        ) 2>&1 | "$python" -I "$bench_dir/redact.py" {dev_lock_helper_read_fd}<&- {dev_lock_helper_write_fd}>&-
         status=${PIPESTATUS[0]}
       fi
       ;;

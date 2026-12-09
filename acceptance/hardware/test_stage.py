@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from . import stage
+from .test_live import test_manager_dev_hardware as live_case
 
 real_connect = stage.connect
 
@@ -47,6 +48,7 @@ def lab(monkeypatch):
     bench.approved.side_effect = lambda candidate: candidate == device
     bench.read.side_effect = lambda _, **kwargs: state
     bench.expected_config.return_value = configured
+    bench.supports_firmware_plan.return_value = True
     bench.expected_firmware.return_value = upgraded, (original,)
     bench.prepare_restore.return_value = bench.record.return_value = True
     bench.dry_run.return_value = (device,)
@@ -68,6 +70,23 @@ def test_round_trip_checks_and_restores_each_change(lab):
             "dry run started", "dry run passed", "write intent", "confirmed success",
             "read-back started", "read-back passed",
         ] + (["starting state verified"] if operation.endswith("write") else [])
+
+
+def test_capable_target_runs_live_firmware_assertions(lab):
+    bench, _, connection, device, original = lab
+    bench.connect = connection
+    live_case(bench, stage.firmware_plan)
+    assert [call.args[0].operation for call in bench.write.call_args_list] == [
+        "firmware write", "firmware restore",
+    ]
+    assert bench.read(device, deadline=monotonic() + 1) == original
+
+    upgraded, _ = bench.expected_firmware.return_value
+    bench.expected_firmware.return_value = upgraded, (upgraded,)
+    bench.write.reset_mock()
+    with pytest.raises(pytest.fail.Exception, match="Firmware plan cannot preserve starting state"):
+        live_case(bench, stage.firmware_plan)
+    bench.write.assert_not_called()
 
 
 def test_firmware_rollback_recovers_changed_config(lab):

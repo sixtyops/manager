@@ -194,7 +194,7 @@ def test_wrapper_has_no_tracing_or_environment_dump():
 def test_wrapper_extracts_archive_from_file_not_pipe():
     source = WRAPPER.read_text()
 
-    assert 'git archive HEAD > "$archive_file"' in source
+    assert 'git archive "$source_sha" > "$archive_file"' in source
     assert 'tar -x -f "$archive_file" -C "$code_dir"' in source
     assert 'git archive HEAD | tar' not in source
 
@@ -273,6 +273,59 @@ def _make_bench_repo(tmp_path):
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, env=base_env,
                           capture_output=True, text=True, check=True).stdout.strip()
     return base_env, repo, head
+
+
+@pytest.mark.parametrize("changed_path", [
+    "scripts/bench/run-readonly-bench.sh",
+    "acceptance/hardware/dev_bench.py",
+    "acceptance/conftest.py",
+    "conftest.py",
+    "pyproject.toml",
+    "invoked wrapper",
+    None,
+])
+def test_live_wrapper_refuses_candidate_bench_changes_or_missing_reservation(tmp_path, changed_path):
+    env, repo, _ = _make_bench_repo(tmp_path)
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=repo, env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit():
+        git("add", ".")
+        git("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+            "commit", "-q", "-m", "bench fixture")
+
+    wrapper = repo / WRAPPER.relative_to(REPO)
+    wrapper.parent.mkdir(parents=True)
+    wrapper.write_bytes(WRAPPER.read_bytes())
+    commit()
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    reservation = []
+    invoked_wrapper = WRAPPER
+    if changed_path == "invoked wrapper":
+        invoked_wrapper = tmp_path / WRAPPER.name
+        invoked_wrapper.write_bytes(WRAPPER.read_bytes() + b"\n")
+        invoked_wrapper.chmod(0o755)
+        reservation = ["--owner-reservation", "offline-proof"]
+    elif changed_path:
+        changed = repo / changed_path
+        changed.parent.mkdir(parents=True, exist_ok=True)
+        with changed.open("a") as file:
+            file.write("\n# Candidate change\n")
+        commit()
+        reservation = ["--owner-reservation", "offline-proof"]
+
+    result = subprocess.run(
+        [str(invoked_wrapper), git("rev-parse", "HEAD"), "--mode", "hardware-acceptance", *reservation],
+        cwd=repo, env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 2
+    expected = {
+        "invoked wrapper": "the live wrapper differs from merged origin/main",
+        None: "requires --owner-reservation RUN",
+    }.get(changed_path, "live bench code or pytest hooks differ from merged origin/main")
+    assert expected in result.stderr
 
 
 def _access_file(path, contents, mode=0o600):

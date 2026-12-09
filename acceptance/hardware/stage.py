@@ -27,6 +27,13 @@ class Refused(RuntimeError):
     """The stage stopped at a named check."""
 
 
+class FirmwarePlanUnavailable(Refused):
+    pass
+
+
+FIRMWARE_GAP = "The Python firmware API lacks an AP-only dry run and a verified two-bank restore plan"
+
+
 class WriteResult(Enum):
     APPLIED = "confirmed success"
     FAILED = "confirmed failure"
@@ -249,6 +256,8 @@ def config_plan(bench, device, original, snapshot_id, *, deadline):
 
 
 def firmware_plan(bench, device, original, snapshot_id, *, deadline):
+    if bench.supports_firmware_plan() is not True:
+        raise FirmwarePlanUnavailable(FIRMWARE_GAP)
     upgraded, rollback_states = bench.expected_firmware(device, original, snapshot_id, deadline=deadline)
     require(rollback_states, "Firmware restore plan unavailable")
     rolled_back = rollback_states[-1]

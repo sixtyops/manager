@@ -3,8 +3,8 @@ import os
 import pytest
 
 from .deadline import DeadlineExceeded
-from .dev_bench import FIRMWARE_GAP, FirmwarePlanUnavailable, from_environment
-from .stage import Refused, config_plan, firmware_plan, run
+from .dev_bench import from_environment
+from .stage import FIRMWARE_GAP, FirmwarePlanUnavailable, Refused, config_plan, firmware_plan, run
 
 
 @pytest.fixture

@@ -97,17 +97,13 @@ class Radio:
         return token, state
 
 
-class FirmwarePlanUnavailable(stage.Refused):
-    pass
-
-
-FIRMWARE_GAP = "The Python firmware API lacks an AP-only dry run and a verified two-bank restore plan"
-
-
 class DevBench:
-    def __init__(self, radio, read_fd, write_fd):
+    def __init__(self, radio, read_fd, write_fd, *, owner_reservation=""):
+        stage.require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}", owner_reservation),
+                      "A named owner reservation for the bench AP is required")
         self.radio = radio
         self.ap = stage.Device(radio.ip, "ap")
+        self.owner_reservation = owner_reservation
         self.fds = (read_fd, write_fd)
         self.session = None
         self.next_changes = []
@@ -138,7 +134,8 @@ class DevBench:
         return acceptance_lock.exchange(*self.fds, "ready")
 
     def idle(self):
-        return self.settled
+        status = self.session.json("GET", "/api/config-enforce/status")
+        return self.settled and isinstance(status, dict) and status.get("running") is False
 
     def approved(self, device):
         if device != self.ap:
@@ -178,8 +175,8 @@ class DevBench:
         self.configs = MappingProxyType({original.config_hash: base, configured.config_hash: changed})
         return configured
 
-    def expected_firmware(self, device, original, snapshot_id, *, deadline):
-        raise FirmwarePlanUnavailable(FIRMWARE_GAP)
+    def supports_firmware_plan(self):
+        return False
 
     def prepare_restore(self, snapshot_id, changes, *, deadline):
         stage.require(len(changes) == 1 and changes[0].target == self.ap
@@ -207,7 +204,7 @@ class DevBench:
 
     def check_change(self, change, deadline):
         if change.operation.startswith("firmware"):
-            raise FirmwarePlanUnavailable(FIRMWARE_GAP)
+            raise stage.FirmwarePlanUnavailable(stage.FIRMWARE_GAP)
         stage.require(self.next_changes and self.next_changes[0] == change and self.settled,
                       "Change is outside the prepared restore plan")
         stage.admit(self.session, self, self.ap)
@@ -227,14 +224,14 @@ class DevBench:
     def write(self, change, *, deadline):
         validated, self.validated = self.validated, None
         stage.require(validated == change, "Exact change has no passing dry run")
-        token = self.check_change(change, deadline)
-        self.settled = False
+        self.check_change(change, deadline)
         if not self.pending:
             stage.require(acceptance_lock.exchange(*self.fds, "reserve", self.recovery_plan()),
                           "Lock holder did not retain the restore plan")
             self.pending = True
         stage.require(self.record(self.ap, change.operation, "dispatch"), "Bench audit failed")
-        self.lock()
+        token = self.check_change(change, deadline)
+        self.settled = False
         applied = self.config_request(change, token, deadline, dry_run=False)
         self.lock()
         self.next_changes.pop(0)
@@ -245,6 +242,8 @@ class DevBench:
         def summary(state):
             return [state.config_hash, state.active_bank, list(state.banks)]
         return {
+            "owner_reservation": self.owner_reservation,
+            "ap": self.ap.ip,
             "snapshot": self.snapshot_id,
             "changes": [[step.operation, summary(step.before), summary(step.after)] for step in self.next_changes],
         }
@@ -273,4 +272,5 @@ def from_environment():
                   value("SIXTYOPS_BENCH_AP_CERT_SHA256"), value("SIXTYOPS_BENCH_AP_USER"),
                   value("SIXTYOPS_BENCH_AP_PASS"))
     return DevBench(radio, int(value("SIXTYOPS_BENCH_LOCK_READ_FD")),
-                    int(value("SIXTYOPS_BENCH_LOCK_WRITE_FD")))
+                    int(value("SIXTYOPS_BENCH_LOCK_WRITE_FD")),
+                    owner_reservation=os.environ.get("SIXTYOPS_BENCH_OWNER_RESERVATION", ""))
