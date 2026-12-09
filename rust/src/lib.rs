@@ -1,5 +1,6 @@
 //! Manager startup and HTTP service.
 
+mod audit;
 mod auth;
 mod bootstrap;
 mod config;
