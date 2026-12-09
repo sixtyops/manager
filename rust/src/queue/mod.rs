@@ -2,7 +2,10 @@
 
 use std::{
     collections::HashMap,
+    fs::{File, TryLockError},
     future::Future,
+    io,
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -16,6 +19,28 @@ fn restore_deadline(expires_at: i64, now: ClockReading) -> Result<Instant, Queue
     now.monotonic
         .checked_add(remaining)
         .ok_or(QueueError::InvalidLease)
+}
+
+async fn lock_data_directory(database_path: &Path) -> Result<File, QueueError> {
+    let database_path = tokio::fs::canonicalize(database_path)
+        .await
+        .map_err(QueueError::DataDirectoryLock)?;
+    let lock = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(database_path.with_file_name(".manager-queue.lock"))
+        .await
+        .map_err(QueueError::DataDirectoryLock)?
+        .into_std()
+        .await;
+    // Each open has its own file description, so flock also rejects another
+    // adapter in this process. Keep the lock file in place across restarts.
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(QueueError::AlreadyOpen),
+        Err(TryLockError::Error(error)) => Err(QueueError::DataDirectoryLock(error)),
+    }
 }
 
 /// Records `lease.claimed` in the same SQLite transaction as the claim.
@@ -142,6 +167,12 @@ pub enum Transition {
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueueError {
+    #[error("The data directory already has an open queue")]
+    AlreadyOpen,
+    #[error("Cannot lock the queue data directory")]
+    DataDirectoryLock(#[source] io::Error),
+    #[error("The active lease has no monotonic deadline")]
+    MissingDeadline,
     #[error("Queue has reached its queued job limit")]
     Full,
     #[error("Lease requires an owner and a valid expiry in the future")]
@@ -158,36 +189,46 @@ pub enum QueueError {
 pub struct Queue<A> {
     pool: SqlitePool,
     audit: A,
-    deadlines: Mutex<HashMap<String, (i64, Instant)>>,
+    deadlines: Mutex<HashMap<String, HashMap<i64, Instant>>>,
+    _directory_lock: File,
 }
 
 impl<A: ClaimAudit> Queue<A> {
-    /// Restore lease deadlines at startup after the service applies migrations.
+    /// Lock the database directory and restore lease deadlines after migration.
     ///
-    /// Keep the pool's SQLite busy timeout at five seconds.
+    /// Use a file-backed pool with a five-second SQLite busy timeout.
     ///
     /// # Errors
     ///
-    /// Returns an error if SQLite cannot load leases or an expiry is out of range.
+    /// Returns an error if the directory cannot be locked, SQLite cannot load
+    /// leases, or an expiry is out of range.
     pub async fn new(
         pool: SqlitePool,
         audit: A,
         read_clock: impl FnOnce() -> ClockReading,
     ) -> Result<Self, QueueError> {
+        let directory_lock = lock_data_directory(pool.connect_options().get_filename()).await?;
+        // Wait for any pending SQLite commit from the previous adapter.
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let leases = sqlx::query_as::<_, (String, i64, i64)>(
             "SELECT site_id, generation, expires_at FROM queue_site_leases WHERE job_id IS NOT NULL",
         )
-        .fetch_all(&pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.rollback().await?;
         let now = read_clock();
         let mut deadlines = HashMap::with_capacity(leases.len());
         for (site_id, generation, expires_at) in leases {
-            deadlines.insert(site_id, (generation, restore_deadline(expires_at, now)?));
+            deadlines.insert(
+                site_id,
+                HashMap::from([(generation, restore_deadline(expires_at, now)?)]),
+            );
         }
         Ok(Self {
             pool,
             audit,
             deadlines: Mutex::new(deadlines),
+            _directory_lock: directory_lock,
         })
     }
 
@@ -195,18 +236,14 @@ impl<A: ClaimAudit> Queue<A> {
         &self,
         site_id: &str,
         generation: i64,
-        expires_at: i64,
-        now: ClockReading,
+        now: Instant,
     ) -> Result<bool, QueueError> {
-        let mut deadlines = self.deadlines.lock().await;
-        if let Some(&(current, deadline)) = deadlines.get(site_id)
-            && current == generation
-        {
-            return Ok(now.monotonic < deadline);
-        }
-        let deadline = restore_deadline(expires_at, now)?;
-        deadlines.insert(site_id.into(), (generation, deadline));
-        Ok(now.monotonic < deadline)
+        let deadlines = self.deadlines.lock().await;
+        let deadline = deadlines
+            .get(site_id)
+            .and_then(|site| site.get(&generation))
+            .ok_or(QueueError::MissingDeadline)?;
+        Ok(now < *deadline)
     }
 
     /// Return the original job ID for a repeated operation key.
@@ -284,16 +321,16 @@ impl<A: ClaimAudit> Queue<A> {
         if now.monotonic >= request.deadline {
             return Err(QueueError::InvalidLease);
         }
-        let current = sqlx::query_as::<_, (i64, i64)>(
-            "SELECT generation, expires_at FROM queue_site_leases
+        let current = sqlx::query_scalar(
+            "SELECT generation FROM queue_site_leases
              WHERE site_id = ? AND job_id IS NOT NULL",
         )
         .bind(site_id)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some((generation, expires_at)) = current
+        if let Some(generation) = current
             && self
-                .lease_is_live(site_id, generation, expires_at, now)
+                .lease_is_live(site_id, generation, now.monotonic)
                 .await?
         {
             tx.rollback().await?;
@@ -350,12 +387,14 @@ impl<A: ClaimAudit> Queue<A> {
                 },
             )
             .await?;
-        // Keep the deadline if the commit result is lost. Only a matching
-        // SQLite generation can use it. Any previous lease has expired.
-        self.deadlines
-            .lock()
-            .await
-            .insert(site_id.into(), (generation, request.deadline));
+        // Keep both possible deadlines until SQLite confirms which generation
+        // survived an interrupted commit.
+        {
+            let mut deadlines = self.deadlines.lock().await;
+            let site = deadlines.entry(site_id.into()).or_default();
+            site.retain(|prior, _| Some(*prior) == current);
+            site.insert(generation, request.deadline);
+        }
         tx.commit().await.map_err(QueueError::Commit)?;
         tracing::info!(
             event = "lease.claimed",
@@ -379,15 +418,14 @@ impl<A: ClaimAudit> Queue<A> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the lookup fails or the stored expiry is out of range.
+    /// Returns an error if the lookup fails or an active lease has no deadline.
     pub async fn current_claim(
         &self,
         site_id: &str,
         request: &LeaseRequest<'_>,
         read_clock: impl FnOnce() -> ClockReading,
     ) -> Result<Option<Claim>, QueueError> {
-        // Hold the SQLite write lock while updating the cache so an older
-        // generation cannot replace a deadline from a concurrent claim.
+        // Hold the SQLite write lock so the lease row and its deadline agree.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query_as::<_, (i64, i64, String)>(
             "SELECT job.id, lease.generation, job.state
@@ -405,7 +443,7 @@ impl<A: ClaimAudit> Queue<A> {
             return Ok(None);
         };
         let live = self
-            .lease_is_live(site_id, generation, request.expires_at, read_clock())
+            .lease_is_live(site_id, generation, read_clock().monotonic)
             .await?;
         tx.rollback().await?;
         if !live {
@@ -427,7 +465,7 @@ impl<A: ClaimAudit> Queue<A> {
     /// # Errors
     ///
     /// Returns `TransitionRejected` if the fence or state fails, or an error if
-    /// SQLite fails or the stored expiry is out of range. On a commit error,
+    /// SQLite fails or an active lease has no deadline. On a commit error,
     /// read back the claim before another dispatch.
     pub async fn transition(
         &self,
@@ -445,8 +483,8 @@ impl<A: ClaimAudit> Queue<A> {
         };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = read_clock();
-        let expires_at = sqlx::query_scalar(
-            "SELECT expires_at FROM queue_site_leases
+        let generation = sqlx::query_scalar(
+            "SELECT generation FROM queue_site_leases
              WHERE site_id = ? AND job_id = ? AND owner = ? AND generation = ?",
         )
         .bind(&lease.site_id)
@@ -457,7 +495,7 @@ impl<A: ClaimAudit> Queue<A> {
         .await?
         .ok_or(QueueError::TransitionRejected)?;
         if !self
-            .lease_is_live(&lease.site_id, lease.generation, expires_at, now)
+            .lease_is_live(&lease.site_id, generation, now.monotonic)
             .await?
         {
             return Err(QueueError::TransitionRejected);
@@ -498,7 +536,7 @@ impl<A: ClaimAudit> Queue<A> {
             let mut deadlines = self.deadlines.lock().await;
             if deadlines
                 .get(&lease.site_id)
-                .is_some_and(|&(generation, _)| generation == lease.generation)
+                .is_some_and(|site| site.contains_key(&generation))
             {
                 deadlines.remove(&lease.site_id);
             }

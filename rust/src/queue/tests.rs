@@ -1,4 +1,4 @@
-use std::{cell::Cell, future::poll_fn, path::Path, task::Poll};
+use std::{cell::Cell, env, future::poll_fn, path::Path, process::Command, task::Poll};
 
 use sqlx::sqlite::SqliteConnectOptions;
 
@@ -116,6 +116,7 @@ async fn racing_workers_share_one_job_and_one_lease_across_restart() -> Result<(
         .await?;
     assert_eq!(state, "queued");
     first.pool.close().await;
+    drop(first);
 
     let restarted = Queue::new(connect(&path).await?, TestAudit, || clock.at(198)).await?;
     assert_eq!(restarted.job_id("poll:ap-1:cycle-9").await?, Some(job_id));
@@ -164,41 +165,53 @@ async fn racing_workers_share_one_job_and_one_lease_across_restart() -> Result<(
 }
 
 #[tokio::test]
-async fn second_adapter_waits_for_the_restored_deadline_before_takeover() -> Result<(), TestError> {
-    let (directory, first) = setup().await?;
+async fn concurrent_opens_allow_only_one_queue_adapter() -> Result<(), TestError> {
+    let (directory, queue) = setup().await?;
+    let path = directory.path().join("manager.db");
+    let pool = connect(&path).await?;
+    let other_pool = connect(&path).await?;
     let clock = TestClock(Instant::now());
-    let pool = connect(&directory.path().join("manager.db")).await?;
-    let second = Queue::new(pool, TestAudit, || clock.at(0)).await?;
-    let job_id = first.enqueue("change-ap", "site-1", 90).await?;
-    let first_request = LeaseRequest::new("worker-a", clock.at(100), 200)?;
-    let first_lease = ready(
-        first
-            .claim("site-1", &first_request, || clock.at(100))
-            .await?,
-    )?;
-    let second_request = LeaseRequest::new("worker-b", clock.at(150), 300)?;
-    assert!(
-        second
-            .claim("site-1", &second_request, || clock.at(150))
-            .await?
-            .is_none()
+    assert!(matches!(
+        Queue::new(pool.clone(), TestAudit, || clock.at(0)).await,
+        Err(QueueError::AlreadyOpen)
+    ));
+    drop(queue);
+
+    let (a, b) = tokio::join!(
+        Queue::new(pool, TestAudit, || clock.at(0)),
+        Queue::new(other_pool, TestAudit, || clock.at(0)),
     );
-    assert!(
-        second
-            .claim("site-1", &second_request, || ClockReading {
-                utc_ms: 250,
-                monotonic: clock.at(199).monotonic,
-            })
-            .await?
-            .is_none()
-    );
-    let second_lease = ready(
-        second
-            .claim("site-1", &second_request, || clock.at(201))
-            .await?,
-    )?;
-    assert_eq!(second_lease.job_id(), job_id);
-    assert_eq!(second_lease.generation(), first_lease.generation() + 1);
+    assert!(matches!(
+        (a, b),
+        (Ok(_), Err(QueueError::AlreadyOpen)) | (Err(QueueError::AlreadyOpen), Ok(_))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn second_queue_process_cannot_open_the_data_directory() -> Result<(), TestError> {
+    const CHILD_DB: &str = "MANAGER_QUEUE_LOCK_TEST_CHILD_DB";
+    if let Some(path) = env::var_os(CHILD_DB) {
+        let pool = connect(Path::new(&path)).await?;
+        assert!(matches!(
+            Queue::new(pool, TestAudit, || TestClock(Instant::now()).at(0)).await,
+            Err(QueueError::AlreadyOpen)
+        ));
+        return Ok(());
+    }
+
+    let (directory, owner) = setup().await?;
+    let child = Command::new(env::current_exe()?)
+        .args([
+            "--exact",
+            "queue::tests::second_queue_process_cannot_open_the_data_directory",
+        ])
+        .env(CHILD_DB, directory.path().join("manager.db"))
+        .output()?;
+    drop(owner);
+    let output = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{output}");
+    assert!(output.contains("1 passed"), "{output}");
     Ok(())
 }
 
@@ -226,6 +239,7 @@ async fn expired_dispatch_requires_readback_before_another_dispatch() -> Result<
         Err(QueueError::TransitionRejected)
     ));
     queue.pool.close().await;
+    drop(queue);
     let pool = connect(&directory.path().join("manager.db")).await?;
     let restarted = Queue::new(pool, TestAudit, || clock.at(200)).await?;
 
