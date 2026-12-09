@@ -13,7 +13,10 @@ use serde_json::json;
 use sqlx::SqlitePool;
 use url::{Origin, Url};
 
-use super::{AuthError, AuthService, Login, NewUser, SESSION_TTL, Setup};
+use super::{
+    AuthError, AuthService, Login, NewUser, SESSION_TTL, Setup,
+    settings::{Patch, Settings, SettingsService},
+};
 
 const SECURITY_POLICY: &str =
     "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
@@ -38,13 +41,15 @@ const LOGOUT: &str = r#"<form method="post" action="/logout"><button>Sign out</b
 #[derive(Clone)]
 struct Web {
     auth: AuthService,
+    settings: SettingsService,
     origin: Origin,
     secure: bool,
 }
 
 pub(crate) fn router(db: SqlitePool, public_origin: &Url) -> Router {
     let web = Web {
-        auth: AuthService::new(db),
+        auth: AuthService::new(db.clone()),
+        settings: SettingsService::new(db),
         origin: public_origin.origin(),
         secure: public_origin.scheme() == "https",
     };
@@ -55,6 +60,7 @@ pub(crate) fn router(db: SqlitePool, public_origin: &Url) -> Router {
         .route("/logout", post(logout))
         .route("/api/users/me", get(me))
         .route("/api/users", get(list_users).post(create_user))
+        .route("/api/settings", get(read_settings).put(update_settings))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn_with_state(web.clone(), protect))
         .with_state(web)
@@ -245,6 +251,23 @@ async fn create_user(
     ))
 }
 
+async fn read_settings(
+    State(web): State<Web>,
+    headers: HeaderMap,
+) -> Result<Json<Settings>, AuthError> {
+    Ok(Json(web.settings.read(session(&headers)).await?))
+}
+
+async fn update_settings(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    input: Result<Json<Patch>, axum::extract::rejection::JsonRejection>,
+) -> Result<impl IntoResponse, AuthError> {
+    let patch = input.map(|Json(patch)| patch).map_err(|_| AuthError::Input);
+    web.settings.update(session(&headers), patch).await?;
+    Ok(Json(json!({ "success": true })))
+}
+
 fn found(location: &'static str) -> Response {
     (StatusCode::FOUND, [(header::LOCATION, location)]).into_response()
 }
@@ -344,6 +367,7 @@ mod tests {
         }
         let web = Web {
             auth: auth.clone(),
+            settings: SettingsService::new(database.pool().clone()),
             origin: Url::parse("http://127.0.0.1")?.origin(),
             secure: false,
         };

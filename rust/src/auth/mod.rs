@@ -1,5 +1,6 @@
 mod limits;
 mod password;
+mod settings;
 mod web;
 
 #[cfg(test)]

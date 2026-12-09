@@ -4,6 +4,8 @@ import pytest
 
 
 REQUIRED_TESTS = (
+    "acceptance/test_settings.py::test_settings_survive_restart",
+    "acceptance/test_health.py::test_health_checks_database_on_each_request",
     "acceptance/test_auth.py::test_first_run_setup",
     "acceptance/test_auth.py::test_concurrent_first_run_setup",
     "acceptance/test_auth.py::test_login_rejects_bad_password_and_authenticates_admin",
