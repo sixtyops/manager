@@ -47,12 +47,15 @@ Only the current holder can close the recovery record. Keep the same
 reservation across all restore steps. If the adapter cannot
 supply these guarantees, `ready` must fail.
 
-After a settled write, the stage seeks two matching reads of the expected
-state. If that window expires, recovery requires two fresh matching reads of
-the starting state or a state in the saved restore plan. The stage repeats
-the admission and dry-run checks before each restore write. If ownership,
-writer state, identity, or scope is unknown, or if the audit fails, the stage
-stops and retains the recovery record.
+After a settled write, the stage retries unavailable reads and seeks two
+matching reads of the expected state. If the window expires, the stage uses
+the recovery budget to verify the starting state or a state in the saved restore
+plan with two fresh matching reads. If a restore step exceeds its read-back
+window, the stage uses the remaining recovery time to verify that step's
+expected state before continuing. The stage repeats the admission and dry-run
+checks before each restore write. If ownership, writer state, identity, or
+scope is unknown, or if the audit fails, the stage stops and retains the
+recovery record.
 
 ## Pending
 

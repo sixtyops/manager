@@ -174,11 +174,76 @@ def test_settled_write_restores_after_read_back_expires(lab, monkeypatch):
     assert bench.read(device, deadline=monotonic() + 1) == original
 
 
+@pytest.mark.parametrize("fault", ["transport", "deadline"])
+def test_recovers_after_active_jobs_read_back_failure(lab, monkeypatch, fault):
+    bench, _, connect, device, original = lab
+    with connect() as session:
+        request = session.json.side_effect
+    monkeypatch.setattr(stage, "READ_BACK_SECONDS", 0.05)
+    failed = False
+
+    def get(method, path):
+        nonlocal failed
+        if (not failed and path == "/api/active-jobs" and bench.write.call_count == 1
+                and bench.record.call_args.args[2] == "read-back started"):
+            failed = True
+            if fault == "transport":
+                raise stage.manager_login.ClientError("API request failed")
+            sleep(5)
+            pytest.fail("Active-jobs check exceeded the read-back window")
+        return request(method, path)
+
+    session.json.side_effect = get
+    if fault == "deadline":
+        with pytest.raises(stage.Refused, match="read-back expired and starting state is restored"):
+            stage.run(bench)
+        bench.record.assert_any_call(device, "config write", "read-back expired")
+    else:
+        stage.run(bench)
+        bench.record.assert_any_call(device, "config write", "read-back passed")
+        bench.record.assert_any_call(device, "firmware write", "starting state verified")
+    assert failed
+    bench.record.assert_any_call(device, "config write", "starting state verified")
+    assert bench.read(device, deadline=monotonic() + 1) == original
+
+
+def test_continues_firmware_restore_after_step_read_back_expires(lab, monkeypatch):
+    bench, _, _, device, original = lab
+    configured, upgraded, _ = bench.expected_states.return_value
+    upgraded = replace(upgraded, config_hash="migrated")
+    first_restore = replace(upgraded, active_bank=original.active_bank)
+    second_restore = replace(first_restore, banks=original.banks)
+    bench.expected_states.return_value = configured, upgraded, (first_restore, second_restore)
+    initial_read = bench.read.side_effect
+    monkeypatch.setattr(stage, "READ_BACK_SECONDS", 0.05)
+    stalled = False
+
+    def read(candidate, *, deadline):
+        nonlocal stalled
+        if (not stalled and bench.write.call_count == 4
+                and bench.record.call_args.args[2] == "read-back started"):
+            stalled = True
+            sleep(5)
+            pytest.fail("Firmware restore read exceeded its read-back window")
+        return initial_read(candidate, deadline=deadline)
+
+    bench.read.side_effect = read
+    stage.run(bench)
+    assert stalled
+    assert [call.args[0].after for call in bench.write.call_args_list[3:]] == [
+        first_restore, second_restore, original,
+    ]
+    bench.record.assert_any_call(device, "firmware restore", "read-back expired")
+    bench.record.assert_any_call(device, "firmware write", "starting state verified")
+    assert bench.read(device, deadline=monotonic() + 1) == original
+
+
 @pytest.mark.parametrize("fault", ["writer", "identity", "scope", "audit", "lease", "busy", "unplanned"])
 def test_keeps_recovery_record_when_restore_is_unsafe(lab, monkeypatch, fault):
     bench, responses, _, device, original = lab
     apply = bench.write.side_effect
     monkeypatch.setattr(stage, "READ_BACK_SECONDS", 0.025)
+    monkeypatch.setattr(stage, "RECOVERY_SECONDS", 0.1)
 
     def dispatch(change, *, deadline):
         apply(change, deadline=deadline)

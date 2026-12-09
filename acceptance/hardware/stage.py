@@ -162,13 +162,12 @@ def observe(session, bench, device, *, limit=inf):
     return state
 
 
-def read_back(session, bench, change, allowed, *, limit):
-    deadline = min(monotonic() + READ_BACK_SECONDS, limit)
+def read_back(session, bench, change, allowed, *, deadline):
     previous = None
     while monotonic() < deadline:
         try:
             state = observe(session, bench, change.target, limit=deadline)
-        except ReadUnavailable:
+        except (ReadUnavailable, manager_login.ClientError, DeadlineExceeded):
             state = None
         if state is not None:
             require(state.serial == change.before.serial and state.peers == change.before.peers,
@@ -209,7 +208,8 @@ def write(session, bench, change, *, limit=inf):
     with bounded(CHECK_SECONDS, limit=limit):
         record(bench, change, result.value)
         record(bench, change, "read-back started")
-    verified = read_back(session, bench, change, (change.after,), limit=limit)
+    read_deadline = min(monotonic() + READ_BACK_SECONDS, limit)
+    verified = read_back(session, bench, change, (change.after,), deadline=read_deadline)
     with bounded(CHECK_SECONDS, limit=limit):
         record(bench, change, "read-back passed" if verified else "read-back expired")
     return result is WriteResult.APPLIED, verified
@@ -219,7 +219,7 @@ def restore(session, bench, change, restores, state):
     deadline = monotonic() + RECOVERY_SECONDS
     if state is None:
         allowed = (change.before, *(step.before for step in restores))
-        state = read_back(session, bench, change, allowed, limit=deadline)
+        state = read_back(session, bench, change, allowed, deadline=deadline)
         require(state is not None, "No verified state in the saved restore plan")
     restored = True
     if state != change.before:
@@ -227,7 +227,11 @@ def restore(session, bench, change, restores, state):
         for step in restores[start:]:
             applied, verified = write(session, bench, step, limit=deadline)
             restored = restored and applied
-            require(verified is not None, "Restore read-back expired. Check the recovery record.")
+            if verified is None:
+                verified = read_back(session, bench, step, (step.after,), deadline=deadline)
+                require(verified is not None, "Restore read-back expired. Check the recovery record.")
+                with bounded(CHECK_SECONDS, limit=deadline):
+                    record(bench, step, "read-back passed")
     with bounded(CHECK_SECONDS, limit=deadline):
         admit(session, bench, change.target)
         record(bench, change, "starting state verified")
