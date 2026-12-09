@@ -381,7 +381,7 @@ async fn abrupt_restore_exit_reopens_the_committed_slot() {
         assert_eq!(serial.as_deref(), restored.then_some("radio-serial"));
         assert_eq!(pending, restored.then(|| vec![0; 32]));
         if restored {
-            Inventory::new(reopened.clone())
+            Inventory::new(reopened.clone(), tokio::sync::watch::channel(()).0)
                 .approve_poll_pin(&admin, 1, &[0; 32])
                 .await
                 .unwrap();
@@ -437,7 +437,7 @@ async fn old_poll_cannot_complete_restored_claim_with_reused_ids() {
     assert_eq!(old.job_id(), replacement.job_id());
     assert_eq!(old.generation(), replacement.generation());
 
-    let inventory = Inventory::new(store);
+    let inventory = Inventory::new(store, tokio::sync::watch::channel(()).0);
     let fence = PollFence {
         device_id: 1,
         revision: 0,
