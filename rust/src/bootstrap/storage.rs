@@ -11,6 +11,7 @@ use super::StartupError;
 
 static MIGRATIONS: Migrator = sqlx::migrate!();
 const MANAGER_APPLICATION_ID: i64 = 0x5349_4f50;
+const SET_MANAGER_APPLICATION_ID: &str = "PRAGMA application_id = 1397313360";
 
 #[derive(Clone)]
 pub(crate) struct Database(SqlitePool);
@@ -53,7 +54,7 @@ impl Database {
             .await
             .map_err(StartupError::Migrate)?;
         if application_id == 0 {
-            sqlx::query(&format!("PRAGMA application_id = {MANAGER_APPLICATION_ID}"))
+            sqlx::query(SET_MANAGER_APPLICATION_ID)
                 .execute(&mut *transaction)
                 .await
                 .map_err(StartupError::Connect)?;
@@ -158,8 +159,8 @@ mod tests {
     async fn marks_fresh_database_and_reopens_manager_database() -> sqlx::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("manager.db");
-        Database::open(&path).await?;
-        Database::open(&path).await?;
+        assert!(Database::open(&path).await.is_ok());
+        assert!(Database::open(&path).await.is_ok());
         Ok(())
     }
 }
