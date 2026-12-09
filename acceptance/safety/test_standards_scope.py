@@ -2,8 +2,6 @@
 
 import json
 import secrets
-import sqlite3
-from contextlib import closing
 
 import pytest
 
@@ -246,7 +244,7 @@ def create_group(client, name):
     issue=ISSUE_RECOVERY,
     raises=RecoverySetupNotFound,
 )
-def test_ap_group_writes_are_revision_checked_and_audited(manager, admin_client, admin_password):
+def test_ap_group_writes_require_admin_and_current_revision(manager, admin_client, admin_password):
     ap_site, _, ap, cpe = create_inventory(admin_client)
     group = create_group(admin_client, "North")
     other = create_group(admin_client, "South")
@@ -305,17 +303,3 @@ def test_ap_group_writes_are_revision_checked_and_audited(manager, admin_client,
     assert admin_client.request("DELETE", path, json={"revision": 4}).status_code == 204
     assert admin_client.get(path).status_code == 404
     assert save(admin_client, "ap_group", group_id, {"ntp": "192.0.2.21"}).status_code == 409
-
-    with closing(sqlite3.connect(f"{manager.db_path.as_uri()}?mode=ro", uri=True)) as db:
-        rows = db.execute(
-            "SELECT actor, action, detail_json FROM audit_events "
-            "WHERE action LIKE 'ap_group.%' AND target = ? ORDER BY id",
-            (str(group_id),),
-        ).fetchall()
-    assert [(actor, action, json.loads(detail)) for actor, action, detail in rows] == [
-        ("admin", "ap_group.created", {"revision": 1, "ap_id": None}),
-        ("admin", "ap_group.member_added", {"revision": 2, "ap_id": ap}),
-        ("admin", "ap_group.renamed", {"revision": 3, "ap_id": None}),
-        ("admin", "ap_group.member_removed", {"revision": 4, "ap_id": ap}),
-        ("admin", "ap_group.removed", {"revision": 4, "ap_id": None}),
-    ]

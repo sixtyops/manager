@@ -289,7 +289,7 @@ mod tests {
     use super::*;
     use crate::{auth::password, bootstrap::storage::Database};
 
-    async fn admin_session(db: &SqlitePool) -> Result<String, AuthError> {
+    pub(super) async fn admin_session(db: &SqlitePool) -> Result<String, AuthError> {
         let token = password::random_id()?;
         let user: i64 = sqlx::query_scalar(
             "INSERT INTO users (username, password_hash, role)

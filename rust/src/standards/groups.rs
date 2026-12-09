@@ -247,3 +247,120 @@ async fn update(
     .await?
     .ok_or(Error::Conflict)
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::http::header;
+
+    use super::{super::tests::admin_session, *};
+    use crate::bootstrap::storage::Database;
+
+    #[tokio::test]
+    async fn audit_insert_failure_rolls_back_ap_group_membership_and_revision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let database = Database::open(&dir.path().join("data/manager.db")).await?;
+        let db = database.pool();
+        let token = admin_session(db).await?;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, format!("session_id={token}").parse()?);
+
+        sqlx::raw_sql(
+            "INSERT INTO sites (id, name) VALUES (1, 'Test site');
+             INSERT INTO secret_versions (secret_id, version, state, generation, ciphertext)
+             VALUES ('ap-fixture', 1, 'verified', 1, '');
+             INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+             VALUES (1, '192.0.2.31', 1, 'acme', 'ap-1', 'ap', 'ap-fixture', 1);",
+        )
+        .execute(db)
+        .await?;
+
+        let ap = 1;
+        let group = mutate(db, &headers, Change::Create("North")).await?;
+        let id = group.id;
+        let added = mutate(
+            db,
+            &headers,
+            Change::Member {
+                group: id,
+                ap,
+                revision: group.revision,
+                add: true,
+            },
+        )
+        .await?;
+        let renamed = mutate(
+            db,
+            &headers,
+            Change::Rename(
+                id,
+                Rename {
+                    name: "West".into(),
+                    revision: added.revision,
+                },
+            ),
+        )
+        .await?;
+
+        sqlx::query(
+            "CREATE TRIGGER reject_member_removal_audit BEFORE INSERT ON audit_events
+             WHEN NEW.action = 'ap_group.member_removed'
+             BEGIN SELECT RAISE(ABORT, 'injected AP group audit failure'); END",
+        )
+        .execute(db)
+        .await?;
+        let remove_member = || Change::Member {
+            group: id,
+            ap,
+            revision: renamed.revision,
+            add: false,
+        };
+        let result = mutate(db, &headers, remove_member()).await;
+        assert!(matches!(
+            result,
+            Err(Error::Database(sqlx::Error::Database(ref error)))
+                if error.message() == "injected AP group audit failure"
+        ));
+        let revision: i64 = sqlx::query_scalar("SELECT revision FROM ap_groups WHERE id = ?")
+            .bind(id)
+            .fetch_one(db)
+            .await?;
+        let membership: i64 =
+            sqlx::query_scalar("SELECT group_id FROM ap_group_memberships WHERE ap_id = ?")
+                .bind(ap)
+                .fetch_one(db)
+                .await?;
+        assert_eq!(revision, renamed.revision);
+        assert_eq!(membership, id);
+
+        sqlx::query("DROP TRIGGER reject_member_removal_audit")
+            .execute(db)
+            .await?;
+        let removed = mutate(db, &headers, remove_member()).await?;
+        mutate(db, &headers, Change::Remove(id, removed.revision)).await?;
+
+        let events: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT actor, action, detail_json FROM audit_events WHERE target = ? ORDER BY id",
+        )
+        .bind(id.to_string())
+        .fetch_all(db)
+        .await?;
+        let expected = [
+            ("ap_group.created", 1, None),
+            ("ap_group.member_added", 2, Some(ap)),
+            ("ap_group.renamed", 3, None),
+            ("ap_group.member_removed", 4, Some(ap)),
+            ("ap_group.removed", 4, None),
+        ];
+        assert_eq!(events.len(), expected.len());
+        for ((actor, action, detail), (kind, revision, ap_id)) in events.into_iter().zip(expected) {
+            assert_eq!(actor, "admin");
+            assert_eq!(action, kind);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&detail)?,
+                json!({ "revision": revision, "ap_id": ap_id })
+            );
+        }
+        Ok(())
+    }
+}
