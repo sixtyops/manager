@@ -1,8 +1,5 @@
 """Black-box contracts for the common write executor and global Stop."""
 
-import sqlite3
-from contextlib import closing
-
 import pytest
 
 from acceptance.auth import complete_setup, login
@@ -200,53 +197,20 @@ def test_admission_replay_and_stop_persist(target, admin_password):
     reason="Python has no configuration failure-hold API.",
     issue="https://github.com/sixtyops/manager/issues/1145",
 )
-def test_failure_hold_resolution_requires_admin_and_is_audited(target, admin_password):
+def test_failure_hold_requires_admin_and_rejects_missing_id(manager, admin_password):
     hold_path = "/api/config/failure-hold"
+    resolve = f"{hold_path}/1/resolve"
     operator_password = "acceptance-operator-password"
-    with target.start() as manager, manager.client() as client:
-        complete_setup(client, admin_password)
-        login(client, "admin", admin_password)
-        pending = client.get(hold_path)
+    with manager.client() as admin, manager.client() as operator:
+        complete_setup(admin, admin_password)
+        login(admin, "admin", admin_password)
+        pending = admin.get(hold_path)
         assert pending.status_code == 200 and pending.json() is None
-        operator = client.post("/api/users", json={
+        created = admin.post("/api/users", json={
             "username": "operator", "password": operator_password, "role": "operator",
         })
-        assert operator.status_code == 200
-        job = client.post("/api/config-jobs", json={
-            "device_id": 123, "changes": {"ntp": "192.0.2.1"},
-        })
-        assert job.status_code == 202
-        job_id = job.json()["job_id"]
-
-    # The executor has no public device dispatch path yet.
-    with closing(sqlite3.connect(manager.db_path)) as db, db:
-        db.execute("UPDATE queue_jobs SET state = 'failed' WHERE id = ?", (job_id,))
-        db.execute(
-            "INSERT INTO config_failure_holds "
-            "(id, window_start_date, window_cutoff_at, job_id, device_id, failed_at, failure_code) "
-            "VALUES (1, '2020-12-09', 1607558400000, ?, 123, 1607554800000, 'attempt_failed')",
-            (job_id,),
-        )
-
-    resolve = f"{hold_path}/1/resolve"
-    with target.start() as manager, manager.client() as admin, manager.client() as operator:
-        login(admin, "admin", admin_password)
+        assert created.status_code == 200
         login(operator, "operator", operator_password)
         assert operator.get(hold_path).status_code == 403
         assert operator.post(resolve).status_code == 403
-        assert admin.get(hold_path).json() == {
-            "id": 1, "window_start_date": "2020-12-09", "window_cutoff_at": 1607558400000,
-            "job_id": job_id, "device_id": 123, "failed_at": 1607554800000,
-            "failure_code": "attempt_failed",
-        }
-        assert admin.get("/api/config/stop").json()["stopped"] is False
-        assert admin.post(f"{hold_path}/2/resolve").status_code == 404
-        assert admin.post(resolve).status_code == 204
-        assert admin.post(resolve).status_code == 204
-        assert admin.get(hold_path).json() is None
-        audit = admin.get("/api/audit", params={"action": "failure_hold.resolved"})
-        assert audit.status_code == 200
-        rows = audit.json()["items"]
-        assert [(row["action"], row["result"], row["actor"]) for row in rows] == [
-            ("failure_hold.resolved", "cleared", "admin"),
-        ]
+        assert admin.post(resolve).status_code == 404

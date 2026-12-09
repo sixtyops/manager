@@ -436,6 +436,39 @@ async fn overnight_claim(service: &Service, job_id: i64, now: ClockReading) -> L
     lease
 }
 
+async fn assert_failure_hold_resolves_once(pool: &SqlitePool, hold_id: i64) {
+    let admin = Admin::for_test();
+    for attempt in [admin.clone(), Admin::for_test()] {
+        let status = failure_hold::resolve(State(pool.clone()), Extension(attempt), Path(hold_id))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let resolved_at: Option<i64> =
+            sqlx::query_scalar("SELECT resolved_at FROM config_failure_holds WHERE id = ?")
+                .bind(hold_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert!(resolved_at.is_some());
+    }
+    let events: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT actor, request_id, target, json_extract(detail_json, '$.result')
+         FROM audit_events WHERE action = 'failure_hold.resolved'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        events,
+        [(
+            admin.username().into(),
+            admin.request_id().into(),
+            hold_id.to_string(),
+            "cleared".into(),
+        )]
+    );
+}
+
 #[tokio::test]
 async fn failed_window_stays_closed_and_later_window_requires_resolution_after_restart() {
     let (directory, service) = setup().await;
@@ -457,9 +490,9 @@ async fn failed_window_stays_closed_and_later_window_requires_resolution_after_r
         .record_outcome(&lease, AttemptOutcome::Failed, || failed_window)
         .await
         .unwrap();
-    let hold: (i64, String, i64, i64, i64, String) = sqlx::query_as(
-        "SELECT id, window_start_date, job_id, device_id, failed_at, failure_code
-         FROM config_failure_holds",
+    let hold: (i64, String, i64, i64, i64, i64, String) = sqlx::query_as(
+        "SELECT id, window_start_date, window_cutoff_at, job_id, device_id, failed_at, failure_code
+         FROM config_failure_holds WHERE resolved_at IS NULL",
     )
     .fetch_one(service.pool())
     .await
@@ -469,12 +502,16 @@ async fn failed_window_stays_closed_and_later_window_requires_resolution_after_r
         (
             1,
             "2020-12-09".into(),
+            now("2020-12-10T03:45:00Z").utc_ms,
             first,
             1,
             failed_window.utc_ms,
             "attempt_failed".into()
         )
     );
+    let mut conn = service.pool().acquire().await.unwrap();
+    assert!(!stop::stopped(&mut conn).await.unwrap());
+    drop(conn);
     let lease = overnight_claim(&service, next, failed_window).await;
     assert!(matches!(
         service
@@ -504,14 +541,7 @@ async fn failed_window_stays_closed_and_later_window_requires_resolution_after_r
         service.queue.grant_permit(&later_claim, 2, || later).await,
         Err(QueueError::TransitionRejected)
     ));
-    let status = failure_hold::resolve(
-        State(service.pool().clone()),
-        Extension(Admin::for_test()),
-        Path(hold.0),
-    )
-    .await
-    .unwrap();
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_failure_hold_resolves_once(service.pool(), hold.0).await;
 
     // Use a fresh claim in the failed window to isolate the hold from lease expiry.
     let retry = ClockReading {
