@@ -163,7 +163,7 @@ pub enum ScheduledClaim {
     Disabled,
     /// The next eligible start, in UTC Unix milliseconds.
     Deferred { next_start_utc_ms: i64 },
-    /// The site has no work or a live owner already holds it.
+    /// The site has no work, a live lease, or a different job due to start.
     Unavailable,
 }
 
@@ -343,8 +343,9 @@ impl<A: ClaimAudit> Queue<A> {
 
     /// Check scheduled admission and claim work in the same transaction.
     ///
-    /// Pass the latest settings and timing for the selected firmware target. A deferral leaves
-    /// the job and lease unchanged. Recovery remains available after cutoff.
+    /// Pass the expected job ID with the latest settings and timing for that job.
+    /// A new start requires the queue to select that job. Recovery can claim the
+    /// selected job regardless of its ID or window.
     ///
     /// # Errors
     /// Returns an error if the settings, lease or database operation fails.
@@ -352,12 +353,18 @@ impl<A: ClaimAudit> Queue<A> {
     pub async fn claim_scheduled(
         &self,
         site_id: &str,
+        expected_job_id: i64,
         request: &LeaseRequest<'_>,
         read_clock: impl FnOnce() -> ClockReading,
         settings: &WindowSettings<'_>,
     ) -> Result<ScheduledClaim, QueueError> {
         let (claim, decision) = self
-            .claim_inner(site_id, request, read_clock, Some(settings))
+            .claim_inner(
+                site_id,
+                request,
+                read_clock,
+                Some((expected_job_id, settings)),
+            )
             .await?;
         Ok(match (claim, decision) {
             (Some(Claim::Ready(lease)), Some(Decision::Admit(window))) => {
@@ -372,12 +379,26 @@ impl<A: ClaimAudit> Queue<A> {
         })
     }
 
+    async fn next_claim_candidate(
+        connection: &mut SqliteConnection,
+        site_id: &str,
+    ) -> sqlx::Result<Option<(i64, String)>> {
+        sqlx::query_as(
+            "SELECT id, state FROM queue_jobs
+             WHERE site_id = ? AND state IN ('queued', 'claimed', 'dispatching', 'uncertain')
+             ORDER BY state = 'queued', id LIMIT 1",
+        )
+        .bind(site_id)
+        .fetch_optional(connection)
+        .await
+    }
+
     async fn claim_inner(
         &self,
         site_id: &str,
         request: &LeaseRequest<'_>,
         read_clock: impl FnOnce() -> ClockReading,
-        settings: Option<&WindowSettings<'_>>,
+        scheduled: Option<(i64, &WindowSettings<'_>)>,
     ) -> Result<(Option<Claim>, Option<Decision>), QueueError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = read_clock();
@@ -401,24 +422,22 @@ impl<A: ClaimAudit> Queue<A> {
         }
         let now = now.utc_ms;
 
-        let candidate = sqlx::query_as::<_, (i64, String)>(
-            "SELECT id, state FROM queue_jobs
-             WHERE site_id = ? AND state IN ('queued', 'claimed', 'dispatching', 'uncertain')
-             ORDER BY state = 'queued', id LIMIT 1",
-        )
-        .bind(site_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((job_id, state)) = candidate else {
+        let Some((job_id, state)) = Self::next_claim_candidate(&mut tx, site_id).await? else {
             tx.rollback().await?;
             return Ok((None, None));
         };
 
         let recover = matches!(state.as_str(), "dispatching" | "uncertain");
-        let admission = settings
-            .filter(|_| !recover)
-            .map(|settings| settings.admission(now))
-            .transpose()?;
+        let admission = match scheduled {
+            Some((expected_job_id, settings)) if !recover => {
+                if job_id != expected_job_id {
+                    tx.rollback().await?;
+                    return Ok((None, None));
+                }
+                Some(settings.admission(now)?)
+            }
+            _ => None,
+        };
         if let Some(Decision::Disabled | Decision::Wait { .. }) = admission {
             tx.rollback().await?;
             return Ok((None, admission));

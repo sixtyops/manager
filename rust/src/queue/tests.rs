@@ -558,6 +558,7 @@ async fn scheduled_claim_defers_at_cutoff_without_taking_a_lease() -> Result<(),
         queue
             .claim_scheduled(
                 "site",
+                job_id,
                 &request,
                 || clock(local_start),
                 &window_settings(false)
@@ -568,12 +569,12 @@ async fn scheduled_claim_defers_at_cutoff_without_taking_a_lease() -> Result<(),
 
     let next_monday = local_start + 7 * 24 * 60 * 60_000;
     assert!(matches!(
-        queue.claim_scheduled("site", &request, || clock(cutoff), &settings).await?,
+        queue.claim_scheduled("site", job_id, &request, || clock(cutoff), &settings).await?,
         ScheduledClaim::Deferred { next_start_utc_ms } if next_start_utc_ms == next_monday
     ));
 
     let claim = queue
-        .claim_scheduled("site", &request, || clock(cutoff - 1), &settings)
+        .claim_scheduled("site", job_id, &request, || clock(cutoff - 1), &settings)
         .await?;
     let ScheduledClaim::Ready { lease, window } = claim else {
         return Err(TestError::NoReadyClaim);
@@ -581,6 +582,42 @@ async fn scheduled_claim_defers_at_cutoff_without_taking_a_lease() -> Result<(),
     assert_eq!(lease.generation(), 1);
     assert_eq!(lease.job_id(), job_id);
     assert_eq!(window.cutoff_utc_ms, cutoff);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_claim_does_not_use_later_jobs_cutoff() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let local_start = 1_768_212_000_000; // 2026-01-12 10:00 UTC
+    let clock = TestClock(Instant::now());
+    let now = clock.at(local_start + 60 * 60_000);
+    let request = LeaseRequest::new("worker", now, now.utc_ms + 60_000)?;
+    let first = queue.enqueue("scheduled-a", "site", local_start).await?;
+    let second = queue.enqueue("scheduled-b", "site", local_start).await?;
+    let first_settings = window_settings(true);
+    let second_settings = WindowSettings {
+        ordinal: std::num::NonZeroUsize::MIN.saturating_add(1),
+        ..window_settings(true)
+    };
+
+    assert!(matches!(
+        queue
+            .claim_scheduled("site", first, &request, || now, &first_settings)
+            .await?,
+        ScheduledClaim::Deferred { .. }
+    ));
+    assert!(matches!(
+        queue
+            .claim_scheduled("site", second, &request, || now, &second_settings)
+            .await?,
+        ScheduledClaim::Unavailable
+    ));
+    assert!(
+        queue
+            .current_claim("site", &request, || now)
+            .await?
+            .is_none()
+    );
     Ok(())
 }
 
@@ -594,10 +631,17 @@ async fn scheduled_claim_leaves_readback_available_outside_the_window() -> Resul
     queue
         .transition(&lease, || clock.at(1), Transition::RecordDispatch)
         .await?;
+    let next_job = queue.enqueue("next-scheduled", "site", 1).await?;
 
     let request = LeaseRequest::new("second", clock.at(50), 100)?;
     let claim = queue
-        .claim_scheduled("site", &request, || clock.at(50), &window_settings(true))
+        .claim_scheduled(
+            "site",
+            next_job,
+            &request,
+            || clock.at(50),
+            &window_settings(true),
+        )
         .await?;
     let ScheduledClaim::Recover(lease) = claim else {
         return Err(TestError::NoRecoveryClaim);
