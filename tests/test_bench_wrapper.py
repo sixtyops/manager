@@ -267,6 +267,7 @@ def _make_bench_repo(tmp_path, *, live_wrapper=False):
         wrapper = repo / WRAPPER.relative_to(REPO)
         wrapper.parent.mkdir(parents=True)
         wrapper.write_bytes(WRAPPER.read_bytes())
+        (wrapper.parent / "acceptance_lock.py").touch()
     for cmd in (
         ["git", "init", "-q"],
         ["git", "add", "."],
@@ -375,6 +376,52 @@ def test_live_wrapper_checks_protected_reservation_before_ssh(tmp_path, entry, a
         assert not calls.exists()
     assert "fake-ap-pass" not in output
     assert "fake-manager-pass" not in output
+
+
+@pytest.mark.parametrize("redact_status,tee_status,expected_status", [(0, 0, 0), (17, 0, 17), (0, 19, 19)])
+def test_live_wrapper_rejects_failed_output_pipeline(tmp_path, redact_status, tee_status, expected_status):
+    tmp_path = tmp_path.resolve()
+    env, repo, head = _make_bench_repo(tmp_path, live_wrapper=True)
+    manager = _access_file(tmp_path / "manager.env",
+                           "Manager URL: https://sixtyops-dev.infra.treehouse.mn\n"
+                           "Manager CA file: /tmp/ca.pem\nManager username: fake-user\n"
+                           "Manager password: fake-manager-pass\n")
+    ap = _access_file(tmp_path / "ap.env",
+                      "AP IP: 192.0.2.20\nAP serial: fake-serial\nAP certificate SHA256: fake-cert\n"
+                      "Shared device username: fake-user\nShared device password: fake-ap-pass\n"
+                      "AP owner reservation: 192.0.2.20 fake-serial offline-proof\n")
+    ssh = tmp_path / "ssh"
+    ssh.write_text('#!/bin/sh\ncase "$3" in\n'
+                   "  hostname) echo manager-dev01 ;;\n"
+                   "  flock*) echo ACQUIRED; cat >/dev/null ;;\n"
+                   "  *) exit 90 ;;\nesac\n")
+    python = tmp_path / "python"
+    python.write_text('#!/bin/sh\ncase "$2" in\n'
+                      f"  */redact.py) cat; exit {redact_status} ;;\n"
+                      '  -c) case "$3" in *pytest.main*) echo "fake pytest passed" ;; esac ;;\n'
+                      "  *) exit 91 ;;\nesac\n")
+    tee = tmp_path / "tee"
+    tee.write_text(f'#!/bin/sh\n/usr/bin/tee "$@" || exit $?\nexit {tee_status}\n')
+    for stub in (ssh, python, tee):
+        stub.chmod(0o700)
+    output_dir = tmp_path / "out"
+
+    result = subprocess.run(
+        [str(WRAPPER), head, "--mode", "hardware-acceptance", "--owner-reservation", "offline-proof"],
+        cwd=repo, capture_output=True, text=True, timeout=10,
+        env={**env, "PATH": f"{tmp_path}:{env['PATH']}",
+             "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE": str(manager),
+             "SIXTYOPS_BENCH_AP_ACCESS_FILE": str(ap),
+             "SIXTYOPS_BENCH_DEV_HOST_ALIAS": "fake-host",
+             "SIXTYOPS_BENCH_PYTHON": str(python),
+             "SIXTYOPS_BENCH_SUMMARY_DIR": str(output_dir)},
+    )
+
+    assert "fake pytest passed" in result.stdout
+    assert result.returncode == expected_status, result.stdout + result.stderr
+    summary = next(output_dir.glob("*.summary.txt")).read_text()
+    expected_result = "PASS" if expected_status == 0 else f"FAIL (exit {expected_status})"
+    assert f"overall: {expected_result}\n" in summary
 
 
 def _run_local_poll(tmp_path, *, manager=None, ap=None, legacy=None, python_stub=None, env_extra=None):

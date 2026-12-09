@@ -371,6 +371,17 @@ release_dev_hardware_lock() {
   stop_dev_hardware_lock "$@"
 }
 
+redacted_status() {
+  local command_status=$1 redact_status=$2
+  if [ "$redact_status" -ne 0 ]; then
+    echo "run-readonly-bench: FAIL: redaction failed (exit $redact_status)" >&2
+    if [ "$command_status" -eq 0 ]; then
+      return "$redact_status"
+    fi
+  fi
+  return "$command_status"
+}
+
 # 4. Parse the access file and run one mode in a subshell. The credential
 # values exist only in this subshell and its children.
 set +e
@@ -504,7 +515,8 @@ set +e
         -rfEs --tb=short --show-capture=no \
         "${deselect_args[@]}" "${READONLY_TESTS[@]}" 2>&1 \
         | "$python" "$bench_dir/redact.py"
-      status=${PIPESTATUS[0]}
+      redacted_status "${PIPESTATUS[@]}"
+      status=$?
       ;;
     local-switch)
       env "${unset_args[@]}" "$python" "$bench_dir/readonly_switch.py" --repo "$code_dir" 2>/dev/null
@@ -533,7 +545,8 @@ set +e
             -c pyproject.toml --confcutdir "$code_dir" -p pytest_timeout -p no:cacheprovider \
             -q -s acceptance/hardware/test_live.py
         ) 2>&1 | "$python" -I "$bench_dir/redact.py" {dev_lock_helper_read_fd}<&- {dev_lock_helper_write_fd}>&-
-        status=${PIPESTATUS[0]}
+        redacted_status "${PIPESTATUS[@]}"
+        status=$?
       fi
       ;;
     lab-update)
@@ -552,7 +565,8 @@ set +e
           2>&1 <&"$dev_lock_helper_read_fd" >&"$dev_lock_helper_write_fd" \
           {dev_lock_helper_read_fd}<&- {dev_lock_helper_write_fd}>&- \
           | "$python" "$bench_dir/redact.py" {dev_lock_helper_read_fd}<&- {dev_lock_helper_write_fd}>&-
-        status=${PIPESTATUS[0]}
+        update_statuses=("${PIPESTATUS[@]}")
+        status=${update_statuses[0]}
         if [ "$status" = 75 ]; then
           job_unresolved_reported=1
         elif [ "$status" = 0 ] || [ "$status" = 1 ]; then
@@ -565,7 +579,8 @@ set +e
         if [ "$status" = 0 ]; then
           env "${unset_args[@]}" "$python" "$bench_dir/readonly_poll.py" --repo "$code_dir" 2>&1 \
             | "$python" "$bench_dir/redact.py"
-          status=${PIPESTATUS[0]}
+          redacted_status "${PIPESTATUS[@]}"
+          status=$?
         fi
         if [ "$lab_job_unresolved" = 0 ]; then
           if release_dev_hardware_lock; then
@@ -575,20 +590,24 @@ set +e
             status=1
           fi
         fi
+        redacted_status "$status" "${update_statuses[1]}"
+        status=$?
       fi
       ;;
     local-poll)
       echo "== lane: local-poll (checked-out commit, read-only)"
       env "${unset_args[@]}" "$python" "$bench_dir/readonly_poll.py" --repo "$code_dir" 2>&1 \
         | "$python" "$bench_dir/redact.py"
-      status=${PIPESTATUS[0]}
+      redacted_status "${PIPESTATUS[@]}"
+      status=$?
       ;;
     session-proof)
       echo "== lane: session-proof (checked-out commit, $duration_min min)"
       env "${unset_args[@]}" "$python" "$bench_dir/session_proof.py" \
         --repo "$code_dir" --duration-min "$duration_min" 2>&1 \
         | "$python" "$bench_dir/redact.py"
-      status=${PIPESTATUS[0]}
+      redacted_status "${PIPESTATUS[@]}"
+      status=$?
       ;;
   esac
   if [ "$mode" != local-switch ]; then
@@ -598,8 +617,11 @@ set +e
 ) 2>&1 | tee "$log_file"
 run_statuses=("${PIPESTATUS[@]}")
 run_status=${run_statuses[0]}
-if { [ "$mode" = local-switch ] || [ "$mode" = firmware-stop ]; } && [ "${run_statuses[1]}" -ne 0 ]; then
-  run_status=1
+if [ "${run_statuses[1]}" -ne 0 ]; then
+  echo "run-readonly-bench: FAIL: log writer failed (exit ${run_statuses[1]})" >&2
+  if [ "$run_status" -eq 0 ]; then
+    run_status=${run_statuses[1]}
+  fi
 fi
 set -e
 
