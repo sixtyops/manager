@@ -59,6 +59,9 @@ REQUIRED_TESTS = (
     "acceptance/safety/test_queue_windows.py::test_site_lease_honors_dst_and_cutoff",
     "acceptance/safety/test_executor_stop.py::test_executor_cancel_roles_and_restart",
     "acceptance/safety/test_executor_stop.py::test_executor_restore_discards_cancelled_and_queued_jobs",
+    "acceptance/safety/test_executor_stop.py::test_disconnect_after_accepted_write",
+    "acceptance/safety/test_executor_stop.py::test_recover_uncertain_write",
+    "acceptance/safety/test_executor_stop.py::test_cancel_and_crash_require_readback_before_retry",
 )
 
 

@@ -4,6 +4,9 @@ use super::{
 use crate::{admission::audit, stop};
 use sqlx::{SqliteConnection, SqlitePool};
 
+#[path = "reconcile.rs"]
+mod reconcile;
+
 #[path = "schedule.rs"]
 mod schedule;
 
@@ -130,7 +133,7 @@ impl<A: ClaimAudit> Queue<A> {
     ///
     /// Returns an error when a safety check fails or SQLite cannot commit.
     /// Read back uncertain dispatch state after a commit error.
-    pub async fn grant_permit(
+    pub(crate) async fn grant_permit(
         &self,
         lease: &Lease,
         target_id: i64,
@@ -230,24 +233,11 @@ impl<A: ClaimAudit> Queue<A> {
         })
     }
 
-    /// Commit the known result of the outstanding permit and release the lease.
-    ///
-    /// An active or recovery lease can finish during Stop. Remaining work
-    /// requires a fresh claim and permit. Keep unknown effects in recovery.
-    ///
-    /// # Errors
-    ///
-    /// A stale fence or missing attempt rejects the outcome. A storage or
-    /// audit error rolls back the result. Read back state on a commit error.
-    pub async fn record_outcome(
-        &self,
+    async fn pending_attempt(
+        conn: &mut SqliteConnection,
         lease: &Lease,
-        outcome: AttemptOutcome,
-        read_clock: impl FnOnce() -> ClockReading,
-    ) -> Result<(), QueueError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let now = read_clock();
-        let (target_id, attempt_id): (i64, i64) = sqlx::query_as(
+    ) -> Result<(i64, i64), QueueError> {
+        sqlx::query_as(
             "SELECT a.dispatch_target_id, a.dispatch_audit_id FROM config_job_admission a
              JOIN queue_jobs j ON j.id = a.job_id
              JOIN queue_site_leases l ON l.job_id = j.id AND l.site_id = j.site_id
@@ -260,9 +250,29 @@ impl<A: ClaimAudit> Queue<A> {
         .bind(&lease.owner)
         .bind(lease.generation)
         .bind(lease.expires_at)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(conn)
         .await?
-        .ok_or(QueueError::TransitionRejected)?;
+        .ok_or(QueueError::TransitionRejected)
+    }
+
+    /// Commit the known result of the outstanding permit and release the lease.
+    ///
+    /// An active or recovery lease can finish during Stop. Remaining work
+    /// requires a fresh claim and permit. Keep unknown effects in recovery.
+    ///
+    /// # Errors
+    ///
+    /// A stale fence or missing attempt rejects the outcome. A storage or
+    /// audit error rolls back the result. Read back state on a commit error.
+    pub(crate) async fn record_outcome(
+        &self,
+        lease: &Lease,
+        outcome: AttemptOutcome,
+        read_clock: impl FnOnce() -> ClockReading,
+    ) -> Result<(), QueueError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = read_clock();
+        let (target_id, attempt_id) = Self::pending_attempt(&mut tx, lease).await?;
         if now.monotonic
             >= self
                 .lease_deadline(&lease.site_id, lease.generation)

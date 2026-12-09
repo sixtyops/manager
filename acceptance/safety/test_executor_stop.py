@@ -3,6 +3,11 @@
 import pytest
 
 from acceptance.auth import complete_setup, login
+from acceptance.fakes.config_write import FakeConfigWrite
+from acceptance.safety.executor_recovery import (
+    LEASE, job_path, job_status, prepare_job, restarted_client, step,
+)
+from acceptance.safety.queue_claim import ConfigQueueUnavailable
 
 ISSUE_EXECUTOR = "https://github.com/sixtyops/manager/issues/1073"
 ISSUE_STOP = "https://github.com/sixtyops/manager/issues/1074"
@@ -119,22 +124,118 @@ def test_stop_racing_admission(manager, admin_password):
         assert refused.status_code == 409
 
 
-@pytest.mark.skip(reason="Pending T2 fake-device hook accept_write_then_disconnect in #1095.")
 @pytest.mark.known_bug(
-    reason="Python does not record a disconnect after an accepted device write.",
+    reason="Python does not serve GET /api/config/stop for executor recovery.",
     issue=ISSUE_EXECUTOR,
+    raises=ConfigQueueUnavailable,
 )
-def test_disconnect_after_accepted_write(manager, admin_password):
-    raise NotImplementedError("Requires the accept_write_then_disconnect fake-device hook from #1095.")
+def test_disconnect_after_accepted_write(target, admin_password):
+    job = prepare_job(target, admin_password)
+    fake = FakeConfigWrite()
+    with fake.serve() as address:
+        assert step(target, job, address, fault="jump_while_pending") == {
+            "state": "pending", "blocked": True,
+        }
+        assert step(target, job, address, 1)["state"] == "unavailable"
+        with restarted_client(target, admin_password) as client:
+            first = job_status(client, job)
+            stopped = client.post("/api/config/stop", json={"reason": "Hold during readback"})
+            assert stopped.status_code == 200
+        assert first["state"] == "dispatching"
+        attempt = first["attempt"]["id"]
+        assert first["attempt"]["state"] == "recovery_pending"
+        assert fake.values[job["target_id"]] == b"192.0.2.13"
+        assert fake.events == [("write", job["target_id"], attempt)]
+
+        assert step(target, job, address, LEASE + 1)["state"] == "resolved"
+        with restarted_client(target, admin_password) as client:
+            verified = job_status(client, job)
+        assert verified["state"] == "done"
+        assert verified["attempt"] == {"id": attempt, "state": "succeeded"}
+        assert fake.events == [
+            ("write", job["target_id"], attempt), ("read", job["target_id"], attempt),
+        ]
 
 
-@pytest.mark.skip(reason="Pending T2 fake-device hook accept_write_then_disconnect in #1095.")
 @pytest.mark.known_bug(
-    reason="Python does not recover an uncertain accepted device write.",
-    issue="https://github.com/sixtyops/manager/issues/1075",
+    reason="Python does not serve GET /api/config/stop for executor recovery.",
+    issue=ISSUE_EXECUTOR,
+    raises=ConfigQueueUnavailable,
 )
-def test_recover_uncertain_write(manager, admin_password):
-    raise NotImplementedError("Requires the accept_write_then_disconnect fake-device hook from #1095.")
+def test_recover_uncertain_write(target, admin_password):
+    job = prepare_job(target, admin_password)
+    fake = FakeConfigWrite()
+    fake.write_fault = "no_effect"
+    with fake.serve() as address:
+        assert step(target, job, address)["state"] == "pending"
+        with restarted_client(target, admin_password) as client:
+            attempt = job_status(client, job)["attempt"]["id"]
+        target_id = job["target_id"]
+        for index, fault in enumerate(("failed", "unknown"), start=1):
+            fake.read_fault = fault
+            assert step(target, job, address, index * (LEASE + 1))["state"] == "pending"
+            with restarted_client(target, admin_password) as client:
+                status = job_status(client, job)
+            assert status["attempt"] == {"id": attempt, "state": "recovery_pending"}
+            assert fake.events == [("write", target_id, attempt)] + [("read", target_id, attempt)] * index
+
+        fake.read_fault = None
+        assert step(target, job, address, 3 * (LEASE + 1))["state"] == "resolved"
+        with restarted_client(target, admin_password) as client:
+            assert job_status(client, job)["attempt"] == {"id": attempt, "state": "no_effect"}
+            assert client.put("/api/settings", json={"schedule_enabled": "false"}).status_code == 200
+        assert step(target, job, address, 4 * (LEASE + 1))["state"] == "denied"
+        assert fake.events == [("write", target_id, attempt)] + [("read", target_id, attempt)] * 3
+        with restarted_client(target, admin_password) as client:
+            assert client.put("/api/settings", json={"schedule_enabled": "true"}).status_code == 200
+
+        fake.write_fault = "acknowledge"
+        assert step(target, job, address, 5 * (LEASE + 1))["state"] == "resolved"
+        with restarted_client(target, admin_password) as client:
+            verified = job_status(client, job)
+        retry = verified["attempt"]["id"]
+        assert retry > attempt
+        assert verified["state"] == "done"
+        assert verified["attempt"]["state"] == "succeeded"
+        assert fake.events == [("write", target_id, attempt)] + [("read", target_id, attempt)] * 3 + [
+            ("write", target_id, retry), ("read", target_id, retry),
+        ]
+
+
+@pytest.mark.known_bug(
+    reason="Python does not serve GET /api/config/stop for executor recovery.",
+    issue=ISSUE_EXECUTOR,
+    raises=ConfigQueueUnavailable,
+)
+def test_cancel_and_crash_require_readback_before_retry(target, admin_password):
+    job = prepare_job(target, admin_password)
+    fake = FakeConfigWrite()
+    with fake.serve() as address:
+        step(target, job, address, fault="crash_after_dispatch")
+        with restarted_client(target, admin_password) as client:
+            assert client.post(f"{job_path(job)}/cancel").status_code == 204
+            cancelled = job_status(client, job)
+        assert cancelled["cancel_requested"] is True
+        attempt = cancelled["attempt"]["id"]
+        pending = {"id": attempt, "state": "recovery_pending"}
+        assert cancelled["attempt"] == pending
+
+        assert step(target, job, address, LEASE + 1, fault="abort_before_commit") == {
+            "state": "aborted",
+        }
+        with restarted_client(target, admin_password) as client:
+            assert job_status(client, job)["attempt"] == pending
+        assert step(target, job, address, 2 * (LEASE + 1))["state"] == "resolved"
+        with restarted_client(target, admin_password) as client:
+            verified = job_status(client, job)
+        assert verified["state"] == "cancelled"
+        assert verified["attempt"] == {"id": attempt, "state": "succeeded"}
+        assert step(target, job, address, 3 * (LEASE + 1))["state"] == "unavailable"
+        assert fake.events == [
+            ("write", job["target_id"], attempt),
+            ("read", job["target_id"], attempt),
+            ("read", job["target_id"], attempt),
+        ]
 
 
 @pytest.mark.known_bug(
