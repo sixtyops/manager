@@ -215,6 +215,13 @@ impl Inventory {
                 | PollResult::CertificateChanged(_)
                 | PollResult::Failed(ReadError::CertificateChanged)
         );
+        let next_poll_seconds = match result {
+            PollResult::Failed(ReadError::RetryAfter { delay }) => {
+                i64::try_from(delay.as_secs().clamp(120, 3600)).unwrap_or(3600)
+            }
+            _ if proof.is_some() => 90,
+            _ => 120,
+        };
         Self::write_status(tx, id, proof.is_some(), at).await?;
         sqlx::query(
             "UPDATE devices SET last_poll_operation_key = ?1, last_error = ?2, pending_fingerprint = ?3,
@@ -229,7 +236,7 @@ impl Inventory {
         .bind(pending)
         .bind(proof.map(|identity| &identity.serial))
         .bind(proof.map(|identity| &identity.firmware))
-        .bind(if proof.is_some() { 90 } else { 120 })
+        .bind(next_poll_seconds)
         .bind(clear_pin)
         .bind(id)
         .execute(&mut **tx)

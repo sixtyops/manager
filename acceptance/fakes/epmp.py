@@ -23,7 +23,7 @@ class FakeEPMP:
     verified = False
 
     def __init__(self, ip, *, running="5.11.0", inactive="5.10.4", image_version="5.11.1",
-                 role="SM", fault=None, clock=monotonic, reply_delay=0):
+                 role="SM", fault=None, clock=monotonic, reply_delay=0, serial=None):
         self.ip = ip
         self.running = running
         self.inactive = inactive
@@ -31,6 +31,7 @@ class FakeEPMP:
         self.fault = fault
         self.clock = clock
         self.reply_delay = reply_delay
+        self.serial = serial
         self.sku, mode, ptp = {"SM": (53560, "2", "1"), "AP": (53264, "1", "0")}[role]
         self.config = {
             "systemConfigDeviceName": "fake-epmp",
@@ -82,6 +83,8 @@ class FakeEPMP:
         template = {"config_id": "0"}
         if endpoint == "get_param":
             props = self.config | {RUNNING: self.running, INACTIVE: self.inactive}
+            if self.serial is not None:
+                props["cambiumDeviceSerialNumber"] = self.serial
             if form.get("act") == "status" and form.get("applyStatusNeeded") == "true":
                 template["applyFinished"] = int(self.pending is None)
                 if self.pending is not None:

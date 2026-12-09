@@ -12,7 +12,10 @@ macro_rules! poll_target_sql {
                AND model COLLATE NOCASE IN ('TNA-301', 'TNA-303X') AND role IN ('ap', 'cpe'))
               OR (vendor = 'ubiquiti' COLLATE NOCASE
                AND ((model = 'Wave-AP' COLLATE NOCASE AND role = 'ap')
-                    OR (model = 'Wave-Nano' COLLATE NOCASE AND role = 'cpe'))))",
+                    OR (model = 'Wave-Nano' COLLATE NOCASE AND role = 'cpe')))
+              OR (vendor = 'cambium' COLLATE NOCASE
+               AND ((model = 'ePMP 4600' COLLATE NOCASE AND role = 'ap')
+                    OR (model = 'ePMP 4616' COLLATE NOCASE AND role = 'cpe'))))",
             $after
         )
     };

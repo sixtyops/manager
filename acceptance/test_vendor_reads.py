@@ -19,6 +19,7 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from .auth import complete_setup, login
+from .fakes.epmp import LUCI as EPMP_LUCI, FakeEPMP
 from .fakes.tachyon import FakeTachyon
 from .fakes.wave import API as WAVE_API, FakeWave
 from .test_inventory import verify_inventory_recovery
@@ -324,8 +325,6 @@ def _wait_for_poll(read, ready):
 @pytest.mark.skipif(os.environ.get("ACCEPTANCE_TARGET") != "rust", reason="Requires the Rust poller")
 @pytest.mark.parametrize("role, model", [("ap", "Wave-AP"), ("cpe", "Wave-Nano")], ids=["ap", "cpe"])
 def test_wave_poll(target, admin_password, tmp_path, role, model):
-    tls, fingerprint = _device_tls(tmp_path / "tls", ca="FALSE")
-    pin = bytes(fingerprint)
     wave = FakeWave(IP, poll_role=role)
     requests = []
 
@@ -336,15 +335,71 @@ def test_wave_poll(target, admin_password, tmp_path, role, model):
 
         do_GET = do_POST = do_PUT = dispatch
 
-    with (_device(tls, Handler, port=443), target.start(fake_device_ips=(IP,)) as manager,
+    _check_vendor_poll(
+        target, admin_password, tmp_path, Handler, requests,
+        "Ubiquiti", role, model, wave.serial, wave.firmware,
+    )
+    assert requests == [
+        ("GET", f"{WAVE_API}/public/device"),
+        ("POST", f"{WAVE_API}/user/login"),
+        ("GET", f"{WAVE_API}/device"),
+        ("GET", f"{WAVE_API}/system/airos/configuration"),
+        ("POST", f"{WAVE_API}/user/logout"),
+    ]
+
+
+@pytest.mark.skipif(os.environ.get("ACCEPTANCE_TARGET") != "rust", reason="Requires the Rust poller")
+@pytest.mark.parametrize("role, model", [("ap", "ePMP 4600"), ("cpe", "ePMP 4616")], ids=["ap", "cpe"])
+def test_epmp_poll(target, admin_password, role, model):
+    radio = FakeEPMP(IP, role={"ap": "AP", "cpe": "SM"}[role], serial="epmp-fixture")
+    requests = []
+
+    class Handler(radio.handler()):
+        def do_GET(self):
+            requests.append((self.command, self.path))
+            super().do_GET()
+
+        def dispatch(self, form, image):
+            endpoint = "login" if self.path == EPMP_LUCI else self.path.rpartition("/admin/")[2]
+            requests.append((self.command, endpoint))
+            if endpoint == "get_param":
+                assert form == {"act": "config_regular", "debug": "true"}
+            return super().dispatch(form, image)
+
+    _check_vendor_poll(target, admin_password, Handler, requests, "Cambium", role, model,
+                       radio.serial, radio.running)
+    assert requests == [
+        ("GET", "/js/cambium_sku.js"),
+        ("POST", "login"),
+        ("POST", "get_param"),
+        ("POST", "logout"),
+    ]
+    assert radio.expires is None
+
+
+def _check_vendor_poll(
+    target, admin_password, handler, requests, vendor, role, model, serial, firmware
+):
+    with TemporaryDirectory() as tls_dir:
+        tls, fingerprint = _device_tls(Path(tls_dir), ca="FALSE")
+    _check_epmp_poll_with_tls(target, admin_password, tls, fingerprint, handler,
+                              requests, vendor, role, model, serial, firmware)
+
+
+def _check_epmp_poll_with_tls(
+    target, admin_password, tls, fingerprint, handler, requests, vendor, role, model,
+    serial, firmware
+):
+    pin = bytes(fingerprint)
+    with (_device(tls, handler, port=443), target.start(fake_device_ips=(IP,)) as manager,
           manager.client() as client, closing(sqlite3.connect(manager.db_path)) as db):
         complete_setup(client, admin_password)
         login(client, "admin", admin_password)
         verify_inventory_recovery(client)
-        site = client.post("/api/sites", json={"name": "Wave site"})
+        site = client.post("/api/sites", json={"name": "Vendor poll site"})
         assert site.status_code == 200
         fields = {
-            "site_id": site.json()["id"], "vendor": "Ubiquiti",
+            "site_id": site.json()["id"], "vendor": vendor,
             "username": "admin", "password": "fake",
         }
         if role == "cpe":
@@ -357,7 +412,7 @@ def test_wave_poll(target, admin_password, tmp_path, role, model):
         assert registered.status_code == 200
         device_id = registered.json()["id"]
 
-        # Pin approval and verified identity have no public HTTP fields yet.
+        # Pin approval uses the public contract added in https://github.com/sixtyops/manager/issues/1144.
         def observation():
             return db.execute(
                 "SELECT pending_fingerprint, last_error, verified_serial, firmware_version "
@@ -385,11 +440,6 @@ def test_wave_poll(target, admin_password, tmp_path, role, model):
 
         online = _wait_for_poll(status, lambda row: row["status"] == "online")
         assert online["last_seen_at"] > 0
-        assert observation() == (None, None, wave.serial, wave.firmware)
-        assert requests == [
-            ("GET", f"{WAVE_API}/public/device"),
-            ("POST", f"{WAVE_API}/user/login"),
-            ("GET", f"{WAVE_API}/device"),
-            ("GET", f"{WAVE_API}/system/airos/configuration"),
-            ("POST", f"{WAVE_API}/user/logout"),
-        ]
+        assert online["vendor"].casefold() == vendor.casefold()
+        assert online["model"] == model
+        assert observation() == (None, None, serial, firmware)

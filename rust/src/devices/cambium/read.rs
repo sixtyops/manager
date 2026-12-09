@@ -5,7 +5,7 @@
 mod tests;
 #[expect(
     clippy::duplicate_mod,
-    reason = "Cambium reuses the Tachyon TLS source in the test build."
+    reason = "Cambium reuses the Tachyon TLS source."
 )]
 #[path = "../tachyon/read/tls.rs"]
 mod tls;
@@ -17,7 +17,10 @@ use reqwest::header::{COOKIE, HeaderValue, LOCATION, SET_COOKIE};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde_json::{Map, Value};
 use thiserror::Error;
-use tokio::time::{Instant, timeout_at};
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout, timeout_at},
+};
 use zeroize::Zeroizing;
 
 use crate::read_contract::{Credential, Identity, ReadError, ReadOutcome, Role, Target};
@@ -98,14 +101,37 @@ struct Radio<'a> {
     verifier: &'a PinVerifier,
 }
 
-/// Read one ePMP device while the caller holds its poll permit.
-/// Drive the future to completion so it can release the session within the deadline.
+#[cfg(test)]
+async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Poll, PollError> {
+    let (_stop, mut receiver) = watch::channel(false);
+    read_poll(target, credential, true, &mut receiver).await
+}
+
+/// Read one ePMP device while the caller holds its site lease and poll permit.
+/// Drive the future to completion so it can release a known session within the deadline.
 /// Defer later polls for the delay returned with a lockout or session limit.
-///
-/// # Errors
-///
-/// Returns a redacted error for transport, authentication, identity, export, or cleanup failure.
-pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Poll, PollError> {
+pub(crate) async fn poll_status(
+    target: Target<'_>,
+    credential: &Credential<'_>,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<ReadOutcome, PollError> {
+    read_poll(target, credential, false, stop).await.map(
+        |Poll {
+             outcome,
+             native_export,
+         }| {
+            drop(native_export);
+            outcome
+        },
+    )
+}
+
+async fn read_poll(
+    target: Target<'_>,
+    credential: &Credential<'_>,
+    export: bool,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Poll, PollError> {
     let deadline = target.deadline;
     timeout_at(deadline, async {
         let (client, verifier) = tls::client(target.approved_pin)?;
@@ -115,7 +141,11 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
             verifier: &verifier,
         };
         if target.approved_pin.is_none() {
-            let result = radio.send(radio.client.head(&radio.base)).await;
+            let result = tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopping| *stopping) => return Err(ReadError::Deadline.into()),
+                result = radio.send(radio.client.head(&radio.base)) => result,
+            };
             return match verifier.refusal.get() {
                 Some(Refusal::Pending(pin)) => Ok(Poll {
                     outcome: ReadOutcome::TrustPending(*pin),
@@ -128,7 +158,11 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
         let sku = radio
             .client
             .get(format!("{}/js/cambium_sku.js", radio.base));
-        let sku = radio.reply(sku, MAX_STATUS).await?;
+        let sku = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopping| *stopping) => return Err(ReadError::Deadline.into()),
+            sku = radio.reply(sku, MAX_STATUS) => sku?,
+        };
         let (model, firmware) = fingerprint(&sku)?;
         if !model.eq_ignore_ascii_case(&target.expected.model) {
             return Err(ReadError::IdentityMismatch.into());
@@ -139,17 +173,28 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
                 .min(Duration::from_secs(1));
             let read_deadline = deadline - reserve;
             let mut session = None;
-            let result = timeout_at(read_deadline, async {
-                radio.login(credential, &mut session).await?;
-                let session = session.as_ref().ok_or(ReadError::Authentication)?;
-                radio.read(session, &target, model, firmware).await
-            })
-            .await
-            .unwrap_or(Err(ReadError::Deadline.into()));
+            let result = tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopping| *stopping) => Err(ReadError::Deadline.into()),
+                result = timeout_at(read_deadline, async {
+                    radio.login(credential, &mut session).await?;
+                    let session = session.as_ref().ok_or(ReadError::Authentication)?;
+                    radio.read(session, &target, model, firmware, export).await
+                }) => result.unwrap_or(Err(ReadError::Deadline.into())),
+            };
             let Some(session) = session else {
                 return result;
             };
-            let logout = radio.logout(&session).await;
+            let logout = radio.logout(&session);
+            tokio::pin!(logout);
+            let logout = tokio::select! {
+                biased;
+                () = async { let _ = stop.wait_for(|stopping| *stopping).await; } => {
+                    let _ = timeout(Duration::from_secs(1), &mut logout).await;
+                    return Err(ReadError::Deadline.into());
+                }
+                result = &mut logout => result,
+            };
             if !retry && matches!(result, Err(PollError::Read(ReadError::SessionExpired))) {
                 if !matches!(logout, Err(ReadError::SessionExpired)) {
                     logout?;
@@ -281,6 +326,7 @@ impl Radio<'_> {
         target: &Target<'_>,
         model: &str,
         firmware: &str,
+        export: bool,
     ) -> Result<Poll, PollError> {
         let request = self
             .post(session, "get_param")
@@ -309,6 +355,31 @@ impl Radio<'_> {
             return Err(ReadError::IdentityMismatch.into());
         }
 
+        let native_export = if export {
+            Some(self.read_export(session, props, role).await?)
+        } else {
+            None
+        };
+        Ok(Poll {
+            outcome: ReadOutcome::Verified {
+                identity: Identity {
+                    model: model.to_owned(),
+                    serial: serial.to_owned(),
+                    role,
+                    firmware: firmware.to_owned(),
+                },
+                observed_at: Timestamp::now(),
+            },
+            native_export,
+        })
+    }
+
+    async fn read_export(
+        &self,
+        session: &Session,
+        props: &Json,
+        role: Role,
+    ) -> Result<Zeroizing<Vec<u8>>, PollError> {
         let request = self
             .post(session, "config_export")
             .form(&[("opts", "json")]);
@@ -332,18 +403,7 @@ impl Radio<'_> {
         {
             return Err(PollError::IncompleteExport);
         }
-        Ok(Poll {
-            outcome: ReadOutcome::Verified {
-                identity: Identity {
-                    model: model.to_owned(),
-                    serial: serial.to_owned(),
-                    role,
-                    firmware: firmware.to_owned(),
-                },
-                observed_at: Timestamp::now(),
-            },
-            native_export: Some(native_export),
-        })
+        Ok(native_export)
     }
 }
 

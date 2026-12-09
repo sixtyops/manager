@@ -133,6 +133,28 @@ fn proof(serial: &str) -> PollResult {
 }
 
 #[tokio::test]
+async fn poll_authentication_retry_stores_the_reported_delay_within_bounds() {
+    for (reported, expected) in [(60, 120), (180, 180), (7200, 3600)] {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(&root).await;
+        let (lease, now) = fixture.claim(0).await;
+        let result = PollResult::Failed(ReadError::RetryAfter {
+            delay: Duration::from_secs(reported),
+        });
+        assert!(fixture.record(&lease, now, fixture.at(0), result).await);
+        let (scheduled_at, last_error, current_time): (i64, String, i64) = sqlx::query_as(
+            "SELECT next_poll_at, last_error, unixepoch() FROM devices WHERE id = ?",
+        )
+        .bind(fixture.fence.device_id)
+        .fetch_one(&fixture.inventory.store.database)
+        .await
+        .unwrap();
+        assert!((fixture.at(0) + expected..=current_time + expected).contains(&scheduled_at));
+        assert_eq!(last_error, "authentication_limited");
+    }
+}
+
+#[tokio::test]
 async fn verified_poll_can_follow_pin_discovery_in_the_same_second() {
     let root = tempfile::tempdir().unwrap();
     let mut fixture = Fixture::new(&root).await;

@@ -116,6 +116,9 @@ device = ReaderDevice(
 class Handler(device.handler()):
     def end_headers(self):
         super().end_headers()
+        if fault == "slow_status" and self.path.endswith("/admin/get_param"):
+            print("reading status", flush=True)
+            release_reply.wait(timeout=10)
         if (
             (fault == "slow_login_body" and self.path == LUCI)
             or (fault == "slow_export" and self.path.endswith("/admin/config_export"))
@@ -182,7 +185,7 @@ with ThreadingHTTPServer((device.ip, 0), Handler) as server:
         server.shutdown()
         thread.join()
         if fault in {
-            "slow_login_body", "oversized_login_body", "slow_export",
+            "slow_login_body", "oversized_login_body", "slow_export", "slow_status",
             "offsite_redirect_path_token", "offsite_redirect_body_token",
         }:
             assert device.expires is None, "logout must release the session"

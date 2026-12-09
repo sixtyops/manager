@@ -218,6 +218,8 @@ async fn unsupported_targets_are_excluded_from_scan_claim_and_reader_input() {
         ("Tachyon", "TNA-399"),
         ("Ubiquiti", "Wave-LR"),
         ("Ubiquiti", "Wave-Nano"),
+        ("Cambium", "ePMP 3000"),
+        ("Cambium", "ePMP 4616"),
         ("Other", "Wave-AP"),
     ] {
         sqlx::query("UPDATE devices SET vendor = ?, model = ? WHERE id = 1")
