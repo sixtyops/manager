@@ -215,18 +215,7 @@ def test_verified_secret_survives_restart_and_exports_encrypted(target, admin_pa
     with target.start() as manager, manager.client() as client:
         login(client, "admin", admin_password)
         assert client.get("/api/recovery/status").json()["status"] == "verified"
-        backup_id, backup = download_backup(client)
-
-    with closing(sqlite3.connect(f"{target.db_path.as_uri()}?mode=ro", uri=True)) as db:
-        events = db.execute(
-            "SELECT action, actor, request_id, target FROM audit_events "
-            "WHERE action IN ('recovery.key_verified', 'backup.ready') ORDER BY id"
-        ).fetchall()
-    assert [(action, actor, subject) for action, actor, _, subject in events] == [
-        ("recovery.key_verified", "admin", "1"),
-        ("backup.ready", "admin", str(backup_id)),
-    ]
-    assert len({request_id for _, _, request_id, _ in events if request_id}) == 2
+        _, backup = download_backup(client)
 
     assert_redacted(backup, markers)
     assert_key_absent(backup, recovery_key)

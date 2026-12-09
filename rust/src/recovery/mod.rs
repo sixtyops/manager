@@ -24,7 +24,9 @@ pub enum StoreError {
     AlreadyConfigured,
     #[error("Check the recovery key and store integrity.")]
     Authentication,
-    #[error("Use separate private service key and backup directories.")]
+    #[error(
+        "Use separate service key and backup directories with mode 0700 owned by the Manager user."
+    )]
     InvalidDirectory,
     #[error("The secret version or backup is unavailable.")]
     Unavailable,
