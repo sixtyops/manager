@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use sqlx::{
     SqlitePool,
     migrate::Migrator,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use tokio::time::timeout;
 
@@ -27,6 +27,7 @@ impl Database {
             .map_err(StartupError::DatabasePath)?;
         let options = SqliteConnectOptions::new()
             .filename(path)
+            .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(1));
         let database = SqlitePoolOptions::new()
             .max_connections(4)

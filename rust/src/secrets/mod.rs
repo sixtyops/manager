@@ -1,4 +1,5 @@
-use sqlx::{Sqlite, Transaction};
+use fernet::{Fernet, MultiFernet};
+use sqlx::{Sqlite, SqliteConnection, Transaction};
 use zeroize::Zeroizing;
 
 use crate::recovery::{SecretStore, StoreError};
@@ -31,8 +32,7 @@ impl SecretStore {
         .bind(id)
         .fetch_one(&mut **tx)
         .await?;
-        let mut payload = Zeroizing::new(secret_context(id, version, generation).into_bytes());
-        payload.extend_from_slice(value);
+        let payload = secret_payload(id, version, generation, value);
         let ciphertext = keyring.encrypt(&payload);
         sqlx::query("INSERT INTO secret_versions VALUES (?, ?, 'pending', ?, ?)")
             .bind(id)
@@ -113,16 +113,73 @@ impl SecretStore {
         if generation != active_generation {
             return Err(StoreError::Authentication);
         }
-        let data = Zeroizing::new(
-            keyring
-                .decrypt(&token)
-                .map_err(|_| StoreError::Authentication)?,
-        );
-        let value = data
-            .strip_prefix(secret_context(id, version, generation).as_bytes())
-            .ok_or(StoreError::Authentication)?;
-        Ok(Zeroizing::new(value.to_vec()))
+        decrypt_secret(&keyring, id, version, generation, &token)
     }
+}
+
+pub(crate) async fn reencrypt_versions(
+    conn: &mut SqliteConnection,
+    old_generation: i64,
+    old_keyring: &MultiFernet,
+    generation: i64,
+    new_key: &Fernet,
+) -> Result<(), StoreError> {
+    let mut cursor = (String::new(), 0_i64);
+    loop {
+        let rows: Vec<(String, i64, i64, String)> = sqlx::query_as(
+            "SELECT secret_id, version, generation, ciphertext FROM secret_versions
+             WHERE (secret_id, version) > (?, ?) ORDER BY secret_id, version LIMIT 16",
+        )
+        .bind(&cursor.0)
+        .bind(cursor.1)
+        .fetch_all(&mut *conn)
+        .await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for (id, version, stored_generation, ciphertext) in rows {
+            if stored_generation != old_generation {
+                return Err(StoreError::Authentication);
+            }
+            let value = decrypt_secret(old_keyring, &id, version, stored_generation, &ciphertext)?;
+            let payload = secret_payload(&id, version, generation, &value);
+            sqlx::query(
+                "UPDATE secret_versions SET generation = ?, ciphertext = ?
+                 WHERE secret_id = ? AND version = ?",
+            )
+            .bind(generation)
+            .bind(new_key.encrypt(&payload))
+            .bind(&id)
+            .bind(version)
+            .execute(&mut *conn)
+            .await?;
+            cursor = (id, version);
+        }
+    }
+}
+
+fn secret_payload(id: &str, version: i64, generation: i64, value: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut payload = Zeroizing::new(secret_context(id, version, generation).into_bytes());
+    payload.extend_from_slice(value);
+    payload
+}
+
+fn decrypt_secret(
+    keyring: &MultiFernet,
+    id: &str,
+    version: i64,
+    generation: i64,
+    token: &str,
+) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    let data = Zeroizing::new(
+        keyring
+            .decrypt(token)
+            .map_err(|_| StoreError::Authentication)?,
+    );
+    let value = data
+        .strip_prefix(secret_context(id, version, generation).as_bytes())
+        .ok_or(StoreError::Authentication)?;
+    Ok(Zeroizing::new(value.to_vec()))
 }
 
 fn secret_context(id: &str, version: i64, generation: i64) -> String {

@@ -51,3 +51,21 @@ Fernet 0.2.2 uses MPL-2.0. The crate supplies MultiFernet with RustCrypto for
 the static build. When distributing the binary, provide the crate source and
 its license notice. OpenBao/Vault and scoped AppRole rotation remain a
 follow-on. See [#1089](https://github.com/sixtyops/manager/issues/1089).
+
+## Online rotation
+
+**Key points.** Rotate the data key while Manager serves secret reads. Use
+the installation's saved recovery key to open backups from any generation.
+
+**Detail.** `POST /api/recovery/rotate` accepts a positive `operation_id`.
+Manager generates an ID if you omit it. It returns 200 with `status` set to
+`complete`, the `operation_id`, and the committed `generation`. After a
+lost response, retry with the same operation ID to read its result. Operation
+IDs are shared by administrators on the installation. The recovery status
+includes the latest committed `rotation_operation_id`.
+
+Manager wraps the new data key with the saved recovery key and reuses its
+service key slot. Manager re-encrypts pending, verified, and retired secret
+versions. SQLite commits the ciphertext, wrapped keyring, result, and audit
+event together. Secret reads use the last committed generation during the
+rewrite. After restart, Manager uses the committed generation.

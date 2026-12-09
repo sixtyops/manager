@@ -20,6 +20,7 @@ pub(crate) fn router(store: SecretStore) -> Router {
         .route("/api/recovery/status", get(status))
         .route("/api/recovery/setup", post(setup))
         .route("/api/recovery/verify", post(verify))
+        .route("/api/recovery/rotate", post(rotate))
         .route("/api/secrets", post(stage_secret))
         .route("/api/backups", post(export))
         .route("/api/backups/{id}/download", get(download))
@@ -49,6 +50,12 @@ struct Secret {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rotate {
+    operation_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
 struct Export {
     operation_id: Option<i64>,
 }
@@ -66,7 +73,11 @@ async fn status(State(store): State<SecretStore>) -> Result<impl IntoResponse, A
         RecoveryStatus::Unverified => "unverified",
         RecoveryStatus::Verified => "verified",
     };
-    Ok(Json(json!({ "status": status })))
+    let mut result = json!({ "status": status });
+    if let Some(id) = store.current_rotation_id().await? {
+        result["rotation_operation_id"] = json!(id);
+    }
+    Ok(Json(result))
 }
 
 async fn setup(
@@ -84,6 +95,15 @@ async fn verify(
 ) -> Result<impl IntoResponse, ApiError> {
     store.verify(&input(body)?.recovery_key, &admin).await?;
     Ok(Json(json!({ "status": "verified" })))
+}
+
+async fn rotate(
+    State(store): State<SecretStore>,
+    Extension(admin): Extension<Admin>,
+    body: Input<Rotate>,
+) -> Result<impl IntoResponse, ApiError> {
+    let operation_id = operation_id_or_generate(input(body)?.operation_id)?;
+    Ok(Json(store.rotate_recovery(operation_id, &admin).await?))
 }
 
 async fn stage_secret(
@@ -114,15 +134,18 @@ async fn export(
     Extension(admin): Extension<Admin>,
     body: Input<Export>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let operation_id = if let Some(id) = input(body)?.operation_id {
-        id
-    } else {
-        let mut bytes = [0; 8];
-        getrandom::fill(&mut bytes).map_err(|_| AuthError::Crypto)?;
-        (i64::from_ne_bytes(bytes) & ((1 << 52) - 1)) + 1
-    };
+    let operation_id = operation_id_or_generate(input(body)?.operation_id)?;
     let backup_id = store.export(operation_id, admin).await?;
     Ok((StatusCode::CREATED, Json(json!({ "backup_id": backup_id }))))
+}
+
+fn operation_id_or_generate(provided: Option<i64>) -> Result<i64, AuthError> {
+    if let Some(id) = provided {
+        return Ok(id);
+    }
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes).map_err(|_| AuthError::Crypto)?;
+    Ok((i64::from_ne_bytes(bytes) & ((1 << 52) - 1)) + 1)
 }
 
 async fn download(

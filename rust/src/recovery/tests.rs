@@ -10,7 +10,7 @@ use tokio::io::AsyncReadExt;
 
 use super::*;
 
-const MARKER: &[u8] = b"module-test-secret-marker";
+pub(super) const MARKER: &[u8] = b"module-test-secret-marker";
 static MIGRATIONS: Migrator = sqlx::migrate!();
 
 async fn database(path: &Path) -> SqlitePool {
@@ -304,7 +304,7 @@ async fn export_contains_ciphertext_and_requires_the_recovery_key() {
     assert!(plaintext.ends_with(MARKER));
 }
 
-async fn reject_audit(pool: &SqlitePool) {
+pub(super) async fn reject_audit(pool: &SqlitePool) {
     sqlx::query(
         "CREATE TRIGGER reject_audit BEFORE INSERT ON audit_events
          BEGIN SELECT RAISE(ABORT, 'Audit rejected'); END",

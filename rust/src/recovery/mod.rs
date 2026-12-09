@@ -1,6 +1,7 @@
 //! Recovery setup and the private store for device secrets.
 
 mod files;
+mod rotation;
 pub(crate) mod web;
 
 use std::{path::PathBuf, sync::Arc};
@@ -53,6 +54,8 @@ pub struct SecretStore {
     pub(crate) writes: Arc<Mutex<()>>,
     pub(crate) backup_dir: PathBuf,
     key_dir: PathBuf,
+    #[cfg(test)]
+    rotation_pause: Option<Arc<tokio::sync::Barrier>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -86,6 +89,8 @@ impl SecretStore {
             writes: Arc::new(Mutex::new(())),
             backup_dir,
             key_dir,
+            #[cfg(test)]
+            rotation_pause: None,
         };
         store.reconcile_slots().await?;
         store.reconcile_exports().await?;
@@ -138,14 +143,11 @@ impl SecretStore {
             return Err(StoreError::AlreadyConfigured);
         }
         let recovery_key = Zeroizing::new(Fernet::generate_key());
-        let cipher = Fernet::new(&recovery_key).ok_or(StoreError::Authentication)?;
         let keyring = Keyring {
             generation: 1,
             keys: vec![Zeroizing::new(Fernet::generate_key())],
         };
-        let serialized =
-            Zeroizing::new(serde_json::to_vec(&keyring).map_err(|_| StoreError::Authentication)?);
-        let wrapped_keyring = cipher.encrypt(&serialized);
+        let wrapped_keyring = wrap_keyring(&recovery_key, &keyring)?;
         let slot = files::write_slot(self.key_dir.clone(), recovery_key.clone()).await?;
         sqlx::query(
             "INSERT INTO recovery_keyring VALUES (1, 1, ?, 1, ?, 0)
@@ -219,6 +221,13 @@ async fn recovery_row(
     )
     .fetch_optional(connection)
     .await
+}
+
+fn wrap_keyring(key: &str, keyring: &Keyring) -> Result<String, StoreError> {
+    let wrapper = Fernet::new(key).ok_or(StoreError::Authentication)?;
+    let serialized =
+        Zeroizing::new(serde_json::to_vec(keyring).map_err(|_| StoreError::Authentication)?);
+    Ok(wrapper.encrypt(&serialized))
 }
 
 fn unwrap_keyring(row: &RecoveryRow, key: &str) -> Result<MultiFernet, StoreError> {
