@@ -396,3 +396,27 @@ async fn target_count_includes_backoff_and_excludes_pending_trust() {
         .unwrap();
     assert_eq!(inventory.pollable_target_count().await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn stale_alert_counts_supported_wave_and_excludes_unsupported_models() {
+    let (_root, database, _service, inventory) = poll_fixture("Wave-AP").await;
+    sqlx::query("UPDATE devices SET vendor = 'Ubiquiti'")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(inventory.pollable_target_count().await.unwrap(), 1);
+
+    let mut now = Instant::now();
+    let mut staleness = PollStaleness::default();
+    assert!(!staleness.report(now, inventory.pollable_target_count().await.unwrap()));
+    now += STALE_AFTER;
+    assert!(staleness.report(now, inventory.pollable_target_count().await.unwrap()));
+
+    sqlx::query("UPDATE devices SET model = 'Wave-LR'")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(inventory.pollable_target_count().await.unwrap(), 0);
+    now += STALE_AFTER;
+    assert!(!staleness.report(now, inventory.pollable_target_count().await.unwrap()));
+}
