@@ -296,19 +296,12 @@ impl<A: ClaimAudit> Queue<A> {
         {
             return Err(QueueError::TransitionRejected);
         }
-        if firmware_fresh_until_ms.is_none_or(|deadline| ready.utc_ms >= deadline) {
-            pre_push_tx.rollback().await?;
-            sqlx::query("UPDATE queue_jobs SET state = 'held', updated_at = ? WHERE id = ?")
-                .bind(ready.utc_ms)
-                .bind(lease.job_id)
-                .execute(&mut *tx)
-                .await?;
-            Self::release_site(&mut tx, &lease.site_id).await?;
+        if !finish_capture(pre_push_tx, firmware_fresh_until_ms, ready.utc_ms).await? {
+            Self::record_preflight_hold(&mut tx, lease, ready.utc_ms).await?;
             tx.commit().await.map_err(QueueError::Commit)?;
             self.retire_deadline(lease).await;
             return Err(QueueError::TransitionRejected);
         }
-        pre_push_tx.commit().await?;
         sqlx::query_scalar::<_, i64>(
             "UPDATE queue_jobs SET state = 'dispatching', updated_at = ? WHERE id = ? RETURNING id",
         )
@@ -353,6 +346,39 @@ impl<A: ClaimAudit> Queue<A> {
             target: target_id,
             attempt: attempt_id,
         })
+    }
+
+    async fn record_preflight_hold(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        lease: &Lease,
+        now: i64,
+    ) -> Result<(), QueueError> {
+        let result = sqlx::query("UPDATE queue_jobs SET state = 'held', updated_at = ? WHERE id = ? AND state = 'claimed'")
+            .bind(now)
+            .bind(lease.job_id)
+            .execute(&mut **tx)
+            .await?;
+        if result.rows_affected() != 1 {
+            return Err(QueueError::TransitionRejected);
+        }
+        Self::release_site(tx, &lease.site_id).await?;
+        Ok(())
+    }
+
+    async fn hold_before_dispatch(
+        &self,
+        lease: &Lease,
+        clock: impl FnOnce() -> ClockReading,
+    ) -> Result<(), QueueError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = clock();
+        if !self.fence_is_live(&mut tx, lease, now.monotonic).await? {
+            return Err(QueueError::TransitionRejected);
+        }
+        Self::record_preflight_hold(&mut tx, lease, now.utc_ms).await?;
+        tx.commit().await.map_err(QueueError::Commit)?;
+        self.retire_deadline(lease).await;
+        Ok(())
     }
 
     async fn pending_attempt(
@@ -543,5 +569,96 @@ impl<A: ClaimAudit> Queue<A> {
         tx.commit().await.map_err(QueueError::Commit)?;
         self.retire_deadline(lease).await;
         Ok(true)
+    }
+}
+
+async fn finish_capture(
+    capture: sqlx::Transaction<'_, sqlx::Sqlite>,
+    fresh_until_ms: Option<i64>,
+    ready_ms: i64,
+) -> sqlx::Result<bool> {
+    if fresh_until_ms.is_none_or(|deadline| ready_ms >= deadline) {
+        capture.rollback().await?;
+        Ok(false)
+    } else {
+        capture.commit().await?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "Test fixtures fail immediately on storage errors"
+)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_capture_rolls_back_config_backup_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let database =
+            crate::bootstrap::storage::Database::open(&dir.path().join("data/manager.db"))
+                .await
+                .unwrap();
+        let store = SecretStore::open(
+            database.pool().clone(),
+            dir.path().join("keys"),
+            dir.path().join("backups"),
+        )
+        .await
+        .unwrap();
+        let key = store.setup(false).await.unwrap();
+        store
+            .verify(&key, &crate::auth::Admin::for_test())
+            .await
+            .unwrap();
+        let mut tx = database.pool().begin().await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO sites (id, name) VALUES (1, 'test');
+             INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture');
+             INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+             VALUES (1, '192.0.2.1', 1, 'tachyon', 'TNA-301', 'ap', 'fixture', 1);",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let mut capture = tx.begin().await.unwrap();
+        let mut export: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/tachyon/management_zone_dhcp.json"
+        ))
+        .unwrap();
+        export["system"] = serde_json::json!({"users": [{"username": "fixture"}]});
+        export["services"] = serde_json::json!({
+            "snmp": {"enabled": false},
+            "ntp": {"servers": ["time.example"]},
+        });
+        tachyon::snapshot(
+            &store,
+            &mut capture,
+            1,
+            999,
+            export.as_object().unwrap().clone(),
+        )
+        .await
+        .unwrap();
+        let count = "SELECT count(*) FROM config_backup_status";
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(count)
+                .fetch_one(&mut *capture)
+                .await
+                .unwrap(),
+            1
+        );
+
+        assert!(!finish_capture(capture, Some(1_000), 1_000).await.unwrap());
+        tx.commit().await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(count)
+                .fetch_one(database.pool())
+                .await
+                .unwrap(),
+            0
+        );
     }
 }

@@ -39,6 +39,9 @@ use crate::{
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
+pub const DISPATCH_LEASE_MS: i64 = 30_000;
+pub const IO_BUDGET: Duration = Duration::from_secs(10);
+
 pub fn clock() -> ClockReading {
     ClockReading {
         utc_ms: Timestamp::now().as_millisecond(),
@@ -94,10 +97,12 @@ impl Session {
             origin,
             pin.merge(crate::config_preview::router(
                 crate::config_preview::approval::Service::new(store.clone())?,
-                admission,
+                admission.clone(),
             ))
             .merge(crate::recovery::web::router(store.clone())),
-            bootstrap::example_inventory_router(inventory.clone()),
+            bootstrap::example_inventory_router(inventory.clone())
+                .merge(crate::admission::router(admission))
+                .merge(crate::executor::router(pool.clone())),
         );
         Ok(Self {
             store,
@@ -170,7 +175,7 @@ impl Session {
         credential: &Credential<'_>,
     ) -> Result<(Identity, Timestamp), Error> {
         let ip = target.address.ip().to_canonical().to_string();
-        let mut fence = PollFence {
+        let fence = PollFence {
             device_id: device,
             site_id: site,
             ip: &ip,
@@ -207,7 +212,23 @@ impl Session {
             None,
         )
         .await?;
-        fence.revision += 1;
+        self.refresh((device, site), target, credential).await
+    }
+
+    pub async fn refresh(
+        &self,
+        (device, site): (i64, i64),
+        target: &Target<'_>,
+        credential: &Credential<'_>,
+    ) -> Result<(Identity, Timestamp), Error> {
+        let ip = target.address.ip().to_canonical().to_string();
+        let fence = PollFence {
+            device_id: device,
+            site_id: site,
+            ip: &ip,
+            revision: 1,
+            secret_version: 1,
+        };
         let lease = self.claim_poll(&fence).await?;
         let ReadOutcome::Verified {
             identity,
@@ -281,9 +302,10 @@ impl Session {
         firmware: &str,
         server: &str,
         dispatch_clock: impl Fn() -> ClockReading,
+        check: impl FnOnce(&Value, &Value, &crate::queue::Lease) -> bool,
     ) -> Result<bool, Error> {
         let now = clock();
-        let request = LeaseRequest::new("tachyon-ntp-executor", now, now.utc_ms + 30_000)?;
+        let request = LeaseRequest::new("tachyon-ntp-executor", now, now.utc_ms + DISPATCH_LEASE_MS)?;
         let ScheduledClaim::Ready { lease, .. } = self
             .queue
             .claim_scheduled(&site.to_string(), job, &request, clock, settings)
@@ -299,7 +321,7 @@ impl Session {
         };
         Ok(self
             .queue
-            .execute_tachyon_ntp(
+            .execute_tachyon_ntp_checked(
                 &self.store,
                 &lease,
                 device,
@@ -309,6 +331,7 @@ impl Session {
                 firmware,
                 server,
                 dispatch_clock,
+                |before, desired| check(before, desired, &lease),
             )
             .await?)
     }
@@ -332,5 +355,5 @@ async fn approve_pin(
 }
 
 pub fn deadline() -> tokio::time::Instant {
-    tokio::time::Instant::now() + Duration::from_secs(10)
+    tokio::time::Instant::now() + IO_BUDGET
 }

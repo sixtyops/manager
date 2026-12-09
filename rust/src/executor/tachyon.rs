@@ -57,6 +57,38 @@ impl<A: ClaimAudit> Queue<A> {
         server: &str,
         clock: impl Fn() -> ClockReading,
     ) -> Result<bool, QueueError> {
+        self.execute_tachyon_ntp_checked(
+            store,
+            lease,
+            target_id,
+            fence,
+            target,
+            credential,
+            firmware,
+            server,
+            clock,
+            |_, _| true,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The bench adds a reservation and document check to normal dispatch"
+    )]
+    pub(crate) async fn execute_tachyon_ntp_checked(
+        &self,
+        store: &SecretStore,
+        lease: &Lease,
+        target_id: i64,
+        fence: &DispatchFence<'_>,
+        target: &Target<'_>,
+        credential: &Credential<'_>,
+        firmware: &str,
+        server: &str,
+        clock: impl Fn() -> ClockReading,
+        check: impl FnOnce(&Value, &Value) -> bool,
+    ) -> Result<bool, QueueError> {
         let deadline = target
             .deadline
             .min(Instant::now() + lease.remaining_budget(clock().monotonic));
@@ -67,6 +99,14 @@ impl<A: ClaimAudit> Queue<A> {
         .await
         .map_err(|_| QueueError::TransitionRejected)?
         .map_err(|_| QueueError::TransitionRejected)?;
+        if !timeout_at(deadline, prepared.validate())
+            .await
+            .unwrap_or(false)
+            || !check(&prepared.before, &prepared.desired)
+        {
+            self.hold_before_dispatch(lease, &clock).await?;
+            return Ok(false);
+        }
         let pre = PrePush {
             target,
             firmware,

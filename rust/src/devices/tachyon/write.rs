@@ -19,33 +19,35 @@ pub struct NtpChange {
     pub after: String,
 }
 
-/// Read a fresh pinned export and compute the first-server change.
+/// Ask the pinned AP to validate the first-server change.
 /// Return `None` if the server already matches. This call leaves the config intact.
 ///
 /// # Errors
 ///
-/// Returns a safe read error for a failed identity check, export, or deadline.
+/// Returns a safe read error for a failed identity check, export, dry run, or deadline.
 pub async fn dry_run_ntp(
     target: &Target<'_>,
     credential: &Credential<'_>,
     firmware: &str,
     server: &str,
 ) -> Result<Option<NtpChange>, ReadError> {
-    let document = tokio::time::timeout_at(
-        target.deadline,
-        read_ntp_document(target, credential, firmware),
-    )
+    tokio::time::timeout_at(target.deadline, async {
+        let prepared = prepare_ntp(0, target, credential, firmware, server).await?;
+        if !prepared.validate().await {
+            return Err(ReadError::InvalidResponse);
+        }
+        let before = prepared
+            .before
+            .pointer(NTP_SERVER)
+            .and_then(Value::as_str)
+            .ok_or(ReadError::InvalidResponse)?;
+        Ok((prepared.before != prepared.desired).then(|| NtpChange {
+            before: before.into(),
+            after: server.into(),
+        }))
+    })
     .await
-    .map_err(|_| ReadError::Deadline)??;
-    let desired = replace_server(&document, server)?;
-    let before = document
-        .pointer(NTP_SERVER)
-        .and_then(Value::as_str)
-        .ok_or(ReadError::InvalidResponse)?;
-    Ok((document != desired).then(|| NtpChange {
-        before: before.into(),
-        after: server.into(),
-    }))
+    .map_err(|_| ReadError::Deadline)?
 }
 
 pub(crate) struct PreparedNtp {
@@ -132,21 +134,23 @@ fn replace_server(before: &Value, server: &str) -> Result<Value, ReadError> {
 }
 
 impl PreparedNtp {
+    pub(crate) async fn validate(&self) -> bool {
+        self.before == self.desired || self.post("?dry_run=true").await
+    }
+
     pub(crate) async fn send(self, permit: DispatchPermit) -> bool {
-        if permit.target_id() != self.target_id {
-            return false;
-        }
-        if self.before == self.desired {
-            return true;
-        }
+        permit.target_id() == self.target_id && (self.before == self.desired || self.post("").await)
+    }
+
+    async fn post(&self, query: &str) -> bool {
         let Ok(body) = serde_json::to_vec(&self.desired) else {
             return false;
         };
         let request = self
             .session
             .client
-            .post(self.session.url)
-            .header(reqwest::header::COOKIE, self.session.cookie)
+            .post(format!("{}{query}", self.session.url))
+            .header(reqwest::header::COOKIE, self.session.cookie.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
         reply(request, &self.session.verifier, true)

@@ -406,6 +406,7 @@ def test_executor_restore_discards_cancelled_and_queued_jobs(manager, admin_pass
             assert client.get(job).status_code == 404
 
 
+@pytest.mark.timeout(120)
 @pytest.mark.parametrize("scenario", ["verified", "collateral-change", "already-set"])
 @pytest.mark.known_bug(
     reason="Python returns HTTP 404 from POST /api/config-jobs/preview.",
@@ -419,7 +420,6 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
     import json
     import os
     import shlex
-    import sqlite3
     import subprocess
 
     from acceptance.fakes.tachyon import FakeTachyonConfig, _capture
@@ -533,13 +533,21 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
             result = run_probe(job_id=stale, serial=serial,
                                freshness_deadline_ms=(observation["observed_at"] + 180) * 1000)
             assert result == {"verified": False}
-            assert fake.events == [("read", before)]
+            assert fake.events == [("read", before), ("dry_run", desired)]
             fake.events.clear()
             with restarted_client(target, admin_password) as client:
                 assert job_status(client, {"job_id": stale}) == {"job_id": stale, "state": "held"}
                 assert client.get("/api/configs/127.0.0.1").json() == {"history": []}
-            with sqlite3.connect(target.db_path) as conn:
-                assert conn.execute("SELECT count(*) FROM config_backup_status").fetchone() == (0,)
+
+            fake.refuse_dry_run = True
+            refused = approve("tachyon-ntp-refused-dry-run")
+            assert run_probe(job_id=refused, serial=serial) == {"verified": False}
+            assert fake.events == [("read", before), ("dry_run", desired)]
+            with restarted_client(target, admin_password) as client:
+                assert job_status(client, {"job_id": refused}) == {"job_id": refused, "state": "held"}
+                assert client.get("/api/configs/127.0.0.1").json() == {"history": []}
+            fake.refuse_dry_run = False
+            fake.events.clear()
 
         job_id = approve("tachyon-ntp")
         assert run_probe(job_id=job_id, serial=serial) == {"verified": not collateral}
@@ -547,7 +555,7 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
     readback = desired | {"extra": "unexpected"} if collateral else desired
     expected_events = [("read", before), ("read", readback)]
     if not no_write:
-        expected_events.insert(1, ("write", desired))
+        expected_events[1:1] = [("dry_run", desired), ("write", desired)]
     assert fake.events == expected_events
     with restarted_client(target, admin_password) as client:
         status = job_status(client, {"job_id": job_id})
@@ -581,3 +589,76 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
             "id": attempt["id"], "state": "succeeded",
         }
         assert [row for row in write_audit(client) if row.get("attempt_id") == attempt["id"]] == rows
+
+
+    if scenario == "verified":
+        assert_bench_recovers_lost_ntp_readback(tmp_path, before, desired, serial, credentials)
+
+
+def assert_bench_recovers_lost_ntp_readback(tmp_path, before, desired, serial, credentials):
+    from datetime import UTC, datetime
+    import json
+    import os
+    import subprocess
+
+    from acceptance.fakes.tachyon import FakeTachyonConfig
+    from acceptance.target import REPO
+    from acceptance.test_vendor_reads import _device, _device_tls
+
+    subprocess.run(
+        ["cargo", "build", "--locked", "--example", "tachyon_ntp_bench"],
+        cwd=REPO / "rust", check=True, timeout=300,
+    )
+    cargo_target = os.environ.get("CARGO_TARGET_DIR", "target")
+    command = [str(REPO / "rust" / cargo_target / "debug" / "examples" / "tachyon_ntp_bench")]
+    fake = FakeTachyonConfig(before, "acceptance-ntp-1", [], lose_readback=True)
+    context, pin = _device_tls(tmp_path / "bench-tls", ca="FALSE")
+    access_file = tmp_path.resolve() / "access"
+    private_input = tmp_path / "bench-input.json"
+    ip = "127.0.0.1"
+    name = "ntp-resume"
+    reservation = f"AP IP: {ip}\nAP serial: {serial}\nAP owner reservation: {ip} {serial} {name}\n"
+
+    with _device(context, fake.handler()) as address:
+        hour = datetime.now(UTC).hour
+        private_input.touch(mode=0o600)
+        private_input.write_text(json.dumps(credentials | {
+            "workspace": str(tmp_path / "workspace"), "run_name": name,
+            "access_file": str(access_file), "address": address, "pin": pin,
+            "model": "TNA-301", "firmware": fake.firmware, "serial": serial,
+            "manager_password": "synthetic-manager-password",
+            "server": "time.new.example", "start_hour": (hour - 1) % 24,
+            "end_hour": (hour + 2) % 24,
+        }))
+
+        def bench(*args):
+            return subprocess.run(
+                command + list(args), input=f"{private_input}\n",
+                text=True, capture_output=True, timeout=45,
+            )
+
+        access_file.touch(mode=0o600)
+        access_file.write_text(reservation.replace(name, "different-run"))
+        assert bench().returncode == 1
+        assert not (tmp_path / "workspace").exists()
+        assert fake.events == []
+
+        access_file.write_text(reservation)
+        interrupted = bench()
+        assert interrupted.returncode == 1
+        assert fake.events[-3:] == [
+            ("dry_run", desired), ("write", desired), ("lost_readback", None),
+        ]
+        assert fake.config == desired
+
+        resumed = bench("--resume")
+        assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+        assert "Reconciled the open attempt" in resumed.stdout
+        assert fake.events[-4:] == [
+            ("dry_run", before), ("write", before), ("read", before), ("read", before),
+        ]
+        assert fake.config == before
+        count = len(fake.events)
+        confirmed = bench("--resume")
+        assert confirmed.returncode == 0, confirmed.stdout + confirmed.stderr
+        assert fake.events[count:] == [("read", before)]

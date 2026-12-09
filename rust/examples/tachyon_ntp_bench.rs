@@ -2,15 +2,20 @@
 //!
 //! From rust/, run `cargo run --locked --example tachyon_ntp_bench` and supply
 //! one line on stdin with the path to a private JSON file (mode 0600).
-//! The file contains `tachyon_ntp_owner_reservation` ("Manager-dev/<reservation-id>"),
+//! The file contains `run_name`, `access_file` (an absolute path to the owner's
+//! mode-0600 file with AP IP, AP serial, and AP owner reservation fields),
 //! `workspace` (a new absolute directory for Manager state and audit),
 //! `address` (the reserved AP socket on port 443), `pin` (32 SHA-256 bytes),
 //! `model`, `firmware`, `serial`, `username`, `password`, `manager_password`
 //! (for the isolated Manager workspace), `server`
 //! (the temporary NTP server), and `start_hour` and `end_hour` (UTC bench window).
-//! Keep the workspace for readback and recovery if any step fails.
+//! To recover after an interruption, run the example with `-- --resume`
+//! and supply the same input file during an approved window.
 
 include!("ntp_support/modules.rs");
+
+#[path = "ntp_support/reservation.rs"]
+mod reservation;
 
 pub mod tachyon {
     pub use super::tachyon_reader::{NTP_SERVER, dry_run_ntp, poll, read_config};
@@ -32,29 +37,32 @@ pub mod tachyon {
     }
 }
 
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::{
     fs::{self, File},
     io,
     net::SocketAddr,
     path::PathBuf,
     sync::OnceLock,
+    time::Duration,
 };
 
 use axum::http::{Method, header};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use read_contract::{Credential, ExpectedIdentity, Fingerprint, Role, Target};
-use session::{Error, Session, clock, deadline, schedule};
+use session::{DISPATCH_LEASE_MS, Error, IO_BUDGET, Session, clock, deadline, schedule};
 
 static BENCH_EVIDENCE: OnceLock<(String, String)> = OnceLock::new();
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
-    tachyon_ntp_owner_reservation: String,
+    run_name: String,
+    access_file: PathBuf,
     workspace: PathBuf,
     address: SocketAddr,
     pin: Fingerprint,
@@ -74,20 +82,20 @@ fn input() -> Result<Input, Error> {
     io::stdin().read_line(&mut path)?;
     let file = File::open(path.trim_end())?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o777 != 0o600 {
+    if !metadata.is_file()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.permissions().mode() & 0o7777 != 0o600
+    {
         return Err(io::Error::other("Use a private bench input file with mode 0600").into());
     }
     let input: Input = serde_json::from_reader(io::BufReader::new(file))?;
-    let reserved = input
-        .tachyon_ntp_owner_reservation
-        .strip_prefix("Manager-dev/")
-        .is_some_and(|id| {
-            !id.is_empty()
-                && id
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
-        });
-    if !reserved
+    let name = input.run_name.as_bytes();
+    let valid_name = name.len() <= 80
+        && name.first().is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c));
+    if !valid_name
         || !input.workspace.is_absolute()
         || !tachyon::ntp_port_allowed(input.address)
         || !matches!(input.model.as_str(), "TNA-301" | "TNA-303X")
@@ -109,7 +117,19 @@ async fn main() -> std::process::ExitCode {
         eprintln!("Bench refused. Check the private input file and Manager-dev owner reservation.");
         return std::process::ExitCode::FAILURE;
     };
-    if run(input).await.is_err() {
+    let resume = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [arg] if arg == "--resume" => true,
+        _ => {
+            eprintln!("Use --resume to open a saved bench workspace.");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    if reservation::check(&input).is_err() {
+        eprintln!("Bench refused. Check the protected reservation for this AP and run.");
+        return std::process::ExitCode::FAILURE;
+    }
+    if run(&input, resume).await.is_err() {
         eprintln!(
             "Bench failed. Check the last completed step and keep the workspace for recovery."
         );
@@ -118,8 +138,18 @@ async fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-async fn open(input: &Input) -> Result<Session, Error> {
-    fs::DirBuilder::new().mode(0o700).create(&input.workspace)?;
+async fn open(input: &Input, resume: bool) -> Result<Session, Error> {
+    if resume {
+        let metadata = fs::symlink_metadata(&input.workspace)?;
+        if !metadata.is_dir()
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+            || metadata.permissions().mode() & 0o7777 != 0o700
+        {
+            return Err(io::Error::other("Use the saved private bench workspace").into());
+        }
+    } else {
+        fs::DirBuilder::new().mode(0o700).create(&input.workspace)?;
+    }
     let database =
         bootstrap::storage::Database::open(&input.workspace.join("data/manager.db")).await?;
     let store = recovery::SecretStore::open(
@@ -141,18 +171,20 @@ async fn open(input: &Input) -> Result<Session, Error> {
             .finish()
             .into_bytes()
     };
-    session
-        .request(
-            Method::POST,
-            "/setup",
-            "application/x-www-form-urlencoded",
-            form(&[
-                ("new_password", &input.manager_password),
-                ("confirm_password", &input.manager_password),
-            ]),
-            None,
-        )
-        .await?;
+    if !resume {
+        session
+            .request(
+                Method::POST,
+                "/setup",
+                "application/x-www-form-urlencoded",
+                form(&[
+                    ("new_password", &input.manager_password),
+                    ("confirm_password", &input.manager_password),
+                ]),
+                None,
+            )
+            .await?;
+    }
     let login = session
         .request(
             Method::POST,
@@ -169,114 +201,381 @@ async fn open(input: &Input) -> Result<Session, Error> {
         .and_then(|value| value.split(';').next())
         .ok_or_else(|| io::Error::other("The bench admin login failed"))?;
     session.cookie = Zeroizing::new(cookie.into());
-    let setup = session
-        .json(Method::POST, "/api/recovery/setup", json!({}), None)
-        .await?;
-    session
-        .json(Method::POST, "/api/recovery/verify", setup, None)
-        .await?;
+    if !resume {
+        let setup = session
+            .json(Method::POST, "/api/recovery/setup", json!({}), None)
+            .await?;
+        session
+            .json(Method::POST, "/api/recovery/verify", setup, None)
+            .await?;
+    }
     Ok(session)
 }
 
-async fn run(input: Input) -> Result<(), Error> {
-    let session = open(&input).await?;
-    let settings = schedule(input.start_hour, input.end_hour);
-    if !matches!(
-        settings.admission(clock().utc_ms)?,
-        queue::windows::Decision::Admit(_)
-    ) {
-        return Err(io::Error::other("The bench window is closed").into());
-    }
-    let (site, device) = register(&session, &input).await?;
-    let identity = ExpectedIdentity {
-        model: input.model,
-        role: Role::Ap,
-        verified_serial: Some(input.serial),
-    };
-    let target = || Target {
-        address: input.address,
-        approved_pin: Some(input.pin),
-        expected: &identity,
-        deadline: deadline(),
-    };
-    let credential = Credential {
-        username: &input.username,
-        password: &input.password,
-    };
-    let (observed, _) = session
-        .observe((device, site), &target(), &credential)
-        .await?;
-    if observed.firmware != input.firmware {
-        return Err(io::Error::other("The observed firmware differs from the reservation").into());
-    }
-    println!("Verified certificate, AP identity, and running firmware.");
+#[derive(Serialize, Deserialize)]
+struct Plan {
+    binding: [u8; 32],
+    site: i64,
+    device: i64,
+    write: i64,
+    restore: Option<i64>,
+    original_server: String,
+    baseline: [u8; 32],
+    temporary: [u8; 32],
+    observed_at: i64,
+}
 
-    let original = Value::Object(tachyon::read_config(target(), &credential).await?);
-    let Some(change) =
-        tachyon::dry_run_ntp(&target(), &credential, &input.firmware, &input.server).await?
-    else {
-        return Err(io::Error::other("Use a different temporary NTP server").into());
-    };
-    if original
-        .pointer(tachyon::NTP_SERVER)
-        .and_then(Value::as_str)
-        != Some(&change.before)
-    {
-        return Err(io::Error::other("The NTP baseline changed during the dry run").into());
+impl Plan {
+    fn save(&self, input: &Input) -> Result<(), Error> {
+        let mut file = tempfile::NamedTempFile::new_in(&input.workspace)?;
+        serde_json::to_writer(file.as_file_mut(), self)?;
+        file.as_file().sync_all()?;
+        file.persist(input.workspace.join("plan.json"))?;
+        File::open(&input.workspace)?.sync_all()?;
+        Ok(())
     }
-    let mut desired = original.clone();
-    *desired
-        .pointer_mut(tachyon::NTP_SERVER)
-        .ok_or_else(|| io::Error::other("The baseline has no first NTP server"))? =
-        Value::String(change.after);
-    println!("Verified the dry run changed only the first NTP server.");
+}
 
-    BENCH_EVIDENCE
-        .set((identity.model.clone(), input.firmware.clone()))
-        .map_err(|_| io::Error::other("Bench evidence is already set"))?;
-    let write = approve(&session, device, &input.server, "bench-write").await?;
-    let restore = approve(&session, device, &change.before, "bench-restore").await?;
-    if !session
-        .dispatch(
-            (site, device, write),
-            &settings,
-            &target(),
-            &credential,
-            &input.firmware,
-            &input.server,
-            clock,
-        )
-        .await?
-    {
-        return Err(io::Error::other("The write requires executor recovery").into());
-    }
-    let matched = tachyon::read_config(target(), &credential)
-        .await
-        .is_ok_and(|config| Value::Object(config) == desired);
-    println!("Executor verified the write. Independent full readback match: {matched}.");
+fn digest(mut document: Value, key: &[u8]) -> [u8; 32] {
+    document.sort_all_objects();
+    let bytes = Zeroizing::new(document.to_string());
+    Sha256::new()
+        .chain_update(b"manager.ntp-bench.v1:")
+        .chain_update(key)
+        .chain_update(bytes.as_bytes())
+        .finalize()
+        .into()
+}
 
-    if !session
-        .dispatch(
-            (site, device, restore),
-            &settings,
-            &target(),
-            &credential,
-            &input.firmware,
-            &change.before,
-            clock,
-        )
-        .await?
+const RESTORE_MS: i64 = DISPATCH_LEASE_MS + 10_000;
+const ROUND_TRIP_MS: i64 = DISPATCH_LEASE_MS + 10_000 + RESTORE_MS;
+
+fn require_time(start_hour: i8, end_hour: i8, budget_ms: i64) -> Result<(), Error> {
+    let now = clock().utc_ms;
+    if let queue::windows::Decision::Admit(window) =
+        schedule(start_hour, end_hour).admission(now)?
+        && window.cutoff_utc_ms - now >= budget_ms
     {
-        return Err(io::Error::other("The restore requires executor recovery").into());
+        return Ok(());
     }
-    let restored = Value::Object(tachyon::read_config(target(), &credential).await?) == original;
-    if restored {
+    Err(io::Error::other("The bench window has too little time for verified dispatch").into())
+}
+
+struct Bench<'a> {
+    input: &'a Input,
+    session: Session,
+    identity: ExpectedIdentity,
+    credential: Credential<'a>,
+    comparison_key: Zeroizing<[u8; 32]>,
+}
+
+impl Bench<'_> {
+    fn config_digest(&self, config: Value) -> [u8; 32] {
+        digest(config, self.comparison_key.as_ref())
+    }
+
+    fn target(&self) -> Target<'_> {
+        Target {
+            address: self.input.address,
+            approved_pin: Some(self.input.pin),
+            expected: &self.identity,
+            deadline: deadline(),
+        }
+    }
+
+    async fn read(&self) -> Result<Value, Error> {
+        Ok(Value::Object(
+            tachyon::read_config(self.target(), &self.credential).await?,
+        ))
+    }
+
+    async fn prepare(&self, binding: [u8; 32]) -> Result<Plan, Error> {
+        let input = self.input;
+        let (site, device) = register(&self.session, input).await?;
+        let (identity, observed_at) = self
+            .session
+            .observe((device, site), &self.target(), &self.credential)
+            .await?;
+        if identity.firmware != input.firmware {
+            return Err(
+                io::Error::other("The observed firmware differs from the reservation").into(),
+            );
+        }
+        println!("Verified certificate, AP identity, and running firmware.");
+        let original = self.read().await?;
+        let original_server = original
+            .pointer(tachyon::NTP_SERVER)
+            .and_then(Value::as_str)
+            .filter(|value| *value != input.server)
+            .ok_or_else(|| io::Error::other("Use a different temporary NTP server"))?
+            .to_owned();
+        preview(&self.session, device, &original_server).await?;
+        let mut desired = original.clone();
+        *desired
+            .pointer_mut(tachyon::NTP_SERVER)
+            .ok_or_else(|| io::Error::other("The baseline has no first NTP server"))? =
+            Value::String(input.server.clone());
+        Ok(Plan {
+            binding,
+            site,
+            device,
+            original_server,
+            observed_at: observed_at.as_second(),
+            write: approve(&self.session, device, &input.server, "bench-write").await?,
+            restore: None,
+            baseline: self.config_digest(original),
+            temporary: self.config_digest(desired),
+        })
+    }
+
+    async fn dispatch(&self, plan: &Plan, restore: bool) -> Result<(), Error> {
+        let input = self.input;
+        let (job, server, before, after, window_ms) = if restore {
+            (
+                plan.restore
+                    .ok_or_else(|| io::Error::other("Restore job is missing"))?,
+                plan.original_server.as_str(),
+                plan.temporary,
+                plan.baseline,
+                RESTORE_MS,
+            )
+        } else {
+            (
+                plan.write,
+                input.server.as_str(),
+                plan.baseline,
+                plan.temporary,
+                ROUND_TRIP_MS,
+            )
+        };
+        require_time(input.start_hour, input.end_hour, window_ms)?;
+        reservation::check(input)?;
+        if !self
+            .session
+            .dispatch(
+                (plan.site, plan.device, job),
+                &schedule(input.start_hour, input.end_hour),
+                &self.target(),
+                &self.credential,
+                &input.firmware,
+                server,
+                clock,
+                |export, desired, lease| {
+                    self.config_digest(export.clone()) == before
+                        && self.config_digest(desired.clone()) == after
+                        && reservation::check(input).is_ok()
+                        && require_time(input.start_hour, input.end_hour, window_ms).is_ok()
+                        && lease.remaining_budget(clock().monotonic) >= IO_BUDGET
+                },
+            )
+            .await?
+        {
+            return Err(
+                io::Error::other("Dispatch could not confirm the change. Use --resume.").into(),
+            );
+        }
+        println!("Executor verified the AP dry run, write, and full readback.");
+        Ok(())
+    }
+
+    async fn job(&self, id: i64) -> Result<Value, Error> {
+        self.session
+            .json(
+                Method::GET,
+                &format!("/api/config-jobs/{id}"),
+                Value::Null,
+                None,
+            )
+            .await
+    }
+
+    async fn recover(&self, site: i64, job: i64) -> Result<(), Error> {
+        use queue::{LeaseRequest, ScheduledClaim};
+
+        let stop_waiting = tokio::time::Instant::now() + Duration::from_secs(31);
+        let settings = schedule(self.input.start_hour, self.input.end_hour);
+        let lease = loop {
+            let now = clock();
+            let request = LeaseRequest::new(
+                "tachyon-bench-recovery",
+                now,
+                now.utc_ms + DISPATCH_LEASE_MS,
+            )?;
+            match self
+                .session
+                .queue
+                .claim_scheduled(&site.to_string(), job, &request, clock, &settings)
+                .await?
+            {
+                ScheduledClaim::Recover(lease) if lease.job_id() == job => break lease,
+                ScheduledClaim::Unavailable if tokio::time::Instant::now() < stop_waiting => {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                _ => {
+                    return Err(
+                        io::Error::other("The open attempt is unavailable for recovery").into(),
+                    );
+                }
+            }
+        };
+        reservation::check(self.input)?;
+        if !self
+            .session
+            .queue
+            .recover_tachyon_ntp(
+                &self.session.store,
+                &lease,
+                &self.target(),
+                &self.credential,
+                &self.input.firmware,
+                clock,
+            )
+            .await?
+        {
+            return Err(io::Error::other("Readback did not reconcile the open attempt").into());
+        }
+        println!("Reconciled the open attempt from full AP readback.");
+        Ok(())
+    }
+
+    async fn resume(&self, plan: &mut Plan) -> Result<(), Error> {
+        let job = plan.restore.unwrap_or(plan.write);
+        let state = self.job(job).await?;
+        if state["attempt"]["state"] == "recovery_pending" {
+            self.recover(plan.site, job).await?;
+        } else if plan.restore.is_none()
+            && matches!(state["state"].as_str(), Some("queued" | "claimed"))
+        {
+            self.session
+                .request(
+                    Method::POST,
+                    &format!("/api/config-jobs/{job}/cancel"),
+                    "application/json",
+                    Vec::new(),
+                    None,
+                )
+                .await?;
+        }
+        self.restore(plan).await
+    }
+
+    async fn restore(&self, plan: &mut Plan) -> Result<(), Error> {
+        let current = self.config_digest(self.read().await?);
+        if current == plan.baseline {
+            println!("Verified the full AP document against the saved baseline.");
+            return Ok(());
+        }
+        if current != plan.temporary {
+            return Err(io::Error::other("AP config differs from both saved states").into());
+        }
+        require_time(self.input.start_hour, self.input.end_hour, RESTORE_MS)?;
+        if clock().utc_ms / 1000 - plan.observed_at >= 120 {
+            let (identity, observed_at) = self
+                .session
+                .refresh((plan.device, plan.site), &self.target(), &self.credential)
+                .await?;
+            if identity.firmware != self.input.firmware {
+                return Err(
+                    io::Error::other("The observed firmware differs from the reservation").into(),
+                );
+            }
+            plan.observed_at = observed_at.as_second();
+        }
+        let prior = if let Some(job) = plan.restore {
+            let state = self.job(job).await?;
+            match state["state"].as_str() {
+                Some("queued" | "claimed") => return self.dispatch_restore(plan).await,
+                Some("held" | "cancelled") => job,
+                _ => {
+                    return Err(
+                        io::Error::other("The restore job state differs from the AP").into(),
+                    );
+                }
+            }
+        } else {
+            0
+        };
+        plan.restore = Some(
+            approve(
+                &self.session,
+                plan.device,
+                &plan.original_server,
+                &format!("bench-restore-{prior}"),
+            )
+            .await?,
+        );
+        plan.save(self.input)?;
+        self.dispatch_restore(plan).await
+    }
+
+    async fn dispatch_restore(&self, plan: &Plan) -> Result<(), Error> {
+        self.dispatch(plan, true).await?;
+        if self.config_digest(self.read().await?) != plan.baseline {
+            return Err(
+                io::Error::other("Restore readback differs from the saved baseline").into(),
+            );
+        }
         println!("Verified the full restored document against the baseline.");
+        Ok(())
     }
-    if !matched || !restored {
-        return Err(io::Error::other("Full-document readback differs").into());
+}
+
+async fn run(input: &Input, resume: bool) -> Result<(), Error> {
+    let binding = digest(
+        json!([
+            input.run_name,
+            input.address,
+            input.pin,
+            input.serial,
+            input.model,
+            input.firmware,
+            input.server,
+            input.start_hour,
+            input.end_hour,
+        ]),
+        &[],
+    );
+    let plan = if resume {
+        let plan: Plan = serde_json::from_reader(File::open(input.workspace.join("plan.json"))?)?;
+        if plan.binding != binding {
+            return Err(io::Error::other("The input differs from the saved bench plan").into());
+        }
+        Some(plan)
+    } else {
+        require_time(input.start_hour, input.end_hour, ROUND_TRIP_MS)?;
+        None
+    };
+    let session = open(input, resume).await?;
+    let (_, _, comparison_key) = session
+        .store
+        .snapshot_keys(&mut *session.queue.pool().acquire().await?)
+        .await?;
+    let bench = Bench {
+        input,
+        session,
+        comparison_key,
+        identity: ExpectedIdentity {
+            model: input.model.clone(),
+            role: Role::Ap,
+            verified_serial: Some(input.serial.clone()),
+        },
+        credential: Credential {
+            username: &input.username,
+            password: &input.password,
+        },
+    };
+    BENCH_EVIDENCE
+        .set((input.model.clone(), input.firmware.clone()))
+        .map_err(|_| io::Error::other("Bench evidence is already set"))?;
+    reservation::check(input)?;
+    if let Some(mut plan) = plan {
+        bench.resume(&mut plan).await
+    } else {
+        let mut plan = bench.prepare(binding).await?;
+        plan.save(input)?;
+        bench.dispatch(&plan, false).await?;
+        bench.restore(&mut plan).await
     }
-    Ok(())
 }
 
 async fn register(session: &Session, input: &Input) -> Result<(i64, i64), Error> {
@@ -309,7 +608,7 @@ fn id(body: &Value, field: &str) -> Result<i64, Error> {
         .ok_or_else(|| io::Error::other("Manager response has no ID").into())
 }
 
-async fn approve(session: &Session, device: i64, server: &str, key: &str) -> Result<i64, Error> {
+async fn preview(session: &Session, device: i64, server: &str) -> Result<(Value, Value), Error> {
     let draft = json!({
         "scope": {"level": "ap", "id": device.to_string()},
         "apply_method": "read-modify-write",
@@ -326,11 +625,16 @@ async fn approve(session: &Session, device: i64, server: &str, key: &str) -> Res
     if preview["change_class"] != "Safe" {
         return Err(io::Error::other("Manager held the bench preview").into());
     }
+    Ok((draft, preview["proof"].clone()))
+}
+
+async fn approve(session: &Session, device: i64, server: &str, key: &str) -> Result<i64, Error> {
+    let (draft, proof) = preview(session, device, server).await?;
     let approved = session
         .json(
             Method::POST,
             "/api/config-jobs/approve",
-            json!({"draft": draft, "proof": preview["proof"]}),
+            json!({"draft": draft, "proof": proof}),
             Some(key),
         )
         .await?;
