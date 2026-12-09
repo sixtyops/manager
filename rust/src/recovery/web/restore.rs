@@ -127,6 +127,7 @@ async fn upload(store: &SecretStore, mut multipart: Multipart) -> Result<i64, Re
             .await
             .map_err(|error| store_response(error.into()))?;
     }
+    drop(field);
     file.flush()
         .await
         .map_err(|error| store_response(error.into()))?;

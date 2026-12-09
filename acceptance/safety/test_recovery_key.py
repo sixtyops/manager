@@ -405,8 +405,9 @@ def assert_export_opens(backup, recovery_key, generation, versions):
     issue=ISSUE_RECOVERY,
     raises=RecoveryAPIUnavailable,
 )
-def test_backup_alone_cannot_recover_secrets(target, recovery_source, admin_password):
-    _, source, recovery_key = recovery_source
+def test_backup_alone_cannot_recover_secrets(target, request):
+    _, source, recovery_key = request.getfixturevalue("recovery_source")
+    admin_password = request.getfixturevalue("admin_password")
     unrelated_key = Fernet.generate_key()
     markers = save_markers(source)
     password = next(iter(markers.values()))

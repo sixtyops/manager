@@ -14,6 +14,8 @@ use crate::{
 
 use super::{RecoveryRow, SecretStore, StoreError, files, recovery_row, unwrap_keyring};
 
+const INVENTORY_MIGRATION: &str = include_str!("../../migrations/0005_inventory.sql");
+
 pub(super) const UPLOAD_PREFIX: &str = ".restore-";
 pub(super) type StagedUpload = Option<(i64, Arc<TempPath>)>;
 
@@ -176,12 +178,22 @@ async fn validate(
         .bind(uri.as_str())
         .execute(&mut *conn)
         .await?;
+    let original_devices = INVENTORY_MIGRATION
+        .split(';')
+        .map(str::trim)
+        .find(|sql| sql.starts_with("CREATE TABLE devices "))
+        .ok_or(RestoreError::InvalidBackup)?;
     let unknown_schema: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
+        "WITH supported_schema AS (
+             SELECT type, name, tbl_name, sql FROM main.sqlite_schema
+             UNION ALL SELECT 'table', 'devices', 'devices', ?
+         )
+         SELECT EXISTS (
              SELECT type, name, tbl_name, sql FROM backup.sqlite_schema
-             EXCEPT SELECT type, name, tbl_name, sql FROM main.sqlite_schema
+             EXCEPT SELECT * FROM supported_schema
          )",
     )
+    .bind(original_devices)
     .fetch_one(&mut *conn)
     .await?;
     if unknown_schema {
