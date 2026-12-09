@@ -12,6 +12,11 @@ use std::{
 use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::Mutex;
 
+use self::windows::{Admission, Decision, WindowError, WindowSettings};
+
+#[path = "../windows/mod.rs"]
+pub mod windows;
+
 const MAX_QUEUED_JOBS: i64 = 10_000;
 
 fn restore_deadline(expires_at: i64, now: ClockReading) -> Result<Instant, QueueError> {
@@ -148,6 +153,20 @@ pub enum Claim {
     DispatchRecorded(Lease),
 }
 
+/// Result of claiming scheduled work for one site.
+pub enum ScheduledClaim {
+    /// A new start passed window admission and acquired a lease.
+    Ready { lease: Lease, window: Admission },
+    /// A prior dispatch requires readback, even after cutoff.
+    Recover(Lease),
+    /// Auto-Update is off or no weekdays are selected.
+    Disabled,
+    /// The next eligible start, in UTC Unix milliseconds.
+    Deferred { next_start_utc_ms: i64 },
+    /// The site has no work, a live lease, or a different job due to start.
+    Unavailable,
+}
+
 /// A fenced job state change.
 #[derive(Clone, Copy)]
 pub enum Transition {
@@ -179,6 +198,8 @@ pub enum QueueError {
     InvalidLease,
     #[error("Lease is stale or the job state rejects this transition")]
     TransitionRejected,
+    #[error(transparent)]
+    Window(#[from] WindowError),
     #[error("Queue database operation failed")]
     Storage(#[from] sqlx::Error),
     #[error("Queue commit failed. Read back state before retrying")]
@@ -316,6 +337,69 @@ impl<A: ClaimAudit> Queue<A> {
         request: &LeaseRequest<'_>,
         read_clock: impl FnOnce() -> ClockReading,
     ) -> Result<Option<Claim>, QueueError> {
+        let (claim, _) = self.claim_inner(site_id, request, read_clock, None).await?;
+        Ok(claim)
+    }
+
+    /// Check scheduled admission and claim work in the same transaction.
+    ///
+    /// Pass the expected job ID with the latest settings and timing for that job.
+    /// A new start requires the queue to select that job. Recovery can claim the
+    /// selected job regardless of its ID or window.
+    ///
+    /// # Errors
+    /// Returns an error if the settings, lease or database operation fails.
+    /// After a commit error, use [`Self::current_claim`] before acting.
+    pub async fn claim_scheduled(
+        &self,
+        site_id: &str,
+        expected_job_id: i64,
+        request: &LeaseRequest<'_>,
+        read_clock: impl FnOnce() -> ClockReading,
+        settings: &WindowSettings<'_>,
+    ) -> Result<ScheduledClaim, QueueError> {
+        let (claim, decision) = self
+            .claim_inner(
+                site_id,
+                request,
+                read_clock,
+                Some((expected_job_id, settings)),
+            )
+            .await?;
+        Ok(match (claim, decision) {
+            (Some(Claim::Ready(lease)), Some(Decision::Admit(window))) => {
+                ScheduledClaim::Ready { lease, window }
+            }
+            (Some(Claim::Recover(lease)), _) => ScheduledClaim::Recover(lease),
+            (_, Some(Decision::Disabled)) => ScheduledClaim::Disabled,
+            (_, Some(Decision::Wait { next_start_utc_ms })) => {
+                ScheduledClaim::Deferred { next_start_utc_ms }
+            }
+            _ => ScheduledClaim::Unavailable,
+        })
+    }
+
+    async fn next_claim_candidate(
+        connection: &mut SqliteConnection,
+        site_id: &str,
+    ) -> sqlx::Result<Option<(i64, String)>> {
+        sqlx::query_as(
+            "SELECT id, state FROM queue_jobs
+             WHERE site_id = ? AND state IN ('queued', 'claimed', 'dispatching', 'uncertain')
+             ORDER BY state = 'queued', id LIMIT 1",
+        )
+        .bind(site_id)
+        .fetch_optional(connection)
+        .await
+    }
+
+    async fn claim_inner(
+        &self,
+        site_id: &str,
+        request: &LeaseRequest<'_>,
+        read_clock: impl FnOnce() -> ClockReading,
+        scheduled: Option<(i64, &WindowSettings<'_>)>,
+    ) -> Result<(Option<Claim>, Option<Decision>), QueueError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = read_clock();
         if now.monotonic >= request.deadline {
@@ -334,24 +418,30 @@ impl<A: ClaimAudit> Queue<A> {
                 .await?
         {
             tx.rollback().await?;
-            return Ok(None);
+            return Ok((None, None));
         }
         let now = now.utc_ms;
 
-        let candidate = sqlx::query_as::<_, (i64, String)>(
-            "SELECT id, state FROM queue_jobs
-             WHERE site_id = ? AND state IN ('queued', 'claimed', 'dispatching', 'uncertain')
-             ORDER BY state = 'queued', id LIMIT 1",
-        )
-        .bind(site_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((job_id, state)) = candidate else {
+        let Some((job_id, state)) = Self::next_claim_candidate(&mut tx, site_id).await? else {
             tx.rollback().await?;
-            return Ok(None);
+            return Ok((None, None));
         };
 
         let recover = matches!(state.as_str(), "dispatching" | "uncertain");
+        let admission = match scheduled {
+            Some((expected_job_id, settings)) if !recover => {
+                if job_id != expected_job_id {
+                    tx.rollback().await?;
+                    return Ok((None, None));
+                }
+                Some(settings.admission(now)?)
+            }
+            _ => None,
+        };
+        if let Some(Decision::Disabled | Decision::Wait { .. }) = admission {
+            tx.rollback().await?;
+            return Ok((None, admission));
+        }
         let state = if recover { "uncertain" } else { "claimed" };
         sqlx::query("UPDATE queue_jobs SET state = ?, updated_at = ? WHERE id = ?")
             .bind(state)
@@ -404,11 +494,12 @@ impl<A: ClaimAudit> Queue<A> {
             stage = state
         );
         let lease = request.lease(site_id, job_id, generation);
-        Ok(Some(if recover {
+        let claim = if recover {
             Claim::Recover(lease)
         } else {
             Claim::Ready(lease)
-        }))
+        };
+        Ok((Some(claim), admission))
     }
 
     /// Read a current claim with the original request and the queue's deadline.
