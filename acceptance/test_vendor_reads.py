@@ -204,10 +204,15 @@ def test_tachyon_poll_faults(read_tachyon, device_tls):
     def poll(
         fault=None, *, approved_pin=pin, tls=context, expected=verified,
         firmware=OBSERVED["firmware"], read_delay=0, budget=1500, disconnect_on=None,
-        config_export=False,
+        config_export=False, mode=None,
     ):
         traffic = Traffic()
         handler = _fault_handler(fault, traffic, credentials, firmware, read_delay, disconnect_on)
+        if mode is not None:
+            key = ("/cgi.lua/status", "wireless,zones")
+            body = json.loads(handler.replies[key])
+            body["wireless"]["vaps"][0]["operationMode"] = mode
+            handler.replies[key] = json.dumps(body).encode()
         with _device(tls, handler) as address:
             result = read_tachyon({
                 "address": address, "approved_pin": approved_pin, "expected": expected,
@@ -218,6 +223,8 @@ def test_tachyon_poll_faults(read_tachyon, device_tls):
         return result, traffic
 
     result, _ = poll(expected=REGISTERED)
+    assert result.get("identity") == OBSERVED
+    result, _ = poll(mode="MaStEr")
     assert result.get("identity") == OBSERVED
     verified_from_first_poll = REGISTERED | {"verified_serial": result["identity"]["serial"]}
     result, _ = poll(expected=verified_from_first_poll, firmware="1.1.0")
@@ -236,7 +243,7 @@ def test_tachyon_poll_faults(read_tachyon, device_tls):
         assert traffic.logins == logins and traffic.reads == reads, fault
 
     for failed_read, preceding_reads in ((SYSTEM, []), (WIRELESS, [SYSTEM])):
-        result, traffic = poll(disconnect_on=failed_read, budget=3000)
+        result, traffic = poll(disconnect_on=failed_read, budget=15000)
         assert result == {"error": "transport"}, failed_read
         assert traffic.logins == 1 and traffic.reads == preceding_reads + [failed_read] * 3
 

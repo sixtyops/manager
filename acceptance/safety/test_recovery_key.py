@@ -684,9 +684,10 @@ def test_restore_activates_backup_and_drains_writers(target, admin_password, rec
     markers = save_markers(source)
     marker = next(iter(markers.values()))
     site = source.post("/api/sites", json={"name": "Backup site"}).json()
+    # Use an unpolled AP. Change this fixture when Ubiquiti polling can race the restore checks.
     device = source.post("/api/devices", json={
-        "site_id": site["id"], "ip": "192.0.2.1", "role": "ap", "vendor": "tachyon",
-        "model": "TNA-303X", "username": "admin", "password": marker,
+        "site_id": site["id"], "ip": "192.0.2.1", "role": "ap", "vendor": "ubiquiti",
+        "model": "Wave AP", "username": "admin", "password": marker,
     })
     assert device.status_code == 200
     ap_id = device.json()["id"]

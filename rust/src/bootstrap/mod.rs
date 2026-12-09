@@ -2,6 +2,7 @@ use std::{
     future::{Future, IntoFuture},
     io,
     net::SocketAddr,
+    sync::Arc,
     time::Duration,
 };
 
@@ -9,7 +10,7 @@ use axum::{Router, routing::get};
 use thiserror::Error;
 use tokio::{
     net::TcpListener,
-    sync::{RwLock, oneshot},
+    sync::{RwLock, oneshot, watch},
     time::{Instant, timeout_at},
 };
 
@@ -17,6 +18,8 @@ use crate::{ConfigError, auth, config::Config, health, recovery, snapshots};
 
 #[path = "../inventory/mod.rs"]
 pub(crate) mod inventory;
+#[path = "../polling/mod.rs"]
+mod polling;
 pub(crate) mod storage;
 mod write_gate;
 
@@ -87,6 +90,7 @@ pub async fn serve() -> Result<(), StartupError> {
     let queue_pool = admission.pool().clone();
     let config_preview = crate::config_preview::approval::Service::new(recovery.clone())
         .map_err(|_| StartupError::Approval)?;
+    let poll_queue = Arc::clone(admission.queue());
     let firmware = crate::firmware::Store::open(recovery.clone(), &config.db_path).await?;
     let listener = TcpListener::bind(bind_address)
         .await
@@ -128,14 +132,31 @@ pub async fn serve() -> Result<(), StartupError> {
         #[cfg(not(unix))]
         log_signal_error(tokio::signal::ctrl_c().await);
     };
-    serve_until_shutdown(
-        listener,
-        app,
-        shutdown,
-        drain(database.pool(), &queue_pool, &inventory, &gate),
-        HTTP_DRAIN_TIMEOUT,
-    )
-    .await
+    let (stop_poll, poll_stop) = watch::channel(false);
+    let (poll_done, poll_drained) = oneshot::channel();
+    let worker = async {
+        polling::run(poll_queue, inventory.clone(), gate.clone(), poll_stop).await;
+        let _ = poll_done.send(());
+    };
+    let http = async {
+        let result = serve_until_shutdown(
+            listener,
+            app,
+            async {
+                shutdown.await;
+                stop_poll.send_replace(true);
+            },
+            async {
+                let _ = poll_drained.await;
+                drain(database.pool(), &queue_pool, &inventory, &gate).await;
+            },
+            HTTP_DRAIN_TIMEOUT,
+        )
+        .await;
+        stop_poll.send_replace(true);
+        result
+    };
+    tokio::join!(http, worker).0
 }
 
 async fn serve_until_shutdown(
