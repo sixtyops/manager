@@ -41,12 +41,12 @@ def read_probe():
     return ROOT / "rust" / target / "debug" / "examples" / "tachyon_read_probe"
 
 
-@pytest.fixture
-def device_tls(tmp_path):
-    cert, key = (tmp_path / name for name in ("device.crt", "device.key"))
+def _device_tls(directory, *, ca):
+    directory.mkdir()
+    cert, key = (directory / name for name in ("device.crt", "device.key"))
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-         "-subj", "/CN=Fake Tachyon", "-addext", "basicConstraints=critical,CA:FALSE",
+         "-subj", "/CN=Fake Tachyon", "-addext", f"basicConstraints=critical,CA:{ca}",
          "-keyout", str(key), "-out", str(cert)],
         check=True, timeout=10, capture_output=True,
     )
@@ -131,8 +131,9 @@ def _device(context, handler):
 
 
 @pytest.mark.skipif(os.environ.get("ACCEPTANCE_TARGET") != "rust", reason="Requires the Rust reader")
-def test_tachyon_poll_faults(read_probe, device_tls):
-    context, pin = device_tls
+def test_tachyon_poll_faults(read_probe, tmp_path):
+    context, pin = _device_tls(tmp_path / "valid", ca="FALSE")
+    invalid_context, invalid_pin = _device_tls(tmp_path / "invalid", ca="TRUE")
     credentials = {"username": "fake-user", "password": secrets.token_hex(16)}
 
     def poll(fault=None, *, approved_pin=pin, tls=context, expected=EXPECTED, budget=1500):
@@ -165,11 +166,15 @@ def test_tachyon_poll_faults(read_probe, device_tls):
     assert traffic.logins == 0 and not traffic.reads
     for options, error in (
         ({"approved_pin": [pin[0] ^ 1, *pin[1:]]}, "certificate_changed"),
-        ({"tls": None}, "invalid_tls"),
+        ({"tls": invalid_context, "approved_pin": invalid_pin}, "invalid_tls"),
     ):
         result, traffic = poll(**options)
         assert result == {"error": error}
         assert traffic.logins == 0 and not traffic.reads
+
+    result, traffic = poll(tls=None)
+    assert result.get("error") in {"transport", "invalid_tls"}
+    assert traffic.logins == 0 and not traffic.reads
 
     for fault, error, logins in (
         ("repeated_expiry", "session_expired", 2),
@@ -184,6 +189,8 @@ def test_tachyon_poll_faults(read_probe, device_tls):
         result, traffic = poll(fault, budget=350 if error == "deadline" else 1500)
         assert result == {"error": error}, fault
         assert traffic.logins == logins, fault
+        if fault == "shared_deadline":
+            assert traffic.reads == [SYSTEM, WIRELESS]
 
     for key, wrong in (("model", "TNA-302"), ("serial", "wrong"), ("firmware", "9.0.0")):
         result, _ = poll(expected=EXPECTED | {key: wrong})
