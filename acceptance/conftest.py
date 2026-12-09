@@ -70,15 +70,15 @@ def admin_client(manager, admin_password):
 
 
 @pytest.fixture(params=[
-    pytest.param(1, id="one-ap"),
-    pytest.param(2, id="two-aps", marks=pytest.mark.skipif(
+    pytest.param(("127.0.0.1",), id="one-ap"),
+    pytest.param(("127.0.0.2", "127.0.0.3"), id="two-aps", marks=pytest.mark.skipif(
         sys.platform == "darwin", reason="Additional loopback addresses need macOS routing setup.",
     )),
 ])
 def fake_tachyons(request):
     devices = [
-        FakeTachyon(ip=f"127.0.0.{number}", firmware=f"1.0.{number - 1}")
-        for number in range(1, request.param + 1)
+        FakeTachyon(ip=ip, firmware=f"1.0.{index}")
+        for index, ip in enumerate(request.param)
     ]
     with serve_fake_devices({device.ip: device.handler() for device in devices}):
         yield devices
