@@ -164,6 +164,45 @@ async fn racing_workers_share_one_job_and_one_lease_across_restart() -> Result<(
 }
 
 #[tokio::test]
+async fn second_adapter_waits_for_the_restored_deadline_before_takeover() -> Result<(), TestError> {
+    let (directory, first) = setup().await?;
+    let clock = TestClock(Instant::now());
+    let pool = connect(&directory.path().join("manager.db")).await?;
+    let second = Queue::new(pool, TestAudit, || clock.at(0)).await?;
+    let job_id = first.enqueue("change-ap", "site-1", 90).await?;
+    let first_request = LeaseRequest::new("worker-a", clock.at(100), 200)?;
+    let first_lease = ready(
+        first
+            .claim("site-1", &first_request, || clock.at(100))
+            .await?,
+    )?;
+    let second_request = LeaseRequest::new("worker-b", clock.at(150), 300)?;
+    assert!(
+        second
+            .claim("site-1", &second_request, || clock.at(150))
+            .await?
+            .is_none()
+    );
+    assert!(
+        second
+            .claim("site-1", &second_request, || ClockReading {
+                utc_ms: 250,
+                monotonic: clock.at(199).monotonic,
+            })
+            .await?
+            .is_none()
+    );
+    let second_lease = ready(
+        second
+            .claim("site-1", &second_request, || clock.at(201))
+            .await?,
+    )?;
+    assert_eq!(second_lease.job_id(), job_id);
+    assert_eq!(second_lease.generation(), first_lease.generation() + 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn expired_dispatch_requires_readback_before_another_dispatch() -> Result<(), TestError> {
     let (directory, queue) = setup().await?;
     let clock = TestClock(Instant::now());
