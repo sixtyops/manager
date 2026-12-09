@@ -319,13 +319,15 @@ def test_ramp_counts_used_windows_and_restarts_for_a_new_artifact(target, admin_
                                    "blocked_all_current", "All devices up to date")
 
         clock.advance(timedelta(days=1, minutes=-60))
-        upload(client, NEXT_IMAGE)
+        upload(client, NEXT_IMAGE, content=b"next offline switch image")
         save_settings(client, selected_firmware_tns100=NEXT_IMAGE)
         assert_cutoff(switch_timing(client), clock.now(), 1, 30)
         check_no_admission(client, previous, requests, expected_writes, "waiting", CUTOFF_HOLD)
 
         clock.advance(timedelta(days=1, minutes=-40))
         save_settings(client, schedule_enabled="true")
+        if clock.path is not None:
+            assert_cutoff(switch_timing(client), clock.now().replace(hour=10), 1, 30)
         _, devices = completed_after(client, previous, NEXT_IMAGE, handlers)
         assert {ip: (row["status"], row["new_version"]) for ip, row in devices.items()} == {
             ip: ("success", NEXT_VERSION) for ip in handlers
