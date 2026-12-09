@@ -24,12 +24,15 @@ class Polls:
         if began is not None:
             self.completed.append((ip, began, at))
 
-    def report(self, start, end, ips, limit_s):
+    def report(self, start, end, ips, limit_s, *, post_window_deadline=None):
         completions = defaultdict(list)
+        first_after_window = {}
         edges = []
         for ip, began, finished in self.completed:
             if start <= finished < end:
                 completions[ip].append(finished)
+            elif post_window_deadline is not None and end <= finished < post_window_deadline:
+                first_after_window[ip] = min(finished, first_after_window.get(ip, finished))
             if began < end and finished > start:
                 edges.extend(((max(began, start), 1, ip), (min(finished, end), -1, ip)))
         for (ip, _), began in self.active.items():
@@ -44,10 +47,16 @@ class Polls:
                 del active[ip]
             peak = max(peak, len(active))
 
-        intervals = sorted(
+        intervals = [
             later - earlier for times in completions.values()
             for earlier, later in pairwise(sorted(times))
+        ]
+        intervals.extend(
+            finished - max(completions[ip])
+            for ip, finished in first_after_window.items()
+            if ip in completions
         )
+        intervals.sort()
         return {
             "health_completions": sum(map(len, completions.values())),
             "health_devices": len(completions),

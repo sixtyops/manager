@@ -13,14 +13,13 @@ from acceptance.auth import complete_setup, login
 from acceptance.fakes import serve_fake_devices
 
 from .measure import CPU_CEILING_CORES, RSS_CEILING_KIB, ProcessMeter, record, runner
-from .polls import check_poll_limit
+from .polls import Polls, check_poll_limit
 from .workload import FIRMWARE, HEALTH_WORKERS, Fleet, json_response
 
-pytestmark = [
-    pytest.mark.skipif(os.environ.get("ACCEPTANCE_LOAD") != "1", reason="Opt-in Linux load stage"),
-    pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux loopback and procfs"),
-    pytest.mark.timeout(1_800),
-]
+load_stage = pytest.mark.skipif(
+    sys.platform != "linux" or os.environ.get("ACCEPTANCE_LOAD") != "1",
+    reason="Opt-in Linux load stage",
+)
 
 HEALTH_LIMIT_S = 90
 BACKUP_LIMIT_S = 86_400
@@ -55,7 +54,7 @@ def await_poll_progress(fleet, since, timeout):
         with fleet.lock:
             seen = {ip for ip, _, finished in fleet.polls.completed if since <= finished < deadline}
         if seen == fleet.ip_set:
-            break
+            return deadline
         if time.monotonic() >= deadline:
             pytest.fail(f"Health polling stalled for {len(fleet.ip_set - seen)} devices after observation.")
         time.sleep(1)
@@ -84,8 +83,6 @@ def observe(client, fleet, meter, window, warmup):
 
     end, resources = meter.result()
     backup_cutoff = datetime.now(timezone.utc)
-    with fleet.lock:
-        health = fleet.polls.report(meter.started, end, fleet.ips, HEALTH_LIMIT_S)
     aps = json_response(client.get("/api/aps", timeout=20))["aps"]
     backups = json_response(client.get("/api/configs", timeout=20))["configs"]
     latest = {}
@@ -99,7 +96,6 @@ def observe(client, fleet, meter, window, warmup):
     names = {site["id"]: site["name"] for site in sites}
     seen_sites = {ap["ip"]: names.get(ap["tower_site_id"]) for ap in aps}
     return end, resources, {
-        **health,
         "backups": len(latest),
         "max_backup_interval_s": max(((date - fleet.previous_backup).total_seconds()
                                       for date in latest.values()), default=None),
@@ -111,6 +107,8 @@ def observe(client, fleet, meter, window, warmup):
     }
 
 
+@load_stage
+@pytest.mark.timeout(1_800)
 @pytest.mark.parametrize(("size", "window"), [
     pytest.param(2_000, 420, id="gate-2000", marks=pytest.mark.known_bug(
         reason="Python exceeds the 90 s health interval budget under fleet load.",
@@ -128,9 +126,8 @@ def test_load(target, admin_password, size, window):
             complete_setup(client, admin_password)
             login(client, "admin", admin_password)
             fleet.seed(client, target_name=target.name)
-            end, resources, metrics = observe(
-                client, fleet, ProcessMeter(target.work_dir), window, warmup=window,
-            )
+            meter = ProcessMeter(target.work_dir)
+            end, resources, metrics = observe(client, fleet, meter, window, warmup=window)
             record({"devices": size, **resources, "device_writes": fleet.device_writes})
             queue = json_response(client.get("/api/scheduler/preview", timeout=30))
             rows = [row["ip"] for row in queue["devices"]
@@ -140,9 +137,14 @@ def test_load(target, admin_password, size, window):
                 len(rows) == metrics["queue_depth"] == size and set(rows) == fleet.ip_set
             )
             metrics["schedule_enabled"] = queue["schedule_enabled"]
+            post_window_deadline = None
             if size == 2_000:
-                assert metrics["health_interval_devices"] == size, "Missing complete health intervals."
-                await_poll_progress(fleet, since=end, timeout=window)
+                post_window_deadline = await_poll_progress(fleet, since=end, timeout=window)
+            with fleet.lock:
+                metrics.update(fleet.polls.report(
+                    meter.started, end, fleet.ips, HEALTH_LIMIT_S,
+                    post_window_deadline=post_window_deadline,
+                ))
 
     with (target.work_dir / "manager.log").open() as log:
         metrics["db_lock_errors"] = sum(bool(DB_ERROR.search(line)) for line in log)
@@ -152,6 +154,7 @@ def test_load(target, admin_password, size, window):
     assert fleet.device_writes == 0
     check_poll_limit(metrics["peak_health_polls"], HEALTH_WORKERS)
     if size == 2_000:
+        assert metrics["health_interval_devices"] == size, "Missing complete health intervals."
         assert metrics["backups"] == size
         assert 0 <= metrics["max_backup_interval_s"] < BACKUP_LIMIT_S
         assert metrics["healthy_inventory"] == size
@@ -166,6 +169,27 @@ def test_load(target, admin_password, size, window):
             raise HealthIntervalExceeded(f"Health p95 {p95:.1f} s exceeds {HEALTH_LIMIT_S} s.")
 
 
+def test_health_intervals_include_first_completion_after_window():
+    polls = Polls()
+    polls.completed = [
+        ("ap", 179, 180),
+        ("ap", 239, 240),
+        ("ap", 429, 430),
+        ("ap", 699, 700),
+        ("late-ap", 499, 500),
+        ("late-ap", 799, 800),
+    ]
+
+    metrics = polls.report(0, 420, ["ap", "late-ap"], HEALTH_LIMIT_S, post_window_deadline=840)
+
+    assert metrics["health_completions"] == 2
+    assert metrics["health_interval_devices"] == 1
+    assert metrics["health_intervals"] == 2
+    assert metrics["p95_health_s"] == 190
+
+
+@load_stage
+@pytest.mark.timeout(1_800)
 @pytest.mark.parametrize("query", ["type=wireless,zones", "type=wireless%2Czones"])
 def test_poll_limit_detects_overlapping_logins(query):
     fleet = Fleet(HEALTH_WORKERS + 1)
