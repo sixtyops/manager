@@ -4,7 +4,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -60,9 +60,42 @@ const STALE_CHECK_INTERVAL: Duration = Duration::from_mins(1);
 const STALE_COUNT_BUDGET: Duration = Duration::from_secs(1);
 static FIRST_CONTACT_SITE_LEASE_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static LOAD_TIMING_ENABLED: OnceLock<bool> = OnceLock::new();
+static FIRST_CONTACT_SITE_LEASE_WAITS: OnceLock<Mutex<HashMap<i64, Instant>>> = OnceLock::new();
 
 fn load_timing_enabled() -> bool {
     *LOAD_TIMING_ENABLED.get_or_init(|| std::env::var_os("MANAGER_LOAD_TIMINGS").is_some())
+}
+
+fn first_contact_site_lease_waits() -> &'static Mutex<HashMap<i64, Instant>> {
+    FIRST_CONTACT_SITE_LEASE_WAITS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn report_site_lease_granted(kind: PollKind, id: i64) {
+    if kind != PollKind::FirstContact || !load_timing_enabled() {
+        return;
+    }
+    let waited = first_contact_site_lease_waits()
+        .lock()
+        .ok()
+        .and_then(|mut waits| waits.remove(&id))
+        .map(|started| started.elapsed());
+    if let Some(waited) = waited {
+        tracing::info!(
+            device_id = id,
+            site_lease_wait_ms = waited.as_secs_f64() * 1_000.0,
+            "load.site_lease_timing"
+        );
+    }
+}
+
+fn record_site_lease_blocked(kind: PollKind, id: i64) {
+    if kind != PollKind::FirstContact || !load_timing_enabled() {
+        return;
+    }
+    FIRST_CONTACT_SITE_LEASE_BLOCKS.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut waits) = first_contact_site_lease_waits().lock() {
+        waits.entry(id).or_insert_with(Instant::now);
+    }
 }
 
 #[derive(Default)]
@@ -332,12 +365,13 @@ async fn poll_device(
         } => claim?,
     };
     let lease = match claim {
-        PollClaim::Ready(lease) => lease,
+        PollClaim::Ready(lease) => {
+            report_site_lease_granted(kind, id);
+            lease
+        }
         PollClaim::Skipped => return Ok(PollOutcome::Unverified),
         PollClaim::SiteBusy => {
-            if kind == PollKind::FirstContact && load_timing_enabled() {
-                FIRST_CONTACT_SITE_LEASE_BLOCKS.fetch_add(1, Ordering::Relaxed);
-            }
+            record_site_lease_blocked(kind, id);
             return Ok(PollOutcome::Unverified);
         }
         PollClaim::Unconfirmed(lease, _source) => {
