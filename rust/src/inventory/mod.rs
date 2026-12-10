@@ -108,6 +108,13 @@ struct Device {
     parent_device_id: Option<i64>,
     status: status::Status,
     last_seen_at: Option<i64>,
+    #[serde(rename = "last_seen")]
+    #[sqlx(default)]
+    last_seen: Option<i64>,
+    #[sqlx(default)]
+    last_error: Option<String>,
+    #[sqlx(default)]
+    firmware_version: Option<String>,
 }
 
 enum Change {
@@ -155,8 +162,9 @@ impl Inventory {
         offset: i64,
     ) -> Result<Vec<Device>, InventoryError> {
         Ok(sqlx::query_as(
-            "SELECT * FROM inventory_device_state
-             WHERE role = ? AND (? IS NULL OR site_id = ?) ORDER BY id LIMIT ? OFFSET ?",
+            "SELECT s.*, s.last_seen_at AS last_seen, d.firmware_version, d.last_error
+             FROM inventory_device_state s JOIN devices d ON d.id = s.id
+             WHERE s.role = ? AND (? IS NULL OR s.site_id = ?) ORDER BY s.id LIMIT ? OFFSET ?",
         )
         .bind(role)
         .bind(site)

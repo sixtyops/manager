@@ -10,6 +10,16 @@ pub(super) struct Metadata {
     config_hash: String,
 }
 
+impl From<&Row> for Metadata {
+    fn from(row: &Row) -> Self {
+        Self {
+            id: row.id,
+            captured_at: row.captured_at,
+            config_hash: row.config_hash.clone(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct Snapshot<'a> {
     #[serde(flatten)]
@@ -84,11 +94,7 @@ impl SecretStore {
         drop(slot);
         let config = row.decrypt(generation, &keys)?.config;
         Ok(Some(Snapshot {
-            metadata: Metadata {
-                id: row.id,
-                captured_at: row.captured_at,
-                config_hash: row.config_hash,
-            },
+            metadata: (&row).into(),
             ip,
             config_json: config,
         }))

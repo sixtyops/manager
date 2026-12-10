@@ -3,9 +3,10 @@
 These tests never load real credentials and never contact a device.
 """
 
+import fcntl
+import os
 import re
 import subprocess
-import os
 import sys
 from pathlib import Path
 
@@ -260,7 +261,7 @@ def test_wrapper_refuses_short_access_value(tmp_path):
     assert "bench-user" not in output
 
 
-def _make_bench_repo(tmp_path, *, live_wrapper=False):
+def _make_bench_repo(tmp_path, *, live_wrapper=False, archive_paths=(), test_source=None):
     base_env = {"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME": str(tmp_path)}
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -270,6 +271,12 @@ def _make_bench_repo(tmp_path, *, live_wrapper=False):
         wrapper.parent.mkdir(parents=True)
         wrapper.write_bytes(WRAPPER.read_bytes())
         (wrapper.parent / "acceptance_lock.py").touch()
+    for path in archive_paths:
+        target = repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((REPO / path).read_bytes())
+    if test_source is not None:
+        (repo / "acceptance/hardware/test_live.py").write_text(test_source)
     for cmd in (
         ["git", "init", "-q"],
         ["git", "add", "."],
@@ -332,19 +339,7 @@ def test_live_wrapper_refuses_candidate_bench_changes_or_missing_reservation(tmp
 
 @pytest.mark.parametrize("writer", ["firmware integration", "PoE", "lab-update", "hardware-acceptance"])
 def test_bench_writer_refuses_after_recovery_holder_dies(tmp_path, writer):
-    ssh = tmp_path / "ssh"
-    ssh.write_text(
-        f"#!{sys.executable}\n"
-        "import fcntl, os, shlex, sys\n"
-        "flock, option, path, python, *args = shlex.split(sys.argv[3])\n"
-        "assert (flock, option, path, python) == "
-        "('flock', '-n', '/var/lock/sixtyops-dev-hardware.lock', 'python3')\n"
-        "fd = os.open(os.path.join(os.environ['HOME'], 'bench.lock'), os.O_CREAT | os.O_RDWR, 0o600)\n"
-        "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
-        "os.set_inheritable(fd, True)\n"
-        "os.execv(sys.executable, [sys.executable, *args])\n"
-    )
-    ssh.chmod(0o700)
+    _local_lock_shim(tmp_path)
     env = {**os.environ, "HOME": str(tmp_path), "PATH": f"{tmp_path}:{os.environ['PATH']}",
            "dev_host": "fake-host", "bench_dir": str(WRAPPER.parent)}
     docs = (REPO / "docs/dev-hardware-validation.md").read_text()
@@ -376,10 +371,93 @@ def test_bench_writer_refuses_after_recovery_holder_dies(tmp_path, writer):
     assert "ACQUIRED" not in result.stdout
 
 
+def _local_lock_shim(tmp_path):
+    ssh = tmp_path / "ssh"
+    ssh.write_text(
+        f"#!{sys.executable}\n"
+        "import fcntl, os, shlex, sys\n"
+        "assert sys.argv[1:3] == ['-T', 'fake-host']\n"
+        "if sys.argv[3] == 'hostname':\n"
+        "    print('manager-dev01')\n"
+        "    sys.exit(0)\n"
+        "flock, option, path, python, *args = shlex.split(sys.argv[3])\n"
+        "assert (flock, option, path, python) == "
+        "('flock', '-n', '/var/lock/sixtyops-dev-hardware.lock', 'python3')\n"
+        "fd = os.open(os.path.join(os.environ['HOME'], 'bench.lock'), os.O_CREAT | os.O_RDWR, 0o600)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "os.set_inheritable(fd, True)\n"
+        "os.execv(sys.executable, [sys.executable, *args])\n"
+    )
+    ssh.chmod(0o700)
+
+
 def _access_file(path, contents, mode=0o600):
     path.write_text(contents)
     path.chmod(mode)
     return path
+
+
+def test_live_wrapper_passes_lock_pipes_to_pytest(tmp_path):
+    tmp_path = tmp_path.resolve()
+    env, repo, head = _make_bench_repo(
+        tmp_path,
+        live_wrapper=True,
+        archive_paths=(
+            "pyproject.toml",
+            "acceptance/hardware/__init__.py",
+            "acceptance/hardware/deadline.py",
+            "acceptance/hardware/dev_bench.py",
+            "acceptance/hardware/stage.py",
+            "scripts/bench/acceptance_lock.py",
+            "scripts/bench/lab_update.py",
+            "scripts/bench/manager_login.py",
+            "scripts/bench/readonly_stop.py",
+            "scripts/bench/redact.py",
+            "scripts/bench/trusted_api/client.py",
+        ),
+        test_source="""\
+import os
+
+from .dev_bench import from_environment
+from .stage import LOCK_PATH
+
+
+def test_lock():
+    bench = from_environment()
+    assert bench.has_lock(LOCK_PATH), "Dev hardware lock unavailable"
+    assert bench.ready()
+    assert bench.has_lock(LOCK_PATH)
+    assert all(not os.get_inheritable(fd) for fd in bench.fds)
+    print("Lock challenge passed")
+""",
+    )
+    manager = _access_file(tmp_path / "manager.env",
+                           "Manager URL: https://sixtyops-dev.infra.treehouse.mn\n"
+                           "Manager CA file: /tmp/ca.pem\nManager username: fake-user\n"
+                           "Manager password: fake-manager-pass\n")
+    ap = _access_file(tmp_path / "ap.env",
+                      f"AP IP: 192.0.2.20\nAP serial: fake-serial\nAP certificate SHA256: {'a' * 64}\n"
+                      "Shared device username: fake-user\nShared device password: fake-ap-pass\n"
+                      "AP owner reservation: 192.0.2.20 fake-serial offline-proof\n")
+    _local_lock_shim(tmp_path)
+
+    result = subprocess.run(
+        [str(WRAPPER), head, "--mode", "hardware-acceptance", "--owner-reservation", "offline-proof"],
+        cwd=repo, capture_output=True, text=True, timeout=15,
+        env={**env, "PATH": f"{tmp_path}:{env['PATH']}",
+             "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE": str(manager),
+             "SIXTYOPS_BENCH_AP_ACCESS_FILE": str(ap),
+             "SIXTYOPS_BENCH_DEV_HOST_ALIAS": "fake-host",
+             "SIXTYOPS_BENCH_PYTHON": sys.executable,
+             "SIXTYOPS_BENCH_SUMMARY_DIR": str(tmp_path / "out")},
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Lock challenge passed" in result.stdout
+    assert "overall: PASS" in result.stdout
+    with (tmp_path / "bench.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert not (tmp_path / ".local/state/sixtyops-bench/dev-hardware-recovery.jsonl").exists()
 
 
 @pytest.mark.parametrize("entry,accepted", [
@@ -446,7 +524,7 @@ def test_live_wrapper_rejects_failed_output_pipeline(tmp_path, redact_status, te
     python = tmp_path / "python"
     python.write_text('#!/bin/sh\ncase "$2" in\n'
                       f"  */redact.py) cat; exit {redact_status} ;;\n"
-                      '  -c) case "$3" in *pytest.main*) echo "fake pytest passed" ;; esac ;;\n'
+                      '  -c) case "$3" in *pytest.main*) echo "fake pytest passed" >&2 ;; esac ;;\n'
                       "  *) exit 91 ;;\nesac\n")
     tee = tmp_path / "tee"
     tee.write_text(f'#!/bin/sh\n/usr/bin/tee "$@" || exit $?\nexit {tee_status}\n')

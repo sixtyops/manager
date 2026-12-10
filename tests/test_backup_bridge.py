@@ -96,6 +96,42 @@ class TestBridgeExport:
         configs = json.loads(files["device_configs.json"])
         assert any(c["deleted_at"] for c in configs)
 
+    def test_audit_fields_round_trip_and_legacy_rows_remain_absent(
+        self, mock_db, storage_key, monkeypatch
+    ):
+        db.log_audit("operator", "annotated", actor_type="user", result="success")
+        annotated = next(
+            row for row in _source_rows(mock_db, "audit_log")
+            if row["action"] == "annotated"
+        )
+
+        original_bridge_rows = backup._bridge_rows
+
+        def bridge_rows_with_legacy_audit(conn, table):
+            rows = original_bridge_rows(conn, table)
+            if table == "audit_log":
+                legacy = dict(rows[0])
+                legacy["action"] = "legacy-backup"
+                legacy.pop("actor_type", None)
+                legacy.pop("result", None)
+                return [legacy, *rows]
+            return rows
+
+        monkeypatch.setattr(backup, "_bridge_rows", bridge_rows_with_legacy_audit)
+        files = _open(backup.build_bridge_export(PASSPHRASE))
+        archived_rows = json.loads(files["audit_log.json"])
+        archived_annotated = next(
+            row for row in archived_rows if row["action"] == "annotated"
+        )
+
+        assert archived_annotated["actor_type"] == annotated["actor_type"] == "user"
+        assert archived_annotated["result"] == annotated["result"] == "success"
+        archived_legacy = next(
+            row for row in archived_rows if row["action"] == "legacy-backup"
+        )
+        assert "actor_type" not in archived_legacy
+        assert "result" not in archived_legacy
+
     def test_excluded_tables_are_not_in_archive(self, mock_db, storage_key):
         files = _open(backup.build_bridge_export(PASSPHRASE))
         for table in ("radius_users", "sessions", "config_enforce_log", "rollouts", "link_metrics"):

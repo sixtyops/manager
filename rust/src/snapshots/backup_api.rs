@@ -46,7 +46,10 @@ async fn start(
     }
     let ip = ip.to_canonical();
     let (id, key) = operation_key(&backups, &actor, ip, operation).await?;
-    match backups.start(ip, id, actor, key, gate).await? {
+    match backups
+        .start(ip, id, actor.identity().1.to_owned(), key, gate)
+        .await?
+    {
         Some(result) => finished(&result),
         None => Ok(accepted(ip, operation)),
     }
@@ -90,8 +93,9 @@ async fn operation_key(
         return Err(AuthError::Forbidden.into());
     }
     let id = backups.device_id(ip).await?;
-    let key = format!("backup:{id}:{}:{operation}", actor.identity().0);
-    if !valid_key(id, &key) {
+    let actor_id = actor.identity().0;
+    let key = format!("backup:{id}:{actor_id}:{operation}");
+    if actor_id <= 0 || !valid_key(id, &key) {
         return Err(AuthError::Input.into());
     }
     Ok((id, key))

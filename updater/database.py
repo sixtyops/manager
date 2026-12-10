@@ -179,6 +179,11 @@ def _migrate_cpe_rows(db):
 
 def _migrate(db):
     """Run schema migrations."""
+    audit_columns = {row[1] for row in db.execute("PRAGMA table_info(audit_log)")}
+    for column in ("actor_type", "result"):
+        if column not in audit_columns:
+            db.execute(f"ALTER TABLE audit_log ADD COLUMN {column} TEXT")
+
     stop_columns = {
         row[1] for row in db.execute("PRAGMA table_info(firmware_window_stops)").fetchall()
     }
@@ -3428,13 +3433,18 @@ def get_device_history_csv_rows(days: int = 30) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def log_audit(username: str, action: str, target_type: str = None,
-              target_id: str = None, details: str = None, ip_address: str = None):
+              target_id: str = None, details: str = None, ip_address: str = None,
+              *, actor_type: str = None, result: str = None):
     """Record an audit log entry."""
+    if actor_type is not None and actor_type not in {"user", "scheduler", "service"}:
+        raise ValueError("Invalid audit actor_type")
+    if result is not None and result not in {"success", "failure", "refused"}:
+        raise ValueError("Invalid audit result")
     with get_db() as conn:
         conn.execute(
-            """INSERT INTO audit_log (username, action, target_type, target_id, details, ip_address)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (username, action, target_type, target_id, details, ip_address),
+            """INSERT INTO audit_log (username, action, target_type, target_id, details,
+               ip_address, actor_type, result) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (username, action, target_type, target_id, details, ip_address, actor_type, result),
         )
 
 

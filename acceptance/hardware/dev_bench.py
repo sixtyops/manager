@@ -76,7 +76,8 @@ class Radio:
 
     def request(self, method, path, deadline, *, body=None, token=None):
         budget = deadline - monotonic()
-        stage.require(budget > 0, "AP request deadline expired")
+        if budget <= 0:
+            raise stage.DeadlineExceeded()
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Cookie"] = "token=" + token
@@ -108,26 +109,29 @@ class Radio:
         system, _ = self.request("GET", "/cgi.lua/status?type=system", deadline, token=token)
         return system["system"]["serial"]
 
-    def snapshot(self, deadline):
+    def snapshot(self, deadline, check_peer_scope):
         token = self.login(deadline)
         serial = self.identity(token, deadline)
         stage.require(serial == self.serial, "Protected AP serial differs")
         banks, _ = self.request("GET", "/cgi.lua/bootbank", deadline, token=token)
         wireless, _ = self.request("GET", "/cgi.lua/status?type=wireless,zones", deadline, token=token)
-        config, _ = self.request("GET", "/cgi.lua/config", deadline, token=token)
         peers = wireless["wireless"]["peers"]
-        ips = frozenset(str(IPv4Address(peer["ipv4"])) for peer in peers)
+        stage.require(isinstance(peers, list), "AP peer read is incomplete")
+        identities = {str(IPv4Address(peer["ipv4"])): stage.radio_mac(peer.get("mac")) for peer in peers}
+        stage.require(len(identities) == len(peers) == len(set(identities.values()))
+                      and None not in identities.values(), "AP peer identities are incomplete or duplicate")
+        check_peer_scope(identities)
+        config, _ = self.request("GET", "/cgi.lua/config", deadline, token=token)
         active, backup = banks["active"], banks["backup"]
         active_bank, backup_bank = active["bootbank"], backup["bootbank"]
         stage.require(type(active_bank) is int and type(backup_bank) is int
-                      and {active_bank, backup_bank} == {1, 2} and isinstance(peers, list)
-                      and len(ips) == len(peers) and isinstance(config, dict) and config,
+                      and {active_bank, backup_bank} == {1, 2} and isinstance(config, dict) and config,
                       "AP read-back is incomplete")
         ordered = (active, backup) if active_bank == 1 else (backup, active)
         body = encode(config)
         state = stage.State(serial, sha256(body).hexdigest(), active_bank,
-                            tuple(version(bank["firmux"]) for bank in ordered), ips)
-        return token, state
+                            tuple(version(bank["firmux"]) for bank in ordered), frozenset(identities.items()))
+        return token, state, identities
 
 
 class DevBench:
@@ -145,6 +149,7 @@ class DevBench:
         self.settled = True
         self.snapshot_id = None
         self.configs = {}
+        self.witnesses = None
 
     @contextmanager
     def connect(self):
@@ -172,9 +177,9 @@ class DevBench:
 
     def approved(self, device):
         if device != self.ap:
-            return False
-        stage.require(lab_update.lab_cpe_inventory_matches(self.session, self.ap.ip, []),
-                      "The bench AP has managed CPE children or unknown inventory")
+            return (device.role == "cpe" and device.parent == self.ap.ip
+                    and device.ip in (self.witnesses or {}) and device.mac == self.witnesses[device.ip])
+        require_owner_reservation(self.ap_access_file, self.radio, self.owner_reservation)
         try:
             with stage.bounded(stage.READ_SECONDS) as deadline:
                 token = self.radio.login(deadline)
@@ -188,12 +193,30 @@ class DevBench:
         return state
 
     def ap_snapshot(self, deadline):
-        token, state = self.radio.snapshot(deadline)
-        stage.require(not state.peers, "The bench AP has connected CPE peers")
+        token, state, peers = self.radio.snapshot(deadline, self.check_peer_scope)
+        for ip in peers:
+            try:
+                polled = self.session.json("POST", f"/api/configs/{ip}/poll")
+            except stage.manager_login.ClientError:
+                raise stage.ReadUnavailable("CPE management read unavailable") from None
+            if not isinstance(polled, dict) or polled.get("success") is not True or not polled.get("config_hash"):
+                raise stage.ReadUnavailable("CPE management read unavailable")
+        self.witnesses = peers
         return token, state
 
+    def check_peer_scope(self, peers):
+        baseline = peers if self.witnesses is None else self.witnesses
+        stage.require(peers.items() <= baseline.items(), "Unknown CPE peer in AP read-back")
+        devices = list(stage.inventory_rows(self.session, "cpe", "cpes"))
+        available = stage.witnesses_available(devices, self.ap, baseline)
+        if self.witnesses is None:
+            children = {device.ip for device in devices if device.parent == self.ap.ip}
+            stage.require(peers.keys() == children, "Unknown CPE peer in AP read-back")
+        if peers.keys() != baseline.keys() or not available:
+            raise stage.ReadUnavailable("Baseline CPE witness unavailable")
+
     def expected_config(self, device, original, snapshot_id, *, deadline):
-        stage.require(device == self.ap and not original.peers, "Config plan is outside the AP scope")
+        stage.require(device == self.ap, "Config plan is outside the AP scope")
         snapshot = self.session.json("GET", f"/api/configs/{device.ip}/snapshot/{snapshot_id}")
         config = snapshot["config_json"]
         base = encode(config)
@@ -220,7 +243,7 @@ class DevBench:
         config_write = stage.Change(self.ap, "config write", original, config_restore.before)
         stage.admit(self.session, self, self.ap)
         token, state = self.ap_snapshot(deadline)
-        self.lock()
+        stage.admit(self.session, self)
         stage.require(state == original and self.config_request(config_restore, token, deadline, dry_run=True),
                       "Starting config dry run refused")
         self.next_changes = [config_write, config_restore]
@@ -230,6 +253,8 @@ class DevBench:
     def config_request(self, change, token, deadline, *, dry_run):
         require_owner_reservation(self.ap_access_file, self.radio, self.owner_reservation)
         path = "/cgi.lua/config" + ("?dry_run=true" if dry_run else "")
+        if not dry_run:
+            stage.admit_scope(self.session, self, change.target, change.before.peers)
         result, _ = self.radio.request("POST", path, deadline, token=token,
                                        body=self.configs[change.after.config_hash])
         stage.require(type(result.get("success")) is bool and "error" not in result,
@@ -244,7 +269,7 @@ class DevBench:
         stage.admit(self.session, self, self.ap)
         token, state = self.ap_snapshot(deadline)
         stage.require(state == change.before, "AP state differs from the prepared change")
-        self.lock()
+        stage.admit(self.session, self)
         return token
 
     def dry_run(self, change, *, deadline):
@@ -278,6 +303,8 @@ class DevBench:
         return {
             "owner_reservation": self.owner_reservation,
             "ap": self.ap.ip,
+            "ap_serial": self.radio.serial,
+            "cpe_witnesses": self.witnesses,
             "snapshot": self.snapshot_id,
             "changes": [[step.operation, summary(step.before), summary(step.after)] for step in self.next_changes],
         }

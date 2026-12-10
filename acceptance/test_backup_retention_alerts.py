@@ -17,8 +17,12 @@ import pytest
 from cryptography.fernet import Fernet
 
 from .auth import complete_setup, login
+from .backup_clock import with_backup_clock
 from .fakes import serve_fake_devices
 from .fakes.tachyon_backup import BackupTachyon
+from .test_backup_config import (
+    backup_handler, backup_operator, finished_backup, register_and_verify, setup_site, start_backup,
+)
 
 SCRUB_ISSUE = "https://github.com/sixtyops/manager/issues/1064"
 BACKUP_ISSUE = "https://github.com/sixtyops/manager/issues/1097"
@@ -33,17 +37,30 @@ class MissingBackupAlert(AssertionError):
 
 
 @pytest.fixture
-def radio():
+def radio_wire(target):
     fake = BackupTachyon()
-    with serve_fake_devices({fake.ip: fake.handler()}):
-        yield fake
+    handler = backup_handler(fake, "ap", lambda: None) if target.name == "rust" else fake.handler()
+    with serve_fake_devices({fake.ip: handler}) as fingerprint:
+        yield fake, fingerprint
+
+
+@pytest.fixture
+def radio(radio_wire):
+    device, _ = radio_wire
+    return device
 
 
 @contextmanager
-def registered(target, radio, password):
+def registered(target, radio, password, *, fingerprint=None):
     with target.start(fake_device_ips=(radio.ip,)) as manager, manager.client() as client:
         complete_setup(client, password)
         login(client, "admin", password)
+        if target.name == "rust":
+            site = setup_site(client)
+            with backup_operator(client, manager, password) as operator:
+                register_and_verify(client, operator, radio.ip, fingerprint, site)
+            yield manager, client
+            return
         settings = client.put("/api/settings", json={"timezone": "UTC"})
         assert settings.status_code == 200
         added = client.post("/api/aps", data={
@@ -53,7 +70,11 @@ def registered(target, radio, password):
         yield manager, client
 
 
-def backup(client, ip):
+def backup(client, ip, *, operation=None):
+    if operation is not None:
+        result = finished_backup(client, start_backup(client, ip, operation))
+        assert result["success"] is True and result["changed"] is True, result
+        return result["id"]
     response = client.post(f"/api/configs/{ip}/poll")
     assert response.status_code == 200
     assert response.json()["success"] is True
@@ -71,21 +92,26 @@ def wait_for(read, matches, *, seconds=5):
     return result
 
 
-def test_backup_retention_prunes_oldest_versions(target, admin_password, radio):
+def test_backup_retention_prunes_oldest_versions(target, admin_password, radio_wire):
     limit = 50
-    clock = target.work_dir / "maintenance-clock"
-    if target.name == "python":
+    device, fingerprint = radio_wire
+    if target.name == "rust":
+        target, backup_clock = with_backup_clock(target)
+    else:
+        clock = target.work_dir / "maintenance-clock"
         launcher = Path(__file__).with_name("maintenance_clock.py")
         clock.write_text("0")
         target = replace(target, start_command=[
             sys.executable, str(launcher), "{host}", "{port}", str(clock),
         ])
 
-    with registered(target, radio, admin_password) as (_, client):
+    with registered(target, device, admin_password, fingerprint=fingerprint) as (_, client):
+        endpoint = f"/api/configs/{device.ip}"
         versions = []
         for version in range(limit + 2):
-            radio.config["system"] = {"name": f"backup-version-{version}"}
-            versions.append(backup(client, radio.ip))
+            device.config.setdefault("system", {})["name"] = f"backup-version-{version}"
+            operation = f"version-{version}" if target.name == "rust" else None
+            versions.append(backup(client, device.ip, operation=operation))
         assert len(set(versions)) == limit + 2
 
         if target.name == "python":
@@ -93,13 +119,19 @@ def test_backup_retention_prunes_oldest_versions(target, admin_password, radio):
             advanced_clock.write_text("3601")
             advanced_clock.replace(clock)
 
-        endpoint = f"/api/configs/{radio.ip}"
+        else:
+            assert client.get(f"{endpoint}/poll/version-0").json()["id"] == versions[0]
+            assert client.get(f"{endpoint}/snapshot/{versions[0]}").status_code == 200
+            backup_clock.advance(timedelta(days=1))
+
         history = wait_for(lambda: client.get(endpoint, params={"limit": limit + 2}),
                            lambda response: len(response.json()["history"]) == limit)
         assert history.status_code == 200
         assert [entry["id"] for entry in history.json()["history"]] == list(reversed(versions[-limit:]))
         for snapshot_id in versions[:2]:
             assert client.get(f"{endpoint}/snapshot/{snapshot_id}").status_code == 404
+        if target.name == "rust":
+            assert client.get(f"{endpoint}/poll/version-0").status_code == 404
 
 
 @pytest.mark.known_bug(
@@ -107,15 +139,17 @@ def test_backup_retention_prunes_oldest_versions(target, admin_password, radio):
     issue=SCRUB_ISSUE,
     raises=UnscrubbedConfig,
 )
-def test_backup_scrubs_stored_password_but_diff_reports_change(target, admin_password, radio):
+def test_backup_scrubs_stored_password_but_diff_reports_change(target, admin_password, radio_wire):
+    device, fingerprint = radio_wire
     markers = [f"$1$fixture${secrets.token_hex(11)}" for _ in range(2)]
-    with registered(target, radio, admin_password) as (manager, client):
+    with registered(target, device, admin_password, fingerprint=fingerprint) as (manager, client):
         ids = []
-        for marker in markers:
-            radio.config["system"] = {"users": [{"username": "test-user", "password": marker}]}
-            ids.append(backup(client, radio.ip))
+        for index, marker in enumerate(markers):
+            device.config["system"] = {"users": [{"username": "test-user", "password": marker}]}
+            operation = f"scrub-{index}" if target.name == "rust" else None
+            ids.append(backup(client, device.ip, operation=operation))
         assert ids[0] != ids[1]
-        endpoint = f"/api/configs/{radio.ip}"
+        endpoint = f"/api/configs/{device.ip}"
         diff = client.get(f"{endpoint}/diff", params={"a": ids[0], "b": ids[1]})
         assert diff.status_code == 200
         delta = diff.json()

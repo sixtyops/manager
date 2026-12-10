@@ -50,6 +50,7 @@ class _Handler(BaseHTTPRequestHandler):
 class FakeTachyon:
     ip: str
     firmware: str = "1.0.0"
+    fingerprint: str = ""
 
     def handler(self) -> type[BaseHTTPRequestHandler]:
         system = _capture("ap_system")
@@ -60,6 +61,8 @@ class FakeTachyon:
         wireless = _capture("ap_wireless_status")
         # The AP-only fixture has no CPE endpoints to poll.
         wireless["wireless"]["peers"] = []
+        for vap in wireless["wireless"]["vaps"]:
+            vap["operationMode"] = "master"
         status_path = "/cgi.lua/status"
         replies = {
             (status_path, "system"): system,

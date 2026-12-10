@@ -38,13 +38,20 @@ In the private AP access file, set the AP address and device login. Set
 Use lowercase hex for the certificate fingerprint.
 
 The config case selects the AP from Manager dev inventory. The adapter uses
-the lab-update lock challenge, verifies the live certificate and serial, and
-refuses an AP with any managed CPE children or connected CPE peers. It checks
-the starting config against Manager's saved snapshot. It changes only the AP
-location through the existing Tachyon config API. It sends the exact dry-run
-payload for each write, restores the starting config, and reads back the config
-hash, active bank, and both bank builds. It rechecks AP scope and writer state
-after the dispatch audit and before each config POST that applies a change.
+the lab-update lock challenge and verifies the AP certificate and serial.
+It matches the IP addresses and radio MACs of live peers to the AP's CPEs in
+Manager inventory. It checks that Manager can fetch each CPE's config and saves
+the witness identities in the recovery record. The AP is the only device
+that receives a config write.
+
+The adapter checks the starting config against Manager's saved snapshot.
+It changes the AP location through the Tachyon config API. It sends the exact
+dry-run payload for each write and restores the starting config. It rechecks
+scope and writer state after the dispatch audit and before each config write.
+After each write and restore, two consecutive reads must confirm the same
+CPEs on the same AP and a fresh management read for each CPE. The restore
+read-back must also confirm the starting config hash, active bank, and both
+bank builds.
 
 The Python firmware case has a strict expected failure. Its update API lacks
 an AP-only dry run and a verified two-bank restore plan. The adapter refuses
@@ -72,14 +79,13 @@ reservation across all restore steps. If the adapter cannot
 supply these guarantees, `ready` must fail.
 
 After a settled write, the stage retries unavailable reads and seeks two
-matching reads of the expected state. If the window expires, the stage uses
-the recovery budget to verify the starting state or a state in the saved restore
-plan with two fresh matching reads. If a restore step exceeds its read-back
-window, the stage uses the remaining recovery time to verify that step's
-expected state before continuing. The stage repeats the admission and dry-run
-checks before each restore write. If ownership, writer state, identity, or
-scope is unknown, or if the audit fails, the stage stops and retains the
-recovery record.
+matching reads of the expected state. A missing witness has one minute to
+return and pass both reads. If an AP with witnesses fails read-back, the stage
+stops and keeps the recovery record and lock. For an AP without witnesses,
+the stage can use the recovery budget to verify a state in the saved restore
+plan with two fresh matching reads. The stage repeats admission and dry run
+before each restore write. An unknown or reparented peer, lost ownership,
+uncertain writer state, or failed audit stops the stage immediately.
 
 If the client disconnects during a pending change, the SSH holder keeps the
 lock and its private recovery record at

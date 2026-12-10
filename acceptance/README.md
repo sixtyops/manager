@@ -127,3 +127,12 @@ that the binary omits the probe's clock input marker.
   Use `raises=` when you can name the exception for the known failure.
   An unexpected pass fails the Python run. Rust runs the same assertion as a
   regular test.
+
+## Run the backup clock contract
+
+The Rust gate builds the `backup_clock_probe` example on demand.
+Set `ACCEPTANCE_BACKUP_CLOCK_COMMAND` to use a prebuilt example.
+The example runs Manager and uses the shared `ACCEPTANCE_CLOCK_FILE` input
+for backup scheduling and result timestamps. Write one UTC timestamp in
+RFC 3339 format. Replace the file to advance the clock. I/O and shutdown
+deadlines use monotonic time. The release binary uses the system clock.

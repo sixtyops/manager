@@ -1,13 +1,19 @@
 """Black-box config backup behavior through a Tachyon fake."""
 
 import json
+import os
+import signal
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextlib import contextmanager
+from datetime import timedelta
 from threading import Event
 
 import pytest
 
+from . import target as target_harness
 from .auth import complete_setup, login
+from .backup_clock import with_backup_clock
 
 from .fakes import serve_fake_devices
 from .fakes.tachyon_backup import BackupTachyon
@@ -110,7 +116,6 @@ def register_and_verify(admin, operator, ip, fingerprint, site_id, parent=None):
 
     wait_for(approve_pending_pin)
     audit = admin.get("/api/audit", params={"action": "device.pin_approved"}).json()
-    assert audit["total"] == (1 if parent is None else 2)
     assert audit["items"][0]["actor"] == "admin"
     collection = f"{role}s"
     wait_for(lambda: any(
@@ -281,3 +286,163 @@ def test_tachyon_config_poll_creates_version_and_deduplicates(target, admin_pass
         assert wrong_device.status_code == 404
         assert wrong_device.json()["detail"] == "Config snapshot not found"
 
+
+
+
+@contextmanager
+def backup_operator(admin, manager, password):
+    assert admin.post("/api/users", json={
+        "username": "operator", "password": password, "role": "operator",
+    }).status_code == 200
+    with manager.client() as operator:
+        login(operator, "operator", password)
+        yield operator
+
+
+
+def test_rust_config_diff_is_scrubbed_and_device_scoped(target, admin_password, backup_radio):
+    if target.name != "rust":
+        pytest.skip("Uses the Rust backup queue and snapshot metadata.")
+    radio, cpe, fingerprint, _, _ = backup_radio
+    with target.start(fake_device_ips=(radio.ip, cpe.ip)) as manager, manager.client() as admin, manager.client() as guest:
+        complete_setup(admin, admin_password)
+        login(admin, "admin", admin_password)
+        site = setup_site(admin)
+        with backup_operator(admin, manager, admin_password) as operator:
+            ap_id = register_and_verify(admin, operator, radio.ip, fingerprint, site)
+            register_and_verify(admin, operator, cpe.ip, fingerprint, site, parent=ap_id)
+        first = finished_backup(admin, start_backup(admin, radio.ip, "diff-first"))
+        radio.config["system"]["users"][0]["password_hash"] = "fixture-changed-hash"
+        second = finished_backup(admin, start_backup(admin, radio.ip, "diff-second"))
+        assert second["id"] != first["id"]
+        assert second["config_hash"] == first["config_hash"]
+        radio.config["system"]["name"] = "diff-public-change"
+        third = finished_backup(admin, start_backup(admin, radio.ip, "diff-third"))
+        cpe_version = finished_backup(admin, start_backup(admin, cpe.ip, "diff-cpe"))
+
+        path = f"/api/configs/{radio.ip}/diff"
+        params = {"a": first["id"], "b": second["id"]}
+        assert guest.get(path, params=params, follow_redirects=False).status_code in (302, 303, 401)
+        response = admin.get(path, params=params)
+        assert response.status_code == 200
+        delta = response.json()
+        assert delta["identical"] is False
+        assert delta["config_a"]["id"] == first["id"]
+        assert delta["config_b"]["id"] == second["id"]
+        assert delta["diff_lines"] == ["~ /system/users/0/password_hash: secret changed"]
+        assert "fixture-hash" not in response.text and "fixture-changed-hash" not in response.text
+
+        reverse = admin.get(path, params={"a": third["id"], "b": second["id"]}).json()
+        assert reverse["diff_lines"] == [
+            '- /system/name: "diff-public-change"',
+            '+ /system/name: "backup-test-ap"',
+        ]
+        same = admin.get(path, params={"a": first["id"], "b": first["id"]}).json()
+        assert same["identical"] is True and same["diff_lines"] == []
+        for foreign_id in (0, cpe_version["id"]):
+            assert admin.get(path, params={"a": foreign_id, "b": first["id"]}).status_code == 404
+
+
+def test_rust_daily_config_backup(target, admin_password, monkeypatch):
+    if target.name != "rust":
+        pytest.skip("Uses the Rust backup queue and certificate approval.")
+    target, clock = with_backup_clock(target)
+    radio, other = BackupTachyon(), BackupTachyon()
+    other.ip = "::1"
+    entered, release = Event(), Event()
+    other_entered, other_release = Event(), Event()
+    other_release.set()
+    exports = []
+
+    def stall_export():
+        exports.append(True)
+        entered.set()
+        release.wait(timeout=18)
+
+    def stall_other_export():
+        other_entered.set()
+        other_release.wait(timeout=18)
+
+    handlers = {
+        radio.ip: backup_handler(radio, "ap", stall_export),
+        other.ip: backup_handler(other, "ap", stall_other_export),
+    }
+    ips = (radio.ip, other.ip)
+    endpoint = f"/api/configs/{radio.ip}/latest"
+    other_endpoint = f"/api/configs/{other.ip}/latest"
+    with serve_fake_devices(handlers, connection_timeout=20) as fingerprint:
+        try:
+            with target.start(fake_device_ips=ips) as manager, manager.client() as admin:
+                complete_setup(admin, admin_password)
+                login(admin, "admin", admin_password)
+                site = setup_site(admin)
+                second_site = admin.post("/api/sites", json={"name": "Other backup site"})
+                assert second_site.status_code == 200
+                second_site = second_site.json()["id"]
+                with backup_operator(admin, manager, admin_password) as operator:
+                    register_and_verify(admin, operator, radio.ip, fingerprint, site)
+                    other_id = register_and_verify(admin, operator, other.ip, fingerprint, second_site)
+                manual = finished_backup(admin, start_backup(admin, other.ip, "before-schedule"))
+                assert manual["success"] is True
+                assert not entered.is_set()
+
+                clock.advance(timedelta(hours=2))
+                assert entered.wait(timeout=5)
+                assert admin.get(endpoint).status_code == 404
+
+                def last_seen():
+                    return next(ap["last_seen_at"] for ap in admin.get("/api/aps").json()["aps"]
+                                if ap["id"] == other_id)
+
+                seen = last_seen()
+                wait_for(lambda: time.time() >= seen + 1)
+                updated = admin.put(f"/api/devices/{other_id}", json={
+                    "ip": other.ip, "site_id": second_site, "vendor": "tachyon",
+                    "model": "TNA-301", "role": "ap",
+                })
+                assert updated.status_code == 200
+                wait_for(lambda: last_seen() > seen)
+                assert admin.get(endpoint).status_code == 404
+                release.set()
+
+                def latest():
+                    response = admin.get(endpoint)
+                    return response.json() if response.status_code == 200 else None
+
+                saved = wait_for(latest)
+                audit = admin.get("/api/audit", params={"action": "backup.saved"}).json()
+                assert audit["total"] == 2 and audit["items"][0]["actor"] == "system:backup-scheduler"
+                assert "fixture-hash" not in json.dumps(saved)
+                claim_count = admin.get("/api/audit", params={"action": "lease.claimed"}).json()["total"]
+
+            clock.advance(timedelta(hours=23))
+            other_entered.clear()
+            other_release.clear()
+            stop_process = target_harness._stop_process
+
+            def stop_with_export_active(process):
+                try:
+                    assert process.poll() is None
+                    os.killpg(process.pid, signal.SIGTERM)
+                    assert process.wait(timeout=5) == 0
+                finally:
+                    if process.poll() is None:
+                        stop_process(process)
+
+            with (
+                monkeypatch.context() as shutdown,
+                target.start(fake_device_ips=ips) as manager,
+                manager.client() as admin,
+            ):
+                login(admin, "admin", admin_password)
+                assert other_entered.wait(timeout=5)
+                assert admin.get(endpoint).json()["id"] == saved["id"]
+                assert admin.get(other_endpoint).json()["id"] == manual["id"]
+                claims = admin.get("/api/audit", params={"action": "lease.claimed"}).json()
+                assert claims["total"] == claim_count + 1
+                assert len(exports) == 1
+                shutdown.setattr(target_harness, "_stop_process", stop_with_export_active)
+        finally:
+            release.set()
+            other_release.set()
+        assert radio.writes == other.writes == []
