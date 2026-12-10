@@ -12,6 +12,8 @@ use std::fmt;
 use crate::snapshots::MARKER;
 use serde_json::Value;
 
+pub mod apply;
+
 /// Field names (final path segment) that carry credentials and must never
 /// enter a restore patch. Mirrors the fields scrubbed in `snapshots::scrub`:
 /// user passwords and keys, and SNMP communities and passwords.
