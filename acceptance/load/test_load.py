@@ -116,6 +116,7 @@ def observe(client, fleet, meter, window, warmup, target_name):
         for ap in aps
     }
     return end, resources, {
+        **metrics,
         "backups": len(latest),
         "max_backup_interval_s": max(((date - fleet.previous_backup).total_seconds()
                                       for date in latest.values()), default=None),
@@ -157,6 +158,8 @@ def test_load(target, admin_password, size, window):
                 metrics["queue_matches_inventory"] = (
                     len(rows) == size and set(rows) == fleet.ip_set
                 )
+                settings = json_response(client.get("/api/settings", timeout=30))
+                metrics["schedule_enabled"] = settings["settings"]["schedule_enabled"] == "true"
             else:
                 queue = json_response(client.get("/api/scheduler/preview", timeout=30))
                 rows = [row["ip"] for row in queue["devices"]

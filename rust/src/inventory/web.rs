@@ -164,6 +164,13 @@ async fn delete_device(
 
 impl IntoResponse for InventoryError {
     fn into_response(self) -> Response {
+        if let InventoryError::Database(ref error) = self {
+            tracing::warn!(
+                route = "inventory",
+                kind = inventory_error_kind(error),
+                "inventory storage unavailable"
+            );
+        }
         let status = match self {
             Self::Input => StatusCode::BAD_REQUEST,
             Self::Forbidden => StatusCode::FORBIDDEN,
@@ -178,6 +185,50 @@ impl IntoResponse for InventoryError {
     }
 }
 
+fn inventory_error_kind(error: &sqlx::Error) -> &'static str {
+    match error {
+        sqlx::Error::PoolTimedOut => "pool_timeout",
+        sqlx::Error::Database(error) => sqlite_error_kind(error.code().as_deref(), error.message()),
+        _ => "other",
+    }
+}
+
+fn sqlite_error_kind(code: Option<&str>, message: &str) -> &'static str {
+    let message = message.to_ascii_lowercase();
+    if code.is_some_and(|code| code == "5" || code == "6")
+        || message.contains("database is locked")
+        || message.contains("database is busy")
+    {
+        "sqlite_busy"
+    } else {
+        "other"
+    }
+}
+
 async fn topology(State(inventory): State<Inventory>) -> Result<Json<Value>, InventoryError> {
     Ok(Json(inventory.topology().await?.snapshot()))
+}
+
+#[cfg(test)]
+mod error_kind_tests {
+    use super::inventory_error_kind;
+    use super::sqlite_error_kind;
+
+    #[test]
+    fn classifies_pool_timeout() {
+        assert_eq!(
+            inventory_error_kind(&sqlx::Error::PoolTimedOut),
+            "pool_timeout"
+        );
+    }
+
+    #[test]
+    fn classifies_other_errors() {
+        assert_eq!(inventory_error_kind(&sqlx::Error::RowNotFound), "other");
+    }
+
+    #[test]
+    fn classifies_sqlite_busy() {
+        assert_eq!(sqlite_error_kind(Some("5"), "other"), "sqlite_busy");
+    }
 }
