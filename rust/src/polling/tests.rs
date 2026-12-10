@@ -190,6 +190,17 @@ fn reserve_polls_uses_configured_concurrency() {
     assert!(reserved[0].3);
 }
 
+#[test]
+fn reserve_polls_lends_idle_capacity_in_both_directions() {
+    for first_contact in [true, false] {
+        let due = (1..=48).map(|id| (id, 0, 1, first_contact)).collect();
+        let mut cursor = 0;
+        let reserved = reserve_polls(due, &HashMap::new(), &VecDeque::new(), &mut cursor, 48);
+        assert_eq!(reserved.len(), 48);
+        assert!(reserved.iter().all(|poll| poll.3 == first_contact));
+    }
+}
+
 #[tokio::test]
 async fn failed_claim_readback_keeps_the_device_fenced_and_releases_restore() {
     let (_root, database, service, inventory) = poll_fixture("TNA-303X").await;

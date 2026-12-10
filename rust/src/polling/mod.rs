@@ -183,11 +183,26 @@ fn reserve_polls(
     cursor: &mut i64,
     slots: usize,
 ) -> Vec<(i64, i64, i64, bool)> {
+    let first_limit = slots.div_ceil(3);
+    let health_limit = slots.saturating_sub(first_limit);
+    let mut first_active = 0;
+    let mut health_active = 0;
+    for id in active.values().chain(pending.iter().map(|(id, _)| id)) {
+        if due
+            .iter()
+            .find(|(due_id, _, _, _)| due_id == id)
+            .is_some_and(|item| item.3)
+        {
+            first_active += 1;
+        } else {
+            health_active += 1;
+        }
+    }
     let mut available = slots.saturating_sub(active.len() + pending.len());
     if due.is_empty() {
         *cursor = 0;
     }
-    due.retain(|(id, _, _, _)| {
+    due.retain(|(id, _, _, first_contact)| {
         if available == 0 {
             return false;
         }
@@ -196,6 +211,24 @@ fn reserve_polls(
             || pending.iter().any(|(device, _)| device == id)
         {
             return false;
+        }
+        let allowed = if *first_contact {
+            first_limit + health_limit.saturating_sub(health_active)
+        } else {
+            health_limit + first_limit.saturating_sub(first_active)
+        };
+        let used = if *first_contact {
+            first_active
+        } else {
+            health_active
+        };
+        if used >= allowed {
+            return false;
+        }
+        if *first_contact {
+            first_active += 1;
+        } else {
+            health_active += 1;
         }
         available -= 1;
         true
