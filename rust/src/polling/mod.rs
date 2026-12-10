@@ -90,7 +90,7 @@ pub(crate) async fn run(
     let mut tasks = JoinSet::new();
     let mut active = HashMap::new();
     // A poll holds its slot until it finishes or its readback resolves.
-    let mut pending = VecDeque::new();
+    let mut pending: VecDeque<(i64, PollKind, PollReadback)> = VecDeque::new();
     let mut cursor = 0;
     let mut scan = interval(Duration::from_millis(250));
     let mut prune = interval(Duration::from_secs(5));
@@ -111,10 +111,10 @@ pub(crate) async fn run(
                         tracing::error!("poll.task_failed");
                         (error.id(), PollOutcome::Unverified)
                     });
-                    if let Some(device) = active.remove(&task) {
+                    if let Some((device, kind)) = active.remove(&task) {
                         match outcome {
                             PollOutcome::Verified => staleness.succeeded(Instant::now()),
-                            PollOutcome::Readback(readback) => pending.push_back((device, readback)),
+                            PollOutcome::Readback(readback) => pending.push_back((device, kind, readback)),
                             PollOutcome::Unverified => {}
                         }
                     }
@@ -155,7 +155,7 @@ pub(crate) async fn run(
                                 PollOutcome::Unverified
                             }
                         });
-                        active.insert(task.id(), id);
+                        active.insert(task.id(), (id, if first_contact { PollKind::FirstContact } else { PollKind::Health }));
                     }
                 }
             }
@@ -178,8 +178,8 @@ enum PollKind {
 
 fn reserve_polls(
     mut due: Vec<(i64, i64, i64, bool)>,
-    active: &HashMap<Id, i64>,
-    pending: &VecDeque<(i64, PollReadback)>,
+    active: &HashMap<Id, (i64, PollKind)>,
+    pending: &VecDeque<(i64, PollKind, PollReadback)>,
     cursor: &mut i64,
     slots: usize,
 ) -> Vec<(i64, i64, i64, bool)> {
@@ -187,15 +187,14 @@ fn reserve_polls(
     let health_limit = slots.saturating_sub(first_limit);
     let mut first_active = 0;
     let mut health_active = 0;
-    for id in active.values().chain(pending.iter().map(|(id, _)| id)) {
-        if due
-            .iter()
-            .find(|(due_id, _, _, _)| due_id == id)
-            .is_some_and(|item| item.3)
-        {
-            first_active += 1;
-        } else {
-            health_active += 1;
+    for kind in active
+        .values()
+        .map(|(_, kind)| kind)
+        .chain(pending.iter().map(|(_, kind, _)| kind))
+    {
+        match kind {
+            PollKind::FirstContact => first_active += 1,
+            PollKind::Health => health_active += 1,
         }
     }
     let mut available = slots.saturating_sub(active.len() + pending.len());
@@ -207,8 +206,8 @@ fn reserve_polls(
             return false;
         }
         *cursor = *id;
-        if active.values().any(|active_id| active_id == id)
-            || pending.iter().any(|(device, _)| device == id)
+        if active.values().any(|(active_id, _)| active_id == id)
+            || pending.iter().any(|(device, _, _)| device == id)
         {
             return false;
         }
@@ -266,9 +265,9 @@ enum PollReadback {
 async fn reconcile_next(
     queue: &Queue<ClaimWriter>,
     inventory: &Inventory,
-    pending: &mut VecDeque<(i64, PollReadback)>,
+    pending: &mut VecDeque<(i64, PollKind, PollReadback)>,
 ) -> bool {
-    let Some((id, readback)) = pending.pop_front() else {
+    let Some((id, kind, readback)) = pending.pop_front() else {
         return false;
     };
     let lookup = async {
@@ -294,7 +293,7 @@ async fn reconcile_next(
         verified
     } else {
         tracing::warn!(device_id = id, "poll.readback_failed");
-        pending.push_back((id, readback));
+        pending.push_back((id, kind, readback));
         false
     }
 }

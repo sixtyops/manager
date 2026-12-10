@@ -242,10 +242,10 @@ async fn failed_claim_readback_keeps_the_device_fenced_and_releases_restore() {
 
     service.pool().close().await;
     let _restore_permit = timeout(Duration::from_secs(1), &mut restore).await.unwrap();
-    let mut pending = VecDeque::from([(1, readback)]);
+    let mut pending = VecDeque::from([(1, PollKind::Health, readback)]);
     for _ in 0..2 {
         reconcile_next(service.queue(), &inventory, &mut pending).await;
-        assert_eq!(pending.front().map(|(id, _)| *id), Some(1));
+        assert_eq!(pending.front().map(|(id, _, _)| *id), Some(1));
     }
 }
 
@@ -341,7 +341,7 @@ async fn unresolved_claims_reserve_poll_slots_and_fence_deleted_devices() {
             panic!("expected an uncertain claim");
         };
         assert!(matches!(readback, PollReadback::Claim { .. }));
-        pending.push_back((id, readback));
+        pending.push_back((id, PollKind::FirstContact, readback));
     }
 
     sqlx::query("DELETE FROM devices WHERE id = 1")
@@ -357,7 +357,7 @@ async fn unresolved_claims_reserve_poll_slots_and_fence_deleted_devices() {
         );
     }
     assert_eq!(pending.len(), MAX_POLL_SLOTS);
-    assert_eq!(pending.front().map(|(id, _)| *id), Some(1));
+    assert_eq!(pending.front().map(|(id, _, _)| *id), Some(1));
 
     drop(held);
     reconcile_next(queue, &inventory, &mut pending).await;
