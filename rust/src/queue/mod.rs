@@ -26,7 +26,7 @@ mod permit;
 pub use crate::admission::ClaimWriter;
 pub use permit::{AttemptOutcome, DispatchFence, DispatchPermit};
 
-const MAX_QUEUED_JOBS: i64 = 10_000;
+pub(crate) const MAX_QUEUED_JOBS: i64 = 10_000;
 
 fn restore_deadline(expires_at: i64, now: ClockReading) -> Result<Instant, QueueError> {
     let remaining = Duration::from_millis(expires_at.max(now.utc_ms).abs_diff(now.utc_ms));
@@ -697,7 +697,7 @@ impl<A: ClaimAudit> Queue<A> {
              WHERE id = ?3 AND site_id = ?4 AND NOT EXISTS (SELECT 1 FROM queue_poll_jobs WHERE job_id = queue_jobs.id)
                AND NOT EXISTS (SELECT 1 FROM queue_backup_jobs WHERE job_id = queue_jobs.id)
                AND CASE state
-                   WHEN 'claimed' THEN ?1 IN ('dispatching', 'queued', 'done', 'failed')
+                   WHEN 'claimed' THEN ?1 IN ('dispatching', 'queued', 'uncertain', 'done', 'failed')
                    WHEN 'dispatching' THEN ?1 IN ('uncertain', 'done', 'failed')
                    WHEN 'uncertain' THEN ?1 IN ('claimed', 'uncertain', 'done', 'failed')
                END
