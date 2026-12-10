@@ -17,6 +17,7 @@ pub(crate) fn router(store: SecretStore) -> Router {
         .route("/api/configs/{ip}", get(history))
         .route("/api/configs/{ip}/latest", get(latest))
         .route("/api/configs/{ip}/snapshot/{id}", get(snapshot))
+        .route("/api/configs/{ip}/diff", get(diff))
         .with_state(store)
 }
 
@@ -24,6 +25,24 @@ pub(crate) fn router(store: SecretStore) -> Router {
 struct Page {
     limit: Option<u32>,
     offset: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct Versions {
+    a: i64,
+    b: i64,
+}
+
+async fn diff(
+    State(store): State<SecretStore>,
+    Path(ip): Path<IpAddr>,
+    Form(versions): Form<Versions>,
+) -> Result<Response, SnapshotError> {
+    let ip = ip.to_canonical().to_string();
+    let Some(diff) = store.config_diff(&ip, versions.a, versions.b).await? else {
+        return Ok(reply(StatusCode::NOT_FOUND, "Config snapshot not found"));
+    };
+    Ok(Json(diff).into_response())
 }
 
 async fn history(

@@ -2,7 +2,9 @@
 
 mod backup;
 pub(crate) mod backup_api;
+mod diff;
 mod history;
+mod retention;
 mod scrub;
 pub(crate) mod web;
 
@@ -16,6 +18,9 @@ use sqlx::{Sqlite, SqliteConnection, Transaction};
 use zeroize::Zeroizing;
 
 use crate::recovery::{SecretStore, StoreError};
+
+#[doc(hidden)]
+pub use crate::bootstrap::serve_with_backup_clock;
 
 /// The export could not be accepted or stored.
 #[derive(Debug, thiserror::Error)]
@@ -159,6 +164,11 @@ impl SecretStore {
         .bind(captured_at)
         .execute(&mut **tx)
         .await?;
+        sqlx::query("DELETE FROM config_backup_alerts WHERE device_id = ?")
+            .bind(device_id)
+            .execute(&mut **tx)
+            .await?;
+        retention::prune(tx, device_id).await?;
         Ok(Decision {
             id,
             changed: deduplicated.is_none(),
@@ -195,6 +205,30 @@ pub(crate) async fn rotate(
             .await?;
         cursor = row.id;
     }
+}
+
+pub(crate) async fn restore_history(conn: &mut SqliteConnection, version: i64) -> sqlx::Result<()> {
+    if version >= 15 {
+        sqlx::raw_sql(
+            "INSERT INTO main.config_snapshots
+                 (id, device_id, captured_at, schema_version, config_hash, generation, ciphertext)
+                 SELECT id, device_id, captured_at, schema_version, config_hash, generation, ciphertext
+                 FROM backup.config_snapshots;
+             INSERT INTO main.config_backup_status (device_id, last_success_at)
+                 SELECT device_id, last_success_at FROM backup.config_backup_status;",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    if version >= 22 {
+        sqlx::query(
+            "INSERT INTO main.config_backup_alerts (device_id, failures, alerted)
+             SELECT device_id, failures, alerted FROM backup.config_backup_alerts",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn validate_backup(

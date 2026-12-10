@@ -8,6 +8,7 @@ use crate::snapshots::Decision;
 use super::{ClaimAudit, ClaimEvent, ClockReading, Lease, LeaseRequest, Queue, QueueError};
 
 pub(crate) const MAX_BACKUP_RECORDS: i64 = 10_000;
+pub(crate) const DAILY_INTERVAL_MS: i64 = 86_400_000;
 const RETRY_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 const CLOCK_SKEW_MS: i64 = 5 * 60 * 1_000;
 
@@ -26,9 +27,14 @@ pub(crate) fn valid_key(device: i64, key: &str) -> bool {
     else {
         return false;
     };
-    actor
-        .parse::<i64>()
-        .is_ok_and(|id| id > 0 && id.to_string() == actor)
+    (actor == "0"
+        && operation.strip_prefix("daily-").is_some_and(|day| {
+            day.parse::<u64>()
+                .is_ok_and(|number| number.to_string() == day)
+        })
+        || actor
+            .parse::<i64>()
+            .is_ok_and(|id| id > 0 && id.to_string() == actor))
         && !operation.is_empty()
         && operation.len() <= 64
         && operation
@@ -81,8 +87,28 @@ impl<A: ClaimAudit> Queue<A> {
         if !valid_key(device, key) {
             return Err(QueueError::TransitionRejected);
         }
+        let scheduled = key.starts_with(&format!("backup:{device}:0:"));
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = read_clock();
+        if scheduled
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM config_backup_status
+                                WHERE device_id = ?1 AND last_success_at > ?2)
+                     OR EXISTS (
+                         SELECT 1 FROM queue_jobs q JOIN queue_backup_jobs b ON b.job_id = q.id
+                         WHERE q.operation_key >= ('backup:' || ?1 || ':0:daily-')
+                           AND q.operation_key < ('backup:' || ?1 || ':0:daily.')
+                           AND q.updated_at > ?2 AND b.result IS NOT NULL
+                     )",
+            )
+            .bind(device)
+            .bind(now.utc_ms.saturating_sub(DAILY_INTERVAL_MS))
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         let Some(current) = self.available_site(&mut tx, site, request, now).await? else {
             tx.rollback().await?;
             return Ok(None);
@@ -290,6 +316,38 @@ impl<A: ClaimAudit> Queue<A> {
             if entries.is_empty() {
                 deadlines.remove(site);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_key;
+
+    #[test]
+    fn system_actor_accepts_a_canonical_daily_key() {
+        assert!(valid_key(1, "backup:1:0:daily-20448"));
+    }
+
+    #[test]
+    fn system_actor_rejects_other_operations() {
+        for operation in [
+            "manual", "daily", "daily-", "daily--1", "daily-01", "daily-+1",
+        ] {
+            assert!(
+                !valid_key(1, &format!("backup:1:0:{operation}")),
+                "{operation}"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_key_rejects_negative_or_padded_actor_ids() {
+        for actor in ["-1", "-0", "00", "01", "+1"] {
+            assert!(
+                !valid_key(1, &format!("backup:1:{actor}:daily-1")),
+                "{actor}"
+            );
         }
     }
 }

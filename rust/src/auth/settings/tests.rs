@@ -28,6 +28,29 @@ fn temperature() -> Patch {
     BTreeMap::from([("temperature_unit".into(), "c".into())])
 }
 
+#[test]
+fn settings_accept_both_slack_hosts_and_empty_values() {
+    for value in [
+        "",
+        "https://hooks.slack.com/services/test",
+        "https://hooks.slack-gov.com/services/test",
+    ] {
+        assert!(normalize(SLACK_WEBHOOK, &Value::from(value)).is_ok_and(|text| text == value));
+    }
+    for value in [
+        "https://example.invalid/services/test",
+        "http://hooks.slack.com/services/test",
+        "https://hooks.slack.com:8443/services/test",
+        "https://user@hooks.slack.com/services/test",
+        "https://hooks.slack.com/test",
+    ] {
+        assert!(matches!(
+            normalize(SLACK_WEBHOOK, &Value::from(value)),
+            Err(AuthError::Input)
+        ));
+    }
+}
+
 #[tokio::test]
 async fn settings_reads_require_a_session_and_writes_require_admin() -> TestResult {
     let dir = tempfile::tempdir()?;

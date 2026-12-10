@@ -91,7 +91,7 @@ async fn verified_store_with_schema(
 }
 
 #[tokio::test]
-async fn restore_recovers_snapshot_history_and_last_success() {
+async fn restore_recovers_snapshot_history_last_success_and_backup_alert_state() {
     let root = tempfile::tempdir().unwrap();
     let admin = Admin::for_test();
     let (store, key) = verified_store(root.path(), &admin).await;
@@ -100,6 +100,10 @@ async fn restore_recovers_snapshot_history_and_last_success() {
     let first_id = save(&store, 10, first.clone()).await.unwrap().id;
     let second_id = save(&store, 20, second.clone()).await.unwrap().id;
     assert!(!save(&store, 30, second.clone()).await.unwrap().changed);
+    sqlx::query("INSERT INTO config_backup_alerts VALUES (1, 2, 1)")
+        .execute(&store.database)
+        .await
+        .unwrap();
     let backup = store.export(1, admin.clone()).await.unwrap();
     assert!(save(&store, 40, first).await.unwrap().changed);
 
@@ -118,6 +122,12 @@ async fn restore_recovers_snapshot_history_and_last_success() {
             .await
             .unwrap();
     assert_eq!(last_success, 30);
+    let alert: (i64, bool) =
+        sqlx::query_as("SELECT failures, alerted FROM config_backup_alerts WHERE device_id = 1")
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    assert_eq!(alert, (2, true));
     let repeated = save(&store, 50, second).await.unwrap();
     assert!(!repeated.changed);
     assert_eq!(repeated.id, second_id);

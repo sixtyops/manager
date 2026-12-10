@@ -343,7 +343,7 @@ mod tests {
             Migrator::with_migrations(
                 MIGRATIONS
                     .iter()
-                    .filter(|migration| !matches!(migration.version, 12 | 20))
+                    .filter(|migration| migration.version < 20 && migration.version != 12)
                     .cloned()
                     .collect(),
             ),

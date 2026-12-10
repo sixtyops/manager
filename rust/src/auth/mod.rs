@@ -18,6 +18,7 @@ use thiserror::Error;
 use tokio::sync::{Semaphore, broadcast};
 
 use limits::Limits;
+pub(crate) use settings::{parse_slack_webhook, slack_webhook};
 pub(crate) use socket::SocketSession;
 pub(crate) use web::{Submission, router, standards};
 

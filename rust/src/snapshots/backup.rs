@@ -1,3 +1,6 @@
+mod alert;
+mod schedule;
+
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -14,7 +17,7 @@ use tokio::{
 use zeroize::Zeroizing;
 
 use crate::{
-    auth::{self, AuthError, InventoryActor},
+    auth::{self, AuthError},
     bootstrap::write_gate::SharedWritePermit,
     queue::{
         ClaimWriter, ClockReading, Lease, LeaseRequest, Queue, QueueError,
@@ -80,23 +83,33 @@ pub(crate) struct Backups {
     workers: Arc<Semaphore>,
     tasks: Arc<Mutex<JoinSet<()>>>,
     stopping: watch::Sender<Option<Instant>>,
-}
-
-fn clock() -> ClockReading {
-    ClockReading {
-        utc_ms: jiff::Timestamp::now().as_millisecond(),
-        monotonic: MonotonicInstant::now(),
-    }
+    utc_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    #[cfg(test)]
+    alert_scan_interval: Duration,
 }
 
 impl Backups {
-    pub(crate) fn new(store: SecretStore, queue: Arc<Queue<ClaimWriter>>) -> Self {
+    pub(crate) fn new(
+        store: SecretStore,
+        queue: Arc<Queue<ClaimWriter>>,
+        utc_ms: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Self {
         Self {
             store,
             queue,
             workers: Arc::new(Semaphore::new(4)),
             tasks: Arc::new(Mutex::new(JoinSet::new())),
             stopping: watch::channel(None).0,
+            utc_ms: Arc::new(utc_ms),
+            #[cfg(test)]
+            alert_scan_interval: schedule::BACKUP_ALERT_SCAN_INTERVAL,
+        }
+    }
+
+    fn clock(&self) -> ClockReading {
+        ClockReading {
+            utc_ms: (self.utc_ms)(),
+            monotonic: MonotonicInstant::now(),
         }
     }
 
@@ -127,7 +140,7 @@ impl Backups {
     }
 
     pub(super) async fn status(&self, key: &str) -> Result<BackupStatus, Error> {
-        Ok(self.queue.backup_status(key, clock).await?)
+        Ok(self.queue.backup_status(key, || self.clock()).await?)
     }
 
     async fn claim(
@@ -141,7 +154,7 @@ impl Backups {
         tokio::select! {
             biased;
             _ = stopping.wait_for(Option::is_some) => Err(Error::Busy),
-            claim = self.queue.claim_backup(id, site, key, request, clock) => Ok(claim?),
+            claim = self.queue.claim_backup(id, site, key, request, || self.clock()) => Ok(claim?),
         }
     }
 
@@ -149,7 +162,7 @@ impl Backups {
         self,
         ip: IpAddr,
         id: i64,
-        actor: InventoryActor,
+        actor: String,
         key: String,
         gate: SharedWritePermit,
     ) -> Result<Option<String>, Error> {
@@ -166,7 +179,7 @@ impl Backups {
             .try_acquire_owned()
             .map_err(|_| Error::Busy)?;
         let owner = auth::request_id()?;
-        let now = clock();
+        let now = self.clock();
         let request = LeaseRequest::new(&owner, now, now.utc_ms + LEASE_MS)?;
         let lease = match self
             .claim(id, &device.site_id.to_string(), &key, &request)
@@ -288,7 +301,7 @@ impl Backups {
         lease: &Lease,
         ip: IpAddr,
         device: &Device,
-        actor: &InventoryActor,
+        actor: &str,
         key: &str,
         export: Result<Map<String, Value>, BackupFailure>,
     ) -> Result<bool, Error> {
@@ -327,7 +340,7 @@ impl Backups {
         lease: &Lease,
         ip: IpAddr,
         device: &Device,
-        actor: &InventoryActor,
+        actor: &str,
         key: &str,
         export: Result<Map<String, Value>, BackupFailure>,
     ) -> Result<(), Error> {
@@ -341,7 +354,7 @@ impl Backups {
         let outcome = match export {
             Ok(export) => match self
                 .store
-                .save_config_snapshot(&mut tx, device.id, clock().utc_ms, export)
+                .save_config_snapshot(&mut tx, device.id, self.clock().utc_ms, export)
                 .await
             {
                 Ok(decision) => BackupOutcome::Saved(decision),
@@ -353,17 +366,20 @@ impl Backups {
             Err(code) => BackupOutcome::Failed { code },
         };
         self.queue
-            .finish_backup(&mut tx, lease, &outcome, clock())
+            .finish_backup(&mut tx, lease, &outcome, self.clock())
             .await?;
         let action = match &outcome {
             BackupOutcome::Saved(_) => "backup.saved",
-            BackupOutcome::Failed { .. } => "backup.failed",
+            BackupOutcome::Failed { .. } => {
+                alert::record_failure(&mut tx, device.id).await?;
+                "backup.failed"
+            }
         };
         sqlx::query(
             "INSERT INTO audit_events (actor, request_id, action, target, detail_json)
                      VALUES (?, ?, ?, ?, ?)",
         )
-        .bind(actor.identity().1)
+        .bind(actor)
         .bind(key)
         .bind(action)
         .bind(device.id.to_string())
