@@ -78,6 +78,9 @@ impl SettingsService {
         settings
             .entry("firmware_window_ramp_minutes".into())
             .or_insert_with(|| "[30,120]".into());
+        settings
+            .entry("poller_concurrency".into())
+            .or_insert_with(|| "48".into());
         let resolved_temperature_unit = match settings.get("temperature_unit").map(String::as_str) {
             Some("c") => "c",
             _ => "f",
@@ -190,6 +193,7 @@ fn known_key(key: &str) -> bool {
             | "firmware_canary_hold_days"
             | "firmware_update_cooldown_days"
             | "firmware_window_ramp_minutes"
+            | "poller_concurrency"
             | SLACK_WEBHOOK
             | "autoupdate_enabled"
     )
@@ -214,6 +218,7 @@ fn normalize(key: &str, value: &Value) -> Result<String, AuthError> {
         "schedule_start_hour" | "schedule_end_hour" => valid_integer(&text, 0, 23),
         "firmware_canary_hold_days" => valid_integer(&text, 6, 365),
         "firmware_update_cooldown_days" => valid_integer(&text, 0, 365),
+        "poller_concurrency" => valid_integer(&text, 4, 128),
         "min_temperature_c" => text
             .parse::<f64>()
             .is_ok_and(|c| (-100.0..=100.0).contains(&c)),
