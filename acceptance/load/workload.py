@@ -180,7 +180,7 @@ class Fleet:
             deadline = started + max(90, len(device_ids) * 0.105)
             approved = set()
             placeholders = ",".join("?" for _ in device_ids)
-            with ThreadPoolExecutor(max_workers=32) as pool:
+            with ThreadPoolExecutor(max_workers=8) as pool:
                 while len(approved) < len(device_ids) and time.monotonic() < deadline:
                     with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1) as db:
                         rows = db.execute(

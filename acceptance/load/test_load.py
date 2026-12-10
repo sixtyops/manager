@@ -97,7 +97,10 @@ def observe(client, fleet, meter, window, warmup, target_name):
     record({"devices": len(fleet.ips), **metrics})
     backup_cutoff = datetime.now(timezone.utc)
     aps = json_response(client.get("/api/aps", timeout=20))["aps"]
-    backups = json_response(client.get("/api/configs", timeout=20))["configs"]
+    backups = (
+        json_response(client.get("/api/configs", timeout=20))["configs"]
+        if target_name == "python" else {}
+    )
     latest = {}
     for ip, backup in backups.items():
         if (ip in fleet.ip_set and backup["id"] and backup["config_hash"]

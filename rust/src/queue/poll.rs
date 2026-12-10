@@ -4,6 +4,12 @@ use sqlx::SqliteConnection;
 
 use super::{ClaimAudit, ClockReading, Lease, LeaseRequest, Queue, QueueError};
 
+const POLL_OPERATION_KEY_CYCLE_MS: i64 = 88_000;
+
+fn poll_operation_cycle(now_utc_ms: i64) -> i64 {
+    now_utc_ms.div_euclid(POLL_OPERATION_KEY_CYCLE_MS)
+}
+
 macro_rules! tachyon_poll_sql {
     ($before:literal, $after:literal) => {
         concat!(
@@ -87,7 +93,7 @@ impl<A: ClaimAudit> Queue<A> {
             tx.rollback().await?;
             return Ok(PollClaim::Skipped);
         }
-        let cycle = now.utc_ms.div_euclid(90_000);
+        let cycle = poll_operation_cycle(now.utc_ms);
         // Restore keeps its local history and clears the queue in the same transaction.
         let epoch: i64 = sqlx::query_scalar("SELECT coalesce(max(id), 0) FROM recovery_restores")
             .fetch_one(&mut *tx)
@@ -322,5 +328,17 @@ impl<A: ClaimAudit> Queue<A> {
                 deadlines.remove(site_id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::poll_operation_cycle;
+
+    #[test]
+    fn poll_operation_cycle_uses_88_second_boundaries() {
+        assert_eq!(poll_operation_cycle(87_999), 0);
+        assert_eq!(poll_operation_cycle(88_000), 1);
+        assert_eq!(poll_operation_cycle(176_000), 2);
     }
 }

@@ -15,6 +15,11 @@ use crate::{
     queue::{ClaimEvent, LeaseRequest},
 };
 
+#[test]
+fn verified_poll_is_due_88_seconds_after_observation() {
+    assert_eq!(verified_poll_due_at(1_000), 1_088);
+}
+
 fn device(site_id: i64) -> DeviceInput {
     DeviceInput {
         model: "tna-301".into(),
@@ -164,7 +169,7 @@ async fn verified_poll_can_follow_pin_discovery_in_the_same_second() {
     assert_eq!(saved, ("online".into(), at, "radio".into()));
     let id = fixture.fence.device_id;
     let revision = fixture.fence.revision;
-    let cycle = now.utc_ms.div_euclid(90_000);
+    let cycle = now.utc_ms.div_euclid(88_000);
     let key = format!("poll:{id}:{revision}:{cycle}:0");
     assert_eq!(
         fixture
@@ -376,7 +381,7 @@ async fn readback_requires_the_job_key_and_current_device_result() {
     let fixture = Fixture::new(&root).await;
     let (lease, now) = fixture.claim(0).await;
     let id = fixture.fence.device_id;
-    let key = format!("poll:{id}:0:{}:0", now.utc_ms.div_euclid(90_000));
+    let key = format!("poll:{id}:0:{}:0", now.utc_ms.div_euclid(88_000));
     let db = &fixture.inventory.store.database;
     sqlx::raw_sql(
         "CREATE TABLE commit_check (
