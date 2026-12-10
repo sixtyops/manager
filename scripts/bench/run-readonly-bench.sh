@@ -237,7 +237,7 @@ if [ "$mode" = rust-peer-poll ]; then
   toolchain=$(rustc --version 2>/dev/null | awk '{print $2}')
   host=$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')
   [ -n "$toolchain" ] && [ -n "$host" ] || refuse "Rust toolchain information is unavailable"
-  export CARGO_TARGET_DIR="$HOME/.cache/manager/cargo-target/bench-rust-peer-poll-$toolchain-$host"
+  export CARGO_TARGET_DIR="$HOME/.cache/manager/cargo-target/$toolchain-$host"
   mkdir -p "$CARGO_TARGET_DIR"
   rust_run_dir=$(mktemp -d "${TMPDIR:-/tmp}/sixtyops-rust-bench-XXXXXX")
   chmod 700 "$rust_run_dir"
@@ -246,11 +246,11 @@ if [ "$mode" = rust-peer-poll ]; then
   "$python" -c '
 import fcntl
 import os
-import shutil
 import subprocess
 import sys
+import textwrap
 
-lock_path, repo, target_dir, run_binary = sys.argv[1:]
+lock_path, repo, target_dir, run_dir, run_binary = sys.argv[1:]
 build_env = {name: os.environ[name] for name in ("PATH", "HOME") if name in os.environ}
 build_env["CARGO_TARGET_DIR"] = target_dir
 for name in ("CARGO_HOME", "RUSTUP_HOME"):
@@ -258,19 +258,37 @@ for name in ("CARGO_HOME", "RUSTUP_HOME"):
         build_env[name] = os.environ[name]
 with open(lock_path, "a+") as lock_file:
     fcntl.flock(lock_file, fcntl.LOCK_EX)
+    linker = os.path.join(run_dir, "linker")
+    with open(linker, "w") as linker_file:
+        linker_file.write(textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import os
+            import shutil
+            import subprocess
+            import sys
+            args = sys.argv[1:]
+            result = subprocess.run([os.environ["SIXTYOPS_BENCH_HOST_LINKER"], *args])
+            if result.returncode:
+                raise SystemExit(result.returncode)
+            output = args[args.index("-o") + 1]
+            shutil.copy2(output, os.environ["SIXTYOPS_BENCH_PRIVATE_BINARY"])
+            os.chmod(os.environ["SIXTYOPS_BENCH_PRIVATE_BINARY"], 0o700)
+        """))
+    os.chmod(linker, 0o700)
+    build_env["SIXTYOPS_BENCH_HOST_LINKER"] = subprocess.check_output(["sh", "-c", "command -v cc"], text=True).strip()
+    build_env["SIXTYOPS_BENCH_PRIVATE_BINARY"] = run_binary
     result = subprocess.run(
-        ["cargo", "build", "--locked", "--features", "bench", "--bin", "sixtyops-manager"],
+        ["cargo", "rustc", "--locked", "--features", "bench", "--bin", "sixtyops-manager", "--", "-C", "linker=" + linker],
         cwd=os.path.join(repo, "rust"), env=build_env,
     )
     if result.returncode:
         raise SystemExit(result.returncode)
-    shutil.copy2(os.path.join(target_dir, "debug", "sixtyops-manager"), run_binary)
-    os.chmod(run_binary, 0o700)
-' "$CARGO_TARGET_DIR/bench-build.lock" "$repo" "$CARGO_TARGET_DIR" "$rust_binary" 2>&1 \
+' "$CARGO_TARGET_DIR/bench-build.lock" "$repo" "$CARGO_TARGET_DIR" "$rust_run_dir" "$rust_binary" 2>&1 \
     | "$python" "$bench_dir/redact.py"
   redacted_status "${PIPESTATUS[@]}"
   build_status=$?
   [ "$build_status" = 0 ] || exit "$build_status"
+  [ -x "$rust_binary" ] || refuse "Rust build did not produce a private executable"
 fi
 
 if [ "$mode" = integration ]; then

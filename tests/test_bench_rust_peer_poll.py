@@ -1,10 +1,90 @@
 """Offline checks for the Rust peer poll wrapper mode."""
 
+import os
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
+import pytest
+
 from tests.test_bench_wrapper import REPO, WRAPPER, _make_bench_repo
+
+
+def test_shared_target_link_copy_precedes_competing_build(tmp_path):
+    cargo = shutil.which("cargo") or next(
+        (str(path) for path in Path.home().glob(".rustup/toolchains/*/bin/cargo") if path.is_file()),
+        None,
+    )
+    if not cargo:
+        pytest.skip("cargo is unavailable")
+    host_linker = shutil.which("cc")
+    if not host_linker:
+        pytest.skip("host linker is unavailable")
+
+    target = tmp_path / "target"
+    checkouts = []
+    for marker in ("first", "second"):
+        checkout = tmp_path / marker
+        (checkout / "src").mkdir(parents=True)
+        (checkout / "Cargo.toml").write_text(
+            '[package]\nname = "marker-bin"\nversion = "0.1.0"\nedition = "2021"\n'
+        )
+        (checkout / "src/main.rs").write_text(
+            f'fn main() {{ println!("{marker}"); }}\n'
+        )
+        checkouts.append(checkout)
+
+    run_dir = tmp_path / "private"
+    run_dir.mkdir(mode=0o700)
+    ready = tmp_path / "link-paused"
+    release = tmp_path / "release-link"
+    private_binary = run_dir / "marker-bin"
+    linker = run_dir / "linker"
+    linker.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, shutil, subprocess, sys, time\n"
+        f"subprocess.run([{host_linker!r}, *sys.argv[1:]], check=True)\n"
+        "args = sys.argv[1:]\n"
+        "output = args[args.index('-o') + 1]\n"
+        f"open({str(ready)!r}, 'w').close()\n"
+        f"while not os.path.exists({str(release)!r}): time.sleep(0.01)\n"
+        f"shutil.copy2(output, {str(private_binary)!r})\n"
+        f"os.chmod({str(private_binary)!r}, 0o700)\n"
+    )
+    linker.chmod(0o700)
+    env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
+    first = subprocess.Popen(
+        [cargo, "rustc", "--offline", "--bin", "marker-bin", "--", "-C", f"linker={linker}"],
+        cwd=checkouts[0], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not ready.exists() and first.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists(), "first build did not reach the paused linker"
+        second = subprocess.Popen(
+            [cargo, "rustc", "--offline", "--bin", "marker-bin"],
+            cwd=checkouts[1], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(0.5)
+        assert second.poll() is None, "competing build did not wait for the shared target lock"
+        release.touch()
+        first_out, first_err = first.communicate(timeout=30)
+        second_out, second_err = second.communicate(timeout=30)
+        assert first.returncode == 0, first_out + first_err
+        assert second.returncode == 0, second_out + second_err
+        result = subprocess.run([str(private_binary)], capture_output=True, text=True, check=True)
+        assert result.stdout.strip() == "first"
+    finally:
+        release.touch()
+        if first.poll() is None:
+            first.kill()
+            first.wait()
+        if "second" in locals() and second.poll() is None:
+            second.kill()
+            second.wait()
 
 
 def test_rust_peer_poll_refuses_head_without_feature_entrypoint(tmp_path):
@@ -101,18 +181,11 @@ def test_rust_peer_poll_dry_run_uses_fake_binary_and_access_files(tmp_path):
         "else printf 'host: aarch64-apple-darwin\\n'; fi\n"
     )
     rustc.chmod(0o700)
-    cargo = bins / "cargo"
-    cargo.write_text(
+    cc = bins / "cc"
+    cc.write_text(
         "#!/bin/sh\n"
-        "[ -z \"${SIXTYOPS_BENCH_MANAGER_ACCESS_FILE:-}\" ] || exit 10\n"
-        "[ -z \"${SIXTYOPS_BENCH_AP_ACCESS_FILE:-}\" ] || exit 11\n"
-        "[ -z \"${SIXTYOPS_TEST_PASS:-}\" ] || exit 12\n"
-        "[ -z \"${SIXTYOPS_BENCH_REDACT_1:-}\" ] || exit 14\n"
-        "mkdir -p \"$CARGO_TARGET_DIR/debug\"\n"
-        "shared_target=\"$HOME/.cache/manager/cargo-target/1.100.1-aarch64-apple-darwin/debug\"\n"
-        "mkdir -p \"$shared_target\"\n"
-        "printf '#!/bin/sh\\necho shared-target-executable-ran >&2\\nexit 15\\n' > \"$shared_target/sixtyops-manager\"\n"
-        "cat > \"$CARGO_TARGET_DIR/debug/sixtyops-manager\" <<'RUNNER'\n"
+        "while [ $# -gt 0 ]; do if [ \"$1\" = -o ]; then shift; output=$1; break; fi; shift; done\n"
+        "cat > \"$output\" <<'RUNNER'\n"
         "#!/bin/sh\n"
         "case \"$0\" in */sixtyops-rust-bench-*/sixtyops-manager) ;; *) exit 13 ;; esac\n"
         "[ -n \"$SIXTYOPS_BENCH_MANAGER_ACCESS_FILE\" ] || exit 3\n"
@@ -120,7 +193,23 @@ def test_rust_peer_poll_dry_run_uses_fake_binary_and_access_files(tmp_path):
         "[ \"$1\" = __rust-peer-poll ] && [ \"$2\" = --dry-run ] || exit 4\n"
         "echo 'reserved-target-executable-ran'\n"
         "echo 'rust-peer-poll: PASS: dry-run; no device contact'\n"
-        "RUNNER\nchmod 700 \"$CARGO_TARGET_DIR/debug/sixtyops-manager\"\n"
+        "RUNNER\nchmod 700 \"$output\"\n"
+    )
+    cc.chmod(0o700)
+    cargo = bins / "cargo"
+    cargo.write_text(
+        "#!/bin/sh\n"
+        "[ -z \"${SIXTYOPS_BENCH_MANAGER_ACCESS_FILE:-}\" ] || exit 10\n"
+        "[ -z \"${SIXTYOPS_BENCH_AP_ACCESS_FILE:-}\" ] || exit 11\n"
+        "[ -z \"${SIXTYOPS_TEST_PASS:-}\" ] || exit 12\n"
+        "[ -z \"${SIXTYOPS_BENCH_REDACT_1:-}\" ] || exit 14\n"
+        "linker=\n"
+        "while [ $# -gt 0 ]; do case $1 in linker=*) linker=${1#linker=} ;; esac; shift; done\n"
+        "[ -n \"$linker\" ] || exit 16\n"
+        "mkdir -p \"$CARGO_TARGET_DIR/debug\"\n"
+        "\"$linker\" -o \"$CARGO_TARGET_DIR/debug/sixtyops-manager\"\n"
+        "printf '#!/bin/sh\\necho shared-target-executable-ran >&2\\nexit 15\\n' > \"$CARGO_TARGET_DIR/debug/sixtyops-manager\"\n"
+        "chmod 700 \"$CARGO_TARGET_DIR/debug/sixtyops-manager\"\n"
     )
     cargo.chmod(0o700)
 
