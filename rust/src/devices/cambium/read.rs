@@ -1,5 +1,11 @@
 //! Read ePMP identity and native configuration over pinned HTTPS.
 
+#[expect(
+    dead_code,
+    reason = "B7b vendor decisions connect to the B7a engine in part 3."
+)]
+#[path = "firmware.rs"]
+mod firmware;
 #[cfg(test)]
 #[path = "read_tests.rs"]
 mod tests;
