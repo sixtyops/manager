@@ -37,12 +37,12 @@ use self::framing::Framing;
 
 #[expect(
     dead_code,
-    reason = "Firmware attempt dispatch is integrated by the next execution slice"
+    reason = "The next execution slice connects durable attempts to stage dispatch"
 )]
 mod attempt;
 #[expect(
     dead_code,
-    reason = "Firmware eligibility is consumed by the firmware execution slices"
+    reason = "Firmware execution slices consume the eligibility policy"
 )]
 mod eligibility;
 mod framing;
