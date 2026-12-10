@@ -129,6 +129,11 @@ class Fleet:
             self.previous_backup = now - timedelta(hours=23, minutes=30)
             self.seed_aged_backups(client)
         else:
+            setup = client.post("/api/recovery/setup", json={})
+            assert setup.status_code == 201, f"/api/recovery/setup: HTTP {setup.status_code}"
+            recovery_key = setup.json()["recovery_key"]
+            verified = client.post("/api/recovery/verify", json={"recovery_key": recovery_key})
+            assert verified.status_code == 200, f"/api/recovery/verify: HTTP {verified.status_code}"
             self.seed_inventory(client, target_name=target_name)
 
     def make_backups_due(self, client, now):
