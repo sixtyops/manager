@@ -363,6 +363,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pre_write_path_check_failure_holds_with_zero_executor_writes() {
+        let steps = steps(&req()).unwrap();
+        let exec = FakeExec::default();
+        let probe = FakeProbe {
+            checks: Mutex::new(vec![false]),
+            current: Mutex::new(vec![Some("vlan:10".into())]),
+        };
+        let report = run(
+            &exec,
+            &probe,
+            &FakeWatchdog(true),
+            1,
+            &steps,
+            &approvals(&steps),
+            &recovery(),
+            NOW,
+            60_000,
+            false,
+            &[
+                ("cpe", "vlan:10"),
+                ("ap", "vlan:10"),
+                ("upstream_port", "vlan:10"),
+            ],
+        )
+        .await;
+        assert_eq!(report.state, State::Held);
+        assert!(
+            report
+                .events
+                .iter()
+                .any(|event| event.reason == "management_path_down")
+        );
+        assert_eq!(exec.calls(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
     async fn stale_evidence_and_unproven_watchdog_hold_zero_writes() {
         let steps = steps(&req()).unwrap();
         let exec = FakeExec::default();
@@ -511,9 +547,9 @@ mod tests {
             rollbacks: Mutex::new(vec![verified(3), verified(4)]),
             ..Default::default()
         };
-        // checks: cpe ok, ap post-write fails, then revert checks ap, cpe ok
+        // Checks: pre/post CPE, pre/post AP (fails), then revert AP and CPE.
         let probe = FakeProbe {
-            checks: Mutex::new(vec![true, false, true, true]),
+            checks: Mutex::new(vec![true, true, true, false, true, true]),
             current: Mutex::new(vec![Some("vlan:10".into()); 8]),
         };
         let report = run(

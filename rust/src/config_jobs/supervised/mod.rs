@@ -307,6 +307,13 @@ pub(crate) async fn run(
                 .push(Event::held("state_unverified", Some(&step.label)));
             return report;
         }
+        if !probe.check(&step.label, &step.targets).await {
+            report.state = State::Held;
+            report
+                .events
+                .push(Event::held("management_path_down", Some(&step.label)));
+            return report;
+        }
         match exec.apply(job_id, &step.targets).await {
             WriteOutcome::Verified { .. } => {}
             WriteOutcome::Uncertain { attempt_id } => {
