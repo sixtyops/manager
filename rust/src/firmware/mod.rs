@@ -39,6 +39,7 @@ use self::framing::Framing;
     dead_code,
     reason = "Firmware attempt dispatch is integrated by the next execution slice"
 )]
+mod activate;
 mod attempt;
 #[expect(
     dead_code,

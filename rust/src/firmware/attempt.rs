@@ -97,6 +97,7 @@ impl TryFrom<SqliteRow> for Attempt {
 }
 
 impl Attempt {
+    #[cfg(test)]
     pub(super) async fn load(db: &SqlitePool, id: i64) -> Result<Self, AttemptError> {
         let row = sqlx::query("SELECT * FROM firmware_attempts WHERE id=?")
             .bind(id)
