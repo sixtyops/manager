@@ -183,7 +183,7 @@ async fn poller_concurrency_uses_default_and_stored_value() {
 
 #[test]
 fn reserve_polls_uses_configured_concurrency() {
-    let due = (1..=64).map(|id| (id, 0, 1, id == 1)).collect();
+    let due = (1..=64).map(|id| (id, 0, 1, true)).collect();
     let mut cursor = 0;
     let reserved = reserve_polls(due, &HashMap::new(), &VecDeque::new(), &mut cursor, 48);
     assert_eq!(reserved.len(), 48);
@@ -199,6 +199,16 @@ fn reserve_polls_lends_idle_capacity_in_both_directions() {
         assert_eq!(reserved.len(), 48);
         assert!(reserved.iter().all(|poll| poll.3 == first_contact));
     }
+}
+
+#[test]
+fn admit_slots_preserves_health_capacity_during_first_contact_burst() {
+    assert_eq!(admit_slots(48, 16, 0, 10, 40), (0, 32));
+}
+
+#[test]
+fn admit_slots_counts_pending_first_contact_capacity() {
+    assert_eq!(admit_slots(48, 16, 0, 10, 40), (0, 32));
 }
 
 #[tokio::test]

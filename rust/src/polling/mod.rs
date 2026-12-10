@@ -183,8 +183,6 @@ fn reserve_polls(
     cursor: &mut i64,
     slots: usize,
 ) -> Vec<(i64, i64, i64, bool)> {
-    let first_limit = slots.div_ceil(3);
-    let health_limit = slots.saturating_sub(first_limit);
     let mut first_active = 0;
     let mut health_active = 0;
     for kind in active
@@ -197,42 +195,62 @@ fn reserve_polls(
             PollKind::Health => health_active += 1,
         }
     }
-    let mut available = slots.saturating_sub(active.len() + pending.len());
+    let (mut admit_first, mut admit_health) = admit_slots(
+        slots,
+        first_active,
+        health_active,
+        due.iter().filter(|item| item.3).count(),
+        due.iter().filter(|item| !item.3).count(),
+    );
     if due.is_empty() {
         *cursor = 0;
     }
     due.retain(|(id, _, _, first_contact)| {
-        if available == 0 {
-            return false;
-        }
         *cursor = *id;
         if active.values().any(|(active_id, _)| active_id == id)
             || pending.iter().any(|(device, _, _)| device == id)
         {
             return false;
         }
-        let allowed = if *first_contact {
-            first_limit + health_limit.saturating_sub(health_active)
+        let count = if *first_contact {
+            &mut admit_first
         } else {
-            health_limit + first_limit.saturating_sub(first_active)
+            &mut admit_health
         };
-        let used = if *first_contact {
-            first_active
-        } else {
-            health_active
-        };
-        if used >= allowed {
+        if *count == 0 {
             return false;
         }
-        if *first_contact {
-            first_active += 1;
-        } else {
-            health_active += 1;
-        }
-        available -= 1;
+        *count -= 1;
         true
     });
     due
+}
+
+fn admit_slots(
+    slots: usize,
+    first_active: usize,
+    health_active: usize,
+    due_first: usize,
+    due_health: usize,
+) -> (usize, usize) {
+    let first_limit = slots.div_ceil(3);
+    let health_limit = slots.saturating_sub(first_limit);
+    let free = slots.saturating_sub(first_active + health_active);
+    let first_reserved = first_limit.saturating_sub(first_active).min(due_first);
+    let health_reserved = health_limit.saturating_sub(health_active).min(due_health);
+    let mut first = first_reserved;
+    let mut health = health_reserved;
+    let mut spare = free.saturating_sub(first + health);
+    if due_first == 0 || first_reserved == 0 && due_health == 0 {
+        let borrowed = due_health.saturating_sub(health).min(spare);
+        health += borrowed;
+        spare -= borrowed;
+    }
+    if due_health == 0 || health_reserved == 0 && due_first == 0 {
+        let borrowed = due_first.saturating_sub(first).min(spare);
+        first += borrowed;
+    }
+    (first, health)
 }
 
 async fn drain<T: Send + 'static>(mut tasks: JoinSet<T>, deadline: Instant) {
