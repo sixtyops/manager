@@ -37,6 +37,11 @@ use self::framing::Framing;
 
 #[expect(
     dead_code,
+    reason = "Firmware attempt dispatch is integrated by the next execution slice"
+)]
+mod activate;
+#[expect(
+    dead_code,
     reason = "The next execution slice connects durable attempts to stage dispatch"
 )]
 mod attempt;
