@@ -4,6 +4,8 @@ import pytest
 
 
 REQUIRED_TESTS = (
+    "acceptance/test_fake_tachyon.py::test_polls_fake_tachyon_online_with_firmware[one-ap]",
+    "acceptance/test_fake_tachyon.py::test_polls_fake_tachyon_online_with_firmware[two-aps]",
     "acceptance/firmware/test_attempt.py::test_tachyon_single_bank_requires_approved_image_and_running_version",
     "acceptance/test_backup_config.py::test_tachyon_config_poll_creates_version_and_deduplicates",
     "acceptance/test_snapshot_history.py::test_viewer_can_read_empty_snapshot_history",

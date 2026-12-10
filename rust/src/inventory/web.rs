@@ -29,7 +29,10 @@ pub(crate) fn router(inventory: Inventory) -> Router {
             "/api/devices/{id}",
             axum::routing::put(edit_device).delete(delete_device),
         )
-        .route("/api/aps", get(devices).layer(Extension(("ap", "aps"))))
+        .route(
+            "/api/aps",
+            get(devices).post(create_ap).layer(Extension(("ap", "aps"))),
+        )
         .route("/api/cpes", get(devices).layer(Extension(("cpe", "cpes"))))
         .route("/api/switches", get(switches))
         .with_state(inventory)
@@ -95,6 +98,21 @@ async fn create_device(
     Extension(actor): Extension<InventoryActor>,
     body: Submission<DeviceInput>,
 ) -> Result<Json<Value>, InventoryError> {
+    let ip = body.input.ip.to_canonical();
+    let id = inventory
+        .change(&actor, Change::SaveDevice(None, body.input))
+        .await?;
+    Ok(Json(json!({ "id": id, "ip": ip })))
+}
+
+async fn create_ap(
+    State(inventory): State<Inventory>,
+    Extension(actor): Extension<InventoryActor>,
+    body: Submission<DeviceInput>,
+) -> Result<Json<Value>, InventoryError> {
+    if body.input.role != super::Role::Ap {
+        return Err(InventoryError::Input);
+    }
     let ip = body.input.ip.to_canonical();
     let id = inventory
         .change(&actor, Change::SaveDevice(None, body.input))

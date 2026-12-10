@@ -90,5 +90,7 @@ def fake_tachyons(request):
         FakeTachyon(ip=ip, firmware=f"1.0.{index}")
         for index, ip in enumerate(request.param)
     ]
-    with serve_fake_devices({device.ip: device.handler() for device in devices}):
+    with serve_fake_devices({device.ip: device.handler() for device in devices}) as fingerprint:
+        devices = [FakeTachyon(ip=device.ip, firmware=device.firmware, fingerprint=fingerprint)
+                   for device in devices]
         yield devices
