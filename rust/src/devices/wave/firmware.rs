@@ -27,7 +27,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::time::timeout;
 
 pub const UPLOAD_BUDGET: Duration = Duration::from_secs(180);
 pub const STATUS_BUDGET: Duration = Duration::from_secs(300);
@@ -57,11 +59,13 @@ pub enum HoldReason {
     NoBenchEvidence,
     ModelMismatch,
     TargetMismatch,
+    ImageDigestMismatch,
     IncompatibleImage,
     UpgradeFailed(String),
     UnexpectedVersion(String),
     UnconfirmedAfterDeadline,
     UnknownStatus(String),
+    UnreadableRunningVersion,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -72,16 +76,18 @@ pub enum LinkError {
     Transport,
     #[error("session expired")]
     SessionExpired,
+    #[error("running version is unreadable")]
+    UnreadableVersion,
 }
 
 /// Direct upgrade/status API, driven by the B7a engine over B5c writes.
 pub trait Link {
-    fn discard(&mut self) -> Result<(), LinkError>;
-    fn upload(&mut self, image: &[u8]) -> Result<UpgradeStatus, LinkError>;
-    fn status(&mut self) -> Result<UpgradeStatus, LinkError>;
-    fn reboot(&mut self) -> Result<(), LinkError>;
+    async fn discard(&mut self) -> Result<(), LinkError>;
+    async fn upload(&mut self, image: &[u8]) -> Result<UpgradeStatus, LinkError>;
+    async fn status(&mut self) -> Result<UpgradeStatus, LinkError>;
+    async fn reboot(&mut self) -> Result<(), LinkError>;
     /// Authenticated `GET /api/v1.0/device` read-back of the running build.
-    fn running_version(&mut self) -> Result<String, LinkError>;
+    async fn running_version(&mut self) -> Result<String, LinkError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +156,16 @@ pub fn running_version_of(body: &[u8]) -> Option<String> {
         .get("firmwareVersion")?
         .as_str()?;
     (!version.trim().is_empty()).then(|| version.to_owned())
+}
+
+fn image_matches_digest(image: &[u8], expected: &str) -> bool {
+    let digest = Sha256::digest(image);
+    let mut actual = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(actual, "{byte:02x}");
+    }
+    actual.eq_ignore_ascii_case(expected)
 }
 
 /// B7a attempt state this rollout maps to (integrator wires 1:1).
@@ -287,12 +303,28 @@ pub fn on_write_error(error: &LinkError) -> Step {
     match error {
         LinkError::LostReply | LinkError::Transport => Step::PollStatus(NextState::Activating),
         LinkError::SessionExpired => Step::RefreshAuthThenRead,
+        LinkError::UnreadableVersion => Step::Held(HoldReason::UnreadableRunningVersion),
     }
+}
+
+async fn bounded_upload<L: Link>(
+    link: &mut L,
+    image: &[u8],
+    budget: Duration,
+) -> Option<Result<UpgradeStatus, LinkError>> {
+    timeout(budget, link.upload(image)).await.ok()
+}
+
+async fn bounded_status<L: Link>(
+    link: &mut L,
+    budget: Duration,
+) -> Option<Result<UpgradeStatus, LinkError>> {
+    timeout(budget, link.status()).await.ok()
 }
 
 /// Bounded reconnect poll: stale reads stay pending until the deadline,
 /// then hold. Disconnects (`Err`) are pending, never proof.
-pub fn poll_until_verified<L: Link>(
+pub async fn poll_until_verified<L: Link>(
     link: &mut L,
     t: &Target<'_>,
     mut within_deadline: impl FnMut() -> bool,
@@ -301,15 +333,19 @@ pub fn poll_until_verified<L: Link>(
         if !within_deadline() {
             return Step::Held(HoldReason::UnconfirmedAfterDeadline);
         }
-        match link.running_version() {
-            Ok(running) => {
+        match timeout(STATUS_BUDGET, link.running_version()).await {
+            Err(_) => return Step::Held(HoldReason::UnreadableRunningVersion),
+            Ok(Err(LinkError::UnreadableVersion)) => {
+                return Step::Held(HoldReason::UnreadableRunningVersion);
+            }
+            Ok(Ok(running)) => {
                 let step = after_reconnect_read(&running, t, within_deadline());
                 if step != Step::PollRunning(NextState::Verifying) {
                     return step;
                 }
             }
-            Err(LinkError::SessionExpired) => return Step::RefreshAuthThenRead,
-            Err(_) => {}
+            Ok(Err(LinkError::SessionExpired)) => return Step::RefreshAuthThenRead,
+            Ok(Err(_)) => {}
         }
         if within_deadline() {
             std::thread::sleep(POLL_INTERVAL);
@@ -319,24 +355,29 @@ pub fn poll_until_verified<L: Link>(
 
 /// Separate-intent write sequence for one activation (discard, upload,
 /// reboot are distinct B5c intents owned by the caller/engine).
-pub fn activate<L: Link>(link: &mut L, image: &[u8], t: &Target<'_>) -> Step {
+pub async fn activate<L: Link>(link: &mut L, image: &[u8], t: &Target<'_>) -> Step {
+    if !image_matches_digest(image, t.sha256) {
+        return Step::Held(HoldReason::ImageDigestMismatch);
+    }
     if let Err(reason) = check_evidence(BENCH_EVIDENCE, t) {
         return Step::Held(reason);
     }
-    match link.discard() {
+    match link.discard().await {
         Ok(()) => {}
         Err(e) => return on_write_error(&e),
     }
-    let status = match link.upload(image) {
-        Ok(s) => s,
-        Err(LinkError::LostReply) => match link.status() {
-            Ok(s) => return recover_after_lost_write(&s, "", t),
-            Err(e2) => return on_write_error(&e2),
+    let status = match bounded_upload(link, image, UPLOAD_BUDGET).await {
+        None => return Step::Held(HoldReason::UnconfirmedAfterDeadline),
+        Some(Ok(s)) => s,
+        Some(Err(LinkError::LostReply)) => match bounded_status(link, STATUS_BUDGET).await {
+            Some(Ok(s)) => return recover_after_lost_write(&s, "", t),
+            None => return Step::Held(HoldReason::UnconfirmedAfterDeadline),
+            Some(Err(e2)) => return on_write_error(&e2),
         },
-        Err(e) => return on_write_error(&e),
+        Some(Err(e)) => return on_write_error(&e),
     };
     match after_upload(&status, t) {
-        Step::Reboot(_) => match link.reboot() {
+        Step::Reboot(_) => match link.reboot().await {
             Ok(()) => Step::PollRunning(NextState::Reconnecting),
             Err(e) => on_write_error(&e),
         },
@@ -346,6 +387,10 @@ pub fn activate<L: Link>(link: &mut L, image: &[u8], t: &Target<'_>) -> Step {
 
 #[cfg(test)]
 mod tests {
+    #![expect(
+        clippy::unused_async_trait_impl,
+        reason = "Fake link calls return immediately unless a timeout test delays them."
+    )]
     use super::*;
 
     const OLD: &[u8] = include_bytes!("fixtures/device-old.json");
@@ -365,30 +410,30 @@ mod tests {
         writes: Vec<&'static str>,
     }
     impl Link for Fake {
-        fn discard(&mut self) -> Result<(), LinkError> {
+        async fn discard(&mut self) -> Result<(), LinkError> {
             self.writes.push("discard");
             Ok(())
         }
-        fn upload(&mut self, _: &[u8]) -> Result<UpgradeStatus, LinkError> {
+        async fn upload(&mut self, _: &[u8]) -> Result<UpgradeStatus, LinkError> {
             self.writes.push("upload");
             UpgradeStatus::parse(FIN).map_err(|_| LinkError::Transport)
         }
-        fn status(&mut self) -> Result<UpgradeStatus, LinkError> {
+        async fn status(&mut self) -> Result<UpgradeStatus, LinkError> {
             UpgradeStatus::parse(FIN).map_err(|_| LinkError::Transport)
         }
-        fn reboot(&mut self) -> Result<(), LinkError> {
+        async fn reboot(&mut self) -> Result<(), LinkError> {
             self.writes.push("reboot");
             Ok(())
         }
-        fn running_version(&mut self) -> Result<String, LinkError> {
+        async fn running_version(&mut self) -> Result<String, LinkError> {
             self.versions
                 .pop_front()
                 .unwrap_or_else(|| Ok("2.3.4".into()))
         }
     }
 
-    #[test]
-    fn stale_then_exact_verifies_only_on_second_read() {
+    #[tokio::test]
+    async fn stale_then_exact_verifies_only_on_second_read() {
         assert_eq!(running_version_of(OLD).as_deref(), Some("2.3.4"));
         assert_eq!(running_version_of(NEW).as_deref(), Some("2.4.0"));
         assert_eq!(
@@ -410,8 +455,99 @@ mod tests {
         let step = poll_until_verified(&mut fake, &target(), || {
             ticks += 1;
             ticks < 10
-        });
+        })
+        .await;
         assert_eq!(step, Step::Verified(NextState::Succeeded));
+    }
+
+    #[tokio::test]
+    async fn malformed_or_missing_running_version_holds() {
+        for error in [LinkError::UnreadableVersion] {
+            let mut fake = Fake {
+                versions: [Err(error)].into_iter().collect(),
+                writes: vec![],
+            };
+            assert_eq!(
+                poll_until_verified(&mut fake, &target(), || true).await,
+                Step::Held(HoldReason::UnreadableRunningVersion)
+            );
+        }
+        assert_eq!(running_version_of(b"{}").as_deref(), None);
+        assert_eq!(running_version_of(b"{\"identification\":{}}"), None);
+    }
+
+    #[tokio::test]
+    async fn mismatched_image_holds_before_any_write() {
+        let mut t = target();
+        t.sha256 = "00";
+        let mut fake = Fake {
+            versions: std::collections::VecDeque::default(),
+            writes: vec![],
+        };
+        assert_eq!(
+            activate(&mut fake, b"wave-image", &t).await,
+            Step::Held(HoldReason::ImageDigestMismatch)
+        );
+        assert_eq!(fake.writes, [] as [&str; 0]);
+    }
+
+    #[tokio::test]
+    async fn upload_budget_holds_timed_out_attempt() {
+        struct SlowUpload;
+        impl Link for SlowUpload {
+            async fn discard(&mut self) -> Result<(), LinkError> {
+                Ok(())
+            }
+            async fn upload(&mut self, _: &[u8]) -> Result<UpgradeStatus, LinkError> {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(UpgradeStatus::Idle)
+            }
+            async fn status(&mut self) -> Result<UpgradeStatus, LinkError> {
+                Ok(UpgradeStatus::Idle)
+            }
+            async fn reboot(&mut self) -> Result<(), LinkError> {
+                Ok(())
+            }
+            async fn running_version(&mut self) -> Result<String, LinkError> {
+                Ok(String::new())
+            }
+        }
+        let image = b"wave-image";
+        let mut fake = SlowUpload;
+        assert!(
+            bounded_upload(&mut fake, image, Duration::from_millis(10))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn status_budget_holds_timed_out_attempt() {
+        struct SlowStatus;
+        impl Link for SlowStatus {
+            async fn discard(&mut self) -> Result<(), LinkError> {
+                Ok(())
+            }
+            async fn upload(&mut self, _: &[u8]) -> Result<UpgradeStatus, LinkError> {
+                Err(LinkError::LostReply)
+            }
+            async fn status(&mut self) -> Result<UpgradeStatus, LinkError> {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(UpgradeStatus::Idle)
+            }
+            async fn reboot(&mut self) -> Result<(), LinkError> {
+                Ok(())
+            }
+            async fn running_version(&mut self) -> Result<String, LinkError> {
+                Ok(String::new())
+            }
+        }
+        let mut fake = SlowStatus;
+        assert!(
+            bounded_status(&mut fake, Duration::from_millis(10))
+                .await
+                .is_none()
+        );
     }
 
     #[test]
@@ -424,6 +560,14 @@ mod tests {
         assert_eq!(
             after_reconnect_read("2.3.4", &target(), false),
             Step::Held(HoldReason::UnconfirmedAfterDeadline)
+        );
+        let wrong_target = Target {
+            target_version: "2.5.0",
+            ..target()
+        };
+        assert_eq!(
+            after_upload(&fin, &wrong_target),
+            Step::Held(HoldReason::TargetMismatch)
         );
     }
 
@@ -452,15 +596,22 @@ mod tests {
             target_version: "2.4.0",
         }];
         assert_eq!(check_evidence(&ev, &target()), Ok(()));
-        let mut fake = Fake {
-            versions: std::collections::VecDeque::default(),
-            writes: vec![],
-        };
+        let wrong_model = [BenchEvidence {
+            model: "Wave-Pro",
+            ..ev[0]
+        }];
         assert_eq!(
-            activate(&mut fake, b"wave-image", &target()),
-            Step::Held(HoldReason::NoBenchEvidence)
+            check_evidence(&wrong_model, &target()),
+            Err(HoldReason::NoBenchEvidence)
         );
-        assert_eq!(fake.writes, [] as [&str; 0]);
+        let wrong_target = [BenchEvidence {
+            target_version: "2.5.0",
+            ..ev[0]
+        }];
+        assert_eq!(
+            check_evidence(&wrong_target, &target()),
+            Err(HoldReason::NoBenchEvidence)
+        );
     }
 
     #[test]
