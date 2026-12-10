@@ -76,6 +76,13 @@ fn bench_proven(evidence: &[Evidence], target: &Target) -> bool {
     })
 }
 
+fn family_proven(target: &Target) -> bool {
+    !target.family.eq_ignore_ascii_case("epmp")
+        && !target.family.eq_ignore_ascii_case("wave")
+        && !target.vendor.eq_ignore_ascii_case("cambium")
+        && !target.vendor.eq_ignore_ascii_case("ubiquiti")
+}
+
 /// Per-site serial order: site, then CPE/AP/switch, then IP, then parent AP.
 pub(super) fn serial_order(targets: &mut [Target]) {
     targets.sort_by(|a, b| {
@@ -248,8 +255,11 @@ pub(super) async fn create(
     if window_key.trim().is_empty() || ramp_ordinal <= 0 {
         return Err(RolloutError::Invalid);
     }
-    targets
-        .retain(|target| bench_proven(evidence, target) && !held_families.contains(&target.family));
+    targets.retain(|target| {
+        family_proven(target)
+            && bench_proven(evidence, target)
+            && !held_families.contains(&target.family)
+    });
     serial_order(&mut targets);
     targets.dedup_by(|a, b| a.device_id == b.device_id);
     if targets.is_empty() {
@@ -588,21 +598,33 @@ mod tests {
     #[tokio::test]
     async fn create_fails_closed_without_evidence_or_held_family() {
         let pool = pool().await;
-        let mut unproven = target(9, 1, Kind::Ap, "192.0.2.9");
-        unproven.vendor = "cambium".into(); // ePMP: no B7b evidence yet.
-        unproven.model = "ePMP3000".into();
-        let mut err = create(
-            &pool,
-            "w",
-            9_999,
-            1,
-            &evidence(),
-            &HashSet::new(),
-            vec![unproven],
-        )
-        .await;
-        assert!(matches!(err, Err(RolloutError::Empty)));
-        err = create(
+        for (vendor, family, model) in [
+            ("cambium", "epmp", "ePMP3000"),
+            ("ubiquiti", "wave", "Wave-AP"),
+        ] {
+            let mut gated = target(9, 1, Kind::Ap, "192.0.2.9");
+            gated.vendor = vendor.into();
+            gated.family = family.into();
+            gated.model = model.into();
+            let matching_evidence = [Evidence {
+                vendor: vendor.into(),
+                model: model.into(),
+                sha256: gated.sha256.clone(),
+                target_version: gated.version.clone(),
+            }];
+            let err = create(
+                &pool,
+                "w",
+                9_999,
+                1,
+                &matching_evidence,
+                &HashSet::new(),
+                vec![gated],
+            )
+            .await;
+            assert!(matches!(err, Err(RolloutError::Empty)));
+        }
+        let err = create(
             &pool,
             "w",
             9_999,
@@ -720,6 +742,33 @@ mod tests {
         assert_eq!(
             next_dispatch(&pool, id, 100, false, true).await.unwrap(),
             Decision::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn holds_when_eligibility_changes_between_devices() {
+        let pool = pool().await;
+        let id = create(&pool, "w5", 1_000, 1, &evidence(), &HashSet::new(), fleet())
+            .await
+            .unwrap();
+        assert_eq!(
+            next_dispatch(&pool, id, 100, false, true).await.unwrap(),
+            Decision::Dispatch { device_id: 4 }
+        );
+        record_result(&pool, id, 4, None, true, None).await.unwrap();
+        assert_eq!(
+            next_dispatch(&pool, id, 100, false, false).await.unwrap(),
+            Decision::Held {
+                device_id: Some(1),
+                reason: "ineligible".into()
+            }
+        );
+        assert_eq!(
+            next_dispatch(&pool, id, 100, false, true).await.unwrap(),
+            Decision::Held {
+                device_id: Some(1),
+                reason: "ineligible".into()
+            }
         );
     }
 }
