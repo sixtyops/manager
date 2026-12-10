@@ -460,6 +460,8 @@ def build_schema(db: sqlite3.Connection) -> None:
             target_id TEXT,
             details TEXT,
             ip_address TEXT,
+            actor_type TEXT,
+            result TEXT,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
         CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at DESC);

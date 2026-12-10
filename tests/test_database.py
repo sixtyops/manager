@@ -13,6 +13,31 @@ from updater.db.schema import build_schema
 from updater.database import _migrate_identity
 
 
+def test_audit_log_fields_migrate_and_validate(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "manager.db")
+    with sqlite3.connect(db.DB_PATH) as conn:
+        conn.execute("CREATE TABLE audit_log (id INTEGER PRIMARY KEY, username TEXT NOT NULL, action TEXT NOT NULL, target_type TEXT, target_id TEXT, details TEXT, ip_address TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        conn.execute("INSERT INTO audit_log (username, action) VALUES ('legacy', 'old')")
+
+    db.init_db()
+    db.init_db()
+    legacy = next(row for row in db.get_audit_log() if row["action"] == "old")
+    assert legacy["actor_type"] is None
+    assert legacy["result"] is None
+    db.log_audit("legacy", "positional", None, None, None, None)
+    db.log_audit("operator", "updated", actor_type="user", result="success")
+    rows = db.get_audit_log()
+    validated = next(row for row in rows if row["action"] == "updated")
+    assert validated["actor_type"] == "user"
+    assert validated["result"] == "success"
+    assert next(row for row in rows if row["action"] == "positional")["result"] is None
+
+    for field, value in (("actor_type", "unknown"), ("result", "unknown")):
+        with pytest.raises(ValueError):
+            db.log_audit("operator", "invalid", **{field: value})
+    assert db.get_audit_log_count(action="invalid") == 0
+
+
 def test_firmware_window_closure_is_durable_and_irreversible(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "manager.db")
     db.init_db()
