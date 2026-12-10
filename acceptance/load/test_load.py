@@ -97,6 +97,7 @@ def observe(client, fleet, meter, window, warmup, target_name):
     record({"devices": len(fleet.ips), **metrics})
     backup_cutoff = datetime.now(timezone.utc)
     aps = json_response(client.get("/api/aps", timeout=20))["aps"]
+    sites = json_response(client.get("/api/sites", timeout=20))["sites"]
     backups = (
         json_response(client.get("/api/configs", timeout=20))["configs"]
         if target_name == "python" else {}
