@@ -90,6 +90,7 @@ impl StageState {
                 | (Self::FleetPending, Self::FleetApplying)
                 | (Self::FleetApplying, Self::FleetVerifying)
                 | (Self::FleetVerifying, Self::Complete)
+                | (Self::ApApplying | Self::ApVerifying, Self::RollbackPending)
                 | (Self::RollbackPending, Self::RollbackVerifying)
                 | (Self::RollbackVerifying | _, Self::Held)
                 | (_, Self::Paused)
@@ -222,7 +223,7 @@ mod tests {
         sqlx::raw_sql("INSERT INTO sites (id, name) VALUES (1, 'test'); INSERT INTO queue_jobs VALUES (1, 'k', '1', 'queued', 1, 1); INSERT INTO config_job_admission (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids) VALUES (1, 1, 'test', 'r1', X'01', '{}', '[]');")
             .execute(&pool).await.unwrap();
         // A failed event insert aborts the transaction with the state update.
-        sqlx::query("INSERT INTO config_job_stages VALUES (1, 'ap_pending', '[]', NULL, 1)")
+        sqlx::query("INSERT INTO config_job_stages (job_id, state, stage_targets_json, snapshot_ref, updated_at) VALUES (1, 'ap_pending', '[]', NULL, 1)")
             .execute(&pool)
             .await
             .unwrap();
