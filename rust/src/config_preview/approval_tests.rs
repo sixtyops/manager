@@ -25,6 +25,7 @@ fn approved_revision_holds_on_changed_scope_class_or_inputs() {
             Some("12".into()),
             None,
         ],
+        ntp: None,
         revisions: vec![(42, 1)],
     };
     let mut plan = Plan {
@@ -149,7 +150,7 @@ async fn admitted_intent_without_current_envelope_cannot_pass_dispatch_check() {
         .await
         .unwrap();
         assert!(matches!(
-            check_permit(&store, &mut tx, id, 1, now).await,
+            check_permit(&store, &mut tx, id, 1, now, None).await,
             Err(QueueError::TransitionRejected)
         ));
     }

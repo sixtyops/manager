@@ -23,6 +23,8 @@ struct AuditRow {
     action: String,
     result: Option<String>,
     no_write: bool,
+    job_id: Option<i64>,
+    attempt_id: Option<i64>,
 }
 
 async fn page(pool: &SqlitePool, input: Page, key: &'static str) -> Result<Json<Value>, AuthError> {
@@ -49,7 +51,17 @@ async fn page(pool: &SqlitePool, input: Page, key: &'static str) -> Result<Json<
          END AS result,
          CASE WHEN json_valid(detail_json)
               THEN json_type(detail_json, '$.write_performed') = 'false'
-         END IS TRUE AS no_write
+         END IS TRUE AS no_write,
+         CASE WHEN action = 'write' AND json_valid(detail_json)
+               AND json_type(detail_json, '$.target_id') = 'integer'
+              THEN CAST(target AS INTEGER) END AS job_id,
+         CASE WHEN action = 'write' AND json_valid(detail_json)
+               AND json_type(detail_json, '$.target_id') = 'integer'
+              THEN CASE json_extract(detail_json, '$.result')
+                   WHEN 'started' THEN id
+                   WHEN 'result' THEN json_extract(detail_json, '$.attempt_id')
+                   END
+         END AS attempt_id
          FROM audit_events WHERE (?1 IS NULL OR action = ?1)
          AND (?2 IS NULL OR actor = ?2 COLLATE NOCASE)
          ORDER BY id DESC LIMIT ?3 OFFSET ?4",
@@ -84,6 +96,10 @@ async fn page(pool: &SqlitePool, input: Page, key: &'static str) -> Result<Json<
             });
             if row.action == "write" && row.result.as_deref() == Some("result") && row.no_write {
                 entry["write_performed"] = json!(false);
+            }
+            if let (Some(job), Some(attempt)) = (row.job_id, row.attempt_id) {
+                entry["job_id"] = json!(job);
+                entry["attempt_id"] = json!(attempt);
             }
             entry
         })

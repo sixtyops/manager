@@ -46,6 +46,188 @@ async fn cancel_before_permit_retires_claim_without_starting_an_attempt() {
     );
 }
 
+async fn finish_restore_poll(service: &Service, lease: &Lease, now: ClockReading) -> String {
+    let mut tx = service.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let key = service
+        .queue
+        .finish_poll(&mut tx, lease, 1, true, || now)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "UPDATE devices SET last_seen_at = ?1, observed_at = ?1, next_poll_at = ?1 + 90,
+                            last_poll_operation_key = ?2 WHERE id = 1",
+    )
+    .bind(now.utc_ms / 1_000)
+    .bind(&key)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    key
+}
+
+#[tokio::test]
+async fn expired_restore_claim_requires_cancellation_before_refresh_and_replacement() {
+    let (_directory, service, store) = setup().await;
+    sqlx::query("UPDATE devices SET model = 'TNA-301' WHERE id = 1")
+        .execute(service.pool())
+        .await
+        .unwrap();
+    let observed = clock();
+    let original_poll = LeaseRequest::new("poller", observed, observed.utc_ms + 15_000).unwrap();
+    let poll = service
+        .queue
+        .claim_poll(1, 0, "1", &original_poll, || observed)
+        .await
+        .unwrap()
+        .unwrap();
+    let original_key = finish_restore_poll(&service, &poll, observed).await;
+
+    let restore = insert_job(&service, "abandoned-restore", "[1]").await;
+    let abandoned = overnight_claim(&service, restore, observed).await;
+    assert_eq!(state(&service, &abandoned).await, "claimed");
+    assert_eq!(attempt_reservations(service.pool()).await, NO_ATTEMPTS);
+
+    let resumed = ClockReading {
+        utc_ms: observed.utc_ms + 270_000,
+        monotonic: observed.monotonic + Duration::from_secs(270),
+    };
+    let (expires_at, observed_at): (i64, i64) = sqlx::query_as(
+        "SELECT expires_at, observed_at FROM queue_site_leases, devices
+         WHERE job_id = ? AND devices.id = 1",
+    )
+    .bind(abandoned.job_id())
+    .fetch_one(service.pool())
+    .await
+    .unwrap();
+    assert!(resumed.utc_ms >= expires_at);
+    assert_eq!(resumed.utc_ms / 1_000 - observed_at, 270);
+
+    let refresh = LeaseRequest::new("poller", resumed, resumed.utc_ms + 15_000).unwrap();
+    assert!(
+        service
+            .queue
+            .claim_poll(1, 0, "1", &refresh, || resumed)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(cancel(&service, &abandoned).await, StatusCode::NO_CONTENT);
+    let poll = service
+        .queue
+        .claim_poll(1, 0, "1", &refresh, || resumed)
+        .await
+        .unwrap()
+        .unwrap();
+    let refreshed_key = finish_restore_poll(&service, &poll, resumed).await;
+    assert_ne!(original_key, refreshed_key);
+
+    let replacement = insert_job(&service, "replacement-restore", "[1]").await;
+    assert_ne!(abandoned.job_id(), replacement);
+    approve_fixture_job(&store, replacement, resumed.utc_ms).await;
+    let lease = overnight_claim(&service, replacement, resumed).await;
+    let permit = service
+        .queue
+        .grant_permit(&store, &lease, 1, &FENCE, || resumed)
+        .await
+        .unwrap();
+    service
+        .queue
+        .record_outcome(
+            &lease,
+            (permit.target_id(), permit.attempt_id()),
+            AttemptOutcome::Succeeded,
+            || resumed,
+        )
+        .await
+        .unwrap();
+
+    let (cancelled, claimed, pending): (bool, i64, i64) = sqlx::query_as(
+        "SELECT cancelled_at IS NOT NULL,
+                (SELECT count(*) FROM queue_jobs WHERE state = 'claimed'),
+                (SELECT count(*) FROM config_write_attempts WHERE outcome IS NULL)
+         FROM config_job_admission WHERE job_id = ?",
+    )
+    .bind(abandoned.job_id())
+    .fetch_one(service.pool())
+    .await
+    .unwrap();
+    assert_eq!((cancelled, claimed, pending), (true, 0, 0));
+    assert_eq!(state(&service, &lease).await, "done");
+}
+
+#[tokio::test]
+async fn failed_readback_preserves_the_committed_attempt_for_the_next_worker() {
+    let (directory, service, store) = setup().await;
+    let lease = admitted_claim(&service, &store, "[1]").await;
+    let job = lease.job_id();
+    let database = Database::open(&directory.path().join("data/manager.db"))
+        .await
+        .unwrap();
+    let attempt = std::cell::Cell::new(0);
+    let lookup = "SELECT id, outcome FROM config_write_attempts WHERE job_id = ?";
+    assert!(
+        service
+            .queue
+            .dispatch_config(&store, &lease, 1, &FENCE, clock, async |permit| {
+                let row: (i64, Option<String>) = sqlx::query_as(lookup)
+                    .bind(job)
+                    .fetch_one(database.pool())
+                    .await
+                    .unwrap();
+                assert_eq!(row, (permit.attempt_id(), None));
+                attempt.set(permit.attempt_id());
+                true
+            })
+            .await
+            .unwrap()
+    );
+    assert!(
+        !service
+            .queue
+            .reconcile_config(&lease, clock, async |_, _| None)
+            .await
+            .unwrap()
+    );
+    drop(service);
+    let now = clock();
+    let resumed = ClockReading {
+        utc_ms: now.utc_ms + 120_000,
+        monotonic: now.monotonic + Duration::from_secs(120),
+    };
+    let queue = Queue::new(database.pool().clone(), ClaimWriter, || resumed)
+        .await
+        .unwrap();
+    let request = LeaseRequest::new("resume", resumed, resumed.utc_ms + 60_000).unwrap();
+    let claim = queue
+        .claim_scheduled("1", job, &request, || resumed, &WINDOW)
+        .await
+        .unwrap();
+    let ScheduledClaim::Recover(lease) = claim else {
+        panic!("Expected recovery of the committed attempt");
+    };
+    assert!(
+        queue
+            .reconcile_config(
+                &lease,
+                || resumed,
+                async |target, id| {
+                    assert_eq!((target, id), (1, attempt.get()));
+                    Some(AttemptOutcome::Succeeded)
+                }
+            )
+            .await
+            .unwrap()
+    );
+    let row: (i64, Option<String>) = sqlx::query_as(lookup)
+        .bind(job)
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(row, (attempt.get(), Some("succeeded".into())));
+}
+
 #[tokio::test]
 async fn permit_before_cancel_preserves_recovery_and_stops_remaining_targets() {
     let (_directory, service, store) = setup().await;
@@ -544,4 +726,61 @@ async fn migrated_attempts_block_permits_until_recovery_finishes()
         json!({"job_id": 1, "state": "done", "attempt": {"id": 1, "state": "succeeded"}})
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn retention_keeps_both_attempt_snapshots_and_prunes_unlinked_history() {
+    let (_directory, service, store) = setup().await;
+    let lease = admitted_claim(&service, &store, "[1]").await;
+    let permit = service
+        .queue
+        .grant_permit(&store, &lease, 1, &FENCE, clock)
+        .await
+        .unwrap();
+    let mut snapshots = Vec::new();
+    for _ in 0..3 {
+        snapshots.push(
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO config_snapshots
+             (device_id, captured_at, schema_version, config_hash, generation, ciphertext)
+             VALUES (1, 1, 1, ?, 1, '') RETURNING id",
+            )
+            .bind("0".repeat(64))
+            .fetch_one(service.pool())
+            .await
+            .unwrap(),
+        );
+    }
+    let mut tx = service.pool().begin().await.unwrap();
+    sqlx::query("UPDATE config_write_attempts SET pre_push_id = ?, pre_push_at = 1 WHERE id = ?")
+        .bind(snapshots[0])
+        .bind(permit.attempt_id())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(!crate::executor::prepare_restore(&mut tx).await.unwrap());
+    tx.commit().await.unwrap();
+    service
+        .queue
+        .record_outcome(
+            &lease,
+            (1, permit.attempt_id()),
+            AttemptOutcome::Succeeded,
+            clock,
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE config_write_attempts SET post_push_id = ?, post_push_at = 1 WHERE id = ?")
+        .bind(snapshots[1])
+        .bind(permit.attempt_id())
+        .execute(service.pool())
+        .await
+        .unwrap();
+
+    assert_eq!(store.prune_config_snapshots(1, 2).await.unwrap(), 1);
+    let retained = sqlx::query_scalar::<_, i64>("SELECT id FROM config_snapshots ORDER BY id")
+        .fetch_all(service.pool())
+        .await
+        .unwrap();
+    assert_eq!(retained, snapshots[..2]);
 }

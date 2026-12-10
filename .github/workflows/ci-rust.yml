@@ -82,7 +82,7 @@ jobs:
           ACCEPTANCE_TARGET: rust
           ACCEPTANCE_START_COMMAND: ${{ github.workspace }}/rust/target/x86_64-unknown-linux-musl/release/sixtyops-manager
         run: |
-          if grep -aqE 'invalid_acceptance_(queue_claim|executor_recovery)_clock_input' "$ACCEPTANCE_START_COMMAND"; then
+          if grep -aqE 'invalid_acceptance_(queue_claim|executor_recovery|tachyon_ntp)_clock_input|acceptance-ntp-1|tachyon-bench-recovery' "$ACCEPTANCE_START_COMMAND"; then
             echo "The Manager binary contains the acceptance clock input"
             exit 1
           fi

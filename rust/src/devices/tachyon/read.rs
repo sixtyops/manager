@@ -76,7 +76,7 @@ pub async fn poll(
             };
         }
 
-        let (identity, _) =
+        let (identity, ..) =
             read_session(&client, &base, credential, &verifier, &target, false).await?;
         Ok(ReadOutcome::Verified {
             identity,
@@ -90,7 +90,23 @@ pub async fn poll(
 #[path = "backup.rs"]
 mod backup;
 
+#[path = "write.rs"]
+mod write;
+
+pub use write::NTP_SERVER;
+pub(crate) use write::{prepare_ntp, read_ntp_document};
+
+pub(crate) const fn ntp_evidence(_: &str, released: Option<&'static str>) -> Option<&'static str> {
+    released
+}
+
+pub(crate) fn ntp_port_allowed(address: std::net::SocketAddr) -> bool {
+    address.port() == 443
+}
+
 pub use backup::read_config;
+
+type SessionRead = (Identity, Option<Map<String, Value>>, HeaderValue);
 
 async fn read_session(
     client: &Client,
@@ -99,7 +115,7 @@ async fn read_session(
     verifier: &PinVerifier,
     target: &Target<'_>,
     export: bool,
-) -> Result<(Identity, Option<Map<String, Value>>), ReadError> {
+) -> Result<SessionRead, ReadError> {
     for attempt in 0..2 {
         let cookie = login(client, base, credential, verifier).await?;
         let read = async {
@@ -131,7 +147,7 @@ async fn read_session(
             } else {
                 None
             };
-            Ok((identity, config))
+            Ok((identity, config, cookie))
         };
         match read.await {
             Err(ReadError::SessionExpired) if attempt == 0 => {}
