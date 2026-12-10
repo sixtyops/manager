@@ -969,6 +969,40 @@ def test_cpe_relocation_accepts_same_configured_cpe_and_is_idempotent(mock_db):
     assert [tuple(row) for row in mock_db.execute("SELECT ap_ip,ip FROM cpe_cache")] == [("10.0.0.2", "192.0.2.20")]
 
 
+def test_cpe_relocation_preserves_matching_destination_cache_and_rechecks_proof(mock_db):
+    db.upsert_cpe("10.0.0.1", {
+        "ip": "192.0.2.10", "mac": "00:11:22:33:44:55", "signal_health": "red",
+    })
+    db.upsert_cpe("10.0.0.2", {
+        "ip": "192.0.2.20", "mac": "00-11-22-33-44-55",
+        "signal_health": "green", "rx_power": -55,
+    })
+    owner_id = db.upsert_device("192.0.2.20", "cpe", "root", "encrypted")
+    mock_db.execute(
+        "UPDATE devices SET uid='CPE-SERIAL', uid_source='serial' WHERE id=?", (owner_id,)
+    )
+    mock_db.commit()
+    args = ("10.0.0.1", "192.0.2.10", "10.0.0.2", "192.0.2.20", "00:11:22:33:44:55")
+    proof = {"destination_owner": (owner_id, "CPE-SERIAL")}
+
+    assert db.relocate_cpe_cache(*args, **proof) is True
+    assert db.relocate_cpe_cache(*args, **proof) is True
+    rows = mock_db.execute("SELECT ap_ip,ip,signal_health,rx_power FROM cpe_cache").fetchall()
+    assert [tuple(row) for row in rows] == [("10.0.0.2", "192.0.2.20", "green", -55)]
+
+    mock_db.execute("UPDATE devices SET uid='CHANGED-SERIAL' WHERE id=?", (owner_id,))
+    mock_db.commit()
+    before = [tuple(row) for row in mock_db.execute(
+        "SELECT ap_ip,ip,mac,signal_health,rx_power FROM cpe_cache"
+    )]
+    with pytest.raises(ValueError):
+        db.relocate_cpe_cache(*args, **proof)
+    after = [tuple(row) for row in mock_db.execute(
+        "SELECT ap_ip,ip,mac,signal_health,rx_power FROM cpe_cache"
+    )]
+    assert after == before
+
+
 class TestApAddressRelocation:
     old_ip = "192.0.2.70"
     new_ip = "192.0.2.71"
