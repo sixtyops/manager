@@ -4,7 +4,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     os::unix::fs::OpenOptionsExt,
-    process::Command,
+    process::Command as ProcessCommand,
     sync::{Arc, Mutex},
 };
 
@@ -27,8 +27,8 @@ struct FakeAp {
 }
 
 #[tokio::test]
-async fn timed_out_dry_run_records_success_after_reload_without_a_second_write() -> Result<(), Error>
-{
+async fn timed_out_dry_run_stays_reserved_until_resume_verifies_the_desired_document()
+-> Result<(), Error> {
     exercise_bench(false).await
 }
 
@@ -58,7 +58,7 @@ async fn exercise_bench(block_reads: bool) -> Result<(), Error> {
     server.spawn(serve_fake(listener, tls, Arc::clone(&ap)));
 
     let progress = Progress::new();
-    let result = run(&input, false, true, &progress).await;
+    let result = run(&input, Command::RecoverTo, &progress).await;
     let plan: Plan = serde_json::from_reader(File::open(input.workspace.join("plan.json"))?)?;
     let database =
         bootstrap::storage::Database::open(&input.workspace.join("data/manager.db")).await?;
@@ -67,29 +67,27 @@ async fn exercise_bench(block_reads: bool) -> Result<(), Error> {
         let status = status.ok_or_else(|| io::Error::other("Missing fixture job"))?;
         Ok(status.0["attempt"].clone())
     };
-    if block_reads {
-        let error = result.unwrap_err();
-        let message = progress.failure_message(error.as_ref());
-        assert!(
-            message.contains("verify dry run readback (InvalidResponse)"),
-            "{message}"
-        );
-        assert!(progress.resume_available.get());
-        let pending = attempt().await?;
-        assert_eq!(pending["state"], "recovery_pending");
-        assert_eq!(ap.lock().unwrap().failed_reads, 3);
-        ap.lock().unwrap().block_reads = false;
-
-        run(&input, true, false, &Progress::new()).await?;
-        let resolved = attempt().await?;
-        assert_eq!(resolved["id"], pending["id"]);
-        assert_eq!(resolved["state"], "succeeded");
+    let error = result.unwrap_err();
+    let message = progress.failure_message(error.as_ref());
+    let expected = if block_reads {
+        "verify dry run readback (InvalidResponse)"
     } else {
-        result.map_err(|error| io::Error::other(progress.failure_message(error.as_ref())))?;
-        assert_eq!(progress.operation.get(), "verify requested recovery config");
-        assert_eq!(attempt().await?["state"], "succeeded");
-        assert_eq!(ap.lock().unwrap().failed_reads, 1);
-    }
+        "dry run (Deadline)"
+    };
+    assert!(message.contains(expected), "{message}");
+    assert!(progress.resume_available.get());
+    let pending = attempt().await?;
+    assert_eq!(pending["state"], "recovery_pending");
+    assert_eq!(
+        ap.lock().unwrap().failed_reads,
+        if block_reads { 3 } else { 1 }
+    );
+    ap.lock().unwrap().block_reads = false;
+
+    run(&input, Command::Resume, &Progress::new()).await?;
+    let resolved = attempt().await?;
+    assert_eq!(resolved["id"], pending["id"]);
+    assert_eq!(resolved["state"], "succeeded");
     assert_eq!(ap.lock().unwrap().posts, ["/cgi.lua/config?dry_run=true"]);
     server.shutdown().await;
     Ok(())
@@ -128,7 +126,7 @@ fn fixture_input(home: &Path, address: SocketAddr, pin: Fingerprint) -> Result<I
 
 #[expect(deprecated, reason = "Use the same TLS provider as the pinned reader")]
 fn tls_config(home: &Path) -> Result<(Arc<ServerConfig>, Fingerprint), Error> {
-    let output = Command::new("openssl")
+    let output = ProcessCommand::new("openssl")
         .current_dir(home)
         .args([
             "req",

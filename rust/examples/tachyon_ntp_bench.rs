@@ -11,6 +11,9 @@
 //! (the temporary NTP server), and `start_hour` and `end_hour` (UTC bench window).
 //! To recover after an interruption, run the example with `-- --resume`
 //! and supply the same input file during an approved window.
+//! After you confirm the AP has no pending config work, use
+//! `-- --release-no-effect` with the same input file. The command checks the
+//! lease fence and full baseline before it records the release.
 //! If that file is lost, use `-- --recover-to <server>` with a new input file,
 //! a new workspace and Manager password, and `server` set to the same value.
 //! Keep the new input file so `--resume` can verify an interrupted recovery.
@@ -22,7 +25,7 @@ mod reservation;
 
 pub mod tachyon {
     pub use super::tachyon_reader::{NTP_SERVER, poll, read_config};
-    pub(crate) use super::tachyon_reader::{WriteReply, prepare_ntp, read_ntp_document};
+    pub(crate) use super::tachyon_reader::{prepare_ntp, read_ntp_document};
 
     pub(crate) fn ntp_port_allowed(address: std::net::SocketAddr) -> bool {
         address.ip().is_loopback() || super::tachyon_reader::ntp_port_allowed(address)
@@ -143,6 +146,10 @@ enum BenchError {
     LeaseBudget,
     #[error("write readback unconfirmed")]
     Readback,
+    #[error("The saved job has no open attempt")]
+    NoOpenAttempt,
+    #[error("{0}")]
+    Release(String),
 }
 
 struct Progress {
@@ -191,7 +198,10 @@ fn error_kind(error: &(dyn std::error::Error + 'static)) -> String {
     use recovery::StoreError;
 
     if let Some(error) = error.downcast_ref::<BenchError>() {
-        return format!("{error:?}: {error}");
+        return match error {
+            BenchError::Release(message) => message.clone(),
+            _ => format!("{error:?}: {error}"),
+        };
     }
     if let Some(error) = error.downcast_ref::<ReadError>() {
         return format!("{error:?}");
@@ -310,6 +320,14 @@ async fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+#[derive(Clone, Copy)]
+enum Command {
+    RoundTrip,
+    Resume,
+    RecoverTo,
+    ReleaseNoEffect,
+}
+
 async fn run_command(step: &Progress) -> Result<(), Error> {
     let mut path = String::new();
     io::stdin().read_line(&mut path)?;
@@ -317,17 +335,21 @@ async fn run_command(step: &Progress) -> Result<(), Error> {
     let input = input(&path)?;
     step.set(Step::InputRead);
     step.start("parse command arguments");
-    let (resume, recover_only) = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => (false, false),
-        [arg] if arg == "--resume" => (true, false),
-        [arg, server] if arg == "--recover-to" && server == &input.server => (false, true),
+    let command = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => Command::RoundTrip,
+        [arg] if arg == "--resume" => Command::Resume,
+        [arg] if arg == "--release-no-effect" => Command::ReleaseNoEffect,
+        [arg, server] if arg == "--recover-to" && server == &input.server => Command::RecoverTo,
         _ => return Err(BenchError::Arguments.into()),
     };
     step.start("check owner reservation");
     reservation::check(&input)?;
     step.set(Step::ReservationVerified);
-    let result = run(&input, resume, recover_only, step).await;
-    if result.is_err() && step.resume_available.get() {
+    let result = run(&input, command, step).await;
+    if result.is_err()
+        && step.resume_available.get()
+        && !matches!(command, Command::ReleaseNoEffect)
+    {
         eprintln!(
             "Resume from rust/ during an approved window. {}",
             resume_command(&path)
@@ -343,7 +365,8 @@ fn resume_command(path: &Path) -> String {
     )
 }
 
-async fn open(input: &Input, resume: bool) -> Result<Session, Error> {
+async fn open(input: &Input, command: Command) -> Result<Session, Error> {
+    let resume = matches!(command, Command::Resume | Command::ReleaseNoEffect);
     if resume {
         let metadata = fs::symlink_metadata(&input.workspace)?;
         if !metadata.is_dir()
@@ -370,6 +393,9 @@ async fn open(input: &Input, resume: bool) -> Result<Session, Error> {
         &url::Url::parse("http://127.0.0.1")?,
     )
     .await?;
+    if matches!(command, Command::ReleaseNoEffect) {
+        return Ok(session);
+    }
     let form = |fields: &[(&str, &str)]| {
         url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(fields)
@@ -724,6 +750,36 @@ impl Bench<'_> {
         Ok(())
     }
 
+    async fn release_no_effect(&self, plan: &Plan) -> Result<(), Error> {
+        self.step.start("read saved job state");
+        let job = plan.restore.unwrap_or(plan.write);
+        let status = executor::status(self.session.queue.pool(), job)
+            .await?
+            .ok_or(BenchError::NoOpenAttempt)?;
+        let attempt = &status.0["attempt"];
+        if attempt["state"] != "recovery_pending" {
+            return Err(BenchError::NoOpenAttempt.into());
+        }
+        let attempt = id(attempt, "id")?;
+        self.step.start("release the open attempt");
+        let actor = format!("uid:{}", rustix::process::geteuid().as_raw());
+        self.session
+            .queue
+            .release_tachyon_no_effect(
+                &self.session.store,
+                &actor,
+                (job, attempt),
+                &self.target(),
+                &self.credential,
+                &self.input.firmware,
+                clock,
+            )
+            .await
+            .map_err(|error| BenchError::Release(error.to_string()))?;
+        println!("Released the AP reservation and recorded no effect.");
+        Ok(())
+    }
+
     async fn resume(&self, plan: &mut Plan) -> Result<(), Error> {
         self.step.start("read saved job state");
         let job = plan.restore.unwrap_or(plan.write);
@@ -833,12 +889,9 @@ impl Bench<'_> {
     }
 }
 
-async fn run(
-    input: &Input,
-    resume: bool,
-    recover_only: bool,
-    step: &Progress,
-) -> Result<(), Error> {
+async fn run(input: &Input, command: Command, step: &Progress) -> Result<(), Error> {
+    let resume = matches!(command, Command::Resume | Command::ReleaseNoEffect);
+    let recover_only = matches!(command, Command::RecoverTo);
     let binding = digest(
         json!([
             input.run_name,
@@ -875,7 +928,7 @@ async fn run(
         None
     };
     step.start("open Manager session");
-    let session = open(input, resume).await?;
+    let session = open(input, command).await?;
     step.set(Step::SessionOpened);
     step.start("load config comparison key");
     let (_, _, comparison_key) = session
@@ -906,7 +959,11 @@ async fn run(
     step.start("recheck owner reservation");
     reservation::check(input)?;
     if let Some(mut plan) = plan {
-        bench.resume(&mut plan).await
+        if matches!(command, Command::ReleaseNoEffect) {
+            bench.release_no_effect(&plan).await
+        } else {
+            bench.resume(&mut plan).await
+        }
     } else {
         let mut plan = bench.prepare(binding, recover_only).await?;
         plan.save(&input.workspace, step)?;

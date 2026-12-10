@@ -33,14 +33,18 @@ Rust CI checks that the release executable omits the example's clock marker.
 
 The Tachyon adapter replaces the first existing NTP server. The permit
 transaction links a scrubbed `pre_push` snapshot and encrypts digests of the
-full baseline and desired documents. The executor saves a terminal dry-run
-refusal in the encrypted attempt proof before it reads back the AP. During
-dispatch and recovery, a baseline match can record `no_effect` only with that
-saved refusal. A match with the desired document records success. Both outcomes
-link a `post_push` snapshot and release the AP reservation. A missing readback
-or a document that matches neither digest leaves the AP reserved. The job
-response includes each snapshot ID and its capture time in UTC milliseconds.
-The admin audit shows the job and attempt IDs on both write records.
+full baseline and desired documents. A failed dry run leaves the AP reserved.
+Resume records success if the full readback matches the desired document.
+Otherwise the attempt stays open.
+
+After you confirm the AP has no pending config work, run the bench with
+`-- --release-no-effect` and supply the saved input path on stdin. The command
+requires an unchanged fence, an expired or cleared lease, and a fresh full
+readback that matches the attempt baseline. It sends no configuration POST.
+The command checks ownership of the private workspace and input file. One
+transaction records `no_effect`, audits the local user ID, and releases the AP. The job stays held. Both successful outcomes link a
+`post_push` snapshot. The job response shows the snapshot IDs and their
+capture times in UTC milliseconds. The admin audit shows the job and attempt IDs.
 
 The firmware evidence slots ship empty. The acceptance example uses its own
 firmware value and restricts its device connection to loopback. Rust CI checks

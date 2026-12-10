@@ -511,13 +511,13 @@ impl<A: ClaimAudit> Queue<A> {
                 .ok_or(QueueError::TransitionRejected)?;
         let (outcome, post_push, no_write) = match (evidence, encrypted) {
             (ResultEvidence::Tachyon(post), Some(encrypted)) => {
-                let Some((outcome, snapshot, no_write)) =
+                let Some((snapshot, no_write)) =
                     tachyon::verify_readback(&mut tx, target_id, now.utc_ms, &encrypted, post)
                         .await?
                 else {
                     return Ok(false);
                 };
-                (outcome, Some(snapshot), no_write)
+                (AttemptOutcome::Succeeded, Some(snapshot), no_write)
             }
             (ResultEvidence::Known(outcome), None) => (outcome, None, false),
             _ => return Err(QueueError::TransitionRejected),
