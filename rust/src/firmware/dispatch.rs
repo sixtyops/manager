@@ -1,4 +1,4 @@
-//! Part 4a: a real `StageDispatch` on the B5c executor.
+//! Parts 4a/4b: real `StageDispatch`/`ActivateDispatch` on the B5c executor.
 //!
 //! The upload is sent only after the executor grants a `DispatchPermit`
 //! for the firmware attempt's target. Granting runs the executor's own
@@ -11,6 +11,7 @@
 use std::{future::Future, path::Path};
 
 use super::{
+    activate::{ActivateDispatch, ActivateError, RunningVersion},
     attempt::{Attempt, State},
     stage::{DispatchReply, StageDispatch, StageError, StagingState},
 };
@@ -233,6 +234,286 @@ impl<E: StageExecutor> StageDispatch for ExecutorStageDispatch<E> {
     }
 }
 
+/// Part 4b: permit binding for activation/reboot, mirroring [`StagePermit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ActivatePermit {
+    pub(super) job: i64,
+    pub(super) target: i64,
+    pub(super) attempt: i64,
+}
+
+/// The executor port an activate step may use: grant (with checks) before
+/// sending, send only through the executor, record known outcomes only.
+pub(super) trait ActivateExecutor {
+    fn grant<'a>(
+        &'a self,
+        attempt: &'a Attempt,
+        fence: &'a DispatchFence<'a>,
+    ) -> impl Future<Output = Result<ActivatePermit, QueueError>> + Send + 'a;
+    fn send_activation<'a>(
+        &'a self,
+        permit: &'a ActivatePermit,
+        attempt: &'a Attempt,
+    ) -> impl Future<Output = Result<DispatchReply, QueueError>> + Send + 'a;
+    fn send_reboot<'a>(
+        &'a self,
+        permit: &'a ActivatePermit,
+        attempt: &'a Attempt,
+    ) -> impl Future<Output = Result<DispatchReply, QueueError>> + Send + 'a;
+    fn read_staging<'a>(
+        &'a self,
+        attempt: &'a Attempt,
+    ) -> impl Future<Output = Result<StagingState, QueueError>> + Send + 'a;
+    fn wait_reconnect<'a>(
+        &'a self,
+        attempt: &'a Attempt,
+    ) -> impl Future<Output = Result<(), QueueError>> + Send + 'a;
+    fn read_running_version<'a>(
+        &'a self,
+        attempt: &'a Attempt,
+    ) -> impl Future<Output = Result<RunningVersion, QueueError>> + Send + 'a;
+    fn record<'a>(
+        &'a self,
+        permit: &'a ActivatePermit,
+        outcome: AttemptOutcome,
+    ) -> impl Future<Output = Result<(), QueueError>> + Send + 'a;
+}
+
+/// Executor-internal Tachyon activation step, only invoked after a grant.
+pub(super) trait ActivateDevice {
+    fn send_activation(
+        &self,
+        permit: &ActivatePermit,
+        attempt: &Attempt,
+    ) -> impl Future<Output = Result<DispatchReply, ActivateError>> + Send;
+    fn send_reboot(
+        &self,
+        permit: &ActivatePermit,
+        attempt: &Attempt,
+    ) -> impl Future<Output = Result<DispatchReply, ActivateError>> + Send;
+    fn read_staged(
+        &self,
+        attempt: &Attempt,
+    ) -> impl Future<Output = Result<StagingState, ActivateError>> + Send;
+    fn wait_reconnected(
+        &self,
+        attempt: &Attempt,
+    ) -> impl Future<Output = Result<(), ActivateError>> + Send;
+    fn read_running(
+        &self,
+        attempt: &Attempt,
+    ) -> impl Future<Output = Result<RunningVersion, ActivateError>> + Send;
+}
+
+/// B5c executor backed by the real queue for activation, as in 4a.
+pub(super) struct QueueActivateExecutor<'a, A, D> {
+    queue: &'a Queue<A>,
+    store: &'a SecretStore,
+    lease: &'a Lease,
+    device: D,
+    clock: fn() -> ClockReading,
+}
+
+impl<'a, A, D> QueueActivateExecutor<'a, A, D> {
+    pub(super) fn new(
+        queue: &'a Queue<A>,
+        store: &'a SecretStore,
+        lease: &'a Lease,
+        device: D,
+        clock: fn() -> ClockReading,
+    ) -> Self {
+        Self {
+            queue,
+            store,
+            lease,
+            device,
+            clock,
+        }
+    }
+}
+
+impl<A: ClaimAudit + Sync, D: ActivateDevice + Sync> ActivateExecutor
+    for QueueActivateExecutor<'_, A, D>
+{
+    async fn grant(
+        &self,
+        attempt: &Attempt,
+        fence: &DispatchFence<'_>,
+    ) -> Result<ActivatePermit, QueueError> {
+        let permit = self
+            .queue
+            .grant_permit(self.store, self.lease, attempt.device_id, fence, self.clock)
+            .await?;
+        Ok(ActivatePermit {
+            job: permit.job_id(),
+            target: permit.target_id(),
+            attempt: permit.attempt_id(),
+        })
+    }
+    async fn send_activation(
+        &self,
+        permit: &ActivatePermit,
+        attempt: &Attempt,
+    ) -> Result<DispatchReply, QueueError> {
+        self.device
+            .send_activation(permit, attempt)
+            .await
+            .map_err(|_| QueueError::TransitionRejected)
+    }
+    async fn send_reboot(
+        &self,
+        permit: &ActivatePermit,
+        attempt: &Attempt,
+    ) -> Result<DispatchReply, QueueError> {
+        self.device
+            .send_reboot(permit, attempt)
+            .await
+            .map_err(|_| QueueError::TransitionRejected)
+    }
+    async fn read_staging(&self, attempt: &Attempt) -> Result<StagingState, QueueError> {
+        self.device
+            .read_staged(attempt)
+            .await
+            .map_err(|_| QueueError::TransitionRejected)
+    }
+    async fn wait_reconnect(&self, attempt: &Attempt) -> Result<(), QueueError> {
+        self.device
+            .wait_reconnected(attempt)
+            .await
+            .map_err(|_| QueueError::TransitionRejected)
+    }
+    async fn read_running_version(&self, attempt: &Attempt) -> Result<RunningVersion, QueueError> {
+        self.device
+            .read_running(attempt)
+            .await
+            .map_err(|_| QueueError::TransitionRejected)
+    }
+    async fn record(
+        &self,
+        permit: &ActivatePermit,
+        outcome: AttemptOutcome,
+    ) -> Result<(), QueueError> {
+        self.queue
+            .record_outcome(
+                self.lease,
+                (permit.target, permit.attempt),
+                outcome,
+                self.clock,
+            )
+            .await
+    }
+}
+
+/// `ActivateDispatch` on an executor port, bound to one approved intent.
+/// A failed permit/fence check sends nothing. A lost reply records no
+/// outcome and is never resent here; the engine's read-back decides.
+pub(super) struct ExecutorActivateDispatch<E> {
+    executor: E,
+    ap_id: i64,
+    intent_digest: Vec<u8>,
+    restore_epoch: i64,
+}
+
+impl<E> ExecutorActivateDispatch<E> {
+    pub(super) fn new(executor: E, ap_id: i64, intent_digest: Vec<u8>, restore_epoch: i64) -> Self {
+        Self {
+            executor,
+            ap_id,
+            intent_digest,
+            restore_epoch,
+        }
+    }
+}
+
+impl<E: ActivateExecutor> ExecutorActivateDispatch<E> {
+    async fn permit_for(&self, attempt: &Attempt) -> Result<ActivatePermit, ActivateError> {
+        let fence = DispatchFence {
+            ap_id: self.ap_id,
+            intent_digest: &self.intent_digest,
+            restore_epoch: self.restore_epoch,
+        };
+        let permit = self
+            .executor
+            .grant(attempt, &fence)
+            .await
+            .map_err(|_| ActivateError::Dispatch)?;
+        if permit.target != attempt.device_id {
+            let _ = self
+                .executor
+                .record(&permit, AttemptOutcome::NoEffect)
+                .await;
+            return Err(ActivateError::Dispatch);
+        }
+        Ok(permit)
+    }
+
+    async fn finish(
+        &self,
+        permit: &ActivatePermit,
+        sent: Result<DispatchReply, QueueError>,
+    ) -> Result<DispatchReply, ActivateError> {
+        match sent {
+            Ok(DispatchReply::Accepted) => {
+                self.executor
+                    .record(permit, AttemptOutcome::Succeeded)
+                    .await
+                    .map_err(|_| ActivateError::Dispatch)?;
+                Ok(DispatchReply::Accepted)
+            }
+            Ok(DispatchReply::LostReply) => Ok(DispatchReply::LostReply),
+            Err(_) => {
+                let _ = self.executor.record(permit, AttemptOutcome::Failed).await;
+                Err(ActivateError::Dispatch)
+            }
+        }
+    }
+}
+
+impl<E: ActivateExecutor> ActivateDispatch for ExecutorActivateDispatch<E> {
+    async fn dispatch_activation(&self, attempt: &Attempt) -> Result<DispatchReply, ActivateError> {
+        if attempt.state != State::Activating {
+            return Err(ActivateError::Dispatch);
+        }
+        let permit = self.permit_for(attempt).await?;
+        let sent = self.executor.send_activation(&permit, attempt).await;
+        self.finish(&permit, sent).await
+    }
+
+    async fn dispatch_reboot(&self, attempt: &Attempt) -> Result<DispatchReply, ActivateError> {
+        if attempt.state != State::Rebooting {
+            return Err(ActivateError::Dispatch);
+        }
+        let permit = self.permit_for(attempt).await?;
+        let sent = self.executor.send_reboot(&permit, attempt).await;
+        self.finish(&permit, sent).await
+    }
+
+    async fn read_staging(&self, attempt: &Attempt) -> Result<StagingState, ActivateError> {
+        Ok(match self.executor.read_staging(attempt).await {
+            Ok(state) => state,
+            Err(_) => StagingState::Unreadable,
+        })
+    }
+
+    async fn wait_reconnect(&self, attempt: &Attempt) -> Result<(), ActivateError> {
+        self.executor
+            .wait_reconnect(attempt)
+            .await
+            .map_err(|_| ActivateError::Dispatch)
+    }
+
+    async fn read_running_version_fresh(
+        &self,
+        attempt: &Attempt,
+    ) -> Result<RunningVersion, ActivateError> {
+        // A failed fresh read is Unreadable, never a stale cached value.
+        Ok(match self.executor.read_running_version(attempt).await {
+            Ok(version) => version,
+            Err(_) => RunningVersion::Unreadable,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,6 +686,260 @@ mod tests {
             d.read_staging(&attempt()).await.expect("read"),
             StagingState::Staged
         );
+    }
+
+    struct FakeActivateExecutor {
+        grant: GrantResult,
+        target: TargetResult,
+        reply: DispatchReply,
+        send: SendResult,
+        read_result: Result<StagingState, QueueError>,
+        running: Result<RunningVersion, QueueError>,
+        reconnect: ReconnectResult,
+        activations: Mutex<usize>,
+        reboots: Mutex<usize>,
+        records: Mutex<Vec<&'static str>>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum GrantResult {
+        Granted,
+        Rejected,
+    }
+
+    #[derive(Clone, Copy)]
+    enum TargetResult {
+        Requested,
+        Different,
+    }
+
+    #[derive(Clone, Copy)]
+    enum SendResult {
+        Reply,
+        Error,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReconnectResult {
+        Connected,
+        Error,
+    }
+
+    impl FakeActivateExecutor {
+        fn new(reply: DispatchReply) -> Self {
+            Self {
+                grant: GrantResult::Granted,
+                target: TargetResult::Requested,
+                reply,
+                send: SendResult::Reply,
+                read_result: Ok(StagingState::Staged),
+                running: Ok(RunningVersion::Unreadable),
+                reconnect: ReconnectResult::Connected,
+                activations: Mutex::new(0),
+                reboots: Mutex::new(0),
+                records: Mutex::new(Vec::new()),
+            }
+        }
+        fn count(lock: &Mutex<usize>) -> usize {
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+        fn records(&self) -> Vec<&'static str> {
+            self.records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl ActivateExecutor for FakeActivateExecutor {
+        async fn grant(
+            &self,
+            attempt: &Attempt,
+            _fence: &DispatchFence<'_>,
+        ) -> Result<ActivatePermit, QueueError> {
+            tokio::task::yield_now().await;
+            if matches!(self.grant, GrantResult::Rejected) {
+                return Err(QueueError::TransitionRejected);
+            }
+            Ok(ActivatePermit {
+                job: 3,
+                target: if matches!(self.target, TargetResult::Different) {
+                    attempt.device_id + 1
+                } else {
+                    attempt.device_id
+                },
+                attempt: 11,
+            })
+        }
+        async fn send_activation(
+            &self,
+            _permit: &ActivatePermit,
+            _attempt: &Attempt,
+        ) -> Result<DispatchReply, QueueError> {
+            tokio::task::yield_now().await;
+            *self
+                .activations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+            if matches!(self.send, SendResult::Error) {
+                return Err(QueueError::TransitionRejected);
+            }
+            Ok(self.reply.clone())
+        }
+        async fn send_reboot(
+            &self,
+            _permit: &ActivatePermit,
+            _attempt: &Attempt,
+        ) -> Result<DispatchReply, QueueError> {
+            tokio::task::yield_now().await;
+            *self
+                .reboots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+            if matches!(self.send, SendResult::Error) {
+                return Err(QueueError::TransitionRejected);
+            }
+            Ok(self.reply.clone())
+        }
+        async fn read_staging(&self, _attempt: &Attempt) -> Result<StagingState, QueueError> {
+            tokio::task::yield_now().await;
+            match &self.read_result {
+                Ok(state) => Ok(state.clone()),
+                Err(_) => Err(QueueError::TransitionRejected),
+            }
+        }
+        async fn wait_reconnect(&self, _attempt: &Attempt) -> Result<(), QueueError> {
+            tokio::task::yield_now().await;
+            if matches!(self.reconnect, ReconnectResult::Connected) {
+                Ok(())
+            } else {
+                Err(QueueError::TransitionRejected)
+            }
+        }
+        async fn read_running_version(
+            &self,
+            _attempt: &Attempt,
+        ) -> Result<RunningVersion, QueueError> {
+            tokio::task::yield_now().await;
+            match &self.running {
+                Ok(version) => Ok(version.clone()),
+                Err(_) => Err(QueueError::TransitionRejected),
+            }
+        }
+        async fn record(
+            &self,
+            _permit: &ActivatePermit,
+            outcome: AttemptOutcome,
+        ) -> Result<(), QueueError> {
+            tokio::task::yield_now().await;
+            self.records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(match outcome {
+                    AttemptOutcome::Succeeded => "succeeded",
+                    AttemptOutcome::Failed => "failed",
+                    AttemptOutcome::NoEffect => "no_effect",
+                });
+            Ok(())
+        }
+    }
+
+    fn activate_attempt(state: State) -> Attempt {
+        Attempt { state, ..attempt() }
+    }
+
+    fn activate_dispatch(
+        executor: FakeActivateExecutor,
+    ) -> ExecutorActivateDispatch<FakeActivateExecutor> {
+        ExecutorActivateDispatch::new(executor, 9, vec![1, 2, 3], 4)
+    }
+
+    #[tokio::test]
+    async fn activate_permit_ok_sends_once_and_records_success() {
+        let d = activate_dispatch(FakeActivateExecutor::new(DispatchReply::Accepted));
+        let reply = d
+            .dispatch_activation(&activate_attempt(State::Activating))
+            .await
+            .expect("accepted");
+        assert_eq!(reply, DispatchReply::Accepted);
+        assert_eq!(FakeActivateExecutor::count(&d.executor.activations), 1);
+        assert_eq!(d.executor.records(), ["succeeded"]);
+        let reply = d
+            .dispatch_reboot(&activate_attempt(State::Rebooting))
+            .await
+            .expect("accepted");
+        assert_eq!(reply, DispatchReply::Accepted);
+        assert_eq!(FakeActivateExecutor::count(&d.executor.reboots), 1);
+    }
+
+    #[tokio::test]
+    async fn activate_fence_failure_sends_zero_bytes() {
+        let mut fake = FakeActivateExecutor::new(DispatchReply::Accepted);
+        fake.grant = GrantResult::Rejected;
+        let d = activate_dispatch(fake);
+        let err = d
+            .dispatch_activation(&activate_attempt(State::Activating))
+            .await;
+        assert!(matches!(err, Err(ActivateError::Dispatch)));
+        assert_eq!(FakeActivateExecutor::count(&d.executor.activations), 0);
+        assert_eq!(d.executor.records(), Vec::<&str>::new());
+    }
+
+    #[tokio::test]
+    async fn activate_wrong_state_and_wrong_target_send_zero() {
+        let d = activate_dispatch(FakeActivateExecutor::new(DispatchReply::Accepted));
+        assert!(matches!(
+            d.dispatch_activation(&activate_attempt(State::Staged))
+                .await,
+            Err(ActivateError::Dispatch)
+        ));
+        assert_eq!(FakeActivateExecutor::count(&d.executor.activations), 0);
+        let mut fake = FakeActivateExecutor::new(DispatchReply::Accepted);
+        fake.target = TargetResult::Different;
+        let d = activate_dispatch(fake);
+        assert!(matches!(
+            d.dispatch_activation(&activate_attempt(State::Activating))
+                .await,
+            Err(ActivateError::Dispatch)
+        ));
+        assert_eq!(FakeActivateExecutor::count(&d.executor.activations), 0);
+        assert_eq!(d.executor.records(), ["no_effect"]);
+    }
+
+    #[tokio::test]
+    async fn activate_lost_reply_is_unknown_with_zero_resends() {
+        let d = activate_dispatch(FakeActivateExecutor::new(DispatchReply::LostReply));
+        let reply = d
+            .dispatch_activation(&activate_attempt(State::Activating))
+            .await
+            .expect("lost reply is unknown, not an error");
+        assert_eq!(reply, DispatchReply::LostReply);
+        assert_eq!(FakeActivateExecutor::count(&d.executor.activations), 1);
+        assert_eq!(d.executor.records(), Vec::<&str>::new());
+    }
+
+    #[tokio::test]
+    async fn activate_reads_degrade_to_unreadable_and_wait_errors() {
+        let mut fake = FakeActivateExecutor::new(DispatchReply::Accepted);
+        fake.read_result = Err(QueueError::TransitionRejected);
+        fake.running = Err(QueueError::TransitionRejected);
+        fake.reconnect = ReconnectResult::Error;
+        let d = activate_dispatch(fake);
+        let a = activate_attempt(State::Activating);
+        assert_eq!(
+            d.read_staging(&a).await.expect("read"),
+            StagingState::Unreadable
+        );
+        assert_eq!(
+            d.read_running_version_fresh(&a).await.expect("read"),
+            RunningVersion::Unreadable
+        );
+        assert!(matches!(
+            d.wait_reconnect(&a).await,
+            Err(ActivateError::Dispatch)
+        ));
     }
 
     #[tokio::test]
