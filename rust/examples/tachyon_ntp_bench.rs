@@ -149,6 +149,7 @@ struct Progress {
     completed: Cell<Step>,
     operation: Cell<&'static str>,
     device_error: Cell<Option<ReadError>>,
+    resume_available: Cell<bool>,
 }
 
 impl Progress {
@@ -157,11 +158,15 @@ impl Progress {
             completed: Cell::new(Step::None),
             operation: Cell::new("read input"),
             device_error: Cell::new(None),
+            resume_available: Cell::new(false),
         }
     }
 
     fn set(&self, step: Step) {
         self.completed.set(step);
+        if matches!(step, Step::PlanSaved | Step::SavedPlanLoaded) {
+            self.resume_available.set(true);
+        }
     }
 
     fn start(&self, name: &'static str) {
@@ -263,10 +268,8 @@ struct Input {
     end_hour: i8,
 }
 
-fn input() -> Result<Input, Error> {
-    let mut path = String::new();
-    io::stdin().read_line(&mut path)?;
-    let file = File::open(path.trim_end())?;
+fn input(path: &Path) -> Result<Input, Error> {
+    let file = File::open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file()
         || metadata.uid() != rustix::process::geteuid().as_raw()
@@ -308,7 +311,10 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run_command(step: &Progress) -> Result<(), Error> {
-    let input = input()?;
+    let mut path = String::new();
+    io::stdin().read_line(&mut path)?;
+    let path = std::path::absolute(path.trim_end())?;
+    let input = input(&path)?;
     step.set(Step::InputRead);
     step.start("parse command arguments");
     let (resume, recover_only) = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
@@ -320,7 +326,21 @@ async fn run_command(step: &Progress) -> Result<(), Error> {
     step.start("check owner reservation");
     reservation::check(&input)?;
     step.set(Step::ReservationVerified);
-    run(&input, resume, recover_only, step).await
+    let result = run(&input, resume, recover_only, step).await;
+    if result.is_err() && step.resume_available.get() {
+        eprintln!(
+            "Resume from rust/ during an approved window. {}",
+            resume_command(&path)
+        );
+    }
+    result
+}
+
+fn resume_command(path: &Path) -> String {
+    let quoted = path.to_string_lossy().replace('\'', "'\"'\"'");
+    format!(
+        "printf '%s\\n' '{quoted}' | cargo run --locked --example tachyon_ntp_bench -- --resume"
+    )
 }
 
 async fn open(input: &Input, resume: bool) -> Result<Session, Error> {
@@ -657,15 +677,13 @@ impl Bench<'_> {
         use queue::{LeaseRequest, ScheduledClaim};
 
         self.step.start("claim recovery lease");
-        let stop_waiting = tokio::time::Instant::now() + Duration::from_secs(31);
+        let stop_waiting = tokio::time::Instant::now()
+            + Duration::from_millis(DISPATCH_LEASE_MS.unsigned_abs())
+            + Duration::from_secs(1);
         let settings = schedule(self.input.start_hour, self.input.end_hour);
         let lease = loop {
             let now = clock();
-            let request = LeaseRequest::new(
-                "tachyon-bench-recovery",
-                now,
-                now.utc_ms + DISPATCH_LEASE_MS,
-            )?;
+            let request = LeaseRequest::new("tachyon-bench-recovery", now, now.utc_ms + 30_000)?;
             match self
                 .session
                 .queue
@@ -878,9 +896,11 @@ async fn run(
         },
     };
     step.start("set bench firmware evidence");
-    BENCH_EVIDENCE
-        .set((input.model.clone(), input.firmware.clone()))
-        .map_err(|_| io::Error::other("Bench evidence is already set"))?;
+    let (model, firmware) =
+        BENCH_EVIDENCE.get_or_init(|| (input.model.clone(), input.firmware.clone()));
+    if model != &input.model || firmware != &input.firmware {
+        return Err(io::Error::other("Bench evidence differs from the reserved AP").into());
+    }
     step.start("recheck owner reservation");
     reservation::check(input)?;
     if let Some(mut plan) = plan {
@@ -1057,3 +1077,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ntp_support/readback_tests.rs"]
+mod readback_tests;

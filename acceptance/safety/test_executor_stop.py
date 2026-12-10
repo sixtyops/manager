@@ -610,10 +610,11 @@ def assert_bench_restores_ntp(command, tmp_path, before, desired, serial, creden
     refuse = interruption == "refused-dry-run"
     fake = FakeTachyonConfig(
         desired if recover_to else before, "acceptance-ntp-1", [],
-        lose_readback=recover_attempt, apply_dry_run=recover_attempt or recover_to,
+        apply_dry_run=recover_attempt or recover_to,
         refuse_dry_run=recover_attempt or refuse,
     )
     restore_claimed = Event()
+    readback_blocked = Event()
 
     class Handler(fake.handler()):
         def do_POST(self):
@@ -622,9 +623,14 @@ def assert_bench_restores_ntp(command, tmp_path, before, desired, serial, creden
                     assert db.execute(
                         "SELECT count(*) FROM config_write_attempts WHERE outcome IS NULL"
                     ).fetchone() == (1,)
+                if recover_attempt and ("dry_run", desired) not in fake.events:
+                    readback_blocked.set()
             super().do_POST()
 
         def do_GET(self):
+            if readback_blocked.is_set() and self.path == "/cgi.lua/config":
+                fake.events.append(("lost_readback", None))
+                return self.send_error(503)
             if (interruption == "restore-claim" and not restore_claimed.is_set()
                     and self.path == "/cgi.lua/config"
                     and fake.events.count(("read", desired)) == 2):
@@ -694,9 +700,9 @@ def assert_bench_restores_ntp(command, tmp_path, before, desired, serial, creden
         if recover_attempt:
             interrupted = bench()
             assert interrupted.returncode == 1
-            assert fake.events[-2:] == [
-                ("dry_run", desired), ("lost_readback", None),
-            ]
+            assert f"'{private_input}' | cargo run --locked --example tachyon_ntp_bench -- --resume" in interrupted.stderr
+            assert fake.events[-4:] == [("dry_run", desired)] + [("lost_readback", None)] * 3
+            readback_blocked.clear()
             with closing(sqlite3.connect(workspace / "data/manager.db")) as db:
                 [(attempt, outcome)] = db.execute("SELECT id, outcome FROM config_write_attempts")
                 assert outcome is None

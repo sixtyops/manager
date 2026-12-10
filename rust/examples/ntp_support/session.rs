@@ -43,7 +43,7 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 #[error("Manager returned HTTP {0}")]
 pub struct RequestStatus(pub StatusCode);
 
-pub const DISPATCH_LEASE_MS: i64 = 30_000;
+pub const DISPATCH_LEASE_MS: i64 = 90_000;
 pub const IO_BUDGET: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
@@ -331,6 +331,11 @@ impl Session {
             intent_digest: &digest,
             restore_epoch,
         };
+        let target = Target {
+            deadline: tokio::time::Instant::from_std(now.monotonic)
+                + Duration::from_millis(DISPATCH_LEASE_MS.unsigned_abs()),
+            ..*target
+        };
         Ok(self
             .queue
             .execute_tachyon_ntp_checked(
@@ -338,7 +343,7 @@ impl Session {
                 &lease,
                 device,
                 &fence,
-                target,
+                &target,
                 credential,
                 firmware,
                 server,

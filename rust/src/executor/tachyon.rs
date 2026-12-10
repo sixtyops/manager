@@ -1,12 +1,15 @@
+use std::time::Duration;
+
 use base64::{Engine, engine::general_purpose::URL_SAFE};
 use fernet::Fernet;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Sqlite, Transaction};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use zeroize::Zeroizing;
 
 use crate::{
+    queue::Transition,
     read_contract::{Credential, ReadError, Role, Target},
     recovery::SecretStore,
     tachyon::{prepare_ntp, read_ntp_document},
@@ -77,6 +80,10 @@ impl<A: ClaimAudit> Queue<A> {
         clippy::too_many_arguments,
         reason = "The bench adds a reservation and document check to normal dispatch"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep permit, dry-run verification and dispatch in execution order"
+    )]
     pub(crate) async fn execute_tachyon_ntp_checked(
         &self,
         store: &SecretStore,
@@ -92,12 +99,13 @@ impl<A: ClaimAudit> Queue<A> {
         check: impl Fn(&Value, &Value) -> bool,
     ) -> Result<bool, QueueError> {
         on_operation("prepare NTP write", None);
-        let deadline = target
-            .deadline
-            .min(Instant::now() + lease.remaining_budget(clock().monotonic));
+        let preflight = Target {
+            deadline: request_deadline(target, lease, clock()),
+            ..*target
+        };
         let prepared = timeout_at(
-            deadline,
-            prepare_ntp(target_id, target, credential, firmware, server),
+            preflight.deadline,
+            prepare_ntp(target_id, &preflight, credential, firmware, server),
         )
         .await
         .unwrap_or(Err(ReadError::Deadline))
@@ -127,23 +135,22 @@ impl<A: ClaimAudit> Queue<A> {
             // Some firmware can apply the dry-run POST. Reserve the attempt
             // before that request and check its effect before sending again.
             on_operation("dry run", None);
+            let deadline = request_deadline(target, lease, clock());
             if Instant::now() >= deadline {
                 on_operation("dry run", Some(ReadError::Deadline));
                 return Ok(false);
             }
             let validation = timeout_at(deadline, prepared.validate()).await;
             on_operation("verify dry run readback", None);
-            let current =
-                match timeout_at(deadline, read_ntp_document(target, credential, firmware))
-                    .await
-                    .unwrap_or(Err(ReadError::Deadline))
-                {
-                    Ok(current) => current,
-                    Err(error) => {
-                        on_operation("verify dry run readback", Some(error));
-                        return Ok(false);
-                    }
-                };
+            let current = match read_after_write(target, lease, &clock, credential, firmware).await
+            {
+                Ok(current) => current,
+                Err(error) => {
+                    on_operation("verify dry run readback", Some(error));
+                    self.release_for_tachyon_recovery(lease, &clock).await?;
+                    return Ok(false);
+                }
+            };
             if current == prepared.desired {
                 on_operation("record config applied during dry run", None);
                 let post = PostPush {
@@ -174,15 +181,33 @@ impl<A: ClaimAudit> Queue<A> {
                 .can_apply_after_dry_run(store, lease, &permit, &pre, &clock)
                 .await?
                 || !check(&prepared.before, &prepared.desired)
-                || Instant::now() >= deadline
             {
                 return Ok(false);
             }
             on_operation("send NTP write", None);
+            let deadline = request_deadline(target, lease, clock());
+            if Instant::now() >= deadline {
+                on_operation("send NTP write", Some(ReadError::Deadline));
+                return Ok(false);
+            }
             let _ = timeout_at(deadline, prepared.send(permit)).await;
         }
         on_operation("verify write readback", None);
-        self.read_tachyon_outcome(store, lease, attempt, target, credential, firmware, clock)
+        let document = match read_after_write(target, lease, &clock, credential, firmware).await {
+            Ok(document) => document,
+            Err(error) => {
+                on_operation("verify write readback", Some(error));
+                self.release_for_tachyon_recovery(lease, clock).await?;
+                return Ok(false);
+            }
+        };
+        let post = PostPush {
+            store,
+            target,
+            firmware,
+            document,
+        };
+        self.record_with_capture(lease, attempt, AttemptOutcome::Succeeded, clock, Some(post))
             .await
     }
 
@@ -203,45 +228,100 @@ impl<A: ClaimAudit> Queue<A> {
         let mut conn = self.pool.acquire().await?;
         let attempt = Self::pending_attempt(&mut conn, lease).await?;
         drop(conn);
-        self.read_tachyon_outcome(store, lease, attempt, target, credential, firmware, clock)
-            .await
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Dispatch and recovery supply the same pinned read inputs"
-    )]
-    async fn read_tachyon_outcome(
-        &self,
-        store: &SecretStore,
-        lease: &Lease,
-        attempt: (i64, i64),
-        target: &Target<'_>,
-        credential: &Credential<'_>,
-        firmware: &str,
-        clock: impl Fn() -> ClockReading,
-    ) -> Result<bool, QueueError> {
         let budget = lease.remaining_budget(clock().monotonic);
         if budget.is_zero() {
             return Ok(false);
         }
-        let Ok(Ok(document)) = timeout_at(
-            target.deadline.min(Instant::now() + budget),
-            read_ntp_document(target, credential, firmware),
-        )
-        .await
-        else {
+        let target = Target {
+            deadline: target.deadline.min(Instant::now() + budget),
+            ..*target
+        };
+        let Ok(document) = read_with_deadline(&target, credential, firmware).await else {
             return Ok(false);
         };
         let post = PostPush {
             store,
-            target,
+            target: &target,
             firmware,
             document,
         };
         self.record_with_capture(lease, attempt, AttemptOutcome::Succeeded, clock, Some(post))
             .await
     }
+
+    async fn release_for_tachyon_recovery(
+        &self,
+        lease: &Lease,
+        clock: impl Fn() -> ClockReading,
+    ) -> Result<(), QueueError> {
+        if !lease.remaining_budget(clock().monotonic).is_zero() {
+            self.transition(lease, clock, Transition::RequireRecovery)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+const REQUEST_BUDGET: Duration = Duration::from_secs(10);
+const READBACK_BUDGET: Duration = Duration::from_secs(8);
+const READBACK_RETRY_DELAY: Duration = Duration::from_secs(2);
+const READBACK_ATTEMPTS: usize = 3;
+
+fn request_deadline(target: &Target<'_>, lease: &Lease, clock: ClockReading) -> Instant {
+    target
+        .deadline
+        .min(Instant::now() + REQUEST_BUDGET.min(lease.remaining_budget(clock.monotonic)))
+}
+
+async fn read_after_write(
+    target: &Target<'_>,
+    lease: &Lease,
+    clock: impl Fn() -> ClockReading,
+    credential: &Credential<'_>,
+    firmware: &str,
+) -> Result<Value, ReadError> {
+    let end = target
+        .deadline
+        .min(Instant::now() + lease.remaining_budget(clock().monotonic));
+    let mut retry_delays = [READBACK_RETRY_DELAY; READBACK_ATTEMPTS - 1].into_iter();
+    loop {
+        let attempt = Target {
+            deadline: end.min(Instant::now() + READBACK_BUDGET),
+            ..*target
+        };
+        let result = read_with_deadline(&attempt, credential, firmware).await;
+        // Tachyon can return HTTP 503 as InvalidResponse while the AP reloads.
+        if !matches!(
+            result,
+            Err(ReadError::Deadline | ReadError::Transport | ReadError::InvalidResponse)
+        ) {
+            return result;
+        }
+        let Some(delay) = retry_delays.next() else {
+            return result;
+        };
+        let retry_at = Instant::now() + delay;
+        if retry_at >= end {
+            return result;
+        }
+        sleep_until(retry_at).await;
+    }
+}
+
+async fn read_with_deadline(
+    target: &Target<'_>,
+    credential: &Credential<'_>,
+    firmware: &str,
+) -> Result<Value, ReadError> {
+    if Instant::now() >= target.deadline {
+        return Err(ReadError::Deadline);
+    }
+    timeout_at(
+        target.deadline,
+        read_ntp_document(target, credential, firmware),
+    )
+    .await
+    .unwrap_or(Err(ReadError::Deadline))
 }
 
 pub(super) async fn matches_inventory(
