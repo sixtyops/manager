@@ -111,7 +111,10 @@ def observe(client, fleet, meter, window, warmup, target_name):
             if backup_start <= fetched <= backup_cutoff:
                 latest[ip] = fetched
     names = {site["id"]: site["name"] for site in sites}
-    seen_sites = {ap["ip"]: names.get(ap["tower_site_id"]) for ap in aps}
+    seen_sites = {
+        ap["ip"]: names.get(ap.get("tower_site_id", ap.get("site_id")))
+        for ap in aps
+    }
     return end, resources, {
         "backups": len(latest),
         "max_backup_interval_s": max(((date - fleet.previous_backup).total_seconds()
