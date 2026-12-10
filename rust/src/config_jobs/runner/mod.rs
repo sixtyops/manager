@@ -75,6 +75,10 @@ pub(crate) enum ReconcileOutcome {
 /// tests bind a fake. Rollback receives only the failed stage's targets
 /// and the stored pre-stage snapshot reference.
 pub(crate) trait StageExecutor: Send + Sync {
+    /// Return the durable apply attempt dispatched for this job, if any.
+    fn outstanding_apply_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>>;
+    /// Return the durable rollback attempt dispatched for this job, if any.
+    fn outstanding_rollback_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>>;
     fn apply(&self, job_id: i64, targets: &[i64]) -> BoxFut<'_, WriteOutcome>;
     fn rollback(
         &self,
@@ -193,6 +197,26 @@ async fn transition(
     Ok(stages::transition(pool, job_id, to, detail).await?)
 }
 
+async fn reconcile_held_attempt(
+    pool: &SqlitePool,
+    exec: &dyn StageExecutor,
+    job_id: i64,
+    attempt: i64,
+    kind: &str,
+    now_ms: i64,
+) -> Result<RunnerOutcome, Error> {
+    let outcome = exec.reconcile(job_id, attempt).await;
+    sqlx::query(
+        "INSERT INTO config_stage_events (job_id, from_state, to_state, detail, at) VALUES (?, 'held', 'held', ?, ?)",
+    )
+    .bind(job_id)
+    .bind(format!("reconciled {kind} attempt={attempt} outcome={outcome:?}"))
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+    Ok(RunnerOutcome::Reconciled)
+}
+
 /// Post-write gate: pass advances, pause pauses without rollback, and a
 /// hold rolls back only `targets` (the failed stage's AP group) through
 /// the executor when a pre-stage snapshot exists.
@@ -258,7 +282,13 @@ async fn finish_verifying(
             let rb = exec.rollback(job_id, targets, snapshot_ref).await;
             persist_attempt(pool, job_id, "rollback_attempt_id", rb.attempt_id()).await?;
             if !rb.verified() {
-                transition(pool, job_id, StageState::Held, "rollback unverified").await?;
+                transition(
+                    pool,
+                    job_id,
+                    StageState::RollbackVerifying,
+                    "rollback read-back required",
+                )
+                .await?;
                 return Ok(RunnerOutcome::Held);
             }
             transition(
@@ -357,7 +387,13 @@ pub(crate) async fn reconcile_outstanding(
     input: GateInput,
 ) -> Result<RunnerOutcome, Error> {
     let stage = stages::load(pool, job_id).await?;
-    let (apply_attempt, rollback_attempt) = attempts(pool, job_id).await?;
+    let (mut apply_attempt, mut rollback_attempt) = attempts(pool, job_id).await?;
+    if stage.state == StageState::RollbackPending && rollback_attempt.is_none() {
+        rollback_attempt = exec.outstanding_rollback_attempt(job_id).await;
+        if let Some(attempt) = rollback_attempt {
+            persist_attempt(pool, job_id, "rollback_attempt_id", attempt).await?;
+        }
+    }
     if matches!(
         stage.state,
         StageState::RollbackPending | StageState::RollbackVerifying
@@ -380,21 +416,29 @@ pub(crate) async fn reconcile_outstanding(
         transition(pool, job_id, StageState::Held, "rollback still unknown").await?;
         return Ok(RunnerOutcome::Held);
     }
+    if stage.state == StageState::Held
+        && let Some(attempt) = rollback_attempt
+    {
+        return reconcile_held_attempt(pool, exec, job_id, attempt, "rollback", input.now_ms).await;
+    }
+    if apply_attempt.is_none()
+        && matches!(
+            stage.state,
+            StageState::ApApplying | StageState::SiteApplying | StageState::FleetApplying
+        )
+    {
+        apply_attempt = exec.outstanding_apply_attempt(job_id).await;
+        if let Some(attempt) = apply_attempt {
+            persist_attempt(pool, job_id, "apply_attempt_id", attempt).await?;
+        }
+    }
     let Some(attempt) = apply_attempt else {
         return Err(Error::NotReady);
     };
-    let outcome = exec.reconcile(job_id, attempt).await;
     if stage.state == StageState::Held {
-        sqlx::query(
-            "INSERT INTO config_stage_events (job_id, from_state, to_state, detail, at) VALUES (?, 'held', 'held', ?, ?)",
-        )
-        .bind(job_id)
-        .bind(format!("reconciled attempt={attempt} outcome={outcome:?}"))
-        .bind(input.now_ms)
-        .execute(pool)
-        .await?;
-        return Ok(RunnerOutcome::Reconciled);
+        return reconcile_held_attempt(pool, exec, job_id, attempt, "apply", input.now_ms).await;
     }
+    let outcome = exec.reconcile(job_id, attempt).await;
     let kind = if stage.state == StageState::Paused {
         paused_kind(pool, job_id).await?
     } else {
@@ -451,6 +495,7 @@ mod tests {
         rollback: Mutex<Vec<WriteOutcome>>,
         reconcile: Mutex<Vec<ReconcileOutcome>>,
         calls: Mutex<Vec<ExecutorCall>>,
+        reconciled_attempts: Mutex<Vec<i64>>,
     }
     impl Fake {
         fn log(&self, name: &str, targets: &[i64], snap: Option<&str>) {
@@ -465,6 +510,12 @@ mod tests {
         }
     }
     impl StageExecutor for Fake {
+        fn outstanding_apply_attempt(&self, _j: i64) -> BoxFut<'_, Option<i64>> {
+            Box::pin(async { Some(107) })
+        }
+        fn outstanding_rollback_attempt(&self, _j: i64) -> BoxFut<'_, Option<i64>> {
+            Box::pin(async { Some(108) })
+        }
         fn apply(&self, _j: i64, t: &[i64]) -> BoxFut<'_, WriteOutcome> {
             self.log("apply", t, None);
             Box::pin(async move { self.apply.lock().unwrap().remove(0) })
@@ -475,7 +526,7 @@ mod tests {
         }
         fn reconcile(&self, _j: i64, a: i64) -> BoxFut<'_, ReconcileOutcome> {
             self.log("reconcile", &[], None);
-            let _ = a;
+            self.reconciled_attempts.lock().unwrap().push(a);
             Box::pin(async move { self.reconcile.lock().unwrap().remove(0) })
         }
     }
@@ -606,6 +657,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_recovers_held_uncertain_apply_without_rewrite() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stages.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        sqlx::raw_sql("INSERT INTO sites (id, name) VALUES (1, 'test'); INSERT INTO queue_jobs VALUES (1, 'k', '1', 'queued', 1, 1); INSERT INTO config_job_admission (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids) VALUES (1, 1, 'test', 'r1', X'01', '{}', '[]');")
+            .execute(&pool).await.unwrap();
+        stages::create(&pool, 1, "[]", Some("snap-1"))
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::ApApplying, "executor apply")
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::ApVerifying, "executor read-back")
+            .await
+            .unwrap();
+        persist_attempt(&pool, 1, "apply_attempt_id", 109)
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::Held, "write outcome uncertain")
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(false);
+        let reopened = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let recovery_stages = stages::list_active(&reopened).await.unwrap();
+        assert!(
+            recovery_stages
+                .iter()
+                .any(|stage| stage.job_id == 1 && stage.state == StageState::Held)
+        );
+        let fake = Fake {
+            reconcile: Mutex::new(vec![ReconcileOutcome::StillUnknown { attempt_id: 109 }]),
+            ..Fake::default()
+        };
+
+        let outcome = reconcile_outstanding(&reopened, &fake, &config(), 1, &[11], input(true))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, RunnerOutcome::Reconciled);
+        assert_eq!(state(&reopened).await, StageState::Held);
+        assert_eq!(fake.reconciled_attempts.lock().unwrap().as_slice(), &[109]);
+        assert_eq!(
+            fake.calls().iter().filter(|call| call.0 == "apply").count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_recovers_held_rollback_attempt_without_new_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stages.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        sqlx::raw_sql("INSERT INTO sites (id, name) VALUES (1, 'test'); INSERT INTO queue_jobs VALUES (1, 'k', '1', 'queued', 1, 1); INSERT INTO config_job_admission (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids) VALUES (1, 1, 'test', 'r1', X'01', '{}', '[]');")
+            .execute(&pool).await.unwrap();
+        stages::create(&pool, 1, "[]", Some("snap-1"))
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::ApApplying, "executor apply")
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::ApVerifying, "executor read-back")
+            .await
+            .unwrap();
+        persist_attempt(&pool, 1, "apply_attempt_id", 110)
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::RollbackPending, "executor rollback")
+            .await
+            .unwrap();
+        transition(
+            &pool,
+            1,
+            StageState::RollbackVerifying,
+            "rollback outcome uncertain",
+        )
+        .await
+        .unwrap();
+        persist_attempt(&pool, 1, "rollback_attempt_id", 111)
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::Held, "rollback still unknown")
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(false);
+        let reopened = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let recovery_stages = stages::list_active(&reopened).await.unwrap();
+        assert!(
+            recovery_stages
+                .iter()
+                .any(|stage| stage.job_id == 1 && stage.state == StageState::Held)
+        );
+        let fake = Fake {
+            reconcile: Mutex::new(vec![ReconcileOutcome::StillUnknown { attempt_id: 111 }]),
+            ..Fake::default()
+        };
+
+        let outcome = reconcile_outstanding(&reopened, &fake, &config(), 1, &[11], input(true))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, RunnerOutcome::Reconciled);
+        assert_eq!(state(&reopened).await, StageState::Held);
+        assert_eq!(
+            attempts(&reopened, 1).await.unwrap(),
+            (Some(110), Some(111))
+        );
+        assert_eq!(fake.reconciled_attempts.lock().unwrap().as_slice(), &[111]);
+        assert!(
+            fake.calls()
+                .iter()
+                .all(|call| call.0 != "apply" && call.0 != "rollback")
+        );
+    }
+
+    #[tokio::test]
     async fn rollback_only_failed_ap_group_with_snapshot() {
         let pool = db().await;
         let fake = Fake {
@@ -659,18 +857,82 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out, RunnerOutcome::Held);
+        assert_eq!(state(&pool).await, StageState::RollbackVerifying);
         assert_eq!(attempts(&pool, 1).await.unwrap(), (Some(105), Some(106)));
         assert!(fake.calls().iter().any(|c| c.0 == "rollback"));
     }
 
     #[tokio::test]
-    async fn restart_reconciles_outstanding_attempt_without_new_write() {
+    async fn restart_reconciles_uncertain_rollback_attempt() {
         let pool = db().await;
-        // Simulate a crash after the permit/attempt committed.
-        transition(&pool, 1, StageState::ApApplying, "crash")
+        transition(&pool, 1, StageState::ApApplying, "apply")
             .await
             .unwrap();
-        persist_attempt(&pool, 1, "apply_attempt_id", 107)
+        transition(&pool, 1, StageState::ApVerifying, "verify")
+            .await
+            .unwrap();
+        persist_attempt(&pool, 1, "apply_attempt_id", 105)
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::RollbackPending, "rollback")
+            .await
+            .unwrap();
+        transition(
+            &pool,
+            1,
+            StageState::RollbackVerifying,
+            "uncertain rollback",
+        )
+        .await
+        .unwrap();
+        persist_attempt(&pool, 1, "rollback_attempt_id", 106)
+            .await
+            .unwrap();
+        let fake = Fake {
+            reconcile: Mutex::new(vec![ReconcileOutcome::Verified { attempt_id: 106 }]),
+            ..Fake::default()
+        };
+        let out = reconcile_outstanding(&pool, &fake, &config(), 1, &[11], input(true))
+            .await
+            .unwrap();
+        assert_eq!(out, RunnerOutcome::RolledBack);
+        assert_eq!(fake.reconciled_attempts.lock().unwrap().as_slice(), &[106]);
+    }
+
+    #[tokio::test]
+    async fn restart_finds_rollback_dispatched_before_attempt_id_was_saved() {
+        let pool = db().await;
+        transition(&pool, 1, StageState::ApApplying, "apply")
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::ApVerifying, "verify")
+            .await
+            .unwrap();
+        persist_attempt(&pool, 1, "apply_attempt_id", 105)
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::RollbackPending, "rollback dispatched")
+            .await
+            .unwrap();
+        let fake = Fake {
+            reconcile: Mutex::new(vec![ReconcileOutcome::Verified { attempt_id: 108 }]),
+            ..Fake::default()
+        };
+
+        let out = reconcile_outstanding(&pool, &fake, &config(), 1, &[11], input(true))
+            .await
+            .unwrap();
+
+        assert_eq!(out, RunnerOutcome::RolledBack);
+        assert_eq!(attempts(&pool, 1).await.unwrap(), (Some(105), Some(108)));
+        assert_eq!(fake.reconciled_attempts.lock().unwrap().as_slice(), &[108]);
+    }
+
+    #[tokio::test]
+    async fn restart_reconciles_outstanding_attempt_without_new_write() {
+        let pool = db().await;
+        // Simulate a crash after dispatch, before the stage stores the attempt ID.
+        transition(&pool, 1, StageState::ApApplying, "crash")
             .await
             .unwrap();
         let fake = Fake {
@@ -682,6 +944,8 @@ mod tests {
             .unwrap();
         assert_eq!(out, RunnerOutcome::Passed);
         assert_eq!(state(&pool).await, StageState::ApPassed);
+        assert_eq!(attempts(&pool, 1).await.unwrap(), (Some(107), None));
+        assert_eq!(fake.reconciled_attempts.lock().unwrap().as_slice(), &[107]);
         assert_eq!(fake.calls(), vec![("reconcile".into(), vec![], None)]);
     }
 

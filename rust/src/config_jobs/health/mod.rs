@@ -225,6 +225,13 @@ fn upstream_check(config: &GateConfig, input: &GateInput) -> CheckResult {
     let Some(Evidence::Upstream(e)) = latest(&input.evidence, kind) else {
         return result(kind, Verdict::Unknown, "upstream evidence is missing");
     };
+    if e.source != EvidenceSource::UpstreamProbe {
+        return result(
+            kind,
+            Verdict::Unknown,
+            "upstream evidence source does not match",
+        );
+    }
     if let Some(detail) = stale_detail(input.now_ms, e.observed_at_ms, config.max_evidence_age_ms) {
         return result(kind, Verdict::Unknown, detail);
     }
@@ -240,6 +247,13 @@ fn readback_check(config: &GateConfig, input: &GateInput) -> CheckResult {
     let Some(Evidence::ManagementReadback(e)) = latest(&input.evidence, kind) else {
         return result(kind, Verdict::Unknown, "read-back evidence is missing");
     };
+    if e.source != EvidenceSource::ExecutorReadback {
+        return result(
+            kind,
+            Verdict::Unknown,
+            "read-back evidence source does not match",
+        );
+    }
     if let Some(detail) = stale_detail(input.now_ms, e.observed_at_ms, config.max_evidence_age_ms) {
         return result(kind, Verdict::Unknown, detail);
     }
@@ -255,8 +269,22 @@ fn roster_check(config: &GateConfig, input: &GateInput) -> CheckResult {
     let Some(Evidence::CpeRoster(e)) = latest(&input.evidence, kind) else {
         return result(kind, Verdict::Unknown, "roster evidence is missing");
     };
+    if e.source != EvidenceSource::RosterObservation {
+        return result(
+            kind,
+            Verdict::Unknown,
+            "roster evidence source does not match",
+        );
+    }
     if let Some(detail) = stale_detail(input.now_ms, e.observed_at_ms, config.max_evidence_age_ms) {
         return result(kind, Verdict::Unknown, detail);
+    }
+    if e.observed_at_ms < input.stage_started_at_ms {
+        return result(
+            kind,
+            Verdict::Unknown,
+            "roster evidence predates stage start",
+        );
     }
     let r = &e.value;
     let complete = r.expected.iter().all(|id| r.returned.contains(id));
@@ -404,6 +432,41 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_upstream_source_pauses() {
+        let mut ev = passing();
+        ev[0] = Evidence::Upstream(stamped(EvidenceSource::ExecutorReadback, NOW, true));
+        let d = evaluate(&approved(), &input(ev));
+        assert_eq!(d.outcome, Outcome::Pause);
+        assert_eq!(d.checks[0].verdict, Verdict::Unknown);
+    }
+
+    #[test]
+    fn mismatched_readback_source_holds() {
+        let mut ev = passing();
+        ev[1] = Evidence::ManagementReadback(stamped(EvidenceSource::UpstreamProbe, NOW, true));
+        let d = evaluate(&approved(), &input(ev));
+        assert_eq!(d.outcome, Outcome::Hold);
+        assert_eq!(d.checks[1].verdict, Verdict::Unknown);
+    }
+
+    #[test]
+    fn mismatched_roster_source_holds() {
+        let mut ev = passing();
+        ev[2] = Evidence::CpeRoster(stamped(
+            EvidenceSource::ExecutorReadback,
+            NOW,
+            Roster {
+                expected: vec!["cpe1".into(), "cpe2".into()],
+                returned: vec!["cpe1".into(), "cpe2".into()],
+                completed_at_ms: Some(START + 1_000),
+            },
+        ));
+        let d = evaluate(&approved(), &input(ev));
+        assert_eq!(d.outcome, Outcome::Hold);
+        assert_eq!(d.checks[2].verdict, Verdict::Unknown);
+    }
+
+    #[test]
     fn unapproved_signal_mcs_is_unknown_and_holds() {
         // Default config: no approved source/threshold on main.
         let d = evaluate(&GateConfig::default(), &input(passing()));
@@ -480,6 +543,21 @@ mod tests {
         let d = evaluate(&approved(), &late);
         assert_eq!(d.outcome, Outcome::Hold);
         assert_eq!(d.checks.last().unwrap().verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn cpe_roster_must_be_observed_after_stage_start() {
+        let mut ev = passing();
+        ev[2] = roster(START - 1, Some(START + 1_000));
+        let before = evaluate(&approved(), &input(ev));
+        assert_eq!(before.outcome, Outcome::Hold);
+        assert_eq!(before.checks.last().unwrap().verdict, Verdict::Unknown);
+
+        let mut ev = passing();
+        ev[2] = roster(START + 1, Some(START + 1_000));
+        let after = evaluate(&approved(), &input(ev));
+        assert_eq!(after.outcome, Outcome::Pass);
+        assert_eq!(after.checks[2].verdict, Verdict::Pass);
     }
 
     #[test]
