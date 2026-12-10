@@ -5514,7 +5514,8 @@ async def _start_scheduled_update(
         for cpe_ip in cpe_ips:
             cpe = db.get_cpe_by_ip(cpe_ip) or {}
             job.devices[cpe_ip] = DeviceStatus(
-                ip=cpe_ip, role="cpe", parent_ap=ap_ip, model=cpe.get("model"),
+                ip=cpe_ip, role="cpe", parent_ap=ap_ip,
+                model=cpe.get("model") if cpe_ip in resolved_stop_retries else None,
             )
     for sw_ip in valid_switches:
         job.devices[sw_ip] = DeviceStatus(ip=sw_ip, role="switch")
