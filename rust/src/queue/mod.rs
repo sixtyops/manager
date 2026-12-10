@@ -697,7 +697,7 @@ impl<A: ClaimAudit> Queue<A> {
              WHERE id = ?3 AND site_id = ?4 AND NOT EXISTS (SELECT 1 FROM queue_poll_jobs WHERE job_id = queue_jobs.id)
                AND NOT EXISTS (SELECT 1 FROM queue_backup_jobs WHERE job_id = queue_jobs.id)
                AND CASE state
-                   WHEN 'claimed' THEN ?1 IN ('dispatching', 'queued', 'done', 'failed')
+                   WHEN 'claimed' THEN ?1 IN ('dispatching', 'queued', 'uncertain', 'done', 'failed')
                    WHEN 'dispatching' THEN ?1 IN ('uncertain', 'done', 'failed')
                    WHEN 'uncertain' THEN ?1 IN ('claimed', 'uncertain', 'done', 'failed')
                END
