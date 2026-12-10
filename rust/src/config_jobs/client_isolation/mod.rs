@@ -137,6 +137,8 @@ pub(crate) enum ApplyOutcome {
 }
 
 pub(crate) trait ClientIsolationExecutor: Send + Sync {
+    fn outstanding_apply_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>>;
+    fn outstanding_rollback_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>>;
     fn apply_isolation(
         &self,
         job_id: i64,
@@ -158,6 +160,14 @@ struct PlannedExecutor<'a> {
 }
 
 impl StageExecutor for PlannedExecutor<'_> {
+    fn outstanding_apply_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>> {
+        self.executor.outstanding_apply_attempt(job_id)
+    }
+
+    fn outstanding_rollback_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>> {
+        self.executor.outstanding_rollback_attempt(job_id)
+    }
+
     fn apply(&self, job_id: i64, targets: &[i64]) -> BoxFut<'_, WriteOutcome> {
         self.executor.apply_isolation(job_id, targets, self.plan)
     }
@@ -283,6 +293,14 @@ mod tests {
     }
 
     impl ClientIsolationExecutor for FakeExecutor {
+        fn outstanding_apply_attempt(&self, _job_id: i64) -> BoxFut<'_, Option<i64>> {
+            Box::pin(async { None })
+        }
+
+        fn outstanding_rollback_attempt(&self, _job_id: i64) -> BoxFut<'_, Option<i64>> {
+            Box::pin(async { None })
+        }
+
         fn apply_isolation(
             &self,
             job_id: i64,
