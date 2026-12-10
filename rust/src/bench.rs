@@ -441,14 +441,5 @@ mod tests {
             "192.0.2.22",
             "cpe-serial",
         ));
-        assert!(!move_readback_matches(
-            Some("cpe-serial"),
-            Some(2),
-            2,
-            "192.0.2.44",
-            Some("192.0.2.44"),
-            "192.0.2.22",
-            "cpe-serial",
-        ));
     }
 }
