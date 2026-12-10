@@ -3,11 +3,13 @@
 //! Stages a pending secret version, adds it to the device, proves a fresh
 //! login with it, verifies the secret version, and only then retires the
 //! old credential. Unknown outcomes never allow retirement or replay.
-//! Device IO binding to the executor is part 2 and deliberately absent here.
+//! Device IO binding to the executor lives in [`executor`] (part 2).
 
 use std::fmt;
 
 use crate::recovery::SecretStore;
+
+pub(crate) mod executor;
 
 /// Outcome reported by a device call. `Unknown` means the call may or may
 /// not have taken effect on the device, so it must never be treated as
