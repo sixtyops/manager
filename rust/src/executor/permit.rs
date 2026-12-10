@@ -657,7 +657,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mismatched_tachyon_readback_preserves_attempt_and_reservation() {
+    async fn tachyon_recovery_keeps_reservation_without_proof_of_the_outcome() {
         use crate::{
             admission::ClaimWriter,
             queue::LeaseRequest,
@@ -729,30 +729,31 @@ mod tests {
         let queue = Queue::new(database.pool().clone(), ClaimWriter, || now)
             .await
             .unwrap();
-        let mut document = baseline;
+        let mut document = baseline.clone();
         document["extra"] = json!("unexpected");
-        let readback = ResultEvidence::Tachyon(PostPush {
-            store: &store,
-            target: &target,
-            firmware,
-            document,
-            accept_baseline: true,
-        });
-        assert!(
-            !queue
-                .record_result(&lease, (1, 100), readback, || now)
+        for document in [baseline, document] {
+            let readback = ResultEvidence::Tachyon(PostPush {
+                store: &store,
+                target: &target,
+                firmware,
+                document,
+            });
+            assert!(
+                !queue
+                    .record_result(&lease, (1, 100), readback, || now)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT ap_id FROM config_write_attempts WHERE id = 100 AND outcome IS NULL"
+                )
+                .fetch_one(database.pool())
                 .await
-                .unwrap()
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>(
-                "SELECT ap_id FROM config_write_attempts WHERE id = 100 AND outcome IS NULL"
-            )
-            .fetch_one(database.pool())
-            .await
-            .unwrap(),
-            1
-        );
+                .unwrap(),
+                1
+            );
+        }
     }
 
     #[tokio::test]

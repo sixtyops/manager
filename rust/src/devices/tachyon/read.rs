@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, SET_COOKIE};
-use reqwest::{Client, RequestBuilder, StatusCode};
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::time::{Instant, sleep_until, timeout_at};
@@ -94,7 +94,7 @@ mod backup;
 mod write;
 
 pub use write::NTP_SERVER;
-pub(crate) use write::{prepare_ntp, read_ntp_document};
+pub(crate) use write::{WriteReply, prepare_ntp, read_ntp_document};
 
 pub(crate) const fn ntp_evidence(_: &str, released: Option<&'static str>) -> Option<&'static str> {
     released
@@ -252,7 +252,7 @@ async fn reply(
     verifier: &PinVerifier,
     authenticated: bool,
 ) -> Result<(Map<String, Value>, Option<HeaderValue>), ReadError> {
-    let mut response = request
+    let response = request
         .send()
         .await
         .map_err(|err| network_error(&err, verifier))?;
@@ -271,6 +271,16 @@ async fn reply(
     } else {
         token_cookie(response.headers())
     };
+    let body = read_body(response, verifier).await?;
+    let body: Map<String, Value> =
+        serde_json::from_slice(&body).map_err(|_| ReadError::InvalidResponse)?;
+    if body.get("statusCode").and_then(Value::as_u64) == Some(401) {
+        return Err(auth_error(authenticated));
+    }
+    Ok((body, cookie))
+}
+
+async fn read_body(mut response: Response, verifier: &PinVerifier) -> Result<Vec<u8>, ReadError> {
     if response
         .content_length()
         .is_some_and(|len| len > MAX_BODY as u64)
@@ -288,12 +298,7 @@ async fn reply(
         }
         body.extend_from_slice(&chunk);
     }
-    let body: Map<String, Value> =
-        serde_json::from_slice(&body).map_err(|_| ReadError::InvalidResponse)?;
-    if body.get("statusCode").and_then(Value::as_u64) == Some(401) {
-        return Err(auth_error(authenticated));
-    }
-    Ok((body, cookie))
+    Ok(body)
 }
 
 fn token_cookie(headers: &HeaderMap) -> Option<HeaderValue> {

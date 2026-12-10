@@ -22,7 +22,7 @@ mod reservation;
 
 pub mod tachyon {
     pub use super::tachyon_reader::{NTP_SERVER, poll, read_config};
-    pub(crate) use super::tachyon_reader::{prepare_ntp, read_ntp_document};
+    pub(crate) use super::tachyon_reader::{WriteReply, prepare_ntp, read_ntp_document};
 
     pub(crate) fn ntp_port_allowed(address: std::net::SocketAddr) -> bool {
         address.ip().is_loopback() || super::tachyon_reader::ntp_port_allowed(address)

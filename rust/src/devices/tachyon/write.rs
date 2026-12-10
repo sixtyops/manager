@@ -1,14 +1,14 @@
 //! Prepare one full-document write over the pinned Tachyon session.
 
 use reqwest::{Client, header::HeaderValue};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{
     queue::DispatchPermit,
     read_contract::{Credential, ReadError, Target},
 };
 
-use super::{read_session, reply, tls};
+use super::{network_error, read_body, read_session, tls};
 
 /// JSON Pointer for the first Tachyon NTP server.
 pub const NTP_SERVER: &str = "/services/ntp/servers/0";
@@ -18,6 +18,11 @@ pub(crate) struct PreparedNtp {
     target_id: i64,
     pub(crate) before: Value,
     pub(crate) desired: Value,
+}
+
+pub(crate) enum WriteReply {
+    Accepted,
+    Refused,
 }
 
 struct Session {
@@ -97,31 +102,49 @@ fn replace_server(before: &Value, server: &str) -> Result<Value, ReadError> {
 }
 
 impl PreparedNtp {
-    pub(crate) async fn validate(&self) -> bool {
-        self.before == self.desired || self.post("?dry_run=true").await
+    pub(crate) async fn validate(&self) -> Result<WriteReply, ReadError> {
+        self.post("?dry_run=true").await
     }
 
-    pub(crate) async fn send(self, permit: DispatchPermit) -> bool {
-        permit.target_id() == self.target_id && (self.before == self.desired || self.post("").await)
+    pub(crate) async fn send(self, permit: DispatchPermit) -> Result<WriteReply, ReadError> {
+        if permit.target_id() != self.target_id {
+            return Err(ReadError::IdentityMismatch);
+        }
+        self.post("").await
     }
 
-    async fn post(&self, query: &str) -> bool {
-        let Ok(body) = serde_json::to_vec(&self.desired) else {
-            return false;
-        };
-        let request = self
+    async fn post(&self, query: &str) -> Result<WriteReply, ReadError> {
+        if self.before == self.desired {
+            return Ok(WriteReply::Accepted);
+        }
+        let body = serde_json::to_vec(&self.desired).map_err(|_| ReadError::InvalidResponse)?;
+        let response = self
             .session
             .client
             .post(format!("{}{query}", self.session.url))
             .header(reqwest::header::COOKIE, self.session.cookie.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body);
-        reply(request, &self.session.verifier, true)
+            .body(body)
+            .send()
             .await
-            .is_ok_and(|(value, _)| {
-                value.get("success").and_then(Value::as_bool) == Some(true)
-                    && !value.contains_key("error")
-            })
+            .map_err(|err| network_error(&err, &self.session.verifier))?;
+        let status = response.status();
+        let body = read_body(response, &self.session.verifier).await?;
+        if !status.is_success() {
+            return Ok(WriteReply::Refused);
+        }
+        let value: Map<String, Value> =
+            serde_json::from_slice(&body).map_err(|_| ReadError::InvalidResponse)?;
+        if value.contains_key("error")
+            || value.get("statusCode").and_then(Value::as_u64) == Some(401)
+        {
+            return Ok(WriteReply::Refused);
+        }
+        match value.get("success").and_then(Value::as_bool) {
+            Some(true) => Ok(WriteReply::Accepted),
+            Some(false) => Ok(WriteReply::Refused),
+            None => Err(ReadError::InvalidResponse),
+        }
     }
 }
 

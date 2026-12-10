@@ -12,7 +12,7 @@ use crate::{
     queue::Transition,
     read_contract::{Credential, ReadError, Role, Target},
     recovery::SecretStore,
-    tachyon::{prepare_ntp, read_ntp_document},
+    tachyon::{WriteReply, prepare_ntp, read_ntp_document},
 };
 
 use super::{
@@ -33,8 +33,11 @@ pub(super) struct PostPush<'a> {
     pub(super) target: &'a Target<'a>,
     pub(super) firmware: &'a str,
     pub(super) document: Value,
-    pub(super) accept_baseline: bool,
 }
+
+const WRITE_PENDING: u8 = 0;
+const NO_WRITE: u8 = 1;
+const DRY_RUN_REFUSED: u8 = 2;
 
 impl<A: ClaimAudit> Queue<A> {
     /// Apply the approved NTP server and verify the complete Tachyon document.
@@ -145,7 +148,13 @@ impl<A: ClaimAudit> Queue<A> {
                 on_operation("dry run", Some(ReadError::Deadline));
                 return Ok(false);
             }
-            let validation = timeout_at(deadline, prepared.validate()).await;
+            let validation = timeout_at(deadline, prepared.validate())
+                .await
+                .unwrap_or(Err(ReadError::Deadline));
+            if matches!(validation, Ok(WriteReply::Refused)) {
+                self.record_dry_run_refusal(store, lease, attempt, &clock)
+                    .await?;
+            }
             on_operation("verify dry run readback", None);
             let current = match read_after_write(target, lease, &clock, credential, firmware).await
             {
@@ -163,28 +172,29 @@ impl<A: ClaimAudit> Queue<A> {
                     target,
                     firmware,
                     document: current,
-                    accept_baseline: false,
                 };
                 return self
                     .record_result(lease, attempt, ResultEvidence::Tachyon(post), clock)
                     .await;
             }
-            if !matches!(validation, Ok(true)) {
-                on_operation(
-                    "dry run",
-                    validation.as_ref().err().map(|_| ReadError::Deadline),
-                );
-                if matches!(validation, Ok(false)) && current == prepared.before {
+            if !matches!(validation, Ok(WriteReply::Accepted)) {
+                let refused = matches!(validation, Ok(WriteReply::Refused));
+                on_operation("dry run", validation.err());
+                if refused && current == prepared.before {
                     let post = PostPush {
                         store,
                         target,
                         firmware,
                         document: current,
-                        accept_baseline: true,
                     };
-                    self.record_result(lease, attempt, ResultEvidence::Tachyon(post), clock)
-                        .await?;
+                    if self
+                        .record_result(lease, attempt, ResultEvidence::Tachyon(post), &clock)
+                        .await?
+                    {
+                        return Ok(false);
+                    }
                 }
+                self.release_for_tachyon_recovery(lease, &clock).await?;
                 return Ok(false);
             }
             if current != prepared.before {
@@ -220,7 +230,6 @@ impl<A: ClaimAudit> Queue<A> {
             target,
             firmware,
             document,
-            accept_baseline: false,
         };
         self.record_result(lease, attempt, ResultEvidence::Tachyon(post), clock)
             .await
@@ -260,10 +269,51 @@ impl<A: ClaimAudit> Queue<A> {
             target: &target,
             firmware,
             document,
-            accept_baseline: true,
         };
         self.record_result(lease, attempt, ResultEvidence::Tachyon(post), clock)
             .await
+    }
+
+    async fn record_dry_run_refusal(
+        &self,
+        store: &SecretStore,
+        lease: &Lease,
+        attempt: (i64, i64),
+        clock: impl FnOnce() -> ClockReading,
+    ) -> Result<(), QueueError> {
+        let _slot = store.slot_readers.read().await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if Self::pending_attempt(&mut tx, lease).await? != attempt
+            || !self
+                .fence_is_live(&mut tx, lease, clock().monotonic)
+                .await?
+        {
+            return Err(QueueError::TransitionRejected);
+        }
+        let proof: String = sqlx::query_scalar(
+            "SELECT config_proof FROM config_write_attempts WHERE id = ? AND outcome IS NULL",
+        )
+        .bind(attempt.1)
+        .fetch_one(&mut *tx)
+        .await?;
+        let cipher = proof_cipher(store, &mut tx).await?;
+        let mut frame = cipher
+            .decrypt(&proof)
+            .map_err(|_| QueueError::TransitionRejected)?;
+        let Some((_, [state @ WRITE_PENDING, baseline @ ..])) = frame.split_first_chunk_mut::<32>()
+        else {
+            return Err(QueueError::TransitionRejected);
+        };
+        if baseline.len() != 32 {
+            return Err(QueueError::TransitionRejected);
+        }
+        *state = DRY_RUN_REFUSED;
+        sqlx::query("UPDATE config_write_attempts SET config_proof = ? WHERE id = ?")
+            .bind(cipher.encrypt(&frame))
+            .bind(attempt.1)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await.map_err(QueueError::Commit)
     }
 
     async fn release_for_tachyon_recovery(
@@ -379,7 +429,11 @@ pub(super) async fn capture_proof(
     let desired = proof_digest(pre.target, pre.firmware, pre.desired)?;
     let baseline = proof_digest(pre.target, pre.firmware, pre.before)?;
     let mut frame = desired.to_vec();
-    frame.push(u8::from(pre.before == pre.desired));
+    frame.push(if pre.before == pre.desired {
+        NO_WRITE
+    } else {
+        WRITE_PENDING
+    });
     frame.extend_from_slice(&baseline);
     Ok(cipher.encrypt(&frame))
 }
@@ -434,18 +488,19 @@ pub(super) async fn verify_readback(
     let Ok(expected) = cipher.decrypt(encrypted) else {
         return Ok(None);
     };
-    let Some((desired, [no_write @ (0 | 1), baseline @ ..])) = expected.split_first_chunk::<32>()
-    else {
+    let Some((desired, [state, baseline @ ..])) = expected.split_first_chunk::<32>() else {
         return Ok(None);
     };
     // Older attempts stored only the desired digest and no-write flag.
-    if !matches!(baseline.len(), 0 | 32) {
+    if !matches!(*state, WRITE_PENDING | NO_WRITE | DRY_RUN_REFUSED)
+        || !matches!(baseline.len(), 0 | 32)
+    {
         return Ok(None);
     }
     let digest = proof_digest(post.target, post.firmware, &post.document)?;
     let outcome = if desired == &digest {
         AttemptOutcome::Succeeded
-    } else if post.accept_baseline && baseline == digest {
+    } else if *state == DRY_RUN_REFUSED && baseline == digest {
         AttemptOutcome::NoEffect
     } else {
         return Ok(None);
@@ -454,7 +509,7 @@ pub(super) async fn verify_readback(
         return Ok(None);
     };
     let snapshot = snapshot(post.store, tx, target_id, now, export).await?;
-    Ok(Some((outcome, snapshot, *no_write == 1)))
+    Ok(Some((outcome, snapshot, *state == NO_WRITE)))
 }
 
 pub(super) async fn snapshot(
