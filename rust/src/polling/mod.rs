@@ -354,7 +354,14 @@ async fn poll_device(
                 && commit.verified
                 && let Some(peers) = peers
             {
-                reconcile_ap_peers(inventory, &device, &peers, deadline).await?;
+                reconcile_ap_peers(
+                    inventory,
+                    &device,
+                    &peers,
+                    deadline,
+                    |target, deadline| async move { read(inventory, &target, deadline).await },
+                )
+                .await?;
             }
             if commit.applied {
                 tracing::info!(device_id = id, verified = commit.verified, "poll.completed");
@@ -372,12 +379,17 @@ async fn poll_device(
     }
 }
 
-async fn reconcile_ap_peers(
+async fn reconcile_ap_peers<F, Fut>(
     inventory: &Inventory,
     ap: &PollDevice,
     peers: &[AssociatedPeer],
     deadline: Instant,
-) -> Result<(), ObservationError> {
+    mut read_peer: F,
+) -> Result<(), ObservationError>
+where
+    F: FnMut(PollDevice, Instant) -> Fut,
+    Fut: Future<Output = Result<ReadOutcome, ReadError>>,
+{
     let mut peer_counts = HashMap::new();
     for peer in peers {
         if let Some(mac) = normalize_mac(&peer.mac) {
@@ -416,7 +428,7 @@ async fn reconcile_ap_peers(
         let Ok(ReadOutcome::Verified {
             identity,
             observed_at: cpe_observed_at,
-        }) = read(inventory, &target, deadline).await
+        }) = read_peer(target, deadline).await
         else {
             continue;
         };
