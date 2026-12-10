@@ -596,6 +596,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pre_step_path_loss_reverts_completed_step_and_holds() {
+        let steps = steps(&req()).unwrap();
+        let exec = FakeExec {
+            applies: Mutex::new(vec![verified(1)]),
+            rollbacks: Mutex::new(vec![verified(2)]),
+            ..Default::default()
+        };
+        let probe = FakeProbe {
+            checks: Mutex::new(vec![true, true, false, true]),
+            current: Mutex::new(vec![Some("vlan:10".into()); 4]),
+        };
+        let report = run(
+            &exec,
+            &probe,
+            &FakeWatchdog(true),
+            1,
+            &steps,
+            &approvals(&steps),
+            &recovery(),
+            NOW,
+            60_000,
+            false,
+            &[
+                ("cpe", "vlan:10"),
+                ("ap", "vlan:10"),
+                ("upstream_port", "vlan:10"),
+            ],
+        )
+        .await;
+        assert_eq!(report.state, State::Held);
+        assert_eq!(report.applied, vec!["cpe"]);
+        assert_eq!(report.reverted, vec!["cpe"]);
+        assert!(report.events.iter().any(|event| {
+            event.reason == "management_path_down" && event.step.as_deref() == Some("ap")
+        }));
+        assert_eq!(exec.calls(), vec!["apply:[21, 22]", "rollback:[21, 22]"]);
+    }
+
+    #[tokio::test]
+    async fn pre_step_path_loss_keeps_recovery_pending_when_revert_is_unverified() {
+        let steps = steps(&req()).unwrap();
+        let exec = FakeExec {
+            applies: Mutex::new(vec![verified(1)]),
+            rollbacks: Mutex::new(vec![WriteOutcome::Uncertain { attempt_id: 2 }]),
+            ..Default::default()
+        };
+        let probe = FakeProbe {
+            checks: Mutex::new(vec![true, true, false]),
+            current: Mutex::new(vec![Some("vlan:10".into()); 4]),
+        };
+        let report = run(
+            &exec,
+            &probe,
+            &FakeWatchdog(true),
+            1,
+            &steps,
+            &approvals(&steps),
+            &recovery(),
+            NOW,
+            60_000,
+            false,
+            &[
+                ("cpe", "vlan:10"),
+                ("ap", "vlan:10"),
+                ("upstream_port", "vlan:10"),
+            ],
+        )
+        .await;
+        assert_eq!(report.state, State::RecoveryPending);
+        assert_eq!(report.reverted, Vec::<String>::new());
+        assert!(report.events.iter().any(|event| {
+            event.reason == "management_path_down" && event.step.as_deref() == Some("ap")
+        }));
+        assert!(
+            report
+                .events
+                .iter()
+                .any(|event| event.reason == "revert_unverified")
+        );
+        assert_eq!(exec.calls(), vec!["apply:[21, 22]", "rollback:[21, 22]"]);
+    }
+
+    #[tokio::test]
     async fn timer_expiry_alone_does_not_prove_revert() {
         let steps = steps(&req()).unwrap();
         let exec = FakeExec {
