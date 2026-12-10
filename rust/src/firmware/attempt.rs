@@ -132,7 +132,6 @@ impl Attempt {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
