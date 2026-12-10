@@ -8,6 +8,8 @@ mod retention;
 mod scrub;
 pub(crate) mod web;
 
+pub(crate) const MARKER: &str = "[redacted]";
+
 use std::future::poll_fn;
 
 use fernet::{Fernet, MultiFernet};

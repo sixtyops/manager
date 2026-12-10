@@ -7,6 +7,8 @@ mod bootstrap;
 mod config;
 mod config_jobs;
 mod config_preview;
+#[cfg_attr(not(test), allow(dead_code))]
+mod config_restore;
 mod executor;
 mod firmware;
 mod health;

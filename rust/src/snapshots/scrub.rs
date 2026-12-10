@@ -5,9 +5,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::SnapshotError;
-
-const MARKER: &str = "[redacted]";
+use super::{MARKER, SnapshotError};
 
 #[derive(Deserialize, Serialize, PartialEq)]
 pub(super) struct Payload {
