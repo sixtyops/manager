@@ -10,7 +10,7 @@ use crate::{bootstrap::write_gate::SharedWritePermit, queue::backup::DAILY_INTER
 use super::{Backups, Error};
 
 const FIRST_BACKUP_DELAY_SECS: i64 = 3_600;
-const BACKUP_ALERT_SCAN_INTERVAL: Duration = Duration::from_hours(1);
+pub(super) const BACKUP_ALERT_SCAN_INTERVAL: Duration = Duration::from_hours(1);
 
 impl Backups {
     pub(crate) async fn run_schedule(&self, gate: Arc<RwLock<()>>) {
@@ -38,8 +38,12 @@ impl Backups {
     }
 
     async fn monitor_backups(&self, gate: &RwLock<()>) {
+        #[cfg(not(test))]
+        let scan_interval = BACKUP_ALERT_SCAN_INTERVAL;
+        #[cfg(test)]
+        let scan_interval = self.alert_scan_interval;
         loop {
-            sleep(BACKUP_ALERT_SCAN_INTERVAL).await;
+            sleep(scan_interval).await;
             if self
                 .report_backup_alerts(gate, self.clock().utc_ms)
                 .await

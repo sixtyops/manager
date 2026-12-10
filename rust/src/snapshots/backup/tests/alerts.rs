@@ -16,6 +16,14 @@ struct Receiver {
 
 impl Receiver {
     async fn open(status: StatusCode) -> Self {
+        Self::open_with_response(move || async move { status }).await
+    }
+
+    async fn open_with_response<F, Fut>(response: F) -> Self
+    where
+        F: FnOnce() -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = StatusCode> + Send,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Zeroizing::new(format!(
             "http://{}/services/{MARKER}",
@@ -28,7 +36,7 @@ impl Receiver {
                 if tx.send(body).is_err() {
                     return StatusCode::GONE;
                 }
-                status
+                response().await
             }),
         );
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -40,11 +48,7 @@ impl Receiver {
     }
 
     async fn configure(&self, pool: &sqlx::SqlitePool) {
-        sqlx::query("INSERT INTO settings VALUES ('slack_webhook_url', ?)")
-            .bind(self.url.as_str())
-            .execute(pool)
-            .await
-            .unwrap();
+        set_webhook(pool, &self.url).await;
     }
 
     fn expect_one(&mut self, reason: &str) {
@@ -62,6 +66,17 @@ impl Receiver {
     }
 }
 
+async fn set_webhook(pool: &sqlx::SqlitePool, value: &str) {
+    sqlx::query(
+        "INSERT INTO settings VALUES ('slack_webhook_url', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(value)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 impl Drop for Receiver {
     fn drop(&mut self) {
         self.task.abort();
@@ -73,6 +88,17 @@ async fn scan(backups: &Backups, now: i64) {
         .report_backup_alerts(&RwLock::new(()), now)
         .await
         .unwrap();
+}
+
+async fn capture_traces<T>(path: &std::path::Path, run: impl Future<Output = T>) -> T {
+    // Keep callsite interest per subscriber when parallel tests log outside this capture.
+    let _fallback = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(std::fs::File::create(path).unwrap())
+        .finish();
+    run.with_subscriber(subscriber).await
 }
 
 async fn audit_actions(pool: &sqlx::SqlitePool) -> Vec<String> {
@@ -143,13 +169,7 @@ async fn stale_backup_logs_and_audits_without_a_webhook() {
     approve_at(&pool).await;
     let mut receiver = Receiver::open(StatusCode::OK).await;
     let trace_path = directory.path().join("stale.log");
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(std::fs::File::create(&trace_path).unwrap())
-        .finish();
-    scan(&backups, STALE_AT + 1)
-        .with_subscriber(subscriber)
-        .await;
+    capture_traces(&trace_path, scan(&backups, STALE_AT + 1)).await;
     assert!(
         std::fs::read_to_string(trace_path)
             .unwrap()
@@ -221,11 +241,7 @@ async fn repeated_failures_share_one_incident_with_overdue_backups() {
     assert_eq!(audit_actions(&pool).await, ["backup.repeated_failure"; 2]);
 }
 
-#[tokio::test]
-async fn slack_send_failure_keeps_the_schedule_running_and_redacts_webhook() {
-    let (directory, pool, mut backups) = fixture().await;
-    backups.utc_ms = Arc::new(|| STALE_AT + 2);
-    approve_at(&pool).await;
+async fn seed_second_stale_device(pool: &sqlx::SqlitePool, backups: &Backups) {
     let version = backups
         .store
         .stage_secret("second-radio", b"{}")
@@ -236,50 +252,104 @@ async fn slack_send_failure_keeps_the_schedule_running_and_redacts_webhook() {
          VALUES (2, '127.0.0.2', 1, 'tachyon', 'TNA-301', 'ap', 'second-radio', ?)",
     )
     .bind(version)
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
     sqlx::query("INSERT INTO config_backup_status VALUES (2, 0)")
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
+}
+
+async fn change_webhook_during_scan(replace: bool) {
+    let (_directory, pool, backups) = fixture().await;
+    approve_at(&pool).await;
+    seed_second_stale_device(&pool, &backups).await;
+    let (resume, paused) = watch::channel(false);
+    let mut first = Receiver::open_with_response(move || async move {
+        let mut paused = paused;
+        paused.wait_for(|released| *released).await.unwrap();
+        StatusCode::OK
+    })
+    .await;
+    let mut second = Receiver::open(StatusCode::OK).await;
+    first.configure(&pool).await;
+
+    let change = async {
+        let request = first
+            .messages
+            .recv()
+            .await
+            .expect("Expected the first alert");
+        assert!(request.contains("Tachyon device 1."));
+        if replace {
+            second.configure(&pool).await;
+        } else {
+            set_webhook(&pool, "").await;
+        }
+        resume.send(true).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(scan(&backups, STALE_AT + 1), change);
+    })
+    .await
+    .unwrap();
+
+    first.expect_none();
+    if replace {
+        second.expect_one("Tachyon device 2.");
+    } else {
+        second.expect_none();
+    }
+    assert_eq!(audit_actions(&pool).await, ["backup.stale"; 2]);
+}
+
+#[tokio::test]
+async fn scan_skips_slack_when_the_webhook_is_cleared_between_claims() {
+    change_webhook_during_scan(false).await;
+}
+
+#[tokio::test]
+async fn scan_uses_the_replacement_webhook_for_the_next_claim() {
+    change_webhook_during_scan(true).await;
+}
+
+#[tokio::test]
+async fn slack_send_failure_keeps_the_schedule_running_and_redacts_webhook() {
+    let (directory, pool, mut backups) = fixture().await;
+    let now = STALE_AT + 2;
+    backups.utc_ms = Arc::new(move || now);
+    backups.alert_scan_interval = Duration::from_millis(20);
+    approve_at(&pool).await;
+    save(&backups, now).await;
+    seed_second_stale_device(&pool, &backups).await;
     let mut receiver = Receiver::open(StatusCode::SERVICE_UNAVAILABLE).await;
     receiver.configure(&pool).await;
     let trace_path = directory.path().join("failure.log");
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(std::fs::File::create(&trace_path).unwrap())
-        .finish();
-    scan(&backups, STALE_AT + 1)
-        .with_subscriber(subscriber)
-        .await;
-    for id in [1, 2] {
-        let body = receiver
-            .messages
-            .try_recv()
-            .expect("Expected a Slack request");
-        assert!(body.contains(&format!("Tachyon device {id}.")));
-    }
-    scan(&backups, STALE_AT + 2).await;
-    receiver.expect_none();
-    assert_eq!(audit_actions(&pool).await, ["backup.stale"; 2]);
-
-    let log = std::fs::read_to_string(trace_path).unwrap();
-    assert_eq!(log.matches("backup.slack_send_failed").count(), 2);
-    assert!(!log.contains(MARKER));
-    assert!(!log.contains(receiver.url.as_str()));
-
     let gate = Arc::new(RwLock::new(()));
     let key = format!(
         "backup:1:0:daily-{}",
-        backups
-            .clock()
-            .utc_ms
-            .div_euclid(crate::queue::backup::DAILY_INTERVAL_MS)
+        now.div_euclid(crate::queue::backup::DAILY_INTERVAL_MS)
     );
     let observe = async {
         let result = tokio::time::timeout(Duration::from_secs(8), async {
+            let body = receiver
+                .messages
+                .recv()
+                .await
+                .expect("Expected a Slack request");
+            assert!(body.contains("Tachyon device 2."));
+            while !std::fs::read_to_string(&trace_path)
+                .unwrap()
+                .contains("backup.slack_send_failed")
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            sqlx::query("UPDATE config_backup_status SET last_success_at = ? WHERE device_id = 1")
+                .bind(now - crate::queue::backup::DAILY_INTERVAL_MS)
+                .execute(&pool)
+                .await
+                .unwrap();
             loop {
                 if let BackupStatus::Finished(result) = backups.status(&key).await.unwrap() {
                     return serde_json::from_str::<BackupOutcome>(&result).unwrap();
@@ -291,7 +361,10 @@ async fn slack_send_failure_keeps_the_schedule_running_and_redacts_webhook() {
         backups.stop_admission(Instant::now());
         result
     };
-    let ((), outcome) = tokio::join!(backups.run_schedule(gate), observe);
+    let ((), outcome) = tokio::join!(
+        capture_traces(&trace_path, backups.run_schedule(gate)),
+        observe
+    );
     backups.drain().await;
     assert!(matches!(
         outcome.unwrap(),
@@ -299,4 +372,10 @@ async fn slack_send_failure_keeps_the_schedule_running_and_redacts_webhook() {
             code: BackupFailure::ReadFailed
         }
     ));
+    receiver.expect_none();
+    assert_eq!(audit_actions(&pool).await, ["backup.stale"]);
+    let log = std::fs::read_to_string(trace_path).unwrap();
+    assert_eq!(log.matches("backup.slack_send_failed").count(), 1);
+    assert!(!log.contains(MARKER));
+    assert!(!log.contains(receiver.url.as_str()));
 }

@@ -84,6 +84,8 @@ pub(crate) struct Backups {
     tasks: Arc<Mutex<JoinSet<()>>>,
     stopping: watch::Sender<Option<Instant>>,
     utc_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    #[cfg(test)]
+    alert_scan_interval: Duration,
 }
 
 impl Backups {
@@ -99,6 +101,8 @@ impl Backups {
             tasks: Arc::new(Mutex::new(JoinSet::new())),
             stopping: watch::channel(None).0,
             utc_ms: Arc::new(utc_ms),
+            #[cfg(test)]
+            alert_scan_interval: schedule::BACKUP_ALERT_SCAN_INTERVAL,
         }
     }
 

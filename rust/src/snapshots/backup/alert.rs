@@ -5,6 +5,7 @@ use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer, pki_types::
 use sqlx::SqliteConnection;
 use tokio::sync::RwLock;
 use url::Url;
+use zeroize::Zeroizing;
 
 use super::Backups;
 use crate::auth;
@@ -32,6 +33,11 @@ struct Incident {
     device_id: i64,
     last_success_at: Option<i64>,
     stale: bool,
+}
+
+struct ClaimedIncident {
+    incident: Incident,
+    webhook: Option<Zeroizing<String>>,
 }
 
 impl Incident {
@@ -73,36 +79,33 @@ impl Backups {
         gate: &RwLock<()>,
         now: i64,
     ) -> sqlx::Result<()> {
-        let webhook = auth::slack_webhook(&self.store.database).await?;
         let mut sender = None;
         let mut cursor = 0;
         loop {
             let Ok(permit) = gate.try_read() else {
                 return Ok(());
             };
-            let incident = self.claim_backup_alert(cursor, now).await?;
+            let claim = self.claim_backup_alert(cursor, now).await?;
             drop(permit);
 
-            let Some(incident) = incident else {
+            let Some(ClaimedIncident { incident, webhook }) = claim else {
                 return Ok(());
             };
             cursor = incident.device_id;
             incident.log();
-            if let Some(webhook) = &webhook {
-                if sender.is_none() {
-                    sender = Some(SlackWebhook::open(webhook).await);
-                }
-                if let Some(Some(sender)) = &sender
-                    && sender.send(&incident).await
-                {
-                    continue;
-                }
+            if let Some(webhook) = webhook
+                && !send_slack(&mut sender, &webhook, &incident).await
+            {
                 tracing::warn!(device_id = incident.device_id, "backup.slack_send_failed");
             }
         }
     }
 
-    async fn claim_backup_alert(&self, cursor: i64, now: i64) -> sqlx::Result<Option<Incident>> {
+    async fn claim_backup_alert(
+        &self,
+        cursor: i64,
+        now: i64,
+    ) -> sqlx::Result<Option<ClaimedIncident>> {
         let cutoff = now.saturating_sub(STALE_BACKUP_AFTER_MS);
         let mut tx = self.store.database.begin_with("BEGIN IMMEDIATE").await?;
         let incident = sqlx::query_as::<_, Incident>(
@@ -124,7 +127,8 @@ impl Backups {
         .bind(FAILURE_THRESHOLD)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some(incident) = &incident {
+        let claim = if let Some(incident) = incident {
+            let webhook = auth::slack_webhook(&mut tx).await?;
             // Claim before sending because Slack can accept the request before the connection fails.
             sqlx::query(
                 "INSERT INTO config_backup_alerts (device_id, alerted) VALUES (?, 1)
@@ -141,21 +145,22 @@ impl Backups {
             .bind(incident.device_id.to_string())
             .execute(&mut *tx)
             .await?;
-        }
+            Some(ClaimedIncident { incident, webhook })
+        } else {
+            None
+        };
         tx.commit().await?;
-        Ok(incident)
+        Ok(claim)
     }
 }
 
-struct SlackWebhook {
+struct SlackSender {
     client: Client,
-    url: Url,
 }
 
-impl SlackWebhook {
+impl SlackSender {
     #[expect(deprecated, reason = "Use the ring provider for the static build.")]
-    async fn open(secret: &str) -> Option<Self> {
-        let url = slack_url(secret)?;
+    async fn open(url: &Url) -> Option<Self> {
         let mut roots = RootCertStore::empty();
         if url.scheme() == "https" {
             let bundle = match tokio::fs::read("/etc/ssl/certs/ca-certificates.crt").await {
@@ -184,12 +189,12 @@ impl SlackWebhook {
             .timeout(Duration::from_secs(5))
             .build()
             .ok()?;
-        Some(Self { client, url })
+        Some(Self { client })
     }
 
-    async fn send(&self, incident: &Incident) -> bool {
+    async fn send(&self, url: Url, incident: &Incident) -> bool {
         self.client
-            .post(self.url.clone())
+            .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(serde_json::json!({"text": incident.slack_text()}).to_string())
             .send()
@@ -198,17 +203,38 @@ impl SlackWebhook {
     }
 }
 
+async fn send_slack(sender: &mut Option<SlackSender>, secret: &str, incident: &Incident) -> bool {
+    let Some(url) = slack_url(secret) else {
+        return false;
+    };
+    if sender.is_none() {
+        *sender = SlackSender::open(&url).await;
+    }
+    let Some(sender) = sender else {
+        return false;
+    };
+    sender.send(url, incident).await
+}
+
 fn slack_url(secret: &str) -> Option<Url> {
-    let url = Url::parse(secret).ok()?;
     #[cfg(test)]
-    if url.scheme() == "http" && url.host_str() == Some("127.0.0.1") {
+    if let Ok(url) = Url::parse(secret)
+        && url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+    {
         return Some(url);
     }
-    (url.scheme() == "https"
-        && url.host_str() == Some("hooks.slack.com")
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.port().is_none()
-        && url.path().starts_with("/services/"))
-    .then_some(url)
+    auth::parse_slack_webhook(secret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slack_url;
+
+    #[test]
+    fn sender_accepts_both_slack_hosts_and_rejects_other_hosts() {
+        assert!(slack_url("https://hooks.slack.com/services/test").is_some());
+        assert!(slack_url("https://hooks.slack-gov.com/services/test").is_some());
+        assert!(slack_url("https://example.invalid/services/test").is_none());
+    }
 }

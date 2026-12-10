@@ -17,12 +17,28 @@ const SCOPE_DATA: &str = "schedule_scope_data";
 const SLACK_WEBHOOK: &str = "slack_webhook_url";
 const IANA_ZONES: &str = include_str!("iana_zones.txt");
 
-pub(crate) async fn slack_webhook(db: &SqlitePool) -> sqlx::Result<Option<Zeroizing<String>>> {
+pub(crate) async fn slack_webhook(
+    conn: &mut SqliteConnection,
+) -> sqlx::Result<Option<Zeroizing<String>>> {
     let value = sqlx::query_scalar("SELECT value FROM settings WHERE key = ? AND value != ''")
         .bind(SLACK_WEBHOOK)
-        .fetch_optional(db)
+        .fetch_optional(conn)
         .await?;
     Ok(value.map(Zeroizing::new))
+}
+
+pub(crate) fn parse_slack_webhook(secret: &str) -> Option<Url> {
+    let url = Url::parse(secret).ok()?;
+    (url.scheme() == "https"
+        && matches!(
+            url.host_str(),
+            Some("hooks.slack.com" | "hooks.slack-gov.com")
+        )
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.path().starts_with("/services/"))
+    .then_some(url)
 }
 
 pub(super) type Patch = BTreeMap<String, Value>;
@@ -223,19 +239,7 @@ fn normalize(key: &str, value: &Value) -> Result<String, AuthError> {
                         .any(|zone| zone == text))
         }
         SLACK_WEBHOOK => {
-            value.is_string()
-                && (text.is_empty()
-                    || Url::parse(&text).is_ok_and(|url| {
-                        url.scheme() == "https"
-                            && matches!(
-                                url.host_str(),
-                                Some("hooks.slack.com" | "hooks.slack-gov.com")
-                            )
-                            && url.username().is_empty()
-                            && url.password().is_none()
-                            && url.port().is_none()
-                            && url.path().starts_with("/services/")
-                    }))
+            value.is_string() && (text.is_empty() || parse_slack_webhook(&text).is_some())
         }
         "zip_code" | SCOPE_DATA => value.is_string(),
         _ => false,
