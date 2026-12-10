@@ -237,7 +237,7 @@ if [ "$mode" = rust-peer-poll ]; then
   toolchain=$(rustc --version 2>/dev/null | awk '{print $2}')
   host=$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')
   [ -n "$toolchain" ] && [ -n "$host" ] || refuse "Rust toolchain information is unavailable"
-  export CARGO_TARGET_DIR="$HOME/.cache/manager/cargo-target/$toolchain-$host"
+  export CARGO_TARGET_DIR="$HOME/.cache/manager/cargo-target/bench-rust-peer-poll-$toolchain-$host"
   mkdir -p "$CARGO_TARGET_DIR"
   rust_run_dir=$(mktemp -d "${TMPDIR:-/tmp}/sixtyops-rust-bench-XXXXXX")
   chmod 700 "$rust_run_dir"

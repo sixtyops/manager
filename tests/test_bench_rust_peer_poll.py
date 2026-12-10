@@ -109,12 +109,16 @@ def test_rust_peer_poll_dry_run_uses_fake_binary_and_access_files(tmp_path):
         "[ -z \"${SIXTYOPS_TEST_PASS:-}\" ] || exit 12\n"
         "[ -z \"${SIXTYOPS_BENCH_REDACT_1:-}\" ] || exit 14\n"
         "mkdir -p \"$CARGO_TARGET_DIR/debug\"\n"
+        "shared_target=\"$HOME/.cache/manager/cargo-target/1.100.1-aarch64-apple-darwin/debug\"\n"
+        "mkdir -p \"$shared_target\"\n"
+        "printf '#!/bin/sh\\necho shared-target-executable-ran >&2\\nexit 15\\n' > \"$shared_target/sixtyops-manager\"\n"
         "cat > \"$CARGO_TARGET_DIR/debug/sixtyops-manager\" <<'RUNNER'\n"
         "#!/bin/sh\n"
         "case \"$0\" in */sixtyops-rust-bench-*/sixtyops-manager) ;; *) exit 13 ;; esac\n"
         "[ -n \"$SIXTYOPS_BENCH_MANAGER_ACCESS_FILE\" ] || exit 3\n"
         "[ -n \"$SIXTYOPS_BENCH_AP_ACCESS_FILE\" ] || exit 3\n"
         "[ \"$1\" = __rust-peer-poll ] && [ \"$2\" = --dry-run ] || exit 4\n"
+        "echo 'reserved-target-executable-ran'\n"
         "echo 'rust-peer-poll: PASS: dry-run; no device contact'\n"
         "RUNNER\nchmod 700 \"$CARGO_TARGET_DIR/debug/sixtyops-manager\"\n"
     )
@@ -141,6 +145,8 @@ def test_rust_peer_poll_dry_run_uses_fake_binary_and_access_files(tmp_path):
 
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
+    assert "reserved-target-executable-ran" in output
+    assert "shared-target-executable-ran" not in output
     assert "rust-peer-poll: PASS: dry-run; no device contact" in output
     assert "fake-manager-password" not in output
     assert "fake-device-password" not in output
