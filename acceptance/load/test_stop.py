@@ -218,6 +218,14 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
                 active_target = str(next(ap["id"] for ap in aps if ap["ip"] == barrier.write_ip))
                 targets = [str(ap["id"]) for ap in aps if ap["ip"] != barrier.write_ip][:32]
                 assert len(set(targets)) == 32
+                ready_by = time.monotonic() + 30
+                while True:
+                    current = json_response(client.get("/api/aps", params={"limit": 500}, timeout=10))["aps"]
+                    active_ap = next(ap for ap in current if str(ap["id"]) == active_target)
+                    if active_ap["status"] == "online":
+                        break
+                    assert time.monotonic() < ready_by, "The write target did not become verified"
+                    time.sleep(0.1)
                 first = admit(client, active_target, "192.0.2.1")
                 assert barrier.write_in_flight.wait(30), "The first job did not reach the fake"
                 waiting = admit(client, active_target, "192.0.2.2")

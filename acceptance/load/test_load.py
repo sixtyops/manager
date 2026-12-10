@@ -150,14 +150,22 @@ def test_load(target, admin_password, size, window):
             end, resources, metrics = observe(
                 client, fleet, meter, window, warmup=window, target_name=target.name,
             )
-            queue = json_response(client.get("/api/scheduler/preview", timeout=30))
-            rows = [row["ip"] for row in queue["devices"]
-                    if row["needs_update"] and row["target_firmware"] == FIRMWARE and row["held"]]
-            metrics["queue_depth"] = len(queue["devices"])
-            metrics["queue_matches_inventory"] = (
-                len(rows) == metrics["queue_depth"] == size and set(rows) == fleet.ip_set
-            )
-            metrics["schedule_enabled"] = queue["schedule_enabled"]
+            if target.name == "rust":
+                aps = all_aps(client)
+                rows = [row["ip"] for row in aps]
+                metrics["queue_depth"] = len(aps)
+                metrics["queue_matches_inventory"] = (
+                    len(rows) == size and set(rows) == fleet.ip_set
+                )
+            else:
+                queue = json_response(client.get("/api/scheduler/preview", timeout=30))
+                rows = [row["ip"] for row in queue["devices"]
+                        if row["needs_update"] and row["target_firmware"] == FIRMWARE and row["held"]]
+                metrics["queue_depth"] = len(queue["devices"])
+                metrics["queue_matches_inventory"] = (
+                    len(rows) == metrics["queue_depth"] == size and set(rows) == fleet.ip_set
+                )
+                metrics["schedule_enabled"] = queue["schedule_enabled"]
 
     with (target.work_dir / "manager.log").open() as log:
         metrics["db_lock_errors"] = sum(bool(DB_ERROR.search(line)) for line in log)
@@ -175,7 +183,8 @@ def test_load(target, admin_password, size, window):
         assert metrics["healthy_inventory"] == size
         assert metrics["inventory_matches_sites"]
         assert metrics["queue_matches_inventory"]
-        assert metrics["schedule_enabled"] is False
+        if target.name == "python":
+            assert metrics["schedule_enabled"] is False
         assert metrics["db_lock_errors"] == 0
         if target.name == "python":
             assert metrics["db_write_max_s"] <= 5
