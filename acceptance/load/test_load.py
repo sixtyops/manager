@@ -14,7 +14,7 @@ from acceptance.fakes import serve_fake_devices
 
 from .measure import CPU_CEILING_CORES, RSS_CEILING_KIB, ProcessMeter, record, runner
 from .polls import Polls, check_poll_limit
-from .workload import FIRMWARE, HEALTH_WORKERS, RUST_HEALTH_SLOTS, Fleet, json_response
+from .workload import FIRMWARE, HEALTH_WORKERS, RUST_HEALTH_SLOTS, Fleet, all_aps, json_response
 
 load_stage = pytest.mark.skipif(
     sys.platform != "linux" or os.environ.get("ACCEPTANCE_LOAD") != "1",
@@ -96,7 +96,7 @@ def observe(client, fleet, meter, window, warmup, target_name):
         )
     record({"devices": len(fleet.ips), **metrics})
     backup_cutoff = datetime.now(timezone.utc)
-    aps = json_response(client.get("/api/aps", timeout=20))["aps"]
+    aps = all_aps(client)
     sites = json_response(client.get("/api/sites", timeout=20))["sites"]
     backups = (
         json_response(client.get("/api/configs", timeout=20))["configs"]

@@ -33,6 +33,20 @@ def json_response(response):
     return response.json()
 
 
+def all_aps(client):
+    aps = []
+    offset = 0
+    while True:
+        response = client.get(
+            "/api/aps", params={"limit": 500, "offset": offset}, timeout=20
+        )
+        page = json_response(response)["aps"]
+        aps.extend(page)
+        if len(page) < 500:
+            return aps
+        offset += len(page)
+
+
 class Fleet:
     def __init__(self, size):
         self.ips = tuple(str(IPv4Address("127.1.0.1") + i) for i in range(size))

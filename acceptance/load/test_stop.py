@@ -17,7 +17,7 @@ from acceptance.auth import complete_setup, login
 from acceptance.fakes import serve_fake_devices, server
 
 from .measure import record
-from .workload import Fleet, json_response
+from .workload import Fleet, all_aps, json_response
 
 pytestmark = [
     pytest.mark.skipif(os.environ.get("ACCEPTANCE_LOAD") != "1", reason="Opt-in Linux load stage"),
@@ -208,7 +208,7 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
                     stop_manager(client, target.name, fleet, reason)
                     pytest.fail("Stop POST exists but Stop state is unavailable")
 
-                aps = json_response(client.get("/api/aps", timeout=20))["aps"]
+                aps = all_aps(client)
                 assert {ap["ip"] for ap in aps} == fleet.ip_set
                 active_target = str(next(ap["id"] for ap in aps if ap["ip"] == barrier.write_ip))
                 targets = [str(ap["id"]) for ap in aps if ap["ip"] != barrier.write_ip][:32]
