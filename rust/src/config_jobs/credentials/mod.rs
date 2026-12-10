@@ -10,6 +10,7 @@ use std::fmt;
 use crate::recovery::SecretStore;
 
 pub(crate) mod executor;
+pub(crate) mod tachyon_users;
 
 /// Outcome reported by a device call. `Unknown` means the call may or may
 /// not have taken effect on the device, so it must never be treated as
