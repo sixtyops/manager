@@ -4,10 +4,11 @@ use std::{io, path::Path, time::Duration};
 
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
+use tempfile::{Builder, TempPath};
 use thiserror::Error;
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
 };
 
 use crate::read_contract::ReadOutcome;
@@ -59,6 +60,17 @@ pub(super) enum ArtifactError {
     Checksum,
 }
 
+/// A private temporary file whose contents match the approved digest.
+pub(super) struct VerifiedArtifact {
+    path: TempPath,
+}
+
+impl VerifiedArtifact {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// Check the exact approved tuple and the B4a authenticated observation.
 pub(super) fn check_eligibility(
     approval: &Approval,
@@ -102,14 +114,19 @@ pub(super) fn check_eligibility(
     Ok(())
 }
 
-/// Stream and hash an artifact without retaining more than one bounded chunk.
-pub(super) async fn read_artifact<W: AsyncWrite + Unpin>(
+/// Stream and hash an artifact into a private file before making it available.
+pub(super) async fn read_artifact(
     path: &Path,
     approved_sha256: &str,
     max_bytes: u64,
-    output: &mut W,
-) -> Result<(), ArtifactError> {
+) -> Result<VerifiedArtifact, ArtifactError> {
     let mut file = File::open(path).await?;
+    let temporary = Builder::new().prefix("firmware-verified-").tempfile()?;
+    let temporary_path = temporary.into_temp_path();
+    let output = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&temporary_path)?;
+    let mut output = File::from_std(output);
     let mut total = 0u64;
     let mut chunk = vec![0; ARTIFACT_CHUNK];
     let mut hash = Sha256::new();
@@ -130,7 +147,10 @@ pub(super) async fn read_artifact<W: AsyncWrite + Unpin>(
         return Err(ArtifactError::Checksum);
     }
     output.flush().await?;
-    Ok(())
+    drop(output);
+    Ok(VerifiedArtifact {
+        path: temporary_path,
+    })
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
@@ -275,30 +295,26 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), b"approved bytes").unwrap();
         let checksum = hex_digest(&Sha256::digest(b"approved bytes"));
-        let mut output = Vec::new();
-        read_artifact(file.path(), &checksum, 100, &mut output)
-            .await
-            .unwrap();
-        assert_eq!(output, b"approved bytes");
-        let mut output = Vec::new();
+        let verified = read_artifact(file.path(), &checksum, 100).await.unwrap();
+        assert_eq!(std::fs::read(verified.path()).unwrap(), b"approved bytes");
+        let verified_path = verified.path().to_path_buf();
+        drop(verified);
+        assert!(!verified_path.exists());
         assert!(matches!(
-            read_artifact(file.path(), &checksum, 2, &mut output).await,
+            read_artifact(file.path(), &checksum, 2).await,
             Err(ArtifactError::TooLarge)
         ));
-        let mut output = Vec::new();
         assert!(matches!(
-            read_artifact(file.path(), "wrong", 100, &mut output).await,
+            read_artifact(file.path(), "wrong", 100).await,
             Err(ArtifactError::Checksum)
         ));
         std::fs::write(file.path(), b"changed bytes").unwrap();
-        let mut output = Vec::new();
         assert!(matches!(
-            read_artifact(file.path(), &checksum, 100, &mut output).await,
+            read_artifact(file.path(), &checksum, 100).await,
             Err(ArtifactError::Checksum)
         ));
-        let mut output = Vec::new();
         assert!(matches!(
-            read_artifact(Path::new("missing-artifact"), &checksum, 100, &mut output).await,
+            read_artifact(Path::new("missing-artifact"), &checksum, 100).await,
             Err(ArtifactError::Io(_))
         ));
     }
