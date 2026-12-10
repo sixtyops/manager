@@ -187,6 +187,7 @@ class Fleet:
                             device_ids,
                         ).fetchall()
                     pending = [(device_id, bytes(pin).hex()) for device_id, pin in rows]
+                    captured = len(approved) + len(pending)
 
                     def approve(item):
                         device_id, fingerprint = item
@@ -199,7 +200,8 @@ class Fleet:
                         return device_id
 
                     approved.update(pool.map(approve, pending))
-                    print(f"Rust pin approvals: {len(approved)}/{len(device_ids)} "
+                    print(f"Rust pin approvals: captured {captured}/{len(device_ids)}, "
+                          f"approved {len(approved)}/{len(device_ids)} "
                           f"in {time.monotonic() - started:.1f}s", flush=True)
                     if len(approved) < len(device_ids):
                         time.sleep(2)
