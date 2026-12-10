@@ -145,6 +145,36 @@ fn vendor_matrix_gates_modes() {
 }
 
 #[test]
+fn offers_omit_unknown_evidence() {
+    let offers = offers(&target("tachyon"), |mode, _| match mode {
+        AssociationMode::Locked => Evidence::Unknown,
+        AssociationMode::RoamWithPriority | AssociationMode::RoamWithPrioritizedFallback => {
+            Evidence::Proven
+        }
+    });
+
+    assert_eq!(
+        offers,
+        vec![(AssociationMode::RoamWithPriority, PresetState::Rendered)]
+    );
+}
+
+#[test]
+fn offers_omit_unsupported_evidence() {
+    let offers = offers(&target("tachyon"), |mode, _| match mode {
+        AssociationMode::Locked => Evidence::Unsupported,
+        AssociationMode::RoamWithPriority | AssociationMode::RoamWithPrioritizedFallback => {
+            Evidence::Proven
+        }
+    });
+
+    assert_eq!(
+        offers,
+        vec![(AssociationMode::RoamWithPriority, PresetState::Rendered)]
+    );
+}
+
+#[test]
 fn unverified_is_unknown_and_proposes_no_change() {
     let p = preset(AssociationMode::Locked, &["AP-1"]);
     let first = preview(&p, "north", &target("tachyon"), None, no_evidence).expect("preview");
