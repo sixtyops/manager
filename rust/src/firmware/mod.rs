@@ -37,17 +37,22 @@ use self::framing::Framing;
 
 #[expect(
     dead_code,
-    reason = "Part 2b connects the durable attempt to stage dispatch"
+    reason = "The next execution slice connects durable attempts to stage dispatch"
 )]
 mod attempt;
 #[expect(
     dead_code,
-    reason = "Part 1 defines policy used by the next firmware execution slice"
+    reason = "Firmware execution slices consume the eligibility policy"
 )]
 mod eligibility;
 mod framing;
 mod policy;
 mod reclaim;
+#[expect(
+    dead_code,
+    reason = "Stage dispatch is wired into the executor in a later slice"
+)]
+mod stage;
 
 const MAX_IMAGE: usize = 500 * 1024 * 1024;
 const MAX_BODY: usize = MAX_IMAGE + 4096;
