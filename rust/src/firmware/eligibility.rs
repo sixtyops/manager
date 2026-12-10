@@ -5,7 +5,10 @@ use std::{io, path::Path, time::Duration};
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::{fs::File, io::AsyncReadExt};
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+};
 
 use crate::read_contract::ReadOutcome;
 
@@ -43,6 +46,7 @@ pub(super) enum HoldReason {
     ArtifactTooLarge,
     ArtifactChecksumMismatch,
     ArtifactIo,
+    VendorMismatch,
 }
 
 #[derive(Debug, Error)]
@@ -62,6 +66,9 @@ pub(super) fn check_eligibility(
     read: Option<&ReadOutcome>,
     now: Timestamp,
 ) -> Result<(), HoldReason> {
+    if approval.vendor != "tachyon" || candidate.vendor != "tachyon" {
+        return Err(HoldReason::VendorMismatch);
+    }
     let expected = Approval {
         vendor: candidate.vendor.clone(),
         model: candidate.model.clone(),
@@ -96,13 +103,14 @@ pub(super) fn check_eligibility(
 }
 
 /// Stream and hash an artifact without retaining more than one bounded chunk.
-pub(super) async fn read_artifact(
+pub(super) async fn read_artifact<W: AsyncWrite + Unpin>(
     path: &Path,
     approved_sha256: &str,
     max_bytes: u64,
-) -> Result<Vec<u8>, ArtifactError> {
+    output: &mut W,
+) -> Result<(), ArtifactError> {
     let mut file = File::open(path).await?;
-    let mut output = Vec::new();
+    let mut total = 0u64;
     let mut chunk = vec![0; ARTIFACT_CHUNK];
     let mut hash = Sha256::new();
     loop {
@@ -110,19 +118,19 @@ pub(super) async fn read_artifact(
         if count == 0 {
             break;
         }
-        let new_len = u64::try_from(output.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+        let new_len = total.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
         if new_len > max_bytes {
             return Err(ArtifactError::TooLarge);
         }
         hash.update(&chunk[..count]);
-        output.extend_from_slice(&chunk[..count]);
+        output.write_all(&chunk[..count]).await?;
+        total = new_len;
     }
     if hex_digest(hash.finalize().as_slice()) != approved_sha256 {
         return Err(ArtifactError::Checksum);
     }
-    Ok(output)
+    output.flush().await?;
+    Ok(())
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
@@ -185,6 +193,23 @@ mod tests {
     }
 
     #[test]
+    fn vendor_mismatch_holds_for_approval_or_candidate() {
+        let (mut approval, mut candidate) = tuple();
+        let now = Timestamp::now();
+        approval.vendor = "other".into();
+        assert_eq!(
+            check_eligibility(&approval, &candidate, None, now),
+            Err(HoldReason::VendorMismatch)
+        );
+        let (approval, _) = tuple();
+        candidate.vendor = "other".into();
+        assert_eq!(
+            check_eligibility(&approval, &candidate, None, now),
+            Err(HoldReason::VendorMismatch)
+        );
+    }
+
+    #[test]
     fn tuple_mismatches_hold() {
         let (approval, mut candidate) = tuple();
         for mutate in 0..4 {
@@ -210,6 +235,19 @@ mod tests {
         assert_eq!(
             check_eligibility(&approval, &candidate, None, now),
             Err(HoldReason::MissingRead)
+        );
+        assert_eq!(
+            check_eligibility(&approval, &candidate, Some(&read("", "1.2.3.3", now)), now),
+            Err(HoldReason::UnknownModel)
+        );
+        assert_eq!(
+            check_eligibility(
+                &approval,
+                &candidate,
+                Some(&read("TNA-303X", "1.2.3.3", now)),
+                now
+            ),
+            Err(HoldReason::ModelMismatch)
         );
         let old = now.checked_sub(Duration::from_hours(1)).unwrap_or(now);
         assert_eq!(
@@ -237,25 +275,30 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), b"approved bytes").unwrap();
         let checksum = hex_digest(&Sha256::digest(b"approved bytes"));
-        assert_eq!(
-            read_artifact(file.path(), &checksum, 100).await.unwrap(),
-            b"approved bytes"
-        );
+        let mut output = Vec::new();
+        read_artifact(file.path(), &checksum, 100, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(output, b"approved bytes");
+        let mut output = Vec::new();
         assert!(matches!(
-            read_artifact(file.path(), &checksum, 2).await,
+            read_artifact(file.path(), &checksum, 2, &mut output).await,
             Err(ArtifactError::TooLarge)
         ));
+        let mut output = Vec::new();
         assert!(matches!(
-            read_artifact(file.path(), "wrong", 100).await,
+            read_artifact(file.path(), "wrong", 100, &mut output).await,
             Err(ArtifactError::Checksum)
         ));
         std::fs::write(file.path(), b"changed bytes").unwrap();
+        let mut output = Vec::new();
         assert!(matches!(
-            read_artifact(file.path(), &checksum, 100).await,
+            read_artifact(file.path(), &checksum, 100, &mut output).await,
             Err(ArtifactError::Checksum)
         ));
+        let mut output = Vec::new();
         assert!(matches!(
-            read_artifact(Path::new("missing-artifact"), &checksum, 100).await,
+            read_artifact(Path::new("missing-artifact"), &checksum, 100, &mut output).await,
             Err(ArtifactError::Io(_))
         ));
     }
