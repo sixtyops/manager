@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sqlx::{SqliteConnection, SqlitePool};
 use url::Url;
+use zeroize::Zeroizing;
 
 use super::{Audit, AuthError, authenticate};
 
@@ -15,6 +16,14 @@ const SCOPE: &str = "schedule_scope";
 const SCOPE_DATA: &str = "schedule_scope_data";
 const SLACK_WEBHOOK: &str = "slack_webhook_url";
 const IANA_ZONES: &str = include_str!("iana_zones.txt");
+
+pub(crate) async fn slack_webhook(db: &SqlitePool) -> sqlx::Result<Option<Zeroizing<String>>> {
+    let value = sqlx::query_scalar("SELECT value FROM settings WHERE key = ? AND value != ''")
+        .bind(SLACK_WEBHOOK)
+        .fetch_optional(db)
+        .await?;
+    Ok(value.map(Zeroizing::new))
+}
 
 pub(super) type Patch = BTreeMap<String, Value>;
 

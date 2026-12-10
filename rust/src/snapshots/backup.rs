@@ -1,3 +1,4 @@
+mod alert;
 mod schedule;
 
 use std::{
@@ -365,7 +366,10 @@ impl Backups {
             .await?;
         let action = match &outcome {
             BackupOutcome::Saved(_) => "backup.saved",
-            BackupOutcome::Failed { .. } => "backup.failed",
+            BackupOutcome::Failed { .. } => {
+                alert::record_failure(&mut tx, device.id).await?;
+                "backup.failed"
+            }
         };
         sqlx::query(
             "INSERT INTO audit_events (actor, request_id, action, target, detail_json)

@@ -324,57 +324,7 @@ async fn manual_completion_after_scan_prevents_scheduled_export() {
     assert!(backups.tasks.lock().await.is_empty());
 }
 
-#[tokio::test]
-async fn stale_alert_covers_missed_first_backup_and_old_success() {
-    use tracing::instrument::WithSubscriber;
-
-    let (directory, pool, backups) = fixture().await;
-    sqlx::query("UPDATE devices SET pin_approved_at = 100 WHERE id = 1")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let trace_path = directory.path().join("stale.log");
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(std::fs::File::create(&trace_path).unwrap())
-        .finish();
-    let deadline = 100_000 + 36 * 60 * 60 * 1_000;
-
-    async {
-        backups.report_stale_backups(deadline).await.unwrap();
-        assert_eq!(std::fs::read_to_string(&trace_path).unwrap(), "");
-        backups.report_stale_backups(deadline + 1).await.unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&trace_path)
-                .unwrap()
-                .lines()
-                .count(),
-            1
-        );
-
-        sqlx::query("INSERT INTO config_backup_status VALUES (1, 100001)")
-            .execute(&pool)
-            .await
-            .unwrap();
-        backups.report_stale_backups(deadline + 1).await.unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&trace_path)
-                .unwrap()
-                .lines()
-                .count(),
-            1
-        );
-        backups.report_stale_backups(deadline + 2).await.unwrap();
-    }
-    .with_subscriber(subscriber)
-    .await;
-
-    let log = std::fs::read_to_string(&trace_path).unwrap();
-    let alerts: Vec<_> = log.lines().collect();
-    assert_eq!(alerts.len(), 2);
-    assert!(alerts[0].ends_with("backup.stale device_id=1"));
-    assert!(alerts[1].ends_with("backup.stale device_id=1 last_success_at=100001"));
-}
+mod alerts;
 
 #[tokio::test]
 async fn scheduled_failure_after_midnight_scan_prevents_another_export() {
