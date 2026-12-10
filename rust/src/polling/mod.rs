@@ -32,6 +32,7 @@ use crate::{
 };
 
 const DEFAULT_POLL_SLOTS: usize = 48;
+const FIRST_CONTACT_SLOTS: usize = 16;
 #[cfg(test)]
 const MAX_POLL_SLOTS: usize = 4;
 const READ_BUDGET: Duration = Duration::from_secs(15);
@@ -157,7 +158,7 @@ async fn run_with_poll(
         value = inventory.poller_concurrency() => value.unwrap_or(DEFAULT_POLL_SLOTS),
     };
     let mut tasks = JoinSet::new();
-    let mut active = HashMap::new();
+    let mut active: HashMap<Id, ActivePoll> = HashMap::new();
     // A poll holds its slot until it finishes or its readback resolves.
     let mut pending = VecDeque::new();
     let mut cursor = 0;
@@ -186,10 +187,15 @@ async fn run_with_poll(
                         (error.id(), PollOutcome::Unverified)
                     });
                     if let Some(device) = active.remove(&task) {
+                        tracing::trace!(device_id = device.id, site_id = device.site, poll_kind = ?device.kind, "poll.slot_cleared");
+                        let retry_after_contention = matches!(&outcome, PollOutcome::SiteBusy);
                         match outcome {
                             PollOutcome::Verified => staleness.succeeded(Instant::now()),
-                            PollOutcome::Readback(readback) => pending.push_back((device, readback)),
-                            PollOutcome::Unverified => {}
+                            PollOutcome::Readback(readback) => pending.push_back(PendingPoll { device, readback }),
+                            PollOutcome::SiteBusy | PollOutcome::Unverified => {}
+                        }
+                        if !retry_after_contention {
+                            scan.reset_at(Instant::now());
                         }
                     }
                 }
@@ -197,6 +203,7 @@ async fn run_with_poll(
                     if reconcile_next(&queue, &inventory, &mut pending).await {
                         staleness.succeeded(Instant::now());
                     }
+                    if pending.len() < poll_slots { scan.reset_at(Instant::now()); }
                 }
                 _ = stale_tick.tick() => {
                     if let Ok(Ok(target_count)) = tokio::time::timeout(
@@ -232,7 +239,7 @@ async fn run_with_poll(
                                 PollOutcome::Unverified
                             }
                         });
-                        active.insert(task.id(), id);
+                        active.insert(task.id(), ActivePoll { id, site, kind: poll_kind(first_contact) });
                     }
                 }
             }
@@ -253,10 +260,30 @@ enum PollKind {
     Health,
 }
 
+#[derive(Clone, Copy)]
+struct ActivePoll {
+    id: i64,
+    site: i64,
+    kind: PollKind,
+}
+
+struct PendingPoll {
+    device: ActivePoll,
+    readback: PollReadback,
+}
+
+fn poll_kind(first_contact: bool) -> PollKind {
+    if first_contact {
+        PollKind::FirstContact
+    } else {
+        PollKind::Health
+    }
+}
+
 fn reserve_polls(
     mut due: Vec<(i64, i64, i64, bool)>,
-    active: &HashMap<Id, i64>,
-    pending: &VecDeque<(i64, PollReadback)>,
+    active: &HashMap<Id, ActivePoll>,
+    pending: &VecDeque<PendingPoll>,
     cursor: &mut i64,
     slots: usize,
 ) -> Vec<(i64, i64, i64, bool)> {
@@ -264,20 +291,61 @@ fn reserve_polls(
     if due.is_empty() {
         *cursor = 0;
     }
-    due.retain(|(id, _, _, _)| {
+    let first_limit = FIRST_CONTACT_SLOTS.min(slots);
+    let health_limit = slots.saturating_sub(first_limit);
+    let count_kind = |kind| {
+        active.values().filter(|poll| poll.kind == kind).count()
+            + pending
+                .iter()
+                .filter(|poll| poll.device.kind == kind)
+                .count()
+    };
+    let mut first_available = first_limit.saturating_sub(count_kind(PollKind::FirstContact));
+    let mut health_available = health_limit.saturating_sub(count_kind(PollKind::Health));
+    let is_in_flight = |id: &i64| {
+        active.values().any(|poll| poll.id == *id)
+            || pending.iter().any(|poll| poll.device.id == *id)
+    };
+    let mut selected = Vec::new();
+    let mut deferred = Vec::new();
+    for item @ (id, _, site, first_contact) in due.drain(..) {
         if available == 0 {
-            return false;
+            break;
         }
-        *cursor = *id;
-        if active.values().any(|active_id| active_id == id)
-            || pending.iter().any(|(device, _)| device == id)
-        {
-            return false;
+        if is_in_flight(&id) {
+            continue;
         }
-        available -= 1;
-        true
-    });
-    due
+        let capacity = if first_contact {
+            &mut first_available
+        } else {
+            &mut health_available
+        };
+        if *capacity > 0 {
+            *capacity -= 1;
+            available -= 1;
+            *cursor = site;
+            selected.push(item);
+        } else {
+            deferred.push(item);
+        }
+    }
+    for item @ (_, _, site, first_contact) in deferred {
+        if available == 0 {
+            break;
+        }
+        let borrowed = if first_contact {
+            &mut health_available
+        } else {
+            &mut first_available
+        };
+        if *borrowed > 0 {
+            *borrowed -= 1;
+            available -= 1;
+            *cursor = site;
+            selected.push(item);
+        }
+    }
+    selected
 }
 
 async fn drain<T: Send + 'static>(mut tasks: JoinSet<T>, deadline: Instant) {
@@ -299,6 +367,7 @@ async fn drain<T: Send + 'static>(mut tasks: JoinSet<T>, deadline: Instant) {
 enum PollOutcome {
     Unverified,
     Verified,
+    SiteBusy,
     Readback(PollReadback),
 }
 
@@ -310,11 +379,12 @@ enum PollReadback {
 async fn reconcile_next(
     queue: &Queue<ClaimWriter>,
     inventory: &Inventory,
-    pending: &mut VecDeque<(i64, PollReadback)>,
+    pending: &mut VecDeque<PendingPoll>,
 ) -> bool {
-    let Some((id, readback)) = pending.pop_front() else {
+    let Some(PendingPoll { device, readback }) = pending.pop_front() else {
         return false;
     };
+    let id = device.id;
     let lookup = async {
         match &readback {
             PollReadback::Claim { revision, lease } => {
@@ -338,7 +408,7 @@ async fn reconcile_next(
         verified
     } else {
         tracing::warn!(device_id = id, "poll.readback_failed");
-        pending.push_back((id, readback));
+        pending.push_back(PendingPoll { device, readback });
         false
     }
 }
@@ -372,7 +442,7 @@ async fn poll_device(
         PollClaim::Skipped => return Ok(PollOutcome::Unverified),
         PollClaim::SiteBusy => {
             record_site_lease_blocked(kind, id);
-            return Ok(PollOutcome::Unverified);
+            return Ok(PollOutcome::SiteBusy);
         }
         PollClaim::Unconfirmed(lease, _source) => {
             return Ok(PollOutcome::Readback(PollReadback::Claim {

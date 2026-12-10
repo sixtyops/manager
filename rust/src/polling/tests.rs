@@ -252,11 +252,14 @@ async fn live_poller_never_exceeds_default_or_stored_slots() {
 
 #[test]
 fn reserve_polls_uses_configured_concurrency() {
-    let due = (1..=64).map(|id| (id, 0, 1, id == 1)).collect();
+    let due = (1..=64).map(|id| (id, 0, id, id <= 20)).collect();
     let mut cursor = 0;
     let reserved = reserve_polls(due, &HashMap::new(), &VecDeque::new(), &mut cursor, 48);
     assert_eq!(reserved.len(), 48);
-    assert!(reserved[0].3);
+    assert_eq!(reserved.iter().filter(|poll| poll.3).count(), 16);
+    assert_eq!(reserved.iter().filter(|poll| !poll.3).count(), 32);
+    assert_eq!(reserved.first().map(|poll| poll.2), Some(1));
+    assert_eq!(reserved.last().map(|poll| poll.2), Some(52));
 }
 
 #[tokio::test]
@@ -300,10 +303,17 @@ async fn failed_claim_readback_keeps_the_device_fenced_and_releases_restore() {
 
     service.pool().close().await;
     let _restore_permit = timeout(Duration::from_secs(1), &mut restore).await.unwrap();
-    let mut pending = VecDeque::from([(1, readback)]);
+    let mut pending = VecDeque::from([PendingPoll {
+        device: ActivePoll {
+            id: 1,
+            site: 1,
+            kind: PollKind::Health,
+        },
+        readback,
+    }]);
     for _ in 0..2 {
         reconcile_next(service.queue(), &inventory, &mut pending).await;
-        assert_eq!(pending.front().map(|(id, _)| *id), Some(1));
+        assert_eq!(pending.front().map(|poll| poll.device.id), Some(1));
     }
 }
 
@@ -381,26 +391,32 @@ async fn unresolved_claims_reserve_poll_slots_and_fence_deleted_devices() {
         .unwrap();
     }
     let due = inventory.due_polls(0).await.unwrap();
+    let PollOutcome::Readback(readback) = poll_device(
+        queue,
+        &inventory,
+        &gate,
+        &mut receiver,
+        (1, 0, 1),
+        PollKind::FirstContact,
+    )
+    .await
+    .unwrap() else {
+        panic!("expected an uncertain claim");
+    };
+    assert!(matches!(readback, PollReadback::Claim { .. }));
+    pending.push_back(PendingPoll {
+        device: ActivePoll {
+            id: 1,
+            site: 1,
+            kind: PollKind::FirstContact,
+        },
+        readback,
+    });
     let mut cursor = 0;
-    for id in 1..extra {
-        let reserved = reserve_polls(due.clone(), &active, &pending, &mut cursor, MAX_POLL_SLOTS);
-        assert_eq!(reserved.len(), MAX_POLL_SLOTS - pending.len());
-        assert_eq!(reserved.first().map(|(id, _, _, _)| *id), Some(id));
-        let PollOutcome::Readback(readback) = poll_device(
-            queue,
-            &inventory,
-            &gate,
-            &mut receiver,
-            (id, 0, 1),
-            PollKind::FirstContact,
-        )
-        .await
-        .unwrap() else {
-            panic!("expected an uncertain claim");
-        };
-        assert!(matches!(readback, PollReadback::Claim { .. }));
-        pending.push_back((id, readback));
-    }
+    let other_sites = (2..=5).map(|id| (id, 0, id, true)).collect();
+    let reserved = reserve_polls(other_sites, &active, &pending, &mut cursor, MAX_POLL_SLOTS);
+    assert_eq!(reserved.len(), MAX_POLL_SLOTS - 1);
+    assert_eq!(reserved.first().map(|poll| poll.0), Some(2));
 
     sqlx::query("DELETE FROM devices WHERE id = 1")
         .execute(database.pool())
@@ -414,16 +430,16 @@ async fn unresolved_claims_reserve_poll_slots_and_fence_deleted_devices() {
             []
         );
     }
-    assert_eq!(pending.len(), MAX_POLL_SLOTS);
-    assert_eq!(pending.front().map(|(id, _)| *id), Some(1));
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending.front().map(|poll| poll.device.id), Some(1));
 
     drop(held);
     reconcile_next(queue, &inventory, &mut pending).await;
-    assert_eq!(pending.len(), MAX_POLL_SLOTS - 1);
+    assert_eq!(pending.len(), 0);
     let due = inventory.due_polls(0).await.unwrap();
     assert_eq!(
         reserve_polls(due, &active, &pending, &mut cursor, MAX_POLL_SLOTS),
-        [(extra, 0, 1, true)]
+        [(2, 0, 1, true)]
     );
 }
 
