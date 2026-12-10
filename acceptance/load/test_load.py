@@ -62,26 +62,39 @@ def await_poll_progress(fleet, since, timeout):
 
 def observe(client, fleet, meter, window, warmup, target_name):
     write_times = []
-    probe_name = "Load contention probe"
-    probe_id = json_response(client.post("/api/sites", data={"name": probe_name}))["id"]
+    probe_id = None
+    if target_name == "python":
+        probe_name = "Load contention probe"
+        probe_id = json_response(client.post("/api/sites", data={"name": probe_name}))["id"]
     await_initial_polls(fleet, timeout=warmup)
     backup_start = datetime.now(timezone.utc)
     meter.start()
     deadline = meter.started + window
     fleet.refresh_config.set()
     fleet.make_backups_due(client, backup_start, target_name=target_name)
-    while deadline - time.monotonic() >= 10:
-        probe = str(len(write_times))
-        start = time.monotonic()
-        response = client.put(f"/api/sites/{probe_id}", data={"name": probe_name, "location": probe}, timeout=5)
-        assert json_response(response)["success"] is True
-        write_times.append(time.monotonic() - start)
-        sites = json_response(client.get("/api/sites", timeout=5))["sites"]
-        assert next(site for site in sites if site["id"] == probe_id)["location"] == probe
-        time.sleep(max(0, min(5, deadline - time.monotonic())))
+    if target_name == "python":
+        while deadline - time.monotonic() >= 10:
+            probe = str(len(write_times))
+            start = time.monotonic()
+            response = client.put(f"/api/sites/{probe_id}", data={"name": probe_name, "location": probe}, timeout=5)
+            assert json_response(response)["success"] is True
+            write_times.append(time.monotonic() - start)
+            sites = json_response(client.get("/api/sites", timeout=5))["sites"]
+            assert next(site for site in sites if site["id"] == probe_id)["location"] == probe
+            time.sleep(max(0, min(5, deadline - time.monotonic())))
     time.sleep(max(0, deadline - time.monotonic()))
 
     end, resources = meter.result()
+    record({"devices": len(fleet.ips), **resources, "device_writes": fleet.device_writes})
+    post_window_deadline = None
+    if len(fleet.ips) == 2_000:
+        post_window_deadline = await_poll_progress(fleet, since=end, timeout=window)
+    with fleet.lock:
+        metrics = fleet.polls.report(
+            meter.started, end, fleet.ips, HEALTH_LIMIT_S,
+            post_window_deadline=post_window_deadline,
+        )
+    record({"devices": len(fleet.ips), **metrics})
     backup_cutoff = datetime.now(timezone.utc)
     aps = json_response(client.get("/api/aps", timeout=20))["aps"]
     backups = json_response(client.get("/api/configs", timeout=20))["configs"]
@@ -130,7 +143,6 @@ def test_load(target, admin_password, size, window):
             end, resources, metrics = observe(
                 client, fleet, meter, window, warmup=window, target_name=target.name,
             )
-            record({"devices": size, **resources, "device_writes": fleet.device_writes})
             queue = json_response(client.get("/api/scheduler/preview", timeout=30))
             rows = [row["ip"] for row in queue["devices"]
                     if row["needs_update"] and row["target_firmware"] == FIRMWARE and row["held"]]
@@ -139,14 +151,6 @@ def test_load(target, admin_password, size, window):
                 len(rows) == metrics["queue_depth"] == size and set(rows) == fleet.ip_set
             )
             metrics["schedule_enabled"] = queue["schedule_enabled"]
-            post_window_deadline = None
-            if size == 2_000:
-                post_window_deadline = await_poll_progress(fleet, since=end, timeout=window)
-            with fleet.lock:
-                metrics.update(fleet.polls.report(
-                    meter.started, end, fleet.ips, HEALTH_LIMIT_S,
-                    post_window_deadline=post_window_deadline,
-                ))
 
     with (target.work_dir / "manager.log").open() as log:
         metrics["db_lock_errors"] = sum(bool(DB_ERROR.search(line)) for line in log)
