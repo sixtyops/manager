@@ -48,6 +48,11 @@ mod eligibility;
 mod framing;
 mod policy;
 mod reclaim;
+#[expect(
+    dead_code,
+    reason = "B7d rollout engine connects to B7a stage dispatch in a later slice"
+)]
+mod rollout;
 
 const MAX_IMAGE: usize = 500 * 1024 * 1024;
 const MAX_BODY: usize = MAX_IMAGE + 4096;
