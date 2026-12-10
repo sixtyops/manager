@@ -279,6 +279,13 @@ fn roster_check(config: &GateConfig, input: &GateInput) -> CheckResult {
     if let Some(detail) = stale_detail(input.now_ms, e.observed_at_ms, config.max_evidence_age_ms) {
         return result(kind, Verdict::Unknown, detail);
     }
+    if e.observed_at_ms < input.stage_started_at_ms {
+        return result(
+            kind,
+            Verdict::Unknown,
+            "roster evidence predates stage start",
+        );
+    }
     let r = &e.value;
     let complete = r.expected.iter().all(|id| r.returned.contains(id));
     let deadline = input
@@ -536,6 +543,21 @@ mod tests {
         let d = evaluate(&approved(), &late);
         assert_eq!(d.outcome, Outcome::Hold);
         assert_eq!(d.checks.last().unwrap().verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn cpe_roster_must_be_observed_after_stage_start() {
+        let mut ev = passing();
+        ev[2] = roster(START - 1, Some(START + 1_000));
+        let before = evaluate(&approved(), &input(ev));
+        assert_eq!(before.outcome, Outcome::Hold);
+        assert_eq!(before.checks.last().unwrap().verdict, Verdict::Unknown);
+
+        let mut ev = passing();
+        ev[2] = roster(START + 1, Some(START + 1_000));
+        let after = evaluate(&approved(), &input(ev));
+        assert_eq!(after.outcome, Outcome::Pass);
+        assert_eq!(after.checks[2].verdict, Verdict::Pass);
     }
 
     #[test]
