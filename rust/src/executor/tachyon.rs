@@ -1,4 +1,10 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
+
+use crate::config_restore::apply::{
+    ApplyHold, ApplyOutcome, ApplyUnknown, SendError, is_safe_field,
+};
+use crate::config_restore::{RestoreOutcome, RestoreView, build_restore_patch};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE};
 use fernet::Fernet;
@@ -18,7 +24,10 @@ use crate::{
 #[path = "release.rs"]
 mod release;
 
-use super::{ClaimAudit, ClockReading, DispatchFence, Lease, Queue, QueueError, ResultEvidence};
+use super::{
+    Capture, ClaimAudit, ClockReading, DispatchFence, DispatchPermit, Lease, Queue, QueueError,
+    ResultEvidence,
+};
 
 pub(super) struct PrePush<'a> {
     pub(super) target: &'a Target<'a>,
@@ -26,6 +35,28 @@ pub(super) struct PrePush<'a> {
     pub(super) server: &'a str,
     pub(super) before: &'a Value,
     pub(super) desired: &'a Value,
+}
+
+/// Closed until bench evidence proves the Tachyon partial-apply write.
+/// A later bench-backed change flips this; nothing may reuse the NTP
+/// full-document send in the meantime.
+pub(super) const RESTORE_DISPATCH_OPEN: bool = false;
+
+const RESTORE_MAGIC: &[u8] = b"manager-restore-v1:";
+
+pub(super) struct RestorePre<'a> {
+    pub(super) target: &'a Target<'a>,
+    pub(super) firmware: &'a str,
+    pub(super) patch: &'a BTreeMap<String, Value>,
+    pub(super) before: &'a Value,
+}
+
+pub(super) struct RestorePost<'a> {
+    pub(super) store: &'a SecretStore,
+    pub(super) target: &'a Target<'a>,
+    pub(super) firmware: &'a str,
+    pub(super) document: Value,
+    pub(super) patch: &'a BTreeMap<String, Value>,
 }
 
 pub(super) struct PostPush<'a> {
@@ -134,7 +165,14 @@ impl<A: ClaimAudit> Queue<A> {
         };
         on_operation("grant write permit", None);
         let permit = self
-            .grant_with_capture(store, lease, target_id, fence, &clock, Some(&pre))
+            .grant_with_capture(
+                store,
+                lease,
+                target_id,
+                fence,
+                &clock,
+                Some(Capture::Ntp(&pre)),
+            )
             .await?;
         let attempt = (target_id, permit.attempt_id());
         if prepared.before != prepared.desired {
@@ -256,6 +294,134 @@ impl<A: ClaimAudit> Queue<A> {
             self.release_for_tachyon_recovery(lease, clock).await?;
         }
         Ok(resolved)
+    }
+
+    /// Restore one approved Safe patch through the B5c executor, reusing
+    /// the pinned Tachyon session. Re-reads and rebuilds under the lease
+    /// first; any drift holds with zero writes. Real dispatch is closed
+    /// (`RESTORE_DISPATCH_OPEN`) until bench evidence proves partial apply.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage or permit error. Uncertain effects stay
+    /// outstanding for recovery and are never resent from here.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep lease, fence, pinned target and approved patch explicit"
+    )]
+    pub async fn execute_tachyon_restore(
+        &self,
+        store: &SecretStore,
+        lease: &Lease,
+        target_id: i64,
+        fence: &DispatchFence<'_>,
+        target: &Target<'_>,
+        credential: &Credential<'_>,
+        firmware: &str,
+        identity: &crate::config_restore::DeviceIdentity,
+        snapshot: &RestoreView,
+        approved_fields: &[&str],
+        approved_patch: &BTreeMap<String, Value>,
+        clock: impl Fn() -> ClockReading,
+    ) -> Result<ApplyOutcome, QueueError> {
+        let preflight = Target {
+            deadline: request_deadline(target, lease, clock()),
+            ..*target
+        };
+        let document = match read_with_deadline(&preflight, credential, firmware).await {
+            Ok(document) => document,
+            Err(error) => {
+                return Ok(ApplyOutcome::Held(ApplyHold::LiveReadFailed(format!(
+                    "{error:?}"
+                ))));
+            }
+        };
+        let live = RestoreView::new(identity.clone(), document.clone());
+        let rebuilt = match build_restore_patch(&live, snapshot, approved_fields) {
+            RestoreOutcome::Patch(patch) => patch,
+            RestoreOutcome::NoOp => {
+                return Ok(if approved_patch.is_empty() {
+                    ApplyOutcome::NoOp
+                } else {
+                    ApplyOutcome::Held(ApplyHold::PatchChanged)
+                });
+            }
+            RestoreOutcome::Hold(reason) => {
+                return Ok(ApplyOutcome::Held(ApplyHold::RebuildHeld(reason)));
+            }
+        };
+        if &rebuilt != approved_patch {
+            return Ok(ApplyOutcome::Held(ApplyHold::PatchChanged));
+        }
+        for field in approved_patch.keys() {
+            if !is_safe_field(field) {
+                return Ok(ApplyOutcome::Held(ApplyHold::NonSafeField(field.clone())));
+            }
+        }
+        let pre = RestorePre {
+            target,
+            firmware,
+            patch: approved_patch,
+            before: &document,
+        };
+        let mut permit = self
+            .grant_with_capture(
+                store,
+                lease,
+                target_id,
+                fence,
+                &clock,
+                Some(Capture::Restore(&pre)),
+            )
+            .await?;
+        let digest = restore_patch_digest(target, firmware, approved_patch)?;
+        let sent = dispatch_restore_once(&mut permit, digest, approved_patch, |_| {
+            Err(SendError::Failed("partial apply unproven".into()))
+        });
+        match sent {
+            ApplyOutcome::Held(hold) => return Ok(ApplyOutcome::Held(hold)),
+            ApplyOutcome::Unknown(unknown) => {
+                self.release_for_tachyon_recovery(lease, &clock).await?;
+                return Ok(ApplyOutcome::Unknown(unknown));
+            }
+            ApplyOutcome::NoOp => return Ok(ApplyOutcome::NoOp),
+            ApplyOutcome::Applied { .. } => {}
+        }
+        let document = match read_after_write(target, lease, &clock, credential, firmware).await {
+            Ok(document) => document,
+            Err(error) => {
+                self.release_for_tachyon_recovery(lease, &clock).await?;
+                return Ok(ApplyOutcome::Unknown(ApplyUnknown::ReadBackFailed(
+                    format!("{error:?}"),
+                )));
+            }
+        };
+        let bad = approved_patch
+            .iter()
+            .find(|(path, value)| document.pointer(path) != Some(*value))
+            .map_or_default(|(path, _)| path.clone());
+        let post = RestorePost {
+            store,
+            target,
+            firmware,
+            document: document.clone(),
+            patch: approved_patch,
+        };
+        let resolved = self
+            .record_result(
+                lease,
+                (target_id, permit.attempt_id()),
+                ResultEvidence::Restore(post),
+                &clock,
+            )
+            .await?;
+        if resolved {
+            return Ok(ApplyOutcome::Applied {
+                fields: approved_patch.len(),
+            });
+        }
+        self.release_for_tachyon_recovery(lease, &clock).await?;
+        Ok(ApplyOutcome::Unknown(ApplyUnknown::ReadBackMismatch(bad)))
     }
 
     async fn release_for_tachyon_recovery(
@@ -444,6 +610,100 @@ pub(super) async fn verify_readback(
     };
     let snapshot = snapshot(post.store, tx, target_id, now, export).await?;
     Ok(Some((snapshot, *state == NO_WRITE)))
+}
+
+/// Send one approved restore patch once, under its bound permit.
+/// While dispatch is closed this returns Held before any bytes and the
+/// send closure is never called.
+pub(super) fn dispatch_restore_once(
+    permit: &mut DispatchPermit,
+    digest: [u8; 32],
+    patch: &BTreeMap<String, Value>,
+    send: impl FnOnce(&BTreeMap<String, Value>) -> Result<(), SendError>,
+) -> ApplyOutcome {
+    if !RESTORE_DISPATCH_OPEN {
+        return ApplyOutcome::Held(ApplyHold::PartialApplyUnproven);
+    }
+    if permit.consume_restore(digest).is_err() {
+        return ApplyOutcome::Held(ApplyHold::PermitDenied(
+            "restore permit mismatch or already consumed".into(),
+        ));
+    }
+    match send(patch) {
+        Ok(()) => ApplyOutcome::Applied {
+            fields: patch.len(),
+        },
+        Err(SendError::LostReply) => ApplyOutcome::Unknown(ApplyUnknown::LostReply),
+        Err(SendError::Failed(why)) => ApplyOutcome::Unknown(ApplyUnknown::SendFailed(why)),
+    }
+}
+
+pub(super) fn restore_patch_digest(
+    target: &Target<'_>,
+    firmware: &str,
+    patch: &BTreeMap<String, Value>,
+) -> Result<[u8; 32], QueueError> {
+    let frame = Zeroizing::new(
+        serde_json::to_vec(&(
+            target.address,
+            target.approved_pin,
+            &target.expected.model,
+            target.expected.role,
+            &target.expected.verified_serial,
+            firmware,
+            patch,
+        ))
+        .map_err(|_| QueueError::TransitionRejected)?,
+    );
+    Ok(Sha256::digest(frame.as_slice()).into())
+}
+
+pub(super) async fn capture_restore_proof(
+    store: &SecretStore,
+    tx: &mut Transaction<'_, Sqlite>,
+    pre: &RestorePre<'_>,
+) -> Result<String, QueueError> {
+    if pre.patch.is_empty() {
+        return Err(QueueError::TransitionRejected);
+    }
+    let cipher = proof_cipher(store, tx).await?;
+    let mut frame = RESTORE_MAGIC.to_vec();
+    frame.extend_from_slice(&restore_patch_digest(pre.target, pre.firmware, pre.patch)?);
+    Ok(cipher.encrypt(&frame))
+}
+
+pub(super) async fn verify_restore_readback(
+    tx: &mut Transaction<'_, Sqlite>,
+    target_id: i64,
+    now: i64,
+    encrypted: &str,
+    post: RestorePost<'_>,
+) -> Result<Option<(i64, bool)>, QueueError> {
+    if !matches_inventory(tx, target_id, post.target, post.firmware).await? {
+        return Ok(None);
+    }
+    let cipher = proof_cipher(post.store, tx).await?;
+    let Ok(frame) = cipher.decrypt(encrypted) else {
+        return Ok(None);
+    };
+    let Some(expected) = frame.strip_prefix(RESTORE_MAGIC) else {
+        return Ok(None);
+    };
+    if expected != restore_patch_digest(post.target, post.firmware, post.patch)? {
+        return Ok(None);
+    }
+    if post
+        .patch
+        .iter()
+        .any(|(path, value)| post.document.pointer(path) != Some(value))
+    {
+        return Ok(None);
+    }
+    let Value::Object(export) = post.document else {
+        return Ok(None);
+    };
+    let snapshot = snapshot(post.store, tx, target_id, now, export).await?;
+    Ok(Some((snapshot, false)))
 }
 
 pub(super) async fn snapshot(

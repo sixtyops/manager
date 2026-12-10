@@ -13,7 +13,7 @@ mod schedule;
 #[path = "tachyon.rs"]
 mod tachyon;
 
-use tachyon::{PostPush, PrePush};
+use tachyon::{PostPush, PrePush, RestorePost, RestorePre};
 
 /// The approved intent and AP ownership observed before requesting dispatch.
 pub struct DispatchFence<'a> {
@@ -29,6 +29,8 @@ pub struct DispatchPermit {
     job: i64,
     target: i64,
     attempt: i64,
+    restore_digest: Option<[u8; 32]>,
+    restore_consumed: bool,
 }
 
 impl DispatchPermit {
@@ -49,6 +51,37 @@ impl DispatchPermit {
     pub fn target_id(&self) -> i64 {
         self.target
     }
+
+    /// Consume a restore permit once, only for the bound patch digest.
+    pub(crate) fn consume_restore(&mut self, digest: [u8; 32]) -> Result<(), QueueError> {
+        if self.restore_consumed || self.restore_digest != Some(digest) {
+            return Err(QueueError::TransitionRejected);
+        }
+        self.restore_consumed = true;
+        Ok(())
+    }
+}
+
+/// Evidence captured into `config_write_attempts.config_proof` at grant.
+#[derive(Clone, Copy)]
+enum Capture<'a> {
+    Ntp(&'a PrePush<'a>),
+    Restore(&'a RestorePre<'a>),
+}
+
+impl<'a> Capture<'a> {
+    fn firmware(self) -> &'a str {
+        match self {
+            Self::Ntp(pre) => pre.firmware,
+            Self::Restore(pre) => pre.firmware,
+        }
+    }
+    fn before(self) -> &'a serde_json::Value {
+        match self {
+            Self::Ntp(pre) => pre.before,
+            Self::Restore(pre) => pre.before,
+        }
+    }
 }
 
 /// A known result for the outstanding attempt.
@@ -65,6 +98,7 @@ pub enum AttemptOutcome {
 enum ResultEvidence<'a> {
     Known(AttemptOutcome),
     Tachyon(PostPush<'a>),
+    Restore(RestorePost<'a>),
 }
 
 impl<A: ClaimAudit> Queue<A> {
@@ -189,7 +223,7 @@ impl<A: ClaimAudit> Queue<A> {
         target_id: i64,
         fence: &DispatchFence<'_>,
         read_clock: impl Fn() -> ClockReading,
-        capture: Option<&PrePush<'_>>,
+        capture: Option<Capture<'_>>,
     ) -> Result<DispatchPermit, QueueError> {
         let _slot = config_store.slot_readers.read().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -251,7 +285,10 @@ impl<A: ClaimAudit> Queue<A> {
             lease.job_id,
             target_id,
             observed_at,
-            capture.map(|pre| (pre.firmware, pre.server)),
+            match capture {
+                Some(Capture::Ntp(pre)) => Some((pre.firmware, pre.server)),
+                _ => None,
+            },
         )
         .await
         {
@@ -260,27 +297,52 @@ impl<A: ClaimAudit> Queue<A> {
             Err(error) => return Err(error),
         };
         let mut pre_push_tx = tx.begin().await?;
-        let (pre_push, proof) = if let (Some(pre), Some(_)) = (capture, firmware_fresh_until_ms) {
-            if !tachyon::matches_inventory(&mut pre_push_tx, target_id, pre.target, pre.firmware)
+        let (pre_push, proof, restore_digest) = match (capture, firmware_fresh_until_ms) {
+            (Some(cap), Some(_)) => {
+                let cap_target = match cap {
+                    Capture::Ntp(pre) => pre.target,
+                    Capture::Restore(pre) => pre.target,
+                };
+                if !tachyon::matches_inventory(
+                    &mut pre_push_tx,
+                    target_id,
+                    cap_target,
+                    cap.firmware(),
+                )
                 .await?
-            {
-                return Err(QueueError::TransitionRejected);
+                {
+                    return Err(QueueError::TransitionRejected);
+                }
+                let verification = match cap {
+                    Capture::Ntp(pre) => {
+                        tachyon::capture_proof(config_store, &mut pre_push_tx, pre).await?
+                    }
+                    Capture::Restore(pre) => {
+                        tachyon::capture_restore_proof(config_store, &mut pre_push_tx, pre).await?
+                    }
+                };
+                let Some(export) = cap.before().as_object() else {
+                    return Err(QueueError::TransitionRejected);
+                };
+                let snapshot = tachyon::snapshot(
+                    config_store,
+                    &mut pre_push_tx,
+                    target_id,
+                    now.utc_ms,
+                    export.clone(),
+                )
+                .await?;
+                let digest = match cap {
+                    Capture::Restore(pre) => Some(tachyon::restore_patch_digest(
+                        pre.target,
+                        pre.firmware,
+                        pre.patch,
+                    )?),
+                    Capture::Ntp(_) => None,
+                };
+                (Some(snapshot), Some(verification), digest)
             }
-            let verification = tachyon::capture_proof(config_store, &mut pre_push_tx, pre).await?;
-            let Some(export) = pre.before.as_object() else {
-                return Err(QueueError::TransitionRejected);
-            };
-            let snapshot = tachyon::snapshot(
-                config_store,
-                &mut pre_push_tx,
-                target_id,
-                now.utc_ms,
-                export.clone(),
-            )
-            .await?;
-            (Some(snapshot), Some(verification))
-        } else {
-            (None, None)
+            _ => (None, None, None),
         };
         let ready = read_clock();
         if ready.utc_ms >= window_cutoff
@@ -341,6 +403,8 @@ impl<A: ClaimAudit> Queue<A> {
             job: lease.job_id,
             target: target_id,
             attempt: attempt_id,
+            restore_digest,
+            restore_consumed: false,
         })
     }
 
@@ -489,6 +553,7 @@ impl<A: ClaimAudit> Queue<A> {
     ) -> Result<bool, QueueError> {
         let _slot = match &evidence {
             ResultEvidence::Tachyon(post) => Some(post.store.slot_readers.read().await),
+            ResultEvidence::Restore(post) => Some(post.store.slot_readers.read().await),
             ResultEvidence::Known(_) => None,
         };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -514,6 +579,16 @@ impl<A: ClaimAudit> Queue<A> {
                 let Some((snapshot, no_write)) =
                     tachyon::verify_readback(&mut tx, target_id, now.utc_ms, &encrypted, post)
                         .await?
+                else {
+                    return Ok(false);
+                };
+                (AttemptOutcome::Succeeded, Some(snapshot), no_write)
+            }
+            (ResultEvidence::Restore(post), Some(encrypted)) => {
+                let Some((snapshot, no_write)) = tachyon::verify_restore_readback(
+                    &mut tx, target_id, now.utc_ms, &encrypted, post,
+                )
+                .await?
                 else {
                     return Ok(false);
                 };
@@ -630,6 +705,207 @@ async fn finish_capture(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_permit_binds_digest_single_use_and_closed_dispatch_sends_zero() {
+        use crate::config_restore::apply::{ApplyHold, ApplyOutcome};
+        use crate::read_contract::{ExpectedIdentity, Role, Target};
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let identity = ExpectedIdentity {
+            model: "Tachyon".into(),
+            role: Role::Ap,
+            verified_serial: Some("s".into()),
+        };
+        let target = Target {
+            address: "192.0.2.1:443".parse().unwrap(),
+            approved_pin: Some([0; 32]),
+            expected: &identity,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+        };
+        let patch: BTreeMap<String, serde_json::Value> =
+            BTreeMap::from([("/system/name".to_string(), json!("snap"))]);
+        let digest = tachyon::restore_patch_digest(&target, "fw", &patch).unwrap();
+        let mut permit = DispatchPermit {
+            job: 1,
+            target: 7,
+            attempt: 100,
+            restore_digest: Some(digest),
+            restore_consumed: false,
+        };
+        assert_eq!(permit.restore_digest, Some(digest));
+        assert!(permit.consume_restore([9; 32]).is_err());
+        permit.consume_restore(digest).unwrap();
+        assert!(permit.consume_restore(digest).is_err());
+
+        let mut sent = 0usize;
+        let mut permit = DispatchPermit {
+            job: 1,
+            target: 7,
+            attempt: 100,
+            restore_digest: Some(digest),
+            restore_consumed: false,
+        };
+        let outcome = tachyon::dispatch_restore_once(&mut permit, digest, &patch, |_| {
+            sent += 1;
+            Ok(())
+        });
+        assert_eq!(outcome, ApplyOutcome::Held(ApplyHold::PartialApplyUnproven));
+        assert_eq!(sent, 0);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Share one consistent isolated attempt fixture across restore outcomes"
+    )]
+    async fn restore_record_result_unknown_case(document: serde_json::Value, succeeds: bool) {
+        use crate::{
+            admission::ClaimWriter,
+            queue::LeaseRequest,
+            read_contract::{ExpectedIdentity, Role, Target},
+        };
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let (_dir, database, store) = test_store().await;
+        let now = ClockReading {
+            utc_ms: 1_000,
+            monotonic: std::time::Instant::now(),
+        };
+        let request = LeaseRequest::new("recovery", now, 111_000).unwrap();
+        let lease = request.lease("1", 1, 2);
+        let identity = ExpectedIdentity {
+            model: "TNA-301".into(),
+            role: Role::Ap,
+            verified_serial: Some("fixture-serial".into()),
+        };
+        let target = Target {
+            address: "192.0.2.1:443".parse().unwrap(),
+            approved_pin: Some([0; 32]),
+            expected: &identity,
+            deadline: lease.deadline.instant.into(),
+        };
+        let patch: BTreeMap<String, serde_json::Value> = BTreeMap::from([
+            ("/system/name".to_string(), json!("snap-name")),
+            ("/system/timezone".to_string(), json!("Etc/UTC")),
+        ]);
+        let before = json!({"system": {"name": "live-name", "timezone": "Etc/UTC"}});
+        let firmware = "fixture-firmware";
+        let mut tx = database.pool().begin().await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO sites (id, name) VALUES (1, 'test');
+             INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture');
+             INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version,
+                                  verified_serial, firmware_version, pinned_fingerprint)
+             VALUES (1, '192.0.2.1', 1, 'tachyon', 'TNA-301', 'ap', 'fixture', 1,
+                     'fixture-serial', 'fixture-firmware', zeroblob(32));
+             INSERT INTO audit_events (id, actor, request_id, action)
+             VALUES (100, 'operator', 'test', 'write');
+             INSERT INTO queue_jobs VALUES (1, 'config:test', '1', 'dispatching', 0, 0);
+             INSERT INTO queue_site_leases VALUES ('1', 1, 'recovery', 111000, 2);
+             INSERT INTO config_job_admission
+                (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids,
+                 dispatch_target_id, dispatch_audit_id, dispatch_window_start_date,
+                 dispatch_window_cutoff_at)
+             VALUES (1, 1, 'operator', 'test', X'01', '{}', '[1]', 1, 100, '2020-12-09', 10000);",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let pre = RestorePre {
+            target: &target,
+            firmware,
+            patch: &patch,
+            before: &before,
+        };
+        let proof = tachyon::capture_restore_proof(&store, &mut tx, &pre)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO config_write_attempts
+                (id, job_id, target_id, ap_id, lease_generation, intent_digest, started_at, config_proof)
+             VALUES (100, 1, 1, 1, 1, X'01', 1, ?)",
+        )
+        .bind(proof)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let queue = Queue::new(database.pool().clone(), ClaimWriter, || now)
+            .await
+            .unwrap();
+        // Each case uses its own fresh attempt. Unknown cases remain reserved.
+        let document = if succeeds {
+            let mut document: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../tests/fixtures/tachyon/management_zone_dhcp.json"
+            ))
+            .unwrap();
+            document["system"] = serde_json::json!({
+                "users": [{"username": "fixture"}],
+                "name": "snap-name",
+                "timezone": "Etc/UTC"
+            });
+            document["services"] = serde_json::json!({"snmp": {
+                "enabled": true,
+                "v2": {"ro": {"enabled": true, "community": "fixture-community"}},
+                "v3": {"rw": {"enabled": false, "user": "fixture-snmp-user"}},
+                "use_hw_uptime": false
+            }});
+            document
+        } else {
+            document
+        };
+        let evidence = ResultEvidence::Restore(RestorePost {
+            store: &store,
+            target: &target,
+            firmware,
+            document,
+            patch: &patch,
+        });
+        assert_eq!(
+            queue
+                .record_result(&lease, (1, 100), evidence, || now)
+                .await
+                .unwrap(),
+            succeeds
+        );
+        let (ap_id, outcome): (i64, Option<String>) =
+            sqlx::query_as("SELECT ap_id, outcome FROM config_write_attempts WHERE id = 100")
+                .fetch_one(database.pool())
+                .await
+                .unwrap();
+        assert_eq!(ap_id, 1);
+        assert_eq!(outcome.as_deref(), succeeds.then_some("succeeded"));
+    }
+
+    #[tokio::test]
+    async fn restore_mismatch_keeps_unknown_attempt_reserved() {
+        restore_record_result_unknown_case(
+            serde_json::json!({"system": {"name": "other", "timezone": "Etc/UTC"}}),
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn restore_lost_reply_keeps_unknown_attempt_reserved() {
+        restore_record_result_unknown_case(
+            serde_json::json!({"system": {"name": "live-name", "timezone": "Etc/UTC"}}),
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn restore_all_match_succeeds_on_fresh_attempt() {
+        restore_record_result_unknown_case(
+            serde_json::json!({"system": {"name": "snap-name", "timezone": "Etc/UTC"}}),
+            true,
+        )
+        .await;
+    }
 
     async fn test_store() -> (
         tempfile::TempDir,

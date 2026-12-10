@@ -49,6 +49,9 @@ pub enum ApplyHold {
     NonSafeField(String),
     /// The B5c permit (or its fence) was refused.
     PermitDenied(String),
+    /// Real restore dispatch is closed until bench evidence proves the
+    /// partial-apply write path. Nothing was sent.
+    PartialApplyUnproven,
 }
 
 impl std::fmt::Display for ApplyHold {
@@ -59,6 +62,7 @@ impl std::fmt::Display for ApplyHold {
             Self::PatchChanged => f.write_str("patch changed since approval"),
             Self::NonSafeField(path) => write!(f, "field outside Safe class: {path}"),
             Self::PermitDenied(why) => write!(f, "permit denied: {why}"),
+            Self::PartialApplyUnproven => f.write_str("partial apply unproven"),
         }
     }
 }
@@ -430,6 +434,28 @@ mod tests {
         );
         assert_eq!(device.sends.len(), 1);
         assert_eq!(device.readbacks, 0);
+    }
+
+    #[test]
+    fn identity_drift_holds_with_zero_writes() {
+        let snapshot = view(json!({"system": {"name": "snap-name"}}));
+        let approved = patch(&[("/system/name", json!("snap-name"))]);
+        let mut device = FakeDevice::new(json!({"system": {"name": "live-name"}}));
+        device.live = RestoreView::new(
+            DeviceIdentity::new("Tachyon", "Tachyon", 9, "export-v1"),
+            json!({"system": {"name": "live-name"}}),
+        );
+
+        let outcome = apply_restore_patch(&mut device, &snapshot, &["/system/name"], &approved);
+
+        assert_eq!(
+            outcome,
+            ApplyOutcome::Held(ApplyHold::RebuildHeld(
+                crate::config_restore::HoldReason::WrongMajor
+            ))
+        );
+        assert_eq!(device.sends.len(), 0);
+        assert_eq!(device.grants, 0);
     }
 
     #[test]

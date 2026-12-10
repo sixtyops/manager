@@ -28,6 +28,9 @@ mod bootstrap {
 mod config;
 #[path = "../../src/config_preview/mod.rs"]
 mod config_preview;
+#[allow(dead_code, reason = "NTP examples do not exercise the restore executor")]
+#[path = "../../src/config_restore/mod.rs"]
+mod config_restore;
 #[path = "../../src/executor/mod.rs"]
 mod executor;
 #[path = "../../src/firmware/mod.rs"]
