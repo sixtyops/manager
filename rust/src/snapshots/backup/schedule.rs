@@ -1,8 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
+use futures_util::TryStreamExt;
 use tokio::{
     sync::RwLock,
-    time::{MissedTickBehavior, interval},
+    time::{MissedTickBehavior, interval, sleep},
 };
 
 use crate::{bootstrap::write_gate::SharedWritePermit, queue::backup::DAILY_INTERVAL_MS};
@@ -10,6 +11,8 @@ use crate::{bootstrap::write_gate::SharedWritePermit, queue::backup::DAILY_INTER
 use super::{Backups, Error};
 
 const FIRST_BACKUP_DELAY_SECS: i64 = 3_600;
+const STALE_BACKUP_AFTER_MS: i64 = 36 * 60 * 60 * 1_000;
+const STALE_BACKUP_REPEAT: Duration = Duration::from_hours(1);
 
 impl Backups {
     pub(crate) async fn run_schedule(&self, gate: Arc<RwLock<()>>) {
@@ -32,7 +35,44 @@ impl Backups {
             biased;
             _ = stopping.wait_for(Option::is_some) => {},
             () = maintenance => {},
+            () = self.monitor_stale_backups() => {},
         }
+    }
+
+    async fn monitor_stale_backups(&self) {
+        loop {
+            // Wait even after startup so restarts cannot repeat an alert early.
+            sleep(STALE_BACKUP_REPEAT).await;
+            if self
+                .report_stale_backups(self.clock().utc_ms)
+                .await
+                .is_err()
+            {
+                tracing::warn!("backup.stale_scan_failed");
+            }
+        }
+    }
+
+    pub(super) async fn report_stale_backups(&self, now: i64) -> sqlx::Result<()> {
+        let cutoff = now.saturating_sub(STALE_BACKUP_AFTER_MS);
+        let mut stale = sqlx::query_as::<_, (i64, Option<i64>)>(
+            "SELECT d.id, b.last_success_at FROM devices d
+             LEFT JOIN config_backup_status b ON b.device_id = d.id
+             LEFT JOIN secret_versions s ON s.secret_id = d.secret_id AND s.version = d.secret_version
+             WHERE d.vendor = 'tachyon' COLLATE NOCASE
+               AND (b.last_success_at < ?
+                    OR (b.last_success_at IS NULL AND s.state = 'verified'
+                        AND d.pending_fingerprint IS NULL AND d.pinned_fingerprint IS NOT NULL
+                        AND length(d.verified_serial) > 0 AND d.pin_approved_at <= ?))
+             ORDER BY d.id",
+        )
+        .bind(cutoff)
+        .bind(cutoff.saturating_sub(1).div_euclid(1_000))
+        .fetch(&self.store.database);
+        while let Some((device_id, last_success_at)) = stale.try_next().await? {
+            tracing::error!(name: "backup.stale", device_id, last_success_at, "backup.stale");
+        }
+        Ok(())
     }
 
     async fn schedule_batch(&self, gate: &Arc<RwLock<()>>, cursor: &mut i64) -> Result<(), Error> {
