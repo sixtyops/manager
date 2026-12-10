@@ -721,6 +721,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_recovers_held_rollback_attempt_without_new_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stages.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        sqlx::raw_sql("INSERT INTO sites (id, name) VALUES (1, 'test'); INSERT INTO queue_jobs VALUES (1, 'k', '1', 'queued', 1, 1); INSERT INTO config_job_admission (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids) VALUES (1, 1, 'test', 'r1', X'01', '{}', '[]');")
+            .execute(&pool).await.unwrap();
+        stages::create(&pool, 1, "[]", Some("snap-1"))
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::ApApplying, "executor apply")
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::ApVerifying, "executor read-back")
+            .await
+            .unwrap();
+        persist_attempt(&pool, 1, "apply_attempt_id", 110)
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::RollbackPending, "executor rollback")
+            .await
+            .unwrap();
+        transition(
+            &pool,
+            1,
+            StageState::RollbackVerifying,
+            "rollback outcome uncertain",
+        )
+        .await
+        .unwrap();
+        persist_attempt(&pool, 1, "rollback_attempt_id", 111)
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::Held, "rollback still unknown")
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(false);
+        let reopened = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let recovery_stages = stages::list_active(&reopened).await.unwrap();
+        assert!(
+            recovery_stages
+                .iter()
+                .any(|stage| stage.job_id == 1 && stage.state == StageState::Held)
+        );
+        let fake = Fake {
+            reconcile: Mutex::new(vec![ReconcileOutcome::StillUnknown { attempt_id: 111 }]),
+            ..Fake::default()
+        };
+
+        let outcome = reconcile_outstanding(&reopened, &fake, &config(), 1, &[11], input(true))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, RunnerOutcome::Reconciled);
+        assert_eq!(state(&reopened).await, StageState::Held);
+        assert_eq!(
+            attempts(&reopened, 1).await.unwrap(),
+            (Some(110), Some(111))
+        );
+        assert_eq!(fake.reconciled_attempts.lock().unwrap().as_slice(), &[111]);
+        assert!(
+            fake.calls()
+                .iter()
+                .all(|call| call.0 != "apply" && call.0 != "rollback")
+        );
+    }
+
+    #[tokio::test]
     async fn rollback_only_failed_ap_group_with_snapshot() {
         let pool = db().await;
         let fake = Fake {
