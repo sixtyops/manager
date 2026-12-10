@@ -26,7 +26,7 @@ use crate::queue::{
     ClaimAudit, ClockReading, Lease, LeaseRequest, Queue, ScheduledClaim, windows::WindowSettings,
 };
 
-type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub(crate) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Result of an executor write, with its full read-back verdict.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -667,12 +667,12 @@ mod tests {
         sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'site')")
             .execute(&pool)
             .await?;
-        let fake = Fake {
+        let fake = std::sync::Arc::new(Fake {
             apply: Mutex::new(vec![WriteOutcome::Uncertain { attempt_id: 77 }]),
             reconcile: Mutex::new(vec![ReconcileOutcome::StillUnknown { attempt_id: 77 }]),
             ..Fake::default()
-        };
-        let worker = MountedWorker::with_test_executor(&fake);
+        });
+        let worker = MountedWorker::with_test_executor(fake.clone());
         let job = worker
             .admit_safe_plan(&pool, "1", &plan(), WINDOW_START - 1_000)
             .await?;

@@ -78,6 +78,10 @@ pub async fn serve() -> Result<(), StartupError> {
 }
 
 #[doc(hidden)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the service startup lifecycle and its joined tasks together"
+)]
 pub async fn serve_with_backup_clock(
     backup_utc_ms: impl Fn() -> i64 + Send + Sync + 'static,
 ) -> Result<(), StartupError> {
@@ -154,10 +158,32 @@ pub async fn serve_with_backup_clock(
         log_signal_error(tokio::signal::ctrl_c().await);
     };
     let (stop_poll, poll_stop) = watch::channel(false);
+    let (stop_config_worker, config_worker_stop) = watch::channel(false);
     let (poll_done, poll_drained) = oneshot::channel();
     let worker = async {
-        polling::run(poll_queue, inventory.clone(), gate.clone(), poll_stop).await;
+        polling::run(
+            Arc::clone(&poll_queue),
+            inventory.clone(),
+            gate.clone(),
+            poll_stop,
+        )
+        .await;
         let _ = poll_done.send(());
+    };
+    let config_worker_task = if config.worker_enabled {
+        let config_worker = config_worker.clone();
+        let pool = database.pool().clone();
+        let queue = Arc::clone(&poll_queue);
+        crate::config_jobs::worker::spawn(true, config_worker, pool, queue, config_worker_stop)
+    } else {
+        None
+    };
+    let config_worker_join = async {
+        if let Some(task) = config_worker_task
+            && let Err(error) = task.await
+        {
+            tracing::error!(%error, "config_worker.task_failed");
+        }
     };
     let http = async {
         let result = serve_until_shutdown(
@@ -167,6 +193,7 @@ pub async fn serve_with_backup_clock(
                 shutdown.await;
                 backups.stop_admission(Instant::now());
                 stop_poll.send_replace(true);
+                stop_config_worker.send_replace(true);
             },
             async {
                 let _ = poll_drained.await;
@@ -177,9 +204,16 @@ pub async fn serve_with_backup_clock(
         .await;
         backups.stop_admission(Instant::now());
         stop_poll.send_replace(true);
+        stop_config_worker.send_replace(true);
         result
     };
-    tokio::join!(http, worker, backups.run_schedule(gate.clone())).0
+    tokio::join!(
+        http,
+        worker,
+        backups.run_schedule(gate.clone()),
+        config_worker_join
+    )
+    .0
 }
 
 pub(crate) async fn serve_until_shutdown(
