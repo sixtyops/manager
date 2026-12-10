@@ -26,7 +26,7 @@ mod permit;
 pub use crate::admission::ClaimWriter;
 pub use permit::{AttemptOutcome, DispatchFence, DispatchPermit};
 
-const MAX_QUEUED_JOBS: i64 = 10_000;
+pub(crate) const MAX_QUEUED_JOBS: i64 = 10_000;
 
 fn restore_deadline(expires_at: i64, now: ClockReading) -> Result<Instant, QueueError> {
     let remaining = Duration::from_millis(expires_at.max(now.utc_ms).abs_diff(now.utc_ms));

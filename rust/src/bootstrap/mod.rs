@@ -46,6 +46,9 @@ pub enum StartupError {
     /// Manager could not initialize preview proof authentication.
     #[error("Cannot initialize configuration approval.")]
     Approval,
+    /// The config worker was enabled before a production executor is available.
+    #[error("The configuration worker is enabled, but no production executor is installed.")]
+    ConfigWorkerUnavailable,
     /// Manager could not reopen the recovery store.
     #[error("Cannot open the recovery store: {0}")]
     Recovery(#[from] recovery::StoreError),
@@ -79,6 +82,9 @@ pub async fn serve_with_backup_clock(
     backup_utc_ms: impl Fn() -> i64 + Send + Sync + 'static,
 ) -> Result<(), StartupError> {
     let config = Config::load().await?;
+    if config.worker_enabled {
+        return Err(StartupError::ConfigWorkerUnavailable);
+    }
     let public_origin = config.public_origin()?;
     let bind_address = config.bind_address();
 

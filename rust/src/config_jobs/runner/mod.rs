@@ -22,6 +22,9 @@ use crate::config_jobs::health::{
     self, CheckKind, Evidence, EvidenceSource, GateConfig, GateInput, Outcome, StageKind, Stamped,
 };
 use crate::config_jobs::stages::{self, StageState};
+use crate::queue::{
+    ClaimAudit, ClockReading, Lease, LeaseRequest, Queue, ScheduledClaim, windows::WindowSettings,
+};
 
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -89,6 +92,11 @@ pub(crate) trait StageExecutor: Send + Sync {
     fn reconcile(&self, job_id: i64, attempt_id: i64) -> BoxFut<'_, ReconcileOutcome>;
 }
 
+pub(crate) trait RunWindowChecks: Send + Sync {
+    fn current_revision(&self, job_id: i64) -> BoxFut<'_, bool>;
+    fn write_permitted(&self, lease: &Lease) -> BoxFut<'_, bool>;
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
     #[error("Stage is not ready for dispatch.")]
@@ -99,6 +107,8 @@ pub(crate) enum Error {
     Stage(#[from] stages::Error),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
+    #[error(transparent)]
+    Queue(#[from] crate::queue::QueueError),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,6 +118,53 @@ pub(crate) enum RunnerOutcome {
     RolledBack,
     Paused,
     Reconciled,
+}
+
+/// Claim and run one staged job in a scheduled window. Recovery claims only
+/// reconcile durable attempts. A new dispatch requires a current revision and
+/// a valid write permit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The worker boundary receives the queue, lease, window, and stage evidence explicitly"
+)]
+pub(crate) async fn run_window<A: ClaimAudit>(
+    pool: &SqlitePool,
+    queue: &Queue<A>,
+    exec: &dyn StageExecutor,
+    checks: &dyn RunWindowChecks,
+    config: &GateConfig,
+    job_id: i64,
+    site_id: &str,
+    lease_request: &LeaseRequest<'_>,
+    clock: impl Fn() -> ClockReading,
+    settings: &WindowSettings<'_>,
+    targets: &[i64],
+    preflight: GateInput,
+    postflight: GateInput,
+) -> Result<Option<RunnerOutcome>, Error> {
+    let claim = queue
+        .claim_scheduled(site_id, job_id, lease_request, &clock, settings)
+        .await?;
+    match claim {
+        ScheduledClaim::Ready { lease, window } => {
+            if clock().utc_ms >= window.cutoff_utc_ms
+                || !checks.current_revision(job_id).await
+                || !checks.write_permitted(&lease).await
+            {
+                return Ok(Some(RunnerOutcome::Held));
+            }
+            let request = stage_request(StageKind::Ap, job_id, targets, preflight, postflight);
+            return apply_stage(pool, exec, config, request).await.map(Some);
+        }
+        ScheduledClaim::Recover(_) => {
+            reconcile_outstanding(pool, exec, config, job_id, targets, preflight)
+                .await
+                .map(Some)
+        }
+        ScheduledClaim::Deferred { .. }
+        | ScheduledClaim::Disabled
+        | ScheduledClaim::Unavailable => Ok(None),
+    }
 }
 
 fn pending(kind: StageKind) -> StageState {
@@ -499,7 +556,14 @@ pub(crate) async fn reconcile_outstanding(
 mod tests {
     use super::*;
     use crate::config_jobs::health::{ApprovedSignalMcs, Roster};
-    use std::sync::Mutex;
+    use crate::{
+        admission::ClaimWriter,
+        auth::standards::drift::{Plan, PlanKey},
+        bootstrap::storage::MIGRATIONS,
+        config_jobs::scheduler::admit_safe_plan,
+    };
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::{sync::Mutex, time::Instant};
 
     const NOW: i64 = 1_000_000;
     const START: i64 = NOW - 60_000;
@@ -545,6 +609,162 @@ mod tests {
             self.reconciled_attempts.lock().unwrap().push(a);
             Box::pin(async move { self.reconcile.lock().unwrap().remove(0) })
         }
+    }
+
+    struct PassingChecks;
+    impl RunWindowChecks for PassingChecks {
+        fn current_revision(&self, _job_id: i64) -> BoxFut<'_, bool> {
+            Box::pin(async { true })
+        }
+        fn write_permitted(&self, _lease: &Lease) -> BoxFut<'_, bool> {
+            Box::pin(async { true })
+        }
+    }
+
+    fn plan() -> Plan {
+        Plan {
+            key: PlanKey {
+                device_id: 7,
+                field: "ntp".into(),
+                revision: 1,
+            },
+            expected: serde_json::json!("192.0.2.1"),
+            assignment_id: 3,
+        }
+    }
+
+    fn scheduled_window() -> WindowSettings<'static> {
+        WindowSettings {
+            enabled: true,
+            zone: crate::queue::windows::ScheduleZone::Named(jiff::tz::TimeZone::UTC),
+            days: &[jiff::civil::Weekday::Monday],
+            start_hour: 10,
+            end_hour: 13,
+            ramp_minutes: &[30, 120],
+            ordinal: std::num::NonZeroUsize::MIN,
+            stored_cutoff: None,
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The test follows admission, a deferred claim, dispatch, restart, and recovery"
+    )]
+    async fn scheduled_runner_waits_for_window_then_recovers_without_reapplying()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const WINDOW_START: i64 = 1_768_212_000_000;
+        let directory = tempfile::tempdir()?;
+        let database_path = directory.path().join("manager.db");
+        let options = SqliteConnectOptions::new()
+            .filename(&database_path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await?;
+        MIGRATIONS.run(&pool).await?;
+        sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'site')")
+            .execute(&pool)
+            .await?;
+        let job = admit_safe_plan(&pool, "1", &plan(), WINDOW_START - 1_000).await?;
+        let monotonic = Instant::now();
+        let reading = |utc_ms| ClockReading { utc_ms, monotonic };
+        let queue = Queue::new(pool.clone(), ClaimWriter, || reading(WINDOW_START - 1_000)).await?;
+        let fake = Fake {
+            apply: Mutex::new(vec![WriteOutcome::Uncertain { attempt_id: 77 }]),
+            reconcile: Mutex::new(vec![ReconcileOutcome::StillUnknown { attempt_id: 77 }]),
+            ..Fake::default()
+        };
+        let checks = PassingChecks;
+        let before = WINDOW_START - 1;
+        let before_request =
+            LeaseRequest::new("worker-before", reading(before), WINDOW_START + 60_000)?;
+        let waiting = run_window(
+            &pool,
+            &queue,
+            &fake,
+            &checks,
+            &config(),
+            job,
+            "1",
+            &before_request,
+            || reading(before),
+            &scheduled_window(),
+            &[7],
+            input(true),
+            input(true),
+        )
+        .await?;
+        assert_eq!(waiting, None);
+        assert_eq!(fake.calls().len(), 0);
+
+        let during = WINDOW_START + 60_000;
+        let during_request = LeaseRequest::new("worker-during", reading(during), during + 120_000)?;
+        let dispatched = run_window(
+            &pool,
+            &queue,
+            &fake,
+            &checks,
+            &config(),
+            job,
+            "1",
+            &during_request,
+            || reading(during),
+            &scheduled_window(),
+            &[7],
+            input(true),
+            input(true),
+        )
+        .await?;
+        assert_eq!(dispatched, Some(RunnerOutcome::Held));
+        assert_eq!(
+            fake.calls().iter().filter(|call| call.0 == "apply").count(),
+            1
+        );
+        sqlx::query("UPDATE queue_jobs SET state = 'uncertain' WHERE id = ?")
+            .bind(job)
+            .execute(&pool)
+            .await?;
+        sqlx::query("UPDATE queue_site_leases SET expires_at = ? WHERE job_id = ?")
+            .bind(during - 1)
+            .bind(job)
+            .execute(&pool)
+            .await?;
+        drop(queue);
+
+        let after_restart = during + 31 * 60_000;
+        let recovery_clock = ClockReading {
+            utc_ms: after_restart,
+            monotonic: Instant::now(),
+        };
+        let restarted = Queue::new(pool.clone(), ClaimWriter, || recovery_clock).await?;
+        let recovery_request =
+            LeaseRequest::new("worker-recovery", recovery_clock, after_restart + 120_000)?;
+        let recovered = run_window(
+            &pool,
+            &restarted,
+            &fake,
+            &checks,
+            &config(),
+            job,
+            "1",
+            &recovery_request,
+            || recovery_clock,
+            &scheduled_window(),
+            &[7],
+            input(true),
+            input(true),
+        )
+        .await?;
+        assert_eq!(recovered, Some(RunnerOutcome::Reconciled));
+        assert_eq!(stages::load(&pool, job).await?.state, StageState::Held);
+        let calls = fake.calls();
+        assert_eq!(calls.iter().filter(|call| call.0 == "apply").count(), 1);
+        assert_eq!(calls.iter().filter(|call| call.0 == "reconcile").count(), 1);
+        drop(restarted);
+        pool.close().await;
+        Ok(())
     }
 
     fn config() -> GateConfig {

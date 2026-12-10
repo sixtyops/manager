@@ -127,6 +127,25 @@ fn invalid_configuration_stops_startup_before_storage() -> io::Result<()> {
 }
 
 #[test]
+fn enabled_config_worker_stops_before_storage_without_an_executor() -> io::Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let database_path = workspace.path().join("data/manager.db");
+    let mut process = ManagerProcess::start(
+        manager(workspace.path())
+            .env("MANAGER_CONFIG_WORKER_ENABLED", "true")
+            .env("MANAGER_DB_PATH", &database_path),
+    )?;
+    assert!(!process.wait_for_exit()?.success());
+    assert!(
+        process
+            .read_stdout()?
+            .contains("no production executor is installed")
+    );
+    assert!(!database_path.exists());
+    Ok(())
+}
+
+#[test]
 fn remote_plaintext_listener_stops_startup_even_with_an_https_origin() -> io::Result<()> {
     let workspace = tempfile::tempdir()?;
     let mut process = ManagerProcess::start(
@@ -165,6 +184,26 @@ fn startup_applies_defaults_then_toml_then_prefixed_environment() -> io::Result<
     default_process.wait_for_health(default_port)?;
     assert!(defaults.path().join("data/manager.db").is_file());
     assert!(defaults.path().join("keys").is_dir());
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut database = SqliteConnection::connect_with(
+                &SqliteConnectOptions::new().filename(defaults.path().join("data/manager.db")),
+            )
+            .await?;
+            let queued: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM queue_jobs WHERE state = 'queued'")
+                    .fetch_one(&mut database)
+                    .await?;
+            let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM config_write_attempts")
+                .fetch_one(&mut database)
+                .await?;
+            assert_eq!(queued, 0);
+            assert_eq!(attempts, 0);
+            Ok::<_, sqlx::Error>(())
+        })
+        .map_err(io::Error::other)?;
     #[cfg(unix)]
     assert_eq!(
         defaults
