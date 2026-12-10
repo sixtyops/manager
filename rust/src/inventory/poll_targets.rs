@@ -51,10 +51,20 @@ impl Inventory {
             sqlx::query_scalar("SELECT value FROM settings WHERE key = 'poller_concurrency'")
                 .fetch_optional(&self.store.database)
                 .await?;
-        Ok(value
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| (4..=128).contains(value))
-            .unwrap_or(48))
+        let Some(value) = value else {
+            return Ok(48);
+        };
+        match value.parse::<usize>() {
+            Ok(parsed) if (4..=128).contains(&parsed) => Ok(parsed),
+            _ => {
+                tracing::warn!(
+                    setting_value = %value,
+                    allowed_range = "4..=128",
+                    "Invalid poller concurrency setting; using default 48"
+                );
+                Ok(48)
+            }
+        }
     }
 
     pub(crate) async fn due_polls(&self, after: i64) -> sqlx::Result<Vec<(i64, i64, i64, bool)>> {

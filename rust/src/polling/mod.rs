@@ -146,7 +146,6 @@ pub(crate) async fn run(
                         let (queue, inventory, gate) = (queue.clone(), inventory.clone(), gate.clone());
                         let mut stop = task_stop.clone();
                         let task = tasks.spawn(async move {
-                            let _kind = if first_contact { PollKind::FirstContact } else { PollKind::Health };
                             let kind = if first_contact { PollKind::FirstContact } else { PollKind::Health };
                             if let Ok(readback) = poll_device(&queue, &inventory, &gate, &mut stop, (id, revision, site), kind).await {
                                 readback

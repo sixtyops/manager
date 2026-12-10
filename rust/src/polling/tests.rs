@@ -179,6 +179,16 @@ async fn poller_concurrency_uses_default_and_stored_value() {
         .await
         .unwrap();
     assert_eq!(inventory.poller_concurrency().await.unwrap(), 64);
+    sqlx::query("UPDATE settings SET value = '129' WHERE key = 'poller_concurrency'")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(inventory.poller_concurrency().await.unwrap(), 48);
+    sqlx::query("UPDATE settings SET value = 'bad' WHERE key = 'poller_concurrency'")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(inventory.poller_concurrency().await.unwrap(), 48);
 }
 
 #[test]
