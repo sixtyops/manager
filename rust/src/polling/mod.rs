@@ -27,6 +27,8 @@ use crate::{
     tachyon,
 };
 
+const DEFAULT_POLL_SLOTS: usize = 48;
+#[cfg(test)]
 const MAX_POLL_SLOTS: usize = 4;
 const READ_BUDGET: Duration = Duration::from_secs(15);
 const POLL_LEASE_MILLIS: i64 = 20_000;
@@ -80,6 +82,11 @@ pub(crate) async fn run(
     gate: Arc<RwLock<()>>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let poll_slots = tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopping| *stopping) => return,
+        value = inventory.poller_concurrency() => value.unwrap_or(DEFAULT_POLL_SLOTS),
+    };
     let mut tasks = JoinSet::new();
     let mut active = HashMap::new();
     // A poll holds its slot until it finishes or its readback resolves.
@@ -130,16 +137,18 @@ pub(crate) async fn run(
                         tracing::warn!("poll.prune_failed");
                     }
                 }
-                _ = scan.tick(), if active.len() + pending.len() < MAX_POLL_SLOTS => {
+                _ = scan.tick(), if active.len() + pending.len() < poll_slots => {
                     let Ok(due) = inventory.due_polls(cursor).await else {
                         tracing::warn!("poll.scan_failed");
                         continue;
                     };
-                    for (id, revision, site) in reserve_polls(due, &active, &pending, &mut cursor) {
+                    for (id, revision, site, first_contact) in reserve_polls(due, &active, &pending, &mut cursor, poll_slots) {
                         let (queue, inventory, gate) = (queue.clone(), inventory.clone(), gate.clone());
                         let mut stop = task_stop.clone();
                         let task = tasks.spawn(async move {
-                            if let Ok(readback) = poll_device(&queue, &inventory, &gate, &mut stop, (id, revision, site)).await {
+                            let _kind = if first_contact { PollKind::FirstContact } else { PollKind::Health };
+                            let kind = if first_contact { PollKind::FirstContact } else { PollKind::Health };
+                            if let Ok(readback) = poll_device(&queue, &inventory, &gate, &mut stop, (id, revision, site), kind).await {
                                 readback
                             } else {
                                 tracing::warn!(device_id = id, "poll.storage_failed");
@@ -161,17 +170,24 @@ pub(crate) async fn run(
     drain(tasks, Instant::now() + DRAIN_BUDGET).await;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PollKind {
+    FirstContact,
+    Health,
+}
+
 fn reserve_polls(
-    mut due: Vec<(i64, i64, i64)>,
+    mut due: Vec<(i64, i64, i64, bool)>,
     active: &HashMap<Id, i64>,
     pending: &VecDeque<(i64, PollReadback)>,
     cursor: &mut i64,
-) -> Vec<(i64, i64, i64)> {
-    let mut available = MAX_POLL_SLOTS.saturating_sub(active.len() + pending.len());
+    slots: usize,
+) -> Vec<(i64, i64, i64, bool)> {
+    let mut available = slots.saturating_sub(active.len() + pending.len());
     if due.is_empty() {
         *cursor = 0;
     }
-    due.retain(|(id, _, _)| {
+    due.retain(|(id, _, _, _)| {
         if available == 0 {
             return false;
         }
@@ -256,7 +272,9 @@ async fn poll_device(
     gate: &RwLock<()>,
     stop: &mut watch::Receiver<bool>,
     (id, revision, site): (i64, i64, i64),
+    kind: PollKind,
 ) -> Result<PollOutcome, ObservationError> {
+    tracing::trace!(device_id = id, poll_kind = ?kind, "poll.claim");
     let (_restore_permit, claim) = tokio::select! {
         biased;
         _ = stop.wait_for(|stopping| *stopping) => return Ok(PollOutcome::Unverified),

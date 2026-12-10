@@ -46,9 +46,20 @@ impl PollDevice {
 }
 
 impl Inventory {
-    pub(crate) async fn due_polls(&self, after: i64) -> sqlx::Result<Vec<(i64, i64, i64)>> {
+    pub(crate) async fn poller_concurrency(&self) -> sqlx::Result<usize> {
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'poller_concurrency'")
+                .fetch_optional(&self.store.database)
+                .await?;
+        Ok(value
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| (4..=128).contains(value))
+            .unwrap_or(48))
+    }
+
+    pub(crate) async fn due_polls(&self, after: i64) -> sqlx::Result<Vec<(i64, i64, i64, bool)>> {
         let sql = tachyon_poll_sql!(
-            "SELECT id, poll_revision, site_id FROM devices
+            "SELECT id, poll_revision, site_id, pinned_fingerprint IS NULL FROM devices
              WHERE id > ? AND ",
             " AND pending_fingerprint IS NULL AND next_poll_at <= unixepoch()
              ORDER BY id LIMIT 16"
