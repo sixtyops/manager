@@ -3,7 +3,10 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -55,6 +58,12 @@ const STALE_AFTER: Duration = Duration::from_hours(6);
 const STALE_REPEAT: Duration = Duration::from_hours(1);
 const STALE_CHECK_INTERVAL: Duration = Duration::from_mins(1);
 const STALE_COUNT_BUDGET: Duration = Duration::from_secs(1);
+static FIRST_CONTACT_SITE_LEASE_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static LOAD_TIMING_ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn load_timing_enabled() -> bool {
+    *LOAD_TIMING_ENABLED.get_or_init(|| std::env::var_os("MANAGER_LOAD_TIMINGS").is_some())
+}
 
 #[derive(Default)]
 struct PollStaleness {
@@ -128,6 +137,11 @@ async fn run_with_poll(
     let mut stale_tick = interval_at(Instant::now() + STALE_CHECK_INTERVAL, STALE_CHECK_INTERVAL);
     stale_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut staleness = PollStaleness::default();
+    let mut contention_report = interval_at(
+        Instant::now() + Duration::from_secs(10),
+        Duration::from_secs(10),
+    );
+    contention_report.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let task_stop = stop.clone();
     let maintenance = async {
         loop {
@@ -158,6 +172,10 @@ async fn run_with_poll(
                     {
                         staleness.report(Instant::now(), target_count);
                     }
+                }
+                _ = contention_report.tick(), if load_timing_enabled() => {
+                    let blocked = FIRST_CONTACT_SITE_LEASE_BLOCKS.swap(0, Ordering::Relaxed);
+                    tracing::info!(first_contact_site_lease_blocks_10s = blocked, "load.poll_contention");
                 }
                 _ = prune.tick() => {
                     if queue.prune_polls(clock()).await.is_err() {
@@ -316,6 +334,12 @@ async fn poll_device(
     let lease = match claim {
         PollClaim::Ready(lease) => lease,
         PollClaim::Skipped => return Ok(PollOutcome::Unverified),
+        PollClaim::SiteBusy => {
+            if kind == PollKind::FirstContact && load_timing_enabled() {
+                FIRST_CONTACT_SITE_LEASE_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(PollOutcome::Unverified);
+        }
         PollClaim::Unconfirmed(lease, _source) => {
             return Ok(PollOutcome::Readback(PollReadback::Claim {
                 revision,
@@ -336,15 +360,34 @@ async fn poll_device(
         return Ok(PollOutcome::Unverified);
     };
 
+    let first_contact = kind == PollKind::FirstContact;
+    let read_started = Instant::now();
     let (at, result) = tokio::select! {
         biased;
         _ = stop.wait_for(|stopping| *stopping) => return Ok(PollOutcome::Unverified),
         observed = observe(inventory, &device, deadline) => observed,
     };
-    match inventory
+    let read_elapsed = read_started.elapsed();
+    let status_started = Instant::now();
+    let status_result = inventory
         .record_poll_status(queue, &lease, &device.fence(), at, &result, clock)
-        .await
-    {
+        .await;
+    if first_contact && load_timing_enabled() {
+        let outcome = match &result {
+            PollResult::Verified(_) => "verified",
+            PollResult::TrustPending(_) => "trust_pending",
+            PollResult::CertificateChanged(_) => "certificate_changed",
+            PollResult::Failed(_) => "failed",
+        };
+        tracing::info!(
+            device_id = id,
+            connect_tls_ms = read_elapsed.as_secs_f64() * 1_000.0,
+            poll_status_transaction_ms = status_started.elapsed().as_secs_f64() * 1_000.0,
+            outcome,
+            "load.first_contact_timing"
+        );
+    }
+    match status_result {
         Ok(commit) => {
             if commit.applied {
                 tracing::info!(device_id = id, verified = commit.verified, "poll.completed");

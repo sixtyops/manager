@@ -2,6 +2,7 @@
 
 import hashlib
 import http.server
+import os
 import selectors
 import socket
 import socketserver
@@ -52,25 +53,47 @@ def _disconnect(connection):
         socket.socket.shutdown(connection, socket.SHUT_RDWR)
 
 
-def _handle(server, connection, address):
+def _handle(server, connection, address, measure):
+    started = time.monotonic() if measure else 0.0
+    handshake_seconds = 0.0
     with connection, suppress(OSError):
-        connection.do_handshake()
+        try:
+            connection.do_handshake()
+        finally:
+            if measure:
+                handshake_seconds = time.monotonic() - started
         server.finish_request(connection, address)
+    return handshake_seconds
 
 
-def _serve(selector, context, stopping, workers, connection_timeout):
+def _serve(selector, context, stopping, workers, connection_timeout, metrics, measure):
     active = {}
     try:
         while not stopping.is_set():
             for future, (connection, deadline) in list(active.items()):
                 if future.done():
                     del active[future]
-                    future.result()
+                    handshake_seconds = future.result()
+                    if measure:
+                        metrics["handshakes"] += 1
+                        metrics["handshake_seconds"] += handshake_seconds
+                        metrics["handshake_max_seconds"] = max(
+                            metrics["handshake_max_seconds"], handshake_seconds,
+                        )
                 elif time.monotonic() >= deadline:
                     _disconnect(connection)
 
             if len(active) >= MAX_CONNECTIONS:
+                wait_started = time.monotonic() if measure else 0.0
+                queued = selector.select(0) if measure else []
                 stopping.wait(SELECT_TIMEOUT)
+                if measure:
+                    wait_seconds = time.monotonic() - wait_started
+                    metrics["capacity_wait_seconds"] += wait_seconds
+                    metrics["capacity_wait_events"] += 1
+                    if queued:
+                        metrics["queued_accept_wait_seconds"] += wait_seconds
+                        metrics["queued_accept_observations"] += len(queued)
                 continue
             for key, _ in selector.select(SELECT_TIMEOUT):
                 if stopping.is_set() or len(active) >= MAX_CONNECTIONS:
@@ -86,11 +109,14 @@ def _serve(selector, context, stopping, workers, connection_timeout):
                     )
                 try:
                     client.settimeout(connection_timeout)
-                    future = workers.submit(_handle, server, client, address)
+                    future = workers.submit(_handle, server, client, address, measure)
                 except BaseException:
                     client.close()
                     raise
                 active[future] = client, time.monotonic() + connection_timeout
+                if measure:
+                    metrics["accepted"] += 1
+                    metrics["peak_active"] = max(metrics["peak_active"], len(active))
     finally:
         for client, _ in active.values():
             _disconnect(client)
@@ -107,6 +133,18 @@ def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandl
     context, fingerprint = _tls_context()
     stopping = threading.Event()
     errors = []
+    measure = os.environ.get("MANAGER_LOAD_TIMINGS") == "1"
+    metrics = {
+        "accepted": 0,
+        "peak_active": 0,
+        "capacity_wait_events": 0,
+        "capacity_wait_seconds": 0.0,
+        "queued_accept_wait_seconds": 0.0,
+        "queued_accept_observations": 0,
+        "handshakes": 0,
+        "handshake_seconds": 0.0,
+        "handshake_max_seconds": 0.0,
+    }
 
     with ExitStack() as stack:
         selector = stack.enter_context(selectors.DefaultSelector())
@@ -124,7 +162,7 @@ def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandl
 
         def run():
             try:
-                _serve(selector, context, stopping, workers, connection_timeout)
+                _serve(selector, context, stopping, workers, connection_timeout, metrics, measure)
             except Exception as error:
                 errors.append(error)
 
@@ -139,3 +177,21 @@ def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandl
                 raise RuntimeError("The fake device server did not stop before the deadline.")
             if errors:
                 raise errors[0]
+            if measure:
+                average_handshake_ms = (
+                    metrics["handshake_seconds"] / metrics["handshakes"] * 1_000
+                    if metrics["handshakes"] else 0.0
+                )
+                print(
+                    "load.fake_tls_metrics "
+                    f"cap={MAX_CONNECTIONS} accepted={metrics['accepted']} "
+                    f"peak_active={metrics['peak_active']} "
+                    f"capacity_wait_events={metrics['capacity_wait_events']} "
+                    f"capacity_wait_s={metrics['capacity_wait_seconds']:.3f} "
+                    f"queued_accept_observations={metrics['queued_accept_observations']} "
+                    f"queued_accept_wait_s={metrics['queued_accept_wait_seconds']:.3f} "
+                    f"handshakes={metrics['handshakes']} "
+                    f"handshake_avg_ms={average_handshake_ms:.3f} "
+                    f"handshake_max_ms={metrics['handshake_max_seconds'] * 1_000:.3f}",
+                    flush=True,
+                )

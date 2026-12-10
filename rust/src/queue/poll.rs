@@ -19,6 +19,7 @@ pub(crate) use tachyon_poll_sql;
 
 pub(crate) enum PollClaim {
     Skipped,
+    SiteBusy,
     Ready(Lease),
     Unconfirmed(Lease, sqlx::Error),
 }
@@ -45,7 +46,7 @@ impl<A: ClaimAudit> Queue<A> {
             .try_claim_poll(device, revision, site_id, request, read_clock)
             .await?
         {
-            PollClaim::Skipped => Ok(None),
+            PollClaim::Skipped | PollClaim::SiteBusy => Ok(None),
             PollClaim::Ready(lease) => Ok(Some(lease)),
             PollClaim::Unconfirmed(lease, source) => {
                 match self.read_poll_claim(device, revision, &lease).await {
@@ -75,7 +76,7 @@ impl<A: ClaimAudit> Queue<A> {
         let now = read_clock();
         let Some(current) = self.available_site(&mut tx, site_id, request, now).await? else {
             tx.rollback().await?;
-            return Ok(PollClaim::Skipped);
+            return Ok(PollClaim::SiteBusy);
         };
         let retired = if current.is_some() {
             Self::retire_expired_read(&mut tx, site_id, now.utc_ms).await?
