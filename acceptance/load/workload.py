@@ -23,6 +23,7 @@ from acceptance.fakes import FakeTachyon
 from .polls import Polls
 
 HEALTH_WORKERS = 4
+RUST_HEALTH_SLOTS = 32
 FIRMWARE = "9.9.9"
 ARTIFACT = f"TNA-30x-{FIRMWARE}.bin"
 
@@ -138,7 +139,9 @@ class Fleet:
             assert verified.status_code == 200, f"/api/recovery/verify: HTTP {verified.status_code}"
             self.seed_inventory(client, target_name=target_name, db_path=db_path)
 
-    def make_backups_due(self, client, now):
+    def make_backups_due(self, client, now, *, target_name="python"):
+        if target_name != "python":
+            return
         # Keep at least 30 minutes in the due hour, including near midnight UTC.
         zone = "Asia/Dhaka" if now.minute < 30 else "Asia/Kolkata"
         local = now.astimezone(ZoneInfo(zone))

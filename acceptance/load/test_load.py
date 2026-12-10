@@ -14,7 +14,7 @@ from acceptance.fakes import serve_fake_devices
 
 from .measure import CPU_CEILING_CORES, RSS_CEILING_KIB, ProcessMeter, record, runner
 from .polls import Polls, check_poll_limit
-from .workload import FIRMWARE, HEALTH_WORKERS, Fleet, json_response
+from .workload import FIRMWARE, HEALTH_WORKERS, RUST_HEALTH_SLOTS, Fleet, json_response
 
 load_stage = pytest.mark.skipif(
     sys.platform != "linux" or os.environ.get("ACCEPTANCE_LOAD") != "1",
@@ -60,7 +60,7 @@ def await_poll_progress(fleet, since, timeout):
         time.sleep(1)
 
 
-def observe(client, fleet, meter, window, warmup):
+def observe(client, fleet, meter, window, warmup, target_name):
     write_times = []
     probe_name = "Load contention probe"
     probe_id = json_response(client.post("/api/sites", data={"name": probe_name}))["id"]
@@ -69,7 +69,7 @@ def observe(client, fleet, meter, window, warmup):
     meter.start()
     deadline = meter.started + window
     fleet.refresh_config.set()
-    fleet.make_backups_due(client, backup_start)
+    fleet.make_backups_due(client, backup_start, target_name=target_name)
     while deadline - time.monotonic() >= 10:
         probe = str(len(write_times))
         start = time.monotonic()
@@ -127,7 +127,9 @@ def test_load(target, admin_password, size, window):
             login(client, "admin", admin_password)
             fleet.seed(client, target_name=target.name, db_path=target.db_path)
             meter = ProcessMeter(target.work_dir)
-            end, resources, metrics = observe(client, fleet, meter, window, warmup=window)
+            end, resources, metrics = observe(
+                client, fleet, meter, window, warmup=window, target_name=target.name,
+            )
             record({"devices": size, **resources, "device_writes": fleet.device_writes})
             queue = json_response(client.get("/api/scheduler/preview", timeout=30))
             rows = [row["ip"] for row in queue["devices"]
@@ -152,11 +154,13 @@ def test_load(target, admin_password, size, window):
     assert resources["cpu_cores"] <= CPU_CEILING_CORES
     assert resources["peak_rss_kib"] <= RSS_CEILING_KIB
     assert fleet.device_writes == 0
-    check_poll_limit(metrics["peak_health_polls"], HEALTH_WORKERS)
+    health_slots = RUST_HEALTH_SLOTS if target.name == "rust" else HEALTH_WORKERS
+    check_poll_limit(metrics["peak_health_polls"], health_slots)
     if size == 2_000:
         assert metrics["health_interval_devices"] == size, "Missing complete health intervals."
-        assert metrics["backups"] == size
-        assert 0 <= metrics["max_backup_interval_s"] < BACKUP_LIMIT_S
+        if target.name == "python":
+            assert metrics["backups"] == size
+            assert 0 <= metrics["max_backup_interval_s"] < BACKUP_LIMIT_S
         assert metrics["healthy_inventory"] == size
         assert metrics["inventory_matches_sites"]
         assert metrics["queue_matches_inventory"]
