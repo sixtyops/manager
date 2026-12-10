@@ -4,7 +4,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use sqlx::SqlitePool;
+use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 use tokio::{sync::oneshot, time::timeout};
 
 use super::*;
@@ -259,6 +259,34 @@ async fn cpe_location(pool: &SqlitePool, id: i64) -> (String, Option<i64>) {
         .unwrap()
 }
 
+async fn full_device_row(pool: &SqlitePool, id: i64) -> Vec<Option<String>> {
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_xinfo('devices') ORDER BY cid")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    let mut query = QueryBuilder::<Sqlite>::new("SELECT ");
+    for (index, name) in columns.iter().enumerate() {
+        if index > 0 {
+            query.push(", ");
+        }
+        query
+            .push("quote(\"")
+            .push(name.replace('"', "\"\""))
+            .push("\")");
+    }
+    let row = query
+        .push(" FROM devices WHERE id = ")
+        .push_bind(id)
+        .build()
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    (0..columns.len())
+        .map(|index| sqlx::Row::try_get(&row, index).unwrap())
+        .collect()
+}
+
 async fn reconciliation_fixture() -> (tempfile::TempDir, Database, Inventory, PollDevice) {
     let (root, database, _service, inventory) = poll_fixture("TNA-303X").await;
     let ap = inventory.poll_device(1, 0).await.unwrap().unwrap();
@@ -285,11 +313,11 @@ async fn assert_deferred_and_valid_processed(
 ) {
     let mut before = Vec::new();
     for id in deferred {
-        before.push(cpe_location(database.pool(), *id).await);
+        before.push(full_device_row(database.pool(), *id).await);
     }
     let reads = run_fake_reconciliation(inventory, ap, peers, identities).await;
-    for (id, old_location) in deferred.iter().zip(before) {
-        assert_eq!(cpe_location(database.pool(), *id).await, old_location);
+    for (id, old_row) in deferred.iter().zip(before) {
+        assert_eq!(full_device_row(database.pool(), *id).await, old_row);
     }
     assert_eq!(
         cpe_location(database.pool(), valid.0).await,
