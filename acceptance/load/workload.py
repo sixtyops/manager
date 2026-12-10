@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 import secrets
+import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from itertools import count
@@ -134,7 +136,7 @@ class Fleet:
             recovery_key = setup.json()["recovery_key"]
             verified = client.post("/api/recovery/verify", json={"recovery_key": recovery_key})
             assert verified.status_code == 200, f"/api/recovery/verify: HTTP {verified.status_code}"
-            self.seed_inventory(client, target_name=target_name)
+            self.seed_inventory(client, target_name=target_name, db_path=db_path)
 
     def make_backups_due(self, client, now):
         # Keep at least 30 minutes in the due hour, including near midnight UTC.
@@ -146,11 +148,12 @@ class Fleet:
         }))
         assert settings["success"] is True
 
-    def seed_inventory(self, client, *, target_name="python"):
+    def seed_inventory(self, client, *, target_name="python", db_path=None):
         sites = {
             name: json_response(client.post("/api/sites", data={"name": name}))["id"]
             for name in sorted(set(self.sites.values()))
         }
+        device_ids = []
         for ip in self.ips:
             if target_name == "rust":
                 added = json_response(client.post("/api/aps", json={
@@ -164,6 +167,35 @@ class Fleet:
                     "tower_site_id": sites[self.sites[ip]],
                 }, timeout=20))
             assert added["ip"] == ip
+            if target_name == "rust":
+                device_ids.append(added["id"])
+        if target_name == "rust":
+            if db_path is None:
+                raise ValueError("Rust pin approval requires the target database path.")
+
+            def approve(device_id):
+                fingerprint = None
+                deadline = time.monotonic() + 20
+                while fingerprint is None and time.monotonic() < deadline:
+                    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1) as db:
+                        row = db.execute(
+                            "SELECT pending_fingerprint FROM devices WHERE id = ?", (device_id,)
+                        ).fetchone()
+                    if row and row[0] is not None:
+                        fingerprint = bytes(row[0]).hex()
+                    else:
+                        time.sleep(0.05)
+                if fingerprint is None:
+                    raise AssertionError(f"No pending device fingerprint for device {device_id}")
+                response = client.post(
+                    f"/api/devices/{device_id}/pin-approval", json={"fingerprint": fingerprint}
+                )
+                assert response.status_code == 204, (
+                    f"/api/devices/{device_id}/pin-approval: HTTP {response.status_code}"
+                )
+
+            with ThreadPoolExecutor(max_workers=32) as pool:
+                list(pool.map(approve, device_ids))
         self.previous_hash = None
         self.previous_backup = datetime.now(timezone.utc)
 
