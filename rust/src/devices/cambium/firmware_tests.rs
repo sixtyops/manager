@@ -1,9 +1,10 @@
 use serde_json::{Map, json};
 
 use super::{
-    APPROVED, BankVerdict, Banks, BenchApproval, Capability, HoldReason, Path, Reply, StageVerdict,
-    UncertainAction, Version, approved_path, bank_event, classify_stage, on_uncertain_activation,
-    parse_banks, select_path, verify_banks,
+    APPROVED, BankSession, BankVerdict, Banks, BenchApproval, Capability, FreshBanks, HoldReason,
+    Path, Reply, StageVerdict, UncertainAction, Version, approved_path, bank_event, classify_stage,
+    may_reboot, on_uncertain_activation, parse_banks, read_banks, select_path, trigger_decision,
+    verify_banks,
 };
 
 const APPROVAL: BenchApproval = BenchApproval {
@@ -21,6 +22,14 @@ fn props(running: &str, inactive: Option<&str>) -> Map<String, serde_json::Value
         map.insert("cambiumCurrentuImageIVersion".into(), json!(inactive));
     }
     map
+}
+
+fn fresh_banks(running: &str, inactive: Option<&str>) -> FreshBanks {
+    read_banks(
+        &props(running, inactive),
+        BankSession::FreshAuthenticatedAfterReboot,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -125,57 +134,141 @@ fn stage_requires_http_app_and_ready() {
 }
 
 #[test]
-fn bank_swap_succeeds_and_unknown_inactive_holds() {
-    let swapped = Banks {
-        running_version: "5.11.1".into(),
-        inactive_version: Some("5.10.4".into()),
+fn trigger_and_reboot_decisions_gate_each_write_boundary() {
+    let ready = Reply::Answered {
+        http_ok: true,
+        app_success: true,
+        status: Some(7),
     };
     assert_eq!(
-        verify_banks(&swapped, "5.10.4", "5.11.1", false),
+        trigger_decision(Path::UploadThenTrigger, ready),
+        super::TriggerDecision::Dispatch
+    );
+    assert_eq!(
+        trigger_decision(Path::LegacyUpload, ready),
+        super::TriggerDecision::NotRequired
+    );
+    for reply in [
+        Reply::Answered {
+            http_ok: false,
+            app_success: true,
+            status: Some(7),
+        },
+        Reply::Answered {
+            http_ok: true,
+            app_success: false,
+            status: Some(7),
+        },
+        Reply::Answered {
+            http_ok: true,
+            app_success: true,
+            status: Some(6),
+        },
+        Reply::Lost,
+    ] {
+        assert_eq!(
+            trigger_decision(Path::UploadThenTrigger, reply),
+            super::TriggerDecision::Hold
+        );
+        assert!(!may_reboot(reply));
+    }
+    assert!(may_reboot(ready));
+}
+
+#[test]
+fn bank_swap_succeeds_and_unknown_inactive_holds() {
+    let swapped = fresh_banks("5.11.1", Some("5.10.4"));
+    assert_eq!(
+        verify_banks(&swapped, &[APPROVAL], "ePMP 4600", "5.10.4", "5.11.1"),
         BankVerdict::Succeeded
     );
-    assert_eq!(bank_event(&swapped)["inactive_version"], json!("5.10.4"));
-    let unknown = Banks {
-        inactive_version: None,
-        ..swapped.clone()
-    };
+    assert_eq!(bank_event(&swapped.0)["inactive_version"], json!("5.10.4"));
+    let unknown = fresh_banks("5.11.1", None);
     expand_unknown(&unknown);
     assert_eq!(
-        verify_banks(&unknown, "5.10.4", "5.11.1", true),
+        verify_banks(&unknown, &[APPROVAL], "ePMP 4600", "5.10.4", "5.11.1"),
         BankVerdict::Held(HoldReason::UnknownInactiveBank)
     );
 }
 
-fn expand_unknown(banks: &Banks) {
-    assert_eq!(bank_event(banks)["running_version"], json!("5.11.1"));
-    assert!(bank_event(banks)["inactive_version"].is_null());
+fn expand_unknown(banks: &FreshBanks) {
+    assert_eq!(bank_event(&banks.0)["running_version"], json!("5.11.1"));
+    assert!(bank_event(&banks.0)["inactive_version"].is_null());
 }
 
 #[test]
 fn ready_without_approved_version_stays_held() {
-    let banks = Banks {
-        running_version: "5.10.4".into(),
-        inactive_version: Some("5.9.0".into()),
-    };
+    let banks = fresh_banks("5.10.4", Some("5.9.0"));
     assert_eq!(
-        verify_banks(&banks, "5.10.4", "5.11.1", true),
+        verify_banks(&banks, &[APPROVAL], "ePMP 4600", "5.10.4", "5.11.1"),
         BankVerdict::Held(HoldReason::RunningNotTarget)
     );
 }
 
 #[test]
 fn second_pass_only_when_policy_and_fresh_state_prove_it() {
-    let staged = Banks {
-        running_version: "5.10.4".into(),
-        inactive_version: Some("5.11.1".into()),
-    };
+    let staged = fresh_banks("5.10.4", Some("5.11.1"));
     assert_eq!(
-        verify_banks(&staged, "5.10.4", "5.11.1", true),
+        verify_banks(&staged, &[APPROVAL], "ePMP 4600", "5.10.4", "5.11.1"),
         BankVerdict::SecondPassApproved
     );
     assert_eq!(
-        verify_banks(&staged, "5.10.4", "5.11.1", false),
+        verify_banks(&staged, &[], "ePMP 4600", "5.10.4", "5.11.1"),
+        BankVerdict::Held(HoldReason::NoBenchEvidence)
+    );
+    assert_eq!(
+        verify_banks(&staged, &[APPROVAL], "ePMP 4600", "5.10.4", "5.11.2"),
+        BankVerdict::Held(HoldReason::NoBenchEvidence)
+    );
+    let wrong = fresh_banks("5.10.4", Some("5.9.0"));
+    assert_eq!(
+        verify_banks(&wrong, &[APPROVAL], "ePMP 4600", "5.10.4", "5.11.1"),
+        BankVerdict::Held(HoldReason::RunningNotTarget)
+    );
+    assert_eq!(
+        verify_banks(
+            &staged,
+            &[BenchApproval {
+                second_pass: false,
+                ..APPROVAL
+            }],
+            "ePMP 4600",
+            "5.10.4",
+            "5.11.1"
+        ),
         BankVerdict::SecondPassNotApproved
+    );
+}
+
+#[test]
+fn bank_reads_reject_stale_pre_reboot_and_failed_auth() {
+    let map = props("5.10.4", Some("5.11.1"));
+    for (state, reason) in [
+        (BankSession::Stale, HoldReason::StaleSession),
+        (BankSession::PreReboot, HoldReason::PreRebootSession),
+        (
+            BankSession::AuthenticationFailed,
+            HoldReason::AuthenticationFailed,
+        ),
+    ] {
+        assert_eq!(read_banks(&map, state), Err(reason));
+    }
+    assert_eq!(
+        verify_banks(
+            &fresh_banks("5.10.4", Some("5.11.1")),
+            &[],
+            "ePMP 4600",
+            "5.10.4",
+            "5.11.1"
+        ),
+        BankVerdict::Held(HoldReason::NoBenchEvidence)
+    );
+    assert_eq!(
+        read_banks(
+            &props("bad", Some("5.11.1")),
+            BankSession::FreshAuthenticatedAfterReboot
+        ),
+        Err(HoldReason::UnknownRunningVersion)
     );
 }
 

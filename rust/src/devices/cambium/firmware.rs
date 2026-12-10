@@ -81,6 +81,12 @@ enum HoldReason {
     BankMismatch,
     /// Proof is missing after an uncertain reply; hold for fresh reads.
     UncertainOutcome,
+    /// Bank reads require a new authenticated session after reboot.
+    StaleSession,
+    /// The session predates the reboot being verified.
+    PreRebootSession,
+    /// Authentication failed, so no bank read is valid.
+    AuthenticationFailed,
 }
 
 /// One bench-approved combination. Approval is exact: model, running version
@@ -158,6 +164,33 @@ fn parse_banks(props: &serde_json::Map<String, Value>) -> Option<Banks> {
     })
 }
 
+/// Authentication state presented to the bank-read decision boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BankSession {
+    FreshAuthenticatedAfterReboot,
+    Stale,
+    PreReboot,
+    AuthenticationFailed,
+}
+
+/// Bank state accepted only after authentication on the current boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FreshBanks(Banks);
+
+fn read_banks(
+    props: &serde_json::Map<String, Value>,
+    session: BankSession,
+) -> Result<FreshBanks, HoldReason> {
+    match session {
+        BankSession::FreshAuthenticatedAfterReboot => parse_banks(props)
+            .map(FreshBanks)
+            .ok_or(HoldReason::UnknownRunningVersion),
+        BankSession::Stale => Err(HoldReason::StaleSession),
+        BankSession::PreReboot => Err(HoldReason::PreRebootSession),
+        BankSession::AuthenticationFailed => Err(HoldReason::AuthenticationFailed),
+    }
+}
+
 /// Attempt-event shape: running version after verification, inactive version
 /// or `null` when unknown.
 fn bank_event(banks: &Banks) -> Value {
@@ -192,6 +225,27 @@ enum StageVerdict {
     Uncertain,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriggerDecision {
+    Dispatch,
+    Hold,
+    NotRequired,
+}
+
+fn trigger_decision(path: Path, reply: Reply) -> TriggerDecision {
+    if path == Path::LegacyUpload {
+        return TriggerDecision::NotRequired;
+    }
+    match classify_stage(reply) {
+        StageVerdict::Ready => TriggerDecision::Dispatch,
+        _ => TriggerDecision::Hold,
+    }
+}
+
+fn may_reboot(reply: Reply) -> bool {
+    classify_stage(reply) == StageVerdict::Ready
+}
+
 fn classify_stage(reply: Reply) -> StageVerdict {
     match reply {
         Reply::Lost | Reply::Answered { status: None, .. } => StageVerdict::Uncertain,
@@ -223,11 +277,20 @@ enum BankVerdict {
 }
 
 fn verify_banks(
-    banks: &Banks,
+    banks: &FreshBanks,
+    approved: &[BenchApproval],
+    model: &str,
     starting_version: &str,
     target_version: &str,
-    second_pass_approved: bool,
 ) -> BankVerdict {
+    let banks = &banks.0;
+    let Some(approval) = approved.iter().find(|entry| {
+        entry.model == model
+            && entry.running_version == starting_version
+            && entry.target_version == target_version
+    }) else {
+        return BankVerdict::Held(HoldReason::NoBenchEvidence);
+    };
     if banks.running_version == target_version {
         return match banks.inactive_version.as_deref() {
             Some(inactive) if inactive == starting_version => BankVerdict::Succeeded,
@@ -238,7 +301,7 @@ fn verify_banks(
     if banks.running_version == starting_version
         && banks.inactive_version.as_deref() == Some(target_version)
     {
-        return if second_pass_approved {
+        return if approval.second_pass {
             BankVerdict::SecondPassApproved
         } else {
             BankVerdict::SecondPassNotApproved
