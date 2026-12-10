@@ -114,14 +114,15 @@ class Fleet:
         }))
         assert upload["filename"] == ARTIFACT
         now = datetime.now(timezone.utc)
-        settings = json_response(client.put("/api/settings", json={
-            "timezone": "UTC",
-            "config_enforce_hour": (now.hour + 4) % 24,
-            "config_auto_enforce": "false",
-            "poller_concurrency": HEALTH_WORKERS,
-            "schedule_enabled": "false",
-            "selected_firmware_30x": ARTIFACT,
-        }))
+        settings_patch = {"timezone": "UTC", "schedule_enabled": "false"}
+        if target_name == "python":
+            settings_patch.update({
+                "config_enforce_hour": (now.hour + 4) % 24,
+                "config_auto_enforce": "false",
+                "poller_concurrency": HEALTH_WORKERS,
+                "selected_firmware_30x": ARTIFACT,
+            })
+        settings = json_response(client.put("/api/settings", json=settings_patch))
         assert settings["success"] is True
 
         if target_name == "python":
