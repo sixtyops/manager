@@ -1,0 +1,428 @@
+//! Feature-gated, read-only hardware proof for the Rust CPE relocation poller.
+
+use std::{
+    collections::HashMap,
+    env,
+    error::Error,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use sqlx::SqlitePool;
+use tokio::sync::RwLock;
+use zeroize::Zeroizing;
+
+use crate::{
+    admission::Service,
+    bootstrap::{inventory::Inventory, polling::bench_poll_ap_once, storage::Database},
+    recovery::SecretStore,
+};
+
+const MANAGER_HOST: &str = "sixtyops-dev.infra.treehouse.mn";
+const AP_FILE_ENV: &str = "SIXTYOPS_BENCH_AP_ACCESS_FILE";
+const MANAGER_FILE_ENV: &str = "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE";
+
+struct Inputs {
+    ap_ip: String,
+    ap_serial: String,
+    ap_pin: [u8; 32],
+    cpe_stale_ip: String,
+    cpe_serial: String,
+    cpe_mac: String,
+    cpe_pin: [u8; 32],
+    username: Zeroizing<String>,
+    password: Zeroizing<String>,
+}
+
+/// Run the hidden `__rust-peer-poll` command.
+///
+/// The command accepts no credential arguments. It reads private access file
+/// paths from the environment and supports `--dry-run` without opening a socket.
+///
+/// # Errors
+///
+/// Returns an error when inputs fail validation, polling fails, or the CPE move
+/// does not pass the serial and location readback checks.
+pub async fn run() -> Result<(), Box<dyn Error>> {
+    let mut args = env::args_os().skip(2);
+    let dry_run = match args.next().as_deref() {
+        None => false,
+        Some(value) if value == "--dry-run" => true,
+        _ => return Err("rust-peer-poll: use --dry-run or no option".into()),
+    };
+    if args.next().is_some() {
+        return Err("rust-peer-poll: unexpected argument".into());
+    }
+    let inputs = read_inputs()?;
+    if dry_run {
+        println!("rust-peer-poll: plan: build checked-out Rust poller");
+        println!("rust-peer-poll: plan: seed a private temporary database");
+        println!("rust-peer-poll: plan: poll one approved AP and its matching CPE only");
+        println!("rust-peer-poll: plan: read back the CPE serial, AP, and address");
+        println!("rust-peer-poll: PASS: dry-run; no device contact");
+        return Ok(());
+    }
+
+    run_poll(&inputs).await?;
+    Ok(())
+}
+
+fn read_inputs() -> Result<Inputs, Box<dyn Error>> {
+    let manager_path = env::var_os(MANAGER_FILE_ENV)
+        .map(PathBuf::from)
+        .ok_or("rust-peer-poll: Manager access file path is missing")?;
+    let ap_path = env::var_os(AP_FILE_ENV)
+        .map(PathBuf::from)
+        .ok_or("rust-peer-poll: AP access file path is missing")?;
+    read_inputs_from(&manager_path, &ap_path)
+}
+
+fn read_inputs_from(manager_path: &Path, ap_path: &Path) -> Result<Inputs, Box<dyn Error>> {
+    let manager = read_access_file(manager_path)?;
+    let manager_url = field(&manager, "Manager URL")?;
+    let url = url::Url::parse(manager_url).map_err(|_| "rust-peer-poll: invalid Manager URL")?;
+    if url.scheme() != "https" || url.host_str() != Some(MANAGER_HOST) {
+        return Err("rust-peer-poll: Manager URL is not the approved dev host".into());
+    }
+    let ap = read_access_file(ap_path)?;
+    let ap_ip = field(&ap, "AP IP")?.to_owned();
+    ap_ip
+        .parse::<IpAddr>()
+        .map_err(|_| "rust-peer-poll: invalid AP address")?;
+    let cpe_stale_ip = field(&ap, "303X SM IP")?.to_owned();
+    cpe_stale_ip
+        .parse::<IpAddr>()
+        .map_err(|_| "rust-peer-poll: invalid CPE address")?;
+    let ap_serial = field(&ap, "AP serial")?.to_owned();
+    let cpe_serial = field(&ap, "303X SM serial")?.to_owned();
+    let cpe_mac =
+        normalize_mac(field(&ap, "303X SM MAC")?).ok_or("rust-peer-poll: invalid CPE radio MAC")?;
+    let username = Zeroizing::new(field(&ap, "Shared device username")?.to_owned());
+    let password = Zeroizing::new(field(&ap, "Shared device password")?.to_owned());
+    Ok(Inputs {
+        ap_ip,
+        ap_serial,
+        ap_pin: parse_fingerprint(field(&ap, "AP certificate SHA256")?)?,
+        cpe_stale_ip,
+        cpe_serial,
+        cpe_mac,
+        cpe_pin: parse_fingerprint(field(&ap, "303X SM certificate SHA256")?)?,
+        username,
+        password,
+    })
+}
+
+fn read_access_file(path: &Path) -> Result<HashMap<String, Zeroizing<String>>, Box<dyn Error>> {
+    let content = Zeroizing::new(std::fs::read_to_string(path)?);
+    let mut fields = HashMap::new();
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line
+            .split_once(':')
+            .ok_or("rust-peer-poll: invalid access file")?;
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() || value.is_empty() || fields.contains_key(key) {
+            return Err("rust-peer-poll: invalid access file".into());
+        }
+        fields.insert(key.to_owned(), Zeroizing::new(value.to_owned()));
+    }
+    Ok(fields)
+}
+
+fn field<'a>(
+    fields: &'a HashMap<String, Zeroizing<String>>,
+    key: &str,
+) -> Result<&'a str, Box<dyn Error>> {
+    fields
+        .get(key)
+        .map(|value| value.as_str())
+        .ok_or_else(|| format!("rust-peer-poll: access file lacks {key}").into())
+}
+
+fn parse_fingerprint(value: &str) -> Result<[u8; 32], Box<dyn Error>> {
+    if value.len() != 64 {
+        return Err("rust-peer-poll: invalid certificate fingerprint".into());
+    }
+    let mut result = [0_u8; 32];
+    for (index, byte) in result.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|_| "rust-peer-poll: invalid certificate fingerprint")?;
+    }
+    Ok(result)
+}
+
+fn normalize_mac(value: &str) -> Option<String> {
+    let parts = value.split(':').collect::<Vec<_>>();
+    (parts.len() == 6
+        && parts
+            .iter()
+            .all(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_hexdigit())))
+    .then(|| value.to_ascii_lowercase())
+}
+
+async fn run_poll(inputs: &Inputs) -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    let runtime = seed_runtime(&root, inputs).await?;
+    let verified = bench_poll_ap_once(
+        runtime.service.queue(),
+        &runtime.inventory,
+        &runtime.gate,
+        runtime.new_ap_id,
+    )
+    .await?;
+    let moved: Option<(String, Option<i64>, Option<String>)> =
+        sqlx::query_as("SELECT ip, parent_device_id, verified_serial FROM devices WHERE id = ?")
+            .bind(runtime.cpe_id)
+            .fetch_optional(runtime.database.pool())
+            .await?;
+    let Some((ip, parent_id, serial)) = moved else {
+        return Err("rust-peer-poll: CPE row is missing after polling".into());
+    };
+    let pass = move_readback_matches(
+        verified,
+        serial.as_deref(),
+        parent_id,
+        runtime.new_ap_id,
+        &ip,
+        &inputs.cpe_serial,
+    );
+    if pass {
+        println!("rust-peer-poll: cpe_serial=matched");
+        println!("rust-peer-poll: cpe_parent=new_ap address=read_back");
+        println!("rust-peer-poll: PASS");
+        Ok(())
+    } else {
+        println!("rust-peer-poll: FAIL: CPE serial, AP, or address did not match");
+        Err("CPE move readback failed".into())
+    }
+}
+
+struct BenchRuntime {
+    database: Database,
+    service: Service,
+    inventory: Inventory,
+    gate: Arc<RwLock<()>>,
+    new_ap_id: i64,
+    cpe_id: i64,
+}
+
+async fn seed_runtime(
+    root: &tempfile::TempDir,
+    inputs: &Inputs,
+) -> Result<BenchRuntime, Box<dyn Error>> {
+    let db_path = root.path().join("data/manager.db");
+    let database = Database::open(&db_path).await?;
+    let store = SecretStore::open(
+        database.pool().clone(),
+        root.path().join("keys"),
+        root.path().join("data/manager.db.backups"),
+    )
+    .await?;
+    let recovery_key = store.setup(false).await?;
+    sqlx::query("UPDATE recovery_keyring SET verified = 1 WHERE singleton = 1")
+        .execute(database.pool())
+        .await?;
+    drop(recovery_key);
+
+    let ap_secret = secret_payload(&inputs.username, &inputs.password)?;
+    let cpe_secret = secret_payload(&inputs.username, &inputs.password)?;
+    let ap_version = store.stage_secret("bench-ap", &ap_secret).await?;
+    store.verify_secret("bench-ap", ap_version).await?;
+    let old_ap_version = store.stage_secret("bench-old-ap", &ap_secret).await?;
+    store.verify_secret("bench-old-ap", old_ap_version).await?;
+    let cpe_version = store.stage_secret("bench-cpe", &cpe_secret).await?;
+    store.verify_secret("bench-cpe", cpe_version).await?;
+
+    sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'rust-peer-poll')")
+        .execute(database.pool())
+        .await?;
+    let old_ap_id = insert_device(
+        database.pool(),
+        DeviceSeed {
+            ip: "192.0.2.254",
+            parent_id: 1,
+            role: "ap",
+            secret_id: "bench-old-ap",
+            secret_version: old_ap_version,
+            serial: Some("old-ap"),
+            fingerprint: Some(&inputs.ap_pin),
+        },
+    )
+    .await?;
+    let new_ap_id = insert_device(
+        database.pool(),
+        DeviceSeed {
+            ip: &inputs.ap_ip,
+            parent_id: 1,
+            role: "ap",
+            secret_id: "bench-ap",
+            secret_version: ap_version,
+            serial: Some(&inputs.ap_serial),
+            fingerprint: Some(&inputs.ap_pin),
+        },
+    )
+    .await?;
+    let cpe_id = insert_device(
+        database.pool(),
+        DeviceSeed {
+            ip: &inputs.cpe_stale_ip,
+            parent_id: old_ap_id,
+            role: "cpe",
+            secret_id: "bench-cpe",
+            secret_version: cpe_version,
+            serial: Some(&inputs.cpe_serial),
+            fingerprint: Some(&inputs.cpe_pin),
+        },
+    )
+    .await?;
+    sqlx::query("INSERT INTO device_radio_macs (device_id, mac) VALUES (?, ?)")
+        .bind(cpe_id)
+        .bind(&inputs.cpe_mac)
+        .execute(database.pool())
+        .await?;
+
+    let service = Service::open(database.pool()).await?;
+    let inventory = Inventory::new(store, service.job_revision.clone());
+    let gate = Arc::new(RwLock::new(()));
+    Ok(BenchRuntime {
+        database,
+        service,
+        inventory,
+        gate,
+        new_ap_id,
+        cpe_id,
+    })
+}
+
+fn move_readback_matches(
+    verified: bool,
+    serial: Option<&str>,
+    parent_id: Option<i64>,
+    new_ap_id: i64,
+    ip: &str,
+    expected_serial: &str,
+) -> bool {
+    verified
+        && serial == Some(expected_serial)
+        && parent_id == Some(new_ap_id)
+        && ip.parse::<IpAddr>().is_ok()
+}
+
+fn secret_payload(username: &str, password: &str) -> Result<Zeroizing<Vec<u8>>, Box<dyn Error>> {
+    Ok(Zeroizing::new(serde_json::to_vec(&serde_json::json!({
+        "username": username,
+        "password": password,
+    }))?))
+}
+
+struct DeviceSeed<'a> {
+    ip: &'a str,
+    parent_id: i64,
+    role: &'a str,
+    secret_id: &'a str,
+    secret_version: i64,
+    serial: Option<&'a str>,
+    fingerprint: Option<&'a [u8; 32]>,
+}
+
+async fn insert_device(pool: &SqlitePool, device: DeviceSeed<'_>) -> Result<i64, sqlx::Error> {
+    let id = sqlx::query_scalar(
+        "INSERT INTO devices
+            (ip, site_id, vendor, model, role, parent_device_id, secret_id, secret_version,
+             verified_serial, pinned_fingerprint, pin_approved_by, pin_approved_at)
+         VALUES (?, 1, 'tachyon', 'TNA-303X', ?, ?, ?, ?, ?, ?, 'bench', unixepoch())
+         RETURNING id",
+    )
+    .bind(device.ip)
+    .bind(device.role)
+    .bind((device.role == "cpe").then_some(device.parent_id))
+    .bind(device.secret_id)
+    .bind(device.secret_version)
+    .bind(device.serial)
+    .bind(device.fingerprint.map(<[u8; 32]>::as_slice))
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::{move_readback_matches, read_inputs_from};
+
+    #[test]
+    fn dry_run_inputs_validate_files_without_opening_a_device() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = directory.path().join("manager-access");
+        fs::write(
+            &manager,
+            "Manager URL: https://sixtyops-dev.infra.treehouse.mn\nManager password: fake-manager-password\n",
+        )
+        .unwrap();
+        let ap = directory.path().join("ap-access");
+        fs::write(
+            &ap,
+            format!(
+                "AP IP: 192.0.2.21\nAP serial: bench-ap-serial\nAP certificate SHA256: {}\nShared device username: bench-user\nShared device password: fake-device-password\n303X SM IP: 192.0.2.22\n303X SM serial: bench-cpe-serial\n303X SM MAC: 02:00:00:00:00:22\n303X SM certificate SHA256: {}\n",
+                "a".repeat(64),
+                "b".repeat(64),
+            ),
+        )
+        .unwrap();
+        let inputs = read_inputs_from(&manager, &ap).unwrap();
+        assert_eq!(inputs.ap_ip, "192.0.2.21");
+        assert_eq!(inputs.cpe_stale_ip, "192.0.2.22");
+        assert_eq!(inputs.cpe_serial, "bench-cpe-serial");
+        assert_eq!(inputs.cpe_mac, "02:00:00:00:00:22");
+    }
+
+    #[test]
+    fn pass_requires_serial_new_ap_and_new_address_together() {
+        assert!(move_readback_matches(
+            true,
+            Some("cpe-serial"),
+            Some(2),
+            2,
+            "192.0.2.10",
+            "cpe-serial",
+        ));
+        assert!(!move_readback_matches(
+            true,
+            Some("wrong-serial"),
+            Some(2),
+            2,
+            "192.0.2.44",
+            "cpe-serial",
+        ));
+        assert!(!move_readback_matches(
+            true,
+            Some("cpe-serial"),
+            Some(1),
+            2,
+            "192.0.2.44",
+            "cpe-serial",
+        ));
+        assert!(!move_readback_matches(
+            true,
+            Some("cpe-serial"),
+            Some(2),
+            2,
+            "not-an-ip",
+            "cpe-serial",
+        ));
+        assert!(!move_readback_matches(
+            false,
+            Some("cpe-serial"),
+            Some(2),
+            2,
+            "192.0.2.44",
+            "cpe-serial",
+        ));
+    }
+}

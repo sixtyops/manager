@@ -206,6 +206,8 @@ async fn read_identity(
     let system: SystemStatus = status(client, base, "system", cookie, verifier, deadline).await?;
     let wireless_document: Value =
         status(client, base, "wireless,zones", cookie, verifier, deadline).await?;
+    #[cfg(feature = "bench")]
+    print_peer_structure(&wireless_document);
     let wireless: WirelessStatus = serde_json::from_value(wireless_document.clone())
         .map_err(|_| ReadError::InvalidResponse)?;
     let mut roles = wireless.wireless.vaps.iter().map(|vap| {
@@ -246,6 +248,41 @@ async fn read_identity(
             .then(|| parse_peers(&wireless_document))
             .flatten(),
     })
+}
+
+#[cfg(feature = "bench")]
+fn print_peer_structure(document: &Value) {
+    if std::env::var_os("SIXTYOPS_RUST_PEER_POLL_BENCH").is_some() {
+        println!(
+            "rust-peer-poll: structural_example={}",
+            peer_structure(document)
+        );
+    }
+}
+
+#[cfg(feature = "bench")]
+fn peer_structure(document: &Value) -> String {
+    let peers = document
+        .get("wireless")
+        .and_then(|wireless| wireless.get("peers"))
+        .and_then(Value::as_array);
+    peers.map_or_else(
+        || "{\"wireless\":{\"peers\":null}}".to_owned(),
+        |peers| {
+            let rows = peers
+                .iter()
+                .map(|peer| {
+                    if peer.get("ipv4").and_then(Value::as_str).is_some() {
+                        "{\"ipv4\":\"[IP]\"}"
+                    } else {
+                        "{\"ipv4\":null}"
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{\"wireless\":{{\"peers\":[{rows}]}}}}")
+        },
+    )
 }
 
 fn parse_peers(document: &Value) -> Option<Vec<AssociatedPeer>> {
@@ -423,6 +460,16 @@ fn network_error(error: &reqwest::Error, verifier: &PinVerifier) -> ReadError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn structural_peer_example_replaces_address_before_output() {
+        let document = serde_json::json!({"wireless": {"peers": [{"ipv4": "198.51.100.14", "mac": "aa:bb:cc:dd:ee:ff"}]}});
+        let example = peer_structure(&document);
+        assert_eq!(example, r#"{"wireless":{"peers":[{"ipv4":"[IP]"}]}}"#);
+        assert!(!example.contains("198.51.100.14"));
+        assert!(!example.contains("aa:bb:cc:dd:ee:ff"));
+    }
 
     #[test]
     fn reads_peer_address_from_sanitized_fixture() {
