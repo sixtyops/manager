@@ -539,4 +539,38 @@ mod tests {
         dispatch(&fixture, &fixture.fence(8), transport.clone()).await;
         assert_eq!(transport.0.load(Ordering::SeqCst), 0);
     }
+
+    #[tokio::test]
+    async fn recovery_uses_the_persisted_attempt_id() {
+        let fixture = fixture(SERVER).await;
+        sqlx::query(
+            "INSERT INTO audit_events (id, actor, request_id, action)
+             VALUES (91, 'scheduler', '7:ntp:4', 'config_write')",
+        )
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO config_write_attempts (id, job_id, target_id, ap_id, intent_digest, started_at)
+             VALUES (91, 1, 7, 7, ?, 0)",
+        )
+        .bind(&fixture.digest)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+        let executor = NtpExecutor::with_transport(
+            fixture.pool.clone(),
+            Arc::clone(&fixture.queue),
+            fixture.store.clone(),
+            Arc::new(FakeTransport::default()),
+            fixed_clock,
+        );
+
+        let attempt_id = executor.outstanding_apply_attempt(1).await.unwrap();
+        assert_eq!(attempt_id, 91);
+        assert_eq!(
+            executor.reconcile(1, attempt_id).await,
+            ReconcileOutcome::StillUnknown { attempt_id: 91 }
+        );
+    }
 }
