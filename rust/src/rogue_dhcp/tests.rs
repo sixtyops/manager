@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::{cell::RefCell, net::IpAddr};
 
 use sqlx::SqlitePool;
 
@@ -47,6 +47,17 @@ async fn alert_count(pool: &SqlitePool, action: &str) -> i64 {
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+#[derive(Default)]
+struct FakeAlertSink(RefCell<Vec<(String, i64)>>);
+
+impl AlertSink for FakeAlertSink {
+    fn deliver(&self, alert: Alert<'_>) {
+        self.0
+            .borrow_mut()
+            .push((alert.action.to_owned(), alert.incident.id));
+    }
 }
 
 #[test]
@@ -104,21 +115,6 @@ async fn rogue_evidence_alerts_once_with_site_and_device() {
     assert_eq!(incident.site_id, 7);
     assert_eq!(incident.rogue_server_ip.as_deref(), Some("203.0.113.9"));
 
-    let (action, target, detail): (String, Option<String>, String) = sqlx::query_as(
-        "SELECT action, target, detail_json FROM audit_events WHERE request_id = 'op-1'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(action, DETECTED_ACTION);
-    assert_eq!(target.as_deref(), Some("42"));
-    let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
-    assert_eq!(detail["incident_id"], json!(incident.id));
-    assert_eq!(detail["site_id"], json!(7));
-    assert_eq!(detail["device_id"], json!(42));
-    assert_eq!(detail["write_performed"], json!(false));
-
-    // The documented alert read returns the same incident id.
     let read_back = read_incident_by_operation_key(&pool, "op-1")
         .await
         .unwrap()
@@ -129,14 +125,27 @@ async fn rogue_evidence_alerts_once_with_site_and_device() {
 #[tokio::test]
 async fn repeat_evidence_dedupes_to_one_incident() {
     let (_dir, pool) = fixture().await;
-    let first = observe(&pool, 42, 7, "op-1", rogue(1_000)).await.unwrap();
-    let retry = observe(&pool, 42, 7, "op-1", rogue(1_000)).await.unwrap();
-    let new_key = observe(&pool, 42, 7, "op-2", rogue(2_000)).await.unwrap();
+    let sink = FakeAlertSink::default();
+    let first = observe_with_sink(&pool, 42, 7, "op-1", rogue(1_000), &sink)
+        .await
+        .unwrap();
+    let retry = observe_with_sink(&pool, 42, 7, "op-1", rogue(1_000), &sink)
+        .await
+        .unwrap();
+    let new_key = observe_with_sink(&pool, 42, 7, "op-2", rogue(2_000), &sink)
+        .await
+        .unwrap();
     assert!(retry.deduplicated && !retry.alert_emitted);
     assert!(new_key.deduplicated && !new_key.alert_emitted);
     assert_eq!(retry.incident, first.incident);
-    assert_eq!(new_key.incident.unwrap().id, first.incident.unwrap().id);
-    assert_eq!(alert_count(&pool, DETECTED_ACTION).await, 1);
+    let incident_id = first.incident.as_ref().unwrap().id;
+    assert_eq!(new_key.incident.unwrap().id, incident_id);
+    assert_eq!(sink.0.borrow().len(), 1);
+    assert_eq!(
+        sink.0.borrow()[0],
+        (DETECTED_ACTION.to_owned(), incident_id)
+    );
+    assert_eq!(alert_count(&pool, DETECTED_ACTION).await, 0);
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM rogue_dhcp_incidents")
         .fetch_one(&pool)
         .await
@@ -174,9 +183,8 @@ async fn confirming_clear_clears_and_missing_does_not() {
     .unwrap();
     assert_eq!(cleared.state, State::Cleared);
     assert!(cleared.alert_emitted);
-    assert_eq!(alert_count(&pool, CLEARED_ACTION).await, 1);
+    assert_eq!(alert_count(&pool, CLEARED_ACTION).await, 0);
 
-    // Repeating the clear is a no-op, and the old rogue key never resurrects it.
     let again = observe(
         &pool,
         42,
@@ -192,7 +200,7 @@ async fn confirming_clear_clears_and_missing_does_not() {
     let retry = observe(&pool, 42, 7, "op-1", rogue(5_000)).await.unwrap();
     assert!(retry.deduplicated);
     assert_eq!(retry.state, State::Cleared);
-    assert_eq!(alert_count(&pool, DETECTED_ACTION).await, 1);
+    assert_eq!(alert_count(&pool, DETECTED_ACTION).await, 0);
 }
 
 #[tokio::test]

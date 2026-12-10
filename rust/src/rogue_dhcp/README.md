@@ -23,20 +23,13 @@ Missing evidence never creates, detects, or clears. Only a confirming
 
 ## Write boundaries
 
-- The only writes are to Manager's own SQLite database: the
-  `rogue_dhcp_incidents` row and an `audit_events` alert row in the same
-  `BEGIN IMMEDIATE` transaction.
+- The only database writes are to Manager's own SQLite database. The
+  `rogue_dhcp_incidents` row is claimed in a `BEGIN IMMEDIATE` transaction.
 - This module imports no device client, queue, executor, or write gate.
-  There is no device-write path to call. Audit detail records
-  `"write_performed": false`.
-- The alert follows the backup-alert pattern on main
-  (`snapshots/backup/alert.rs`): the incident is claimed (persisted and
-  deduplicated) inside the transaction before the alert is observable, and
-  a `tracing::error!` with `name: "rogue_dhcp.detected"` is emitted after
-  commit. The backup Slack sender is private to that module and hardcodes
-  backup text, so it is not reused here; the durable audit row keyed by
-  operation key is the alert read surface. Wiring a Slack send is left to
-  the integrator and must reuse the claimed incident id, not re-derive it.
+  There is no device-write path to call.
+- After commit, the module delivers a newly claimed incident through a local
+  alert sink. The tracing sink is temporary; B4e replaces it with the shared
+  alert interface. The sink receives the persisted incident id.
 
 ## Deduplication and retry
 
@@ -47,11 +40,10 @@ Missing evidence never creates, detects, or clears. Only a confirming
   incident and no new alert. A partial unique index enforces one active
   incident per device.
 - After a lost commit, the caller reads `read_incident_by_operation_key`
-  before retrying. A retried clear is deduplicated by its audit
-  `request_id`. A retried rogue key never resurrects a `Cleared` incident.
+  before retrying. A retried rogue key never resurrects a `Cleared` incident.
 - Unknown device or site is rejected before any insert. Invalid keys
-  (empty, over 128 bytes) are rejected. Database errors roll the whole
-  transaction back, so an incident and its alert commit or neither does.
+  (empty, over 128 bytes) are rejected. Database errors roll back incident
+  state before alert delivery.
 
 ## Why migration 0025
 

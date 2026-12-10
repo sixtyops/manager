@@ -1,13 +1,11 @@
 //! Rogue DHCP detection: verified evidence in, one deduplicated alert out.
 //!
-//! This module has no device-write path. Its only writes are the incident
-//! row and the `audit_events` alert row in one local transaction. See
-//! `README.md` in this directory for the state table and failure rules.
+//! This module has no device-write path. It records incidents locally and
+//! delivers newly claimed alerts through a local sink.
 
 use std::net::IpAddr;
 
 use serde::Serialize;
-use serde_json::json;
 use sqlx::SqlitePool;
 
 #[cfg(test)]
@@ -16,7 +14,34 @@ mod tests;
 const MAX_OPERATION_KEY: usize = 128;
 pub(crate) const DETECTED_ACTION: &str = "rogue_dhcp.detected";
 pub(crate) const CLEARED_ACTION: &str = "rogue_dhcp.cleared";
-const ACTOR: &str = "system:rogue-dhcp-detector";
+
+#[derive(Clone, Copy)]
+struct Alert<'a> {
+    action: &'static str,
+    incident: &'a Incident,
+}
+
+#[allow(dead_code)] // B4e replaces this local alert sink.
+trait AlertSink {
+    fn deliver(&self, alert: Alert<'_>);
+}
+
+struct TracingAlertSink;
+
+impl AlertSink for TracingAlertSink {
+    fn deliver(&self, alert: Alert<'_>) {
+        tracing::error!(
+            name: "rogue_dhcp.alert",
+            action = alert.action,
+            incident_id = alert.incident.id,
+            operation_key = alert.incident.operation_key.as_str(),
+            device_id = alert.incident.device_id,
+            site_id = alert.incident.site_id,
+            rogue_server_ip = alert.incident.rogue_server_ip.as_deref(),
+            "rogue DHCP incident"
+        );
+    }
+}
 
 /// Detection state for one device. `Unknown` means no episode row exists.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -30,15 +55,6 @@ pub(crate) enum State {
 }
 
 impl State {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Unknown => "unknown",
-            Self::Clear => "clear",
-            Self::Detected => "detected",
-            Self::Cleared => "cleared",
-        }
-    }
-
     fn parse(text: &str) -> Result<Self, Error> {
         Ok(match text {
             "clear" => Self::Clear,
@@ -95,7 +111,7 @@ pub(crate) struct Incident {
 pub(crate) struct Outcome {
     pub(crate) state: State,
     pub(crate) incident: Option<Incident>,
-    /// True only when this call created the alert row for a new incident.
+    /// True only when this call claimed a new incident alert for delivery.
     pub(crate) alert_emitted: bool,
     /// True when the observation matched an existing incident or episode.
     pub(crate) deduplicated: bool,
@@ -199,15 +215,33 @@ async fn latest(pool: &SqlitePool, device_id: i64) -> Result<Option<Incident>, E
 
 /// Record one observation for a device at a site and return the outcome.
 ///
-/// Writes stay inside Manager's database: an incident row plus, for a new
-/// detection or clearing, an `audit_events` alert row claimed in the same
-/// `BEGIN IMMEDIATE` transaction. No device is contacted.
+/// Writes stay inside Manager's database. The incident is committed before
+/// the alert sink is called for a new detection or clearing. No device is contacted.
 pub(crate) async fn observe(
     pool: &SqlitePool,
     device_id: i64,
     site_id: i64,
     operation_key: &str,
     evidence: Evidence,
+) -> Result<Outcome, Error> {
+    observe_with_sink(
+        pool,
+        device_id,
+        site_id,
+        operation_key,
+        evidence,
+        &TracingAlertSink,
+    )
+    .await
+}
+
+async fn observe_with_sink(
+    pool: &SqlitePool,
+    device_id: i64,
+    site_id: i64,
+    operation_key: &str,
+    evidence: Evidence,
+    sink: &dyn AlertSink,
 ) -> Result<Outcome, Error> {
     if device_id <= 0 || site_id <= 0 {
         return Err(Error::Input);
@@ -250,18 +284,14 @@ pub(crate) async fn observe(
     };
     tx.commit().await?;
     if outcome.alert_emitted
-        && outcome.state == State::Detected
         && let Some(incident) = &outcome.incident
     {
-        tracing::error!(
-            name: DETECTED_ACTION,
-            incident_id = incident.id,
-            operation_key = incident.operation_key.as_str(),
-            device_id = incident.device_id,
-            site_id = incident.site_id,
-            rogue_server_ip = incident.rogue_server_ip.as_deref(),
-            "rogue_dhcp.detected"
-        );
+        let action = if outcome.state == State::Detected {
+            DETECTED_ACTION
+        } else {
+            CLEARED_ACTION
+        };
+        sink.deliver(Alert { action, incident });
     }
     Ok(outcome)
 }
@@ -297,35 +327,6 @@ async fn latest_in_tx(
     .fetch_optional(&mut **tx)
     .await?;
     row.map_or(Ok(None), |row| row.into_incident().map(Some))
-}
-
-async fn alert(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    action: &str,
-    operation_key: &str,
-    incident: &Incident,
-) -> Result<(), Error> {
-    let detail = json!({
-        "incident_id": incident.id,
-        "operation_key": incident.operation_key,
-        "device_id": incident.device_id,
-        "site_id": incident.site_id,
-        "state": incident.state.as_str(),
-        "rogue_server_ip": incident.rogue_server_ip,
-        "write_performed": false,
-    });
-    sqlx::query(
-        "INSERT INTO audit_events (actor, request_id, action, target, detail_json) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-    )
-    .bind(ACTOR)
-    .bind(operation_key)
-    .bind(action)
-    .bind(incident.device_id.to_string())
-    .bind(detail.to_string())
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }
 
 async fn rogue(
@@ -383,7 +384,6 @@ async fn rogue(
     if incident.id != id {
         return Err(Error::CorruptState);
     }
-    alert(tx, DETECTED_ACTION, operation_key, &incident).await?;
     Ok(Outcome {
         state: State::Detected,
         incident: Some(incident),
@@ -412,7 +412,6 @@ async fn clear(
         existing.cleared_at_ms = Some(observed_at_ms);
         existing.evidence_count += 1;
         existing.last_evidence_at_ms = observed_at_ms;
-        alert(tx, CLEARED_ACTION, operation_key, &existing).await?;
         return Ok(Outcome {
             state: State::Cleared,
             incident: Some(existing),
