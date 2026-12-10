@@ -40,6 +40,7 @@ class DeviceBarrier:
     def __init__(self, fleet):
         self.fleet = fleet
         self.write_ip = fleet.ips[0]
+        self.poll_ip = fleet.ips[100]
         self.write_in_flight = Event()
         self.watch_polls = Event()
         self.poll_in_flight = Event()
@@ -67,12 +68,16 @@ class DeviceBarrier:
                 barrier.hold()
                 self.reply(b'{"success":true}')
 
-        def with_poll_barrier(base):
+        def with_poll_barrier(base, ip):
             class PollHandler(base):
                 def reply(self, body, *, cookie=None):
                     hold = False
                     url = urlsplit(self.path)
-                    if url.path == "/cgi.lua/status" and parse_qs(url.query).get("type") == ["wireless,zones"]:
+                    if (
+                        ip == barrier.poll_ip
+                        and url.path == "/cgi.lua/status"
+                        and parse_qs(url.query).get("type") == ["wireless,zones"]
+                    ):
                         with barrier.fleet.lock:
                             hold = barrier.watch_polls.is_set()
                             if hold:
@@ -85,7 +90,7 @@ class DeviceBarrier:
             return PollHandler
 
         return {
-            ip: WriteHandler if ip == self.write_ip else with_poll_barrier(base)
+            ip: WriteHandler if ip == self.write_ip else with_poll_barrier(base, ip)
             for ip, base in handlers.items()
         }
 
