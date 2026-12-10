@@ -1,9 +1,9 @@
-//! Managed-field drift detection and safe next-window correction (B8d).
-//! Fail-closed pure engine: no device API is ever called here. Writes go
-//! through the queue seam into the B8c staged runner / common executor.
+//! Managed-field drift detection and safe next-window correction policy (B8d).
+//! This module does not call device APIs or enable automatic fixes. Staged
+//! wiring is planned for B8d2 (#1235).
 #![cfg_attr(
     not(test),
-    allow(dead_code, reason = "B8c executor integration binds this drift engine")
+    allow(dead_code, reason = "B8d2 (#1235) will add staged drift wiring")
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -272,7 +272,7 @@ pub(crate) trait JobQueue: Send + Sync {
     fn enqueue(&self, plan: &Plan) -> BoxFut<'_, Option<i64>>;
 }
 
-/// Runner seam over B8c `apply_stage`/`reconcile_outstanding`.
+/// Runner seam for the staged drift wiring planned in B8d2 (#1235).
 /// Uncertain means: reconcile, never re-write.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FixOutcome {
