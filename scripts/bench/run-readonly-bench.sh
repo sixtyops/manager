@@ -537,13 +537,28 @@ set +e
           cd "$code_dir" || exit 2
           export ACCEPTANCE_DEV_HARDWARE=1
           export SIXTYOPS_BENCH_OWNER_RESERVATION="$owner_reservation"
-          export SIXTYOPS_BENCH_LOCK_READ_FD="$dev_lock_helper_read_fd"
-          export SIXTYOPS_BENCH_LOCK_WRITE_FD="$dev_lock_helper_write_fd"
+          # Bash can close coprocess pipe duplicates above fd 2 at exec.
+          # Pass the lock on stdin and stdout until Python can copy the pipes.
           env "${unset_args[@]}" -u PYTEST_ADDOPTS -u PYTEST_PLUGINS -u ACCEPTANCE_TARGET \
-            PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$python" -I -c \
-            'import os, sys, pytest; sys.path.insert(0, os.getcwd()); raise SystemExit(pytest.main(sys.argv[1:]))' \
+            PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$python" -I -c '
+import os
+import sys
+
+os.environ["SIXTYOPS_BENCH_LOCK_READ_FD"] = str(os.dup(0))
+os.environ["SIXTYOPS_BENCH_LOCK_WRITE_FD"] = str(os.dup(1))
+os.dup2(2, 1)
+with open(os.devnull, "rb") as empty_input:
+    os.dup2(empty_input.fileno(), 0)
+
+import pytest
+
+sys.path.insert(0, os.getcwd())
+raise SystemExit(pytest.main(sys.argv[1:]))
+' \
             -c pyproject.toml --confcutdir "$code_dir" -p pytest_timeout -p no:cacheprovider \
-            -q -s acceptance/hardware/test_live.py
+            -q -s acceptance/hardware/test_live.py \
+            <&"$dev_lock_helper_read_fd" >&"$dev_lock_helper_write_fd" \
+            {dev_lock_helper_read_fd}<&- {dev_lock_helper_write_fd}>&-
         ) 2>&1 | "$python" -I "$bench_dir/redact.py" {dev_lock_helper_read_fd}<&- {dev_lock_helper_write_fd}>&-
         redacted_status "${PIPESTATUS[@]}"
         status=$?
