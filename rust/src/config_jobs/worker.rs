@@ -93,7 +93,7 @@ impl Worker {
         pool: &SqlitePool,
         queue: &Queue<crate::admission::ClaimWriter>,
     ) -> Result<(), Error> {
-        let Some(executor) = self.executor.as_deref() else {
+        let Some(_) = self.executor.as_deref() else {
             return Err(Error::MissingExecutor);
         };
         let stages = stages::list_active(pool).await?;
@@ -116,30 +116,6 @@ impl Worker {
                 stage_started_at_ms: created_at,
                 evidence: Vec::new(),
             };
-            if matches!(
-                stage.state,
-                StageState::ApApplying
-                    | StageState::ApVerifying
-                    | StageState::SiteApplying
-                    | StageState::SiteVerifying
-                    | StageState::FleetApplying
-                    | StageState::FleetVerifying
-                    | StageState::RollbackPending
-                    | StageState::RollbackVerifying
-                    | StageState::Paused
-            ) && let Err(error) = runner::reconcile_outstanding(
-                pool,
-                executor,
-                &config,
-                stage.job_id,
-                &targets,
-                input.clone(),
-            )
-            .await
-            {
-                tracing::warn!(job_id = stage.job_id, %error, "config_worker.reconcile_failed");
-                continue;
-            }
             let ordinal: Option<i64> = sqlx::query_scalar(
                 "SELECT claim_window_ordinal FROM config_job_admission WHERE job_id = ?",
             )
