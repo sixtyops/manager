@@ -7,6 +7,19 @@ use crate::{auth::password, bootstrap::storage::Database};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn poller_concurrency_accepts_only_values_in_range() {
+    for value in ["4", "48", "128"] {
+        assert!(normalize("poller_concurrency", &Value::from(value)).is_ok());
+    }
+    for value in ["3", "129", "x"] {
+        assert!(matches!(
+            normalize("poller_concurrency", &Value::from(value)),
+            Err(AuthError::Input)
+        ));
+    }
+}
+
 async fn session(db: &SqlitePool, role: &str) -> Result<String, AuthError> {
     let token = password::random_id()?;
     let id: i64 = sqlx::query_scalar(
