@@ -27,11 +27,6 @@ pub enum AssociationMode {
 }
 
 impl AssociationMode {
-    pub const ALL: [Self; 3] = [
-        Self::Locked,
-        Self::RoamWithPriority,
-        Self::RoamWithPrioritizedFallback,
-    ];
     fn wire(self) -> &'static str {
         match self {
             Self::Locked => "locked",
@@ -160,7 +155,7 @@ pub enum Evidence {
 /// Evidence closure: injected so shipped (empty) evidence never renders.
 #[must_use]
 pub fn no_evidence(_mode: AssociationMode, _target: &Target) -> Evidence {
-    Evidence::Unsupported
+    Evidence::Unknown
 }
 
 /// Map a B8b assessment onto preset evidence.
@@ -211,7 +206,6 @@ pub enum PresetGap {
     VendorModeNotOffered,
     UnsupportedEvidence,
     UnknownEvidence,
-    InvalidRenderedAssociation,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -270,6 +264,8 @@ pub fn preview(
             ..base
         });
     }
+    let event = preview_event(&preset.id);
+    tracing::info!(preset_id = event.preset_id, "standard.previewed");
     Ok(match evidence(mode, target) {
         Evidence::Proven => Preview {
             state: PresetState::Rendered,
@@ -296,13 +292,21 @@ pub fn offers(
 ) -> Vec<(AssociationMode, PresetState)> {
     offered_modes(&target.vendor)
         .iter()
-        .map(|&mode| {
-            let state = match evidence(mode, target) {
-                Evidence::Proven => PresetState::Rendered,
-                Evidence::Unsupported => PresetState::Unsupported,
-                Evidence::Unknown => PresetState::Unknown,
-            };
-            (mode, state)
+        .filter_map(|&mode| match evidence(mode, target) {
+            Evidence::Proven => Some((mode, PresetState::Rendered)),
+            Evidence::Unsupported | Evidence::Unknown => None,
         })
         .collect()
+}
+
+/// Value-free fields for the preview event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PreviewEventFields<'a> {
+    pub preset_id: &'a str,
+}
+
+/// Return preview event fields without AP names or credentials.
+#[must_use]
+pub fn preview_event(preset_id: &str) -> PreviewEventFields<'_> {
+    PreviewEventFields { preset_id }
 }

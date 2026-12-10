@@ -145,12 +145,12 @@ fn vendor_matrix_gates_modes() {
 }
 
 #[test]
-fn unverified_is_unsupported_and_proposes_no_change() {
+fn unverified_is_unknown_and_proposes_no_change() {
     let p = preset(AssociationMode::Locked, &["AP-1"]);
     let first = preview(&p, "north", &target("tachyon"), None, no_evidence).expect("preview");
     assert_eq!(
         (first.state, first.rendered_association.clone()),
-        (PresetState::Unsupported, None)
+        (PresetState::Unknown, None)
     );
     assert_eq!(
         first,
@@ -216,4 +216,11 @@ fn b8b_assessment_maps_to_evidence() {
         gaps: vec![],
     };
     assert_eq!(evidence_from_assessment(&ok), Evidence::Proven);
+}
+
+#[test]
+fn preview_event_has_preset_id_and_no_ap_names() {
+    let fields = preview_event("preset-1");
+    assert_eq!(fields.preset_id, "preset-1");
+    assert_eq!(std::mem::size_of_val(&fields), std::mem::size_of::<&str>());
 }
