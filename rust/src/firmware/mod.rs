@@ -37,6 +37,11 @@ use self::framing::Framing;
 
 #[expect(
     dead_code,
+    reason = "Part 2b connects the durable attempt to stage dispatch"
+)]
+mod attempt;
+#[expect(
+    dead_code,
     reason = "Part 1 defines policy used by the next firmware execution slice"
 )]
 mod eligibility;
