@@ -1,4 +1,8 @@
-use std::{cell::Cell, future::pending};
+use std::{
+    cell::Cell,
+    future::pending,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use sqlx::SqlitePool;
 use tokio::{sync::oneshot, time::timeout};
@@ -174,6 +178,11 @@ async fn poll_fixture(model: &str) -> (tempfile::TempDir, Database, Service, Inv
 async fn poller_concurrency_uses_default_and_stored_value() {
     let (_root, database, _service, inventory) = poll_fixture("TNA-303X").await;
     assert_eq!(inventory.poller_concurrency().await.unwrap(), 48);
+    sqlx::query("UPDATE settings SET value = '129' WHERE key = 'poller_concurrency'")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(inventory.poller_concurrency().await.unwrap(), 48);
     sqlx::query("INSERT INTO settings (key, value) VALUES ('poller_concurrency', '64')")
         .execute(database.pool())
         .await
@@ -189,6 +198,56 @@ async fn poller_concurrency_uses_default_and_stored_value() {
         .await
         .unwrap();
     assert_eq!(inventory.poller_concurrency().await.unwrap(), 48);
+}
+
+#[tokio::test]
+async fn live_poller_never_exceeds_default_or_stored_slots() {
+    for (configured, slots, slot_count) in [(None, 48, 48_i64), (Some("4"), 4, 4_i64)] {
+        let (_root, database, service, inventory) = poll_fixture("TNA-303X").await;
+        if let Some(value) = configured {
+            sqlx::query("INSERT INTO settings (key, value) VALUES ('poller_concurrency', ?)")
+                .bind(value)
+                .execute(database.pool())
+                .await
+                .unwrap();
+        }
+        for id in 2..=(slot_count + 8) {
+            let secret_id = format!("test-ap-{id}");
+            sqlx::query("INSERT INTO secret_versions (secret_id, version, state, generation, ciphertext) VALUES (?, 1, 'pending', 1, 'test')")
+                .bind(&secret_id).execute(database.pool()).await.unwrap();
+            let ip = format!("invalid address {id}");
+            sqlx::query("INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version) VALUES (?, ?, 1, 'Tachyon', 'TNA-303X', 'ap', ?, 1)")
+                .bind(id).bind(ip).bind(secret_id).execute(database.pool()).await.unwrap();
+        }
+        let current = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (stop, receiver) = watch::channel(false);
+        let fake_current = current.clone();
+        let fake_peak = peak.clone();
+        let fake: PollFn = Arc::new(move |_, _, _, _, _, _| {
+            let current = fake_current.clone();
+            let peak = fake_peak.clone();
+            Box::pin(async move {
+                let count = current.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(count, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                current.fetch_sub(1, Ordering::SeqCst);
+                Ok(PollOutcome::Unverified)
+            })
+        });
+        let worker = run_with_poll(
+            service.queue().clone(),
+            inventory,
+            Arc::new(RwLock::new(())),
+            receiver,
+            fake,
+        );
+        tokio::pin!(worker);
+        timeout(Duration::from_millis(350), &mut worker).await.ok();
+        stop.send_replace(true);
+        timeout(Duration::from_secs(3), &mut worker).await.unwrap();
+        assert!(peak.load(Ordering::SeqCst) <= slots);
+    }
 }
 
 #[test]

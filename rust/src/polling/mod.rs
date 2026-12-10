@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     future::Future,
     net::SocketAddr,
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -36,6 +37,19 @@ const POLL_COMMIT_MARGIN: Duration = Duration::from_secs(5);
 const POLL_LEASE_BUDGET: Duration = READ_BUDGET.saturating_add(POLL_COMMIT_MARGIN);
 const READBACK_BUDGET: Duration = Duration::from_millis(250);
 const DRAIN_BUDGET: Duration = Duration::from_secs(2);
+
+type PollFn = Arc<
+    dyn Fn(
+            Arc<Queue<ClaimWriter>>,
+            Inventory,
+            Arc<RwLock<()>>,
+            watch::Receiver<bool>,
+            (i64, i64, i64),
+            PollKind,
+        ) -> Pin<Box<dyn Future<Output = Result<PollOutcome, ObservationError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 const STALE_AFTER: Duration = Duration::from_hours(6);
 const STALE_REPEAT: Duration = Duration::from_hours(1);
@@ -80,7 +94,20 @@ pub(crate) async fn run(
     queue: Arc<Queue<ClaimWriter>>,
     inventory: Inventory,
     gate: Arc<RwLock<()>>,
+    stop: watch::Receiver<bool>,
+) {
+    let poll_fn: PollFn = Arc::new(|queue, inventory, gate, mut stop, ids, kind| {
+        Box::pin(async move { poll_device(&queue, &inventory, &gate, &mut stop, ids, kind).await })
+    });
+    run_with_poll(queue, inventory, gate, stop, poll_fn).await;
+}
+
+async fn run_with_poll(
+    queue: Arc<Queue<ClaimWriter>>,
+    inventory: Inventory,
+    gate: Arc<RwLock<()>>,
     mut stop: watch::Receiver<bool>,
+    poll_fn: PollFn,
 ) {
     let poll_slots = tokio::select! {
         biased;
@@ -143,11 +170,11 @@ pub(crate) async fn run(
                         continue;
                     };
                     for (id, revision, site, first_contact) in reserve_polls(due, &active, &pending, &mut cursor, poll_slots) {
-                        let (queue, inventory, gate) = (queue.clone(), inventory.clone(), gate.clone());
-                        let mut stop = task_stop.clone();
+                        let (queue, inventory, gate, poll_fn) = (queue.clone(), inventory.clone(), gate.clone(), poll_fn.clone());
+                        let stop = task_stop.clone();
                         let task = tasks.spawn(async move {
                             let kind = if first_contact { PollKind::FirstContact } else { PollKind::Health };
-                            if let Ok(readback) = poll_device(&queue, &inventory, &gate, &mut stop, (id, revision, site), kind).await {
+                            if let Ok(readback) = poll_fn(queue, inventory, gate, stop, (id, revision, site), kind).await {
                                 readback
                             } else {
                                 tracing::warn!(device_id = id, "poll.storage_failed");
