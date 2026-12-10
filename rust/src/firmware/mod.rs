@@ -47,6 +47,11 @@ mod activate;
 mod attempt;
 #[expect(
     dead_code,
+    reason = "Firmware stage dispatch is integrated by the next execution slice"
+)]
+mod dispatch;
+#[expect(
+    dead_code,
     reason = "Firmware execution slices consume the eligibility policy"
 )]
 mod eligibility;
