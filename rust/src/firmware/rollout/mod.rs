@@ -385,6 +385,35 @@ pub(super) async fn next_dispatch(
 }
 
 /// Record the head device's B7a attempt outcome. First failure holds.
+async fn success_is_verified(
+    tx: &mut sqlx::SqliteConnection,
+    rollout_id: i64,
+    device_id: i64,
+    attempt_id: Option<i64>,
+) -> Result<bool, RolloutError> {
+    let member_status: String = sqlx::query_scalar(
+        "SELECT status FROM firmware_rollout_devices WHERE rollout_id=? AND device_id=?",
+    )
+    .bind(rollout_id)
+    .bind(device_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let attempt = if let Some(attempt_id) = attempt_id {
+        sqlx::query("SELECT * FROM firmware_attempts WHERE id=?")
+            .bind(attempt_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(Attempt::try_from)
+            .transpose()?
+    } else {
+        None
+    };
+    Ok(member_status == "in_flight"
+        && attempt.is_some_and(|attempt| {
+            attempt.device_id == device_id && attempt.state == AttemptState::Succeeded
+        }))
+}
+
 pub(super) async fn record_result(
     db: &SqlitePool,
     rollout_id: i64,
@@ -419,6 +448,18 @@ pub(super) async fn record_result(
         return Err(RolloutError::Stale);
     }
     if succeeded {
+        if !success_is_verified(&mut tx, rollout_id, device_id, attempt_id).await? {
+            sqlx::query(
+                "UPDATE firmware_rollouts SET status='held', held_device_id=?, held_reason='unverified_attempt', \
+                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
+            )
+            .bind(device_id)
+            .bind(rollout_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return load(db, rollout_id).await;
+        }
         sqlx::query(
             "UPDATE firmware_rollout_devices SET status='succeeded', attempt_id=? WHERE rollout_id=? AND device_id=?",
         )
@@ -567,7 +608,26 @@ mod tests {
             .await
             .unwrap();
         sqlx::migrate!().run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO firmware_artifacts (sha256, filename, size) VALUES (?, 'test.bin', 1)",
+        )
+        .bind("a".repeat(64))
+        .execute(&pool)
+        .await
+        .unwrap();
         pool
+    }
+    async fn attempt(db: &SqlitePool, device_id: i64, state: &str) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO firmware_attempts (device_id, artifact_sha256, model, starting_version, target_version, state) \
+             VALUES (?, ?, 'TNA-301', '1.15.1.55177', '1.15.1.55177', ?) RETURNING id",
+        )
+        .bind(device_id)
+        .bind("a".repeat(64))
+        .bind(state)
+        .fetch_one(db)
+        .await
+        .unwrap()
     }
     fn fleet() -> Vec<Target> {
         vec![
@@ -577,6 +637,76 @@ mod tests {
             target(4, 1, Kind::Cpe, "192.0.2.9"),
             target(5, 2, Kind::Ap, "192.0.2.20"),
         ]
+    }
+    async fn started_rollout(db: &SqlitePool) -> i64 {
+        let id = create(
+            db,
+            "verify",
+            9_999,
+            1,
+            &evidence(),
+            &HashSet::new(),
+            fleet(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next_dispatch(db, id, 100, false, true).await.unwrap(),
+            Decision::Dispatch { device_id: 4 }
+        );
+        id
+    }
+
+    #[tokio::test]
+    async fn success_without_attempt_holds_rollout() {
+        let db = pool().await;
+        let id = started_rollout(&db).await;
+        let rollout = record_result(&db, id, 4, None, true, None).await.unwrap();
+        assert_eq!(rollout.status, Status::Held);
+        assert_eq!(rollout.held_reason.as_deref(), Some("unverified_attempt"));
+    }
+
+    #[tokio::test]
+    async fn success_with_attempt_for_another_device_holds_rollout() {
+        let db = pool().await;
+        let id = started_rollout(&db).await;
+        let attempt_id = attempt(&db, 99, "succeeded").await;
+        let rollout = record_result(&db, id, 4, Some(attempt_id), true, None)
+            .await
+            .unwrap();
+        assert_eq!(rollout.status, Status::Held);
+        assert_eq!(rollout.held_reason.as_deref(), Some("unverified_attempt"));
+    }
+
+    #[tokio::test]
+    async fn success_with_unfinished_attempt_holds_rollout() {
+        let db = pool().await;
+        let id = started_rollout(&db).await;
+        let attempt_id = attempt(&db, 4, "verifying").await;
+        let rollout = record_result(&db, id, 4, Some(attempt_id), true, None)
+            .await
+            .unwrap();
+        assert_eq!(rollout.status, Status::Held);
+        assert_eq!(rollout.held_reason.as_deref(), Some("unverified_attempt"));
+    }
+
+    #[tokio::test]
+    async fn success_with_succeeded_attempt_marks_member_succeeded() {
+        let db = pool().await;
+        let id = started_rollout(&db).await;
+        let attempt_id = attempt(&db, 4, "succeeded").await;
+        let rollout = record_result(&db, id, 4, Some(attempt_id), true, None)
+            .await
+            .unwrap();
+        assert_eq!(rollout.status, Status::Running);
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM firmware_rollout_devices WHERE rollout_id=? AND device_id=4",
+        )
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(status, "succeeded");
     }
 
     #[test]
@@ -684,7 +814,8 @@ mod tests {
                     Decision::Dispatch { device_id: device }
                 );
             }
-            record_result(&pool, id, device, None, true, None)
+            let attempt_id = attempt(&pool, device, "succeeded").await;
+            record_result(&pool, id, device, Some(attempt_id), true, None)
                 .await
                 .unwrap();
         }
@@ -755,7 +886,10 @@ mod tests {
             next_dispatch(&pool, id, 100, false, true).await.unwrap(),
             Decision::Dispatch { device_id: 4 }
         );
-        record_result(&pool, id, 4, None, true, None).await.unwrap();
+        let attempt_id = attempt(&pool, 4, "succeeded").await;
+        record_result(&pool, id, 4, Some(attempt_id), true, None)
+            .await
+            .unwrap();
         assert_eq!(
             next_dispatch(&pool, id, 100, false, false).await.unwrap(),
             Decision::Held {
