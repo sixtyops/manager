@@ -173,29 +173,41 @@ class Fleet:
             if db_path is None:
                 raise ValueError("Rust pin approval requires the target database path.")
 
-            def approve(device_id):
-                fingerprint = None
-                deadline = time.monotonic() + 20
-                while fingerprint is None and time.monotonic() < deadline:
-                    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1) as db:
-                        row = db.execute(
-                            "SELECT pending_fingerprint FROM devices WHERE id = ?", (device_id,)
-                        ).fetchone()
-                    if row and row[0] is not None:
-                        fingerprint = bytes(row[0]).hex()
-                    else:
-                        time.sleep(0.05)
-                if fingerprint is None:
-                    raise AssertionError(f"No pending device fingerprint for device {device_id}")
-                response = client.post(
-                    f"/api/devices/{device_id}/pin-approval", json={"fingerprint": fingerprint}
-                )
-                assert response.status_code == 204, (
-                    f"/api/devices/{device_id}/pin-approval: HTTP {response.status_code}"
-                )
-
+            started = time.monotonic()
+            deadline = started + max(90, len(device_ids) * 0.105)
+            approved = set()
+            placeholders = ",".join("?" for _ in device_ids)
             with ThreadPoolExecutor(max_workers=32) as pool:
-                list(pool.map(approve, device_ids))
+                while len(approved) < len(device_ids) and time.monotonic() < deadline:
+                    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1) as db:
+                        rows = db.execute(
+                            f"SELECT id, pending_fingerprint FROM devices "
+                            f"WHERE id IN ({placeholders}) AND pending_fingerprint IS NOT NULL "
+                            f"AND pinned_fingerprint IS NULL",
+                            device_ids,
+                        ).fetchall()
+                    pending = [(device_id, bytes(pin).hex()) for device_id, pin in rows]
+
+                    def approve(item):
+                        device_id, fingerprint = item
+                        response = client.post(
+                            f"/api/devices/{device_id}/pin-approval", json={"fingerprint": fingerprint}
+                        )
+                        assert response.status_code == 204, (
+                            f"/api/devices/{device_id}/pin-approval: HTTP {response.status_code}"
+                        )
+                        return device_id
+
+                    approved.update(pool.map(approve, pending))
+                    print(f"Rust pin approvals: {len(approved)}/{len(device_ids)} "
+                          f"in {time.monotonic() - started:.1f}s", flush=True)
+                    if len(approved) < len(device_ids):
+                        time.sleep(2)
+            if len(approved) != len(device_ids):
+                raise AssertionError(
+                    f"Rust pin approval timed out: {len(approved)}/{len(device_ids)} "
+                    f"approved in {time.monotonic() - started:.1f}s"
+                )
         self.previous_hash = None
         self.previous_backup = datetime.now(timezone.utc)
 
