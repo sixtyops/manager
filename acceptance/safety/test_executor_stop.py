@@ -533,21 +533,11 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
             result = run_probe(job_id=stale, serial=serial,
                                freshness_deadline_ms=(observation["observed_at"] + 180) * 1000)
             assert result == {"verified": False}
-            assert fake.events == [("read", before), ("dry_run", desired)]
+            assert fake.events == [("read", before)]
             fake.events.clear()
             with restarted_client(target, admin_password) as client:
                 assert job_status(client, {"job_id": stale}) == {"job_id": stale, "state": "held"}
                 assert client.get("/api/configs/127.0.0.1").json() == {"history": []}
-
-            fake.refuse_dry_run = True
-            refused = approve("tachyon-ntp-refused-dry-run")
-            assert run_probe(job_id=refused, serial=serial) == {"verified": False}
-            assert fake.events == [("read", before), ("dry_run", desired)]
-            with restarted_client(target, admin_password) as client:
-                assert job_status(client, {"job_id": refused}) == {"job_id": refused, "state": "held"}
-                assert client.get("/api/configs/127.0.0.1").json() == {"history": []}
-            fake.refuse_dry_run = False
-            fake.events.clear()
 
         job_id = approve("tachyon-ntp")
         assert run_probe(job_id=job_id, serial=serial) == {"verified": not collateral}
@@ -555,7 +545,7 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
     readback = desired | {"extra": "unexpected"} if collateral else desired
     expected_events = [("read", before), ("read", readback)]
     if not no_write:
-        expected_events[1:1] = [("dry_run", desired), ("write", desired)]
+        expected_events[1:1] = [("dry_run", desired), ("read", before), ("write", desired)]
     assert fake.events == expected_events
     with restarted_client(target, admin_password) as client:
         status = job_status(client, {"job_id": job_id})
@@ -592,38 +582,50 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
 
 
     if scenario == "verified":
-        for interruption in ("lost-readback", "restore-claim"):
+        subprocess.run(
+            ["cargo", "build", "--locked", "--example", "tachyon_ntp_bench"],
+            cwd=REPO / "rust", check=True, timeout=300,
+        )
+        cargo_target = os.environ.get("CARGO_TARGET_DIR", "target")
+        command = [str(REPO / "rust" / cargo_target / "debug" / "examples" / "tachyon_ntp_bench")]
+        for interruption in ("lost-readback", "restore-claim", "recover-to", "refused-dry-run"):
             directory = tmp_path / interruption
             directory.mkdir()
-            assert_bench_restores_ntp(directory, before, desired, serial, credentials, interruption)
+            assert_bench_restores_ntp(command, directory, before, desired, serial, credentials, interruption)
 
 
-def assert_bench_restores_ntp(tmp_path, before, desired, serial, credentials, interruption):
+def assert_bench_restores_ntp(command, tmp_path, before, desired, serial, credentials, interruption):
     from contextlib import closing
     from datetime import UTC, datetime
     import json
-    import os
     import sqlite3
     import subprocess
     from threading import Event
 
     from acceptance.fakes.tachyon import FakeTachyonConfig
-    from acceptance.target import REPO
     from acceptance.test_vendor_reads import _device, _device_tls
 
-    subprocess.run(
-        ["cargo", "build", "--locked", "--example", "tachyon_ntp_bench"],
-        cwd=REPO / "rust", check=True, timeout=300,
-    )
-    cargo_target = os.environ.get("CARGO_TARGET_DIR", "target")
-    command = [str(REPO / "rust" / cargo_target / "debug" / "examples" / "tachyon_ntp_bench")]
     recover_attempt = interruption == "lost-readback"
-    fake = FakeTachyonConfig(before, "acceptance-ntp-1", [], lose_readback=recover_attempt)
+    recover_to = interruption == "recover-to"
+    refuse = interruption == "refused-dry-run"
+    fake = FakeTachyonConfig(
+        desired if recover_to else before, "acceptance-ntp-1", [],
+        lose_readback=recover_attempt, apply_dry_run=recover_attempt or recover_to,
+        refuse_dry_run=recover_attempt or refuse,
+    )
     restore_claimed = Event()
 
     class Handler(fake.handler()):
+        def do_POST(self):
+            if self.path.startswith("/cgi.lua/config"):
+                with closing(sqlite3.connect(workspace / "data/manager.db")) as db:
+                    assert db.execute(
+                        "SELECT count(*) FROM config_write_attempts WHERE outcome IS NULL"
+                    ).fetchone() == (1,)
+            super().do_POST()
+
         def do_GET(self):
-            if (not recover_attempt and not restore_claimed.is_set()
+            if (interruption == "restore-claim" and not restore_claimed.is_set()
                     and self.path == "/cgi.lua/config"
                     and fake.events.count(("read", desired)) == 2):
                 restore_claimed.set()
@@ -648,7 +650,8 @@ def assert_bench_restores_ntp(tmp_path, before, desired, serial, credentials, in
             "access_file": str(access_file), "address": address, "pin": pin,
             "model": "TNA-301", "firmware": fake.firmware, "serial": serial,
             "manager_password": "synthetic-manager-password",
-            "server": "time.new.example", "start_hour": (hour - 1) % 24,
+            "server": "time.old.example" if recover_to else "time.new.example",
+            "start_hour": (hour - 1) % 24,
             "end_hour": (hour + 2) % 24,
         }))
 
@@ -665,12 +668,38 @@ def assert_bench_restores_ntp(tmp_path, before, desired, serial, credentials, in
         assert fake.events == []
 
         access_file.write_text(reservation)
+        if recover_to:
+            assert bench("--recover-to", "time.other.example").returncode == 1
+            assert not workspace.exists()
+            recovered = bench("--recover-to", "time.old.example")
+            assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+            assert "The AP applied the config during the dry run." in recovered.stdout
+            assert fake.events[-3:] == [("dry_run", before), ("read", before), ("read", before)]
+            with closing(sqlite3.connect(workspace / "data/manager.db")) as db:
+                assert db.execute(
+                    "SELECT w.outcome FROM config_write_attempts w JOIN audit_events a ON a.id = w.id"
+                ).fetchall() == [("succeeded",)]
+            count = len(fake.events)
+            assert bench("--resume").returncode == 0
+            assert fake.events[count:] == [("read", before), ("read", before)]
+            return
+        if refuse:
+            failed = bench()
+            assert failed.returncode == 1
+            assert "dry run (DryRun" in failed.stderr
+            assert fake.events[-2:] == [("dry_run", desired), ("read", before)]
+            with closing(sqlite3.connect(workspace / "data/manager.db")) as db:
+                assert db.execute("SELECT outcome FROM config_write_attempts").fetchall() == [(None,)]
+            return
         if recover_attempt:
             interrupted = bench()
             assert interrupted.returncode == 1
-            assert fake.events[-3:] == [
-                ("dry_run", desired), ("write", desired), ("lost_readback", None),
+            assert fake.events[-2:] == [
+                ("dry_run", desired), ("lost_readback", None),
             ]
+            with closing(sqlite3.connect(workspace / "data/manager.db")) as db:
+                [(attempt, outcome)] = db.execute("SELECT id, outcome FROM config_write_attempts")
+                assert outcome is None
         else:
             with subprocess.Popen(command, stdin=subprocess.PIPE, text=True) as process:
                 try:
@@ -687,9 +716,13 @@ def assert_bench_restores_ntp(tmp_path, before, desired, serial, credentials, in
         assert resumed.returncode == 0, resumed.stdout + resumed.stderr
         if recover_attempt:
             assert "Reconciled the open attempt" in resumed.stdout
-            assert fake.events[-4:] == [
-                ("dry_run", before), ("write", before), ("read", before), ("read", before),
+            assert fake.events[-3:] == [
+                ("dry_run", before), ("read", before), ("read", before),
             ]
+            with closing(sqlite3.connect(workspace / "data/manager.db")) as db:
+                assert db.execute(
+                    "SELECT outcome FROM config_write_attempts WHERE id = ?", (attempt,)
+                ).fetchone() == ("succeeded",)
         assert fake.config == before
         count = len(fake.events)
         confirmed = bench("--resume")

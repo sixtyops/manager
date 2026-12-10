@@ -184,7 +184,7 @@ impl<A: ClaimAudit> Queue<A> {
         target_id: i64,
         fence: &DispatchFence<'_>,
         read_clock: impl Fn() -> ClockReading,
-        capture: Option<PrePush<'_>>,
+        capture: Option<&PrePush<'_>>,
     ) -> Result<DispatchPermit, QueueError> {
         let _slot = config_store.slot_readers.read().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -246,7 +246,7 @@ impl<A: ClaimAudit> Queue<A> {
             lease.job_id,
             target_id,
             observed_at,
-            capture.as_ref().map(|pre| (pre.firmware, pre.server)),
+            capture.map(|pre| (pre.firmware, pre.server)),
         )
         .await
         {
@@ -255,7 +255,7 @@ impl<A: ClaimAudit> Queue<A> {
             Err(error) => return Err(error),
         };
         let mut pre_push_tx = tx.begin().await?;
-        let (pre_push, proof) = if let (Some(pre), Some(_)) = (&capture, firmware_fresh_until_ms) {
+        let (pre_push, proof) = if let (Some(pre), Some(_)) = (capture, firmware_fresh_until_ms) {
             if !tachyon::matches_inventory(&mut pre_push_tx, target_id, pre.target, pre.firmware)
                 .await?
             {
@@ -346,6 +346,57 @@ impl<A: ClaimAudit> Queue<A> {
             target: target_id,
             attempt: attempt_id,
         })
+    }
+
+    async fn can_apply_after_dry_run(
+        &self,
+        store: &SecretStore,
+        lease: &Lease,
+        permit: &DispatchPermit,
+        pre: &PrePush<'_>,
+        read_clock: impl Fn() -> ClockReading,
+    ) -> Result<bool, QueueError> {
+        let _slot = store.slot_readers.read().await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = read_clock();
+        let Decision::Admit(window) =
+            schedule::admission(&mut tx, lease.job_id, now.utc_ms).await?
+        else {
+            return Ok(false);
+        };
+        let cutoff: Option<i64> = sqlx::query_scalar(
+            "SELECT dispatch_window_cutoff_at FROM config_job_admission
+             WHERE job_id = ? AND cancelled_at IS NULL AND dispatch_window_start_date = ?",
+        )
+        .bind(lease.job_id)
+        .bind(window.start_date.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(cutoff) = cutoff else {
+            return Ok(false);
+        };
+        if stop::stopped(&mut tx).await?
+            || Self::pending_attempt(&mut tx, lease).await? != (permit.target, permit.attempt)
+            || !tachyon::matches_inventory(&mut tx, permit.target, pre.target, pre.firmware).await?
+        {
+            return Ok(false);
+        }
+        let observed_at = jiff::Timestamp::from_millisecond(now.utc_ms)
+            .map_err(|_| QueueError::TransitionRejected)?;
+        let freshness = approval::check_permit(
+            store,
+            &mut tx,
+            lease.job_id,
+            permit.target,
+            observed_at,
+            Some((pre.firmware, pre.server)),
+        )
+        .await?;
+        let ready = read_clock();
+        let allowed = ready.utc_ms < cutoff.min(window.cutoff_utc_ms).min(freshness)
+            && self.fence_is_live(&mut tx, lease, ready.monotonic).await?;
+        tx.rollback().await?;
+        Ok(allowed)
     }
 
     async fn record_preflight_hold(

@@ -89,7 +89,7 @@ impl<A: ClaimAudit> Queue<A> {
         server: &str,
         clock: impl Fn() -> ClockReading,
         on_operation: impl Fn(&'static str, Option<ReadError>),
-        check: impl FnOnce(&Value, &Value) -> bool,
+        check: impl Fn(&Value, &Value) -> bool,
     ) -> Result<bool, QueueError> {
         on_operation("prepare NTP write", None);
         let deadline = target
@@ -105,13 +105,6 @@ impl<A: ClaimAudit> Queue<A> {
             on_operation("prepare NTP write", Some(error));
             QueueError::TransitionRejected
         })?;
-        let validation = timeout_at(deadline, prepared.validate()).await;
-        if !matches!(validation, Ok(true)) {
-            on_operation("hold after dry run", None);
-            self.hold_before_dispatch(lease, &clock).await?;
-            on_operation("dry run", validation.err().map(|_| ReadError::Deadline));
-            return Ok(false);
-        }
         if !check(&prepared.before, &prepared.desired) {
             on_operation("hold after failed preflight", None);
             self.hold_before_dispatch(lease, &clock).await?;
@@ -127,24 +120,70 @@ impl<A: ClaimAudit> Queue<A> {
         };
         on_operation("grant write permit", None);
         let permit = self
-            .grant_with_capture(store, lease, target_id, fence, &clock, Some(pre))
+            .grant_with_capture(store, lease, target_id, fence, &clock, Some(&pre))
             .await?;
-        let attempt = permit.attempt_id();
-        let budget = lease.remaining_budget(clock().monotonic);
-        if !budget.is_zero() {
-            let _ = timeout_at(deadline.min(Instant::now() + budget), prepared.send(permit)).await;
+        let attempt = (target_id, permit.attempt_id());
+        if prepared.before != prepared.desired {
+            // Some firmware can apply the dry-run POST. Reserve the attempt
+            // before that request and check its effect before sending again.
+            on_operation("dry run", None);
+            if Instant::now() >= deadline {
+                on_operation("dry run", Some(ReadError::Deadline));
+                return Ok(false);
+            }
+            let validation = timeout_at(deadline, prepared.validate()).await;
+            on_operation("verify dry run readback", None);
+            let current =
+                match timeout_at(deadline, read_ntp_document(target, credential, firmware))
+                    .await
+                    .unwrap_or(Err(ReadError::Deadline))
+                {
+                    Ok(current) => current,
+                    Err(error) => {
+                        on_operation("verify dry run readback", Some(error));
+                        return Ok(false);
+                    }
+                };
+            if current == prepared.desired {
+                on_operation("record config applied during dry run", None);
+                let post = PostPush {
+                    store,
+                    target,
+                    firmware,
+                    document: current,
+                };
+                return self
+                    .record_with_capture(
+                        lease,
+                        attempt,
+                        AttemptOutcome::Succeeded,
+                        clock,
+                        Some(post),
+                    )
+                    .await;
+            }
+            if !matches!(validation, Ok(true)) {
+                on_operation("dry run", validation.err().map(|_| ReadError::Deadline));
+                return Ok(false);
+            }
+            if current != prepared.before {
+                return Ok(false);
+            }
+            on_operation("recheck write permit", None);
+            if !self
+                .can_apply_after_dry_run(store, lease, &permit, &pre, &clock)
+                .await?
+                || !check(&prepared.before, &prepared.desired)
+                || Instant::now() >= deadline
+            {
+                return Ok(false);
+            }
+            on_operation("send NTP write", None);
+            let _ = timeout_at(deadline, prepared.send(permit)).await;
         }
         on_operation("verify write readback", None);
-        self.read_tachyon_outcome(
-            store,
-            lease,
-            (target_id, attempt),
-            target,
-            credential,
-            firmware,
-            clock,
-        )
-        .await
+        self.read_tachyon_outcome(store, lease, attempt, target, credential, firmware, clock)
+            .await
     }
 
     /// Verify an outstanding Tachyon attempt without sending a write.

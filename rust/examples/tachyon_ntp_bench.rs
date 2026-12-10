@@ -11,6 +11,9 @@
 //! (the temporary NTP server), and `start_hour` and `end_hour` (UTC bench window).
 //! To recover after an interruption, run the example with `-- --resume`
 //! and supply the same input file during an approved window.
+//! If that file is lost, use `-- --recover-to <server>` with a new input file,
+//! a new workspace and Manager password, and `server` set to the same value.
+//! Keep the new input file so `--resume` can verify an interrupted recovery.
 
 include!("ntp_support/modules.rs");
 
@@ -75,7 +78,6 @@ enum Step {
     JobApproved,
     PlanSaved,
     Dispatch(DispatchStep),
-    DryRunPassed,
     PreflightPassed,
     WriteVerified,
     AttemptReconciled,
@@ -99,7 +101,6 @@ impl Step {
             Self::PlanSaved => "write plan saved",
             Self::Dispatch(DispatchStep::LeaseClaimed) => "dispatch lease claimed",
             Self::Dispatch(DispatchStep::ContextLoaded) => "dispatch context loaded",
-            Self::DryRunPassed => "dry run passed",
             Self::PreflightPassed => "bench preflight passed",
             Self::WriteVerified => "write verified",
             Self::AttemptReconciled => "attempt reconciled",
@@ -310,15 +311,16 @@ async fn run_command(step: &Progress) -> Result<(), Error> {
     let input = input()?;
     step.set(Step::InputRead);
     step.start("parse command arguments");
-    let resume = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => false,
-        [arg] if arg == "--resume" => true,
+    let (resume, recover_only) = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => (false, false),
+        [arg] if arg == "--resume" => (true, false),
+        [arg, server] if arg == "--recover-to" && server == &input.server => (false, true),
         _ => return Err(BenchError::Arguments.into()),
     };
     step.start("check owner reservation");
     reservation::check(&input)?;
     step.set(Step::ReservationVerified);
-    run(&input, resume, step).await
+    run(&input, resume, recover_only, step).await
 }
 
 async fn open(input: &Input, resume: bool) -> Result<Session, Error> {
@@ -402,7 +404,7 @@ struct Plan {
     device: i64,
     write: i64,
     restore: Option<i64>,
-    original_server: String,
+    original_server: Option<String>,
     baseline: [u8; 32],
     temporary: [u8; 32],
     observed_at: i64,
@@ -495,12 +497,13 @@ impl Bench<'_> {
     }
 
     async fn read(&self) -> Result<Value, Error> {
-        Ok(Value::Object(
-            tachyon::read_config(self.target(), &self.credential).await?,
-        ))
+        Ok(
+            tachyon::read_ntp_document(&self.target(), &self.credential, &self.input.firmware)
+                .await?,
+        )
     }
 
-    async fn prepare(&self, binding: [u8; 32]) -> Result<Plan, Error> {
+    async fn prepare(&self, binding: [u8; 32], recover_only: bool) -> Result<Plan, Error> {
         let input = self.input;
         self.step.start("register site and device");
         let (site, device) = register(&self.session, input).await?;
@@ -521,11 +524,18 @@ impl Bench<'_> {
         let original = self.read().await?;
         self.step.start("parse NTP field");
         let mut desired = original.clone();
-        let original_server = replace_baseline_server(&mut desired, &input.server)?;
+        let original_server = match replace_baseline_server(&mut desired, &input.server) {
+            Ok(original) if !recover_only => Some(original),
+            Ok(_) => None,
+            Err(BenchError::NtpServerUnchanged) if recover_only => None,
+            Err(error) => return Err(error.into()),
+        };
         self.step.set(Step::BaselineRead);
-        self.step
-            .start("preview restoration of the original NTP server");
-        preview(&self.session, device, &original_server).await?;
+        if let Some(original) = &original_server {
+            self.step
+                .start("preview restoration of the original NTP server");
+            preview(&self.session, device, original).await?;
+        }
         self.step.start("admit write job");
         let write = approve(&self.session, device, &input.server, "bench-write").await?;
         self.step.set(Step::JobApproved);
@@ -549,7 +559,9 @@ impl Bench<'_> {
             (
                 plan.restore
                     .ok_or_else(|| io::Error::other("Restore job is missing"))?,
-                plan.original_server.as_str(),
+                plan.original_server
+                    .as_deref()
+                    .ok_or_else(|| io::Error::other("Restore server is missing"))?,
                 plan.temporary,
                 plan.baseline,
                 RESTORE_MS,
@@ -560,14 +572,18 @@ impl Bench<'_> {
                 input.server.as_str(),
                 plan.baseline,
                 plan.temporary,
-                ROUND_TRIP_MS,
+                if plan.original_server.is_none() {
+                    RESTORE_MS
+                } else {
+                    ROUND_TRIP_MS
+                },
             )
         };
         self.step.start("check dispatch window");
         require_time(input.start_hour, input.end_hour, window_ms)?;
         self.step.start("check dispatch reservation");
         reservation::check(input)?;
-        let preflight = Cell::new(Err(BenchError::DryRun));
+        let preflight = Cell::new(Ok(()));
         if !self
             .session
             .dispatch(
@@ -584,7 +600,7 @@ impl Bench<'_> {
                     self.step.device_error.set(error);
                 },
                 |export, desired, lease| {
-                    self.step.set(Step::DryRunPassed);
+                    self.step.start("check bench preflight");
                     let result = if self.config_digest(export.clone()) != before
                         || self.config_digest(desired.clone()) != after
                     {
@@ -606,18 +622,23 @@ impl Bench<'_> {
             )
             .await?
         {
-            return Err(preflight
-                .into_inner()
-                .err()
-                .unwrap_or(BenchError::Readback)
-                .into());
+            preflight.into_inner()?;
+            return Err(if self.step.operation.get() == "dry run" {
+                BenchError::DryRun
+            } else {
+                BenchError::Readback
+            }
+            .into());
         }
         self.step.set(if restore {
             Step::RestoreWriteVerified
         } else {
             Step::WriteVerified
         });
-        println!("Executor verified the AP dry run, write, and full readback.");
+        if self.step.operation.get() == "record config applied during dry run" {
+            println!("The AP applied the config during the dry run.");
+        }
+        println!("Executor verified the full AP config.");
         Ok(())
     }
 
@@ -703,11 +724,29 @@ impl Bench<'_> {
                 )
                 .await?;
         }
+        if plan.original_server.is_none() {
+            return self.verify_recovery(plan, 2).await;
+        }
         self.restore(plan).await
+    }
+
+    async fn verify_recovery(&self, plan: &Plan, reads: usize) -> Result<(), Error> {
+        self.step.start("verify requested recovery config");
+        for _ in 0..reads {
+            if self.config_digest(self.read().await?) != plan.temporary {
+                return Err(BenchError::Readback.into());
+            }
+        }
+        println!("Verified the requested NTP server and full AP config.");
+        Ok(())
     }
 
     async fn restore(&self, plan: &mut Plan) -> Result<(), Error> {
         self.step.start("read config before restore");
+        let original_server = plan
+            .original_server
+            .as_deref()
+            .ok_or_else(|| io::Error::other("Restore server is missing"))?;
         let current = self.config_digest(self.read().await?);
         if current == plan.baseline {
             println!("Verified the full AP document against the saved baseline.");
@@ -750,7 +789,7 @@ impl Bench<'_> {
             approve(
                 &self.session,
                 plan.device,
-                &plan.original_server,
+                original_server,
                 &format!("bench-restore-{prior}"),
             )
             .await?,
@@ -774,7 +813,12 @@ impl Bench<'_> {
     }
 }
 
-async fn run(input: &Input, resume: bool, step: &Progress) -> Result<(), Error> {
+async fn run(
+    input: &Input,
+    resume: bool,
+    recover_only: bool,
+    step: &Progress,
+) -> Result<(), Error> {
     let binding = digest(
         json!([
             input.run_name,
@@ -799,7 +843,15 @@ async fn run(input: &Input, resume: bool, step: &Progress) -> Result<(), Error> 
         Some(plan)
     } else {
         step.start("check maintenance window");
-        require_time(input.start_hour, input.end_hour, ROUND_TRIP_MS)?;
+        require_time(
+            input.start_hour,
+            input.end_hour,
+            if recover_only {
+                RESTORE_MS
+            } else {
+                ROUND_TRIP_MS
+            },
+        )?;
         None
     };
     step.start("open Manager session");
@@ -834,11 +886,15 @@ async fn run(input: &Input, resume: bool, step: &Progress) -> Result<(), Error> 
     if let Some(mut plan) = plan {
         bench.resume(&mut plan).await
     } else {
-        let mut plan = bench.prepare(binding).await?;
+        let mut plan = bench.prepare(binding, recover_only).await?;
         plan.save(&input.workspace, step)?;
         step.set(Step::PlanSaved);
         bench.dispatch(&plan, false).await?;
-        bench.restore(&mut plan).await
+        if recover_only {
+            bench.verify_recovery(&plan, 1).await
+        } else {
+            bench.restore(&mut plan).await
+        }
     }
 }
 
@@ -933,7 +989,7 @@ mod tests {
             device: 1,
             write: 1,
             restore: None,
-            original_server: "fixture-server.example".into(),
+            original_server: Some("fixture-server.example".into()),
             baseline: [0; 32],
             temporary: [1; 32],
             observed_at: 0,

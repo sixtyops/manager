@@ -310,7 +310,7 @@ impl Session {
         dispatch_clock: impl Fn() -> ClockReading,
         on_step: impl Fn(DispatchStep),
         on_operation: impl Fn(&'static str, Option<ReadError>),
-        check: impl FnOnce(&Value, &Value, &crate::queue::Lease) -> bool,
+        check: impl Fn(&Value, &Value, &crate::queue::Lease) -> bool,
     ) -> Result<bool, Error> {
         on_operation("claim dispatch lease", None);
         let now = clock();

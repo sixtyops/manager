@@ -158,6 +158,77 @@ async fn expired_restore_claim_requires_cancellation_before_refresh_and_replacem
 }
 
 #[tokio::test]
+async fn failed_readback_preserves_the_committed_attempt_for_the_next_worker() {
+    let (directory, service, store) = setup().await;
+    let lease = admitted_claim(&service, &store, "[1]").await;
+    let job = lease.job_id();
+    let database = Database::open(&directory.path().join("data/manager.db"))
+        .await
+        .unwrap();
+    let attempt = std::cell::Cell::new(0);
+    let lookup = "SELECT id, outcome FROM config_write_attempts WHERE job_id = ?";
+    assert!(
+        service
+            .queue
+            .dispatch_config(&store, &lease, 1, &FENCE, clock, async |permit| {
+                let row: (i64, Option<String>) = sqlx::query_as(lookup)
+                    .bind(job)
+                    .fetch_one(database.pool())
+                    .await
+                    .unwrap();
+                assert_eq!(row, (permit.attempt_id(), None));
+                attempt.set(permit.attempt_id());
+                true
+            })
+            .await
+            .unwrap()
+    );
+    assert!(
+        !service
+            .queue
+            .reconcile_config(&lease, clock, async |_, _| None)
+            .await
+            .unwrap()
+    );
+    drop(service);
+    let now = clock();
+    let resumed = ClockReading {
+        utc_ms: now.utc_ms + 120_000,
+        monotonic: now.monotonic + Duration::from_secs(120),
+    };
+    let queue = Queue::new(database.pool().clone(), ClaimWriter, || resumed)
+        .await
+        .unwrap();
+    let request = LeaseRequest::new("resume", resumed, resumed.utc_ms + 60_000).unwrap();
+    let claim = queue
+        .claim_scheduled("1", job, &request, || resumed, &WINDOW)
+        .await
+        .unwrap();
+    let ScheduledClaim::Recover(lease) = claim else {
+        panic!("Expected recovery of the committed attempt");
+    };
+    assert!(
+        queue
+            .reconcile_config(
+                &lease,
+                || resumed,
+                async |target, id| {
+                    assert_eq!((target, id), (1, attempt.get()));
+                    Some(AttemptOutcome::Succeeded)
+                }
+            )
+            .await
+            .unwrap()
+    );
+    let row: (i64, Option<String>) = sqlx::query_as(lookup)
+        .bind(job)
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(row, (attempt.get(), Some("succeeded".into())));
+}
+
+#[tokio::test]
 async fn permit_before_cancel_preserves_recovery_and_stops_remaining_targets() {
     let (_directory, service, store) = setup().await;
     let lease = admitted_claim(&service, &store, "[1,2]").await;

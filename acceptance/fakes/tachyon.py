@@ -82,6 +82,7 @@ class FakeTachyonConfig:
     collateral_change: bool = False
     refuse_dry_run: bool = False
     lose_readback: bool = False
+    apply_dry_run: bool = False
     _readback_lost: bool = field(default=False, init=False)
 
     def handler(self):
@@ -103,6 +104,8 @@ class FakeTachyonConfig:
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 if self.path.endswith("?dry_run=true"):
                     fake.events.append(("dry_run", payload))
+                    if fake.apply_dry_run:
+                        fake.config = payload
                     return self.reply(json.dumps({"success": not fake.refuse_dry_run}).encode())
                 fake.events.append(("write", payload))
                 fake.config = payload
@@ -115,7 +118,8 @@ class FakeTachyonConfig:
                     return self.send_error(401)
                 if self.path == "/cgi.lua/config":
                     if fake.lose_readback and not fake._readback_lost and any(
-                        event == "write" for event, _ in fake.events
+                        event == "write" or (event == "dry_run" and fake.apply_dry_run)
+                        for event, _ in fake.events
                     ):
                         fake._readback_lost = True
                         fake.events.append(("lost_readback", None))
