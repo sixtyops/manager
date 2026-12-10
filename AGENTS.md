@@ -95,6 +95,10 @@ Keep all Rust code and its Cargo workspace in `rust/` alongside Python on
 `Dockerfile`, and the default service. Remove the Python implementation in
 one PR at the 2.0.0 cutover.
 
+On shared hosts, agents and local Rust builds use one Cargo target per toolchain and host. Before any Cargo command, run `export CARGO_TARGET_DIR=$HOME/.cache/manager/cargo-target/<toolchain>-<host triple>` (for example, `1.100.1-aarch64-apple-darwin`).
+Never build in `<worktree>/rust/target`; each copy uses many GiB and filled the build host disk on 2026-12-10. Cargo's target-dir lock serializes parallel builds. Wait for the lock; do not work around it.
+CI is unchanged.
+
 Keep module boundaries narrow. Add abstractions only for a current need.
 Use typed `thiserror` errors at boundaries. Read back uncertain device writes
 before retry. Use cancel-safe selects and supervise tasks through shutdown.
