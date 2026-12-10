@@ -418,6 +418,20 @@ def test_candidate_stdout_cannot_release_fixture_gate(fake_setup, monkeypatch):
     hook, _, cgroup, calls, clients = fake_setup
     freeze = hook._freeze
 
+    # This test checks the fixture gate, not RSS sampling. Keep its fake
+    # 20 ms setup windows independent of host scheduling.
+    monkeypatch.setattr(hook.time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(hook.time, "sleep", lambda _: None)
+
+    def serve_ready(gate, process, start_ticks, deadline, fixtures, served):
+        client, _ = gate.accept()
+        with client:
+            assert client.recv(16) == b"ready"
+            client.sendall(hook.READY)
+        return 15
+
+    monkeypatch.setattr(hook, "_serve_interval", serve_ready)
+
     def check_gate(path, deadline, on_request=None):
         if not (path / "cgroup.freeze").exists():
             assert [command for command, _ in calls][-2:] == ["start", "inspect"]
