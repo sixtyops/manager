@@ -214,7 +214,34 @@ async fn reconcile_held_attempt(
     .bind(now_ms)
     .execute(pool)
     .await?;
+    let _ = outcome;
     Ok(RunnerOutcome::Reconciled)
+}
+
+pub(crate) async fn reconcile_held_drift_attempt(
+    pool: &SqlitePool,
+    exec: &dyn StageExecutor,
+    job_id: i64,
+    now_ms: i64,
+) -> Result<bool, Error> {
+    let stage = stages::load(pool, job_id).await?;
+    let (apply_attempt, _) = attempts(pool, job_id).await?;
+    if stage.state != StageState::Held {
+        return Err(Error::NotReady);
+    }
+    let Some(attempt) = apply_attempt else {
+        return Err(Error::NotReady);
+    };
+    let outcome = exec.reconcile(job_id, attempt).await;
+    sqlx::query(
+        "INSERT INTO config_stage_events (job_id, from_state, to_state, detail, at) VALUES (?, 'held', 'held', ?, ?)",
+    )
+    .bind(job_id)
+    .bind(format!("reconciled apply attempt={attempt} outcome={outcome:?}"))
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+    Ok(matches!(outcome, ReconcileOutcome::Verified { .. }))
 }
 
 /// Post-write gate: pass advances, pause pauses without rollback, and a
@@ -310,11 +337,68 @@ async fn finish_verifying(
 /// `targets` are this stage's targets revalidated by the caller under
 /// executor admission.
 pub(crate) struct StageRequest<'a> {
-    kind: StageKind,
-    job_id: i64,
-    targets: &'a [i64],
-    preflight: GateInput,
-    postflight: GateInput,
+    pub(crate) kind: StageKind,
+    pub(crate) job_id: i64,
+    pub(crate) targets: &'a [i64],
+    pub(crate) preflight: GateInput,
+    pub(crate) postflight: GateInput,
+}
+
+pub(crate) struct StagedFixRunner<'a> {
+    pub(crate) pool: &'a SqlitePool,
+    pub(crate) executor: &'a dyn StageExecutor,
+    pub(crate) config: &'a GateConfig,
+    pub(crate) input: GateInput,
+}
+impl crate::auth::standards::drift::FixRunner for StagedFixRunner<'_> {
+    fn apply(
+        &self,
+        job_id: i64,
+        plan: &crate::auth::standards::drift::Plan,
+    ) -> Pin<Box<dyn Future<Output = crate::auth::standards::drift::FixOutcome> + Send + '_>> {
+        let device_id = plan.key.device_id;
+        Box::pin(async move {
+            let targets = [device_id];
+            match apply_stage(
+                self.pool,
+                self.executor,
+                self.config,
+                StageRequest {
+                    kind: StageKind::Ap,
+                    job_id,
+                    targets: &targets,
+                    preflight: self.input.clone(),
+                    postflight: self.input.clone(),
+                },
+            )
+            .await
+            {
+                Ok(RunnerOutcome::Passed) => crate::auth::standards::drift::FixOutcome::Verified,
+                Ok(RunnerOutcome::Held | RunnerOutcome::Reconciled) => {
+                    crate::auth::standards::drift::FixOutcome::Uncertain
+                }
+                Ok(_) | Err(_) => crate::auth::standards::drift::FixOutcome::Failed,
+            }
+        })
+    }
+
+    fn reconcile(
+        &self,
+        job_id: i64,
+        _plan: &crate::auth::standards::drift::Plan,
+    ) -> Pin<Box<dyn Future<Output = crate::auth::standards::drift::FixOutcome> + Send + '_>> {
+        Box::pin(async move {
+            match reconcile_held_drift_attempt(self.pool, self.executor, job_id, self.input.now_ms)
+                .await
+            {
+                Ok(true) => crate::auth::standards::drift::FixOutcome::Verified,
+                Ok(false) | Err(Error::NotReady) => {
+                    crate::auth::standards::drift::FixOutcome::Uncertain
+                }
+                Err(_) => crate::auth::standards::drift::FixOutcome::Failed,
+            }
+        })
+    }
 }
 
 pub(crate) async fn apply_stage(
@@ -654,6 +738,51 @@ mod tests {
         assert_eq!(state(&pool).await, StageState::Held);
         assert_eq!(attempts(&pool, 1).await.unwrap(), (Some(102), None));
         assert_eq!(fake.calls().iter().filter(|c| c.0 == "apply").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn drift_window_uses_persisted_attempt_and_keeps_unknown_stage_held() {
+        let pool = db().await;
+        let fake = Fake {
+            apply: Mutex::new(vec![WriteOutcome::Uncertain { attempt_id: 119 }]),
+            reconcile: Mutex::new(vec![ReconcileOutcome::StillUnknown { attempt_id: 119 }]),
+            ..Fake::default()
+        };
+        let plan = crate::auth::standards::drift::Plan {
+            key: crate::auth::standards::drift::PlanKey {
+                device_id: 7,
+                field: "ntp".into(),
+                revision: 1,
+            },
+            expected: serde_json::json!("192.0.2.10"),
+            assignment_id: 1,
+        };
+        let runner = StagedFixRunner {
+            pool: &pool,
+            executor: &fake,
+            config: &config(),
+            input: input(true),
+        };
+        let window = crate::auth::standards::drift::Window {
+            opens_at_ms: 0,
+            closes_at_ms: NOW + 1,
+        };
+        let result = crate::auth::standards::drift::run_window(
+            &runner,
+            &[(plan, 1)],
+            &|_, _| 1,
+            window,
+            NOW,
+        )
+        .await;
+        assert_eq!(result[0].outcome, "held");
+        assert_eq!(state(&pool).await, StageState::Held);
+        assert_eq!(attempts(&pool, 1).await.unwrap(), (Some(119), None));
+        assert_eq!(fake.reconciled_attempts.lock().unwrap().as_slice(), &[119]);
+        assert_eq!(
+            fake.calls().iter().filter(|call| call.0 == "apply").count(),
+            1
+        );
     }
 
     #[tokio::test]
