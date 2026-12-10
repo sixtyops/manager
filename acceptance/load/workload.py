@@ -108,7 +108,7 @@ class Fleet:
             handlers[ip] = type("LoadTachyon", (MeasuredTachyon,), {"replies": replies})
         return handlers
 
-    def seed(self, client, *, target_name="python"):
+    def seed(self, client, *, target_name="python", db_path=None):
         image = b"acceptance fixture for queue preview"
         upload = json_response(client.post("/api/upload-firmware", files={
             "file": (ARTIFACT, image),
