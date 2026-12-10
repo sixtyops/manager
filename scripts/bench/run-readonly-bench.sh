@@ -198,8 +198,79 @@ elif [ -n "$owner_reservation" ]; then
   refuse "--owner-reservation is only valid with hardware-acceptance"
 fi
 # shellcheck disable=SC2086
-if [ "$dry_run" = 0 ]; then
-  git diff --quiet "$base" HEAD -- $PROTECTED_PATHS || refuse "the commit changes test infrastructure; the operator must run it manually"
+git diff --quiet "$base" HEAD -- $PROTECTED_PATHS || refuse "the commit changes test infrastructure; the operator must run it manually"
+
+redacted_status() {
+  local command_status=$1 redact_status=$2
+  if [ "$redact_status" -ne 0 ]; then
+    echo "run-readonly-bench: FAIL: redaction failed (exit $redact_status)" >&2
+    if [ "$command_status" -eq 0 ]; then
+      return "$redact_status"
+    fi
+  fi
+  return "$command_status"
+}
+
+# Build before reading private access files. Keep the shared Cargo artifact
+# locked through the copy into this run's private directory.
+work_dir=""
+rust_run_dir=""
+cleanup() {
+  [ -z "$work_dir" ] || rm -rf "$work_dir"
+  [ -z "$rust_run_dir" ] || rm -rf "$rust_run_dir"
+}
+trap cleanup EXIT
+rust_binary=""
+if [ "$mode" = rust-peer-poll ]; then
+  if [ -n "${SIXTYOPS_BENCH_PYTHON:-}" ]; then
+    python=$SIXTYOPS_BENCH_PYTHON
+  elif [ -x "$repo/.venv/bin/python" ]; then
+    python="$repo/.venv/bin/python"
+  else
+    python=$(command -v python3) || refuse "python3 is not available"
+  fi
+  if [ ! -f "$repo/rust/src/main.rs" ] \
+    || ! grep -q '__rust-peer-poll' "$repo/rust/src/main.rs" \
+    || ! grep -q '^bench = \[\]' "$repo/rust/Cargo.toml"; then
+    refuse "checked-out head lacks the feature-gated bench subcommand"
+  fi
+  toolchain=$(rustc --version 2>/dev/null | awk '{print $2}')
+  host=$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')
+  [ -n "$toolchain" ] && [ -n "$host" ] || refuse "Rust toolchain information is unavailable"
+  export CARGO_TARGET_DIR="$HOME/.cache/manager/cargo-target/$toolchain-$host"
+  mkdir -p "$CARGO_TARGET_DIR"
+  rust_run_dir=$(mktemp -d "${TMPDIR:-/tmp}/sixtyops-rust-bench-XXXXXX")
+  chmod 700 "$rust_run_dir"
+  rust_binary="$rust_run_dir/sixtyops-manager"
+  echo "== lane: rust-peer-poll (checked-out Rust poller)"
+  "$python" -c '
+import fcntl
+import os
+import shutil
+import subprocess
+import sys
+
+lock_path, repo, target_dir, run_binary = sys.argv[1:]
+build_env = {name: os.environ[name] for name in ("PATH", "HOME") if name in os.environ}
+build_env["CARGO_TARGET_DIR"] = target_dir
+for name in ("CARGO_HOME", "RUSTUP_HOME"):
+    if name in os.environ:
+        build_env[name] = os.environ[name]
+with open(lock_path, "a+") as lock_file:
+    fcntl.flock(lock_file, fcntl.LOCK_EX)
+    result = subprocess.run(
+        ["cargo", "build", "--locked", "--features", "bench", "--bin", "sixtyops-manager"],
+        cwd=os.path.join(repo, "rust"), env=build_env,
+    )
+    if result.returncode:
+        raise SystemExit(result.returncode)
+    shutil.copy2(os.path.join(target_dir, "debug", "sixtyops-manager"), run_binary)
+    os.chmod(run_binary, 0o700)
+' "$CARGO_TARGET_DIR/bench-build.lock" "$repo" "$CARGO_TARGET_DIR" "$rust_binary" 2>&1 \
+    | "$python" "$bench_dir/redact.py"
+  redacted_status "${PIPESTATUS[@]}"
+  build_status=$?
+  [ "$build_status" = 0 ] || exit "$build_status"
 fi
 
 if [ "$mode" = integration ]; then
@@ -299,14 +370,6 @@ fi
 # fresh database and key, and the checkout stays unchanged. The script
 # deletes the copy at exit.
 code_dir=$repo
-work_dir=""
-# shellcheck disable=SC2329  # Called by the EXIT trap.
-cleanup() {
-  if [ -n "$work_dir" ]; then
-    rm -rf "$work_dir"
-  fi
-}
-trap cleanup EXIT
 if [ "$mode" != integration ]; then
   work_dir=$(mktemp -d "${TMPDIR:-/tmp}/sixtyops-bench-XXXXXX")
   code_dir="$work_dir/src"
@@ -381,17 +444,6 @@ acquire_dev_hardware_lock() {
 }
 release_dev_hardware_lock() {
   stop_dev_hardware_lock "$@"
-}
-
-redacted_status() {
-  local command_status=$1 redact_status=$2
-  if [ "$redact_status" -ne 0 ]; then
-    echo "run-readonly-bench: FAIL: redaction failed (exit $redact_status)" >&2
-    if [ "$command_status" -eq 0 ]; then
-      return "$redact_status"
-    fi
-  fi
-  return "$command_status"
 }
 
 # 4. Parse the access file and run one mode in a subshell. The credential
@@ -634,38 +686,15 @@ raise SystemExit(pytest.main(sys.argv[1:]))
       status=$?
       ;;
     rust-peer-poll)
-      if [ ! -f "$code_dir/rust/src/main.rs" ] \
-        || ! grep -q '__rust-peer-poll' "$code_dir/rust/src/main.rs" \
-        || ! grep -q '^bench = \[\]' "$code_dir/rust/Cargo.toml"; then
-        echo "rust-peer-poll: REFUSED: checked-out head lacks the feature-gated bench subcommand"
-        status=2
-      else
-        toolchain=$(rustc --version 2>/dev/null | awk '{print $2}')
-        host=$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')
-        if [ -z "$toolchain" ] || [ -z "$host" ]; then
-          echo "rust-peer-poll: REFUSED: Rust toolchain information is unavailable"
-          status=2
-        else
-          export CARGO_TARGET_DIR="$HOME/.cache/manager/cargo-target/$toolchain-$host"
-          mkdir -p "$CARGO_TARGET_DIR"
-          echo "== lane: rust-peer-poll (checked-out Rust poller)"
-          (cd "$repo/rust" && cargo build --locked --features bench --bin sixtyops-manager) 2>&1 \
-            | "$python" "$bench_dir/redact.py"
-          redacted_status "${PIPESTATUS[@]}"
-          status=$?
-          if [ "$status" = 0 ]; then
-            command=("$CARGO_TARGET_DIR/debug/sixtyops-manager" __rust-peer-poll)
-            [ "$dry_run" = 0 ] || command+=(--dry-run)
-            env "${unset_args[@]}" \
-              SIXTYOPS_BENCH_MANAGER_ACCESS_FILE="$manager_access_file" \
-              SIXTYOPS_BENCH_AP_ACCESS_FILE="$ap_access_file" \
-              SIXTYOPS_RUST_PEER_POLL_BENCH=1 \
-              "${command[@]}" 2>&1 | "$python" "$bench_dir/redact.py"
-            redacted_status "${PIPESTATUS[@]}"
-            status=$?
-          fi
-        fi
-      fi
+      command=("$rust_binary" __rust-peer-poll)
+      [ "$dry_run" = 0 ] || command+=(--dry-run)
+      env "${unset_args[@]}" \
+        SIXTYOPS_BENCH_MANAGER_ACCESS_FILE="$manager_access_file" \
+        SIXTYOPS_BENCH_AP_ACCESS_FILE="$ap_access_file" \
+        SIXTYOPS_RUST_PEER_POLL_BENCH=1 \
+        "${command[@]}" 2>&1 | "$python" "$bench_dir/redact.py"
+      redacted_status "${PIPESTATUS[@]}"
+      status=$?
       ;;
     session-proof)
       echo "== lane: session-proof (checked-out commit, $duration_min min)"
@@ -718,12 +747,20 @@ pytest_line=$(grep -E '^=+ .*(passed|failed|error|skipped|no tests ran|deselecte
     echo "deselected: ${DESELECT[*]}"
     echo "integration_result: ${pytest_line:-none}"
   fi
-  grep -E '^== lane result: ' "$log_file" || true
-  grep -E '^(local-poll|rust-peer-poll|session-proof): ' "$log_file" || true
-  if [ "$run_status" = 0 ]; then
-    echo "overall: PASS"
+  if [ "$dry_run" = 1 ]; then
+    if [ "$run_status" = 0 ]; then
+      echo "input_validation: PASS"
+    else
+      echo "input_validation: FAIL (exit $run_status)"
+    fi
   else
-    echo "overall: FAIL (exit $run_status)"
+    grep -E '^== lane result: ' "$log_file" || true
+    grep -E '^(local-poll|rust-peer-poll|session-proof): ' "$log_file" || true
+    if [ "$run_status" = 0 ]; then
+      echo "overall: PASS"
+    else
+      echo "overall: FAIL (exit $run_status)"
+    fi
   fi
   echo "log: $log_file"
 } > "$summary_file"
