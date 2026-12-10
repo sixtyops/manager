@@ -147,6 +147,23 @@ pub(crate) async fn run_window<A: ClaimAudit>(
         .await?;
     match claim {
         ScheduledClaim::Ready { lease, window } => {
+            let stage = stages::load(pool, job_id).await?;
+            if matches!(
+                stage.state,
+                StageState::ApApplying
+                    | StageState::ApVerifying
+                    | StageState::SiteApplying
+                    | StageState::SiteVerifying
+                    | StageState::FleetApplying
+                    | StageState::FleetVerifying
+                    | StageState::RollbackPending
+                    | StageState::RollbackVerifying
+                    | StageState::Paused
+            ) {
+                return reconcile_outstanding(pool, exec, config, job_id, targets, preflight)
+                    .await
+                    .map(Some);
+            }
             if clock().utc_ms >= window.cutoff_utc_ms
                 || !checks.current_revision(job_id).await
                 || !checks.write_permitted(&lease).await
