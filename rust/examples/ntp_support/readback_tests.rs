@@ -24,6 +24,7 @@ struct FakeAp {
     posts: Vec<String>,
     failed_reads: usize,
     block_reads: bool,
+    failed_dry_run_reply: Option<&'static str>,
 }
 
 #[tokio::test]
@@ -53,6 +54,7 @@ async fn exercise_bench(block_reads: bool) -> Result<(), Error> {
         posts: Vec::new(),
         failed_reads: 0,
         block_reads,
+        failed_dry_run_reply: None,
     }));
     let mut server = JoinSet::new();
     server.spawn(serve_fake(listener, tls, Arc::clone(&ap)));
@@ -88,6 +90,55 @@ async fn exercise_bench(block_reads: bool) -> Result<(), Error> {
     let resolved = attempt().await?;
     assert_eq!(resolved["id"], pending["id"]);
     assert_eq!(resolved["state"], "succeeded");
+    assert_eq!(ap.lock().unwrap().posts, ["/cgi.lua/config?dry_run=true"]);
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn applied_dry_run_with_unparseable_reply_records_success_without_retry() -> Result<(), Error>
+{
+    exercise_applied_dry_run_failure("200 OK", "not-json").await
+}
+
+#[tokio::test]
+async fn applied_dry_run_with_503_records_success_without_retry() -> Result<(), Error> {
+    exercise_applied_dry_run_failure("503 Service Unavailable", "{}").await
+}
+
+async fn exercise_applied_dry_run_failure(
+    status: &'static str,
+    reply: &'static str,
+) -> Result<(), Error> {
+    let directory = tempfile::tempdir()?;
+    let home = directory.path().canonicalize()?;
+    let (tls, pin) = tls_config(&home)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let input = fixture_input(&home, listener.local_addr()?, pin)?;
+    let mut document: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/tachyon/management_zone_dhcp.json"
+    ))?;
+    document["system"] = json!({"users": [{"username": "fixture-user"}]});
+    document["services"] = json!({"snmp": {"enabled": false}, "ntp": {"servers": [BASELINE]}});
+    let ap = Arc::new(Mutex::new(FakeAp {
+        document,
+        posts: Vec::new(),
+        failed_reads: 0,
+        block_reads: false,
+        failed_dry_run_reply: Some(status),
+    }));
+    // The reply body is fixed by the selected variant in fake_response.
+    let _ = reply;
+    let mut server = JoinSet::new();
+    server.spawn(serve_fake(listener, tls, Arc::clone(&ap)));
+    run(&input, Command::RecoverTo, &Progress::new()).await?;
+    let plan: Plan = serde_json::from_reader(File::open(input.workspace.join("plan.json"))?)?;
+    let database =
+        bootstrap::storage::Database::open(&input.workspace.join("data/manager.db")).await?;
+    let status = executor::status(database.pool(), plan.write)
+        .await?
+        .ok_or_else(|| io::Error::other("Missing fixture job"))?;
+    assert_eq!(status.0["attempt"]["state"], "succeeded");
     assert_eq!(ap.lock().unwrap().posts, ["/cgi.lua/config?dry_run=true"]);
     server.shutdown().await;
     Ok(())
@@ -241,10 +292,18 @@ fn fake_response(
             ap.document.clone()
         }
         ("POST", "/cgi.lua/config" | "/cgi.lua/config?dry_run=true") => {
+            let is_dry_run = path.ends_with("dry_run=true");
+            let failed_reply = ap.lock().unwrap().failed_dry_run_reply.take();
             {
                 let mut ap = ap.lock().unwrap();
                 ap.posts.push(path.into());
                 ap.document = serde_json::from_slice(body)?;
+            }
+            if is_dry_run && let Some(status) = failed_reply {
+                return Ok((
+                    status,
+                    if status == "200 OK" { "not-json" } else { "{}" }.into(),
+                ));
             }
             std::thread::sleep(Duration::from_secs(12));
             json!({"success": true})

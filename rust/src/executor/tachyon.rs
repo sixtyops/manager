@@ -159,11 +159,6 @@ impl<A: ClaimAudit> Queue<A> {
                     return Ok(false);
                 }
             };
-            if let Err(error) = validation {
-                on_operation("dry run", Some(error));
-                self.release_for_tachyon_recovery(lease, &clock).await?;
-                return Ok(false);
-            }
             if current == prepared.desired {
                 on_operation("record config applied during dry run", None);
                 let post = PostPush {
@@ -175,6 +170,11 @@ impl<A: ClaimAudit> Queue<A> {
                 return self
                     .record_result(lease, attempt, ResultEvidence::Tachyon(post), clock)
                     .await;
+            }
+            if let Err(error) = validation {
+                on_operation("dry run", Some(error));
+                self.release_for_tachyon_recovery(lease, &clock).await?;
+                return Ok(false);
             }
             if current != prepared.before {
                 return Ok(false);
