@@ -1,7 +1,10 @@
 //! Managed-field drift detection and safe next-window correction (B8d).
 //! Fail-closed pure engine: no device API is ever called here. Writes go
 //! through the queue seam into the B8c staged runner / common executor.
-#![cfg_attr(not(test), allow(dead_code))]
+#![cfg_attr(
+    not(test),
+    allow(dead_code, reason = "B8c executor integration binds this drift engine")
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -301,9 +304,10 @@ pub(crate) async fn queue_plans(
 ) -> Vec<(Plan, i64)> {
     let mut out = Vec::new();
     for p in plans {
-        if seen.insert(p.key.clone())
+        if !seen.contains(&p.key)
             && let Some(id) = queue.enqueue(p).await
         {
+            seen.insert(p.key.clone());
             out.push((p.clone(), id));
         }
     }
@@ -333,7 +337,7 @@ pub(crate) async fn run_window(
         };
         if !window.contains(now_ms) {
             results.push(r);
-            continue; // out of window: zero writes
+            continue;
         }
         if current_revision(plan.key.device_id, &plan.key.field) != plan.key.revision {
             results.push(r);

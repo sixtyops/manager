@@ -165,26 +165,34 @@ fn pagination_and_response_shape() {
     assert_eq!(r["total"], 3);
 }
 
-struct FakeQueue(Mutex<Vec<String>>);
+struct FakeQueue {
+    keys: Mutex<Vec<String>>,
+    outcomes: Mutex<Vec<Option<i64>>>,
+}
 impl JobQueue for FakeQueue {
     fn enqueue(&self, p: &Plan) -> BoxFut<'_, Option<i64>> {
         let k = p.key.as_str();
         Box::pin(async move {
-            self.0.lock().unwrap().push(k);
-            Some(42)
+            self.keys.lock().unwrap().push(k);
+            self.outcomes.lock().unwrap().remove(0)
         })
     }
 }
 struct FakeRunner {
     applies: Mutex<i32>,
-    outcome: FixOutcome,
+    apply_outcome: FixOutcome,
+    reconcile_outcome: FixOutcome,
     reconciled: Mutex<i32>,
 }
 impl FakeRunner {
     fn new(o: FixOutcome) -> Self {
+        Self::with_outcomes(o, o)
+    }
+    fn with_outcomes(apply_outcome: FixOutcome, reconcile_outcome: FixOutcome) -> Self {
         Self {
             applies: Mutex::new(0),
-            outcome: o,
+            apply_outcome,
+            reconcile_outcome,
             reconciled: Mutex::new(0),
         }
     }
@@ -192,11 +200,11 @@ impl FakeRunner {
 impl FixRunner for FakeRunner {
     fn apply(&self, _: i64, _: &Plan) -> BoxFut<'_, FixOutcome> {
         *self.applies.lock().unwrap() += 1;
-        Box::pin(async move { self.outcome })
+        Box::pin(async move { self.apply_outcome })
     }
     fn reconcile(&self, _: i64, _: &Plan) -> BoxFut<'_, FixOutcome> {
         *self.reconciled.lock().unwrap() += 1;
-        Box::pin(async move { self.outcome })
+        Box::pin(async move { self.reconcile_outcome })
     }
 }
 
@@ -204,13 +212,19 @@ impl FixRunner for FakeRunner {
 #[tokio::test]
 async fn queue_run_window_rules() {
     let (_, plans) = drift_plan(1);
-    let q = FakeQueue(Mutex::new(vec![]));
+    let q = FakeQueue {
+        keys: Mutex::new(vec![]),
+        outcomes: Mutex::new(vec![None, Some(42)]),
+    };
     let mut seen = BTreeSet::new();
+    let failed_enqueue = queue_plans(&q, &plans, &mut seen).await;
+    assert_eq!(failed_enqueue, Vec::<(Plan, i64)>::new());
+    assert!(seen.is_empty());
     let queued = queue_plans(&q, &plans, &mut seen).await;
     assert_eq!(queued.len(), 1);
     let again = queue_plans(&q, &plans, &mut seen).await;
     assert_eq!(again.len(), 0);
-    assert_eq!(q.0.lock().unwrap().len(), 1);
+    assert_eq!(q.keys.lock().unwrap().len(), 2);
     let win = Window {
         opens_at_ms: 0,
         closes_at_ms: 10_000,
@@ -233,12 +247,23 @@ async fn queue_run_window_rules() {
     let r3 = FakeRunner::new(FixOutcome::Verified);
     run_window(&r3, &queued, &|_, _| 2, win, 2_000).await;
     assert_eq!(*r3.applies.lock().unwrap(), 0);
-    // uncertain: reconcile once, never re-write, incomplete holds
-    let r4 = FakeRunner::new(FixOutcome::Uncertain);
+    // uncertain apply: reconcile once, never re-write, verified read-back records the audit result
+    let r4 = FakeRunner::with_outcomes(FixOutcome::Uncertain, FixOutcome::Verified);
+    let out = run_window(&r4, &queued, &|_, _| 1, win, 2_000).await;
+    assert_eq!(*r4.applies.lock().unwrap(), 1);
+    assert_eq!(*r4.reconciled.lock().unwrap(), 1);
+    assert_eq!(out[0].outcome, OUTCOME_FIXED);
+    assert_eq!(
+        (out[0].audit_action, out[0].audit_actor),
+        (Some(AUDIT_ACTION), Some(AUDIT_ACTOR))
+    );
+    // An inconclusive read-back holds the plan without another write.
+    let r4 = FakeRunner::with_outcomes(FixOutcome::Uncertain, FixOutcome::Failed);
     let out = run_window(&r4, &queued, &|_, _| 1, win, 2_000).await;
     assert_eq!(*r4.applies.lock().unwrap(), 1);
     assert_eq!(*r4.reconciled.lock().unwrap(), 1);
     assert_eq!(out[0].outcome, "held");
+    assert_eq!(out[0].audit_action, None);
     // failed: held, no audit
     let r5 = FakeRunner::new(FixOutcome::Failed);
     let out = run_window(&r5, &queued, &|_, _| 1, win, 2_000).await;
