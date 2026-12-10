@@ -107,9 +107,11 @@ class Fleet:
         return handlers
 
     def seed(self, client, *, target_name="python"):
-        upload = json_response(client.post("/api/upload-firmware", files={
-            "file": (ARTIFACT, b"acceptance fixture for queue preview"),
-        }))
+        image = b"acceptance fixture for queue preview"
+        files = {"file": (ARTIFACT, image)}
+        if target_name == "rust":
+            files["sha256"] = (None, hashlib.sha256(image).hexdigest())
+        upload = json_response(client.post("/api/upload-firmware", files=files))
         assert upload["filename"] == ARTIFACT
         now = datetime.now(timezone.utc)
         settings = json_response(client.put("/api/settings", json={
