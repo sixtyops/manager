@@ -13,13 +13,18 @@ from .rust_contracts import REQUIRED_TESTS
 from .target import REPO, configured_target
 
 
+def _is_rust_test_selected(nodeid, *, include_load):
+    return nodeid in REQUIRED_TESTS or (include_load and nodeid.startswith("acceptance/load/"))
+
+
 def pytest_collection_modifyitems(config, items):
     target_name = os.environ.get("ACCEPTANCE_TARGET", "python")
+    include_load = os.environ.get("ACCEPTANCE_RUST_LOAD") == "1"
     deselected = []
     for item in items:
         if not item.path.is_relative_to(Path(__file__).parent):
             continue
-        if target_name == "rust" and item.nodeid not in REQUIRED_TESTS:
+        if target_name == "rust" and not _is_rust_test_selected(item.nodeid, include_load=include_load):
             deselected.append(item)
             continue
         timeout = item.get_closest_marker("timeout")
