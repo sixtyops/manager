@@ -112,6 +112,8 @@ class Target:
                 "all_proxy": refused_proxy,
                 "no_proxy": ",".join(dict.fromkeys((HOST, "localhost", "::1", *fake_device_ips))),
             }
+            if "MANAGER_LOAD_TIMINGS" in os.environ:
+                env["MANAGER_LOAD_TIMINGS"] = os.environ["MANAGER_LOAD_TIMINGS"]
 
             command = self.start_command
             if self.name == "rust":
