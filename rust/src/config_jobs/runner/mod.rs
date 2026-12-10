@@ -287,6 +287,22 @@ pub(crate) struct StageRequest<'a> {
     postflight: GateInput,
 }
 
+pub(crate) fn stage_request(
+    kind: StageKind,
+    job_id: i64,
+    targets: &[i64],
+    preflight: GateInput,
+    postflight: GateInput,
+) -> StageRequest<'_> {
+    StageRequest {
+        kind,
+        job_id,
+        targets,
+        preflight,
+        postflight,
+    }
+}
+
 pub(crate) async fn apply_stage(
     pool: &SqlitePool,
     exec: &dyn StageExecutor,

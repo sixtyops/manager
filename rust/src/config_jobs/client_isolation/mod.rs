@@ -8,6 +8,17 @@
 //! and common executor. There is no vendor adapter or bench-proven
 //! combination yet, so production assessment always holds.
 
+use std::{future::Future, pin::Pin};
+
+use sqlx::SqlitePool;
+
+use crate::config_jobs::{
+    health::{GateConfig, GateInput, StageKind},
+    runner::{self, ReconcileOutcome, RunnerOutcome, StageExecutor, WriteOutcome},
+};
+
+type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 /// Wire field name reported by preview and trace events.
 pub(crate) const FIELD: &str = "client_isolation";
 /// Firmware observations older than this are stale and hold the target.
@@ -119,6 +130,92 @@ impl Proven {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ApplyOutcome {
+    Held(Gap),
+    DryRun(WritePlan),
+    Staged(RunnerOutcome),
+}
+
+pub(crate) trait ClientIsolationExecutor: Send + Sync {
+    fn apply_isolation(
+        &self,
+        job_id: i64,
+        targets: &[i64],
+        plan: WritePlan,
+    ) -> BoxFut<'_, WriteOutcome>;
+    fn rollback(
+        &self,
+        job_id: i64,
+        targets: &[i64],
+        snapshot_ref: Option<&str>,
+    ) -> BoxFut<'_, WriteOutcome>;
+    fn reconcile(&self, job_id: i64, attempt_id: i64) -> BoxFut<'_, ReconcileOutcome>;
+}
+
+struct PlannedExecutor<'a> {
+    executor: &'a dyn ClientIsolationExecutor,
+    plan: WritePlan,
+}
+
+impl StageExecutor for PlannedExecutor<'_> {
+    fn apply(&self, job_id: i64, targets: &[i64]) -> BoxFut<'_, WriteOutcome> {
+        self.executor.apply_isolation(job_id, targets, self.plan)
+    }
+
+    fn rollback(
+        &self,
+        job_id: i64,
+        targets: &[i64],
+        snapshot_ref: Option<&str>,
+    ) -> BoxFut<'_, WriteOutcome> {
+        self.executor.rollback(job_id, targets, snapshot_ref)
+    }
+
+    fn reconcile(&self, job_id: i64, attempt_id: i64) -> BoxFut<'_, ReconcileOutcome> {
+        self.executor.reconcile(job_id, attempt_id)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the proven target, stage evidence, and executor explicit at dispatch"
+)]
+pub(crate) async fn apply(
+    pool: &SqlitePool,
+    executor: &dyn ClientIsolationExecutor,
+    config: &GateConfig,
+    key: &TargetKey<'_>,
+    table: &[Proven],
+    now_ms: i64,
+    desired: bool,
+    dry_run: bool,
+    kind: StageKind,
+    job_id: i64,
+    targets: &[i64],
+    preflight: GateInput,
+    postflight: GateInput,
+) -> Result<ApplyOutcome, runner::Error> {
+    let proven = match assess(key, table, now_ms) {
+        Ok(proven) if targets == [key.target_id] => proven,
+        Ok(_) => return Ok(ApplyOutcome::Held(Gap::UnprovenCombination)),
+        Err(gap) => return Ok(ApplyOutcome::Held(gap)),
+    };
+    let plan = proven.plan(desired);
+    if dry_run {
+        return Ok(ApplyOutcome::DryRun(plan));
+    }
+    let staged_executor = PlannedExecutor { executor, plan };
+    let outcome = runner::apply_stage(
+        pool,
+        &staged_executor,
+        config,
+        runner::stage_request(kind, job_id, targets, preflight, postflight),
+    )
+    .await?;
+    Ok(ApplyOutcome::Staged(outcome))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum IsolationState {
     Eligible,
     Approved,
@@ -154,6 +251,10 @@ pub(crate) const fn transition(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config_jobs::health::{
+        ApprovedSignalMcs, Evidence, EvidenceSource, GateInput, Roster, SignalMcs, Stamped,
+    };
+    use std::sync::Mutex;
 
     const NOW: i64 = 1_000_000;
     const TABLE: &[Proven] = &[Proven {
@@ -175,6 +276,155 @@ mod tests {
             firmware_observed_at_ms: Some(NOW - 1_000),
         }
     }
+
+    #[derive(Default)]
+    struct FakeExecutor {
+        writes: Mutex<Vec<(i64, Vec<i64>, WritePlan)>>,
+    }
+
+    impl ClientIsolationExecutor for FakeExecutor {
+        fn apply_isolation(
+            &self,
+            job_id: i64,
+            targets: &[i64],
+            plan: WritePlan,
+        ) -> BoxFut<'_, WriteOutcome> {
+            self.writes
+                .lock()
+                .unwrap()
+                .push((job_id, targets.to_vec(), plan));
+            Box::pin(async { WriteOutcome::Verified { attempt_id: 201 } })
+        }
+
+        fn rollback(
+            &self,
+            _job_id: i64,
+            _targets: &[i64],
+            _snapshot_ref: Option<&str>,
+        ) -> BoxFut<'_, WriteOutcome> {
+            Box::pin(async { WriteOutcome::Failed { attempt_id: 202 } })
+        }
+
+        fn reconcile(&self, _job_id: i64, attempt_id: i64) -> BoxFut<'_, ReconcileOutcome> {
+            Box::pin(async move { ReconcileOutcome::StillUnknown { attempt_id } })
+        }
+    }
+
+    const START: i64 = 900_000;
+
+    fn passing_input() -> GateInput {
+        let now = START + 1_000;
+        GateInput {
+            now_ms: now,
+            stage_started_at_ms: START,
+            evidence: vec![
+                Evidence::Upstream(Stamped {
+                    source: EvidenceSource::UpstreamProbe,
+                    observed_at_ms: now,
+                    value: true,
+                }),
+                Evidence::ManagementReadback(Stamped {
+                    source: EvidenceSource::ExecutorReadback,
+                    observed_at_ms: now,
+                    value: true,
+                }),
+                Evidence::CpeRoster(Stamped {
+                    source: EvidenceSource::RosterObservation,
+                    observed_at_ms: now,
+                    value: Roster {
+                        expected: vec!["fixture-cpe".into()],
+                        returned: vec!["fixture-cpe".into()],
+                        completed_at_ms: Some(now),
+                    },
+                }),
+                Evidence::SignalMcs(Stamped {
+                    source: EvidenceSource::SignalMcs("fixture-poll".into()),
+                    observed_at_ms: now,
+                    value: SignalMcs {
+                        signal_dbm: -60,
+                        mcs: 9,
+                    },
+                }),
+            ],
+        }
+    }
+
+    fn gate_config() -> GateConfig {
+        GateConfig {
+            signal_mcs: Some(ApprovedSignalMcs {
+                source_id: "fixture-poll".into(),
+                min_signal_dbm: -70,
+                min_mcs: 5,
+            }),
+            ..GateConfig::default()
+        }
+    }
+
+    async fn database() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        sqlx::raw_sql("INSERT INTO sites (id, name) VALUES (1, 'test'); INSERT INTO queue_jobs VALUES (1, 'k', '1', 'queued', 1, 1); INSERT INTO config_job_admission (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids) VALUES (1, 1, 'test', 'r1', X'01', '{}', '[7]');")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::config_jobs::stages::create(&pool, 1, "[7]", Some("fixture-snapshot"))
+            .await
+            .unwrap();
+        pool
+    }
+
+    async fn staged_apply(dry_run: bool, fake: &FakeExecutor) -> ApplyOutcome {
+        let pool = database().await;
+        apply(
+            &pool,
+            fake,
+            &gate_config(),
+            &key(),
+            TABLE,
+            NOW,
+            true,
+            dry_run,
+            StageKind::Ap,
+            1,
+            &[7],
+            passing_input(),
+            passing_input(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn approved_change_stages_one_write_through_the_executor() {
+        let fake = FakeExecutor::default();
+        let outcome = staged_apply(false, &fake).await;
+        assert_eq!(outcome, ApplyOutcome::Staged(RunnerOutcome::Passed));
+        assert_eq!(
+            *fake.writes.lock().unwrap(),
+            vec![(
+                1,
+                vec![7],
+                WritePlan {
+                    adapter_id: "fixture-adapter",
+                    vendor_field: "fixture_isolation",
+                    desired: true,
+                },
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_stages_no_write() {
+        let fake = FakeExecutor::default();
+        let outcome = staged_apply(true, &fake).await;
+        assert!(matches!(outcome, ApplyOutcome::DryRun(_)));
+        assert!(fake.writes.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn production_table_has_no_unbenchmarked_combinations() {
         assert_eq!(PROVEN, []);
