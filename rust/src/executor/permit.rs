@@ -160,6 +160,78 @@ impl<A: ClaimAudit> Queue<A> {
         ))
     }
 
+    /// Check a scheduled target's lease and dispatch fence before device I/O.
+    /// The permit repeats these checks under its write transaction.
+    pub(crate) async fn validate_dispatch_context(
+        &self,
+        lease: &Lease,
+        target_id: i64,
+        fence: &DispatchFence<'_>,
+        read_clock: impl Fn() -> ClockReading,
+    ) -> Result<(), QueueError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if stop::stopped(&mut tx).await? {
+            return Err(QueueError::TransitionRejected);
+        }
+        let now = read_clock();
+        let Decision::Admit(window) =
+            schedule::admission(&mut tx, lease.job_id, now.utc_ms).await?
+        else {
+            return Err(QueueError::TransitionRejected);
+        };
+        let authorized: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM config_job_admission a
+                JOIN queue_jobs j ON j.id = a.job_id
+                JOIN devices d ON d.id = ?1 AND CAST(d.site_id AS TEXT) = j.site_id
+                JOIN devices ap ON ap.id = COALESCE(d.parent_device_id, d.id)
+                               AND ap.site_id = d.site_id AND ap.role = 'ap'
+                JOIN queue_site_leases l ON l.site_id = j.site_id AND l.job_id = j.id
+                WHERE j.id = ?2 AND j.site_id = ?3 AND j.state = 'claimed'
+                  AND l.owner = ?4 AND l.generation = ?5 AND l.expires_at = ?6
+                  AND ap.id = ?7 AND a.intent_digest = ?8 AND a.cancelled_at IS NULL
+                  AND a.dispatch_audit_id IS NULL AND a.claim_window_start_date = ?9
+                  AND a.claim_window_cutoff_at > ?10
+                  AND ?11 = (SELECT COALESCE(max(id), 0) FROM recovery_restores)
+                  AND EXISTS (SELECT 1 FROM json_each(a.target_ids) WHERE value = ?1)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM config_write_attempts w
+                    WHERE w.outcome IS NULL AND (w.ap_id = ap.id OR w.ap_id IS NULL)
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM config_write_attempts w
+                    WHERE w.outcome IS NULL AND w.target_id = ?1
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM config_failure_holds h
+                    WHERE h.resolved_at IS NULL OR h.window_cutoff_at > ?10
+                       OR h.window_start_date >= ?9
+                  )
+            )",
+        )
+        .bind(target_id)
+        .bind(lease.job_id)
+        .bind(&lease.site_id)
+        .bind(&lease.owner)
+        .bind(lease.generation)
+        .bind(lease.expires_at)
+        .bind(fence.ap_id)
+        .bind(fence.intent_digest)
+        .bind(window.start_date.to_string())
+        .bind(now.utc_ms)
+        .bind(fence.restore_epoch)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !authorized || now.utc_ms >= window.cutoff_utc_ms {
+            return Err(QueueError::TransitionRejected);
+        }
+        if !self.fence_is_live(&mut tx, lease, now.monotonic).await? {
+            return Err(QueueError::TransitionRejected);
+        }
+        tx.rollback().await?;
+        Ok(())
+    }
+
     /// Commit one dispatch intent under a live lease in an open window.
     ///
     /// # Errors

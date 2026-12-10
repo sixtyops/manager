@@ -341,11 +341,46 @@ pub(crate) async fn check_permit(
     now: Timestamp,
     tachyon_ntp: Option<(&str, &str)>,
 ) -> Result<i64, QueueError> {
-    let intent: String =
-        sqlx::query_scalar("SELECT intent_json FROM config_job_admission WHERE job_id = ?")
+    let (actor, intent): (String, String) =
+        sqlx::query_as("SELECT actor, intent_json FROM config_job_admission WHERE job_id = ?")
             .bind(job_id)
             .fetch_one(&mut *conn)
             .await?;
+    if actor == "scheduler" {
+        let (intent_device, field, revision, expected, assignment_id): (
+            i64,
+            String,
+            i64,
+            Value,
+            i64,
+        ) = serde_json::from_str(&intent).map_err(|_| QueueError::TransitionRejected)?;
+        if intent_device != target_id
+            || field != "ntp"
+            || revision <= 0
+            || assignment_id <= 0
+            || !expected.is_string()
+            || !crate::auth::standards::scheduler_ntp_intent_matches(
+                conn,
+                target_id,
+                revision,
+                assignment_id,
+                &expected,
+            )
+            .await
+            .map_err(|_| QueueError::TransitionRejected)?
+        {
+            return Err(QueueError::TransitionRejected);
+        }
+        let (firmware, server) = tachyon_ntp.ok_or(QueueError::TransitionRejected)?;
+        if expected != Value::String(server.to_owned()) {
+            return Err(QueueError::TransitionRejected);
+        }
+        return crate::auth::standards::scheduler_firmware_fresh_until(
+            conn, target_id, firmware, now,
+        )
+        .await?
+        .ok_or(QueueError::TransitionRejected);
+    }
     let ApprovalEnvelope {
         draft,
         approved_revision,

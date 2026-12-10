@@ -102,6 +102,44 @@ pub(crate) struct Assignment {
     secret_version: Option<i64>,
 }
 
+pub(crate) async fn scheduler_ntp_intent_matches(
+    conn: &mut SqliteConnection,
+    device_id: i64,
+    revision: i64,
+    assignment_id: i64,
+    expected: &Value,
+) -> Result<bool, Error> {
+    let rows = scope::read(conn, &format!("device:{device_id}")).await?;
+    let Some(assignment) = rows.iter().rev().find(|row| row.field == "ntp") else {
+        return Ok(false);
+    };
+    Ok(assignment.identity() == (assignment_id, revision)
+        && assignment.preview_value()? == *expected)
+}
+
+pub(crate) async fn scheduler_firmware_fresh_until(
+    conn: &mut SqliteConnection,
+    device_id: i64,
+    firmware: &str,
+    now: jiff::Timestamp,
+) -> Result<Option<i64>, sqlx::Error> {
+    let row: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT d.last_seen_at, s.expires_at FROM devices d
+         JOIN inventory_device_state s ON s.id = d.id
+         WHERE d.id = ? AND d.vendor = 'tachyon' COLLATE NOCASE
+           AND d.role = 'ap' AND d.firmware_version = ?
+           AND d.last_seen_at > ? AND d.last_seen_at <= ? AND s.expires_at > ?",
+    )
+    .bind(device_id)
+    .bind(firmware)
+    .bind(now.as_second() - 180)
+    .bind(now.as_second())
+    .bind(now.as_second())
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|(seen, _)| (seen + 180) * 1_000))
+}
+
 impl Assignment {
     pub(crate) fn identity(&self) -> (i64, i64) {
         (self.id, self.revision)
@@ -113,6 +151,61 @@ impl Assignment {
             None => {
                 Ok(json!({ "secret": { "id": self.secret_id, "version": self.secret_version } }))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod scheduler_intent_tests {
+    use super::*;
+    use crate::bootstrap::storage::MIGRATIONS;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn fixture() -> (tempfile::NamedTempFile, SqlitePool) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(file.path())
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        MIGRATIONS.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO sites (id, name) VALUES (1, 'test');
+             INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture');
+             INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+             VALUES (7, '192.0.2.7', 1, 'tachyon', 'TNA-301', 'ap', 'fixture', 1);
+             INSERT INTO standard_assignments
+                (id, scope_level, scope_id, field, value_json, revision, actor)
+             VALUES (3, 'global', 'all', 'ntp', '\"192.0.2.10\"', 4, 'operator');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        (file, pool)
+    }
+
+    #[tokio::test]
+    async fn scheduler_intent_matches_only_the_current_effective_assignment() {
+        let (_file, pool) = fixture().await;
+        let mut conn = pool.acquire().await.unwrap();
+        let matches =
+            scheduler_ntp_intent_matches(&mut conn, 7, 4, 3, &serde_json::json!("192.0.2.10"))
+                .await
+                .unwrap();
+        assert!(matches);
+        for (revision, assignment, desired) in [
+            (5, 3, serde_json::json!("192.0.2.10")),
+            (4, 9, serde_json::json!("192.0.2.10")),
+            (4, 3, serde_json::json!("192.0.2.11")),
+        ] {
+            assert!(
+                !scheduler_ntp_intent_matches(&mut conn, 7, revision, assignment, &desired)
+                    .await
+                    .unwrap()
+            );
         }
     }
 }

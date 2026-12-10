@@ -23,8 +23,8 @@ use crate::config_jobs::health::{
 };
 use crate::config_jobs::stages::{self, StageState};
 use crate::queue::{
-    ClaimAudit, ClockReading, Lease, LeaseRequest, Queue, ScheduledClaim, Transition,
-    windows::WindowSettings,
+    ClaimAudit, ClockReading, DispatchFence, Lease, LeaseRequest, Queue, ScheduledClaim,
+    Transition, windows::WindowSettings,
 };
 
 pub(crate) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -83,13 +83,22 @@ pub(crate) trait StageExecutor: Send + Sync {
     fn outstanding_apply_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>>;
     /// Return the durable rollback attempt dispatched for this job, if any.
     fn outstanding_rollback_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>>;
-    fn apply(&self, job_id: i64, targets: &[i64]) -> BoxFut<'_, WriteOutcome>;
+    fn apply<'a>(&'a self, job_id: i64, targets: &'a [i64]) -> BoxFut<'a, Option<WriteOutcome>>;
+    fn apply_authorized<'a>(
+        &'a self,
+        job_id: i64,
+        targets: &'a [i64],
+        _lease: &'a Lease,
+        _fence: &'a DispatchFence<'_>,
+    ) -> BoxFut<'a, Option<WriteOutcome>> {
+        self.apply(job_id, targets)
+    }
     fn rollback(
         &self,
         job_id: i64,
         targets: &[i64],
         snapshot_ref: Option<&str>,
-    ) -> BoxFut<'_, WriteOutcome>;
+    ) -> BoxFut<'_, Option<WriteOutcome>>;
     fn reconcile(&self, job_id: i64, attempt_id: i64) -> BoxFut<'_, ReconcileOutcome>;
 }
 
@@ -175,7 +184,28 @@ pub(crate) async fn run_window<A: ClaimAudit>(
                 return Ok(Some(RunnerOutcome::Held));
             }
             let request = stage_request(StageKind::Ap, job_id, targets, preflight, postflight);
-            return apply_stage(pool, exec, config, request).await.map(Some);
+            if targets.len() != 1 {
+                return Ok(Some(RunnerOutcome::Held));
+            }
+            let target_id = targets[0];
+            let Some(ap_id) = sqlx::query_scalar::<_, i64>(
+                "SELECT COALESCE(parent_device_id, id) FROM devices WHERE id = ?",
+            )
+            .bind(target_id)
+            .fetch_optional(pool)
+            .await?
+            else {
+                return Ok(Some(RunnerOutcome::Held));
+            };
+            let (intent_digest, restore_epoch) = queue.dispatch_context(&lease).await?;
+            let fence = DispatchFence {
+                ap_id,
+                intent_digest: &intent_digest,
+                restore_epoch,
+            };
+            return apply_stage_authorized(pool, exec, config, request, &lease, &fence)
+                .await
+                .map(Some);
         }
         ScheduledClaim::Recover(lease) => {
             let result =
@@ -360,7 +390,10 @@ async fn finish_verifying(
                 "health gate failed",
             )
             .await?;
-            let rb = exec.rollback(job_id, targets, snapshot_ref).await;
+            let Some(rb) = exec.rollback(job_id, targets, snapshot_ref).await else {
+                transition(pool, job_id, StageState::Held, "executor rejected rollback").await?;
+                return Ok(RunnerOutcome::Held);
+            };
             persist_attempt(pool, job_id, "rollback_attempt_id", rb.attempt_id()).await?;
             if !rb.verified() {
                 transition(
@@ -420,6 +453,27 @@ pub(crate) async fn apply_stage(
     config: &GateConfig,
     request: StageRequest<'_>,
 ) -> Result<RunnerOutcome, Error> {
+    apply_stage_inner(pool, exec, config, request, None).await
+}
+
+async fn apply_stage_authorized(
+    pool: &SqlitePool,
+    exec: &dyn StageExecutor,
+    config: &GateConfig,
+    request: StageRequest<'_>,
+    lease: &Lease,
+    fence: &DispatchFence<'_>,
+) -> Result<RunnerOutcome, Error> {
+    apply_stage_inner(pool, exec, config, request, Some((lease, fence))).await
+}
+
+async fn apply_stage_inner(
+    pool: &SqlitePool,
+    exec: &dyn StageExecutor,
+    config: &GateConfig,
+    request: StageRequest<'_>,
+    dispatch: Option<(&Lease, &DispatchFence<'_>)>,
+) -> Result<RunnerOutcome, Error> {
     let StageRequest {
         kind,
         job_id,
@@ -444,9 +498,16 @@ pub(crate) async fn apply_stage(
         Outcome::Pass => {}
     }
     transition(pool, job_id, applying(kind), "executor apply").await?;
-    let outcome = health::guarded_dispatch(&pre, || exec.apply(job_id, targets))
-        .await
-        .map_err(|_| Error::GateBlocked)?;
+    let outcome = health::guarded_dispatch(&pre, || match dispatch {
+        Some((lease, fence)) => exec.apply_authorized(job_id, targets, lease, fence),
+        None => exec.apply(job_id, targets),
+    })
+    .await
+    .map_err(|_| Error::GateBlocked)?;
+    let Some(outcome) = outcome else {
+        transition(pool, job_id, StageState::Held, "executor rejected dispatch").await?;
+        return Ok(RunnerOutcome::Held);
+    };
     persist_attempt(pool, job_id, "apply_attempt_id", outcome.attempt_id()).await?;
     transition(pool, job_id, verifying(kind), "executor read-back").await?;
     if !outcome.verified() {
@@ -600,6 +661,7 @@ mod tests {
         reconcile: Mutex<Vec<ReconcileOutcome>>,
         calls: Mutex<Vec<ExecutorCall>>,
         reconciled_attempts: Mutex<Vec<i64>>,
+        authorizations: Mutex<Vec<(i64, i64, i64, usize)>>,
     }
     impl Fake {
         fn log(&self, name: &str, targets: &[i64], snap: Option<&str>) {
@@ -620,13 +682,33 @@ mod tests {
         fn outstanding_rollback_attempt(&self, _j: i64) -> BoxFut<'_, Option<i64>> {
             Box::pin(async { Some(108) })
         }
-        fn apply(&self, _j: i64, t: &[i64]) -> BoxFut<'_, WriteOutcome> {
+        fn apply(&self, _j: i64, t: &[i64]) -> BoxFut<'_, Option<WriteOutcome>> {
             self.log("apply", t, None);
-            Box::pin(async move { self.apply.lock().unwrap().remove(0) })
+            Box::pin(async move { Some(self.apply.lock().unwrap().remove(0)) })
         }
-        fn rollback(&self, _j: i64, t: &[i64], s: Option<&str>) -> BoxFut<'_, WriteOutcome> {
+        fn apply_authorized<'a>(
+            &'a self,
+            job_id: i64,
+            targets: &'a [i64],
+            lease: &'a Lease,
+            fence: &'a DispatchFence<'_>,
+        ) -> BoxFut<'a, Option<WriteOutcome>> {
+            self.authorizations.lock().unwrap().push((
+                job_id,
+                lease.job_id(),
+                fence.ap_id,
+                fence.intent_digest.len(),
+            ));
+            self.apply(job_id, targets)
+        }
+        fn rollback(
+            &self,
+            _j: i64,
+            t: &[i64],
+            s: Option<&str>,
+        ) -> BoxFut<'_, Option<WriteOutcome>> {
             self.log("rollback", t, s);
-            Box::pin(async move { self.rollback.lock().unwrap().remove(0) })
+            Box::pin(async move { Some(self.rollback.lock().unwrap().remove(0)) })
         }
         fn reconcile(&self, _j: i64, a: i64) -> BoxFut<'_, ReconcileOutcome> {
             self.log("reconcile", &[], None);
@@ -691,6 +773,13 @@ mod tests {
         sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'site')")
             .execute(&pool)
             .await?;
+        sqlx::raw_sql(
+            "INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture');
+             INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+             VALUES (7, '192.0.2.7', 1, 'tachyon', 'TNA-301', 'ap', 'fixture', 1);",
+        )
+        .execute(&pool)
+        .await?;
         let fake = std::sync::Arc::new(Fake {
             apply: Mutex::new(vec![WriteOutcome::Uncertain { attempt_id: 77 }]),
             reconcile: Mutex::new(vec![ReconcileOutcome::StillUnknown { attempt_id: 77 }]),
@@ -791,6 +880,10 @@ mod tests {
         assert_eq!(
             fake.calls().iter().filter(|call| call.0 == "apply").count(),
             1
+        );
+        assert_eq!(
+            *fake.authorizations.lock().unwrap(),
+            vec![(job, job, 7, 32)]
         );
         sqlx::query("UPDATE queue_jobs SET state = 'uncertain' WHERE id = ?")
             .bind(job)
@@ -1033,6 +1126,29 @@ mod tests {
             ],
         }
     }
+
+    #[tokio::test]
+    async fn missing_health_evidence_holds_scheduler_dispatch_without_a_write() {
+        let pool = db().await;
+        let fake = Fake::default();
+        let evidence = GateInput {
+            now_ms: NOW,
+            stage_started_at_ms: START,
+            evidence: Vec::new(),
+        };
+        let outcome = apply_stage(
+            &pool,
+            &fake,
+            &config(),
+            stage_request(StageKind::Ap, 1, &[7], evidence.clone(), evidence),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, RunnerOutcome::Paused);
+        assert_eq!(fake.calls().len(), 0);
+        assert_eq!(state(&pool).await, StageState::Paused);
+    }
+
     async fn db() -> SqlitePool {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)

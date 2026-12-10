@@ -127,25 +127,6 @@ fn invalid_configuration_stops_startup_before_storage() -> io::Result<()> {
 }
 
 #[test]
-fn enabled_config_worker_stops_before_storage_without_an_executor() -> io::Result<()> {
-    let workspace = tempfile::tempdir()?;
-    let database_path = workspace.path().join("data/manager.db");
-    let mut process = ManagerProcess::start(
-        manager(workspace.path())
-            .env("MANAGER_CONFIG_WORKER_ENABLED", "true")
-            .env("MANAGER_DB_PATH", &database_path),
-    )?;
-    assert!(!process.wait_for_exit()?.success());
-    assert!(
-        process
-            .read_stdout()?
-            .contains("no production executor is installed")
-    );
-    assert!(!database_path.exists());
-    Ok(())
-}
-
-#[test]
 fn remote_plaintext_listener_stops_startup_even_with_an_https_origin() -> io::Result<()> {
     let workspace = tempfile::tempdir()?;
     let mut process = ManagerProcess::start(

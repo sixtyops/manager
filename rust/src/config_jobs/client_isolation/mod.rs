@@ -150,7 +150,7 @@ pub(crate) trait ClientIsolationExecutor: Send + Sync {
         job_id: i64,
         targets: &[i64],
         snapshot_ref: Option<&str>,
-    ) -> BoxFut<'_, WriteOutcome>;
+    ) -> BoxFut<'_, Option<WriteOutcome>>;
     fn reconcile(&self, job_id: i64, attempt_id: i64) -> BoxFut<'_, ReconcileOutcome>;
 }
 
@@ -168,8 +168,14 @@ impl StageExecutor for PlannedExecutor<'_> {
         self.executor.outstanding_rollback_attempt(job_id)
     }
 
-    fn apply(&self, job_id: i64, targets: &[i64]) -> BoxFut<'_, WriteOutcome> {
-        self.executor.apply_isolation(job_id, targets, self.plan)
+    fn apply<'a>(&'a self, job_id: i64, targets: &'a [i64]) -> BoxFut<'a, Option<WriteOutcome>> {
+        Box::pin(async move {
+            Some(
+                self.executor
+                    .apply_isolation(job_id, targets, self.plan)
+                    .await,
+            )
+        })
     }
 
     fn rollback(
@@ -177,7 +183,7 @@ impl StageExecutor for PlannedExecutor<'_> {
         job_id: i64,
         targets: &[i64],
         snapshot_ref: Option<&str>,
-    ) -> BoxFut<'_, WriteOutcome> {
+    ) -> BoxFut<'_, Option<WriteOutcome>> {
         self.executor.rollback(job_id, targets, snapshot_ref)
     }
 
@@ -319,8 +325,8 @@ mod tests {
             _job_id: i64,
             _targets: &[i64],
             _snapshot_ref: Option<&str>,
-        ) -> BoxFut<'_, WriteOutcome> {
-            Box::pin(async { WriteOutcome::Failed { attempt_id: 202 } })
+        ) -> BoxFut<'_, Option<WriteOutcome>> {
+            Box::pin(async { Some(WriteOutcome::Failed { attempt_id: 202 }) })
         }
 
         fn reconcile(&self, _job_id: i64, attempt_id: i64) -> BoxFut<'_, ReconcileOutcome> {

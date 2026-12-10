@@ -170,18 +170,18 @@ mod tests {
             &self,
             _j: i64,
             t: &[i64],
-        ) -> crate::config_jobs::supervised::BoxFut<'_, WriteOutcome> {
+        ) -> crate::config_jobs::supervised::BoxFut<'_, Option<WriteOutcome>> {
             self.calls.lock().unwrap().push(format!("apply:{t:?}"));
-            Box::pin(async move { self.applies.lock().unwrap().remove(0) })
+            Box::pin(async move { Some(self.applies.lock().unwrap().remove(0)) })
         }
         fn rollback(
             &self,
             _j: i64,
             t: &[i64],
             _s: Option<&str>,
-        ) -> crate::config_jobs::supervised::BoxFut<'_, WriteOutcome> {
+        ) -> crate::config_jobs::supervised::BoxFut<'_, Option<WriteOutcome>> {
             self.calls.lock().unwrap().push(format!("rollback:{t:?}"));
-            Box::pin(async move { self.rollbacks.lock().unwrap().remove(0) })
+            Box::pin(async move { Some(self.rollbacks.lock().unwrap().remove(0)) })
         }
         fn reconcile(
             &self,

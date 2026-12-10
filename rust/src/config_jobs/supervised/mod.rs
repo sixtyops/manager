@@ -228,7 +228,8 @@ async fn revert(
         let rb = exec
             .rollback(job_id, &step.targets, step.snapshot_ref.as_deref())
             .await;
-        if !rb.verified() || !probe.check(&step.label, &step.targets).await {
+        if !rb.is_some_and(WriteOutcome::verified) || !probe.check(&step.label, &step.targets).await
+        {
             report.state = State::RecoveryPending;
             report.events.push(Event {
                 ty: "recovery_pending",
@@ -247,6 +248,10 @@ async fn revert(
 /// writes. On loss, completed (plus a known-failed attempted) steps revert
 /// in reverse order; concurrent state is re-read before each write.
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep guarded step execution and recovery decisions in one ordered path"
+)]
 pub(crate) async fn run(
     exec: &dyn StageExecutor,
     probe: &dyn PathProbe,
@@ -318,7 +323,14 @@ pub(crate) async fn run(
                 .push(Event::held("management_path_down", Some(&step.label)));
             return report;
         }
-        match exec.apply(job_id, &step.targets).await {
+        let Some(outcome) = exec.apply(job_id, &step.targets).await else {
+            report.state = State::Held;
+            report
+                .events
+                .push(Event::held("executor_rejected_dispatch", Some(&step.label)));
+            return report;
+        };
+        match outcome {
             WriteOutcome::Verified { .. } => {}
             WriteOutcome::Uncertain { attempt_id } => {
                 // Reconcile first; never blindly re-write an unknown outcome.

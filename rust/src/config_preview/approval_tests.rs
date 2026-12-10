@@ -161,6 +161,72 @@ async fn admitted_intent_without_current_envelope_cannot_pass_dispatch_check() {
     assert_eq!(attempts, 0);
 }
 
+#[tokio::test]
+async fn scheduler_permit_rejects_a_stale_assignment_before_dispatch() {
+    let (_dir, store) = open_store().await;
+    let now = Timestamp::now();
+    let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO sites (id, name) VALUES (1, 'test');
+         INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture');",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version,
+                              firmware_version, observed_at, measured_status, last_seen_at)
+         VALUES (7, '192.0.2.7', 1, 'tachyon', 'TNA-301', 'ap', 'fixture', 1,
+                 '1.2.3', ?, 'online', ?)",
+    )
+    .bind(now.as_second())
+    .bind(now.as_second())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO standard_assignments
+            (id, scope_level, scope_id, field, value_json, revision, actor)
+         VALUES (3, 'global', 'all', 'ntp', '\"192.0.2.10\"', 4, 'operator');",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO queue_jobs (id, operation_key, site_id, state, created_at, updated_at)
+         VALUES (1, '7:ntp:4', '1', 'claimed', ?, ?)",
+    )
+    .bind(now.as_millisecond())
+    .bind(now.as_millisecond())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO config_job_admission
+            (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids)
+         VALUES (1, 0, 'scheduler', '7:ntp:4', zeroblob(32), ?, '[7]')",
+    )
+    .bind(serde_json::json!((7, "ntp", 4, "192.0.2.10", 3)).to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let valid = check_permit(&store, &mut tx, 1, 7, now, Some(("1.2.3", "192.0.2.10"))).await;
+    assert!(valid.is_ok());
+    assert!(matches!(
+        check_permit(&store, &mut tx, 1, 7, now, Some(("1.2.3", "192.0.2.11")),).await,
+        Err(QueueError::TransitionRejected)
+    ));
+    sqlx::query("UPDATE config_job_admission SET intent_json = ? WHERE job_id = 1")
+        .bind(serde_json::json!((7, "ntp", 5, "192.0.2.10", 3)).to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(matches!(
+        check_permit(&store, &mut tx, 1, 7, now, Some(("1.2.3", "192.0.2.10")),).await,
+        Err(QueueError::TransitionRejected)
+    ));
+}
+
 async fn seed_applicable_target(store: &SecretStore, admin: &Admin, now: Timestamp) {
     use crate::auth::standards::capability::APPROVAL_FIXTURE_KEY;
     let hour = jiff::tz::TimeZone::UTC.to_datetime(now).hour();

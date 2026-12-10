@@ -2,7 +2,7 @@
     not(test),
     allow(
         dead_code,
-        reason = "The production executor is deferred to the follow-up slice"
+        reason = "The worker remains default-off until health evidence is available"
     )
 )]
 
@@ -44,9 +44,21 @@ pub(crate) enum Error {
 }
 
 impl Worker {
-    /// Construct the production worker. No production stage executor is installed yet.
+    /// Construct a worker without an executor.
     pub(crate) const fn production() -> Self {
         Self { executor: None }
+    }
+
+    pub(crate) fn with_production_executor(
+        pool: SqlitePool,
+        queue: Arc<Queue<crate::admission::ClaimWriter>>,
+        store: crate::recovery::SecretStore,
+    ) -> Self {
+        Self {
+            executor: Some(Arc::new(
+                crate::config_jobs::ntp_executor::NtpExecutor::new(pool, queue, store),
+            )),
+        }
     }
 
     #[cfg(test)]
@@ -54,10 +66,6 @@ impl Worker {
         Worker {
             executor: Some(executor),
         }
-    }
-
-    pub(crate) const fn is_available(&self) -> bool {
-        self.executor.is_some()
     }
 
     pub(crate) async fn run(
@@ -326,8 +334,8 @@ mod service_tests {
             Box::pin(async { None })
         }
 
-        fn apply(&self, _job_id: i64, _targets: &[i64]) -> BoxFut<'_, WriteOutcome> {
-            Box::pin(async { WriteOutcome::Verified { attempt_id: 1 } })
+        fn apply(&self, _job_id: i64, _targets: &[i64]) -> BoxFut<'_, Option<WriteOutcome>> {
+            Box::pin(async { Some(WriteOutcome::Verified { attempt_id: 1 }) })
         }
 
         fn rollback(
@@ -335,8 +343,8 @@ mod service_tests {
             _job_id: i64,
             _targets: &[i64],
             _snapshot_ref: Option<&str>,
-        ) -> BoxFut<'_, WriteOutcome> {
-            Box::pin(async { WriteOutcome::Verified { attempt_id: 1 } })
+        ) -> BoxFut<'_, Option<WriteOutcome>> {
+            Box::pin(async { Some(WriteOutcome::Verified { attempt_id: 1 }) })
         }
 
         fn reconcile(&self, _job_id: i64, attempt_id: i64) -> BoxFut<'_, ReconcileOutcome> {

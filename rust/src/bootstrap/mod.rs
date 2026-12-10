@@ -46,9 +46,6 @@ pub enum StartupError {
     /// Manager could not initialize preview proof authentication.
     #[error("Cannot initialize configuration approval.")]
     Approval,
-    /// The config worker was enabled before a production executor is available.
-    #[error("The configuration worker is enabled, but no production executor is installed.")]
-    ConfigWorkerUnavailable,
     /// Manager could not reopen the recovery store.
     #[error("Cannot open the recovery store: {0}")]
     Recovery(#[from] recovery::StoreError),
@@ -86,10 +83,6 @@ pub async fn serve_with_backup_clock(
     backup_utc_ms: impl Fn() -> i64 + Send + Sync + 'static,
 ) -> Result<(), StartupError> {
     let config = Config::load().await?;
-    let config_worker = crate::config_jobs::worker::Worker::production();
-    if config.worker_enabled && !config_worker.is_available() {
-        return Err(StartupError::ConfigWorkerUnavailable);
-    }
     let public_origin = config.public_origin()?;
     let bind_address = config.bind_address();
 
@@ -106,6 +99,11 @@ pub async fn serve_with_backup_clock(
             .await?;
     let admission = crate::admission::Service::open(database.pool()).await?;
     let queue_pool = admission.pool().clone();
+    let config_worker = crate::config_jobs::worker::Worker::with_production_executor(
+        queue_pool.clone(),
+        Arc::clone(admission.queue()),
+        recovery.clone(),
+    );
     let config_preview = crate::config_preview::approval::Service::new(recovery.clone())
         .map_err(|_| StartupError::Approval)?;
     let poll_queue = Arc::clone(admission.queue());
