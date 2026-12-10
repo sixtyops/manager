@@ -13,7 +13,7 @@ fi
 #
 # Usage, from the root of the checkout under test:
 #   /path/to/run-readonly-bench.sh <full-commit-sha> \
-#     [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both] [--owner-reservation RUN]
+#     [--mode integration|local-poll|rust-peer-poll|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--dry-run] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both] [--owner-reservation RUN]
 #
 # Run this script from a trusted checkout of main. It tests the checkout in
 # the current directory, so the commit under test does not need to contain it.
@@ -49,7 +49,7 @@ refuse() {
 }
 
 usage() {
-  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both] [--owner-reservation RUN]" >&2
+  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|rust-peer-poll|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--dry-run] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both] [--owner-reservation RUN]" >&2
   exit 2
 }
 
@@ -97,6 +97,7 @@ firmware_file=""
 bank_mode=one
 target=ap
 owner_reservation=""
+dry_run=0
 while [ $# -gt 0 ]; do
   case $1 in
     --mode)
@@ -135,12 +136,15 @@ while [ $# -gt 0 ]; do
       owner_reservation=$2
       shift
       ;;
+    --dry-run)
+      dry_run=1
+      ;;
     *) refuse "unknown option" ;;
   esac
   shift
 done
 case $mode in
-  integration | local-poll | session-proof | local-switch | firmware-stop | lab-update | hardware-acceptance) ;;
+  integration | local-poll | rust-peer-poll | session-proof | local-switch | firmware-stop | lab-update | hardware-acceptance) ;;
   *) refuse "unknown mode" ;;
 esac
 if [ "$mode" = hardware-acceptance ] && { [ "${CI+x}" ] || [ "${GITHUB_ACTIONS+x}" ]; }; then
@@ -161,6 +165,9 @@ elif [ -n "$stop_id" ]; then
 fi
 if [ "$mode" = session-proof ] && [ "$duration_explicit" = 0 ]; then
   duration_min=3
+fi
+if [ "$dry_run" = 1 ] && [ "$mode" != rust-peer-poll ]; then
+  refuse "--dry-run is only valid with rust-peer-poll"
 fi
 [[ $duration_min =~ ^[1-9][0-9]{0,2}$ ]] || refuse "--duration-min must be a whole number from 1 to 999"
 
@@ -191,7 +198,9 @@ elif [ -n "$owner_reservation" ]; then
   refuse "--owner-reservation is only valid with hardware-acceptance"
 fi
 # shellcheck disable=SC2086
-git diff --quiet "$base" HEAD -- $PROTECTED_PATHS || refuse "the commit changes test infrastructure; the operator must run it manually"
+if [ "$dry_run" = 0 ]; then
+  git diff --quiet "$base" HEAD -- $PROTECTED_PATHS || refuse "the commit changes test infrastructure; the operator must run it manually"
+fi
 
 if [ "$mode" = integration ]; then
   READONLY_TESTS=()
@@ -215,13 +224,16 @@ if [ -n "$legacy_access_file" ]; then
   ap_access_file=$legacy_access_file
   legacy_mode=1
 fi
+if [ "$mode" = rust-peer-poll ] && [ -z "$manager_access_file" ]; then
+  refuse "rust-peer-poll requires the Manager access source"
+fi
 need_manager=0
 case $mode in integration | firmware-stop | lab-update | hardware-acceptance) need_manager=1 ;; esac
 if [ "$need_manager" = 1 ] && { [ -z "$manager_access_file" ] || [ -z "$ap_access_file" ]; }; then
   refuse "Manager and AP access sources are required for this mode"
 fi
 case $mode in
-  local-poll | session-proof | local-switch | lab-update | hardware-acceptance) [ -n "$ap_access_file" ] || refuse "the AP access source is required for this mode" ;;
+  local-poll | rust-peer-poll | session-proof | local-switch | lab-update | hardware-acceptance) [ -n "$ap_access_file" ] || refuse "the AP access source is required for this mode" ;;
 esac
 for access_file in "$manager_access_file" "$ap_access_file"; do
   [ -n "$access_file" ] || continue
@@ -305,7 +317,7 @@ if [ "$mode" != integration ]; then
   if [ "$mode" = hardware-acceptance ]; then
     bench_dir="$code_dir/scripts/bench"
   fi
-  if [ "$mode" != local-switch ] && [ "$mode" != firmware-stop ] && [ "$mode" != hardware-acceptance ]; then
+  if [ "$mode" != local-switch ] && [ "$mode" != firmware-stop ] && [ "$mode" != hardware-acceptance ] && [ "$mode" != rust-peer-poll ]; then
     (cd "$code_dir" && "$python" -c "from updater import database; database.init_db(); import updater.poller" >/dev/null 2>&1) || refuse "the commit dependencies are not installed for this Python (set SIXTYOPS_BENCH_PYTHON)"
   fi
 fi
@@ -409,7 +421,7 @@ set +e
         "Manager URL" | "Manager CA file" | "Manager username" | "Manager password")
           [ "$source_kind" = manager ] || [ "$source_kind" = legacy ] || { echo "run-readonly-bench: REFUSED: a key is in the wrong access source" >&2; return 2; }
           ;;
-        "AP IP" | "TNS-100 IP" | "303L SM IP" | "303X SM IP" | "Shared device username" | "Shared device password" | "AP serial" | "AP certificate SHA256" | "AP owner reservation")
+        "AP IP" | "TNS-100 IP" | "303L SM IP" | "303X SM IP" | "Shared device username" | "Shared device password" | "AP serial" | "AP certificate SHA256" | "AP owner reservation" | "303X SM serial" | "303X SM MAC" | "303X SM certificate SHA256")
           [ "$source_kind" = ap ] || [ "$source_kind" = legacy ] || { echo "run-readonly-bench: REFUSED: a key is in the wrong access source" >&2; return 2; }
           ;;
         *) echo "run-readonly-bench: REFUSED: an access source has an unsupported key" >&2; return 2 ;;
@@ -463,6 +475,7 @@ set +e
     firmware-stop) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
     lab-update) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_DEV_HOST_ALIAS" ;;
     hardware-acceptance) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_DEV_HOST_ALIAS SIXTYOPS_BENCH_AP_SERIAL SIXTYOPS_BENCH_AP_CERT_SHA256" ;;
+    rust-peer-poll) required="SIXTYOPS_TEST_URL SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_AP_SERIAL SIXTYOPS_BENCH_AP_CERT_SHA256" ;;
     integration) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_TEST_AP_IP SIXTYOPS_TEST_SWITCH_IP" ;;
     *) required="SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
   esac
@@ -479,6 +492,10 @@ set +e
       || refuse "the protected owner reservation does not match the selected AP and run"
     ap_access_dir=$(physical_dir "$(dirname "$ap_access_file")") || refuse "the AP access source is unavailable"
     export SIXTYOPS_BENCH_AP_ACCESS_FILE="$ap_access_dir/${ap_access_file##*/}"
+  fi
+  if [ "$mode" = rust-peer-poll ]; then
+    export SIXTYOPS_BENCH_MANAGER_ACCESS_FILE="$manager_access_file"
+    export SIXTYOPS_BENCH_AP_ACCESS_FILE="$ap_access_file"
   fi
   if [ "$mode" = lab-update ] && [ -z "${SIXTYOPS_BENCH_SM_303L_IP:-}" ] && [ -z "${SIXTYOPS_BENCH_SM_303X_IP:-}" ]; then
     echo "run-readonly-bench: REFUSED: lab-update requires at least one approved SM IP" >&2
@@ -616,6 +633,40 @@ raise SystemExit(pytest.main(sys.argv[1:]))
       redacted_status "${PIPESTATUS[@]}"
       status=$?
       ;;
+    rust-peer-poll)
+      if [ ! -f "$code_dir/rust/src/main.rs" ] \
+        || ! grep -q '__rust-peer-poll' "$code_dir/rust/src/main.rs" \
+        || ! grep -q '^bench = \[\]' "$code_dir/rust/Cargo.toml"; then
+        echo "rust-peer-poll: REFUSED: checked-out head lacks the feature-gated bench subcommand"
+        status=2
+      else
+        toolchain=$(rustc --version 2>/dev/null | awk '{print $2}')
+        host=$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')
+        if [ -z "$toolchain" ] || [ -z "$host" ]; then
+          echo "rust-peer-poll: REFUSED: Rust toolchain information is unavailable"
+          status=2
+        else
+          export CARGO_TARGET_DIR="$HOME/.cache/manager/cargo-target/$toolchain-$host"
+          mkdir -p "$CARGO_TARGET_DIR"
+          echo "== lane: rust-peer-poll (checked-out Rust poller)"
+          (cd "$repo/rust" && cargo build --locked --features bench --bin sixtyops-manager) 2>&1 \
+            | "$python" "$bench_dir/redact.py"
+          redacted_status "${PIPESTATUS[@]}"
+          status=$?
+          if [ "$status" = 0 ]; then
+            command=("$CARGO_TARGET_DIR/debug/sixtyops-manager" __rust-peer-poll)
+            [ "$dry_run" = 0 ] || command+=(--dry-run)
+            env "${unset_args[@]}" \
+              SIXTYOPS_BENCH_MANAGER_ACCESS_FILE="$manager_access_file" \
+              SIXTYOPS_BENCH_AP_ACCESS_FILE="$ap_access_file" \
+              SIXTYOPS_RUST_PEER_POLL_BENCH=1 \
+              "${command[@]}" 2>&1 | "$python" "$bench_dir/redact.py"
+            redacted_status "${PIPESTATUS[@]}"
+            status=$?
+          fi
+        fi
+      fi
+      ;;
     session-proof)
       echo "== lane: session-proof (checked-out commit, $duration_min min)"
       env "${unset_args[@]}" "$python" "$bench_dir/session_proof.py" \
@@ -668,7 +719,7 @@ pytest_line=$(grep -E '^=+ .*(passed|failed|error|skipped|no tests ran|deselecte
     echo "integration_result: ${pytest_line:-none}"
   fi
   grep -E '^== lane result: ' "$log_file" || true
-  grep -E '^(local-poll|session-proof): ' "$log_file" || true
+  grep -E '^(local-poll|rust-peer-poll|session-proof): ' "$log_file" || true
   if [ "$run_status" = 0 ]; then
     echo "overall: PASS"
   else
