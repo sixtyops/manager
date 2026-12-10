@@ -5,6 +5,7 @@ mod audit;
 mod auth;
 mod bootstrap;
 mod config;
+mod config_jobs;
 mod config_preview;
 mod executor;
 mod firmware;
