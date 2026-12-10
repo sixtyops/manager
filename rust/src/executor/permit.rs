@@ -62,6 +62,11 @@ pub enum AttemptOutcome {
     NoEffect,
 }
 
+enum ResultEvidence<'a> {
+    Known(AttemptOutcome),
+    Tachyon(PostPush<'a>),
+}
+
 impl<A: ClaimAudit> Queue<A> {
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
@@ -261,14 +266,7 @@ impl<A: ClaimAudit> Queue<A> {
             {
                 return Err(QueueError::TransitionRejected);
             }
-            let (cipher, digest) = tachyon::proof(
-                config_store,
-                &mut pre_push_tx,
-                pre.target,
-                pre.firmware,
-                pre.desired,
-            )
-            .await?;
+            let verification = tachyon::capture_proof(config_store, &mut pre_push_tx, pre).await?;
             let Some(export) = pre.before.as_object() else {
                 return Err(QueueError::TransitionRejected);
             };
@@ -280,9 +278,7 @@ impl<A: ClaimAudit> Queue<A> {
                 export.clone(),
             )
             .await?;
-            let mut verification = digest.to_vec();
-            verification.push(u8::from(pre.before == pre.desired));
-            (Some(snapshot), Some(cipher.encrypt(&verification)))
+            (Some(snapshot), Some(verification))
         } else {
             (None, None)
         };
@@ -468,28 +464,32 @@ impl<A: ClaimAudit> Queue<A> {
         lease: &Lease,
         observed_attempt: (i64, i64),
         outcome: AttemptOutcome,
-        read_clock: impl FnOnce() -> ClockReading,
+        read_clock: impl Fn() -> ClockReading,
     ) -> Result<(), QueueError> {
-        self.record_with_capture(lease, observed_attempt, outcome, read_clock, None)
-            .await
-            .map(|_| ())
+        self.record_result(
+            lease,
+            observed_attempt,
+            ResultEvidence::Known(outcome),
+            read_clock,
+        )
+        .await
+        .map(|_| ())
     }
 
     #[expect(
         clippy::too_many_lines,
         reason = "Commit result, snapshot and lease release together"
     )]
-    async fn record_with_capture(
+    async fn record_result(
         &self,
         lease: &Lease,
         observed_attempt: (i64, i64),
-        outcome: AttemptOutcome,
-        read_clock: impl FnOnce() -> ClockReading,
-        capture: Option<PostPush<'_>>,
+        evidence: ResultEvidence<'_>,
+        read_clock: impl Fn() -> ClockReading,
     ) -> Result<bool, QueueError> {
-        let _slot = match &capture {
-            Some(post) => Some(post.store.slot_readers.read().await),
-            None => None,
+        let _slot = match &evidence {
+            ResultEvidence::Tachyon(post) => Some(post.store.slot_readers.read().await),
+            ResultEvidence::Known(_) => None,
         };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = read_clock();
@@ -509,38 +509,17 @@ impl<A: ClaimAudit> Queue<A> {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or(QueueError::TransitionRejected)?;
-        let (post_push, no_write) = match (capture, encrypted) {
-            (Some(post), Some(encrypted)) => {
-                if !tachyon::matches_inventory(&mut tx, target_id, post.target, post.firmware)
-                    .await?
-                {
-                    return Ok(false);
-                }
-                let (cipher, digest) = tachyon::proof(
-                    post.store,
-                    &mut tx,
-                    post.target,
-                    post.firmware,
-                    &post.document,
-                )
-                .await?;
-                let Ok(expected) = cipher.decrypt(&encrypted) else {
+        let (outcome, post_push, no_write) = match (evidence, encrypted) {
+            (ResultEvidence::Tachyon(post), Some(encrypted)) => {
+                let Some((outcome, snapshot, no_write)) =
+                    tachyon::verify_readback(&mut tx, target_id, now.utc_ms, &encrypted, post)
+                        .await?
+                else {
                     return Ok(false);
                 };
-                let Some((&no_write, expected_digest)) = expected.split_last() else {
-                    return Ok(false);
-                };
-                if expected_digest != digest {
-                    return Ok(false);
-                }
-                let serde_json::Value::Object(export) = post.document else {
-                    return Ok(false);
-                };
-                let snapshot =
-                    tachyon::snapshot(post.store, &mut tx, target_id, now.utc_ms, export).await?;
-                (Some(snapshot), no_write == 1)
+                (outcome, Some(snapshot), no_write)
             }
-            (None, None) => (None, false),
+            (ResultEvidence::Known(outcome), None) => (outcome, None, false),
             _ => return Err(QueueError::TransitionRejected),
         };
         let result = match outcome {
@@ -617,6 +596,13 @@ impl<A: ClaimAudit> Queue<A> {
             Some((attempt_id, result, no_write)),
         )
         .await?;
+        if read_clock().monotonic
+            >= self
+                .lease_deadline(&lease.site_id, lease.generation)
+                .await?
+        {
+            return Err(QueueError::TransitionRejected);
+        }
         tx.commit().await.map_err(QueueError::Commit)?;
         self.retire_deadline(lease).await;
         Ok(true)
@@ -645,8 +631,11 @@ async fn finish_capture(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn stale_capture_rolls_back_config_backup_status() {
+    async fn test_store() -> (
+        tempfile::TempDir,
+        crate::bootstrap::storage::Database,
+        SecretStore,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let database =
             crate::bootstrap::storage::Database::open(&dir.path().join("data/manager.db"))
@@ -664,6 +653,111 @@ mod tests {
             .verify(&key, &crate::auth::Admin::for_test())
             .await
             .unwrap();
+        (dir, database, store)
+    }
+
+    #[tokio::test]
+    async fn mismatched_tachyon_readback_preserves_attempt_and_reservation() {
+        use crate::{
+            admission::ClaimWriter,
+            queue::LeaseRequest,
+            read_contract::{ExpectedIdentity, Role, Target},
+        };
+        use serde_json::json;
+
+        let (_dir, database, store) = test_store().await;
+        let now = ClockReading {
+            utc_ms: 1_000,
+            monotonic: std::time::Instant::now(),
+        };
+        let request = LeaseRequest::new("recovery", now, 11_000).unwrap();
+        let lease = request.lease("1", 1, 2);
+        let identity = ExpectedIdentity {
+            model: "TNA-301".into(),
+            role: Role::Ap,
+            verified_serial: Some("fixture-serial".into()),
+        };
+        let target = Target {
+            address: "192.0.2.1:443".parse().unwrap(),
+            approved_pin: Some([0; 32]),
+            expected: &identity,
+            deadline: lease.deadline.instant.into(),
+        };
+        let mut tx = database.pool().begin().await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO sites (id, name) VALUES (1, 'test');
+             INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture');
+             INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version,
+                                  verified_serial, firmware_version, pinned_fingerprint)
+             VALUES (1, '192.0.2.1', 1, 'tachyon', 'TNA-301', 'ap', 'fixture', 1,
+                     'fixture-serial', 'fixture-firmware', zeroblob(32));
+             INSERT INTO audit_events (id, actor, request_id, action)
+             VALUES (100, 'operator', 'test', 'write');
+             INSERT INTO queue_jobs VALUES (1, 'config:test', '1', 'uncertain', 0, 0);
+             INSERT INTO queue_site_leases VALUES ('1', 1, 'recovery', 11000, 2);
+             INSERT INTO config_job_admission
+                (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids,
+                 dispatch_target_id, dispatch_audit_id, dispatch_window_start_date,
+                 dispatch_window_cutoff_at)
+             VALUES (1, 1, 'operator', 'test', X'01', '{}', '[1]', 1, 100, '2020-12-09', 10000);",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let firmware = "fixture-firmware";
+        let baseline = json!({"services": {"ntp": {"servers": ["baseline.example"]}}});
+        let desired = json!({"services": {"ntp": {"servers": ["desired.example"]}}});
+        let pre = PrePush {
+            target: &target,
+            firmware,
+            server: "desired.example",
+            before: &baseline,
+            desired: &desired,
+        };
+        let proof = tachyon::capture_proof(&store, &mut tx, &pre).await.unwrap();
+        sqlx::query(
+            "INSERT INTO config_write_attempts
+                (id, job_id, target_id, ap_id, lease_generation, intent_digest, started_at, config_proof)
+             VALUES (100, 1, 1, 1, 1, X'01', 1, ?)",
+        )
+        .bind(proof)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let queue = Queue::new(database.pool().clone(), ClaimWriter, || now)
+            .await
+            .unwrap();
+        let mut document = baseline;
+        document["extra"] = json!("unexpected");
+        let readback = ResultEvidence::Tachyon(PostPush {
+            store: &store,
+            target: &target,
+            firmware,
+            document,
+            accept_baseline: true,
+        });
+        assert!(
+            !queue
+                .record_result(&lease, (1, 100), readback, || now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT ap_id FROM config_write_attempts WHERE id = 100 AND outcome IS NULL"
+            )
+            .fetch_one(database.pool())
+            .await
+            .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_capture_rolls_back_config_backup_status() {
+        let (_dir, database, store) = test_store().await;
         let mut tx = database.pool().begin().await.unwrap();
         sqlx::raw_sql(
             "INSERT INTO sites (id, name) VALUES (1, 'test');

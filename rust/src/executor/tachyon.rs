@@ -15,7 +15,10 @@ use crate::{
     tachyon::{prepare_ntp, read_ntp_document},
 };
 
-use super::{AttemptOutcome, ClaimAudit, ClockReading, DispatchFence, Lease, Queue, QueueError};
+use super::{
+    AttemptOutcome, ClaimAudit, ClockReading, DispatchFence, Lease, Queue, QueueError,
+    ResultEvidence,
+};
 
 pub(super) struct PrePush<'a> {
     pub(super) target: &'a Target<'a>,
@@ -30,10 +33,12 @@ pub(super) struct PostPush<'a> {
     pub(super) target: &'a Target<'a>,
     pub(super) firmware: &'a str,
     pub(super) document: Value,
+    pub(super) accept_baseline: bool,
 }
 
 impl<A: ClaimAudit> Queue<A> {
     /// Apply the approved NTP server and verify the complete Tachyon document.
+    /// A refused dry run can close as no effect if readback proves the baseline.
     /// A failed or mismatched readback leaves the attempt reserved for recovery.
     ///
     /// ```compile_fail,E0603
@@ -158,19 +163,28 @@ impl<A: ClaimAudit> Queue<A> {
                     target,
                     firmware,
                     document: current,
+                    accept_baseline: false,
                 };
                 return self
-                    .record_with_capture(
-                        lease,
-                        attempt,
-                        AttemptOutcome::Succeeded,
-                        clock,
-                        Some(post),
-                    )
+                    .record_result(lease, attempt, ResultEvidence::Tachyon(post), clock)
                     .await;
             }
             if !matches!(validation, Ok(true)) {
-                on_operation("dry run", validation.err().map(|_| ReadError::Deadline));
+                on_operation(
+                    "dry run",
+                    validation.as_ref().err().map(|_| ReadError::Deadline),
+                );
+                if matches!(validation, Ok(false)) && current == prepared.before {
+                    let post = PostPush {
+                        store,
+                        target,
+                        firmware,
+                        document: current,
+                        accept_baseline: true,
+                    };
+                    self.record_result(lease, attempt, ResultEvidence::Tachyon(post), clock)
+                        .await?;
+                }
                 return Ok(false);
             }
             if current != prepared.before {
@@ -206,12 +220,14 @@ impl<A: ClaimAudit> Queue<A> {
             target,
             firmware,
             document,
+            accept_baseline: false,
         };
-        self.record_with_capture(lease, attempt, AttemptOutcome::Succeeded, clock, Some(post))
+        self.record_result(lease, attempt, ResultEvidence::Tachyon(post), clock)
             .await
     }
 
-    /// Verify an outstanding Tachyon attempt without sending a write.
+    /// Resolve an outstanding Tachyon attempt by reading the full document.
+    /// Returns true for a verified desired state or a verified no-effect result.
     ///
     /// # Errors
     ///
@@ -244,8 +260,9 @@ impl<A: ClaimAudit> Queue<A> {
             target: &target,
             firmware,
             document,
+            accept_baseline: true,
         };
-        self.record_with_capture(lease, attempt, AttemptOutcome::Succeeded, clock, Some(post))
+        self.record_result(lease, attempt, ResultEvidence::Tachyon(post), clock)
             .await
     }
 
@@ -353,13 +370,24 @@ pub(super) async fn matches_inventory(
     .await?)
 }
 
-pub(super) async fn proof(
+pub(super) async fn capture_proof(
     store: &SecretStore,
     tx: &mut Transaction<'_, Sqlite>,
-    target: &Target<'_>,
-    firmware: &str,
-    document: &Value,
-) -> Result<(Fernet, [u8; 32]), QueueError> {
+    pre: &PrePush<'_>,
+) -> Result<String, QueueError> {
+    let cipher = proof_cipher(store, tx).await?;
+    let desired = proof_digest(pre.target, pre.firmware, pre.desired)?;
+    let baseline = proof_digest(pre.target, pre.firmware, pre.before)?;
+    let mut frame = desired.to_vec();
+    frame.push(u8::from(pre.before == pre.desired));
+    frame.extend_from_slice(&baseline);
+    Ok(cipher.encrypt(&frame))
+}
+
+async fn proof_cipher(
+    store: &SecretStore,
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<Fernet, QueueError> {
     let (_, _, key) = store
         .snapshot_keys(tx)
         .await
@@ -369,7 +397,14 @@ pub(super) async fn proof(
         .chain_update(key.as_ref())
         .finalize();
     let key = Zeroizing::new(URL_SAFE.encode(keyed));
-    let cipher = Fernet::new(&key).ok_or(QueueError::TransitionRejected)?;
+    Fernet::new(&key).ok_or(QueueError::TransitionRejected)
+}
+
+fn proof_digest(
+    target: &Target<'_>,
+    firmware: &str,
+    document: &Value,
+) -> Result<[u8; 32], QueueError> {
     let frame = Zeroizing::new(
         serde_json::to_vec(&(
             target.address,
@@ -382,7 +417,44 @@ pub(super) async fn proof(
         ))
         .map_err(|_| QueueError::TransitionRejected)?,
     );
-    Ok((cipher, Sha256::digest(frame.as_slice()).into()))
+    Ok(Sha256::digest(frame.as_slice()).into())
+}
+
+pub(super) async fn verify_readback(
+    tx: &mut Transaction<'_, Sqlite>,
+    target_id: i64,
+    now: i64,
+    encrypted: &str,
+    post: PostPush<'_>,
+) -> Result<Option<(AttemptOutcome, i64, bool)>, QueueError> {
+    if !matches_inventory(tx, target_id, post.target, post.firmware).await? {
+        return Ok(None);
+    }
+    let cipher = proof_cipher(post.store, tx).await?;
+    let Ok(expected) = cipher.decrypt(encrypted) else {
+        return Ok(None);
+    };
+    let Some((desired, [no_write @ (0 | 1), baseline @ ..])) = expected.split_first_chunk::<32>()
+    else {
+        return Ok(None);
+    };
+    // Older attempts stored only the desired digest and no-write flag.
+    if !matches!(baseline.len(), 0 | 32) {
+        return Ok(None);
+    }
+    let digest = proof_digest(post.target, post.firmware, &post.document)?;
+    let outcome = if desired == &digest {
+        AttemptOutcome::Succeeded
+    } else if post.accept_baseline && baseline == digest {
+        AttemptOutcome::NoEffect
+    } else {
+        return Ok(None);
+    };
+    let Value::Object(export) = post.document else {
+        return Ok(None);
+    };
+    let snapshot = snapshot(post.store, tx, target_id, now, export).await?;
+    Ok(Some((outcome, snapshot, *no_write == 1)))
 }
 
 pub(super) async fn snapshot(

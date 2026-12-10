@@ -588,7 +588,10 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
         )
         cargo_target = os.environ.get("CARGO_TARGET_DIR", "target")
         command = [str(REPO / "rust" / cargo_target / "debug" / "examples" / "tachyon_ntp_bench")]
-        for interruption in ("lost-readback", "restore-claim", "recover-to", "refused-dry-run"):
+        for interruption in (
+            "lost-readback", "restore-claim", "recover-to",
+            "refused-dry-run", "refused-dry-run-lost-readback",
+        ):
             directory = tmp_path / interruption
             directory.mkdir()
             assert_bench_restores_ntp(command, directory, before, desired, serial, credentials, interruption)
@@ -607,7 +610,8 @@ def assert_bench_restores_ntp(command, tmp_path, before, desired, serial, creden
 
     recover_attempt = interruption == "lost-readback"
     recover_to = interruption == "recover-to"
-    refuse = interruption == "refused-dry-run"
+    refused_readback_lost = interruption == "refused-dry-run-lost-readback"
+    refuse = interruption == "refused-dry-run" or refused_readback_lost
     fake = FakeTachyonConfig(
         desired if recover_to else before, "acceptance-ntp-1", [],
         apply_dry_run=recover_attempt or recover_to,
@@ -615,15 +619,17 @@ def assert_bench_restores_ntp(command, tmp_path, before, desired, serial, creden
     )
     restore_claimed = Event()
     readback_blocked = Event()
+    config_posts = []
 
     class Handler(fake.handler()):
         def do_POST(self):
             if self.path.startswith("/cgi.lua/config"):
+                config_posts.append(self.path)
                 with closing(sqlite3.connect(workspace / "data/manager.db")) as db:
                     assert db.execute(
                         "SELECT count(*) FROM config_write_attempts WHERE outcome IS NULL"
                     ).fetchone() == (1,)
-                if recover_attempt and ("dry_run", desired) not in fake.events:
+                if (recover_attempt or refused_readback_lost) and ("dry_run", desired) not in fake.events:
                     readback_blocked.set()
             super().do_POST()
 
@@ -692,10 +698,25 @@ def assert_bench_restores_ntp(command, tmp_path, before, desired, serial, creden
         if refuse:
             failed = bench()
             assert failed.returncode == 1
-            assert "dry run (DryRun" in failed.stderr
-            assert fake.events[-2:] == [("dry_run", desired), ("read", before)]
+            if refused_readback_lost:
+                assert fake.events[-4:] == [("dry_run", desired)] + [("lost_readback", None)] * 3
+                readback_blocked.clear()
+            else:
+                assert "dry run (DryRun" in failed.stderr
+                assert fake.events[-2:] == [("dry_run", desired), ("read", before)]
+            lookup = "SELECT id, outcome FROM config_write_attempts"
             with closing(sqlite3.connect(workspace / "data/manager.db")) as db:
-                assert db.execute("SELECT outcome FROM config_write_attempts").fetchall() == [(None,)]
+                [(attempt, outcome)] = db.execute(lookup).fetchall()
+                assert outcome == (None if refused_readback_lost else "no_effect")
+            assert config_posts == ["/cgi.lua/config?dry_run=true"]
+            resumed = bench("--resume")
+            assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+            if refused_readback_lost:
+                assert "Reconciled the open attempt" in resumed.stdout
+            assert config_posts == ["/cgi.lua/config?dry_run=true"]
+            assert fake.config == before
+            with closing(sqlite3.connect(workspace / "data/manager.db")) as db:
+                assert db.execute(lookup).fetchall() == [(attempt, "no_effect")]
             return
         if recover_attempt:
             interrupted = bench()

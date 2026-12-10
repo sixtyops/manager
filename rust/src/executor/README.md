@@ -32,11 +32,12 @@ Set `ACCEPTANCE_EXECUTOR_RECOVERY_COMMAND` to use a prebuilt example.
 Rust CI checks that the release executable omits the example's clock marker.
 
 The Tachyon adapter replaces the first existing NTP server. The permit
-transaction links a scrubbed `pre_push` snapshot. The result transaction links
-`post_push` only after an authenticated read matches the full expected
-document. The attempt stores an encrypted document digest so recovery can
-verify the result after restart. Missing or different readback leaves the AP
-reserved. Manager sends no repeat write. The job response includes each
+transaction links a scrubbed `pre_push` snapshot and encrypts digests of the
+full baseline and desired documents. A refused dry run or recovery can record
+`no_effect` when authenticated readback matches the baseline alone. A match
+with the desired document records success. Both outcomes link a `post_push`
+snapshot and release the AP reservation. A missing readback or a document
+that matches neither digest leaves the AP reserved. The job response includes each
 snapshot ID and its capture time in UTC milliseconds. The admin audit shows
 the job and attempt IDs on both write records.
 

@@ -727,10 +727,12 @@ impl Bench<'_> {
     async fn resume(&self, plan: &mut Plan) -> Result<(), Error> {
         self.step.start("read saved job state");
         let job = plan.restore.unwrap_or(plan.write);
-        let state = self.job(job).await?;
+        let mut state = self.job(job).await?;
         if state["attempt"]["state"] == "recovery_pending" {
             self.recover(plan.site, job).await?;
-        } else if matches!(state["state"].as_str(), Some("queued" | "claimed")) {
+            state = self.job(job).await?;
+        }
+        if matches!(state["state"].as_str(), Some("queued" | "claimed")) {
             self.step.start("cancel saved job before dispatch");
             self.session
                 .request(
