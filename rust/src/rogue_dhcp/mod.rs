@@ -258,14 +258,12 @@ async fn observe_with_sink(
     validate_key(operation_key)?;
     let observed_at_ms = evidence.observed_at_ms().ok_or(Error::Input)?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let known: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ?1) \
-         AND EXISTS(SELECT 1 FROM sites WHERE id = ?2)",
-    )
-    .bind(device_id)
-    .bind(site_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let known: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE id = ?1 AND site_id = ?2)")
+            .bind(device_id)
+            .bind(site_id)
+            .fetch_one(&mut *tx)
+            .await?;
     if !known {
         return Err(Error::UnknownDeviceOrSite);
     }

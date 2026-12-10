@@ -268,3 +268,24 @@ async fn unknown_device_or_site_is_rejected_without_rows() {
     ));
     assert_eq!(alert_count(&pool, DETECTED_ACTION).await, 0);
 }
+
+#[tokio::test]
+async fn device_on_another_site_records_no_incident_or_alert() {
+    let (_dir, pool) = fixture().await;
+    sqlx::query("INSERT INTO sites (id, name) VALUES (8, 'Other site')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let sink = FakeAlertSink::default();
+
+    assert!(matches!(
+        observe_with_sink(&pool, 42, 8, "op-wrong-site", rogue(1_000), &sink).await,
+        Err(Error::UnknownDeviceOrSite)
+    ));
+    let incidents: i64 = sqlx::query_scalar("SELECT count(*) FROM rogue_dhcp_incidents")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(incidents, 0);
+    assert!(sink.0.borrow().is_empty());
+}
