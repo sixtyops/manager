@@ -314,7 +314,8 @@ cd <checkout-under-test>
 SIXTYOPS_BENCH_MANAGER_ACCESS_FILE=<manager-file> \
 SIXTYOPS_BENCH_AP_ACCESS_FILE=<ap-file> \
   <main-checkout>/scripts/bench/run-readonly-bench.sh <full-commit-sha> \
-  [--mode integration|local-poll|session-proof|local-switch|firmware-stop|lab-update] \
+  [--mode integration|local-poll|rust-peer-poll|session-proof|local-switch|firmware-stop|lab-update] \
+  [--dry-run] \
   [--duration-min 35] [--stop-id N] [--firmware-file NAME] [--bank-mode one] \
   [--target ap|cpe|both]
 ```
@@ -332,6 +333,13 @@ After each write, take two live read-backs before the next write. The lane
 holds the shared dev hardware lock through job completion, read-backs, and
 local poll. It uses one bank only. The lane runs `local-poll` to record AP
 versions and fingerprints.
+
+The `rust-peer-poll` mode builds the checked-out Rust binary with the `bench`
+feature. It seeds a temporary database with the CPE at its saved stale address,
+polls the approved AP once, then reads back the CPE row. The mode passes only
+when the saved CPE serial matches and the row has both the new AP and a new
+valid address. It does not call Manager or use a write API. Use `--dry-run` to
+validate the access files and print the plan without contacting a device.
 
 Guards, in this order:
 
@@ -355,6 +363,9 @@ Guards, in this order:
 The Manager file accepts `Manager URL`, `Manager CA file`, `Manager username`,
 and `Manager password`. The AP file accepts `TNS-100 IP`, `AP IP`, `303L SM IP`,
 `303X SM IP`, `Shared device username`, and `Shared device password`. The
+`rust-peer-poll` mode also requires `AP serial`, `AP certificate SHA256`,
+`303X SM serial`, `303X SM MAC`, and `303X SM certificate SHA256`. These fields
+identify and pin the only AP and CPE that the lane can poll. The
 `lab-update` mode uses `303L SM IP` and `303X SM IP` as its approved CPE list.
 `integration`, `firmware-stop`, and `lab-update` require both files. Other
 AP-only modes need only the AP file. Existing one-file setups can keep using
@@ -386,6 +397,9 @@ Modes:
   the stop.
 - `local-poll`: logs in to the AP with the commit's driver and reads device
   information and the CPE list.
+- `rust-peer-poll`: runs the feature-gated Rust CPE relocation poller against
+  the approved AP and CPE. Its dry-run validates the access files and makes no
+  device connection.
 - `session-proof`: for the CPE session reuse proof
   ([PR 266](https://github.com/sixtyops/manager/pull/266)). It copies the
   commit to a temporary directory with a fresh database, adds only the AP,
