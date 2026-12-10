@@ -1156,9 +1156,10 @@ def _service_token_record(conn):
 
 
 def _service_token_audit(conn, username, action, route, ip):
-    conn.execute(
-        "INSERT INTO audit_log (username, action, target_type, target_id, details, ip_address) VALUES (?, ?, ?, ?, ?, ?)",
-        (username, action, "service_token", route, None, ip),
+    db.log_audit(
+        username, action, "service_token", route, None, ip,
+        actor_type="service" if action == "service_token.use" else "user",
+        result="success", connection=conn,
     )
 
 
