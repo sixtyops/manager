@@ -102,6 +102,33 @@ pub(crate) async fn run(
     run_with_poll(queue, inventory, gate, stop, poll_fn).await;
 }
 
+#[cfg(feature = "bench")]
+#[allow(dead_code)]
+pub(crate) async fn bench_poll_ap_once(
+    queue: &Queue<ClaimWriter>,
+    inventory: &Inventory,
+    gate: &RwLock<()>,
+    ap_id: i64,
+) -> Result<bool, ObservationError> {
+    let due = inventory.due_polls(0).await?;
+    let Some((id, revision, site, _)) = due.into_iter().find(|(id, ..)| *id == ap_id) else {
+        return Ok(false);
+    };
+    let (_stop, mut stop_rx) = watch::channel(false);
+    Ok(matches!(
+        poll_device(
+            queue,
+            inventory,
+            gate,
+            &mut stop_rx,
+            (id, revision, site),
+            PollKind::Health,
+        )
+        .await?,
+        PollOutcome::Verified
+    ))
+}
+
 async fn run_with_poll(
     queue: Arc<Queue<ClaimWriter>>,
     inventory: Inventory,
