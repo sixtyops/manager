@@ -129,7 +129,7 @@ class Fleet:
             self.previous_backup = now - timedelta(hours=23, minutes=30)
             self.seed_aged_backups(client)
         else:
-            self.seed_inventory(client)
+            self.seed_inventory(client, target_name=target_name)
 
     def make_backups_due(self, client, now):
         # Keep at least 30 minutes in the due hour, including near midnight UTC.
@@ -141,16 +141,23 @@ class Fleet:
         }))
         assert settings["success"] is True
 
-    def seed_inventory(self, client):
+    def seed_inventory(self, client, *, target_name="python"):
         sites = {
             name: json_response(client.post("/api/sites", data={"name": name}))["id"]
             for name in sorted(set(self.sites.values()))
         }
         for ip in self.ips:
-            added = json_response(client.post("/api/aps", data={
-                "ip": ip, "username": "admin", "password": "fake-password",
-                "tower_site_id": sites[self.sites[ip]],
-            }, timeout=20))
+            if target_name == "rust":
+                added = json_response(client.post("/api/aps", json={
+                    "ip": ip, "username": "admin", "password": "fake-password",
+                    "site_id": sites[self.sites[ip]], "vendor": "tachyon",
+                    "model": "TNA-301", "role": "ap", "parent_device_id": None,
+                }, timeout=20))
+            else:
+                added = json_response(client.post("/api/aps", data={
+                    "ip": ip, "username": "admin", "password": "fake-password",
+                    "tower_site_id": sites[self.sites[ip]],
+                }, timeout=20))
             assert added["ip"] == ip
         self.previous_hash = None
         self.previous_backup = datetime.now(timezone.utc)
