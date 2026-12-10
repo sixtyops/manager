@@ -920,6 +920,55 @@ class TestCPECache:
         assert [tuple(row) for row in configs] == [(old_ip, "hash-old")]
 
 
+@pytest.mark.parametrize("failure", [
+    "missing_serial", "mismatched_serial", "legacy_uid", "wrong_id", "different_mac",
+    "disappeared_owner", "open_conflict", "ap_owner",
+])
+def test_cpe_relocation_configured_destination_refusals_are_atomic(mock_db, failure):
+    old_ap, old_ip, new_ap, new_ip = "10.0.0.1", "192.0.2.10", "10.0.0.2", "192.0.2.20"
+    db.upsert_cpe(old_ap, {"ip": old_ip, "mac": "00:11:22:33:44:55"})
+    owner_id = db.upsert_device(new_ip, "cpe", "root", "encrypted")
+    serial = "CPE-SERIAL"
+    if failure == "ap_owner":
+        mock_db.execute("UPDATE devices SET role='ap' WHERE id=?", (owner_id,))
+    elif failure == "legacy_uid":
+        mock_db.execute("UPDATE devices SET uid='legacy', uid_source='ip_legacy' WHERE id=?", (owner_id,))
+    elif failure == "mismatched_serial":
+        mock_db.execute("UPDATE devices SET uid='OTHER', uid_source='serial' WHERE id=?", (owner_id,))
+    elif failure == "open_conflict":
+        mock_db.execute("UPDATE devices SET uid=?, uid_source='serial' WHERE id=?", (serial, owner_id))
+        mock_db.execute("INSERT INTO identity_conflicts(kind,value,device_ids,created_at,updated_at) VALUES('mac','00:11:22:33:44:55',?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", (str([owner_id]),))
+    elif failure == "wrong_id":
+        mock_db.execute("UPDATE devices SET uid=?, uid_source='serial' WHERE id=?", (serial, owner_id))
+    elif failure != "missing_serial":
+        mock_db.execute("UPDATE devices SET uid=?, uid_source='serial' WHERE id=?", (serial, owner_id))
+    mock_db.commit()
+    before = [tuple(row) for row in mock_db.execute("SELECT ap_ip,ip,mac FROM cpe_cache ORDER BY id")]
+    proof = (owner_id + 1 if failure == "wrong_id" else owner_id, serial)
+    if failure == "missing_serial":
+        proof = (owner_id, "")
+    if failure == "disappeared_owner":
+        mock_db.execute("DELETE FROM devices WHERE id=?", (owner_id,))
+        mock_db.commit()
+    with pytest.raises(ValueError):
+        db.relocate_cpe_cache(old_ap, old_ip, new_ap, new_ip,
+                              "00:11:22:33:66" if failure == "different_mac" else "00:11:22:33:44:55",
+                              destination_owner=proof)
+    assert [tuple(row) for row in mock_db.execute("SELECT ap_ip,ip,mac FROM cpe_cache ORDER BY id")] == before
+
+
+def test_cpe_relocation_accepts_same_configured_cpe_and_is_idempotent(mock_db):
+    db.upsert_cpe("10.0.0.1", {"ip": "192.0.2.10", "mac": "00:11:22:33:44:55"})
+    owner_id = db.upsert_device("192.0.2.20", "cpe", "root", "encrypted")
+    mock_db.execute("UPDATE devices SET uid='CPE-SERIAL', uid_source='serial' WHERE id=?", (owner_id,))
+    mock_db.commit()
+    args = ("10.0.0.1", "192.0.2.10", "10.0.0.2", "192.0.2.20", "00:11:22:33:44:55")
+    proof = {"destination_owner": (owner_id, "CPE-SERIAL")}
+    assert db.relocate_cpe_cache(*args, **proof)
+    assert db.relocate_cpe_cache(*args, **proof)
+    assert [tuple(row) for row in mock_db.execute("SELECT ap_ip,ip FROM cpe_cache")] == [("10.0.0.2", "192.0.2.20")]
+
+
 class TestApAddressRelocation:
     old_ip = "192.0.2.70"
     new_ip = "192.0.2.71"
