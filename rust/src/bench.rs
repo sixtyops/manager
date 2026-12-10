@@ -168,11 +168,12 @@ fn normalize_mac(value: &str) -> Option<String> {
 async fn run_poll(inputs: &Inputs) -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let runtime = seed_runtime(&root, inputs).await?;
-    let verified = bench_poll_ap_once(
+    let observed_peer_ip = bench_poll_ap_once(
         runtime.service.queue(),
         &runtime.inventory,
         &runtime.gate,
         runtime.new_ap_id,
+        &inputs.cpe_mac,
     )
     .await?;
     let moved: Option<(String, Option<i64>, Option<String>)> =
@@ -184,11 +185,12 @@ async fn run_poll(inputs: &Inputs) -> Result<(), Box<dyn Error>> {
         return Err("rust-peer-poll: CPE row is missing after polling".into());
     };
     let pass = move_readback_matches(
-        verified,
         serial.as_deref(),
         parent_id,
         runtime.new_ap_id,
         &ip,
+        observed_peer_ip.as_deref(),
+        &inputs.cpe_stale_ip,
         &inputs.cpe_serial,
     );
     if pass {
@@ -300,14 +302,15 @@ async fn seed_runtime(
 }
 
 fn move_readback_matches(
-    verified: bool,
     serial: Option<&str>,
     parent_id: Option<i64>,
     new_ap_id: i64,
     ip: &str,
+    observed_peer_ip: Option<&str>,
+    stale_ip: &str,
     expected_serial: &str,
 ) -> bool {
-    verified
+    observed_peer_ip.is_some_and(|observed| observed != stale_ip && ip == observed)
         && serial == Some(expected_serial)
         && parent_id == Some(new_ap_id)
         && ip.parse::<IpAddr>().is_ok()
@@ -383,45 +386,68 @@ mod tests {
     }
 
     #[test]
-    fn pass_requires_serial_new_ap_and_new_address_together() {
+    fn pass_requires_row_address_to_match_observed_peer_and_differ_from_seed() {
         assert!(move_readback_matches(
-            true,
             Some("cpe-serial"),
             Some(2),
             2,
             "192.0.2.10",
+            Some("192.0.2.10"),
+            "192.0.2.22",
             "cpe-serial",
         ));
         assert!(!move_readback_matches(
-            true,
+            Some("cpe-serial"),
+            Some(2),
+            2,
+            "192.0.2.22",
+            Some("192.0.2.10"),
+            "192.0.2.22",
+            "cpe-serial",
+        ));
+        assert!(!move_readback_matches(
+            Some("cpe-serial"),
+            Some(2),
+            2,
+            "192.0.2.10",
+            None,
+            "192.0.2.22",
+            "cpe-serial",
+        ));
+        assert!(!move_readback_matches(
             Some("wrong-serial"),
             Some(2),
             2,
             "192.0.2.44",
+            Some("192.0.2.44"),
+            "192.0.2.22",
             "cpe-serial",
         ));
         assert!(!move_readback_matches(
-            true,
             Some("cpe-serial"),
             Some(1),
             2,
             "192.0.2.44",
+            Some("192.0.2.44"),
+            "192.0.2.22",
             "cpe-serial",
         ));
         assert!(!move_readback_matches(
-            true,
             Some("cpe-serial"),
             Some(2),
             2,
             "not-an-ip",
+            Some("192.0.2.44"),
+            "192.0.2.22",
             "cpe-serial",
         ));
         assert!(!move_readback_matches(
-            false,
             Some("cpe-serial"),
             Some(2),
             2,
             "192.0.2.44",
+            Some("192.0.2.44"),
+            "192.0.2.22",
             "cpe-serial",
         ));
     }

@@ -109,24 +109,34 @@ pub(crate) async fn bench_poll_ap_once(
     inventory: &Inventory,
     gate: &RwLock<()>,
     ap_id: i64,
-) -> Result<bool, ObservationError> {
+    cpe_mac: &str,
+) -> Result<Option<String>, ObservationError> {
     let due = inventory.due_polls(0).await?;
     let Some((id, revision, site, _)) = due.into_iter().find(|(id, ..)| *id == ap_id) else {
-        return Ok(false);
+        return Ok(None);
     };
     let (_stop, mut stop_rx) = watch::channel(false);
-    Ok(matches!(
-        poll_device(
-            queue,
-            inventory,
-            gate,
-            &mut stop_rx,
-            (id, revision, site),
-            PollKind::Health,
-        )
-        .await?,
-        PollOutcome::Verified
-    ))
+    let outcome = poll_device(
+        queue,
+        inventory,
+        gate,
+        &mut stop_rx,
+        (id, revision, site),
+        PollKind::Health,
+    )
+    .await?;
+    let PollOutcome::Verified(peers) = outcome else {
+        return Ok(None);
+    };
+    Ok(peers
+        .as_deref()
+        .and_then(|peers| {
+            peers.iter().find(|peer| {
+                normalize_mac(&peer.mac).as_deref() == normalize_mac(cpe_mac).as_deref()
+            })
+        })
+        .and_then(|peer| peer.ipv4.clone())
+        .filter(|address| address.parse::<IpAddr>().is_ok()))
 }
 
 async fn run_with_poll(
@@ -167,7 +177,7 @@ async fn run_with_poll(
                     });
                     if let Some(device) = active.remove(&task) {
                         match outcome {
-                            PollOutcome::Verified => staleness.succeeded(Instant::now()),
+                            PollOutcome::Verified(_) => staleness.succeeded(Instant::now()),
                             PollOutcome::Readback(readback) => pending.push_back((device, readback)),
                             PollOutcome::Unverified => {}
                         }
@@ -274,7 +284,7 @@ async fn drain<T: Send + 'static>(mut tasks: JoinSet<T>, deadline: Instant) {
 
 enum PollOutcome {
     Unverified,
-    Verified,
+    Verified(Option<Vec<AssociatedPeer>>),
     Readback(PollReadback),
 }
 
@@ -379,12 +389,12 @@ async fn poll_device(
         Ok(commit) => {
             if commit.applied
                 && commit.verified
-                && let Some(peers) = peers
+                && let Some(peers) = peers.as_deref()
             {
                 reconcile_ap_peers(
                     inventory,
                     &device,
-                    &peers,
+                    peers,
                     deadline,
                     |target, deadline| async move { read(inventory, &target, deadline).await },
                 )
@@ -394,7 +404,7 @@ async fn poll_device(
                 tracing::info!(device_id = id, verified = commit.verified, "poll.completed");
             }
             Ok(if commit.verified {
-                PollOutcome::Verified
+                PollOutcome::Verified(peers)
             } else {
                 PollOutcome::Unverified
             })
