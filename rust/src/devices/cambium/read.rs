@@ -345,6 +345,8 @@ impl Radio<'_> {
                     serial: serial.to_owned(),
                     role,
                     firmware: firmware.to_owned(),
+                    interface_macs: Vec::new(),
+                    peers: None,
                 },
                 observed_at: Timestamp::now(),
             },

@@ -7,22 +7,30 @@ use zeroize::Zeroizing;
 
 use super::{Inventory, observation::PollFence};
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 pub(crate) struct PollDevice {
-    id: i64,
-    revision: i64,
-    site_id: i64,
+    pub(crate) id: i64,
+    pub(crate) revision: i64,
+    pub(crate) site_id: i64,
     pub ip: String,
     model: String,
     role: super::Role,
     secret_id: String,
     secret_version: i64,
     pending_secret: bool,
-    verified_serial: Option<String>,
+    pub(crate) verified_serial: Option<String>,
     pub pinned_fingerprint: Option<Vec<u8>>,
 }
 
 impl PollDevice {
+    pub(crate) fn at_ip(&self, ip: String) -> Self {
+        Self { ip, ..self.clone() }
+    }
+
+    pub(crate) fn is_ap(&self) -> bool {
+        self.role == super::Role::Ap
+    }
+
     pub(crate) fn fence(&self) -> PollFence<'_> {
         PollFence {
             device_id: self.id,
@@ -46,6 +54,38 @@ impl PollDevice {
 }
 
 impl Inventory {
+    pub(crate) async fn destination_is_available(
+        &self,
+        address: &str,
+        cpe_id: i64,
+    ) -> sqlx::Result<bool> {
+        let owner: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM devices WHERE ip = ? AND id != ?")
+                .bind(address)
+                .bind(cpe_id)
+                .fetch_optional(&self.store.database)
+                .await?;
+        Ok(owner.is_none())
+    }
+
+    pub(crate) async fn cpe_candidates_by_radio_mac(
+        &self,
+        mac: &str,
+    ) -> sqlx::Result<Vec<PollDevice>> {
+        sqlx::query_as(
+            "SELECT d.id, d.ip, d.site_id, d.poll_revision AS revision, d.model, d.role,
+                    d.secret_id, d.secret_version, 0 AS pending_secret,
+                    d.verified_serial, d.pinned_fingerprint
+             FROM device_radio_macs m JOIN devices d ON d.id = m.device_id
+             JOIN secret_versions s ON s.secret_id = d.secret_id AND s.version = d.secret_version
+             WHERE m.mac = ? AND d.role = 'cpe' AND d.vendor = 'tachyon' COLLATE NOCASE
+             ORDER BY d.id",
+        )
+        .bind(mac)
+        .fetch_all(&self.store.database)
+        .await
+    }
+
     pub(crate) async fn poller_concurrency(&self) -> sqlx::Result<usize> {
         let value: Option<String> =
             sqlx::query_scalar("SELECT value FROM settings WHERE key = 'poller_concurrency'")

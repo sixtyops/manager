@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::Arc,
     time::Duration,
@@ -24,7 +24,7 @@ use crate::{
         poll_targets::PollDevice,
     },
     queue::{Lease, LeaseRequest, Queue, QueueError, poll::PollClaim},
-    read_contract::{Credential, Fingerprint, ReadError, ReadOutcome, Target},
+    read_contract::{AssociatedPeer, Credential, Fingerprint, ReadError, ReadOutcome, Target},
     tachyon,
 };
 
@@ -341,11 +341,21 @@ async fn poll_device(
         _ = stop.wait_for(|stopping| *stopping) => return Ok(PollOutcome::Unverified),
         observed = observe(inventory, &device, deadline) => observed,
     };
+    let peers = match &result {
+        PollResult::Verified(identity) if device.is_ap() => identity.peers.clone(),
+        _ => None,
+    };
     match inventory
         .record_poll_status(queue, &lease, &device.fence(), at, &result, clock)
         .await
     {
         Ok(commit) => {
+            if commit.applied
+                && commit.verified
+                && let Some(peers) = peers
+            {
+                reconcile_ap_peers(inventory, &device, &peers, deadline).await?;
+            }
             if commit.applied {
                 tracing::info!(device_id = id, verified = commit.verified, "poll.completed");
             }
@@ -360,6 +370,92 @@ async fn poll_device(
         }) => Ok(PollOutcome::Readback(PollReadback::Result { key, lease })),
         Err(error) => Err(error),
     }
+}
+
+async fn reconcile_ap_peers(
+    inventory: &Inventory,
+    ap: &PollDevice,
+    peers: &[AssociatedPeer],
+    deadline: Instant,
+) -> Result<(), ObservationError> {
+    let mut peer_counts = HashMap::new();
+    for peer in peers {
+        if let Some(mac) = normalize_mac(&peer.mac) {
+            *peer_counts.entry(mac).or_insert(0_usize) += 1;
+        }
+    }
+    for peer in peers {
+        let Some(address) = peer
+            .ipv4
+            .as_deref()
+            .and_then(|value| value.parse::<IpAddr>().ok())
+        else {
+            continue;
+        };
+        let Some(mac) = normalize_mac(&peer.mac) else {
+            continue;
+        };
+        if peer_counts.get(&mac) != Some(&1) {
+            continue;
+        }
+        let candidates = inventory.cpe_candidates_by_radio_mac(&mac).await?;
+        let [candidate] = candidates.as_slice() else {
+            continue;
+        };
+        let Some(serial) = candidate.verified_serial.as_deref() else {
+            continue;
+        };
+        let candidate = (*candidate).clone();
+        if !inventory
+            .destination_is_available(&address.to_string(), candidate.id)
+            .await?
+        {
+            continue;
+        }
+        let target = candidate.at_ip(address.to_string());
+        let Ok(ReadOutcome::Verified {
+            identity,
+            observed_at: cpe_observed_at,
+        }) = read(inventory, &target, deadline).await
+        else {
+            continue;
+        };
+        if !identity_confirms_peer(&identity, serial, &mac) {
+            continue;
+        }
+        inventory
+            .commit_cpe_move(
+                &ap.fence(),
+                &candidate.fence(),
+                serial,
+                &mac,
+                address,
+                cpe_observed_at.as_second(),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+fn normalize_mac(raw: &str) -> Option<String> {
+    let octets = raw.split(':').collect::<Vec<_>>();
+    (octets.len() == 6
+        && octets
+            .iter()
+            .all(|octet| octet.len() == 2 && octet.bytes().all(|byte| byte.is_ascii_hexdigit())))
+    .then(|| raw.to_ascii_lowercase())
+}
+
+fn identity_confirms_peer(
+    identity: &crate::read_contract::Identity,
+    serial: &str,
+    mac: &str,
+) -> bool {
+    identity.serial == serial
+        && identity
+            .interface_macs
+            .iter()
+            .any(|value| normalize_mac(value).as_deref() == Some(mac))
 }
 
 fn read_deadline(lease: &Lease, now: Instant) -> Instant {

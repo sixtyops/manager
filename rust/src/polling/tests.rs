@@ -470,6 +470,34 @@ fn first_pollable_target_gets_six_hours_after_an_empty_period() {
     }
 }
 
+#[test]
+fn cpe_move_identity_requires_saved_serial_and_a_matching_interface_mac() {
+    let mut identity = crate::read_contract::Identity {
+        model: "TNA-303X".into(),
+        serial: "fixture-serial".into(),
+        role: crate::read_contract::Role::Cpe,
+        firmware: "fixture-version".into(),
+        interface_macs: vec!["02:00:00:00:00:01".into()],
+        peers: None,
+    };
+    assert!(identity_confirms_peer(
+        &identity,
+        "fixture-serial",
+        "02:00:00:00:00:01"
+    ));
+    assert!(!identity_confirms_peer(
+        &identity,
+        "different-serial",
+        "02:00:00:00:00:01"
+    ));
+    identity.interface_macs.clear();
+    assert!(!identity_confirms_peer(
+        &identity,
+        "fixture-serial",
+        "02:00:00:00:00:01"
+    ));
+}
+
 #[tokio::test]
 async fn target_count_includes_backoff_and_excludes_pending_trust() {
     let (_root, database, _service, inventory) = poll_fixture("TNA-303X").await;

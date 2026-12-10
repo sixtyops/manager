@@ -1,6 +1,7 @@
 pub(crate) mod observation;
 pub(crate) mod poll_targets;
 mod realtime;
+mod relocation;
 mod status;
 mod topology;
 mod web;
@@ -76,7 +77,7 @@ struct Site {
     fields: SiteFields,
 }
 
-#[derive(Deserialize, Eq, PartialEq, Serialize, sqlx::Type)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(rename_all = "lowercase")]
 enum Role {

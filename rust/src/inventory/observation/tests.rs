@@ -129,6 +129,8 @@ fn proof(serial: &str) -> PollResult {
         role: read_contract::Role::Ap,
         serial: serial.into(),
         firmware: "3.5".into(),
+        interface_macs: Vec::new(),
+        peers: None,
     })
 }
 

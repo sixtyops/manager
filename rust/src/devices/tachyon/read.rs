@@ -14,7 +14,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use crate::read_contract::{Credential, Identity, ReadError, ReadOutcome, Role, Target};
+use crate::read_contract::{
+    AssociatedPeer, Credential, Identity, ReadError, ReadOutcome, Role, Target,
+};
 use tls::{PinVerifier, Refusal};
 
 const MAX_BODY: usize = 256 * 1024;
@@ -50,6 +52,16 @@ struct Wireless {
 struct Vap {
     #[serde(rename = "operationMode")]
     mode: String,
+}
+
+#[derive(Deserialize)]
+struct InterfacesStatus {
+    interfaces: std::collections::HashMap<String, Interface>,
+}
+
+#[derive(Deserialize)]
+struct Interface {
+    mac_address: Option<String>,
 }
 
 /// Poll one Tachyon endpoint. Hold the device's poll permit for this call.
@@ -119,7 +131,15 @@ async fn read_session(
     for attempt in 0..2 {
         let cookie = login(client, base, credential, verifier).await?;
         let read = async {
-            let identity = read_identity(client, base, &cookie, verifier, target.deadline).await?;
+            let identity = read_identity(
+                client,
+                base,
+                &cookie,
+                verifier,
+                target.deadline,
+                target.expected.role,
+            )
+            .await?;
             let expected = target.expected;
             if !identity.model.eq_ignore_ascii_case(&expected.model)
                 || identity.role != expected.role
@@ -181,10 +201,13 @@ async fn read_identity(
     cookie: &HeaderValue,
     verifier: &PinVerifier,
     deadline: Instant,
+    expected_role: Role,
 ) -> Result<Identity, ReadError> {
     let system: SystemStatus = status(client, base, "system", cookie, verifier, deadline).await?;
-    let wireless: WirelessStatus =
+    let wireless_document: Value =
         status(client, base, "wireless,zones", cookie, verifier, deadline).await?;
+    let wireless: WirelessStatus = serde_json::from_value(wireless_document.clone())
+        .map_err(|_| ReadError::InvalidResponse)?;
     let mut roles = wireless.wireless.vaps.iter().map(|vap| {
         if vap.mode.eq_ignore_ascii_case("ap") || vap.mode.eq_ignore_ascii_case("master") {
             Some(Role::Ap)
@@ -198,12 +221,61 @@ async fn read_identity(
     if roles.any(|other| other != Some(role)) {
         return Err(ReadError::IdentityMismatch);
     }
+    let interface_macs = if expected_role == Role::Cpe {
+        let interfaces: InterfacesStatus =
+            status(client, base, "interfaces", cookie, verifier, deadline).await?;
+        let mut macs = interfaces
+            .interfaces
+            .values()
+            .filter_map(|interface| interface.mac_address.as_deref())
+            .filter_map(normalize_mac)
+            .collect::<Vec<_>>();
+        macs.sort_unstable();
+        macs.dedup();
+        if macs.is_empty() {
+            return Err(ReadError::IdentityMismatch);
+        }
+        macs
+    } else {
+        Vec::new()
+    };
     Ok(Identity {
         model: system.system.model,
         serial: system.system.serial,
         role,
         firmware: system.system.version.firmux,
+        interface_macs,
+        peers: (expected_role == Role::Ap)
+            .then(|| parse_peers(&wireless_document))
+            .flatten(),
     })
+}
+
+fn parse_peers(document: &Value) -> Option<Vec<AssociatedPeer>> {
+    let peers = document.get("wireless")?.get("peers")?.as_array()?;
+    Some(
+        peers
+            .iter()
+            .map(|peer| AssociatedPeer {
+                mac: peer
+                    .get("mac")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                ipv4: peer.get("ipv4").and_then(Value::as_str).map(str::to_owned),
+                model: peer.get("model").and_then(Value::as_str).map(str::to_owned),
+            })
+            .collect(),
+    )
+}
+
+fn normalize_mac(raw: &str) -> Option<String> {
+    let octets = raw.split(':').collect::<Vec<_>>();
+    (octets.len() == 6
+        && octets
+            .iter()
+            .all(|octet| octet.len() == 2 && octet.bytes().all(|byte| byte.is_ascii_hexdigit())))
+    .then(|| raw.to_ascii_lowercase())
 }
 
 async fn status<T: serde::de::DeserializeOwned>(
@@ -348,5 +420,52 @@ fn network_error(error: &reqwest::Error, verifier: &PinVerifier) -> ReadError {
         ReadError::Transport
     } else {
         ReadError::InvalidResponse
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_peer_address_from_sanitized_fixture() {
+        let document: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/tachyon/ap_peer_list_ipv4.json"
+        ))
+        .unwrap();
+        let peers = parse_peers(&document).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].mac, "02:00:00:00:00:01");
+        assert_eq!(peers[0].ipv4.as_deref(), Some("192.0.2.41"));
+    }
+
+    #[test]
+    fn missing_peer_list_or_address_stays_unavailable() {
+        let missing_list = serde_json::json!({"wireless": {}});
+        let missing_address = serde_json::json!({"wireless": {"peers": [{
+            "mac": "02:00:00:00:00:01", "model": "TNA-303X"
+        }]}});
+        assert!(parse_peers(&missing_list).is_none());
+        assert_eq!(parse_peers(&missing_address).unwrap()[0].ipv4, None);
+        assert!("not-an-ip".parse::<std::net::IpAddr>().is_err());
+    }
+
+    #[test]
+    fn parses_interface_mac_aliases_from_fixture_shape() {
+        let document = serde_json::json!({"interfaces": {
+            "br-wan": {"mac_address": "02:00:00:00:00:02"},
+            "wlan0": {"mac_address": "02:00:00:00:00:01"},
+            "wlan0.12": {"mac_address": "02:00:00:00:00:01"}
+        }});
+        let interfaces: InterfacesStatus = serde_json::from_value(document).unwrap();
+        let mut macs = interfaces
+            .interfaces
+            .values()
+            .filter_map(|interface| interface.mac_address.as_deref())
+            .filter_map(normalize_mac)
+            .collect::<Vec<_>>();
+        macs.sort_unstable();
+        macs.dedup();
+        assert_eq!(macs, ["02:00:00:00:00:01", "02:00:00:00:00:02"]);
     }
 }
