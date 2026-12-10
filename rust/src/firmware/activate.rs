@@ -109,7 +109,6 @@ async fn hold(
 async fn dispatch_activation<D: ActivateDispatch>(
     db: &SqlitePool,
     attempt: &mut Attempt,
-    now: Timestamp,
     dispatch: &D,
 ) -> Result<(), ActivateError> {
     attempt
@@ -123,8 +122,9 @@ async fn dispatch_activation<D: ActivateDispatch>(
                 .read_running_version_fresh(attempt)
                 .await
                 .unwrap_or(RunningVersion::Unreadable);
+            let observed_at = Timestamp::now();
             let not_landed = matches!(staging, Ok(StagingState::Staged))
-                && verified_version(&running, attempt, now)
+                && verified_version(&running, attempt, observed_at)
                     == Some(attempt.starting_version.as_str());
             if !not_landed {
                 return Err(hold(db, attempt, "activate_reply_lost").await?);
@@ -145,7 +145,6 @@ async fn dispatch_activation<D: ActivateDispatch>(
 async fn dispatch_reboot<D: ActivateDispatch>(
     db: &SqlitePool,
     attempt: &mut Attempt,
-    now: Timestamp,
     dispatch: &D,
 ) -> Result<(), ActivateError> {
     attempt
@@ -159,7 +158,10 @@ async fn dispatch_reboot<D: ActivateDispatch>(
                 .read_running_version_fresh(attempt)
                 .await
                 .unwrap_or(RunningVersion::Unreadable);
-            if verified_version(&running, attempt, now) != Some(attempt.target_version.as_str()) {
+            let observed_at = Timestamp::now();
+            if verified_version(&running, attempt, observed_at)
+                != Some(attempt.target_version.as_str())
+            {
                 return Err(hold(db, attempt, "reboot_reply_lost").await?);
             }
         }
@@ -173,14 +175,14 @@ async fn dispatch_reboot<D: ActivateDispatch>(
 pub(super) async fn activate_attempt<D: ActivateDispatch>(
     db: &SqlitePool,
     attempt: &mut Attempt,
-    now: Timestamp,
+    _now: Timestamp,
     dispatch: &D,
 ) -> Result<(), ActivateError> {
     if attempt.state != State::Staged {
         return Err(ActivateError::NotStaged);
     }
-    dispatch_activation(db, attempt, now, dispatch).await?;
-    dispatch_reboot(db, attempt, now, dispatch).await?;
+    dispatch_activation(db, attempt, dispatch).await?;
+    dispatch_reboot(db, attempt, dispatch).await?;
     attempt
         .transition(db, State::Reconnecting, Some("reconnecting"))
         .await?;
@@ -195,7 +197,8 @@ pub(super) async fn activate_attempt<D: ActivateDispatch>(
         .read_running_version_fresh(attempt)
         .await
         .unwrap_or(RunningVersion::Unreadable);
-    match verified_version(&running, attempt, now) {
+    let observed_at = Timestamp::now();
+    match verified_version(&running, attempt, observed_at) {
         Some(version) if version == attempt.target_version.as_str() => {
             attempt
                 .transition(db, State::Succeeded, Some("verified"))
@@ -230,6 +233,9 @@ mod tests {
         staging: StagingState,
         versions: Mutex<VecDeque<RunningVersion>>,
         reconnect_fails: bool,
+        db: Mutex<Option<SqlitePool>>,
+        dispatch_states: Mutex<Vec<String>>,
+        refresh_observation: bool,
     }
 
     impl Fake {
@@ -241,6 +247,9 @@ mod tests {
                 staging: StagingState::Staged,
                 versions: Mutex::new([version].into_iter().collect()),
                 reconnect_fails: false,
+                db: Mutex::new(None),
+                dispatch_states: Mutex::new(Vec::new()),
+                refresh_observation: false,
             }
         }
         fn with_versions(activations: Vec<DispatchReply>, versions: Vec<RunningVersion>) -> Self {
@@ -263,10 +272,36 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(name);
         }
+        fn observe_db(&self, db: SqlitePool) {
+            *self
+                .db
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(db);
+        }
+        async fn record_dispatch_state(&self, attempt: &Attempt) {
+            let db = self
+                .db
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(db) = db {
+                let state: String =
+                    sqlx::query_scalar("SELECT state FROM firmware_attempts WHERE id=?")
+                        .bind(attempt.id)
+                        .fetch_one(&db)
+                        .await
+                        .expect("durable attempt state");
+                self.dispatch_states
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(state);
+            }
+        }
     }
 
     impl ActivateDispatch for Fake {
-        async fn dispatch_activation(&self, _a: &Attempt) -> Result<DispatchReply, ActivateError> {
+        async fn dispatch_activation(&self, a: &Attempt) -> Result<DispatchReply, ActivateError> {
+            self.record_dispatch_state(a).await;
             self.push("dispatch_activation");
             tokio::task::yield_now().await;
             self.activations
@@ -275,7 +310,8 @@ mod tests {
                 .pop_front()
                 .unwrap_or(Err(ActivateError::Dispatch))
         }
-        async fn dispatch_reboot(&self, _a: &Attempt) -> Result<DispatchReply, ActivateError> {
+        async fn dispatch_reboot(&self, a: &Attempt) -> Result<DispatchReply, ActivateError> {
+            self.record_dispatch_state(a).await;
             self.push("dispatch_reboot");
             tokio::task::yield_now().await;
             Ok(self.reboot.clone())
@@ -300,12 +336,18 @@ mod tests {
         ) -> Result<RunningVersion, ActivateError> {
             self.push("read_running");
             tokio::task::yield_now().await;
-            Ok(self
+            let mut version = self
                 .versions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .pop_front()
-                .unwrap_or(RunningVersion::Unreadable))
+                .unwrap_or(RunningVersion::Unreadable);
+            if self.refresh_observation
+                && let RunningVersion::Verified { observed_at, .. } = &mut version
+            {
+                *observed_at = Timestamp::now();
+            }
+            Ok(version)
         }
     }
 
@@ -332,14 +374,22 @@ mod tests {
     #[tokio::test]
     async fn verified_after_activation_reboot_and_reconnect() {
         let (db, mut attempt) = setup("staged").await;
-        let fake = Fake::new(vec![DispatchReply::Accepted], running(TARGET));
-        activate_attempt(&db, &mut attempt, Timestamp::now(), &fake)
+        let activation_started = Timestamp::now();
+        let mut fake = Fake::new(vec![DispatchReply::Accepted], running(TARGET));
+        fake.observe_db(db.clone());
+        fake.refresh_observation = true;
+        activate_attempt(&db, &mut attempt, activation_started, &fake)
             .await
             .expect("activate");
         assert_eq!(
             state_and_outcome(&db).await,
             (State::Succeeded, Some("verified".into()))
         );
+        assert_eq!(
+            fake.dispatch_states.lock().unwrap().as_slice(),
+            ["activating", "rebooting"]
+        );
+        assert!(Timestamp::now() > activation_started);
         assert_eq!(
             fake.calls(),
             [
