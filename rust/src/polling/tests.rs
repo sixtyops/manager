@@ -1,4 +1,8 @@
-use std::{cell::Cell, future::pending};
+use std::{
+    cell::Cell,
+    future::pending,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use sqlx::SqlitePool;
 use tokio::{sync::oneshot, time::timeout};
@@ -171,6 +175,91 @@ async fn poll_fixture(model: &str) -> (tempfile::TempDir, Database, Service, Inv
 }
 
 #[tokio::test]
+async fn poller_concurrency_uses_default_and_stored_value() {
+    let (_root, database, _service, inventory) = poll_fixture("TNA-303X").await;
+    assert_eq!(inventory.poller_concurrency().await.unwrap(), 48);
+    sqlx::query("UPDATE settings SET value = '129' WHERE key = 'poller_concurrency'")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(inventory.poller_concurrency().await.unwrap(), 48);
+    sqlx::query("INSERT INTO settings (key, value) VALUES ('poller_concurrency', '64')")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(inventory.poller_concurrency().await.unwrap(), 64);
+    sqlx::query("UPDATE settings SET value = '129' WHERE key = 'poller_concurrency'")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(inventory.poller_concurrency().await.unwrap(), 48);
+    sqlx::query("UPDATE settings SET value = 'bad' WHERE key = 'poller_concurrency'")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(inventory.poller_concurrency().await.unwrap(), 48);
+}
+
+#[tokio::test]
+async fn live_poller_never_exceeds_default_or_stored_slots() {
+    for (configured, slots, slot_count) in [(None, 48, 48_i64), (Some("4"), 4, 4_i64)] {
+        let (_root, database, service, inventory) = poll_fixture("TNA-303X").await;
+        if let Some(value) = configured {
+            sqlx::query("INSERT INTO settings (key, value) VALUES ('poller_concurrency', ?)")
+                .bind(value)
+                .execute(database.pool())
+                .await
+                .unwrap();
+        }
+        for id in 2..=(slot_count + 8) {
+            let secret_id = format!("test-ap-{id}");
+            sqlx::query("INSERT INTO secret_versions (secret_id, version, state, generation, ciphertext) VALUES (?, 1, 'pending', 1, 'test')")
+                .bind(&secret_id).execute(database.pool()).await.unwrap();
+            let ip = format!("invalid address {id}");
+            sqlx::query("INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version) VALUES (?, ?, 1, 'Tachyon', 'TNA-303X', 'ap', ?, 1)")
+                .bind(id).bind(ip).bind(secret_id).execute(database.pool()).await.unwrap();
+        }
+        let current = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (stop, receiver) = watch::channel(false);
+        let fake_current = current.clone();
+        let fake_peak = peak.clone();
+        let fake: PollFn = Arc::new(move |_, _, _, _, _, _| {
+            let current = fake_current.clone();
+            let peak = fake_peak.clone();
+            Box::pin(async move {
+                let count = current.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(count, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                current.fetch_sub(1, Ordering::SeqCst);
+                Ok(PollOutcome::Unverified)
+            })
+        });
+        let worker = run_with_poll(
+            service.queue().clone(),
+            inventory,
+            Arc::new(RwLock::new(())),
+            receiver,
+            fake,
+        );
+        tokio::pin!(worker);
+        timeout(Duration::from_millis(350), &mut worker).await.ok();
+        stop.send_replace(true);
+        timeout(Duration::from_secs(3), &mut worker).await.unwrap();
+        assert!(peak.load(Ordering::SeqCst) <= slots);
+    }
+}
+
+#[test]
+fn reserve_polls_uses_configured_concurrency() {
+    let due = (1..=64).map(|id| (id, 0, 1, id == 1)).collect();
+    let mut cursor = 0;
+    let reserved = reserve_polls(due, &HashMap::new(), &VecDeque::new(), &mut cursor, 48);
+    assert_eq!(reserved.len(), 48);
+    assert!(reserved[0].3);
+}
+
+#[tokio::test]
 async fn failed_claim_readback_keeps_the_device_fenced_and_releases_restore() {
     let (_root, database, service, inventory) = poll_fixture("TNA-303X").await;
     reject_poll_commits(&database).await;
@@ -178,7 +267,14 @@ async fn failed_claim_readback_keeps_the_device_fenced_and_releases_restore() {
     let held = exhaust(service.pool()).await;
     let gate = RwLock::new(());
     let (_stop, mut receiver) = watch::channel(false);
-    let attempt = poll_device(service.queue(), &inventory, &gate, &mut receiver, (1, 0, 1));
+    let attempt = poll_device(
+        service.queue(),
+        &inventory,
+        &gate,
+        &mut receiver,
+        (1, 0, 1),
+        PollKind::Health,
+    );
     tokio::pin!(attempt);
     assert!(
         timeout(Duration::from_millis(25), &mut attempt)
@@ -224,7 +320,8 @@ async fn unsupported_model_is_excluded_from_scan_claim_and_reader_input() {
             &inventory,
             &RwLock::new(()),
             &mut receiver,
-            (1, 0, 1)
+            (1, 0, 1),
+            PollKind::FirstContact
         )
         .await
         .unwrap(),
@@ -286,14 +383,19 @@ async fn unresolved_claims_reserve_poll_slots_and_fence_deleted_devices() {
     let due = inventory.due_polls(0).await.unwrap();
     let mut cursor = 0;
     for id in 1..extra {
-        let reserved = reserve_polls(due.clone(), &active, &pending, &mut cursor);
+        let reserved = reserve_polls(due.clone(), &active, &pending, &mut cursor, MAX_POLL_SLOTS);
         assert_eq!(reserved.len(), MAX_POLL_SLOTS - pending.len());
-        assert_eq!(reserved.first().map(|(id, _, _)| *id), Some(id));
-        let PollOutcome::Readback(readback) =
-            poll_device(queue, &inventory, &gate, &mut receiver, (id, 0, 1))
-                .await
-                .unwrap()
-        else {
+        assert_eq!(reserved.first().map(|(id, _, _, _)| *id), Some(id));
+        let PollOutcome::Readback(readback) = poll_device(
+            queue,
+            &inventory,
+            &gate,
+            &mut receiver,
+            (id, 0, 1),
+            PollKind::FirstContact,
+        )
+        .await
+        .unwrap() else {
             panic!("expected an uncertain claim");
         };
         assert!(matches!(readback, PollReadback::Claim { .. }));
@@ -308,7 +410,7 @@ async fn unresolved_claims_reserve_poll_slots_and_fence_deleted_devices() {
     for _ in 0..MAX_POLL_SLOTS {
         reconcile_next(queue, &inventory, &mut pending).await;
         assert_eq!(
-            reserve_polls(due.clone(), &active, &pending, &mut cursor),
+            reserve_polls(due.clone(), &active, &pending, &mut cursor, MAX_POLL_SLOTS),
             []
         );
     }
@@ -320,8 +422,8 @@ async fn unresolved_claims_reserve_poll_slots_and_fence_deleted_devices() {
     assert_eq!(pending.len(), MAX_POLL_SLOTS - 1);
     let due = inventory.due_polls(0).await.unwrap();
     assert_eq!(
-        reserve_polls(due, &active, &pending, &mut cursor),
-        [(extra, 0, 1)]
+        reserve_polls(due, &active, &pending, &mut cursor, MAX_POLL_SLOTS),
+        [(extra, 0, 1, true)]
     );
 }
 

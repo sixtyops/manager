@@ -113,8 +113,12 @@ def test_service_token_audit_has_no_credential_material(authed_client, mock_db):
     token = create_token(authed_client)
     response = authed_client.get("/api/aps", headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 200
-    rows = mock_db.execute("SELECT username, action, target_id, details FROM audit_log WHERE action LIKE 'service_token.%' ORDER BY id").fetchall()
+    rows = mock_db.execute("SELECT username, action, target_type, target_id, details, ip_address, actor_type, result FROM audit_log WHERE action LIKE 'service_token.%' ORDER BY id").fetchall()
     assert [row[1] for row in rows] == ["service_token.create", "service_token.use"]
+    assert [tuple(row[2:]) for row in rows] == [
+        ("service_token", "/api/service-token", None, rows[0][5], "user", "success"),
+        ("service_token", "/api/aps", None, rows[1][5], "service", "success"),
+    ]
     for row in rows:
         assert token not in str(tuple(row))
         assert hashlib.sha256(token.encode()).hexdigest() not in str(tuple(row))

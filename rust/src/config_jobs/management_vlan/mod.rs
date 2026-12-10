@@ -154,6 +154,18 @@ mod tests {
         }
     }
     impl StageExecutor for FakeExec {
+        fn outstanding_apply_attempt(
+            &self,
+            _j: i64,
+        ) -> crate::config_jobs::supervised::BoxFut<'_, Option<i64>> {
+            Box::pin(async { None })
+        }
+        fn outstanding_rollback_attempt(
+            &self,
+            _j: i64,
+        ) -> crate::config_jobs::supervised::BoxFut<'_, Option<i64>> {
+            Box::pin(async { None })
+        }
         fn apply(
             &self,
             _j: i64,

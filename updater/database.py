@@ -3434,18 +3434,23 @@ def get_device_history_csv_rows(days: int = 30) -> list[dict]:
 
 def log_audit(username: str, action: str, target_type: str = None,
               target_id: str = None, details: str = None, ip_address: str = None,
-              *, actor_type: str = None, result: str = None):
+              *, actor_type: str = None, result: str = None, connection=None):
     """Record an audit log entry."""
     if actor_type is not None and actor_type not in {"user", "scheduler", "service"}:
         raise ValueError("Invalid audit actor_type")
     if result is not None and result not in {"success", "failure", "refused"}:
         raise ValueError("Invalid audit result")
-    with get_db() as conn:
+    def insert(conn):
         conn.execute(
             """INSERT INTO audit_log (username, action, target_type, target_id, details,
                ip_address, actor_type, result) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (username, action, target_type, target_id, details, ip_address, actor_type, result),
         )
+    if connection is not None:
+        insert(connection)
+    else:
+        with get_db() as conn:
+            insert(conn)
 
 
 def get_audit_log(limit: int = 100, offset: int = 0, username: str = None,

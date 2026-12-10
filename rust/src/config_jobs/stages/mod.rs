@@ -73,9 +73,12 @@ impl StageState {
             _ => Err(Error::InvalidState),
         }
     }
-    pub(crate) fn can_transition(self, next: Self) -> bool {
+    pub(crate) fn can_transition(self, next: Self, resume_state: Option<Self>) -> bool {
         if self == Self::Held {
             return false;
+        }
+        if self == Self::Paused {
+            return resume_state == Some(next);
         }
         matches!(
             (self, next),
@@ -93,9 +96,11 @@ impl StageState {
                 | (Self::ApApplying | Self::ApVerifying, Self::RollbackPending)
                 | (Self::RollbackPending, Self::RollbackVerifying)
                 | (Self::RollbackVerifying | _, Self::Held)
-                | (_, Self::Paused)
-                | (Self::Paused, _)
         )
+    }
+
+    pub(crate) fn can_pause(self) -> bool {
+        !matches!(self, Self::Held | Self::Paused | Self::Complete)
     }
 }
 
@@ -126,7 +131,7 @@ pub(crate) async fn load(pool: &SqlitePool, job_id: i64) -> Result<Stage, Error>
 
 pub(crate) async fn list_active(pool: &SqlitePool) -> Result<Vec<Stage>, Error> {
     let rows = sqlx::query_as::<_, (i64, String, String, Option<String>)>(
-        "SELECT job_id, state, stage_targets_json, snapshot_ref FROM config_job_stages WHERE state NOT IN ('held', 'complete') ORDER BY job_id",
+        "SELECT job_id, state, stage_targets_json, snapshot_ref FROM config_job_stages WHERE state != 'complete' ORDER BY job_id",
     ).fetch_all(pool).await?;
     rows.into_iter()
         .map(|row| {
@@ -140,6 +145,7 @@ pub(crate) async fn list_active(pool: &SqlitePool) -> Result<Vec<Stage>, Error> 
         .collect()
 }
 
+#[allow(dead_code)]
 pub(crate) async fn create(
     pool: &SqlitePool,
     job_id: i64,
@@ -158,13 +164,19 @@ pub(crate) async fn transition(
     detail: &str,
 ) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
-    let current: String =
-        sqlx::query_scalar("SELECT state FROM config_job_stages WHERE job_id = ?")
+    let (current, stored_resume): (String, Option<String>) =
+        sqlx::query_as("SELECT state, resume_state FROM config_job_stages WHERE job_id = ?")
             .bind(job_id)
             .fetch_one(&mut *tx)
             .await?;
     let current = StageState::parse(&current)?;
-    if !current.can_transition(next) {
+    let resume_state = stored_resume
+        .as_deref()
+        .map(StageState::parse)
+        .transpose()?;
+    if (next == StageState::Paused && !current.can_pause())
+        || (next != StageState::Paused && !current.can_transition(next, resume_state))
+    {
         return Err(Error::Transition);
     }
     persist(&mut tx, job_id, current, next, detail).await?;
@@ -179,8 +191,8 @@ async fn persist(
     to: StageState,
     detail: &str,
 ) -> Result<(), Error> {
-    sqlx::query("UPDATE config_job_stages SET state = ?, updated_at = CAST(unixepoch('subsec') * 1000 AS INTEGER) WHERE job_id = ? AND state = ?")
-        .bind(to.as_str()).bind(job).bind(from.as_str()).execute(&mut *conn).await?;
+    sqlx::query("UPDATE config_job_stages SET state = ?, resume_state = CASE WHEN ? = 'paused' THEN ? ELSE NULL END, updated_at = CAST(unixepoch('subsec') * 1000 AS INTEGER) WHERE job_id = ? AND state = ?")
+        .bind(to.as_str()).bind(to.as_str()).bind(from.as_str()).bind(job).bind(from.as_str()).execute(&mut *conn).await?;
     sqlx::query("INSERT INTO config_stage_events (job_id, from_state, to_state, detail, at) VALUES (?, ?, ?, ?, CAST(unixepoch('subsec') * 1000 AS INTEGER))")
         .bind(job).bind(from.as_str()).bind(to.as_str()).bind(detail).execute(&mut *conn).await?;
     Ok(())
@@ -193,18 +205,35 @@ mod tests {
 
     #[test]
     fn transitions_follow_stage_order_and_reject_skips() {
-        assert!(StageState::ApPending.can_transition(StageState::ApApplying));
-        assert!(StageState::ApVerifying.can_transition(StageState::ApPassed));
-        assert!(StageState::ApPassed.can_transition(StageState::SitePending));
-        assert!(!StageState::ApApplying.can_transition(StageState::SitePending));
-        assert!(!StageState::FleetPending.can_transition(StageState::Complete));
+        assert!(StageState::ApPending.can_transition(StageState::ApApplying, None));
+        assert!(StageState::ApVerifying.can_transition(StageState::ApPassed, None));
+        assert!(StageState::ApPassed.can_transition(StageState::SitePending, None));
+        assert!(!StageState::ApApplying.can_transition(StageState::SitePending, None));
+        assert!(!StageState::FleetPending.can_transition(StageState::Complete, None));
+    }
+
+    #[test]
+    fn paused_can_only_resume_the_stored_state() {
+        let resume = StageState::ApVerifying;
+        assert!(StageState::ApVerifying.can_pause());
+        assert!(!StageState::Complete.can_pause());
+        assert!(!StageState::Held.can_pause());
+        assert!(StageState::Paused.can_transition(resume, Some(resume)));
+        for invalid in [
+            StageState::SitePending,
+            StageState::ApApplying,
+            StageState::Complete,
+            StageState::FleetPending,
+        ] {
+            assert!(!StageState::Paused.can_transition(invalid, Some(resume)));
+        }
     }
 
     #[test]
     fn held_is_sticky_and_recovery_states_are_ordered() {
-        assert!(!StageState::Held.can_transition(StageState::ApPending));
-        assert!(StageState::RollbackPending.can_transition(StageState::RollbackVerifying));
-        assert!(StageState::RollbackVerifying.can_transition(StageState::Held));
+        assert!(!StageState::Held.can_transition(StageState::ApPending, None));
+        assert!(StageState::RollbackPending.can_transition(StageState::RollbackVerifying, None));
+        assert!(StageState::RollbackVerifying.can_transition(StageState::Held, None));
     }
 
     async fn database() -> SqlitePool {
@@ -244,21 +273,87 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reloads_active_states_and_lists_only_active_jobs() {
-        let pool = database().await;
-        sqlx::raw_sql("INSERT INTO sites (id, name) VALUES (1, 'test'); INSERT INTO queue_jobs VALUES (1, 'k1', '1', 'queued', 1, 1), (2, 'k2', '1', 'queued', 1, 1); INSERT INTO config_job_admission (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids) VALUES (1, 1, 'test', 'r1', X'01', '{}', '[]'), (2, 1, 'test', 'r2', X'02', '{}', '[]');")
-            .execute(&pool).await.unwrap();
-        create(&pool, 1, "[]", None).await.unwrap();
-        create(&pool, 2, "[]", None).await.unwrap();
-        sqlx::query("UPDATE config_job_stages SET state = 'paused' WHERE job_id = 1")
+    async fn reloads_every_active_state_and_payload_after_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stages.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        sqlx::raw_sql("INSERT INTO sites (id, name) VALUES (1, 'test');")
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("UPDATE config_job_stages SET state = 'held' WHERE job_id = 2")
-            .execute(&pool)
+        let states = [
+            StageState::ApPending,
+            StageState::ApApplying,
+            StageState::ApVerifying,
+            StageState::ApPassed,
+            StageState::SitePending,
+            StageState::SiteApplying,
+            StageState::SiteVerifying,
+            StageState::SitePassed,
+            StageState::FleetPending,
+            StageState::FleetApplying,
+            StageState::FleetVerifying,
+            StageState::RollbackPending,
+            StageState::RollbackVerifying,
+            StageState::Held,
+            StageState::Paused,
+            StageState::Complete,
+        ];
+        for (index, state) in states.iter().enumerate() {
+            let job = i64::try_from(index).unwrap_or_default() + 1;
+            let key = format!("k{job}");
+            let request = format!("r{job}");
+            sqlx::query("INSERT INTO queue_jobs VALUES (?, ?, '1', 'queued', 1, 1)")
+                .bind(job)
+                .bind(key)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO config_job_admission (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids) VALUES (?, 1, 'test', ?, X'01', '{}', '[]')")
+                .bind(job).bind(request).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO config_job_stages (job_id, state, resume_state, stage_targets_json, snapshot_ref, updated_at) VALUES (?, ?, ?, ?, ?, 1)")
+                .bind(job).bind(state.as_str())
+                .bind((*state == StageState::Paused).then_some("ap_verifying"))
+                .bind(format!("targets-{job}")).bind(format!("snapshot-{job}"))
+                .execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(false);
+        let reopened = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
             .await
             .unwrap();
-        assert_eq!(load(&pool, 1).await.unwrap().state, StageState::Paused);
-        assert_eq!(list_active(&pool).await.unwrap().len(), 1);
+        for (index, expected_state) in states.iter().enumerate() {
+            let job = i64::try_from(index).unwrap_or_default() + 1;
+            let stage = load(&reopened, job).await.unwrap();
+            assert_eq!(stage.state, *expected_state);
+            assert_eq!(stage.targets_json, format!("targets-{job}"));
+            assert_eq!(
+                stage.snapshot_ref.as_deref(),
+                Some(format!("snapshot-{job}").as_str())
+            );
+        }
+        assert_eq!(
+            list_active(&reopened).await.unwrap().len(),
+            states.len() - 1
+        );
+        assert!(
+            list_active(&reopened)
+                .await
+                .unwrap()
+                .iter()
+                .any(|stage| stage.state == StageState::Held)
+        );
     }
 }
