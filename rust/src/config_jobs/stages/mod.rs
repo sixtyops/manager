@@ -93,6 +93,7 @@ impl StageState {
                 | (Self::FleetPending, Self::FleetApplying)
                 | (Self::FleetApplying, Self::FleetVerifying)
                 | (Self::FleetVerifying, Self::Complete)
+                | (Self::ApApplying | Self::ApVerifying, Self::RollbackPending)
                 | (Self::RollbackPending, Self::RollbackVerifying)
                 | (Self::RollbackVerifying | _, Self::Held)
         )
@@ -304,6 +305,7 @@ mod tests {
             StageState::RollbackVerifying,
             StageState::Held,
             StageState::Paused,
+            StageState::Complete,
         ];
         for (index, state) in states.iter().enumerate() {
             let job = i64::try_from(index).unwrap_or_default() + 1;
@@ -342,6 +344,16 @@ mod tests {
                 Some(format!("snapshot-{job}").as_str())
             );
         }
-        assert_eq!(list_active(&reopened).await.unwrap().len(), states.len());
+        assert_eq!(
+            list_active(&reopened).await.unwrap().len(),
+            states.len() - 1
+        );
+        assert!(
+            list_active(&reopened)
+                .await
+                .unwrap()
+                .iter()
+                .any(|stage| stage.state == StageState::Held)
+        );
     }
 }
