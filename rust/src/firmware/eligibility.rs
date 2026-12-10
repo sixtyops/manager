@@ -1,0 +1,262 @@
+//! Read-only firmware eligibility and bounded artifact access.
+
+use std::{io, path::Path, time::Duration};
+
+use jiff::Timestamp;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio::{fs::File, io::AsyncReadExt};
+
+use crate::read_contract::ReadOutcome;
+
+/// A B4a identity read is usable for eligibility for at most this long.
+const DEVICE_READ_MAX_AGE: Duration = Duration::from_mins(5);
+const ARTIFACT_CHUNK: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Approval {
+    pub vendor: String,
+    pub model: String,
+    pub sha256: String,
+    pub target_version: String,
+    pub starting_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Candidate {
+    pub vendor: String,
+    pub model: String,
+    pub sha256: String,
+    pub target_version: String,
+    pub starting_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HoldReason {
+    ApprovalMismatch,
+    MissingRead,
+    StaleRead,
+    UnknownModel,
+    ModelMismatch,
+    StartingVersionMismatch,
+    MissingArtifact,
+    ArtifactTooLarge,
+    ArtifactChecksumMismatch,
+    ArtifactIo,
+}
+
+#[derive(Debug, Error)]
+pub(super) enum ArtifactError {
+    #[error("artifact is missing or unreadable")]
+    Io(#[from] io::Error),
+    #[error("artifact exceeds the configured size limit")]
+    TooLarge,
+    #[error("artifact checksum does not match approval")]
+    Checksum,
+}
+
+/// Check the exact approved tuple and the B4a authenticated observation.
+pub(super) fn check_eligibility(
+    approval: &Approval,
+    candidate: &Candidate,
+    read: Option<&ReadOutcome>,
+    now: Timestamp,
+) -> Result<(), HoldReason> {
+    let expected = Approval {
+        vendor: candidate.vendor.clone(),
+        model: candidate.model.clone(),
+        sha256: candidate.sha256.clone(),
+        target_version: candidate.target_version.clone(),
+        starting_version: candidate.starting_version.clone(),
+    };
+    if approval != &expected {
+        return Err(HoldReason::ApprovalMismatch);
+    }
+    let Some(ReadOutcome::Verified {
+        identity,
+        observed_at,
+    }) = read
+    else {
+        return Err(HoldReason::MissingRead);
+    };
+    let age = now.duration_since(*observed_at);
+    if age.is_negative() || age.as_secs() > DEVICE_READ_MAX_AGE.as_secs().cast_signed() {
+        return Err(HoldReason::StaleRead);
+    }
+    if identity.model.trim().is_empty() || identity.firmware.trim().is_empty() {
+        return Err(HoldReason::UnknownModel);
+    }
+    if identity.model != approval.model {
+        return Err(HoldReason::ModelMismatch);
+    }
+    if identity.firmware != approval.starting_version {
+        return Err(HoldReason::StartingVersionMismatch);
+    }
+    Ok(())
+}
+
+/// Stream and hash an artifact without retaining more than one bounded chunk.
+pub(super) async fn read_artifact(
+    path: &Path,
+    approved_sha256: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ArtifactError> {
+    let mut file = File::open(path).await?;
+    let mut output = Vec::new();
+    let mut chunk = vec![0; ARTIFACT_CHUNK];
+    let mut hash = Sha256::new();
+    loop {
+        let count = file.read(&mut chunk).await?;
+        if count == 0 {
+            break;
+        }
+        let new_len = u64::try_from(output.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+        if new_len > max_bytes {
+            return Err(ArtifactError::TooLarge);
+        }
+        hash.update(&chunk[..count]);
+        output.extend_from_slice(&chunk[..count]);
+    }
+    if hex_digest(hash.finalize().as_slice()) != approved_sha256 {
+        return Err(ArtifactError::Checksum);
+    }
+    Ok(output)
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    bytes
+        .iter()
+        .flat_map(|byte| [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]])
+        .map(char::from)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::read_contract::{Identity, ReadOutcome, Role};
+
+    fn tuple() -> (Approval, Candidate) {
+        let fields = Candidate {
+            vendor: "tachyon".into(),
+            model: "TNA-301".into(),
+            sha256: "abc".into(),
+            target_version: "1.2.3.4".into(),
+            starting_version: "1.2.3.3".into(),
+        };
+        let approval = Approval {
+            vendor: fields.vendor.clone(),
+            model: fields.model.clone(),
+            sha256: fields.sha256.clone(),
+            target_version: fields.target_version.clone(),
+            starting_version: fields.starting_version.clone(),
+        };
+        (approval, fields)
+    }
+
+    fn read(model: &str, firmware: &str, observed_at: Timestamp) -> ReadOutcome {
+        ReadOutcome::Verified {
+            identity: Identity {
+                model: model.into(),
+                serial: "serial".into(),
+                role: Role::Ap,
+                firmware: firmware.into(),
+            },
+            observed_at,
+        }
+    }
+
+    #[test]
+    fn exact_tuple_with_fresh_read_is_eligible() {
+        let (approval, candidate) = tuple();
+        let now = Timestamp::now();
+        assert_eq!(
+            check_eligibility(
+                &approval,
+                &candidate,
+                Some(&read("TNA-301", "1.2.3.3", now)),
+                now
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn tuple_mismatches_hold() {
+        let (approval, mut candidate) = tuple();
+        for mutate in 0..4 {
+            match mutate {
+                0 => candidate.model = "TNA-303X".into(),
+                1 => candidate.sha256 = "wrong".into(),
+                2 => candidate.target_version = "wrong".into(),
+                _ => candidate.starting_version = "wrong".into(),
+            }
+            assert_eq!(
+                check_eligibility(&approval, &candidate, None, Timestamp::now()),
+                Err(HoldReason::ApprovalMismatch)
+            );
+            let (_, reset) = tuple();
+            candidate = reset;
+        }
+    }
+
+    #[test]
+    fn missing_stale_and_mismatched_reads_hold() {
+        let (approval, candidate) = tuple();
+        let now = Timestamp::now();
+        assert_eq!(
+            check_eligibility(&approval, &candidate, None, now),
+            Err(HoldReason::MissingRead)
+        );
+        let old = now.checked_sub(Duration::from_hours(1)).unwrap_or(now);
+        assert_eq!(
+            check_eligibility(
+                &approval,
+                &candidate,
+                Some(&read("TNA-301", "1.2.3.3", old)),
+                now
+            ),
+            Err(HoldReason::StaleRead)
+        );
+        assert_eq!(
+            check_eligibility(
+                &approval,
+                &candidate,
+                Some(&read("TNA-301", "old", now)),
+                now
+            ),
+            Err(HoldReason::StartingVersionMismatch)
+        );
+    }
+
+    #[tokio::test]
+    async fn artifact_reader_checks_size_checksum_and_changed_bytes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"approved bytes").unwrap();
+        let checksum = hex_digest(&Sha256::digest(b"approved bytes"));
+        assert_eq!(
+            read_artifact(file.path(), &checksum, 100).await.unwrap(),
+            b"approved bytes"
+        );
+        assert!(matches!(
+            read_artifact(file.path(), &checksum, 2).await,
+            Err(ArtifactError::TooLarge)
+        ));
+        assert!(matches!(
+            read_artifact(file.path(), "wrong", 100).await,
+            Err(ArtifactError::Checksum)
+        ));
+        std::fs::write(file.path(), b"changed bytes").unwrap();
+        assert!(matches!(
+            read_artifact(file.path(), &checksum, 100).await,
+            Err(ArtifactError::Checksum)
+        ));
+        assert!(matches!(
+            read_artifact(Path::new("missing-artifact"), &checksum, 100).await,
+            Err(ArtifactError::Io(_))
+        ));
+    }
+}
