@@ -29,7 +29,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 pub const UPLOAD_BUDGET: Duration = Duration::from_secs(180);
 pub const STATUS_BUDGET: Duration = Duration::from_secs(300);
@@ -149,13 +149,16 @@ impl UpgradeStatus {
 }
 
 /// Exact `identification.firmwareVersion` from a device read-back body.
-pub fn running_version_of(body: &[u8]) -> Option<String> {
-    let value: Value = serde_json::from_slice(body).ok()?;
+pub fn running_version_of(body: &[u8]) -> Result<String, LinkError> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| LinkError::UnreadableVersion)?;
     let version = value
-        .get("identification")?
-        .get("firmwareVersion")?
-        .as_str()?;
-    (!version.trim().is_empty()).then(|| version.to_owned())
+        .get("identification")
+        .ok_or(LinkError::UnreadableVersion)?
+        .get("firmwareVersion")
+        .and_then(Value::as_str)
+        .filter(|version| !version.trim().is_empty())
+        .ok_or(LinkError::UnreadableVersion)?;
+    Ok(version.to_owned())
 }
 
 fn image_matches_digest(image: &[u8], expected: &str) -> bool {
@@ -348,7 +351,7 @@ pub async fn poll_until_verified<L: Link>(
             Ok(Err(_)) => {}
         }
         if within_deadline() {
-            std::thread::sleep(POLL_INTERVAL);
+            sleep(POLL_INTERVAL).await;
         }
     }
 }
@@ -434,8 +437,8 @@ mod tests {
 
     #[tokio::test]
     async fn stale_then_exact_verifies_only_on_second_read() {
-        assert_eq!(running_version_of(OLD).as_deref(), Some("2.3.4"));
-        assert_eq!(running_version_of(NEW).as_deref(), Some("2.4.0"));
+        assert_eq!(running_version_of(OLD).as_deref(), Ok("2.3.4"));
+        assert_eq!(running_version_of(NEW).as_deref(), Ok("2.4.0"));
         assert_eq!(
             after_reconnect_read("2.3.4", &target(), true),
             Step::PollRunning(NextState::Verifying)
@@ -472,8 +475,16 @@ mod tests {
                 Step::Held(HoldReason::UnreadableRunningVersion)
             );
         }
-        assert_eq!(running_version_of(b"{}").as_deref(), None);
-        assert_eq!(running_version_of(b"{\"identification\":{}}"), None);
+        for body in [b"{}".as_slice(), b"{\"identification\":{}}"] {
+            let mut fake = Fake {
+                versions: [running_version_of(body)].into_iter().collect(),
+                writes: vec![],
+            };
+            assert_eq!(
+                poll_until_verified(&mut fake, &target(), || true).await,
+                Step::Held(HoldReason::UnreadableRunningVersion)
+            );
+        }
     }
 
     #[tokio::test]
