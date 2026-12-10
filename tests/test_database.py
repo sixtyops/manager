@@ -38,6 +38,19 @@ def test_audit_log_fields_migrate_and_validate(tmp_path, monkeypatch):
     assert db.get_audit_log_count(action="invalid") == 0
 
 
+def test_log_audit_uses_supplied_connection_without_owning_transaction(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "manager.db")
+    db.init_db()
+    with db.get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        db.log_audit("operator", "owned", actor_type="user", result="success", connection=conn)
+        assert conn.in_transaction
+        assert conn.execute("SELECT COUNT(*) FROM audit_log WHERE action = 'owned'").fetchone()[0] == 1
+        conn.rollback()
+        assert conn.in_transaction is False
+    assert db.get_audit_log_count(action="owned") == 0
+
+
 def test_firmware_window_closure_is_durable_and_irreversible(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "manager.db")
     db.init_db()
