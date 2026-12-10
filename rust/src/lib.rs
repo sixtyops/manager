@@ -9,6 +9,8 @@ mod config_preview;
 mod executor;
 mod firmware;
 mod health;
+#[path = "standards/presets/mod.rs"]
+pub mod presets;
 pub mod queue;
 #[path = "devices/read_contract/mod.rs"]
 pub mod read_contract;
