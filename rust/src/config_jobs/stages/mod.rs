@@ -131,7 +131,7 @@ pub(crate) async fn load(pool: &SqlitePool, job_id: i64) -> Result<Stage, Error>
 
 pub(crate) async fn list_active(pool: &SqlitePool) -> Result<Vec<Stage>, Error> {
     let rows = sqlx::query_as::<_, (i64, String, String, Option<String>)>(
-        "SELECT job_id, state, stage_targets_json, snapshot_ref FROM config_job_stages WHERE state NOT IN ('held', 'complete') ORDER BY job_id",
+        "SELECT job_id, state, stage_targets_json, snapshot_ref FROM config_job_stages WHERE state != 'complete' ORDER BY job_id",
     ).fetch_all(pool).await?;
     rows.into_iter()
         .map(|row| {
@@ -305,6 +305,7 @@ mod tests {
             StageState::RollbackVerifying,
             StageState::Held,
             StageState::Paused,
+            StageState::Complete,
         ];
         for (index, state) in states.iter().enumerate() {
             let job = i64::try_from(index).unwrap_or_default() + 1;
@@ -346,6 +347,13 @@ mod tests {
         assert_eq!(
             list_active(&reopened).await.unwrap().len(),
             states.len() - 1
+        );
+        assert!(
+            list_active(&reopened)
+                .await
+                .unwrap()
+                .iter()
+                .any(|stage| stage.state == StageState::Held)
         );
     }
 }

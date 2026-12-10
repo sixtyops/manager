@@ -197,6 +197,26 @@ async fn transition(
     Ok(stages::transition(pool, job_id, to, detail).await?)
 }
 
+async fn reconcile_held_attempt(
+    pool: &SqlitePool,
+    exec: &dyn StageExecutor,
+    job_id: i64,
+    attempt: i64,
+    kind: &str,
+    now_ms: i64,
+) -> Result<RunnerOutcome, Error> {
+    let outcome = exec.reconcile(job_id, attempt).await;
+    sqlx::query(
+        "INSERT INTO config_stage_events (job_id, from_state, to_state, detail, at) VALUES (?, 'held', 'held', ?, ?)",
+    )
+    .bind(job_id)
+    .bind(format!("reconciled {kind} attempt={attempt} outcome={outcome:?}"))
+    .bind(now_ms)
+    .execute(pool)
+    .await?;
+    Ok(RunnerOutcome::Reconciled)
+}
+
 /// Post-write gate: pass advances, pause pauses without rollback, and a
 /// hold rolls back only `targets` (the failed stage's AP group) through
 /// the executor when a pre-stage snapshot exists.
@@ -396,6 +416,11 @@ pub(crate) async fn reconcile_outstanding(
         transition(pool, job_id, StageState::Held, "rollback still unknown").await?;
         return Ok(RunnerOutcome::Held);
     }
+    if stage.state == StageState::Held
+        && let Some(attempt) = rollback_attempt
+    {
+        return reconcile_held_attempt(pool, exec, job_id, attempt, "rollback", input.now_ms).await;
+    }
     if apply_attempt.is_none()
         && matches!(
             stage.state,
@@ -410,18 +435,10 @@ pub(crate) async fn reconcile_outstanding(
     let Some(attempt) = apply_attempt else {
         return Err(Error::NotReady);
     };
-    let outcome = exec.reconcile(job_id, attempt).await;
     if stage.state == StageState::Held {
-        sqlx::query(
-            "INSERT INTO config_stage_events (job_id, from_state, to_state, detail, at) VALUES (?, 'held', 'held', ?, ?)",
-        )
-        .bind(job_id)
-        .bind(format!("reconciled attempt={attempt} outcome={outcome:?}"))
-        .bind(input.now_ms)
-        .execute(pool)
-        .await?;
-        return Ok(RunnerOutcome::Reconciled);
+        return reconcile_held_attempt(pool, exec, job_id, attempt, "apply", input.now_ms).await;
     }
+    let outcome = exec.reconcile(job_id, attempt).await;
     let kind = if stage.state == StageState::Paused {
         paused_kind(pool, job_id).await?
     } else {
@@ -637,6 +654,70 @@ mod tests {
         assert_eq!(state(&pool).await, StageState::Held);
         assert_eq!(attempts(&pool, 1).await.unwrap(), (Some(102), None));
         assert_eq!(fake.calls().iter().filter(|c| c.0 == "apply").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn restart_recovers_held_uncertain_apply_without_rewrite() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stages.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        sqlx::raw_sql("INSERT INTO sites (id, name) VALUES (1, 'test'); INSERT INTO queue_jobs VALUES (1, 'k', '1', 'queued', 1, 1); INSERT INTO config_job_admission (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids) VALUES (1, 1, 'test', 'r1', X'01', '{}', '[]');")
+            .execute(&pool).await.unwrap();
+        stages::create(&pool, 1, "[]", Some("snap-1"))
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::ApApplying, "executor apply")
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::ApVerifying, "executor read-back")
+            .await
+            .unwrap();
+        persist_attempt(&pool, 1, "apply_attempt_id", 109)
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::Held, "write outcome uncertain")
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(false);
+        let reopened = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let recovery_stages = stages::list_active(&reopened).await.unwrap();
+        assert!(
+            recovery_stages
+                .iter()
+                .any(|stage| stage.job_id == 1 && stage.state == StageState::Held)
+        );
+        let fake = Fake {
+            reconcile: Mutex::new(vec![ReconcileOutcome::StillUnknown { attempt_id: 109 }]),
+            ..Fake::default()
+        };
+
+        let outcome = reconcile_outstanding(&reopened, &fake, &config(), 1, &[11], input(true))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, RunnerOutcome::Reconciled);
+        assert_eq!(state(&reopened).await, StageState::Held);
+        assert_eq!(fake.reconciled_attempts.lock().unwrap().as_slice(), &[109]);
+        assert_eq!(
+            fake.calls().iter().filter(|call| call.0 == "apply").count(),
+            0
+        );
     }
 
     #[tokio::test]
