@@ -97,6 +97,15 @@ impl TryFrom<SqliteRow> for Attempt {
 }
 
 impl Attempt {
+    pub(super) async fn load_active(db: &SqlitePool) -> Result<Vec<Self>, AttemptError> {
+        let rows = sqlx::query(
+            "SELECT * FROM firmware_attempts WHERE state NOT IN ('succeeded','failed') ORDER BY id",
+        )
+        .fetch_all(db)
+        .await?;
+        rows.into_iter().map(Self::try_from).collect()
+    }
+
     pub(super) async fn load(db: &SqlitePool, id: i64) -> Result<Self, AttemptError> {
         let row = sqlx::query("SELECT * FROM firmware_attempts WHERE id=?")
             .bind(id)
@@ -120,5 +129,120 @@ impl Attempt {
         }
         self.state = next;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
+
+    use super::{Attempt, AttemptError, State};
+
+    async fn database() -> SqlitePool {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&db).await.unwrap();
+        sqlx::query("INSERT INTO firmware_artifacts (sha256, filename, size) VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'test.bin', 1)")
+            .execute(&db)
+            .await
+            .unwrap();
+        db
+    }
+
+    async fn insert(db: &SqlitePool, state: &str) -> i64 {
+        sqlx::query_scalar("INSERT INTO firmware_attempts (device_id, artifact_sha256, model, starting_version, target_version, state) SELECT coalesce(max(device_id), 0) + 1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'model', '1', '2', ? FROM firmware_attempts RETURNING id")
+            .bind(state)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn transitions_enforce_contract_and_reject_stale_updates() {
+        let db = database().await;
+        let id = insert(&db, "eligible").await;
+        let mut attempt = Attempt::load(&db, id).await.unwrap();
+        let stale = attempt.clone();
+        attempt.transition(&db, State::Staging, None).await.unwrap();
+        assert_eq!(attempt.state, State::Staging);
+        assert!(matches!(
+            attempt.transition(&db, State::Succeeded, None).await,
+            Err(AttemptError::Transition)
+        ));
+        let mut stale = stale;
+        assert!(matches!(
+            stale.transition(&db, State::Failed, Some("failed")).await,
+            Err(AttemptError::Stale)
+        ));
+    }
+
+    #[tokio::test]
+    async fn each_active_state_reloads_after_restart_and_terminals_do_not() {
+        let db = database().await;
+        let active = [
+            "eligible",
+            "staging",
+            "staged",
+            "activating",
+            "rebooting",
+            "reconnecting",
+            "verifying",
+            "held",
+        ];
+        for state in active {
+            insert(&db, state).await;
+        }
+        insert(&db, "succeeded").await;
+        insert(&db, "failed").await;
+        let reloaded = Attempt::load_active(&db).await.unwrap();
+        assert_eq!(reloaded.len(), active.len());
+        assert_eq!(
+            reloaded
+                .iter()
+                .map(|attempt| attempt.state)
+                .collect::<Vec<_>>(),
+            active.map(|state| State::parse(state).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_persisted_state_fails_reload_closed() {
+        let db = database().await;
+        let id = insert(&db, "eligible").await;
+        sqlx::query("PRAGMA ignore_check_constraints = ON")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE firmware_attempts SET state='unknown' WHERE id=?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(matches!(
+            Attempt::load_active(&db).await,
+            Err(AttemptError::Transition)
+        ));
+    }
+
+    #[tokio::test]
+    async fn migration_enforces_state_and_one_active_attempt_per_device() {
+        let db = database().await;
+        insert(&db, "eligible").await;
+        assert!(insert_result(&db, 1, "staging").await.is_err());
+        assert!(insert_result(&db, 2, "unknown").await.is_err());
+        insert(&db, "failed").await;
+        insert(&db, "eligible").await;
+    }
+
+    async fn insert_result(
+        db: &SqlitePool,
+        device_id: i64,
+        state: &str,
+    ) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar("INSERT INTO firmware_attempts (device_id, artifact_sha256, model, starting_version, target_version, state) VALUES (?, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'model', '1', '2', ?) RETURNING id")
+            .bind(device_id).bind(state).fetch_one(db).await
     }
 }
