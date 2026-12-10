@@ -35,6 +35,11 @@ use crate::{
 
 use self::framing::Framing;
 
+#[expect(
+    dead_code,
+    reason = "Part 1 defines policy used by the next firmware execution slice"
+)]
+mod eligibility;
 mod framing;
 mod policy;
 mod reclaim;
