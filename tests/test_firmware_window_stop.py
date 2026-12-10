@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from fastapi.testclient import TestClient
 from updater import app as app_module
 from updater import database as db
 from updater import rollout_gate
+from updater.scheduler import AutoUpdateScheduler
 
 
 class _DeviceClient:
@@ -218,6 +220,178 @@ async def test_first_device_failure_stops_all_second_device_writes(
         assert first_calls.index("snapshot") < first_calls.index("snapshot_readback")
         assert first_calls.index("snapshot_readback") < first_calls.index("pre_reboot")
         assert first_calls.index("snapshot_readback") < first_calls.index("flash")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported_serial", [None, "OTHER-SYNTHETIC-SERIAL"])
+async def test_moved_resolved_retry_wrong_serial_stops_scheduled_queue(
+    mock_db, monkeypatch, tmp_path, reported_serial, utc_window_clock,
+):
+    failed_ip, retry_ip, following_ip = "192.0.2.1", "192.0.2.2", "192.0.2.3"
+    old_stop = db.stop_firmware_window(
+        ("firmware", "2026-10-26"), "old-job", failed_ip, "flash", "Upload failed",
+        expected_serial="SYNTHETIC-SERIAL",
+    )
+    db.resolve_firmware_window_stop(old_stop["id"], "admin", "Recovery verified")
+    db.set_setting("schedule_enabled", "true")
+    db.set_setting("firmware_window_ramp_minutes", "30")
+    monkeypatch.setattr(app_module, "_shutting_down", False)
+    monkeypatch.setattr(app_module, "get_driver", lambda _vendor: _MovedRetryClient)
+    monkeypatch.setattr(app_module, "broadcast", AsyncMock())
+    monkeypatch.setattr(app_module, "_persist_device_result", lambda *args: None)
+    guard_time = app_module.datetime.fromtimestamp(utc_window_clock.timestamp(), timezone.utc)
+    monkeypatch.setattr(app_module.services, "validate_time_sources", AsyncMock(return_value=(True, guard_time)))
+    monkeypatch.setattr(app_module, "_scheduled_action_decision", lambda job: (True, None))
+    monkeypatch.setattr(app_module, "_device_needs_update", lambda *args, **kwargs: True)
+    monkeypatch.setattr(app_module, "_select_firmware_for_model", lambda model, files: files["tna-30x"])
+    monkeypatch.setattr(app_module, "_extract_version_from_filename", lambda name: "2.0.0.1")
+    monkeypatch.setattr(app_module, "FIRMWARE_DIR", tmp_path)
+    firmware = "tna-30x-2.0.0-r1.bin"
+    firmware_bytes = b"synthetic firmware"
+    (tmp_path / firmware).write_bytes(firmware_bytes)
+    firmware_sha = hashlib.sha256(firmware_bytes).hexdigest()
+    db.register_firmware(firmware, sha256=firmware_sha)
+    db.record_firmware_window_admission(
+        "tna-30x", firmware_sha, ("firmware", "2026-10-27"),
+        (utc_window_clock + timedelta(minutes=30)).isoformat(),
+    )
+    monkeypatch.setattr(db, "get_cpe_by_ip", lambda ip: {
+        "ip": ip, "username": "u", "password": "p", "auth_status": "ok",
+        "model": "TNA-301", "mac": "02:00:00:00:00:01",
+    } if ip in {retry_ip, following_ip} else None)
+    monkeypatch.setattr(db, "get_access_point", lambda ip: {
+        "ip": "192.0.2.10", "username": "u", "password": "p", "model": "TNA-301",
+    })
+    monkeypatch.setattr(db, "get_cpes_for_ap", lambda _ip: [])
+    scheduler = AutoUpdateScheduler(AsyncMock(), AsyncMock(), utc_clock=lambda: guard_time)
+    monkeypatch.setattr(scheduler, "_weather_admission_reason", lambda *_args: None)
+    monkeypatch.setattr(scheduler, "on_job_completed", lambda *_args: None)
+    monkeypatch.setattr(app_module, "get_scheduler", lambda: scheduler)
+    monkeypatch.setattr(app_module, "_spawn_update_job", lambda job, concurrency: None)
+    job_id = await app_module._start_scheduled_update(
+        ap_ips=[], firmware_file=firmware,
+        device_entries=[
+            {"ip": retry_ip, "role": "cpe", "parent_ap": "192.0.2.10", "resolved_stop_id": old_stop["id"]},
+            {"ip": following_ip, "role": "cpe", "parent_ap": "192.0.2.10"},
+        ], window_key=("firmware", "2026-10-27"), start_hour=0, end_hour=23,
+        schedule_days=["tue"], schedule_timezone="UTC",
+    )
+    job = app_module.update_jobs[job_id]
+    _MovedRetryClient.reported_serial = reported_serial
+    call_log = {}
+    monkeypatch.setattr(_MovedRetryClient, "calls", call_log)
+    monkeypatch.setattr(_DeviceClient, "calls", call_log)
+    await app_module.run_update_job(job, concurrency=1)
+    assert job.devices[retry_ip].status == "failed", (
+        job.cancel_reason, job.devices[retry_ip].status,
+        job.devices[retry_ip].progress_message,
+    )
+    assert "serial did not match" in job.devices[retry_ip].error
+    assert "Firmware writes are stopped" in job.cancel_reason
+    assert "device_info" in _MovedRetryClient.calls[retry_ip]
+    assert not {"pre_reboot", "flash"}.intersection(_MovedRetryClient.calls[retry_ip])
+    assert following_ip not in _MovedRetryClient.calls
+    assert job.devices[retry_ip].status == "failed"
+    assert job.devices[following_ip].status == "cancelled"
+    stop = db.get_firmware_window_stop(job.window_key)
+    assert stop["device_ip"] == retry_ip
+    assert stop["gate"] == "snapshot"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_target", [True, False])
+async def test_moved_resolved_retry_matching_serial_runs_expected_path(
+    mock_db, monkeypatch, tmp_path, utc_window_clock, already_target,
+):
+    failed_ip, retry_ip = "192.0.2.1", "192.0.2.2"
+    old_stop = db.stop_firmware_window(
+        ("firmware", "2026-10-26"), "old-job", failed_ip, "flash", "Upload failed",
+        expected_serial="SYNTHETIC-SERIAL",
+    )
+    db.resolve_firmware_window_stop(old_stop["id"], "admin", "Recovery verified")
+    db.set_setting("schedule_enabled", "true")
+    monkeypatch.setattr(app_module, "_shutting_down", False)
+    monkeypatch.setattr(app_module, "get_driver", lambda _vendor: _MovedRetryClient)
+    monkeypatch.setattr(app_module, "broadcast", AsyncMock())
+    monkeypatch.setattr(app_module, "_persist_device_result", lambda *args: None)
+    monkeypatch.setattr(app_module, "_device_needs_update_for_bank_mode", lambda *args, **kwargs: not already_target)
+    guard_time = app_module.datetime.fromtimestamp(utc_window_clock.timestamp(), timezone.utc)
+    monkeypatch.setattr(app_module.services, "validate_time_sources", AsyncMock(return_value=(True, guard_time)))
+    monkeypatch.setattr(app_module, "_select_firmware_for_model", lambda model, files: files["tna-30x"])
+    monkeypatch.setattr(app_module, "_extract_version_from_filename", lambda name: "2.0.0.1")
+    monkeypatch.setattr(app_module, "FIRMWARE_DIR", tmp_path)
+    firmware = "tna-30x-2.0.0-r1.bin"
+    payload = b"matching synthetic firmware"
+    (tmp_path / firmware).write_bytes(payload)
+    sha = hashlib.sha256(payload).hexdigest()
+    db.register_firmware(firmware, sha256=sha)
+    db.record_firmware_window_admission(
+        "tna-30x", sha, ("firmware", "2026-10-27"),
+        (utc_window_clock + timedelta(minutes=30)).isoformat(),
+    )
+    monkeypatch.setattr(db, "get_cpe_by_ip", lambda ip: {
+        "ip": ip, "username": "u", "password": "p", "auth_status": "ok",
+        "model": "TNA-301", "mac": "02:00:00:00:00:01",
+        "firmware_version": "2.0.0.1" if already_target else "1.0.0.100",
+    } if ip == retry_ip else None)
+    monkeypatch.setattr(db, "get_access_point", lambda ip: {
+        "ip": "192.0.2.10", "username": "u", "password": "p", "model": "TNA-301",
+    })
+    monkeypatch.setattr(db, "get_cpes_for_ap", lambda _ip: [])
+    scheduler = AutoUpdateScheduler(AsyncMock(), AsyncMock(), utc_clock=lambda: guard_time)
+    monkeypatch.setattr(scheduler, "_weather_admission_reason", lambda *_args: None)
+    monkeypatch.setattr(scheduler, "on_job_completed", lambda *_args: None)
+    monkeypatch.setattr(app_module, "get_scheduler", lambda: scheduler)
+    monkeypatch.setattr(app_module, "_spawn_update_job", lambda job, concurrency: None)
+    if not already_target:
+        _install_snapshot_store(monkeypatch)
+    job_id = await app_module._start_scheduled_update(
+        ap_ips=[], firmware_file=firmware,
+        device_entries=[{
+            "ip": retry_ip, "role": "cpe", "parent_ap": "192.0.2.10",
+            "resolved_stop_id": old_stop["id"],
+            "verify_recovery_if_current": already_target,
+        }], window_key=("firmware", "2026-10-27"), start_hour=0, end_hour=23,
+        schedule_days=["tue"], schedule_timezone="UTC",
+    )
+    job = app_module.update_jobs[job_id]
+    _MovedRetryClient.reported_serial = "SYNTHETIC-SERIAL"
+    _MovedRetryClient.reported_version = "2.0.0.1" if already_target else "1.0.0.100"
+    call_log = {}
+    monkeypatch.setattr(_MovedRetryClient, "calls", call_log)
+    monkeypatch.setattr(_DeviceClient, "calls", call_log)
+    await app_module.run_update_job(job, concurrency=1)
+    calls = _MovedRetryClient.calls[retry_ip]
+    if already_target:
+        assert calls.count("device_info") == 1
+        assert job.devices[retry_ip].status == "success", job.devices[retry_ip].error
+        assert not {"pre_reboot", "flash"}.intersection(calls)
+    else:
+        assert job.devices[retry_ip].status == "success", job.devices[retry_ip].error
+        assert calls.count("device_info") >= 2
+        assert calls.index("device_info") < calls.index("pre_reboot") < calls.index("flash")
+        assert job.recovery_locators[retry_ip]["original_ip"] == retry_ip
+        assert "smoke" in calls
+        assert failed_ip not in _MovedRetryClient.calls
+        history = db.get_device_update_history_by_job(job.job_id)
+        assert any(row["ip"] == retry_ip and row["status"] == "success" for row in history)
+
+
+class _MovedRetryClient(_DeviceClient):
+    reported_serial = None
+    reported_version = "1.0.0.100"
+
+    @staticmethod
+    def get_firmware_type_for_model(model):
+        return "tna-30x" if model == "TNA-301" else None
+
+    async def get_device_info(self):
+        self.calls[self.ip].append("device_info")
+        return SimpleNamespace(
+            serial=self.reported_serial,
+            current_version="2.0.0.1" if self.updated else self.reported_version,
+            model="TNA-301",
+        )
 
 
 @pytest.mark.asyncio

@@ -3781,6 +3781,7 @@ class UpdateJob:
     device_roles: Dict[str, str] = field(default_factory=dict)  # IP -> "ap"/"cpe"
     device_parent: Dict[str, str] = field(default_factory=dict)  # CPE IP -> parent AP IP
     recovery_locators: Dict[str, dict] = field(default_factory=dict)
+    resolved_stop_retries: Dict[str, dict] = field(default_factory=dict)
     recovery_only_devices: set[str] = field(default_factory=set)
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
@@ -5222,6 +5223,48 @@ def _retry_resolved_failure_first(entries: list[dict], window_key: tuple | None)
     return entries
 
 
+def _validate_resolved_stop_retry(entry: dict, window_key: tuple | None) -> dict:
+    """Load and validate an explicit retry binding before admitting its job."""
+    stop_id = entry.get("resolved_stop_id")
+    if stop_id is None:
+        return {}
+    if entry.get("role") != "cpe" or not window_key:
+        raise RuntimeError("Resolved-stop retry requires a CPE and maintenance window")
+    with db.get_db() as conn:
+        stop = conn.execute(
+            "SELECT * FROM firmware_window_stops WHERE id = ?", (stop_id,)
+        ).fetchone()
+        if not stop:
+            raise RuntimeError("Resolved-stop retry record is unavailable")
+        stop = dict(stop)
+        unresolved = conn.execute(
+            "SELECT 1 FROM firmware_window_stops WHERE resolved_at IS NULL LIMIT 1"
+        ).fetchone()
+        latest = conn.execute(
+            "SELECT id FROM firmware_window_stops WHERE resolved_at IS NOT NULL "
+            "AND json_extract(window_key, '$[0]') = ? "
+            "ORDER BY resolved_at DESC, stopped_at DESC LIMIT 1",
+            (window_key[0],),
+        ).fetchone()
+    try:
+        prior_key = json.loads(stop["window_key"])
+    except (TypeError, json.JSONDecodeError):
+        prior_key = None
+    if (
+        stop["resolved_at"] is None or unresolved or not latest
+        or latest["id"] != stop_id or stop["device_ip"] == entry["ip"].strip()
+        or not isinstance(prior_key, list) or len(prior_key) != 2
+        or prior_key[0] != window_key[0] or prior_key[1] >= window_key[1]
+        or not stop.get("expected_serial")
+    ):
+        raise RuntimeError("Resolved-stop retry binding could not be verified")
+    return {
+        "stop_id": stop_id,
+        "original_ip": stop["device_ip"],
+        "serial": stop["expected_serial"],
+    }
+
+
 def _compare_versions(a: str, b: str) -> int:
     """Compare two version strings. Returns <0 if a<b, 0 if equal, >0 if a>b."""
     return policy_compare_versions(a, b)
@@ -5316,7 +5359,22 @@ async def _start_scheduled_update(
     ranks = [role_order[entry["role"]] for entry in device_entries]
     if len(entry_ips) != len(set(entry_ips)) or ranks != sorted(ranks):
         raise RuntimeError("device_entries must be unique and ordered CPEs, APs, then switches")
+    resolved_stop_retries = {}
+    retry_entries = [entry for entry in device_entries if entry.get("resolved_stop_id") is not None]
+    if len(retry_entries) > 1:
+        raise RuntimeError("Only one resolved-stop retry can be admitted")
+    for entry in retry_entries:
+        binding = _validate_resolved_stop_retry(entry, window_key)
+        cpe = db.get_cpe_by_ip(entry["ip"].strip())
+        if not cpe or cpe.get("auth_status") != "ok" or not entry.get("parent_ap"):
+            raise RuntimeError("Resolved-stop retry candidate is not a configured CPE")
+        entry["_resolved_stop_retry"] = binding
+        resolved_stop_retries[entry["ip"].strip()] = binding
     device_entries = _retry_resolved_failure_first(device_entries, window_key)
+    if retry_entries:
+        retry_entry = retry_entries[0]
+        device_entries.remove(retry_entry)
+        device_entries.insert(0, retry_entry)
     recovery_requested = {
         entry["ip"].strip() for entry in device_entries
         if entry.get("verify_recovery_if_current") is True
@@ -5447,13 +5505,17 @@ async def _start_scheduled_update(
         enforce_window_cutoff=enforce_window_cutoff,
         window_key=window_key,
         recovery_only_devices=recovery_only_ips,
+        resolved_stop_retries=resolved_stop_retries,
     )
 
     for ip in valid_aps:
         job.devices[ip] = DeviceStatus(ip=ip, role="ap")
     for ap_ip, cpe_ips in ap_cpe_map.items():
         for cpe_ip in cpe_ips:
-            job.devices[cpe_ip] = DeviceStatus(ip=cpe_ip, role="cpe", parent_ap=ap_ip)
+            cpe = db.get_cpe_by_ip(cpe_ip) or {}
+            job.devices[cpe_ip] = DeviceStatus(
+                ip=cpe_ip, role="cpe", parent_ap=ap_ip, model=cpe.get("model"),
+            )
     for sw_ip in valid_switches:
         job.devices[sw_ip] = DeviceStatus(ip=sw_ip, role="switch")
     if not job.device_order:
@@ -6268,8 +6330,12 @@ async def _verify_recovered_device(job: "UpdateJob", ip: str) -> None:
             raise RuntimeError("Device is not reachable after its previous reboot")
         info = await client.get_device_info()
         serial = getattr(info, "serial", None)
-        expected_serial = job.recovery_locators.get(ip, {}).get("serial")
-        if not expected_serial:
+        retry_binding = job.resolved_stop_retries.get(ip)
+        if retry_binding is not None:
+            expected_serial = retry_binding.get("serial")
+        else:
+            expected_serial = job.recovery_locators.get(ip, {}).get("serial")
+        if retry_binding is None and not expected_serial:
             prior_stop = db.get_latest_resolved_firmware_window_stop(ip, job.window_key)
             expected_serial = prior_stop.get("expected_serial") if prior_stop else None
         if not expected_serial or serial != expected_serial:
@@ -6528,12 +6594,18 @@ async def _update_single_device(job: "UpdateJob", ip: str, pass_number: int = 1)
             login_ok = await client.connect()
             if login_ok is not True:
                 raise RuntimeError(login_ok if isinstance(login_ok, str) else "Login failed")
+            info = await client.get_device_info()
+            retry_binding = job.resolved_stop_retries.get(ip)
+            if retry_binding:
+                persisted_serial = retry_binding.get("serial")
+                if not persisted_serial or getattr(info, "serial", None) != persisted_serial:
+                    raise RuntimeError("Resolved-stop retry device serial did not match")
+                expected_serial = persisted_serial
             config = await client.get_config()
             if not config:
                 raise RuntimeError("Configuration snapshot was empty")
             config_json = _canonical_config_json(config)
             config_hash = hashlib.sha256(config_json.encode()).hexdigest()
-            info = await client.get_device_info()
             expected_serial = expected_serial or getattr(info, "serial", None)
             expected_version = getattr(info, "current_version", None)
             model = device_status.model or getattr(info, "model", None)
@@ -6588,6 +6660,9 @@ async def _update_single_device(job: "UpdateJob", ip: str, pass_number: int = 1)
                 current_serial = getattr(info, "serial", None)
                 current_version = getattr(info, "current_version", None)
                 device_status.model = device_status.model or getattr(info, "model", None)
+                retry_binding = job.resolved_stop_retries.get(ip)
+                if retry_binding and current_serial != retry_binding.get("serial"):
+                    raise RuntimeError("Resolved-stop retry device serial did not match")
                 if expected_serial and current_serial != expected_serial:
                     raise RuntimeError("Expected serial changed before pre-update reboot")
                 expected_serial = expected_serial or current_serial
