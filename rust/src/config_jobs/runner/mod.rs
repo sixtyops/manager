@@ -77,6 +77,8 @@ pub(crate) enum ReconcileOutcome {
 pub(crate) trait StageExecutor: Send + Sync {
     /// Return the durable apply attempt dispatched for this job, if any.
     fn outstanding_apply_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>>;
+    /// Return the durable rollback attempt dispatched for this job, if any.
+    fn outstanding_rollback_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>>;
     fn apply(&self, job_id: i64, targets: &[i64]) -> BoxFut<'_, WriteOutcome>;
     fn rollback(
         &self,
@@ -365,7 +367,13 @@ pub(crate) async fn reconcile_outstanding(
     input: GateInput,
 ) -> Result<RunnerOutcome, Error> {
     let stage = stages::load(pool, job_id).await?;
-    let (mut apply_attempt, rollback_attempt) = attempts(pool, job_id).await?;
+    let (mut apply_attempt, mut rollback_attempt) = attempts(pool, job_id).await?;
+    if stage.state == StageState::RollbackPending && rollback_attempt.is_none() {
+        rollback_attempt = exec.outstanding_rollback_attempt(job_id).await;
+        if let Some(attempt) = rollback_attempt {
+            persist_attempt(pool, job_id, "rollback_attempt_id", attempt).await?;
+        }
+    }
     if matches!(
         stage.state,
         StageState::RollbackPending | StageState::RollbackVerifying
@@ -487,6 +495,9 @@ mod tests {
     impl StageExecutor for Fake {
         fn outstanding_apply_attempt(&self, _j: i64) -> BoxFut<'_, Option<i64>> {
             Box::pin(async { Some(107) })
+        }
+        fn outstanding_rollback_attempt(&self, _j: i64) -> BoxFut<'_, Option<i64>> {
+            Box::pin(async { Some(108) })
         }
         fn apply(&self, _j: i64, t: &[i64]) -> BoxFut<'_, WriteOutcome> {
             self.log("apply", t, None);
@@ -722,6 +733,35 @@ mod tests {
             .unwrap();
         assert_eq!(out, RunnerOutcome::RolledBack);
         assert_eq!(fake.reconciled_attempts.lock().unwrap().as_slice(), &[106]);
+    }
+
+    #[tokio::test]
+    async fn restart_finds_rollback_dispatched_before_attempt_id_was_saved() {
+        let pool = db().await;
+        transition(&pool, 1, StageState::ApApplying, "apply")
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::ApVerifying, "verify")
+            .await
+            .unwrap();
+        persist_attempt(&pool, 1, "apply_attempt_id", 105)
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::RollbackPending, "rollback dispatched")
+            .await
+            .unwrap();
+        let fake = Fake {
+            reconcile: Mutex::new(vec![ReconcileOutcome::Verified { attempt_id: 108 }]),
+            ..Fake::default()
+        };
+
+        let out = reconcile_outstanding(&pool, &fake, &config(), 1, &[11], input(true))
+            .await
+            .unwrap();
+
+        assert_eq!(out, RunnerOutcome::RolledBack);
+        assert_eq!(attempts(&pool, 1).await.unwrap(), (Some(105), Some(108)));
+        assert_eq!(fake.reconciled_attempts.lock().unwrap().as_slice(), &[108]);
     }
 
     #[tokio::test]
