@@ -22,6 +22,7 @@ jobs:
     env:
       ACCEPTANCE_TARGET: ${{ inputs.target }}
       ACCEPTANCE_LOAD: '1'
+      ACCEPTANCE_RUST_LOAD: ${{ inputs.target == 'rust' && '1' || '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install the pinned Rust toolchain and musl compiler
