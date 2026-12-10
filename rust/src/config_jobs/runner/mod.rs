@@ -75,6 +75,8 @@ pub(crate) enum ReconcileOutcome {
 /// tests bind a fake. Rollback receives only the failed stage's targets
 /// and the stored pre-stage snapshot reference.
 pub(crate) trait StageExecutor: Send + Sync {
+    /// Return the durable apply attempt dispatched for this job, if any.
+    fn outstanding_apply_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>>;
     fn apply(&self, job_id: i64, targets: &[i64]) -> BoxFut<'_, WriteOutcome>;
     fn rollback(
         &self,
@@ -258,7 +260,13 @@ async fn finish_verifying(
             let rb = exec.rollback(job_id, targets, snapshot_ref).await;
             persist_attempt(pool, job_id, "rollback_attempt_id", rb.attempt_id()).await?;
             if !rb.verified() {
-                transition(pool, job_id, StageState::Held, "rollback unverified").await?;
+                transition(
+                    pool,
+                    job_id,
+                    StageState::RollbackVerifying,
+                    "rollback read-back required",
+                )
+                .await?;
                 return Ok(RunnerOutcome::Held);
             }
             transition(
@@ -357,7 +365,7 @@ pub(crate) async fn reconcile_outstanding(
     input: GateInput,
 ) -> Result<RunnerOutcome, Error> {
     let stage = stages::load(pool, job_id).await?;
-    let (apply_attempt, rollback_attempt) = attempts(pool, job_id).await?;
+    let (mut apply_attempt, rollback_attempt) = attempts(pool, job_id).await?;
     if matches!(
         stage.state,
         StageState::RollbackPending | StageState::RollbackVerifying
@@ -379,6 +387,17 @@ pub(crate) async fn reconcile_outstanding(
         }
         transition(pool, job_id, StageState::Held, "rollback still unknown").await?;
         return Ok(RunnerOutcome::Held);
+    }
+    if apply_attempt.is_none()
+        && matches!(
+            stage.state,
+            StageState::ApApplying | StageState::SiteApplying | StageState::FleetApplying
+        )
+    {
+        apply_attempt = exec.outstanding_apply_attempt(job_id).await;
+        if let Some(attempt) = apply_attempt {
+            persist_attempt(pool, job_id, "apply_attempt_id", attempt).await?;
+        }
     }
     let Some(attempt) = apply_attempt else {
         return Err(Error::NotReady);
@@ -451,6 +470,7 @@ mod tests {
         rollback: Mutex<Vec<WriteOutcome>>,
         reconcile: Mutex<Vec<ReconcileOutcome>>,
         calls: Mutex<Vec<ExecutorCall>>,
+        reconciled_attempts: Mutex<Vec<i64>>,
     }
     impl Fake {
         fn log(&self, name: &str, targets: &[i64], snap: Option<&str>) {
@@ -465,6 +485,9 @@ mod tests {
         }
     }
     impl StageExecutor for Fake {
+        fn outstanding_apply_attempt(&self, _j: i64) -> BoxFut<'_, Option<i64>> {
+            Box::pin(async { Some(107) })
+        }
         fn apply(&self, _j: i64, t: &[i64]) -> BoxFut<'_, WriteOutcome> {
             self.log("apply", t, None);
             Box::pin(async move { self.apply.lock().unwrap().remove(0) })
@@ -475,7 +498,7 @@ mod tests {
         }
         fn reconcile(&self, _j: i64, a: i64) -> BoxFut<'_, ReconcileOutcome> {
             self.log("reconcile", &[], None);
-            let _ = a;
+            self.reconciled_attempts.lock().unwrap().push(a);
             Box::pin(async move { self.reconcile.lock().unwrap().remove(0) })
         }
     }
@@ -659,18 +682,53 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out, RunnerOutcome::Held);
+        assert_eq!(state(&pool).await, StageState::RollbackVerifying);
         assert_eq!(attempts(&pool, 1).await.unwrap(), (Some(105), Some(106)));
         assert!(fake.calls().iter().any(|c| c.0 == "rollback"));
     }
 
     #[tokio::test]
-    async fn restart_reconciles_outstanding_attempt_without_new_write() {
+    async fn restart_reconciles_uncertain_rollback_attempt() {
         let pool = db().await;
-        // Simulate a crash after the permit/attempt committed.
-        transition(&pool, 1, StageState::ApApplying, "crash")
+        transition(&pool, 1, StageState::ApApplying, "apply")
             .await
             .unwrap();
-        persist_attempt(&pool, 1, "apply_attempt_id", 107)
+        transition(&pool, 1, StageState::ApVerifying, "verify")
+            .await
+            .unwrap();
+        persist_attempt(&pool, 1, "apply_attempt_id", 105)
+            .await
+            .unwrap();
+        transition(&pool, 1, StageState::RollbackPending, "rollback")
+            .await
+            .unwrap();
+        transition(
+            &pool,
+            1,
+            StageState::RollbackVerifying,
+            "uncertain rollback",
+        )
+        .await
+        .unwrap();
+        persist_attempt(&pool, 1, "rollback_attempt_id", 106)
+            .await
+            .unwrap();
+        let fake = Fake {
+            reconcile: Mutex::new(vec![ReconcileOutcome::Verified { attempt_id: 106 }]),
+            ..Fake::default()
+        };
+        let out = reconcile_outstanding(&pool, &fake, &config(), 1, &[11], input(true))
+            .await
+            .unwrap();
+        assert_eq!(out, RunnerOutcome::RolledBack);
+        assert_eq!(fake.reconciled_attempts.lock().unwrap().as_slice(), &[106]);
+    }
+
+    #[tokio::test]
+    async fn restart_reconciles_outstanding_attempt_without_new_write() {
+        let pool = db().await;
+        // Simulate a crash after dispatch, before the stage stores the attempt ID.
+        transition(&pool, 1, StageState::ApApplying, "crash")
             .await
             .unwrap();
         let fake = Fake {
@@ -682,6 +740,8 @@ mod tests {
             .unwrap();
         assert_eq!(out, RunnerOutcome::Passed);
         assert_eq!(state(&pool).await, StageState::ApPassed);
+        assert_eq!(attempts(&pool, 1).await.unwrap(), (Some(107), None));
+        assert_eq!(fake.reconciled_attempts.lock().unwrap().as_slice(), &[107]);
         assert_eq!(fake.calls(), vec![("reconcile".into(), vec![], None)]);
     }
 
