@@ -82,7 +82,8 @@ pub async fn serve_with_backup_clock(
     backup_utc_ms: impl Fn() -> i64 + Send + Sync + 'static,
 ) -> Result<(), StartupError> {
     let config = Config::load().await?;
-    if config.worker_enabled {
+    let config_worker = crate::config_jobs::worker::Worker::production();
+    if config.worker_enabled && !config_worker.is_available() {
         return Err(StartupError::ConfigWorkerUnavailable);
     }
     let public_origin = config.public_origin()?;

@@ -560,7 +560,7 @@ mod tests {
         admission::ClaimWriter,
         auth::standards::drift::{Plan, PlanKey},
         bootstrap::storage::MIGRATIONS,
-        config_jobs::scheduler::admit_safe_plan,
+        config_jobs::worker::Worker as MountedWorker,
     };
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::{sync::Mutex, time::Instant};
@@ -667,56 +667,102 @@ mod tests {
         sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'site')")
             .execute(&pool)
             .await?;
-        let job = admit_safe_plan(&pool, "1", &plan(), WINDOW_START - 1_000).await?;
-        let monotonic = Instant::now();
-        let reading = |utc_ms| ClockReading { utc_ms, monotonic };
-        let queue = Queue::new(pool.clone(), ClaimWriter, || reading(WINDOW_START - 1_000)).await?;
         let fake = Fake {
             apply: Mutex::new(vec![WriteOutcome::Uncertain { attempt_id: 77 }]),
             reconcile: Mutex::new(vec![ReconcileOutcome::StillUnknown { attempt_id: 77 }]),
             ..Fake::default()
         };
+        let worker = MountedWorker::with_test_executor(&fake);
+        let job = worker
+            .admit_safe_plan(&pool, "1", &plan(), WINDOW_START - 1_000)
+            .await?;
+        let repeated = worker
+            .admit_safe_plan(&pool, "1", &plan(), WINDOW_START - 500)
+            .await?;
+        assert_eq!(job, repeated);
+        let monotonic = Instant::now();
+        let reading = |utc_ms| ClockReading { utc_ms, monotonic };
+        let queue = Queue::new(pool.clone(), ClaimWriter, || reading(WINDOW_START - 1_000)).await?;
         let checks = PassingChecks;
+        let unavailable = MountedWorker::production();
         let before = WINDOW_START - 1;
         let before_request =
             LeaseRequest::new("worker-before", reading(before), WINDOW_START + 60_000)?;
-        let waiting = run_window(
-            &pool,
-            &queue,
-            &fake,
-            &checks,
-            &config(),
-            job,
-            "1",
-            &before_request,
-            || reading(before),
-            &scheduled_window(),
-            &[7],
-            input(true),
-            input(true),
-        )
-        .await?;
+        let claim_count_before =
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM queue_site_leases WHERE job_id = ?")
+                .bind(job)
+                .fetch_one(&pool)
+                .await?;
+        assert!(matches!(
+            unavailable
+                .run_window(
+                    &pool,
+                    &queue,
+                    &checks,
+                    &config(),
+                    job,
+                    "1",
+                    &before_request,
+                    || reading(before),
+                    &scheduled_window(),
+                    &[7],
+                    input(true),
+                    input(true),
+                )
+                .await,
+            Err(crate::config_jobs::worker::Error::MissingExecutor)
+        ));
+        let claim_count_after =
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM queue_site_leases WHERE job_id = ?")
+                .bind(job)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(claim_count_before, claim_count_after);
+
+        let waiting = worker
+            .run_window(
+                &pool,
+                &queue,
+                &checks,
+                &config(),
+                job,
+                "1",
+                &before_request,
+                || reading(before),
+                &scheduled_window(),
+                &[7],
+                input(true),
+                input(true),
+            )
+            .await?;
         assert_eq!(waiting, None);
         assert_eq!(fake.calls().len(), 0);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT state FROM queue_jobs WHERE id = ?")
+                .bind(job)
+                .fetch_one(&pool)
+                .await?,
+            "queued"
+        );
 
         let during = WINDOW_START + 60_000;
         let during_request = LeaseRequest::new("worker-during", reading(during), during + 120_000)?;
-        let dispatched = run_window(
-            &pool,
-            &queue,
-            &fake,
-            &checks,
-            &config(),
-            job,
-            "1",
-            &during_request,
-            || reading(during),
-            &scheduled_window(),
-            &[7],
-            input(true),
-            input(true),
-        )
-        .await?;
+        let dispatched = worker
+            .run_window(
+                &pool,
+                &queue,
+                &checks,
+                &config(),
+                job,
+                "1",
+                &during_request,
+                || reading(during),
+                &scheduled_window(),
+                &[7],
+                input(true),
+                input(true),
+            )
+            .await?;
         assert_eq!(dispatched, Some(RunnerOutcome::Held));
         assert_eq!(
             fake.calls().iter().filter(|call| call.0 == "apply").count(),
@@ -741,22 +787,22 @@ mod tests {
         let restarted = Queue::new(pool.clone(), ClaimWriter, || recovery_clock).await?;
         let recovery_request =
             LeaseRequest::new("worker-recovery", recovery_clock, after_restart + 120_000)?;
-        let recovered = run_window(
-            &pool,
-            &restarted,
-            &fake,
-            &checks,
-            &config(),
-            job,
-            "1",
-            &recovery_request,
-            || recovery_clock,
-            &scheduled_window(),
-            &[7],
-            input(true),
-            input(true),
-        )
-        .await?;
+        let recovered = worker
+            .run_window(
+                &pool,
+                &restarted,
+                &checks,
+                &config(),
+                job,
+                "1",
+                &recovery_request,
+                || recovery_clock,
+                &scheduled_window(),
+                &[7],
+                input(true),
+                input(true),
+            )
+            .await?;
         assert_eq!(recovered, Some(RunnerOutcome::Reconciled));
         assert_eq!(stages::load(&pool, job).await?.state, StageState::Held);
         let calls = fake.calls();
