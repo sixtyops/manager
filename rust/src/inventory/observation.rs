@@ -66,7 +66,6 @@ impl CurrentDevice {
             )
             && !identity.serial.is_empty()
             && !identity.firmware.is_empty()
-            && (identity.role != read_contract::Role::Cpe || !identity.interface_macs.is_empty())
             && self
                 .verified_serial
                 .as_ref()
@@ -184,6 +183,7 @@ impl Inventory {
             .await?;
             if let Some((_, identity)) = proof
                 && identity.role == read_contract::Role::Cpe
+                && !identity.interface_macs.is_empty()
             {
                 Self::write_interface_macs(&mut tx, fence.device_id, &identity.interface_macs)
                     .await?;

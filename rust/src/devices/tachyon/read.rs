@@ -232,9 +232,6 @@ async fn read_identity(
             .collect::<Vec<_>>();
         macs.sort_unstable();
         macs.dedup();
-        if macs.is_empty() {
-            return Err(ReadError::IdentityMismatch);
-        }
         macs
     } else {
         Vec::new()

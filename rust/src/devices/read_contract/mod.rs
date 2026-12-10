@@ -31,7 +31,9 @@ pub struct Identity {
     pub serial: String,
     pub role: Role,
     pub firmware: String,
+    #[serde(skip_serializing)]
     pub interface_macs: Vec<String>,
+    #[serde(skip_serializing)]
     pub peers: Option<Vec<AssociatedPeer>>,
 }
 
