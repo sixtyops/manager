@@ -1,5 +1,6 @@
 pub mod capability;
 mod groups;
+pub mod presets;
 pub(crate) mod scope;
 mod web;
 
