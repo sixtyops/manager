@@ -308,7 +308,11 @@ pub(crate) async fn run(
             return report;
         }
         if !probe.check(&step.label, &step.targets).await {
-            report.state = State::Held;
+            let order: Vec<SupervisedStep> = done.iter().rev().cloned().collect();
+            revert(exec, probe, job_id, &order, &mut report).await;
+            if report.state != State::RecoveryPending {
+                report.state = State::Held;
+            }
             report
                 .events
                 .push(Event::held("management_path_down", Some(&step.label)));
