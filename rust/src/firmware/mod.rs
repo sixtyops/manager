@@ -55,6 +55,11 @@ mod policy;
 mod reclaim;
 #[expect(
     dead_code,
+    reason = "B7d rollout engine connects to B7a stage dispatch in a later slice"
+)]
+mod rollout;
+#[expect(
+    dead_code,
     reason = "Stage dispatch is wired into the executor in a later slice"
 )]
 mod stage;
