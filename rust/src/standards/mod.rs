@@ -1,4 +1,5 @@
 pub mod capability;
+pub(crate) mod drift;
 mod groups;
 pub(crate) mod scope;
 mod web;
