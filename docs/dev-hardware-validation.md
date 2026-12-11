@@ -335,8 +335,10 @@ local poll. It uses one bank only. The lane runs `local-poll` to record AP
 versions and fingerprints.
 
 The `rust-peer-poll` mode builds the checked-out Rust binary with the `bench`
-feature. It seeds a temporary database with the CPE at its saved stale address,
-polls the approved AP once, then reads back the CPE row. The mode passes only
+feature. Set `SIXTYOPS_BENCH_AP_MODEL` to the expected AP model token. The
+access files contain credentials and device identity fields only. It seeds a
+temporary database with the CPE at its saved stale address, polls the approved
+AP once, then reads back the CPE row. The mode passes only
 when the saved CPE serial matches and the row has both the new AP and a new
 valid address. It does not call Manager or use a write API. Use `--dry-run` to
 validate the access files and print the plan without contacting a device.

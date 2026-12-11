@@ -22,6 +22,7 @@ use crate::{
 const MANAGER_HOST: &str = "sixtyops-dev.infra.treehouse.mn";
 const AP_FILE_ENV: &str = "SIXTYOPS_BENCH_AP_ACCESS_FILE";
 const MANAGER_FILE_ENV: &str = "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE";
+const AP_MODEL_ENV: &str = "SIXTYOPS_BENCH_AP_MODEL";
 
 struct Inputs {
     ap_ip: String,
@@ -70,16 +71,39 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn read_inputs() -> Result<Inputs, Box<dyn Error>> {
+    let ap_model = expected_ap_model(
+        env::var_os(AP_MODEL_ENV)
+            .as_deref()
+            .and_then(|v| v.to_str()),
+    )?;
     let manager_path = env::var_os(MANAGER_FILE_ENV)
         .map(PathBuf::from)
         .ok_or("rust-peer-poll: Manager access file path is missing")?;
     let ap_path = env::var_os(AP_FILE_ENV)
         .map(PathBuf::from)
         .ok_or("rust-peer-poll: AP access file path is missing")?;
-    read_inputs_from(&manager_path, &ap_path)
+    read_inputs_from(&manager_path, &ap_path, ap_model)
 }
 
-fn read_inputs_from(manager_path: &Path, ap_path: &Path) -> Result<Inputs, Box<dyn Error>> {
+fn expected_ap_model(value: Option<&str>) -> Result<String, Box<dyn Error>> {
+    let model = value
+        .filter(|value| !value.is_empty())
+        .ok_or("rust-peer-poll: SIXTYOPS_BENCH_AP_MODEL is required")?;
+    if model.len() > 32
+        || !model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err("rust-peer-poll: invalid SIXTYOPS_BENCH_AP_MODEL".into());
+    }
+    Ok(model.to_owned())
+}
+
+fn read_inputs_from(
+    manager_path: &Path,
+    ap_path: &Path,
+    ap_model: String,
+) -> Result<Inputs, Box<dyn Error>> {
     let manager = read_access_file(manager_path)?;
     let manager_url = field(&manager, "Manager URL")?;
     let url = url::Url::parse(manager_url).map_err(|_| "rust-peer-poll: invalid Manager URL")?;
@@ -91,7 +115,6 @@ fn read_inputs_from(manager_path: &Path, ap_path: &Path) -> Result<Inputs, Box<d
     ap_ip
         .parse::<IpAddr>()
         .map_err(|_| "rust-peer-poll: invalid AP address")?;
-    let ap_model = field(&ap, "AP model")?.to_owned();
     let cpe_stale_ip = field(&ap, "303X SM IP")?.to_owned();
     cpe_stale_ip
         .parse::<IpAddr>()
@@ -418,7 +441,8 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::{
-        Inputs, move_readback_mismatches, read_access_file, read_inputs_from, seed_runtime,
+        Inputs, expected_ap_model, move_readback_mismatches, read_access_file, read_inputs_from,
+        seed_runtime,
     };
 
     #[tokio::test]
@@ -455,13 +479,14 @@ mod tests {
         fs::write(
             &ap,
             format!(
-                "AP IP: 192.0.2.21\nAP model: TNA-303X\nAP serial: bench-ap-serial\nAP certificate SHA256: {}\nShared device username: bench-user\nShared device password: fake-device-password\n303X SM IP: 192.0.2.22\n303X SM serial: bench-cpe-serial\n303X SM MAC: 02:00:00:00:00:22\n303X SM certificate SHA256: {}\n",
+                "AP IP: 192.0.2.21\nAP serial: bench-ap-serial\nAP certificate SHA256: {}\nShared device username: bench-user\nShared device password: fake-device-password\n303X SM IP: 192.0.2.22\n303X SM serial: bench-cpe-serial\n303X SM MAC: 02:00:00:00:00:22\n303X SM certificate SHA256: {}\n",
                 "a".repeat(64),
                 "b".repeat(64),
             ),
         )
         .unwrap();
-        let inputs = read_inputs_from(&manager, &ap).unwrap();
+        let inputs =
+            read_inputs_from(&manager, &ap, expected_ap_model(Some("TNA-303X")).unwrap()).unwrap();
         assert_eq!(inputs.ap_ip, "192.0.2.21");
         assert_eq!(inputs.ap_model, "TNA-303X");
         assert_eq!(inputs.cpe_stale_ip, "192.0.2.22");
@@ -470,26 +495,20 @@ mod tests {
     }
 
     #[test]
-    fn access_file_requires_expected_ap_model() {
-        let directory = tempfile::tempdir().unwrap();
-        let manager = directory.path().join("manager-access");
-        fs::write(
-            &manager,
-            "Manager URL: https://sixtyops-dev.infra.treehouse.mn\n",
-        )
-        .unwrap();
-        let ap = directory.path().join("ap-access");
-        fs::write(
-            &ap,
-            format!(
-                "AP IP: 192.0.2.21\nAP serial: bench-ap-serial\nAP certificate SHA256: {}\nShared device username: bench-user\nShared device password: fake-device-password\n303X SM IP: 192.0.2.22\n303X SM serial: bench-cpe-serial\n303X SM MAC: 02:00:00:00:00:22\n303X SM certificate SHA256: {}\n",
-                "a".repeat(64),
-                "b".repeat(64),
-            ),
-        )
-        .unwrap();
-        let error = read_inputs_from(&manager, &ap).err().unwrap().to_string();
-        assert_eq!(error, "rust-peer-poll: access file lacks AP model");
+    fn expected_ap_model_requires_a_short_ascii_token() {
+        assert_eq!(
+            expected_ap_model(None).unwrap_err().to_string(),
+            "rust-peer-poll: SIXTYOPS_BENCH_AP_MODEL is required"
+        );
+        assert_eq!(
+            expected_ap_model(Some("")).unwrap_err().to_string(),
+            "rust-peer-poll: SIXTYOPS_BENCH_AP_MODEL is required"
+        );
+        let too_long = "a".repeat(33);
+        for model in ["TNA 303X", "TNA_303X", "TNA-303Xé", too_long.as_str()] {
+            assert!(expected_ap_model(Some(model)).is_err());
+        }
+        assert_eq!(expected_ap_model(Some("TNA-303X")).unwrap(), "TNA-303X");
     }
 
     #[test]
