@@ -3873,7 +3873,11 @@ def _firmware_window_key_start_date(window_key, expected_schedule: str) -> date 
 
 
 def _stop_firmware_window(job: "UpdateJob", ip: str, gate: str, reason: str):
-    expected_serial = job.recovery_locators.get(ip, {}).get("serial")
+    retry_binding = job.resolved_stop_retries.get(ip, {})
+    expected_serial = (
+        job.recovery_locators.get(ip, {}).get("serial")
+        or retry_binding.get("serial")
+    )
     stop = db.stop_firmware_window(
         job.window_key, job.job_id, ip, gate, reason, expected_serial=expected_serial,
     ) if job.window_key else None
@@ -5378,6 +5382,7 @@ async def _start_scheduled_update(
     recovery_requested = {
         entry["ip"].strip() for entry in device_entries
         if entry.get("verify_recovery_if_current") is True
+        or entry.get("resolved_stop_id") is not None
     }
     requested_ap_ips = [entry["ip"].strip() for entry in device_entries if entry["role"] == "ap"]
 
@@ -6602,6 +6607,21 @@ async def _update_single_device(job: "UpdateJob", ip: str, pass_number: int = 1)
                 if not persisted_serial or getattr(info, "serial", None) != persisted_serial:
                     raise RuntimeError("Resolved-stop retry device serial did not match")
                 expected_serial = persisted_serial
+                live_version = _normalize_version(getattr(info, "current_version", None))
+                target_version = _normalize_version(
+                    _extract_version_from_filename(Path(fw_path).name)
+                )
+                if target_version and live_version == target_version:
+                    # Inventory can lag a completed update. Verify the authenticated
+                    # device read through the normal read-only recovery checks.
+                    job.recovery_locators[ip] = {
+                        **saved_locator,
+                        "ip": getattr(client, "ip", ip),
+                        "serial": expected_serial,
+                    }
+                    job.recovery_only_devices.add(ip)
+                    await _verify_recovered_device(job, ip)
+                    return
             config = await client.get_config()
             if not config:
                 raise RuntimeError("Configuration snapshot was empty")

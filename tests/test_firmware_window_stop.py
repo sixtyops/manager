@@ -299,9 +299,9 @@ async def test_moved_resolved_retry_wrong_serial_stops_scheduled_queue(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("already_target", [True, False])
+@pytest.mark.parametrize("already_target,stale_inventory", [(True, False), (False, False), (False, True)])
 async def test_moved_resolved_retry_matching_serial_runs_expected_path(
-    mock_db, monkeypatch, tmp_path, utc_window_clock, already_target,
+    mock_db, monkeypatch, tmp_path, utc_window_clock, already_target, stale_inventory,
 ):
     failed_ip, retry_ip = "192.0.2.1", "192.0.2.2"
     old_stop = db.stop_firmware_window(
@@ -314,7 +314,7 @@ async def test_moved_resolved_retry_matching_serial_runs_expected_path(
     monkeypatch.setattr(app_module, "get_driver", lambda _vendor: _MovedRetryClient)
     monkeypatch.setattr(app_module, "broadcast", AsyncMock())
     monkeypatch.setattr(app_module, "_persist_device_result", lambda *args: None)
-    monkeypatch.setattr(app_module, "_device_needs_update_for_bank_mode", lambda *args, **kwargs: not already_target)
+    monkeypatch.setattr(app_module, "_device_needs_update_for_bank_mode", lambda *args, **kwargs: stale_inventory or not already_target)
     guard_time = app_module.datetime.fromtimestamp(utc_window_clock.timestamp(), timezone.utc)
     monkeypatch.setattr(app_module.services, "validate_time_sources", AsyncMock(return_value=(True, guard_time)))
     monkeypatch.setattr(app_module, "_select_firmware_for_model", lambda model, files: files["tna-30x"])
@@ -350,22 +350,22 @@ async def test_moved_resolved_retry_matching_serial_runs_expected_path(
         device_entries=[{
             "ip": retry_ip, "role": "cpe", "parent_ap": "192.0.2.10",
             "resolved_stop_id": old_stop["id"],
-            "verify_recovery_if_current": already_target,
+            **({"verify_recovery_if_current": True} if already_target else {}),
         }], window_key=("firmware", "2026-10-27"), start_hour=0, end_hour=23,
         schedule_days=["tue"], schedule_timezone="UTC",
     )
     job = app_module.update_jobs[job_id]
     _MovedRetryClient.reported_serial = "SYNTHETIC-SERIAL"
-    _MovedRetryClient.reported_version = "2.0.0.1" if already_target else "1.0.0.100"
+    _MovedRetryClient.reported_version = "2.0.0.1" if already_target or stale_inventory else "1.0.0.100"
     call_log = {}
     monkeypatch.setattr(_MovedRetryClient, "calls", call_log)
     monkeypatch.setattr(_DeviceClient, "calls", call_log)
     await app_module.run_update_job(job, concurrency=1)
     calls = _MovedRetryClient.calls[retry_ip]
-    if already_target:
-        assert calls.count("device_info") == 1
+    if already_target or stale_inventory:
+        assert calls.count("device_info") >= 1
         assert job.devices[retry_ip].status == "success", job.devices[retry_ip].error
-        assert not {"pre_reboot", "flash"}.intersection(calls)
+        assert not {"snapshot", "pre_reboot", "flash"}.intersection(calls)
     else:
         assert job.devices[retry_ip].status == "success", job.devices[retry_ip].error
         assert calls.count("device_info") >= 2
