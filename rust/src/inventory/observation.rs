@@ -8,6 +8,12 @@ use crate::{
 
 use super::{DeviceInput, Inventory, InventoryError, Role};
 
+const VERIFIED_POLL_INTERVAL_SECONDS: i64 = 88;
+
+fn verified_poll_due_at(observed_at: i64) -> i64 {
+    observed_at + VERIFIED_POLL_INTERVAL_SECONDS
+}
+
 pub(crate) struct PollFence<'a> {
     pub device_id: i64,
     pub revision: i64,
@@ -217,17 +223,20 @@ impl Inventory {
         sqlx::query(
             "UPDATE devices SET last_poll_operation_key = ?1, last_error = ?2, pending_fingerprint = ?3,
                  verified_serial = COALESCE(?4, verified_serial),
-                 firmware_version = COALESCE(?5, firmware_version), next_poll_at = unixepoch() + ?6,
-                 pinned_fingerprint = CASE WHEN NOT ?7 THEN pinned_fingerprint END,
-                 pin_approved_by = CASE WHEN NOT ?7 THEN pin_approved_by END,
-                 pin_approved_at = CASE WHEN NOT ?7 THEN pin_approved_at END WHERE id = ?8",
+                 firmware_version = COALESCE(?5, firmware_version),
+                 next_poll_at = CASE WHEN ?7 THEN ?8 ELSE unixepoch() + ?6 END,
+                 pinned_fingerprint = CASE WHEN NOT ?9 THEN pinned_fingerprint END,
+                 pin_approved_by = CASE WHEN NOT ?9 THEN pin_approved_by END,
+                 pin_approved_at = CASE WHEN NOT ?9 THEN pin_approved_at END WHERE id = ?10",
         )
         .bind(key)
         .bind(error)
         .bind(pending)
         .bind(proof.map(|identity| &identity.serial))
         .bind(proof.map(|identity| &identity.firmware))
-        .bind(if proof.is_some() { 90 } else { 120 })
+        .bind(if proof.is_some() { VERIFIED_POLL_INTERVAL_SECONDS } else { 120 })
+        .bind(proof.is_some())
+        .bind(verified_poll_due_at(at))
         .bind(clear_pin)
         .bind(id)
         .execute(&mut **tx)

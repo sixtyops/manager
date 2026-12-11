@@ -58,6 +58,7 @@ jobs:
       - name: Run the load gate and stress case
         env:
           ACCEPTANCE_LOAD_REPORT: ${{ runner.temp }}/manager-load.jsonl
+          MANAGER_LOAD_TIMINGS: '1'
         run: |
           ulimit -n 16384
           python -m pytest -v -s --tb=short acceptance/load

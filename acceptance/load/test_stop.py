@@ -17,7 +17,7 @@ from acceptance.auth import complete_setup, login
 from acceptance.fakes import serve_fake_devices, server
 
 from .measure import record
-from .workload import Fleet, json_response
+from .workload import Fleet, all_aps, json_response
 
 pytestmark = [
     pytest.mark.skipif(os.environ.get("ACCEPTANCE_LOAD") != "1", reason="Opt-in Linux load stage"),
@@ -40,6 +40,7 @@ class DeviceBarrier:
     def __init__(self, fleet):
         self.fleet = fleet
         self.write_ip = fleet.ips[0]
+        self.poll_ip = fleet.ips[100]
         self.write_in_flight = Event()
         self.watch_polls = Event()
         self.poll_in_flight = Event()
@@ -67,12 +68,16 @@ class DeviceBarrier:
                 barrier.hold()
                 self.reply(b'{"success":true}')
 
-        def with_poll_barrier(base):
+        def with_poll_barrier(base, ip):
             class PollHandler(base):
                 def reply(self, body, *, cookie=None):
                     hold = False
                     url = urlsplit(self.path)
-                    if url.path == "/cgi.lua/status" and parse_qs(url.query).get("type") == ["wireless,zones"]:
+                    if (
+                        ip == barrier.poll_ip
+                        and url.path == "/cgi.lua/status"
+                        and parse_qs(url.query).get("type") == ["wireless,zones"]
+                    ):
                         with barrier.fleet.lock:
                             hold = barrier.watch_polls.is_set()
                             if hold:
@@ -85,7 +90,7 @@ class DeviceBarrier:
             return PollHandler
 
         return {
-            ip: WriteHandler if ip == self.write_ip else with_poll_barrier(base)
+            ip: WriteHandler if ip == self.write_ip else with_poll_barrier(base, ip)
             for ip, base in handlers.items()
         }
 
@@ -202,19 +207,29 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
             ):
                 complete_setup(client, admin_password)
                 login(client, "admin", admin_password)
-                fleet.seed(client, target_name=target.name)
+                fleet.seed(client, target_name=target.name, db_path=target.db_path)
                 assert fleet.health_started.wait(30), "Fleet did not start polling"
                 if target.name == "python" and client.get("/api/config/stop", timeout=10).status_code == 404:
                     stop_manager(client, target.name, fleet, reason)
                     pytest.fail("Stop POST exists but Stop state is unavailable")
 
-                aps = json_response(client.get("/api/aps", timeout=20))["aps"]
+                aps = all_aps(client)
                 assert {ap["ip"] for ap in aps} == fleet.ip_set
                 active_target = str(next(ap["id"] for ap in aps if ap["ip"] == barrier.write_ip))
                 targets = [str(ap["id"]) for ap in aps if ap["ip"] != barrier.write_ip][:32]
                 assert len(set(targets)) == 32
+                ready_by = time.monotonic() + 30
+                while True:
+                    current = json_response(client.get("/api/aps", params={"limit": 500}, timeout=10))["aps"]
+                    active_ap = next(ap for ap in current if str(ap["id"]) == active_target)
+                    if active_ap["status"] == "online":
+                        break
+                    assert time.monotonic() < ready_by, "The write target did not become verified"
+                    time.sleep(0.1)
                 first = admit(client, active_target, "192.0.2.1")
-                assert barrier.write_in_flight.wait(30), "The first job did not reach the fake"
+                if not barrier.write_in_flight.wait(30):
+                    detail = json_response(client.get(f"/api/config-jobs/{first}", timeout=10))
+                    pytest.fail(f"The first job did not reach the fake: {detail}")
                 waiting = admit(client, active_target, "192.0.2.2")
                 assert waiting != first
                 assert job_state(client, waiting) in PENDING_STATES
