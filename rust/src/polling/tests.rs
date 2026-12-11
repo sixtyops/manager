@@ -262,6 +262,15 @@ fn reserve_polls_uses_configured_concurrency() {
     assert_eq!(reserved.last().map(|poll| poll.2), Some(52));
 }
 
+#[test]
+fn reserve_polls_never_borrows_first_contact_slots_for_health() {
+    let due = (1..=48).map(|id| (id, 0, id, false)).collect();
+    let mut cursor = 0;
+    let reserved = reserve_polls(due, &HashMap::new(), &VecDeque::new(), &mut cursor, 48);
+    assert_eq!(reserved.len(), 32);
+    assert!(reserved.iter().all(|poll| !poll.3));
+}
+
 #[tokio::test]
 async fn failed_claim_readback_keeps_the_device_fenced_and_releases_restore() {
     let (_root, database, service, inventory) = poll_fixture("TNA-303X").await;

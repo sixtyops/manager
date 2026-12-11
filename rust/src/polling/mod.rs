@@ -333,11 +333,12 @@ fn reserve_polls(
         if available == 0 {
             break;
         }
-        let borrowed = if first_contact {
-            &mut health_available
-        } else {
-            &mut first_available
-        };
+        // Health polls must stay within their own cap. Only first-contact
+        // polls may borrow unused health capacity.
+        if !first_contact {
+            continue;
+        }
+        let borrowed = &mut health_available;
         if *borrowed > 0 {
             *borrowed -= 1;
             available -= 1;

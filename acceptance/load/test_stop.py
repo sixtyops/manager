@@ -227,7 +227,9 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
                     assert time.monotonic() < ready_by, "The write target did not become verified"
                     time.sleep(0.1)
                 first = admit(client, active_target, "192.0.2.1")
-                assert barrier.write_in_flight.wait(30), "The first job did not reach the fake"
+                if not barrier.write_in_flight.wait(30):
+                    detail = json_response(client.get(f"/api/config-jobs/{first}", timeout=10))
+                    pytest.fail(f"The first job did not reach the fake: {detail}")
                 waiting = admit(client, active_target, "192.0.2.2")
                 assert waiting != first
                 assert job_state(client, waiting) in PENDING_STATES
