@@ -2054,6 +2054,17 @@
             text-underline-offset: 3px;
             cursor: pointer;
         }
+        /* Latest row (#1050): the version Latest resolves to, muted, in the status column. */
+        .drawer-fw-resolved {
+            grid-column: 2;
+            padding: 0 10px;
+            font-family: var(--font-sans);
+            font-size: var(--text-sm);
+            color: var(--text-muted);
+            white-space: nowrap;
+        }
+        /* --text-muted is 4.3:1 on the teal fill; use the darker token there. */
+        .drawer-fw-item.active .drawer-fw-resolved { color: var(--text-subtle); }
         /* Blocked and Waiting are badges: a light fill behind the word only. */
         .drawer-fw-status.blocked, .drawer-fw-status.incomplete { color: var(--danger-text); }
         .drawer-fw-status.blocked > span { padding: 2px 6px; border-radius: 4px; background: var(--danger-bg); }
@@ -2953,6 +2964,7 @@
                13 px status fit one line at 375 px; the 360 px rule shrinks them. */
             .drawer-fw-item { font-size: 0.9375rem; }
             .drawer-fw-status { font-size: 0.8125rem; }
+            .drawer-fw-resolved { font-size: 0.8125rem; }
             .drawer-fw-detail { font-size: 0.875rem; }
             .drawer-fw-meta a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 8px; font-size: 1rem; }
             .dropdown-item { min-height: 44px; font-size: 1rem; }
@@ -3016,6 +3028,7 @@
                longest version and "Waiting" on one line at 320 px. */
             .drawer-fw-item { font-size: 0.875rem; }
             .drawer-fw-status { font-size: 0.75rem; padding: 0 8px; }
+            .drawer-fw-resolved { font-size: 0.75rem; padding: 0 8px; }
         }
     </style>
 </head>
@@ -9408,6 +9421,9 @@
         let drawerFwSelected = {}; // { 'tna-30x': 'file.bin', ... } — pinned versions only
         let drawerFwActive = {};   // concrete target each family updates to (incl. "Latest")
         let drawerBetaEnabled = false;
+        // The server's saved firmware state, kept apart from the drawer draft
+        // above: the beta flag and each family's pin flag (#1050).
+        let drawerFwSaved = { beta: false, pinned: {} };
         let vendorFwTypes = []; // Loaded from /api/vendors
 
         function fwExtractVersion(name) {
@@ -9488,6 +9504,14 @@
                 // beta-enabled / beta-only install doesn't briefly filter every file
                 // out (default false) and flash a blank list.
                 drawerBetaEnabled = settData.settings.firmware_beta_enabled === 'true';
+                drawerFwSaved = {
+                    beta: drawerBetaEnabled,
+                    pinned: {
+                        'tna-30x': fwPinned('selected_firmware_30x'),
+                        'tna-303l': fwPinned('selected_firmware_303l'),
+                        'tns-100': fwPinned('selected_firmware_tns100'),
+                    },
+                };
                 const betaToggle = document.getElementById('drawerBetaToggle');
                 if (betaToggle) setToggleActive(betaToggle, drawerBetaEnabled);
                 drawerFwLoaded = true; // only on a successful fetch
@@ -9514,6 +9538,36 @@
             return true;
         }
 
+        // What the Latest row shows for one model (#1050). Returns { name } for a
+        // version, { pending: true } when the answer depends on an unsaved change,
+        // or {} when no version qualifies. `files` holds every stored file of the
+        // model, newest first, including beta files the list hides.
+        //
+        // The saved state decides, not the draft. The server resolves Latest only
+        // when the drawer saves, and it never moves a deployable target backward.
+        // So with an unsaved draft click on Latest or beta change, the result is
+        // not known here: show "After save", never an old value. A saved pin that
+        // the server would keep (newer than the pick, or a hidden beta) shows as is.
+        // A file qualifies only when the API marks it deployable (it exists, is
+        // complete and has a recorded hash).
+        function fwLatestResolution(type, files) {
+            const saved = drawerFwSaved;
+            const target = files.find(f => f.name === drawerFwActive[type]);
+            const pinned = !!saved.pinned[type];
+            if (drawerBetaEnabled !== saved.beta || (pinned && !drawerFwSelected[type])) return { pending: true };
+            // Latest is saved: the stored target is exact, even a hidden beta file.
+            if (!pinned) return target && target.deployable ? { name: target.name } : {};
+            // A pin is saved: derive the newest deployable file the auto-selector
+            // would pick (beta first when saved beta is on and one exists).
+            const ready = files.filter(f => f.deployable);
+            const beta = saved.beta ? ready.filter(f => f.channel === 'beta') : [];
+            const pool = beta.length ? beta : ready.filter(f => f.channel === 'stable');
+            // A deployable pin that is newer than the pick (or the only candidate) stays
+            // when Latest is saved: the server holds it, so Latest shows that file.
+            if (target && target.deployable && (!pool.length || fwCompareVersions(pool[0].name, target.name) > 0)) return { name: target.name };
+            return pool.length ? { name: pool[0].name } : {};
+        }
+
         function renderDrawerFirmware() {
             const container = document.getElementById('drawerFwList');
             if (drawerFwFiles.length === 0) {
@@ -9530,16 +9584,18 @@
                 : drawerFwFiles.filter(f => f.channel !== 'beta');
 
             // Group by type, sort each group newest first
-            const groups = {};
-            for (const f of visibleFiles) {
-                const type = fwDetectType(f.name);
-                if (!groups[type]) groups[type] = [];
-                groups[type].push(f);
-            }
-            // Sort within each group by version descending
-            for (const type in groups) {
-                groups[type].sort((a, b) => fwCompareVersions(a.name, b.name));
-            }
+            const groupByType = (list) => {
+                const g = {};
+                for (const f of list) {
+                    const type = fwDetectType(f.name);
+                    if (!g[type]) g[type] = [];
+                    g[type].push(f);
+                }
+                for (const type in g) g[type].sort((a, b) => fwCompareVersions(a.name, b.name));
+                return g;
+            };
+            const groups = groupByType(visibleFiles);
+            const allGroups = groupByType(drawerFwFiles);
 
             // Build type order and labels dynamically from vendor data
             const typeOrder = vendorFwTypes.length > 0
@@ -9567,7 +9623,13 @@
                 // toggle). It's the default; picking a specific version below pins it.
                 if (type !== 'unknown') {
                     const latestActive = !drawerFwSelected[type];
-                    html += `<div class="drawer-fw-item${latestActive ? ' active' : ''}"><button type="button" class="drawer-fw-pick" aria-pressed="${latestActive}" onclick="selectDrawerFw('','${type}')" title="Always use the newest available firmware"><span class="drawer-fw-ver">Latest</span></button></div>`;
+                    // The version Latest resolves to (#1050).
+                    const latest = fwLatestResolution(type, allGroups[type] || []);
+                    const resolved = latest.name ? fwVersionLabel(latest.name) : '';
+                    html += `<div class="drawer-fw-item${latestActive ? ' active' : ''}"><button type="button" class="drawer-fw-pick" aria-pressed="${latestActive}" onclick="selectDrawerFw('','${type}')" title="Always use the newest available firmware"><span class="drawer-fw-ver">Latest</span></button>`;
+                    if (resolved) html += `<span class="drawer-fw-resolved" title="Latest is now ${resolved}">${resolved}</span>`;
+                    else if (latest.pending) html += `<span class="drawer-fw-resolved" title="Manager picks the version for Latest when you save.">After save</span>`;
+                    html += `</div>`;
                 }
                 for (const f of groups[type]) {
                     const versionLabel = fwVersionLabel(f.name);

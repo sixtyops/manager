@@ -216,6 +216,84 @@ result, and evidence source for each new observation. Mark unknown fields as
 unknown. A prior report or a test of a different role does not verify current
 access.
 
+### Owner receipt author allowlist
+
+**Key points:** The owner changes the Manager repository variable only after
+explicit approval. The owner verifies a pending receipt after the change.
+
+**Detail:** `AGENT_AUTHOR_ALLOWLIST` controls which pull request authors can
+receive automated review labels. Its expected value is exactly
+`isolson,treehouseclaudebot,loop-codebot`. This list includes the two existing
+authors and `loop-codebot`. The change does not modify the owner claim or stream
+trust checks. Do not change a workflow or runtime trust policy for this task.
+
+The owner must run each command below with `~/bin/gh-bot`. First, read the live
+value. Stop if it is not exactly `isolson,treehouseclaudebot`. Resolve the
+difference before any write. Do not remove an unexpected entry.
+
+```bash
+~/bin/gh-bot variable get AGENT_AUTHOR_ALLOWLIST --repo sixtyops/manager
+```
+
+Expect: `isolson,treehouseclaudebot`.
+
+After the operator approves this exact repository and value, set the variable.
+
+```bash
+~/bin/gh-bot variable set AGENT_AUTHOR_ALLOWLIST --repo sixtyops/manager --body 'isolson,treehouseclaudebot,loop-codebot'
+```
+
+Expect: the command exits with status 0.
+
+Read the value back before checking receipt delivery.
+
+```bash
+~/bin/gh-bot variable get AGENT_AUTHOR_ALLOWLIST --repo sixtyops/manager
+```
+
+Expect: `isolson,treehouseclaudebot,loop-codebot`.
+
+If the read-back differs, restore the precheck value after the operator approves
+the rollback.
+
+```bash
+~/bin/gh-bot variable set AGENT_AUTHOR_ALLOWLIST --repo sixtyops/manager --body 'isolson,treehouseclaudebot'
+```
+
+Expect: the command exits with status 0.
+
+Read the variable back after rollback.
+
+```bash
+~/bin/gh-bot variable get AGENT_AUTHOR_ALLOWLIST --repo sixtyops/manager
+```
+
+Expect: `isolson,treehouseclaudebot`.
+
+Inspect the comments on the issue that holds the real pending receipt. Use
+[#316](https://github.com/sixtyops/manager/issues/316) or
+[#1068](https://github.com/sixtyops/manager/issues/1068).
+Set the issue number in the command to the issue that holds the pending receipt.
+
+```bash
+~/bin/gh-bot api repos/sixtyops/manager/issues/316/comments --paginate --jq '.[] | select(.user.login == "loop-codebot") | [.created_at, .html_url, (.body | gsub("\\n"; " "))] | @tsv' | tail -n 1
+```
+
+Expect: the latest `loop-codebot` comment identifies the pending receipt task.
+From the agentic-processes hub checkout, inspect the pending owner event:
+
+```bash
+python3 scripts/lib/stream_dispatch.py pending sixtyops/manager#1068
+```
+
+Use the event ID to find its receipt comment on the epic by the
+`<!-- stream-event:<event ID> -->` marker. Match the event target and source to
+the pending receipt. Confirm that the comment records both the owner claim and
+stream trust checks as passed. Follow the [local event inbox procedure](https://github.com/isolson/agentic-processes/blob/master/docs/sections/agent-wake/local-event-inbox.md#local-event-inbox).
+The receipt shows delivery and acknowledgment. If the comment does not match
+the pending task or lacks those results, stop and report the missing proof. Do
+not treat an unrelated bot comment as receipt proof.
+
 ## Review, merge and development release gates
 
 **Key points:** Exact-head evidence gates every handoff. A label is insufficient.

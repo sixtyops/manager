@@ -1514,13 +1514,16 @@ def _normalize_cpe_radio_mac(value: str) -> Optional[str]:
 
 
 def relocate_cpe_cache(old_ap_ip: str, old_ip: str, new_ap_ip: str, new_ip: str,
-                       expected_mac: str) -> bool:
+                       expected_mac: str, *,
+                       destination_owner: Optional[tuple[int, str]] = None) -> bool:
     """Move one CPE cache row after its identity has been confirmed.
 
     A matching row already reported at the new location is kept so its fresh
     telemetry survives. Reject uncertain ownership before changing any row.
     This updates only ``cpe_cache``; history and configuration rows keep their
-    original IP keys.
+    original IP keys. ``destination_owner`` is reserved for a future caller
+    that has matched pre- and post-move serials and uniquely confirmed fresh
+    AP/MAC evidence. It contains the configured device id and saved serial.
     """
     expected_mac = _normalize_cpe_radio_mac(expected_mac)
     if not all((old_ap_ip, old_ip, new_ap_ip, new_ip)) or not expected_mac:
@@ -1530,6 +1533,16 @@ def relocate_cpe_cache(old_ap_ip: str, old_ip: str, new_ap_ip: str, new_ip: str,
 
     with get_db() as db:
         db.execute("BEGIN IMMEDIATE")
+        if destination_owner is not None:
+            if (not isinstance(destination_owner, tuple) or len(destination_owner) != 2 or
+                    isinstance(destination_owner[0], bool) or
+                    not isinstance(destination_owner[0], int) or destination_owner[0] <= 0 or
+                    not isinstance(destination_owner[1], str) or
+                    not destination_owner[1].strip()):
+                raise ValueError("CPE relocation destination proof is invalid")
+            owner_id, expected_serial = destination_owner
+        else:
+            owner_id = expected_serial = None
         source_rows = db.execute(
             "SELECT id, ap_ip, ip, mac FROM cpe_cache WHERE ip = ? ORDER BY id",
             (old_ip,),
@@ -1543,9 +1556,21 @@ def relocate_cpe_cache(old_ap_ip: str, old_ip: str, new_ap_ip: str, new_ip: str,
             (new_ip,),
         ).fetchall()
         configured_owner = db.execute(
-            "SELECT id, role FROM devices WHERE ip = ?", (new_ip,)
+            "SELECT id, role, uid, uid_source FROM devices WHERE ip = ?", (new_ip,)
         ).fetchone()
-        if configured_owner:
+        if destination_owner is not None:
+            if (configured_owner is None or configured_owner["id"] != owner_id or
+                    configured_owner["role"] != "cpe" or
+                    configured_owner["uid_source"] != "serial" or
+                    configured_owner["uid"] != expected_serial):
+                raise ValueError("CPE relocation configured destination identity changed")
+            if db.execute(
+                    "SELECT 1 FROM identity_conflicts WHERE state = 'open' AND "
+                    "((kind = 'serial' AND value = ?) OR (kind = 'mac' AND value = ?)) LIMIT 1",
+                    (expected_serial, expected_mac),
+            ).fetchone():
+                raise ValueError("CPE relocation destination identity has an open conflict")
+        elif configured_owner:
             raise ValueError("CPE relocation destination is owned by a configured device")
 
         matching_destination = [

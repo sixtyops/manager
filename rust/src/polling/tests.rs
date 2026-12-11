@@ -9,8 +9,21 @@ use tokio::{sync::oneshot, time::timeout};
 
 use super::*;
 use crate::{
-    admission::Service, bootstrap::storage::Database, queue::ClockReading, recovery::SecretStore,
+    admission::Service, bootstrap::storage::Database, queue::ClockReading,
+    read_contract::ReadError, recovery::SecretStore,
 };
+
+#[test]
+fn bench_observe_reason_is_redacted_and_identifies_the_result() {
+    assert_eq!(
+        observe_reason(&PollResult::Failed(ReadError::IdentityMismatch), false),
+        "observe:failed:identity_mismatch"
+    );
+    assert_eq!(
+        observe_reason(&PollResult::TrustPending([0; 32]), false),
+        "observe:trust_pending:trust_pending"
+    );
+}
 
 async fn exhaust(pool: &SqlitePool) -> Vec<sqlx::pool::PoolConnection<sqlx::Sqlite>> {
     let mut held = Vec::new();
@@ -526,7 +539,7 @@ async fn live_poller_never_exceeds_default_or_stored_slots() {
                 peak.fetch_max(count, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 current.fetch_sub(1, Ordering::SeqCst);
-                Ok(PollOutcome::Unverified)
+                Ok(PollOutcome::Unverified("fake"))
             })
         });
         let worker = run_with_poll(
@@ -546,11 +559,46 @@ async fn live_poller_never_exceeds_default_or_stored_slots() {
 
 #[test]
 fn reserve_polls_uses_configured_concurrency() {
-    let due = (1..=64).map(|id| (id, 0, 1, id == 1)).collect();
+    let due = (1..=64).map(|id| (id, 0, id, id <= 20)).collect();
     let mut cursor = 0;
     let reserved = reserve_polls(due, &HashMap::new(), &VecDeque::new(), &mut cursor, 48);
     assert_eq!(reserved.len(), 48);
-    assert!(reserved[0].3);
+    assert_eq!(reserved.iter().filter(|poll| poll.3).count(), 16);
+    assert_eq!(reserved.iter().filter(|poll| !poll.3).count(), 32);
+    assert_eq!(reserved.first().map(|poll| poll.2), Some(1));
+    assert_eq!(reserved.last().map(|poll| poll.2), Some(52));
+}
+
+#[test]
+fn reserve_polls_keeps_health_capacity_at_minimum_concurrency() {
+    for (slots, expected_first, expected_health) in
+        [(4, 3_i64, 1_usize), (5, 4, 1), (16, 15, 1), (17, 16, 1)]
+    {
+        let due = (1_i64..=17)
+            .take(slots)
+            .map(|id| (id, 0, id, id <= expected_first))
+            .collect();
+        let mut cursor = 0;
+        let reserved = reserve_polls(due, &HashMap::new(), &VecDeque::new(), &mut cursor, slots);
+        assert_eq!(reserved.len(), slots);
+        assert_eq!(
+            reserved.iter().filter(|poll| poll.3).count(),
+            slots - expected_health
+        );
+        assert_eq!(
+            reserved.iter().filter(|poll| !poll.3).count(),
+            expected_health
+        );
+    }
+}
+
+#[test]
+fn reserve_polls_never_borrows_first_contact_slots_for_health() {
+    let due = (1..=48).map(|id| (id, 0, id, false)).collect();
+    let mut cursor = 0;
+    let reserved = reserve_polls(due, &HashMap::new(), &VecDeque::new(), &mut cursor, 48);
+    assert_eq!(reserved.len(), 32);
+    assert!(reserved.iter().all(|poll| !poll.3));
 }
 
 #[tokio::test]
@@ -594,10 +642,17 @@ async fn failed_claim_readback_keeps_the_device_fenced_and_releases_restore() {
 
     service.pool().close().await;
     let _restore_permit = timeout(Duration::from_secs(1), &mut restore).await.unwrap();
-    let mut pending = VecDeque::from([(1, readback)]);
+    let mut pending = VecDeque::from([PendingPoll {
+        device: ActivePoll {
+            id: 1,
+            site: 1,
+            kind: PollKind::Health,
+        },
+        readback,
+    }]);
     for _ in 0..2 {
         reconcile_next(service.queue(), &inventory, &mut pending).await;
-        assert_eq!(pending.front().map(|(id, _)| *id), Some(1));
+        assert_eq!(pending.front().map(|poll| poll.device.id), Some(1));
     }
 }
 
@@ -619,7 +674,7 @@ async fn unsupported_model_is_excluded_from_scan_claim_and_reader_input() {
         )
         .await
         .unwrap(),
-        PollOutcome::Unverified,
+        PollOutcome::Unverified(_),
     ));
     assert_eq!(inventory.pollable_target_count().await.unwrap(), 0);
     let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM queue_poll_jobs")
@@ -675,26 +730,32 @@ async fn unresolved_claims_reserve_poll_slots_and_fence_deleted_devices() {
         .unwrap();
     }
     let due = inventory.due_polls(0).await.unwrap();
+    let PollOutcome::Readback(readback) = poll_device(
+        queue,
+        &inventory,
+        &gate,
+        &mut receiver,
+        (1, 0, 1),
+        PollKind::FirstContact,
+    )
+    .await
+    .unwrap() else {
+        panic!("expected an uncertain claim");
+    };
+    assert!(matches!(readback, PollReadback::Claim { .. }));
+    pending.push_back(PendingPoll {
+        device: ActivePoll {
+            id: 1,
+            site: 1,
+            kind: PollKind::FirstContact,
+        },
+        readback,
+    });
     let mut cursor = 0;
-    for id in 1..extra {
-        let reserved = reserve_polls(due.clone(), &active, &pending, &mut cursor, MAX_POLL_SLOTS);
-        assert_eq!(reserved.len(), MAX_POLL_SLOTS - pending.len());
-        assert_eq!(reserved.first().map(|(id, _, _, _)| *id), Some(id));
-        let PollOutcome::Readback(readback) = poll_device(
-            queue,
-            &inventory,
-            &gate,
-            &mut receiver,
-            (id, 0, 1),
-            PollKind::FirstContact,
-        )
-        .await
-        .unwrap() else {
-            panic!("expected an uncertain claim");
-        };
-        assert!(matches!(readback, PollReadback::Claim { .. }));
-        pending.push_back((id, readback));
-    }
+    let other_sites = (2..=5).map(|id| (id, 0, id, true)).collect();
+    let reserved = reserve_polls(other_sites, &active, &pending, &mut cursor, MAX_POLL_SLOTS);
+    assert_eq!(reserved.len(), MAX_POLL_SLOTS - 1);
+    assert_eq!(reserved.first().map(|poll| poll.0), Some(2));
 
     sqlx::query("DELETE FROM devices WHERE id = 1")
         .execute(database.pool())
@@ -708,16 +769,16 @@ async fn unresolved_claims_reserve_poll_slots_and_fence_deleted_devices() {
             []
         );
     }
-    assert_eq!(pending.len(), MAX_POLL_SLOTS);
-    assert_eq!(pending.front().map(|(id, _)| *id), Some(1));
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending.front().map(|poll| poll.device.id), Some(1));
 
     drop(held);
     reconcile_next(queue, &inventory, &mut pending).await;
-    assert_eq!(pending.len(), MAX_POLL_SLOTS - 1);
+    assert_eq!(pending.len(), 0);
     let due = inventory.due_polls(0).await.unwrap();
     assert_eq!(
         reserve_polls(due, &active, &pending, &mut cursor, MAX_POLL_SLOTS),
-        [(extra, 0, 1, true)]
+        [(2, 0, 1, true)]
     );
 }
 

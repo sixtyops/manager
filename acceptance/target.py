@@ -112,6 +112,8 @@ class Target:
                 "all_proxy": refused_proxy,
                 "no_proxy": ",".join(dict.fromkeys((HOST, "localhost", "::1", *fake_device_ips))),
             }
+            if "MANAGER_LOAD_TIMINGS" in os.environ:
+                env["MANAGER_LOAD_TIMINGS"] = os.environ["MANAGER_LOAD_TIMINGS"]
 
             command = self.start_command
             if self.name == "rust":
@@ -136,6 +138,7 @@ class Target:
                 listener.close()
 
             with log_path.open("ab") as log:
+                log_offset = log.tell()
                 process = subprocess.Popen(
                     command,
                     cwd=self.work_dir,
@@ -151,6 +154,18 @@ class Target:
                 yield process, manager
             finally:
                 _stop_process(process)
+                if os.environ.get("MANAGER_LOAD_TIMINGS") == "1":
+                    timing_events = (
+                        "load.first_contact_timing",
+                        "load.poll_contention",
+                        "load.site_lease_timing",
+                    )
+                    with log_path.open("rb") as manager_log:
+                        manager_log.seek(log_offset)
+                        for raw_line in manager_log:
+                            line = raw_line.decode("utf-8", errors="replace")
+                            if any(event in line for event in timing_events):
+                                print(line.rstrip(), flush=True)
 
     def _wait_until_ready(self, process: subprocess.Popen, manager: RunningManager) -> None:
         deadline = time.monotonic() + STARTUP_TIMEOUT

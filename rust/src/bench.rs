@@ -299,6 +299,11 @@ async fn seed_runtime(
         },
     )
     .await?;
+    sqlx::query("UPDATE devices SET next_poll_at = unixepoch() + 86_400 WHERE id IN (?, ?)")
+        .bind(old_ap_id)
+        .bind(cpe_id)
+        .execute(database.pool())
+        .await?;
     sqlx::query("INSERT INTO device_radio_macs (device_id, mac) VALUES (?, ?)")
         .bind(cpe_id)
         .bind(&inputs.cpe_mac)
@@ -424,7 +429,8 @@ mod tests {
         };
         let runtime = seed_runtime(&directory, &inputs).await.unwrap();
         let due = runtime.inventory.due_polls(0).await.unwrap();
-        assert!(due.iter().any(|(id, ..)| *id == runtime.new_ap_id));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, runtime.new_ap_id);
     }
 
     #[test]

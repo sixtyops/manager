@@ -109,10 +109,16 @@ impl Inventory {
 
     pub(crate) async fn due_polls(&self, after: i64) -> sqlx::Result<Vec<(i64, i64, i64, bool)>> {
         let sql = tachyon_poll_sql!(
-            "SELECT id, poll_revision, site_id, pinned_fingerprint IS NULL FROM devices
-             WHERE id > ? AND ",
+            "WITH eligible AS (
+                 SELECT id, poll_revision, site_id, pinned_fingerprint IS NULL AS first_contact,
+                        row_number() OVER (PARTITION BY site_id ORDER BY next_poll_at, id) AS site_rank
+                 FROM devices WHERE ",
             " AND pending_fingerprint IS NULL AND next_poll_at <= unixepoch()
-             ORDER BY id LIMIT 16"
+             )
+             SELECT id, poll_revision, site_id, first_contact FROM eligible
+             WHERE site_rank = 1
+             ORDER BY CASE WHEN site_id > ? THEN 0 ELSE 1 END, site_id
+             LIMIT 128"
         );
         sqlx::query_as(sql)
             .bind(after)
