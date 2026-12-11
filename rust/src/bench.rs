@@ -116,18 +116,27 @@ fn read_inputs_from(manager_path: &Path, ap_path: &Path) -> Result<Inputs, Box<d
 fn read_access_file(path: &Path) -> Result<HashMap<String, Zeroizing<String>>, Box<dyn Error>> {
     let content = Zeroizing::new(std::fs::read_to_string(path)?);
     let mut fields = HashMap::new();
-    for raw in content.lines() {
+    for (index, raw) in content.lines().enumerate() {
+        let line_number = index + 1;
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (key, value) = line
-            .split_once(':')
-            .ok_or("rust-peer-poll: invalid access file")?;
+        let (key, value) = line.split_once(':').ok_or_else(|| {
+            format!("rust-peer-poll: access file line {line_number} must contain ':'")
+        })?;
         let key = key.trim();
         let value = value.trim();
-        if key.is_empty() || value.is_empty() || fields.contains_key(key) {
-            return Err("rust-peer-poll: invalid access file".into());
+        if key.is_empty() {
+            return Err(
+                format!("rust-peer-poll: access file line {line_number} has an empty key").into(),
+            );
+        }
+        if fields.contains_key(key) {
+            return Err(format!(
+                "rust-peer-poll: access file line {line_number} has a duplicate key"
+            )
+            .into());
         }
         fields.insert(key.to_owned(), Zeroizing::new(value.to_owned()));
     }
@@ -357,7 +366,7 @@ async fn insert_device(pool: &SqlitePool, device: DeviceSeed<'_>) -> Result<i64,
 mod tests {
     use std::fs;
 
-    use super::{move_readback_matches, read_inputs_from};
+    use super::{move_readback_matches, read_access_file, read_inputs_from};
 
     #[test]
     fn dry_run_inputs_validate_files_without_opening_a_device() {
@@ -383,6 +392,40 @@ mod tests {
         assert_eq!(inputs.cpe_stale_ip, "192.0.2.22");
         assert_eq!(inputs.cpe_serial, "bench-cpe-serial");
         assert_eq!(inputs.cpe_mac, "02:00:00:00:00:22");
+    }
+
+    #[test]
+    fn access_file_accepts_shared_wrapper_format() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("synthetic-access");
+        fs::write(
+            &path,
+            "# comment\r\nManager URL: https://example.invalid\r\nAP owner reservation:\r\n",
+        )
+        .unwrap();
+        let fields = read_access_file(&path).unwrap();
+        assert_eq!(
+            fields.get("Manager URL").unwrap().as_str(),
+            "https://example.invalid"
+        );
+        assert_eq!(fields.get("AP owner reservation").unwrap().as_str(), "");
+    }
+
+    #[test]
+    fn access_file_errors_name_only_the_rule_and_line() {
+        let directory = tempfile::tempdir().unwrap();
+        for (contents, expected) in [
+            ("safe synthetic value", "line 1 must contain ':'"),
+            (": value", "line 1 has an empty key"),
+            ("safe key: one\nsafe key: two", "line 2 has a duplicate key"),
+        ] {
+            let path = directory.path().join("synthetic-access");
+            fs::write(&path, contents).unwrap();
+            let error = read_access_file(&path).unwrap_err().to_string();
+            assert!(error.contains(expected));
+            assert!(!error.contains("safe synthetic value"));
+            assert!(!error.contains("one"));
+        }
     }
 
     #[test]
