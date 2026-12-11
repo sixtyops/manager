@@ -110,10 +110,10 @@ pub(crate) async fn bench_poll_ap_once(
     gate: &RwLock<()>,
     ap_id: i64,
     cpe_mac: &str,
-) -> Result<(Option<String>, Option<String>), ObservationError> {
+) -> Result<(Option<String>, Option<String>, &'static str), ObservationError> {
     let due = inventory.due_polls(0).await?;
     let Some((id, revision, site, _)) = due.into_iter().find(|(id, ..)| *id == ap_id) else {
-        return Ok((None, None));
+        return Ok((None, None, "not_due"));
     };
     let (_stop, mut stop_rx) = watch::channel(false);
     let outcome = poll_device(
@@ -125,22 +125,33 @@ pub(crate) async fn bench_poll_ap_once(
         PollKind::Health,
     )
     .await?;
-    let PollOutcome::Verified(peers) = outcome else {
-        return Ok((None, None));
+    let peers = match outcome {
+        PollOutcome::Verified(peers) => peers,
+        PollOutcome::Unverified => return Ok((None, None, "not_verified:unverified")),
+        PollOutcome::Readback(_) => return Ok((None, None, "not_verified:readback")),
     };
-    let peer = peers.as_deref().and_then(|peers| {
-        peers
-            .iter()
-            .find(|peer| normalize_mac(&peer.mac).as_deref() == normalize_mac(cpe_mac).as_deref())
-    });
-    let relation = peers
-        .as_deref()
-        .and_then(|peers| peers.first())
-        .map(|peer| mac_relation(cpe_mac, &peer.mac));
+    let Some(peers) = peers else {
+        return Ok((None, None, "peers_none"));
+    };
+    if peers.is_empty() {
+        return Ok((None, None, "peers_empty"));
+    }
+    let peer = peers
+        .iter()
+        .find(|peer| normalize_mac(&peer.mac).as_deref() == normalize_mac(cpe_mac).as_deref());
+    let relation = peers.first().map(|peer| mac_relation(cpe_mac, &peer.mac));
     let address = peer
         .and_then(|peer| peer.ipv4.clone())
         .filter(|address| address.parse::<IpAddr>().is_ok());
-    Ok((address, relation))
+    Ok((
+        address,
+        relation,
+        if peer.is_some() {
+            "peer_found"
+        } else {
+            "peer_not_found"
+        },
+    ))
 }
 
 async fn run_with_poll(

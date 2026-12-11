@@ -636,6 +636,21 @@ mod tests {
     }
 
     #[test]
+    fn parses_uppercase_colon_mac_with_dotted_peer_address() {
+        let document = serde_json::json!({"wireless": {"peers": [{
+            "mac": "AA:BB:CC:DD:EE:FF", "ipv4": "192.0.2.41"
+        }]}});
+        let peers = parse_peers(&document).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].mac, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(peers[0].ipv4.as_deref(), Some("192.0.2.41"));
+        assert_eq!(
+            normalize_mac(&peers[0].mac).as_deref(),
+            Some("aa:bb:cc:dd:ee:ff")
+        );
+    }
+
+    #[test]
     fn missing_peer_list_or_address_stays_unavailable() {
         let missing_list = serde_json::json!({"wireless": {}});
         let missing_address = serde_json::json!({"wireless": {"peers": [{

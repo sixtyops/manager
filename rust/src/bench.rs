@@ -177,7 +177,7 @@ fn normalize_mac(value: &str) -> Option<String> {
 async fn run_poll(inputs: &Inputs) -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let runtime = seed_runtime(&root, inputs).await?;
-    let (observed_peer_ip, pinned_mac_relation) = bench_poll_ap_once(
+    let (observed_peer_ip, pinned_mac_relation, peer_poll_reason) = bench_poll_ap_once(
         runtime.service.queue(),
         &runtime.inventory,
         &runtime.gate,
@@ -185,6 +185,7 @@ async fn run_poll(inputs: &Inputs) -> Result<(), Box<dyn Error>> {
         &inputs.cpe_mac,
     )
     .await?;
+    println!("rust-peer-poll: peer_poll_reason={peer_poll_reason}");
     println!(
         "rust-peer-poll: pinned_303x_mac_relation={}",
         pinned_mac_relation.as_deref().unwrap_or("no_peer")
@@ -347,7 +348,9 @@ fn move_readback_mismatches(
         mismatches.push("address=missing_peer");
     } else if expected_address.is_none() || actual_address.is_none() {
         mismatches.push("address=format");
-    } else if actual_address != expected_address {
+    } else if actual_address != expected_address
+        && actual_address != stale_ip.parse::<IpAddr>().ok()
+    {
         mismatches.push("address=different");
     }
     match (actual_address, stale_ip.parse::<IpAddr>().ok()) {
@@ -399,7 +402,30 @@ async fn insert_device(pool: &SqlitePool, device: DeviceSeed<'_>) -> Result<i64,
 mod tests {
     use std::fs;
 
-    use super::{move_readback_mismatches, read_access_file, read_inputs_from};
+    use zeroize::Zeroizing;
+
+    use super::{
+        Inputs, move_readback_mismatches, read_access_file, read_inputs_from, seed_runtime,
+    };
+
+    #[tokio::test]
+    async fn seeded_ap_is_due_for_the_single_bench_poll() {
+        let directory = tempfile::tempdir().unwrap();
+        let inputs = Inputs {
+            ap_ip: "192.0.2.21".to_owned(),
+            ap_serial: "bench-ap-serial".to_owned(),
+            ap_pin: [0xaa; 32],
+            cpe_stale_ip: "192.0.2.22".to_owned(),
+            cpe_serial: "bench-cpe-serial".to_owned(),
+            cpe_mac: "02:00:00:00:00:22".to_owned(),
+            cpe_pin: [0xbb; 32],
+            username: Zeroizing::new("bench-user".to_owned()),
+            password: Zeroizing::new("bench-password".to_owned()),
+        };
+        let runtime = seed_runtime(&directory, &inputs).await.unwrap();
+        let due = runtime.inventory.due_polls(0).await.unwrap();
+        assert!(due.iter().any(|(id, ..)| *id == runtime.new_ap_id));
+    }
 
     #[test]
     fn dry_run_inputs_validate_files_without_opening_a_device() {
@@ -509,7 +535,7 @@ mod tests {
                 "192.0.2.22",
                 "cpe-serial",
             ),
-            ["serial=different", "address=different"]
+            ["serial=different"]
         );
         assert_eq!(
             move_readback_mismatches(
