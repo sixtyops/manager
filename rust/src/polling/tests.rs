@@ -14,6 +14,24 @@ use crate::{
 };
 
 #[test]
+fn peer_address_requires_unicast() {
+    for address in [
+        "127.0.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::1",
+        "::",
+        "ff02::1",
+    ] {
+        let address = address.parse::<IpAddr>().unwrap();
+        assert!(!is_unicast_peer_address(address), "accepted {address}");
+    }
+
+    assert!(is_unicast_peer_address("192.0.2.1".parse().unwrap()));
+}
+
+#[test]
 fn bench_observe_reason_is_redacted_and_identifies_the_result() {
     assert_eq!(
         observe_reason(&PollResult::Failed(ReadError::IdentityMismatch), false),

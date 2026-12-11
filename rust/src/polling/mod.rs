@@ -102,6 +102,20 @@ fn record_site_lease_blocked(kind: PollKind, id: i64) {
     }
 }
 
+fn is_unicast_peer_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            !address.is_loopback()
+                && !address.is_unspecified()
+                && !address.is_multicast()
+                && !address.is_broadcast()
+        }
+        IpAddr::V6(address) => {
+            !address.is_loopback() && !address.is_unspecified() && !address.is_multicast()
+        }
+    }
+}
+
 #[derive(Default)]
 struct PollStaleness {
     period_start: Option<Instant>,
@@ -642,6 +656,7 @@ where
             .ipv4
             .as_deref()
             .and_then(|value| value.parse::<IpAddr>().ok())
+            .filter(|address| is_unicast_peer_address(*address))
         else {
             #[cfg(feature = "bench")]
             record("no_ipv4");
