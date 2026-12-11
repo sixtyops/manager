@@ -679,6 +679,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_stage_is_not_rolled_back_and_earlier_stages_revert_in_reverse() {
+        let steps = steps(&req()).unwrap();
+        let expected_current: &[(&str, &str)] = &[
+            ("cpe", "vlan:10"),
+            ("ap", "vlan:10"),
+            ("upstream_port", "vlan:10"),
+        ];
+        // CPE and AP verify; the upstream_port apply fails with no effect.
+        let exec = FakeExec {
+            applies: Mutex::new(vec![
+                verified(1),
+                verified(2),
+                WriteOutcome::Failed { attempt_id: 3 },
+            ]),
+            rollbacks: Mutex::new(vec![verified(4), verified(5)]),
+            ..Default::default()
+        };
+        let probe = FakeProbe::ok();
+        let report = run(
+            &exec,
+            &probe,
+            &FakeWatchdog(true),
+            1,
+            &steps,
+            &approvals(&steps),
+            &recovery(),
+            NOW,
+            60_000,
+            false,
+            expected_current,
+        )
+        .await;
+        assert_eq!(report.state, State::Reverted);
+        assert_eq!(report.applied, vec!["cpe", "ap"]);
+        assert_eq!(report.reverted, vec!["ap", "cpe"]);
+        assert_eq!(
+            exec.calls(),
+            vec![
+                "apply:[21, 22]",
+                "apply:[11]",
+                "apply:[31]",
+                "rollback:[11]",
+                "rollback:[21, 22]",
+            ]
+        );
+        assert!(!exec.calls().iter().any(|c| c == "rollback:[31]"));
+
+        // Unverified reversion of an earlier stage keeps RecoveryPending,
+        // and the failed stage is still not rolled back.
+        let exec = FakeExec {
+            applies: Mutex::new(vec![
+                verified(1),
+                verified(2),
+                WriteOutcome::Failed { attempt_id: 3 },
+            ]),
+            rollbacks: Mutex::new(vec![WriteOutcome::Uncertain { attempt_id: 4 }]),
+            ..Default::default()
+        };
+        let probe = FakeProbe::ok();
+        let report = run(
+            &exec,
+            &probe,
+            &FakeWatchdog(true),
+            1,
+            &steps,
+            &approvals(&steps),
+            &recovery(),
+            NOW,
+            60_000,
+            false,
+            expected_current,
+        )
+        .await;
+        assert_eq!(report.state, State::RecoveryPending);
+        assert_eq!(report.reverted, Vec::<String>::new());
+        assert_eq!(
+            exec.calls(),
+            vec![
+                "apply:[21, 22]",
+                "apply:[11]",
+                "apply:[31]",
+                "rollback:[11]",
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn timer_expiry_alone_does_not_prove_revert() {
         let steps = steps(&req()).unwrap();
         let exec = FakeExec {

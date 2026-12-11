@@ -244,8 +244,9 @@ async fn revert(
 }
 
 /// Run the supervised sequence. Dry run reports after preflight with zero
-/// writes. On loss, completed (plus a known-failed attempted) steps revert
-/// in reverse order; concurrent state is re-read before each write.
+/// writes. On loss, completed steps revert in reverse order; a stage whose
+/// apply returns `Failed` had no effect, so it is not reverted. Concurrent
+/// state is re-read before each write.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     exec: &dyn StageExecutor,
@@ -334,8 +335,12 @@ pub(crate) async fn run(
                 }
             }
             WriteOutcome::Failed { .. } => {
-                let mut order = vec![step.clone()];
-                order.extend(done.iter().rev().cloned());
+                // No effect: do not roll back this stage. Revert only the
+                // earlier verified stages, in reverse apply order. The
+                // state follows whether every reversion verified: with
+                // none to revert it is vacuously Reverted, and any
+                // unverified reversion leaves RecoveryPending.
+                let order: Vec<SupervisedStep> = done.iter().rev().cloned().collect();
                 revert(exec, probe, job_id, &order, &mut report).await;
                 report.state = if report.reverted.len() == order.len() {
                     State::Reverted
