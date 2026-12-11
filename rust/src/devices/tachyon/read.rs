@@ -271,18 +271,30 @@ fn peer_structure(document: &Value) -> String {
         |peers| {
             let rows = peers
                 .iter()
-                .map(|peer| {
-                    if peer.get("ipv4").and_then(Value::as_str).is_some() {
-                        "{\"ipv4\":\"[IP]\"}"
-                    } else {
-                        "{\"ipv4\":null}"
-                    }
-                })
+                .map(peer_structure_row)
                 .collect::<Vec<_>>()
                 .join(",");
             format!("{{\"wireless\":{{\"peers\":[{rows}]}}}}")
         },
     )
+}
+
+#[cfg(feature = "bench")]
+fn peer_structure_row(peer: &Value) -> String {
+    let mut fields = serde_json::Map::new();
+    if let Some(object) = peer.as_object() {
+        for (key, value) in object {
+            let safe_value = match (key.as_str(), value) {
+                ("ipv4", Value::String(_)) => Value::String("[IP]".to_owned()),
+                (_, Value::Object(nested)) => {
+                    Value::Array(nested.keys().cloned().map(Value::String).collect())
+                }
+                _ => Value::Null,
+            };
+            fields.insert(key.clone(), safe_value);
+        }
+    }
+    serde_json::to_string(&Value::Object(fields)).unwrap_or_else(|_| "{}".to_owned())
 }
 
 fn parse_peers(document: &Value) -> Option<Vec<AssociatedPeer>> {
@@ -466,7 +478,10 @@ mod tests {
     fn structural_peer_example_replaces_address_before_output() {
         let document = serde_json::json!({"wireless": {"peers": [{"ipv4": "198.51.100.14", "mac": "aa:bb:cc:dd:ee:ff"}]}});
         let example = peer_structure(&document);
-        assert_eq!(example, r#"{"wireless":{"peers":[{"ipv4":"[IP]"}]}}"#);
+        assert_eq!(
+            example,
+            r#"{"wireless":{"peers":[{"ipv4":"[IP]","mac":null}]}}"#
+        );
         assert!(!example.contains("198.51.100.14"));
         assert!(!example.contains("aa:bb:cc:dd:ee:ff"));
     }
