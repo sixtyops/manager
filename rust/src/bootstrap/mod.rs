@@ -19,7 +19,7 @@ use crate::{ConfigError, auth, config::Config, health, recovery, snapshots};
 #[path = "../inventory/mod.rs"]
 pub(crate) mod inventory;
 #[path = "../polling/mod.rs"]
-mod polling;
+pub(crate) mod polling;
 pub(crate) mod storage;
 pub(crate) mod write_gate;
 

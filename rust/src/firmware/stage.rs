@@ -357,6 +357,8 @@ mod tests {
                 serial: "s".into(),
                 role: Role::Ap,
                 firmware: "1.12.3.55002".into(),
+                interface_macs: Vec::new(),
+                peers: None,
             },
             observed_at: jiff::Timestamp::now(),
         }

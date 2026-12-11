@@ -3,7 +3,9 @@
 mod admission;
 mod audit;
 mod auth;
-mod bootstrap;
+#[cfg(feature = "bench")]
+pub mod bench;
+pub(crate) mod bootstrap;
 mod config;
 mod config_jobs;
 mod config_preview;

@@ -4,13 +4,44 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use sqlx::SqlitePool;
+use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 use tokio::{sync::oneshot, time::timeout};
 
 use super::*;
 use crate::{
-    admission::Service, bootstrap::storage::Database, queue::ClockReading, recovery::SecretStore,
+    admission::Service, bootstrap::storage::Database, queue::ClockReading,
+    read_contract::ReadError, recovery::SecretStore,
 };
+
+#[test]
+fn peer_address_requires_unicast() {
+    for address in [
+        "127.0.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::1",
+        "::",
+        "ff02::1",
+    ] {
+        let address = address.parse::<IpAddr>().unwrap();
+        assert!(!is_unicast_peer_address(address), "accepted {address}");
+    }
+
+    assert!(is_unicast_peer_address("192.0.2.1".parse().unwrap()));
+}
+
+#[test]
+fn bench_observe_reason_is_redacted_and_identifies_the_result() {
+    assert_eq!(
+        observe_reason(&PollResult::Failed(ReadError::IdentityMismatch), false),
+        "observe:failed:identity_mismatch"
+    );
+    assert_eq!(
+        observe_reason(&PollResult::TrustPending([0; 32]), false),
+        "observe:trust_pending:trust_pending"
+    );
+}
 
 async fn exhaust(pool: &SqlitePool) -> Vec<sqlx::pool::PoolConnection<sqlx::Sqlite>> {
     let mut held = Vec::new();
@@ -174,6 +205,300 @@ async fn poll_fixture(model: &str) -> (tempfile::TempDir, Database, Service, Inv
     (root, database, service, inventory)
 }
 
+async fn add_move_cpe(pool: &SqlitePool, old_ip: &str, serial: &str, mac: &str) -> i64 {
+    let secret_id = format!("move-cpe-{serial}");
+    sqlx::query(
+        "INSERT INTO secret_versions (secret_id, version, state, generation, ciphertext)
+         VALUES (?, 1, 'verified', 1, 'fixture')",
+    )
+    .bind(&secret_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let id = sqlx::query_scalar(
+        "INSERT INTO devices
+             (ip, site_id, vendor, model, role, parent_device_id, secret_id, secret_version,
+              verified_serial, pinned_fingerprint)
+         VALUES (?, 1, 'tachyon', 'TNA-303X', 'cpe', 1, ?, 1, ?, zeroblob(32))
+         RETURNING id",
+    )
+    .bind(old_ip)
+    .bind(secret_id)
+    .bind(serial)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO device_radio_macs (device_id, mac) VALUES (?, ?)")
+        .bind(id)
+        .bind(mac)
+        .execute(pool)
+        .await
+        .unwrap();
+    id
+}
+
+fn move_peer(mac: &str, ipv4: Option<&str>) -> AssociatedPeer {
+    AssociatedPeer {
+        mac: mac.into(),
+        ipv4: ipv4.map(str::to_owned),
+        model: Some("TNA-303X".into()),
+    }
+}
+
+async fn run_fake_reconciliation(
+    inventory: &Inventory,
+    ap: &PollDevice,
+    peers: &[AssociatedPeer],
+    identities: std::collections::HashMap<i64, (String, String)>,
+) -> Vec<i64> {
+    let mut reads = Vec::new();
+    let mut fake_read = |target: PollDevice, _deadline: Instant| {
+        let identity = identities.get(&target.id).cloned();
+        reads.push(target.id);
+        async move {
+            let (serial, mac) = identity.ok_or(ReadError::IdentityMismatch)?;
+            Ok(ReadOutcome::Verified {
+                identity: crate::read_contract::Identity {
+                    model: "TNA-303X".into(),
+                    serial,
+                    role: crate::read_contract::Role::Cpe,
+                    firmware: "fixture-version".into(),
+                    interface_macs: vec![mac],
+                    peers: None,
+                },
+                observed_at: jiff::Timestamp::now(),
+            })
+        }
+    };
+    reconcile_ap_peers(
+        inventory,
+        ap,
+        peers,
+        Instant::now() + Duration::from_secs(10),
+        &mut fake_read,
+    )
+    .await
+    .unwrap();
+    reads
+}
+
+async fn cpe_location(pool: &SqlitePool, id: i64) -> (String, Option<i64>) {
+    sqlx::query_as("SELECT ip, parent_device_id FROM devices WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn full_device_row(pool: &SqlitePool, id: i64) -> Vec<Option<String>> {
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_xinfo('devices') ORDER BY cid")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    let mut query = QueryBuilder::<Sqlite>::new("SELECT ");
+    for (index, name) in columns.iter().enumerate() {
+        if index > 0 {
+            query.push(", ");
+        }
+        query
+            .push("quote(\"")
+            .push(name.replace('"', "\"\""))
+            .push("\")");
+    }
+    let row = query
+        .push(" FROM devices WHERE id = ")
+        .push_bind(id)
+        .build()
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    (0..columns.len())
+        .map(|index| sqlx::Row::try_get(&row, index).unwrap())
+        .collect()
+}
+
+async fn reconciliation_fixture() -> (tempfile::TempDir, Database, Inventory, PollDevice) {
+    let (root, database, _service, inventory) = poll_fixture("TNA-303X").await;
+    let ap = inventory.poll_device(1, 0).await.unwrap().unwrap();
+    (root, database, inventory, ap)
+}
+
+fn fake_identities(
+    entries: &[(i64, &str, &str)],
+) -> std::collections::HashMap<i64, (String, String)> {
+    entries
+        .iter()
+        .map(|(id, serial, mac)| (*id, ((*serial).into(), (*mac).into())))
+        .collect()
+}
+
+async fn assert_deferred_and_valid_processed(
+    database: &Database,
+    inventory: &Inventory,
+    ap: &PollDevice,
+    deferred: &[i64],
+    valid: (i64, &str),
+    peers: &[AssociatedPeer],
+    identities: std::collections::HashMap<i64, (String, String)>,
+) {
+    let mut before = Vec::new();
+    for id in deferred {
+        before.push(full_device_row(database.pool(), *id).await);
+    }
+    let reads = run_fake_reconciliation(inventory, ap, peers, identities).await;
+    for (id, old_row) in deferred.iter().zip(before) {
+        assert_eq!(full_device_row(database.pool(), *id).await, old_row);
+    }
+    assert_eq!(
+        cpe_location(database.pool(), valid.0).await,
+        (valid.1.into(), Some(ap.id))
+    );
+    assert!(reads.contains(&valid.0));
+}
+
+#[tokio::test]
+async fn peer_without_ipv4_defers_only_its_cpe() {
+    let (_root, database, inventory, ap) = reconciliation_fixture().await;
+    let deferred = add_move_cpe(
+        database.pool(),
+        "192.0.2.10",
+        "deferred-no-ip",
+        "02:00:00:00:00:10",
+    )
+    .await;
+    let valid = add_move_cpe(
+        database.pool(),
+        "192.0.2.11",
+        "valid-no-ip",
+        "02:00:00:00:00:11",
+    )
+    .await;
+    let peers = [
+        move_peer("02:00:00:00:00:10", None),
+        move_peer("02:00:00:00:00:11", Some("192.0.2.41")),
+    ];
+    assert_deferred_and_valid_processed(
+        &database,
+        &inventory,
+        &ap,
+        &[deferred],
+        (valid, "192.0.2.41"),
+        &peers,
+        fake_identities(&[(valid, "valid-no-ip", "02:00:00:00:00:11")]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn peer_with_invalid_ipv4_defers_only_its_cpe() {
+    let (_root, database, inventory, ap) = reconciliation_fixture().await;
+    let deferred = add_move_cpe(
+        database.pool(),
+        "192.0.2.12",
+        "deferred-bad-ip",
+        "02:00:00:00:00:12",
+    )
+    .await;
+    let valid = add_move_cpe(
+        database.pool(),
+        "192.0.2.13",
+        "valid-bad-ip",
+        "02:00:00:00:00:13",
+    )
+    .await;
+    let peers = [
+        move_peer("02:00:00:00:00:12", Some("not-an-ip")),
+        move_peer("02:00:00:00:00:13", Some("192.0.2.42")),
+    ];
+    assert_deferred_and_valid_processed(
+        &database,
+        &inventory,
+        &ap,
+        &[deferred],
+        (valid, "192.0.2.42"),
+        &peers,
+        fake_identities(&[(valid, "valid-bad-ip", "02:00:00:00:00:13")]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn ambiguous_radio_mac_defers_matching_cpes_only() {
+    let (_root, database, inventory, ap) = reconciliation_fixture().await;
+    let first = add_move_cpe(
+        database.pool(),
+        "192.0.2.14",
+        "ambiguous-one",
+        "02:00:00:00:00:14",
+    )
+    .await;
+    let second = add_move_cpe(
+        database.pool(),
+        "192.0.2.15",
+        "ambiguous-two",
+        "02:00:00:00:00:14",
+    )
+    .await;
+    let valid = add_move_cpe(
+        database.pool(),
+        "192.0.2.16",
+        "valid-ambiguous",
+        "02:00:00:00:00:16",
+    )
+    .await;
+    let peers = [
+        move_peer("02:00:00:00:00:14", Some("192.0.2.44")),
+        move_peer("02:00:00:00:00:16", Some("192.0.2.46")),
+    ];
+    assert_deferred_and_valid_processed(
+        &database,
+        &inventory,
+        &ap,
+        &[first, second],
+        (valid, "192.0.2.46"),
+        &peers,
+        fake_identities(&[(valid, "valid-ambiguous", "02:00:00:00:00:16")]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn identity_mismatch_defers_only_its_cpe() {
+    let (_root, database, inventory, ap) = reconciliation_fixture().await;
+    let deferred = add_move_cpe(
+        database.pool(),
+        "192.0.2.17",
+        "saved-serial",
+        "02:00:00:00:00:17",
+    )
+    .await;
+    let valid = add_move_cpe(
+        database.pool(),
+        "192.0.2.18",
+        "valid-mismatch",
+        "02:00:00:00:00:18",
+    )
+    .await;
+    let peers = [
+        move_peer("02:00:00:00:00:17", Some("192.0.2.47")),
+        move_peer("02:00:00:00:00:18", Some("192.0.2.48")),
+    ];
+    assert_deferred_and_valid_processed(
+        &database,
+        &inventory,
+        &ap,
+        &[deferred],
+        (valid, "192.0.2.48"),
+        &peers,
+        fake_identities(&[
+            (deferred, "wrong-serial", "02:00:00:00:00:17"),
+            (valid, "valid-mismatch", "02:00:00:00:00:18"),
+        ]),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn poller_concurrency_uses_default_and_stored_value() {
     let (_root, database, _service, inventory) = poll_fixture("TNA-303X").await;
@@ -232,7 +557,7 @@ async fn live_poller_never_exceeds_default_or_stored_slots() {
                 peak.fetch_max(count, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 current.fetch_sub(1, Ordering::SeqCst);
-                Ok(PollOutcome::Unverified)
+                Ok(PollOutcome::Unverified("fake"))
             })
         });
         let worker = run_with_poll(
@@ -367,7 +692,7 @@ async fn unsupported_model_is_excluded_from_scan_claim_and_reader_input() {
         )
         .await
         .unwrap(),
-        PollOutcome::Unverified,
+        PollOutcome::Unverified(_),
     ));
     assert_eq!(inventory.pollable_target_count().await.unwrap(), 0);
     let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM queue_poll_jobs")
@@ -516,6 +841,34 @@ fn first_pollable_target_gets_six_hours_after_an_empty_period() {
         assert!(staleness.report(now, 1));
         assert!(!staleness.report(now, 0));
     }
+}
+
+#[test]
+fn cpe_move_identity_requires_saved_serial_and_a_matching_interface_mac() {
+    let mut identity = crate::read_contract::Identity {
+        model: "TNA-303X".into(),
+        serial: "fixture-serial".into(),
+        role: crate::read_contract::Role::Cpe,
+        firmware: "fixture-version".into(),
+        interface_macs: vec!["02:00:00:00:00:01".into()],
+        peers: None,
+    };
+    assert!(identity_confirms_peer(
+        &identity,
+        "fixture-serial",
+        "02:00:00:00:00:01"
+    ));
+    assert!(!identity_confirms_peer(
+        &identity,
+        "different-serial",
+        "02:00:00:00:00:01"
+    ));
+    identity.interface_macs.clear();
+    assert!(!identity_confirms_peer(
+        &identity,
+        "fixture-serial",
+        "02:00:00:00:00:01"
+    ));
 }
 
 #[tokio::test]

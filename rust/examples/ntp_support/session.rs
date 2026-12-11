@@ -254,6 +254,8 @@ impl Session {
                     serial: identity.serial.clone(),
                     firmware: identity.firmware.clone(),
                     role: identity.role,
+                    interface_macs: identity.interface_macs.clone(),
+                    peers: identity.peers.clone(),
                 }),
                 clock,
             )
@@ -314,7 +316,8 @@ impl Session {
     ) -> Result<bool, Error> {
         on_operation("claim dispatch lease", None);
         let now = clock();
-        let request = LeaseRequest::new("tachyon-ntp-executor", now, now.utc_ms + DISPATCH_LEASE_MS)?;
+        let request =
+            LeaseRequest::new("tachyon-ntp-executor", now, now.utc_ms + DISPATCH_LEASE_MS)?;
         let ScheduledClaim::Ready { lease, .. } = self
             .queue
             .claim_scheduled(&site.to_string(), job, &request, clock, settings)

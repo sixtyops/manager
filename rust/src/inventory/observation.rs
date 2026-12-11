@@ -97,7 +97,21 @@ impl Inventory {
         .bind(input.ip.to_canonical().to_string())
         .bind(input.vendor.trim())
         .bind(input.model.trim())
-        .bind(&input.role)
+        .bind(input.role)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM device_radio_macs WHERE device_id = ? AND EXISTS (
+                 SELECT 1 FROM devices WHERE id = ? AND (ip != ?
+                     OR vendor != ? COLLATE NOCASE OR model != ? COLLATE NOCASE OR role != ?)
+             )",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(input.ip.to_canonical().to_string())
+        .bind(input.vendor.trim())
+        .bind(input.model.trim())
+        .bind(input.role)
         .execute(&mut **tx)
         .await?;
         Ok(())
@@ -173,6 +187,13 @@ impl Inventory {
                 proof.map(|(_, identity)| identity),
             )
             .await?;
+            if let Some((_, identity)) = proof
+                && identity.role == read_contract::Role::Cpe
+                && !identity.interface_macs.is_empty()
+            {
+                Self::write_interface_macs(&mut tx, fence.device_id, &identity.interface_macs)
+                    .await?;
+            }
         }
         tx.commit()
             .await
@@ -241,6 +262,25 @@ impl Inventory {
         .bind(id)
         .execute(&mut **tx)
         .await?;
+        Ok(())
+    }
+
+    async fn write_interface_macs(
+        tx: &mut Transaction<'_, Sqlite>,
+        device_id: i64,
+        macs: &[String],
+    ) -> sqlx::Result<()> {
+        sqlx::query("DELETE FROM device_radio_macs WHERE device_id = ?")
+            .bind(device_id)
+            .execute(&mut **tx)
+            .await?;
+        for mac in macs {
+            sqlx::query("INSERT INTO device_radio_macs (device_id, mac) VALUES (?, ?)")
+                .bind(device_id)
+                .bind(mac)
+                .execute(&mut **tx)
+                .await?;
+        }
         Ok(())
     }
 
