@@ -145,7 +145,8 @@ pub struct Target {
 }
 
 /// Per-model/firmware evidence for one mode, derived from B8b by the caller.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Evidence {
     Proven,
     Unsupported,
@@ -285,17 +286,60 @@ pub fn preview(
     })
 }
 
-/// Offered modes for a target, each with its evidence state.
+/// One vendor-approved association choice for an exact target, with the
+/// injected evidence for that choice preserved. Non-proven choices carry a
+/// value-free gap reason and no rendered value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct OfferedChoice {
+    pub mode: AssociationMode,
+    pub evidence: Evidence,
+    pub state: PresetState,
+    /// `Some` only when `evidence` is not `Proven`.
+    pub gap: Option<PresetGap>,
+}
+
+/// Every vendor-approved association choice for the exact `target`, in
+/// `offered_modes` order. The evidence closure is called once per offered
+/// mode with `target` unchanged, so evidence stays bound to that exact
+/// vendor, model, firmware, role and apply method.
+#[must_use]
+pub fn offered_choices(
+    target: &Target,
+    evidence: impl Fn(AssociationMode, &Target) -> Evidence,
+) -> Vec<OfferedChoice> {
+    offered_modes(&target.vendor)
+        .iter()
+        .map(|&mode| {
+            let evidence = evidence(mode, target);
+            let (state, gap) = match evidence {
+                Evidence::Proven => (PresetState::Rendered, None),
+                Evidence::Unsupported => (
+                    PresetState::Unsupported,
+                    Some(PresetGap::UnsupportedEvidence),
+                ),
+                Evidence::Unknown => (PresetState::Unknown, Some(PresetGap::UnknownEvidence)),
+            };
+            OfferedChoice {
+                mode,
+                evidence,
+                state,
+                gap,
+            }
+        })
+        .collect()
+}
+
+/// Offered modes for a target, each with its evidence state. Only proven
+/// choices are offered for rendering; see [`offered_choices`] for every
+/// vendor-approved choice, including non-proven ones.
 pub fn offers(
     target: &Target,
     evidence: impl Fn(AssociationMode, &Target) -> Evidence,
 ) -> Vec<(AssociationMode, PresetState)> {
-    offered_modes(&target.vendor)
-        .iter()
-        .filter_map(|&mode| match evidence(mode, target) {
-            Evidence::Proven => Some((mode, PresetState::Rendered)),
-            Evidence::Unsupported | Evidence::Unknown => None,
-        })
+    offered_choices(target, evidence)
+        .into_iter()
+        .filter(|choice| choice.evidence == Evidence::Proven)
+        .map(|choice| (choice.mode, choice.state))
         .collect()
 }
 

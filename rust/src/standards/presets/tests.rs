@@ -15,6 +15,15 @@ fn target(vendor: &str) -> Target {
 fn proven(_: AssociationMode, _: &Target) -> Evidence {
     Evidence::Proven
 }
+fn exact_target(vendor: &str) -> Target {
+    Target {
+        vendor: vendor.into(),
+        model: "Synthetic-Model-X".into(),
+        firmware: "9.9.9-synthetic".into(),
+        role: "synthetic-role".into(),
+        apply_method: "synthetic-apply".into(),
+    }
+}
 fn preset(mode: AssociationMode, names: &[&str]) -> Preset {
     Preset {
         id: "preset-1".into(),
@@ -172,6 +181,105 @@ fn offers_omit_unsupported_evidence() {
         offers,
         vec![(AssociationMode::RoamWithPriority, PresetState::Rendered)]
     );
+}
+
+#[test]
+fn offered_choices_expose_every_approved_choice_with_gaps() {
+    let choices = offered_choices(&exact_target("tachyon"), |mode, _| match mode {
+        AssociationMode::Locked => Evidence::Unsupported,
+        AssociationMode::RoamWithPriority => Evidence::Proven,
+        AssociationMode::RoamWithPrioritizedFallback => Evidence::Unknown,
+    });
+    assert_eq!(
+        choices,
+        vec![
+            OfferedChoice {
+                mode: AssociationMode::Locked,
+                evidence: Evidence::Unsupported,
+                state: PresetState::Unsupported,
+                gap: Some(PresetGap::UnsupportedEvidence),
+            },
+            OfferedChoice {
+                mode: AssociationMode::RoamWithPriority,
+                evidence: Evidence::Proven,
+                state: PresetState::Rendered,
+                gap: None,
+            },
+        ]
+    );
+    let cambium = offered_choices(&exact_target("Cambium"), |mode, target| {
+        assert_eq!(target, &exact_target("Cambium"));
+        match mode {
+            AssociationMode::Locked => Evidence::Unknown,
+            AssociationMode::RoamWithPrioritizedFallback => Evidence::Proven,
+            AssociationMode::RoamWithPriority => Evidence::Unsupported,
+        }
+    });
+    assert_eq!(
+        cambium,
+        vec![
+            OfferedChoice {
+                mode: AssociationMode::Locked,
+                evidence: Evidence::Unknown,
+                state: PresetState::Unknown,
+                gap: Some(PresetGap::UnknownEvidence),
+            },
+            OfferedChoice {
+                mode: AssociationMode::RoamWithPrioritizedFallback,
+                evidence: Evidence::Proven,
+                state: PresetState::Rendered,
+                gap: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn offered_choices_bind_evidence_to_the_exact_target() {
+    use std::cell::RefCell;
+
+    let target = exact_target("wave");
+    let seen = RefCell::new(Vec::new());
+    let choices = offered_choices(&target, |mode, seen_target| {
+        seen.borrow_mut()
+            .push((mode, seen_target.clone(), seen_target.model.clone()));
+        Evidence::Unknown
+    });
+    assert_eq!(
+        choices,
+        vec![OfferedChoice {
+            mode: AssociationMode::Locked,
+            evidence: Evidence::Unknown,
+            state: PresetState::Unknown,
+            gap: Some(PresetGap::UnknownEvidence),
+        }]
+    );
+    assert_eq!(
+        seen.into_inner(),
+        vec![(
+            AssociationMode::Locked,
+            target.clone(),
+            "Synthetic-Model-X".to_string()
+        )]
+    );
+    // Repeating the same inputs is deterministic.
+    assert_eq!(offered_choices(&target, no_evidence), choices);
+}
+
+#[test]
+fn offered_choices_empty_for_unknown_vendor_and_value_free() {
+    assert_eq!(offered_choices(&exact_target("other"), proven), []);
+    assert_eq!(
+        offered_choices(&exact_target("wave"), |_, _| Evidence::Unsupported).len(),
+        offered_modes("wave").len()
+    );
+    for choice in offered_choices(&exact_target("tachyon"), no_evidence) {
+        let serialized = serde_json::to_string(&choice).expect("choice serializes");
+        for label in ["Synthetic-Model-X", "9.9.9-synthetic", "synthetic-role"] {
+            assert!(!serialized.contains(label), "choice leaks {label}");
+        }
+        assert_eq!(choice.gap, Some(PresetGap::UnknownEvidence));
+    }
 }
 
 #[test]
