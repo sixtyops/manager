@@ -30,6 +30,12 @@ FIXTURE = dict(zip(ACCESS_FIELDS.values(), (
     "192.0.2.21", "a" * 64, "TNA-301", "0.0.0", "fixture-ap", "fixture-user",
     "fixture-password", "ntp.example.invalid", "192.0.2.21 fixture-ap fixture-run",
 ), strict=True))
+EVIDENCE_LABELS = ("Target ", "Job ", "NTP before ", "NTP after ")
+FIXED_EVIDENCE = (
+    "ap_pending -> held (required config gate evidence source unavailable)",
+    "State held",
+    "Outbound config write requests 0",
+)
 
 
 def build(repo, sha, host, binary):
@@ -127,8 +133,25 @@ def run(binary, sha, dry_run, access_supplied):
         return 2
     if not dry_run and result.returncode == 0:
         result = invoke()
+    fixed_evidence = (f"SHA {sha}", *FIXED_EVIDENCE)
+    seen = set()
     for line in result.stdout.splitlines():
-        print(redact(line, values))
+        if line in fixed_evidence:
+            print(line)
+            seen.add(line)
+            continue
+        label = next((label for label in EVIDENCE_LABELS if line.startswith(label)), "")
+        value = line[len(label):]
+        print(label + redact(value, values))
+        if label and value.strip():
+            seen.add(label)
+    if not dry_run and result.returncode == 0:
+        missing = [field.strip() for field in (*fixed_evidence, *EVIDENCE_LABELS)
+                   if field not in seen]
+        if missing:
+            print("run-readonly-bench: FAIL: missing scheduled NTP evidence: "
+                  + ", ".join(missing), file=sys.stderr)
+            return 2
     return result.returncode
 
 

@@ -509,8 +509,7 @@ set +e
           [ "$source_kind" = ap ] || [ "$source_kind" = legacy ] || { echo "run-readonly-bench: REFUSED: a key is in the wrong access source" >&2; return 2; }
           ;;
         "AP model" | "AP firmware" | "NTP server")
-          [ "$mode" = rust-scheduled-ntp ] && { [ "$source_kind" = ap ] || [ "$source_kind" = legacy ]; } \
-            || { echo "run-readonly-bench: REFUSED: an access source has an unsupported key" >&2; return 2; }
+          [ "$source_kind" = ap ] || [ "$source_kind" = legacy ] || { echo "run-readonly-bench: REFUSED: a key is in the wrong access source" >&2; return 2; }
           ;;
         *) echo "run-readonly-bench: REFUSED: an access source has an unsupported key" >&2; return 2 ;;
       esac

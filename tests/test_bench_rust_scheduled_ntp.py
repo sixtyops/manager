@@ -12,7 +12,8 @@ from tests.test_bench_wrapper import WRAPPER, _make_bench_repo
 
 
 @pytest.fixture
-def bench(tmp_path):
+def bench(tmp_path, request):
+    run_name = getattr(request, "param", "fixture-run")
     env, repo, head = _make_bench_repo(tmp_path)
     (repo / "rust").mkdir()
     bins = tmp_path / "bin"
@@ -25,7 +26,7 @@ def bench(tmp_path):
         'AP IP: 192.0.2.21\nAP certificate SHA256: ' + 'ab' * 32 + '\n'
         'AP model: TNA-301\nAP firmware: 1.2.3\nAP serial: fixture-serial\n'
         'Shared device username: fake-user\nShared device password: fake-"password\\value\n'
-        'AP owner reservation: 192.0.2.21 fixture-serial fixture-run\n'
+        f'AP owner reservation: 192.0.2.21 fixture-serial {run_name}\n'
         'NTP server: ntp.example.invalid\n'
     )
     access.chmod(0o600)
@@ -65,17 +66,24 @@ assert stat.S_IMODE(proof.stat().st_mode) == 0o600
 assert proof.read_text().splitlines() == [
     "AP IP: 192.0.2.21",
     "AP serial: fixture-serial",
-    "AP owner reservation: 192.0.2.21 fixture-serial fixture-run",
+    "AP owner reservation: 192.0.2.21 fixture-serial " + {run_name!r},
 ]
 assert data["address"] == "192.0.2.21:443"
 assert data["pin"] == [171] * 32
-assert data["run_name"] == "fixture-run"
+assert data["run_name"] == {run_name!r}
 assert data["server"] == "ntp.example.invalid"
 assert data["username"] == "fake-user"
 assert data["password"] == 'fake-"password\\\\value'
-print("SHA " + {head!r})
-print("Target TNA-301 firmware 1.2.3")
+missing = pathlib.Path({str(tmp_path / 'missing-evidence')!r})
+
+def evidence(line):
+    if sys.argv[1:] or not missing.exists() or not line.startswith(missing.read_text()):
+        print(line)
+
+evidence("SHA " + {head!r})
+evidence("Target TNA-301 firmware 1.2.3")
 print("hidden", data["address"], data["serial"], data["username"], json.dumps(data["password"]))
+print("Reservation", data["run_name"])
 if sys.argv[1:] == ["--dry-run"]:
     print("Dry run passed.")
 else:
@@ -83,12 +91,12 @@ else:
     if pathlib.Path({str(tmp_path / 'pause')!r}).exists():
         pathlib.Path({str(tmp_path / 'running')!r}).touch()
         time.sleep(30)
-    print("Job 1")
-    print("ap_pending -> held (required config gate evidence source unavailable)")
-    print("State held")
-    print("Outbound config write requests 0")
-    print('NTP before {{"enabled":true,"servers":["ntp.example.invalid"]}}')
-    print('NTP after {{"enabled":true,"servers":["ntp.example.invalid"]}}')
+    evidence("Job 1")
+    evidence("ap_pending -> held (required config gate evidence source unavailable)")
+    evidence("State held")
+    evidence("Outbound config write requests 0")
+    evidence('NTP before {{"enabled":true,"servers":["ntp.example.invalid"]}}')
+    evidence('NTP after {{"enabled":true,"servers":["ntp.example.invalid"]}}')
     if pathlib.Path({str(tmp_path / 'fail')!r}).exists():
         sys.exit(7)
 """)
@@ -146,6 +154,35 @@ def test_scheduled_ntp_wrapper(bench, tmp_path, scenario):
                          "State held", "Outbound config write requests 0",
                          "NTP before", "NTP after"):
             assert evidence in summary.read_text()
+
+
+@pytest.mark.parametrize("bench", ["held"], indirect=True)
+def test_scheduled_ntp_preserves_evidence_when_reservation_matches_label(bench, tmp_path):
+    command, env, repo, _ = bench
+    result = subprocess.run(command, cwd=repo, env=env, capture_output=True, text=True, timeout=30)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    summary, = (tmp_path / "summary").glob("*.summary.txt")
+    assert "ap_pending -> held (required config gate evidence source unavailable)" in summary.read_text()
+    assert "State held" in summary.read_text()
+    assert "Reservation [REDACTED]" in result.stdout
+    assert "Reservation held" not in result.stdout
+
+
+@pytest.mark.parametrize("label", [
+    "SHA ", "Target ", "Job ", "ap_pending -> held ", "State ",
+    "Outbound config write requests ", "NTP before ", "NTP after ",
+])
+def test_scheduled_ntp_fails_without_required_live_evidence(bench, tmp_path, label):
+    command, env, repo, _ = bench
+    (tmp_path / "missing-evidence").write_text(label)
+
+    result = subprocess.run(command, cwd=repo, env=env, capture_output=True, text=True, timeout=30)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "missing scheduled NTP evidence" in result.stdout
+    summary, = (tmp_path / "summary").glob("*.summary.txt")
+    assert "overall: FAIL" in summary.read_text()
 
 
 def test_scheduled_ntp_removes_input_on_interrupt(bench, tmp_path):
