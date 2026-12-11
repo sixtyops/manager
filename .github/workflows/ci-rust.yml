@@ -26,7 +26,7 @@ permissions:
   contents: read
 
 jobs:
-  rust:
+  rust-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -58,6 +58,23 @@ jobs:
           "$RUNNER_TEMP/${deny_archive%.tar.gz}/cargo-deny" --all-features --locked check
           "$RUNNER_TEMP/${deny_archive%.tar.gz}/cargo-deny" --all-features --locked --target x86_64-unknown-linux-musl check
       - run: cargo test --workspace --all-features --locked
+  rust-release-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Rust toolchain and musl compiler
+        run: |
+          rustup show active-toolchain
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
+        with:
+          workspaces: rust
       - name: Build and verify the static binary
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
@@ -87,3 +104,9 @@ jobs:
             exit 1
           fi
           python -m acceptance.rust_contracts
+
+  rust:
+    runs-on: ubuntu-latest
+    needs: [rust-checks, rust-release-acceptance]
+    steps:
+      - run: echo "All Rust checks passed"
