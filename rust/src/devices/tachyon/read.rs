@@ -138,6 +138,7 @@ async fn read_session(
                 verifier,
                 target.deadline,
                 target.expected.role,
+                target.expected.verified_serial.as_deref(),
             )
             .await?;
             let expected = target.expected;
@@ -202,12 +203,19 @@ async fn read_identity(
     verifier: &PinVerifier,
     deadline: Instant,
     expected_role: Role,
+    pinned_serial: Option<&str>,
 ) -> Result<Identity, ReadError> {
     let system: SystemStatus = status(client, base, "system", cookie, verifier, deadline).await?;
     let wireless_document: Value =
         status(client, base, "wireless,zones", cookie, verifier, deadline).await?;
     #[cfg(feature = "bench")]
-    print_peer_structure(&wireless_document);
+    print_peer_structure(
+        &wireless_document,
+        std::env::var("SIXTYOPS_RUST_PEER_POLL_PINNED_MAC")
+            .ok()
+            .as_deref(),
+        pinned_serial,
+    );
     let wireless: WirelessStatus = serde_json::from_value(wireless_document.clone())
         .map_err(|_| ReadError::InvalidResponse)?;
     let mut roles = wireless.wireless.vaps.iter().map(|vap| {
@@ -251,17 +259,21 @@ async fn read_identity(
 }
 
 #[cfg(feature = "bench")]
-fn print_peer_structure(document: &Value) {
+fn print_peer_structure(document: &Value, pinned_mac: Option<&str>, pinned_serial: Option<&str>) {
     if std::env::var_os("SIXTYOPS_RUST_PEER_POLL_BENCH").is_some() {
         println!(
             "rust-peer-poll: structural_example={}",
-            peer_structure(document)
+            peer_structure(document, pinned_mac, pinned_serial)
         );
     }
 }
 
 #[cfg(feature = "bench")]
-fn peer_structure(document: &Value) -> String {
+fn peer_structure(
+    document: &Value,
+    pinned_mac: Option<&str>,
+    pinned_serial: Option<&str>,
+) -> String {
     let peers = document
         .get("wireless")
         .and_then(|wireless| wireless.get("peers"))
@@ -271,7 +283,7 @@ fn peer_structure(document: &Value) -> String {
         |peers| {
             let rows = peers
                 .iter()
-                .map(peer_structure_row)
+                .map(|peer| peer_structure_row(peer, pinned_mac, pinned_serial))
                 .collect::<Vec<_>>()
                 .join(",");
             format!("{{\"wireless\":{{\"peers\":[{rows}]}}}}")
@@ -280,21 +292,129 @@ fn peer_structure(document: &Value) -> String {
 }
 
 #[cfg(feature = "bench")]
-fn peer_structure_row(peer: &Value) -> String {
+fn peer_structure_row(
+    peer: &Value,
+    pinned_mac: Option<&str>,
+    pinned_serial: Option<&str>,
+) -> String {
+    let Some(object) = peer.as_object() else {
+        return "{}".to_owned();
+    };
     let mut fields = serde_json::Map::new();
-    if let Some(object) = peer.as_object() {
-        for (key, value) in object {
-            let safe_value = match (key.as_str(), value) {
-                ("ipv4", Value::String(_)) => Value::String("[IP]".to_owned()),
-                (_, Value::Object(nested)) => {
-                    Value::Array(nested.keys().cloned().map(Value::String).collect())
-                }
-                _ => Value::Null,
-            };
-            fields.insert(key.clone(), safe_value);
-        }
+    for key in [
+        "mac",
+        "ipv4",
+        "ipv6",
+        "model",
+        "model_id",
+        "system_name",
+        "fw",
+    ] {
+        let class = object
+            .get(key)
+            .map(peer_value_class)
+            .unwrap_or_else(|| Value::String("absent".to_owned()));
+        fields.insert(key.to_owned(), class);
+    }
+    if let Some(pinned_mac) = pinned_mac {
+        let relation = object
+            .get("mac")
+            .and_then(Value::as_str)
+            .map_or("different", |mac| mac_relation(pinned_mac, mac));
+        fields.insert(
+            "pinned_mac_relation".to_owned(),
+            Value::String(relation.to_owned()),
+        );
+    }
+    if let Some(serial) = pinned_serial {
+        let relation = object
+            .values()
+            .filter_map(Value::as_str)
+            .any(|value| value == serial);
+        fields.insert(
+            "pinned_serial_relation".to_owned(),
+            Value::String(if relation { "equal" } else { "different" }.to_owned()),
+        );
     }
     serde_json::to_string(&Value::Object(fields)).unwrap_or_else(|_| "{}".to_owned())
+}
+
+#[cfg(feature = "bench")]
+fn peer_value_class(value: &Value) -> Value {
+    let class = match value {
+        Value::Null => "null".to_owned(),
+        Value::String(value) if value.is_empty() => "empty".to_owned(),
+        Value::String(value) => {
+            let hex_case = if value
+                .bytes()
+                .any(|byte| byte.is_ascii_hexdigit() && byte.is_ascii_alphabetic())
+            {
+                let lower = value.bytes().filter(u8::is_ascii_lowercase).count();
+                let upper = value.bytes().filter(u8::is_ascii_uppercase).count();
+                match (lower > 0, upper > 0) {
+                    (true, true) => "mixed",
+                    (true, false) => "lower",
+                    (false, true) => "upper",
+                    _ => "none",
+                }
+            } else {
+                "none"
+            };
+            let separator = [
+                (':', "colon"),
+                ('-', "hyphen"),
+                ('.', "dot"),
+                ('_', "underscore"),
+            ]
+            .into_iter()
+            .find_map(|(ch, name)| value.contains(ch).then_some(name))
+            .unwrap_or("none");
+            format!(
+                "string:length={},hex_case={},separator={}",
+                value.len(),
+                hex_case,
+                separator
+            )
+        }
+        Value::Array(_) => "array".to_owned(),
+        Value::Object(_) => "object".to_owned(),
+        Value::Bool(_) => "boolean".to_owned(),
+        Value::Number(_) => "number".to_owned(),
+    };
+    Value::String(class)
+}
+
+#[cfg(feature = "bench")]
+fn mac_relation(pinned: &str, peer: &str) -> &'static str {
+    if pinned == peer {
+        return "equal";
+    }
+    let normalize = |raw: &str| {
+        raw.chars()
+            .filter(|ch| ch.is_ascii_hexdigit())
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect::<String>()
+    };
+    let left = normalize(pinned);
+    let right = normalize(peer);
+    if left.len() == 12 && left == right {
+        return "equal_after_normalize";
+    }
+    if left.len() == 12
+        && right.len() == 12
+        && left[..10] == right[..10]
+        && let (Ok(a), Ok(b)) = (
+            u8::from_str_radix(&left[10..], 16),
+            u8::from_str_radix(&right[10..], 16),
+        )
+    {
+        return match i16::from(b) - i16::from(a) {
+            1 => "last_octet_offset=1",
+            -1 => "last_octet_offset=-1",
+            _ => "different",
+        };
+    }
+    "different"
 }
 
 fn parse_peers(document: &Value) -> Option<Vec<AssociatedPeer>> {
@@ -477,13 +597,30 @@ mod tests {
     #[test]
     fn structural_peer_example_replaces_address_before_output() {
         let document = serde_json::json!({"wireless": {"peers": [{"ipv4": "198.51.100.14", "mac": "aa:bb:cc:dd:ee:ff"}]}});
-        let example = peer_structure(&document);
+        let example = peer_structure(&document, None, None);
         assert_eq!(
             example,
-            r#"{"wireless":{"peers":[{"ipv4":"[IP]","mac":null}]}}"#
+            r#"{"wireless":{"peers":[{"fw":"absent","ipv4":"string:length=13,hex_case=none,separator=dot","ipv6":"absent","mac":"string:length=17,hex_case=lower,separator=colon","model":"absent","model_id":"absent","system_name":"absent"}]}}"#
         );
         assert!(!example.contains("198.51.100.14"));
         assert!(!example.contains("aa:bb:cc:dd:ee:ff"));
+    }
+
+    #[cfg(feature = "bench")]
+    #[test]
+    fn peer_mac_relation_redacts_values_and_detects_radio_offset() {
+        assert_eq!(
+            mac_relation("AA:BB:CC:DD:EE:10", "aa-bb-cc-dd-ee-10"),
+            "equal_after_normalize"
+        );
+        assert_eq!(
+            mac_relation("aa:bb:cc:dd:ee:10", "aa:bb:cc:dd:ee:11"),
+            "last_octet_offset=1"
+        );
+        assert_eq!(
+            mac_relation("aa:bb:cc:dd:ee:10", "00:11:22:33:44:55"),
+            "different"
+        );
     }
 
     #[test]
