@@ -10,6 +10,22 @@ use crate::{
 
 use super::{read_session, reply, tls};
 
+#[cfg(feature = "device-bench")]
+tokio::task_local! {
+    pub(crate) static BENCH_WRITE_REQUESTS: std::cell::Cell<usize>;
+}
+
+#[cfg(feature = "device-bench")]
+fn reject_bench_write() -> Result<(), ReadError> {
+    if BENCH_WRITE_REQUESTS
+        .try_with(|count| count.set(count.get() + 1))
+        .is_ok()
+    {
+        return Err(ReadError::Transport);
+    }
+    Ok(())
+}
+
 /// JSON Pointer for the first Tachyon NTP server.
 pub const NTP_SERVER: &str = "/services/ntp/servers/0";
 
@@ -120,6 +136,8 @@ impl PreparedNtp {
             .header(reqwest::header::COOKIE, self.session.cookie.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
+        #[cfg(feature = "device-bench")]
+        reject_bench_write()?;
         let (value, _) = reply(request, &self.session.verifier, true).await?;
         if value.get("success").and_then(Value::as_bool) == Some(true)
             && !value.contains_key("error")
@@ -135,6 +153,16 @@ impl PreparedNtp {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(feature = "device-bench")]
+    #[test]
+    fn bench_records_and_refuses_config_posts() {
+        BENCH_WRITE_REQUESTS.sync_scope(std::cell::Cell::new(0), || {
+            assert!(reject_bench_write().is_err());
+            assert_eq!(BENCH_WRITE_REQUESTS.with(std::cell::Cell::get), 1);
+        });
+        assert!(reject_bench_write().is_ok());
+    }
 
     #[test]
     fn changes_only_the_first_existing_server() {

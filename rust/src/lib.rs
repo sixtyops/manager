@@ -7,6 +7,8 @@ mod bootstrap;
 mod config;
 mod config_jobs;
 mod config_preview;
+#[cfg(feature = "device-bench")]
+pub mod device_bench;
 mod executor;
 mod firmware;
 mod health;

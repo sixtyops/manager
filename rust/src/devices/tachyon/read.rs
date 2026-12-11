@@ -93,6 +93,12 @@ mod backup;
 #[path = "write.rs"]
 mod write;
 
+#[cfg(feature = "device-bench")]
+#[allow(
+    unused_imports,
+    reason = "The round-trip example includes the same transport"
+)]
+pub(crate) use write::BENCH_WRITE_REQUESTS;
 pub use write::NTP_SERVER;
 pub(crate) use write::{prepare_ntp, read_ntp_document};
 

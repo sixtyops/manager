@@ -381,6 +381,15 @@ pub(crate) struct Admin {
 }
 
 impl Admin {
+    #[cfg(feature = "device-bench")]
+    #[allow(
+        dead_code,
+        reason = "Only the library bench uses this in-process actor"
+    )]
+    pub(crate) fn for_device_bench() -> Result<Self, AuthError> {
+        Self::new("device-bench".into())
+    }
+
     pub(crate) fn username(&self) -> &str {
         &self.actor
     }

@@ -96,7 +96,7 @@ impl Worker {
         clippy::too_many_lines,
         reason = "Keep one bounded queue-to-window tick explicit"
     )]
-    async fn run_once(
+    pub(crate) async fn run_once(
         &self,
         pool: &SqlitePool,
         queue: &Queue<crate::admission::ClaimWriter>,

@@ -22,6 +22,13 @@ edition.workspace = true
 license-file.workspace = true
 publish = false
 
+[features]
+device-bench = []
+
+[[example]]
+name = "tachyon_scheduled_ntp_bench"
+required-features = ["device-bench"]
+
 [lints]
 workspace = true
 
