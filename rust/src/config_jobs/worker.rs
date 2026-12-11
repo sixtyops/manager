@@ -23,6 +23,8 @@ use crate::{
 };
 use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 
+const STALE_SCHEDULED_NTP_AFTER_MS: i64 = 30 * 60 * 1_000;
+
 /// The mounted, bounded scheduled config worker.
 #[derive(Clone)]
 pub(crate) struct Worker {
@@ -104,6 +106,9 @@ impl Worker {
         let Some(_) = self.executor.as_deref() else {
             return Err(Error::MissingExecutor);
         };
+        for job_id in stale_scheduled_ntp_jobs(pool, crate::admission::clock().utc_ms).await? {
+            tracing::error!(name: "config_job.ntp.stale", job_id, stale_after_ms = STALE_SCHEDULED_NTP_AFTER_MS, "config_job.ntp.stale");
+        }
         let stages = stages::list_active(pool).await?;
         let checks = FailClosedChecks;
         let config = GateConfig::default();
@@ -255,6 +260,21 @@ impl Worker {
     }
 }
 
+async fn stale_scheduled_ntp_jobs(pool: &SqlitePool, now_ms: i64) -> Result<Vec<i64>, sqlx::Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT s.job_id FROM config_job_stages s
+         JOIN config_job_admission a ON a.job_id = s.job_id
+         JOIN queue_jobs q ON q.id = s.job_id
+         WHERE a.actor = 'scheduler' AND json_extract(a.intent_json, '$[1]') = 'ntp'
+           AND s.state NOT IN ('held', 'complete')
+           AND q.state IN ('queued', 'uncertain') AND s.updated_at <= ?
+         ORDER BY s.job_id",
+    )
+    .bind(now_ms.saturating_sub(STALE_SCHEDULED_NTP_AFTER_MS))
+    .fetch_all(pool)
+    .await?)
+}
+
 struct FailClosedChecks;
 impl RunWindowChecks for FailClosedChecks {
     fn current_revision(&self, _job_id: i64) -> runner::BoxFut<'_, bool> {
@@ -324,6 +344,47 @@ mod service_tests {
     };
 
     struct FakeExecutor;
+
+    #[tokio::test]
+    async fn stale_scheduled_ntp_alert_uses_the_stage_success_freshness_threshold()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::open(&directory.path().join("data/manager.db")).await?;
+        let pool = database.pool().clone();
+        sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'test')")
+            .execute(&pool)
+            .await?;
+        let job = scheduler::admit_safe_plan(
+            &pool,
+            "1",
+            &Plan {
+                key: PlanKey {
+                    device_id: 7,
+                    field: "ntp".into(),
+                    revision: 1,
+                },
+                expected: serde_json::json!("192.0.2.1"),
+                assignment_id: 3,
+            },
+            1,
+        )
+        .await?;
+        sqlx::query("UPDATE config_job_stages SET updated_at = 1 WHERE job_id = ?")
+            .bind(job)
+            .execute(&pool)
+            .await?;
+
+        assert!(
+            stale_scheduled_ntp_jobs(&pool, STALE_SCHEDULED_NTP_AFTER_MS - 1)
+                .await?
+                .is_empty()
+        );
+        assert_eq!(
+            stale_scheduled_ntp_jobs(&pool, STALE_SCHEDULED_NTP_AFTER_MS + 1).await?,
+            [job]
+        );
+        Ok(())
+    }
 
     impl StageExecutor for FakeExecutor {
         fn outstanding_apply_attempt(&self, _job_id: i64) -> BoxFut<'_, Option<i64>> {
