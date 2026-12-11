@@ -13,7 +13,7 @@ fi
 #
 # Usage, from the root of the checkout under test:
 #   /path/to/run-readonly-bench.sh <full-commit-sha> \
-#     [--mode integration|local-poll|rust-peer-poll|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--dry-run] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both] [--owner-reservation RUN]
+#     [--mode integration|local-poll|rust-peer-poll|rust-scheduled-ntp|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--dry-run] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both] [--owner-reservation RUN]
 #
 # Run this script from a trusted checkout of main. It tests the checkout in
 # the current directory, so the commit under test does not need to contain it.
@@ -49,7 +49,7 @@ refuse() {
 }
 
 usage() {
-  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|rust-peer-poll|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--dry-run] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both] [--owner-reservation RUN]" >&2
+  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|rust-peer-poll|rust-scheduled-ntp|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--dry-run] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both] [--owner-reservation RUN]" >&2
   exit 2
 }
 
@@ -144,7 +144,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 case $mode in
-  integration | local-poll | rust-peer-poll | session-proof | local-switch | firmware-stop | lab-update | hardware-acceptance) ;;
+  integration | local-poll | rust-peer-poll | rust-scheduled-ntp | session-proof | local-switch | firmware-stop | lab-update | hardware-acceptance) ;;
   *) refuse "unknown mode" ;;
 esac
 if [ "$mode" = hardware-acceptance ] && { [ "${CI+x}" ] || [ "${GITHUB_ACTIONS+x}" ]; }; then
@@ -166,7 +166,7 @@ fi
 if [ "$mode" = session-proof ] && [ "$duration_explicit" = 0 ]; then
   duration_min=3
 fi
-if [ "$dry_run" = 1 ] && [ "$mode" != rust-peer-poll ]; then
+if [ "$dry_run" = 1 ] && [ "$mode" != rust-peer-poll ] && [ "$mode" != rust-scheduled-ntp ]; then
   refuse "--dry-run is only valid with rust-peer-poll"
 fi
 [[ $duration_min =~ ^[1-9][0-9]{0,2}$ ]] || refuse "--duration-min must be a whole number from 1 to 999"
@@ -221,7 +221,7 @@ cleanup() {
 }
 trap cleanup EXIT
 rust_binary=""
-if [ "$mode" = rust-peer-poll ]; then
+if [ "$mode" = rust-peer-poll ] || [ "$mode" = rust-scheduled-ntp ]; then
   if [ -n "${SIXTYOPS_BENCH_PYTHON:-}" ]; then
     python=$SIXTYOPS_BENCH_PYTHON
   elif [ -x "$repo/.venv/bin/python" ]; then
@@ -229,9 +229,9 @@ if [ "$mode" = rust-peer-poll ]; then
   else
     python=$(command -v python3) || refuse "python3 is not available"
   fi
-  if [ ! -f "$repo/rust/src/main.rs" ] \
+  if [ "$mode" = rust-peer-poll ] && { [ ! -f "$repo/rust/src/main.rs" ] \
     || ! grep -q '__rust-peer-poll' "$repo/rust/src/main.rs" \
-    || ! grep -q '^bench = \[\]' "$repo/rust/Cargo.toml"; then
+    || ! grep -q '^bench = \[\]' "$repo/rust/Cargo.toml"; }; then
     refuse "checked-out head lacks the feature-gated bench subcommand"
   fi
   toolchain=$(rustc --version 2>/dev/null | awk '{print $2}')
@@ -242,8 +242,16 @@ if [ "$mode" = rust-peer-poll ]; then
   rust_run_dir=$(mktemp -d "${TMPDIR:-/tmp}/sixtyops-rust-bench-XXXXXX")
   chmod 700 "$rust_run_dir"
   rust_binary="$rust_run_dir/sixtyops-manager"
-  echo "== lane: rust-peer-poll (checked-out Rust poller)"
-  "$python" -c '
+  if [ "$mode" = rust-scheduled-ntp ]; then
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    rust_binary="$rust_run_dir/tachyon_scheduled_ntp_bench"
+    echo "== lane: rust-scheduled-ntp (checked-out scheduled NTP example)"
+    "$python" -IB "$bench_dir/scheduled_ntp.py" build "$repo" "$head_sha" "$host" "$rust_binary"
+  else
+    echo "== lane: rust-peer-poll (checked-out Rust poller)"
+    "$python" -c '
 import fcntl
 import os
 import subprocess
@@ -285,9 +293,10 @@ with open(lock_path, "a+") as lock_file:
         raise SystemExit(result.returncode)
 ' "$CARGO_TARGET_DIR/bench-build.lock" "$repo" "$CARGO_TARGET_DIR" "$rust_run_dir" "$rust_binary" 2>&1 \
     | "$python" "$bench_dir/redact.py"
-  redacted_status "${PIPESTATUS[@]}"
-  build_status=$?
-  [ "$build_status" = 0 ] || exit "$build_status"
+    redacted_status "${PIPESTATUS[@]}"
+    build_status=$?
+    [ "$build_status" = 0 ] || exit "$build_status"
+  fi
   [ -x "$rust_binary" ] || refuse "Rust build did not produce a private executable"
 fi
 
@@ -324,6 +333,10 @@ fi
 case $mode in
   local-poll | rust-peer-poll | session-proof | local-switch | lab-update | hardware-acceptance) [ -n "$ap_access_file" ] || refuse "the AP access source is required for this mode" ;;
 esac
+if [ "$mode" = rust-scheduled-ntp ] && [ -z "$ap_access_file" ] &&
+    { [ "$dry_run" = 0 ] || [ -n "$manager_access_file" ]; }; then
+  refuse "rust-scheduled-ntp requires the AP access source"
+fi
 for access_file in "$manager_access_file" "$ap_access_file"; do
   [ -n "$access_file" ] || continue
   has_symlink_component "$access_file" && refuse "an access source path contains a symlink"
@@ -388,7 +401,7 @@ fi
 # fresh database and key, and the checkout stays unchanged. The script
 # deletes the copy at exit.
 code_dir=$repo
-if [ "$mode" != integration ]; then
+if [ "$mode" != integration ] && [ "$mode" != rust-scheduled-ntp ]; then
   work_dir=$(mktemp -d "${TMPDIR:-/tmp}/sixtyops-bench-XXXXXX")
   code_dir="$work_dir/src"
   archive_file="$work_dir/source.tar"
@@ -478,6 +491,7 @@ set +e
   reserved_ap_run=""
   redact_n=0
   seen_keys="|"
+  declare -A ntp_access=()
   parse_access_source() {
     local access_file=$1 source_kind=$2 line key value
     while IFS= read -r line || [ -n "$line" ]; do
@@ -494,11 +508,18 @@ set +e
         "AP IP" | "TNS-100 IP" | "303L SM IP" | "303X SM IP" | "Shared device username" | "Shared device password" | "AP serial" | "AP certificate SHA256" | "AP owner reservation" | "303X SM serial" | "303X SM MAC" | "303X SM certificate SHA256")
           [ "$source_kind" = ap ] || [ "$source_kind" = legacy ] || { echo "run-readonly-bench: REFUSED: a key is in the wrong access source" >&2; return 2; }
           ;;
+        "AP model" | "AP firmware" | "NTP server")
+          [ "$source_kind" = ap ] || [ "$source_kind" = legacy ] || { echo "run-readonly-bench: REFUSED: a key is in the wrong access source" >&2; return 2; }
+          ;;
         *) echo "run-readonly-bench: REFUSED: an access source has an unsupported key" >&2; return 2 ;;
       esac
       if [ -n "$value" ] && [ "${#value}" -lt 3 ]; then
         echo "run-readonly-bench: REFUSED: an access source value is too short" >&2
         return 2
+      fi
+      if [ "$mode" = rust-scheduled-ntp ]; then
+        ntp_access[$key]=$value
+        continue
       fi
       case $key in
         "Manager URL") export SIXTYOPS_TEST_URL="$value" ;;
@@ -541,6 +562,7 @@ set +e
   export SIXTYOPS_BENCH_REDACT_HOST="$url_host"
 
   case $mode in
+    rust-scheduled-ntp) required="" ;;
     local-switch) required="SIXTYOPS_TEST_SWITCH_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
     firmware-stop) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
     lab-update) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_DEV_HOST_ALIAS" ;;
@@ -714,6 +736,14 @@ raise SystemExit(pytest.main(sys.argv[1:]))
       redacted_status "${PIPESTATUS[@]}"
       status=$?
       ;;
+    rust-scheduled-ntp)
+      {
+        for key in "${!ntp_access[@]}"; do
+          printf '%s\0%s\0' "$key" "${ntp_access[$key]}"
+        done
+      } | "$python" -IB "$bench_dir/scheduled_ntp.py" run "$rust_binary" "$head_sha" "$dry_run" "${ap_access_file:+supplied}"
+      status=$?
+      ;;
     session-proof)
       echo "== lane: session-proof (checked-out commit, $duration_min min)"
       env "${unset_args[@]}" "$python" "$bench_dir/session_proof.py" \
@@ -774,6 +804,9 @@ pytest_line=$(grep -E '^=+ .*(passed|failed|error|skipped|no tests ran|deselecte
   else
     grep -E '^== lane result: ' "$log_file" || true
     grep -E '^(local-poll|rust-peer-poll|session-proof): ' "$log_file" || true
+    if [ "$mode" = rust-scheduled-ntp ]; then
+      grep -E '^(SHA |Target |Job |State |ap_pending -> held |Outbound config write requests |NTP before |NTP after )' "$log_file" || true
+    fi
     if [ "$run_status" = 0 ]; then
       echo "overall: PASS"
     else
