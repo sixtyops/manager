@@ -143,6 +143,8 @@ Background polling keeps data current. Check here before scheduling updates to u
 
 ## Documentation
 
+For AI-assisted installation and operation, see the [agent prompt](docs/agent-prompt.md) and [agent setup guide](docs/agent-setup.md).
+
 - **[Quickstart](docs/quickstart.md)** — Install to first device polled in ~10 minutes
 - **[Post-Deploy Checklist](docs/post-deploy-checklist.md)** — 5-minute smoke test after install
 - **[Deployment Guide](docs/deployment.md)** — HTTPS and environment variables
