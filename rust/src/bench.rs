@@ -23,13 +23,14 @@ const MANAGER_HOST: &str = "sixtyops-dev.infra.treehouse.mn";
 const AP_FILE_ENV: &str = "SIXTYOPS_BENCH_AP_ACCESS_FILE";
 const MANAGER_FILE_ENV: &str = "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE";
 const AP_MODEL_ENV: &str = "SIXTYOPS_BENCH_AP_MODEL";
+const CPE_STALE_IP: &str = "198.51.100.22";
 
 struct Inputs {
     ap_ip: String,
     ap_model: String,
     ap_serial: String,
     ap_pin: [u8; 32],
-    cpe_stale_ip: String,
+    cpe_expected_ip: String,
     cpe_serial: String,
     cpe_mac: String,
     cpe_pin: [u8; 32],
@@ -115,8 +116,8 @@ fn read_inputs_from(
     ap_ip
         .parse::<IpAddr>()
         .map_err(|_| "rust-peer-poll: invalid AP address")?;
-    let cpe_stale_ip = field(&ap, "303X SM IP")?.to_owned();
-    cpe_stale_ip
+    let cpe_expected_ip = field(&ap, "303X SM IP")?.to_owned();
+    cpe_expected_ip
         .parse::<IpAddr>()
         .map_err(|_| "rust-peer-poll: invalid CPE address")?;
     let ap_serial = field(&ap, "AP serial")?.to_owned();
@@ -130,7 +131,7 @@ fn read_inputs_from(
         ap_model,
         ap_serial,
         ap_pin: parse_fingerprint(field(&ap, "AP certificate SHA256")?)?,
-        cpe_stale_ip,
+        cpe_expected_ip,
         cpe_serial,
         cpe_mac,
         cpe_pin: parse_fingerprint(field(&ap, "303X SM certificate SHA256")?)?,
@@ -230,7 +231,8 @@ async fn run_poll(inputs: &Inputs) -> Result<(), Box<dyn Error>> {
         runtime.new_ap_id,
         &ip,
         observed_peer_ip.as_deref(),
-        &inputs.cpe_stale_ip,
+        &inputs.cpe_expected_ip,
+        CPE_STALE_IP,
         &inputs.cpe_serial,
     );
     if mismatches.is_empty() {
@@ -317,7 +319,7 @@ async fn seed_runtime(
     let cpe_id = insert_device(
         database.pool(),
         DeviceSeed {
-            ip: &inputs.cpe_stale_ip,
+            ip: CPE_STALE_IP,
             model: "TNA-303X",
             parent_id: old_ap_id,
             role: "cpe",
@@ -358,6 +360,7 @@ fn move_readback_mismatches(
     new_ap_id: i64,
     ip: &str,
     observed_peer_ip: Option<&str>,
+    expected_ip: &str,
     stale_ip: &str,
     expected_serial: &str,
 ) -> Vec<&'static str> {
@@ -377,20 +380,24 @@ fn move_readback_mismatches(
         Some(_) => mismatches.push("AP=different"),
     }
     let actual_address = ip.parse::<IpAddr>().ok();
-    let expected_address = observed_peer_ip.and_then(|value| value.parse::<IpAddr>().ok());
+    let expected_address = expected_ip.parse::<IpAddr>().ok();
+    let peer_address = observed_peer_ip.and_then(|value| value.parse::<IpAddr>().ok());
     if observed_peer_ip.is_none() {
         mismatches.push("address=missing_peer");
-    } else if expected_address.is_none() || actual_address.is_none() {
+    } else if expected_address.is_none() || peer_address.is_none() || actual_address.is_none() {
         mismatches.push("address=format");
-    } else if actual_address != expected_address
-        && actual_address != stale_ip.parse::<IpAddr>().ok()
-    {
-        mismatches.push("address=different");
+    } else {
+        if peer_address != expected_address {
+            mismatches.push("address=peer_different");
+        }
+        if actual_address == stale_ip.parse::<IpAddr>().ok() {
+            mismatches.push("address=stale");
+        } else if actual_address != expected_address {
+            mismatches.push("address=different");
+        }
     }
-    match (actual_address, stale_ip.parse::<IpAddr>().ok()) {
-        (Some(actual), Some(stale)) if actual == stale => mismatches.push("address=stale"),
-        (_, None) => mismatches.push("seed_address=format"),
-        _ => {}
+    if stale_ip.parse::<IpAddr>().is_err() {
+        mismatches.push("seed_address=format");
     }
     mismatches
 }
@@ -453,7 +460,7 @@ mod tests {
             ap_model: "TNA-303X".to_owned(),
             ap_serial: "bench-ap-serial".to_owned(),
             ap_pin: [0xaa; 32],
-            cpe_stale_ip: "192.0.2.22".to_owned(),
+            cpe_expected_ip: "192.0.2.22".to_owned(),
             cpe_serial: "bench-cpe-serial".to_owned(),
             cpe_mac: "02:00:00:00:00:22".to_owned(),
             cpe_pin: [0xbb; 32],
@@ -464,6 +471,12 @@ mod tests {
         let due = runtime.inventory.due_polls(0).await.unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].0, runtime.new_ap_id);
+        let seeded_ip: String = sqlx::query_scalar("SELECT ip FROM devices WHERE id = ?")
+            .bind(runtime.cpe_id)
+            .fetch_one(runtime.database.pool())
+            .await
+            .unwrap();
+        assert_eq!(seeded_ip, "198.51.100.22");
     }
 
     #[test]
@@ -489,7 +502,7 @@ mod tests {
             read_inputs_from(&manager, &ap, expected_ap_model(Some("TNA-303X")).unwrap()).unwrap();
         assert_eq!(inputs.ap_ip, "192.0.2.21");
         assert_eq!(inputs.ap_model, "TNA-303X");
-        assert_eq!(inputs.cpe_stale_ip, "192.0.2.22");
+        assert_eq!(inputs.cpe_expected_ip, "192.0.2.22");
         assert_eq!(inputs.cpe_serial, "bench-cpe-serial");
         assert_eq!(inputs.cpe_mac, "02:00:00:00:00:22");
     }
@@ -554,7 +567,8 @@ mod tests {
                 2,
                 "192.0.2.10",
                 Some("192.0.2.10"),
-                "192.0.2.22",
+                "192.0.2.10",
+                "198.51.100.22",
                 "cpe-serial",
             ),
             Vec::<&str>::new()
@@ -564,9 +578,10 @@ mod tests {
                 Some("cpe-serial"),
                 Some(2),
                 2,
-                "192.0.2.22",
+                "198.51.100.22",
                 Some("192.0.2.10"),
-                "192.0.2.22",
+                "192.0.2.10",
+                "198.51.100.22",
                 "cpe-serial",
             ),
             ["address=stale"]
@@ -578,7 +593,8 @@ mod tests {
                 2,
                 "192.0.2.10",
                 None,
-                "192.0.2.22",
+                "192.0.2.10",
+                "198.51.100.22",
                 "cpe-serial",
             ),
             ["address=missing_peer"]
@@ -590,7 +606,8 @@ mod tests {
                 2,
                 "192.0.2.44",
                 Some("192.0.2.44"),
-                "192.0.2.22",
+                "192.0.2.44",
+                "198.51.100.22",
                 "cpe-serial",
             ),
             ["serial=different"]
@@ -602,7 +619,8 @@ mod tests {
                 2,
                 "192.0.2.44",
                 Some("192.0.2.44"),
-                "192.0.2.22",
+                "192.0.2.44",
+                "198.51.100.22",
                 "cpe-serial",
             ),
             ["AP=different"]
@@ -612,9 +630,23 @@ mod tests {
                 Some("cpe-serial"),
                 Some(2),
                 2,
+                "192.0.2.10",
+                Some("192.0.2.44"),
+                "192.0.2.10",
+                "198.51.100.22",
+                "cpe-serial",
+            ),
+            ["address=peer_different"]
+        );
+        assert_eq!(
+            move_readback_mismatches(
+                Some("cpe-serial"),
+                Some(2),
+                2,
                 "not-an-ip",
                 Some("192.0.2.44"),
-                "192.0.2.22",
+                "192.0.2.44",
+                "198.51.100.22",
                 "cpe-serial",
             ),
             ["address=format"]
@@ -630,6 +662,7 @@ mod tests {
                 2,
                 "2001:0db8::1",
                 Some("2001:db8:0:0:0:0:0:1"),
+                "2001:db8::1",
                 "2001:db8::2",
                 "cpe-serial",
             ),
