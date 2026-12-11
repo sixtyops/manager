@@ -258,6 +258,24 @@ pub(crate) const fn transition(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClientIsolationRetryDecision {
+    AlreadyVerified,
+    RetryAllowed,
+    HoldMissingReadback,
+}
+
+pub(crate) const fn retry_decision(
+    desired: bool,
+    readback: Option<bool>,
+) -> ClientIsolationRetryDecision {
+    match readback {
+        None => ClientIsolationRetryDecision::HoldMissingReadback,
+        Some(observed) if observed == desired => ClientIsolationRetryDecision::AlreadyVerified,
+        Some(_) => ClientIsolationRetryDecision::RetryAllowed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,5 +529,23 @@ mod tests {
         assert_eq!(transition(Eligible, WriteAccepted), None);
         assert_eq!(transition(Verified, Hold), None);
         assert_eq!(transition(Held, Approve), None);
+    }
+
+    #[test]
+    fn retry_decision_covers_all_decisions_for_both_desired_values() {
+        for desired in [false, true] {
+            assert_eq!(
+                retry_decision(desired, Some(desired)),
+                ClientIsolationRetryDecision::AlreadyVerified
+            );
+            assert_eq!(
+                retry_decision(desired, Some(!desired)),
+                ClientIsolationRetryDecision::RetryAllowed
+            );
+            assert_eq!(
+                retry_decision(desired, None),
+                ClientIsolationRetryDecision::HoldMissingReadback
+            );
+        }
     }
 }
