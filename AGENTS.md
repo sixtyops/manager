@@ -1,302 +1,130 @@
 # AGENTS.md
 
 SixtyOps Manager automates firmware updates for Tachyon devices.
-Follow this file before work. `CLAUDE.md` is a symlink to it; keep one source.
+Follow this file first. `CLAUDE.md` symlinks here. Keep one source.
 
 ## North star
 
-All work in this repository serves the Treehouse north star ([sixtyops/treehouse-architecture#4284](https://github.com/sixtyops/treehouse-architecture/issues/4284)):
+Serve the Treehouse north star ([sixtyops/treehouse-architecture#4284](https://github.com/sixtyops/treehouse-architecture/issues/4284)):
 
-1. **Treehouse runs itself safely.** Systems stay current and healthy without tending. Changes happen automatically and safely, and only within work that a human approved.
-2. **Problems fix themselves.** Faults are resolved without a person. A physical fault degrades service in a way that customers do not notice, until someone can visit at a convenient time.
-3. **Anyone comfortable on a ladder can fix what remains.** Field work needs no technical knowledge. Everything else happens remotely within minutes, and the system learns from the field work.
+1. Treehouse runs itself safely within human-approved work.
+2. Faults fix themselves invisibly before a site visit.
+3. Field work needs no technical skill. Remote recovery finishes in minutes.
 
-Judge each change by one test: does it remove a human step or a failure that customers notice? A router change needs a plan that a human approved.
+Test every change: does it remove a human step or customer-visible failure? Router changes need a human-approved plan.
+Target 2,000 devices on one server and 10,000 with worker servers at low CPU and memory use (operator decision, 2026-12-08).
 
-For architecture decisions, target 2,000 devices on one server and growth to
-10,000 by adding worker servers, with low CPU and memory use (Isaac, 2026-12-08).
+## Routing
+
+Read the matching guide before editing these paths:
+
+| Path | Guide |
+| --- | --- |
+| `updater/**`, `static/**` | [updater/AGENTS.md](updater/AGENTS.md) |
+| `rust/**` | [rust/AGENTS.md](rust/AGENTS.md) |
+| `scripts/**`, `release/**`, `changelog.d/**`, `CHANGELOG.md` | [scripts/AGENTS.md](scripts/AGENTS.md) |
+| `website/**` | [docs/website-agent-rules.md](docs/website-agent-rules.md) |
+| `tests/**`, `acceptance/**` | [tests/AGENTS.md](tests/AGENTS.md) |
+
+Keep `website/` and `changelog.d/` free of `AGENTS.md` files.
 
 ## Agent rules
 
-Follow this file. These rules match `AGENT_LOOP_REPO_RULES` in
-`dev-host/config/sixtyops-manager-loop.env`. They bind loop workers.
-Operational how-to documents do not grant approval to exceed these limits.
+Rules match `AGENT_LOOP_REPO_RULES` in `dev-host/config/sixtyops-manager-loop.env` and bind workers. How-to docs never expand authority.
 
-- Design Manager as a standalone Tachyon product. Use Manager's data and the
-  device APIs it calls; never require an outside system.
-
-- Branch from `main` and target `main`. Never push directly to `main`.
-  Use one feature per branch and PR. Use a conventional-commit PR title.
-- Add one `changelog.d/<issue-number>.<kind>.md` fragment for each user-facing
-  change. Use `added`, `changed`, `fixed`, `removed`, or `security` as the kind.
-  Keep commits focused and atomic. Use conventional commit messages.
-- Run `pytest -v` before committing. All tests must pass. Exclude
-  `tests/integration` as shown in Commands.
-- Keep `main` stable. `scripts/install.sh` always pulls `main`.
-- Scheduled firmware work uses the serial queue shipped in [#715](https://github.com/sixtyops/manager/pull/715). It runs CPEs, then APs, then switches, one device at a time. The first used windows for a new firmware family or artifact use `firmware_window_ramp_minutes` (30-120); later windows use the normal schedule. Cutoff stops new starts and lets active recovery finish. A failure stops the queue; after resume, check the failed device first. Scheduled updates default to one bank. Never bypass `updater/rollout_gate.py` or weaken `tests/test_rollout_invariants.py`.
+- Keep Manager standalone for Tachyon devices. Use only Manager data and device APIs.
+- Branch from `main`, target `main`, never push to `main`. Use one feature per PR with conventional commits and PR titles.
+- Add one `changelog.d/<issue-number>.<kind>.md` fragment per user-facing change. See [scripts/AGENTS.md](scripts/AGENTS.md).
+- Run offline `pytest -v` before commit. All tests must pass. Keep `main` stable because `scripts/install.sh` pulls `main`.
+- Keep scheduled firmware work on the [#715](https://github.com/sixtyops/manager/pull/715) serial queue: CPEs, then APs, then switches, one device at a time, single-bank by default, with Firmware Hold active.
+- Use `firmware_window_ramp_minutes` (30-120) for first used windows of a new firmware family or artifact, then the normal schedule.
+- Persist cutoff across restarts, stop new starts at cutoff, and finish active recovery.
+- Stop the queue on first failure and never reopen the failed window. After the operator resolves a failure, resume in a later window and check that device first.
+- Never bypass `updater/rollout_gate.py` or weaken `tests/test_rollout_invariants.py`. See [updater/AGENTS.md](updater/AGENTS.md).
 
 ### Host access
 
-- Touch the authorized dev host and known lab devices only for owner-assigned
-  work, under [docs/dev-hardware-validation.md](docs/dev-hardware-validation.md).
-  Production installs stay with the operator.
-- Secrets or credentials. Never print them, put them on a command line,
-  store them in memory, or commit them.
-- Any agent that changes a lab or dev credential writes the new value to the
-  lab access file in the same step, never only in its own context.
-- The live loop clone under `~/repos/`. Do branch work in a git worktree
-  off fetched `origin/main`. Do not switch branches or move the live clone.
+- Touch the authorized dev host and lab devices only for owner-assigned work under [docs/dev-hardware-validation.md](docs/dev-hardware-validation.md). Operator owns production installs.
+- Never print, pass on CLI, store in memory, or commit secrets or credentials.
+- Write any lab or dev credential change to the lab access file in the same step.
+- Keep the live loop clone under `~/repos/` untouched. Use an assigned or Paseo worktree off fetched `origin/main`.
 
 ### Must not do
 
-- Keep integration tests in `tests/integration` out of ordinary worker runs.
-  A worker assigned by the owner to a named dev host run under
-  [docs/dev-hardware-validation.md](docs/dev-hardware-validation.md#dev-host-run-procedure)
-  may run only the integration tests named in that run brief, against the
-  authorized dev host and dedicated lab devices.
-- Create, move, or push a release tag, bump the release version, or run the
-  Release workflow. Release tags must be GPG-signed by the release key.
-- Only the epic owner merges, and only after every review, CI, sign-off, and bench
-  gate passes. Workers do not merge. Do not cancel a CI run, bypass a
-  denial, or weaken a review gate.
-- Send direct Signal messages from owner or worker sessions.
+- Never run `tests/integration` in ordinary worker runs. Owner-assigned dev host runs under [docs/dev-hardware-validation.md](docs/dev-hardware-validation.md#dev-host-run-procedure) run only named integration tests on the authorized dev host and lab devices.
+- Never create, move, or push a release tag, bump the release version, or run the Release workflow. Release tags require the GPG release key.
+- Never cancel CI, bypass a denial, or weaken a review gate.
+- Never send direct Signal messages from owner or worker sessions.
 
 ### Stop and label agent:needs-human if
 
-- The issue needs hardware, a release, or a production change.
-- Required proof needs a live system or an action prohibited above.
-  Record the missing proof. Continue independent safe work if available.
+- Work needs hardware, a release, or a production change.
+- Proof needs a live system or prohibited action. Record missing proof and continue safe work.
 
 ## Commands
 
-Use Python 3.12 or newer. CI uses these commands in `.github/workflows/ci.yml`:
-
-```bash
-python3 -m venv .venv
-. .venv/bin/activate
-pip install -r requirements.txt
-pytest -v
-docker build -t firmware-updater:ci .
-```
-
-For an offline worker run, exclude the integration directory before `pytest -v`:
+Use Python 3.12+. Offline worker tests:
 
 ```bash
 export PYTEST_ADDOPTS="--ignore=tests/integration"
 pytest -v
 ```
 
-## Rust 2.0.0
-
-Follow [Rust standards](docs/rust-standards.md) and load
-[rust-best-practices](.claude/skills/rust-best-practices/SKILL.md) for Rust work.
-Keep all Rust code and its Cargo workspace in `rust/` alongside Python on
-`main`. Before 2.0.0, keep Rust changes out of `scripts/install.sh`, the root
-`Dockerfile`, and the default service. Remove the Python implementation in
-one PR at the 2.0.0 cutover.
-
-On shared hosts, agents and local Rust builds use one Cargo target per toolchain and host. Before any Cargo command, run `export CARGO_TARGET_DIR=$HOME/.cache/manager/cargo-target/<toolchain>-<host triple>` (for example, `1.100.1-aarch64-apple-darwin`).
-Never build in `<worktree>/rust/target`; each copy uses many GiB and filled the build host disk on 2026-12-10. Cargo's target-dir lock serializes parallel builds. Wait for the lock; do not work around it.
-CI is unchanged.
-
-Keep module boundaries narrow. Add abstractions only for a current need.
-Use typed `thiserror` errors at boundaries. Read back uncertain device writes
-before retry. Use cancel-safe selects and supervise tasks through shutdown.
-Deny unsafe code unless design review approves a local exception with a
-`SAFETY:` comment.
-
-Once the workspace exists, run the Cargo checks from `rust/`. CI must pass
-rustfmt `--check`, Clippy `-D warnings` with pedantic, `cargo deny`, `cargo test`,
-and the repository's `acceptance/` suite. Use the commands in the Rust standards.
-
-## Release workflow
-
-Use changelog fragments for user-facing changes. At release time, run
-`python scripts/collect_changelog.py <version> <date>` to move all fragments
-into the version section of `CHANGELOG.md` and remove the fragment files.
-Run `python scripts/collect_changelog.py --check` to validate fragment names.
-
-## Release notes
-
-- Add one or two STE lines to `changelog.d/<issue-number>.<kind>.md` for each
-  user-facing change. Do not edit `CHANGELOG.md` in a pull request.
-- Group release fragments by kind when collecting them into the versioned
-  `CHANGELOG.md` section.
-
-The Release workflow uses `pytest -v --timeout=60`. There is no lint job in CI.
-Live test commands are in the hardware SOP for the operator or an approved owner.
-Run `./dev.sh` for local UI/API development without hardware. It creates the schema, runs `scripts/seed_dev_data.py`, then starts the real poller. Seeded devices use RFC 5737 documentation addresses; connection errors and backoff are expected. The seed script does not mark setup complete.
-
-Create branch work from fetched `origin/main` in a Paseo workspace, without
-checking out the live clone:
-
-```bash
-ws=$(paseo workspace create --isolation worktree \
-  --path ~/repos/sixtyops-manager --new-branch <branch> \
-  --base origin/main --json | jq -r .workspaceId)
-paseo run --workspace "$ws"
-```
-
-Use an assigned worktree when the task provides one.
+CI runs `.github/workflows/ci.yml`.
 
 ## Owner and worker roles
 
-Read [the owner operations SOP](docs/owner-operations-sop.md) before owner work.
-It owns the fresh-start procedure, authority history, delegation, review routing,
-and sign-off gates. Update it with lasting lessons.
+Read [docs/owner-operations-sop.md](docs/owner-operations-sop.md) before owner work and update it with lasting lessons.
 
-Each epic has one long-lived feature owner, as defined in the
-[feature owner model](https://github.com/isolson/personal-processes/blob/master/docs/feature-owner.md).
-The epic issue body is the owner's only memory. Workers complete one sub-issue each as followers.
-Hold overlapping work if ownership is unclear. The owner delegates implementation,
-investigation, testing, and detailed PR reviews. Obtain independent review;
-the owner cannot be the designated reviewer for its team's work. Reuse active
-agents for their own task and send review fixes to a new fix worker, as described
-in [the owner operations SOP](docs/owner-operations-sop.md#priority-and-delegation).
-Preserve locks, budgets, cooldowns, and round limits. If capacity is full, queue work.
-Run delegated Paseo workers in `auto` permission mode with safety review on.
-Use the file-overlap worker schedule in the
-[owner operations SOP](docs/owner-operations-sop.md#priority-and-delegation).
-Finish active fixes first.
-Prioritize system functionality under North Star and one-right-way; defer website work.
-Keep the epic body, task assignees, evidence, and the next action current.
-
-Read fresh `gh` state before reporting or acting on a PR. After a denied or
-failed command, read back state before retrying; the command may have changed it.
-Do not resolve another reviewer's thread. Engine and driver changes need bench
-proof on the exact head from the operator or an approved owner; a skip does not pass.
-Start worker completion messages with `DONE from <id> (<title>):`.
+- Assign one epic owner under the [feature owner model](https://github.com/isolson/personal-processes/blob/master/docs/feature-owner.md). Keep the epic body as the owner's only memory.
+- Run workers as followers on one sub-issue each in Paseo `auto` mode with safety review on. Hold unclear overlap.
+- Delegate build, investigation, testing, and detailed review. Obtain independent review. The owner cannot be the designated reviewer for its team's work.
+- Follow [Priority and delegation](docs/owner-operations-sop.md#priority-and-delegation) for worker reuse, new fix workers, overlap, locks, budgets, cooldowns, and round limits. Finish fixes first.
+- Prioritize system functionality under North Star and [one-right-way](docs/one-right-way.md). Defer website work ([docs/website-agent-rules.md](docs/website-agent-rules.md)).
+- Read fresh `gh` state before acting or reporting, and read back state after denied or failed commands. Never resolve another reviewer's thread.
+- Require exact-head bench proof from the operator or approved owner for engine and driver changes. A skip fails.
+- Start worker completion messages with `DONE from <id> (<title>):`.
 
 ### Owner merge authority
 
-The epic owner merges a PR after every review, CI, sign-off, and bench gate passes
-(operator decision, 2026-11-01; the repo lead held it until 2026-11-10).
-Use an explicit subject and an empty body. A merge does not approve a release, a production install, or a fleet rollout. Read back each merge on `main`. Follow
-[the owner operations SOP](docs/owner-operations-sop.md#review-merge-and-development-release-gates).
-Workers never merge.
+The epic owner merges after all review, CI, sign-off, and bench gates pass (operator decision, 2026-11-01). Follow [Review, merge and development release gates](docs/owner-operations-sop.md#review-merge-and-development-release-gates) with an explicit subject, empty body, and `main` readback. Merge never approves a release, production install, or fleet rollout. Workers never merge.
 
 #### Slices and reviews
 
-- Turn big goals into epics. List small slices in dependency order in the epic.
-  Give each slice one issue and one PR. Never add `agent:ready` to an epic.
-- Size each engine or driver slice before work starts. Split a slice before
-  build if it touches more than one rollout core file: `updater/app.py` job
-  runner, `updater/scheduler.py`, `updater/rollout_gate.py`, or
-  `updater/database.py`. Also split a slice that plans more than about 300
-  changed lines of engine code.
-- For each engine slice, ask a Luna worker at high reasoning to write a one-page
-  design note. The note lists every write boundary, every state, and the
-  fail-closed rule for each. Require the design to use only Manager's data and
-  the device APIs it calls. Send one narrow hard open question to the advisor
-  (see Models) at medium reasoning. Ask the reviewer to check the code against the note.
-- Require the first review to list every finding at once and mark each one
-  `BLOCKING` or `NON-BLOCKING`. Treat wording, link, and test-name findings as
-  `NON-BLOCKING`.
-- Limit review to the slice. Ask the reviewer to judge the issue's Done-when
-  items and defects the PR introduces. If a gap also exists on `main` and the PR
-  does not make it worse, create a new slice issue in the epic and do not block
-  the PR for that gap.
-- Assign one reviewer to each PR. Keep that reviewer for every review round and
-  ask them to check their earlier findings. Send fixes to a new fix worker.
-- Hold the base during review. Merge `main` into a PR or rebuild it only to
-  resolve a conflict.
-- Treat bench proof as its own gate. The designated reviewer approves the code.
-  The owner holds exact-head bench proof before the PR enters a merge batch.
+- Split goals into ordered epic slices, one issue and PR each. Never add `agent:ready` to an epic.
+- Split engine or driver slices touching over one rollout core file ([updater/AGENTS.md](updater/AGENTS.md)) or over 300 changed engine lines.
+- For engine slices, assign a high-reasoning Luna design note (write boundaries, states, fail-closed rules, Manager data and device APIs only) plus one medium-reasoning advisor question ([Models](#models)). Review against the note.
+- List all first-review findings as `BLOCKING` or `NON-BLOCKING` (wording, links, and test names are `NON-BLOCKING`).
+- Review only Done-when items and PR-introduced defects. Open a new epic slice for pre-existing `main` gaps.
+- Keep one reviewer across rounds and send fixes to a new fix worker. Hold the base unless resolving a conflict.
+- Keep bench proof separate from code review and hold it before merge batch entry.
 
 ## Models
 
-Use GPT workers only. Luna is the default. Use Sol only after Luna fails at a
-named step or for a hard design question named by a reviewer. For each
-architecture decision, ask one advisor from the other provider for a design and
-follow that design: a Claude owner asks Astra, a Codex owner asks Fable. Never
-ask both. The owner asks the operator for major product and safety decisions and
-brings a recommendation. The owner brings an architecture decision to the operator
-only when the owner strongly disagrees with the advisor design. Follow the model
-routing in [the owner operations SOP](docs/owner-operations-sop.md#priority-and-delegation).
-Fable and Astra are never workers.
-Verify installed provider, model, and reasoning IDs before launch.
-
-Give an architect's design to a coding worker for implementation.
-
-For Manager review-round caps or disputed findings, ask Astra once and record the
-ruling on the PR. The operator decides disputes that involve major product or
-safety decisions.
+- Use GPT workers only: Luna by default, Sol only after Luna fails a named step or for a reviewer-named hard design question.
+- Ask one cross-provider advisor per architecture decision and follow it (Claude owner asks Astra, Codex owner asks Fable). Never ask both. Fable and Astra are never workers.
+- Escalate major product and safety decisions to the operator with a recommendation. Escalate architecture only on strong disagreement with the advisor.
+- Verify installed IDs before launch and hand designs to coding workers ([Priority and delegation](docs/owner-operations-sop.md#priority-and-delegation)).
+- Ask Astra once for review-round caps or disputed findings and record the ruling on the PR. Operator decides product or safety disputes.
 
 ## Writing and style
 
-Use Simplified Technical English (STE): result first, short sentences, active
-voice, one idea per sentence, and one term per concept. Keep technical text
-factual and neutral. In design docs, start each section with **Key points**,
-then **Detail**. Keep UI labels, errors, and recovery instructions consistent.
-State rules and instructions as actions to take.
-
-Read `~/.claude/skills/ai-copywriter/SKILL.md` when available. Run its draft
-and audit loop for every operator reply and new issue or PR text, review, sign-off
-packet, commit message, documentation, UI text, code comment, and docstring.
-Then check STE. Do not rewrite old comments without a task need. Marketing
-defaults do not require extra questions when the task is clear. If the skill is
-missing, report the fallback and apply these rules. Verify each skill's tools.
-Do not claim to load a missing or unread skill.
-
-Do not use the operator's personal name in replies, code, comments, docs, commit
-messages, or PR text. Use "the operator" for the role. Functional account links
-and legal attribution may retain required identifiers.
-In operator-facing messages and GitHub text, call the installs "treehouse prod
-sixtyops manager" and "sixtyops manager dev" (Isaac, 2026-11-20).
-Write each issue or PR reference as a Markdown link with `#NNN` as its text.
+- Use Simplified Technical English (STE): result first, short active sentences, one idea per sentence, one term per concept, factual tone. Start design-doc sections with **Key points**, then **Detail**.
+- Run `~/.claude/skills/ai-copywriter/SKILL.md` draft-and-audit on operator, GitHub, doc, UI, commit, and comment text, then check STE. Report fallback if missing. Never claim unread skills.
+- Never use the operator's personal name. Use "the operator" (functional account links and legal attribution excepted).
+- Call installs "treehouse prod sixtyops manager" and "sixtyops manager dev" (operator decision, 2026-11-20).
+- Link every issue or PR as `[#NNN](url)`.
 
 ## UI work and skills
 
-Fable reviewers use the [UI review checks](https://github.com/isolson/agentic-processes/blob/master/docs/ui-review-checks.md) as a checklist for web UI mockups and pages.
-Reviewers and owners use the [safety and bench checks](https://github.com/isolson/agentic-processes/blob/master/docs/safety-and-bench-checks.md) for bench, safety-gate, deploy, and test work.
-
-Before UI changes, read [UI_STYLE_GUIDE.md](UI_STYLE_GUIDE.md),
-[UI principles](docs/ui-principles.md), and the existing flow. Reuse its tokens,
-components, and operator terms. Keep "Keep my fleet current" as the primary task.
-The design system and [one-right-way](docs/one-right-way.md) take precedence
-over generic design or marketing defaults. Distinguish shipped behavior from targets.
-
-Read `.claude/skills/frontend-design/SKILL.md` for UI work, including `static/`
-and `updater/templates/`. Search named skills in repo `.claude/skills`, then
-`~/.claude/skills` and `~/.codex/skills`. Read relevant instructions before use.
-Honor explicitly named skills. Do not load every skill or install a skill,
-plugin, or dependency just to satisfy this rule. No dedicated STE skill is bundled.
-Use available accessibility or usability skills when useful. Check keyboard
-access, visible focus, clear labels, color-independent status, responsive layout,
-and reduced motion. Report missing skills or tools. Stop only the affected part;
-use repo guidance for work that can proceed. Preserve all safety and proof gates.
-
-## Rollout gotchas
-
-The fleet rollout uses one ordered serial queue of devices that
-need the selected firmware. Run CPEs before APs, then switches, with one device
-write and recovery sequence at a time. Keep Firmware Hold. Limit the first used
-maintenance windows for each new firmware family or artifact with the configured
-minute ramp; later windows use the normal schedule. Persist the cutoff across
-restarts. Stop starting devices at cutoff and finish active recovery. Continue
-remaining work next window. New and returning devices join the derived queue.
-Persist the first failure and stop the whole queue until the operator resolves
-it for a later window. Never reopen the failed window. Use single-bank scheduled
-updates. Keep one update engine and shared admission checks. Test cutoff,
-restart, Firmware Hold, recovery, and stop-on-first-failure in
-`tests/test_rollout_invariants.py`.
-
-The serial queue shipped in [#715](https://github.com/sixtyops/manager/pull/715).
-Keep scheduled admission closed until required proof passes.
-Manual per-device updates intentionally bypass Firmware Hold. See
-[gradual-rollout.md](docs/gradual-rollout.md) for current behavior.
+- Search named skills in `.claude/skills`, `~/.claude/skills`, then `~/.codex/skills`. Read before use. Never install skills or dependencies to satisfy a rule.
+- Report missing skills or tools, stop only the affected part, and keep all safety and proof gates.
 
 ## Reference docs
 
-- [Repository guide](docs/repository-guide.md): key files, strategy, local development.
-- [North Star](docs/north-star.md), [target contract](docs/one-right-way.md),
-  [#412](https://github.com/sixtyops/manager/pull/412), and delivery order
-  [#413](https://github.com/sixtyops/manager/issues/413).
-- [Release SOP](docs/release-sop.md): operator or explicitly approved owner only.
-- [Hardware SOP](docs/dev-hardware-validation.md): deployment reality, integration
-  test coverage and inputs; operator or explicitly approved owner only.
-- [Rollout model](docs/rollout-logic.md), [rearchitecture](docs/rearchitecture.md),
-  and [repository hardening](docs/repo-hardening.md).
+- [Repository guide](docs/repository-guide.md), [North Star](docs/north-star.md), [target contract](docs/one-right-way.md), [#412](https://github.com/sixtyops/manager/pull/412), [#413](https://github.com/sixtyops/manager/issues/413).
+- [Release SOP](docs/release-sop.md) and [Hardware SOP](docs/dev-hardware-validation.md) (operator or approved owner only).
+- [Rollout model](docs/rollout-logic.md), [rearchitecture](docs/rearchitecture.md), [repository hardening](docs/repo-hardening.md).
 
 Real-target lab:
 Target: authorized SixtyOps dev host and dedicated Tachyon lab devices
