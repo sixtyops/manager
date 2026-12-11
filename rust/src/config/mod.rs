@@ -17,6 +17,8 @@ pub(crate) struct Config {
     public_origin: Option<String>,
     pub(crate) db_path: PathBuf,
     pub(crate) key_dir: PathBuf,
+    #[serde(rename = "config_worker_enabled")]
+    pub(crate) worker_enabled: bool,
 }
 
 impl Default for Config {
@@ -27,6 +29,7 @@ impl Default for Config {
             public_origin: None,
             db_path: PathBuf::from("data/manager.db"),
             key_dir: PathBuf::from("keys"),
+            worker_enabled: false,
         }
     }
 }
@@ -39,7 +42,7 @@ pub enum ConfigError {
     Read(#[source] std::io::Error),
     /// The TOML settings did not match the supported fields and types.
     #[error(
-        "Invalid Manager TOML. Check the host, port, public_origin, db_path, and key_dir settings."
+        "Invalid Manager TOML. Check the host, port, public_origin, db_path, key_dir, and config_worker_enabled settings."
     )]
     Parse,
     /// The named environment variable contained an invalid value.
@@ -97,6 +100,11 @@ impl Config {
         }
         if let Some(origin) = env_value("MANAGER_PUBLIC_ORIGIN")? {
             config.public_origin = Some(origin);
+        }
+        if let Some(enabled) = env_value("MANAGER_CONFIG_WORKER_ENABLED")? {
+            config.worker_enabled = enabled
+                .parse()
+                .map_err(|_| ConfigError::Override("MANAGER_CONFIG_WORKER_ENABLED"))?;
         }
         if config.port == 0 {
             return Err(ConfigError::Port);
@@ -172,5 +180,15 @@ fn env_value(key: &'static str) -> Result<Option<String>, ConfigError> {
         Ok(value) => Ok(Some(value)),
         Err(VarError::NotPresent) => Ok(None),
         Err(VarError::NotUnicode(_)) => Err(ConfigError::Override(key)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn config_worker_is_disabled_by_default() {
+        assert!(!Config::default().worker_enabled);
     }
 }

@@ -28,6 +28,8 @@ mod bootstrap {
 mod config;
 #[path = "../../src/config_preview/mod.rs"]
 mod config_preview;
+#[path = "../../src/config_jobs/mod.rs"]
+mod config_jobs;
 #[path = "../../src/executor/mod.rs"]
 mod executor;
 #[path = "../../src/firmware/mod.rs"]
