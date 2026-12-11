@@ -183,11 +183,13 @@ custom path. Manager creates the key directory with mode `0700`. It refuses
 to start if the directory is inside the database directory or permits group
 or world access.
 
-Back up the key directory separately from the database directory. Keep
-the key backup private. If an earlier Rust development build stored the
-key in `data/manager.db.keys/`, stop Manager and move that directory to the
-configured key path before you restart. For a custom database path, the old
-key directory was the database path with `.keys` appended.
+Do not include `keys/` in installation backups. Manager 2.0 disaster recovery
+uses an encrypted bundle and an offline recovery key. See the
+[Manager disaster recovery design](docs/design/1261-manager-dr.md). If an
+earlier Rust development build stored the key in `data/manager.db.keys/`, stop
+Manager and move that directory to the configured key path before you restart.
+For a custom database path, the old key directory was the database path with
+`.keys` appended.
 
 ## Development Workflow
 
