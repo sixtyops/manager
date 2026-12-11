@@ -193,7 +193,7 @@ async fn run_poll(inputs: &Inputs) -> Result<(), Box<dyn Error>> {
     let Some((ip, parent_id, serial)) = moved else {
         return Err("rust-peer-poll: CPE row is missing after polling".into());
     };
-    let pass = move_readback_matches(
+    let mismatches = move_readback_mismatches(
         serial.as_deref(),
         parent_id,
         runtime.new_ap_id,
@@ -202,13 +202,16 @@ async fn run_poll(inputs: &Inputs) -> Result<(), Box<dyn Error>> {
         &inputs.cpe_stale_ip,
         &inputs.cpe_serial,
     );
-    if pass {
+    if mismatches.is_empty() {
         println!("rust-peer-poll: cpe_serial=matched");
         println!("rust-peer-poll: cpe_parent=new_ap address=read_back");
         println!("rust-peer-poll: PASS");
         Ok(())
     } else {
-        println!("rust-peer-poll: FAIL: CPE serial, AP, or address did not match");
+        println!(
+            "rust-peer-poll: FAIL: CPE move readback mismatch: {}",
+            mismatches.join(", ")
+        );
         Err("CPE move readback failed".into())
     }
 }
@@ -310,7 +313,7 @@ async fn seed_runtime(
     })
 }
 
-fn move_readback_matches(
+fn move_readback_mismatches(
     serial: Option<&str>,
     parent_id: Option<i64>,
     new_ap_id: i64,
@@ -318,11 +321,37 @@ fn move_readback_matches(
     observed_peer_ip: Option<&str>,
     stale_ip: &str,
     expected_serial: &str,
-) -> bool {
-    observed_peer_ip.is_some_and(|observed| observed != stale_ip && ip == observed)
-        && serial == Some(expected_serial)
-        && parent_id == Some(new_ap_id)
-        && ip.parse::<IpAddr>().is_ok()
+) -> Vec<&'static str> {
+    let mut mismatches = Vec::new();
+    match serial {
+        None => mismatches.push("serial=missing"),
+        Some(actual) if actual == expected_serial => {}
+        Some(actual) if actual.eq_ignore_ascii_case(expected_serial) => {
+            mismatches.push("serial=case");
+        }
+        Some(actual) if actual.trim() == expected_serial.trim() => mismatches.push("serial=format"),
+        Some(_) => mismatches.push("serial=different"),
+    }
+    match parent_id {
+        None => mismatches.push("AP=missing"),
+        Some(actual) if actual == new_ap_id => {}
+        Some(_) => mismatches.push("AP=different"),
+    }
+    let actual_address = ip.parse::<IpAddr>().ok();
+    let expected_address = observed_peer_ip.and_then(|value| value.parse::<IpAddr>().ok());
+    if observed_peer_ip.is_none() {
+        mismatches.push("address=missing_peer");
+    } else if expected_address.is_none() || actual_address.is_none() {
+        mismatches.push("address=format");
+    } else if actual_address != expected_address {
+        mismatches.push("address=different");
+    }
+    match (actual_address, stale_ip.parse::<IpAddr>().ok()) {
+        (Some(actual), Some(stale)) if actual == stale => mismatches.push("address=stale"),
+        (_, None) => mismatches.push("seed_address=format"),
+        _ => {}
+    }
+    mismatches
 }
 
 fn secret_payload(username: &str, password: &str) -> Result<Zeroizing<Vec<u8>>, Box<dyn Error>> {
@@ -366,7 +395,7 @@ async fn insert_device(pool: &SqlitePool, device: DeviceSeed<'_>) -> Result<i64,
 mod tests {
     use std::fs;
 
-    use super::{move_readback_matches, read_access_file, read_inputs_from};
+    use super::{move_readback_mismatches, read_access_file, read_inputs_from};
 
     #[test]
     fn dry_run_inputs_validate_files_without_opening_a_device() {
@@ -430,59 +459,93 @@ mod tests {
 
     #[test]
     fn pass_requires_row_address_to_match_observed_peer_and_differ_from_seed() {
-        assert!(move_readback_matches(
-            Some("cpe-serial"),
-            Some(2),
-            2,
-            "192.0.2.10",
-            Some("192.0.2.10"),
-            "192.0.2.22",
-            "cpe-serial",
-        ));
-        assert!(!move_readback_matches(
-            Some("cpe-serial"),
-            Some(2),
-            2,
-            "192.0.2.22",
-            Some("192.0.2.10"),
-            "192.0.2.22",
-            "cpe-serial",
-        ));
-        assert!(!move_readback_matches(
-            Some("cpe-serial"),
-            Some(2),
-            2,
-            "192.0.2.10",
-            None,
-            "192.0.2.22",
-            "cpe-serial",
-        ));
-        assert!(!move_readback_matches(
-            Some("wrong-serial"),
-            Some(2),
-            2,
-            "192.0.2.44",
-            Some("192.0.2.44"),
-            "192.0.2.22",
-            "cpe-serial",
-        ));
-        assert!(!move_readback_matches(
-            Some("cpe-serial"),
-            Some(1),
-            2,
-            "192.0.2.44",
-            Some("192.0.2.44"),
-            "192.0.2.22",
-            "cpe-serial",
-        ));
-        assert!(!move_readback_matches(
-            Some("cpe-serial"),
-            Some(2),
-            2,
-            "not-an-ip",
-            Some("192.0.2.44"),
-            "192.0.2.22",
-            "cpe-serial",
-        ));
+        assert_eq!(
+            move_readback_mismatches(
+                Some("cpe-serial"),
+                Some(2),
+                2,
+                "192.0.2.10",
+                Some("192.0.2.10"),
+                "192.0.2.22",
+                "cpe-serial",
+            ),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            move_readback_mismatches(
+                Some("cpe-serial"),
+                Some(2),
+                2,
+                "192.0.2.22",
+                Some("192.0.2.10"),
+                "192.0.2.22",
+                "cpe-serial",
+            ),
+            ["address=stale"]
+        );
+        assert_eq!(
+            move_readback_mismatches(
+                Some("cpe-serial"),
+                Some(2),
+                2,
+                "192.0.2.10",
+                None,
+                "192.0.2.22",
+                "cpe-serial",
+            ),
+            ["address=missing_peer"]
+        );
+        assert_eq!(
+            move_readback_mismatches(
+                Some("wrong-serial"),
+                Some(2),
+                2,
+                "192.0.2.44",
+                Some("192.0.2.44"),
+                "192.0.2.22",
+                "cpe-serial",
+            ),
+            ["serial=different", "address=different"]
+        );
+        assert_eq!(
+            move_readback_mismatches(
+                Some("cpe-serial"),
+                Some(1),
+                2,
+                "192.0.2.44",
+                Some("192.0.2.44"),
+                "192.0.2.22",
+                "cpe-serial",
+            ),
+            ["AP=different"]
+        );
+        assert_eq!(
+            move_readback_mismatches(
+                Some("cpe-serial"),
+                Some(2),
+                2,
+                "not-an-ip",
+                Some("192.0.2.44"),
+                "192.0.2.22",
+                "cpe-serial",
+            ),
+            ["address=format"]
+        );
+    }
+
+    #[test]
+    fn readback_classifies_serial_case_and_normalizes_ip_format() {
+        assert_eq!(
+            move_readback_mismatches(
+                Some("CPE-SERIAL"),
+                Some(2),
+                2,
+                "2001:0db8::1",
+                Some("2001:db8:0:0:0:0:0:1"),
+                "2001:db8::2",
+                "cpe-serial",
+            ),
+            ["serial=case"]
+        );
     }
 }
