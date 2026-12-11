@@ -208,6 +208,15 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
                 complete_setup(client, admin_password)
                 login(client, "admin", admin_password)
                 fleet.seed(client, target_name=target.name, db_path=target.db_path)
+                if target.name == "rust":
+                    now = datetime.now(UTC)
+                    settings = json_response(client.put("/api/settings", json={
+                        "schedule_enabled": "true",
+                        "schedule_days": "mon,tue,wed,thu,fri,sat,sun",
+                        "schedule_start_hour": str(now.hour),
+                        "schedule_end_hour": str((now.hour + 1) % 24),
+                    }))
+                    assert settings["success"] is True
                 assert fleet.health_started.wait(30), "Fleet did not start polling"
                 if target.name == "python" and client.get("/api/config/stop", timeout=10).status_code == 404:
                     stop_manager(client, target.name, fleet, reason)
