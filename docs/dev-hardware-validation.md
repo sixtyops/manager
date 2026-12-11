@@ -314,7 +314,7 @@ cd <checkout-under-test>
 SIXTYOPS_BENCH_MANAGER_ACCESS_FILE=<manager-file> \
 SIXTYOPS_BENCH_AP_ACCESS_FILE=<ap-file> \
   <main-checkout>/scripts/bench/run-readonly-bench.sh <full-commit-sha> \
-  [--mode integration|local-poll|rust-peer-poll|session-proof|local-switch|firmware-stop|lab-update] \
+  [--mode integration|local-poll|rust-peer-poll|rust-scheduled-ntp|session-proof|local-switch|firmware-stop|lab-update] \
   [--dry-run] \
   [--duration-min 35] [--stop-id N] [--firmware-file NAME] [--bank-mode one] \
   [--target ap|cpe|both]
@@ -340,6 +340,19 @@ polls the approved AP once, then reads back the CPE row. The mode passes only
 when the saved CPE serial matches and the row has both the new AP and a new
 valid address. It does not call Manager or use a write API. Use `--dry-run` to
 validate the access files and print the plan without contacting a device.
+
+The `rust-scheduled-ntp` mode builds the scheduled NTP example at the checked
+SHA before it reads the AP access file. Use an owner-reserved AP. Supply
+`AP IP`, `AP serial`, `AP certificate SHA256`, `Shared device username`,
+`Shared device password`, and `AP owner reservation`. Set the reservation
+value to the AP IP, AP serial, and run name separated by spaces. For this
+mode, also supply `AP model` (`TNA-301` or `TNA-303X`), `AP firmware` (the exact
+version), and `NTP server` (one server).
+
+Run `--dry-run` first to validate the input without contacting the AP. A dry
+run without access sources uses synthetic inputs. A live pass records the
+missing-evidence hold, zero outbound config write requests, and matching
+NTP settings before and after the worker runs.
 
 Guards, in this order:
 
