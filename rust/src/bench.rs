@@ -177,7 +177,7 @@ fn normalize_mac(value: &str) -> Option<String> {
 async fn run_poll(inputs: &Inputs) -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let runtime = seed_runtime(&root, inputs).await?;
-    let observed_peer_ip = bench_poll_ap_once(
+    let (observed_peer_ip, pinned_mac_relation) = bench_poll_ap_once(
         runtime.service.queue(),
         &runtime.inventory,
         &runtime.gate,
@@ -185,6 +185,10 @@ async fn run_poll(inputs: &Inputs) -> Result<(), Box<dyn Error>> {
         &inputs.cpe_mac,
     )
     .await?;
+    println!(
+        "rust-peer-poll: pinned_303x_mac_relation={}",
+        pinned_mac_relation.as_deref().unwrap_or("no_peer")
+    );
     let moved: Option<(String, Option<i64>, Option<String>)> =
         sqlx::query_as("SELECT ip, parent_device_id, verified_serial FROM devices WHERE id = ?")
             .bind(runtime.cpe_id)
