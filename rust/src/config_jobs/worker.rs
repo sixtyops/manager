@@ -261,7 +261,7 @@ impl Worker {
 }
 
 async fn stale_scheduled_ntp_jobs(pool: &SqlitePool, now_ms: i64) -> Result<Vec<i64>, sqlx::Error> {
-    Ok(sqlx::query_scalar(
+    sqlx::query_scalar(
         "SELECT s.job_id FROM config_job_stages s
          JOIN config_job_admission a ON a.job_id = s.job_id
          JOIN queue_jobs q ON q.id = s.job_id
@@ -272,7 +272,7 @@ async fn stale_scheduled_ntp_jobs(pool: &SqlitePool, now_ms: i64) -> Result<Vec<
     )
     .bind(now_ms.saturating_sub(STALE_SCHEDULED_NTP_AFTER_MS))
     .fetch_all(pool)
-    .await?)
+    .await
 }
 
 struct FailClosedChecks;
@@ -374,10 +374,9 @@ mod service_tests {
             .execute(&pool)
             .await?;
 
-        assert!(
-            stale_scheduled_ntp_jobs(&pool, STALE_SCHEDULED_NTP_AFTER_MS - 1)
-                .await?
-                .is_empty()
+        assert_eq!(
+            stale_scheduled_ntp_jobs(&pool, STALE_SCHEDULED_NTP_AFTER_MS - 1).await?,
+            Vec::<i64>::new()
         );
         assert_eq!(
             stale_scheduled_ntp_jobs(&pool, STALE_SCHEDULED_NTP_AFTER_MS + 1).await?,
