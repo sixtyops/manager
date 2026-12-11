@@ -280,7 +280,16 @@ Set the issue number in the command to the issue that holds the pending receipt.
 ```
 
 Expect: the latest `loop-codebot` comment identifies the pending receipt task.
-The matching owner event confirms the owner claim and stream trust checks pass.
+From the agentic-processes hub checkout, inspect the pending owner event:
+
+```bash
+python3 scripts/lib/stream_dispatch.py pending sixtyops/manager#1068
+```
+
+Use the event ID to find its receipt comment on the epic by the
+`<!-- stream-event:<event ID> -->` marker. Match the event target and source to
+the pending receipt. Confirm that the comment records both the owner claim and
+stream trust checks as passed. Follow the [local event inbox procedure](https://github.com/isolson/agentic-processes/blob/master/docs/sections/agent-wake/local-event-inbox.md#local-event-inbox).
 The receipt shows delivery and acknowledgment. If the comment does not match
 the pending task or lacks those results, stop and report the missing proof. Do
 not treat an unrelated bot comment as receipt proof.
