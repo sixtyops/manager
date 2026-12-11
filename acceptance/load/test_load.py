@@ -125,7 +125,7 @@ def test_load(target, admin_password, size, window):
         with manager.client() as client:
             complete_setup(client, admin_password)
             login(client, "admin", admin_password)
-            fleet.seed(client, target_name=target.name)
+            fleet.seed(client, target_name=target.name, db_path=target.db_path)
             meter = ProcessMeter(target.work_dir)
             end, resources, metrics = observe(client, fleet, meter, window, warmup=window)
             record({"devices": size, **resources, "device_writes": fleet.device_writes})

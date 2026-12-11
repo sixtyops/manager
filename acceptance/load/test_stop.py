@@ -202,7 +202,7 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
             ):
                 complete_setup(client, admin_password)
                 login(client, "admin", admin_password)
-                fleet.seed(client, target_name=target.name)
+                fleet.seed(client, target_name=target.name, db_path=target.db_path)
                 assert fleet.health_started.wait(30), "Fleet did not start polling"
                 if target.name == "python" and client.get("/api/config/stop", timeout=10).status_code == 404:
                     stop_manager(client, target.name, fleet, reason)
