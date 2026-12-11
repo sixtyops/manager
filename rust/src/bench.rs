@@ -231,8 +231,7 @@ async fn run_poll(inputs: &Inputs) -> Result<(), Box<dyn Error>> {
         runtime.new_ap_id,
         &ip,
         observed_peer_ip.as_deref(),
-        &inputs.cpe_expected_ip,
-        CPE_STALE_IP,
+        (&inputs.cpe_expected_ip, CPE_STALE_IP),
         &inputs.cpe_serial,
     );
     if mismatches.is_empty() {
@@ -360,10 +359,10 @@ fn move_readback_mismatches(
     new_ap_id: i64,
     ip: &str,
     observed_peer_ip: Option<&str>,
-    expected_ip: &str,
-    stale_ip: &str,
+    expected_addresses: (&str, &str),
     expected_serial: &str,
 ) -> Vec<&'static str> {
+    let (expected_ip, stale_ip) = expected_addresses;
     let mut mismatches = Vec::new();
     match serial {
         None => mismatches.push("serial=missing"),
@@ -567,8 +566,7 @@ mod tests {
                 2,
                 "192.0.2.10",
                 Some("192.0.2.10"),
-                "192.0.2.10",
-                "198.51.100.22",
+                ("192.0.2.10", "198.51.100.22"),
                 "cpe-serial",
             ),
             Vec::<&str>::new()
@@ -580,8 +578,7 @@ mod tests {
                 2,
                 "198.51.100.22",
                 Some("192.0.2.10"),
-                "192.0.2.10",
-                "198.51.100.22",
+                ("192.0.2.10", "198.51.100.22"),
                 "cpe-serial",
             ),
             ["address=stale"]
@@ -593,8 +590,7 @@ mod tests {
                 2,
                 "192.0.2.10",
                 None,
-                "192.0.2.10",
-                "198.51.100.22",
+                ("192.0.2.10", "198.51.100.22"),
                 "cpe-serial",
             ),
             ["address=missing_peer"]
@@ -606,8 +602,7 @@ mod tests {
                 2,
                 "192.0.2.44",
                 Some("192.0.2.44"),
-                "192.0.2.44",
-                "198.51.100.22",
+                ("192.0.2.44", "198.51.100.22"),
                 "cpe-serial",
             ),
             ["serial=different"]
@@ -619,8 +614,7 @@ mod tests {
                 2,
                 "192.0.2.44",
                 Some("192.0.2.44"),
-                "192.0.2.44",
-                "198.51.100.22",
+                ("192.0.2.44", "198.51.100.22"),
                 "cpe-serial",
             ),
             ["AP=different"]
@@ -632,8 +626,7 @@ mod tests {
                 2,
                 "192.0.2.10",
                 Some("192.0.2.44"),
-                "192.0.2.10",
-                "198.51.100.22",
+                ("192.0.2.10", "198.51.100.22"),
                 "cpe-serial",
             ),
             ["address=peer_different"]
@@ -645,8 +638,7 @@ mod tests {
                 2,
                 "not-an-ip",
                 Some("192.0.2.44"),
-                "192.0.2.44",
-                "198.51.100.22",
+                ("192.0.2.44", "198.51.100.22"),
                 "cpe-serial",
             ),
             ["address=format"]
@@ -662,8 +654,7 @@ mod tests {
                 2,
                 "2001:0db8::1",
                 Some("2001:db8:0:0:0:0:0:1"),
-                "2001:db8::1",
-                "2001:db8::2",
+                ("2001:db8::1", "2001:db8::2"),
                 "cpe-serial",
             ),
             ["serial=case"]

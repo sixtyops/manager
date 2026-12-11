@@ -31,6 +31,9 @@ use crate::{
     tachyon,
 };
 
+#[cfg(feature = "bench")]
+use crate::read_contract::Identity;
+
 const DEFAULT_POLL_SLOTS: usize = 48;
 const FIRST_CONTACT_SLOTS: usize = 16;
 #[cfg(test)]
@@ -560,21 +563,7 @@ async fn poll_device(
     let status_result = inventory
         .record_poll_status(queue, &lease, &device.fence(), at, &result, clock)
         .await;
-    if first_contact && load_timing_enabled() {
-        let outcome = match &result {
-            PollResult::Verified(_) => "verified",
-            PollResult::TrustPending(_) => "trust_pending",
-            PollResult::CertificateChanged(_) => "certificate_changed",
-            PollResult::Failed(_) => "failed",
-        };
-        tracing::info!(
-            device_id = id,
-            connect_tls_ms = read_elapsed.as_secs_f64() * 1_000.0,
-            poll_status_transaction_ms = status_started.elapsed().as_secs_f64() * 1_000.0,
-            outcome,
-            "load.first_contact_timing"
-        );
-    }
+    record_first_contact_timing(first_contact, id, read_elapsed, status_started, &result);
     match status_result {
         Ok(commit) => {
             if commit.applied
@@ -606,6 +595,30 @@ async fn poll_device(
     }
 }
 
+fn record_first_contact_timing(
+    first_contact: bool,
+    id: i64,
+    read_elapsed: Duration,
+    status_started: Instant,
+    result: &PollResult,
+) {
+    if first_contact && load_timing_enabled() {
+        let outcome = match result {
+            PollResult::Verified(_) => "verified",
+            PollResult::TrustPending(_) => "trust_pending",
+            PollResult::CertificateChanged(_) => "certificate_changed",
+            PollResult::Failed(_) => "failed",
+        };
+        tracing::info!(
+            device_id = id,
+            connect_tls_ms = read_elapsed.as_secs_f64() * 1_000.0,
+            poll_status_transaction_ms = status_started.elapsed().as_secs_f64() * 1_000.0,
+            outcome,
+            "load.first_contact_timing"
+        );
+    }
+}
+
 async fn reconcile_ap_peers<F, Fut>(
     inventory: &Inventory,
     ap: &PollDevice,
@@ -623,12 +636,7 @@ where
     let mut details = Vec::<String>::new();
     #[cfg(feature = "bench")]
     let mut record = |reason: &str| *skipped.entry(reason.to_owned()).or_default() += 1;
-    let mut peer_counts = HashMap::new();
-    for peer in peers {
-        if let Some(mac) = normalize_mac(&peer.mac) {
-            *peer_counts.entry(mac).or_insert(0_usize) += 1;
-        }
-    }
+    let peer_counts = count_peer_macs(peers);
     for peer in peers {
         let Some(address) = peer
             .ipv4
@@ -693,29 +701,7 @@ where
         };
         if !identity_confirms_peer(&identity, serial, &mac) {
             #[cfg(feature = "bench")]
-            {
-                record("identity_confirms_peer");
-                let serial_matches = identity.serial == serial;
-                let mac_relation = identity
-                    .interface_macs
-                    .iter()
-                    .map(|value| mac_relation(value, &mac))
-                    .find(|relation| relation == "equal_after_normalize")
-                    .unwrap_or_else(|| {
-                        identity.interface_macs.first().map_or_else(
-                            || "different".to_owned(),
-                            |value| mac_relation(value, &mac),
-                        )
-                    });
-                details.push(format!(
-                    "identity_serial={} identity_mac={mac_relation}",
-                    if serial_matches {
-                        "matched"
-                    } else {
-                        "different"
-                    }
-                ));
-            }
+            record_peer_identity_mismatch(&identity, serial, &mac, &mut record, &mut details);
             continue;
         }
         inventory
@@ -742,11 +728,52 @@ where
     Ok(())
 }
 
+fn count_peer_macs(peers: &[AssociatedPeer]) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for peer in peers {
+        if let Some(mac) = normalize_mac(&peer.mac) {
+            *counts.entry(mac).or_insert(0_usize) += 1;
+        }
+    }
+    counts
+}
+
+#[cfg(feature = "bench")]
+fn record_peer_identity_mismatch(
+    identity: &Identity,
+    serial: &str,
+    mac: &str,
+    record: &mut impl FnMut(&str),
+    details: &mut Vec<String>,
+) {
+    record("identity_confirms_peer");
+    let serial_matches = identity.serial == serial;
+    let mac_relation = identity
+        .interface_macs
+        .iter()
+        .map(|value| mac_relation(value, mac))
+        .find(|relation| relation == "equal_after_normalize")
+        .unwrap_or_else(|| {
+            identity
+                .interface_macs
+                .first()
+                .map_or_else(|| "different".to_owned(), |value| mac_relation(value, mac))
+        });
+    details.push(format!(
+        "identity_serial={} identity_mac={mac_relation}",
+        if serial_matches {
+            "matched"
+        } else {
+            "different"
+        }
+    ));
+}
+
 #[cfg(feature = "bench")]
 fn mac_relation(actual: &str, expected: &str) -> String {
     let normalize = |raw: &str| {
         raw.chars()
-            .filter(|ch| ch.is_ascii_hexdigit())
+            .filter(char::is_ascii_hexdigit)
             .map(|ch| ch.to_ascii_lowercase())
             .collect::<String>()
     };

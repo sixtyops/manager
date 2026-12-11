@@ -334,8 +334,7 @@ fn peer_structure_row(
     ] {
         let class = object
             .get(key)
-            .map(peer_value_class)
-            .unwrap_or_else(|| Value::String("absent".to_owned()));
+            .map_or_else(|| Value::String("absent".to_owned()), peer_value_class);
         fields.insert(key.to_owned(), class);
     }
     if let Some(pinned_mac) = pinned_mac {
@@ -413,7 +412,7 @@ fn mac_relation(pinned: &str, peer: &str) -> &'static str {
     }
     let normalize = |raw: &str| {
         raw.chars()
-            .filter(|ch| ch.is_ascii_hexdigit())
+            .filter(char::is_ascii_hexdigit)
             .map(|ch| ch.to_ascii_lowercase())
             .collect::<String>()
     };
