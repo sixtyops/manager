@@ -142,16 +142,26 @@ async fn read_session(
             )
             .await?;
             let expected = target.expected;
-            if !identity.model.eq_ignore_ascii_case(&expected.model)
-                || identity.role != expected.role
-                || expected
-                    .verified_serial
-                    .as_ref()
-                    .is_some_and(|serial| serial != &identity.serial)
-                || identity.model.is_empty()
+            let mismatch = if identity.model.is_empty()
                 || identity.serial.is_empty()
                 || identity.firmware.is_empty()
             {
+                Some("empty_field")
+            } else if !identity.model.eq_ignore_ascii_case(&expected.model) {
+                Some("model")
+            } else if identity.role != expected.role {
+                Some("role")
+            } else if expected
+                .verified_serial
+                .as_ref()
+                .is_some_and(|serial| serial != &identity.serial)
+            {
+                Some("serial")
+            } else {
+                None
+            };
+            if let Some(reason) = mismatch {
+                print_identity_failure(reason);
                 return Err(ReadError::IdentityMismatch);
             }
             let config = if export {
@@ -227,8 +237,12 @@ async fn read_identity(
             None
         }
     });
-    let role = roles.next().flatten().ok_or(ReadError::IdentityMismatch)?;
+    let role = roles.next().flatten().ok_or_else(|| {
+        print_identity_failure("vap_role");
+        ReadError::IdentityMismatch
+    })?;
     if roles.any(|other| other != Some(role)) {
+        print_identity_failure("vap_role");
         return Err(ReadError::IdentityMismatch);
     }
     let interface_macs = if expected_role == Role::Cpe {
@@ -257,6 +271,14 @@ async fn read_identity(
             .flatten(),
     })
 }
+
+#[cfg(feature = "bench")]
+fn print_identity_failure(reason: &str) {
+    println!("rust-peer-poll: identity_check_failed={reason}");
+}
+
+#[cfg(not(feature = "bench"))]
+fn print_identity_failure(_reason: &str) {}
 
 #[cfg(feature = "bench")]
 fn print_peer_structure(document: &Value, pinned_mac: Option<&str>, pinned_serial: Option<&str>) {

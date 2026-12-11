@@ -25,6 +25,7 @@ const MANAGER_FILE_ENV: &str = "SIXTYOPS_BENCH_MANAGER_ACCESS_FILE";
 
 struct Inputs {
     ap_ip: String,
+    ap_model: String,
     ap_serial: String,
     ap_pin: [u8; 32],
     cpe_stale_ip: String,
@@ -90,6 +91,7 @@ fn read_inputs_from(manager_path: &Path, ap_path: &Path) -> Result<Inputs, Box<d
     ap_ip
         .parse::<IpAddr>()
         .map_err(|_| "rust-peer-poll: invalid AP address")?;
+    let ap_model = field(&ap, "AP model")?.to_owned();
     let cpe_stale_ip = field(&ap, "303X SM IP")?.to_owned();
     cpe_stale_ip
         .parse::<IpAddr>()
@@ -102,6 +104,7 @@ fn read_inputs_from(manager_path: &Path, ap_path: &Path) -> Result<Inputs, Box<d
     let password = Zeroizing::new(field(&ap, "Shared device password")?.to_owned());
     Ok(Inputs {
         ap_ip,
+        ap_model,
         ap_serial,
         ap_pin: parse_fingerprint(field(&ap, "AP certificate SHA256")?)?,
         cpe_stale_ip,
@@ -264,6 +267,7 @@ async fn seed_runtime(
         database.pool(),
         DeviceSeed {
             ip: "192.0.2.254",
+            model: "TNA-303X",
             parent_id: 1,
             role: "ap",
             secret_id: "bench-old-ap",
@@ -277,6 +281,7 @@ async fn seed_runtime(
         database.pool(),
         DeviceSeed {
             ip: &inputs.ap_ip,
+            model: &inputs.ap_model,
             parent_id: 1,
             role: "ap",
             secret_id: "bench-ap",
@@ -290,6 +295,7 @@ async fn seed_runtime(
         database.pool(),
         DeviceSeed {
             ip: &inputs.cpe_stale_ip,
+            model: "TNA-303X",
             parent_id: old_ap_id,
             role: "cpe",
             secret_id: "bench-cpe",
@@ -375,6 +381,7 @@ fn secret_payload(username: &str, password: &str) -> Result<Zeroizing<Vec<u8>>, 
 
 struct DeviceSeed<'a> {
     ip: &'a str,
+    model: &'a str,
     parent_id: i64,
     role: &'a str,
     secret_id: &'a str,
@@ -388,10 +395,11 @@ async fn insert_device(pool: &SqlitePool, device: DeviceSeed<'_>) -> Result<i64,
         "INSERT INTO devices
             (ip, site_id, vendor, model, role, parent_device_id, secret_id, secret_version,
              verified_serial, pinned_fingerprint, pin_approved_by, pin_approved_at)
-         VALUES (?, 1, 'tachyon', 'TNA-303X', ?, ?, ?, ?, ?, ?, 'bench', unixepoch())
+         VALUES (?, 1, 'tachyon', ?, ?, ?, ?, ?, ?, ?, 'bench', unixepoch())
          RETURNING id",
     )
     .bind(device.ip)
+    .bind(device.model)
     .bind(device.role)
     .bind((device.role == "cpe").then_some(device.parent_id))
     .bind(device.secret_id)
@@ -418,6 +426,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let inputs = Inputs {
             ap_ip: "192.0.2.21".to_owned(),
+            ap_model: "TNA-303X".to_owned(),
             ap_serial: "bench-ap-serial".to_owned(),
             ap_pin: [0xaa; 32],
             cpe_stale_ip: "192.0.2.22".to_owned(),
@@ -446,7 +455,7 @@ mod tests {
         fs::write(
             &ap,
             format!(
-                "AP IP: 192.0.2.21\nAP serial: bench-ap-serial\nAP certificate SHA256: {}\nShared device username: bench-user\nShared device password: fake-device-password\n303X SM IP: 192.0.2.22\n303X SM serial: bench-cpe-serial\n303X SM MAC: 02:00:00:00:00:22\n303X SM certificate SHA256: {}\n",
+                "AP IP: 192.0.2.21\nAP model: TNA-303X\nAP serial: bench-ap-serial\nAP certificate SHA256: {}\nShared device username: bench-user\nShared device password: fake-device-password\n303X SM IP: 192.0.2.22\n303X SM serial: bench-cpe-serial\n303X SM MAC: 02:00:00:00:00:22\n303X SM certificate SHA256: {}\n",
                 "a".repeat(64),
                 "b".repeat(64),
             ),
@@ -454,9 +463,33 @@ mod tests {
         .unwrap();
         let inputs = read_inputs_from(&manager, &ap).unwrap();
         assert_eq!(inputs.ap_ip, "192.0.2.21");
+        assert_eq!(inputs.ap_model, "TNA-303X");
         assert_eq!(inputs.cpe_stale_ip, "192.0.2.22");
         assert_eq!(inputs.cpe_serial, "bench-cpe-serial");
         assert_eq!(inputs.cpe_mac, "02:00:00:00:00:22");
+    }
+
+    #[test]
+    fn access_file_requires_expected_ap_model() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = directory.path().join("manager-access");
+        fs::write(
+            &manager,
+            "Manager URL: https://sixtyops-dev.infra.treehouse.mn\n",
+        )
+        .unwrap();
+        let ap = directory.path().join("ap-access");
+        fs::write(
+            &ap,
+            format!(
+                "AP IP: 192.0.2.21\nAP serial: bench-ap-serial\nAP certificate SHA256: {}\nShared device username: bench-user\nShared device password: fake-device-password\n303X SM IP: 192.0.2.22\n303X SM serial: bench-cpe-serial\n303X SM MAC: 02:00:00:00:00:22\n303X SM certificate SHA256: {}\n",
+                "a".repeat(64),
+                "b".repeat(64),
+            ),
+        )
+        .unwrap();
+        let error = read_inputs_from(&manager, &ap).err().unwrap().to_string();
+        assert_eq!(error, "rust-peer-poll: access file lacks AP model");
     }
 
     #[test]
