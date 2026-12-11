@@ -263,6 +263,29 @@ fn reserve_polls_uses_configured_concurrency() {
 }
 
 #[test]
+fn reserve_polls_keeps_health_capacity_at_minimum_concurrency() {
+    for (slots, expected_first, expected_health) in
+        [(4, 3_i64, 1_usize), (5, 4, 1), (16, 15, 1), (17, 16, 1)]
+    {
+        let due = (1_i64..=17)
+            .take(slots)
+            .map(|id| (id, 0, id, id <= expected_first))
+            .collect();
+        let mut cursor = 0;
+        let reserved = reserve_polls(due, &HashMap::new(), &VecDeque::new(), &mut cursor, slots);
+        assert_eq!(reserved.len(), slots);
+        assert_eq!(
+            reserved.iter().filter(|poll| poll.3).count(),
+            slots - expected_health
+        );
+        assert_eq!(
+            reserved.iter().filter(|poll| !poll.3).count(),
+            expected_health
+        );
+    }
+}
+
+#[test]
 fn reserve_polls_never_borrows_first_contact_slots_for_health() {
     let due = (1..=48).map(|id| (id, 0, id, false)).collect();
     let mut cursor = 0;

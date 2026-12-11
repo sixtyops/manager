@@ -291,7 +291,7 @@ fn reserve_polls(
     if due.is_empty() {
         *cursor = 0;
     }
-    let first_limit = FIRST_CONTACT_SLOTS.min(slots);
+    let first_limit = FIRST_CONTACT_SLOTS.min(slots.saturating_sub(1));
     let health_limit = slots.saturating_sub(first_limit);
     let count_kind = |kind| {
         active.values().filter(|poll| poll.kind == kind).count()
