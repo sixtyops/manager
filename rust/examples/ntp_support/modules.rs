@@ -25,6 +25,12 @@ mod bootstrap {
     pub(crate) fn example_inventory_router(inventory: Inventory) -> Router {
         inventory::router(inventory)
     }
+    pub(crate) fn example_write_gate(
+        app: Router,
+        gate: std::sync::Arc<tokio::sync::RwLock<()>>,
+    ) -> Router {
+        app.layer(axum::middleware::from_fn_with_state(gate, write_gate::admit))
+    }
 }
 #[path = "../../src/config/mod.rs"]
 mod config;

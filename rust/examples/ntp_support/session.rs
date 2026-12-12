@@ -83,7 +83,8 @@ pub fn schedule(start_hour: i8, end_hour: i8) -> WindowSettings<'static> {
 pub struct Session {
     pub store: SecretStore,
     pub queue: std::sync::Arc<Queue<ClaimWriter>>,
-    inventory: Inventory,
+    pub(crate) inventory: Inventory,
+    pub gate: std::sync::Arc<tokio::sync::RwLock<()>>,
     pub app: Router,
     pub cookie: Zeroizing<String>,
     pub(super) origin: String,
@@ -115,6 +116,7 @@ impl Session {
         let pin = Router::new()
             .route("/fixture/pin/{id}", post(approve_pin))
             .with_state(inventory.clone());
+        let gate = std::sync::Arc::new(tokio::sync::RwLock::new(()));
         let app = auth::router(
             pool.clone(),
             origin,
@@ -133,10 +135,12 @@ impl Session {
                 .merge(crate::executor::router(pool.clone()))
                 .merge(crate::arming::operator_router(pool.clone())),
         );
+        let app = bootstrap::example_write_gate(app, std::sync::Arc::clone(&gate));
         Ok(Self {
             store,
             queue,
             inventory,
+            gate,
             app,
             cookie,
             origin: origin.origin().ascii_serialization(),
@@ -151,6 +155,7 @@ impl Session {
         body: Vec<u8>,
         key: Option<&str>,
     ) -> Result<Response, Error> {
+        let _permit = std::sync::Arc::clone(&self.gate).read_owned().await;
         let mut request = Request::builder()
             .method(method)
             .uri(path)
