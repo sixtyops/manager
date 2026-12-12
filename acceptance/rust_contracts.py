@@ -83,6 +83,8 @@ REQUIRED_TESTS = (
     "acceptance/safety/test_executor_stop.py::test_cancel_and_crash_require_readback_before_retry",
     "acceptance/safety/test_stop_in_flight.py::test_interrupted_config_write_recovers_while_stopped[release]",
     "acceptance/safety/test_stop_in_flight.py::test_interrupted_config_write_recovers_while_stopped[restart]",
+    "acceptance/safety/test_stop_in_flight.py::test_two_device_stop_smoke[release]",
+    "acceptance/safety/test_stop_in_flight.py::test_two_device_stop_smoke[restart]",
 )
 
 

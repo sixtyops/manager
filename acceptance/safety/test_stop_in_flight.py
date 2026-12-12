@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from acceptance.auth import complete_setup, login
+from acceptance.load.test_stop import run_stop_contract
 from acceptance.fakes.server import serve_fake_devices
 from acceptance.fakes.tachyon import FakeTachyonConfig, _capture
 from acceptance.safety.arming import arm_job
@@ -287,6 +288,22 @@ def test_interrupted_config_write_recovers_while_stopped(target, admin_password,
                 assert not [row for row in rows if row["action"] == "write" and row["result"] == "started"
                             and row.get("id", 0) > stop_row["id"]]
                 assert barrier.device_writes == 1
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("recover_through_restart", [False, True], ids=["release", "restart"])
+def test_two_device_stop_smoke(target, admin_password, monkeypatch, recover_through_restart):
+    if target.name != "rust":
+        pytest.skip("The local Stop smoke test covers the Rust acceptance probe.")
+    run_stop_contract(
+        target,
+        admin_password,
+        monkeypatch,
+        recover_through_restart,
+        fleet_size=2,
+        refusal_count=1,
+        device_ips=("127.0.0.1", "::1"),
+    )
 
 
 class _RestartNow(Exception):

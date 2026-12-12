@@ -71,7 +71,11 @@ fn default_model() -> String {
 async fn main() -> Result<(), ProbeError> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.first().map(String::as_str) == Some("--serve") {
-        return serve_probe(args.iter().any(|arg| arg == "--recover")).await;
+        return serve_probe(
+            args.iter().any(|arg| arg == "--recover"),
+            args.iter().any(|arg| arg == "--poll"),
+        )
+        .await;
     }
     let Ok(input) = serde_json::from_reader(io::stdin().lock()) else {
         return Err(io::Error::other("invalid_acceptance_tachyon_ntp_clock_input").into());
@@ -80,7 +84,7 @@ async fn main() -> Result<(), ProbeError> {
     Ok(())
 }
 
-async fn serve_probe(recover: bool) -> Result<(), ProbeError> {
+async fn serve_probe(recover: bool, poll: bool) -> Result<(), ProbeError> {
     let config = config::Config::load().await?;
     let bind = config.bind_address();
     if !bind.ip().is_loopback() {
@@ -128,6 +132,16 @@ async fn serve_probe(recover: bool) -> Result<(), ProbeError> {
         std::sync::Arc::clone(&session.queue),
         config_worker_stop,
     );
+    let poll_gate = std::sync::Arc::clone(&session.gate);
+    let (stop_polling, poll_stop) = tokio::sync::watch::channel(false);
+    let poll_task = poll.then(|| {
+        let queue = std::sync::Arc::clone(&session.queue);
+        let inventory = session.inventory.clone();
+        let gate = std::sync::Arc::clone(&poll_gate);
+        tokio::spawn(async move {
+            bootstrap::polling::run(queue, inventory, gate, poll_stop).await;
+        })
+    });
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let app = session.app.clone().merge(
         axum::Router::new()
@@ -143,6 +157,10 @@ async fn serve_probe(recover: bool) -> Result<(), ProbeError> {
         terminate.recv().await;
     })
     .await?;
+    stop_polling.send_replace(true);
+    if let Some(task) = poll_task {
+        task.await.map_err(io::Error::other)?;
+    }
     stop_config_worker.send_replace(true);
     if let Some(task) = config_worker_task {
         task.await.map_err(io::Error::other)?;
