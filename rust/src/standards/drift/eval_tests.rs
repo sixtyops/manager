@@ -121,10 +121,10 @@ async fn evaluate_fleet_drift_pages_two_thousand_devices() {
         device_id: None,
         vendor: None,
         status: None,
-        max_age_seconds: Some(86_400),
+        max_age_seconds: None,
     };
     let first = store
-        .evaluate_fleet_drift(&filters, 10_500_000)
+        .evaluate_fleet_drift(&filters, 10_030_000)
         .await
         .unwrap();
     assert_eq!(first.summary.total, 2_000);
@@ -139,20 +139,22 @@ async fn evaluate_fleet_drift_pages_two_thousand_devices() {
         ..filters.clone()
     };
     let last = store
-        .evaluate_fleet_drift(&last_filters, 10_500_000)
+        .evaluate_fleet_drift(&last_filters, 10_030_000)
         .await
         .unwrap();
     assert_eq!(last.items.last().map(|item| item.device_id), Some(2_000));
     assert_eq!(last.items.last().unwrap().source_level, "ap");
     assert_eq!(last.next_offset, None);
     let stale_filters = Filters {
-        max_age_seconds: Some(60),
+        max_age_seconds: Some(86_400),
         ..filters
     };
     let stale = store
-        .evaluate_fleet_drift(&stale_filters, 10_500_000)
+        .evaluate_fleet_drift(&stale_filters, 10_060_001)
         .await
         .unwrap();
     assert_eq!(stale.summary.unknown, 2_000);
+    assert_eq!(stale.summary.compliant, 0);
     assert_eq!(stale.items[0].source, "stale");
+    assert_eq!(stale.items[0].observed, None);
 }

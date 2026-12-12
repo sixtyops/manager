@@ -13,9 +13,7 @@ use sqlx::FromRow;
 
 use crate::{recovery::SecretStore, snapshots::SnapshotError};
 
-use super::{
-    Action, MAX_EVIDENCE_AGE_MS, Managed, Observed, ObservedSource, Status, classify, matches,
-};
+use super::{Action, MAX_EVIDENCE_AGE_MS, Managed, Observed, ObservedSource, Status, classify};
 use crate::auth::standards::capability::ChangeClass;
 
 #[derive(FromRow)]
@@ -99,6 +97,8 @@ impl SecretStore {
         filters: &Filters,
         now_ms: i64,
     ) -> Result<Response, Error> {
+        let _slot = self.slot_readers.read().await;
+        let mut tx = self.database.begin().await?;
         let mut device_query = sqlx::QueryBuilder::new(
             "SELECT d.id, d.ip, d.vendor, d.model, d.site_id, d.parent_device_id, m.group_id FROM devices d LEFT JOIN ap_group_memberships m ON m.ap_id = coalesce(d.parent_device_id, d.id) WHERE 1=1",
         );
@@ -108,16 +108,14 @@ impl SecretStore {
         if let Some(vendor) = filters.vendor.as_deref() {
             device_query.push(" AND d.vendor = ").push_bind(vendor);
         }
-        let devices: Vec<Device> = device_query
-            .build_query_as()
-            .fetch_all(&self.database)
-            .await?;
+        let devices: Vec<Device> = device_query.build_query_as().fetch_all(&mut *tx).await?;
         let assignments: Vec<Assignment> = sqlx::query_as(
             "SELECT id, scope_level, scope_id, field, value_json, secret_id, secret_version, revision FROM standard_assignments",
         )
-        .fetch_all(&self.database)
+        .fetch_all(&mut *tx)
         .await?;
         if assignments.is_empty() {
+            tx.commit().await?;
             return Ok(response(Vec::new(), filters));
         }
 
@@ -134,8 +132,14 @@ impl SecretStore {
                 );
             }
         }
-        let snapshots = self.latest_configs(&snapshot_ids).await?;
-        let max_age = filters.max_age_seconds.unwrap_or(86_400).clamp(60, 604_800) * 1_000;
+        let snapshots = self.latest_configs_in_tx(&mut tx, &snapshot_ids).await?;
+        tx.commit().await?;
+        let max_age_seconds = MAX_EVIDENCE_AGE_MS / 1_000;
+        let max_age = filters
+            .max_age_seconds
+            .unwrap_or(max_age_seconds)
+            .clamp(1, max_age_seconds)
+            * 1_000;
         let mut items = Vec::with_capacity(resolved.len());
         for (device, assignment) in resolved {
             items.push(assess(
@@ -167,8 +171,9 @@ fn assess(
     let captured_at = snapshot.map(|(at, _)| *at);
     let reading =
         snapshot.and_then(|(_, config)| extract(&device.vendor, &assignment.field, config));
+    let effective_max_age = max_age.clamp(1, MAX_EVIDENCE_AGE_MS);
     let (status, source, observed) = match (snapshot, reading) {
-        (Some((at, _)), _) if *at > now_ms || now_ms.saturating_sub(*at) > max_age => {
+        (Some((at, _)), _) if *at > now_ms || now_ms.saturating_sub(*at) > effective_max_age => {
             (Status::Unknown, "stale".to_owned(), None)
         }
         (None, _) | (_, None) => (Status::Unknown, "missing".to_owned(), None),
@@ -179,33 +184,28 @@ fn assess(
             (Status::Unknown, "device_readback".to_owned(), None)
         }
         (Some((at, _)), Some(value)) => {
-            let (status, source) = if now_ms.saturating_sub(*at) > MAX_EVIDENCE_AGE_MS {
-                let status = match matches(&assignment.field, &expected, &value) {
-                    Some(true) => Status::Compliant,
-                    Some(false) => Status::Drift,
-                    None => Status::Unknown,
-                };
-                (status, "device_readback".to_owned())
-            } else {
-                let managed = Managed {
-                    device_id: device.id,
-                    field: assignment.field.clone(),
-                    expected: expected.clone(),
-                    revision: assignment.revision,
-                    assignment_id: assignment.id,
-                    source_level: assignment.scope_level.clone(),
-                    source_id: assignment.scope_id.clone(),
-                };
-                let observed = Observed {
-                    value: Some(value.clone()),
-                    source: ObservedSource::DeviceReadback,
-                    at_ms: *at,
-                };
-                let assessment = classify(&managed, Some(&observed), ChangeClass::Unknown, now_ms);
-                debug_assert_ne!(assessment.action, Action::QueueSafe);
-                (assessment.status, assessment.source)
+            let managed = Managed {
+                device_id: device.id,
+                field: assignment.field.clone(),
+                expected: expected.clone(),
+                revision: assignment.revision,
+                assignment_id: assignment.id,
+                source_level: assignment.scope_level.clone(),
+                source_id: assignment.scope_id.clone(),
             };
-            (status, source, Some(value))
+            let observed = Observed {
+                value: Some(value.clone()),
+                source: ObservedSource::DeviceReadback,
+                at_ms: *at,
+            };
+            let assessment = classify(&managed, Some(&observed), ChangeClass::Unknown, now_ms);
+            debug_assert_ne!(assessment.action, Action::QueueSafe);
+            let shown = if assessment.status == Status::Unknown {
+                None
+            } else {
+                Some(value)
+            };
+            (assessment.status, assessment.source, shown)
         }
     };
     Item {

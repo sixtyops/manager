@@ -97,30 +97,30 @@ fn config_hash(config: &Value) -> Result<String, StoreError> {
 }
 
 impl SecretStore {
-    pub(crate) async fn latest_configs(
+    pub(crate) async fn latest_configs_in_tx(
         &self,
+        tx: &mut Transaction<'_, Sqlite>,
         device_ids: &[i64],
     ) -> Result<std::collections::BTreeMap<i64, (i64, Value)>, SnapshotError> {
         if device_ids.is_empty() {
             return Ok(std::collections::BTreeMap::new());
         }
-        let _slot = self.slot_readers.read().await;
-        let mut tx = self.database.begin().await?;
-        let (generation, keys) = self.verified_keyring(&mut tx).await?;
-        let mut query = sqlx::QueryBuilder::<Sqlite>::new(
-            "SELECT s.id, s.device_id, s.captured_at, s.schema_version, s.config_hash, s.generation, s.ciphertext FROM config_snapshots s JOIN (SELECT device_id, MAX(id) AS id FROM config_snapshots GROUP BY device_id) latest ON latest.id = s.id WHERE s.device_id IN (",
-        );
-        let mut separated = query.separated(",");
-        for id in device_ids {
-            separated.push_bind(id);
-        }
-        separated.push_unseparated(")");
-        let rows = query.build_query_as::<Row>().fetch_all(&mut *tx).await?;
-        tx.commit().await?;
+        let (generation, keys) = self.verified_keyring(tx).await?;
         let mut configs = std::collections::BTreeMap::new();
-        for row in rows {
-            if let Ok(payload) = row.decrypt(generation, &keys) {
-                configs.insert(row.device_id, (row.captured_at, payload.config));
+        for chunk in device_ids.chunks(500) {
+            let mut query = sqlx::QueryBuilder::<Sqlite>::new(
+                "SELECT s.id, s.device_id, s.captured_at, s.schema_version, s.config_hash, s.generation, s.ciphertext FROM config_snapshots s JOIN (SELECT device_id, MAX(id) AS id FROM config_snapshots GROUP BY device_id) latest ON latest.id = s.id WHERE s.device_id IN (",
+            );
+            let mut separated = query.separated(",");
+            for id in chunk {
+                separated.push_bind(id);
+            }
+            separated.push_unseparated(")");
+            let rows = query.build_query_as::<Row>().fetch_all(&mut **tx).await?;
+            for row in rows {
+                if let Ok(payload) = row.decrypt(generation, &keys) {
+                    configs.insert(row.device_id, (row.captured_at, payload.config));
+                }
             }
         }
         Ok(configs)
