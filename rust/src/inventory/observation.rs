@@ -141,7 +141,7 @@ impl Inventory {
             "SELECT model, role, secret_id, verified_serial, observed_at,
                  pinned_fingerprint IS NOT NULL AS pinned, unixepoch() AS now
              FROM devices WHERE id = ? AND poll_revision = ? AND site_id = ?
-                 AND ip = ? AND secret_version = ? AND vendor = 'tachyon' COLLATE NOCASE",
+                 AND ip = ? AND secret_version = ?",
         )
         .bind(fence.device_id)
         .bind(fence.revision)
@@ -319,7 +319,7 @@ impl Inventory {
             "UPDATE devices SET pinned_fingerprint = ?1, pending_fingerprint = NULL,
                  pin_approved_by = ?2, pin_approved_at = unixepoch(),
                  poll_revision = poll_revision + 1, next_poll_at = 0
-             WHERE id = ?3 AND vendor = 'tachyon' COLLATE NOCASE AND pending_fingerprint = ?1",
+             WHERE id = ?3 AND pending_fingerprint = ?1",
         )
         .bind(pin.as_slice())
         .bind(admin.name())

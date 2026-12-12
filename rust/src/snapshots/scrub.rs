@@ -23,6 +23,18 @@ pub(super) fn scrub(
     device: i64,
     key: &[u8; 32],
 ) -> Result<Payload, SnapshotError> {
+    if let Some(vendor) = export.get("_manager_vendor").and_then(Value::as_str) {
+        if !matches!(vendor, "cambium" | "ubiquiti") {
+            return Err(SnapshotError::Unsupported);
+        }
+        let native = export.get("native").ok_or(SnapshotError::Unsupported)?;
+        let mut tags = BTreeMap::new();
+        let config = scrub_native(native, device, key, "", &mut tags)?;
+        return Ok(Payload {
+            config: serde_json::json!({"vendor": vendor, "native": config}),
+            tags,
+        });
+    }
     if export.contains_key("statusCode") {
         return Err(SnapshotError::Unsupported);
     }
@@ -64,6 +76,48 @@ pub(super) fn scrub(
     }
     config.sort_all_objects();
     Ok(Payload { config, tags })
+}
+
+fn scrub_native(
+    value: &Value,
+    device: i64,
+    key: &[u8; 32],
+    path: &str,
+    tags: &mut BTreeMap<String, [u8; 32]>,
+) -> Result<Value, SnapshotError> {
+    match value {
+        Value::Object(fields) => {
+            let mut clean = Map::new();
+            for (name, value) in fields {
+                let field_path = format!("{path}/{name}");
+                let secret = ["password", "community", "token", "secret", "privatekey"]
+                    .iter()
+                    .any(|marker| name.to_ascii_lowercase().contains(marker));
+                if secret {
+                    tags.insert(
+                        field_path,
+                        redact(value, device, &format!("{path}/{name}"), key)?,
+                    );
+                    clean.insert(name.clone(), Value::String(MARKER.into()));
+                } else {
+                    clean.insert(
+                        name.clone(),
+                        scrub_native(value, device, key, &field_path, tags)?,
+                    );
+                }
+            }
+            Ok(Value::Object(clean))
+        }
+        Value::Array(values) => values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                scrub_native(value, device, key, &format!("{path}/{index}"), tags)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        value => Ok(value.clone()),
+    }
 }
 
 fn scrub_system(
@@ -262,4 +316,29 @@ fn bind_tag(key: &[u8; 32], device: i64, path: &str, bytes: &[u8]) -> [u8; 32] {
         .chain_update(inner)
         .finalize()
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub;
+    use serde_json::{Map, Value, json};
+
+    #[test]
+    fn cambium_and_wave_native_exports_redact_secrets() {
+        for vendor in ["cambium", "ubiquiti"] {
+            let export = Map::from_iter([
+                ("_manager_vendor".into(), Value::String(vendor.into())),
+                (
+                    "native".into(),
+                    json!({"system": {"username": "admin", "password": "secret-value"}}),
+                ),
+            ]);
+            let payload = scrub(export, 1, &[7; 32]);
+            assert!(payload.is_ok());
+            if let Ok(payload) = payload {
+                assert_eq!(payload.config["native"]["system"]["password"], "[redacted]");
+                assert_eq!(payload.tags.len(), 1);
+            }
+        }
+    }
 }

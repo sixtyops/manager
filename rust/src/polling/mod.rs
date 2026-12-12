@@ -28,8 +28,8 @@ use crate::{
     },
     queue::{Lease, LeaseRequest, Queue, QueueError, poll::PollClaim},
     read_contract::{AssociatedPeer, Credential, Fingerprint, ReadError, ReadOutcome, Target},
-    tachyon,
 };
+mod vendors;
 
 #[cfg(feature = "bench")]
 use crate::read_contract::Identity;
@@ -939,7 +939,7 @@ async fn read_target(
         expected: &device.expected(),
         deadline,
     };
-    timeout_at_read(deadline, tachyon::poll(target, &credential)).await?
+    timeout_at_read(deadline, vendors::poll(&device.vendor, target, &credential)).await?
 }
 
 #[cfg(test)]

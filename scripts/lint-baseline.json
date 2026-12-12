@@ -16,8 +16,6 @@
   },
   "unmounted_production_files": [
     "rust/src/devices/cambium/firmware.rs",
-    "rust/src/devices/cambium/read.rs",
-    "rust/src/devices/ubiquiti/read.rs",
     "rust/src/devices/wave/firmware.rs"
   ],
   "empty_proof_tables": {
