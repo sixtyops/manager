@@ -1,4 +1,4 @@
-use std::{cell::RefCell, net::IpAddr};
+use std::{net::IpAddr, sync::Mutex};
 
 use sqlx::SqlitePool;
 
@@ -50,12 +50,13 @@ async fn alert_count(pool: &SqlitePool, action: &str) -> i64 {
 }
 
 #[derive(Default)]
-struct FakeAlertSink(RefCell<Vec<(String, i64)>>);
+struct FakeAlertSink(Mutex<Vec<(String, i64)>>);
 
 impl AlertSink for FakeAlertSink {
     fn deliver(&self, alert: Alert<'_>) {
         self.0
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push((alert.action.to_owned(), alert.incident.id));
     }
 }
@@ -140,9 +141,9 @@ async fn repeat_evidence_dedupes_to_one_incident() {
     assert_eq!(retry.incident, first.incident);
     let incident_id = first.incident.as_ref().unwrap().id;
     assert_eq!(new_key.incident.unwrap().id, incident_id);
-    assert_eq!(sink.0.borrow().len(), 1);
+    assert_eq!(sink.0.lock().unwrap().len(), 1);
     assert_eq!(
-        sink.0.borrow()[0],
+        sink.0.lock().unwrap()[0],
         (DETECTED_ACTION.to_owned(), incident_id)
     );
     assert_eq!(alert_count(&pool, DETECTED_ACTION).await, 0);
@@ -287,5 +288,5 @@ async fn device_on_another_site_records_no_incident_or_alert() {
         .await
         .unwrap();
     assert_eq!(incidents, 0);
-    assert!(sink.0.borrow().is_empty());
+    assert!(sink.0.lock().unwrap().is_empty());
 }
