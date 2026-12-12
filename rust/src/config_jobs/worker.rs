@@ -1,22 +1,19 @@
-#![cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "The production executor is deferred to the follow-up slice"
-    )
-)]
-
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::post,
+};
 use jiff::{civil::Weekday, tz::TimeZone};
 use tokio::{sync::watch, time::MissedTickBehavior};
 
 use crate::{
-    auth::standards::drift::Plan,
     config_jobs::{
         health::{GateConfig, GateInput},
         runner::{self, RunWindowChecks, RunnerOutcome, StageExecutor},
-        scheduler,
         stages::{self, StageState},
     },
     queue::{ClaimAudit, ClockReading, LeaseRequest, Queue, windows::WindowSettings},
@@ -33,6 +30,10 @@ pub(crate) struct Worker {
 pub(crate) enum Error {
     #[error("The configuration worker has no executor.")]
     MissingExecutor,
+    #[error("Arm this approved configuration job with a hardware key before running it.")]
+    Unarmed,
+    #[error("The configuration job is not eligible in the current maintenance window.")]
+    NotEligible,
     #[error(transparent)]
     Runner(#[from] runner::Error),
     #[error(transparent)]
@@ -44,8 +45,15 @@ pub(crate) enum Error {
 }
 
 impl Worker {
-    /// Construct the production worker. No production stage executor is installed yet.
-    pub(crate) const fn production() -> Self {
+    /// Construct the production worker with its Tachyon stage executor.
+    pub(crate) fn production(executor: Arc<dyn StageExecutor>) -> Self {
+        Self {
+            executor: Some(executor),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn unavailable_for_test() -> Self {
         Self { executor: None }
     }
 
@@ -76,7 +84,7 @@ impl Worker {
                 biased;
                 _ = stop.changed() => return,
                 _ = tick.tick() => {
-                    if let Err(error) = self.run_once(&pool, &queue).await {
+                    if let Err(error) = self.run_once(&pool, &queue, None).await {
                         tracing::error!(%error, "config_worker.tick_failed");
                     }
                 }
@@ -92,20 +100,40 @@ impl Worker {
         &self,
         pool: &SqlitePool,
         queue: &Queue<crate::admission::ClaimWriter>,
+        only_job: Option<i64>,
     ) -> Result<(), Error> {
         let Some(_) = self.executor.as_deref() else {
             return Err(Error::MissingExecutor);
         };
         let stages = stages::list_active(pool).await?;
-        let checks = FailClosedChecks;
-        let config = GateConfig::default();
+        let checks = DatabaseChecks { pool };
         for stage in stages {
+            if only_job.is_some_and(|job_id| job_id != stage.job_id) {
+                continue;
+            }
             if matches!(stage.state, StageState::Held | StageState::Complete) {
                 continue;
             }
-            let Some((site_id, created_at)) = sqlx::query_as::<_, (String, i64)>(
-                "SELECT site_id, created_at FROM queue_jobs WHERE id = ? AND state IN ('queued', 'uncertain')",
-            ).bind(stage.job_id).fetch_optional(pool).await? else { continue; };
+            let config = gate_config_for_job(pool, stage.job_id).await?;
+            let Some((site_id, created_at, digest)) = sqlx::query_as::<_, (String, i64, Vec<u8>)>(
+                "SELECT j.site_id, j.created_at, a.intent_digest FROM queue_jobs j
+                 JOIN config_job_admission a ON a.job_id = j.id
+                 WHERE j.id = ? AND j.state IN ('queued', 'uncertain') AND a.cancelled_at IS NULL",
+            )
+            .bind(stage.job_id)
+            .fetch_optional(pool)
+            .await?
+            else {
+                continue;
+            };
+            let stopped: bool = sqlx::query_scalar(
+                "SELECT stopped_at IS NOT NULL FROM config_stop WHERE singleton = 1",
+            )
+            .fetch_one(pool)
+            .await?;
+            if stopped || !has_active_grant(pool, &digest).await? {
+                continue;
+            }
             let targets: Vec<i64> = serde_json::from_str(&stage.targets_json).unwrap_or_default();
             if targets.is_empty() {
                 continue;
@@ -181,6 +209,20 @@ impl Worker {
                     input,
                 )
                 .await?;
+            let job_done: bool =
+                sqlx::query_scalar("SELECT state = 'done' FROM queue_jobs WHERE id = ?")
+                    .bind(stage.job_id)
+                    .fetch_one(pool)
+                    .await?;
+            if job_done && stages::load(pool, stage.job_id).await?.state == StageState::ApPassed {
+                stages::transition(
+                    pool,
+                    stage.job_id,
+                    StageState::Complete,
+                    "approved config job completed",
+                )
+                .await?;
+            }
             if outcome == Some(RunnerOutcome::Held)
                 && stages::load(pool, stage.job_id).await?.state != StageState::Held
             {
@@ -197,14 +239,55 @@ impl Worker {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn admit_safe_plan(
         &self,
         pool: &SqlitePool,
         site_id: &str,
-        plan: &Plan,
+        plan: &crate::auth::standards::drift::Plan,
         now_ms: i64,
-    ) -> Result<i64, scheduler::Error> {
-        scheduler::admit_safe_plan(pool, site_id, plan, now_ms).await
+    ) -> Result<i64, crate::config_jobs::scheduler::Error> {
+        crate::config_jobs::scheduler::admit_safe_plan(pool, site_id, plan, now_ms).await
+    }
+
+    pub(crate) async fn run_approved_job(
+        &self,
+        pool: &SqlitePool,
+        queue: &Queue<crate::admission::ClaimWriter>,
+        job_id: i64,
+    ) -> Result<(), Error> {
+        let digest: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT a.intent_digest FROM config_job_admission a JOIN queue_jobs j ON j.id = a.job_id
+             JOIN config_job_stages s ON s.job_id = a.job_id
+             WHERE a.job_id = ? AND a.cancelled_at IS NULL AND j.state = 'queued' AND s.state = 'ap_pending'",
+        )
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await?;
+        let Some(digest) = digest else {
+            return Err(Error::NotEligible);
+        };
+        let mut digest_hex = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            write!(&mut digest_hex, "{byte:02x}").map_err(|_| Error::NotEligible)?;
+        }
+        let armed = has_active_grant_hex(pool, &digest_hex).await?;
+        if !armed {
+            return Err(Error::Unarmed);
+        }
+        self.run_once(pool, queue, Some(job_id)).await?;
+        let state: Option<String> = sqlx::query_scalar("SELECT state FROM queue_jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await?;
+        if state.as_deref() == Some("done")
+            && stages::load(pool, job_id).await?.state == StageState::Complete
+        {
+            Ok(())
+        } else {
+            Err(Error::NotEligible)
+        }
     }
 
     #[expect(
@@ -247,13 +330,80 @@ impl Worker {
     }
 }
 
-struct FailClosedChecks;
-impl RunWindowChecks for FailClosedChecks {
-    fn current_revision(&self, _job_id: i64) -> runner::BoxFut<'_, bool> {
-        Box::pin(async { false })
+async fn gate_config_for_job(pool: &SqlitePool, job_id: i64) -> Result<GateConfig, sqlx::Error> {
+    let intent: Option<String> = sqlx::query_scalar(
+        "SELECT intent_json FROM config_job_admission WHERE job_id = ? AND cancelled_at IS NULL",
+    )
+    .bind(job_id)
+    .fetch_optional(pool)
+    .await?;
+    let safe_baseline = intent
+        .and_then(|intent| serde_json::from_str::<serde_json::Value>(&intent).ok())
+        .and_then(|intent| {
+            intent
+                .pointer("/draft/standard")
+                .or_else(|| intent.pointer("/draft/template/fields"))
+                .and_then(serde_json::Value::as_object)
+                .map(|fields| {
+                    !fields.is_empty()
+                        && fields
+                            .keys()
+                            .all(|field| matches!(field.as_str(), "ntp" | "syslog" | "snmp"))
+                })
+        })
+        .unwrap_or(false);
+    Ok(if safe_baseline {
+        GateConfig::config_compliance()
+    } else {
+        GateConfig::default()
+    })
+}
+
+struct DatabaseChecks<'a> {
+    pool: &'a SqlitePool,
+}
+
+async fn has_active_grant(pool: &SqlitePool, digest: &[u8]) -> Result<bool, sqlx::Error> {
+    let mut digest_hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut digest_hex, "{byte:02x}");
+    }
+    has_active_grant_hex(pool, &digest_hex).await
+}
+
+async fn has_active_grant_hex(pool: &SqlitePool, digest: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM armed_grants g
+         JOIN hardware_keys k ON k.id = g.key_id AND k.revoked_at IS NULL
+         JOIN users u ON u.id = g.user_id AND u.enabled = 1
+         WHERE g.plan_digest = ? AND g.revoked_at IS NULL AND g.expires_at > unixepoch())",
+    )
+    .bind(digest)
+    .fetch_one(pool)
+    .await
+}
+
+impl RunWindowChecks for DatabaseChecks<'_> {
+    fn current_revision(&self, job_id: i64) -> runner::BoxFut<'_, bool> {
+        Box::pin(async move {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM config_job_admission a JOIN queue_jobs j ON j.id = a.job_id
+                 WHERE a.job_id = ? AND a.cancelled_at IS NULL AND j.state = 'claimed')",
+            )
+            .bind(job_id)
+            .fetch_one(self.pool)
+            .await
+            .unwrap_or(false)
+        })
     }
     fn write_permitted(&self, _lease: &crate::queue::Lease) -> runner::BoxFut<'_, bool> {
-        Box::pin(async { false })
+        Box::pin(async move {
+            sqlx::query_scalar("SELECT stopped_at IS NULL FROM config_stop WHERE singleton = 1")
+                .fetch_one(self.pool)
+                .await
+                .unwrap_or(false)
+        })
     }
 }
 
@@ -278,6 +428,63 @@ pub(crate) fn spawn(
     stop: watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     enabled.then(|| tokio::spawn(supervise(worker, pool, queue, stop)))
+}
+
+#[derive(Clone)]
+struct RunState {
+    worker: Worker,
+    pool: SqlitePool,
+    queue: Arc<Queue<crate::admission::ClaimWriter>>,
+}
+
+pub(crate) fn admin_router(
+    worker: Worker,
+    pool: SqlitePool,
+    queue: Arc<Queue<crate::admission::ClaimWriter>>,
+) -> Router {
+    Router::new()
+        .route("/api/config-jobs/{id}/run", post(run_approved))
+        .with_state(RunState {
+            worker,
+            pool,
+            queue,
+        })
+}
+
+async fn run_approved(
+    State(state): State<RunState>,
+    Extension(_admin): Extension<crate::auth::Admin>,
+    Path(job_id): Path<i64>,
+) -> impl IntoResponse {
+    match state
+        .worker
+        .run_approved_job(&state.pool, &state.queue, job_id)
+        .await
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"job_id": job_id, "state": "done"})),
+        ),
+        Err(Error::Unarmed) => (
+            StatusCode::CONFLICT,
+            Json(
+                serde_json::json!({"detail": "Arm this configuration job with a hardware key before running it."}),
+            ),
+        ),
+        Err(Error::NotEligible) => (
+            StatusCode::CONFLICT,
+            Json(
+                serde_json::json!({"detail": "This configuration job is not eligible to run now."}),
+            ),
+        ),
+        Err(error) => {
+            tracing::error!(%error, job_id, "config_worker.manual_run_failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"detail": "The configuration job could not run."})),
+            )
+        }
+    }
 }
 
 async fn supervise(
@@ -318,6 +525,17 @@ mod service_tests {
     struct FakeExecutor;
 
     impl StageExecutor for FakeExecutor {
+        fn observe<'a>(
+            &'a self,
+            _job_id: i64,
+            _targets: &'a [i64],
+            _stage_started_at_ms: i64,
+            _expected_roster: Option<Vec<String>>,
+            _readback_verified: Option<bool>,
+        ) -> BoxFut<'a, Option<GateInput>> {
+            Box::pin(async { None })
+        }
+
         fn outstanding_apply_attempt(&self, _job_id: i64) -> BoxFut<'_, Option<i64>> {
             Box::pin(async { None })
         }
@@ -345,8 +563,7 @@ mod service_tests {
     }
 
     #[tokio::test]
-    async fn service_task_admits_runs_and_stops_through_mounted_worker()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn service_task_leaves_unarmed_jobs_pending() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let database = Database::open(&directory.path().join("data/manager.db")).await?;
         let admission = crate::admission::Service::open(database.pool()).await?;
@@ -395,24 +612,16 @@ mod service_tests {
         );
         let task =
             spawn(true, worker, pool.clone(), queue, stop_rx).ok_or("worker did not start")?;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let claimed: Option<i64> =
-                    sqlx::query_scalar("SELECT job_id FROM queue_site_leases WHERE job_id = ?")
-                        .bind(job)
-                        .fetch_optional(&pool)
-                        .await
-                        .unwrap_or(None);
-                if claimed == Some(job) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         stop_tx.send_replace(true);
         task.await?;
-        assert_eq!(stages::load(&pool, job).await?.state, StageState::Held);
+        assert_eq!(stages::load(&pool, job).await?.state, StageState::ApPending);
+        let claimed: Option<i64> =
+            sqlx::query_scalar("SELECT job_id FROM queue_site_leases WHERE job_id = ?")
+                .bind(job)
+                .fetch_optional(&pool)
+                .await?;
+        assert!(claimed.is_none());
         Ok(())
     }
 }

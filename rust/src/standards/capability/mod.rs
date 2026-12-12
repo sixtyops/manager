@@ -104,14 +104,25 @@ pub(crate) const TACHYON_NTP_METHOD: &str = "read-modify-write";
 // Set each firmware only after the bench proves that exact model and firmware.
 pub(crate) const TACHYON_NTP_EVIDENCE_FIRMWARE: Option<&str> = None;
 const TACHYON_303X_NTP_EVIDENCE_FIRMWARE: Option<&str> = None;
+const TACHYON_303L_CONFIG_EVIDENCE_FIRMWARE: Option<&str> = None;
 
 fn tachyon_ntp_profile(key: Key<'_>, firmware: Option<&'static str>) -> Option<Profile> {
     let model = match key.model {
         "TNA-301" => "TNA-301",
         "TNA-303X" => "TNA-303X",
+        "TNA-303L-65" => "TNA-303L-65",
         _ => return None,
     };
     let firmware = firmware?;
+    let fields = if model == "TNA-303L-65" {
+        &[
+            (Field::Ntp, Support::Classified(ChangeClass::Safe)),
+            (Field::Syslog, Support::Classified(ChangeClass::Safe)),
+            (Field::Snmp, Support::Classified(ChangeClass::Safe)),
+        ][..]
+    } else {
+        &[(Field::Ntp, Support::Classified(ChangeClass::Safe))][..]
+    };
     let profile = Profile {
         key: Key {
             vendor: "tachyon",
@@ -121,7 +132,7 @@ fn tachyon_ntp_profile(key: Key<'_>, firmware: Option<&'static str>) -> Option<P
             apply_method: TACHYON_NTP_METHOD,
         },
         method_minimum: ChangeClass::Safe,
-        fields: &[(Field::Ntp, Support::Classified(ChangeClass::Safe))],
+        fields,
         accounts: None,
         passwords: &[],
         association_modes: &[],
@@ -180,6 +191,7 @@ pub fn assess(
     let released = match key.model {
         "TNA-301" => TACHYON_NTP_EVIDENCE_FIRMWARE,
         "TNA-303X" => TACHYON_303X_NTP_EVIDENCE_FIRMWARE,
+        "TNA-303L-65" => TACHYON_303L_CONFIG_EVIDENCE_FIRMWARE,
         _ => None,
     };
     let profile = tachyon_ntp_profile(key, crate::tachyon::ntp_evidence(key.model, released));

@@ -160,6 +160,17 @@ struct PlannedExecutor<'a> {
 }
 
 impl StageExecutor for PlannedExecutor<'_> {
+    fn observe<'a>(
+        &'a self,
+        _job_id: i64,
+        _targets: &'a [i64],
+        _stage_started_at_ms: i64,
+        _expected_roster: Option<Vec<String>>,
+        _readback_verified: Option<bool>,
+    ) -> BoxFut<'a, Option<GateInput>> {
+        Box::pin(async { None })
+    }
+
     fn outstanding_apply_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>> {
         self.executor.outstanding_apply_attempt(job_id)
     }
@@ -219,7 +230,7 @@ pub(crate) async fn apply(
         pool,
         &staged_executor,
         config,
-        runner::stage_request(kind, job_id, targets, preflight, postflight),
+        runner::stage_request(None, kind, job_id, targets, preflight, postflight),
     )
     .await?;
     Ok(ApplyOutcome::Staged(outcome))
@@ -261,9 +272,7 @@ pub(crate) const fn transition(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config_jobs::health::{
-        ApprovedSignalMcs, Evidence, EvidenceSource, GateInput, Roster, SignalMcs, Stamped,
-    };
+    use crate::config_jobs::health::{Evidence, EvidenceSource, GateInput, Roster, Stamped};
     use std::sync::Mutex;
 
     const NOW: i64 = 1_000_000;
@@ -355,27 +364,12 @@ mod tests {
                         completed_at_ms: Some(now),
                     },
                 }),
-                Evidence::SignalMcs(Stamped {
-                    source: EvidenceSource::SignalMcs("fixture-poll".into()),
-                    observed_at_ms: now,
-                    value: SignalMcs {
-                        signal_dbm: -60,
-                        mcs: 9,
-                    },
-                }),
             ],
         }
     }
 
     fn gate_config() -> GateConfig {
-        GateConfig {
-            signal_mcs: Some(ApprovedSignalMcs {
-                source_id: "fixture-poll".into(),
-                min_signal_dbm: -70,
-                min_mcs: 5,
-            }),
-            ..GateConfig::default()
-        }
+        GateConfig::default()
     }
 
     async fn database() -> SqlitePool {
@@ -417,22 +411,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approved_change_stages_one_write_through_the_executor() {
+    async fn link_risk_stage_holds_without_live_signal_evidence() {
         let fake = FakeExecutor::default();
         let outcome = staged_apply(false, &fake).await;
-        assert_eq!(outcome, ApplyOutcome::Staged(RunnerOutcome::Passed));
-        assert_eq!(
-            *fake.writes.lock().unwrap(),
-            vec![(
-                1,
-                vec![7],
-                WritePlan {
-                    adapter_id: "fixture-adapter",
-                    vendor_field: "fixture_isolation",
-                    desired: true,
-                },
-            )]
-        );
+        assert_eq!(outcome, ApplyOutcome::Staged(RunnerOutcome::Held));
+        assert!(fake.writes.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

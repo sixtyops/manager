@@ -157,7 +157,7 @@ fn revision(draft: &Request, plan: &Plan, window: &Window, epoch: i64) -> Result
     })
 }
 
-fn digest(value: &Value) -> [u8; 32] {
+pub(super) fn digest(value: &Value) -> [u8; 32] {
     let mut normalized = value.clone();
     normalized.sort_all_objects();
     Sha256::digest(normalized.to_string()).into()
@@ -298,8 +298,8 @@ pub(super) async fn approve(
     };
     sqlx::query(
         "INSERT INTO config_job_admission
-         (job_id, actor_id, actor, request_id, key_digest, intent_digest, intent_json, target_ids)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         (job_id, actor_id, actor, request_id, key_digest, intent_digest, intent_json, target_ids, claim_window_ordinal)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
     )
     .bind(id)
     .bind(actor_id)
@@ -311,6 +311,7 @@ pub(super) async fn approve(
     .bind(serde_json::to_string(&targets)?)
     .execute(&mut *tx)
     .await?;
+    create_ap_stage(&mut tx, id, &targets, now.as_millisecond()).await?;
     audit::record(
         &mut tx,
         username,
@@ -327,6 +328,33 @@ pub(super) async fn approve(
 
 fn accepted(id: i64) -> (StatusCode, Json<Value>) {
     (StatusCode::ACCEPTED, Json(json!({"job_id": id})))
+}
+
+async fn create_ap_stage(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    job_id: i64,
+    targets: &[i64],
+    now_ms: i64,
+) -> Result<(), Error> {
+    let targets_json = serde_json::to_string(targets)?;
+    sqlx::query(
+        "INSERT INTO config_job_stages (job_id, state, stage_targets_json, updated_at)
+         VALUES (?, 'ap_pending', ?, ?)",
+    )
+    .bind(job_id)
+    .bind(targets_json)
+    .bind(now_ms)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO config_stage_events (job_id, from_state, to_state, detail, at)
+         VALUES (?, 'new', 'ap_pending', 'approved config stage admitted', ?)",
+    )
+    .bind(job_id)
+    .bind(now_ms)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Recompute the current scope and class in the permit transaction.
