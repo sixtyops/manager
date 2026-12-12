@@ -40,8 +40,8 @@ use crate::{
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Debug, thiserror::Error)]
-#[error("Manager returned HTTP {0}")]
-pub struct RequestStatus(pub StatusCode);
+#[error("Manager returned HTTP {0} for {1}")]
+pub struct RequestStatus(pub StatusCode, pub String);
 
 pub const DISPATCH_LEASE_MS: i64 = 90_000;
 pub const IO_BUDGET: Duration = Duration::from_secs(10);
@@ -86,7 +86,7 @@ pub struct Session {
     inventory: Inventory,
     pub app: Router,
     pub cookie: Zeroizing<String>,
-    origin: String,
+    pub(super) origin: String,
 }
 
 impl Session {
@@ -95,6 +95,7 @@ impl Session {
         store: SecretStore,
         cookie: Zeroizing<String>,
         origin: &url::Url,
+        roots: Vec<x509_cert::Certificate>,
     ) -> Result<Self, Error> {
         let admission = crate::admission::Service::open(pool).await?;
         let queue = admission.example_queue();
@@ -109,10 +110,12 @@ impl Session {
                 crate::config_preview::approval::Service::new(store.clone())?,
                 admission.clone(),
             ))
-            .merge(crate::recovery::web::router(store.clone())),
+            .merge(crate::recovery::web::router(store.clone()))
+            .merge(crate::arming::admin_router(pool.clone(), origin, roots)),
             bootstrap::example_inventory_router(inventory.clone())
                 .merge(crate::admission::router(admission))
-                .merge(crate::executor::router(pool.clone())),
+                .merge(crate::executor::router(pool.clone()))
+                .merge(crate::arming::operator_router(pool.clone())),
         );
         Ok(Self {
             store,
@@ -148,7 +151,7 @@ impl Session {
         )
         .await?;
         if !response.status().is_success() && response.status() != StatusCode::SEE_OTHER {
-            return Err(RequestStatus(response.status()).into());
+            return Err(RequestStatus(response.status(), path.to_owned()).into());
         }
         Ok(response)
     }

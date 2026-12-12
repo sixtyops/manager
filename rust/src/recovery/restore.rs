@@ -332,7 +332,7 @@ mod tests {
     async fn accepts_catalogs_created_by_embedded_migrations()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
-        for migrations in [
+        for (catalog_index, migrations) in [
             Migrator::with_migrations(
                 MIGRATIONS
                     .iter()
@@ -346,7 +346,7 @@ mod tests {
                     .filter(|migration| {
                         !matches!(
                             migration.version,
-                            12 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 28 | 29
+                            12 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 28 | 29 | 30 | 31
                         )
                     })
                     .cloned()
@@ -367,7 +367,10 @@ mod tests {
                     .collect(),
             ),
             Migrator::with_migrations(MIGRATIONS.iter().cloned().collect()),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let backup = tempfile::NamedTempFile::new_in(directory.path())?;
             let mut source = SqliteConnection::connect_with(
                 &SqliteConnectOptions::new().filename(backup.path()),
@@ -389,7 +392,9 @@ mod tests {
                 .bind(uri.as_str())
                 .execute(&mut scratch)
                 .await?;
-            validate_schema(&mut scratch).await?;
+            validate_schema(&mut scratch)
+                .await
+                .map_err(|error| format!("catalog {catalog_index}: {error}"))?;
         }
         Ok(())
     }

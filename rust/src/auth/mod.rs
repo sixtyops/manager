@@ -48,6 +48,8 @@ pub(crate) enum AuthError {
     BadCredentials,
     #[error("This action requires an administrator.")]
     Forbidden,
+    #[error("attestation_roots_unconfigured")]
+    AttestationRootsUnconfigured,
     #[error("Send this request from the Manager origin.")]
     Origin,
     #[error("The HTTPS proxy must send one client IP in X-Forwarded-For.")]

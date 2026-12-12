@@ -35,6 +35,7 @@ workspace = true
 argon2 = "0.5"
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "multipart", "tokio", "ws"] }
 base64 = "0.22"
+p256 = { version = "0.14", features = ["ecdsa"] }
 fernet = { version = "=0.2.2", default-features = false, features = ["rustcrypto"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 getrandom = "0.4"
@@ -55,6 +56,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 url = "2"
 zeroize = { version = "1", features = ["serde"] }
+x509-cert = { version = "0.2", features = ["pem"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util"] }

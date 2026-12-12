@@ -261,7 +261,9 @@ async fn try_unapproved_dispatch(
         )
         .await;
     match dispatch {
-        Err(QueueError::TransitionRejected) => Ok(json!({"state": "denied"})),
+        Err(QueueError::TransitionRejected | QueueError::HardwareArmingRequired) => {
+            Ok(json!({"state": "denied"}))
+        }
         Err(error) => Err(error.into()),
         Ok(_) => Err(io::Error::other("An unapproved attempt received a permit").into()),
     }

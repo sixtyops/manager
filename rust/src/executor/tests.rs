@@ -22,6 +22,25 @@ async fn cancel(service: &Service, lease: &Lease) -> StatusCode {
 }
 
 #[tokio::test]
+async fn permit_refuses_dispatch_without_a_hardware_armed_grant() {
+    let (_directory, service, store) = setup().await;
+    let lease = admitted_claim(&service, &store, "[1]").await;
+    sqlx::query("DELETE FROM armed_grants WHERE plan_digest='01'")
+        .execute(service.pool())
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        service
+            .queue
+            .grant_permit(&store, &lease, 1, &FENCE, clock)
+            .await,
+        Err(QueueError::HardwareArmingRequired)
+    ));
+    assert_eq!(attempt_reservations(service.pool()).await, NO_ATTEMPTS);
+}
+
+#[tokio::test]
 async fn cancel_before_permit_retires_claim_without_starting_an_attempt() {
     let (_directory, service, store) = setup().await;
     let lease = admitted_claim(&service, &store, "[1]").await;
@@ -639,6 +658,7 @@ async fn migrated_attempts_block_permits_until_recovery_finishes()
         "INSERT INTO settings VALUES ('schedule_enabled', 'true'), ('schedule_days', 'wed,thu'),
              ('schedule_start_hour', '22'), ('schedule_end_hour', '4'), ('timezone', 'UTC'),
              ('firmware_window_ramp_minutes', '[120]');
+         INSERT INTO users (id, username, password_hash, role) VALUES (1, 'test-admin', 'fixture', 'admin');
          INSERT INTO sites (id, name) VALUES (2, 'current site');
          INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture'),
              ('fixture-2', 1, 'verified', 1, 'fixture'), ('fixture-4', 1, 'verified', 1, 'fixture');
@@ -665,6 +685,16 @@ async fn migrated_attempts_block_permits_until_recovery_finishes()
     .execute(&pool)
     .await?;
     MIGRATIONS.run(&pool).await?;
+    let key_id: i64 = sqlx::query_scalar("INSERT INTO hardware_keys (user_id,credential_id,public_key_sec1,label) VALUES (1,X'01',X'04','executor fixture') RETURNING id")
+        .fetch_one(&pool)
+        .await?;
+    for window in ["2020-12-09", "2020-12-10", "2020-12-11"] {
+        sqlx::query("INSERT INTO armed_grants (plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at) VALUES ('01',?,?,1,1,unixepoch(),unixepoch()+86400)")
+            .bind(window)
+            .bind(key_id)
+            .execute(&pool)
+            .await?;
+    }
     let reservations: Vec<Option<i64>> =
         sqlx::query_scalar("SELECT ap_id FROM config_write_attempts ORDER BY id")
             .fetch_all(&pool)

@@ -7,6 +7,8 @@ mod admission {
         }
     }
 }
+#[path = "../../src/arming/mod.rs"]
+mod arming;
 #[path = "../../src/audit/mod.rs"]
 mod audit;
 #[path = "../../src/auth/mod.rs"]

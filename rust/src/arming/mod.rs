@@ -1,0 +1,112 @@
+//! Hardware-backed WebAuthn proof and durable work grants.
+
+mod attestation;
+mod web;
+pub(crate) use attestation::load_roots;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use sqlx::SqliteConnection;
+use thiserror::Error;
+use url::Url;
+
+pub(crate) use web::{admin_router, operator_router};
+
+#[derive(Debug, Error)]
+pub(crate) enum ArmingError {
+    #[error("Arming proof was rejected.")]
+    Rejected,
+    #[error("Arming storage is unavailable.")]
+    Storage(#[from] sqlx::Error),
+}
+
+#[derive(Deserialize)]
+struct ClientData {
+    #[serde(rename = "type")]
+    kind: String,
+    challenge: String,
+    origin: String,
+}
+
+fn verify_assertion(
+    origin: &Url,
+    challenge: &[u8],
+    client_json: &[u8],
+    authenticator_data: &[u8],
+    signature: &[u8],
+    public_key: &[u8],
+    stored_count: i64,
+) -> Result<i64, ArmingError> {
+    let data: ClientData =
+        serde_json::from_slice(client_json).map_err(|_| ArmingError::Rejected)?;
+    if data.kind != "webauthn.get"
+        || data.origin != origin.origin().ascii_serialization()
+        || URL_SAFE_NO_PAD
+            .decode(data.challenge)
+            .map_err(|_| ArmingError::Rejected)?
+            != challenge
+        || authenticator_data.len() < 37
+    {
+        return Err(ArmingError::Rejected);
+    }
+    let rp_hash = Sha256::digest(origin.host_str().ok_or(ArmingError::Rejected)?.as_bytes());
+    if authenticator_data[..32] != rp_hash[..] || authenticator_data[32] & 0x05 != 0x05 {
+        return Err(ArmingError::Rejected);
+    }
+    let count = i64::from(u32::from_be_bytes(
+        authenticator_data[33..37]
+            .try_into()
+            .map_err(|_| ArmingError::Rejected)?,
+    ));
+    if (stored_count > 0 || count > 0) && count <= stored_count {
+        return Err(ArmingError::Rejected);
+    }
+    let key = VerifyingKey::from_sec1_bytes(public_key).map_err(|_| ArmingError::Rejected)?;
+    let signature = Signature::from_der(signature)
+        .or_else(|_| Signature::from_slice(signature))
+        .map_err(|_| ArmingError::Rejected)?;
+    let mut signed = authenticator_data.to_vec();
+    signed.extend(Sha256::digest(client_json));
+    key.verify(&signed, &signature)
+        .map_err(|_| ArmingError::Rejected)?;
+    Ok(count)
+}
+
+/// Confirm that a grant is available for this exact plan and window.
+pub(crate) async fn require_active_grant(
+    conn: &mut SqliteConnection,
+    plan_digest: &str,
+    window_key: &str,
+    job_id: i64,
+) -> Result<i64, ArmingError> {
+    let id = sqlx::query_scalar::<_, i64>("SELECT g.id FROM armed_grants g JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL JOIN users u ON u.id=g.user_id AND u.enabled=1 LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL AND g.expires_at > unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?) ORDER BY g.armed_at DESC LIMIT 1")
+        .bind(plan_digest).bind(window_key).bind(job_id).fetch_optional(conn).await?;
+    id.ok_or(ArmingError::Rejected)
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn ensure_challenge_live(
+    expires_at: i64,
+    used_at: Option<i64>,
+    now: i64,
+) -> Result<(), ArmingError> {
+    if used_at.is_some() || expires_at <= now {
+        return Err(ArmingError::Rejected);
+    }
+    Ok(())
+}
+
+fn ensure_key_active(revoked_at: Option<i64>) -> Result<(), ArmingError> {
+    if revoked_at.is_some() {
+        return Err(ArmingError::Rejected);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

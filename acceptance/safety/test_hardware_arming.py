@@ -1,0 +1,193 @@
+import base64
+import hashlib
+import json
+import sqlite3
+import os
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+from acceptance.auth import complete_setup
+
+from acceptance.auth import login
+
+
+def _b64(value):
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+def _client_data(kind, challenge, origin):
+    return _b64(json.dumps({"type": kind, "challenge": challenge, "origin": origin}, separators=(",", ":")).encode())
+
+
+def _authenticator_data(origin, count, flags=0x05):
+    rp_id = origin.split("://", 1)[1].split(":", 1)[0]
+    return hashlib.sha256(rp_id.encode()).digest() + bytes([flags]) + count.to_bytes(4, "big")
+
+
+def _cose_p256_key(public_key_sec1):
+    assert len(public_key_sec1) == 65 and public_key_sec1[0] == 0x04
+    return (
+        bytes([0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20])
+        + public_key_sec1[1:33]
+        + bytes([0x22, 0x58, 0x20])
+        + public_key_sec1[33:65]
+    )
+
+
+def _registration_data(origin, credential_id, public_key_sec1, flags=0x45):
+    rp_id = origin.split("://", 1)[1].split(":", 1)[0]
+    return (
+        hashlib.sha256(rp_id.encode()).digest()
+        + bytes([flags])
+        + (0).to_bytes(4, "big")
+        + bytes(16)
+        + len(credential_id).to_bytes(2, "big")
+        + credential_id
+        + _cose_p256_key(public_key_sec1)
+    )
+
+
+def _registration_signature(key, client, auth_data):
+    return _b64(key.sign(auth_data + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256())))
+
+
+def _assertion(key, origin, challenge, count):
+    client = json.dumps({"type": "webauthn.get", "challenge": challenge, "origin": origin}, separators=(",", ":")).encode()
+    auth_data = _authenticator_data(origin, count)
+    signature = key.sign(auth_data + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256()))
+    return {"client_data_json": _b64(client), "authenticator_data": _b64(auth_data), "signature": _b64(signature)}
+
+
+@pytest.mark.known_bug(
+    reason="Python returns HTTP 404 from POST /api/arming/keys/challenge.",
+    issue="https://github.com/sixtyops/manager/issues/1283",
+)
+def test_hardware_key_register_arm_replay_and_revoke(manager, admin_password):
+    with manager.client() as client:
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
+        origin = manager.url
+        key = ec.generate_private_key(ec.SECP256R1())
+        credential_id = b"acceptance-yubikey-credential"
+
+        challenge = client.post("/api/arming/keys/challenge")
+        assert challenge.status_code == 200
+        registration_challenge = challenge.json()["challenge"]
+        public_key = key.public_key().public_bytes(
+            encoding=Encoding.X962,
+            format=PublicFormat.UncompressedPoint,
+        )
+        client_json = _client_data("webauthn.create", registration_challenge, origin)
+        auth_data = _registration_data(origin, credential_id, public_key)
+        root_key = load_pem_private_key(open(os.environ["ACCEPTANCE_ARMING_ROOT_KEY"], "rb").read(), password=None)
+        root_cert = x509.load_pem_x509_certificate(open(os.environ["MANAGER_ARMING_ATTESTATION_ROOTS_PEM"], "rb").read())
+        attestation_key = ec.generate_private_key(ec.SECP256R1())
+        leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Acceptance attestation")])
+        leaf = (x509.CertificateBuilder().subject_name(leaf_name).issuer_name(root_cert.subject)
+            .public_key(attestation_key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.now(timezone.utc) - timedelta(minutes=1))
+            .not_valid_after(datetime.now(timezone.utc) + timedelta(hours=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(root_key, hashes.SHA256()))
+        attestation_signature = attestation_key.sign(auth_data + hashlib.sha256(base64.urlsafe_b64decode(client_json + "==")).digest(), ec.ECDSA(hashes.SHA256()))
+        registration = {
+            "challenge_id": challenge.json()["id"],
+            "credential_id": _b64(credential_id),
+            "public_key_sec1": _b64(public_key),
+            "client_data_json": client_json,
+            "authenticator_data": _b64(auth_data),
+            "attestation_signature": _b64(attestation_signature),
+            "attestation_x5c": [_b64(leaf.public_bytes(Encoding.DER))],
+            "aaguid": "00000000-0000-0000-0000-000000000000",
+            "attestation_format": "packed",
+            "label": "Acceptance key",
+        }
+        missing_signature = dict(registration)
+        missing_signature.pop("attestation_signature")
+        assert client.post("/api/arming/keys", json=missing_signature).status_code in {400, 422}
+        tampered_signature = dict(registration, attestation_signature=_b64(b"tampered"))
+        assert client.post("/api/arming/keys", json=tampered_signature).status_code == 400
+        software = ec.generate_private_key(ec.SECP256R1())
+        software_cert = (x509.CertificateBuilder().subject_name(leaf_name).issuer_name(leaf_name)
+            .public_key(software.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.now(timezone.utc) - timedelta(minutes=1))
+            .not_valid_after(datetime.now(timezone.utc) + timedelta(hours=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(software, hashes.SHA256()))
+        self_attested = dict(registration, attestation_x5c=[_b64(software_cert.public_bytes(Encoding.DER))])
+        assert client.post("/api/arming/keys", json=self_attested).status_code in {400, 403}
+        credential_leaf = (x509.CertificateBuilder().subject_name(leaf_name).issuer_name(root_cert.subject)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.now(timezone.utc) - timedelta(minutes=1))
+            .not_valid_after(datetime.now(timezone.utc) + timedelta(hours=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(root_key, hashes.SHA256()))
+        same_key = dict(registration, attestation_x5c=[_b64(credential_leaf.public_bytes(Encoding.DER))],
+            attestation_signature=_registration_signature(key, base64.urlsafe_b64decode(client_json + "=="), auth_data))
+        assert client.post("/api/arming/keys", json=same_key).status_code == 400
+        foreign_root_key = ec.generate_private_key(ec.SECP256R1())
+        foreign_root_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Untrusted acceptance root")])
+        foreign_leaf = (x509.CertificateBuilder().subject_name(leaf_name).issuer_name(foreign_root_name)
+            .public_key(attestation_key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.now(timezone.utc) - timedelta(minutes=1))
+            .not_valid_after(datetime.now(timezone.utc) + timedelta(hours=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(foreign_root_key, hashes.SHA256()))
+        untrusted = dict(registration, attestation_x5c=[_b64(foreign_leaf.public_bytes(Encoding.DER))])
+        assert client.post("/api/arming/keys", json=untrusted).status_code == 400
+        for flags in (0x44, 0x41, 0x05):
+            invalid_flags = dict(registration, authenticator_data=_b64(_registration_data(origin, credential_id, public_key, flags)))
+            assert client.post("/api/arming/keys", json=invalid_flags).status_code == 400
+        substituted_key = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+            encoding=Encoding.X962,
+            format=PublicFormat.UncompressedPoint,
+        )
+        mismatched_key = dict(registration, public_key_sec1=_b64(substituted_key))
+        assert client.post("/api/arming/keys", json=mismatched_key).status_code == 400
+        register = client.post("/api/arming/keys", json=registration)
+        assert register.status_code == 200, register.text
+        key_id = register.json()["id"]
+        listed = client.get("/api/arming/keys")
+        assert listed.status_code == 200
+        assert listed.json()[0]["id"] == key_id
+        assert "public_key_sec1" not in listed.json()[0]
+
+        digest = hashlib.sha256(b"exact plan").hexdigest()
+        staged = client.post("/api/arming/challenges", json={"plan_digest": digest, "window_key": "2026-12-11T12:00Z"})
+        assert staged.status_code == 200, staged.text
+        challenge_text = staged.json()["challenge"]
+        proof = _assertion(key, origin, challenge_text, 1)
+        proof.update(challenge_id=staged.json()["id"], credential_id=_b64(credential_id))
+        armed = client.post("/api/arming/verify", json=proof)
+        assert armed.status_code == 200, armed.text
+        grant_id = armed.json()["id"]
+        assert client.get(f"/api/arming/grants/{grant_id}").json()["status"] == "active"
+        assert client.post("/api/arming/grants/consume", json={"plan_digest": hashlib.sha256(b"changed plan").hexdigest(), "window_key": "2026-12-11T12:00Z"}).status_code == 400
+        assert client.post("/api/arming/verify", json=proof).status_code == 400
+
+        expired = client.post("/api/arming/challenges", json={"plan_digest": digest, "window_key": "2026-12-11T11:00Z"})
+        assert expired.status_code == 200
+        with sqlite3.connect(manager.db_path) as database:
+            database.execute("UPDATE arming_challenges SET expires_at=unixepoch()-1 WHERE id=?", (expired.json()["id"],))
+        expired_proof = _assertion(key, origin, expired.json()["challenge"], 2)
+        expired_proof.update(challenge_id=expired.json()["id"], credential_id=_b64(credential_id))
+        assert client.post("/api/arming/verify", json=expired_proof).status_code == 400
+
+        staged_bad = client.post("/api/arming/challenges", json={"plan_digest": digest, "window_key": "2026-12-11T13:00Z"})
+        bad_proof = _assertion(key, origin, staged_bad.json()["challenge"], 2)
+        bad_proof["signature"] = _b64(b"invalid-signature")
+        bad_proof.update(challenge_id=staged_bad.json()["id"], credential_id=_b64(credential_id))
+        assert client.post("/api/arming/verify", json=bad_proof).status_code == 400
+
+        revoke = client.delete(f"/api/arming/keys/{key_id}")
+        assert revoke.status_code == 200
+        assert client.get(f"/api/arming/grants/{grant_id}").json()["status"] == "revoked"
+        staged_revoked = client.post("/api/arming/challenges", json={"plan_digest": digest, "window_key": "2026-12-11T14:00Z"})
+        revoked_proof = _assertion(key, origin, staged_revoked.json()["challenge"], 2)
+        revoked_proof.update(challenge_id=staged_revoked.json()["id"], credential_id=_b64(credential_id))
+        assert client.post("/api/arming/verify", json=revoked_proof).status_code == 400

@@ -1,0 +1,466 @@
+use std::{
+    str::FromStr,
+    time::{Duration, SystemTime},
+};
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use p256::ecdsa::{SigningKey, signature::Signer};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use url::Url;
+use x509_cert::{
+    Certificate, TbsCertificate,
+    certificate::Version,
+    der::{
+        Any, Encode,
+        asn1::{BitString, ObjectIdentifier, OctetString},
+    },
+    ext::{Extension, pkix::constraints::BasicConstraints},
+    name::Name,
+    serial_number::SerialNumber,
+    spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned},
+    time::{Time, Validity},
+};
+
+use super::{
+    ArmingError, ensure_challenge_live, ensure_key_active, valid_digest, verify_assertion,
+};
+
+fn build_test_cert(
+    issuer_key: &SigningKey,
+    subject_key: &SigningKey,
+    issuer_dn: &str,
+    subject_dn: &str,
+    is_ca: bool,
+    not_before: SystemTime,
+    not_after: SystemTime,
+) -> Option<Certificate> {
+    let ecdsa_sha256 = AlgorithmIdentifierOwned {
+        oid: ObjectIdentifier::new("1.2.840.10045.4.3.2").ok()?,
+        parameters: None,
+    };
+    let spki = SubjectPublicKeyInfoOwned {
+        algorithm: AlgorithmIdentifierOwned {
+            oid: ObjectIdentifier::new("1.2.840.10045.2.1").ok()?,
+            parameters: Some(
+                Any::encode_from(&ObjectIdentifier::new("1.2.840.10045.3.1.7").ok()?).ok()?,
+            ),
+        },
+        subject_public_key: BitString::from_bytes(
+            subject_key.verifying_key().to_sec1_point(false).as_bytes(),
+        )
+        .ok()?,
+    };
+    let bc = BasicConstraints {
+        ca: is_ca,
+        path_len_constraint: None,
+    }
+    .to_der()
+    .ok()?;
+    let tbs = TbsCertificate {
+        version: Version::V3,
+        serial_number: SerialNumber::new(&[1]).ok()?,
+        signature: ecdsa_sha256.clone(),
+        issuer: Name::from_str(issuer_dn).ok()?,
+        validity: Validity {
+            not_before: Time::try_from(not_before).ok()?,
+            not_after: Time::try_from(not_after).ok()?,
+        },
+        subject: Name::from_str(subject_dn).ok()?,
+        subject_public_key_info: spki,
+        issuer_unique_id: None,
+        subject_unique_id: None,
+        extensions: Some(vec![Extension {
+            extn_id: ObjectIdentifier::new("2.5.29.19").ok()?,
+            critical: true,
+            extn_value: OctetString::new(bc).ok()?,
+        }]),
+    };
+    let sig: p256::ecdsa::Signature = issuer_key.sign(&tbs.to_der().ok()?);
+    Some(Certificate {
+        tbs_certificate: tbs,
+        signature_algorithm: ecdsa_sha256,
+        signature: BitString::from_bytes(sig.to_der().as_bytes()).ok()?,
+    })
+}
+
+#[test]
+fn hardware_attestation_fails_closed_without_trusted_roots() {
+    assert!(
+        super::attestation::verify(&[], &[String::from("not-a-certificate")], "", &[], &[], &[])
+            .is_err()
+    );
+}
+
+struct AttestationFixture {
+    root: Certificate,
+    root_key: SigningKey,
+    att_key: SigningKey,
+    cred_key: SigningKey,
+    auth: &'static [u8],
+    client: &'static [u8],
+    sig_b64: String,
+    before: SystemTime,
+    after: SystemTime,
+}
+
+fn attestation_fixture() -> Result<AttestationFixture, &'static str> {
+    let now = SystemTime::now();
+    let before = now.checked_sub(Duration::from_secs(60)).ok_or("before")?;
+    let after = now.checked_add(Duration::from_secs(3600)).ok_or("after")?;
+    let root_key = SigningKey::from_bytes((&[11u8; 32]).into()).map_err(|_| "root_key")?;
+    let att_key = SigningKey::from_bytes((&[13u8; 32]).into()).map_err(|_| "att_key")?;
+    let cred_key = SigningKey::from_bytes((&[14u8; 32]).into()).map_err(|_| "cred_key")?;
+    let root = build_test_cert(
+        &root_key,
+        &root_key,
+        "CN=Test FIDO Root",
+        "CN=Test FIDO Root",
+        true,
+        before,
+        after,
+    )
+    .ok_or("root cert")?;
+    let auth = b"auth-data-bytes";
+    let client = b"{\"type\":\"webauthn.create\"}";
+    let mut signed = auth.to_vec();
+    signed.extend(Sha256::digest(client));
+    let sig: p256::ecdsa::Signature = att_key.sign(&signed);
+    Ok(AttestationFixture {
+        root,
+        root_key,
+        att_key,
+        cred_key,
+        auth,
+        client,
+        sig_b64: URL_SAFE_NO_PAD.encode(sig.to_der().as_bytes()),
+        before,
+        after,
+    })
+}
+
+#[test]
+fn hardware_attestation_accepts_trusted_chain_and_rejects_self_attestation()
+-> Result<(), &'static str> {
+    let fx = attestation_fixture()?;
+    let leaf = build_test_cert(
+        &fx.root_key,
+        &fx.att_key,
+        "CN=Test FIDO Root",
+        "CN=Test FIDO Leaf",
+        false,
+        fx.before,
+        fx.after,
+    )
+    .ok_or("leaf cert")?;
+    let leaf_der = leaf.to_der().map_err(|_| "leaf der")?;
+    let cred_pub = fx.cred_key.verifying_key().to_sec1_point(false);
+
+    let ok = super::attestation::verify(
+        std::slice::from_ref(&fx.root),
+        &[URL_SAFE_NO_PAD.encode(&leaf_der)],
+        &fx.sig_b64,
+        fx.auth,
+        fx.client,
+        cred_pub.as_bytes(),
+    );
+    assert!(ok.as_ref().is_ok_and(|fp| fp.len() == 64));
+
+    let att_pub = fx.att_key.verifying_key().to_sec1_point(false);
+    assert!(
+        super::attestation::verify(
+            std::slice::from_ref(&fx.root),
+            &[URL_SAFE_NO_PAD.encode(&leaf_der)],
+            &fx.sig_b64,
+            fx.auth,
+            fx.client,
+            att_pub.as_bytes(),
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn hardware_attestation_rejects_untrusted_expired_and_ca_leaves() -> Result<(), &'static str> {
+    let fx = attestation_fixture()?;
+    let cred_pub = fx.cred_key.verifying_key().to_sec1_point(false);
+    let other_root_key =
+        SigningKey::from_bytes((&[12u8; 32]).into()).map_err(|_| "other_root_key")?;
+    let expired_start = fx
+        .before
+        .checked_sub(Duration::from_secs(7200))
+        .ok_or("expired_start")?;
+
+    let bad_leaves = [
+        build_test_cert(
+            &other_root_key,
+            &fx.att_key,
+            "CN=Other FIDO Root",
+            "CN=Test FIDO Leaf",
+            false,
+            fx.before,
+            fx.after,
+        )
+        .ok_or("untrusted leaf")?,
+        build_test_cert(
+            &fx.root_key,
+            &fx.att_key,
+            "CN=Test FIDO Root",
+            "CN=Expired Leaf",
+            false,
+            expired_start,
+            fx.before,
+        )
+        .ok_or("expired leaf")?,
+        build_test_cert(
+            &fx.root_key,
+            &fx.att_key,
+            "CN=Test FIDO Root",
+            "CN=CA Leaf",
+            true,
+            fx.before,
+            fx.after,
+        )
+        .ok_or("ca leaf")?,
+    ];
+    for leaf in bad_leaves {
+        let der = leaf.to_der().map_err(|_| "bad leaf der")?;
+        assert!(
+            super::attestation::verify(
+                std::slice::from_ref(&fx.root),
+                &[URL_SAFE_NO_PAD.encode(der)],
+                &fx.sig_b64,
+                fx.auth,
+                fx.client,
+                cred_pub.as_bytes(),
+            )
+            .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parses_cose_p256_key_and_rejects_mismatched_or_malformed_cbor() -> Result<(), &'static str> {
+    let key = SigningKey::from_bytes((&[15u8; 32]).into()).map_err(|_| "key")?;
+    let sec1 = key.verifying_key().to_sec1_point(false);
+    let bytes = sec1.as_bytes();
+    let mut cose = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+    cose.extend_from_slice(&bytes[1..33]);
+    cose.extend_from_slice(&[0x22, 0x58, 0x20]);
+    cose.extend_from_slice(&bytes[33..65]);
+
+    assert_eq!(
+        super::attestation::parse_cose_p256_key(&cose, false).ok(),
+        Some(bytes.try_into().map_err(|_| "sec1 len")?)
+    );
+    let mut with_ext = cose.clone();
+    with_ext.push(0xa0);
+    assert!(super::attestation::parse_cose_p256_key(&with_ext, false).is_err());
+    assert!(super::attestation::parse_cose_p256_key(&with_ext, true).is_ok());
+
+    let mut wrong_alg = cose.clone();
+    wrong_alg[4] = 0x27; // alg = -8 instead of -7
+    assert!(super::attestation::parse_cose_p256_key(&wrong_alg, false).is_err());
+    assert!(super::attestation::parse_cose_p256_key(&cose[..20], false).is_err());
+    Ok(())
+}
+
+#[test]
+fn rejects_expired_and_replayed_challenges() {
+    assert!(ensure_challenge_live(9, None, 10).is_err());
+    assert!(ensure_challenge_live(11, Some(10), 10).is_err());
+    assert!(ensure_challenge_live(11, None, 10).is_ok());
+}
+
+#[test]
+fn rejects_revoked_keys() {
+    assert!(ensure_key_active(Some(10)).is_err());
+    assert!(ensure_key_active(None).is_ok());
+}
+
+#[test]
+fn accepts_only_sha256_plan_digests() {
+    assert!(valid_digest(&"a".repeat(64)));
+    assert!(!valid_digest(&"g".repeat(64)));
+    assert!(!valid_digest(&"a".repeat(63)));
+}
+
+fn proof(flags: u8, count: u32, origin: &str, challenge: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let encoded = URL_SAFE_NO_PAD.encode(challenge);
+    let client = json!({"type":"webauthn.get","challenge":encoded,"origin":origin})
+        .to_string()
+        .into_bytes();
+    let Ok(parsed) = Url::parse(origin) else {
+        return (client, Vec::new(), challenge.to_vec());
+    };
+    let Some(host) = parsed.host_str() else {
+        return (client, Vec::new(), challenge.to_vec());
+    };
+    let mut auth = Sha256::digest(host.as_bytes()).to_vec();
+    auth.push(flags);
+    auth.extend(count.to_be_bytes());
+    (client, auth, challenge.to_vec())
+}
+
+fn signed_assertion(
+    flags: u8,
+    count: u32,
+    origin: &str,
+    challenge: &[u8],
+    key: &SigningKey,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (client, auth, _) = proof(flags, count, origin, challenge);
+    let mut signed = auth.clone();
+    signed.extend(Sha256::digest(&client));
+    let signature: p256::ecdsa::Signature = key.sign(&signed);
+    (client, auth, signature.to_der().as_bytes().to_vec())
+}
+
+#[test]
+fn accepts_valid_hardware_assertion() {
+    let key = SigningKey::from_bytes((&[7u8; 32]).into());
+    assert!(key.is_ok());
+    let Ok(key) = key else { return };
+    let (client, auth, sig) = signed_assertion(5, 1, "https://manager.example", b"challenge", &key);
+    let origin = Url::parse("https://manager.example");
+    assert!(origin.is_ok());
+    let Ok(origin) = origin else { return };
+    assert_eq!(
+        verify_assertion(
+            &origin,
+            b"challenge",
+            &client,
+            &auth,
+            &sig,
+            key.verifying_key().to_sec1_point(false).as_bytes(),
+            0
+        )
+        .ok(),
+        Some(1)
+    );
+}
+
+#[test]
+fn rejects_missing_user_presence() {
+    assert_rejected(
+        4,
+        1,
+        "https://manager.example",
+        b"challenge",
+        b"challenge",
+        0,
+    );
+}
+#[test]
+fn rejects_missing_user_verification() {
+    assert_rejected(
+        1,
+        1,
+        "https://manager.example",
+        b"challenge",
+        b"challenge",
+        0,
+    );
+}
+#[test]
+fn rejects_wrong_rp_hash() {
+    assert_rejected(5, 1, "https://other.example", b"challenge", b"challenge", 0);
+}
+#[test]
+fn rejects_wrong_origin() {
+    assert_rejected(5, 1, "https://evil.example", b"challenge", b"challenge", 0);
+}
+#[test]
+fn rejects_tampered_plan_challenge() {
+    assert_rejected(
+        5,
+        1,
+        "https://manager.example",
+        b"challenge",
+        b"other-plan",
+        0,
+    );
+}
+#[test]
+fn rejects_stale_challenge_value() {
+    assert_rejected(
+        5,
+        1,
+        "https://manager.example",
+        b"challenge",
+        b"expired-or-used",
+        0,
+    );
+}
+#[test]
+fn rejects_non_increasing_sign_count() {
+    assert_rejected(
+        5,
+        4,
+        "https://manager.example",
+        b"challenge",
+        b"challenge",
+        4,
+    );
+}
+#[test]
+fn rejects_invalid_signature() {
+    let key = SigningKey::from_bytes((&[8u8; 32]).into());
+    assert!(key.is_ok());
+    let Ok(key) = key else { return };
+    let (client, auth, _) = signed_assertion(5, 1, "https://manager.example", b"challenge", &key);
+    let origin = Url::parse("https://manager.example");
+    assert!(origin.is_ok());
+    let Ok(origin) = origin else { return };
+    assert_eq!(
+        verify_assertion(
+            &origin,
+            b"challenge",
+            &client,
+            &auth,
+            &[0; 64],
+            key.verifying_key().to_sec1_point(false).as_bytes(),
+            0
+        )
+        .err()
+        .map(|e| matches!(e, ArmingError::Rejected)),
+        Some(true)
+    );
+}
+
+fn assert_rejected(
+    flags: u8,
+    count: u32,
+    origin: &str,
+    signed_challenge: &[u8],
+    expected_challenge: &[u8],
+    stored: i64,
+) {
+    let key = SigningKey::from_bytes((&[9u8; 32]).into());
+    assert!(key.is_ok());
+    let Ok(key) = key else { return };
+    let (client, auth, sig) = signed_assertion(
+        flags,
+        count,
+        "https://manager.example",
+        signed_challenge,
+        &key,
+    );
+    let parsed = Url::parse(origin);
+    assert!(parsed.is_ok());
+    let Ok(parsed) = parsed else { return };
+    assert!(
+        verify_assertion(
+            &parsed,
+            expected_challenge,
+            &client,
+            &auth,
+            &sig,
+            key.verifying_key().to_sec1_point(false).as_bytes(),
+            stored
+        )
+        .is_err()
+    );
+}

@@ -1,6 +1,7 @@
 //! Manager startup and HTTP service.
 
 mod admission;
+pub mod arming;
 mod audit;
 mod auth;
 #[cfg(feature = "bench")]

@@ -14,7 +14,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::{ConfigError, auth, config::Config, health, recovery, snapshots};
+use crate::{ConfigError, arming, auth, config::Config, health, recovery, snapshots};
 
 #[path = "../inventory/mod.rs"]
 pub(crate) mod inventory;
@@ -91,6 +91,13 @@ pub async fn serve_with_backup_clock(
         return Err(StartupError::ConfigWorkerUnavailable);
     }
     let public_origin = config.public_origin()?;
+    let attestation_roots = config
+        .arming_attestation_roots_pem
+        .as_deref()
+        .map(crate::arming::load_roots)
+        .transpose()
+        .map_err(|()| ConfigError::AttestationRoots)?
+        .unwrap_or_default();
     let bind_address = config.bind_address();
 
     #[cfg(unix)]
@@ -135,12 +142,18 @@ pub async fn serve_with_backup_clock(
                 .merge(crate::admission::failure_hold_router(queue_pool.clone()))
                 .merge(crate::stop::write_router(queue_pool.clone()))
                 .merge(crate::firmware::router(firmware.clone()))
+                .merge(arming::admin_router(
+                    database.pool().clone(),
+                    &public_origin,
+                    attestation_roots,
+                ))
                 .merge(snapshots::backup_api::pin_router(inventory.clone())),
             inventory::router(inventory.clone())
                 .merge(crate::stop::read_router(queue_pool.clone()))
                 .merge(crate::executor::router(queue_pool.clone()))
                 .merge(snapshots::backup_api::router(backups.clone()))
                 .merge(crate::admission::router(admission))
+                .merge(arming::operator_router(database.pool().clone()))
                 .merge(crate::firmware::upload_router(firmware))
                 .merge(snapshots::web::router(recovery)),
         ));

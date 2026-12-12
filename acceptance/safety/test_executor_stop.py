@@ -423,6 +423,7 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
     import subprocess
 
     from acceptance.fakes.tachyon import FakeTachyonConfig, _capture
+    from acceptance.safety.arming import arm_job
     from acceptance.safety.queue_claim import create_site
     from acceptance.target import REPO
     from acceptance.test_inventory import verify_inventory_recovery
@@ -479,6 +480,7 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
         assert registered.status_code == 200
         device = registered.json()["id"]
         session = client.cookies["session_id"]
+        manager_origin = manager.url
         draft["scope"] = {"level": "ap", "id": str(device)}
         assert client.put("/api/settings", json={
             "schedule_enabled": "true", "timezone": "UTC",
@@ -494,7 +496,7 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
     with _device(context, fake.handler()) as address:
         inputs = credentials | {
             "database": str(target.db_path), "target_id": device, "site_id": site,
-            "fake": address, "pin": pin,
+            "fake": address, "pin": pin, "origin": manager_origin,
             "start_hour": start_hour, "end_hour": end_hour,
         }
 
@@ -520,7 +522,10 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
                                        headers={"Idempotency-Key": key},
                                        json={"draft": draft, "proof": preview.json()["proof"]})
                 assert approval.status_code == 202
-                return approval.json()["job_id"]
+                job_id = approval.json()["job_id"]
+            with restarted_client(target, admin_password) as client:
+                arm_job(client, target.db_path, job_id, datetime.now(UTC).date().isoformat())
+            return job_id
 
         with restarted_client(target, admin_password) as client:
             held = client.post("/api/config-jobs/preview", json=draft)
