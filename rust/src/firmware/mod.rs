@@ -35,20 +35,9 @@ use crate::{
 
 use self::framing::Framing;
 
-#[expect(
-    dead_code,
-    reason = "Firmware attempt dispatch is integrated by the next execution slice"
-)]
 mod activate;
-#[expect(
-    dead_code,
-    reason = "The next execution slice connects durable attempts to stage dispatch"
-)]
 mod attempt;
-#[expect(
-    dead_code,
-    reason = "Firmware execution slices consume the eligibility policy"
-)]
+mod dispatch;
 mod eligibility;
 mod framing;
 mod policy;
@@ -58,10 +47,6 @@ mod reclaim;
     reason = "B7d rollout engine connects to B7a stage dispatch in a later slice"
 )]
 mod rollout;
-#[expect(
-    dead_code,
-    reason = "Stage dispatch is wired into the executor in a later slice"
-)]
 mod stage;
 
 const MAX_IMAGE: usize = 500 * 1024 * 1024;
@@ -134,6 +119,7 @@ impl IntoResponse for Error {
 #[derive(Clone)]
 pub(crate) struct Store {
     database: SqlitePool,
+    recovery: SecretStore,
     directory: Arc<Path>,
     io_permit: Arc<Semaphore>,
 }
@@ -147,7 +133,8 @@ impl Store {
         directory.push(".firmware");
         let directory = spawn_blocking(move || prepare(Path::new(&directory))).await??;
         let store = Self {
-            database: recovery.database,
+            database: recovery.database.clone(),
+            recovery,
             directory: directory.into(),
             io_permit: Arc::new(Semaphore::new(1)),
         };
@@ -227,6 +214,8 @@ pub(crate) fn router(store: Store) -> Router {
     Router::new()
         .route("/api/firmware/approve", post(approve))
         .route("/api/firmware/eligibility", get(eligibility))
+        .route("/api/firmware/attempts", post(dispatch::create_attempt))
+        .route("/api/firmware/attempts/{id}", get(dispatch::get_attempt))
         .with_state(store)
 }
 

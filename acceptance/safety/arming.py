@@ -55,7 +55,12 @@ def arm_job(client, database_path, job_id, window_key):
         _arm_window(client, database_path, job_id, (requested + timedelta(days=offset)).isoformat())
 
 
-def _arm_window(client, database_path, job_id, window_key):
+def arm_firmware_attempt(client, plan_digest, window_key):
+    """Register a test key and arm one exact firmware attempt and window."""
+    _arm_window(client, None, None, window_key, plan_digest_override=plan_digest)
+
+
+def _arm_window(client, database_path, job_id, window_key, *, plan_digest_override=None):
     origin = str(client.base_url).rstrip("/")
     key = ec.generate_private_key(ec.SECP256R1())
     credential_id = hashlib.sha256(f"acceptance-key-{job_id}-{window_key}".encode()).digest()
@@ -90,11 +95,14 @@ def _arm_window(client, database_path, job_id, window_key):
     })
     assert registered.status_code == 200, registered.text
 
-    with sqlite3.connect(database_path) as database:
-        plan_digest = database.execute(
-            "SELECT lower(hex(intent_digest)) FROM config_job_admission WHERE job_id=?",
-            (job_id,),
-        ).fetchone()[0]
+    if plan_digest_override is None:
+        with sqlite3.connect(database_path) as database:
+            plan_digest = database.execute(
+                "SELECT lower(hex(intent_digest)) FROM config_job_admission WHERE job_id=?",
+                (job_id,),
+            ).fetchone()[0]
+    else:
+        plan_digest = plan_digest_override
     staged = client.post("/api/arming/challenges", json={
         "plan_digest": plan_digest,
         "window_key": window_key,

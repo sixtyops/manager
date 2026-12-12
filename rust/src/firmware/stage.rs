@@ -14,19 +14,14 @@
 
 use std::path::Path;
 
-use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
-use tempfile::TempPath;
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::{
     attempt::{Attempt, AttemptError, State},
     eligibility::{Approval, Candidate, check_eligibility, read_artifact},
 };
 use crate::{firmware::Match, read_contract::ReadOutcome};
-
-const CHUNK: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub(super) enum StageError {
@@ -73,44 +68,6 @@ pub(super) trait StageDispatch {
         artifact: &Path,
     ) -> Result<DispatchReply, StageError>;
     async fn read_staging(&self, attempt: &Attempt) -> Result<StagingState, StageError>;
-}
-
-/// Stream an upload to a private temp file, enforcing the byte bound while
-/// hashing. Rejects oversize and checksum mismatch; nothing is dispatched.
-pub(super) async fn receive_upload<R: tokio::io::AsyncRead + Unpin>(
-    mut reader: R,
-    approved_sha256: &str,
-    max_bytes: u64,
-) -> Result<(TempPath, String, u64), StageError> {
-    let temporary = tempfile::Builder::new()
-        .prefix("firmware-stage-")
-        .tempfile()?;
-    let path = temporary.into_temp_path();
-    let mut output =
-        tokio::fs::File::from_std(std::fs::OpenOptions::new().write(true).open(&path)?);
-    let mut hash = Sha256::new();
-    let mut total = 0u64;
-    let mut chunk = vec![0u8; CHUNK];
-    loop {
-        let count = reader.read(&mut chunk).await?;
-        if count == 0 {
-            break;
-        }
-        total = total
-            .checked_add(u64::try_from(count).unwrap_or(u64::MAX))
-            .ok_or(StageError::TooLarge)?;
-        if total > max_bytes {
-            return Err(StageError::TooLarge);
-        }
-        hash.update(&chunk[..count]);
-        output.write_all(&chunk[..count]).await?;
-    }
-    output.flush().await?;
-    let digest = super::hex_digest(hash);
-    if digest != approved_sha256 {
-        return Err(StageError::ChecksumMismatch);
-    }
-    Ok((path, digest, total))
 }
 
 /// Stage one eligible attempt. `artifact` is bounded and checksum-verified
@@ -244,6 +201,7 @@ pub(super) async fn stage_attempt<D: StageDispatch>(
 mod tests {
     use super::*;
     use crate::read_contract::{Identity, Role};
+    use sha2::{Digest, Sha256};
     use std::{path::PathBuf, sync::Mutex};
 
     fn digest(bytes: &[u8]) -> String {
@@ -386,12 +344,6 @@ mod tests {
             Attempt::load(&db, 1).await.expect("load").state,
             State::Eligible
         );
-    }
-
-    #[tokio::test]
-    async fn oversize_upload_rejected() {
-        let err = receive_upload(&b"0123456789"[..], &digest(b"0123456789"), 4).await;
-        assert!(matches!(err, Err(StageError::TooLarge)));
     }
 
     #[tokio::test]

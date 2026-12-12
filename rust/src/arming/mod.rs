@@ -86,6 +86,23 @@ pub(crate) async fn require_active_grant(
     id.ok_or(ArmingError::Rejected)
 }
 
+/// Consume one fresh grant for this exact plan and maintenance window.
+pub(crate) async fn consume_fresh_grant(
+    conn: &mut SqliteConnection,
+    plan_digest: &str,
+    window_key: &str,
+) -> Result<i64, ArmingError> {
+    let id = sqlx::query_scalar::<_, i64>("SELECT g.id FROM armed_grants g JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL JOIN users u ON u.id=g.user_id AND u.enabled=1 WHERE g.plan_digest=? AND g.window_key=? AND g.consumed_at IS NULL AND g.revoked_at IS NULL AND g.expires_at>unixepoch() ORDER BY g.armed_at DESC LIMIT 1")
+        .bind(plan_digest).bind(window_key).fetch_optional(&mut *conn).await?;
+    let id = id.ok_or(ArmingError::Rejected)?;
+    let changed = sqlx::query("UPDATE armed_grants SET consumed_at=unixepoch() WHERE id=? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>unixepoch() AND EXISTS (SELECT 1 FROM hardware_keys WHERE id=armed_grants.key_id AND revoked_at IS NULL) AND EXISTS (SELECT 1 FROM users WHERE id=armed_grants.user_id AND enabled=1)")
+        .bind(id).execute(&mut *conn).await?.rows_affected();
+    if changed != 1 {
+        return Err(ArmingError::Rejected);
+    }
+    Ok(id)
+}
+
 fn valid_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
