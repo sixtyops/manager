@@ -105,6 +105,44 @@ def test_resolved_queue_failure_moves_first_in_later_window(mock_db):
     assert [entry["ip"] for entry in entries] == ["192.0.2.10", failed_ip]
 
 
+def test_explicit_moved_retry_binds_resolved_stop_and_saved_serial(mock_db):
+    failed_window = ("firmware", "2026-11-02")
+    stop = scheduler_db.stop_firmware_window(
+        failed_window, "failed-job", "192.0.2.20", "flash", "Upload failed",
+        expected_serial="SYNTHETIC-SERIAL",
+    )
+    scheduler_db.resolve_firmware_window_stop(stop["id"], "admin", "Device recovery verified")
+
+    binding = app_module._validate_resolved_stop_retry(
+        {"ip": "192.0.2.30", "role": "cpe", "resolved_stop_id": stop["id"]},
+        ("firmware", "2026-11-03"),
+    )
+
+    assert binding == {
+        "stop_id": stop["id"], "original_ip": "192.0.2.20",
+        "serial": "SYNTHETIC-SERIAL",
+    }
+    with pytest.raises(RuntimeError, match="binding could not be verified"):
+        app_module._validate_resolved_stop_retry(
+            {"ip": "192.0.2.20", "role": "cpe", "resolved_stop_id": stop["id"]},
+            ("firmware", "2026-11-03"),
+        )
+
+
+def test_explicit_moved_retry_rejects_legacy_stop_without_serial(mock_db):
+    failed_window = ("firmware", "2026-11-02")
+    stop = scheduler_db.stop_firmware_window(
+        failed_window, "failed-job", "192.0.2.20", "flash", "Upload failed",
+    )
+    scheduler_db.resolve_firmware_window_stop(stop["id"], "admin", "Device recovery verified")
+
+    with pytest.raises(RuntimeError, match="binding could not be verified"):
+        app_module._validate_resolved_stop_retry(
+            {"ip": "192.0.2.30", "role": "cpe", "resolved_stop_id": stop["id"]},
+            ("firmware", "2026-11-03"),
+        )
+
+
 async def _start_exact_ap_job(monkeypatch, tmp_path, parent_ip):
     firmware = "tna-30x-1.2.3-r123.bin"
     (tmp_path / firmware).write_bytes(b"firmware")
