@@ -253,11 +253,6 @@ async fn admit(
     let key = key(&headers)?;
     let intent_json = intent.normalize()?;
     let digest = Sha256::digest(intent_json.as_bytes()).to_vec();
-    let mut digest_hex = String::with_capacity(digest.len() * 2);
-    for byte in &digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut digest_hex, "{byte:02x}");
-    }
     let request_id = auth::request_id()?;
     let mut tx = service.pool().begin_with("BEGIN IMMEDIATE").await?;
     if stop::stopped(&mut tx).await? {
@@ -315,10 +310,7 @@ async fn admit(
     if inserted {
         service.job_revision.send_replace(());
     }
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!({"job_id": id, "plan_digest": digest_hex})),
-    ))
+    Ok((StatusCode::ACCEPTED, Json(json!({"job_id": id}))))
 }
 
 async fn by_id(
