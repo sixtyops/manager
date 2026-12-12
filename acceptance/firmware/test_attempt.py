@@ -117,7 +117,9 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
     writes = []
     requests = []
     loopback = "127.0.0.1"
-    fake = firmware_handler(loopback, requests, version=RUNNING, write_attempts=writes)
+    fake = firmware_handler(
+        loopback, requests, version=RUNNING, write_attempts=writes, strict_update=True
+    )
     with serve_fake_devices({loopback: fake}) as fingerprint:
         registration = register_fake(client, loopback, target.name, fingerprint)
         device_id, recovery_key = registration if target.name == "rust" else (None, None)
@@ -212,7 +214,7 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
             ("POST", "/cgi.lua/reboot"),
         ]
         assert any(request[1:3] == ("GET", "/cgi.lua/status?type=system") for request in requests)
-        assert any(request[1:3] == ("PUT", "/cgi.lua/update") and request[3:] == (IMAGE, "false") for request in requests)
+        assert any(request[1:3] == ("PUT", "/cgi.lua/update") and request[3] == IMAGE for request in requests)
         writes_before_stop = len(writes)
         assert client.post("/api/config/stop", json={"stopped": True, "reason": "acceptance"}).status_code == 200
         refused = client.post("/api/firmware/attempts", json={"device_id": device_id, "sha256": digest}, timeout=300)

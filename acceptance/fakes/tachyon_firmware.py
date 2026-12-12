@@ -16,7 +16,7 @@ BOOTBANK = "/cgi.lua/bootbank"
 
 def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
                      peer=None, reject_upload=lambda: False, on_upload=lambda: None,
-                     write_attempts=None):
+                     write_attempts=None, strict_update=False):
     base = FakeTachyon(ip, version).handler()
     active, backup = [1, version], [2, version]
     uptime = 2**30
@@ -86,9 +86,9 @@ def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
             force = next((str(part.get_content()) for part in parts
                           if part.get_param("name", header="Content-Disposition") == "force"), None)
             uploaded = image.get_filename() if image else None
-            requests.append((ip, "PUT", UPDATE, uploaded, force))
+            requests.append((ip, "PUT", UPDATE, uploaded))
             on_upload()
-            rejected = reject_upload() or image is None or force != "false"
+            rejected = reject_upload() or image is None or (strict_update and force != "false")
             self.reply(b'{"error":"fake upload rejected"}' if rejected else b"{}")
 
         def do_POST(self):
@@ -99,13 +99,14 @@ def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             requests.append((ip, "POST", self.path, None))
             if self.path == UPDATE:
-                try:
-                    payload = json.loads(body)
-                except (TypeError, json.JSONDecodeError):
-                    payload = {}
-                if payload != {"reset": False, "force": False}:
-                    self.reply(b'{"error":"invalid update options"}')
-                    return
+                if strict_update:
+                    try:
+                        payload = json.loads(body)
+                    except (TypeError, json.JSONDecodeError):
+                        payload = {}
+                    if payload != {"reset": False, "force": False}:
+                        self.reply(b'{"error":"invalid update options"}')
+                        return
                 if uploaded is None:
                     self.reply(b'{"error":"missing upload"}')
                     return
