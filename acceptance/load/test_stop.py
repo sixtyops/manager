@@ -164,18 +164,9 @@ def admit(client, device_id, ntp):
 
 
 def probe_target(target):
-    command = shlex.split(os.environ.get("ACCEPTANCE_TACHYON_NTP_COMMAND", ""))
-    if not command:
-        cargo_target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
-        if not cargo_target.is_absolute():
-            cargo_target = REPO / "rust" / cargo_target
-        executable = cargo_target / "debug" / "examples" / "tachyon_ntp_probe"
-        if not executable.exists():
-            subprocess.run(
-                ["cargo", "build", "--locked", "--example", "tachyon_ntp_probe"],
-                cwd=REPO / "rust", check=True, timeout=300,
-            )
-        command = [str(executable)]
+    from acceptance.cargo_target import example_command
+
+    command = example_command("tachyon_ntp_probe", "ACCEPTANCE_TACHYON_NTP_COMMAND")
     return replace(target, start_command=[*command, "--serve", "--poll"])
 
 

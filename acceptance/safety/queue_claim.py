@@ -1,11 +1,8 @@
 import json
-import os
-import shlex
-import subprocess
 from datetime import datetime
 from functools import cache
 
-from acceptance.target import REPO
+from acceptance.cargo_target import example_command
 
 
 class ConfigQueueUnavailable(RuntimeError):
@@ -14,15 +11,7 @@ class ConfigQueueUnavailable(RuntimeError):
 
 @cache
 def probe_command():
-    command = os.environ.get("ACCEPTANCE_QUEUE_CLAIM_COMMAND")
-    if command is not None:
-        return shlex.split(command)
-    subprocess.run(
-        ["cargo", "build", "--locked", "--example", "queue_claim_probe"],
-        cwd=REPO / "rust", check=True, timeout=300,
-    )
-    target = os.environ.get("CARGO_TARGET_DIR", "target")
-    return [str(REPO / "rust" / target / "debug" / "examples" / "queue_claim_probe")]
+    return example_command("queue_claim_probe", "ACCEPTANCE_QUEUE_CLAIM_COMMAND")
 
 
 def saved_schedule(client):
