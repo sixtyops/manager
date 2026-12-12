@@ -1,26 +1,31 @@
-//! Managed-field drift detection and safe next-window correction policy (B8d).
-//! This module does not call device APIs or enable automatic fixes. Staged
-//! wiring is planned for B8d2 (#1235).
-#![cfg_attr(
-    not(test),
-    allow(dead_code, reason = "B8d2 (#1235) will add staged drift wiring")
-)]
+//! Managed-field drift detection and safe next-window correction policy.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
-use std::pin::Pin;
+mod eval;
+pub(crate) use eval::router;
+
+#[cfg(test)]
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::{collections::BTreeSet, future::Future, pin::Pin};
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 use crate::auth::standards::capability::ChangeClass;
 
 pub(crate) const MAX_EVIDENCE_AGE_MS: i64 = 60_000;
+#[cfg(test)]
 pub(crate) const AUDIT_ACTION: &str = "standards_drift_autofix";
+#[cfg(test)]
 pub(crate) const AUDIT_ACTOR: &str = "scheduler";
+#[cfg(test)]
 pub(crate) const REASON: &str = "standards_drift";
+#[cfg(test)]
 pub(crate) const OUTCOME_FIXED: &str = "fixed_next_window";
 const BASELINE: [&str; 3] = ["ntp", "syslog", "snmp"];
+#[cfg(test)]
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Expected value resolved by B8a scope resolution for one device field.
@@ -44,25 +49,26 @@ pub(crate) struct Observed {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[expect(
-    dead_code,
-    reason = "Executor read-back is supplied by the B1 integration"
-)]
 pub(crate) enum ObservedSource {
     DeviceReadback,
-    ExecutorReadback,
+    #[cfg(test)]
     Unverified,
 }
 impl ObservedSource {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::DeviceReadback => "device_readback",
-            Self::ExecutorReadback => "executor_readback",
+            #[cfg(test)]
             Self::Unverified => "unverified",
         }
     }
+    #[cfg(test)]
     fn trusted(self) -> bool {
         !matches!(self, Self::Unverified)
+    }
+    #[cfg(not(test))]
+    fn trusted(self) -> bool {
+        matches!(self, Self::DeviceReadback)
     }
 }
 
@@ -198,6 +204,7 @@ pub(crate) struct Plan {
 
 /// Build at most one plan per device+field. A newer revision
 /// invalidates older plans for the same device+field.
+#[cfg(test)]
 pub(crate) fn plan(assessments: &[Assessment]) -> Vec<Plan> {
     let mut best: BTreeMap<(i64, String), Plan> = BTreeMap::new();
     for a in assessments.iter().filter(|a| a.action == Action::QueueSafe) {
@@ -223,11 +230,13 @@ pub(crate) fn plan(assessments: &[Assessment]) -> Vec<Plan> {
 
 /// Page compliance results (offset cursor).
 #[derive(Serialize)]
+#[cfg(test)]
 pub(crate) struct Page {
     pub items: Vec<Assessment>,
     pub next_offset: Option<usize>,
     pub total: usize,
 }
+#[cfg(test)]
 pub(crate) fn page(all: &[Assessment], offset: usize, limit: usize) -> Page {
     let limit = limit.clamp(1, 200);
     let items: Vec<Assessment> = all.iter().skip(offset).take(limit).cloned().collect();
@@ -241,6 +250,7 @@ pub(crate) fn page(all: &[Assessment], offset: usize, limit: usize) -> Page {
 
 /// GET /api/standards/drift payload: expected values with status/source.
 /// Integrator mounts this; listing never writes.
+#[cfg(test)]
 pub(crate) fn drift_response(all: &[Assessment], offset: usize, limit: usize) -> Value {
     let p = page(all, offset, limit);
     let items: Vec<Value> = p
@@ -256,10 +266,12 @@ pub(crate) fn drift_response(all: &[Assessment], offset: usize, limit: usize) ->
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub(crate) struct Window {
     pub opens_at_ms: i64,
     pub closes_at_ms: i64,
 }
+#[cfg(test)]
 impl Window {
     fn contains(self, now_ms: i64) -> bool {
         self.opens_at_ms <= now_ms && now_ms < self.closes_at_ms
@@ -268,6 +280,7 @@ impl Window {
 
 /// Queue seam: production inserts one staged job (reason above) keyed
 /// by `PlanKey`; tests use a fake. Returns the job id.
+#[cfg(test)]
 pub(crate) trait JobQueue: Send + Sync {
     fn enqueue(&self, plan: &Plan) -> BoxFut<'_, Option<i64>>;
 }
@@ -275,17 +288,20 @@ pub(crate) trait JobQueue: Send + Sync {
 /// Runner seam for the staged drift wiring planned in B8d2 (#1235).
 /// Uncertain means: reconcile, never re-write.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub(crate) enum FixOutcome {
     Verified,
     Uncertain,
     Failed,
 }
+#[cfg(test)]
 pub(crate) trait FixRunner: Send + Sync {
     fn apply(&self, job_id: i64, plan: &Plan) -> BoxFut<'_, FixOutcome>;
     fn reconcile(&self, job_id: i64, plan: &Plan) -> BoxFut<'_, FixOutcome>;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[cfg(test)]
 pub(crate) struct FixResult {
     pub job_id: i64,
     pub key: String,
@@ -297,6 +313,7 @@ pub(crate) struct FixResult {
 
 /// Queue eligible plans once per key (`seen` persists across windows
 /// in the caller; in-process dedupe uses the `PlanKey` set).
+#[cfg(test)]
 pub(crate) async fn queue_plans(
     queue: &dyn JobQueue,
     plans: &[Plan],
@@ -318,6 +335,7 @@ pub(crate) async fn queue_plans(
 /// revision still equals the planned revision, and only once per
 /// uncertain write. Returns audit-ready results; the only audit row
 /// is recorded by the caller on Verified (actor `scheduler`).
+#[cfg(test)]
 pub(crate) async fn run_window(
     runner: &dyn FixRunner,
     queued: &[(Plan, i64)],
