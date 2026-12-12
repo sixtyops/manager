@@ -1,17 +1,29 @@
 # SixtyOps Manager
 
-## Safe scheduled firmware updates
+**Safe firmware updates and config compliance for multi-vendor WISP fleets requiring high uptime.**
 
-Scheduled work uses one serial queue. It processes CPEs, then APs, then
-switches, one device at a time. Auto-Update is the switch for scheduled work.
-The first used maintenance windows for a new firmware family or artifact use
-the configured 30-120 minute ramp. The cutoff stops new starts and lets active
-recovery finish. A failure stops the queue. After resume, Manager checks that
-device first. See [the rollout guide](docs/gradual-rollout.md).
+SixtyOps Manager is a self-hosted control plane that keeps wireless access points, CPEs, and switches on approved firmware and standard configuration—with automatic safety gates, agent-assisted workflows, and physical hardware key arming before fleet changes run.
 
-Automated firmware updates for Tachyon wireless networks — handles scheduling, gradual rollouts, and safety checks so you don't have to update APs manually.
+See [docs/north-star.md](docs/north-star.md) for the full North Star (v3) and shipped-vs-target roadmap.
 
-A firmware cycle means logging into each AP and every attached CPE, uploading the image, selecting the right bank, and waiting for the reboot. One device at a time. In the middle of the night. With hundreds of devices across dozens of sites, it's a lot of work — and it tends to get skipped. SixtyOps handles it automatically: add your APs once with credentials and set a maintenance window; the first windows for new firmware last 30 then 120 minutes by default, followed by normal windows until the queue is empty, and the first failure stops the queue. Setup takes 15 minutes.
+---
+
+## Shipped Today vs Manager 2.0 (Rust)
+
+| Area | Shipped today (v1 Python — default service) | Manager 2.0 (Rust — in development under `rust/`) |
+|---|---|---|
+| **Vendors** | Tachyon Networks (TNA-301/302/303x/303L/303L-65, TNS-100) | Multi-vendor target: Tachyon, Cambium ePMP, Ubiquiti Wave (Tachyon polling/backup wired today) |
+| **Firmware automation** | Serial CPE → AP → switch queue, pre-update reboot, ramp windows, cutoff, Firmware Hold, Weather Guard, halt on first failure | Durable intent-before-dispatch state machines, pinned TLS, SHA-256 artifact store (end-to-end rollout wiring in progress) |
+| **Config compliance** | Encrypted config backups, diff, manual push/restore | 7-level scoped standards, blast-radius preview, impact classes, staged execution with readback (wiring in progress) |
+| **Human arming** | Local login + roles (viewer/operator/admin) | **Target:** Hardware YubiKey (FIDO2/WebAuthn physical touch) arming required before production writes activate, even when overseen by agents |
+| **Operator UI** | Full web UI (`updater/templates/monitor.html`) | Target: stays close to the proven v1 layout over the public v2 API |
+| **Scale target** | Single-server SQLite | 2,000 devices on one server (≤2 cores, ≤2 GiB RAM), scaling to 10,000 |
+
+---
+
+## How v1 Works Today (Tachyon Firmware Automation)
+
+Scheduled work uses one serial queue. It processes CPEs, then APs, then switches, one device at a time. Auto-Update is the switch for scheduled work. The first used maintenance windows for a new firmware family or artifact use the configured 30–120 minute ramp. A persisted cutoff stops new starts and lets active recovery finish. Any failed check stops the queue; after resume, Manager checks the failed device first. See [docs/gradual-rollout.md](docs/gradual-rollout.md).
 
 ![Dashboard — device table with signal health and update status](docs/screenshots/dashboard.png)
 
@@ -19,72 +31,41 @@ A firmware cycle means logging into each AP and every attached CPE, uploading th
 
 ![Config compliance — policy enforcement and backup status](docs/screenshots/config-compliance.png)
 
-## How It Works
+### Steps
 
-1. Add APs and switches (top left) — the system discovers CPEs attached to each AP and assigns devices to tower sites based on the AP's location field
-2. Upload firmware files via the **Firmware** tab
+1. Add APs and switches with credentials — Manager discovers attached CPEs and maps tower sites.
+2. Upload firmware files via the **Firmware** tab.
 3. Configure the scheduler in the **Auto-Update** tab:
-   - Set your maintenance window (e.g., Sunday 2–6 AM)
+   - Set maintenance windows (days and hours)
    - Assign firmware images to device models
    - Set safety thresholds (temperature, timezone)
-4. Scheduled work uses a serial queue. Manager processes CPEs, then APs, then switches, one device at a time. The first used windows for a new firmware family or artifact use the configured minute ramp. A cutoff stops new starts and lets active recovery finish. A failed check stops the queue. After resume, Manager checks the failed device first.
+4. Enable scheduled updates, or run immediate single-device updates from the device table without affecting the scheduled queue.
 
-You can also trigger immediate updates on any single AP, CPE, or switch from the device table's **Update** column without affecting the scheduled rollout.
+### Built-in Safety Mechanisms
 
-## Safety Mechanisms
+- **Serial scheduled queue** — Updates one device at a time in CPE, AP, then switch order.
+- **Pre-update reboot & recovery** — Reboots each device and confirms recovery before writing firmware.
+- **Temperature & timezone validation** — Blocks scheduled updates below threshold (default −4 °C / 25 °F) or when clock drift risks daytime outages.
+- **Firmware Hold** — Holds scheduled work until the family hold clears; manual single-device updates record an explicit bypass.
+- **Halt on first failure** — Any failed check stops the queue for the window until an operator reviews and resolves it.
+- **Hardware YubiKey arming (v2 target)** — Physical FIDO2 touch bound to the previewed plan and maintenance window before fleet writes activate.
 
-- **Temperature validation** — Blocks scheduled updates if temperature is below the threshold (default −4 °C / 25 °F)
-- **Timezone validation** — Prevents daytime updates that would cause outages due to device clock drift
-- **Serial scheduled queue** — Updates one device at a time in CPE, AP, then switch order
-- **Firmware Hold** — Holds scheduled work until the family hold clears; manual per-device updates can proceed
-- **Automatic pause on failure** — Any failed update stops the rollout; manually review and resume from the rollout status panel
-- **Maintenance windows** — Updates only run during configured days and times
-
-## Supported Devices
-
-**Tachyon Networks:**
-- TNA-301
-- TNA-302
-- TNA-303x
-- TNA-303L
-- TNA-303L-65
-- TNS-100
-
-## Additional Features
-
-- **Manual updates** — Immediate firmware push on any single AP, CPE, or switch without affecting the scheduled rollout
-- **Signal health monitoring** — Real-time signal strength and distance visualization across your fleet
-- **Serial updates** — Scheduled work and the update runner process one device at a time
-- **Real-time progress** — WebSocket-based live update status during rollouts
-
-## Dangerous / Experimental Features
-
-The following features involve untested or high-impact operations — use with care:
-
-- **Configuration backup and restore** — Device configuration snapshots and CSV import/export
-
-These are marked **DANGEROUS** in the UI and should only be used after testing in a lab environment.
+---
 
 ## Quick Start
 
-Both options below include a bundled nginx reverse proxy with automatic HTTPS — self-signed out of the box, with Let's Encrypt available via the setup wizard.
+Both options below include a bundled nginx reverse proxy with HTTPS (self-signed out of the box, Let's Encrypt available via setup).
 
-For a step-by-step walkthrough from install to first device polled (about 10 minutes), see [docs/quickstart.md](docs/quickstart.md). After install, run through [docs/post-deploy-checklist.md](docs/post-deploy-checklist.md) — a 5-minute smoke test that confirms notifications, audit logging, backups, HTTPS, and the update channel are wired correctly.
+For a step-by-step walkthrough, see [docs/quickstart.md](docs/quickstart.md) and [docs/post-deploy-checklist.md](docs/post-deploy-checklist.md).
 
-### Production Deployment
+### Production Deployment (v1)
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/sixtyops/manager/main/scripts/install.sh \
   | sudo bash
 ```
 
-Installs Docker, configures HTTPS, generates credentials, and starts the
-system.
-
-Visit `https://your-server` to complete the setup wizard:
-1. Change default password
-2. Configure Let's Encrypt (optional)
-3. Back up `./data` and `./firmware` outside the install directory
+Visit `https://your-server` to set the admin password, configure HTTPS, and back up `./data` and `./firmware` outside the install directory.
 
 ### Local Testing
 
@@ -94,119 +75,68 @@ cd manager
 ./deploy.sh
 ```
 
-Access at `https://localhost` (accept self-signed certificate).
-
 ### Behind Your Own Reverse Proxy
 
 ```bash
 docker compose up -d --build
 ```
 
-The app listens on port 8000. The bundled nginx is included but has no published ports — your proxy forwards directly to `localhost:8000`. To expose nginx on custom ports instead (e.g., for the built-in SSL management), add a `docker-compose.override.yml`.
+The app listens on port 8000. See [docs/deployment.md](docs/deployment.md) for deployment options.
 
-See [docs/deployment.md](docs/deployment.md) for full deployment options.
-
-## Usage
-
-### Scheduled Automatic Updates
-
-1. Add APs and switches with credentials (top left, "Add APs & Switches" card)
-2. Upload firmware files (**Firmware** tab)
-3. Configure scheduler (**Auto-Update** tab):
-   - Set maintenance window (days and time range)
-   - Assign firmware to device models
-   - Set temperature threshold (default: −4 °C / 25 °F)
-4. Enable the scheduler
-
-The system runs the serial queue during configured maintenance windows when
-Auto-Update is on. Monitor progress and pause reasons in the status bar.
-
-See [docs/gradual-rollout.md](docs/gradual-rollout.md) for rollout details.
-
-### Manual Updates
-
-Click the **Update** button on any AP, CPE, or switch in the device table to trigger an immediate firmware push:
-- Updates start immediately (no maintenance window required)
-- Manager reboots the device before the update, then it reboots into the new firmware
-- Useful for emergency updates, testing new firmware, or updating specific devices outside the schedule
-
-Choose the bank mode before starting. Each device reboots and completes recovery
-before its firmware update begins.
-
-### Signal Monitoring
-
-The main page displays real-time signal strength and distance data for all APs and CPEs:
-- **Signal Chart** — Scatter plot of signal strength vs distance, color-coded by health (strong / low / critical / offline)
-- **Device Table** — All devices with current signal dBm, health status, and update controls
-
-Background polling keeps data current. Check here before scheduling updates to understand current network health.
+---
 
 ## Documentation
 
-- **[Quickstart](docs/quickstart.md)** — Install to first device polled in ~10 minutes
-- **[Post-Deploy Checklist](docs/post-deploy-checklist.md)** — 5-minute smoke test after install
-- **[Deployment Guide](docs/deployment.md)** — HTTPS and environment variables
-- **[Scheduled firmware queue](docs/gradual-rollout.md)** — Queue order, window cutoff, and recovery
-- **[Release System](docs/release-system.md)** — Release channels, versioning, and self-update behavior
+- **[North Star (v3)](docs/north-star.md)** — Multi-vendor firmware, config compliance, hardware YubiKey arming, v1-aligned UI, and vertical-slice roadmap
+- **[Quickstart](docs/quickstart.md)** — Install to first device polled
+- **[Post-Deploy Checklist](docs/post-deploy-checklist.md)** — 5-minute verification after install
+- **[Deployment Guide](docs/deployment.md)** — HTTPS, Compose, and environment variables
+- **[Scheduled Firmware Queue](docs/gradual-rollout.md)** — Queue order, ramp, cutoff, and recovery
+- **[Rust Standards](docs/rust-standards.md)** — Manager 2.0 Rust engineering and safety rules
 - **[API Reference](docs/api.md)** — REST endpoints and WebSocket protocol
-- **[Architecture](docs/architecture.md)** — System design and data flow
+- **[Architecture](docs/architecture.md)** — Current v1 design and data flow
 - **[Troubleshooting](docs/troubleshooting.md)** — Top failure modes with symptom → diagnose → recover
 
-## API Integration
-
-Key endpoints for automation and monitoring:
-- `POST /api/start-update` — Trigger manual update
-- `GET /api/scheduler/status` — Check scheduler state
-- `GET /api/scheduler/preview` — Preview the next scheduled firmware window
-- `WebSocket /ws` — Real-time updates
-
-Full API docs: [docs/api.md](docs/api.md)
+---
 
 ## For Developers
 
-```bash
-# Local dev with auto-reload
-uvicorn updater.app:app --reload --port 8000
+### Python v1
 
-# Run tests
-pytest -v
+```bash
+uvicorn updater.app:app --reload --port 8000
+pytest -v --ignore=tests/integration
 ```
 
-Live dev validation is documented in [docs/dev-hardware-validation.md](docs/dev-hardware-validation.md). The merge-gating lane uses explicit shared-dev credentials and dedicated lab-device IPs; it does not assume `admin/admin`.
+### Rust v2 & Opinionated Linter
 
-### Rust 2.0 development backups
+```bash
+# Run the deterministic architecture & workflow linter
+python3 scripts/lint_manager.py
 
-The Rust service keeps its recovery key in `keys/` beside the default
-database directory, `data/`. Set `key_dir` in the Manager TOML file or use
-`MANAGER_KEY_DIR` to override it. Create the parent directory first for a
-custom path. Manager creates the key directory with mode `0700`. It refuses
-to start if the directory is inside the database directory or permits group
-or world access.
+# Run Rust gates from rust/
+cd rust
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features --locked -- \
+  -D warnings -D clippy::pedantic -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
+cargo test --workspace --all-features --locked
+```
 
-The proposed Manager 2.0 disaster recovery design will exclude `keys/` from
-installation backups and use an encrypted bundle with an offline recovery key.
-The bundle and off-host transfer are not implemented yet. Until they ship,
-continue backing up `keys/` separately and keep its recovery material offline.
-See the [Manager disaster recovery design](docs/design/1261-manager-dr.md). If an
-earlier Rust development build stored the key in `data/manager.db.keys/`, stop
-Manager and move that directory to the configured key path before you restart.
-For a custom database path, the old key directory was the database path with
-`.keys` appended.
+Live hardware validation is documented in [docs/dev-hardware-validation.md](docs/dev-hardware-validation.md).
 
-## Development Workflow
+### Rust 2.0 Development Backups
 
-All work happens on feature branches off `main`:
+The Rust service keeps its recovery key in `keys/` beside the default database directory `data/` (override with `key_dir` or `MANAGER_KEY_DIR`, mode `0700`, outside the database directory). Off-host encrypted DR bundles are designed in [docs/design/1261-manager-dr.md](docs/design/1261-manager-dr.md); until they ship, back up `keys/` separately and keep recovery material offline.
 
-1. Create a feature branch from `main`
-2. Make changes and run tests (`pytest -v`)
-3. Open a PR targeting `main`
+### Pull Request Workflow
 
-### Release Channels
+1. Branch from fetched `origin/main` in an isolated worktree.
+2. Build thin, wired vertical slices—do not add new unwired `dead_code` modules or empty proof tables.
+3. Run the opinionated linter (`python3 scripts/lint_manager.py`) and test suite before pushing.
+4. Set the **PR subject (title)** and **`## Prompt` description** to the exact prompt given to the agent to generate the solution.
 
-The app supports two self-update channels (Settings > Updates):
-- **Stable** (default) — Only tagged stable releases
-- **Dev** — Includes pre-releases for early testing
+---
 
 ## License
 
-[Elastic License 2.0 (ELv2)](LICENSE) — free to use and modify, but you may not offer it as a managed service or repackage it for sale.
+See [LICENSE](LICENSE).

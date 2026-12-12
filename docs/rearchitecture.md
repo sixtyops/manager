@@ -1,9 +1,8 @@
 # Rearchitecture: back to the firmware core
 
-> **Status:** structural decisions recorded 2026-08-29. The active firmware
-> queue plan is epic [#695](https://github.com/sixtyops/manager/issues/695).
-> **Supersedes** the "firmware, config, RADIUS, and monitoring" framing of
-> North Star v1. `docs/north-star.md` is now v2.
+> **Status:** Historical v1 Python record (decisions recorded 2026-08-29; epic [#316](https://github.com/sixtyops/manager/issues/316)).
+> **Superseded for Manager 2.0 by [North Star v3](north-star.md) (2026-12-11) and epic [#1068](https://github.com/sixtyops/manager/issues/1068).**
+> Multi-vendor support (Tachyon, Cambium ePMP, Ubiquiti Wave), staged config compliance, hardware YubiKey arming, and the v1-aligned Rust UI now govern active work. Keep this document as the reference for the shipped Python v1 serial queue.
 
 ## Why
 

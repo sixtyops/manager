@@ -1,30 +1,20 @@
-## Result
-<!-- State the result first. Use one to three short sentences. -->
+<!--
+PR RULE:
+- PR Title (subject): concise summary of the prompt given to the agent.
+- ## Prompt: paste the exact prompt given to the agent to generate this solution.
+-->
+
+## Prompt
+<!-- Paste the exact prompt given to the agent to generate this solution. -->
 
 ## Issue
-<!-- Add the full GitHub issue URL. -->
-Issue URL:
+<!-- Link the issue or epic (e.g. Part of #1068 or Closes #NNN). -->
 
-## Validation
-- CI lane and run URL:
-- Tests added or removed:
+## Evidence
+- Linter (`python3 scripts/lint_manager.py`):
+- Tests / CI:
+- Bench proof (required for engine, driver, or safety-path changes; omit if N/A):
 
-## Device test plan
-<!-- Keep these five labels at the start of each bullet. Give the Bench line the exact head SHA, lane names, run IDs, and two read-backs. Name the canary site and result, maintenance window, rollback trigger and action, and wave order. -->
-- Bench: <exact head SHA>; lanes: <lane names>; run IDs: <run IDs>; two read-backs: <device status and firmware version>
-- Canary: <site and result>
-- Window: <maintenance window>
-- Rollback: <trigger and rollback action>
-- Waves: <10%, 50%, 100% order and window for each wave>
-
-## Data recovery plan
-<!-- Keep this section for schema changes, data-only migrations, and changes to a migration path. Give each bullet a specific action and read-back. Delete this section when none apply. -->
-- Migration: <data change and migration check>
-- Writes: <which actions write data and how to check them>
-- Revert safety: <safe revert steps or recovery action>
-- Downgrade: <downgrade steps and data check>
-- Published dev rollback: <rollback steps for published development data>
-
-## Documentation
-- Docs changed:
-- CHANGELOG: add a line for a user-visible change, or state why none is needed.
+## Post-merge
+<!-- List post-merge steps with owner and verification check, or write "None." -->
+None.

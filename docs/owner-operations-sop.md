@@ -1,16 +1,22 @@
 # Manager owner operations SOP
 
-**Key points:** Advance actual system functionality first. Delegate bounded work.
-Resume from fresh evidence, not old agent names or a previous green check.
+**Key points:** Advance wired, end-to-end system functionality first—no unwired horizontal long tails. Enforce quality with the opinionated linter (`scripts/lint_manager.py`) before agentic review. Require every PR subject and description to be the prompt given to the agent. Resume from fresh evidence, not old agent names or a previous green check.
 
-**Detail:** [AGENTS.md](../AGENTS.md#agent-rules) owns
+**Detail:** [AGENTS.md](../AGENTS.md#agent-rules) and [North Star v3](north-star.md) own
 repository authority and rules. This procedure explains how to apply them.
-Latest user intent takes precedence. The loop limits in AGENTS.md apply to
+Latest operator intent takes precedence. The loop limits in AGENTS.md apply to
 workers. Operational procedures below require the operator or an owner with
 explicit approval for the named action. Historical grants do not override
 those limits or task-specific restrictions. See the authority history below.
 Workers hand work to review; they do not merge or release. Shared hub
 procedures do not extend Manager authority.
+
+### Anti-long-tail & PR rules (2026-12-11 reset)
+
+- **Vertical slices only:** Never queue a slice that adds new `dead_code` suppressions, `#[cfg(test)]`-only production vendor drivers, orphaned files under `rust/src/`, or empty `&[]` proof tables without a wired production caller.
+- **Deterministic linter first:** Every worker runs `python3 scripts/lint_manager.py` and Cargo/pytest checks before opening a PR. Prefer tightening deterministic lint rules over adding extra agentic review rounds.
+- **PR subject & description = agent prompt:** When launching a worker, pass a clear prompt and require the PR title to summarize that prompt and the PR body's `## Prompt` section to quote the exact prompt given to the agent.
+- **v1-aligned UI & YubiKey arming:** Keep Manager 2.0 UI close to Python v1 (`monitor.html` + `UI_STYLE_GUIDE.md`), and require physical hardware YubiKey (FIDO2/WebAuthn) arming at the activation boundary for fleet-mutating work.
 
 ## Feature owner model
 
