@@ -95,6 +95,7 @@ impl Session {
         store: SecretStore,
         cookie: Zeroizing<String>,
         origin: &url::Url,
+        roots: Vec<x509_cert::Certificate>,
     ) -> Result<Self, Error> {
         let admission = crate::admission::Service::open(pool).await?;
         let queue = admission.example_queue();
@@ -110,7 +111,7 @@ impl Session {
                 admission.clone(),
             ))
             .merge(crate::recovery::web::router(store.clone()))
-            .merge(crate::arming::admin_router(pool.clone(), origin, Vec::new())),
+            .merge(crate::arming::admin_router(pool.clone(), origin, roots)),
             bootstrap::example_inventory_router(inventory.clone())
                 .merge(crate::admission::router(admission))
                 .merge(crate::executor::router(pool.clone()))

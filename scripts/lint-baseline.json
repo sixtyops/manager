@@ -38,8 +38,8 @@
   },
   "oversized_files": {
     "rust/src/devices/tachyon/read.rs": 612,
-    "rust/src/executor/permit.rs": 810,
+    "rust/src/executor/permit.rs": 689,
     "rust/src/polling/mod.rs": 946,
-    "rust/src/queue/mod.rs": 744
+    "rust/src/queue/mod.rs": 721
   }
 }

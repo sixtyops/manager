@@ -1,12 +1,109 @@
-use std::io;
+use std::{
+    io,
+    str::FromStr,
+    time::{Duration, SystemTime},
+};
 
 use axum::http::Method;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use p256::ecdsa::{SigningKey, signature::Signer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use x509_cert::{
+    Certificate, TbsCertificate,
+    certificate::Version,
+    der::{
+        Any, Encode,
+        asn1::{BitString, ObjectIdentifier, OctetString},
+    },
+    ext::{Extension, pkix::constraints::BasicConstraints},
+    name::Name,
+    serial_number::SerialNumber,
+    spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned},
+    time::{Time, Validity},
+};
 
 use crate::session::{Error, Session};
+
+const ACCEPTANCE_ROOT_KEY: [u8; 32] = [11_u8; 32];
+const ACCEPTANCE_ATTESTATION_KEY: [u8; 32] = [13_u8; 32];
+const ACCEPTANCE_ROOT_SUBJECT: &str = "CN=Acceptance FIDO Root";
+const ACCEPTANCE_LEAF_SUBJECT: &str = "CN=Acceptance FIDO Attestation";
+
+pub fn acceptance_root() -> Result<Certificate, Error> {
+    let root_key = SigningKey::from_bytes((&ACCEPTANCE_ROOT_KEY).into())
+        .map_err(|_| io::Error::other("Acceptance root key generation failed"))?;
+    build_certificate(
+        &root_key,
+        &root_key,
+        ACCEPTANCE_ROOT_SUBJECT,
+        ACCEPTANCE_ROOT_SUBJECT,
+        true,
+        1,
+    )
+}
+
+fn build_certificate(
+    issuer_key: &SigningKey,
+    subject_key: &SigningKey,
+    issuer_dn: &str,
+    subject_dn: &str,
+    is_ca: bool,
+    serial: u8,
+) -> Result<Certificate, Error> {
+    let ecdsa_sha256 = AlgorithmIdentifierOwned {
+        oid: ObjectIdentifier::new("1.2.840.10045.4.3.2")?,
+        parameters: None,
+    };
+    let spki = SubjectPublicKeyInfoOwned {
+        algorithm: AlgorithmIdentifierOwned {
+            oid: ObjectIdentifier::new("1.2.840.10045.2.1")?,
+            parameters: Some(Any::encode_from(&ObjectIdentifier::new(
+                "1.2.840.10045.3.1.7",
+            )?)?),
+        },
+        subject_public_key: BitString::from_bytes(
+            subject_key.verifying_key().to_sec1_point(false).as_bytes(),
+        )?,
+    };
+    let now = SystemTime::now();
+    let not_before = now
+        .checked_sub(Duration::from_secs(60))
+        .ok_or_else(|| io::Error::other("Certificate validity start underflow"))?;
+    let not_after = now
+        .checked_add(Duration::from_secs(3600))
+        .ok_or_else(|| io::Error::other("Certificate validity end overflow"))?;
+    let basic_constraints = BasicConstraints {
+        ca: is_ca,
+        path_len_constraint: None,
+    }
+    .to_der()?;
+    let tbs = TbsCertificate {
+        version: Version::V3,
+        serial_number: SerialNumber::new(&[serial])?,
+        signature: ecdsa_sha256.clone(),
+        issuer: Name::from_str(issuer_dn)?,
+        validity: Validity {
+            not_before: Time::try_from(not_before)?,
+            not_after: Time::try_from(not_after)?,
+        },
+        subject: Name::from_str(subject_dn)?,
+        subject_public_key_info: spki,
+        issuer_unique_id: None,
+        subject_unique_id: None,
+        extensions: Some(vec![Extension {
+            extn_id: ObjectIdentifier::new("2.5.29.19")?,
+            critical: true,
+            extn_value: OctetString::new(basic_constraints)?,
+        }]),
+    };
+    let signature: p256::ecdsa::Signature = issuer_key.sign(&tbs.to_der()?);
+    Ok(Certificate {
+        tbs_certificate: tbs,
+        signature_algorithm: ecdsa_sha256,
+        signature: BitString::from_bytes(signature.to_der().as_bytes())?,
+    })
+}
 
 pub async fn arm_acceptance_job(
     session: &Session,
@@ -89,7 +186,19 @@ async fn register_key(
     auth_data.extend(credential_id);
     let mut signed = auth_data.clone();
     signed.extend(Sha256::digest(&client_json));
-    let signature: p256::ecdsa::Signature = key.sign(&signed);
+    let root_key = SigningKey::from_bytes((&ACCEPTANCE_ROOT_KEY).into())
+        .map_err(|_| io::Error::other("Acceptance root key generation failed"))?;
+    let attestation_key = SigningKey::from_bytes((&ACCEPTANCE_ATTESTATION_KEY).into())
+        .map_err(|_| io::Error::other("Acceptance attestation key generation failed"))?;
+    let leaf = build_certificate(
+        &root_key,
+        &attestation_key,
+        ACCEPTANCE_ROOT_SUBJECT,
+        ACCEPTANCE_LEAF_SUBJECT,
+        false,
+        2,
+    )?;
+    let attestation_signature: p256::ecdsa::Signature = attestation_key.sign(&signed);
     let public_key = key.verifying_key().to_sec1_point(false);
     session
         .json(
@@ -101,9 +210,9 @@ async fn register_key(
                 "public_key_sec1": URL_SAFE_NO_PAD.encode(public_key.as_bytes()),
                 "client_data_json": URL_SAFE_NO_PAD.encode(&client_json),
                 "authenticator_data": URL_SAFE_NO_PAD.encode(&auth_data),
-                "signature": URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes()),
-                "aaguid": "00000000-0000-0000-0000-000000000000",
-                "attestation_format": "acceptance",
+                "attestation_x5c": [URL_SAFE_NO_PAD.encode(leaf.to_der()?)],
+                "attestation_signature": URL_SAFE_NO_PAD.encode(attestation_signature.to_der().as_bytes()),
+                "attestation_format": "packed",
                 "label": "Acceptance test key",
             }),
             None,

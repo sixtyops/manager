@@ -390,11 +390,20 @@ async fn open(input: &Input, command: Command) -> Result<Session, Error> {
         input.workspace.join("backups"),
     )
     .await?;
+    let roots = if std::env::var("ACCEPTANCE_TARGET").is_ok_and(|target| target == "rust") {
+        vec![test_arming::acceptance_root()?]
+    } else if let Ok(path) = std::env::var("MANAGER_ARMING_ATTESTATION_ROOTS_PEM") {
+        arming::load_roots(&path)
+            .map_err(|()| io::Error::other("Invalid MANAGER_ARMING_ATTESTATION_ROOTS_PEM"))?
+    } else {
+        Vec::new()
+    };
     let mut session = Session::open(
         database.pool(),
         store,
         Zeroizing::new(String::new()),
         &url::Url::parse("http://127.0.0.1")?,
+        roots,
     )
     .await?;
     if matches!(command, Command::ReleaseNoEffect) {

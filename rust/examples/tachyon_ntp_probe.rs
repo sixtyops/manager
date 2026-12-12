@@ -88,11 +88,17 @@ async fn serve_probe() -> Result<(), ProbeError> {
     let store =
         recovery::SecretStore::open(database.pool().clone(), config.key_dir, backups.into())
             .await?;
+    let roots = match config.arming_attestation_roots_pem.as_deref() {
+        Some(path) => arming::load_roots(path)
+            .map_err(|()| io::Error::other("Invalid MANAGER_ARMING_ATTESTATION_ROOTS_PEM"))?,
+        None => Vec::new(),
+    };
     let session = Session::open(
         database.pool(),
         store,
         Zeroizing::new(String::new()),
         &origin,
+        roots,
     )
     .await?;
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -148,11 +154,17 @@ async fn step(input: Input) -> Result<Value, ProbeError> {
     let mut backups = database.into_os_string();
     backups.push(".backups");
     let store = recovery::SecretStore::open(pool.clone(), keys, backups.into()).await?;
+    let roots = match std::env::var("MANAGER_ARMING_ATTESTATION_ROOTS_PEM").ok() {
+        Some(path) => arming::load_roots(&path)
+            .map_err(|()| io::Error::other("Invalid MANAGER_ARMING_ATTESTATION_ROOTS_PEM"))?,
+        None => Vec::new(),
+    };
     let session = Session::open(
         &pool,
         store,
         input.cookie,
         &url::Url::parse(input.origin.as_deref().unwrap_or("http://127.0.0.1"))?,
+        roots,
     )
     .await?;
     let identity = ExpectedIdentity {
