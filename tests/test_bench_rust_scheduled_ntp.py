@@ -112,15 +112,33 @@ else:
     return [str(WRAPPER), head, "--mode", "rust-scheduled-ntp"], env, repo, access
 
 
-@pytest.mark.parametrize("scenario", ["dry-run", "live", "failure", "missing", "sha-mismatch"])
+@pytest.mark.parametrize("scenario", [
+    "dry-run", "live", "failure", "missing", "env-fallback", "access-wins",
+    "missing-secret-env", "sha-mismatch",
+])
 def test_scheduled_ntp_wrapper(bench, tmp_path, scenario):
     command, env, repo, access = bench
     if scenario == "dry-run":
         command.append("--dry-run")
     if scenario == "failure":
         (tmp_path / "fail").touch()
-    if scenario == "missing":
+    if scenario in ("missing", "missing-secret-env"):
         access.write_text("")
+    if scenario in ("env-fallback", "access-wins", "missing-secret-env"):
+        env.update(
+            SIXTYOPS_BENCH_AP_MODEL="TNA-301" if scenario == "env-fallback" else "wrong-model",
+            SIXTYOPS_BENCH_AP_FIRMWARE="1.2.3" if scenario == "env-fallback" else "wrong-firmware",
+            SIXTYOPS_BENCH_NTP_SERVER=(
+                "ntp.example.invalid" if scenario == "env-fallback" else "wrong-server"
+            ),
+        )
+    if scenario == "env-fallback":
+        access.write_text(
+            'AP IP: 192.0.2.21\nAP certificate SHA256: ' + 'ab' * 32 + '\n'
+            'AP serial: fixture-serial\nShared device username: fake-user\n'
+            'Shared device password: fake-"password\\value\n'
+            'AP owner reservation: 192.0.2.21 fixture-serial fixture-run\n'
+        )
     if scenario == "sha-mismatch":
         command[1] = "0" * 40
     result = subprocess.run(command, cwd=repo, env=env, capture_output=True, text=True, timeout=30)
@@ -139,7 +157,7 @@ def test_scheduled_ntp_wrapper(bench, tmp_path, scenario):
         for private in ("192.0.2.21", "fixture-serial", "fake-user", "password", "fixture-run",
                         str(access)):
             assert private not in text
-    if scenario == "missing":
+    if scenario in ("missing", "missing-secret-env"):
         assert result.returncode == 2, output
         assert "Missing access key AP IP" in output
     elif scenario == "dry-run":

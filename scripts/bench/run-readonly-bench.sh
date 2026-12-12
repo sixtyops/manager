@@ -22,7 +22,9 @@ fi
 # separate private files with "Key: value" lines. SIXTYOPS_BENCH_ACCESS_FILE
 # remains available for one-file setups. This script parses each file in a
 # subshell, runs one fixed mode, limits device output, and writes a summary
-# outside the repository. See docs/dev-hardware-validation.md.
+# outside the repository. The scheduled NTP lane can take AP model, AP firmware,
+# and NTP server from SIXTYOPS_BENCH_AP_MODEL, SIXTYOPS_BENCH_AP_FIRMWARE, and
+# SIXTYOPS_BENCH_NTP_SERVER when the AP access file omits them. See docs/dev-hardware-validation.md.
 #
 # Do not add tracing (set -x) or an environment dump to this script.
 
@@ -488,6 +490,7 @@ set +e
   unset SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_SM_303L_IP SIXTYOPS_BENCH_SM_303X_IP
   unset SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS
   unset SIXTYOPS_BENCH_AP_SERIAL SIXTYOPS_BENCH_AP_CERT_SHA256
+  # Keep the scheduled NTP lane's non-secret environment inputs available.
   reserved_ap_run=""
   redact_n=0
   seen_keys="|"

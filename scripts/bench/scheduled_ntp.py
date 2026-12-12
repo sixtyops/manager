@@ -26,6 +26,11 @@ ACCESS_FIELDS = {
     "server": "NTP server",
     "run_name": "AP owner reservation",
 }
+ENV_FIELDS = {
+    "AP model": "SIXTYOPS_BENCH_AP_MODEL",
+    "AP firmware": "SIXTYOPS_BENCH_AP_FIRMWARE",
+    "NTP server": "SIXTYOPS_BENCH_NTP_SERVER",
+}
 FIXTURE = dict(zip(ACCESS_FIELDS.values(), (
     "192.0.2.21", "a" * 64, "TNA-301", "0.0.0", "fixture-ap", "fixture-user",
     "fixture-password", "ntp.example.invalid", "192.0.2.21 fixture-ap fixture-run",
@@ -63,9 +68,12 @@ def build(repo, sha, host, binary):
 def input_files(access, directory):
     fields = {}
     for name, key in ACCESS_FIELDS.items():
-        if not access.get(key):
+        value = access.get(key)
+        if not value and key in ENV_FIELDS:
+            value = os.environ.get(ENV_FIELDS[key])
+        if not value:
             raise ValueError(f"Missing access key {key}.")
-        fields[name] = access[key]
+        fields[name] = value
 
     try:
         ip = ipaddress.ip_address(fields["address"])

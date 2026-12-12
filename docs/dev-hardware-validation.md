@@ -350,6 +350,8 @@ SHA before it reads the AP access file. Use an owner-reserved AP. Supply
 value to the AP IP, AP serial, and run name separated by spaces. For this
 mode, also supply `AP model` (`TNA-301` or `TNA-303X`), `AP firmware` (the exact
 version), and `NTP server` (one server).
+The access file values take priority. If any of these fields are absent, set
+`SIXTYOPS_BENCH_AP_MODEL`, `SIXTYOPS_BENCH_AP_FIRMWARE`, or `SIXTYOPS_BENCH_NTP_SERVER`.
 
 Run `--dry-run` first to validate the input without contacting the AP. A dry
 run without access sources uses synthetic inputs. A live pass records the
