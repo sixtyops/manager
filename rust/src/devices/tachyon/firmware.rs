@@ -8,6 +8,7 @@ use reqwest::{
     header::{CONTENT_TYPE, COOKIE, HeaderValue},
 };
 use serde::Deserialize;
+use serde_json::{Map, Value};
 use tokio::{
     fs::File,
     time::{Instant, timeout_at},
@@ -168,6 +169,33 @@ impl Session {
             return Err(ReadError::InvalidResponse);
         }
         serde_json::from_slice(&body).map_err(|_| ReadError::InvalidResponse)
+    }
+
+    /// Read the live configuration through this authenticated pinned session.
+    ///
+    /// # Errors
+    ///
+    /// Returns a safe read error if the request, response, JSON object, or deadline fails.
+    pub async fn read_config(&self) -> Result<Map<String, Value>, ReadError> {
+        let response = timeout_at(
+            self.deadline,
+            self.client
+                .get(format!("{}/cgi.lua/config", self.base))
+                .header(COOKIE, self.cookie.clone())
+                .send(),
+        )
+        .await
+        .map_err(|_| ReadError::Deadline)?
+        .map_err(|_| ReadError::Transport)?;
+        let status = response.status();
+        let body = timeout_at(self.deadline, bounded(response, MAX_REPLY))
+            .await
+            .map_err(|_| ReadError::Deadline)??;
+        if status != StatusCode::OK {
+            return Err(ReadError::InvalidResponse);
+        }
+        let value: Value = serde_json::from_slice(&body).map_err(|_| ReadError::InvalidResponse)?;
+        value.as_object().cloned().ok_or(ReadError::InvalidResponse)
     }
 
     async fn post_json(&self, path: &str, body: &'static [u8]) -> Result<Vec<u8>, ReadError> {

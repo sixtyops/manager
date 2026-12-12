@@ -14,6 +14,7 @@ use axum::{
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use sqlx::SqlitePool;
 use tokio::time::{Instant, sleep};
@@ -40,6 +41,7 @@ const RECONNECT_TIMEOUT: Duration = Duration::from_secs(300);
 pub(super) struct CreateAttempt {
     device_id: i64,
     sha256: String,
+    window_key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -142,6 +144,19 @@ pub(super) async fn create_attempt(
             Json(serde_json::json!({"detail":"Invalid device or SHA-256."})),
         ));
     }
+    let window_key = match input.window_key {
+        Some(key) if key.trim().is_empty() || key.chars().count() > 200 => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"detail":"Invalid maintenance window."})),
+            ));
+        }
+        Some(key) => key,
+        None => sqlx::query_scalar::<_, String>("SELECT strftime('%Y-%m-%d', 'now')")
+            .fetch_one(&store.database)
+            .await
+            .map_err(internal)?,
+    };
     let device = sqlx::query_as::<_, Device>("SELECT ip, model, role, verified_serial, pinned_fingerprint, secret_id, secret_version FROM devices WHERE id=? AND vendor='tachyon' COLLATE NOCASE")
         .bind(input.device_id).fetch_optional(&store.database).await.map_err(internal)?
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(serde_json::json!({"detail":"Tachyon device not found."}))))?;
@@ -259,6 +274,25 @@ pub(super) async fn create_attempt(
             Json(serde_json::json!({"detail":"Approved image is unavailable."})),
         ));
     }
+    let plan_digest = plan_digest(
+        input.device_id,
+        &input.sha256,
+        &identity.model,
+        &identity.firmware,
+        &target_version,
+    );
+    let (snapshot_session, _) = context.connect().await.map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"Pre-update config snapshot failed."})),
+        )
+    })?;
+    let config_export = snapshot_session.read_config().await.map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"Pre-update config snapshot failed."})),
+        )
+    })?;
     let mut tx = store
         .database
         .begin_with("BEGIN IMMEDIATE")
@@ -276,6 +310,40 @@ pub(super) async fn create_attempt(
             Json(serde_json::json!({"detail":"Configuration writes are stopped."})),
         ));
     }
+    let now_ms = Timestamp::now().as_millisecond();
+    if store
+        .recovery
+        .save_config_snapshot(&mut tx, input.device_id, now_ms, config_export)
+        .await
+        .is_err()
+    {
+        let _ = tx.rollback().await;
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"Pre-update config snapshot failed."})),
+        ));
+    }
+    let grant_id = match crate::arming::consume_fresh_grant(&mut tx, &plan_digest, &window_key)
+        .await
+    {
+        Ok(id) => id,
+        Err(crate::arming::ArmingError::Rejected) => {
+            let _ = tx.rollback().await;
+            return Err((
+                StatusCode::CONFLICT,
+                Json(
+                    serde_json::json!({"detail":"Hardware YubiKey arming is required for this firmware attempt."}),
+                ),
+            ));
+        }
+        Err(crate::arming::ArmingError::Storage(_)) => {
+            return Err(internal(sqlx::Error::RowNotFound));
+        }
+    };
+    admin
+        .record(&mut tx, "arming.grant_consumed", grant_id)
+        .await
+        .map_err(|_| internal(sqlx::Error::RowNotFound))?;
     let id = sqlx::query_scalar::<_, i64>("INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state) VALUES(?,?,?,?,?,'eligible') RETURNING id")
         .bind(input.device_id).bind(&input.sha256).bind(&identity.model).bind(&identity.firmware).bind(&target_version).fetch_one(&mut *tx).await.map_err(internal)?;
     admin
@@ -328,6 +396,25 @@ pub(super) async fn create_attempt(
         .await
         .map_err(|_| internal(sqlx::Error::RowNotFound))?;
     Ok((StatusCode::OK, Json(view(&attempt))))
+}
+
+pub(crate) fn plan_digest(
+    device_id: i64,
+    sha256: &str,
+    model: &str,
+    running_version: &str,
+    target_version: &str,
+) -> String {
+    let canonical = format!(
+        "firmware_attempt:v1:{device_id}:{sha256}:{model}:{running_version}:{target_version}"
+    );
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
 }
 
 pub(super) async fn get_attempt(
@@ -482,5 +569,18 @@ impl ActivateDispatch for Dispatch {
             }),
             Err(_) => Ok(RunningVersion::Unreadable),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_digest;
+
+    #[test]
+    fn plan_digest_uses_the_versioned_canonical_attempt() {
+        assert_eq!(
+            plan_digest(7, "abc", "TNA-301", "1.2.3", "1.2.4"),
+            "877fcd627d6fd5ec32dd5808a4bcc2149f1287780cdce3fa43252fd0cd990247"
+        );
     }
 }
