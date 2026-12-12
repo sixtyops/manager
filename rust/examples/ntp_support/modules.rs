@@ -65,3 +65,9 @@ pub mod ubiquiti;
 
 #[path = "session.rs"]
 mod session;
+
+#[cfg(feature = "bench")]
+// The NTP examples include polling without bench.rs.
+const _: () = {
+    let _ = bootstrap::polling::bench_poll_ap_once;
+};

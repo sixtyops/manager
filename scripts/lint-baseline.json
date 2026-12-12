@@ -7,7 +7,6 @@
     "rust/src/config_jobs/scheduler.rs": 1,
     "rust/src/config_jobs/supervised/mod.rs": 1,
     "rust/src/devices/cambium/read.rs": 1,
-    "rust/src/polling/mod.rs": 1,
     "rust/src/standards/capability/mod.rs": 1,
     "rust/src/standards/presets/mod.rs": 1
   },
@@ -27,9 +26,7 @@
     ]
   },
   "oversized_files": {
-    "rust/src/devices/tachyon/read.rs": 607,
     "rust/src/executor/permit.rs": 689,
-    "rust/src/polling/mod.rs": 946,
     "rust/src/queue/mod.rs": 721
   }
 }
