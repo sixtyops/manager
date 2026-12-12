@@ -4,6 +4,7 @@
     dead_code,
     reason = "B7b vendor decisions connect to the B7a engine in part 3."
 )]
+#[cfg(test)]
 #[path = "firmware.rs"]
 mod firmware;
 #[cfg(test)]

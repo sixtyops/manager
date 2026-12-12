@@ -1,5 +1,13 @@
 //! Read Ubiquiti Wave identity and native configuration over pinned HTTPS.
 
+#[expect(
+    clippy::duplicate_mod,
+    reason = "Wave reuses the Tachyon TLS source in the Manager build."
+)]
+#[allow(
+    unfulfilled_lint_expectations,
+    reason = "The standalone Wave reader contract test compiles without the Tachyon reader."
+)]
 #[path = "../tachyon/read/tls.rs"]
 mod tls;
 
@@ -368,7 +376,11 @@ fn parse_json_object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
 }
 
 #[cfg(test)]
-pub(super) fn test_client(pin: Fingerprint) -> Result<Client> {
+/// Build a client pinned to a reader test certificate.
+///
+/// # Errors
+/// Returns an error if the test certificate cannot configure the TLS client.
+pub fn test_client(pin: Fingerprint) -> Result<Client> {
     Ok(tls::client(Some(pin))?.0)
 }
 

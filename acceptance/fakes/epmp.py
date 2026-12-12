@@ -6,6 +6,7 @@ upgrade sequences also follow bench-evidence/cambium/ePMP_4616/5.11.1/capture-su
 """
 
 import json
+from pathlib import Path
 from email import policy
 from email.parser import BytesParser
 from http.cookies import SimpleCookie
@@ -23,7 +24,7 @@ class FakeEPMP:
     verified = False
 
     def __init__(self, ip, *, running="5.11.0", inactive="5.10.4", image_version="5.11.1",
-                 role="SM", fault=None, clock=monotonic, reply_delay=0):
+                 role="SM", fault=None, clock=monotonic, reply_delay=0, production_read=False):
         self.ip = ip
         self.running = running
         self.inactive = inactive
@@ -31,6 +32,8 @@ class FakeEPMP:
         self.fault = fault
         self.clock = clock
         self.reply_delay = reply_delay
+        self.production_read = production_read
+        self.write_requests = []
         self.sku, mode, ptp = {"SM": (53560, "2", "1"), "AP": (53264, "1", "0")}[role]
         self.config = {
             "systemConfigDeviceName": "fake-epmp",
@@ -64,6 +67,7 @@ class FakeEPMP:
 
     def params(self, endpoint, form):
         if endpoint == "set_param":
+            self.write_requests.append(endpoint)
             try:
                 changes = json.loads(form["changed_elements"])["device_props"]
             except (KeyError, TypeError, ValueError):
@@ -82,6 +86,11 @@ class FakeEPMP:
         template = {"config_id": "0"}
         if endpoint == "get_param":
             props = self.config | {RUNNING: self.running, INACTIVE: self.inactive}
+            if self.production_read:
+                props |= {
+                    "cambiumDeviceSerialNumber": "fake-epmp-serial",
+                    "systemConfigSerialNumber": "fake-epmp-serial",
+                }
             if form.get("act") == "status" and form.get("applyStatusNeeded") == "true":
                 template["applyFinished"] = int(self.pending is None)
                 if self.pending is not None:
@@ -96,6 +105,15 @@ class FakeEPMP:
             if self.fault in malformed:
                 return malformed[self.fault], 200
             props = self.config.copy()
+            if self.production_read:
+                fixture = json.loads(
+                    (Path(__file__).resolve().parents[2] / "rust/src/devices/cambium/native_export.json")
+                    .read_text()
+                )
+                props = fixture["device_props"] | props | {
+                    "cambiumDeviceSerialNumber": "fake-epmp-serial",
+                    "systemConfigSerialNumber": "fake-epmp-serial",
+                }
         return {"success": 1, "device_props": props, "template_props": template}, 200
 
     def firmware(self, endpoint, form, image):
@@ -185,6 +203,8 @@ class FakeEPMP:
                     return device.login(form)
                 prefix = f"{LUCI}/;stok="
                 token, _, endpoint = self.path.removeprefix(prefix).partition("/admin/")
+                if endpoint in {"set_param", "upload_sw_image_local", "local_upload_image", "reboot"}:
+                    device.write_requests.append(endpoint)
                 if not self.path.startswith(prefix) or not endpoint:
                     return {"success": 0}, 404
                 cookie = SimpleCookie(self.headers.get("Cookie", "")).get("sysauth_fake")

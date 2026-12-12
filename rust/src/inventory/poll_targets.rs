@@ -13,6 +13,7 @@ pub(crate) struct PollDevice {
     pub(crate) revision: i64,
     pub(crate) site_id: i64,
     pub ip: String,
+    pub(crate) vendor: String,
     model: String,
     role: super::Role,
     secret_id: String,
@@ -73,7 +74,7 @@ impl Inventory {
         mac: &str,
     ) -> sqlx::Result<Vec<PollDevice>> {
         sqlx::query_as(
-            "SELECT d.id, d.ip, d.site_id, d.poll_revision AS revision, d.model, d.role,
+            "SELECT d.id, d.ip, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
                     d.secret_id, d.secret_version, 0 AS pending_secret,
                     d.verified_serial, d.pinned_fingerprint
              FROM device_radio_macs m JOIN devices d ON d.id = m.device_id
@@ -145,7 +146,7 @@ impl Inventory {
         revision: i64,
     ) -> sqlx::Result<Option<PollDevice>> {
         let sql = tachyon_poll_sql!(
-            "SELECT d.id, d.ip, d.site_id, d.poll_revision AS revision, d.model, d.role,
+            "SELECT d.id, d.ip, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
                     d.secret_id, d.secret_version, s.state = 'pending' AS pending_secret,
                     d.verified_serial, d.pinned_fingerprint
              FROM devices d JOIN secret_versions s

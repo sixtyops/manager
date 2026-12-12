@@ -4,6 +4,7 @@ import pytest
 
 
 REQUIRED_TESTS = (
+    "acceptance/test_multi_vendor_read.py::test_cambium_and_wave_discovery_poll_and_config_backup",
     "acceptance/test_fake_tachyon.py::test_polls_fake_tachyon_online_with_firmware[one-ap]",
     "acceptance/test_fake_tachyon.py::test_polls_fake_tachyon_online_with_firmware[two-aps]",
     "acceptance/firmware/test_attempt.py::test_tachyon_single_bank_requires_approved_image_and_running_version",

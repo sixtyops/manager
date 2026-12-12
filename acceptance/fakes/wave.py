@@ -2,7 +2,7 @@
 
 import json
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler
@@ -49,7 +49,12 @@ class FakeWave:
     disconnect_after_apply: bool = False
     slow_login: bool = False
     unconfirmed_activation: bool = False
+    ap_mode: bool = False
+    serial_number: str = "fake-wave-serial"
+    extra_config: dict | None = None
     verified: bool = False
+    write_requests: list[str] = field(default_factory=list)
+    requests: list[str] = field(default_factory=list)
 
     def handler(self):
         device = self
@@ -57,8 +62,10 @@ class FakeWave:
         identity = {"family": "wave", "model": "Wave-Nano"}
         configuration = {
             "system": {"hostname": "fake-wave"},
-            "wireless": {"interfaces": [{"apMode": False, "ptpMode": False}]},
+            "wireless": {"interfaces": [{"apMode": self.ap_mode, "ptpMode": False}]},
         }
+        if self.extra_config:
+            configuration.update(self.extra_config)
         running = self.firmware
         stale = None
         token = None
@@ -101,6 +108,17 @@ class FakeWave:
             def route(self, body):
                 nonlocal token, expires_at, configuration, incomplete, running, stale, upgrade
                 request = self.command, self.path
+                device.requests.append(f"{self.command} {self.path}")
+                if request == ("POST", f"{API}/user/logout"):
+                    if token is None or self.headers.get("x-auth-token") != token:
+                        return self.reply({"error": "unauthorized"}, 401)
+                    token = None
+                    return self.reply(b"", 204)
+                if request in {
+                    ("POST", f"{UPGRADE}/discard"), ("POST", f"{UPGRADE}/direct"),
+                    ("POST", REBOOT),
+                }:
+                    device.write_requests.append(f"{self.command} {self.path}")
                 if request == ("GET", f"{API}/public/device"):
                     return self.reply({"identification": identity})
                 if request == ("POST", LOGIN):
@@ -123,6 +141,7 @@ class FakeWave:
                         return self.reply({"system": configuration["system"]})
                     return self.reply(configuration)
                 if request == ("PUT", CONFIG):
+                    device.write_requests.append("PUT " + CONFIG)
                     update = json_object(body)
                     if not update or not all(isinstance(section, dict) for section in update.values()):
                         return self.reply({"error": "expected nested configuration"}, 400)
@@ -136,7 +155,10 @@ class FakeWave:
                 if request == ("GET", f"{API}/device"):
                     version = stale if stale is not None else running
                     stale = None
-                    return self.reply({"identification": {**identity, "firmwareVersion": version}})
+                    return self.reply({"identification": {
+                        **identity, "firmwareVersion": version,
+                        "serialNumber": device.serial_number,
+                    }})
                 if request == ("POST", f"{UPGRADE}/discard"):
                     if self.headers.get("Content-Length") is None:
                         return self.reply({"error": "content length required"}, 411)

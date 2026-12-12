@@ -90,7 +90,7 @@ impl Backups {
             "SELECT d.id, d.ip FROM devices d
              JOIN secret_versions s ON s.secret_id = d.secret_id AND s.version = d.secret_version
              LEFT JOIN config_backup_status b ON b.device_id = d.id
-             WHERE d.id > ? AND d.vendor = 'tachyon' COLLATE NOCASE AND s.state = 'verified'
+             WHERE d.id > ? AND d.vendor IN ('tachyon', 'cambium', 'ubiquiti') COLLATE NOCASE AND s.state = 'verified'
                AND d.pending_fingerprint IS NULL AND d.pinned_fingerprint IS NOT NULL
                AND length(d.verified_serial) > 0 AND d.pin_approved_at <= ?
                AND (b.last_success_at IS NULL OR b.last_success_at <= ?)

@@ -60,6 +60,7 @@ pub(super) enum Error {
 #[derive(PartialEq, sqlx::FromRow)]
 struct Device {
     id: i64,
+    vendor: String,
     site_id: i64,
     model: String,
     role: String,
@@ -274,26 +275,55 @@ impl Backups {
             .as_slice()
             .try_into()
             .map_err(|_| BackupFailure::DeviceChanged)?;
-        read_config(
-            Target {
-                address: SocketAddr::new(ip, 443),
-                approved_pin: Some(approved_pin),
-                expected: &expected,
-                deadline,
-            },
-            &Credential {
-                username: &login.username,
-                password: &login.password,
-            },
-        )
-        .await
-        .map_err(|error| match error {
-            ReadError::Deadline => BackupFailure::Deadline,
-            ReadError::InvalidResponse | ReadError::ResponseTooLarge => {
-                BackupFailure::InvalidExport
+        let target = Target {
+            address: SocketAddr::new(ip, 443),
+            approved_pin: Some(approved_pin),
+            expected: &expected,
+            deadline,
+        };
+        let credential = Credential {
+            username: &login.username,
+            password: &login.password,
+        };
+        let result = match device.vendor.to_ascii_lowercase().as_str() {
+            "tachyon" => {
+                return read_config(target, &credential)
+                    .await
+                    .map_err(|error| map_read_error(&error));
             }
-            _ => BackupFailure::ReadFailed,
-        })
+            "cambium" => crate::cambium::poll(target, &credential)
+                .await
+                .map_err(|_| BackupFailure::ReadFailed)?
+                .native_export
+                .map(|bytes| bytes.to_vec()),
+            "ubiquiti" => match crate::ubiquiti::poll(target, &credential).await {
+                Ok(crate::ubiquiti::WaveReadOutcome::Verified { native_export, .. }) => {
+                    Some(native_export)
+                }
+                Ok(crate::ubiquiti::WaveReadOutcome::TrustPending(_)) => None,
+                Err(_) => return Err(BackupFailure::ReadFailed),
+            },
+            _ => return Err(BackupFailure::ReadFailed),
+        }
+        .ok_or(BackupFailure::ReadFailed)?;
+        let mut native: Value =
+            serde_json::from_slice(&result).map_err(|_| BackupFailure::InvalidExport)?;
+        if device.vendor.eq_ignore_ascii_case("cambium") {
+            native = native
+                .get("device_props")
+                .cloned()
+                .ok_or(BackupFailure::InvalidExport)?;
+        }
+        let Value::Object(native) = native else {
+            return Err(BackupFailure::InvalidExport);
+        };
+        Ok(Map::from_iter([
+            (
+                "_manager_vendor".to_owned(),
+                Value::String(device.vendor.to_ascii_lowercase()),
+            ),
+            ("native".to_owned(), Value::Object(native)),
+        ]))
     }
 
     async fn complete(
@@ -419,16 +449,24 @@ fn report_task(result: &Result<(), tokio::task::JoinError>) {
 
 async fn target(conn: &mut sqlx::SqliteConnection, ip: IpAddr) -> sqlx::Result<Option<Device>> {
     sqlx::query_as(
-        "SELECT id, site_id, model, role, poll_revision, secret_id, secret_version,
+        "SELECT id, vendor, site_id, model, role, poll_revision, secret_id, secret_version,
                 verified_serial, pinned_fingerprint
          FROM devices JOIN secret_versions USING (secret_id)
-         WHERE ip = ? AND vendor = 'tachyon' COLLATE NOCASE AND pending_fingerprint IS NULL
+         WHERE ip = ? AND vendor IN ('tachyon', 'cambium', 'ubiquiti') COLLATE NOCASE AND pending_fingerprint IS NULL
            AND pinned_fingerprint IS NOT NULL AND length(verified_serial) > 0
            AND version = secret_version AND state = 'verified'",
     )
     .bind(ip.to_string())
     .fetch_optional(conn)
     .await
+}
+
+fn map_read_error(error: &ReadError) -> BackupFailure {
+    match error {
+        ReadError::Deadline => BackupFailure::Deadline,
+        ReadError::InvalidResponse | ReadError::ResponseTooLarge => BackupFailure::InvalidExport,
+        _ => BackupFailure::ReadFailed,
+    }
 }
 
 #[cfg(test)]

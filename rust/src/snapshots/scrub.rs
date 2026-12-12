@@ -23,6 +23,18 @@ pub(super) fn scrub(
     device: i64,
     key: &[u8; 32],
 ) -> Result<Payload, SnapshotError> {
+    if let Some(vendor) = export.get("_manager_vendor").and_then(Value::as_str) {
+        if !matches!(vendor, "cambium" | "ubiquiti") {
+            return Err(SnapshotError::Unsupported);
+        }
+        let native = export.get("native").ok_or(SnapshotError::Unsupported)?;
+        let mut tags = BTreeMap::new();
+        let config = scrub_native(native, device, key, "", &mut tags)?;
+        return Ok(Payload {
+            config: serde_json::json!({"vendor": vendor, "native": config}),
+            tags,
+        });
+    }
     if export.contains_key("statusCode") {
         return Err(SnapshotError::Unsupported);
     }
@@ -64,6 +76,95 @@ pub(super) fn scrub(
     }
     config.sort_all_objects();
     Ok(Payload { config, tags })
+}
+
+fn is_native_secret_field(path: &str, name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    if [
+        "password",
+        "passphrase",
+        "passwd",
+        "psk",
+        "wpakey",
+        "wpa2key",
+        "wepkey",
+        "encryptionkey",
+        "presharedkey",
+        "sharedkey",
+        "authkey",
+        "privkey",
+        "privatekey",
+        "sshkey",
+        "authorizedkeys",
+        "apikey",
+        "radiuskey",
+        "community",
+        "token",
+        "secret",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
+    {
+        return true;
+    }
+    if normalized == "key" {
+        let lower_path = path.to_ascii_lowercase();
+        return [
+            "security",
+            "wireless",
+            "auth",
+            "snmp",
+            "ssh",
+            "radius",
+            "wireguard",
+        ]
+        .iter()
+        .any(|segment| lower_path.contains(segment));
+    }
+    false
+}
+
+fn scrub_native(
+    value: &Value,
+    device: i64,
+    key: &[u8; 32],
+    path: &str,
+    tags: &mut BTreeMap<String, [u8; 32]>,
+) -> Result<Value, SnapshotError> {
+    match value {
+        Value::Object(fields) => {
+            let mut clean = Map::new();
+            for (name, value) in fields {
+                let field_path = format!("{path}/{name}");
+                if is_native_secret_field(&field_path, name) {
+                    tags.insert(
+                        field_path,
+                        redact(value, device, &format!("{path}/{name}"), key)?,
+                    );
+                    clean.insert(name.clone(), Value::String(MARKER.into()));
+                } else {
+                    clean.insert(
+                        name.clone(),
+                        scrub_native(value, device, key, &field_path, tags)?,
+                    );
+                }
+            }
+            Ok(Value::Object(clean))
+        }
+        Value::Array(values) => values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                scrub_native(value, device, key, &format!("{path}/{index}"), tags)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        value => Ok(value.clone()),
+    }
 }
 
 fn scrub_system(
@@ -262,4 +363,52 @@ fn bind_tag(key: &[u8; 32], device: i64, path: &str, bytes: &[u8]) -> [u8; 32] {
         .chain_update(inner)
         .finalize()
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub;
+    use serde_json::{Map, Value, json};
+
+    #[test]
+    fn cambium_and_wave_native_exports_redact_secrets() {
+        for vendor in ["cambium", "ubiquiti"] {
+            let export = Map::from_iter([
+                ("_manager_vendor".into(), Value::String(vendor.into())),
+                (
+                    "native".into(),
+                    json!({
+                        "system": {"username": "admin", "password": "secret-value"},
+                        "wireless": {
+                            "passphrase": "wifi-passphrase",
+                            "psk": "wifi-psk",
+                            "wpaKey": "wifi-wpa-key",
+                            "wirelessInterfaceEncryptionKey": "epmp-enc-key",
+                            "interfaces": [{"security": {"key": "wave-sec-key"}}],
+                            "ssid": "public-ssid"
+                        }
+                    }),
+                ),
+            ]);
+            let payload = scrub(export, 1, &[7; 32]);
+            assert!(payload.is_ok());
+            if let Ok(payload) = payload {
+                let native = &payload.config["native"];
+                assert_eq!(native["system"]["password"], "[redacted]");
+                assert_eq!(native["wireless"]["passphrase"], "[redacted]");
+                assert_eq!(native["wireless"]["psk"], "[redacted]");
+                assert_eq!(native["wireless"]["wpaKey"], "[redacted]");
+                assert_eq!(
+                    native["wireless"]["wirelessInterfaceEncryptionKey"],
+                    "[redacted]"
+                );
+                assert_eq!(
+                    native["wireless"]["interfaces"][0]["security"]["key"],
+                    "[redacted]"
+                );
+                assert_eq!(native["wireless"]["ssid"], "public-ssid");
+                assert_eq!(payload.tags.len(), 6);
+            }
+        }
+    }
 }

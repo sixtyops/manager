@@ -58,9 +58,10 @@ pub mod tachyon_reader;
 pub use bootstrap::{StartupError, serve};
 pub use config::ConfigError;
 
-#[cfg(test)]
-#[path = "../../src/devices/cambium/read.rs"]
-mod cambium;
+# [path = "../../src/devices/cambium/read.rs"]
+pub mod cambium;
+#[path = "../../src/devices/ubiquiti/read.rs"]
+pub mod ubiquiti;
 
 #[path = "session.rs"]
 mod session;

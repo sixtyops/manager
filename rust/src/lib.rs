@@ -31,6 +31,7 @@ pub(crate) use tachyon as tachyon_reader;
 pub use bootstrap::{StartupError, serve};
 pub use config::ConfigError;
 
-#[cfg(test)]
 #[path = "devices/cambium/read.rs"]
-mod cambium;
+pub mod cambium;
+#[path = "devices/ubiquiti/read.rs"]
+pub mod ubiquiti;
