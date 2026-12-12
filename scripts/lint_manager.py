@@ -13,6 +13,10 @@ import re
 import sys
 from pathlib import Path
 
+import lint_baseline
+import lint_gate
+import lint_rust
+
 ROOT = Path(__file__).resolve().parent.parent
 RUST_SRC = ROOT / "rust" / "src"
 RUST_CARGO = ROOT / "rust" / "Cargo.toml"
@@ -72,66 +76,6 @@ def is_test_only_file(path: Path, rust_src: Path = RUST_SRC) -> bool:
         return True
     parts = Path(r).parts
     return "tests" in parts
-
-
-def strip_comments_and_strings(text: str) -> str:
-    """Replace comments and string literals with spaces while preserving newlines."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    in_line_comment = False
-    block_depth = 0
-    in_string = False
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-                out.append("\n")
-            else:
-                out.append(" ")
-            i += 1
-        elif block_depth > 0:
-            if ch == "/" and nxt == "*":
-                block_depth += 1
-                out.append("  ")
-                i += 2
-            elif ch == "*" and nxt == "/":
-                block_depth -= 1
-                out.append("  ")
-                i += 2
-            else:
-                out.append("\n" if ch == "\n" else " ")
-                i += 1
-        elif in_string:
-            if ch == "\\" and i + 1 < n:
-                out.append("  ")
-                i += 2
-            elif ch == '"':
-                in_string = False
-                out.append('"')
-                i += 1
-            else:
-                out.append("\n" if ch == "\n" else " ")
-                i += 1
-        else:
-            if ch == "/" and nxt == "/":
-                in_line_comment = True
-                out.append("  ")
-                i += 2
-            elif ch == "/" and nxt == "*":
-                block_depth = 1
-                out.append("  ")
-                i += 2
-            elif ch == '"':
-                in_string = True
-                out.append('"')
-                i += 1
-            else:
-                out.append(ch)
-                i += 1
-    return "".join(out)
 
 
 def production_prefix(text: str) -> str:
@@ -221,6 +165,7 @@ def collect_metrics(root: Path = ROOT) -> dict[str, object]:
     oversized_files: dict[str, int] = {}
     unmounted_production_files: list[str] = []
     unfinished_macros: dict[str, list[int]] = {}
+    source_errors: list[str] = []
 
     if rust_src.exists():
         for path in sorted(rust_src.rglob("*.rs")):
@@ -229,7 +174,11 @@ def collect_metrics(root: Path = ROOT) -> dict[str, object]:
             r = rel(path, root)
             raw = path.read_text(encoding="utf-8")
             prod = production_prefix(raw)
-            prod_no_strings = strip_comments_and_strings(prod)
+            masked, strings = lint_rust.mask_literals(raw)
+            source_errors.extend(
+                lint_rust.check_source(path.relative_to(rust_src), raw, masked, strings)
+            )
+            prod_no_strings = masked[:len(prod)]
 
             if path.resolve() not in mounted:
                 unmounted_production_files.append(r)
@@ -259,6 +208,7 @@ def collect_metrics(root: Path = ROOT) -> dict[str, object]:
         "empty_proof_tables": empty_proof_tables,
         "oversized_files": oversized_files,
         "unfinished_macros": unfinished_macros,
+        "source_errors": source_errors,
     }
 
 
@@ -310,7 +260,7 @@ def check_pr_prompt_contract(title: str, body: str) -> list[str]:
 def compare_against_baseline(
     metrics: dict[str, object], baseline: dict[str, object]
 ) -> tuple[list[str], list[str]]:
-    errors: list[str] = []
+    errors = list(metrics.get("source_errors", []))
     shrink_notices: list[str] = []
 
     # 1. Unfinished macros (zero tolerance)
@@ -452,7 +402,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--pr-title", default=None, help="PR title to validate")
     parser.add_argument("--pr-body-file", type=Path, default=None, help="File with PR body")
+    parser.add_argument("--base-ref", help="Reject debt added since this Git revision")
+    parser.add_argument("--all", action="store_true", help="Also run Rust checks and linter tests")
     args = parser.parse_args(argv)
+    if (args.init_baseline or args.shrink_baseline) and (args.all or args.base_ref):
+        parser.error("Run baseline edits separately from --all and --base-ref.")
 
     root = args.root.resolve()
     baseline_path = (
@@ -489,6 +443,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     errors = check_cargo_lints(root)
+    if args.base_ref is not None:
+        errors.extend(lint_baseline.check_base(root, args.base_ref, baseline))
     ratchet_errors, shrink_notices = compare_against_baseline(metrics, baseline)
     errors.extend(ratchet_errors)
 
@@ -517,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
         f"{sum(len(v) for v in baseline.get('empty_proof_tables', {}).values())} empty proof tables, "
         f"{len(baseline.get('oversized_files', {}))} oversized files)"
     )
-    return 0
+    return lint_gate.run_all(root) if args.all else 0
 
 
 if __name__ == "__main__":
