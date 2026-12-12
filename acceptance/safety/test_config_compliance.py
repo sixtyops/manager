@@ -1,5 +1,6 @@
 """Public API contract for the Rust scheduled config compliance worker."""
 
+from dataclasses import replace
 from datetime import UTC, datetime
 import json
 import os
@@ -109,6 +110,13 @@ def test_config_compliance_public_run_path(target, admin_password):
         assert serial
 
         with target.start() as manager, manager.client() as client:
+            login(client, "admin", admin_password)
+            unproved = client.post("/api/config-jobs/preview", json=draft)
+            assert unproved.status_code == 200, unproved.text
+            assert unproved.json()["change_class"] == "Unknown"
+
+        probe = replace(target, start_command=command + ["--serve"])
+        with probe.start() as manager, manager.client() as client:
             login(client, "admin", admin_password)
             preview = client.post("/api/config-jobs/preview", json=draft)
             assert preview.status_code == 200, preview.text

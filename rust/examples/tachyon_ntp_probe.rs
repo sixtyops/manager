@@ -16,6 +16,7 @@ pub mod tachyon {
     ) -> Option<&'static str> {
         super::tachyon_reader::ntp_evidence(model, released)
             .or((model == "TNA-301").then_some(super::FIRMWARE))
+            .or((model == "TNA-303L-65").then_some("1.15.1-rev-8541"))
     }
 
     pub(crate) fn ntp_port_allowed(address: std::net::SocketAddr) -> bool {

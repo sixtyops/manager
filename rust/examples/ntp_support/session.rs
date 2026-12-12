@@ -99,6 +99,18 @@ impl Session {
     ) -> Result<Self, Error> {
         let admission = crate::admission::Service::open(pool).await?;
         let queue = admission.example_queue();
+        let config_executor = crate::config_jobs::tachyon_executor::TachyonExecutor::new(
+            pool.clone(),
+            std::sync::Arc::clone(&queue),
+            store.clone(),
+        );
+        let config_worker =
+            crate::config_jobs::worker::Worker::production(std::sync::Arc::new(config_executor));
+        let config_run = crate::config_jobs::worker::admin_router(
+            config_worker,
+            pool.clone(),
+            std::sync::Arc::clone(&queue),
+        );
         let inventory = Inventory::new(store.clone(), admission.job_revision.clone());
         let pin = Router::new()
             .route("/fixture/pin/{id}", post(approve_pin))
@@ -110,10 +122,13 @@ impl Session {
                 crate::config_preview::approval::Service::new(store.clone())?,
                 admission.clone(),
             ))
+            .merge(config_run)
+            .merge(crate::stop::write_router(pool.clone()))
             .merge(crate::recovery::web::router(store.clone()))
             .merge(crate::arming::admin_router(pool.clone(), origin, roots)),
             bootstrap::example_inventory_router(inventory.clone())
                 .merge(crate::admission::router(admission))
+                .merge(crate::stop::read_router(pool.clone()))
                 .merge(crate::executor::router(pool.clone()))
                 .merge(crate::arming::operator_router(pool.clone())),
         );

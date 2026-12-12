@@ -104,7 +104,7 @@ pub(crate) const TACHYON_NTP_METHOD: &str = "read-modify-write";
 // Set each firmware only after the bench proves that exact model and firmware.
 pub(crate) const TACHYON_NTP_EVIDENCE_FIRMWARE: Option<&str> = None;
 const TACHYON_303X_NTP_EVIDENCE_FIRMWARE: Option<&str> = None;
-const TACHYON_303L_CONFIG_EVIDENCE_FIRMWARE: Option<&str> = Some("1.15.1-rev-8541");
+const TACHYON_303L_CONFIG_EVIDENCE_FIRMWARE: Option<&str> = None;
 
 fn tachyon_ntp_profile(key: Key<'_>, firmware: Option<&'static str>) -> Option<Profile> {
     let model = match key.model {
