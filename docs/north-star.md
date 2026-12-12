@@ -1,194 +1,86 @@
 # SixtyOps Manager — North Star
 
-> **Status:** v2, decided 2026-08-29. Supersedes v1 (firmware, config, device auth, and monitoring).
-> **Rationale:** see [rearchitecture.md](rearchitecture.md) (decisions) and [rollout-logic.md](rollout-logic.md) (rollout rules). Executable plan: epic [#316](https://github.com/sixtyops/manager/issues/316).
-> **Tactical detail:** see GitHub issues filtered by phase labels (`phase-1`, `phase-2`, `launch-p0`, `gtm`).
+> **Status:** v3, decided 2026-12-11. Supersedes v2 (Tachyon-only firmware core).
+> **Active epic:** [#1068](https://github.com/sixtyops/manager/issues/1068) (Manager 2.0 Rust foundation, multi-vendor firmware, config compliance, hardware arming, and v1-aligned UI).
+> **Historical v1 context:** [rearchitecture.md](rearchitecture.md) and [rollout-logic.md](rollout-logic.md) record the shipped Python v1 serial firmware queue.
 
 ---
 
 ## Vision
 
-**Make Tachyon firmware updates boring.** SixtyOps Manager exists so that a small WISP ops team can keep a large Tachyon fleet on current firmware with the discipline of a big one — automated, opinionated rollouts with safety gates that are always on — without paying enterprise prices or surrendering control to a SaaS.
+**Keep WISP firmware current and configs compliant across a multi-vendor fleet—safely, with high uptime, and with physical human proof before production changes run.**
+
+SixtyOps Manager lets a small WISP operations team—and the AI agents assisting them—keep a multi-vendor wireless fleet on approved firmware and standard configuration without weekend maintenance marathons, silent config drift, or unguarded automated outages.
 
 ## Mission
 
-**Eliminate the manual, error-prone work of keeping a Tachyon fleet on current firmware.** Replace weekend firmware marathons with one self-hosted system that rolls new firmware across the fleet safely, stops on the first sign of trouble, and gets out of the operator's way.
+**Replace manual, error-prone radio maintenance with one lean, self-hosted control plane** that backs up every radio, detects config drift, previews blast radius, requires physical hardware YubiKey arming before fleet mutations activate, rolls changes out safely, halts on the first sign of trouble, and gets out of the operator's way.
 
-## What we are
+## Core Product Pillars
 
-- A **self-hosted firmware automation system** for Tachyon networks. Tachyon only; support for other vendors is no longer committed.
-- **Supporting features exist to make firmware updates safe**, not as product pillars: config backup/restore, single- and multi-device config push, signal health, switch-port topology, local users and roles, and Slack/email notifications.
-- **Source-available under ELv2** — read it, run it, build on it; resale and managed-service use require a separate agreement.
-- **Infrastructure-priced** — billed per AP and per switch under management. SMs (CPEs) are free.
-- **Safety-first** — gradual rollouts, maintenance windows, environmental gates, auto-pause on failure.
-- **Fleet-scoped** — firmware lifecycle plus the fleet visibility it needs. One install serves one operator's network. Subscriber billing, NOC alerting, device-admin authentication, config enforcement, and direct per-device administration have better-suited homes elsewhere.
+1. **Safe multi-vendor firmware automation.** Serial rollouts in CPE → AP → switch order, one device write and recovery sequence at a time, with pre-update config snapshots, authenticated post-reboot verification, and automatic halt on the first failed check.
+2. **Staged config compliance.** Seven-level scoped standards (`global → vendor → model → site → ap_group → ap → cpe`), drift detection, blast-radius preview, impact classification (`Safe`, `Brief CPE drop`, `Can break CPE link`, `Unknown`), canary stages, and health-gated rollback.
+3. **Hardware YubiKey arming of work (Target — mandatory for v2 fleet writes).** Agents and operators can inspect inventory, detect drift, preview blast radius, stage plans, and monitor execution—but **arming production work requires physical human proof via a FIDO2/WebAuthn hardware key (YubiKey touch + user verification)** cryptographically bound to the exact plan, target set, and maintenance window. An agent can operate and oversee Manager, but can never self-arm production writes.
+4. **Familiar, v1-aligned operator UI (Target for v2).** The Python v1 UI ([UI_STYLE_GUIDE.md](../UI_STYLE_GUIDE.md) and `monitor.html`) is clear and functional. Manager 2.0 stays close to that operator layout—fleet table, signal health, firmware tab, auto-update schedule/status, config compliance, and device drawer—instead of reinventing the UI from scratch.
 
-Manager is a standalone product for Tachyon networks. Every design, safety gate,
-and check uses Manager's own data and the device APIs it calls. Manager does not
-require an outside system that the operator may not run.
+## Supported Scope & Scale
+
+- **First-wave vendors:** Tachyon Networks, Cambium ePMP, and Ubiquiti Wave. Add new vendors only after existing vendors work end-to-end on real hardware.
+- **Standalone by default:** Manager runs on one Linux server using its own database and direct device APIs. External systems (OpenBao, NetBox, Oxidized, Signal, Slack) are optional integrations, never hard requirements.
+- **Scale target:** 2,000 devices on one lean server (≤2 average CPU cores, ≤2 GiB RAM, <90s p95 health poll interval), with a clean path to 10,000 devices.
+- **Explicit non-targets:** Subscriber billing, full NOC monitoring/alerting platforms, pure wired enterprise networks, and hyperscale ISPs (>50k devices).
+
+---
 
 ## Operating Principles
 
-1. **Safety over speed.** A rollout that pauses on a single failure is a feature, not a bug.
-2. **Infrastructure-priced, not subscriber-priced.** Customer growth never punishes the operator's bill.
-3. **Self-hosted by default, hosted maybe later.** Operators control their data, their network, their uptime.
-4. **Source-available, no resale.** ELv2 — read the code, run the code, don't sell it as a service.
-5. **The boring path must just work.** Install, update, push config, get a backup — none of these should require a Slack thread. One exception is accepted: the one-time bridge reinstall from the source-clone install to the pinned image (see [rearchitecture.md](rearchitecture.md), *Database compatibility*).
-6. **Earn the next feature.** Don't add vendors, tenants, or pillars until Tachyon firmware automation is rock-solid.
-7. **Fleet visibility, not device management.** The dashboard answers "is my fleet on target firmware and healthy?" not "what is device X doing?". Individual device metrics are allowed only where they serve fleet-level decisions — signal reliability, firmware conformity, config drift as a read-only report. Everything else belongs in the device's own interface.
-8. **We own the safety defaults.** Operators configure *when* and *how fast*; we decide *how safe*. The defaults below are always on.
-
-### Always-on safety defaults
-
-**Key points:** These rules describe the target contract. Shipped behavior is listed first; the remaining items are targets. Operators cannot disable a safety gate or resume a failed queue in the same maintenance window.
-
-**Detail:** Shipped queue behavior: Auto-Update controls scheduled admission. Manager processes one device at a time, CPEs before APs and switches; reboots each device before its firmware write; applies a 30-120 minute ramp to the first used windows for each new family or artifact; persists the cutoff; finishes active recovery; and stops after the first failure. After resume, it checks that device first. Update Mode defaults to one bank; the operator can select both banks. Wave membership and predictions were removed. See [gradual-rollout.md](gradual-rollout.md). The list below describes target rules unless stated as shipped.
-
-- **Firmware Hold** — target queue work waits for the configured release-date period, per model family, unless a device in that family passes a clean smoke test first.
-- **Weather Guard** — queue admission stops below the minimum temperature.
-- **NTP drift block** — queue admission stops when the clock has drifted.
-- **Pre-update config snapshot** — commit a fresh snapshot before the pre-update reboot and before every device write. A failed snapshot stops new writes for the whole window.
-- **Pre-update reboot** — shipped. Manager reboots each device and checks recovery before its firmware write.
-- **Smoke test** — version match, CPE re-association, and RSSI sanity after every update.
-- **Halt on failure** — any failed gate or device check stops new writes for the whole window. Do not resume in that window. A pre-start gate block is a hold, not an outage.
-- **Serial queue** — process eligible devices in CPE, AP, then switch order, one write and recovery sequence at a time. Persist the cutoff. Stop new starts at cutoff and continue remaining work in a later window.
-- **Switch/PoE ordering** — process CPEs, then APs, then switches. Block a parent update until its required child recovery passes.
-- **One active device sequence** — do not start another device write or recovery sequence until the previous device passes every recovery check.
-- **Single-bank updates** — the vendor recommendation; there is no bank-mode setting.
-
-The serial queue shipped in [#715](https://github.com/sixtyops/manager/pull/715), with ramp, cutoff, recovery, and stop behavior in follow-up work. Auto-Update controls scheduled admission. The remaining gates above are targets.
+1. **Safety over speed.** A rollout that halts on the first failure is a feature, not a bug. Safety gates have no off switch.
+2. **Physical human arming, agent-assisted operation.** Agents prepare, validate, and supervise; a human with a hardware YubiKey arms fleet-mutating work.
+3. **Thin vertical slices—no long tails.** Build one real end-to-end slice on real hardware before adding the next policy module. Do not accumulate unwired `dead_code` islands, `#[cfg(test)]`-only vendor drivers, or empty `&[]` proof tables.
+4. **Separate protocol proof from release approval.** Bench evidence proves a vendor/family *update or apply mechanic* (for example, Tachyon single-bank flash, ePMP 5.11+ upload+trigger, or Wave v1.0 upgrade API). Runtime operator approval plus YubiKey arming, Firmware Hold, ramp windows, and halt-on-first-failure govern each individual firmware release—without requiring a code change for every version pair.
+5. **Deterministic lint before agentic review.** Enforce architecture invariants, anti-bloat rules, safety rules, and PR prompt contracts in fast deterministic linters (`scripts/lint_manager.py`, `cargo clippy`, `cargo deny`). Use reviews for design and safety judgment, not style churn.
+6. **Stay close to the v1 UI.** Reuse the v1 information architecture, tokens, and workflows so operators do not relearn the product during the v2 cutover.
+7. **Always distinguish shipped from target.** Documentation and UI must state clearly what runs in production today versus what is planned or behind a gate.
 
 ---
 
-## Target Customer
+## Always-On Safety Defaults
 
-### Phase 1–2 (now → next 12 weeks)
+Operators choose *when* and *how fast* within safe bounds; Manager owns *how safe*. Safety gates cannot be disabled, and a halted window cannot be reopened in the same maintenance window.
 
-**Mid-size WISP running Tachyon gear:**
-
-- 100–1000 total devices (APs + switches + SMs combined)
-- 10–50 tower sites
-- 1–3 person ops team
-- Self-hosting on a Linux VM (Debian-family)
-- Today: managing firmware/configs by hand or shell scripts
-
-### Phase 3 (months 3–9)
-
-Same profile, larger fleets: 1000–5000 devices. Probably requires Postgres migration (SQLite cliff).
-
-### Phase 4 (months 9–18+)
-
-- **Large Tachyon fleets** (5000+ devices) and operators with several regions
-- **MSPs / Managed Service Providers** running Tachyon networks on behalf of 5–50 customers (requires multi-tenancy build)
-- **Hosted "we run it for you"** for ops teams that don't want to self-host
-
-### Explicit non-targets
-
-- Hyperscale ISPs (>50k devices) — wrong tool, wrong price
-- Home networks / single APs — too much product for the use case
-- Non-wireless (pure wired enterprise) — different market
-- Networks without Tachyon gear — multi-vendor support is no longer committed
+- **Hardware YubiKey arming (Target — v2 gate):** Fleet firmware rollouts, config compliance enforcement, and high-risk device writes require a fresh FIDO2/WebAuthn hardware touch bound to the previewed plan digest and window.
+- **Firmware Hold:** Wait for the configured release-date hold period per model family unless a clean smoke test passes first.
+- **Weather Guard & NTP drift block:** Block scheduled admission when outdoor temperature is below threshold or system clock drift is detected.
+- **Pre-update config snapshot:** Capture and verify a fresh encrypted config snapshot before every firmware or config write. A failed snapshot stops new writes for the window.
+- **Intent-before-dispatch & readback recovery:** Persist write intent before touching any radio. After a lost reply, timeout, or process restart, read back fresh authenticated device state before any retry. Never blindly re-flash or double-reboot.
+- **Serial queue & topology order:** Update CPEs, then APs, then switches, one active write and recovery sequence at a time. Never update a parent while required child recovery is incomplete or topology is stale.
+- **Post-update verification & smoke checks:** Verify fresh authenticated running version, CPE re-association/peer return, and signal/RSSI health.
+- **Halt on first failure:** Any failed gate or device check stops new writes for the entire window and requires operator resolution before the next window resumes (checking the failed device first).
+- **Global Stop:** Durable emergency stop that blocks all new write permits across restarts without aborting an in-flight flash mid-write.
 
 ---
 
-## Phases & Roadmap
+## Shipped vs Target Status
 
-### Phase 0 — Foundation *(today)*
-
-**State:** repo public under ELv2; v1.3.0 shipped as source-available (billing/licensing stripped out — to be re-introduced in Phase 2). The rearchitecture back to the firmware core (epic [#316](https://github.com/sixtyops/manager/issues/316)) runs through Phase 0 and Phase 1. Docs hardening (quickstart, troubleshooting one-pager) has landed; remaining gaps tracked under the `phase-1` / `launch-p0` labels.
-
-**Exit criteria:** clean understanding of gaps; immediate private-repo-migration fallout closed; team aligned on phases.
-
-### Phase 1 — Lean Launch *(weeks 1–3)*
-
-**Goal:** 3–5 design partners running SixtyOps on real networks, providing feedback.
-
-**Themes:** QA gate green, docs operator-readable, install path works for non-engineers.
-
-**Exit criteria:**
-
-- Live-hardware CI lane hard-required on every PR merge
-- A non-team-member can install the pinned image (`docker compose pull && up -d`) and onboard their first AP using only `docs/quickstart.md` in <15 minutes
-- 3+ design partners on weekly feedback cadence
-- Zero P0 bugs from partners in the last week of the phase [^p0]
-
-[^p0]: **P0** = data loss, total outage, security incident, or auth lockout. Target: acknowledge within 4 business hours, fix within 24.
-
-**Design-partner commitments:** Free to use during Phase 1. In exchange we ask for a weekly feedback sync, and prompt P0 reporting. When billing turns on in Phase 2, design partners get founder pricing honored for the life of the customer relationship.
-
-### Phase 2 — First Revenue *(weeks 4–12)*
-
-**Goal:** convert design partners + close net-new customers under per-AP+switch billing.
-
-**Themes:** license-key system, pricing decided, comms to existing users, first paid invoices.
-
-> **Context:** v1.3.0 (2026-04-08) removed all licensing/billing/Stripe code as part of the source-available conversion. Phase 2 re-introduces a thin license-key validation layer on top of that baseline — see issues [#129](https://github.com/sixtyops/manager/issues/129) (bill counter), [#130](https://github.com/sixtyops/manager/issues/130) (license-key validation), [#131](https://github.com/sixtyops/manager/issues/131) (pricing tiers), [#132](https://github.com/sixtyops/manager/issues/132) (trial UX), [#133](https://github.com/sixtyops/manager/issues/133) (rollout comms).
-
-**Exit criteria:**
-
-- License-key validation shipped and verified (offline-friendly, signed) — [#130](https://github.com/sixtyops/manager/issues/130)
-- Pricing tiers locked from partner feedback — [#131](https://github.com/sixtyops/manager/issues/131)
-- ≥10 paying customers OR MRR target (number set in [#131](https://github.com/sixtyops/manager/issues/131))
-- Founder-pricing commitment honored to design partners
-
-### Phase 3 — Harden & Observe *(months 3–9)*
-
-**Goal:** operate at customer scale with confidence; no fire drills.
-
-**Themes:** error reporting on the install itself, load testing, security review, deferred QA, Postgres feasibility. **Fleet visibility** means the operator sees, per rollout, which devices are on target firmware, held, deferred, or failed, and why — from the rollout, job history, and signal health pages. There are no analytics or report pages, and the product sends no usage data home.
-
-**Exit criteria:**
-
-- Operator-side error reporting live (logs or an operator-configured Sentry); <1% job error rate at fleet scale
-- Load tested at 1000 devices/instance; bottlenecks documented
-- External pen test passed
-- Decision made on Postgres migration (do it / defer / never)
-
-### Phase 4 — Expand *(months 9–18+)*
-
-**Goal:** reach larger and managed Tachyon operators without breaking the core product.
-
-**Themes:** multi-tenancy (MSP play), large-fleet scale, config normalization as a strategy on the shared rollout engine, optional hosted offering.
-
-**Exit criteria:**
-
-- Multi-tenancy live with ≥3 MSP customers
-- One install runs 5000+ Tachyon devices within the job-error target
-- Hosted offering decision: launched / scoped / killed
+| Capability | Shipped today (v1 Python) | Current state (v2 Rust) | Target (v2.0 GA) |
+|---|---|---|---|
+| **Tachyon polling & backup** | Shipped | Wired & passing acceptance/load | Wired with full health/RSSI telemetry |
+| **Tachyon firmware rollout** | Shipped (serial queue, single-bank, ramp, cutoff, halt) | Upload/approve/eligibility API only; rollout worker & flash driver unwired | End-to-end wired serial rollout proved on real Tachyon hardware |
+| **Cambium ePMP & Ubiquiti Wave** | Not supported | Test-only read/decision modules; not wired into poller or firmware runner | Wired polling, config backup, read-only drift, then bench-proved firmware & safe config writes |
+| **Config compliance** | Read-only snapshots / manual push | Scoped standards & preview APIs wired; worker/executor unwired; NTP-only write driver | Wired drift → preview → YubiKey-armed apply → readback for baseline safe fields (`ntp`, `syslog`, `snmp`) and staged link-risk jobs |
+| **Hardware YubiKey arming** | Not shipped | Not shipped | Mandatory FIDO2/WebAuthn hardware touch bound to plan + window before fleet writes arm |
+| **Operator UI** | Shipped (`monitor.html` + `static/`) | Login/logout shell only | v1-aligned web UI backed 100% by the public API |
+| **Disaster recovery** | Local `./data` backup | Local encrypted export/restore | Off-host encrypted DR bundle + offline key recovery ([1261-manager-dr.md](design/1261-manager-dr.md)) |
 
 ---
 
-## Success Metrics
+## Delivery Order (Vertical Slices)
 
-| Phase | North-star metric | Supporting metrics |
-|-------|------------------|---------------------|
-| 1 | Design partners installed and active [^active] | install→first-update time, weekly active operators, P0 bug count |
-| 2 | Paying customers | MRR, free→paid conversion, license-key install errors |
-| 3 | Operator confidence | job error rate, P0 incident count, mean time to detect, NPS from existing customers |
-| 4 | Market reach | tenants per MSP customer, largest fleet per install, hosted vs self-host mix |
+Do not start a later stage until the current vertical slice works end-to-end on real hardware with zero new `dead_code` debt:
 
-[^active]: **Active design partner** = attended a feedback sync in the last 7 days. There is no install heartbeat; the product sends nothing home.
-
----
-
-## Deferred (Phase 3+ backlog)
-
-| Item | Why deferred |
-|------|--------------|
-| Structured error reporting | Manual log-tailing fine for 3–5 customers; instrument once volume justifies |
-| Load test poller at 50+ devices concurrent | Design partners unlikely to hit limits in Phase 1; instrument and learn |
-| Code coverage threshold in CI | Hygiene, not launch-blocking |
-| Chaos tests (network failures, stuck reboots) | Auto-pause handles most cases today |
-| Multi-tenancy QA | Phase 4 — build the feature first |
-| Postgres migration | Phase 3 decision — investigate at 1000-device customer |
-| External pen test | Phase 3 — after we have paying customers |
-| Public roadmap, customer logos, case studies | Phase 4 — need paying customers first |
-
----
-
-## Working Doc References
-
-- GitHub issues labelled [`phase-1`](https://github.com/sixtyops/manager/issues?q=is%3Aissue+label%3Aphase-1) — current execution scope
-- GitHub issues labelled [`launch-p0`](https://github.com/sixtyops/manager/issues?q=is%3Aissue+label%3Alaunch-p0) — must-close before design partners
-- GitHub issues labelled [`phase-2`](https://github.com/sixtyops/manager/issues?q=is%3Aissue+label%3Aphase-2) — monetization workstream
-- GitHub issues labelled [`gtm`](https://github.com/sixtyops/manager/issues?q=is%3Aissue+label%3Agtm) — go-to-market scope
+1. **Slice 1 — Foundation & Guardrails:** North Star v3, README, workflow alignment, PR prompt contract, and opinionated deterministic linter with shrink-only debt ratchet.
+2. **Slice 2 — End-to-End Tachyon Firmware (v2 Rust):** Wire real Tachyon firmware staging, activation, reboot, fresh verification, RSSI/peer smoke check, pre-update snapshot, and serial rollout worker on real lab hardware—retiring the unwired `firmware/` dead-code debt.
+3. **Slice 3 — Hardware YubiKey Arming:** Implement FIDO2/WebAuthn hardware key registration and cryptographic plan/window arming in Rust, enforced at the common write executor so neither humans nor agents can activate fleet writes without physical proof.
+4. **Slice 4 — End-to-End Config Compliance (Tachyon):** Wire `config_jobs/worker` to a real `StageExecutor` with real multi-field Tachyon config apply (`ntp`, `syslog`, `snmp`) and post-apply readback, closing the standards → drift → preview → YubiKey arm → apply loop.
+5. **Slice 5 — Multi-Vendor Live Wiring (Cambium ePMP & Ubiquiti Wave):** Promote ePMP and Wave out of test-only modules into the live poller and backup pipeline first (inventory + encrypted backups + read-only drift), then add bench-verified firmware and safe config apply per vendor.
+6. **Slice 6 — v1-Aligned UI & Cutover:** Port the familiar v1 operator UI to the v2 API (fleet table, signal health, firmware, auto-update, compliance, device drawer, YubiKey arming prompt), complete DR bundles and 2,000-device load proof, and cut over from Python v1 to Rust v2.0.

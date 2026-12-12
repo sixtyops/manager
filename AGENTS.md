@@ -1,20 +1,18 @@
 # AGENTS.md
 
-SixtyOps Manager automates firmware updates for Tachyon devices.
+SixtyOps Manager keeps WISP firmware up to date safely and ensures config compliance across a multi-vendor fleet requiring high uptime.
 Follow this file before work. `CLAUDE.md` is a symlink to it; keep one source.
 
 ## North star
 
-All work in this repository serves the Treehouse north star ([sixtyops/treehouse-architecture#4284](https://github.com/sixtyops/treehouse-architecture/issues/4284)):
+All work in this repository serves [Manager North Star v3](docs/north-star.md) and the Treehouse north star ([sixtyops/treehouse-architecture#4284](https://github.com/sixtyops/treehouse-architecture/issues/4284)):
 
-1. **Treehouse runs itself safely.** Systems stay current and healthy without tending. Changes happen automatically and safely, and only within work that a human approved.
-2. **Problems fix themselves.** Faults are resolved without a person. A physical fault degrades service in a way that customers do not notice, until someone can visit at a convenient time.
-3. **Anyone comfortable on a ladder can fix what remains.** Field work needs no technical knowledge. Everything else happens remotely within minutes, and the system learns from the field work.
+1. **Keep WISP firmware current and configs compliant safely** across a multi-vendor fleet (Tachyon Networks, Cambium ePMP, Ubiquiti Wave) requiring high uptime.
+2. **Physical human arming of work.** Agents may inspect, preview, prepare, stage, and oversee operations, but arming fleet-mutating writes requires physical human proof via hardware YubiKey (FIDO2/WebAuthn touch bound to the exact plan and window).
+3. **Stay close to the v1 UI.** Reuse the proven Python v1 layout (`updater/templates/monitor.html` and [UI_STYLE_GUIDE.md](UI_STYLE_GUIDE.md)) for Manager 2.0 rather than inventing a speculative greenfield UI.
+4. **Lean scale.** Target 2,000 devices on one server (≤2 average CPU cores, ≤2 GiB RAM, <90s p95 health poll) with a clear path to 10,000 devices.
 
-Judge each change by one test: does it remove a human step or a failure that customers notice? A router change needs a plan that a human approved.
-
-For architecture decisions, target 2,000 devices on one server and growth to
-10,000 by adding worker servers, with low CPU and memory use (Isaac, 2026-12-08).
+Judge each change by one test: does it advance a wired vertical slice that removes a human step or prevents a customer-visible failure?
 
 ## Agent rules
 
@@ -22,11 +20,14 @@ Follow this file. These rules match `AGENT_LOOP_REPO_RULES` in
 `dev-host/config/sixtyops-manager-loop.env`. They bind loop workers.
 Operational how-to documents do not grant approval to exceed these limits.
 
-- Design Manager as a standalone Tachyon product. Use Manager's data and the
-  device APIs it calls; never require an outside system.
+- Design Manager as a standalone multi-vendor product (Tachyon, Cambium ePMP, Ubiquiti Wave first). Use Manager's data and direct device APIs; never require an outside system (OpenBao, NetBox, Oxidized, Signal stay optional).
+- **Build thin vertical slices—no long tails.** Do not add new `#[allow(dead_code)]` / `#[expect(dead_code)]` production modules, orphaned files under `rust/src/`, `#[cfg(test)]`-gated production vendor drivers, or empty `&[]` proof/evidence tables without a wired production caller. Every PR must either wire real end-to-end capability or retire baseline debt.
+- **Separate protocol proof from release approval.** Bench proof verifies a vendor/family update or apply mechanic; runtime operator approval plus YubiKey arming, hold, ramp, and halt-on-first-failure govern individual firmware releases.
+- **PR subject and description = the prompt.** Every PR title (subject) must summarize the prompt given to the agent, and the PR description must start with `## Prompt` containing the exact prompt given to the agent to generate the solution. Follow [.github/pull_request_template.md](.github/pull_request_template.md).
+- **Run the opinionated linter first.** Run `python3 scripts/lint_manager.py` on every change before pushing or requesting review. Deterministic lint catches architecture drift, dead-code accumulation, and prompt-contract violations faster and more reliably than agentic code review.
 
 - Branch from `main` and target `main`. Never push directly to `main`.
-  Use one feature per branch and PR. Use a conventional-commit PR title.
+  Use one feature per branch and PR.
 - Add one `changelog.d/<issue-number>.<kind>.md` fragment for each user-facing
   change. Use `added`, `changed`, `fixed`, `removed`, or `security` as the kind.
   Keep commits focused and atomic. Use conventional commit messages.
@@ -105,9 +106,7 @@ before retry. Use cancel-safe selects and supervise tasks through shutdown.
 Deny unsafe code unless design review approves a local exception with a
 `SAFETY:` comment.
 
-Once the workspace exists, run the Cargo checks from `rust/`. CI must pass
-rustfmt `--check`, Clippy `-D warnings` with pedantic, `cargo deny`, `cargo test`,
-and the repository's `acceptance/` suite. Use the commands in the Rust standards.
+Once the workspace exists, run the opinionated linter and Cargo checks from the repo root and `rust/`. CI must pass `python3 scripts/lint_manager.py`, rustfmt `--check`, Clippy `-D warnings` with pedantic and panic/todo bans, `cargo deny`, `cargo test`, and the repository's `acceptance/` suite. Use the commands in the Rust standards.
 
 ## Release workflow
 
@@ -251,9 +250,9 @@ Fable reviewers use the [UI review checks](https://github.com/isolson/agentic-pr
 Reviewers and owners use the [safety and bench checks](https://github.com/isolson/agentic-processes/blob/master/docs/safety-and-bench-checks.md) for bench, safety-gate, deploy, and test work.
 
 Before UI changes, read [UI_STYLE_GUIDE.md](UI_STYLE_GUIDE.md),
-[UI principles](docs/ui-principles.md), and the existing flow. Reuse its tokens,
-components, and operator terms. Keep "Keep my fleet current" as the primary task.
-The design system and [one-right-way](docs/one-right-way.md) take precedence
+[UI principles](docs/ui-principles.md), and the existing v1 flow (`updater/templates/monitor.html`). Stay close to the v1 UI layout, tokens,
+components, and operator terms for Manager 2.0 rather than redesigning from scratch. Keep firmware updates, config compliance, and hardware YubiKey arming clear and direct.
+The design system and [North Star v3](docs/north-star.md) take precedence
 over generic design or marketing defaults. Distinguish shipped behavior from targets.
 
 Read `.claude/skills/frontend-design/SKILL.md` for UI work, including `static/`
