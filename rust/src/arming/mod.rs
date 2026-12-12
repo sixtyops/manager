@@ -1,6 +1,8 @@
 //! Hardware-backed WebAuthn proof and durable work grants.
 
+mod attestation;
 mod web;
+pub(crate) use attestation::load_roots;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};

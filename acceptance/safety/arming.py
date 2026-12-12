@@ -3,12 +3,17 @@
 import base64
 import hashlib
 import json
+import os
 import sqlite3
 from datetime import date, timedelta
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+from datetime import datetime, timedelta, timezone
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 
@@ -47,7 +52,17 @@ def _arm_window(client, database_path, job_id, window_key):
     client_json = _client_data("webauthn.create", challenge.json()["challenge"], origin)
     auth_data = _authenticator_data(origin, 0x45, credential_id)
     public_key = key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
-    signature = key.sign(auth_data + hashlib.sha256(client_json).digest(), ec.ECDSA(hashes.SHA256()))
+    root_key = serialization.load_pem_private_key(open(os.environ["ACCEPTANCE_ARMING_ROOT_KEY"], "rb").read(), password=None)
+    attestation_key = ec.generate_private_key(ec.SECP256R1())
+    root_cert = x509.load_pem_x509_certificate(open(os.environ["MANAGER_ARMING_ATTESTATION_ROOTS_PEM"], "rb").read())
+    leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Acceptance FIDO Attestation")])
+    leaf = (x509.CertificateBuilder().subject_name(leaf_name).issuer_name(root_cert.subject)
+        .public_key(attestation_key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.now(timezone.utc) - timedelta(minutes=1))
+        .not_valid_after(datetime.now(timezone.utc) + timedelta(hours=1))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .sign(root_key, hashes.SHA256()))
+    signature = attestation_key.sign(auth_data + hashlib.sha256(client_json).digest(), ec.ECDSA(hashes.SHA256()))
     registered = client.post("/api/arming/keys", json={
         "challenge_id": challenge.json()["id"],
         "credential_id": _b64(credential_id),
@@ -55,6 +70,8 @@ def _arm_window(client, database_path, job_id, window_key):
         "client_data_json": _b64(client_json),
         "authenticator_data": _b64(auth_data),
         "signature": _b64(signature),
+        "attestation_signature": _b64(signature),
+        "attestation_x5c": [_b64(leaf.public_bytes(serialization.Encoding.DER))],
         "aaguid": "00000000-0000-0000-0000-000000000000",
         "attestation_format": "acceptance",
         "label": "Acceptance test key",

@@ -9,6 +9,14 @@ use super::{
 };
 
 #[test]
+fn hardware_attestation_fails_closed_without_trusted_roots() {
+    assert!(
+        super::attestation::verify(&[], &[String::from("not-a-certificate")], "", &[], &[], &[])
+            .is_err()
+    );
+}
+
+#[test]
 fn rejects_expired_and_replayed_challenges() {
     assert!(ensure_challenge_live(9, None, 10).is_err());
     assert!(ensure_challenge_live(11, Some(10), 10).is_err());

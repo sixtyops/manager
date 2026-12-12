@@ -20,6 +20,7 @@ use crate::{
 struct Web {
     pool: SqlitePool,
     origin: Url,
+    roots: Vec<x509_cert::Certificate>,
 }
 
 #[derive(Deserialize)]
@@ -34,8 +35,8 @@ struct Register {
     public_key_sec1: String,
     client_data_json: String,
     authenticator_data: String,
-    signature: Option<String>,
-    aaguid: Option<String>,
+    attestation_x5c: Vec<String>,
+    attestation_signature: String,
     attestation_format: Option<String>,
     label: String,
 }
@@ -60,10 +61,15 @@ struct Key {
     revoked_at: Option<i64>,
 }
 
-pub(crate) fn admin_router(pool: SqlitePool, origin: &Url) -> Router {
+pub(crate) fn admin_router(
+    pool: SqlitePool,
+    origin: &Url,
+    roots: Vec<x509_cert::Certificate>,
+) -> Router {
     let web = Web {
         pool,
         origin: origin.clone(),
+        roots,
     };
     Router::new()
         .route("/api/arming/keys/challenge", post(register_challenge))
@@ -129,9 +135,6 @@ async fn register(
     let auth_data = URL_SAFE_NO_PAD
         .decode(input.authenticator_data)
         .map_err(|_| AuthError::Input)?;
-    let signature = URL_SAFE_NO_PAD
-        .decode(input.signature.ok_or(AuthError::Input)?)
-        .map_err(|_| AuthError::Input)?;
     if input.label.trim().is_empty() || input.label.len() > 120 {
         return Err(AuthError::Input);
     }
@@ -149,16 +152,24 @@ async fn register(
         row.try_get("now")?,
     )
     .map_err(|_| AuthError::Input)?;
-    verify_registration(
+    let fingerprint = verify_registration(
         &web.origin,
         &challenge,
         &client_json,
         &auth_data,
-        &signature,
         &credential,
         &public_key,
+        &input.attestation_x5c,
+        &input.attestation_signature,
+        &web.roots,
     )
-    .map_err(|()| AuthError::Input)?;
+    .map_err(|()| {
+        if web.roots.is_empty() {
+            AuthError::AttestationRootsUnconfigured
+        } else {
+            AuthError::Input
+        }
+    })?;
     let used=sqlx::query("UPDATE arming_challenges SET used_at=unixepoch() WHERE id=? AND used_at IS NULL AND expires_at>unixepoch()")
         .bind(input.challenge_id).execute(&mut *tx).await?;
     if used.rows_affected() != 1 {
@@ -172,7 +183,7 @@ async fn register(
         admin.request_id(),
         "arming.key_registered",
         key.get("id"),
-        json!({"result":"accepted", "aaguid":input.aaguid, "attestation_format":input.attestation_format}),
+        json!({"result":"accepted", "aaguid":auth_data.get(37..53).map(|v| URL_SAFE_NO_PAD.encode(v)), "attestation_format":input.attestation_format, "attestation_certificate_sha256":fingerprint}),
     )
     .await?;
     tx.commit().await?;
@@ -387,21 +398,26 @@ async fn audit(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep WebAuthn registration checks together"
+)]
 fn verify_registration(
     origin: &Url,
     challenge: &[u8],
     client_json: &[u8],
     authenticator_data: &[u8],
-    signature: &[u8],
     credential_id: &[u8],
     public_key: &[u8],
-) -> Result<(), ()> {
+    x5c: &[String],
+    attestation_signature: &str,
+    roots: &[x509_cert::Certificate],
+) -> Result<String, ()> {
     let data: super::ClientData = serde_json::from_slice(client_json).map_err(|_| ())?;
     if data.kind != "webauthn.create"
         || data.origin != origin.origin().ascii_serialization()
         || URL_SAFE_NO_PAD.decode(data.challenge).map_err(|_| ())? != challenge
         || authenticator_data.len() < 55
-        || signature.is_empty()
     {
         return Err(());
     }
@@ -419,136 +435,50 @@ fn verify_registration(
     {
         return Err(());
     }
-    let key = VerifyingKey::from_sec1_bytes(public_key).map_err(|_| ())?;
-    let signature = p256::ecdsa::Signature::from_der(signature)
-        .or_else(|_| p256::ecdsa::Signature::from_slice(signature))
-        .map_err(|_| ())?;
-    let mut signed = authenticator_data.to_vec();
-    signed.extend(sha2::Sha256::digest(client_json));
-    p256::ecdsa::signature::Verifier::verify(&key, &signed, &signature).map_err(|_| ())?;
-    Ok(())
+    super::attestation::verify(
+        roots,
+        x5c,
+        attestation_signature,
+        authenticator_data,
+        client_json,
+        public_key,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::verify_registration;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use p256::ecdsa::{SigningKey, signature::Signer};
     use serde_json::json;
     use sha2::{Digest, Sha256};
     use url::Url;
 
-    type Registration = (Url, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
-
-    fn registration(flags: u8) -> Option<Registration> {
-        let origin = Url::parse("https://manager.example").ok()?;
-        let challenge = b"registration-challenge".to_vec();
-        let credential = b"credential-id".to_vec();
-        let key = SigningKey::from_bytes((&[7_u8; 32]).into()).ok()?;
-        let client = json!({"type":"webauthn.create","challenge":URL_SAFE_NO_PAD.encode(&challenge),"origin":"https://manager.example"}).to_string().into_bytes();
+    #[test]
+    fn registration_fails_closed_without_trusted_roots() {
+        let Ok(origin) = Url::parse("https://manager.example") else {
+            return;
+        };
+        let challenge = b"registration-challenge";
+        let client = json!({"type":"webauthn.create","challenge":URL_SAFE_NO_PAD.encode(challenge),"origin":"https://manager.example"}).to_string().into_bytes();
         let mut auth = Sha256::digest(b"manager.example").to_vec();
-        auth.push(flags);
+        auth.push(0x45);
         auth.extend(0_u32.to_be_bytes());
         auth.extend([0_u8; 16]);
-        auth.extend(u16::try_from(credential.len()).ok()?.to_be_bytes());
-        auth.extend(&credential);
-        let mut signed = auth.clone();
-        signed.extend(Sha256::digest(&client));
-        let signature: p256::ecdsa::Signature = key.sign(&signed);
-        Some((
-            origin,
-            challenge,
-            client,
-            auth,
-            signature.to_der().as_bytes().to_vec(),
-            credential,
-        ))
-    }
-
-    #[test]
-    fn accepts_signed_registration_with_attested_credential_id() {
-        let Some((origin, challenge, client, auth, signature, credential)) = registration(0x45)
-        else {
-            return;
-        };
-        let Ok(key) = SigningKey::from_bytes((&[7_u8; 32]).into()) else {
-            return;
-        };
+        auth.extend(1_u16.to_be_bytes());
+        auth.push(7);
         assert!(
             verify_registration(
                 &origin,
-                &challenge,
+                challenge,
                 &client,
                 &auth,
-                &signature,
-                &credential,
-                key.verifying_key().to_sec1_point(false).as_bytes()
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn rejects_missing_or_tampered_registration_signature() {
-        let Some((origin, challenge, client, auth, signature, credential)) = registration(0x45)
-        else {
-            return;
-        };
-        let Ok(key) = SigningKey::from_bytes((&[7_u8; 32]).into()) else {
-            return;
-        };
-        let public = key.verifying_key().to_sec1_point(false);
-        assert!(
-            verify_registration(
-                &origin,
-                &challenge,
-                &client,
-                &auth,
+                &[7],
+                &[4; 65],
                 &[],
-                &credential,
-                public.as_bytes()
+                "",
+                &[]
             )
             .is_err()
         );
-        let mut tampered = signature;
-        tampered[0] ^= 1;
-        assert!(
-            verify_registration(
-                &origin,
-                &challenge,
-                &client,
-                &auth,
-                &tampered,
-                &credential,
-                public.as_bytes()
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn rejects_registration_without_attested_presence_and_verification_flags() {
-        for flags in [0x44, 0x41, 0x05] {
-            let Some((origin, challenge, client, auth, signature, credential)) =
-                registration(flags)
-            else {
-                return;
-            };
-            let Ok(key) = SigningKey::from_bytes((&[7_u8; 32]).into()) else {
-                return;
-            };
-            assert!(
-                verify_registration(
-                    &origin,
-                    &challenge,
-                    &client,
-                    &auth,
-                    &signature,
-                    &credential,
-                    key.verifying_key().to_sec1_point(false).as_bytes()
-                )
-                .is_err()
-            );
-        }
     }
 }

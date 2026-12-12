@@ -6,11 +6,16 @@ import socket
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 REPO = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
@@ -81,7 +86,17 @@ class Target:
                     if attempt + 1 == attempts or not _address_in_use(log_path, log_offset):
                         raise
                     continue
-                yield manager
+                if self.name == "rust":
+                    os.environ["MANAGER_ARMING_ATTESTATION_ROOTS_PEM"] = str(self.work_dir / "arming-root.pem")
+                    os.environ["ACCEPTANCE_ARMING_ROOT_KEY"] = str(self.work_dir / "arming-root-key.pem")
+                try:
+                    yield manager
+                finally:
+                    if self.name == "rust":
+                        os.environ.pop("MANAGER_ARMING_ATTESTATION_ROOTS_PEM", None)
+                        os.environ.pop("ACCEPTANCE_ARMING_ROOT_KEY", None)
+                        (self.work_dir / "arming-root.pem").unlink(missing_ok=True)
+                        (self.work_dir / "arming-root-key.pem").unlink(missing_ok=True)
                 return
 
     @contextmanager
@@ -117,6 +132,20 @@ class Target:
 
             command = self.start_command
             if self.name == "rust":
+                root_key = ec.generate_private_key(ec.SECP256R1())
+                name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Acceptance FIDO Root")])
+                root = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                    .public_key(root_key.public_key()).serial_number(x509.random_serial_number())
+                    .not_valid_before(datetime.now(timezone.utc) - timedelta(minutes=1))
+                    .not_valid_after(datetime.now(timezone.utc) + timedelta(days=1))
+                    .add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)
+                    .sign(root_key, hashes.SHA256()))
+                root_path = self.work_dir / "arming-root.pem"
+                root_path.write_bytes(root.public_bytes(serialization.Encoding.PEM))
+                root_key_path = self.work_dir / "arming-root-key.pem"
+                root_key_path.write_bytes(root_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+                env["MANAGER_ARMING_ATTESTATION_ROOTS_PEM"] = str(root_path)
+                env["ACCEPTANCE_ARMING_ROOT_KEY"] = str(root_key_path)
                 env.update(
                     MANAGER_HOST=HOST,
                     MANAGER_PORT=str(port),

@@ -110,7 +110,7 @@ impl Session {
                 admission.clone(),
             ))
             .merge(crate::recovery::web::router(store.clone()))
-            .merge(crate::arming::admin_router(pool.clone(), origin)),
+            .merge(crate::arming::admin_router(pool.clone(), origin, Vec::new())),
             bootstrap::example_inventory_router(inventory.clone())
                 .merge(crate::admission::router(admission))
                 .merge(crate::executor::router(pool.clone()))

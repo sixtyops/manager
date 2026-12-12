@@ -91,6 +91,13 @@ pub async fn serve_with_backup_clock(
         return Err(StartupError::ConfigWorkerUnavailable);
     }
     let public_origin = config.public_origin()?;
+    let attestation_roots = config
+        .arming_attestation_roots_pem
+        .as_deref()
+        .map(crate::arming::load_roots)
+        .transpose()
+        .map_err(|()| ConfigError::AttestationRoots)?
+        .unwrap_or_default();
     let bind_address = config.bind_address();
 
     #[cfg(unix)]
@@ -138,6 +145,7 @@ pub async fn serve_with_backup_clock(
                 .merge(arming::admin_router(
                     database.pool().clone(),
                     &public_origin,
+                    attestation_roots,
                 ))
                 .merge(snapshots::backup_api::pin_router(inventory.clone())),
             inventory::router(inventory.clone())

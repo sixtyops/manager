@@ -2,11 +2,15 @@ import base64
 import hashlib
 import json
 import sqlite3
+import os
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
+from cryptography import x509
+from cryptography.x509.oid import NameOID
 from acceptance.auth import complete_setup
 
 from acceptance.auth import login
@@ -69,22 +73,62 @@ def test_hardware_key_register_arm_replay_and_revoke(manager, admin_password):
         )
         client_json = _client_data("webauthn.create", registration_challenge, origin)
         auth_data = _registration_data(origin, credential_id)
+        root_key = load_pem_private_key(open(os.environ["ACCEPTANCE_ARMING_ROOT_KEY"], "rb").read(), password=None)
+        root_cert = x509.load_pem_x509_certificate(open(os.environ["MANAGER_ARMING_ATTESTATION_ROOTS_PEM"], "rb").read())
+        attestation_key = ec.generate_private_key(ec.SECP256R1())
+        leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Acceptance attestation")])
+        leaf = (x509.CertificateBuilder().subject_name(leaf_name).issuer_name(root_cert.subject)
+            .public_key(attestation_key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.now(timezone.utc) - timedelta(minutes=1))
+            .not_valid_after(datetime.now(timezone.utc) + timedelta(hours=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(root_key, hashes.SHA256()))
+        attestation_signature = attestation_key.sign(auth_data + hashlib.sha256(base64.urlsafe_b64decode(client_json + "==")).digest(), ec.ECDSA(hashes.SHA256()))
         registration = {
             "challenge_id": challenge.json()["id"],
             "credential_id": _b64(credential_id),
             "public_key_sec1": _b64(public_key),
             "client_data_json": client_json,
             "authenticator_data": _b64(auth_data),
-            "signature": _registration_signature(key, base64.urlsafe_b64decode(client_json + "=="), auth_data),
+            "attestation_signature": _b64(attestation_signature),
+            "attestation_x5c": [_b64(leaf.public_bytes(Encoding.DER))],
             "aaguid": "00000000-0000-0000-0000-000000000000",
             "attestation_format": "packed",
             "label": "Acceptance key",
         }
         missing_signature = dict(registration)
-        missing_signature.pop("signature")
-        assert client.post("/api/arming/keys", json=missing_signature).status_code == 400
-        tampered_signature = dict(registration, signature=_b64(b"tampered"))
+        missing_signature.pop("attestation_signature")
+        assert client.post("/api/arming/keys", json=missing_signature).status_code in {400, 422}
+        tampered_signature = dict(registration, attestation_signature=_b64(b"tampered"))
         assert client.post("/api/arming/keys", json=tampered_signature).status_code == 400
+        software = ec.generate_private_key(ec.SECP256R1())
+        software_cert = (x509.CertificateBuilder().subject_name(leaf_name).issuer_name(leaf_name)
+            .public_key(software.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.now(timezone.utc) - timedelta(minutes=1))
+            .not_valid_after(datetime.now(timezone.utc) + timedelta(hours=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(software, hashes.SHA256()))
+        self_attested = dict(registration, attestation_x5c=[_b64(software_cert.public_bytes(Encoding.DER))])
+        assert client.post("/api/arming/keys", json=self_attested).status_code in {400, 403}
+        credential_leaf = (x509.CertificateBuilder().subject_name(leaf_name).issuer_name(root_cert.subject)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.now(timezone.utc) - timedelta(minutes=1))
+            .not_valid_after(datetime.now(timezone.utc) + timedelta(hours=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(root_key, hashes.SHA256()))
+        same_key = dict(registration, attestation_x5c=[_b64(credential_leaf.public_bytes(Encoding.DER))],
+            attestation_signature=_registration_signature(key, base64.urlsafe_b64decode(client_json + "=="), auth_data))
+        assert client.post("/api/arming/keys", json=same_key).status_code == 400
+        foreign_root_key = ec.generate_private_key(ec.SECP256R1())
+        foreign_root_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Untrusted acceptance root")])
+        foreign_leaf = (x509.CertificateBuilder().subject_name(leaf_name).issuer_name(foreign_root_name)
+            .public_key(attestation_key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.now(timezone.utc) - timedelta(minutes=1))
+            .not_valid_after(datetime.now(timezone.utc) + timedelta(hours=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(foreign_root_key, hashes.SHA256()))
+        untrusted = dict(registration, attestation_x5c=[_b64(foreign_leaf.public_bytes(Encoding.DER))])
+        assert client.post("/api/arming/keys", json=untrusted).status_code == 400
         for flags in (0x44, 0x41, 0x05):
             invalid_flags = dict(registration, authenticator_data=_b64(_registration_data(origin, credential_id, flags)))
             assert client.post("/api/arming/keys", json=invalid_flags).status_code == 400

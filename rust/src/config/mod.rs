@@ -17,6 +17,7 @@ pub(crate) struct Config {
     public_origin: Option<String>,
     pub(crate) db_path: PathBuf,
     pub(crate) key_dir: PathBuf,
+    pub(crate) arming_attestation_roots_pem: Option<String>,
     #[serde(rename = "config_worker_enabled")]
     pub(crate) worker_enabled: bool,
 }
@@ -29,6 +30,7 @@ impl Default for Config {
             public_origin: None,
             db_path: PathBuf::from("data/manager.db"),
             key_dir: PathBuf::from("keys"),
+            arming_attestation_roots_pem: None,
             worker_enabled: false,
         }
     }
@@ -71,6 +73,11 @@ pub enum ConfigError {
         "Manager serves HTTP on loopback only. Bind MANAGER_HOST to 127.0.0.1 or ::1. For remote access, use a TLS reverse proxy on the same host and set MANAGER_PUBLIC_ORIGIN to its HTTPS origin."
     )]
     AuthTransport,
+    /// The hardware attestation root file is invalid or empty.
+    #[error(
+        "Set MANAGER_ARMING_ATTESTATION_ROOTS_PEM to a valid PEM file of trusted FIDO2 root certificates."
+    )]
+    AttestationRoots,
 }
 
 impl Config {
@@ -106,6 +113,9 @@ impl Config {
                 .parse()
                 .map_err(|_| ConfigError::Override("MANAGER_CONFIG_WORKER_ENABLED"))?;
         }
+        if let Some(path) = env_value("MANAGER_ARMING_ATTESTATION_ROOTS_PEM")? {
+            config.arming_attestation_roots_pem = Some(path);
+        }
         if config.port == 0 {
             return Err(ConfigError::Port);
         }
@@ -114,6 +124,11 @@ impl Config {
         }
         if config.key_dir.as_os_str().is_empty() {
             return Err(ConfigError::KeyDirectory);
+        }
+        if let Some(path) = &config.arming_attestation_roots_pem
+            && (path.trim().is_empty() || crate::arming::load_roots(path).is_err())
+        {
+            return Err(ConfigError::AttestationRoots);
         }
         Ok(config)
     }

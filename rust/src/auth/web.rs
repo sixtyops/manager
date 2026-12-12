@@ -355,7 +355,9 @@ impl AuthError {
             }
             Self::Duplicate | Self::Configured => StatusCode::CONFLICT,
             Self::Unauthenticated | Self::BadCredentials => StatusCode::UNAUTHORIZED,
-            Self::Forbidden | Self::Origin => StatusCode::FORBIDDEN,
+            Self::Forbidden | Self::Origin | Self::AttestationRootsUnconfigured => {
+                StatusCode::FORBIDDEN
+            }
             Self::Limited(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Crypto | Self::Storage(_) => {
                 tracing::error!("auth.unavailable");
