@@ -12,8 +12,12 @@
 - Keep device identity, checked address changes, and offline history as
   described below.
 - Keep Firmware Hold by firmware family. Operators set `firmware_window_ramp_minutes` (30-120) in settings for the first used maintenance windows for each new firmware family or artifact; later windows use the normal schedule. Scheduler status shows the persisted cutoff and ramp window ordinal.
-- Run CPEs, then APs, then switches. Process one device write and recovery
-  sequence at a time.
+- Run CPEs, then APs, then switches per site. Keep canary/soak (`ramp_ordinal == 1`)
+  strictly serial (one device write and recovery sequence at a time across the
+  rollout); post-soak (`ramp_ordinal >= 2`) permits explicit bounded cross-site
+  waves (`max_concurrent` in `1..=16`, default `1`) with at most one active
+  write per `site_id`, preserving `CPE -> AP -> Switch` order per site and
+  halting immediately on the first failure.
 - Persist the first failure and the maintenance-window cutoff. Stop new starts
   at the cutoff, finish active recovery, and continue remaining devices in a
   later window.

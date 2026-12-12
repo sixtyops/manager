@@ -239,12 +239,16 @@ pub(crate) async fn create_rollout(
     )
     .await
     .map_err(|error| rollout_error(&error))?;
-    let mut tx = store.database.begin().await.map_err(|_| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Firmware rollout audit failed.",
-        )
-    })?;
+    let mut tx = store
+        .database
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Firmware rollout audit failed.",
+            )
+        })?;
     admin
         .record(&mut tx, "firmware.rollout.created", id)
         .await
@@ -496,7 +500,7 @@ async fn audit(
     event: &str,
     id: i64,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    let mut tx = db.begin().await.map_err(|_| {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await.map_err(|_| {
         api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Firmware rollout audit failed.",
