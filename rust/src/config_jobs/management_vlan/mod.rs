@@ -154,6 +154,18 @@ mod tests {
         }
     }
     impl StageExecutor for FakeExec {
+        fn observe<'a>(
+            &'a self,
+            _job_id: i64,
+            _targets: &'a [i64],
+            _stage_started_at_ms: i64,
+            _expected_roster: Option<Vec<String>>,
+            _readback_verified: Option<bool>,
+        ) -> crate::config_jobs::runner::BoxFut<'a, Option<crate::config_jobs::health::GateInput>>
+        {
+            Box::pin(async { None })
+        }
+
         fn outstanding_apply_attempt(
             &self,
             _j: i64,

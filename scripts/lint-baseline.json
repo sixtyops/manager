@@ -3,7 +3,6 @@
   "note": "Shrink-only debt ratchet for Manager 2.0. Never add new entries; retire entries with --shrink-baseline.",
   "dead_code": {
     "rust/src/config_jobs/client_isolation/mod.rs": 1,
-    "rust/src/config_jobs/health/mod.rs": 1,
     "rust/src/config_jobs/management_vlan/mod.rs": 1,
     "rust/src/config_jobs/scheduler.rs": 1,
     "rust/src/config_jobs/supervised/mod.rs": 1,

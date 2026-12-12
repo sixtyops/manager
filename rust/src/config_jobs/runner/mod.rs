@@ -18,6 +18,9 @@ use crate::queue::{
     windows::WindowSettings,
 };
 
+#[path = "evidence.rs"]
+mod evidence;
+
 pub(crate) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Result of an executor write, with its full read-back verdict.
@@ -62,6 +65,14 @@ pub(crate) enum ReconcileOutcome {
 /// tests bind a fake. Rollback receives only the failed stage's targets
 /// and the stored pre-stage snapshot reference.
 pub(crate) trait StageExecutor: Send + Sync {
+    fn observe<'a>(
+        &'a self,
+        job_id: i64,
+        targets: &'a [i64],
+        stage_started_at_ms: i64,
+        expected_roster: Option<Vec<String>>,
+        readback_verified: Option<bool>,
+    ) -> BoxFut<'a, Option<GateInput>>;
     /// Return the durable apply attempt dispatched for this job, if any.
     fn outstanding_apply_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>>;
     /// Return the durable rollback attempt dispatched for this job, if any.
@@ -433,7 +444,10 @@ pub(crate) async fn apply_stage(
     if stage.state != pending(kind) {
         return Err(Error::NotReady);
     }
-    let pre = health::evaluate(config, &preflight);
+    let preflight = evidence::collect(exec, job_id, targets, &preflight, None)
+        .await
+        .unwrap_or(preflight);
+    let pre = health::evaluate_preflight(config, &preflight);
     match pre.outcome {
         Outcome::Pause => {
             transition(pool, job_id, StageState::Paused, "upstream unavailable").await?;
@@ -460,6 +474,9 @@ pub(crate) async fn apply_stage(
         transition(pool, job_id, StageState::Held, "write outcome uncertain").await?;
         return Ok(RunnerOutcome::Held);
     }
+    let postflight = evidence::collect(exec, job_id, targets, &preflight, Some(true))
+        .await
+        .unwrap_or(postflight);
     finish_verifying(
         pool,
         exec,
@@ -584,7 +601,7 @@ pub(crate) async fn reconcile_outstanding(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config_jobs::health::{ApprovedSignalMcs, Roster};
+    use crate::config_jobs::health::Roster;
     use crate::{
         admission::ClaimWriter,
         auth::standards::drift::{Plan, PlanKey},
@@ -619,6 +636,16 @@ mod tests {
         }
     }
     impl StageExecutor for Fake {
+        fn observe<'a>(
+            &'a self,
+            _job_id: i64,
+            _targets: &'a [i64],
+            _stage_started_at_ms: i64,
+            _expected_roster: Option<Vec<String>>,
+            _readback_verified: Option<bool>,
+        ) -> BoxFut<'a, Option<GateInput>> {
+            Box::pin(async { None })
+        }
         fn outstanding_apply_attempt(&self, _j: i64) -> BoxFut<'_, Option<i64>> {
             Box::pin(async { Some(107) })
         }
@@ -991,14 +1018,7 @@ mod tests {
     }
 
     fn config() -> GateConfig {
-        GateConfig {
-            signal_mcs: Some(ApprovedSignalMcs {
-                source_id: "poll-v1".into(),
-                min_signal_dbm: -70,
-                min_mcs: 5,
-            }),
-            ..GateConfig::default()
-        }
+        GateConfig::config_compliance()
     }
     fn stamped<T>(s: EvidenceSource, at: i64, v: T) -> Stamped<T> {
         Stamped {
@@ -1025,14 +1045,6 @@ mod tests {
                             vec![]
                         },
                         completed_at_ms: if roster_ok { Some(START + 1_000) } else { None },
-                    },
-                )),
-                Evidence::SignalMcs(stamped(
-                    EvidenceSource::SignalMcs("poll-v1".into()),
-                    NOW,
-                    crate::config_jobs::health::SignalMcs {
-                        signal_dbm: -60,
-                        mcs: 9,
                     },
                 )),
             ],

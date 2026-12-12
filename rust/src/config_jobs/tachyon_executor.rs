@@ -8,9 +8,10 @@ use tokio::time::Instant;
 
 use crate::{
     admission::{ClaimWriter, clock},
+    config_jobs::health::{Evidence, EvidenceSource, GateInput, Roster, Stamped},
     config_jobs::runner::{BoxFut, ReconcileOutcome, StageExecutor, WriteOutcome},
     queue::{DispatchFence, Lease, Queue},
-    read_contract::{Credential, ExpectedIdentity, Role, Target},
+    read_contract::{Credential, ExpectedIdentity, ReadOutcome, Role, Target},
     recovery::SecretStore,
     tachyon::write::SafeFields,
 };
@@ -52,6 +53,102 @@ impl TachyonExecutor {
             Some((attempt_id, _)) => WriteOutcome::Failed { attempt_id },
             None => WriteOutcome::Failed { attempt_id: 0 },
         }
+    }
+
+    async fn observe_live(
+        &self,
+        _job_id: i64,
+        targets: &[i64],
+        stage_started_at_ms: i64,
+        expected_roster: Option<Vec<String>>,
+        readback_verified: Option<bool>,
+    ) -> Option<GateInput> {
+        let now_ms = crate::admission::clock().utc_ms;
+        let mut evidence = Vec::new();
+        let observed = async {
+            let target_id = targets.first().copied().filter(|_| targets.len() == 1)?;
+            let row = sqlx::query_as::<_, (String, String, Option<String>, Option<Vec<u8>>, String, i64)>(
+                "SELECT d.ip, d.model, d.verified_serial, d.pinned_fingerprint, d.secret_id, d.secret_version
+                 FROM devices d WHERE d.id = ? AND d.vendor = 'tachyon' COLLATE NOCASE AND d.role = 'ap'",
+            )
+            .bind(target_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()??;
+            let (ip, model, serial, pin, secret_id, secret_version) = row;
+            let (serial, pin, ip) = (
+                serial?,
+                pin.and_then(|pin| <[u8; 32]>::try_from(pin).ok())?,
+                ip.parse::<IpAddr>().ok()?,
+            );
+            let secret = self
+                .store
+                .secret_for_poll(&secret_id, secret_version, false)
+                .await
+                .ok()?;
+            let connection: Value = serde_json::from_slice(&secret).ok()?;
+            let (username, password) = (
+                connection.get("username")?.as_str()?,
+                connection.get("password")?.as_str()?,
+            );
+            let expected = ExpectedIdentity {
+                model,
+                role: Role::Ap,
+                verified_serial: Some(serial),
+            };
+            let target = Target {
+                address: SocketAddr::new(ip, 443),
+                approved_pin: Some(pin),
+                expected: &expected,
+                deadline: Instant::now() + std::time::Duration::from_secs(60),
+            };
+            match crate::tachyon::poll(target, &Credential { username, password }).await {
+                Ok(ReadOutcome::Verified { identity, .. }) => {
+                    let peers = identity.peers.map(|peers| {
+                        let mut returned = peers.into_iter().map(|peer| peer.mac).collect::<Vec<_>>();
+                        returned.sort_unstable();
+                        returned.dedup();
+                        returned
+                    });
+                    Some(peers)
+                }
+                Ok(ReadOutcome::TrustPending(_)) | Err(_) => None,
+            }
+        }
+        .await;
+        evidence.push(Evidence::Upstream(Stamped {
+            source: EvidenceSource::UpstreamProbe,
+            observed_at_ms: now_ms,
+            value: observed.is_some(),
+        }));
+        if let Some(Some(returned)) = observed {
+            let expected = expected_roster.unwrap_or_else(|| returned.clone());
+            let completed_at_ms = expected
+                .iter()
+                .all(|peer| returned.contains(peer))
+                .then_some(now_ms);
+            evidence.push(Evidence::CpeRoster(Stamped {
+                source: EvidenceSource::RosterObservation,
+                observed_at_ms: now_ms,
+                value: Roster {
+                    expected,
+                    returned,
+                    completed_at_ms,
+                },
+            }));
+        }
+        if let Some(value) = readback_verified {
+            evidence.push(Evidence::ManagementReadback(Stamped {
+                source: EvidenceSource::ExecutorReadback,
+                observed_at_ms: now_ms,
+                value,
+            }));
+        }
+        Some(GateInput {
+            now_ms,
+            stage_started_at_ms,
+            evidence,
+        })
     }
 
     #[expect(
@@ -217,6 +314,22 @@ impl TachyonExecutor {
 }
 
 impl StageExecutor for TachyonExecutor {
+    fn observe<'a>(
+        &'a self,
+        job_id: i64,
+        targets: &'a [i64],
+        stage_started_at_ms: i64,
+        expected_roster: Option<Vec<String>>,
+        readback_verified: Option<bool>,
+    ) -> BoxFut<'a, Option<GateInput>> {
+        Box::pin(self.observe_live(
+            job_id,
+            targets,
+            stage_started_at_ms,
+            expected_roster,
+            readback_verified,
+        ))
+    }
     fn outstanding_apply_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>> {
         Box::pin(async move {
             sqlx::query_scalar(

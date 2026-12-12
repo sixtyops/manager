@@ -107,7 +107,6 @@ impl Worker {
         };
         let stages = stages::list_active(pool).await?;
         let checks = DatabaseChecks { pool };
-        let config = GateConfig::config_compliance();
         for stage in stages {
             if only_job.is_some_and(|job_id| job_id != stage.job_id) {
                 continue;
@@ -115,6 +114,7 @@ impl Worker {
             if matches!(stage.state, StageState::Held | StageState::Complete) {
                 continue;
             }
+            let config = gate_config_for_job(pool, stage.job_id).await?;
             let Some((site_id, created_at, digest)) = sqlx::query_as::<_, (String, i64, Vec<u8>)>(
                 "SELECT j.site_id, j.created_at, a.intent_digest FROM queue_jobs j
                  JOIN config_job_admission a ON a.job_id = j.id
@@ -330,6 +330,35 @@ impl Worker {
     }
 }
 
+async fn gate_config_for_job(pool: &SqlitePool, job_id: i64) -> Result<GateConfig, sqlx::Error> {
+    let intent: Option<String> = sqlx::query_scalar(
+        "SELECT intent_json FROM config_job_admission WHERE job_id = ? AND cancelled_at IS NULL",
+    )
+    .bind(job_id)
+    .fetch_optional(pool)
+    .await?;
+    let safe_baseline = intent
+        .and_then(|intent| serde_json::from_str::<serde_json::Value>(&intent).ok())
+        .and_then(|intent| {
+            intent
+                .pointer("/draft/standard")
+                .or_else(|| intent.pointer("/draft/template/fields"))
+                .and_then(serde_json::Value::as_object)
+                .map(|fields| {
+                    !fields.is_empty()
+                        && fields
+                            .keys()
+                            .all(|field| matches!(field.as_str(), "ntp" | "syslog" | "snmp"))
+                })
+        })
+        .unwrap_or(false);
+    Ok(if safe_baseline {
+        GateConfig::config_compliance()
+    } else {
+        GateConfig::default()
+    })
+}
+
 struct DatabaseChecks<'a> {
     pool: &'a SqlitePool,
 }
@@ -496,6 +525,17 @@ mod service_tests {
     struct FakeExecutor;
 
     impl StageExecutor for FakeExecutor {
+        fn observe<'a>(
+            &'a self,
+            _job_id: i64,
+            _targets: &'a [i64],
+            _stage_started_at_ms: i64,
+            _expected_roster: Option<Vec<String>>,
+            _readback_verified: Option<bool>,
+        ) -> BoxFut<'a, Option<GateInput>> {
+            Box::pin(async { None })
+        }
+
         fn outstanding_apply_attempt(&self, _job_id: i64) -> BoxFut<'_, Option<i64>> {
             Box::pin(async { None })
         }

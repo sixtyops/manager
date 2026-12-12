@@ -1,7 +1,3 @@
-// Link-health evidence remains unavailable for config jobs. The worker uses
-// the readback check; the broader staged rollout gate remains fail-closed.
-#![cfg_attr(not(test), allow(dead_code))]
-
 //! Typed stage health evidence and the pass / hold / pause gate.
 //! The gate fails closed: without an approved signal/MCS contract that
 //! check is Unknown and the stage holds, and missing upstream evidence
@@ -20,17 +16,6 @@ pub(crate) enum EvidenceSource {
     ExecutorReadback,
     RosterObservation,
     UpstreamProbe,
-    /// Only an approved identifier in [`ApprovedSignalMcs`] is trusted.
-    SignalMcs(String),
-}
-
-impl EvidenceSource {
-    fn signal_mcs_id(&self) -> Option<&str> {
-        match self {
-            Self::SignalMcs(id) => Some(id),
-            _ => None,
-        }
-    }
 }
 
 /// Evidence value plus where it came from and when it was observed.
@@ -50,12 +35,6 @@ pub(crate) struct Roster {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SignalMcs {
-    pub(crate) signal_dbm: i32,
-    pub(crate) mcs: u8,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CheckKind {
     Upstream,
     ManagementReadback,
@@ -68,7 +47,6 @@ pub(crate) enum Evidence {
     /// Executor tachyon read-back verified the full AP configuration.
     ManagementReadback(Stamped<bool>),
     CpeRoster(Stamped<Roster>),
-    SignalMcs(Stamped<SignalMcs>),
     Upstream(Stamped<bool>),
 }
 
@@ -76,7 +54,6 @@ impl Evidence {
     pub(crate) fn observed_at_ms(&self) -> i64 {
         match self {
             Self::CpeRoster(e) => e.observed_at_ms,
-            Self::SignalMcs(e) => e.observed_at_ms,
             Self::ManagementReadback(e) | Self::Upstream(e) => e.observed_at_ms,
         }
     }
@@ -84,46 +61,33 @@ impl Evidence {
         match self {
             Self::ManagementReadback(_) => CheckKind::ManagementReadback,
             Self::CpeRoster(_) => CheckKind::CpeRoster,
-            Self::SignalMcs(_) => CheckKind::SignalMcs,
             Self::Upstream(_) => CheckKind::Upstream,
         }
     }
 }
 
-/// An approved signal/MCS source and thresholds. Its presence is the
-/// approval; without it the signal/MCS check stays Unknown.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ApprovedSignalMcs {
-    pub(crate) source_id: String,
-    pub(crate) min_signal_dbm: i32,
-    pub(crate) min_mcs: u8,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct GateConfig {
     pub(crate) max_evidence_age_ms: i64,
-    pub(crate) signal_mcs: Option<ApprovedSignalMcs>,
-    pub(crate) require_link_health: bool,
+    pub(crate) require_signal_mcs: bool,
 }
 
 impl Default for GateConfig {
     fn default() -> Self {
         Self {
             max_evidence_age_ms: DEFAULT_MAX_EVIDENCE_AGE_MS,
-            // Fail closed until a signal/MCS source and threshold are approved.
-            signal_mcs: None,
-            require_link_health: true,
+            // Link-risk stages hold until a production Signal/MCS reader is approved.
+            require_signal_mcs: true,
         }
     }
 }
 
 impl GateConfig {
-    /// Safe configuration fields do not change link operation. Their dispatch
-    /// still requires current approval and a write permit; completion requires
-    /// the executor's full post-apply read-back.
+    /// Safe baseline changes require real upstream, roster, and read-back
+    /// evidence, while link-risk stages continue to require approved Signal/MCS.
     pub(crate) fn config_compliance() -> Self {
         Self {
-            require_link_health: false,
+            require_signal_mcs: false,
             ..Self::default()
         }
     }
@@ -317,48 +281,25 @@ fn roster_check(config: &GateConfig, input: &GateInput) -> CheckResult {
     }
 }
 
-fn signal_mcs_check(config: &GateConfig, input: &GateInput) -> CheckResult {
-    let kind = CheckKind::SignalMcs;
-    let Some(approved) = &config.signal_mcs else {
-        return result(kind, Verdict::Unknown, "signal/MCS source is not approved");
-    };
-    let Some(Evidence::SignalMcs(e)) = latest(&input.evidence, kind) else {
-        return result(kind, Verdict::Unknown, "signal/MCS evidence is missing");
-    };
-    if e.source.signal_mcs_id() != Some(approved.source_id.as_str()) {
-        return result(kind, Verdict::Unknown, "signal/MCS source is not approved");
-    }
-    if let Some(detail) = stale_detail(input.now_ms, e.observed_at_ms, config.max_evidence_age_ms) {
-        return result(kind, Verdict::Unknown, detail);
-    }
-    let v = e.value;
-    if v.signal_dbm >= approved.min_signal_dbm && v.mcs >= approved.min_mcs {
-        result(kind, Verdict::Pass, "signal/MCS meets threshold")
-    } else {
-        result(kind, Verdict::Fail, "signal/MCS is below threshold")
-    }
+fn signal_mcs_check(_config: &GateConfig, _input: &GateInput) -> CheckResult {
+    result(
+        CheckKind::SignalMcs,
+        Verdict::Unknown,
+        "signal/MCS evidence is not available from an approved live source",
+    )
 }
 
 /// Upstream first (pause), then stage checks in order, holding on the
 /// first failed or unknown check.
 pub(crate) fn evaluate(config: &GateConfig, input: &GateInput) -> GateDecision {
-    if !config.require_link_health {
-        if latest(&input.evidence, CheckKind::ManagementReadback).is_none() {
-            return GateDecision {
-                outcome: Outcome::Pass,
-                checks: Vec::new(),
-            };
-        }
-        let check = readback_check(config, input);
-        let outcome = match check.verdict {
-            Verdict::Pass => Outcome::Pass,
-            Verdict::Fail | Verdict::Unknown => Outcome::Hold,
-        };
-        return GateDecision {
-            outcome,
-            checks: vec![check],
-        };
-    }
+    evaluate_checks(config, input, true)
+}
+
+pub(crate) fn evaluate_preflight(config: &GateConfig, input: &GateInput) -> GateDecision {
+    evaluate_checks(config, input, false)
+}
+
+fn evaluate_checks(config: &GateConfig, input: &GateInput, require_readback: bool) -> GateDecision {
     let upstream = upstream_check(config, input);
     if upstream.verdict != Verdict::Pass {
         return GateDecision {
@@ -367,7 +308,14 @@ pub(crate) fn evaluate(config: &GateConfig, input: &GateInput) -> GateDecision {
         };
     }
     let mut checks = vec![upstream];
-    for check_fn in [readback_check, roster_check, signal_mcs_check] {
+    let mut check_fns: Vec<fn(&GateConfig, &GateInput) -> CheckResult> = vec![roster_check];
+    if require_readback {
+        check_fns.insert(0, readback_check);
+    }
+    if config.require_signal_mcs {
+        check_fns.push(signal_mcs_check);
+    }
+    for check_fn in check_fns {
         let check = check_fn(config, input);
         let passed = check.verdict == Verdict::Pass;
         checks.push(check);
@@ -417,25 +365,8 @@ mod tests {
             },
         ))
     }
-    fn signal(at: i64, dbm: i32, mcs: u8) -> Evidence {
-        Evidence::SignalMcs(stamped(
-            EvidenceSource::SignalMcs("poll-v1".into()),
-            at,
-            SignalMcs {
-                signal_dbm: dbm,
-                mcs,
-            },
-        ))
-    }
     fn approved() -> GateConfig {
-        GateConfig {
-            signal_mcs: Some(ApprovedSignalMcs {
-                source_id: "poll-v1".into(),
-                min_signal_dbm: -70,
-                min_mcs: 5,
-            }),
-            ..GateConfig::default()
-        }
+        GateConfig::config_compliance()
     }
     fn input(evidence: Vec<Evidence>) -> GateInput {
         GateInput {
@@ -449,25 +380,60 @@ mod tests {
             upstream(NOW, true),
             readback(NOW, true),
             roster(NOW, Some(START + 1_000)),
-            signal(NOW, -60, 9),
         ]
     }
 
     #[test]
-    fn pass_requires_all_checks() {
+    fn safe_mode_passes_with_live_upstream_readback_and_roster() {
         let d = evaluate(&approved(), &input(passing()));
         assert_eq!(d.outcome, Outcome::Pass);
-        assert_eq!(d.checks.len(), 4);
+        assert_eq!(d.checks.len(), 3);
         assert!(d.allows_dispatch());
         assert_eq!(d.target_state(StageKind::Ap), StageState::ApPassed);
         assert_eq!(d.target_state(StageKind::Fleet), StageState::Complete);
     }
 
     #[test]
+    fn safe_baseline_requires_live_core_evidence_without_signal_mcs() {
+        let decision = evaluate(&GateConfig::config_compliance(), &input(passing()));
+        assert_eq!(decision.outcome, Outcome::Pass);
+        assert_eq!(decision.checks.len(), 3);
+    }
+
+    #[test]
+    fn empty_live_roster_passes_when_observation_is_completed() {
+        let evidence = vec![
+            upstream(NOW, true),
+            readback(NOW, true),
+            Evidence::CpeRoster(stamped(
+                EvidenceSource::RosterObservation,
+                NOW,
+                Roster {
+                    expected: Vec::new(),
+                    returned: Vec::new(),
+                    completed_at_ms: Some(NOW),
+                },
+            )),
+        ];
+        let decision = evaluate(&GateConfig::config_compliance(), &input(evidence));
+        assert_eq!(decision.outcome, Outcome::Pass);
+    }
+
+    #[test]
+    fn link_risk_default_still_requires_approved_signal_mcs() {
+        let decision = evaluate(&GateConfig::default(), &input(passing()));
+        assert_eq!(decision.outcome, Outcome::Hold);
+        assert_eq!(
+            decision.checks.last().map(|check| check.kind),
+            Some(CheckKind::SignalMcs)
+        );
+    }
+
+    #[test]
     fn mismatched_upstream_source_pauses() {
         let mut ev = passing();
         ev[0] = Evidence::Upstream(stamped(EvidenceSource::ExecutorReadback, NOW, true));
-        let d = evaluate(&approved(), &input(ev));
+        let d = evaluate(&GateConfig::default(), &input(ev));
         assert_eq!(d.outcome, Outcome::Pause);
         assert_eq!(d.checks[0].verdict, Verdict::Unknown);
     }
@@ -523,30 +489,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_and_stale_signal_mcs_hold() {
-        let mut ev = passing();
-        ev.retain(|e| e.kind() != CheckKind::SignalMcs);
-        let d = evaluate(&approved(), &input(ev));
-        assert_eq!(d.outcome, Outcome::Hold);
-        assert_eq!(d.checks.last().unwrap().verdict, Verdict::Unknown);
-
-        let mut ev = passing();
-        ev[3] = signal(NOW - DEFAULT_MAX_EVIDENCE_AGE_MS - 1, -60, 9);
-        let d = evaluate(&approved(), &input(ev));
-        assert_eq!(d.outcome, Outcome::Hold);
-        assert_eq!(d.checks.last().unwrap().detail, "evidence is stale");
-    }
-
-    #[test]
-    fn signal_mcs_below_threshold_fails() {
-        let mut ev = passing();
-        ev[3] = signal(NOW, -80, 9);
-        let d = evaluate(&approved(), &input(ev));
-        assert_eq!(d.outcome, Outcome::Hold);
-        assert_eq!(d.checks.last().unwrap().verdict, Verdict::Fail);
-    }
-
-    #[test]
     fn late_cpe_roster_holds() {
         let mut ev = passing();
         ev[2] = roster(NOW, Some(START + CPE_ROSTER_WINDOW_MS + 1));
@@ -568,7 +510,6 @@ mod tests {
                 upstream(late.now_ms, true),
                 readback(late.now_ms, true),
                 roster(late.now_ms, None),
-                signal(late.now_ms, -60, 9),
             ],
             ..late
         };
