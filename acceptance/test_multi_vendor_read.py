@@ -18,7 +18,14 @@ from .fakes.wave import FakeWave
 )
 def test_cambium_and_wave_discovery_poll_and_config_backup(target, admin_password):
     epmp = FakeEPMP("127.0.0.1", role="AP", production_read=True)
-    wave = FakeWave("::1", ap_mode=True)
+    wave = FakeWave(
+        "::1",
+        ap_mode=True,
+        extra_config={
+            "network": {"interfaces": {"data": {"mgmtVLAN": 12}}},
+            "services": {"snmpAgent": {"enabled": False}},
+        },
+    )
     with serve_fake_devices({epmp.ip: epmp.handler(), wave.ip: wave.handler()}) as fingerprint:
         with target.start(fake_device_ips=(epmp.ip, wave.ip)) as manager, manager.client() as admin:
             complete_setup(admin, admin_password)

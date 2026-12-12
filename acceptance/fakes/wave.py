@@ -51,6 +51,7 @@ class FakeWave:
     unconfirmed_activation: bool = False
     ap_mode: bool = False
     serial_number: str = "fake-wave-serial"
+    extra_config: dict | None = None
     verified: bool = False
     write_requests: list[str] = field(default_factory=list)
     requests: list[str] = field(default_factory=list)
@@ -62,9 +63,9 @@ class FakeWave:
         configuration = {
             "system": {"hostname": "fake-wave"},
             "wireless": {"interfaces": [{"apMode": self.ap_mode, "ptpMode": False}]},
-            "network": {"interfaces": {"data": {"mgmtVLAN": 12}}},
-            "services": {"snmpAgent": {"enabled": False}},
         }
+        if self.extra_config:
+            configuration.update(self.extra_config)
         running = self.firmware
         stale = None
         token = None
