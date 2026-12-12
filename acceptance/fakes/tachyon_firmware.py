@@ -3,6 +3,7 @@
 import json
 from email import policy
 from email.parser import BytesParser
+from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -16,12 +17,13 @@ BOOTBANK = "/cgi.lua/bootbank"
 
 def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
                      peer=None, reject_upload=lambda: False, on_upload=lambda: None,
-                     write_attempts=None, strict_update=False, fail_config_read=False):
+                     write_attempts=None, strict_update=False, fail_config_read=False,
+                     role="ap"):
     base = FakeTachyon(ip, version).handler()
     active, backup = [1, version], [2, version]
     uptime = 2**30
     uploaded = None
-    number = int(ip.rsplit(".", 1)[1])
+    number = int(ip_address(ip)) & 0xff
     mac = f"02:00:00:00:01:{number:02x}"
     radio = f"02:00:00:00:02:{number:02x}"
     interfaces = json.loads(base.replies["/cgi.lua/status", "interfaces"])
@@ -29,6 +31,9 @@ def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
         interfaces["interfaces"][name]["mac_address"] = mac
     interfaces["interfaces"]["wlan0"] = {"mac_address": radio}
     wireless = json.loads(base.replies["/cgi.lua/status", "wireless,zones"])
+    if role == "cpe":
+        for vap in wireless["wireless"]["vaps"]:
+            vap["operationMode"] = "station"
     wireless["wireless"]["radios"] = {"wlan0": {"mac": radio}}
     if peer:
         wireless["wireless"]["peers"] = [{

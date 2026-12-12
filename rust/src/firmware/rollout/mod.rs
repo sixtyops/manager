@@ -11,11 +11,11 @@
 //! attempt is proved (`blocked_pending_attempt`); a terminally failed
 //! attempt may be redispatched to the same device. Live eligibility is
 //! rechecked by the caller at every step via B7a `check_eligibility`.
-//! Bench gate: a device joins only with an exact vendor/model/sha256/
-//! target-version evidence row. The evidence list is empty until B7b/B7c
-//! land proof for ePMP/Wave, so those families fail closed here.
+//! Protocol proof comes from `family_proven`; release approval comes from
+//! the runtime firmware approval rows supplied as exact evidence. Hardware
+//! `YubiKey` arming authorizes the frozen rollout plan and maintenance window.
 
-use std::{collections::HashSet, net::IpAddr};
+use std::net::IpAddr;
 
 use sqlx::{Row, SqlitePool};
 use thiserror::Error;
@@ -56,6 +56,7 @@ pub(super) struct Target {
     pub vendor: String,
     pub model: String,
     pub sha256: String,
+    pub starting_version: String,
     pub version: String,
 }
 
@@ -137,6 +138,7 @@ pub(super) struct Rollout {
     pub held_device_id: Option<i64>,
     pub held_reason: Option<String>,
     pub resume_key: Option<String>,
+    pub plan_digest: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +199,7 @@ fn rollout_from(row: &sqlx::sqlite::SqliteRow) -> Result<Rollout, RolloutError> 
         held_device_id: row.try_get("held_device_id")?,
         held_reason: row.try_get("held_reason")?,
         resume_key: row.try_get("resume_key")?,
+        plan_digest: row.try_get("plan_digest")?,
     })
 }
 
@@ -241,73 +244,8 @@ async fn hold(
     Ok(())
 }
 
-/// Create a queued rollout. Held families and devices without bench
-/// evidence are excluded (fail closed); membership is frozen in serial order.
-pub(super) async fn create(
-    db: &SqlitePool,
-    window_key: &str,
-    cutoff_utc_ms: i64,
-    ramp_ordinal: i64,
-    evidence: &[Evidence],
-    held_families: &HashSet<String>,
-    mut targets: Vec<Target>,
-) -> Result<i64, RolloutError> {
-    if window_key.trim().is_empty() || ramp_ordinal <= 0 {
-        return Err(RolloutError::Invalid);
-    }
-    targets.retain(|target| {
-        family_proven(target)
-            && bench_proven(evidence, target)
-            && !held_families.contains(&target.family)
-    });
-    serial_order(&mut targets);
-    targets.dedup_by(|a, b| a.device_id == b.device_id);
-    if targets.is_empty() {
-        return Err(RolloutError::Empty);
-    }
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let mut seen = HashSet::with_capacity(targets.len());
-    if targets.iter().any(|target| !seen.insert(target.device_id)) {
-        return Err(RolloutError::Invalid);
-    }
-    sqlx::query(
-        "INSERT INTO firmware_rollouts (status, window_key, cutoff_utc_ms, ramp_ordinal, job_id) \
-         VALUES ('queued', ?, ?, ?, '')",
-    )
-    .bind(window_key)
-    .bind(cutoff_utc_ms)
-    .bind(ramp_ordinal)
-    .execute(&mut *tx)
-    .await?;
-    let id = sqlx::query_scalar("SELECT last_insert_rowid()")
-        .fetch_one(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE firmware_rollouts SET job_id=? WHERE id=?")
-        .bind(format!("fw-{id}"))
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    for (position, target) in targets.iter().enumerate() {
-        sqlx::query(
-            "INSERT INTO firmware_rollout_devices (rollout_id, position, device_id, site_id, kind, \
-             family, vendor, model, artifact_sha256, target_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(id)
-        .bind(i64::try_from(position).unwrap_or(i64::MAX))
-        .bind(target.device_id)
-        .bind(target.site_id)
-        .bind(target.kind.as_str())
-        .bind(&target.family)
-        .bind(&target.vendor)
-        .bind(&target.model)
-        .bind(&target.sha256)
-        .bind(&target.version)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(id)
-}
+mod persistence;
+pub(crate) use persistence::{create, members};
 
 /// Decide the next dispatch. Stop, cutoff, or failed live eligibility
 /// freezes the rollout at the head; nothing later is dispatched.
@@ -569,10 +507,14 @@ pub(super) async fn cancel(db: &SqlitePool, rollout_id: i64) -> Result<Rollout, 
     load(db, rollout_id).await
 }
 
+mod web;
+pub(crate) use web::{cancel_rollout, create_rollout, get_rollout, resume_rollout, step_rollout};
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::collections::HashSet;
     use std::str::FromStr;
 
     fn target(device_id: i64, site: i64, kind: Kind, ip: &str) -> Target {
@@ -586,6 +528,7 @@ mod tests {
             vendor: "tachyon".into(),
             model: "TNA-301".into(),
             sha256: "a".repeat(64),
+            starting_version: "1.15.0.55170".into(),
             version: "1.15.1.55177".into(),
         }
     }
