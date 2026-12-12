@@ -12,6 +12,7 @@ import subprocess
 import pytest
 
 from acceptance.auth import complete_setup, login
+from acceptance.cargo_target import example_command
 from acceptance.fakes.tachyon import FakeTachyonConfig, _capture
 from acceptance.fakes.server import serve_fake_devices
 from acceptance.safety.arming import arm_job
@@ -48,14 +49,7 @@ def test_config_compliance_public_run_path(target, admin_password):
     system = json.loads(handler.replies[("/cgi.lua/status", "system")])
     system["system"]["model"] = "TNA-303L-65"
     handler.replies[("/cgi.lua/status", "system")] = json.dumps(system).encode()
-    command = shlex.split(os.environ.get("ACCEPTANCE_TACHYON_NTP_COMMAND", ""))
-    if not command:
-        subprocess.run(
-            ["cargo", "build", "--locked", "--example", "tachyon_ntp_probe"],
-            cwd=REPO / "rust", check=True, timeout=300,
-        )
-        cargo_target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
-        command = [str(REPO / "rust" / cargo_target / "debug" / "examples" / "tachyon_ntp_probe")]
+    command = example_command("tachyon_ntp_probe", "ACCEPTANCE_TACHYON_NTP_COMMAND")
 
     with serve_fake_devices({"127.0.0.1": handler}) as fingerprint:
         pin = list(bytes.fromhex(fingerprint))

@@ -1,17 +1,15 @@
 """Start the fault example with inputs from the public Manager API."""
 
 import json
-import os
 import secrets
-import shlex
 import subprocess
 from contextlib import contextmanager
 from functools import cache
 
 from acceptance.auth import complete_setup, login
+from acceptance.cargo_target import example_command
 from acceptance.safety.arming import arm_job
 from acceptance.safety.queue_claim import ConfigQueueUnavailable, create_site, saved_schedule, utc_ms
-from acceptance.target import REPO
 from acceptance.test_inventory import verify_inventory_recovery
 
 START = utc_ms("2026-12-13T08:00:00+00:00")
@@ -20,15 +18,7 @@ LEASE = 10_000
 
 @cache
 def probe_command():
-    command = os.environ.get("ACCEPTANCE_EXECUTOR_RECOVERY_COMMAND")
-    if command is not None:
-        return shlex.split(command)
-    subprocess.run(
-        ["cargo", "build", "--locked", "--example", "executor_recovery_probe"],
-        cwd=REPO / "rust", check=True, timeout=300,
-    )
-    target = os.environ.get("CARGO_TARGET_DIR", "target")
-    return [str(REPO / "rust" / target / "debug" / "examples" / "executor_recovery_probe")]
+    return example_command("executor_recovery_probe", "ACCEPTANCE_EXECUTOR_RECOVERY_COMMAND")
 
 
 def prepare_job(target, password):

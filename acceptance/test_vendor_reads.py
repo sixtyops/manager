@@ -17,6 +17,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
+from .cargo_target import example_command
 from .fakes.tachyon import FakeTachyon
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,15 +37,9 @@ class Traffic:
 
 
 def _reader_command():
-    command = os.environ.get("ACCEPTANCE_READER_COMMAND")
-    if command is not None:
-        return shlex.split(command)
-    subprocess.run(
-        ["cargo", "build", "--locked", "--example", "tachyon_read_probe"],
-        cwd=ROOT / "rust", check=True, timeout=300, capture_output=True,
+    return example_command(
+        "tachyon_read_probe", "ACCEPTANCE_READER_COMMAND", capture_output=True
     )
-    target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
-    return [str(ROOT / "rust" / target / "debug" / "examples" / "tachyon_read_probe")]
 
 
 @pytest.fixture

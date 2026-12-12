@@ -60,21 +60,9 @@ class DeviceBarrier:
 
 
 def _command():
-    command = shlex.split(os.environ.get("ACCEPTANCE_TACHYON_NTP_COMMAND", ""))
-    if not command:
-        default_target = (
-            Path.home() / ".cache/manager/cargo-target/1.100.1-aarch64-apple-darwin"
-            if sys.platform == "darwin" else Path("target")
-        )
-        cargo_target = Path(os.environ.get("CARGO_TARGET_DIR", default_target))
-        executable = REPO / "rust" / cargo_target / "debug" / "examples" / "tachyon_ntp_probe"
-        if not executable.exists():
-            subprocess.run(
-                ["cargo", "build", "--locked", "--example", "tachyon_ntp_probe"],
-                cwd=REPO / "rust", check=True, timeout=300,
-            )
-        command = [str(executable)]
-    return command
+    from acceptance.cargo_target import example_command
+
+    return example_command("tachyon_ntp_probe", "ACCEPTANCE_TACHYON_NTP_COMMAND")
 
 
 def _draft(device_id, ntp):
