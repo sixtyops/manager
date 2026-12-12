@@ -14,7 +14,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::{ConfigError, auth, config::Config, health, recovery, snapshots};
+use crate::{ConfigError, arming, auth, config::Config, health, recovery, snapshots};
 
 #[path = "../inventory/mod.rs"]
 pub(crate) mod inventory;
@@ -135,12 +135,17 @@ pub async fn serve_with_backup_clock(
                 .merge(crate::admission::failure_hold_router(queue_pool.clone()))
                 .merge(crate::stop::write_router(queue_pool.clone()))
                 .merge(crate::firmware::router(firmware.clone()))
+                .merge(arming::admin_router(
+                    database.pool().clone(),
+                    &public_origin,
+                ))
                 .merge(snapshots::backup_api::pin_router(inventory.clone())),
             inventory::router(inventory.clone())
                 .merge(crate::stop::read_router(queue_pool.clone()))
                 .merge(crate::executor::router(queue_pool.clone()))
                 .merge(snapshots::backup_api::router(backups.clone()))
                 .merge(crate::admission::router(admission))
+                .merge(arming::operator_router(database.pool().clone()))
                 .merge(crate::firmware::upload_router(firmware))
                 .merge(snapshots::web::router(recovery)),
         ));
