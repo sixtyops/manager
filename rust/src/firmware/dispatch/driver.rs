@@ -1,12 +1,11 @@
 use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use axum::{Json, http::StatusCode};
 use jiff::Timestamp;
-use tokio::time::{Instant, sleep};
+use tokio::time::Instant;
 
 use crate::read_contract::{ExpectedIdentity, Fingerprint, ReadOutcome, Role, Target};
 
@@ -16,9 +15,10 @@ use super::super::{
     eligibility::{Approval, Candidate, check_eligibility},
 };
 use super::{
-    Context, DEVICE_TIMEOUT, Device, DeviceSecret, Dispatch, RECONNECT_TIMEOUT,
+    Context, DEVICE_TIMEOUT, Device, DeviceSecret, Dispatch,
     activate::{ActivateDispatch, ActivateError, RunningVersion},
     internal,
+    reconnect::{ReconnectPolicy, wait_for_reconnect},
     stage::{DispatchReply, StageDispatch, StageError, StagingState},
     stopped,
 };
@@ -280,17 +280,16 @@ impl ActivateDispatch for Dispatch {
             },
         )
     }
-    async fn wait_reconnect(&self, _attempt: &Attempt) -> Result<(), ActivateError> {
-        let deadline = Instant::now() + RECONNECT_TIMEOUT;
-        loop {
-            if self.context.connect().await.is_ok() {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(ActivateError::Held);
-            }
-            sleep(Duration::from_secs(2)).await;
-        }
+    async fn wait_reconnect(&self, attempt: &Attempt) -> Result<(), ActivateError> {
+        let policy = ReconnectPolicy::for_firmware(
+            &attempt.starting_version,
+            self.context.address.ip().is_loopback(),
+        );
+        wait_for_reconnect(self.context.address, policy, || async {
+            self.context.connect().await.is_ok()
+        })
+        .await
+        .map_err(|()| ActivateError::Held)
     }
     async fn read_running_version_fresh(
         &self,

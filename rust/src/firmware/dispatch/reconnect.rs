@@ -1,0 +1,231 @@
+//! Two-phase firmware reconnect pacing for Tachyon upgrades.
+//!
+//! Avoids hammering `/cgi.lua/login` immediately after reboot (which can hang
+//! legacy `<= 1.15.0` firmware) while keeping post-boot detection responsive:
+//! 1. Firmware-aware quiet boot floor (`45s` for `>= 1.15.1`, `75s` for `<= 1.15.0`, `0s` on loopback).
+//! 2. Lightweight TCP `:443` readiness probe (`5s` interval) before sending any HTTP/TLS traffic.
+//! 3. Stepped HTTPS login/identity backoff (`10s -> 15s -> 20s -> 25s -> 30s` cap) until deadline.
+
+use std::{future::Future, net::SocketAddr, time::Duration};
+
+use tokio::{
+    net::TcpStream,
+    time::{Instant, sleep, timeout},
+};
+
+const MODERN_BOOT_FLOOR: Duration = Duration::from_secs(45);
+const LEGACY_BOOT_FLOOR: Duration = Duration::from_secs(75);
+const MODERN_DEADLINE: Duration = Duration::from_secs(300);
+const LEGACY_DEADLINE: Duration = Duration::from_secs(420);
+const TCP_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const TCP_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const LOGIN_BACKOFF_INITIAL: Duration = Duration::from_secs(10);
+const LOGIN_BACKOFF_STEP: Duration = Duration::from_secs(5);
+const LOGIN_BACKOFF_CAP: Duration = Duration::from_secs(30);
+
+const LOOPBACK_DEADLINE: Duration = Duration::from_secs(30);
+const LOOPBACK_TCP_INTERVAL: Duration = Duration::from_millis(50);
+const LOOPBACK_TCP_TIMEOUT: Duration = Duration::from_millis(500);
+const LOOPBACK_LOGIN_INITIAL: Duration = Duration::from_millis(100);
+const LOOPBACK_LOGIN_STEP: Duration = Duration::from_millis(100);
+const LOOPBACK_LOGIN_CAP: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReconnectPolicy {
+    pub(super) boot_floor: Duration,
+    pub(super) tcp_probe_interval: Duration,
+    pub(super) tcp_probe_timeout: Duration,
+    pub(super) login_backoff_initial: Duration,
+    pub(super) login_backoff_step: Duration,
+    pub(super) login_backoff_cap: Duration,
+    pub(super) total_deadline: Duration,
+}
+
+impl ReconnectPolicy {
+    pub(super) fn for_firmware(starting_version: &str, is_loopback: bool) -> Self {
+        if is_loopback {
+            return Self {
+                boot_floor: Duration::ZERO,
+                tcp_probe_interval: LOOPBACK_TCP_INTERVAL,
+                tcp_probe_timeout: LOOPBACK_TCP_TIMEOUT,
+                login_backoff_initial: LOOPBACK_LOGIN_INITIAL,
+                login_backoff_step: LOOPBACK_LOGIN_STEP,
+                login_backoff_cap: LOOPBACK_LOGIN_CAP,
+                total_deadline: LOOPBACK_DEADLINE,
+            };
+        }
+        if is_legacy_tachyon_version(starting_version) {
+            Self {
+                boot_floor: LEGACY_BOOT_FLOOR,
+                tcp_probe_interval: TCP_PROBE_INTERVAL,
+                tcp_probe_timeout: TCP_PROBE_TIMEOUT,
+                login_backoff_initial: LOGIN_BACKOFF_INITIAL,
+                login_backoff_step: LOGIN_BACKOFF_STEP,
+                login_backoff_cap: LOGIN_BACKOFF_CAP,
+                total_deadline: LEGACY_DEADLINE,
+            }
+        } else {
+            Self {
+                boot_floor: MODERN_BOOT_FLOOR,
+                tcp_probe_interval: TCP_PROBE_INTERVAL,
+                tcp_probe_timeout: TCP_PROBE_TIMEOUT,
+                login_backoff_initial: LOGIN_BACKOFF_INITIAL,
+                login_backoff_step: LOGIN_BACKOFF_STEP,
+                login_backoff_cap: LOGIN_BACKOFF_CAP,
+                total_deadline: MODERN_DEADLINE,
+            }
+        }
+    }
+}
+
+/// Returns true for Tachyon firmware `<= 1.15.0` or unparseable versions (fail-safe).
+pub(super) fn is_legacy_tachyon_version(version: &str) -> bool {
+    let Some(parsed) = parse_major_minor_patch(version) else {
+        return true;
+    };
+    parsed <= (1, 15, 0)
+}
+
+fn parse_major_minor_patch(version: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    let mut parts = trimmed.split(['.', '-']);
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub(super) async fn wait_for_reconnect<F, Fut>(
+    address: SocketAddr,
+    policy: ReconnectPolicy,
+    mut connect: F,
+) -> Result<(), ()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = Instant::now() + policy.total_deadline;
+
+    // Phase 0: quiet boot floor so rebooting radios are never probed mid-shutdown.
+    if !policy.boot_floor.is_zero() {
+        let floor_until = (Instant::now() + policy.boot_floor).min(deadline);
+        if floor_until > Instant::now() {
+            sleep(floor_until.saturating_duration_since(Instant::now())).await;
+        }
+    }
+
+    // Phase 1: lightweight TCP readiness probe on :443 before any HTTPS login attempt.
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(());
+        }
+        let budget = policy
+            .tcp_probe_timeout
+            .min(deadline.saturating_duration_since(now));
+        if matches!(
+            timeout(budget, TcpStream::connect(address)).await,
+            Ok(Ok(_))
+        ) {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(());
+        }
+        sleep(policy.tcp_probe_interval.min(remaining)).await;
+    }
+
+    // Phase 2: stepped HTTPS login/status verification once TCP is accepting connections.
+    let mut backoff = policy.login_backoff_initial;
+    loop {
+        if connect().await {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(());
+        }
+        sleep(backoff.min(remaining)).await;
+        backoff = backoff
+            .saturating_add(policy.login_backoff_step)
+            .min(policy.login_backoff_cap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn legacy_version_detection_handles_formats_and_unknown() {
+        assert!(is_legacy_tachyon_version("1.14.9"));
+        assert!(is_legacy_tachyon_version("1.15.0"));
+        assert!(is_legacy_tachyon_version("1.15.0-rev-54321"));
+        assert!(is_legacy_tachyon_version("1.15.0.54321"));
+        assert!(is_legacy_tachyon_version("v1.15.0-r54321"));
+        assert!(is_legacy_tachyon_version("unknown"));
+        assert!(!is_legacy_tachyon_version("1.15.1"));
+        assert!(!is_legacy_tachyon_version("1.15.1-rev-8541"));
+        assert!(!is_legacy_tachyon_version("1.15.2.55273"));
+        assert!(!is_legacy_tachyon_version("1.16.0"));
+    }
+
+    #[test]
+    fn reconnect_policy_uses_extended_floor_and_deadline_for_legacy_firmware() {
+        let legacy = ReconnectPolicy::for_firmware("1.15.0.54000", false);
+        let modern = ReconnectPolicy::for_firmware("1.15.2.55273", false);
+        let loopback = ReconnectPolicy::for_firmware("1.15.0", true);
+        assert_eq!(legacy.boot_floor, Duration::from_secs(75));
+        assert_eq!(legacy.total_deadline, Duration::from_secs(420));
+        assert_eq!(modern.boot_floor, Duration::from_secs(45));
+        assert_eq!(modern.total_deadline, Duration::from_secs(300));
+        assert_eq!(loopback.boot_floor, Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn waits_for_tcp_readiness_before_calling_login() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = probe_listener.local_addr()?;
+        drop(probe_listener);
+
+        let policy = ReconnectPolicy {
+            boot_floor: Duration::from_millis(20),
+            tcp_probe_interval: Duration::from_millis(20),
+            tcp_probe_timeout: Duration::from_millis(100),
+            login_backoff_initial: Duration::from_millis(20),
+            login_backoff_step: Duration::from_millis(20),
+            login_backoff_cap: Duration::from_millis(60),
+            total_deadline: Duration::from_secs(5),
+        };
+        let login_calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_cb = Arc::clone(&login_calls);
+
+        let rebind = tokio::spawn(async move {
+            sleep(Duration::from_millis(80)).await;
+            let listener = TcpListener::bind(address).await;
+            if let Ok(listener) = listener {
+                let _ = listener.accept().await;
+            }
+        });
+
+        let result = wait_for_reconnect(address, policy, move || {
+            let calls = Arc::clone(&calls_for_cb);
+            async move { calls.fetch_add(1, Ordering::SeqCst) >= 1 }
+        })
+        .await;
+
+        rebind.await?;
+        assert!(result.is_ok());
+        assert_eq!(login_calls.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+}

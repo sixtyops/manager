@@ -27,10 +27,10 @@ use super::{
 };
 
 mod driver;
+mod reconnect;
 use driver::{Preflighted, preflight_device};
 
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(30);
-const RECONNECT_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
