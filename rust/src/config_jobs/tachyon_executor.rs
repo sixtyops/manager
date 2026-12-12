@@ -13,7 +13,7 @@ use crate::{
     queue::{DispatchFence, Lease, Queue},
     read_contract::{Credential, ExpectedIdentity, ReadOutcome, Role, Target},
     recovery::SecretStore,
-    tachyon::write::SafeFields,
+    tachyon::{read_config, write::SafeFields},
 };
 
 pub(crate) struct TachyonExecutor {
@@ -29,6 +29,201 @@ impl TachyonExecutor {
         store: SecretStore,
     ) -> Self {
         Self { pool, queue, store }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep the read-only reconciliation and its terminal audit transaction together"
+    )]
+    async fn reconcile_attempt(&self, job_id: i64, attempt_id: i64) -> ReconcileOutcome {
+        let row = sqlx::query_as::<
+            _,
+            (
+                i64,
+                String,
+                String,
+                Option<String>,
+                Option<Vec<u8>>,
+                String,
+                i64,
+                String,
+            ),
+        >(
+            "SELECT w.target_id, d.ip, d.model, d.verified_serial, d.pinned_fingerprint,
+                    d.secret_id, d.secret_version, a.intent_json
+             FROM config_write_attempts w
+             JOIN config_job_admission a ON a.job_id = w.job_id
+             JOIN devices d ON d.id = w.target_id
+             WHERE w.id = ? AND w.job_id = ? AND w.outcome IS NULL
+               AND d.vendor = 'tachyon' COLLATE NOCASE AND d.role = 'ap'",
+        )
+        .bind(attempt_id)
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await;
+        let Ok(Some((target_id, ip, model, serial, pin, secret_id, secret_version, intent))) = row
+        else {
+            return self.stored_outcome(attempt_id).await;
+        };
+        let (Some(serial), Some(pin), Ok(ip)) = (
+            serial,
+            pin.and_then(|bytes| <[u8; 32]>::try_from(bytes).ok()),
+            ip.parse::<IpAddr>(),
+        ) else {
+            return ReconcileOutcome::StillUnknown { attempt_id };
+        };
+        let Ok(secret) = self
+            .store
+            .secret_for_poll(&secret_id, secret_version, false)
+            .await
+        else {
+            return ReconcileOutcome::StillUnknown { attempt_id };
+        };
+        let Ok(connection) = serde_json::from_slice::<Value>(&secret) else {
+            return ReconcileOutcome::StillUnknown { attempt_id };
+        };
+        let (Some(username), Some(password)) = (
+            connection.get("username").and_then(Value::as_str),
+            connection.get("password").and_then(Value::as_str),
+        ) else {
+            return ReconcileOutcome::StillUnknown { attempt_id };
+        };
+        let Ok(envelope) = serde_json::from_str::<Value>(&intent) else {
+            return ReconcileOutcome::StillUnknown { attempt_id };
+        };
+        let desired = envelope
+            .pointer("/draft/standard")
+            .or_else(|| envelope.pointer("/draft/template/fields"));
+        let Some(desired) = desired else {
+            return ReconcileOutcome::StillUnknown { attempt_id };
+        };
+        let expected = ExpectedIdentity {
+            model,
+            role: Role::Ap,
+            verified_serial: Some(serial),
+        };
+        let target = Target {
+            address: SocketAddr::new(ip, 443),
+            approved_pin: Some(pin),
+            expected: &expected,
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+        };
+        let Ok(export) = read_config(target, &Credential { username, password }).await else {
+            return ReconcileOutcome::StillUnknown { attempt_id };
+        };
+        let export = Value::Object(export);
+        let mut matched = true;
+        for field in ["ntp", "syslog", "snmp"] {
+            let Some(value) = desired.get(field) else {
+                continue;
+            };
+            let actual = match field {
+                "ntp" => export.pointer("/services/ntp/servers/0"),
+                "syslog" => export.pointer("/services/remote_syslog/server"),
+                "snmp" => export.pointer("/services/snmp/v2/ro/community"),
+                _ => None,
+            };
+            let field_matches = if field == "snmp" {
+                let Some(secret) = value.get("secret") else {
+                    matched = false;
+                    continue;
+                };
+                let (Some(id), Some(version)) = (
+                    secret.get("id").and_then(Value::as_str),
+                    secret.get("version").and_then(Value::as_i64),
+                ) else {
+                    matched = false;
+                    continue;
+                };
+                let Ok(bytes) = self.store.secret_for_poll(id, version, false).await else {
+                    matched = false;
+                    continue;
+                };
+                let expected = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|secret| {
+                        secret
+                            .get("password")
+                            .and_then(Value::as_str)
+                            .or_else(|| secret.as_str())
+                            .map(str::to_owned)
+                    });
+                expected
+                    .is_some_and(|secret| actual.and_then(Value::as_str) == Some(secret.as_str()))
+            } else {
+                actual == Some(value)
+            };
+            matched &= field_matches;
+        }
+        let result = if matched { "succeeded" } else { "failed" };
+        let Ok(mut tx) = self.pool.begin_with("BEGIN IMMEDIATE").await else {
+            return ReconcileOutcome::StillUnknown { attempt_id };
+        };
+        let updated = sqlx::query(
+            "UPDATE config_write_attempts SET finished_at = ?, outcome = ?
+             WHERE id = ? AND job_id = ? AND outcome IS NULL",
+        )
+        .bind(crate::admission::clock().utc_ms)
+        .bind(result)
+        .bind(attempt_id)
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await;
+        if !matches!(updated, Ok(result) if result.rows_affected() == 1) {
+            return self.stored_outcome(attempt_id).await;
+        }
+        if sqlx::query(
+            "UPDATE config_job_admission SET dispatch_target_id = NULL, dispatch_audit_id = NULL,
+             dispatch_window_start_date = NULL, dispatch_window_cutoff_at = NULL WHERE job_id = ?",
+        )
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await
+        .is_err()
+            || sqlx::query("UPDATE queue_jobs SET state = ?, updated_at = ? WHERE id = ?")
+                .bind(if matched { "done" } else { "failed" })
+                .bind(crate::admission::clock().utc_ms)
+                .bind(job_id)
+                .execute(&mut *tx)
+                .await
+                .is_err()
+            || crate::admission::audit::record_attempt(
+                &mut tx,
+                job_id,
+                target_id,
+                Some((attempt_id, result, false)),
+            )
+            .await
+            .is_err()
+        {
+            return ReconcileOutcome::StillUnknown { attempt_id };
+        }
+        if tx.commit().await.is_err() {
+            return self.stored_outcome(attempt_id).await;
+        }
+        if matched {
+            ReconcileOutcome::Verified { attempt_id }
+        } else {
+            ReconcileOutcome::Failed { attempt_id }
+        }
+    }
+
+    async fn stored_outcome(&self, attempt_id: i64) -> ReconcileOutcome {
+        let outcome = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT outcome FROM config_write_attempts WHERE id = ?",
+        )
+        .bind(attempt_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+        match outcome.as_deref() {
+            Some("succeeded") => ReconcileOutcome::Verified { attempt_id },
+            Some("no_effect") => ReconcileOutcome::NoEffect { attempt_id },
+            Some("failed") => ReconcileOutcome::Failed { attempt_id },
+            _ => ReconcileOutcome::StillUnknown { attempt_id },
+        }
     }
 
     async fn execute(&self, lease: &Lease, job_id: i64, targets: &[i64]) -> WriteOutcome {
@@ -364,23 +559,7 @@ impl StageExecutor for TachyonExecutor {
     ) -> BoxFut<'_, WriteOutcome> {
         Box::pin(async { WriteOutcome::Failed { attempt_id: 0 } })
     }
-    fn reconcile(&self, _job_id: i64, attempt_id: i64) -> BoxFut<'_, ReconcileOutcome> {
-        Box::pin(async move {
-            let outcome = sqlx::query_scalar::<_, Option<String>>(
-                "SELECT outcome FROM config_write_attempts WHERE id = ?",
-            )
-            .bind(attempt_id)
-            .fetch_optional(&self.pool)
-            .await
-            .ok()
-            .flatten()
-            .flatten();
-            match outcome.as_deref() {
-                Some("succeeded") => ReconcileOutcome::Verified { attempt_id },
-                Some("no_effect") => ReconcileOutcome::NoEffect { attempt_id },
-                Some("failed") => ReconcileOutcome::Failed { attempt_id },
-                _ => ReconcileOutcome::StillUnknown { attempt_id },
-            }
-        })
+    fn reconcile(&self, job_id: i64, attempt_id: i64) -> BoxFut<'_, ReconcileOutcome> {
+        Box::pin(self.reconcile_attempt(job_id, attempt_id))
     }
 }

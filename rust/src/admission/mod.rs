@@ -259,6 +259,20 @@ async fn admit(
         for outcome in [Outcome::Refused, Outcome::NoWrite] {
             audit::record(&mut tx, username, &request_id, "write", None, outcome).await?;
         }
+        let target = match &intent {
+            Intent::Device { device_id, .. } => Some(match device_id {
+                Id::Number(value) => value.to_string(),
+                Id::Text(value) => value.clone(),
+            }),
+            Intent::Site { site_id, .. } => Some(match site_id {
+                Id::Number(value) => value.to_string(),
+                Id::Text(value) => value.clone(),
+            }),
+        };
+        if let Some(target) = target {
+            sqlx::query("UPDATE audit_events SET detail_json = json_set(detail_json, '$.target_device_id', ?) WHERE request_id = ? AND action = 'write'")
+                .bind(target).bind(&request_id).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         return Err(Error::Stopped);
     }

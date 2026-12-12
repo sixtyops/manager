@@ -1,7 +1,11 @@
 """Check write admission after Stop while the full fleet is polling."""
 
+from dataclasses import replace
 import os
+from pathlib import Path
+import shlex
 import signal
+import sqlite3
 import sys
 import time
 from collections import Counter
@@ -15,6 +19,8 @@ import pytest
 from acceptance import target as target_harness
 from acceptance.auth import complete_setup, login
 from acceptance.fakes import serve_fake_devices, server
+from acceptance.safety.arming import arm_job
+from acceptance.target import REPO
 
 from .measure import record
 from .workload import Fleet, all_aps, json_response
@@ -40,12 +46,13 @@ class DeviceBarrier:
     def __init__(self, fleet):
         self.fleet = fleet
         self.write_ip = fleet.ips[0]
-        self.poll_ip = fleet.ips[100]
+        self.poll_ip = fleet.ips[min(100, len(fleet.ips) - 1)]
         self.write_in_flight = Event()
         self.watch_polls = Event()
         self.poll_in_flight = Event()
         self.release = Event()
         self.expired = Event()
+        self.post_paths = []
 
     def hold(self):
         if not self.release.wait(45):
@@ -58,6 +65,11 @@ class DeviceBarrier:
 
         class WriteHandler(write_base):
             def do_POST(self):
+                with barrier.fleet.lock:
+                    barrier.post_paths.append(self.path)
+                if self.path == f"{CONFIG_PATH}?dry_run=true":
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                    return self.reply(b'{"success":true}')
                 if self.path != CONFIG_PATH:
                     return super().do_POST()
                 config = self.rfile.read(int(self.headers["Content-Length"]))
@@ -104,11 +116,35 @@ def submit(client, device_id, *, ntp="192.0.2.1"):
 
 
 def admit(client, device_id, ntp):
-    response = submit(client, device_id, ntp=ntp)
-    assert response.status_code == 202, "Manager must admit the job before Stop"
+    draft = {
+        "scope": {"level": "ap", "id": str(device_id)},
+        "apply_method": "read-modify-write",
+        "standard": {"ntp": ntp},
+    }
+    preview = client.post("/api/config-jobs/preview", json=draft, timeout=10)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["change_class"] == "Safe", preview.json()
+    response = client.post(
+        "/api/config-jobs/approve",
+        headers={"Idempotency-Key": f"stop-under-load-{device_id}-{ntp}"},
+        json={"draft": draft, "proof": preview.json()["proof"]},
+        timeout=10,
+    )
+    assert response.status_code == 202, response.text
     job_id = response.json()["job_id"]
     assert job_id
     return job_id
+
+
+def probe_target(target):
+    command = shlex.split(os.environ.get("ACCEPTANCE_TACHYON_NTP_COMMAND", ""))
+    if not command:
+        configured_target = os.environ.get("CARGO_TARGET_DIR")
+        cargo_target = Path(configured_target) if configured_target else Path(
+            "/Users/serveradmin/.cache/manager/cargo-target/1.100.1-aarch64-apple-darwin"
+        )
+        command = [str(REPO / "rust" / cargo_target / "debug" / "examples" / "tachyon_ntp_probe")]
+    return replace(target, start_command=[*command, "--serve"])
 
 
 def job_state(client, job_id):
@@ -150,7 +186,7 @@ def check_audit(client, fleet, active_target, refused_targets, *, recovery):
     assert audit_ids == sorted(set(audit_ids), reverse=True), "Audit must return the newest rows first"
     stop, = [row for row in rows if row["action"] == "stop" and row["result"] == "accepted"]
     assert stop["actor"] == "admin"
-    starts = [row for row in rows if row["action"] == "write" and row["result"] == "start"]
+    starts = [row for row in rows if row["action"] == "write" and row["result"] == "started"]
     permits = [row for row in starts if row["id"] > stop["id"]]
     with fleet.lock:
         device_writes = fleet.device_writes
@@ -162,17 +198,17 @@ def check_audit(client, fleet, active_target, refused_targets, *, recovery):
         "device_writes": device_writes,
     })
     assert not permits
-    assert [str(row["target"]) for row in starts] == [active_target]
+    assert [str(row["target_id"]) for row in starts] == [active_target]
     assert device_writes == 1, "Only the write started before Stop may reach the fake"
     results = [
         row for row in rows if row["id"] > stop["id"] and row["action"] == "write"
-        and row["result"] == "result" and str(row["target"]) == active_target
+        and row["result"] == "result" and str(row["target_id"]) == active_target
     ]
     assert results, "The write already in flight must record its result"
     refusals = Counter(
-        (str(row["target"]), row["actor"]) for row in rows
+        (str(row.get("target_device_id")), row["actor"]) for row in rows
         if row["id"] > stop["id"] and row["action"] == "write"
-        and row["result"] == "refused" and str(row["target"]) != active_target
+        and row["result"] == "refused" and str(row.get("target_device_id")) != active_target
     )
     assert refusals == Counter((target, "admin") for target in refused_targets)
     return stop["id"], results
@@ -186,51 +222,130 @@ def stop_manager(client, target_name, fleet, reason):
     assert json_response(response)["stopped"] is True
 
 
-@pytest.mark.parametrize("recover_through_restart", [False, True], ids=["release", "restart"])
-@pytest.mark.known_bug(
-    reason="Python has no global config Stop or write-permit audit API.",
-    issue=STOP_ISSUE,
-    raises=StopUnavailable,
-)
-def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, recover_through_restart):
-    fleet = Fleet(2_000)
+def run_stop_contract(
+    target,
+    admin_password,
+    monkeypatch,
+    recover_through_restart,
+    *,
+    fleet_size=2_000,
+    refusal_count=32,
+    device_ips=None,
+    write_wait_seconds=30,
+):
+    fleet = Fleet(fleet_size)
+    if device_ips is not None:
+        fleet.ips = tuple(device_ips)
+        fleet.ip_set = set(fleet.ips)
+        fleet.sites = {ip: "Stop test site" for ip in fleet.ips}
     barrier = DeviceBarrier(fleet)
     reason = "Load gate Stop"
     stop_id = None
     monkeypatch.setattr(server, "CONNECTION_TIMEOUT", 60)
+    manager_target = probe_target(target) if target.name == "rust" else target
     with serve_fake_devices(barrier.handlers()):
         try:
+            if target.name == "rust":
+                # The probe serves the armed executor but does not run the
+                # production poller. Seed and verify devices with Manager first.
+                with target.start(fake_device_ips=fleet.ips) as setup_manager, setup_manager.client() as setup_client:
+                    complete_setup(setup_client, admin_password)
+                    login(setup_client, "admin", admin_password)
+                    fleet.seed(setup_client, target_name="rust", db_path=target.db_path, seed_firmware=True)
+                    now = datetime.now(UTC)
+                    schedule = setup_client.put("/api/settings", json={
+                        "schedule_enabled": "true", "timezone": "UTC",
+                        "schedule_days": "mon,tue,wed,thu,fri,sat,sun",
+                        "schedule_start_hour": str((now.hour - 1) % 24),
+                        "schedule_end_hour": str((now.hour + 2) % 24),
+                        "firmware_window_ramp_minutes": "[120]",
+                    })
+                    assert schedule.status_code == 200, schedule.text
+                    assert fleet.health_started.wait(30), "Fleet did not start polling"
+                    aps = all_aps(setup_client)
+                    assert {ap["ip"] for ap in aps} == fleet.ip_set
+                    active_target = str(next(ap["id"] for ap in aps if ap["ip"] == barrier.write_ip))
+                    targets = [str(ap["id"]) for ap in aps if ap["ip"] != barrier.write_ip][:32]
+                    if len(targets) < refusal_count:
+                        targets.extend(f"refused-{index}" for index in range(refusal_count - len(targets)))
+                    ready_by = time.monotonic() + 30
+                    while True:
+                        current = json_response(setup_client.get("/api/aps", params={"limit": 500}, timeout=10))["aps"]
+                        active_ap = next(ap for ap in current if str(ap["id"]) == active_target)
+                        if active_ap["status"] == "online":
+                            break
+                        assert time.monotonic() < ready_by, "The write target did not become verified"
+                        time.sleep(0.1)
             with (
                 monkeypatch.context() as shutdown,
-                target.start(fake_device_ips=fleet.ips) as manager,
+                manager_target.start(fake_device_ips=fleet.ips) as manager,
                 manager.client() as client,
             ):
-                complete_setup(client, admin_password)
+                if target.name != "rust":
+                    complete_setup(client, admin_password)
                 login(client, "admin", admin_password)
-                fleet.seed(client, target_name=target.name, db_path=target.db_path)
-                assert fleet.health_started.wait(30), "Fleet did not start polling"
+                if target.name != "rust":
+                    fleet.seed(client, target_name=target.name, db_path=target.db_path, seed_firmware=True)
+                    now = datetime.now(UTC)
+                    schedule = client.put("/api/settings", json={
+                        "schedule_enabled": "true", "timezone": "UTC",
+                        "schedule_days": "mon,tue,wed,thu,fri,sat,sun",
+                        "schedule_start_hour": str((now.hour - 1) % 24),
+                        "schedule_end_hour": str((now.hour + 2) % 24),
+                        "firmware_window_ramp_minutes": "[120]",
+                    })
+                    assert schedule.status_code == 200, schedule.text
+                    assert fleet.health_started.wait(30), "Fleet did not start polling"
                 if target.name == "python" and client.get("/api/config/stop", timeout=10).status_code == 404:
                     stop_manager(client, target.name, fleet, reason)
                     pytest.fail("Stop POST exists but Stop state is unavailable")
 
-                aps = all_aps(client)
-                assert {ap["ip"] for ap in aps} == fleet.ip_set
-                active_target = str(next(ap["id"] for ap in aps if ap["ip"] == barrier.write_ip))
-                targets = [str(ap["id"]) for ap in aps if ap["ip"] != barrier.write_ip][:32]
-                assert len(set(targets)) == 32
-                ready_by = time.monotonic() + 30
-                while True:
-                    current = json_response(client.get("/api/aps", params={"limit": 500}, timeout=10))["aps"]
-                    active_ap = next(ap for ap in current if str(ap["id"]) == active_target)
-                    if active_ap["status"] == "online":
-                        break
-                    assert time.monotonic() < ready_by, "The write target did not become verified"
-                    time.sleep(0.1)
+                if target.name != "rust":
+                    aps = all_aps(client)
+                    assert {ap["ip"] for ap in aps} == fleet.ip_set
+                    active_target = str(next(ap["id"] for ap in aps if ap["ip"] == barrier.write_ip))
+                    targets = [str(ap["id"]) for ap in aps if ap["ip"] != barrier.write_ip][:32]
+                    if len(targets) < refusal_count:
+                        targets.extend(f"refused-{index}" for index in range(refusal_count - len(targets)))
+                    assert len(set(targets[:refusal_count])) == refusal_count
+                    ready_by = time.monotonic() + 30
+                    while True:
+                        current = json_response(client.get("/api/aps", params={"limit": 500}, timeout=10))["aps"]
+                        active_ap = next(ap for ap in current if str(ap["id"]) == active_target)
+                        if active_ap["status"] == "online":
+                            break
+                        assert time.monotonic() < ready_by, "The write target did not become verified"
+                        time.sleep(0.1)
                 first = admit(client, active_target, "192.0.2.1")
-                if not barrier.write_in_flight.wait(30):
+                arm_job(client, target.db_path, first, datetime.now(UTC).date().isoformat())
+                run_pool = ThreadPoolExecutor(max_workers=1)
+
+                def run_first_job():
+                    with manager.client(cookies=client.cookies) as runner:
+                        return runner.post(f"/api/config-jobs/{first}/run", timeout=60)
+
+                first_run = run_pool.submit(run_first_job)
+                if not barrier.write_in_flight.wait(write_wait_seconds):
                     detail = json_response(client.get(f"/api/config-jobs/{first}", timeout=10))
-                    pytest.fail(f"The first job did not reach the fake: {detail}")
+                    with sqlite3.connect(target.db_path) as database:
+                        diagnostic = database.execute(
+                            "SELECT j.state, s.state, a.claim_window_ordinal, "
+                            "(SELECT count(*) FROM config_write_attempts w WHERE w.job_id=j.id), "
+                            "(SELECT count(*) FROM armed_grants g WHERE g.plan_digest=lower(hex(a.intent_digest)) "
+                            "AND g.revoked_at IS NULL AND g.expires_at>unixepoch()) "
+                            "FROM queue_jobs j JOIN config_job_admission a ON a.job_id=j.id "
+                            "LEFT JOIN config_job_stages s ON s.job_id=j.id WHERE j.id=?",
+                            (first,),
+                        ).fetchone()
+                        event = database.execute(
+                            "SELECT detail FROM config_stage_events WHERE job_id=? ORDER BY id DESC LIMIT 1",
+                            (first,),
+                        ).fetchone()
+                    manager_log = Path(target.work_dir, "manager.log").read_text(errors="replace")[-4000:]
+                    run_result = first_run.result(timeout=1) if first_run.done() else "still running"
+                    pytest.fail(f"The first job did not reach the fake: {detail}; run={run_result}; stage={diagnostic}; event={event}; posts={barrier.post_paths}; manager_log={manager_log}")
                 waiting = admit(client, active_target, "192.0.2.2")
+                arm_job(client, target.db_path, waiting, datetime.now(UTC).date().isoformat())
                 assert waiting != first
                 assert job_state(client, waiting) in PENDING_STATES
                 barrier.watch_polls.set()
@@ -241,7 +356,7 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
                     assert job_state(client, first) == "running", "The first job must be in flight at shutdown"
                     rows = audit_rows(client)
                     writes = [row for row in rows if row["action"] == "write"]
-                    assert [str(row["target"]) for row in writes if row["result"] == "start"] == [active_target], (
+                    assert [str(row["target_id"]) for row in writes if row["result"] == "started"] == [active_target], (
                         "Only the first job may have a write permit at shutdown"
                     )
                     assert not any(
@@ -250,11 +365,15 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
                     shutdown.setattr(target_harness, "_stop_process", kill_manager)
                 else:
                     barrier.release.set()
-                    submit_refusals(manager, client, targets[:16])
+                    run_response = first_run.result(timeout=20)
+                    assert run_response.status_code == 200, run_response.text
+                    submit_refusals(manager, client, targets[:refusal_count // 2])
                     wait_for_jobs(client, first, waiting)
                     stop_id, _ = check_audit(client, fleet, active_target, targets[:16], recovery="release")
             if recover_through_restart:
                 exited_at = datetime.now(UTC)
+                run_pool.shutdown(wait=False, cancel_futures=True)
+                manager_target.start_command.append("--recover")
         finally:
             barrier.release.set()
 
@@ -263,7 +382,7 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
             # Allow for audit timestamps with one-second resolution.
             time.sleep(1)
         fleet.health_started.clear()
-        with target.start(fake_device_ips=fleet.ips) as manager, manager.client() as client:
+        with manager_target.start(fake_device_ips=fleet.ips) as manager, manager.client() as client:
             login(client, "admin", admin_password)
             state = json_response(client.get("/api/config/stop", timeout=10))
             assert state["stopped"] is True
@@ -271,17 +390,27 @@ def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, re
             assert fleet.health_started.wait(30), "Fleet did not resume polling after restart"
 
             if recover_through_restart:
-                submit_refusals(manager, client, targets[:16])
-            submit_refusals(manager, client, targets[16:])
+                submit_refusals(manager, client, targets[:refusal_count // 2])
+            submit_refusals(manager, client, targets[refusal_count // 2:refusal_count])
             wait_for_jobs(client, first, waiting)
             recovery = "in_flight_restart" if recover_through_restart else "restart_after_release"
-            restarted_stop_id, results = check_audit(client, fleet, active_target, targets, recovery=recovery)
+            restarted_stop_id, results = check_audit(
+                client, fleet, active_target, targets[:refusal_count], recovery=recovery
+            )
             if recover_through_restart:
                 first_results = [row for row in results if row.get("job_id") == first]
                 assert len(first_results) == 1, "The first job must have one write result"
-                recorded_at = datetime.fromisoformat(first_results[0]["created_at"])
-                if recorded_at.tzinfo is None:
-                    recorded_at = recorded_at.replace(tzinfo=UTC)
+                recorded_at = datetime.fromtimestamp(first_results[0]["timestamp"] / 1000, UTC)
                 assert recorded_at > exited_at, "The first job's write result must follow the confirmed exit"
             if stop_id is not None:
                 assert restarted_stop_id == stop_id
+
+
+@pytest.mark.parametrize("recover_through_restart", [False, True], ids=["release", "restart"])
+@pytest.mark.known_bug(
+    reason="Python has no global config Stop or write-permit audit API.",
+    issue=STOP_ISSUE,
+    raises=StopUnavailable,
+)
+def test_no_new_write_permits_after_stop(target, admin_password, monkeypatch, recover_through_restart):
+    run_stop_contract(target, admin_password, monkeypatch, recover_through_restart)

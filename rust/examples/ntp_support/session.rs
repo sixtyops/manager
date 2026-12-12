@@ -124,6 +124,7 @@ impl Session {
             ))
             .merge(config_run)
             .merge(crate::stop::write_router(pool.clone()))
+            .merge(crate::audit::router(pool.clone()))
             .merge(crate::recovery::web::router(store.clone()))
             .merge(crate::arming::admin_router(pool.clone(), origin, roots)),
             bootstrap::example_inventory_router(inventory.clone())

@@ -69,8 +69,9 @@ fn default_model() -> String {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), ProbeError> {
-    if std::env::args().nth(1).as_deref() == Some("--serve") {
-        return serve_probe().await;
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().map(String::as_str) == Some("--serve") {
+        return serve_probe(args.iter().any(|arg| arg == "--recover")).await;
     }
     let Ok(input) = serde_json::from_reader(io::stdin().lock()) else {
         return Err(io::Error::other("invalid_acceptance_tachyon_ntp_clock_input").into());
@@ -79,7 +80,7 @@ async fn main() -> Result<(), ProbeError> {
     Ok(())
 }
 
-async fn serve_probe() -> Result<(), ProbeError> {
+async fn serve_probe(recover: bool) -> Result<(), ProbeError> {
     let config = config::Config::load().await?;
     let bind = config.bind_address();
     if !bind.ip().is_loopback() {
@@ -112,6 +113,21 @@ async fn serve_probe() -> Result<(), ProbeError> {
         roots,
     )
     .await?;
+    let config_executor = config_jobs::tachyon_executor::TachyonExecutor::new(
+        database.pool().clone(),
+        std::sync::Arc::clone(&session.queue),
+        session.store.clone(),
+    );
+    let config_worker =
+        config_jobs::worker::Worker::production(std::sync::Arc::new(config_executor));
+    let (stop_config_worker, config_worker_stop) = tokio::sync::watch::channel(false);
+    let config_worker_task = config_jobs::worker::spawn(
+        recover,
+        config_worker,
+        database.pool().clone(),
+        std::sync::Arc::clone(&session.queue),
+        config_worker_stop,
+    );
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let app = session.app.clone().merge(
         axum::Router::new()
@@ -127,6 +143,10 @@ async fn serve_probe() -> Result<(), ProbeError> {
         terminate.recv().await;
     })
     .await?;
+    stop_config_worker.send_replace(true);
+    if let Some(task) = config_worker_task {
+        task.await.map_err(io::Error::other)?;
+    }
     Ok(())
 }
 

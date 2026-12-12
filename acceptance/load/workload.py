@@ -61,7 +61,10 @@ class Fleet:
         self.refresh_config = Event()
 
     def handlers(self):
-        base = FakeTachyon(self.ips[0]).handler()
+        base = FakeTachyon(self.ips[0], firmware="1.15.1-rev-8541").handler()
+        system = json.loads(base.replies["/cgi.lua/status", "system"])
+        system["system"]["model"] = "TNA-303L-65"
+        base.replies["/cgi.lua/status", "system"] = json.dumps(system).encode()
         fleet = self
         updated_config = json.loads(base.replies["/cgi.lua/config", ""])
         updated_config["network"]["zones"]["wan"]["management"]["vlan"] += 1
@@ -123,13 +126,14 @@ class Fleet:
             handlers[ip] = type("LoadTachyon", (MeasuredTachyon,), {"replies": replies})
         return handlers
 
-    def seed(self, client, *, target_name="python", db_path=None):
-        image = b"acceptance fixture for queue preview"
-        upload = json_response(client.post("/api/upload-firmware", files={
-            "file": (ARTIFACT, image),
-            "sha256": (None, hashlib.sha256(image).hexdigest()),
-        }))
-        assert upload["filename"] == ARTIFACT
+    def seed(self, client, *, target_name="python", db_path=None, seed_firmware=True):
+        if seed_firmware:
+            image = b"acceptance fixture for queue preview"
+            upload = json_response(client.post("/api/upload-firmware", files={
+                "file": (ARTIFACT, image),
+                "sha256": (None, hashlib.sha256(image).hexdigest()),
+            }))
+            assert upload["filename"] == ARTIFACT
         now = datetime.now(timezone.utc)
         settings_patch = {"timezone": "UTC", "schedule_enabled": "false"}
         if target_name == "python":
@@ -176,7 +180,7 @@ class Fleet:
                 added = json_response(client.post("/api/aps", json={
                     "ip": ip, "username": "admin", "password": "fake-password",
                     "site_id": sites[self.sites[ip]], "vendor": "tachyon",
-                    "model": "TNA-301", "role": "ap", "parent_device_id": None,
+                    "model": "TNA-303L-65", "role": "ap", "parent_device_id": None,
                 }, timeout=20))
             else:
                 added = json_response(client.post("/api/aps", data={
