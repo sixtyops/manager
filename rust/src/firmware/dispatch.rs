@@ -1,9 +1,6 @@
 //! Production Tachyon dispatch and HTTP entry points for firmware attempts.
 
-use std::{
-    net::{IpAddr, SocketAddr},
-    time::Duration,
-};
+use std::{net::SocketAddr, time::Duration};
 
 use axum::{
     Extension, Json,
@@ -20,17 +17,17 @@ use zeroize::Zeroizing;
 
 use crate::{
     auth::Admin,
-    read_contract::{Credential, ExpectedIdentity, Fingerprint, ReadOutcome, Role, Target},
+    read_contract::{Credential, ExpectedIdentity, Fingerprint},
 };
 
 use super::{
     Store, activate,
     attempt::{Attempt, State as AttemptState},
-    eligibility::{Approval, Candidate, check_eligibility},
     stage,
 };
 
 mod driver;
+use driver::{Preflighted, preflight_device};
 
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -136,6 +133,23 @@ pub(super) async fn create_rollout_attempt(
     create_attempt_inner(store, admin, input, Some(arm)).await
 }
 
+pub(super) async fn head_is_eligible(
+    store: &Store,
+    device_id: i64,
+    sha256: &str,
+    starting_version: &str,
+    target_version: &str,
+) -> bool {
+    preflight_device(
+        store,
+        device_id,
+        sha256,
+        Some((starting_version, target_version)),
+    )
+    .await
+    .is_ok()
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Keep the approved identity and durable write boundary in one reviewable flow"
@@ -183,138 +197,24 @@ async fn create_attempt_inner(
             .await
             .map_err(internal)?,
     };
-    let device = sqlx::query_as::<_, Device>("SELECT ip, model, role, verified_serial, pinned_fingerprint, secret_id, secret_version FROM devices WHERE id=? AND vendor='tachyon' COLLATE NOCASE")
-        .bind(input.device_id).fetch_optional(&store.database).await.map_err(internal)?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(serde_json::json!({"detail":"Tachyon device not found."}))))?;
-    let pin: Fingerprint = device
-        .pinned_fingerprint
-        .as_deref()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| {
-            (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({"detail":"Device has no approved TLS pin."})),
-            )
-        })?;
-    if device.verified_serial.as_deref().is_none_or(str::is_empty) {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Device serial is not verified."})),
-        ));
-    }
-    let payload = store
-        .recovery
-        .secret_for_poll(&device.secret_id, device.secret_version, false)
-        .await
-        .map_err(|_| internal(sqlx::Error::RowNotFound))?;
-    let secret: DeviceSecret = serde_json::from_slice(&payload).map_err(|_| {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Device credential is unavailable."})),
-        )
-    })?;
-    let address_ip = device.ip.parse::<IpAddr>().map_err(|_| {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Device address is invalid."})),
-        )
-    })?;
-    let address = SocketAddr::new(address_ip, 443);
-    let role = match device.role.as_str() {
-        "ap" => Role::Ap,
-        "cpe" => Role::Cpe,
-        _ => {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({"detail":"Device role is invalid."})),
-            ));
-        }
-    };
-    let expected = ExpectedIdentity {
-        model: device.model.clone(),
-        role,
-        verified_serial: device.verified_serial.clone(),
-    };
-    let context = Context {
-        address,
-        pin,
-        expected,
-        secret,
-    };
-    let credential = context.credential();
-    let read_target = Target {
-        address,
-        approved_pin: Some(pin),
-        expected: &context.expected,
-        deadline: Instant::now() + DEVICE_TIMEOUT,
-    };
-    let fresh = crate::tachyon::poll(read_target, &credential)
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({"detail":"Fresh authenticated device read failed."})),
-            )
-        })?;
-    let ReadOutcome::Verified {
-        identity,
+    let frozen = rollout_arm
+        .as_ref()
+        .map(|arm| (arm.starting_version.as_str(), arm.target_version.as_str()));
+    let Preflighted {
+        context,
+        fresh,
+        model,
+        firmware,
         observed_at,
-    } = &fresh
-    else {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Device identity is not verified."})),
-        ));
-    };
-    let (filename, size, target_version) = sqlx::query_as::<_, (String, i64, String)>("SELECT a.filename, a.size, p.target_version FROM firmware_artifacts a JOIN firmware_approvals p USING(sha256) WHERE a.sha256=? AND p.vendor='tachyon' AND p.model=? AND p.running_version=?")
-        .bind(&input.sha256).bind(&identity.model).bind(&identity.firmware).fetch_optional(&store.database).await.map_err(internal)?
-        .ok_or_else(|| (StatusCode::CONFLICT, Json(serde_json::json!({"detail":"No exact firmware approval matches the fresh device identity."}))))?;
-    if rollout_arm.as_ref().is_some_and(|arm| {
-        arm.starting_version != identity.firmware || arm.target_version != target_version
-    }) {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(
-                serde_json::json!({"detail":"Fresh device firmware does not match the frozen rollout approval."}),
-            ),
-        ));
-    }
-    let approval = Approval {
-        vendor: "tachyon".into(),
-        model: identity.model.clone(),
-        sha256: input.sha256.clone(),
-        starting_version: identity.firmware.clone(),
-        target_version: target_version.clone(),
-    };
-    let candidate = Candidate {
-        vendor: approval.vendor.clone(),
-        model: approval.model.clone(),
-        sha256: approval.sha256.clone(),
-        starting_version: approval.starting_version.clone(),
-        target_version: approval.target_version.clone(),
-    };
-    check_eligibility(&approval, &candidate, Some(&fresh), Timestamp::now()).map_err(|_| {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Device is not eligible for this firmware."})),
-        )
-    })?;
-    let path = store.directory.join(&input.sha256);
-    if !store
-        .intact(&input.sha256, size)
-        .await
-        .map_err(|_| internal(sqlx::Error::RowNotFound))?
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Approved image is unavailable."})),
-        ));
-    }
+        filename,
+        target_version,
+        path,
+    } = preflight_device(&store, input.device_id, &input.sha256, frozen).await?;
     let attempt_plan_digest = plan_digest(
         input.device_id,
         &input.sha256,
-        &identity.model,
-        &identity.firmware,
+        &model,
+        &firmware,
         &target_version,
     );
     let (snapshot_session, _) = context.connect().await.map_err(|_| {
@@ -417,7 +317,7 @@ async fn create_attempt_inner(
             .map_err(|_| internal(sqlx::Error::RowNotFound))?;
     }
     let id = sqlx::query_scalar::<_, i64>("INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state) VALUES(?,?,?,?,?,'eligible') RETURNING id")
-        .bind(input.device_id).bind(&input.sha256).bind(&identity.model).bind(&identity.firmware).bind(&target_version).fetch_one(&mut *tx).await.map_err(internal)?;
+        .bind(input.device_id).bind(&input.sha256).bind(&model).bind(&firmware).bind(&target_version).fetch_one(&mut *tx).await.map_err(internal)?;
     if let Some(arm) = rollout_arm.as_ref() {
         let linked = sqlx::query("UPDATE firmware_rollout_devices SET attempt_id=? WHERE rollout_id=? AND device_id=? AND status='in_flight'")
             .bind(id).bind(arm.rollout_id).bind(input.device_id).execute(&mut *tx).await.map_err(internal)?;
@@ -445,7 +345,7 @@ async fn create_attempt_inner(
         &store.database,
         &mut attempt,
         Some(&fresh),
-        *observed_at,
+        observed_at,
         &path,
         super::MAX_IMAGE as u64,
         &dispatch,

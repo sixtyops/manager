@@ -347,7 +347,7 @@ async fn step(store: &Store, admin: &Admin, id: i64) -> Result<(), (StatusCode, 
     })?;
     let now_utc_ms = Timestamp::now().as_millisecond();
     if !stopped && now_utc_ms >= rollout.cutoff_utc_ms {
-        next_dispatch(&store.database, id, now_utc_ms, false, true)
+        next_dispatch(&store.database, id, now_utc_ms, false, false)
             .await
             .map_err(|error| rollout_error(&error))?;
         audit(&store.database, admin, "firmware.rollout.step", id).await?;
@@ -359,7 +359,30 @@ async fn step(store: &Store, admin: &Admin, id: i64) -> Result<(), (StatusCode, 
             "A valid hardware YubiKey grant is required for this rollout and window.",
         ));
     }
-    let decision = next_dispatch(&store.database, id, now_utc_ms, stopped, true)
+    let eligible = if stopped {
+        false
+    } else if let Some((head_id, sha256, starting_version, target_version)) =
+        sqlx::query_as::<_, (i64, String, String, String)>(
+            "SELECT device_id, artifact_sha256, starting_version, target_version \
+             FROM firmware_rollout_devices \
+             WHERE rollout_id=? AND status!='succeeded' ORDER BY position LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&store.database)
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Rollout head could not be loaded.",
+            )
+        })?
+    {
+        dispatch::head_is_eligible(store, head_id, &sha256, &starting_version, &target_version)
+            .await
+    } else {
+        true
+    };
+    let decision = next_dispatch(&store.database, id, now_utc_ms, stopped, eligible)
         .await
         .map_err(|error| rollout_error(&error))?;
     if let Decision::Dispatch { device_id } = decision {
