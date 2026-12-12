@@ -160,6 +160,7 @@ def test_hardware_key_register_arm_replay_and_revoke(manager, admin_password):
         digest = hashlib.sha256(b"exact plan").hexdigest()
         staged = client.post("/api/arming/challenges", json={"plan_digest": digest, "window_key": "2026-12-11T12:00Z"})
         assert staged.status_code == 200, staged.text
+        assert staged.json()["allow_credentials"] == [_b64(credential_id)]
         challenge_text = staged.json()["challenge"]
         proof = _assertion(key, origin, challenge_text, 1)
         proof.update(challenge_id=staged.json()["id"], credential_id=_b64(credential_id))
@@ -188,6 +189,7 @@ def test_hardware_key_register_arm_replay_and_revoke(manager, admin_password):
         assert revoke.status_code == 200
         assert client.get(f"/api/arming/grants/{grant_id}").json()["status"] == "revoked"
         staged_revoked = client.post("/api/arming/challenges", json={"plan_digest": digest, "window_key": "2026-12-11T14:00Z"})
+        assert staged_revoked.json()["allow_credentials"] == []
         revoked_proof = _assertion(key, origin, staged_revoked.json()["challenge"], 2)
         revoked_proof.update(challenge_id=staged_revoked.json()["id"], credential_id=_b64(credential_id))
         assert client.post("/api/arming/verify", json=revoked_proof).status_code == 400

@@ -145,6 +145,10 @@ async fn register(
         return Err(AuthError::Input);
     }
     if input.attestation_format.as_deref() != Some("packed") {
+        tracing::warn!(
+            format = input.attestation_format.as_deref().unwrap_or("missing"),
+            "arming.key_register_rejected_format"
+        );
         return Err(AuthError::Input);
     }
     let id = user_id(&web.pool, admin.username()).await?;
@@ -170,6 +174,12 @@ async fn register(
         &web.roots,
     )
     .map_err(|()| {
+        tracing::warn!(
+            roots = web.roots.len(),
+            x5c_len = input.attestation_x5c.len(),
+            flags = auth_data.get(32).copied().unwrap_or_default(),
+            "arming.key_register_rejected_attestation"
+        );
         if web.roots.is_empty() {
             AuthError::AttestationRootsUnconfigured
         } else {
@@ -255,8 +265,17 @@ async fn stage(
         .await?;
     let id:i64=sqlx::query_scalar("INSERT INTO arming_challenges (challenge,user_id,purpose,plan_digest,window_key,expires_at) VALUES (?,coalesce((SELECT user_id FROM hardware_keys WHERE revoked_at IS NULL ORDER BY id LIMIT 1),(SELECT id FROM users WHERE role='admin' AND enabled=1 ORDER BY id LIMIT 1)),'arm',?,?,unixepoch()+120) RETURNING id")
         .bind(&challenge).bind(input.plan_digest).bind(input.window_key).fetch_one(&pool).await?;
+    let credentials: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT k.credential_id FROM hardware_keys k JOIN users u ON u.id=k.user_id AND u.enabled=1 WHERE k.revoked_at IS NULL ORDER BY k.id",
+    )
+    .fetch_all(&pool)
+    .await?;
+    let allow_credentials: Vec<String> = credentials
+        .into_iter()
+        .map(|cred| URL_SAFE_NO_PAD.encode(cred))
+        .collect();
     Ok(Json(
-        json!({"id":id,"challenge":URL_SAFE_NO_PAD.encode(challenge),"expires_in":120}),
+        json!({"id":id,"challenge":URL_SAFE_NO_PAD.encode(challenge),"expires_in":120,"allow_credentials":allow_credentials}),
     ))
 }
 
