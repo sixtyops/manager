@@ -34,6 +34,9 @@ jobs:
         working-directory: rust
     steps:
       - uses: actions/checkout@v4
+      - name: Run opinionated Manager linter
+        working-directory: .
+        run: python3 scripts/lint_manager.py
       - name: Install the pinned Rust toolchain and musl compiler
         run: |
           rustup show active-toolchain

@@ -1,0 +1,37 @@
+name: Opinionated Lint
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [main]
+
+concurrency:
+  group: lint-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run opinionated architecture and anti-long-tail linter
+        run: python3 scripts/lint_manager.py
+      - name: Run linter self-tests
+        run: python3 -m unittest discover -s tests -p "test_lint_manager.py" -v
+      - name: Verify PR subject and description carry the agent prompt
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr_body.md"
+          python3 scripts/lint_manager.py --pr-title "$PR_TITLE" --pr-body-file "$RUNNER_TEMP/pr_body.md"

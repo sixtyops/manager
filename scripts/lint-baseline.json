@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "note": "Shrink-only debt ratchet for Manager 2.0. Never add new entries; retire entries with --shrink-baseline.",
+  "dead_code": {
+    "rust/src/config_jobs/client_isolation/mod.rs": 1,
+    "rust/src/config_jobs/health/mod.rs": 1,
+    "rust/src/config_jobs/management_vlan/mod.rs": 1,
+    "rust/src/config_jobs/runner/mod.rs": 3,
+    "rust/src/config_jobs/scheduler.rs": 1,
+    "rust/src/config_jobs/stages/mod.rs": 2,
+    "rust/src/config_jobs/supervised/mod.rs": 1,
+    "rust/src/config_jobs/worker.rs": 1,
+    "rust/src/devices/cambium/read.rs": 1,
+    "rust/src/firmware/mod.rs": 5,
+    "rust/src/lib.rs": 1,
+    "rust/src/polling/mod.rs": 1,
+    "rust/src/rogue_dhcp/mod.rs": 1,
+    "rust/src/standards/capability/mod.rs": 1,
+    "rust/src/standards/drift/mod.rs": 2,
+    "rust/src/standards/presets/mod.rs": 1
+  },
+  "unmounted_production_files": [
+    "rust/src/devices/cambium/firmware.rs",
+    "rust/src/devices/cambium/read.rs",
+    "rust/src/devices/ubiquiti/read.rs",
+    "rust/src/devices/wave/firmware.rs"
+  ],
+  "empty_proof_tables": {
+    "rust/src/config_jobs/client_isolation/mod.rs": [
+      "PROVEN"
+    ],
+    "rust/src/devices/cambium/firmware.rs": [
+      "APPROVED"
+    ],
+    "rust/src/devices/wave/firmware.rs": [
+      "BENCH_EVIDENCE"
+    ]
+  },
+  "oversized_files": {
+    "rust/src/devices/tachyon/read.rs": 612,
+    "rust/src/executor/permit.rs": 810,
+    "rust/src/polling/mod.rs": 946,
+    "rust/src/queue/mod.rs": 744
+  }
+}

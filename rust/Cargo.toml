@@ -14,6 +14,9 @@ await_holding_lock = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
 
 [package]
 name = "sixtyops-manager"
