@@ -118,7 +118,7 @@ impl Worker {
             let Some((site_id, created_at, digest)) = sqlx::query_as::<_, (String, i64, Vec<u8>)>(
                 "SELECT j.site_id, j.created_at, a.intent_digest FROM queue_jobs j
                  JOIN config_job_admission a ON a.job_id = j.id
-                 WHERE j.id = ? AND j.state IN ('queued', 'uncertain') AND a.cancelled_at IS NULL",
+                 WHERE j.id = ? AND j.state IN ('queued', 'claimed', 'dispatching', 'uncertain', 'running') AND a.cancelled_at IS NULL",
             )
             .bind(stage.job_id)
             .fetch_optional(pool)
@@ -131,7 +131,13 @@ impl Worker {
             )
             .fetch_one(pool)
             .await?;
-            if stopped || !has_active_grant(pool, &digest).await? {
+            let unresolved: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM config_write_attempts WHERE job_id = ? AND outcome IS NULL)",
+            )
+            .bind(stage.job_id)
+            .fetch_one(pool)
+            .await?;
+            if (stopped || !has_active_grant(pool, &digest).await?) && !unresolved {
                 continue;
             }
             let targets: Vec<i64> = serde_json::from_str(&stage.targets_json).unwrap_or_default();
@@ -427,7 +433,28 @@ pub(crate) fn spawn(
     queue: Arc<Queue<crate::admission::ClaimWriter>>,
     stop: watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    enabled.then(|| tokio::spawn(supervise(worker, pool, queue, stop)))
+    enabled.then(|| {
+        tokio::spawn(async move {
+            if let Err(error) = release_interrupted_config_leases(&pool).await {
+                tracing::error!(%error, "config_worker.startup_recovery_failed");
+                return;
+            }
+            supervise(worker, pool, queue, stop).await;
+        })
+    })
+}
+
+async fn release_interrupted_config_leases(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE queue_site_leases
+         SET job_id = NULL, owner = NULL, expires_at = NULL, generation = generation + 1
+         WHERE job_id IN (
+             SELECT job_id FROM config_write_attempts WHERE outcome IS NULL
+         )",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -622,6 +649,79 @@ mod service_tests {
                 .fetch_optional(&pool)
                 .await?;
         assert!(claimed.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_retires_only_leases_with_unresolved_config_attempts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::open(&directory.path().join("data/manager.db")).await?;
+        let admission = crate::admission::Service::open(database.pool()).await?;
+        let pool = admission.pool().clone();
+        sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'active'), (2, 'queued')")
+            .execute(&pool)
+            .await?;
+        let now = jiff::Timestamp::now().as_millisecond();
+        let worker = Worker::with_test_executor(Arc::new(FakeExecutor));
+        let make_plan = |device_id| Plan {
+            key: PlanKey {
+                device_id,
+                field: "ntp".into(),
+                revision: 1,
+            },
+            expected: serde_json::json!("192.0.2.1"),
+            assignment_id: device_id,
+        };
+        let interrupted = worker
+            .admit_safe_plan(&pool, "1", &make_plan(11), now)
+            .await?;
+        let queued = worker
+            .admit_safe_plan(&pool, "2", &make_plan(12), now)
+            .await?;
+        let attempt_audit = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO audit_events (request_id, action) VALUES ('attempt', 'write') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let digest: Vec<u8> =
+            sqlx::query_scalar("SELECT intent_digest FROM config_job_admission WHERE job_id = ?")
+                .bind(interrupted)
+                .fetch_one(&pool)
+                .await?;
+        sqlx::query(
+            "INSERT INTO config_write_attempts (id, job_id, target_id, ap_id, intent_digest, started_at)
+             VALUES (?, ?, 11, 11, ?, ?)",
+        )
+        .bind(attempt_audit)
+        .bind(interrupted)
+        .bind(digest)
+        .bind(now)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO queue_site_leases (site_id, job_id, owner, expires_at, generation)
+             VALUES ('1', ?, 'config-worker', ?, 1), ('2', ?, 'config-worker', ?, 1)",
+        )
+        .bind(interrupted)
+        .bind(now + 120_000)
+        .bind(queued)
+        .bind(now + 120_000)
+        .execute(&pool)
+        .await?;
+
+        release_interrupted_config_leases(&pool).await?;
+
+        let interrupted_lease: Option<i64> =
+            sqlx::query_scalar("SELECT job_id FROM queue_site_leases WHERE site_id = '1'")
+                .fetch_one(&pool)
+                .await?;
+        let queued_lease: Option<i64> =
+            sqlx::query_scalar("SELECT job_id FROM queue_site_leases WHERE site_id = '2'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(interrupted_lease, None);
+        assert_eq!(queued_lease, Some(queued));
         Ok(())
     }
 }

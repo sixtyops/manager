@@ -81,6 +81,8 @@ REQUIRED_TESTS = (
     "acceptance/safety/test_executor_stop.py::test_disconnect_after_accepted_write",
     "acceptance/safety/test_executor_stop.py::test_recover_uncertain_write",
     "acceptance/safety/test_executor_stop.py::test_cancel_and_crash_require_readback_before_retry",
+    "acceptance/safety/test_stop_in_flight.py::test_interrupted_config_write_recovers_while_stopped[release]",
+    "acceptance/safety/test_stop_in_flight.py::test_interrupted_config_write_recovers_while_stopped[restart]",
 )
 
 
