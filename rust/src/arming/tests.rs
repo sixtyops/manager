@@ -533,6 +533,29 @@ fn hardware_attestation_rejects_expired_root_and_non_cert_signing_ca() -> Result
         )
         .is_err()
     );
+
+    let mut malformed_ku_root = fixture.root.clone();
+    malformed_ku_root
+        .tbs_certificate
+        .extensions
+        .as_mut()
+        .ok_or("exts")?
+        .push(Extension {
+            extn_id: ObjectIdentifier::new("2.5.29.15").map_err(|_| "oid")?,
+            critical: true,
+            extn_value: OctetString::new(vec![0xff, 0x00, 0x01]).map_err(|_| "oct")?,
+        });
+    assert!(
+        super::attestation::verify(
+            &[malformed_ku_root],
+            &x5c,
+            &fixture.sig_b64,
+            fixture.auth,
+            fixture.client,
+            cred.as_bytes()
+        )
+        .is_err()
+    );
     Ok(())
 }
 

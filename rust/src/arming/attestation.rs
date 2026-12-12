@@ -33,17 +33,20 @@ fn is_ca(cert: &Certificate) -> bool {
 }
 
 fn ca_key_usage_allowed(cert: &Certificate) -> bool {
-    cert.tbs_certificate
-        .get::<KeyUsage>()
-        .ok()
-        .flatten()
-        .is_none_or(|(_, usage)| usage.0.contains(KeyUsages::KeyCertSign))
+    match cert.tbs_certificate.get::<KeyUsage>() {
+        Ok(Some((_, usage))) => usage.0.contains(KeyUsages::KeyCertSign),
+        Ok(None) => true,
+        Err(_) => false,
+    }
 }
 
 fn path_len_allowed(cert: &Certificate, intermediates_below: usize) -> bool {
-    basic_constraints(cert)
-        .and_then(|c| c.path_len_constraint)
-        .is_none_or(|limit| intermediates_below <= usize::from(limit))
+    match cert.tbs_certificate.get::<BasicConstraints>() {
+        Ok(Some((_, constraints))) => constraints
+            .path_len_constraint
+            .is_none_or(|limit| intermediates_below <= usize::from(limit)),
+        Ok(None) | Err(_) => false,
+    }
 }
 
 fn valid_now(cert: &Certificate) -> bool {
