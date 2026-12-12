@@ -142,7 +142,7 @@ async fn register(
         return Err(AuthError::Input);
     }
     let id = user_id(&web.pool, admin.username()).await?;
-    let mut tx = web.pool.begin().await?;
+    let mut tx = web.pool.begin_with("BEGIN IMMEDIATE").await?;
     let row=sqlx::query("SELECT challenge,expires_at,used_at,unixepoch() AS now FROM arming_challenges WHERE id=? AND user_id=? AND purpose='register'")
         .bind(input.challenge_id).bind(id).fetch_optional(&mut *tx).await?.ok_or(AuthError::Input)?;
     let challenge: Vec<u8> = row.try_get("challenge")?;
@@ -209,7 +209,7 @@ async fn revoke(
     admin: axum::Extension<Admin>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, AuthError> {
-    let mut tx = web.pool.begin().await?;
+    let mut tx = web.pool.begin_with("BEGIN IMMEDIATE").await?;
     let updated = sqlx::query(
         "UPDATE hardware_keys SET revoked_at=unixepoch() WHERE id=? AND revoked_at IS NULL",
     )
@@ -295,7 +295,7 @@ async fn verify(
         .decode(input.signature)
         .map_err(|_| AuthError::Input)?;
     let uid = user_id(&web.pool, admin.username()).await?;
-    let mut tx = web.pool.begin().await?;
+    let mut tx = web.pool.begin_with("BEGIN IMMEDIATE").await?;
     let row=sqlx::query("SELECT c.challenge,c.plan_digest,c.window_key,c.expires_at,c.used_at,unixepoch() AS now,k.id AS key_id,k.public_key_sec1,k.sign_count,k.revoked_at FROM arming_challenges c JOIN hardware_keys k ON k.user_id=c.user_id WHERE c.id=? AND c.user_id=? AND c.purpose='arm' AND k.credential_id=?")
         .bind(input.challenge_id).bind(uid).bind(credential).fetch_one(&mut *tx).await.map_err(|_|AuthError::Input)?;
     super::ensure_challenge_live(
