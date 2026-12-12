@@ -244,7 +244,6 @@ async fn hold(
     Ok(())
 }
 
-mod batch;
 mod persistence;
 pub(crate) use persistence::{create, members};
 
