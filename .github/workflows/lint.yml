@@ -20,11 +20,16 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Run opinionated architecture and anti-long-tail linter
         run: python3 scripts/lint_manager.py
+      - name: Reject new baseline debt
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/lint_manager.py --base-ref origin/main
       - name: Run linter self-tests
         run: python3 -m unittest discover -s tests -p "test_lint_manager.py" -v
       - name: Verify PR subject and description carry the agent prompt

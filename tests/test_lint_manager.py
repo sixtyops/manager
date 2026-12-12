@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from lint_baseline import check_base  # noqa: E402
+import lint_gate  # noqa: E402
 import lint_manager  # noqa: E402
 
 
@@ -195,6 +200,266 @@ class LintManagerTests(unittest.TestCase):
             )
             errors = lint_manager.check_cargo_lints(root)
             self.assertTrue(any("todo" in e for e in errors), errors)
+
+
+class RustSourceTests(unittest.TestCase):
+    def violations(self, path: str, source: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_repo(root, {f"rust/src/{path}": source})
+            metrics = lint_manager.collect_metrics(root)
+            errors, _ = lint_manager.compare_against_baseline(metrics, EMPTY_BASELINE)
+            return [e for e in errors if not e.startswith("[no-unmounted-rust-src]")]
+
+    def test_device_writes_require_executor_or_queue(self) -> None:
+        for path in ("web.rs", "jobs/web.rs", "jobs/web/routes.rs", "config_preview/plan.rs",
+                     "admission/mod.rs", "standards/nested/check.rs"):
+            for source in (
+                "use crate::devices::Driver;",
+                "use crate::{devices as d, other};",
+                "use crate::tachyon :: {read, prepare_config};",
+                "tachyon::write_config();",
+                "use crate::tachyon as t; t::write();",
+                "use crate::tachyon::*;",
+                "use crate::tachyon::{self as t}; t::write();",
+                "use crate::tachyon::{*}; write_config();",
+                "crate::cambium::apply();",
+                "wave /* comment */ :: firmware();",
+            ):
+                with self.subTest(path=path, source=source):
+                    errors = self.violations(path, source)
+                    self.assertTrue(any("[no-direct-device-writes]" in e for e in errors), errors)
+
+    def test_allowed_routes_and_reads(self) -> None:
+        self.assertEqual(self.violations("executor/mod.rs", "devices::apply();"), [])
+        self.assertEqual(self.violations(
+            "web.rs", "use crate::{queue, executor}; queue::submit(tachyon::ntp_evidence());"
+        ), [])
+
+    def test_blocking_and_unbounded_calls(self) -> None:
+        for call in ("std :: thread::sleep(d)", "mpsc::unbounded_channel::<Job>()",
+                     "unbounded_channel()", "println!()", "eprintln!()"):
+            with self.subTest(call=call):
+                errors = self.violations("main.rs", f"fn run() {{\n {call}; }}")
+                self.assertEqual(len(errors), 1)
+                self.assertIn("[no-blocking-or-unbounded] rust/src/main.rs:2:", errors[0])
+        self.assertEqual(self.violations(
+            "lib.rs", "tokio::time::sleep(d).await; mpsc::channel(16);"
+        ), [])
+
+    def test_blocking_imports_and_unrelated_names(self) -> None:
+        for source in (
+            "use std::thread; thread::sleep(d);",
+            "use std::thread::{sleep}; sleep(d);",
+            "use std::thread::sleep as pause; pause(d);",
+        ):
+            with self.subTest(source=source):
+                errors = self.violations("lib.rs", source)
+                self.assertTrue(any("no-blocking-or-unbounded" in e for e in errors), errors)
+        self.assertEqual(self.violations(
+            "lib.rs", "use tokio::time::sleep; sleep(d).await; let unbounded_channel = false;"
+        ), [])
+
+    def test_cfg_scopes_stop_at_field_boundaries_and_include_generic_signatures(self) -> None:
+        source = """
+            #[cfg(test)] fn sample() -> Result<(), E> { println!(); Ok(()) }
+            #[cfg(feature = "bench")] fn bench() -> Result<(), E> { println!(); Ok(()) }
+            struct S { #[cfg(test)] x: u32 }
+            fn prod() { tracing::error!(password); }
+        """
+        errors = self.violations("lib.rs", source)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("[no-secret-tracing] rust/src/lib.rs:5:", errors[0])
+
+    def test_bench_exempts_only_its_prints(self) -> None:
+        self.assertEqual(self.violations("bench.rs", "eprintln!();"), [])
+        self.assertEqual(len(self.violations("bench.rs", "std::thread::sleep(d);")), 1)
+        source = """
+            #[cfg(feature = "bench")]
+            if bench() { match bench::run() { Err(e) => eprintln!("{e}"), _ => {} } }
+            #[cfg(feature="bench")] fn stats() { println!(); }
+            #[cfg(not(feature = "bench"))] fn server() { println!(); }
+            eprintln!();
+        """
+        errors = self.violations("main.rs", source)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("main.rs:5:", errors[0])
+        self.assertIn("main.rs:6:", errors[1])
+
+    def test_secret_fields_values_and_captures(self) -> None:
+        for level in ("trace", "debug", "info", "warn", "error"):
+            for args in (
+                'password = %input', '?passwd', 'secret', 'data = %user.access_token',
+                '"session.token" = %value', '"cookie" = value', 'api_key', 'key = ?load(private_key)',
+                '"{token:?}"', 'token_id = %token', 'r#"key {api_key}"#',
+            ):
+                with self.subTest(level=level, args=args):
+                    errors = self.violations("lib.rs", f"tracing::{level}!(\n {args}\n);")
+                    self.assertEqual(len(errors), 1, errors)
+                    self.assertIn("[no-secret-tracing] rust/src/lib.rs:1:", errors[0])
+                    self.assertNotIn(args, errors[0].split("] ", 1)[1])
+
+    def test_safe_metadata_and_message_text(self) -> None:
+        self.assertEqual(self.violations("lib.rs", """
+            tracing::info!(
+                password_len = password.len(), passwd_count,
+                secret_present = secret.is_some(), token_hash, cookie_id,
+                api_key_version, has_private_key, is_token_valid, tokenizer,
+                "password reset {{token}} {token_id}"
+            );
+        """), [])
+
+    def test_skip_tests_comments_and_literals_then_resume(self) -> None:
+        bad = "wave::apply(); tracing::warn!(password); println!();"
+        for path in ("web_tests.rs", "tests/web.rs", "web/tests.rs"):
+            self.assertEqual(self.violations(path, bad), [])
+        source = f'''
+            /* outer /* comment */ {bad} */
+            // {bad}
+            let text = r##" " {bad} " "##;
+            let brace = '}}';
+            #[cfg(test)] mod tests {{ fn run() {{ {bad} }} }}
+            #[cfg(test)] #[tokio::test] async fn extra() {{ {bad} }}
+            #[cfg(not(test))] fn prod() {{ {bad} }}
+        '''
+        errors = self.violations("web.rs", source)
+        self.assertEqual(len(errors), 3, errors)
+        self.assertTrue(all("web.rs:8:" in e for e in errors), errors)
+
+
+class WorkerGateTests(unittest.TestCase):
+    def test_all_runs_checks_with_workspace_toolchain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            write_repo(root, {"scripts/lint-baseline.json": json.dumps(EMPTY_BASELINE)})
+            with (
+                patch.dict(os.environ, {"HOME": str(root)}, clear=True),
+                patch("lint_gate.subprocess.run") as run,
+            ):
+                run.return_value.stdout = "stable-test-host (overridden by rust-toolchain.toml)\n"
+                self.assertEqual(lint_manager.main(["--root", tmp, "--all"]), 0)
+                self.assertNotIn("CARGO_TARGET_DIR", os.environ)
+            lookup, fmt, clippy, test, suite = run.call_args_list
+            self.assertEqual(lookup.args[0], ["rustup", "show", "active-toolchain"])
+            self.assertEqual(lookup.kwargs["cwd"], root / "rust")
+            self.assertEqual(fmt.args[0], ["cargo", "fmt", "--all", "--", "--check"])
+            self.assertEqual(
+                clippy.args[0],
+                "cargo clippy --workspace --all-targets --all-features --locked -- "
+                "-D warnings -D clippy::pedantic -D clippy::unwrap_used "
+                "-D clippy::expect_used -D clippy::panic".split(),
+            )
+            self.assertEqual(test.args[0], "cargo test --workspace --all-features --locked".split())
+            for step in (fmt, clippy, test):
+                self.assertEqual(step.kwargs["cwd"], root / "rust")
+                self.assertEqual(
+                    step.kwargs["env"]["CARGO_TARGET_DIR"],
+                    str(root / ".cache/manager/cargo-target/stable-test-host"),
+                )
+            self.assertEqual(suite.kwargs["cwd"], root)
+            self.assertEqual(
+                suite.args[0],
+                [sys.executable, "-m", "unittest", "discover", "-s", "tests",
+                 "-p", "test_lint_manager.py", "-v"],
+            )
+
+    def test_all_stops_on_static_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_repo(Path(tmp), {
+                "scripts/lint-baseline.json": json.dumps(EMPTY_BASELINE),
+                "rust/src/lib.rs": "fn bad() { todo!(); }",
+            })
+            with patch("lint_gate.subprocess.run") as run:
+                self.assertEqual(lint_manager.main(["--root", tmp, "--all"]), 1)
+                run.assert_not_called()
+
+    def test_all_keeps_target_and_stops_at_first_failure(self) -> None:
+        with (
+            patch.dict(os.environ, {"CARGO_TARGET_DIR": "/custom/target"}),
+            patch("lint_gate.subprocess.run") as run,
+        ):
+            run.side_effect = subprocess.CalledProcessError(1, "cargo fmt")
+            self.assertEqual(lint_gate.run_all(ROOT), 1)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][:2], ["cargo", "fmt"])
+            self.assertEqual(run.call_args.kwargs["env"]["CARGO_TARGET_DIR"], "/custom/target")
+
+    def test_all_fails_before_cargo_without_a_toolchain(self) -> None:
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("lint_gate.subprocess.run") as run,
+        ):
+            run.side_effect = FileNotFoundError("rustup")
+            self.assertEqual(lint_gate.run_all(ROOT), 1)
+            run.assert_called_once()
+
+
+class BaselineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.git("init", "-q")
+        self.base = {
+            "version": 1,
+            "dead_code": {"src.rs": 2},
+            "oversized_files": {"src.rs": 602},
+            "empty_proof_tables": {"src.rs": ["A", "B"]},
+            "unmounted_production_files": ["old.rs"],
+        }
+        write_repo(self.root, {"scripts/lint-baseline.json": json.dumps(self.base)})
+        self.commit_fixture()
+
+    def git(self, *args: str) -> None:
+        subprocess.run(["git", *args], cwd=self.root, capture_output=True, check=True)
+
+    def commit_fixture(self) -> None:
+        self.git("add", ".")
+        self.git(
+            "-c", "user.name=lint", "-c", "user.email=lint@example.invalid",
+            "-c", "commit.gpgSign=false", "commit", "-qm", "Save lint fixture",
+        )
+
+    def test_base_ref_accepts_equal_and_reduced_debt(self) -> None:
+        self.assertEqual(check_base(self.root, "HEAD", self.base), [])
+        reduced = {
+            "note": "Fewer exceptions",
+            "dead_code": {"src.rs": 1},
+            "empty_proof_tables": {"src.rs": ["B"]},
+            "unmounted_production_files": [],
+            "new_rule": {},
+        }
+        self.assertEqual(check_base(self.root, "HEAD", reduced), [])
+
+    def test_base_ref_rejects_inflation(self) -> None:
+        for category, value in (
+            ("dead_code", {"src.rs": 3}),
+            ("dead_code", {"new.rs": 1}),
+            ("oversized_files", {"src.rs": 603}),
+            ("empty_proof_tables", {"src.rs": ["B", "C"]}),
+            ("unmounted_production_files", ["new.rs"]),
+            ("unmounted_production_files", ["old.rs", "old.rs"]),
+            ("new_rule", {"src.rs": 1}),
+        ):
+            with self.subTest(category=category, value=value):
+                write_repo(self.root, {"scripts/lint-baseline.json": json.dumps({category: value})})
+                self.assertEqual(lint_manager.main(["--root", str(self.root), "--base-ref", "HEAD"]), 1)
+
+    def test_base_ref_rejects_bad_ref_or_broken_base(self) -> None:
+        self.assertTrue(check_base(self.root, "missing", self.base))
+        write_repo(self.root, {"scripts/lint-baseline.json": "{"})
+        self.commit_fixture()
+        self.assertTrue(check_base(self.root, "HEAD", self.base))
+        (self.root / "scripts/lint-baseline.json").unlink()
+        write_repo(self.root, {"scripts/lint_manager.py": ""})
+        self.commit_fixture()
+        self.assertTrue(check_base(self.root, "HEAD", self.base))
+
+    def test_base_ref_requires_a_committed_baseline(self) -> None:
+        (self.root / "scripts/lint-baseline.json").unlink()
+        write_repo(self.root, {"README.md": "Before lint"})
+        self.commit_fixture()
+        self.assertTrue(check_base(self.root, "HEAD", self.base))
 
 
 if __name__ == "__main__":
