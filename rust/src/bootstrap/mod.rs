@@ -160,6 +160,7 @@ pub async fn serve_with_backup_clock(
                 ))
                 .merge(snapshots::backup_api::pin_router(inventory.clone())),
             inventory::router(inventory.clone())
+                .merge(crate::auth::standards::drift::router(recovery.clone()))
                 .merge(crate::stop::read_router(queue_pool.clone()))
                 .merge(crate::executor::router(queue_pool.clone()))
                 .merge(snapshots::backup_api::router(backups.clone()))
