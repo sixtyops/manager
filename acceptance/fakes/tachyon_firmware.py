@@ -80,20 +80,32 @@ def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
             mime = BytesParser(policy=policy.default).parsebytes(
                 b"Content-Type: " + content_type + b"\r\n\r\n" + body
             )
-            uploaded = next(part.get_filename() for part in mime.iter_parts()
-                            if part.get_param("name", header="Content-Disposition") == "fw")
-            requests.append((ip, "PUT", UPDATE, uploaded))
+            parts = list(mime.iter_parts())
+            image = next((part for part in parts
+                          if part.get_param("name", header="Content-Disposition") == "fw"), None)
+            force = next((str(part.get_content()) for part in parts
+                          if part.get_param("name", header="Content-Disposition") == "force"), None)
+            uploaded = image.get_filename() if image else None
+            requests.append((ip, "PUT", UPDATE, uploaded, force))
             on_upload()
-            self.reply(b'{"error":"fake upload rejected"}' if reject_upload() else b"{}")
+            rejected = reject_upload() or image is None or force != "false"
+            self.reply(b'{"error":"fake upload rejected"}' if rejected else b"{}")
 
         def do_POST(self):
             nonlocal uptime, active, backup
             if self.path not in (UPDATE, REBOOT):
                 super().do_POST()
                 return
-            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             requests.append((ip, "POST", self.path, None))
             if self.path == UPDATE:
+                try:
+                    payload = json.loads(body)
+                except (TypeError, json.JSONDecodeError):
+                    payload = {}
+                if payload != {"reset": False, "force": False}:
+                    self.reply(b'{"error":"invalid update options"}')
+                    return
                 if uploaded is None:
                     self.reply(b'{"error":"missing upload"}')
                     return

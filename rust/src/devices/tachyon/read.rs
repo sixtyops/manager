@@ -105,16 +105,11 @@ mod backup;
 #[path = "write.rs"]
 mod write;
 
+#[path = "../tachyon/firmware.rs"]
+pub mod firmware;
+
 pub use write::NTP_SERVER;
-pub(crate) use write::{prepare_ntp, read_ntp_document};
-
-pub(crate) const fn ntp_evidence(_: &str, released: Option<&'static str>) -> Option<&'static str> {
-    released
-}
-
-pub(crate) fn ntp_port_allowed(address: std::net::SocketAddr) -> bool {
-    address.port() == 443
-}
+pub(crate) use write::{ntp_evidence, ntp_port_allowed, prepare_ntp, read_ntp_document};
 
 pub use backup::read_config;
 

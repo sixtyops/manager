@@ -1,6 +1,7 @@
 """Check artifact approval and eligibility over the public API."""
 
 from hashlib import sha256
+import time
 
 import pytest
 
@@ -49,21 +50,40 @@ def assert_eligibility(client, facts, expected):
     assert response.json() == {"eligible": expected}
 
 
-def register_fake(client, loopback, target_name):
+def register_fake(client, loopback, target_name, fingerprint=None, recovery_key=None):
     if target_name == "python":
         client.post("/api/aps", data={
             "ip": loopback, "username": "test-radio", "password": "test-radio-password",
         }).raise_for_status()
         return None
 
-    recovery = client.post("/api/recovery/setup", json={}).raise_for_status().json()
-    verified = client.post("/api/recovery/verify", json={"recovery_key": recovery["recovery_key"]})
-    assert verified.status_code == 200
+    if recovery_key is None:
+        recovery = client.post("/api/recovery/setup", json={}).raise_for_status().json()
+        recovery_key = recovery["recovery_key"]
+        verified = client.post("/api/recovery/verify", json={"recovery_key": recovery_key})
+        assert verified.status_code == 200
     site = client.post("/api/sites", json={"name": "Firmware test site"}).raise_for_status().json()
-    assert client.post("/api/devices", json={
+    device = client.post("/api/devices", json={
         "site_id": site["id"], "ip": loopback, "vendor": "tachyon", "model": "TNA-301",
         "role": "ap", "username": "test-radio", "password": "test-radio-password",
-    }).status_code == 200
+    }).raise_for_status().json()
+    pin_path = f"/api/devices/{device['id']}/pin-approval"
+    deadline = time.monotonic() + 10
+    while True:
+        approved = client.post(pin_path, json={"fingerprint": fingerprint})
+        if approved.status_code == 204:
+            break
+        assert approved.status_code == 409
+        assert time.monotonic() < deadline, approved.text
+        time.sleep(0.1)
+    deadline = time.monotonic() + 30
+    while True:
+        aps = client.get("/api/aps").raise_for_status().json()["aps"]
+        if any(row["ip"] == loopback and row.get("last_seen") for row in aps):
+            break
+        assert time.monotonic() < deadline, aps
+        time.sleep(0.1)
+    return device["id"], recovery_key
     return recovery["recovery_key"]
 
 
@@ -71,6 +91,18 @@ def restore(client, recovery_key, backup_id):
     body = {"backup_id": backup_id, "recovery_key": recovery_key}
     assert client.post("/api/recovery/restore/validate", json=body).status_code == 200
     assert client.post("/api/recovery/restore", json=body).status_code == 200
+
+
+def approve_existing_pin(client, device_id, fingerprint):
+    pin_path = f"/api/devices/{device_id}/pin-approval"
+    deadline = time.monotonic() + 10
+    while True:
+        approved = client.post(pin_path, json={"fingerprint": fingerprint})
+        if approved.status_code == 204:
+            return
+        assert approved.status_code == 409
+        assert time.monotonic() < deadline, approved.text
+        time.sleep(0.1)
 
 
 @pytest.mark.known_bug(
@@ -83,10 +115,12 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
 ):
     client = admin_client
     writes = []
+    requests = []
     loopback = "127.0.0.1"
-    fake = firmware_handler(loopback, [], version=RUNNING, write_attempts=writes)
-    with serve_fake_devices({loopback: fake}):
-        recovery_key = register_fake(client, loopback, target.name)
+    fake = firmware_handler(loopback, requests, version=RUNNING, write_attempts=writes)
+    with serve_fake_devices({loopback: fake}) as fingerprint:
+        registration = register_fake(client, loopback, target.name, fingerprint)
+        device_id, recovery_key = registration if target.name == "rust" else (None, None)
         content = b"offline test image"
         digest = sha256(content).hexdigest()
         wrong_checksum = upload(client, IMAGE, content, "0" * 64)
@@ -151,9 +185,36 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
         restore(client, recovery_key, after)
         login(client, "admin", admin_password)
         assert_eligibility(client, facts, False)
+        approve_existing_pin(client, device_id, fingerprint)
+        deadline = time.monotonic() + 30
+        while True:
+            aps = client.get("/api/aps").raise_for_status().json()["aps"]
+            if any(row["ip"] == loopback and row.get("last_seen") for row in aps):
+                break
+            assert time.monotonic() < deadline, aps
+            time.sleep(0.1)
         assert client.post(APPROVE, json=facts).json() == {"approved": True}
         assert_eligibility(client, facts, True)
         audit = client.get("/api/audit", params={"action": "firmware.approve"}).raise_for_status().json()
         assert audit["total"] == 2
         assert {item["actor"] for item in audit["items"]} == {"admin"}
-        assert writes == []
+        response = client.post("/api/firmware/attempts", json={"device_id": device_id, "sha256": digest}, timeout=300)
+        assert response.status_code == 200, f"{response.status_code}: {response.text} {response.headers}"
+        attempt = response.json()
+        assert attempt["state"] == "succeeded"
+        assert attempt["outcome"] == "verified"
+        assert attempt["starting_version"] == RUNNING
+        assert attempt["target_version"] == "1.15.1.55177"
+        assert client.get(f"/api/firmware/attempts/{attempt['id']}").json() == attempt
+        assert [(method, path) for _ip, method, path in writes] == [
+            ("PUT", "/cgi.lua/update"),
+            ("POST", "/cgi.lua/update"),
+            ("POST", "/cgi.lua/reboot"),
+        ]
+        assert any(request[1:3] == ("GET", "/cgi.lua/status?type=system") for request in requests)
+        assert any(request[1:3] == ("PUT", "/cgi.lua/update") and request[3:] == (IMAGE, "false") for request in requests)
+        writes_before_stop = len(writes)
+        assert client.post("/api/config/stop", json={"stopped": True, "reason": "acceptance"}).status_code == 200
+        refused = client.post("/api/firmware/attempts", json={"device_id": device_id, "sha256": digest}, timeout=300)
+        assert refused.status_code == 409
+        assert len(writes) == writes_before_stop

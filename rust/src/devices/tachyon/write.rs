@@ -10,6 +10,14 @@ use crate::{
 
 use super::{read_session, reply, tls};
 
+pub(crate) const fn ntp_evidence(_: &str, released: Option<&'static str>) -> Option<&'static str> {
+    released
+}
+
+pub(crate) fn ntp_port_allowed(address: std::net::SocketAddr) -> bool {
+    address.port() == 443
+}
+
 /// JSON Pointer for the first Tachyon NTP server.
 pub const NTP_SERVER: &str = "/services/ntp/servers/0";
 

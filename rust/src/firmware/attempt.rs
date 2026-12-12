@@ -16,7 +16,7 @@ pub(super) enum State {
 }
 
 impl State {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Eligible => "eligible",
             Self::Staging => "staging",
@@ -78,6 +78,7 @@ pub(super) struct Attempt {
     pub starting_version: String,
     pub target_version: String,
     pub state: State,
+    pub outcome: Option<String>,
 }
 
 impl TryFrom<SqliteRow> for Attempt {
@@ -92,20 +93,12 @@ impl TryFrom<SqliteRow> for Attempt {
             starting_version: row.try_get("starting_version")?,
             target_version: row.try_get("target_version")?,
             state: State::parse(&state).ok_or(AttemptError::Transition)?,
+            outcome: row.try_get("outcome")?,
         })
     }
 }
 
 impl Attempt {
-    pub(super) async fn load_active(db: &SqlitePool) -> Result<Vec<Self>, AttemptError> {
-        let rows = sqlx::query(
-            "SELECT * FROM firmware_attempts WHERE state NOT IN ('succeeded','failed') ORDER BY id",
-        )
-        .fetch_all(db)
-        .await?;
-        rows.into_iter().map(Self::try_from).collect()
-    }
-
     pub(super) async fn load(db: &SqlitePool, id: i64) -> Result<Self, AttemptError> {
         let row = sqlx::query("SELECT * FROM firmware_attempts WHERE id=?")
             .bind(id)
@@ -180,35 +173,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_active_state_reloads_after_restart_and_terminals_do_not() {
-        let db = database().await;
-        let active = [
-            "eligible",
-            "staging",
-            "staged",
-            "activating",
-            "rebooting",
-            "reconnecting",
-            "verifying",
-            "held",
-        ];
-        for state in active {
-            insert(&db, state).await;
-        }
-        insert(&db, "succeeded").await;
-        insert(&db, "failed").await;
-        let reloaded = Attempt::load_active(&db).await.unwrap();
-        assert_eq!(reloaded.len(), active.len());
-        assert_eq!(
-            reloaded
-                .iter()
-                .map(|attempt| attempt.state)
-                .collect::<Vec<_>>(),
-            active.map(|state| State::parse(state).unwrap())
-        );
-    }
-
-    #[tokio::test]
     async fn invalid_persisted_state_fails_reload_closed() {
         let db = database().await;
         let id = insert(&db, "eligible").await;
@@ -222,7 +186,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            Attempt::load_active(&db).await,
+            Attempt::load(&db, id).await,
             Err(AttemptError::Transition)
         ));
     }

@@ -43,10 +43,6 @@ pub(super) enum HoldReason {
     UnknownModel,
     ModelMismatch,
     StartingVersionMismatch,
-    MissingArtifact,
-    ArtifactTooLarge,
-    ArtifactChecksumMismatch,
-    ArtifactIo,
     VendorMismatch,
 }
 

@@ -26,6 +26,7 @@ mod stop;
 mod system_backup;
 #[path = "devices/tachyon/read.rs"]
 pub mod tachyon;
+pub(crate) use tachyon as tachyon_reader;
 
 pub use bootstrap::{StartupError, serve};
 pub use config::ConfigError;
