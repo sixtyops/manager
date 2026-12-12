@@ -28,7 +28,7 @@ impl Database {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(1));
+            .busy_timeout(Duration::from_secs(5));
         let database = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options)
@@ -191,7 +191,14 @@ mod tests {
     async fn marks_fresh_database_and_reopens_manager_database() -> sqlx::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("data/manager.db");
-        assert!(Database::open(&path).await.is_ok());
+        let opened = Database::open(&path).await;
+        assert!(opened.is_ok());
+        if let Ok(database) = opened {
+            let busy_timeout_ms: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+                .fetch_one(database.pool())
+                .await?;
+            assert_eq!(busy_timeout_ms, 5_000);
+        }
         assert!(Database::open(&path).await.is_ok());
         Ok(())
     }
