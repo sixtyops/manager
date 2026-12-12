@@ -4,6 +4,48 @@ use sqlx::sqlite::SqlitePoolOptions;
 use super::*;
 use crate::recovery::SecretStore;
 
+#[test]
+fn preset_preview_request_uses_the_shared_association_schema() {
+    let request: Request = serde_json::from_value(json!({
+        "scope": {"level": "ap", "id": "12"},
+        "apply_method": "live",
+        "preset": {
+            "preset": {
+                "id": "northbound",
+                "ap_names_by_direction": {"north": ["AP-N1"]},
+                "association_mode": "locked"
+            },
+            "direction": "north"
+        }
+    }))
+    .expect("preset request parses");
+    assert_eq!(
+        json!(request.fields().expect("preset fields validate")),
+        json!({
+            "association": {"mode": "locked", "access_points": ["AP-N1"]}
+        })
+    );
+}
+
+#[test]
+fn preset_preview_request_rejects_multiple_payloads() {
+    let request: Request = serde_json::from_value(json!({
+        "scope": {"level": "ap", "id": "12"},
+        "apply_method": "live",
+        "standard": {"channel": 6},
+        "preset": {
+            "preset": {
+                "id": "northbound",
+                "ap_names_by_direction": {"north": ["AP-N1"]},
+                "association_mode": "locked"
+            },
+            "direction": "north"
+        }
+    }))
+    .expect("request parses");
+    assert!(request.fields().is_err());
+}
+
 #[tokio::test]
 async fn preview_reads_an_exact_secret_and_separates_offline_stale_and_unobserved_cpes() {
     let root = tempfile::tempdir().unwrap();

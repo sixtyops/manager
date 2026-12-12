@@ -12,6 +12,7 @@ fn approved_revision_holds_on_changed_scope_class_or_inputs() {
         device_id: 12,
         vendor: "fixture".into(),
         model: "ap".into(),
+        role: "ap".into(),
         firmware: Some("1.0".into()),
         apply_method: "live".into(),
         class: ChangeClass::BriefCpeDrop,
@@ -213,13 +214,14 @@ async fn approval_proof_stores_versioned_revision_and_one_audit_row() {
         "scope": {"level": "ap", "id": "1"}, "apply_method": "live", "standard": {"channel": 11},
     });
     let draft: Request = serde_json::from_value(draft_json.clone()).unwrap();
+    let fields = draft.fields().unwrap();
     let mut conn = store.database.acquire().await.unwrap();
     let plan = super::super::plan::read(
         &store,
         &mut conn,
         &draft.scope,
         &draft.apply_method,
-        draft.fields().unwrap(),
+        &fields,
         now,
     )
     .await
@@ -317,12 +319,13 @@ pub(crate) async fn approve_fixture_job(store: &SecretStore, job: i64, now_ms: i
         "standard": {"channel": 11},
     }))
     .unwrap();
+    let fields = draft.fields().unwrap();
     let plan = super::super::plan::read(
         store,
         &mut tx,
         &draft.scope,
         &draft.apply_method,
-        draft.fields().unwrap(),
+        &fields,
         now,
     )
     .await

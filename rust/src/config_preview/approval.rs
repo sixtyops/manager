@@ -258,7 +258,7 @@ pub(super) async fn approve(
         &mut tx,
         &draft.scope,
         &draft.apply_method,
-        fields,
+        &fields,
         now,
     )
     .await?;
@@ -352,7 +352,7 @@ pub(crate) async fn check_permit(
         ..
     } = ApprovalEnvelope::decode(&intent)?;
     let fields = draft.fields().map_err(|_| QueueError::TransitionRejected)?;
-    let plan = super::plan::read(store, conn, &draft.scope, &draft.apply_method, fields, now)
+    let plan = super::plan::read(store, conn, &draft.scope, &draft.apply_method, &fields, now)
         .await
         .map_err(|error| match error {
             super::Error::Database(error) => QueueError::Storage(error),

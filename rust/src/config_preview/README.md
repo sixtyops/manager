@@ -31,6 +31,26 @@ Both forms use the [same field schema](../standards/capability/README.md#drafts)
 Pass exact B6 secret references in supported fields. Manager checks that each
 version is verified and usable.
 
+To preview an approved AP-name and association preset, send `preset` with the
+preset and one direction. The response includes `preset_previews` for each
+target. It includes rendered AP names and association fields only when the
+target has proven capability evidence. Missing evidence returns `unknown`.
+
+```json
+{
+  "scope": {"level": "site", "id": "12"},
+  "apply_method": "live",
+  "preset": {
+    "preset": {
+      "id": "northbound",
+      "ap_names_by_direction": {"north": ["AP-N1"]},
+      "association_mode": "locked"
+    },
+    "direction": "north"
+  }
+}
+```
+
 ## Response
 
 **Key points.** Preview reads one SQLite snapshot. It writes no records and
@@ -56,6 +76,9 @@ makes no device calls. Retry the preview after the draft or inventory changes.
   the local start date and the UTC cutoff in milliseconds. A next window
   includes its UTC start in milliseconds. An unresolved automatic time zone
   gives `unknown`. The calendar forecast grants no window admission.
+- `preset_previews` reports the preset state and capability gaps for each
+  target's vendor, model and firmware. It reports rendered values only for
+  supported modes with proven evidence.
 
 Preview overlays fields at the submitted scope. It checks effective fields
 and the values they override at broader scopes. A CPE uses its own vendor,
