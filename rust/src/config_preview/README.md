@@ -85,10 +85,23 @@ expired, or stale proof for an eligible draft returns HTTP 409. Stop also
 returns HTTP 409. An approval can create one job for targets in one site.
 Manager stores the approved revision with the job in a versioned envelope.
 It records the audit in the same transaction. A restore clears approvals.
-An unsupported envelope version cannot pass dispatch revalidation.
-All real targets currently have class Unknown.
+An unsupported envelope version cannot pass dispatch revalidation. The
+TNA-303L-65 at firmware `1.15.1-rev-8541` has a Safe profile for NTP, remote
+syslog, and SNMP. Other target tuples remain Unknown.
 
 Before each dispatch, the executor recomputes the plan under the permit
 transaction. A missing approval or a changed revision holds the job. A closed
 window defers dispatch. Recovery can still read back an outstanding attempt
 after the approval expires or the window closes.
+
+## Run an approved job
+
+Send `POST /api/config-jobs/{id}/run` with an administrator session after
+arming the approved plan with a hardware key. The worker checks the active
+maintenance window, current approval, Global Stop, and hardware grant before
+dispatch. It saves an encrypted pre-write snapshot, validates the full document
+with `?dry_run=true`, applies the document, and verifies the full readback.
+
+The route returns HTTP 200 when the job completes. It returns HTTP 409 when
+the job is unarmed, stopped, held, or outside an active window. A refused run
+does not send a config POST to the device.

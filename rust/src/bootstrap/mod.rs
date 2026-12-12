@@ -86,10 +86,6 @@ pub async fn serve_with_backup_clock(
     backup_utc_ms: impl Fn() -> i64 + Send + Sync + 'static,
 ) -> Result<(), StartupError> {
     let config = Config::load().await?;
-    let config_worker = crate::config_jobs::worker::Worker::production();
-    if config.worker_enabled && !config_worker.is_available() {
-        return Err(StartupError::ConfigWorkerUnavailable);
-    }
     let public_origin = config.public_origin()?;
     let attestation_roots = config
         .arming_attestation_roots_pem
@@ -113,6 +109,20 @@ pub async fn serve_with_backup_clock(
             .await?;
     let admission = crate::admission::Service::open(database.pool()).await?;
     let queue_pool = admission.pool().clone();
+    let config_executor = crate::config_jobs::tachyon_executor::TachyonExecutor::new(
+        queue_pool.clone(),
+        Arc::clone(admission.queue()),
+        recovery.clone(),
+    );
+    let config_worker = crate::config_jobs::worker::Worker::production(Arc::new(config_executor));
+    if config.worker_enabled && !config_worker.is_available() {
+        return Err(StartupError::ConfigWorkerUnavailable);
+    }
+    let config_run = crate::config_jobs::worker::admin_router(
+        config_worker.clone(),
+        queue_pool.clone(),
+        Arc::clone(admission.queue()),
+    );
     let config_preview = crate::config_preview::approval::Service::new(recovery.clone())
         .map_err(|_| StartupError::Approval)?;
     let poll_queue = Arc::clone(admission.queue());
@@ -138,6 +148,7 @@ pub async fn serve_with_backup_clock(
                     config_preview,
                     admission.clone(),
                 ))
+                .merge(config_run)
                 .merge(crate::audit::router(database.pool().clone()))
                 .merge(crate::admission::failure_hold_router(queue_pool.clone()))
                 .merge(crate::stop::write_router(queue_pool.clone()))

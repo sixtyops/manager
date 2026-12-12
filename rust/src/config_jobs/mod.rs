@@ -5,4 +5,5 @@ pub(crate) mod runner;
 pub(crate) mod scheduler;
 pub(crate) mod stages;
 pub(crate) mod supervised;
+pub(crate) mod tachyon_executor;
 pub(crate) mod worker;

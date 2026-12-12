@@ -219,7 +219,7 @@ pub(crate) async fn apply(
         pool,
         &staged_executor,
         config,
-        runner::stage_request(kind, job_id, targets, preflight, postflight),
+        runner::stage_request(None, kind, job_id, targets, preflight, postflight),
     )
     .await?;
     Ok(ApplyOutcome::Staged(outcome))

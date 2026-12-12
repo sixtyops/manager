@@ -1,12 +1,3 @@
-// used by B8c part 3 executor integration
-#![cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "B8c part 3 keeps the executor seam local until integration"
-    )
-)]
-
 //! Stage runner: every device write goes through [`StageExecutor`], the
 //! seam for the existing config executor (permits, per-AP reservation,
 //! write attempt record, read-back, reconciliation). This module never
@@ -31,10 +22,6 @@ pub(crate) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Result of an executor write, with its full read-back verdict.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(
-    dead_code,
-    reason = "B8c part 3 executor result variants are implemented by its integration adapter"
-)]
 pub(crate) enum WriteOutcome {
     Verified {
         attempt_id: i64,
@@ -63,10 +50,6 @@ impl WriteOutcome {
 
 /// Fresh read-back verdict for an outstanding attempt (reconciliation).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(
-    dead_code,
-    reason = "B8c part 3 reconciliation variants are implemented by its integration adapter"
-)]
 pub(crate) enum ReconcileOutcome {
     Verified { attempt_id: i64 },
     NoEffect { attempt_id: i64 },
@@ -84,6 +67,14 @@ pub(crate) trait StageExecutor: Send + Sync {
     /// Return the durable rollback attempt dispatched for this job, if any.
     fn outstanding_rollback_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>>;
     fn apply(&self, job_id: i64, targets: &[i64]) -> BoxFut<'_, WriteOutcome>;
+    fn apply_with_lease<'a>(
+        &'a self,
+        _lease: &'a Lease,
+        job_id: i64,
+        targets: &'a [i64],
+    ) -> BoxFut<'a, WriteOutcome> {
+        self.apply(job_id, targets)
+    }
     fn rollback(
         &self,
         job_id: i64,
@@ -174,7 +165,14 @@ pub(crate) async fn run_window<A: ClaimAudit>(
             {
                 return Ok(Some(RunnerOutcome::Held));
             }
-            let request = stage_request(StageKind::Ap, job_id, targets, preflight, postflight);
+            let request = stage_request(
+                Some(&lease),
+                StageKind::Ap,
+                job_id,
+                targets,
+                preflight,
+                postflight,
+            );
             return apply_stage(pool, exec, config, request).await.map(Some);
         }
         ScheduledClaim::Recover(lease) => {
@@ -391,6 +389,7 @@ async fn finish_verifying(
 /// `targets` are this stage's targets revalidated by the caller under
 /// executor admission.
 pub(crate) struct StageRequest<'a> {
+    lease: Option<&'a Lease>,
     kind: StageKind,
     job_id: i64,
     targets: &'a [i64],
@@ -398,14 +397,16 @@ pub(crate) struct StageRequest<'a> {
     postflight: GateInput,
 }
 
-pub(crate) fn stage_request(
+pub(crate) fn stage_request<'a>(
+    lease: Option<&'a Lease>,
     kind: StageKind,
     job_id: i64,
-    targets: &[i64],
+    targets: &'a [i64],
     preflight: GateInput,
     postflight: GateInput,
-) -> StageRequest<'_> {
+) -> StageRequest<'a> {
     StageRequest {
+        lease,
         kind,
         job_id,
         targets,
@@ -421,6 +422,7 @@ pub(crate) async fn apply_stage(
     request: StageRequest<'_>,
 ) -> Result<RunnerOutcome, Error> {
     let StageRequest {
+        lease,
         kind,
         job_id,
         targets,
@@ -444,9 +446,12 @@ pub(crate) async fn apply_stage(
         Outcome::Pass => {}
     }
     transition(pool, job_id, applying(kind), "executor apply").await?;
-    let outcome = health::guarded_dispatch(&pre, || exec.apply(job_id, targets))
-        .await
-        .map_err(|_| Error::GateBlocked)?;
+    let outcome = health::guarded_dispatch(&pre, || match lease {
+        Some(lease) => exec.apply_with_lease(lease, job_id, targets),
+        None => exec.apply(job_id, targets),
+    })
+    .await
+    .map_err(|_| Error::GateBlocked)?;
     persist_attempt(pool, job_id, "apply_attempt_id", outcome.attempt_id()).await?;
     transition(pool, job_id, verifying(kind), "executor read-back").await?;
     if !outcome.verified() {
@@ -708,7 +713,7 @@ mod tests {
         let reading = |utc_ms| ClockReading { utc_ms, monotonic };
         let queue = Queue::new(pool.clone(), ClaimWriter, || reading(WINDOW_START - 1_000)).await?;
         let checks = PassingChecks;
-        let unavailable = MountedWorker::production();
+        let unavailable = MountedWorker::unavailable_for_test();
         let before = WINDOW_START - 1;
         let before_request =
             LeaseRequest::new("worker-before", reading(before), WINDOW_START + 60_000)?;
@@ -1077,6 +1082,7 @@ mod tests {
             &fake,
             &config(),
             StageRequest {
+                lease: None,
                 job_id: 1,
                 kind: StageKind::Ap,
                 targets: &[11],
@@ -1105,6 +1111,7 @@ mod tests {
             &fake,
             &config(),
             StageRequest {
+                lease: None,
                 job_id: 1,
                 kind: StageKind::Ap,
                 targets: &[11],
@@ -1285,6 +1292,7 @@ mod tests {
             &fake,
             &config(),
             StageRequest {
+                lease: None,
                 job_id: 1,
                 kind: StageKind::Ap,
                 targets: &[11, 12],
@@ -1316,6 +1324,7 @@ mod tests {
             &fake,
             &config(),
             StageRequest {
+                lease: None,
                 job_id: 1,
                 kind: StageKind::Ap,
                 targets: &[11],
@@ -1428,6 +1437,7 @@ mod tests {
             &fake,
             &config(),
             StageRequest {
+                lease: None,
                 job_id: 1,
                 kind: StageKind::Site,
                 targets: &[21],
@@ -1452,6 +1462,7 @@ mod tests {
             &fake,
             &config(),
             StageRequest {
+                lease: None,
                 job_id: 1,
                 kind: StageKind::Ap,
                 targets: &[11],

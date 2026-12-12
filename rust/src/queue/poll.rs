@@ -15,7 +15,7 @@ macro_rules! tachyon_poll_sql {
         concat!(
             $before,
             "vendor = 'tachyon' COLLATE NOCASE
-             AND model COLLATE NOCASE IN ('TNA-301', 'TNA-303X')
+             AND model COLLATE NOCASE IN ('TNA-301', 'TNA-303X', 'TNA-303L-65')
              AND role IN ('ap', 'cpe')",
             $after
         )

@@ -1,4 +1,5 @@
-// used by B8c part 3
+// Link-health evidence remains unavailable for config jobs. The worker uses
+// the readback check; the broader staged rollout gate remains fail-closed.
 #![cfg_attr(not(test), allow(dead_code))]
 
 //! Typed stage health evidence and the pass / hold / pause gate.
@@ -102,6 +103,7 @@ pub(crate) struct ApprovedSignalMcs {
 pub(crate) struct GateConfig {
     pub(crate) max_evidence_age_ms: i64,
     pub(crate) signal_mcs: Option<ApprovedSignalMcs>,
+    pub(crate) require_link_health: bool,
 }
 
 impl Default for GateConfig {
@@ -110,6 +112,19 @@ impl Default for GateConfig {
             max_evidence_age_ms: DEFAULT_MAX_EVIDENCE_AGE_MS,
             // Fail closed until a signal/MCS source and threshold are approved.
             signal_mcs: None,
+            require_link_health: true,
+        }
+    }
+}
+
+impl GateConfig {
+    /// Safe configuration fields do not change link operation. Their dispatch
+    /// still requires current approval and a write permit; completion requires
+    /// the executor's full post-apply read-back.
+    pub(crate) fn config_compliance() -> Self {
+        Self {
+            require_link_health: false,
+            ..Self::default()
         }
     }
 }
@@ -327,6 +342,23 @@ fn signal_mcs_check(config: &GateConfig, input: &GateInput) -> CheckResult {
 /// Upstream first (pause), then stage checks in order, holding on the
 /// first failed or unknown check.
 pub(crate) fn evaluate(config: &GateConfig, input: &GateInput) -> GateDecision {
+    if !config.require_link_health {
+        if latest(&input.evidence, CheckKind::ManagementReadback).is_none() {
+            return GateDecision {
+                outcome: Outcome::Pass,
+                checks: Vec::new(),
+            };
+        }
+        let check = readback_check(config, input);
+        let outcome = match check.verdict {
+            Verdict::Pass => Outcome::Pass,
+            Verdict::Fail | Verdict::Unknown => Outcome::Hold,
+        };
+        return GateDecision {
+            outcome,
+            checks: vec![check],
+        };
+    }
     let upstream = upstream_check(config, input);
     if upstream.verdict != Verdict::Pass {
         return GateDecision {

@@ -1,6 +1,3 @@
-// used by B8c part 2
-#![cfg_attr(not(test), allow(dead_code))]
-
 use sqlx::{SqliteConnection, SqlitePool};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,6 +82,7 @@ impl StageState {
             (Self::ApPending, Self::ApApplying)
                 | (Self::ApApplying, Self::ApVerifying)
                 | (Self::ApVerifying, Self::ApPassed)
+                | (Self::ApPassed | Self::FleetVerifying, Self::Complete)
                 | (Self::ApPassed, Self::SitePending)
                 | (Self::SitePending, Self::SiteApplying)
                 | (Self::SiteApplying, Self::SiteVerifying)
@@ -92,7 +90,6 @@ impl StageState {
                 | (Self::SitePassed, Self::FleetPending)
                 | (Self::FleetPending, Self::FleetApplying)
                 | (Self::FleetApplying, Self::FleetVerifying)
-                | (Self::FleetVerifying, Self::Complete)
                 | (Self::ApApplying | Self::ApVerifying, Self::RollbackPending)
                 | (Self::RollbackPending, Self::RollbackVerifying)
                 | (Self::RollbackVerifying | _, Self::Held)
@@ -145,7 +142,7 @@ pub(crate) async fn list_active(pool: &SqlitePool) -> Result<Vec<Stage>, Error> 
         .collect()
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) async fn create(
     pool: &SqlitePool,
     job_id: i64,

@@ -12,7 +12,7 @@ use crate::{
     queue::Transition,
     read_contract::{Credential, ReadError, Role, Target},
     recovery::SecretStore,
-    tachyon::{prepare_ntp, read_ntp_document},
+    tachyon::write::{SafeFields, prepare_config, prepare_ntp, read_ntp_document},
 };
 
 #[path = "release.rs"]
@@ -86,10 +86,6 @@ impl<A: ClaimAudit> Queue<A> {
         clippy::too_many_arguments,
         reason = "The bench adds a reservation and document check to normal dispatch"
     )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep permit, dry-run verification and dispatch in execution order"
-    )]
     pub(crate) async fn execute_tachyon_ntp_checked(
         &self,
         store: &SecretStore,
@@ -104,15 +100,63 @@ impl<A: ClaimAudit> Queue<A> {
         on_operation: impl Fn(&'static str, Option<ReadError>),
         check: impl Fn(&Value, &Value) -> bool,
     ) -> Result<bool, QueueError> {
+        self.execute_tachyon_config_checked(
+            store,
+            lease,
+            target_id,
+            fence,
+            target,
+            credential,
+            firmware,
+            &SafeFields {
+                ntp: Some(server.into()),
+                ..SafeFields::default()
+            },
+            clock,
+            on_operation,
+            check,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the lease, approved fields and pinned device inputs explicit"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep permit, dry-run verification and dispatch in execution order"
+    )]
+    pub(crate) async fn execute_tachyon_config_checked(
+        &self,
+        store: &SecretStore,
+        lease: &Lease,
+        target_id: i64,
+        fence: &DispatchFence<'_>,
+        target: &Target<'_>,
+        credential: &Credential<'_>,
+        firmware: &str,
+        fields: &SafeFields,
+        clock: impl Fn() -> ClockReading,
+        on_operation: impl Fn(&'static str, Option<ReadError>),
+        check: impl Fn(&Value, &Value) -> bool,
+    ) -> Result<bool, QueueError> {
+        let server = fields
+            .ntp
+            .as_deref()
+            .ok_or(QueueError::TransitionRejected)?;
         on_operation("prepare NTP write", None);
         let preflight = Target {
             deadline: request_deadline(target, lease, clock()),
             ..*target
         };
-        let prepared = timeout_at(
-            preflight.deadline,
-            prepare_ntp(target_id, &preflight, credential, firmware, server),
-        )
+        let prepared = timeout_at(preflight.deadline, async {
+            if fields.syslog.is_none() && fields.snmp_community.is_none() {
+                prepare_ntp(target_id, &preflight, credential, firmware, server).await
+            } else {
+                prepare_config(target_id, &preflight, credential, firmware, fields).await
+            }
+        })
         .await
         .unwrap_or(Err(ReadError::Deadline))
         .map_err(|error| {

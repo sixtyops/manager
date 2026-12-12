@@ -134,6 +134,12 @@ async fn preview(
         ("eligible", "capability_evidence")
     };
     let proof = state.proof(admin.username(), &request, &plan, &window, epoch)?;
+    let plan_digest = approval::digest(&serde_json::to_value(&request)?);
+    let mut plan_digest_hex = String::with_capacity(plan_digest.len() * 2);
+    for byte in plan_digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut plan_digest_hex, "{byte:02x}");
+    }
     Ok(complete(
         request_id,
         class,
@@ -141,7 +147,7 @@ async fn preview(
         json!({
             "state": status, "schema_errors": [], "capability_gaps": plan.gaps,
             "targets": plan.targets, "blast_radius": plan.impact, "window": window.0,
-            "change_class": class, "reason": reason, "proof": proof,
+            "change_class": class, "reason": reason, "proof": proof, "plan_digest": plan_digest_hex,
         }),
     ))
 }

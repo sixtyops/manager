@@ -1,0 +1,273 @@
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
+
+use serde_json::Value;
+use tokio::time::Instant;
+
+use crate::{
+    admission::{ClaimWriter, clock},
+    config_jobs::runner::{BoxFut, ReconcileOutcome, StageExecutor, WriteOutcome},
+    queue::{DispatchFence, Lease, Queue},
+    read_contract::{Credential, ExpectedIdentity, Role, Target},
+    recovery::SecretStore,
+    tachyon::write::SafeFields,
+};
+
+pub(crate) struct TachyonExecutor {
+    pool: sqlx::SqlitePool,
+    queue: Arc<Queue<ClaimWriter>>,
+    store: SecretStore,
+}
+
+impl TachyonExecutor {
+    pub(crate) fn new(
+        pool: sqlx::SqlitePool,
+        queue: Arc<Queue<ClaimWriter>>,
+        store: SecretStore,
+    ) -> Self {
+        Self { pool, queue, store }
+    }
+
+    async fn execute(&self, lease: &Lease, job_id: i64, targets: &[i64]) -> WriteOutcome {
+        let Some(target_id) = targets.first().copied().filter(|_| targets.len() == 1) else {
+            return WriteOutcome::Failed { attempt_id: 0 };
+        };
+        let result = self.execute_target(lease, job_id, target_id).await;
+        let attempt = sqlx::query_as::<_, (i64, Option<String>)>(
+            "SELECT id, outcome FROM config_write_attempts WHERE job_id = ? AND target_id = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(job_id)
+        .bind(target_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+        match attempt {
+            Some((attempt_id, Some(outcome))) if outcome == "succeeded" && result => {
+                WriteOutcome::Verified { attempt_id }
+            }
+            Some((attempt_id, None)) => WriteOutcome::Uncertain { attempt_id },
+            Some((attempt_id, _)) => WriteOutcome::Failed { attempt_id },
+            None => WriteOutcome::Failed { attempt_id: 0 },
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep one target's approved credential and write flow explicit"
+    )]
+    async fn execute_target(&self, lease: &Lease, job_id: i64, target_id: i64) -> bool {
+        let row = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<Vec<u8>>,
+                String,
+                i64,
+                String,
+                Vec<u8>,
+            ),
+        >(
+            "SELECT d.ip, d.model, d.firmware_version, d.verified_serial, d.pinned_fingerprint,
+                    d.secret_id, d.secret_version, a.intent_json, a.intent_digest
+             FROM devices d JOIN config_job_admission a ON a.job_id = ?
+             WHERE d.id = ? AND d.vendor = 'tachyon' COLLATE NOCASE AND d.role = 'ap'",
+        )
+        .bind(job_id)
+        .bind(target_id)
+        .fetch_optional(&self.pool)
+        .await;
+        let Ok(Some((ip, model, firmware, serial, pin, secret_id, secret_version, intent, digest))) =
+            row
+        else {
+            return false;
+        };
+        let (Some(serial), Some(pin), Ok(ip)) = (
+            serial,
+            pin.and_then(|pin| <[u8; 32]>::try_from(pin).ok()),
+            ip.parse::<IpAddr>(),
+        ) else {
+            return false;
+        };
+        let Ok(connection_bytes) = self
+            .store
+            .secret_for_poll(&secret_id, secret_version, false)
+            .await
+        else {
+            return false;
+        };
+        let Ok(connection): Result<Value, _> = serde_json::from_slice(&connection_bytes) else {
+            return false;
+        };
+        let (Some(username), Some(password)) = (
+            connection.get("username").and_then(Value::as_str),
+            connection.get("password").and_then(Value::as_str),
+        ) else {
+            return false;
+        };
+        let Ok(envelope) = serde_json::from_str::<Value>(&intent) else {
+            return false;
+        };
+        let Some(values) = envelope
+            .pointer("/draft/standard")
+            .or_else(|| envelope.pointer("/draft/template/fields"))
+            .and_then(Value::as_object)
+        else {
+            return false;
+        };
+        let ntp = values.get("ntp").and_then(Value::as_str).map(String::from);
+        let syslog = values
+            .get("syslog")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let snmp = values
+            .get("snmp")
+            .and_then(|field| field.get("secret"))
+            .and_then(|secret| {
+                Some((
+                    secret.get("id")?.as_str()?,
+                    secret.get("version")?.as_i64()?,
+                ))
+            });
+        let mut community = None;
+        if let Some((id, version)) = snmp {
+            let Ok(secret) = self.store.secret_for_poll(id, version, false).await else {
+                return false;
+            };
+            let decoded = serde_json::from_slice::<Value>(&secret)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("password")
+                        .and_then(Value::as_str)
+                        .or_else(|| value.as_str())
+                        .map(String::from)
+                });
+            let value = decoded.or_else(|| String::from_utf8(secret.to_vec()).ok());
+            let Some(value) = value else {
+                return false;
+            };
+            community = Some(value);
+        }
+        if ntp.is_none() {
+            return false;
+        }
+        let fields = SafeFields {
+            ntp,
+            syslog,
+            snmp_community: community,
+        };
+        let expected = ExpectedIdentity {
+            model,
+            role: Role::Ap,
+            verified_serial: Some(serial),
+        };
+        let target = Target {
+            address: SocketAddr::new(ip, 443),
+            approved_pin: Some(pin),
+            expected: &expected,
+            deadline: Instant::now() + std::time::Duration::from_secs(120),
+        };
+        let parent = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT parent_device_id FROM devices WHERE id = ?",
+        )
+        .bind(target_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+        let ap_id = parent.unwrap_or(target_id);
+        let Ok(epoch) = self.queue.restore_epoch().await else {
+            return false;
+        };
+        let fence = DispatchFence {
+            ap_id,
+            intent_digest: &digest,
+            restore_epoch: epoch,
+        };
+        let credential = Credential { username, password };
+        let result = self
+            .queue
+            .execute_tachyon_config_checked(
+                &self.store,
+                lease,
+                target_id,
+                &fence,
+                &target,
+                &credential,
+                &firmware,
+                &fields,
+                clock,
+                |operation, error| {
+                    if let Some(error) = error {
+                        tracing::debug!(operation, %error, "config_worker.device_operation_failed");
+                    }
+                },
+                |_, _| true,
+            )
+            .await;
+        matches!(result, Ok(true))
+    }
+}
+
+impl StageExecutor for TachyonExecutor {
+    fn outstanding_apply_attempt(&self, job_id: i64) -> BoxFut<'_, Option<i64>> {
+        Box::pin(async move {
+            sqlx::query_scalar(
+                "SELECT id FROM config_write_attempts WHERE job_id = ? ORDER BY id DESC LIMIT 1",
+            )
+            .bind(job_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+        })
+    }
+    fn outstanding_rollback_attempt(&self, _job_id: i64) -> BoxFut<'_, Option<i64>> {
+        Box::pin(async { None })
+    }
+    fn apply(&self, _job_id: i64, _targets: &[i64]) -> BoxFut<'_, WriteOutcome> {
+        Box::pin(async { WriteOutcome::Failed { attempt_id: 0 } })
+    }
+    fn apply_with_lease<'a>(
+        &'a self,
+        lease: &'a Lease,
+        job_id: i64,
+        targets: &'a [i64],
+    ) -> BoxFut<'a, WriteOutcome> {
+        Box::pin(self.execute(lease, job_id, targets))
+    }
+    fn rollback(
+        &self,
+        _job_id: i64,
+        _targets: &[i64],
+        _snapshot_ref: Option<&str>,
+    ) -> BoxFut<'_, WriteOutcome> {
+        Box::pin(async { WriteOutcome::Failed { attempt_id: 0 } })
+    }
+    fn reconcile(&self, _job_id: i64, attempt_id: i64) -> BoxFut<'_, ReconcileOutcome> {
+        Box::pin(async move {
+            let outcome = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT outcome FROM config_write_attempts WHERE id = ?",
+            )
+            .bind(attempt_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+            match outcome.as_deref() {
+                Some("succeeded") => ReconcileOutcome::Verified { attempt_id },
+                Some("no_effect") => ReconcileOutcome::NoEffect { attempt_id },
+                Some("failed") => ReconcileOutcome::Failed { attempt_id },
+                _ => ReconcileOutcome::StillUnknown { attempt_id },
+            }
+        })
+    }
+}

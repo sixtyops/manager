@@ -103,13 +103,13 @@ pub async fn poll(
 mod backup;
 
 #[path = "write.rs"]
-mod write;
+pub(crate) mod write;
 
 #[path = "../tachyon/firmware.rs"]
 pub mod firmware;
 
 pub use write::NTP_SERVER;
-pub(crate) use write::{ntp_evidence, ntp_port_allowed, prepare_ntp, read_ntp_document};
+pub(crate) use write::{ntp_evidence, ntp_port_allowed};
 
 pub use backup::read_config;
 

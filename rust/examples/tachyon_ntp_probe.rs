@@ -4,7 +4,11 @@ include!("ntp_support/modules.rs");
 
 pub mod tachyon {
     pub use super::tachyon_reader::{NTP_SERVER, poll, read_config};
-    pub(crate) use super::tachyon_reader::{prepare_ntp, read_ntp_document};
+    pub(crate) mod write {
+        pub(crate) use super::super::tachyon_reader::write::{
+            SafeFields, prepare_config, prepare_ntp, read_ntp_document,
+        };
+    }
 
     pub(crate) fn ntp_evidence(
         model: &str,
@@ -42,6 +46,8 @@ struct Input {
     database: PathBuf,
     site_id: i64,
     target_id: i64,
+    #[serde(default = "default_model")]
+    model: String,
     job_id: Option<i64>,
     serial: Option<String>,
     #[serde(default)]
@@ -54,6 +60,10 @@ struct Input {
     end_hour: i8,
     username: String,
     password: Zeroizing<String>,
+}
+
+fn default_model() -> String {
+    "TNA-301".into()
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -168,7 +178,7 @@ async fn step(input: Input) -> Result<Value, ProbeError> {
     )
     .await?;
     let identity = ExpectedIdentity {
-        model: "TNA-301".into(),
+        model: input.model.clone(),
         role: Role::Ap,
         verified_serial: input.serial,
     };
