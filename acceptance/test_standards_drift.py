@@ -3,6 +3,8 @@
 import json
 import sqlite3
 
+import pytest
+
 from .auth import complete_setup, login
 from .fakes.server import serve_fake_devices
 from .fakes.tachyon import FakeTachyonConfig, _capture
@@ -26,6 +28,10 @@ def _tachyon_handler(ntp, events):
     return handler
 
 
+@pytest.mark.known_bug(
+    reason="Python v1 does not implement the v2 Rust /api/standards/drift endpoint.",
+    issue="https://github.com/sixtyops/manager/issues/1305",
+)
 def test_standards_drift_auth_readback_filters_paging_and_secret_redaction(target, admin_password):
     ips = ("127.0.0.1", "::1")
     read_events = []
