@@ -78,6 +78,56 @@ pub(super) fn scrub(
     Ok(Payload { config, tags })
 }
 
+fn is_native_secret_field(path: &str, name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    if [
+        "password",
+        "passphrase",
+        "passwd",
+        "psk",
+        "wpakey",
+        "wpa2key",
+        "wepkey",
+        "encryptionkey",
+        "presharedkey",
+        "sharedkey",
+        "authkey",
+        "privkey",
+        "privatekey",
+        "sshkey",
+        "authorizedkeys",
+        "apikey",
+        "radiuskey",
+        "community",
+        "token",
+        "secret",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
+    {
+        return true;
+    }
+    if normalized == "key" {
+        let lower_path = path.to_ascii_lowercase();
+        return [
+            "security",
+            "wireless",
+            "auth",
+            "snmp",
+            "ssh",
+            "radius",
+            "wireguard",
+        ]
+        .iter()
+        .any(|segment| lower_path.contains(segment));
+    }
+    false
+}
+
 fn scrub_native(
     value: &Value,
     device: i64,
@@ -90,10 +140,7 @@ fn scrub_native(
             let mut clean = Map::new();
             for (name, value) in fields {
                 let field_path = format!("{path}/{name}");
-                let secret = ["password", "community", "token", "secret", "privatekey"]
-                    .iter()
-                    .any(|marker| name.to_ascii_lowercase().contains(marker));
-                if secret {
+                if is_native_secret_field(&field_path, name) {
                     tags.insert(
                         field_path,
                         redact(value, device, &format!("{path}/{name}"), key)?,
@@ -330,14 +377,37 @@ mod tests {
                 ("_manager_vendor".into(), Value::String(vendor.into())),
                 (
                     "native".into(),
-                    json!({"system": {"username": "admin", "password": "secret-value"}}),
+                    json!({
+                        "system": {"username": "admin", "password": "secret-value"},
+                        "wireless": {
+                            "passphrase": "wifi-passphrase",
+                            "psk": "wifi-psk",
+                            "wpaKey": "wifi-wpa-key",
+                            "wirelessInterfaceEncryptionKey": "epmp-enc-key",
+                            "interfaces": [{"security": {"key": "wave-sec-key"}}],
+                            "ssid": "public-ssid"
+                        }
+                    }),
                 ),
             ]);
             let payload = scrub(export, 1, &[7; 32]);
             assert!(payload.is_ok());
             if let Ok(payload) = payload {
-                assert_eq!(payload.config["native"]["system"]["password"], "[redacted]");
-                assert_eq!(payload.tags.len(), 1);
+                let native = &payload.config["native"];
+                assert_eq!(native["system"]["password"], "[redacted]");
+                assert_eq!(native["wireless"]["passphrase"], "[redacted]");
+                assert_eq!(native["wireless"]["psk"], "[redacted]");
+                assert_eq!(native["wireless"]["wpaKey"], "[redacted]");
+                assert_eq!(
+                    native["wireless"]["wirelessInterfaceEncryptionKey"],
+                    "[redacted]"
+                );
+                assert_eq!(
+                    native["wireless"]["interfaces"][0]["security"]["key"],
+                    "[redacted]"
+                );
+                assert_eq!(native["wireless"]["ssid"], "public-ssid");
+                assert_eq!(payload.tags.len(), 6);
             }
         }
     }
