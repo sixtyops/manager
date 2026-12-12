@@ -34,6 +34,9 @@ struct Register {
     public_key_sec1: String,
     client_data_json: String,
     authenticator_data: String,
+    signature: Option<String>,
+    aaguid: Option<String>,
+    attestation_format: Option<String>,
     label: String,
 }
 #[derive(Deserialize)]
@@ -126,6 +129,9 @@ async fn register(
     let auth_data = URL_SAFE_NO_PAD
         .decode(input.authenticator_data)
         .map_err(|_| AuthError::Input)?;
+    let signature = URL_SAFE_NO_PAD
+        .decode(input.signature.ok_or(AuthError::Input)?)
+        .map_err(|_| AuthError::Input)?;
     if input.label.trim().is_empty() || input.label.len() > 120 {
         return Err(AuthError::Input);
     }
@@ -143,8 +149,16 @@ async fn register(
         row.try_get("now")?,
     )
     .map_err(|_| AuthError::Input)?;
-    verify_registration(&web.origin, &challenge, &client_json, &auth_data)
-        .map_err(|()| AuthError::Input)?;
+    verify_registration(
+        &web.origin,
+        &challenge,
+        &client_json,
+        &auth_data,
+        &signature,
+        &credential,
+        &public_key,
+    )
+    .map_err(|()| AuthError::Input)?;
     let used=sqlx::query("UPDATE arming_challenges SET used_at=unixepoch() WHERE id=? AND used_at IS NULL AND expires_at>unixepoch()")
         .bind(input.challenge_id).execute(&mut *tx).await?;
     if used.rows_affected() != 1 {
@@ -158,6 +172,7 @@ async fn register(
         admin.request_id(),
         "arming.key_registered",
         key.get("id"),
+        json!({"result":"accepted", "aaguid":input.aaguid, "attestation_format":input.attestation_format}),
     )
     .await?;
     tx.commit().await?;
@@ -200,6 +215,7 @@ async fn revoke(
         admin.request_id(),
         "arming.key_revoked",
         id,
+        json!({"result":"accepted"}),
     )
     .await?;
     tx.commit().await?;
@@ -230,9 +246,8 @@ async fn consume(
     Json(input): Json<Consume>,
 ) -> Result<Json<serde_json::Value>, AuthError> {
     let mut tx = web.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let id = super::require_active_grant(&web.pool, &input.plan_digest, &input.window_key)
-        .await
-        .map_err(|_| AuthError::Input)?;
+    let id = sqlx::query_scalar::<_, i64>("SELECT id FROM armed_grants WHERE plan_digest=? AND window_key=? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>unixepoch() ORDER BY armed_at DESC LIMIT 1")
+        .bind(&input.plan_digest).bind(&input.window_key).fetch_optional(&mut *tx).await?.ok_or(AuthError::Input)?;
     let changed=sqlx::query("UPDATE armed_grants SET consumed_at=unixepoch() WHERE id=? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>unixepoch()")
         .bind(id).execute(&mut *tx).await?;
     if changed.rows_affected() != 1 {
@@ -244,6 +259,7 @@ async fn consume(
         admin.request_id(),
         "arming.grant_consumed",
         id,
+        json!({"result":"accepted"}),
     )
     .await?;
     tx.commit().await?;
@@ -320,6 +336,7 @@ async fn verify(
         admin.request_id(),
         "arming.grant_armed",
         grant.get("id"),
+        json!({"result":"accepted"}),
     )
     .await?;
     tx.commit().await?;
@@ -355,6 +372,7 @@ async fn audit(
     request: &str,
     action: &str,
     id: i64,
+    detail: serde_json::Value,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO audit_events(actor,request_id,action,target,detail_json) VALUES(?,?,?,?,?)",
@@ -363,7 +381,7 @@ async fn audit(
     .bind(request)
     .bind(action)
     .bind(id.to_string())
-    .bind(json!({"result":"accepted"}).to_string())
+    .bind(detail.to_string())
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -374,18 +392,163 @@ fn verify_registration(
     challenge: &[u8],
     client_json: &[u8],
     authenticator_data: &[u8],
+    signature: &[u8],
+    credential_id: &[u8],
+    public_key: &[u8],
 ) -> Result<(), ()> {
     let data: super::ClientData = serde_json::from_slice(client_json).map_err(|_| ())?;
     if data.kind != "webauthn.create"
         || data.origin != origin.origin().ascii_serialization()
         || URL_SAFE_NO_PAD.decode(data.challenge).map_err(|_| ())? != challenge
-        || authenticator_data.len() < 37
+        || authenticator_data.len() < 55
+        || signature.is_empty()
     {
         return Err(());
     }
     let rp = sha2::Sha256::digest(origin.host_str().ok_or(())?.as_bytes());
-    if authenticator_data[..32] != rp[..] || authenticator_data[32] & 0x05 != 0x05 {
+    if authenticator_data[..32] != rp[..] || authenticator_data[32] & 0x45 != 0x45 {
         return Err(());
     }
+    let credential_len = usize::from(u16::from_be_bytes(
+        authenticator_data[53..55].try_into().map_err(|_| ())?,
+    ));
+    let end = 55_usize.checked_add(credential_len).ok_or(())?;
+    if credential_len == 0
+        || end > authenticator_data.len()
+        || &authenticator_data[55..end] != credential_id
+    {
+        return Err(());
+    }
+    let key = VerifyingKey::from_sec1_bytes(public_key).map_err(|_| ())?;
+    let signature = p256::ecdsa::Signature::from_der(signature)
+        .or_else(|_| p256::ecdsa::Signature::from_slice(signature))
+        .map_err(|_| ())?;
+    let mut signed = authenticator_data.to_vec();
+    signed.extend(sha2::Sha256::digest(client_json));
+    p256::ecdsa::signature::Verifier::verify(&key, &signed, &signature).map_err(|_| ())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_registration;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use p256::ecdsa::{SigningKey, signature::Signer};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use url::Url;
+
+    type Registration = (Url, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+
+    fn registration(flags: u8) -> Option<Registration> {
+        let origin = Url::parse("https://manager.example").ok()?;
+        let challenge = b"registration-challenge".to_vec();
+        let credential = b"credential-id".to_vec();
+        let key = SigningKey::from_bytes((&[7_u8; 32]).into()).ok()?;
+        let client = json!({"type":"webauthn.create","challenge":URL_SAFE_NO_PAD.encode(&challenge),"origin":"https://manager.example"}).to_string().into_bytes();
+        let mut auth = Sha256::digest(b"manager.example").to_vec();
+        auth.push(flags);
+        auth.extend(0_u32.to_be_bytes());
+        auth.extend([0_u8; 16]);
+        auth.extend(u16::try_from(credential.len()).ok()?.to_be_bytes());
+        auth.extend(&credential);
+        let mut signed = auth.clone();
+        signed.extend(Sha256::digest(&client));
+        let signature: p256::ecdsa::Signature = key.sign(&signed);
+        Some((
+            origin,
+            challenge,
+            client,
+            auth,
+            signature.to_der().as_bytes().to_vec(),
+            credential,
+        ))
+    }
+
+    #[test]
+    fn accepts_signed_registration_with_attested_credential_id() {
+        let Some((origin, challenge, client, auth, signature, credential)) = registration(0x45)
+        else {
+            return;
+        };
+        let Ok(key) = SigningKey::from_bytes((&[7_u8; 32]).into()) else {
+            return;
+        };
+        assert!(
+            verify_registration(
+                &origin,
+                &challenge,
+                &client,
+                &auth,
+                &signature,
+                &credential,
+                key.verifying_key().to_sec1_point(false).as_bytes()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_tampered_registration_signature() {
+        let Some((origin, challenge, client, auth, signature, credential)) = registration(0x45)
+        else {
+            return;
+        };
+        let Ok(key) = SigningKey::from_bytes((&[7_u8; 32]).into()) else {
+            return;
+        };
+        let public = key.verifying_key().to_sec1_point(false);
+        assert!(
+            verify_registration(
+                &origin,
+                &challenge,
+                &client,
+                &auth,
+                &[],
+                &credential,
+                public.as_bytes()
+            )
+            .is_err()
+        );
+        let mut tampered = signature;
+        tampered[0] ^= 1;
+        assert!(
+            verify_registration(
+                &origin,
+                &challenge,
+                &client,
+                &auth,
+                &tampered,
+                &credential,
+                public.as_bytes()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_registration_without_attested_presence_and_verification_flags() {
+        for flags in [0x44, 0x41, 0x05] {
+            let Some((origin, challenge, client, auth, signature, credential)) =
+                registration(flags)
+            else {
+                return;
+            };
+            let Ok(key) = SigningKey::from_bytes((&[7_u8; 32]).into()) else {
+                return;
+            };
+            assert!(
+                verify_registration(
+                    &origin,
+                    &challenge,
+                    &client,
+                    &auth,
+                    &signature,
+                    &credential,
+                    key.verifying_key().to_sec1_point(false).as_bytes()
+                )
+                .is_err()
+            );
+        }
+    }
 }

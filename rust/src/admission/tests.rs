@@ -52,6 +52,7 @@ async fn setup() -> (tempfile::TempDir, Service, SecretStore) {
         "INSERT INTO settings VALUES ('schedule_enabled', 'true'), ('schedule_days', 'wed,thu'),
              ('schedule_start_hour', '22'), ('schedule_end_hour', '4'), ('timezone', 'UTC'),
              ('firmware_window_ramp_minutes', '[120]');
+         INSERT INTO users (id, username, password_hash, role) VALUES (1, 'test-admin', 'fixture', 'admin');
          INSERT INTO sites (id, name) VALUES (1, 'lab');
          INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture'),
                                             ('fixture-2', 1, 'verified', 1, 'fixture');
@@ -96,6 +97,19 @@ async fn insert_job(service: &Service, request: &str, targets: &str) -> i64 {
     .execute(&mut *tx)
     .await
     .unwrap();
+    let key_id: i64 = sqlx::query_scalar("INSERT INTO hardware_keys (user_id,credential_id,public_key_sec1,label) SELECT id,?,X'04','executor fixture' FROM users WHERE id=1 RETURNING id")
+        .bind(format!("executor-key-{id}").into_bytes())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    for window in ["2020-12-09", "2020-12-10", "2020-12-11", "2020-12-12"] {
+        sqlx::query("INSERT INTO armed_grants (plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at) VALUES ('01',?,?,1,1,unixepoch(),unixepoch()+86400)")
+            .bind(window)
+            .bind(key_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
     tx.commit().await.unwrap();
     id
 }

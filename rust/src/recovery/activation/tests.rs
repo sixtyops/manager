@@ -116,6 +116,20 @@ async fn insert_config_job(store: &SecretStore, request: &str, now: ClockReading
     .execute(&mut *tx)
     .await
     .unwrap();
+    let key_id: i64 = sqlx::query_scalar("INSERT INTO hardware_keys (user_id,credential_id,public_key_sec1,label) SELECT id,?,X'04','executor fixture' FROM users ORDER BY id LIMIT 1 RETURNING id")
+        .bind(format!("activation-key-{job}").into_bytes())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    for offset in ["-1 day", "0 days", "+1 day", "+2 days"] {
+        sqlx::query("INSERT INTO armed_grants (plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at) VALUES ('01',(SELECT strftime('%Y-%m-%d', ? / 1000, 'unixepoch', ?)),?,(SELECT id FROM users ORDER BY id LIMIT 1),1,unixepoch(),unixepoch()+86400)")
+            .bind(now.utc_ms)
+            .bind(offset)
+            .bind(key_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
     tx.commit().await.unwrap();
     crate::config_preview::approval::approve_fixture_job(store, job, now.utc_ms).await;
     job

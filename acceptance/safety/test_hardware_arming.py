@@ -25,6 +25,22 @@ def _authenticator_data(origin, count, flags=0x05):
     return hashlib.sha256(rp_id.encode()).digest() + bytes([flags]) + count.to_bytes(4, "big")
 
 
+def _registration_data(origin, credential_id, flags=0x45):
+    rp_id = origin.split("://", 1)[1].split(":", 1)[0]
+    return (
+        hashlib.sha256(rp_id.encode()).digest()
+        + bytes([flags])
+        + (0).to_bytes(4, "big")
+        + bytes(16)
+        + len(credential_id).to_bytes(2, "big")
+        + credential_id
+    )
+
+
+def _registration_signature(key, client, auth_data):
+    return _b64(key.sign(auth_data + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256())))
+
+
 def _assertion(key, origin, challenge, count):
     client = json.dumps({"type": "webauthn.get", "challenge": challenge, "origin": origin}, separators=(",", ":")).encode()
     auth_data = _authenticator_data(origin, count)
@@ -51,14 +67,28 @@ def test_hardware_key_register_arm_replay_and_revoke(manager, admin_password):
             encoding=Encoding.X962,
             format=PublicFormat.UncompressedPoint,
         )
-        register = client.post("/api/arming/keys", json={
+        client_json = _client_data("webauthn.create", registration_challenge, origin)
+        auth_data = _registration_data(origin, credential_id)
+        registration = {
             "challenge_id": challenge.json()["id"],
             "credential_id": _b64(credential_id),
             "public_key_sec1": _b64(public_key),
-            "client_data_json": _client_data("webauthn.create", registration_challenge, origin),
-            "authenticator_data": _b64(_authenticator_data(origin, 0)),
+            "client_data_json": client_json,
+            "authenticator_data": _b64(auth_data),
+            "signature": _registration_signature(key, base64.urlsafe_b64decode(client_json + "=="), auth_data),
+            "aaguid": "00000000-0000-0000-0000-000000000000",
+            "attestation_format": "packed",
             "label": "Acceptance key",
-        })
+        }
+        missing_signature = dict(registration)
+        missing_signature.pop("signature")
+        assert client.post("/api/arming/keys", json=missing_signature).status_code == 400
+        tampered_signature = dict(registration, signature=_b64(b"tampered"))
+        assert client.post("/api/arming/keys", json=tampered_signature).status_code == 400
+        for flags in (0x44, 0x41, 0x05):
+            invalid_flags = dict(registration, authenticator_data=_b64(_registration_data(origin, credential_id, flags)))
+            assert client.post("/api/arming/keys", json=invalid_flags).status_code == 400
+        register = client.post("/api/arming/keys", json=registration)
         assert register.status_code == 200, register.text
         key_id = register.json()["id"]
         listed = client.get("/api/arming/keys")

@@ -156,6 +156,10 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
          DELETE FROM main.queue_jobs
              WHERE id NOT IN (SELECT job_id FROM main.config_failure_holds);
          DELETE FROM main.sessions;
+         DELETE FROM main.armed_grant_dispatch_bindings;
+         DELETE FROM main.armed_grants;
+         DELETE FROM main.arming_challenges;
+         DELETE FROM main.hardware_keys;
          DELETE FROM main.firmware_pending_uploads;
          DELETE FROM main.firmware_approvals;
          DELETE FROM main.firmware_artifacts;

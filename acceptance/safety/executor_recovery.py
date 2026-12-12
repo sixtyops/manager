@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from functools import cache
 
 from acceptance.auth import complete_setup, login
+from acceptance.safety.arming import arm_job
 from acceptance.safety.queue_claim import ConfigQueueUnavailable, create_site, saved_schedule, utc_ms
 from acceptance.target import REPO
 from acceptance.test_inventory import verify_inventory_recovery
@@ -50,7 +51,9 @@ def prepare_job(target, password):
             "device_id": target_id, "changes": {"ntp": "192.0.2.13"},
         })
         assert job.status_code == 202
-        return {"site_id": str(site), "job_id": job.json()["job_id"], "target_id": target_id}
+        job_id = job.json()["job_id"]
+        arm_job(client, manager.db_path, job_id, "2026-12-13")
+        return {"site_id": str(site), "job_id": job_id, "target_id": target_id}
 
 
 @contextmanager

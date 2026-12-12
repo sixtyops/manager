@@ -6,7 +6,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
+use sqlx::SqliteConnection;
 use thiserror::Error;
 use url::Url;
 
@@ -74,12 +74,13 @@ fn verify_assertion(
 
 /// Confirm that a grant is available for this exact plan and window.
 pub(crate) async fn require_active_grant(
-    pool: &SqlitePool,
+    conn: &mut SqliteConnection,
     plan_digest: &str,
     window_key: &str,
+    job_id: i64,
 ) -> Result<i64, ArmingError> {
-    let id = sqlx::query_scalar::<_, i64>("SELECT id FROM armed_grants WHERE plan_digest=? AND window_key=? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > unixepoch() ORDER BY armed_at DESC LIMIT 1")
-        .bind(plan_digest).bind(window_key).fetch_optional(pool).await?;
+    let id = sqlx::query_scalar::<_, i64>("SELECT g.id FROM armed_grants g JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL JOIN users u ON u.id=g.user_id AND u.enabled=1 LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL AND g.expires_at > unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?) ORDER BY g.armed_at DESC LIMIT 1")
+        .bind(plan_digest).bind(window_key).bind(job_id).fetch_optional(conn).await?;
     id.ok_or(ArmingError::Rejected)
 }
 

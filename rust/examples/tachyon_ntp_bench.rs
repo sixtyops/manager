@@ -20,6 +20,9 @@
 
 include!("ntp_support/modules.rs");
 
+#[path = "ntp_support/arming.rs"]
+mod test_arming;
+
 #[path = "ntp_support/reservation.rs"]
 mod reservation;
 
@@ -228,6 +231,7 @@ fn error_kind(error: &(dyn std::error::Error + 'static)) -> String {
             QueueError::MissingDeadline => "Queue::MissingDeadline",
             QueueError::Full => "Queue::Full",
             QueueError::AdmissionRequired => "Queue::AdmissionRequired",
+            QueueError::HardwareArmingRequired => "Queue::HardwareArmingRequired",
             QueueError::InvalidLease => "Queue::InvalidLease",
             QueueError::TransitionRejected => "Queue::TransitionRejected",
             QueueError::Window(_) => "Queue::Window",
@@ -583,7 +587,14 @@ impl Bench<'_> {
             preview(&self.session, device, original).await?;
         }
         self.step.start("admit write job");
-        let write = approve(&self.session, device, &input.server, "bench-write").await?;
+        let write = approve(
+            &self.session,
+            device,
+            &input.server,
+            "bench-write",
+            input.start_hour,
+        )
+        .await?;
         self.step.set(Step::JobApproved);
         Ok(Plan {
             binding,
@@ -867,6 +878,7 @@ impl Bench<'_> {
                 plan.device,
                 original_server,
                 &format!("bench-restore-{prior}"),
+                self.input.start_hour,
             )
             .await?,
         );
@@ -1027,7 +1039,13 @@ async fn preview(session: &Session, device: i64, server: &str) -> Result<(Value,
     Ok((draft, preview["proof"].clone()))
 }
 
-async fn approve(session: &Session, device: i64, server: &str, key: &str) -> Result<i64, Error> {
+async fn approve(
+    session: &Session,
+    device: i64,
+    server: &str,
+    key: &str,
+    start_hour: i8,
+) -> Result<i64, Error> {
     let (draft, proof) = preview(session, device, server).await?;
     let approved = session
         .json(
@@ -1037,7 +1055,11 @@ async fn approve(session: &Session, device: i64, server: &str, key: &str) -> Res
             Some(key),
         )
         .await?;
-    id(&approved, "job_id")
+    let job_id = id(&approved, "job_id")?;
+    if std::env::var("ACCEPTANCE_TARGET").is_ok_and(|target| target == "rust") {
+        test_arming::arm_acceptance_job(session, job_id, start_hour).await?;
+    }
+    Ok(job_id)
 }
 
 #[cfg(test)]

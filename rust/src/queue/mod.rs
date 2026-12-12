@@ -4,7 +4,6 @@ use std::{
     collections::HashMap,
     fs::{File, TryLockError},
     future::Future,
-    io,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -14,9 +13,11 @@ use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::Mutex;
 
 pub(crate) mod backup;
+mod error;
+pub use error::QueueError;
 pub(crate) mod poll;
 
-use self::windows::{Admission, Decision, WindowError, WindowSettings};
+use self::windows::{Admission, Decision, WindowSettings};
 
 #[path = "../windows/mod.rs"]
 pub mod windows;
@@ -211,30 +212,6 @@ pub enum Transition {
     Fail,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum QueueError {
-    #[error("The data directory already has an open queue")]
-    AlreadyOpen,
-    #[error("Cannot lock the queue data directory")]
-    DataDirectoryLock(#[source] io::Error),
-    #[error("The active lease has no monotonic deadline")]
-    MissingDeadline,
-    #[error("Queue has reached its queued job limit")]
-    Full,
-    #[error("Configuration writes require admission")]
-    AdmissionRequired,
-    #[error("Lease requires an owner and a valid expiry in the future")]
-    InvalidLease,
-    #[error("Lease is stale or the job state rejects this transition")]
-    TransitionRejected,
-    #[error(transparent)]
-    Window(#[from] WindowError),
-    #[error("Queue database operation failed")]
-    Storage(#[from] sqlx::Error),
-    #[error("Queue commit failed. Read back state before retrying")]
-    Commit(#[source] sqlx::Error),
-}
-
 /// SQLite adapter for Manager's queue. Share one queue per database across workers.
 pub struct Queue<A> {
     pool: SqlitePool,
@@ -386,8 +363,8 @@ impl<A: ClaimAudit> Queue<A> {
     /// selected job regardless of its ID or window.
     ///
     /// # Errors
-    /// Returns an error if the settings, lease or database operation fails.
-    /// After a commit error, use [`Self::current_claim`] before acting.
+    /// Returns an error if settings, lease, storage, or audit checks fail. Read
+    /// back the claim after a commit error.
     pub async fn claim_scheduled(
         &self,
         site_id: &str,

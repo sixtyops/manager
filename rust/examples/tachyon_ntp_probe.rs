@@ -46,6 +46,7 @@ struct Input {
     serial: Option<String>,
     #[serde(default)]
     cookie: Zeroizing<String>,
+    origin: Option<String>,
     freshness_deadline_ms: Option<i64>,
     fake: SocketAddr,
     pin: Fingerprint,
@@ -151,7 +152,7 @@ async fn step(input: Input) -> Result<Value, ProbeError> {
         &pool,
         store,
         input.cookie,
-        &url::Url::parse("http://127.0.0.1")?,
+        &url::Url::parse(input.origin.as_deref().unwrap_or("http://127.0.0.1"))?,
     )
     .await?;
     let identity = ExpectedIdentity {
