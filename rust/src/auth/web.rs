@@ -24,6 +24,7 @@ pub(crate) mod standards;
 
 const SECURITY_POLICY: &str =
     "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const DASHBOARD_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const SETUP: &str = r#"
 <form method="post" action="/setup">
   <div><label for="new_password">New password</label>
@@ -40,8 +41,6 @@ const LOGIN: &str = r#"
   <input id="password" name="password" type="password" autocomplete="current-password" required></div>
   <button>Sign in</button>
 </form>"#;
-const LOGOUT: &str = r#"<form method="post" action="/logout"><button>Sign out</button></form>"#;
-
 #[derive(Clone)]
 struct Web {
     auth: AuthService,
@@ -64,6 +63,9 @@ pub(crate) fn router(
     };
     Router::new()
         .route("/", get(home))
+        .route("/static/v2.css", get(ui_css))
+        .route("/static/v2.js", get(ui_js))
+        .route("/static/favicon.svg", get(ui_favicon))
         .route("/setup", get(setup_page).post(setup))
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
@@ -121,6 +123,7 @@ async fn require_session(
 }
 
 async fn protect(State(web): State<Web>, req: Request, next: Next) -> Response {
+    let dashboard = req.uri().path() == "/" && req.method() == axum::http::Method::GET;
     let mut response = if !req.method().is_safe() && !matches_origin(req.headers(), &web.origin) {
         AuthError::Origin.into_response()
     } else {
@@ -130,7 +133,11 @@ async fn protect(State(web): State<Web>, req: Request, next: Next) -> Response {
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(SECURITY_POLICY),
+        HeaderValue::from_static(if dashboard {
+            DASHBOARD_POLICY
+        } else {
+            SECURITY_POLICY
+        }),
     );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -236,10 +243,34 @@ async fn login_page(State(web): State<Web>) -> Result<Response, AuthError> {
 
 async fn home(State(web): State<Web>, headers: HeaderMap) -> Result<Response, AuthError> {
     match web.auth.me(session(&headers)).await {
-        Ok(_) => Ok(page("SixtyOps Manager", LOGOUT, None).into_response()),
+        Ok(_) => Ok(Html(include_str!("../ui/assets/index.html")).into_response()),
         Err(AuthError::Unauthenticated) => Ok(found("/login")),
         Err(error) => Err(error),
     }
+}
+
+async fn ui_css() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../ui/assets/v2.css"),
+    )
+}
+
+async fn ui_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("../ui/assets/v2.js"),
+    )
+}
+
+async fn ui_favicon() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml")],
+        include_str!("../../../static/favicon.svg"),
+    )
 }
 
 async fn setup(
