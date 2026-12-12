@@ -393,6 +393,95 @@ class WorkerGateTests(unittest.TestCase):
             self.assertEqual(lint_gate.run_all(ROOT), 1)
             run.assert_called_once()
 
+    def test_prune_shared_cargo_target_caps_own_crate_and_keeps_third_party(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            shared_root = root / ".cache" / "manager" / "cargo-target"
+            target_dir = shared_root / "1.100.1-test"
+            own_build = target_dir / "debug" / "build" / "sixtyops-manager"
+            dep_build = target_dir / "debug" / "build" / "tokio" / "abc123"
+            incremental = target_dir / "debug" / "incremental"
+            dep_build.mkdir(parents=True)
+            (dep_build / "libtokio.rlib").write_text("keep")
+
+            for index in range(6):
+                build_entry = own_build / f"hash-{index}"
+                build_entry.mkdir(parents=True)
+                os.utime(build_entry, (1_000 + index, 1_000 + index))
+                inc_entry = incremental / f"sixtyops_manager-{index}"
+                inc_entry.mkdir(parents=True)
+                os.utime(inc_entry, (2_000 + index, 2_000 + index))
+
+            removed = lint_gate.prune_shared_cargo_target(
+                target_dir, keep=2, shared_root=shared_root
+            )
+            self.assertEqual(removed, 8)
+            self.assertEqual(
+                sorted(p.name for p in own_build.iterdir()),
+                ["hash-4", "hash-5"],
+            )
+            self.assertEqual(
+                sorted(p.name for p in incremental.iterdir()),
+                ["sixtyops_manager-4", "sixtyops_manager-5"],
+            )
+            self.assertTrue((dep_build / "libtokio.rlib").exists())
+
+            outside = root / "custom-target"
+            outside_entry = outside / "debug" / "build" / "sixtyops-manager" / "hash-0"
+            outside_entry.mkdir(parents=True)
+            self.assertEqual(
+                lint_gate.prune_shared_cargo_target(outside, keep=0, shared_root=shared_root),
+                0,
+            )
+            self.assertTrue(outside_entry.exists())
+
+    def test_acceptance_cargo_target_uses_shared_cache_and_blocks_root_builds(self) -> None:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from acceptance import cargo_target
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "rust").mkdir()
+            shared = root / ".cache" / "manager" / "cargo-target" / "1.100.1-test"
+            shared.mkdir(parents=True)
+            with (
+                patch.dict(os.environ, {"HOME": str(root)}, clear=True),
+                patch.object(cargo_target.subprocess, "run") as run,
+            ):
+                run.return_value.stdout = "1.100.1-test (overridden)\n"
+                self.assertEqual(cargo_target.resolve_cargo_target_dir(root), shared)
+
+            with (
+                patch.dict(os.environ, {"HOME": str(root)}, clear=True),
+                patch.object(cargo_target.os, "geteuid", return_value=0),
+                patch.object(cargo_target.subprocess, "run") as run,
+            ):
+                run.return_value.stdout = "1.100.1-test\n"
+                with self.assertRaises(RuntimeError):
+                    cargo_target.example_command("tachyon_ntp_probe", "ACCEPTANCE_TACHYON_NTP_COMMAND", repo_root=root)
+
+                prebuilt = shared / "debug" / "examples" / "tachyon_ntp_probe"
+                prebuilt.parent.mkdir(parents=True)
+                prebuilt.write_text("#!/bin/sh\n")
+                self.assertEqual(
+                    cargo_target.example_command("tachyon_ntp_probe", "ACCEPTANCE_TACHYON_NTP_COMMAND", repo_root=root),
+                    [str(prebuilt)],
+                )
+
+            with (
+                patch.dict(os.environ, {"HOME": str(root)}, clear=True),
+                patch.object(cargo_target.os, "geteuid", return_value=501),
+                patch.object(cargo_target.subprocess, "run") as run,
+            ):
+                run.side_effect = [
+                    type("R", (), {"stdout": "1.100.1-test\n"})(),
+                    type("R", (), {"returncode": 0})(),
+                ]
+                cmd = cargo_target.example_command("tachyon_ntp_probe", repo_root=root)
+                self.assertEqual(cmd, [str(shared / "debug" / "examples" / "tachyon_ntp_probe")])
+                self.assertEqual(run.call_args_list[1].kwargs["env"]["CARGO_TARGET_DIR"], str(shared))
+
 
 class BaselineTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -452,15 +452,9 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
     }
 
     def ntp_probe():
-        command = shlex.split(os.environ.get("ACCEPTANCE_TACHYON_NTP_COMMAND", ""))
-        if not command:
-            subprocess.run(
-                ["cargo", "build", "--locked", "--example", "tachyon_ntp_probe"],
-                cwd=REPO / "rust", check=True, timeout=300,
-            )
-            cargo_target = os.environ.get("CARGO_TARGET_DIR", "target")
-            executable = REPO / "rust" / cargo_target / "debug" / "examples" / "tachyon_ntp_probe"
-            command = [str(executable)]
+        from acceptance.cargo_target import example_command
+
+        command = example_command("tachyon_ntp_probe", "ACCEPTANCE_TACHYON_NTP_COMMAND")
         probe = replace(target, start_command=command + ["--serve"])
         return probe, command
 
@@ -587,12 +581,9 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
 
 
     if scenario == "verified":
-        subprocess.run(
-            ["cargo", "build", "--locked", "--example", "tachyon_ntp_bench"],
-            cwd=REPO / "rust", check=True, timeout=300,
-        )
-        cargo_target = os.environ.get("CARGO_TARGET_DIR", "target")
-        command = [str(REPO / "rust" / cargo_target / "debug" / "examples" / "tachyon_ntp_bench")]
+        from acceptance.cargo_target import example_command
+
+        command = example_command("tachyon_ntp_bench")
         for interruption in (
             "lost-readback", "restore-claim", "recover-to",
             "refused-dry-run", "refused-dry-run-lost-readback",
