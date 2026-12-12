@@ -464,3 +464,164 @@ fn assert_rejected(
         .is_err()
     );
 }
+
+#[test]
+fn hardware_attestation_rejects_expired_root_and_non_cert_signing_ca() -> Result<(), &'static str> {
+    let fixture = attestation_fixture()?;
+    let leaf = build_test_cert(
+        &fixture.root_key,
+        &fixture.att_key,
+        "CN=Test FIDO Root",
+        "CN=Test YubiKey Leaf",
+        false,
+        fixture.before,
+        fixture.after,
+    )
+    .ok_or("leaf")?;
+    let x5c = vec![URL_SAFE_NO_PAD.encode(leaf.to_der().map_err(|_| "leaf_der")?)];
+    let cred = fixture.cred_key.verifying_key().to_sec1_point(false);
+
+    let expired_root = build_test_cert(
+        &fixture.root_key,
+        &fixture.root_key,
+        "CN=Test FIDO Root",
+        "CN=Test FIDO Root",
+        true,
+        SystemTime::now()
+            .checked_sub(Duration::from_secs(7200))
+            .ok_or("t0")?,
+        SystemTime::now()
+            .checked_sub(Duration::from_secs(60))
+            .ok_or("t1")?,
+    )
+    .ok_or("expired")?;
+    assert!(
+        super::attestation::verify(
+            &[expired_root],
+            &x5c,
+            &fixture.sig_b64,
+            fixture.auth,
+            fixture.client,
+            cred.as_bytes()
+        )
+        .is_err()
+    );
+
+    let mut bad_ku_root = fixture.root.clone();
+    let ku_der =
+        x509_cert::ext::pkix::KeyUsage(x509_cert::ext::pkix::KeyUsages::DigitalSignature.into())
+            .to_der()
+            .map_err(|_| "ku")?;
+    bad_ku_root
+        .tbs_certificate
+        .extensions
+        .as_mut()
+        .ok_or("exts")?
+        .push(Extension {
+            extn_id: ObjectIdentifier::new("2.5.29.15").map_err(|_| "oid")?,
+            critical: true,
+            extn_value: OctetString::new(ku_der).map_err(|_| "oct")?,
+        });
+    assert!(
+        super::attestation::verify(
+            &[bad_ku_root],
+            &x5c,
+            &fixture.sig_b64,
+            fixture.auth,
+            fixture.client,
+            cred.as_bytes()
+        )
+        .is_err()
+    );
+
+    let mut malformed_ku_root = fixture.root.clone();
+    malformed_ku_root
+        .tbs_certificate
+        .extensions
+        .as_mut()
+        .ok_or("exts")?
+        .push(Extension {
+            extn_id: ObjectIdentifier::new("2.5.29.15").map_err(|_| "oid")?,
+            critical: true,
+            extn_value: OctetString::new(vec![0xff, 0x00, 0x01]).map_err(|_| "oct")?,
+        });
+    assert!(
+        super::attestation::verify(
+            &[malformed_ku_root],
+            &x5c,
+            &fixture.sig_b64,
+            fixture.auth,
+            fixture.client,
+            cred.as_bytes()
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn hardware_attestation_enforces_path_len_constraint() -> Result<(), &'static str> {
+    let fixture = attestation_fixture()?;
+    let cred = fixture.cred_key.verifying_key().to_sec1_point(false);
+    let inter_key = SigningKey::from_bytes((&[15u8; 32]).into()).map_err(|_| "inter_key")?;
+    let mut restricted_root = fixture.root.clone();
+    let bc0 = BasicConstraints {
+        ca: true,
+        path_len_constraint: Some(0),
+    }
+    .to_der()
+    .map_err(|_| "bc0")?;
+    restricted_root
+        .tbs_certificate
+        .extensions
+        .as_mut()
+        .ok_or("exts")?[0]
+        .extn_value = OctetString::new(bc0).map_err(|_| "oct")?;
+    let inter = build_test_cert(
+        &fixture.root_key,
+        &inter_key,
+        "CN=Test FIDO Root",
+        "CN=Test Intermediate",
+        true,
+        fixture.before,
+        fixture.after,
+    )
+    .ok_or("inter")?;
+    let leaf_i = build_test_cert(
+        &inter_key,
+        &fixture.att_key,
+        "CN=Test Intermediate",
+        "CN=Test YubiKey Leaf",
+        false,
+        fixture.before,
+        fixture.after,
+    )
+    .ok_or("leaf_i")?;
+    let deep_x5c = vec![
+        URL_SAFE_NO_PAD.encode(leaf_i.to_der().map_err(|_| "li_der")?),
+        URL_SAFE_NO_PAD.encode(inter.to_der().map_err(|_| "in_der")?),
+    ];
+    assert!(
+        super::attestation::verify(
+            std::slice::from_ref(&fixture.root),
+            &deep_x5c,
+            &fixture.sig_b64,
+            fixture.auth,
+            fixture.client,
+            cred.as_bytes()
+        )
+        .is_ok()
+    );
+    assert!(
+        super::attestation::verify(
+            &[restricted_root],
+            &deep_x5c,
+            &fixture.sig_b64,
+            fixture.auth,
+            fixture.client,
+            cred.as_bytes()
+        )
+        .is_err()
+    );
+    Ok(())
+}

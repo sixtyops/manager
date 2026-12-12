@@ -90,7 +90,7 @@ def _arm_window(client, database_path, job_id, window_key, *, plan_digest_overri
         "attestation_signature": _b64(signature),
         "attestation_x5c": [_b64(leaf.public_bytes(serialization.Encoding.DER))],
         "aaguid": "00000000-0000-0000-0000-000000000000",
-        "attestation_format": "acceptance",
+        "attestation_format": "packed",
         "label": "Acceptance test key",
     })
     assert registered.status_code == 200, registered.text

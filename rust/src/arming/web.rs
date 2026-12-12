@@ -101,6 +101,9 @@ async fn register_challenge(
 ) -> Result<Json<serde_json::Value>, AuthError> {
     let challenge = random_challenge()?;
     let id = user_id(&web.pool, admin.username()).await?;
+    sqlx::query("DELETE FROM arming_challenges WHERE expires_at <= unixepoch()")
+        .execute(&web.pool)
+        .await?;
     let inserted = sqlx::query("INSERT INTO arming_challenges (challenge,user_id,purpose,expires_at) VALUES (?,?,'register',unixepoch()+60) RETURNING id")
         .bind(&challenge).bind(id).fetch_one(&web.pool).await?;
     Ok(Json(
@@ -139,6 +142,9 @@ async fn register(
         return Err(AuthError::Input);
     }
     if credential.is_empty() || credential.len() > 1024 {
+        return Err(AuthError::Input);
+    }
+    if input.attestation_format.as_deref() != Some("packed") {
         return Err(AuthError::Input);
     }
     let id = user_id(&web.pool, admin.username()).await?;
@@ -244,6 +250,9 @@ async fn stage(
         return Err(AuthError::Input);
     }
     let challenge = random_challenge()?;
+    sqlx::query("DELETE FROM arming_challenges WHERE expires_at <= unixepoch()")
+        .execute(&pool)
+        .await?;
     let id:i64=sqlx::query_scalar("INSERT INTO arming_challenges (challenge,user_id,purpose,plan_digest,window_key,expires_at) VALUES (?,coalesce((SELECT user_id FROM hardware_keys WHERE revoked_at IS NULL ORDER BY id LIMIT 1),(SELECT id FROM users WHERE role='admin' AND enabled=1 ORDER BY id LIMIT 1)),'arm',?,?,unixepoch()+120) RETURNING id")
         .bind(&challenge).bind(input.plan_digest).bind(input.window_key).fetch_one(&pool).await?;
     Ok(Json(
@@ -296,8 +305,8 @@ async fn verify(
         .map_err(|_| AuthError::Input)?;
     let uid = user_id(&web.pool, admin.username()).await?;
     let mut tx = web.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let row=sqlx::query("SELECT c.challenge,c.plan_digest,c.window_key,c.expires_at,c.used_at,unixepoch() AS now,k.id AS key_id,k.public_key_sec1,k.sign_count,k.revoked_at FROM arming_challenges c JOIN hardware_keys k ON k.user_id=c.user_id WHERE c.id=? AND c.user_id=? AND c.purpose='arm' AND k.credential_id=?")
-        .bind(input.challenge_id).bind(uid).bind(credential).fetch_one(&mut *tx).await.map_err(|_|AuthError::Input)?;
+    let row=sqlx::query("SELECT c.challenge,c.plan_digest,c.window_key,c.expires_at,c.used_at,unixepoch() AS now,k.id AS key_id,k.public_key_sec1,k.sign_count,k.revoked_at FROM arming_challenges c JOIN hardware_keys k ON k.user_id=? WHERE c.id=? AND c.purpose='arm' AND k.credential_id=?")
+        .bind(uid).bind(input.challenge_id).bind(credential).fetch_one(&mut *tx).await.map_err(|_|AuthError::Input)?;
     super::ensure_challenge_live(
         row.try_get("expires_at")?,
         row.try_get("used_at")?,
@@ -422,7 +431,10 @@ fn verify_registration(
         return Err(());
     }
     let rp = sha2::Sha256::digest(origin.host_str().ok_or(())?.as_bytes());
-    if authenticator_data[..32] != rp[..] || authenticator_data[32] & 0x45 != 0x45 {
+    if authenticator_data[..32] != rp[..]
+        || authenticator_data[32] & 0x45 != 0x45
+        || authenticator_data[32] & 0x08 != 0
+    {
         return Err(());
     }
     let credential_len = usize::from(u16::from_be_bytes(
@@ -469,6 +481,35 @@ mod tests {
         let client = json!({"type":"webauthn.create","challenge":URL_SAFE_NO_PAD.encode(challenge),"origin":"https://manager.example"}).to_string().into_bytes();
         let mut auth = Sha256::digest(b"manager.example").to_vec();
         auth.push(0x45);
+        auth.extend(0_u32.to_be_bytes());
+        auth.extend([0_u8; 16]);
+        auth.extend(1_u16.to_be_bytes());
+        auth.push(7);
+        assert!(
+            verify_registration(
+                &origin,
+                challenge,
+                &client,
+                &auth,
+                &[7],
+                &[4; 65],
+                &[],
+                "",
+                &[]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn registration_rejects_backup_eligible_credentials() {
+        let Ok(origin) = Url::parse("https://manager.example") else {
+            return;
+        };
+        let challenge = b"backup-eligible-challenge";
+        let client = json!({"type":"webauthn.create","challenge":URL_SAFE_NO_PAD.encode(challenge),"origin":"https://manager.example"}).to_string().into_bytes();
+        let mut auth = Sha256::digest(b"manager.example").to_vec();
+        auth.push(0x45 | 0x08); // UP | UV | AT | BE (synced/cloud passkey)
         auth.extend(0_u32.to_be_bytes());
         auth.extend([0_u8; 16]);
         auth.extend(1_u16.to_be_bytes());

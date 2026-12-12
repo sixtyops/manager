@@ -294,7 +294,7 @@ async fn publish(
         }
         Err(error) => return Err(error.into()),
     }
-    let mut tx = store.database.begin().await?;
+    let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
     let id = sqlx::query_scalar::<_, i64>(
         "INSERT INTO firmware_artifacts (sha256, filename, size) VALUES (?, ?, ?)
          ON CONFLICT (sha256) DO NOTHING RETURNING id",
@@ -447,7 +447,7 @@ async fn approve(
     if !check_blob(&store, &input.sha256, image.size).await? {
         return Err(Error::Missing);
     }
-    let mut tx = store.database.begin().await?;
+    let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
     let approval = sqlx::query_scalar::<_, i64>(
         "INSERT INTO firmware_approvals (sha256, vendor, model, running_version, target_version)
          VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id",
