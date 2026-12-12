@@ -31,6 +31,17 @@ pub struct Identity {
     pub serial: String,
     pub role: Role,
     pub firmware: String,
+    #[serde(skip_serializing)]
+    pub interface_macs: Vec<String>,
+    #[serde(skip_serializing)]
+    pub peers: Option<Vec<AssociatedPeer>>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct AssociatedPeer {
+    pub mac: String,
+    pub ipv4: Option<String>,
+    pub model: Option<String>,
 }
 
 pub struct Target<'a> {

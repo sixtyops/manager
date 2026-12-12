@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 import secrets
+import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from itertools import count
@@ -21,6 +23,7 @@ from acceptance.fakes import FakeTachyon
 from .polls import Polls
 
 HEALTH_WORKERS = 4
+RUST_HEALTH_SLOTS = 32
 FIRMWARE = "9.9.9"
 ARTIFACT = f"TNA-30x-{FIRMWARE}.bin"
 
@@ -28,6 +31,20 @@ ARTIFACT = f"TNA-30x-{FIRMWARE}.bin"
 def json_response(response):
     assert response.status_code == 200, f"{response.request.url.path}: HTTP {response.status_code}"
     return response.json()
+
+
+def all_aps(client):
+    aps = []
+    offset = 0
+    while True:
+        response = client.get(
+            "/api/aps", params={"limit": 500, "offset": offset}, timeout=20
+        )
+        page = json_response(response)["aps"]
+        aps.extend(page)
+        if len(page) < 500:
+            return aps
+        offset += len(page)
 
 
 class Fleet:
@@ -106,29 +123,39 @@ class Fleet:
             handlers[ip] = type("LoadTachyon", (MeasuredTachyon,), {"replies": replies})
         return handlers
 
-    def seed(self, client, *, target_name="python"):
+    def seed(self, client, *, target_name="python", db_path=None):
+        image = b"acceptance fixture for queue preview"
         upload = json_response(client.post("/api/upload-firmware", files={
-            "file": (ARTIFACT, b"acceptance fixture for queue preview"),
+            "file": (ARTIFACT, image),
+            "sha256": (None, hashlib.sha256(image).hexdigest()),
         }))
         assert upload["filename"] == ARTIFACT
         now = datetime.now(timezone.utc)
-        settings = json_response(client.put("/api/settings", json={
-            "timezone": "UTC",
-            "config_enforce_hour": (now.hour + 4) % 24,
-            "config_auto_enforce": "false",
-            "poller_concurrency": HEALTH_WORKERS,
-            "schedule_enabled": "false",
-            "selected_firmware_30x": ARTIFACT,
-        }))
+        settings_patch = {"timezone": "UTC", "schedule_enabled": "false"}
+        if target_name == "python":
+            settings_patch.update({
+                "config_enforce_hour": (now.hour + 4) % 24,
+                "config_auto_enforce": "false",
+                "poller_concurrency": HEALTH_WORKERS,
+                "selected_firmware_30x": ARTIFACT,
+            })
+        settings = json_response(client.put("/api/settings", json=settings_patch))
         assert settings["success"] is True
 
         if target_name == "python":
             self.previous_backup = now - timedelta(hours=23, minutes=30)
             self.seed_aged_backups(client)
         else:
-            self.seed_inventory(client)
+            setup = client.post("/api/recovery/setup", json={})
+            assert setup.status_code == 201, f"/api/recovery/setup: HTTP {setup.status_code}"
+            recovery_key = setup.json()["recovery_key"]
+            verified = client.post("/api/recovery/verify", json={"recovery_key": recovery_key})
+            assert verified.status_code == 200, f"/api/recovery/verify: HTTP {verified.status_code}"
+            self.seed_inventory(client, target_name=target_name, db_path=db_path)
 
-    def make_backups_due(self, client, now):
+    def make_backups_due(self, client, now, *, target_name="python"):
+        if target_name != "python":
+            return
         # Keep at least 30 minutes in the due hour, including near midnight UTC.
         zone = "Asia/Dhaka" if now.minute < 30 else "Asia/Kolkata"
         local = now.astimezone(ZoneInfo(zone))
@@ -138,17 +165,68 @@ class Fleet:
         }))
         assert settings["success"] is True
 
-    def seed_inventory(self, client):
+    def seed_inventory(self, client, *, target_name="python", db_path=None):
         sites = {
             name: json_response(client.post("/api/sites", data={"name": name}))["id"]
             for name in sorted(set(self.sites.values()))
         }
+        device_ids = []
         for ip in self.ips:
-            added = json_response(client.post("/api/aps", data={
-                "ip": ip, "username": "admin", "password": "fake-password",
-                "tower_site_id": sites[self.sites[ip]],
-            }, timeout=20))
+            if target_name == "rust":
+                added = json_response(client.post("/api/aps", json={
+                    "ip": ip, "username": "admin", "password": "fake-password",
+                    "site_id": sites[self.sites[ip]], "vendor": "tachyon",
+                    "model": "TNA-301", "role": "ap", "parent_device_id": None,
+                }, timeout=20))
+            else:
+                added = json_response(client.post("/api/aps", data={
+                    "ip": ip, "username": "admin", "password": "fake-password",
+                    "tower_site_id": sites[self.sites[ip]],
+                }, timeout=20))
             assert added["ip"] == ip
+            if target_name == "rust":
+                device_ids.append(added["id"])
+        if target_name == "rust":
+            if db_path is None:
+                raise ValueError("Rust pin approval requires the target database path.")
+
+            started = time.monotonic()
+            deadline = started + max(90, len(device_ids) * 0.105)
+            approved = set()
+            placeholders = ",".join("?" for _ in device_ids)
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                while len(approved) < len(device_ids) and time.monotonic() < deadline:
+                    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1) as db:
+                        rows = db.execute(
+                            f"SELECT id, pending_fingerprint FROM devices "
+                            f"WHERE id IN ({placeholders}) AND pending_fingerprint IS NOT NULL "
+                            f"AND pinned_fingerprint IS NULL",
+                            device_ids,
+                        ).fetchall()
+                    pending = [(device_id, bytes(pin).hex()) for device_id, pin in rows]
+                    captured = len(approved) + len(pending)
+
+                    def approve(item):
+                        device_id, fingerprint = item
+                        response = client.post(
+                            f"/api/devices/{device_id}/pin-approval", json={"fingerprint": fingerprint}
+                        )
+                        assert response.status_code == 204, (
+                            f"/api/devices/{device_id}/pin-approval: HTTP {response.status_code}"
+                        )
+                        return device_id
+
+                    approved.update(pool.map(approve, pending))
+                    print(f"Rust pin approvals: captured {captured}/{len(device_ids)}, "
+                          f"approved {len(approved)}/{len(device_ids)} "
+                          f"in {time.monotonic() - started:.1f}s", flush=True)
+                    if len(approved) < len(device_ids):
+                        time.sleep(2)
+            if len(approved) != len(device_ids):
+                raise AssertionError(
+                    f"Rust pin approval timed out: {len(approved)}/{len(device_ids)} "
+                    f"approved in {time.monotonic() - started:.1f}s"
+                )
         self.previous_hash = None
         self.previous_backup = datetime.now(timezone.utc)
 

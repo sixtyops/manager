@@ -192,6 +192,8 @@ mod tests {
                 serial: "serial".into(),
                 role: Role::Ap,
                 firmware: firmware.into(),
+                interface_macs: Vec::new(),
+                peers: None,
             },
             observed_at,
         }

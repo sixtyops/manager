@@ -1,0 +1,13 @@
+{
+  "wireless": {
+    "peers": [
+      {
+        "mac": "02:00:00:00:00:01",
+        "model": "TNA-303X",
+        "ipv4": "192.0.2.41",
+        "fw": "1.15.1.55177",
+        "system_name": "fixture-cpe"
+      }
+    ]
+  }
+}

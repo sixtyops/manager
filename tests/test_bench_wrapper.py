@@ -599,6 +599,19 @@ def test_wrapper_keeps_legacy_single_file_for_ap_mode(tmp_path):
     assert "readonly_poll.py" in calls.read_text()
 
 
+@pytest.mark.parametrize("source", ["ap", "legacy"])
+def test_wrapper_accepts_scheduled_ntp_fields_in_shared_access_file(tmp_path, source):
+    access = _access_file(tmp_path / "shared.env",
+                          "AP IP: 192.0.2.20\nShared device username: synthetic-user\n"
+                          "Shared device password: synthetic-password\n"
+                          "AP model: TNA-301\nAP firmware: 1.2.3\nNTP server: ntp.example.invalid\n")
+
+    result, calls = _run_local_poll(tmp_path, **{source: access})
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "readonly_poll.py" in calls.read_text()
+
+
 def test_integration_uses_both_separate_sources_with_synthetic_values(tmp_path):
     base_env, repo, head = _make_bench_repo(tmp_path)
     manager = _access_file(tmp_path / "manager.env",

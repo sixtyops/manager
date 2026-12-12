@@ -243,6 +243,8 @@ impl Reader<'_> {
                 serial: running.serial_number,
                 role,
                 firmware: running.firmware_version,
+                interface_macs: Vec::new(),
+                peers: None,
             },
             observed_at: Timestamp::now(),
             native_export,

@@ -128,3 +128,110 @@ def test_beta_file_word_and_both_sentences(hold, word, first_sentence):
     status = json.loads(result.stdout)
     assert status['word'] == word
     assert first_sentence in status['detail'] and BETA in status['detail']
+
+
+def test_latest_row_shows_resolved_version_muted_in_status_column():
+    source = _source()
+    render = _function(source, 'renderDrawerFirmware')
+    latest = render.split("if (type !== 'unknown') {", 1)[1].split('for (const f of groups[type])', 1)[0]
+    # Every stored file of the model feeds the resolver, so a hidden beta target resolves.
+    assert 'fwLatestResolution(type, allGroups[type] || [])' in latest
+    assert 'allGroups = groupByType(drawerFwFiles)' in render
+    assert 'if (resolved) html += `<span class="drawer-fw-resolved"' in latest
+    assert 'else if (latest.pending) html += `<span class="drawer-fw-resolved"' in latest
+    assert '>After save</span>' in latest
+    # The version sits in the status column, muted, and is not a control.
+    css = re.search(r'\n        \.drawer-fw-resolved \{[^}]*\}', source).group(0)
+    assert 'grid-column: 2;' in css and 'color: var(--text-muted);' in css
+    assert '.drawer-fw-item.active .drawer-fw-resolved { color: var(--text-subtle); }' in source
+    assert 'drawer-fw-del' not in latest
+
+
+def test_saved_firmware_state_is_kept_apart_from_the_draft():
+    source = _source()
+    load = _function(source, 'loadDrawerFirmware')
+    saved = load.split('drawerFwSaved = {', 1)[1].split('};\n                const betaToggle', 1)[0]
+    assert 'beta: drawerBetaEnabled' in saved
+    for key in ('selected_firmware_30x', 'selected_firmware_303l', 'selected_firmware_tns100'):
+        assert f"fwPinned('{key}')" in saved
+    # A pick or a beta toggle changes the draft only.
+    assert 'drawerFwSaved' not in _function(source, 'selectDrawerFw')
+    assert 'drawerFwSaved' not in _function(source, 'toggleDrawerBeta')
+
+
+def _file(name, channel='stable', deployable=True):
+    return {'name': name, 'channel': channel, 'deployable': deployable}
+
+
+STABLE_2 = _file('a-2.0.0')
+STABLE_1 = _file('a-1.0.0')
+BETA_3 = _file('a-3.0.0', 'beta')
+UNVERIFIED_STABLE_4 = _file('a-4.0.0', deployable=False)
+UNVERIFIED_BETA_5 = _file('a-5.0.0', 'beta', deployable=False)
+
+
+def _newest_first(*files):
+    return sorted(files, key=lambda f: [int(n) for n in re.findall(r'\d+', f['name'])], reverse=True)
+
+
+@pytest.mark.skipif(NODE is None, reason='node is not installed')
+@pytest.mark.parametrize('saved_pinned, saved_beta, draft_beta, draft_pick, target, files, expected', [
+    # Latest is saved: the stored target is exact.
+    (False, False, False, '', 'a-2.0.0', [STABLE_2, STABLE_1], {'name': 'a-2.0.0'}),
+    # Latest is saved and the stored target is not verified: claim nothing, even
+    # though an older verified file exists.
+    (False, False, False, '', 'a-4.0.0', [UNVERIFIED_STABLE_4, STABLE_2], {}),
+    # Latest is saved and the stored target is a beta file the list hides (beta off).
+    (False, False, False, '', 'a-3.0.0', [BETA_3, STABLE_2], {'name': 'a-3.0.0'}),
+    # Latest is saved, the draft pins another file: the saved resolution stays.
+    (False, False, False, 'a-1.0.0', 'a-2.0.0', [STABLE_2, STABLE_1], {'name': 'a-2.0.0'}),
+    # Latest is saved and nothing is stored.
+    (False, False, False, '', '', [STABLE_2], {}),
+    # A pin is saved and kept: derive the newest verified stable file.
+    (True, False, False, 'a-1.0.0', 'a-1.0.0', [STABLE_2, STABLE_1], {'name': 'a-2.0.0'}),
+    # An unverified newest stable file never shows as Latest.
+    (True, False, False, 'a-1.0.0', 'a-1.0.0', [UNVERIFIED_STABLE_4, STABLE_2, STABLE_1], {'name': 'a-2.0.0'}),
+    # An unverified newest beta file never shows as Latest, with beta saved on.
+    (True, True, True, 'a-1.0.0', 'a-1.0.0', [UNVERIFIED_BETA_5, STABLE_2, STABLE_1], {'name': 'a-2.0.0'}),
+    # A verified beta file wins when beta is saved on.
+    (True, True, True, 'a-1.0.0', 'a-1.0.0', [BETA_3, STABLE_2, STABLE_1], {'name': 'a-3.0.0'}),
+    # A saved pin on a hidden beta file stays: Latest shows that file.
+    (True, False, False, 'a-3.0.0', 'a-3.0.0', [BETA_3, STABLE_2], {'name': 'a-3.0.0'}),
+    # A saved pin on a hidden beta file with no stable file stays too.
+    (True, False, False, 'a-3.0.0', 'a-3.0.0', [BETA_3], {'name': 'a-3.0.0'}),
+    # A saved pin newer than the newest stable file stays: Latest shows the pin.
+    (True, False, False, 'a-4.0.0', 'a-4.0.0', [_file('a-4.0.0'), STABLE_2], {'name': 'a-4.0.0'}),
+    # A newer pin that is not verified does not stay: derive the newest verified file.
+    (True, False, False, 'a-4.0.0', 'a-4.0.0', [UNVERIFIED_STABLE_4, STABLE_2], {'name': 'a-2.0.0'}),
+    # The pinned file is not verified: the newest verified file is the answer.
+    (True, False, False, 'a-1.0.0', 'a-1.0.0', [STABLE_2, _file('a-1.0.0', deployable=False)], {'name': 'a-2.0.0'}),
+    # Nothing is verified.
+    (True, False, False, 'a-1.0.0', 'a-1.0.0', [UNVERIFIED_STABLE_4], {}),
+    # A draft click on Latest for a saved pin: the pin is not the resolution.
+    (True, False, False, '', 'a-1.0.0', [STABLE_2, STABLE_1], {'pending': True}),
+    # A draft beta change: the saved resolution is stale, with a pin saved or not.
+    (True, False, True, 'a-1.0.0', 'a-1.0.0', [BETA_3, STABLE_2, STABLE_1], {'pending': True}),
+    (False, False, True, '', 'a-2.0.0', [BETA_3, STABLE_2], {'pending': True}),
+    (False, True, False, '', 'a-3.0.0', [BETA_3, STABLE_2], {'pending': True}),
+], ids=['latest-exact', 'latest-unverified-target', 'latest-hidden-beta', 'latest-draft-pin',
+        'latest-no-target', 'pinned-derives', 'pinned-skips-unverified-stable',
+        'pinned-skips-unverified-beta', 'pinned-beta-follows', 'pinned-hidden-beta-held',
+        'pinned-hidden-beta-only', 'pinned-newer-held', 'pinned-newer-unverified',
+        'pinned-target-unverified', 'pinned-nothing-verified', 'draft-latest-on-pin',
+        'draft-beta-on-pin', 'draft-beta-on-latest', 'draft-beta-off-latest'])
+def test_fw_latest_resolution(saved_pinned, saved_beta, draft_beta, draft_pick, target, files, expected):
+    source = _source()
+    helpers = ''.join(
+        'function ' + n + '(' + _function(source, n) + '\n        }\n'
+        for n in ('fwExtractVersion', 'fwExtractRev', 'fwCompareVersions', 'fwLatestResolution'))
+    script = (
+        f'const drawerFwActive = {{ t: {json.dumps(target)} }};\n'
+        f'const drawerFwSelected = {{ t: {json.dumps(draft_pick)} }};\n'
+        f'const drawerBetaEnabled = {json.dumps(draft_beta)};\n'
+        f'const drawerFwSaved = {{ beta: {json.dumps(saved_beta)}, pinned: {{ t: {json.dumps(saved_pinned)} }} }};\n'
+        + helpers
+        + f'console.log(JSON.stringify(fwLatestResolution("t", {json.dumps(_newest_first(*files))})));'
+    )
+    result = subprocess.run([NODE, '-e', script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == expected

@@ -24,6 +24,7 @@ publish = false
 
 [features]
 device-bench = []
+bench = []
 
 [[example]]
 name = "tachyon_scheduled_ntp_bench"
