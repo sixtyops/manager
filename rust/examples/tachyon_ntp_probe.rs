@@ -67,7 +67,7 @@ fn default_model() -> String {
     "TNA-301".into()
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main]
 async fn main() -> Result<(), ProbeError> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.first().map(String::as_str) == Some("--serve") {

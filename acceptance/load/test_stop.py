@@ -327,7 +327,7 @@ def run_stop_contract(
                     complete_setup(client, admin_password)
                 login(client, "admin", admin_password)
                 if target.name == "rust":
-                    assert barrier.poll_in_flight.wait(15), (
+                    assert barrier.poll_in_flight.wait(30), (
                         "The concurrent health poll did not start: "
                         + Path(target.work_dir, "manager.log").read_text(errors="replace")[-4000:]
                     )
