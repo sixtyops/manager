@@ -4,6 +4,7 @@ import pytest
 
 
 REQUIRED_TESTS = (
+    "acceptance/test_rogue_dhcp.py::test_rogue_dhcp_incident_api_and_ui",
     "acceptance/test_multi_vendor_read.py::test_cambium_and_wave_discovery_poll_and_config_backup",
     "acceptance/test_ui_v2.py::test_rust_v2_dashboard_and_embedded_assets",
     "acceptance/test_standards_drift.py::test_standards_drift_auth_readback_filters_paging_and_secret_redaction",

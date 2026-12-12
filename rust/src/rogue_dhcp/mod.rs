@@ -10,6 +10,9 @@ use sqlx::SqlitePool;
 
 #[cfg(test)]
 mod tests;
+mod web;
+
+pub(crate) use web::{admin_router, router};
 
 const MAX_OPERATION_KEY: usize = 128;
 pub(crate) const DETECTED_ACTION: &str = "rogue_dhcp.detected";
@@ -21,8 +24,7 @@ struct Alert<'a> {
     incident: &'a Incident,
 }
 
-#[allow(dead_code)] // B4e replaces this local alert sink.
-trait AlertSink {
+trait AlertSink: Send + Sync {
     fn deliver(&self, alert: Alert<'_>);
 }
 

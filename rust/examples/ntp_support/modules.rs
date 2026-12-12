@@ -45,6 +45,8 @@ pub mod queue;
 pub mod read_contract;
 #[path = "../../src/recovery/mod.rs"]
 pub mod recovery;
+#[path = "../../src/rogue_dhcp/mod.rs"]
+pub(crate) mod rogue_dhcp;
 #[path = "../../src/secrets/mod.rs"]
 mod secrets;
 #[path = "../../src/snapshots/mod.rs"]
