@@ -17,7 +17,6 @@ pub mod queue;
 #[path = "devices/read_contract/mod.rs"]
 pub mod read_contract;
 pub mod recovery;
-pub(crate) mod rogue_dhcp;
 mod secrets;
 pub mod snapshots;
 mod stop;
