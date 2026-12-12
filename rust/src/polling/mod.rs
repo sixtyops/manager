@@ -12,10 +12,11 @@ use std::{
 
 use jiff::Timestamp;
 use serde::Deserialize;
+#[cfg(test)]
+use tokio::task::JoinSet;
 use tokio::{
     sync::{RwLock, watch},
-    task::{Id, JoinSet},
-    time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout_at},
+    time::{Instant, sleep_until},
 };
 use zeroize::Zeroizing;
 
@@ -29,10 +30,21 @@ use crate::{
     queue::{Lease, LeaseRequest, Queue, QueueError, poll::PollClaim},
     read_contract::{AssociatedPeer, Credential, Fingerprint, ReadError, ReadOutcome, Target},
 };
+mod cycle;
+mod peers;
 mod vendors;
-
+use cycle::{PollKind, run_with_poll};
+#[cfg(test)]
+use cycle::{drain, reserve_polls};
+#[cfg(test)]
+use peers::identity_confirms_peer;
 #[cfg(feature = "bench")]
-use crate::read_contract::Identity;
+use peers::mac_relation;
+#[cfg(feature = "bench")]
+use peers::normalize_mac;
+#[cfg(all(test, not(feature = "bench")))]
+use peers::normalize_mac;
+use peers::reconcile_ap_peers;
 
 const DEFAULT_POLL_SLOTS: usize = 48;
 const FIRST_CONTACT_SLOTS: usize = 16;
@@ -163,7 +175,6 @@ pub(crate) async fn run(
 }
 
 #[cfg(feature = "bench")]
-#[allow(dead_code)]
 pub(crate) async fn bench_poll_ap_once(
     queue: &Queue<ClaimWriter>,
     inventory: &Inventory,
@@ -215,121 +226,6 @@ pub(crate) async fn bench_poll_ap_once(
     ))
 }
 
-async fn run_with_poll(
-    queue: Arc<Queue<ClaimWriter>>,
-    inventory: Inventory,
-    gate: Arc<RwLock<()>>,
-    mut stop: watch::Receiver<bool>,
-    poll_fn: PollFn,
-) {
-    let poll_slots = tokio::select! {
-        biased;
-        _ = stop.wait_for(|stopping| *stopping) => return,
-        value = inventory.poller_concurrency() => value.unwrap_or(DEFAULT_POLL_SLOTS),
-    };
-    let mut tasks = JoinSet::new();
-    let mut active: HashMap<Id, ActivePoll> = HashMap::new();
-    // A poll holds its slot until it finishes or its readback resolves.
-    let mut pending = VecDeque::new();
-    let mut cursor = 0;
-    let mut scan = interval(Duration::from_millis(250));
-    let mut prune = interval(Duration::from_secs(5));
-    scan.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    prune.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut readback = interval(Duration::from_secs(1));
-    readback.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut stale_tick = interval_at(Instant::now() + STALE_CHECK_INTERVAL, STALE_CHECK_INTERVAL);
-    stale_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut staleness = PollStaleness::default();
-    let mut contention_report = interval_at(
-        Instant::now() + Duration::from_secs(10),
-        Duration::from_secs(10),
-    );
-    contention_report.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let task_stop = stop.clone();
-    let maintenance = async {
-        loop {
-            tokio::select! {
-                biased;
-                Some(result) = tasks.join_next_with_id() => {
-                    let (task, outcome) = result.unwrap_or_else(|error| {
-                        tracing::error!("poll.task_failed");
-                        (error.id(), PollOutcome::Unverified("task_failed"))
-                    });
-                    if let Some(device) = active.remove(&task) {
-                        tracing::trace!(device_id = device.id, site_id = device.site, poll_kind = ?device.kind, "poll.slot_cleared");
-                        let retry_after_contention = matches!(&outcome, PollOutcome::SiteBusy);
-                        match outcome {
-                            PollOutcome::Verified(_) => staleness.succeeded(Instant::now()),
-                            PollOutcome::Readback(readback) => pending.push_back(PendingPoll { device, readback }),
-                            PollOutcome::SiteBusy | PollOutcome::Unverified(_) => {}
-                        }
-                        if !retry_after_contention {
-                            scan.reset_at(Instant::now());
-                        }
-                    }
-                }
-                _ = readback.tick(), if !pending.is_empty() => {
-                    if reconcile_next(&queue, &inventory, &mut pending).await {
-                        staleness.succeeded(Instant::now());
-                    }
-                    if pending.len() < poll_slots { scan.reset_at(Instant::now()); }
-                }
-                _ = stale_tick.tick() => {
-                    if let Ok(Ok(target_count)) = tokio::time::timeout(
-                        STALE_COUNT_BUDGET, inventory.pollable_target_count(),
-                    ).await
-                    {
-                        staleness.report(Instant::now(), target_count);
-                    }
-                }
-                _ = contention_report.tick(), if load_timing_enabled() => {
-                    let blocked = FIRST_CONTACT_SITE_LEASE_BLOCKS.swap(0, Ordering::Relaxed);
-                    tracing::info!(first_contact_site_lease_blocks_10s = blocked, "load.poll_contention");
-                }
-                _ = prune.tick() => {
-                    if queue.prune_polls(clock()).await.is_err() {
-                        tracing::warn!("poll.prune_failed");
-                    }
-                }
-                _ = scan.tick(), if active.len() + pending.len() < poll_slots => {
-                    let Ok(due) = inventory.due_polls(cursor).await else {
-                        tracing::warn!("poll.scan_failed");
-                        continue;
-                    };
-                    for (id, revision, site, first_contact) in reserve_polls(due, &active, &pending, &mut cursor, poll_slots) {
-                        let (queue, inventory, gate, poll_fn) = (queue.clone(), inventory.clone(), gate.clone(), poll_fn.clone());
-                        let stop = task_stop.clone();
-                        let task = tasks.spawn(async move {
-                            let kind = if first_contact { PollKind::FirstContact } else { PollKind::Health };
-                            if let Ok(readback) = poll_fn(queue, inventory, gate, stop, (id, revision, site), kind).await {
-                                readback
-                            } else {
-                                tracing::warn!(device_id = id, "poll.storage_failed");
-                                PollOutcome::Unverified("storage_failed")
-                            }
-                        });
-                        active.insert(task.id(), ActivePoll { id, site, kind: poll_kind(first_contact) });
-                    }
-                }
-            }
-        }
-    };
-    tokio::select! {
-        biased;
-        _ = stop.wait_for(|stopping| *stopping) => {},
-        () = maintenance => {},
-    }
-
-    drain(tasks, Instant::now() + DRAIN_BUDGET).await;
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PollKind {
-    FirstContact,
-    Health,
-}
-
 #[derive(Clone, Copy)]
 struct ActivePoll {
     id: i64,
@@ -350,96 +246,25 @@ fn poll_kind(first_contact: bool) -> PollKind {
     }
 }
 
-fn reserve_polls(
-    mut due: Vec<(i64, i64, i64, bool)>,
-    active: &HashMap<Id, ActivePoll>,
-    pending: &VecDeque<PendingPoll>,
-    cursor: &mut i64,
-    slots: usize,
-) -> Vec<(i64, i64, i64, bool)> {
-    let mut available = slots.saturating_sub(active.len() + pending.len());
-    if due.is_empty() {
-        *cursor = 0;
-    }
-    let first_limit = FIRST_CONTACT_SLOTS.min(slots.saturating_sub(1));
-    let health_limit = slots.saturating_sub(first_limit);
-    let count_kind = |kind| {
-        active.values().filter(|poll| poll.kind == kind).count()
-            + pending
-                .iter()
-                .filter(|poll| poll.device.kind == kind)
-                .count()
-    };
-    let mut first_available = first_limit.saturating_sub(count_kind(PollKind::FirstContact));
-    let mut health_available = health_limit.saturating_sub(count_kind(PollKind::Health));
-    let is_in_flight = |id: &i64| {
-        active.values().any(|poll| poll.id == *id)
-            || pending.iter().any(|poll| poll.device.id == *id)
-    };
-    let mut selected = Vec::new();
-    let mut deferred = Vec::new();
-    for item @ (id, _, site, first_contact) in due.drain(..) {
-        if available == 0 {
-            break;
-        }
-        if is_in_flight(&id) {
-            continue;
-        }
-        let capacity = if first_contact {
-            &mut first_available
-        } else {
-            &mut health_available
-        };
-        if *capacity > 0 {
-            *capacity -= 1;
-            available -= 1;
-            *cursor = site;
-            selected.push(item);
-        } else {
-            deferred.push(item);
-        }
-    }
-    for item @ (_, _, site, first_contact) in deferred {
-        if available == 0 {
-            break;
-        }
-        // Health polls must stay within their own cap. Only first-contact
-        // polls may borrow unused health capacity.
-        if !first_contact {
-            continue;
-        }
-        let borrowed = &mut health_available;
-        if *borrowed > 0 {
-            *borrowed -= 1;
-            available -= 1;
-            *cursor = site;
-            selected.push(item);
-        }
-    }
-    selected
-}
-
-async fn drain<T: Send + 'static>(mut tasks: JoinSet<T>, deadline: Instant) {
-    if timeout_at(deadline, async {
-        while let Some(result) = tasks.join_next().await {
-            if result.is_err() {
-                tracing::error!("poll.task_failed");
-            }
-        }
-    })
-    .await
-    .is_err()
-    {
-        tracing::warn!("poll.drain_deadline");
-        // Dropping the task set aborts pending work. A canceled claim expires in the queue.
-    }
-}
-
 enum PollOutcome {
     Unverified(&'static str),
     Verified(Option<Vec<AssociatedPeer>>),
     SiteBusy,
     Readback(PollReadback),
+}
+
+impl PollOutcome {
+    fn inspect_payload(&self) {
+        match self {
+            Self::Unverified(reason) => {
+                let _ = reason;
+            }
+            Self::Verified(peers) => {
+                let _ = peers;
+            }
+            Self::SiteBusy | Self::Readback(_) => {}
+        }
+    }
 }
 
 fn observe_reason(result: &PollResult, commit_verified: bool) -> &'static str {
@@ -631,224 +456,6 @@ fn record_first_contact_timing(
             "load.first_contact_timing"
         );
     }
-}
-
-async fn reconcile_ap_peers<F, Fut>(
-    inventory: &Inventory,
-    ap: &PollDevice,
-    peers: &[AssociatedPeer],
-    deadline: Instant,
-    mut read_peer: F,
-) -> Result<(), ObservationError>
-where
-    F: FnMut(PollDevice, Instant) -> Fut,
-    Fut: Future<Output = Result<ReadOutcome, ReadError>>,
-{
-    #[cfg(feature = "bench")]
-    let mut skipped = HashMap::<String, usize>::new();
-    #[cfg(feature = "bench")]
-    let mut details = Vec::<String>::new();
-    #[cfg(feature = "bench")]
-    let mut record = |reason: &str| *skipped.entry(reason.to_owned()).or_default() += 1;
-    let peer_counts = count_peer_macs(peers);
-    for peer in peers {
-        let Some(address) = peer
-            .ipv4
-            .as_deref()
-            .and_then(|value| value.parse::<IpAddr>().ok())
-            .filter(|address| is_unicast_peer_address(*address))
-        else {
-            #[cfg(feature = "bench")]
-            record("no_ipv4");
-            continue;
-        };
-        let Some(mac) = normalize_mac(&peer.mac) else {
-            #[cfg(feature = "bench")]
-            record("bad_mac");
-            continue;
-        };
-        if peer_counts.get(&mac) != Some(&1) {
-            #[cfg(feature = "bench")]
-            record("duplicate_mac");
-            continue;
-        }
-        let candidates = inventory.cpe_candidates_by_radio_mac(&mac).await?;
-        let [candidate] = candidates.as_slice() else {
-            #[cfg(feature = "bench")]
-            {
-                record("candidate_count");
-                details.push(format!("candidate_count={}", candidates.len()));
-            }
-            continue;
-        };
-        let Some(serial) = candidate.verified_serial.as_deref() else {
-            #[cfg(feature = "bench")]
-            record("no_verified_serial");
-            continue;
-        };
-        let candidate = (*candidate).clone();
-        if !inventory
-            .destination_is_available(&address.to_string(), candidate.id)
-            .await?
-        {
-            #[cfg(feature = "bench")]
-            record("destination_unavailable");
-            continue;
-        }
-        let target = candidate.at_ip(address.to_string());
-        let read_result = read_peer(target, deadline).await;
-        let Ok(ReadOutcome::Verified {
-            identity,
-            observed_at: cpe_observed_at,
-        }) = read_result
-        else {
-            #[cfg(feature = "bench")]
-            {
-                let kind = match read_result {
-                    Err(error) => error.to_string(),
-                    Ok(ReadOutcome::TrustPending(_)) => "trust_pending".to_owned(),
-                    Ok(ReadOutcome::Verified { .. }) => unreachable!(),
-                };
-                details.push(format!("read_peer_error_kind={kind}"));
-                record("read_peer");
-            }
-            continue;
-        };
-        if !identity_confirms_peer(&identity, serial, &mac) {
-            #[cfg(feature = "bench")]
-            record_peer_identity_mismatch(&identity, serial, &mac, &mut record, &mut details);
-            continue;
-        }
-        inventory
-            .commit_cpe_move(
-                &ap.fence(),
-                &candidate.fence(),
-                serial,
-                &mac,
-                address,
-                cpe_observed_at.as_second(),
-            )
-            .await?;
-    }
-    #[cfg(feature = "bench")]
-    {
-        drop(record);
-        for (reason, count) in skipped {
-            println!("rust-peer-poll: skip_reason={reason} count={count}");
-        }
-        for detail in details {
-            println!("rust-peer-poll: diagnostic {detail}");
-        }
-    }
-    Ok(())
-}
-
-fn count_peer_macs(peers: &[AssociatedPeer]) -> HashMap<String, usize> {
-    let mut counts = HashMap::new();
-    for peer in peers {
-        if let Some(mac) = normalize_mac(&peer.mac) {
-            *counts.entry(mac).or_insert(0_usize) += 1;
-        }
-    }
-    counts
-}
-
-#[cfg(feature = "bench")]
-fn record_peer_identity_mismatch(
-    identity: &Identity,
-    serial: &str,
-    mac: &str,
-    record: &mut impl FnMut(&str),
-    details: &mut Vec<String>,
-) {
-    record("identity_confirms_peer");
-    let serial_matches = identity.serial == serial;
-    let mac_relation = identity
-        .interface_macs
-        .iter()
-        .map(|value| mac_relation(value, mac))
-        .find(|relation| relation == "equal_after_normalize")
-        .unwrap_or_else(|| {
-            identity
-                .interface_macs
-                .first()
-                .map_or_else(|| "different".to_owned(), |value| mac_relation(value, mac))
-        });
-    details.push(format!(
-        "identity_serial={} identity_mac={mac_relation}",
-        if serial_matches {
-            "matched"
-        } else {
-            "different"
-        }
-    ));
-}
-
-#[cfg(feature = "bench")]
-fn mac_relation(actual: &str, expected: &str) -> String {
-    let normalize = |raw: &str| {
-        raw.chars()
-            .filter(char::is_ascii_hexdigit)
-            .map(|ch| ch.to_ascii_lowercase())
-            .collect::<String>()
-    };
-    let left = normalize(actual);
-    let right = normalize(expected);
-    if left.len() == 12 && left == right {
-        return "equal_after_normalize".to_owned();
-    }
-    if left.len() == 12
-        && right.len() == 12
-        && left[..10] == right[..10]
-        && let (Ok(a), Ok(b)) = (
-            u8::from_str_radix(&left[10..], 16),
-            u8::from_str_radix(&right[10..], 16),
-        )
-    {
-        let offset = i16::from(b) - i16::from(a);
-        if offset != 0 {
-            return format!("last_octet_offset={offset}");
-        }
-    }
-    "different".to_owned()
-}
-
-#[cfg(all(test, feature = "bench"))]
-#[test]
-fn bench_mac_relation_redacts_values_and_classifies_normalized_addresses() {
-    assert_eq!(
-        mac_relation("AA:BB:CC:DD:EE:10", "aa-bb-cc-dd-ee-10"),
-        "equal_after_normalize"
-    );
-    assert_eq!(
-        mac_relation("aa:bb:cc:dd:ee:10", "aa:bb:cc:dd:ee:17"),
-        "last_octet_offset=7"
-    );
-    assert_eq!(
-        mac_relation("aa:bb:cc:dd:ee:10", "00:11:22:33:44:55"),
-        "different"
-    );
-}
-
-fn normalize_mac(raw: &str) -> Option<String> {
-    let octets = raw.split(':').collect::<Vec<_>>();
-    (octets.len() == 6
-        && octets
-            .iter()
-            .all(|octet| octet.len() == 2 && octet.bytes().all(|byte| byte.is_ascii_hexdigit())))
-    .then(|| raw.to_ascii_lowercase())
-}
-
-fn identity_confirms_peer(
-    identity: &crate::read_contract::Identity,
-    serial: &str,
-    mac: &str,
-) -> bool {
-    identity.serial == serial
-        && identity
-            .interface_macs
-            .iter()
-            .any(|value| normalize_mac(value).as_deref() == Some(mac))
 }
 
 fn read_deadline(lease: &Lease, now: Instant) -> Instant {
