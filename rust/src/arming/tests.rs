@@ -242,6 +242,32 @@ fn hardware_attestation_rejects_untrusted_expired_and_ca_leaves() -> Result<(), 
 }
 
 #[test]
+fn parses_cose_p256_key_and_rejects_mismatched_or_malformed_cbor() -> Result<(), &'static str> {
+    let key = SigningKey::from_bytes((&[15u8; 32]).into()).map_err(|_| "key")?;
+    let sec1 = key.verifying_key().to_sec1_point(false);
+    let bytes = sec1.as_bytes();
+    let mut cose = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+    cose.extend_from_slice(&bytes[1..33]);
+    cose.extend_from_slice(&[0x22, 0x58, 0x20]);
+    cose.extend_from_slice(&bytes[33..65]);
+
+    assert_eq!(
+        super::attestation::parse_cose_p256_key(&cose, false).ok(),
+        Some(bytes.try_into().map_err(|_| "sec1 len")?)
+    );
+    let mut with_ext = cose.clone();
+    with_ext.push(0xa0);
+    assert!(super::attestation::parse_cose_p256_key(&with_ext, false).is_err());
+    assert!(super::attestation::parse_cose_p256_key(&with_ext, true).is_ok());
+
+    let mut wrong_alg = cose.clone();
+    wrong_alg[4] = 0x27; // alg = -8 instead of -7
+    assert!(super::attestation::parse_cose_p256_key(&wrong_alg, false).is_err());
+    assert!(super::attestation::parse_cose_p256_key(&cose[..20], false).is_err());
+    Ok(())
+}
+
+#[test]
 fn rejects_expired_and_replayed_challenges() {
     assert!(ensure_challenge_live(9, None, 10).is_err());
     assert!(ensure_challenge_live(11, Some(10), 10).is_err());

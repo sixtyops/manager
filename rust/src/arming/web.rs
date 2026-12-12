@@ -435,13 +435,20 @@ fn verify_registration(
     {
         return Err(());
     }
+    let attested_key = super::attestation::parse_cose_p256_key(
+        &authenticator_data[end..],
+        authenticator_data[32] & 0x80 != 0,
+    )?;
+    if attested_key.as_slice() != public_key {
+        return Err(());
+    }
     super::attestation::verify(
         roots,
         x5c,
         attestation_signature,
         authenticator_data,
         client_json,
-        public_key,
+        &attested_key,
     )
 }
 

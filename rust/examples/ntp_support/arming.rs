@@ -183,7 +183,14 @@ async fn register_key(
             .map_err(|_| io::Error::other("Credential ID is too long"))?
             .to_be_bytes(),
     );
+    let public_key = key.verifying_key().to_sec1_point(false);
+    let public_bytes = public_key.as_bytes();
     auth_data.extend(credential_id);
+    // Canonical CTAP2 COSE_Key (ES256 / P-256): {1: 2, 3: -7, -1: 1, -2: x, -3: y}
+    auth_data.extend([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]);
+    auth_data.extend(&public_bytes[1..33]);
+    auth_data.extend([0x22, 0x58, 0x20]);
+    auth_data.extend(&public_bytes[33..65]);
     let mut signed = auth_data.clone();
     signed.extend(Sha256::digest(&client_json));
     let root_key = SigningKey::from_bytes((&ACCEPTANCE_ROOT_KEY).into())
@@ -199,7 +206,6 @@ async fn register_key(
         2,
     )?;
     let attestation_signature: p256::ecdsa::Signature = attestation_key.sign(&signed);
-    let public_key = key.verifying_key().to_sec1_point(false);
     session
         .json(
             Method::POST,
@@ -207,7 +213,7 @@ async fn register_key(
             json!({
                 "challenge_id": challenge["id"],
                 "credential_id": URL_SAFE_NO_PAD.encode(credential_id),
-                "public_key_sec1": URL_SAFE_NO_PAD.encode(public_key.as_bytes()),
+                "public_key_sec1": URL_SAFE_NO_PAD.encode(public_bytes),
                 "client_data_json": URL_SAFE_NO_PAD.encode(&client_json),
                 "authenticator_data": URL_SAFE_NO_PAD.encode(&auth_data),
                 "attestation_x5c": [URL_SAFE_NO_PAD.encode(leaf.to_der()?)],

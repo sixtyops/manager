@@ -28,11 +28,23 @@ def _client_data(kind, challenge, origin):
     ).encode()
 
 
-def _authenticator_data(origin, flags, credential_id=None, count=0):
+def _cose_p256_key(public_key_sec1):
+    assert len(public_key_sec1) == 65 and public_key_sec1[0] == 0x04
+    return (
+        bytes([0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20])
+        + public_key_sec1[1:33]
+        + bytes([0x22, 0x58, 0x20])
+        + public_key_sec1[33:65]
+    )
+
+
+def _authenticator_data(origin, flags, credential_id=None, count=0, public_key_sec1=None):
     rp_id = urlparse(origin).hostname
     data = hashlib.sha256(rp_id.encode()).digest() + bytes([flags]) + count.to_bytes(4, "big")
     if credential_id is not None:
         data += bytes(16) + len(credential_id).to_bytes(2, "big") + credential_id
+        if public_key_sec1 is not None:
+            data += _cose_p256_key(public_key_sec1)
     return data
 
 
@@ -50,8 +62,8 @@ def _arm_window(client, database_path, job_id, window_key):
     challenge = client.post("/api/arming/keys/challenge")
     assert challenge.status_code == 200, (challenge.status_code, challenge.text)
     client_json = _client_data("webauthn.create", challenge.json()["challenge"], origin)
-    auth_data = _authenticator_data(origin, 0x45, credential_id)
     public_key = key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    auth_data = _authenticator_data(origin, 0x45, credential_id, public_key_sec1=public_key)
     root_key = serialization.load_pem_private_key(open(os.environ["ACCEPTANCE_ARMING_ROOT_KEY"], "rb").read(), password=None)
     attestation_key = ec.generate_private_key(ec.SECP256R1())
     root_cert = x509.load_pem_x509_certificate(open(os.environ["MANAGER_ARMING_ATTESTATION_ROOTS_PEM"], "rb").read())

@@ -29,7 +29,17 @@ def _authenticator_data(origin, count, flags=0x05):
     return hashlib.sha256(rp_id.encode()).digest() + bytes([flags]) + count.to_bytes(4, "big")
 
 
-def _registration_data(origin, credential_id, flags=0x45):
+def _cose_p256_key(public_key_sec1):
+    assert len(public_key_sec1) == 65 and public_key_sec1[0] == 0x04
+    return (
+        bytes([0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20])
+        + public_key_sec1[1:33]
+        + bytes([0x22, 0x58, 0x20])
+        + public_key_sec1[33:65]
+    )
+
+
+def _registration_data(origin, credential_id, public_key_sec1, flags=0x45):
     rp_id = origin.split("://", 1)[1].split(":", 1)[0]
     return (
         hashlib.sha256(rp_id.encode()).digest()
@@ -38,6 +48,7 @@ def _registration_data(origin, credential_id, flags=0x45):
         + bytes(16)
         + len(credential_id).to_bytes(2, "big")
         + credential_id
+        + _cose_p256_key(public_key_sec1)
     )
 
 
@@ -72,7 +83,7 @@ def test_hardware_key_register_arm_replay_and_revoke(manager, admin_password):
             format=PublicFormat.UncompressedPoint,
         )
         client_json = _client_data("webauthn.create", registration_challenge, origin)
-        auth_data = _registration_data(origin, credential_id)
+        auth_data = _registration_data(origin, credential_id, public_key)
         root_key = load_pem_private_key(open(os.environ["ACCEPTANCE_ARMING_ROOT_KEY"], "rb").read(), password=None)
         root_cert = x509.load_pem_x509_certificate(open(os.environ["MANAGER_ARMING_ATTESTATION_ROOTS_PEM"], "rb").read())
         attestation_key = ec.generate_private_key(ec.SECP256R1())
@@ -130,8 +141,14 @@ def test_hardware_key_register_arm_replay_and_revoke(manager, admin_password):
         untrusted = dict(registration, attestation_x5c=[_b64(foreign_leaf.public_bytes(Encoding.DER))])
         assert client.post("/api/arming/keys", json=untrusted).status_code == 400
         for flags in (0x44, 0x41, 0x05):
-            invalid_flags = dict(registration, authenticator_data=_b64(_registration_data(origin, credential_id, flags)))
+            invalid_flags = dict(registration, authenticator_data=_b64(_registration_data(origin, credential_id, public_key, flags)))
             assert client.post("/api/arming/keys", json=invalid_flags).status_code == 400
+        substituted_key = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+            encoding=Encoding.X962,
+            format=PublicFormat.UncompressedPoint,
+        )
+        mismatched_key = dict(registration, public_key_sec1=_b64(substituted_key))
+        assert client.post("/api/arming/keys", json=mismatched_key).status_code == 400
         register = client.post("/api/arming/keys", json=registration)
         assert register.status_code == 200, register.text
         key_id = register.json()["id"]
