@@ -1,37 +1,33 @@
 //! Production Tachyon dispatch and HTTP entry points for firmware attempts.
 
-use std::{
-    net::{IpAddr, SocketAddr},
-    path::Path,
-    time::Duration,
-};
+use std::{net::SocketAddr, time::Duration};
 
 use axum::{
     Extension, Json,
     extract::{Path as UrlPath, State},
     http::StatusCode,
-    response::IntoResponse,
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use sqlx::SqlitePool;
-use tokio::time::{Instant, sleep};
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::{
     auth::Admin,
-    read_contract::{Credential, ExpectedIdentity, Fingerprint, ReadOutcome, Role, Target},
+    read_contract::{Credential, ExpectedIdentity, Fingerprint},
 };
 
 use super::{
-    Store,
-    activate::{self, ActivateDispatch, ActivateError, RunningVersion},
+    Store, activate,
     attempt::{Attempt, State as AttemptState},
-    eligibility::{Approval, Candidate, check_eligibility},
-    stage::{self, DispatchReply, StageDispatch, StageError, StagingState},
+    stage,
 };
+
+mod driver;
+use driver::{Preflighted, preflight_device};
 
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -39,9 +35,9 @@ const RECONNECT_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CreateAttempt {
-    device_id: i64,
-    sha256: String,
-    window_key: Option<String>,
+    pub(super) device_id: i64,
+    pub(super) sha256: String,
+    pub(super) window_key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -111,15 +107,59 @@ struct Dispatch {
     filename: String,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Keep the approved identity and durable write boundary in one reviewable flow"
-)]
 pub(super) async fn create_attempt(
     State(store): State<Store>,
     Extension(admin): Extension<Admin>,
     Json(input): Json<CreateAttempt>,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<(StatusCode, Json<AttemptView>), (StatusCode, Json<serde_json::Value>)> {
+    let attempt = create_attempt_inner(store, admin, input, None).await?;
+    Ok((StatusCode::OK, Json(view(&attempt))))
+}
+
+pub(super) struct RolloutArm {
+    pub plan_digest: String,
+    pub rollout_id: i64,
+    pub first_step: bool,
+    pub starting_version: String,
+    pub target_version: String,
+}
+
+pub(super) async fn create_rollout_attempt(
+    store: Store,
+    admin: Admin,
+    input: CreateAttempt,
+    arm: RolloutArm,
+) -> Result<Attempt, (StatusCode, Json<serde_json::Value>)> {
+    create_attempt_inner(store, admin, input, Some(arm)).await
+}
+
+pub(super) async fn head_is_eligible(
+    store: &Store,
+    device_id: i64,
+    sha256: &str,
+    starting_version: &str,
+    target_version: &str,
+) -> bool {
+    preflight_device(
+        store,
+        device_id,
+        sha256,
+        Some((starting_version, target_version)),
+    )
+    .await
+    .is_ok()
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the approved identity and durable write boundary in one reviewable flow"
+)]
+async fn create_attempt_inner(
+    store: Store,
+    admin: Admin,
+    input: CreateAttempt,
+    rollout_arm: Option<RolloutArm>,
+) -> Result<Attempt, (StatusCode, Json<serde_json::Value>)> {
     let stopped = sqlx::query_scalar::<_, bool>(
         "SELECT stopped_at IS NOT NULL FROM config_stop WHERE singleton=1",
     )
@@ -157,128 +197,24 @@ pub(super) async fn create_attempt(
             .await
             .map_err(internal)?,
     };
-    let device = sqlx::query_as::<_, Device>("SELECT ip, model, role, verified_serial, pinned_fingerprint, secret_id, secret_version FROM devices WHERE id=? AND vendor='tachyon' COLLATE NOCASE")
-        .bind(input.device_id).fetch_optional(&store.database).await.map_err(internal)?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(serde_json::json!({"detail":"Tachyon device not found."}))))?;
-    let pin: Fingerprint = device
-        .pinned_fingerprint
-        .as_deref()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(|| {
-            (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({"detail":"Device has no approved TLS pin."})),
-            )
-        })?;
-    if device.verified_serial.as_deref().is_none_or(str::is_empty) {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Device serial is not verified."})),
-        ));
-    }
-    let payload = store
-        .recovery
-        .secret_for_poll(&device.secret_id, device.secret_version, false)
-        .await
-        .map_err(|_| internal(sqlx::Error::RowNotFound))?;
-    let secret: DeviceSecret = serde_json::from_slice(&payload).map_err(|_| {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Device credential is unavailable."})),
-        )
-    })?;
-    let address_ip = device.ip.parse::<IpAddr>().map_err(|_| {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Device address is invalid."})),
-        )
-    })?;
-    let address = SocketAddr::new(address_ip, 443);
-    let role = match device.role.as_str() {
-        "ap" => Role::Ap,
-        "cpe" => Role::Cpe,
-        _ => {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({"detail":"Device role is invalid."})),
-            ));
-        }
-    };
-    let expected = ExpectedIdentity {
-        model: device.model.clone(),
-        role,
-        verified_serial: device.verified_serial.clone(),
-    };
-    let context = Context {
-        address,
-        pin,
-        expected,
-        secret,
-    };
-    let credential = context.credential();
-    let read_target = Target {
-        address,
-        approved_pin: Some(pin),
-        expected: &context.expected,
-        deadline: Instant::now() + DEVICE_TIMEOUT,
-    };
-    let fresh = crate::tachyon::poll(read_target, &credential)
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({"detail":"Fresh authenticated device read failed."})),
-            )
-        })?;
-    let ReadOutcome::Verified {
-        identity,
+    let frozen = rollout_arm
+        .as_ref()
+        .map(|arm| (arm.starting_version.as_str(), arm.target_version.as_str()));
+    let Preflighted {
+        context,
+        fresh,
+        model,
+        firmware,
         observed_at,
-    } = &fresh
-    else {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Device identity is not verified."})),
-        ));
-    };
-    let (filename, size, target_version) = sqlx::query_as::<_, (String, i64, String)>("SELECT a.filename, a.size, p.target_version FROM firmware_artifacts a JOIN firmware_approvals p USING(sha256) WHERE a.sha256=? AND p.vendor='tachyon' AND p.model=? AND p.running_version=?")
-        .bind(&input.sha256).bind(&identity.model).bind(&identity.firmware).fetch_optional(&store.database).await.map_err(internal)?
-        .ok_or_else(|| (StatusCode::CONFLICT, Json(serde_json::json!({"detail":"No exact firmware approval matches the fresh device identity."}))))?;
-    let approval = Approval {
-        vendor: "tachyon".into(),
-        model: identity.model.clone(),
-        sha256: input.sha256.clone(),
-        starting_version: identity.firmware.clone(),
-        target_version: target_version.clone(),
-    };
-    let candidate = Candidate {
-        vendor: approval.vendor.clone(),
-        model: approval.model.clone(),
-        sha256: approval.sha256.clone(),
-        starting_version: approval.starting_version.clone(),
-        target_version: approval.target_version.clone(),
-    };
-    check_eligibility(&approval, &candidate, Some(&fresh), Timestamp::now()).map_err(|_| {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Device is not eligible for this firmware."})),
-        )
-    })?;
-    let path = store.directory.join(&input.sha256);
-    if !store
-        .intact(&input.sha256, size)
-        .await
-        .map_err(|_| internal(sqlx::Error::RowNotFound))?
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Approved image is unavailable."})),
-        ));
-    }
-    let plan_digest = plan_digest(
+        filename,
+        target_version,
+        path,
+    } = preflight_device(&store, input.device_id, &input.sha256, frozen).await?;
+    let attempt_plan_digest = plan_digest(
         input.device_id,
         &input.sha256,
-        &identity.model,
-        &identity.firmware,
+        &model,
+        &firmware,
         &target_version,
     );
     let (snapshot_session, _) = context.connect().await.map_err(|_| {
@@ -323,29 +259,75 @@ pub(super) async fn create_attempt(
             Json(serde_json::json!({"detail":"Pre-update config snapshot failed."})),
         ));
     }
-    let grant_id = match crate::arming::consume_fresh_grant(&mut tx, &plan_digest, &window_key)
+    if let Some(arm) = rollout_arm.as_ref() {
+        let grant = crate::arming::bind_rollout_grant(
+            &mut tx,
+            &arm.plan_digest,
+            &window_key,
+            arm.rollout_id,
+            arm.first_step,
+        )
+        .await;
+        let (grant_id, consumed) = match grant {
+            Ok(value) => value,
+            Err(crate::arming::ArmingError::Rejected) => {
+                let _ = tx.rollback().await;
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(
+                        serde_json::json!({"detail":"A valid hardware YubiKey grant is required for this rollout and window."}),
+                    ),
+                ));
+            }
+            Err(crate::arming::ArmingError::Storage(_)) => {
+                return Err(internal(sqlx::Error::RowNotFound));
+            }
+        };
+        if consumed {
+            admin
+                .record(&mut tx, "arming.grant_consumed", grant_id)
+                .await
+                .map_err(|_| internal(sqlx::Error::RowNotFound))?;
+        }
+    } else {
+        let grant_id = match crate::arming::consume_fresh_grant(
+            &mut tx,
+            &attempt_plan_digest,
+            &window_key,
+        )
         .await
-    {
-        Ok(id) => id,
-        Err(crate::arming::ArmingError::Rejected) => {
-            let _ = tx.rollback().await;
+        {
+            Ok(id) => id,
+            Err(crate::arming::ArmingError::Rejected) => {
+                let _ = tx.rollback().await;
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(
+                        serde_json::json!({"detail":"Hardware YubiKey arming is required for this firmware attempt."}),
+                    ),
+                ));
+            }
+            Err(crate::arming::ArmingError::Storage(_)) => {
+                return Err(internal(sqlx::Error::RowNotFound));
+            }
+        };
+        admin
+            .record(&mut tx, "arming.grant_consumed", grant_id)
+            .await
+            .map_err(|_| internal(sqlx::Error::RowNotFound))?;
+    }
+    let id = sqlx::query_scalar::<_, i64>("INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state) VALUES(?,?,?,?,?,'eligible') RETURNING id")
+        .bind(input.device_id).bind(&input.sha256).bind(&model).bind(&firmware).bind(&target_version).fetch_one(&mut *tx).await.map_err(internal)?;
+    if let Some(arm) = rollout_arm.as_ref() {
+        let linked = sqlx::query("UPDATE firmware_rollout_devices SET attempt_id=? WHERE rollout_id=? AND device_id=? AND status='in_flight'")
+            .bind(id).bind(arm.rollout_id).bind(input.device_id).execute(&mut *tx).await.map_err(internal)?;
+        if linked.rows_affected() != 1 {
             return Err((
                 StatusCode::CONFLICT,
-                Json(
-                    serde_json::json!({"detail":"Hardware YubiKey arming is required for this firmware attempt."}),
-                ),
+                Json(serde_json::json!({"detail":"Rollout head changed before attempt dispatch."})),
             ));
         }
-        Err(crate::arming::ArmingError::Storage(_)) => {
-            return Err(internal(sqlx::Error::RowNotFound));
-        }
-    };
-    admin
-        .record(&mut tx, "arming.grant_consumed", grant_id)
-        .await
-        .map_err(|_| internal(sqlx::Error::RowNotFound))?;
-    let id = sqlx::query_scalar::<_, i64>("INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state) VALUES(?,?,?,?,?,'eligible') RETURNING id")
-        .bind(input.device_id).bind(&input.sha256).bind(&identity.model).bind(&identity.firmware).bind(&target_version).fetch_one(&mut *tx).await.map_err(internal)?;
+    }
     admin
         .record(&mut tx, "firmware.attempt", id)
         .await
@@ -363,7 +345,7 @@ pub(super) async fn create_attempt(
         &store.database,
         &mut attempt,
         Some(&fresh),
-        *observed_at,
+        observed_at,
         &path,
         super::MAX_IMAGE as u64,
         &dispatch,
@@ -395,7 +377,7 @@ pub(super) async fn create_attempt(
     let attempt = Attempt::load(&store.database, id)
         .await
         .map_err(|_| internal(sqlx::Error::RowNotFound))?;
-    Ok((StatusCode::OK, Json(view(&attempt))))
+    Ok(attempt)
 }
 
 pub(crate) fn plan_digest(
@@ -449,127 +431,6 @@ async fn stopped(database: &SqlitePool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("SELECT stopped_at IS NOT NULL FROM config_stop WHERE singleton=1")
         .fetch_one(database)
         .await
-}
-
-impl StageDispatch for Dispatch {
-    async fn dispatch_stage(
-        &self,
-        _attempt: &Attempt,
-        artifact: &Path,
-    ) -> Result<DispatchReply, StageError> {
-        if stopped(&self.database)
-            .await
-            .map_err(|_| StageError::Dispatch)?
-        {
-            return Err(StageError::Dispatch);
-        }
-        let (session, _) = self
-            .context
-            .connect()
-            .await
-            .map_err(|_| StageError::Dispatch)?;
-        match session.stage(artifact, &self.filename).await {
-            Ok(()) => Ok(DispatchReply::Accepted),
-            Err(_) => Ok(DispatchReply::LostReply),
-        }
-    }
-    async fn read_staging(&self, attempt: &Attempt) -> Result<StagingState, StageError> {
-        let Ok((session, _)) = self.context.connect().await else {
-            return Ok(StagingState::Unreadable);
-        };
-        let Ok(banks) = session.bootbank().await else {
-            return Ok(StagingState::Unreadable);
-        };
-        Ok(
-            if banks.active.firmux == attempt.target_version
-                || banks.backup.firmux == attempt.target_version
-            {
-                StagingState::Staged
-            } else {
-                StagingState::NotStaged
-            },
-        )
-    }
-}
-
-impl ActivateDispatch for Dispatch {
-    async fn dispatch_activation(&self, attempt: &Attempt) -> Result<DispatchReply, ActivateError> {
-        if stopped(&self.database)
-            .await
-            .map_err(|_| ActivateError::Dispatch)?
-        {
-            return Err(ActivateError::Held);
-        }
-        let (session, _) = self
-            .context
-            .connect()
-            .await
-            .map_err(|_| ActivateError::Dispatch)?;
-        let _ = attempt;
-        match session.activate().await {
-            Ok(()) => Ok(DispatchReply::Accepted),
-            Err(_) => Ok(DispatchReply::LostReply),
-        }
-    }
-    async fn dispatch_reboot(&self, _attempt: &Attempt) -> Result<DispatchReply, ActivateError> {
-        if stopped(&self.database)
-            .await
-            .map_err(|_| ActivateError::Dispatch)?
-        {
-            return Err(ActivateError::Held);
-        }
-        let (session, _) = self
-            .context
-            .connect()
-            .await
-            .map_err(|_| ActivateError::Dispatch)?;
-        match session.reboot().await {
-            Ok(()) => Ok(DispatchReply::Accepted),
-            Err(_) => Ok(DispatchReply::LostReply),
-        }
-    }
-    async fn read_staging(&self, attempt: &Attempt) -> Result<StagingState, ActivateError> {
-        let Ok((session, _)) = self.context.connect().await else {
-            return Ok(StagingState::Unreadable);
-        };
-        let Ok(banks) = session.bootbank().await else {
-            return Ok(StagingState::Unreadable);
-        };
-        Ok(
-            if banks.active.firmux == attempt.target_version
-                || banks.backup.firmux == attempt.target_version
-            {
-                StagingState::Staged
-            } else {
-                StagingState::NotStaged
-            },
-        )
-    }
-    async fn wait_reconnect(&self, _attempt: &Attempt) -> Result<(), ActivateError> {
-        let deadline = Instant::now() + RECONNECT_TIMEOUT;
-        loop {
-            if self.context.connect().await.is_ok() {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(ActivateError::Held);
-            }
-            sleep(Duration::from_secs(2)).await;
-        }
-    }
-    async fn read_running_version_fresh(
-        &self,
-        _attempt: &Attempt,
-    ) -> Result<RunningVersion, ActivateError> {
-        match self.context.connect().await {
-            Ok((_, identity)) => Ok(RunningVersion::Verified {
-                model: identity.model,
-                version: identity.firmware,
-                observed_at: Timestamp::now(),
-            }),
-            Err(_) => Ok(RunningVersion::Unreadable),
-        }
-    }
 }
 
 #[cfg(test)]

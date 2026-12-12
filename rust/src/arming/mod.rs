@@ -8,7 +8,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::SqliteConnection;
+use sqlx::{Row, SqliteConnection};
 use thiserror::Error;
 use url::Url;
 
@@ -101,6 +101,68 @@ pub(crate) async fn consume_fresh_grant(
         return Err(ArmingError::Rejected);
     }
     Ok(id)
+}
+
+pub(crate) async fn bind_rollout_grant(
+    conn: &mut SqliteConnection,
+    plan_digest: &str,
+    window_key: &str,
+    job_id: i64,
+    first_step: bool,
+) -> Result<(i64, bool), ArmingError> {
+    let row = sqlx::query(
+        "SELECT g.id, g.consumed_at FROM armed_grants g \
+         JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL \
+         JOIN users u ON u.id=g.user_id AND u.enabled=1 \
+         LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id \
+         WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL \
+           AND g.expires_at>unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?) \
+           AND (?=0 OR g.consumed_at IS NULL) \
+         ORDER BY g.armed_at DESC LIMIT 1",
+    )
+    .bind(plan_digest)
+    .bind(window_key)
+    .bind(job_id)
+    .bind(first_step)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Err(ArmingError::Rejected);
+    };
+    let id: i64 = row.try_get("id")?;
+    let was_consumed: Option<i64> = row.try_get("consumed_at")?;
+    let consumed = sqlx::query(
+        "UPDATE armed_grants SET consumed_at=COALESCE(consumed_at,unixepoch()) \
+         WHERE id=? AND revoked_at IS NULL AND expires_at>unixepoch() \
+           AND EXISTS (SELECT 1 FROM hardware_keys WHERE id=armed_grants.key_id AND revoked_at IS NULL) \
+           AND EXISTS (SELECT 1 FROM users WHERE id=armed_grants.user_id AND enabled=1)",
+    )
+    .bind(id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if consumed != 1 {
+        return Err(ArmingError::Rejected);
+    }
+    sqlx::query(
+        "INSERT INTO armed_grant_dispatch_bindings (grant_id, job_id) VALUES (?, ?) \
+         ON CONFLICT(grant_id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(job_id)
+    .execute(&mut *conn)
+    .await?;
+    let bound: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM armed_grant_dispatch_bindings WHERE grant_id=? AND job_id=?)",
+    )
+    .bind(id)
+    .bind(job_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !bound {
+        return Err(ArmingError::Rejected);
+    }
+    Ok((id, was_consumed.is_none()))
 }
 
 fn valid_digest(value: &str) -> bool {

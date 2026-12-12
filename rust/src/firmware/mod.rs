@@ -42,10 +42,6 @@ mod eligibility;
 mod framing;
 mod policy;
 mod reclaim;
-#[expect(
-    dead_code,
-    reason = "B7d rollout engine connects to B7a stage dispatch in a later slice"
-)]
 mod rollout;
 mod stage;
 
@@ -216,6 +212,20 @@ pub(crate) fn router(store: Store) -> Router {
         .route("/api/firmware/eligibility", get(eligibility))
         .route("/api/firmware/attempts", post(dispatch::create_attempt))
         .route("/api/firmware/attempts/{id}", get(dispatch::get_attempt))
+        .route("/api/firmware/rollouts", post(rollout::create_rollout))
+        .route("/api/firmware/rollouts/{id}", get(rollout::get_rollout))
+        .route(
+            "/api/firmware/rollouts/{id}/step",
+            post(rollout::step_rollout),
+        )
+        .route(
+            "/api/firmware/rollouts/{id}/resume",
+            post(rollout::resume_rollout),
+        )
+        .route(
+            "/api/firmware/rollouts/{id}/cancel",
+            post(rollout::cancel_rollout),
+        )
         .with_state(store)
 }
 
