@@ -74,7 +74,7 @@ impl SecretStore {
         })
         .await??;
 
-        let mut tx = self.database.begin().await?;
+        let mut tx = self.database.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("INSERT INTO backup_exports (operation_id) VALUES (?)")
             .bind(operation_id)
             .execute(&mut *tx)

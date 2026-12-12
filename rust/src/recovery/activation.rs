@@ -35,7 +35,7 @@ impl SecretStore {
         admin: &Admin,
         backup_id: i64,
     ) -> Result<(), StoreError> {
-        let mut tx = self.database.begin().await?;
+        let mut tx = self.database.begin_with("BEGIN IMMEDIATE").await?;
         admin
             .record(&mut tx, "recovery.restore_rejected", backup_id)
             .await?;
