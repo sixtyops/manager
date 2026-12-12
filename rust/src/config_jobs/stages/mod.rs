@@ -160,7 +160,7 @@ pub(crate) async fn transition(
     next: StageState,
     detail: &str,
 ) -> Result<(), Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let (current, stored_resume): (String, Option<String>) =
         sqlx::query_as("SELECT state, resume_state FROM config_job_stages WHERE job_id = ?")
             .bind(job_id)

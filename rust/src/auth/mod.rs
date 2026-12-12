@@ -136,7 +136,7 @@ impl AuthService {
             return Err(AuthError::PasswordMismatch);
         }
         let hash = password::hash(input.new_password, self.hash_slot()?).await?;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         let inserted = sqlx::query(
             "INSERT INTO users (username, password_hash, role)
              SELECT 'admin', ?, 'admin' WHERE NOT EXISTS (SELECT 1 FROM users)",
@@ -200,7 +200,7 @@ impl AuthService {
 
         let actor = username.as_deref().ok_or(AuthError::Crypto)?;
         let token = password::random_id()?;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "DELETE FROM sessions WHERE rowid IN (
                  SELECT rowid FROM sessions WHERE expires_at <= unixepoch()
@@ -230,7 +230,7 @@ impl AuthService {
     async fn logout(&self, token: Option<&str>) -> Result<(), AuthError> {
         let Some(token) = token else { return Ok(()) };
         let digest = password::digest(token);
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         let actor = sqlx::query_scalar::<_, String>(
             "UPDATE sessions SET revoked_at = unixepoch()
              WHERE token_hash = ? AND revoked_at IS NULL

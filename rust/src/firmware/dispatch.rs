@@ -368,7 +368,11 @@ async fn create_attempt_inner(
     {
         // The durable engine records the hold or failure outcome.
     }
-    let mut tx = store.database.begin().await.map_err(internal)?;
+    let mut tx = store
+        .database
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
     admin
         .record(&mut tx, "firmware.attempt.completed", id)
         .await
