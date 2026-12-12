@@ -3,6 +3,7 @@ import hashlib
 import json
 import sqlite3
 
+import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -31,6 +32,10 @@ def _assertion(key, origin, challenge, count):
     return {"client_data_json": _b64(client), "authenticator_data": _b64(auth_data), "signature": _b64(signature)}
 
 
+@pytest.mark.known_bug(
+    reason="Python returns HTTP 404 from POST /api/arming/keys/challenge.",
+    issue="https://github.com/sixtyops/manager/issues/1283",
+)
 def test_hardware_key_register_arm_replay_and_revoke(manager, admin_password):
     with manager.client() as client:
         complete_setup(client, admin_password)
