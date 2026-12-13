@@ -305,6 +305,110 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             pw_expect(edit_dialog).to_be_hidden()
             page.unroute("**/api/topology*")
 
+            # 4b3. HTTPS-disabled radio: fleet row badge + HTTP login link,
+            # and the Add radio modal banner on a stubbed 502 probe-tls
+            # response. The modal closes/resets cleanly afterwards.
+            def _mock_https_off(route):
+                body = {
+                    "sites": [
+                        {
+                            "id": 91,
+                            "name": "Lab Bench A",
+                            "location": None,
+                            "latitude": None,
+                            "longitude": None,
+                            "aps": [
+                                {
+                                    "id": 9904,
+                                    "ip": "100.66.52.244",
+                                    "site_id": 91,
+                                    "vendor": "cambium",
+                                    "model": "ePMP",
+                                    "role": "ap",
+                                    "parent_device_id": None,
+                                    "status": "offline",
+                                    "measured_status": "offline",
+                                    "last_seen_at": None,
+                                    "last_seen": None,
+                                    "last_error": "https_disabled",
+                                    "firmware_version": None,
+                                    "observed_snmp_location": None,
+                                    "snmp_location_mismatch": False,
+                                    "pending_fingerprint": None,
+                                    "pinned": False,
+                                    "cpes": [],
+                                }
+                            ],
+                            "unlinked_cpes": [],
+                            "switches": [],
+                        }
+                    ],
+                    "total_aps": 1,
+                    "total_cpes": 0,
+                    "total_switches": 0,
+                    "overall_health": {"green": 0, "yellow": 1, "red": 0},
+                    "last_updated": "2026-01-01T00:00:00Z",
+                    "climate": None,
+                }
+                route.fulfill(status=200, content_type="application/json", body=_json.dumps(body))
+
+            page.route("**/api/topology*", _mock_https_off)
+            page.reload(wait_until="domcontentloaded")
+            pw_expect(page.locator("#fleet-rows .pill.https-off")).to_contain_text("HTTPS off")
+            fleet_http_link = page.locator('#fleet-rows a[href="http://100.66.52.244/"]')
+            pw_expect(fleet_http_link).to_be_visible()
+            pw_expect(fleet_http_link).to_contain_text("Open HTTP login")
+            assert fleet_http_link.get_attribute("target") == "_blank"
+            assert fleet_http_link.get_attribute("rel") == "noopener noreferrer"
+            _assert_axe_clean(page, "desktop light HTTPS-off Fleet")
+            page.emulate_media(color_scheme="dark")
+            _assert_axe_clean(page, "desktop dark HTTPS-off Fleet")
+            page.emulate_media(color_scheme="light")
+            page.unroute("**/api/topology*")
+            page.reload(wait_until="domcontentloaded")
+            page.get_by_role("cell", name="100.66.52.249", exact=True).wait_for(timeout=10000)
+
+            def _mock_probe_https_disabled(route):
+                route.fulfill(
+                    status=502,
+                    content_type="application/json",
+                    body=_json.dumps(
+                        {
+                            "code": "https_disabled",
+                            "http_reachable": True,
+                            "ip": "100.66.52.244",
+                            "detail": "HTTPS (port 443) is disabled on this device, "
+                            "but HTTP (port 80) is responding.",
+                        }
+                    ),
+                )
+
+            page.route("**/api/devices/probe-tls*", _mock_probe_https_disabled)
+            page.get_by_role("button", name="Add radio").first.click()
+            pw_expect(device_dialog).to_be_visible()
+            device_dialog.get_by_label("Radio IP address").fill("100.66.52.244")
+            device_dialog.get_by_label("Radio login username").fill("admin")
+            device_dialog.get_by_label("Radio login password").fill("bench-device-password")
+            device_dialog.get_by_role("button", name="Add radio").click()
+            banner = page.locator('#device-https-disabled[role="alert"]')
+            pw_expect(banner).to_be_visible()
+            pw_expect(banner).to_contain_text("HTTPS is turned off on this radio")
+            modal_http_link = page.locator("#device-http-login")
+            pw_expect(modal_http_link).to_be_visible()
+            assert modal_http_link.get_attribute("href") == "http://100.66.52.244/"
+            assert modal_http_link.get_attribute("target") == "_blank"
+            assert modal_http_link.get_attribute("rel") == "noopener noreferrer"
+            _assert_axe_clean(page, "desktop light HTTPS-off Add radio banner")
+            page.emulate_media(color_scheme="dark")
+            _assert_axe_clean(page, "desktop dark HTTPS-off Add radio banner")
+            page.emulate_media(color_scheme="light")
+            device_dialog.get_by_role("button", name="Cancel").click()
+            pw_expect(device_dialog).to_be_hidden()
+            page.unroute("**/api/devices/probe-tls*")
+            # The stubbed 502 above is intentional test data, not a real
+            # server error; drop only that entry from the error ledger.
+            http_errors[:] = [e for e in http_errors if "/api/devices/probe-tls" not in e]
+
             # 4c. SNMP location mismatch badge + YubiKey-routed fix action, in
             # both themes. The fleet API is stubbed for this render check only;
             # live state returns after unroute + reload.

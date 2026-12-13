@@ -121,6 +121,9 @@ async function api(path, options = {}) {
     }
     const err = Error(data.detail || `Request failed (${response.status})`);
     err.status = response.status;
+    err.code = data.code;
+    err.http_reachable = data.http_reachable;
+    err.ip = data.ip;
     throw err;
   }
   return data;
@@ -137,7 +140,7 @@ function value(obj, ...keys) {
   return '—';
 }
 
-function safeRadioUrl(ip) {
+function uiUrlForScheme(ip, scheme) {
   if (ip === null || ip === undefined) return null;
   const trimmed = String(ip).trim();
   if (!trimmed) return null;
@@ -150,10 +153,42 @@ function safeRadioUrl(ip) {
     host = `[${host}]`;
   }
   try {
-    return new URL(`https://${host}/`).href;
+    return new URL(`${scheme}://${host}/`).href;
   } catch {
     return null;
   }
+}
+
+function safeRadioUrl(ip) {
+  return uiUrlForScheme(ip, 'https');
+}
+
+function httpUiUrl(ip) {
+  // Strict IP literal only: the HTTP login link must never become an
+  // open redirect to a hostname or a disguised integer/hex address.
+  if (ip === null || ip === undefined) return '';
+  const raw = String(ip);
+  if (!raw || raw !== raw.trim()) return '';
+  if (raw.includes(':')) {
+    const inner = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+    if (!inner.includes(':') || !/^[0-9a-fA-F:]+$/.test(inner)) return '';
+    if ((inner.match(/::/g) || []).length > 1 || inner.includes(':::')) return '';
+    const groups = inner.split(':');
+    if (groups.some((g) => g.length > 4)) return '';
+    if (groups[0] === '' && !inner.startsWith('::')) return '';
+    if (groups[groups.length - 1] === '' && !inner.endsWith('::')) return '';
+    const filled = groups.filter(Boolean).length;
+    if (inner.includes('::') ? filled > 7 : filled !== 8) return '';
+    return `http://[${inner}]/`;
+  }
+  const octets = raw.split('.');
+  if (octets.length !== 4) return '';
+  for (const octet of octets) {
+    if (!/^\d+$/.test(octet) || octet.length > 3) return '';
+    if (octet.length > 1 && octet.startsWith('0')) return '';
+    if (Number(octet) > 255) return '';
+  }
+  return `http://${raw}/`;
 }
 
 function formatTime(raw) {
@@ -381,6 +416,7 @@ function connectLiveWs() {
 function deviceStatusInfo(d) {
   const status = value(d, 'measured_status', 'status').toLowerCase();
   if (status === 'online') return { key: 'good', label: 'online' };
+  if (d.last_error === 'https_disabled') return { key: 'https-off', label: 'HTTPS off' };
   if (d.pending_fingerprint) return { key: 'warn', label: 'needs trust' };
   if (deviceIsDiscovering(d)) return { key: 'warn', label: 'discovering…' };
   if (status === 'unknown' || status === 'offline' || status === '—') {
@@ -396,8 +432,8 @@ function statusDot(info) {
 }
 
 function worstDeviceHealth(devices) {
-  const rank = { good: 0, warn: 1, offline: 2, bad: 3 };
-  const label = { good: 'healthy', warn: 'needs attention', offline: 'offline', bad: 'offline or error' };
+  const rank = { good: 0, warn: 1, 'https-off': 2, offline: 2, bad: 3 };
+  const label = { good: 'healthy', warn: 'needs attention', 'https-off': 'HTTPS off', offline: 'offline', bad: 'offline or error' };
   let worst = { key: 'good', label: 'healthy' };
   for (const d of devices) {
     const info = deviceStatusInfo(d);
@@ -1021,7 +1057,7 @@ function renderFleetRows() {
     const tr = node('tr');
     if (status === 'online') {
       // No row tint for a healthy radio.
-    } else if (d.pending_fingerprint) {
+    } else if (d.last_error === 'https_disabled' || d.pending_fingerprint) {
       tr.className = 'row-warning';
     } else if (discovering) {
       // Neutral while Manager completes first discovery.
@@ -1051,11 +1087,14 @@ function renderFleetRows() {
 
     const statusCell = node('td');
     const info = deviceStatusInfo(d);
-    const tone = info.key === 'good' ? 'online' : info.key === 'warn' ? 'warning' : info.key === 'offline' ? 'offline' : 'danger';
+    const tone = info.key === 'good' ? 'online' : info.key === 'warn' ? 'warning' : info.key === 'https-off' ? 'https-off' : info.key === 'offline' ? 'offline' : 'danger';
     // Healthy is the quiet default: dot + word. Problems keep a tinted pill.
     const statusPill = node('span', '', tone === 'online' ? 'status-text' : `pill ${tone}`);
     statusPill.append(statusDot(info));
     statusPill.append(document.createTextNode(info.label));
+    if (d.last_error === 'https_disabled') {
+      statusPill.title = 'HTTPS disabled \u2014 HTTP port 80 is reachable. Open HTTP login to enable HTTPS.';
+    }
     statusCell.append(statusPill);
     if (d.snmp_location_mismatch && d.observed_snmp_location) {
       statusCell.append(
@@ -1072,6 +1111,17 @@ function renderFleetRows() {
 
     const actionCell = node('td');
     const actions = node('div', '', 'actions row-actions');
+    if (d.last_error === 'https_disabled' && d.ip) {
+      const httpUrl = httpUiUrl(d.ip);
+      if (httpUrl) {
+        const httpLink = node('a', 'Open HTTP login', 'button https-off-action small');
+        httpLink.href = httpUrl;
+        httpLink.target = '_blank';
+        httpLink.rel = 'noopener noreferrer';
+        httpLink.setAttribute('aria-label', `Open HTTP login for ${d.ip} \u2014 enable HTTPS`);
+        actions.append(httpLink);
+      }
+    }
     if (d.id && d.pending_fingerprint && !state.isViewer) {
       const approveBtn = node('button', 'Trust this radio', 'button primary small');
       approveBtn.type = 'button';
@@ -1281,6 +1331,18 @@ function resetDeviceTrustPanel() {
   $('#device-trust-fingerprint').textContent = '';
   $('#device-trust-connect').hidden = true;
   $('#device-trust-anyway').hidden = true;
+  const banner = $('#device-https-disabled');
+  if (banner) banner.hidden = true;
+}
+
+function showHttpsDisabledBanner(ip) {
+  const banner = $('#device-https-disabled');
+  const link = $('#device-http-login');
+  if (!banner || !link) return;
+  const url = httpUiUrl(ip);
+  link.hidden = !url;
+  if (url) link.href = url;
+  banner.hidden = false;
 }
 
 function openDeviceModal() {
@@ -2195,6 +2257,25 @@ function bindEvents() {
   });
   const logoutForm = $('form[action="/logout"]');
   if (logoutForm) logoutForm.addEventListener('submit', stopFleetRefresh);
+  async function runDeviceProbe(payload) {
+    $('#device-probe-status').textContent = 'Contacting radio to read its TLS certificate\u2026';
+    try {
+      const probed = await api('/api/devices/probe-tls', json({ ip: payload.ip }));
+      if (!state.pendingProbe || state.pendingProbe.ip !== payload.ip) return;
+      $('#device-trust-fingerprint').textContent = probed.fingerprint;
+      $('#device-trust-row').hidden = false;
+      $('#device-probe-status').textContent = 'Confirm this fingerprint belongs to the radio, then trust it.';
+      $('#device-trust-connect').hidden = false;
+      state.pendingProbe = { ...payload, approved_fingerprint: probed.fingerprint };
+    } catch (e) {
+      if (!state.pendingProbe || state.pendingProbe.ip !== payload.ip) return;
+      $('#device-probe-status').textContent = e.message;
+      if (e.code === 'https_disabled') {
+        showHttpsDisabledBanner(e.ip || payload.ip);
+      }
+      $('#device-trust-anyway').hidden = false;
+    }
+  }
   $('#device-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const f = formData(ev.currentTarget);
@@ -2207,20 +2288,16 @@ function bindEvents() {
     };
     state.pendingProbe = payload;
     $('#device-trust-panel').hidden = false;
-    $('#device-probe-status').textContent = 'Contacting radio to read its TLS certificate…';
-    try {
-      const probed = await api('/api/devices/probe-tls', json({ ip: payload.ip }));
-      if (!state.pendingProbe || state.pendingProbe.ip !== payload.ip) return;
-      $('#device-trust-fingerprint').textContent = probed.fingerprint;
-      $('#device-trust-row').hidden = false;
-      $('#device-probe-status').textContent = 'Confirm this fingerprint belongs to the radio, then trust it.';
-      $('#device-trust-connect').hidden = false;
-      state.pendingProbe = { ...payload, approved_fingerprint: probed.fingerprint };
-    } catch (e) {
-      if (!state.pendingProbe || state.pendingProbe.ip !== payload.ip) return;
-      $('#device-probe-status').textContent = e.message;
-      $('#device-trust-anyway').hidden = false;
-    }
+    await runDeviceProbe(payload);
+  });
+  $('#device-probe-retry').addEventListener('click', async () => {
+    if (!state.pendingProbe) return;
+    const { approved_fingerprint: _ignored, ...payload } = state.pendingProbe;
+    const banner = $('#device-https-disabled');
+    if (banner) banner.hidden = true;
+    $('#device-trust-row').hidden = true;
+    $('#device-trust-connect').hidden = true;
+    await runDeviceProbe(payload);
   });
   $('#device-trust-connect').addEventListener('click', async () => {
     if (!state.pendingProbe) return;
