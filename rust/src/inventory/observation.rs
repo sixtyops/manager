@@ -9,6 +9,12 @@ use crate::{
 use super::{Inventory, InventoryError, Role};
 
 const VERIFIED_POLL_INTERVAL_SECONDS: i64 = 88;
+const FAILED_POLL_INTERVAL_SECONDS: i64 = 120;
+/// A device that has never verified and fails authentication backs off
+/// for 24 hours instead of retrying every 120 seconds with credentials
+/// the device already rejected. Editing the device (`SaveDevice`)
+/// resets `next_poll_at` to 0, so a credential rotation retries at once.
+const UNVERIFIED_AUTH_FAILED_POLL_BACKOFF_SECONDS: i64 = 86_400;
 
 fn verified_poll_due_at(observed_at: i64) -> i64 {
     observed_at + VERIFIED_POLL_INTERVAL_SECONDS
@@ -206,6 +212,14 @@ impl Inventory {
                 .map_err(InventoryError::from)?;
         }
         if current.is_some() {
+            let failure_interval_seconds = match (current.as_ref(), result) {
+                (Some(device), PollResult::Failed(ReadError::Authentication))
+                    if device.verified_serial.is_none() =>
+                {
+                    UNVERIFIED_AUTH_FAILED_POLL_BACKOFF_SECONDS
+                }
+                _ => FAILED_POLL_INTERVAL_SECONDS,
+            };
             Self::write_poll_observation(
                 &mut tx,
                 fence.device_id,
@@ -213,6 +227,7 @@ impl Inventory {
                 observed_at,
                 result,
                 proof.map(|(_, identity, discovered)| (identity, discovered.as_ref())),
+                failure_interval_seconds,
             )
             .await?;
             if let Some((_, identity, _)) = proof
@@ -252,6 +267,7 @@ impl Inventory {
         at: i64,
         result: &PollResult,
         proof: Option<(&Identity, Option<&DiscoveredIdentity>)>,
+        failure_interval_seconds: i64,
     ) -> sqlx::Result<()> {
         let (error, pending) = match result {
             PollResult::Verified { .. } => {
@@ -291,7 +307,11 @@ impl Inventory {
         .bind(pending)
         .bind(proof_identity.map(|identity| &identity.serial))
         .bind(proof_identity.map(|identity| &identity.firmware))
-        .bind(if proof_identity.is_some() { VERIFIED_POLL_INTERVAL_SECONDS } else { 120 })
+        .bind(if proof_identity.is_some() {
+            VERIFIED_POLL_INTERVAL_SECONDS
+        } else {
+            failure_interval_seconds
+        })
         .bind(proof_identity.is_some())
         .bind(verified_poll_due_at(at))
         .bind(clear_pin)

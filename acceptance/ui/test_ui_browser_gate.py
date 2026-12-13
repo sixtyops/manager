@@ -388,6 +388,76 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.reload(wait_until="domcontentloaded")
             page.get_by_role("cell", name="100.66.52.249").wait_for(timeout=10000)
 
+            # 4d. View backed-up config modal: history, latest, and diff render
+            # cleanly and the dialog closes via Close button and via Escape.
+            # The configs endpoints are stubbed for this render check only.
+            page.get_by_role("tab", name="Fleet").click()
+
+            def _mock_configs(route):
+                url = route.request.url
+                if "/latest" in url:
+                    body = {
+                        "id": 2,
+                        "captured_at": 1767225600000,
+                        "ip": "100.66.52.249",
+                        "config_json": {"ntp": "time.example.com"},
+                    }
+                elif "/diff" in url:
+                    body = {
+                        "identical": False,
+                        "diff_lines": ["- /ntp: old.example.com", "+ /ntp: time.example.com"],
+                    }
+                else:
+                    body = {
+                        "history": [
+                            {"id": 2, "captured_at": 1767225600000, "config_hash": "bbb"},
+                            {"id": 1, "captured_at": 1767139200000, "config_hash": "aaa"},
+                        ]
+                    }
+                route.fulfill(status=200, content_type="application/json", body=_json.dumps(body))
+
+            page.route("**/api/configs/**", _mock_configs)
+            page.get_by_role("button", name="View config").first.click()
+            pw_expect(page.locator("#config-view-dialog")).to_be_visible()
+            pw_expect(page.locator("#config-view-latest")).to_contain_text("time.example.com")
+            pw_expect(page.locator("#config-view-diff")).to_contain_text("/ntp")
+            page.locator("#config-view-close").click()
+            pw_expect(page.locator("#config-view-dialog")).to_be_hidden()
+            page.get_by_role("button", name="View config").first.click()
+            pw_expect(page.locator("#config-view-dialog")).to_be_visible()
+            pw_expect(page.locator("#config-view-diff")).to_contain_text("/ntp")
+            page.keyboard.press("Escape")
+            pw_expect(page.locator("#config-view-dialog")).to_be_hidden()
+            page.unroute("**/api/configs/**")
+
+            # 4e. Firmware Rollouts tab: rollouts load from the real list
+            # endpoint (survives refresh) and the radio checkbox picker shows.
+            page.get_by_role("tab", name="Firmware & Rollouts").click()
+            pw_expect(page.locator("#rollout-site-filter")).to_be_visible()
+            pw_expect(page.locator("#rollout-devices input[type=checkbox]").first).to_be_visible()
+            pw_expect(page.locator("#rollout-list")).to_be_visible()
+            page.reload(wait_until="networkidle")
+            page.get_by_role("tab", name="Firmware & Rollouts").click()
+            pw_expect(page.locator("#rollout-devices input[type=checkbox]").first).to_be_visible()
+            pw_expect(page.locator("#rollout-list")).to_be_visible()
+
+            # 4f. Config Compliance tab: target selector switches with scope
+            # level and the canonical ntp/syslog fields hold values.
+            page.get_by_role("tab", name="Config Compliance").click()
+            pw_expect(page.locator("#config-target")).to_be_visible()
+            page.locator('#config-preview [name=ntp]').fill("time.example.com")
+            pw_expect(page.locator('#config-preview [name=ntp]')).to_have_value("time.example.com")
+            page.locator('#config-preview [name=syslog]').fill("192.0.2.20")
+            pw_expect(page.locator('#config-preview [name=syslog]')).to_have_value("192.0.2.20")
+            page.locator('#config-preview [name=level]').select_option("global")
+            pw_expect(page.locator("#config-target-wrap")).to_be_hidden()
+            page.locator('#config-preview [name=level]').select_option("site")
+            pw_expect(page.locator("#config-target")).to_be_visible()
+            _assert_axe_clean(page, "desktop light Config Compliance selectors")
+            page.emulate_media(color_scheme="dark")
+            _assert_axe_clean(page, "desktop dark Config Compliance selectors")
+            page.emulate_media(color_scheme="light")
+
             # 5. Global Stop modal opens cleanly, Escape dismisses it, and activation updates UI.
             page.get_by_role("tab", name="Fleet").click()
             page.get_by_role("button", name="Global Stop").click()
@@ -402,6 +472,18 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             stop_dialog.wait_for(state="hidden", timeout=10000)
             page.get_by_text("Browser gate check").first.wait_for(timeout=10000)
 
+            # Resume round-trip against the real Rust server: the banner and
+            # topbar offer Resume while stopped, and resuming clears Stop.
+            pw_expect(page.locator("#stop-resume")).to_be_visible()
+            page.locator("#stop-resume").click()
+            resume_dialog = page.locator("#resume-dialog")
+            pw_expect(resume_dialog).to_be_visible()
+            resume_dialog.get_by_label("Why are you resuming changes?").fill("Browser gate resumed")
+            resume_dialog.get_by_role("button", name="Resume operations").click()
+            pw_expect(resume_dialog).to_be_hidden()
+            pw_expect(page.get_by_role("button", name="Global Stop")).to_be_visible()
+            pw_expect(page.locator("#stop-resume")).to_be_hidden()
+
             # 6. Mobile viewport (390x844): zero horizontal overflow + WCAG 2.2 AA clean.
             page.set_viewport_size({"width": 390, "height": 844})
             page.wait_for_timeout(150)
@@ -413,8 +495,8 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             if screenshot_dir:
                 page.screenshot(path=str(Path(screenshot_dir) / "mobile-fleet.png"), full_page=True)
 
-            assert console_errors == [], f"Browser console errors: {console_errors}"
-            assert page_errors == [], f"Uncaught page errors: {page_errors}"
             assert http_errors == [], f"HTTP >=400 responses during UI flows: {http_errors}"
+            assert console_errors == [], f"Browser console errors: {console_errors}; http_errors={http_errors}"
+            assert page_errors == [], f"Uncaught page errors: {page_errors}"
         finally:
             browser.close()

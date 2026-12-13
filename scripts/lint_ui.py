@@ -7,6 +7,9 @@ Enforces SixtyOps Manager 2.0 operator-console invariants on
 - CSS baseline invariants (``:focus-visible``, ``prefers-reduced-motion``, ``tabular-nums``)
 - JS security/UX hygiene: no ``innerHTML``/``document.write``, no blocking
   ``prompt()``/``alert()``/``confirm()``, no ``ev.currentTarget`` after ``await``
+- UI-to-API contract: every literal/template ``/api/...`` path called via
+  ``api(...)``/``fetch(...)`` matches a mounted Rust ``.route("/api/...", ...)``;
+  legacy ``standard.ntp_server``/``standard.syslog_server`` keys are forbidden
 - HTML CSP/a11y hygiene: viewport meta, no inline ``style=`` or ``on*=`` handlers
 """
 
@@ -37,6 +40,18 @@ JS_ASYNC_EVENT_HANDLER_RE = re.compile(
 )
 HTML_INLINE_STYLE_RE = re.compile(r"""\sstyle\s*=\s*["']""", re.IGNORECASE)
 HTML_INLINE_EVENT_RE = re.compile(r"""\son[a-z]+\s*=\s*["']""", re.IGNORECASE)
+
+# UI-to-API contract patterns.
+ROUTE_LITERAL_RE = re.compile(r"""\.route\(\s*"([^"]+)"\s*,""")
+ROUTE_CONST_RE = re.compile(r"""\.route\(\s*([A-Z][A-Z0-9_]*)\s*,""")
+CONST_STR_RE = re.compile(r"""const\s+([A-Z][A-Z0-9_]*)\s*:\s*&str\s*=\s*"([^"]+)"\s*;""")
+JS_API_CALL_RE = re.compile(
+    r"""\b(?:api|fetch)\s*\(\s*(['"`])(/api/[^'"`]*?)\1""", re.DOTALL
+)
+JS_API_LITERAL_RE = re.compile(r"""(['"`])(/api/[^'"`]*?)\1""")
+LEGACY_STANDARD_KEY_RE = re.compile(r"\b(?:ntp_server|syslog_server)\b")
+TEMPLATE_EXPR_RE = re.compile(r"\$\{[^}]*\}")
+RUST_SRC_REL = Path("rust") / "src"
 
 # Required WCAG 2.2 AA pairs checked against `:root` CSS variables in v2.css:
 # (fg_var, bg_var, min_ratio, label)
@@ -232,6 +247,281 @@ def _find_current_target_after_await(js: str) -> list[str]:
     return violations
 
 
+def normalize_api_path(raw: str) -> str:
+    """Strip the query string and normalize ``${...}`` segments to ``{param}``."""
+    without_query = raw.split("?", 1)[0]
+    return TEMPLATE_EXPR_RE.sub("{param}", without_query)
+
+
+def _segments(path: str) -> list[str]:
+    return [seg for seg in path.split("/") if seg != ""]
+
+
+def api_path_matches_route(path: str, route: str) -> bool:
+    """Segment-wise match: a ``{param}``/``{name}`` segment matches any segment."""
+    path_segs = _segments(path)
+    route_segs = _segments(route)
+    if len(path_segs) != len(route_segs):
+        return False
+    for called, mounted in zip(path_segs, route_segs, strict=True):
+        if called == mounted:
+            continue
+        if called.startswith("{param}") or mounted.startswith("{"):
+            continue
+        return False
+    return True
+
+
+CFG_TEST_RE = re.compile(r"#\[cfg\(test\)\]\s*")
+IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+CFG_TEST_ITEM_KEYWORDS = frozenset(
+    {"mod", "fn", "const", "impl", "struct", "enum", "trait", "type"}
+)
+
+
+def _matching_brace(text: str, open_pos: int) -> int:
+    """Return index just past the brace matching text[open_pos] (string-aware)."""
+    depth = 0
+    pos = open_pos
+    in_str: str | None = None
+    escape = False
+    in_line_comment = False
+    in_block_comment = False
+    while pos < len(text):
+        ch = text[pos]
+        nxt = text[pos + 1] if pos + 1 < len(text) else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+        elif in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                pos += 1
+        elif in_str is not None:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == in_str:
+                in_str = None
+        elif ch == "/" and nxt == "/":
+            in_line_comment = True
+            pos += 1
+        elif ch == "/" and nxt == "*":
+            in_block_comment = True
+            pos += 1
+        elif ch in ('"', "'"):
+            # Raw strings and lifetimes are rare near cfg(test); treat quote as string start.
+            in_str = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return pos + 1
+        pos += 1
+    return len(text)
+
+
+def strip_cfg_test_blocks(text: str) -> str:
+    """Remove ``#[cfg(test)]`` items so test-only routers cannot mask prod routes.
+
+    Handles ``mod``/``fn``/``const``/``impl``/type items following the attribute.
+    Other gated items (``use``, struct fields) are left in place because they
+    cannot declare a ``.route(...)``.
+    """
+    out: list[str] = []
+    pos = 0
+    while True:
+        match = CFG_TEST_RE.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        cursor = match.end()
+        # Skip visibility / async qualifiers before the item keyword.
+        while True:
+            word = IDENT_RE.search(text, cursor)
+            if word is None or text[cursor : word.start()].strip():
+                break
+            if word.group(0) == "pub":
+                cursor = word.end()
+                # Skip pub(crate) style parenthesized visibility.
+                rest = text[cursor:].lstrip()
+                if rest.startswith("("):
+                    close = rest.find(")")
+                    if close != -1:
+                        cursor += len(text[cursor:]) - len(rest) + close + 1
+                continue
+            if word.group(0) in ("async", "unsafe", "default"):
+                cursor = word.end()
+                continue
+            break
+        word = IDENT_RE.search(text, cursor)
+        if (
+            word is None
+            or text[cursor : word.start()].strip()
+            or word.group(0) not in CFG_TEST_ITEM_KEYWORDS
+        ):
+            out.append(text[pos : match.end()])
+            pos = match.end()
+            continue
+        semi = text.find(";", word.end())
+        brace = text.find("{", word.end())
+        out.append(text[pos : match.start()])
+        if brace != -1 and (semi == -1 or brace < semi):
+            # A const may have a block expression before its semicolon; the
+            # balanced-brace removal plus an optional trailing `;` covers it.
+            end = _matching_brace(text, brace)
+            tail = text[end:].lstrip()
+            if tail.startswith(";"):
+                end += len(text[end:]) - len(tail) + 1
+            pos = end
+        elif semi != -1:
+            pos = semi + 1
+        else:
+            pos = match.end()
+    return "".join(out)
+
+
+def extract_mounted_routes(root: Path) -> set[str]:
+    routes: set[str] = set()
+    rust_src = root / RUST_SRC_REL
+    if not rust_src.is_dir():
+        return routes
+    for path in sorted(rust_src.rglob("*.rs")):
+        rel_parts = path.relative_to(rust_src).parts
+        name = path.name
+        if (
+            name == "tests.rs"
+            or name.endswith("_tests.rs")
+            or name.endswith("_test.rs")
+            or "tests" in rel_parts
+        ):
+            continue
+        text = strip_cfg_test_blocks(path.read_text(encoding="utf-8", errors="ignore"))
+        for match in ROUTE_LITERAL_RE.finditer(text):
+            route = match.group(1)
+            if route.startswith("/api/"):
+                routes.add(route)
+        consts = dict(CONST_STR_RE.findall(text))
+        for match in ROUTE_CONST_RE.finditer(text):
+            route = consts.get(match.group(1))
+            if route and route.startswith("/api/"):
+                routes.add(route)
+    return routes
+
+
+def extract_js_api_paths(text: str) -> list[str]:
+    seen: list[str] = []
+    for match in JS_API_CALL_RE.finditer(text):
+        normalized = normalize_api_path(match.group(2))
+        if normalized not in seen:
+            seen.append(normalized)
+    # Paths assigned to a variable first (e.g. `const path = '/api/...'`) reach
+    # `api(path)` indirectly; cover those literals too.
+    called = set(seen)
+    for match in JS_API_LITERAL_RE.finditer(text):
+        normalized = normalize_api_path(match.group(2))
+        if normalized not in seen and normalized not in called:
+            seen.append(normalized)
+    return seen
+
+
+SCOPE_REL_CANDIDATES = (
+    Path("rust") / "src" / "standards" / "scope.rs",
+    Path("rust") / "src" / "standards" / "scope" / "mod.rs",
+)
+PRECEDENCE_ARRAY_RE = re.compile(
+    r"fn\s+precedence\s*\([^)]*\)[^{]*\{\s*\[([^\]]*)\]", re.DOTALL
+)
+STRING_LITERAL_RE = re.compile(r'"([^"]+)"')
+JS_LEVEL_COMPARE_RE = re.compile(
+    r"\blevel\s*===\s*'([^']+)'|\blevel\s*!==\s*'([^']+)'"
+    r"|\blevel\s*===\s*\"([^\"]+)\"|\blevel\s*!==\s*\"([^\"]+)\""
+)
+HTML_LEVEL_SELECT_RE = re.compile(
+    r'<select[^>]*name="level"[^>]*>(.*?)</select>', re.DOTALL | re.IGNORECASE
+)
+HTML_OPTION_VALUE_RE = re.compile(r'<option[^>]*value="([^"]+)"', re.IGNORECASE)
+
+
+def extract_scope_levels(root: Path) -> set[str]:
+    """Read the valid ``scope.level`` values from the Rust scope module."""
+    for rel in SCOPE_REL_CANDIDATES:
+        path = root / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        match = PRECEDENCE_ARRAY_RE.search(text)
+        if match:
+            return set(STRING_LITERAL_RE.findall(match.group(1)))
+        # Fallback: string literals in the validate() match arms.
+        levels = set(re.findall(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*(?:=>|\|)', text))
+        if levels:
+            return levels
+    return set()
+
+
+def extract_used_scope_levels(js_text: str, html_text: str) -> list[str]:
+    seen: list[str] = []
+    for match in JS_LEVEL_COMPARE_RE.finditer(js_text):
+        value = next(group for group in match.groups() if group is not None)
+        if value not in seen:
+            seen.append(value)
+    for select_match in HTML_LEVEL_SELECT_RE.finditer(html_text):
+        for value in HTML_OPTION_VALUE_RE.findall(select_match.group(1)):
+            if value not in seen:
+                seen.append(value)
+    return seen
+
+
+def check_js_api_contract(root: Path) -> list[str]:
+    errors: list[str] = []
+    assets_dir = root / UI_ASSETS_REL
+    js_path = assets_dir / "v2.js"
+    html_path = assets_dir / "index.html"
+    js_text = js_path.read_text(encoding="utf-8") if js_path.is_file() else ""
+    html_text = html_path.read_text(encoding="utf-8") if html_path.is_file() else ""
+
+    for path, text in ((js_path, js_text), (html_path, html_text)):
+        if not text:
+            continue
+        rel_path = path.relative_to(root).as_posix()
+        match = LEGACY_STANDARD_KEY_RE.search(text)
+        if match:
+            errors.append(
+                f"[ui-api-contract] {rel_path}: legacy key `{match.group(0)}` is forbidden; "
+                "send the canonical `standard.ntp` / `standard.syslog` keys"
+            )
+
+    allowed_levels = extract_scope_levels(root)
+    if allowed_levels:
+        js_rel = js_path.relative_to(root).as_posix() if js_text else ""
+        html_rel = html_path.relative_to(root).as_posix() if html_text else ""
+        for value in extract_used_scope_levels(js_text, html_text):
+            if value not in allowed_levels:
+                where = js_rel or html_rel
+                errors.append(
+                    f"[ui-api-contract] {where}: scope level `{value}` is not a valid "
+                    f"scope level; allowed levels are {', '.join(sorted(allowed_levels))} "
+                    "(see rust/src/standards/scope/mod.rs)"
+                )
+
+    if not js_text:
+        return errors
+    rel_path = js_path.relative_to(root).as_posix()
+    mounted = extract_mounted_routes(root)
+    if not mounted:
+        return errors
+    for called in extract_js_api_paths(js_text):
+        if not any(api_path_matches_route(called, route) for route in mounted):
+            errors.append(
+                f"[ui-api-contract] {rel_path}: calls unmounted API path `{called}`; "
+                "mount a matching Rust `.route(...)` or remove the call"
+            )
+    return errors
+
+
 def check_js(path: Path, rel_path: str) -> list[str]:
     errors: list[str] = []
     text = path.read_text(encoding="utf-8")
@@ -282,4 +572,5 @@ def check_ui(root: Path) -> list[str]:
             errors.extend(check_js(path, rel_path))
         elif suffix == ".html":
             errors.extend(check_html(path, rel_path))
+    errors.extend(check_js_api_contract(root))
     return errors

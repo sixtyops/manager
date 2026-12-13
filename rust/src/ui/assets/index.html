@@ -37,6 +37,7 @@
       </div>
       <div class="actions">
         <span id="stop-pill" class="pill online">Clear</span>
+        <button type="button" id="stop-resume" class="button primary small" hidden>Resume operations</button>
       </div>
     </section>
 
@@ -206,7 +207,14 @@
           <p class="subcopy">Manager always backs up each radio first, updates customer CPEs before their tower AP, and pauses automatically if anything looks wrong.</p>
           <form id="rollout-create">
             <label>Approved firmware checksum<input name="sha256" required maxlength="64" placeholder="Auto-filled from Step 1"></label>
-            <label>Radio IDs to update (comma-separated)<input name="device_ids" required placeholder="e.g. 1, 2"></label>
+            <label>Site filter
+              <select id="rollout-site-filter"><option value="all">All sites</option></select>
+            </label>
+            <fieldset>
+              <legend>Radios to update</legend>
+              <label><input type="checkbox" id="rollout-select-all"> Select all radios</label>
+              <div id="rollout-devices" class="stack">Loading radios…</div>
+            </fieldset>
             <div class="grid two">
               <label>Maintenance window date<input name="window_key" required></label>
               <label>Rollout stage
@@ -290,11 +298,16 @@
               <label>Change scope
                 <select name="level">
                   <option value="site">One site</option>
-                  <option value="device">One radio</option>
+                  <option value="ap">One AP radio</option>
+                  <option value="cpe">One CPE radio</option>
                   <option value="global">All radios</option>
+                  <option value="vendor">One vendor</option>
+                  <option value="model">One model</option>
                 </select>
               </label>
-              <label>Site or radio ID<input name="id" required placeholder="e.g. 1 (or 'all' for global)"></label>
+              <label id="config-target-wrap">Target
+                <select name="target" id="config-target"></select>
+              </label>
             </div>
             <div class="grid two">
               <label>How to apply
@@ -303,14 +316,17 @@
                   <option value="reboot">Apply with reboot</option>
                 </select>
               </label>
-              <label>Time server (NTP)<input name="ntp_server" placeholder="e.g. time.cloudflare.com"></label>
+              <label>Time server (NTP)<input name="ntp" placeholder="e.g. time.cloudflare.com"></label>
             </div>
-            <label>Log server (Syslog)<input name="syslog_server" placeholder="e.g. 10.0.0.10:514"></label>
+            <label>Log server (Syslog)<input name="syslog" placeholder="e.g. 10.0.0.10"></label>
             <details class="disclosure">
               <summary>Advanced: custom settings JSON</summary>
-              <label>Settings JSON<textarea name="standard" rows="3" placeholder='{"ntp_server":"time.cloudflare.com"}'></textarea></label>
+              <label>Settings JSON<textarea name="standard" rows="3" placeholder='{"ntp":"time.cloudflare.com"}'></textarea></label>
             </details>
-            <button type="submit" class="button primary">Preview what will change</button>
+            <div class="actions wrap">
+              <button type="submit" class="button primary">Preview what will change</button>
+              <button type="button" id="save-standard" class="button">Save as standard</button>
+            </div>
           </form>
           <div id="config-result" class="stack"></div>
         </article>
@@ -401,6 +417,33 @@
         <button type="submit" class="button danger">Pause all radio changes</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="resume-dialog" class="modal" aria-labelledby="resume-dialog-title">
+    <h2 id="resume-dialog-title">Resume operations</h2>
+    <p>Allow new radio updates and config changes again. Approved and YubiKey-armed work can run.</p>
+    <form id="resume-form">
+      <label>Why are you resuming changes?<input name="reason" required maxlength="200" autocomplete="off" placeholder="e.g. Tower outage resolved"></label>
+      <div id="resume-dialog-error" class="notice-error" role="alert"></div>
+      <div class="modal-actions">
+        <button type="button" id="resume-cancel" class="button">Cancel</button>
+        <button type="submit" class="button primary">Resume operations</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="config-view-dialog" class="modal modal-wide" aria-labelledby="config-view-title">
+    <h2 id="config-view-title">Backed-up config</h2>
+    <p id="config-view-meta" class="subcopy">Loading…</p>
+    <h3>Backup history</h3>
+    <div id="config-view-history" class="stack"></div>
+    <h3>Latest config</h3>
+    <pre id="config-view-latest" class="mono-code"></pre>
+    <h3>Changes between oldest and newest backup</h3>
+    <pre id="config-view-diff" class="mono-code"></pre>
+    <div class="modal-actions">
+      <button type="button" id="config-view-close" class="button primary">Close</button>
+    </div>
   </dialog>
 
   <dialog id="confirm-dialog" class="modal" aria-labelledby="confirm-title">

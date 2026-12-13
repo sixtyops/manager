@@ -20,9 +20,16 @@ fn pin() -> Fingerprint {
     Sha256::digest(CertificateDer::from_pem_slice(CERT).unwrap()).into()
 }
 
+enum Reply {
+    Status(u16),
+    RejectLogin,
+    Disconnect,
+    Stall,
+}
+
 async fn probe(
     approved_pin: Option<Fingerprint>,
-    status: Option<u16>,
+    reply: Reply,
 ) -> (Result<ReadOutcome, ReadError>, usize) {
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -42,10 +49,10 @@ async fn probe(
             verified_serial: None,
         },
         deadline: Instant::now()
-            + if status.is_some() {
-                Duration::from_secs(3)
-            } else {
+            + if matches!(reply, Reply::Stall) {
                 Duration::from_millis(300)
+            } else {
+                Duration::from_secs(3)
             },
     };
     let mut requests = 0;
@@ -67,14 +74,25 @@ async fn probe(
                 let mut line = String::new();
                 if stream.read_line(&mut line).await.unwrap_or_default() == 0 { continue; }
                 requests += 1;
-                assert!(line.starts_with("GET "), "unexpected login before identification");
+                let (code, body) = match reply {
+                    Reply::RejectLogin => match (requests, line.trim_end()) {
+                        (1 | 2, "GET /api/v1.0/public/device HTTP/1.1") => (200, r#"{"identification":{"family":"wave","model":"Wave-Nano"}}"#),
+                        (3, "POST /api/v1.0/user/login HTTP/1.1") => (401, ""),
+                        _ => panic!("unexpected vendor request"),
+                    },
+                    Reply::Status(code) => (code, ""),
+                    Reply::Disconnect => continue,
+                    Reply::Stall => std::future::pending().await,
+                };
+                if !matches!(reply, Reply::RejectLogin) {
+                    assert!(line.starts_with("GET "), "unexpected login before identification");
+                }
                 loop {
                     line.clear();
                     if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" { break; }
                     assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
                 }
-                let Some(code) = status else { std::future::pending::<()>().await; break; };
-                let response = format!("HTTP/1.1 {code} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let response = format!("HTTP/1.1 {code} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         } => unreachable!(),
@@ -85,10 +103,10 @@ async fn probe(
 #[tokio::test]
 async fn trust_pending_and_changed_pin_send_no_http() {
     assert!(
-        matches!(probe(None, Some(404)).await, (Ok(ReadOutcome::TrustPending(found)), 0) if found == pin())
+        matches!(probe(None, Reply::Status(404)).await, (Ok(ReadOutcome::TrustPending(found)), 0) if found == pin())
     );
     assert!(matches!(
-        probe(Some([0; 32]), Some(404)).await,
+        probe(Some([0; 32]), Reply::Status(404)).await,
         (Err(ReadError::CertificateChanged), 0)
     ));
 }
@@ -97,24 +115,41 @@ async fn trust_pending_and_changed_pin_send_no_http() {
 async fn discovery_stops_on_refusal_and_redirect() {
     for status in [401, 302] {
         assert!(matches!(
-            probe(Some(pin()), Some(status)).await,
+            probe(Some(pin()), Reply::Status(status)).await,
             (Err(_), 1)
         ));
     }
 }
 
 #[tokio::test]
+async fn rejected_wave_login_stops_before_another_vendor() {
+    // Discovery and the Wave reader each fetch the public identity before one login.
+    assert!(matches!(
+        probe(Some(pin()), Reply::RejectLogin).await,
+        (Err(ReadError::Authentication), 3)
+    ));
+}
+
+#[tokio::test]
+async fn disconnected_public_probe_stops_before_another_vendor() {
+    assert!(matches!(
+        probe(Some(pin()), Reply::Disconnect).await,
+        (Err(ReadError::Transport), 1)
+    ));
+}
+
+#[tokio::test]
 async fn missing_public_endpoints_never_trigger_login() {
     assert!(matches!(
-        probe(Some(pin()), Some(404)).await,
-        (Err(_), 1..=3)
+        probe(Some(pin()), Reply::Status(404)).await,
+        (Err(_), 3)
     ));
 }
 
 #[tokio::test]
 async fn stalled_public_read_expires() {
     assert!(matches!(
-        probe(Some(pin()), None).await,
+        probe(Some(pin()), Reply::Stall).await,
         (Err(ReadError::Deadline), 1)
     ));
 }

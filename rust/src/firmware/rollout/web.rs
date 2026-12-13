@@ -279,6 +279,40 @@ pub(crate) async fn create_rollout(
     ))
 }
 
+pub(crate) async fn list_rollouts(
+    State(store): State<Store>,
+    Extension(_admin): Extension<Admin>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let rows = sqlx::query_as::<_, (i64, String, String, String, Option<String>, String)>(
+        "SELECT id, status, plan_digest, window_key, held_reason, created_at \
+         FROM firmware_rollouts ORDER BY id DESC LIMIT 25",
+    )
+    .fetch_all(&store.database)
+    .await
+    .map_err(|_| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Firmware rollout list failed.",
+        )
+    })?;
+    let rollouts: Vec<Value> = rows
+        .into_iter()
+        .map(
+            |(id, status, plan_digest, window_key, held_reason, created_at)| {
+                json!({
+                    "id": id,
+                    "status": status,
+                    "plan_digest": plan_digest,
+                    "window_key": window_key,
+                    "held_reason": held_reason,
+                    "created_at": created_at,
+                })
+            },
+        )
+        .collect();
+    Ok(Json(json!({ "rollouts": rollouts })))
+}
+
 pub(crate) async fn get_rollout(
     State(store): State<Store>,
     Extension(_admin): Extension<Admin>,
@@ -558,3 +592,91 @@ fn api_error(status: StatusCode, detail: &str) -> (StatusCode, Json<Value>) {
     (status, Json(json!({"detail":detail})))
 }
 use std::collections::HashSet;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{auth::Admin, bootstrap::storage::Database, recovery::SecretStore};
+    use axum::{Router, ServiceExt, body::Body, extract::Request, routing::get};
+    use std::{convert::Infallible, net::IpAddr, str::FromStr};
+
+    async fn send(
+        mut app: impl ServiceExt<Request, Response = axum::response::Response, Error = Infallible>,
+        request: Request,
+    ) -> axum::response::Response {
+        app.call(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn list_rollouts_returns_created_rollouts() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("data/manager.db");
+        let database = Database::open(&db_path).await.unwrap();
+        let recovery = SecretStore::open(
+            database.pool().clone(),
+            root.path().join("keys"),
+            root.path().join("backups"),
+        )
+        .await
+        .unwrap();
+        let store = Store::open(recovery, &db_path).await.unwrap();
+        sqlx::query(
+            "INSERT INTO firmware_artifacts (sha256, filename, size) VALUES (?, 'test.bin', 1)",
+        )
+        .bind("a".repeat(64))
+        .execute(&store.database)
+        .await
+        .unwrap();
+        let evidence = vec![Evidence {
+            vendor: "tachyon".into(),
+            model: "TNA-301".into(),
+            sha256: "a".repeat(64),
+            target_version: "1.15.1.55177".into(),
+        }];
+        let target = Target {
+            device_id: 1,
+            site_id: 1,
+            kind: Kind::Cpe,
+            ip: IpAddr::from_str("192.0.2.10").unwrap(),
+            parent_ip: None,
+            family: "tna-30x".into(),
+            vendor: "tachyon".into(),
+            model: "TNA-301".into(),
+            sha256: "a".repeat(64),
+            starting_version: "1.15.0.55170".into(),
+            version: "1.15.1.55177".into(),
+        };
+        let id = create(
+            &store.database,
+            "2099-01-01",
+            9_999_999_999_999,
+            1,
+            &evidence,
+            &HashSet::new(),
+            vec![target],
+        )
+        .await
+        .unwrap();
+        let app: Router = Router::new()
+            .route("/api/firmware/rollouts", get(list_rollouts))
+            .layer(axum::Extension(Admin::for_test()))
+            .with_state(store);
+        let request = Request::get("/api/firmware/rollouts")
+            .body(Body::empty())
+            .unwrap();
+        let response = send(app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let rollouts = body["rollouts"].as_array().unwrap();
+        assert_eq!(rollouts.len(), 1);
+        assert_eq!(rollouts[0]["id"].as_i64().unwrap(), id);
+        assert_eq!(rollouts[0]["status"].as_str().unwrap(), "queued");
+        assert_eq!(rollouts[0]["window_key"].as_str().unwrap(), "2099-01-01");
+        assert_eq!(rollouts[0]["plan_digest"].as_str().unwrap().len(), 64);
+        assert!(rollouts[0]["held_reason"].is_null());
+        assert_ne!(rollouts[0]["created_at"].as_str().unwrap(), "");
+    }
+}

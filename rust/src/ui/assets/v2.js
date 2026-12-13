@@ -13,6 +13,7 @@ const state = {
   fleetRefreshTimer: null,
   fleetRefreshTicks: 0,
   pendingProbe: null,
+  stopStopped: false,
 };
 
 function updateOnboarding() {
@@ -279,9 +280,12 @@ async function loadStop() {
     const pill = $('#stop-pill');
     pill.textContent = stopped ? '■ Stopped' : '● Clear';
     pill.className = stopped ? 'pill danger' : 'pill online';
+    state.stopStopped = stopped;
+    const resumeBtn = $('#stop-resume');
+    if (resumeBtn) resumeBtn.hidden = !stopped;
     const actionBtn = $('#stop-action');
-    actionBtn.textContent = stopped ? 'Stop active' : 'Global Stop';
-    actionBtn.disabled = stopped;
+    actionBtn.textContent = stopped ? 'Resume operations' : 'Global Stop';
+    actionBtn.disabled = false;
     $('#bar-stop-dot').className = stopped ? 'dot danger' : 'dot online';
     $('#bar-stop-text').textContent = stopped
       ? `Global Stop ACTIVE: ${stop.reason || 'Halted'}`
@@ -338,6 +342,181 @@ function populateSiteSelectors() {
   }
   if (Array.from(filter.options).some((o) => o.value === prevFilter)) filter.value = prevFilter;
   if (Array.from(stdScope.options).some((o) => o.value === prevScope)) stdScope.value = prevScope;
+
+  const rolloutFilter = $('#rollout-site-filter');
+  if (rolloutFilter) {
+    const prevRollout = rolloutFilter.value || 'all';
+    rolloutFilter.replaceChildren(node('option', 'All sites'));
+    rolloutFilter.firstChild.value = 'all';
+    for (const s of state.sites) {
+      const opt = node('option', s.name);
+      opt.value = String(s.id);
+      rolloutFilter.append(opt);
+    }
+    if (Array.from(rolloutFilter.options).some((o) => o.value === prevRollout)) {
+      rolloutFilter.value = prevRollout;
+    }
+  }
+}
+
+function populateConfigTarget() {
+  const levelSelect = $('#config-preview [name=level]');
+  const targetSelect = $('#config-target');
+  const wrap = $('#config-target-wrap');
+  if (!levelSelect || !targetSelect || !wrap) return;
+  const level = levelSelect.value;
+  const prev = targetSelect.value;
+  wrap.hidden = level === 'global';
+  targetSelect.replaceChildren();
+  const addOpt = (valueVal, label) => {
+    const opt = node('option', label);
+    opt.value = valueVal;
+    targetSelect.append(opt);
+  };
+  if (level === 'global') {
+    addOpt('all', 'All radios');
+  } else if (level === 'site') {
+    for (const s of state.sites) addOpt(String(s.id), s.name);
+    if (!state.sites.length) addOpt('', 'No sites loaded');
+  } else if (level === 'ap' || level === 'cpe') {
+    const matching = state.devices.filter((d) => String(d.role || '').toLowerCase() === level);
+    const pool = matching.length ? matching : state.devices.filter((d) => d.id);
+    for (const d of pool) {
+      addOpt(String(d.id), `${d.ip} · ${value(d, 'vendor')} ${value(d, 'model')}`);
+    }
+    if (!pool.length) addOpt('', 'No radios loaded');
+  } else if (level === 'vendor') {
+    const vendors = [...new Set(state.devices.map((d) => d.vendor).filter(Boolean))];
+    const pool = vendors.length ? vendors : ['tachyon', 'cambium', 'ubiquiti'];
+    for (const v of pool) addOpt(v, v);
+  } else if (level === 'model') {
+    const seen = new Set();
+    for (const d of state.devices) {
+      if (!d.vendor || !d.model) continue;
+      const encoded = `${String(d.vendor).replace(/%/g, '%25').replace(/:/g, '%3A')}:${d.model}`;
+      if (seen.has(encoded)) continue;
+      seen.add(encoded);
+      addOpt(encoded, `${d.vendor} ${d.model}`);
+    }
+    if (!seen.size) addOpt('', 'No radios loaded');
+  }
+  if (Array.from(targetSelect.options).some((o) => o.value === prev)) {
+    targetSelect.value = prev;
+  }
+}
+
+function renderRolloutDevices() {
+  const box = $('#rollout-devices');
+  if (!box) return;
+  const siteFilter = $('#rollout-site-filter') ? $('#rollout-site-filter').value : 'all';
+  const filtered = state.devices.filter(
+    (d) => siteFilter === 'all' || String(d.site_id) === siteFilter,
+  );
+  box.replaceChildren();
+  if (!filtered.length) {
+    box.append(node('p', 'No radios loaded yet. Add a radio on the Fleet tab first.', 'subcopy'));
+    return;
+  }
+  for (const d of filtered) {
+    if (!d.id) continue;
+    const label = node('label');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.name = 'device_ids';
+    checkbox.value = String(d.id);
+    label.append(checkbox);
+    label.append(document.createTextNode(` ${d.ip} · ${value(d, 'vendor')} ${value(d, 'model')} · ${siteNameById(d.site_id)}`));
+    box.append(label);
+  }
+}
+
+const SENSITIVE_KEY_RE = /password|secret|token|credential|private|psk|community|auth_key|private_key/i;
+
+function redactConfig(val) {
+  if (Array.isArray(val)) return val.map(redactConfig);
+  if (val && typeof val === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = SENSITIVE_KEY_RE.test(k) ? 'Redacted' : redactConfig(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+function redactDiffLine(line) {
+  return String(line).replace(
+    /("[A-Za-z0-9_-]*(?:password|secret|token|psk|community|auth_key|private_key|credential|private)[A-Za-z0-9_-]*"\s*[:=]\s*|(?:password|secret|token|psk|community|auth_key|private_key|credential|private)[A-Za-z0-9_-]*\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi,
+    '$1Redacted',
+  );
+}
+
+function redactDiffLines(lines) {
+  return (lines || []).map(redactDiffLine);
+}
+
+let configViewSeq = 0;
+
+async function openConfigView(ip) {
+  const seq = ++configViewSeq;
+  const dialog = $('#config-view-dialog');
+  const meta = $('#config-view-meta');
+  const historyBox = $('#config-view-history');
+  const latestEl = $('#config-view-latest');
+  const diffEl = $('#config-view-diff');
+  meta.textContent = `Loading backed-up config for ${ip}…`;
+  historyBox.replaceChildren();
+  latestEl.textContent = 'Loading…';
+  diffEl.textContent = 'Loading…';
+  dialog.showModal();
+  const encIp = encodeURIComponent(ip);
+  let history = [];
+  try {
+    const result = await api(`/api/configs/${encIp}`);
+    if (seq !== configViewSeq || !dialog.open) return;
+    history = result.history || [];
+  } catch (e) {
+    meta.textContent = `Could not load backup history for ${ip}: ${e.message}`;
+  }
+  historyBox.replaceChildren();
+  if (!history.length) {
+    historyBox.append(node('p', 'No backed-up config snapshots yet.', 'subcopy'));
+  } else {
+    for (const item of history) {
+      historyBox.append(
+        node('div', `Backup #${value(item, 'id')} · ${formatTime(item.captured_at)} · ${value(item, 'config_hash')}`, 'item'),
+      );
+    }
+  }
+  if (history.length > 0) {
+    try {
+      const latest = await api(`/api/configs/${encIp}/latest`);
+      if (seq !== configViewSeq || !dialog.open) return;
+      latestEl.textContent = JSON.stringify(redactConfig(latest.config_json ?? latest), null, 2);
+      meta.textContent = `Backed-up config for ${ip} · latest backup #${value(latest, 'id')} · ${formatTime(latest.captured_at)}`;
+    } catch (e) {
+      latestEl.textContent = 'No backed-up config found for this radio yet.';
+      meta.textContent = `Could not load the latest backed-up config for ${ip}: ${e.message}. Showing backup history.`;
+    }
+  } else {
+    latestEl.textContent = 'No backed-up config found for this radio yet.';
+    meta.textContent = `No backed-up config for ${ip} yet.`;
+  }
+  if (history.length >= 2) {
+    try {
+      const newest = history[0].id;
+      const oldest = history[history.length - 1].id;
+      const diff = await api(`/api/configs/${encIp}/diff?a=${encodeURIComponent(oldest)}&b=${encodeURIComponent(newest)}`);
+      if (seq !== configViewSeq || !dialog.open) return;
+      diffEl.textContent = diff.identical || !(diff.diff_lines || []).length
+        ? 'No differences between the oldest and newest backups.'
+        : redactDiffLines(diff.diff_lines).join('\n');
+    } catch (e) {
+      diffEl.textContent = `Could not load diff: ${e.message}`;
+    }
+  } else {
+    diffEl.textContent = 'Diff needs at least two backups.';
+  }
 }
 
 function renderFleet() {
@@ -494,6 +673,10 @@ function renderFleet() {
       actions.append(fixBtn);
     }
     if (d.ip) {
+      const viewBtn = node('button', 'View config', 'button small');
+      viewBtn.type = 'button';
+      viewBtn.addEventListener('click', () => openConfigView(d.ip));
+      actions.append(viewBtn);
       const backupBtn = node('button', 'Back up config', 'button small');
       backupBtn.type = 'button';
       backupBtn.addEventListener('click', async () => {
@@ -548,6 +731,8 @@ async function loadFleet() {
       ...(switchesRes.switches || []),
     ];
     populateSiteSelectors();
+    populateConfigTarget();
+    renderRolloutDevices();
 
     const total = state.devices.length;
     const online = state.devices.filter((d) => value(d, 'measured_status', 'status').toLowerCase() === 'online').length;
@@ -599,6 +784,25 @@ async function submitDevice(payload, trusted) {
   }
 }
 
+async function loadRollouts() {
+  const box = $('#rollout-list');
+  if (!box) return;
+  try {
+    const result = await api('/api/firmware/rollouts');
+    const rollouts = result.rollouts || [];
+    box.replaceChildren();
+    if (!rollouts.length) {
+      box.append(node('p', 'No firmware rollouts yet.', 'subcopy'));
+      return;
+    }
+    for (const rollout of [...rollouts].reverse()) {
+      showRollout(rollout);
+    }
+  } catch (e) {
+    box.replaceChildren(node('p', `Could not load rollouts: ${e.message}`, 'notice-error'));
+  }
+}
+
 function showRollout(rollout) {
   const box = $('#rollout-list');
   const id = value(rollout, 'id', 'rollout_id');
@@ -609,7 +813,7 @@ function showRollout(rollout) {
   const row = node('article', '', 'item');
   const content = node('div', '', 'item-main');
   content.append(node('strong', `Rollout #${id} · ${value(rollout, 'status')}`));
-  content.append(node('span', `Order: CPE → AP → Switch · Window: ${value(rollout, 'window_key')} · Held: ${value(rollout, 'held_reason', 'reason')}`, 'item-meta'));
+  content.append(node('span', `Order: CPE → AP → Switch · Window: ${value(rollout, 'window_key')} · Created: ${formatTime(rollout.created_at)} · Held: ${value(rollout, 'held_reason', 'reason')}`, 'item-meta'));
   content.append(node('code', `Digest: ${value(rollout, 'plan_digest')}`, 'mono'));
   row.append(content);
 
@@ -879,6 +1083,7 @@ async function refreshAll() {
     loadStandards(),
     loadDrift(),
     loadAudit(),
+    loadRollouts(),
   ]);
   updateFreshness();
 }
@@ -915,11 +1120,44 @@ function bindEvents() {
   $('#drift-filter').addEventListener('change', loadDrift);
   $('#standards-scope').addEventListener('change', loadStandards);
 
-  // Stop dialog
+  $('#config-preview [name=level]').addEventListener('change', populateConfigTarget);
+  $('#rollout-site-filter').addEventListener('change', renderRolloutDevices);
+  $('#rollout-select-all').addEventListener('change', (ev) => {
+    const checked = ev.currentTarget.checked;
+    for (const box of $$('#rollout-devices input[type=checkbox]')) box.checked = checked;
+  });
+  $('#config-view-close').addEventListener('click', () => $('#config-view-dialog').close());
+
+  // Stop and resume dialogs
+  const openResume = () => {
+    $('#resume-dialog-error').textContent = '';
+    $('#resume-form').reset();
+    $('#resume-dialog').showModal();
+  };
   $('#stop-action').addEventListener('click', () => {
+    if (state.stopStopped) {
+      openResume();
+      return;
+    }
     $('#stop-dialog-error').textContent = '';
     $('#stop-form').reset();
     $('#stop-dialog').showModal();
+  });
+  $('#stop-resume').addEventListener('click', openResume);
+  $('#resume-cancel').addEventListener('click', () => $('#resume-dialog').close());
+  $('#resume-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    const reason = formData(formEl).reason.trim();
+    if (!reason) return;
+    try {
+      await api('/api/config/stop', json({ stopped: false, reason }));
+      $('#resume-dialog').close();
+      await loadStop();
+      notice('Global Stop cleared. Operations resumed.');
+    } catch (e) {
+      $('#resume-dialog-error').textContent = e.message;
+    }
   });
   $('#stop-cancel').addEventListener('click', () => $('#stop-dialog').close());
   $('#stop-form').addEventListener('submit', async (ev) => {
@@ -1183,20 +1421,50 @@ function bindEvents() {
   });
 
   // Safe config preview
+  const configStandard = (f) => {
+    let standard = {};
+    if (f.standard && f.standard.trim()) {
+      standard = JSON.parse(f.standard);
+    } else {
+      if (f.ntp && f.ntp.trim()) standard.ntp = f.ntp.trim();
+      if (f.syslog && f.syslog.trim()) standard.syslog = f.syslog.trim();
+    }
+    return standard;
+  };
+  const configScope = (f) => ({
+    level: f.level,
+    id: f.level === 'global' ? 'all' : String(f.target || '').trim(),
+  });
+
+  $('#save-standard').addEventListener('click', async () => {
+    const f = formData($('#config-preview'));
+    const result = $('#config-result');
+    try {
+      const standard = configStandard(f);
+      if (!Object.keys(standard).length) throw Error('Enter a time server, a log server, or custom settings JSON first.');
+      const scope = configScope(f);
+      if (!scope.id) throw Error('Pick a target for this standard first.');
+      await api('/api/standards', json({ scope, fields: standard }));
+      result.replaceChildren(node('p', 'Standard saved.', 'notice-ok'));
+      notice('Standard saved.');
+      await loadStandards();
+      await loadDrift();
+    } catch (e) {
+      result.replaceChildren(node('p', `Save as standard failed: ${e.message}`, 'notice-error'));
+      notice(e.message, true);
+    }
+  });
+
   $('#config-preview').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const formEl = ev.currentTarget;
     const f = formData(formEl);
     const result = $('#config-result');
     try {
-      let standard = {};
-      if (f.standard && f.standard.trim()) {
-        standard = JSON.parse(f.standard);
-      } else {
-        if (f.ntp_server && f.ntp_server.trim()) standard.ntp_server = f.ntp_server.trim();
-        if (f.syslog_server && f.syslog_server.trim()) standard.syslog_server = f.syslog_server.trim();
-      }
-      const draft = { scope: { level: f.level, id: f.id.trim() }, apply_method: f.apply_method, standard };
+      const standard = configStandard(f);
+      const scope = configScope(f);
+      if (!scope.id) throw Error('Pick a target for this preview first.');
+      const draft = { scope, apply_method: f.apply_method, standard };
       const preview = await api('/api/config-jobs/preview', json(draft));
       result.replaceChildren(node('span', `Classification: ${value(preview, 'change_class')}`, 'pill ' + (preview.change_class === 'Safe' ? 'safe' : 'unknown')));
       for (const target of preview.targets || []) {
@@ -1225,6 +1493,20 @@ function bindEvents() {
               }
             });
             actions.append(run);
+            const armApproved = node('button', 'Arm with YubiKey', 'button primary small');
+            armApproved.type = 'button';
+            armApproved.addEventListener('click', () => {
+              const digestVal = value(approved, 'plan_digest') !== '—' ? value(approved, 'plan_digest') : value(preview, 'plan_digest');
+              const windowVal = value(approved, 'window_key') !== '—'
+                ? value(approved, 'window_key')
+                : (preview.window && preview.window.start_date) || $('#arm-work [name=window_key]').value;
+              $('#arm-work [name=plan_digest]').value = digestVal;
+              $('#arm-work [name=window_key]').value = windowVal;
+              $('#arm-summary').textContent = `Allowing Config Job #${jobId} for window ${windowVal}. Touch YubiKey to arm this exact settings change.`;
+              switchTab('arming');
+              notice(`Ready to touch YubiKey for Config Job #${jobId}.`);
+            });
+            actions.append(armApproved);
             notice(`Config job #${jobId} approved.`);
           } catch (e) {
             notice(e.message, true);
@@ -1236,7 +1518,10 @@ function bindEvents() {
         arm.type = 'button';
         arm.addEventListener('click', () => {
           $('#arm-work [name=plan_digest]').value = value(preview, 'plan_digest');
-          $('#arm-summary').textContent = `Allowing safe settings change (${f.level} ${f.id.trim()}, ${f.apply_method}).`;
+          if (preview.window && preview.window.start_date) {
+            $('#arm-work [name=window_key]').value = preview.window.start_date;
+          }
+          $('#arm-summary').textContent = `Allowing safe settings change (${scope.level} ${scope.id}, ${f.apply_method}).`;
           switchTab('arming');
           notice('Ready to touch YubiKey for this settings change.');
         });
@@ -1309,8 +1594,10 @@ function bindEvents() {
     setStatus('#rollout-status', '');
     try {
       const f = formData(formEl);
-      const ids = f.device_ids.split(',').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n > 0);
-      if (!ids.length) throw Error('Enter at least one valid numeric device ID.');
+      const ids = $$('#rollout-devices input[type=checkbox]:checked')
+        .map((el) => Number(el.value))
+        .filter((n) => Number.isInteger(n) && n > 0);
+      if (!ids.length) throw Error('Select at least one radio to update.');
       const cutoffMs = Date.now() + Number(f.cutoff_minutes || 120) * 60 * 1000;
       const result = await api('/api/firmware/rollouts', json({
         sha256: f.sha256.trim(),
@@ -1319,7 +1606,7 @@ function bindEvents() {
         ramp_ordinal: Number(f.ramp_ordinal || 1),
         cutoff_utc_ms: cutoffMs,
       }));
-      showRollout(result);
+      await loadRollouts();
       setStatus('#rollout-status', `Rollout #${value(result, 'id', 'rollout_id')} created.`);
       notice(`Rollout #${value(result, 'id', 'rollout_id')} created.`);
     } catch (e) {

@@ -147,6 +147,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pinned_router_never_contacts_a_radio_reader() -> std::io::Result<()> {
+        use crate::read_contract::{Credential, ExpectedIdentity, Role, Target};
+
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        for (vendor, model) in [("tachyon", "TNA-301"), ("unknown", "unknown")] {
+            let target = Target {
+                address: listener.local_addr()?,
+                approved_pin: Some([1; 32]),
+                expected: &ExpectedIdentity {
+                    model: model.into(),
+                    role: Role::Router,
+                    verified_serial: None,
+                },
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            };
+            let credential = Credential {
+                username: "",
+                password: "",
+            };
+            let result = super::poll(vendor, target, &credential).await;
+            assert!(matches!(result, Err(ReadError::IdentityMismatch)));
+            assert!(matches!(
+                listener.accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unknown_vendor_first_contact_never_verifies_without_trust() {
         let expected = crate::read_contract::ExpectedIdentity {
             model: "unknown".into(),
