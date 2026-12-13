@@ -15,7 +15,7 @@ use super::super::{
     eligibility::{Approval, Candidate, check_eligibility},
 };
 use super::{
-    Context, DEVICE_TIMEOUT, Device, DeviceSecret, Dispatch, WriteGate,
+    Context, DEVICE_TIMEOUT, Device, DeviceSecret, Dispatch, STAGE_TIMEOUT, WriteGate,
     activate::{ActivateDispatch, ActivateError, RunningVersion},
     internal,
     reconnect::{ReconnectPolicy, wait_for_reconnect},
@@ -264,7 +264,7 @@ impl StageDispatch for Dispatch {
     ) -> Result<DispatchReply, StageError> {
         let (session, _) = self
             .context
-            .connect()
+            .connect_with_timeout(STAGE_TIMEOUT)
             .await
             .map_err(|_| StageError::Dispatch)?;
         if !write_gate_allows(
