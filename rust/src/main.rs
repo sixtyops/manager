@@ -1,5 +1,11 @@
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__rust-chr-read")) {
+        #[cfg(all(feature = "bench", unix))]
+        return sixtyops_manager::bench::run_chr().await;
+        #[cfg(not(all(feature = "bench", unix)))]
+        return std::process::ExitCode::FAILURE;
+    }
     #[cfg(feature = "bench")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__rust-peer-poll")) {
         return match sixtyops_manager::bench::run().await {

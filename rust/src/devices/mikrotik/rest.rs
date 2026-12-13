@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use reqwest::{Client, RequestBuilder, Response, StatusCode, header::WWW_AUTHENTICATE};
 use serde::{Deserialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
@@ -46,20 +48,25 @@ pub(crate) async fn identify(
     }
 }
 
-struct Rest<'a> {
+pub(super) struct Rest<'a> {
     client: Client,
     base: String,
-    verifier: &'a PinVerifier,
+    verifier: Arc<PinVerifier>,
     credential: &'a Credential<'a>,
 }
 
 impl Rest<'_> {
     async fn get<T: DeserializeOwned>(&self, path: &'static str) -> Result<T, ReadError> {
+        let data = self.body(path).await?;
+        serde_json::from_slice(&data).map_err(|_| ReadError::InvalidResponse)
+    }
+
+    pub(super) async fn body(&self, path: &'static str) -> Result<Zeroizing<Vec<u8>>, ReadError> {
         let request = self
             .client
             .get(format!("{}/rest/{path}", self.base))
             .basic_auth(self.credential.username, Some(self.credential.password));
-        let mut response = send(request, self.verifier).await?;
+        let mut response = send(request, &self.verifier).await?;
         match response.status() {
             StatusCode::OK => (),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
@@ -75,7 +82,7 @@ impl Rest<'_> {
             }
             data.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&data).map_err(|_| ReadError::InvalidResponse)
+        Ok(data)
     }
 }
 
@@ -95,36 +102,49 @@ pub(super) async fn read(
     target: &Target<'_>,
     credential: &Credential<'_>,
 ) -> Result<Identity, ReadError> {
+    let rest = open(target, credential).await?;
+    rest.identity(target).await
+}
+
+pub(super) async fn open<'a>(
+    target: &Target<'_>,
+    credential: &'a Credential<'a>,
+) -> Result<Rest<'a>, ReadError> {
     let (client, verifier) = tls::client(target.approved_pin)?;
     let base = format!("https://{}", target.address);
     if !identify(&client, &base, &verifier).await? {
         return Err(ReadError::IdentityMismatch);
     }
-    let rest = Rest {
+    Ok(Rest {
         client,
         base,
-        verifier: &verifier,
+        verifier,
         credential,
-    };
-    let resource: Resource = rest
-        .get("system/resource?.proplist=board-name,platform,version")
-        .await?;
-    let board = resource.verify(target.expected, true)?;
-    let id = if board.chr() {
-        rest.get::<License>("system/license?.proplist=system-id")
-            .await?
-            .system_id
-    } else {
-        rest.get::<RouterBoard>("system/routerboard?.proplist=serial-number")
-            .await?
-            .serial_number
-    };
-    let mut identity = board.identity(&id, target.expected)?;
-    let interfaces: Vec<Link> = rest.get("interface/ethernet?.proplist=mac-address").await?;
-    let neighbors: Vec<Link> = rest
-        .get("ip/neighbor?.proplist=mac-address,address,address4")
-        .await?;
-    identity.interface_macs = interfaces.iter().filter_map(Link::mac).collect();
-    identity.peers = Some(neighbors.iter().filter_map(Link::peer).collect());
-    Ok(identity)
+    })
+}
+
+impl Rest<'_> {
+    pub(super) async fn identity(&self, target: &Target<'_>) -> Result<Identity, ReadError> {
+        let resource: Resource = self
+            .get("system/resource?.proplist=board-name,platform,version")
+            .await?;
+        let board = resource.verify(target.expected, true)?;
+        let id = if board.chr() {
+            self.get::<License>("system/license?.proplist=system-id")
+                .await?
+                .system_id
+        } else {
+            self.get::<RouterBoard>("system/routerboard?.proplist=serial-number")
+                .await?
+                .serial_number
+        };
+        let mut identity = board.identity(&id, target.expected)?;
+        let interfaces: Vec<Link> = self.get("interface/ethernet?.proplist=mac-address").await?;
+        let neighbors: Vec<Link> = self
+            .get("ip/neighbor?.proplist=mac-address,address,address4")
+            .await?;
+        identity.interface_macs = interfaces.iter().filter_map(Link::mac).collect();
+        identity.peers = Some(neighbors.iter().filter_map(Link::peer).collect());
+        Ok(identity)
+    }
 }

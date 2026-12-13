@@ -73,6 +73,13 @@ impl Resource {
     }
 }
 
+pub(crate) fn valid_id(id: &str) -> bool {
+    !(id.is_empty()
+        || id.len() > 64
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || id.bytes().all(|b| matches!(b, b'0' | b'-')))
+}
+
 impl Board {
     pub(super) fn chr(&self) -> bool {
         self.model.eq_ignore_ascii_case("CHR")
@@ -83,11 +90,7 @@ impl Board {
         id: &str,
         expected: &ExpectedIdentity,
     ) -> Result<Identity, ReadError> {
-        if id.is_empty()
-            || id.len() > 64
-            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || id.bytes().all(|b| matches!(b, b'0' | b'-'))
-        {
+        if !valid_id(id) {
             return Err(ReadError::IdentityMismatch);
         }
         let serial = if self.chr() {

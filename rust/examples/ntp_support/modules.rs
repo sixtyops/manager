@@ -81,7 +81,10 @@ pub mod devices;
 mod session;
 
 #[cfg(feature = "bench")]
-// The NTP examples include polling without bench.rs.
+// The NTP examples include the readers and snapshot store without bench.rs.
 const _: () = {
     let _ = bootstrap::polling::bench_poll_ap_once;
+    let _ = mikrotik::snapshot;
+    #[cfg(unix)]
+    let _ = mikrotik::valid_id;
 };

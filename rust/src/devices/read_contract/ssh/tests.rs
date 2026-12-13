@@ -19,8 +19,10 @@ use crate::read_contract::{ExpectedIdentity, Role};
 #[derive(Clone, Default)]
 pub(crate) struct Fake {
     pub(crate) logins: Arc<AtomicUsize>,
+    pub(crate) settings: Arc<AtomicUsize>,
     commands: Arc<AtomicUsize>,
     reject: bool,
+    pub(crate) change_forwarding: bool,
     version: Option<&'static str>,
 }
 
@@ -87,10 +89,21 @@ impl Fake {
         session: &mut server::Session,
     ) -> Result<(), russh::Error> {
         if let Some(version) = self.version {
+            if command.starts_with(b":put ") {
+                self.settings.fetch_add(1, Ordering::Relaxed);
+            }
             let response = std::str::from_utf8(command)
                 .ok()
                 .and_then(crate::mikrotik::ssh_fixture);
             if let Some(body) = response {
+                let body = if self.change_forwarding
+                    && self.logins.load(Ordering::Relaxed) == 2
+                    && command == CHR_SETTINGS[2].as_bytes()
+                {
+                    "false\r\n"
+                } else {
+                    body
+                };
                 session.channel_success(channel)?;
                 session.data(
                     channel,

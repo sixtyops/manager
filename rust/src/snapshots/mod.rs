@@ -2,6 +2,10 @@
 
 mod backup;
 pub(crate) mod backup_api;
+#[cfg(any(test, feature = "bench"))]
+mod chr;
+#[cfg(any(test, feature = "bench"))]
+pub(crate) use chr::chr_proof;
 mod diff;
 mod history;
 mod retention;
@@ -151,6 +155,12 @@ impl SecretStore {
                 .fetch_optional(&mut **tx)
                 .await?
         {
+            #[cfg(any(test, feature = "bench"))]
+            if vendor.eq_ignore_ascii_case(chr::VENDOR)
+                != (payload.config.get("vendor").and_then(Value::as_str) == Some(chr::VENDOR))
+            {
+                return Err(SnapshotError::Unsupported);
+            }
             apply_snmp_location(tx, device_id, &vendor, &payload.config).await?;
         }
         let config_hash = config_hash(&payload.config)?;

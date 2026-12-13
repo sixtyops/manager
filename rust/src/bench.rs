@@ -1,4 +1,7 @@
-//! Feature-gated, read-only hardware proof for the Rust CPE relocation poller.
+//! Feature-gated read-only checks for CPE relocation and isolated CHR snapshots.
+
+#[cfg(unix)]
+mod chr;
 
 use std::{
     collections::HashMap,
@@ -18,6 +21,18 @@ use crate::{
     bootstrap::{inventory::Inventory, polling::bench_poll_ap_once, storage::Database},
     recovery::SecretStore,
 };
+
+/// Verify an isolated CHR without starting Manager or opening its database.
+#[cfg(unix)]
+pub async fn run_chr() -> std::process::ExitCode {
+    if let Some(status) = chr::execute(env::args_os().skip(2)).await {
+        println!("{status}");
+        std::process::ExitCode::SUCCESS
+    } else {
+        eprintln!("CHR proof: FAIL");
+        std::process::ExitCode::FAILURE
+    }
+}
 
 const MANAGER_HOST: &str = "sixtyops-dev.infra.treehouse.mn";
 const AP_FILE_ENV: &str = "SIXTYOPS_BENCH_AP_ACCESS_FILE";

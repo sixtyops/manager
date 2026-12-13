@@ -676,3 +676,6 @@ async fn assert_invalid_backup_results(
         );
     }
 }
+
+#[path = "chr_tests.rs"]
+mod chr;
