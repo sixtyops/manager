@@ -216,6 +216,7 @@ function switchTab(name) {
   }
   updateFleetAutoRefresh();
   if (name === 'settings') loadSettingsTab();
+  if (name === 'firmware') loadFirmwareCatalog();
 }
 
 const MAX_FLEET_REFRESH_TICKS = 20;
@@ -1202,6 +1203,116 @@ async function loadRollouts() {
     }
   } catch (e) {
     box.replaceChildren(node('p', `Could not load rollouts: ${e.message}`, 'notice-error'));
+  }
+}
+
+function formatBytes(size) {
+  const n = Number(size);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  if (n < 1024) return `${n} B`;
+  const units = ['KB', 'MB', 'GB'];
+  let valueBytes = n / 1024;
+  let unit = units[0];
+  for (let i = 1; i < units.length && valueBytes >= 1024; i += 1) {
+    valueBytes /= 1024;
+    unit = units[i];
+  }
+  return `${valueBytes.toFixed(1)} ${unit}`;
+}
+
+function focusField(selector) {
+  const el = $(selector);
+  if (!el) return;
+  el.scrollIntoView({ block: 'center' });
+  el.focus({ preventScroll: true });
+}
+
+async function loadFirmwareCatalog() {
+  const box = $('#firmware-catalog-list');
+  if (!box) return;
+  if (state.meRole === null) await loadIdentity();
+  try {
+    const result = await api('/api/firmware/artifacts');
+    const artifacts = result.artifacts || [];
+    box.replaceChildren();
+    if (!artifacts.length) {
+      box.append(node('p', 'No firmware uploaded yet.', 'subcopy'));
+      return;
+    }
+    for (const artifact of artifacts) {
+      const sha256 = String(artifact.sha256 || '');
+      const approvals = Array.isArray(artifact.approvals) ? artifact.approvals : [];
+      const row = node('article', '', 'item firmware-catalog-item');
+      const main = node('div', '', 'item-main');
+      main.append(node('strong', String(artifact.filename || 'firmware')));
+      const shortSha = node('code', sha256 ? `${sha256.slice(0, 12)}…` : '—', 'mono');
+      if (sha256) shortSha.title = sha256;
+      const meta = node('span', '', 'item-meta');
+      meta.append(shortSha);
+      meta.append(document.createTextNode(` · ${formatBytes(artifact.size_bytes)} · Uploaded ${formatTime(artifact.uploaded_at)}`));
+      if (artifact.uploaded_by) meta.append(document.createTextNode(` by ${artifact.uploaded_by}`));
+      main.append(meta);
+      const pills = node('span', '', 'actions wrap');
+      if (approvals.length) {
+        for (const approval of approvals) {
+          pills.append(node('span', `Approved: ${approval.vendor} ${approval.model} → ${approval.target_version}`, 'pill safe'));
+        }
+      } else {
+        pills.append(node('span', 'Not yet approved', 'pill unknown'));
+      }
+      main.append(pills);
+      row.append(main);
+
+      const actions = node('div', '', 'actions wrap');
+      // Approve and rollout-create endpoints are admin-only, so only
+      // offer the picker buttons to admins.
+      if (sha256 && state.meRole === 'admin') {
+        const useBtn = node('button', 'Use in approval', 'button small');
+        useBtn.type = 'button';
+        useBtn.setAttribute('aria-label', `Use ${artifact.filename || 'firmware'} in approval`);
+        useBtn.addEventListener('click', () => {
+          const first = approvals[0];
+          $('#firmware-approve [name=sha256]').value = sha256;
+          if (first) {
+            const vendor = $('#firmware-approve [name=vendor]');
+            if (vendor && [...vendor.options].some((o) => o.value === first.vendor)) vendor.value = first.vendor;
+            $('#firmware-approve [name=model]').value = first.model || '';
+            $('#firmware-approve [name=running_version]').value = first.running_version || '';
+            $('#firmware-approve [name=target_version]').value = first.target_version || '';
+          }
+          focusField('#firmware-approve [name=sha256]');
+        });
+        actions.append(useBtn);
+        if (approvals.length) {
+          const selectBtn = node('button', 'Select for rollout', 'button primary small');
+          selectBtn.type = 'button';
+          selectBtn.setAttribute('aria-label', `Select ${artifact.filename || 'firmware'} for rollout`);
+          selectBtn.addEventListener('click', () => {
+            $('#rollout-create [name=sha256]').value = sha256;
+            focusField('#rollout-create [name=sha256]');
+          });
+          actions.append(selectBtn);
+        }
+      }
+      if (sha256) {
+        const copyBtn = node('button', 'Copy SHA-256', 'button small');
+        copyBtn.type = 'button';
+        copyBtn.setAttribute('aria-label', `Copy full SHA-256 for ${artifact.filename || 'firmware'}`);
+        copyBtn.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(sha256);
+            notice('SHA-256 copied.');
+          } catch {
+            notice(sha256);
+          }
+        });
+        actions.append(copyBtn);
+      }
+      if (actions.children.length) row.append(actions);
+      box.append(row);
+    }
+  } catch (e) {
+    box.replaceChildren(node('p', `Could not load uploaded firmware: ${e.message}`, 'notice-error'));
   }
 }
 
@@ -2243,12 +2354,65 @@ function bindEvents() {
   });
 
   // Firmware upload, approve, rollout
+  const dropzone = $('#firmware-dropzone');
+  const fileInput = $('#firmware-upload [name=file]');
+  const fileInfo = $('#firmware-file-info');
+  let droppedFirmwareFile = null;
+  const showSelectedFile = () => {
+    const file = (fileInput && fileInput.files && fileInput.files[0]) || droppedFirmwareFile;
+    if (fileInfo) fileInfo.textContent = file ? `${file.name} · ${formatBytes(file.size)}` : 'No file selected.';
+  };
+  if (fileInput) {
+    fileInput.addEventListener('change', () => {
+      droppedFirmwareFile = null;
+      showSelectedFile();
+    });
+  }
+  if (dropzone && fileInput) {
+    for (const eventName of ['dragenter', 'dragover']) {
+      dropzone.addEventListener(eventName, (ev) => {
+        ev.preventDefault();
+        dropzone.classList.add('dragover');
+      });
+    }
+    for (const eventName of ['dragleave', 'drop']) {
+      dropzone.addEventListener(eventName, (ev) => {
+        ev.preventDefault();
+        dropzone.classList.remove('dragover');
+        if (eventName === 'drop') {
+          const dropped = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+          if (dropped) {
+            droppedFirmwareFile = dropped;
+            try {
+              const transfer = new DataTransfer();
+              transfer.items.add(dropped);
+              fileInput.files = transfer.files;
+            } catch {
+              // Some browsers reject assigning to fileInput.files; the
+              // submit handler falls back to droppedFirmwareFile.
+            }
+            showSelectedFile();
+          }
+        }
+      });
+    }
+  }
+
+  $('#firmware-upload').addEventListener('reset', () => {
+    droppedFirmwareFile = null;
+    showSelectedFile();
+  });
+
   $('#firmware-upload').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const formEl = ev.currentTarget;
+    const submitBtn = formEl.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
     setStatus('#firmware-upload-status', '');
     try {
       const data = new FormData(formEl);
+      const picked = fileInput?.files?.[0] || droppedFirmwareFile;
+      if (picked) data.set('file', picked);
       const file = data.get('file');
       if (!(file instanceof File) || !file.size) throw Error('Select a non-empty firmware file.');
       if (!crypto.subtle) throw Error('SHA-256 hashing requires HTTPS or localhost.');
@@ -2268,9 +2432,14 @@ function bindEvents() {
       setStatus('#firmware-upload-status', `Uploaded (${digest.slice(0, 12)}…) · SHA-256 prefilled below.`);
       notice(`Firmware uploaded (${digest.slice(0, 12)}…).`);
       formEl.reset();
+      droppedFirmwareFile = null;
+      showSelectedFile();
+      await loadFirmwareCatalog();
     } catch (e) {
       setStatus('#firmware-upload-status', e.message, true);
       notice(e.message, true);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
@@ -2289,6 +2458,7 @@ function bindEvents() {
       }));
       setStatus('#firmware-approve-status', 'Firmware upgrade path approved.');
       notice('Firmware release approved.');
+      await loadFirmwareCatalog();
     } catch (e) {
       setStatus('#firmware-approve-status', e.message, true);
       notice(e.message, true);

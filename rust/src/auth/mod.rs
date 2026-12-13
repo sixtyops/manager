@@ -398,6 +398,16 @@ impl InventoryActor {
     }
 
     #[cfg(test)]
+    pub(crate) fn viewer_for_test() -> Self {
+        Self(User {
+            id: 3,
+            username: "test-viewer".into(),
+            role: Role::Viewer,
+            enabled: true,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn admin_for_test() -> Self {
         Self(User {
             id: 2,

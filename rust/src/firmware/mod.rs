@@ -37,6 +37,7 @@ use self::framing::Framing;
 
 mod activate;
 mod attempt;
+mod catalog;
 mod dispatch;
 mod eligibility;
 mod framing;
@@ -235,6 +236,7 @@ pub(crate) fn router(store: Store) -> Router {
 pub(crate) fn upload_router(store: Store) -> Router {
     Router::new()
         .route("/api/upload-firmware", post(upload))
+        .route("/api/firmware/artifacts", get(catalog::list_artifacts))
         .with_state(store)
 }
 
