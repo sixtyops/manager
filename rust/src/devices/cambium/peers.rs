@@ -5,7 +5,7 @@ use crate::read_contract::AssociatedPeer;
 
 use super::{Json, Value, string};
 
-// These names follow the Cambium MIB. Confirm the LuCI layout on the AP bench.
+// The AP status capture confirms the first table. The second follows the Cambium MIB.
 const TABLES: [(&str, &str, &str); 2] = [
     (
         "cambiumAPConnectedSTATable",
@@ -69,7 +69,9 @@ pub(super) fn parse(props: &Json) -> Option<Vec<AssociatedPeer>> {
                     Some(ip.to_string())
                 }
             };
-            let model = string(row, "model").map(str::to_owned);
+            let model = string(row, "connectedSTAModelName")
+                .or_else(|| string(row, "model"))
+                .map(str::to_owned);
             Some(AssociatedPeer { mac, ipv4, model })
         })
         .collect()

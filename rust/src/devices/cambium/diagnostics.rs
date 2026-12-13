@@ -45,6 +45,7 @@ fn schema(json: &Json) -> BTreeSet<String> {
                     for column in [
                         "connectedSTAMAC",
                         "connectedSTAIP",
+                        "connectedSTAModelName",
                         "connectedSTAListMAC",
                         "connectedSTAListIP",
                         "model",
@@ -95,7 +96,7 @@ mod tests {
             "success": 0, "msg": "sensitive", "stok": "private",
             "device_props": {"192.0.2.1": {}, "aa:bb:cc:dd:ee:ff": 1,
                 "opaqueIdentifier": true, "cambiumDeviceSerialNumber": "private",
-                "staList": [{"secret": "private", "mac": "private"}]}
+                "staList": [{"secret": "private", "mac": "private", "connectedSTAModelName": "private"}]}
         });
         let keys = schema(input.as_object().expect("fixture"));
         assert_eq!(
@@ -103,6 +104,7 @@ mod tests {
             [
                 "device_props.cambiumDeviceSerialNumber:string",
                 "device_props.staList:array",
+                "device_props.staList[].connectedSTAModelName:string",
                 "device_props.staList[].mac:string",
                 "device_props:object",
                 "msg:string",
