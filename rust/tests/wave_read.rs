@@ -238,10 +238,84 @@ async fn wave_rechecks_identity_and_export_before_returning_data() {
 }
 
 #[tokio::test]
+async fn wave_reads_export_without_services() {
+    // Real Wave firmware exports {network, system, wireless} with no `services`.
+    for (mode, model, role) in [
+        ("ap_without_services", "Wave-AP", Role::Ap),
+        ("cpe_without_services", "Wave-Nano", Role::Cpe),
+    ] {
+        let fake = Fake::start(mode).await;
+        let result = fake
+            .poll(
+                &expected(model, role, Some("FIXTURE-SERIAL")),
+                Some(fake.pin),
+                2000,
+            )
+            .await
+            .unwrap();
+        let WaveReadOutcome::Verified {
+            identity,
+            native_export,
+            ..
+        } = result
+        else {
+            unreachable!("export without services must verify");
+        };
+        assert_eq!(identity.role, role);
+        let parsed: serde_json::Value = serde_json::from_slice(&native_export).unwrap();
+        assert!(parsed.get("services").is_none());
+        for section in ["network", "system", "wireless"] {
+            assert!(parsed.get(section).is_some(), "missing {section}");
+        }
+        fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT]);
+    }
+}
+
+#[tokio::test]
+async fn wave_dual_radio_reads_enabled_ap_and_ignores_disabled_ptp() {
+    let fake = Fake::start("dual_radio").await;
+    let result = fake
+        .poll(
+            &expected("Wave-AP", Role::Ap, Some("FIXTURE-SERIAL")),
+            Some(fake.pin),
+            2000,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, WaveReadOutcome::Verified { identity, .. } if identity.role == Role::Ap)
+    );
+    fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT]);
+}
+
+#[tokio::test]
+async fn wave_rejects_disabled_and_conflicting_enabled_interfaces() {
+    // All-disabled, enabled apMode conflict, and enabled ptpMode all fail closed.
+    // (`ptp` is the CPE export with its sole interface set to ptpMode.)
+    for (mode, model, role) in [
+        ("all_disabled", "Wave-AP", Role::Ap),
+        ("ap_conflict", "Wave-AP", Role::Ap),
+        ("ptp", "Wave-Nano", Role::Cpe),
+    ] {
+        let fake = Fake::start(mode).await;
+        assert_error(
+            fake.poll(
+                &expected(model, role, Some("FIXTURE-SERIAL")),
+                Some(fake.pin),
+                2000,
+            )
+            .await,
+            "invalid_response",
+        );
+        fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT]);
+    }
+}
+
+#[tokio::test]
 async fn wave_requires_each_export_section_for_both_roles() {
     for (name, model, role) in [("ap", "Wave-AP", Role::Ap), ("cpe", "Wave-Nano", Role::Cpe)] {
         let identity = expected(model, role, Some("FIXTURE-SERIAL"));
-        for section in ["system", "wireless", "network", "services"] {
+        for section in ["system", "wireless", "network"] {
             let fake = Fake::start(&format!("{name}_without_{section}")).await;
             assert_error(
                 fake.poll(&identity, Some(fake.pin), 2000).await,

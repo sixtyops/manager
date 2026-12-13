@@ -139,6 +139,64 @@ pub(super) fn nested_key_summary(bytes: &[u8], path: &[&str]) -> String {
     describe(&current, 0)
 }
 
+/// Count only safe booleans from an export: enabled interfaces, enabled AP
+/// interfaces, enabled PTP interfaces, and whether the hostname is empty.
+/// A missing `enabled` field counts as enabled, matching the reader default.
+/// No values other than these counts are read or returned.
+pub(super) fn export_interface_counts(bytes: &[u8]) -> (usize, usize, usize, bool) {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+        return (0, 0, 0, true);
+    };
+    let hostname_empty = value
+        .pointer("/system/hostname")
+        .and_then(Value::as_str)
+        .is_none_or(|hostname| hostname.trim().is_empty());
+    let mut enabled_count = 0_usize;
+    let mut ap_count = 0_usize;
+    let mut ptp_count = 0_usize;
+    if let Some(interfaces) = value
+        .pointer("/wireless/interfaces")
+        .and_then(Value::as_array)
+    {
+        for interface in interfaces {
+            let enabled = match interface.get("enabled") {
+                None => true,
+                Some(value) => value.as_bool().unwrap_or(false),
+            };
+            if enabled {
+                enabled_count += 1;
+                if interface.get("apMode").and_then(Value::as_bool) == Some(true) {
+                    ap_count += 1;
+                }
+                if interface.get("ptpMode").and_then(Value::as_bool) == Some(true) {
+                    ptp_count += 1;
+                }
+            }
+        }
+    }
+    (enabled_count, ap_count, ptp_count, hostname_empty)
+}
+
+/// Log a rejected export with key summaries and safe boolean counts only.
+pub(super) fn warn_export_rejected(bytes: &[u8], reason: &str, status: u16) {
+    let (enabled_count, ap_count, ptp_count, hostname_empty) = export_interface_counts(bytes);
+    tracing::warn!(
+        step = "export",
+        reason = reason,
+        status = status,
+        keys = %json_key_summary(bytes),
+        detail_keys = %nested_key_summary(bytes, &["system"]),
+        system_keys = %nested_key_summary(bytes, &["system"]),
+        wireless_keys = %nested_key_summary(bytes, &["wireless"]),
+        interfaces = %nested_key_summary(bytes, &["wireless", "interfaces"]),
+        enabled_count = enabled_count,
+        ap_count = ap_count,
+        ptp_count = ptp_count,
+        hostname_empty = hostname_empty,
+        "ubiquiti.read_rejected"
+    );
+}
+
 fn type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
@@ -206,7 +264,7 @@ fn describe_first(value: &Value, depth: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALLOWED_KEYS, json_key_summary, nested_key_summary};
+    use super::{ALLOWED_KEYS, export_interface_counts, json_key_summary, nested_key_summary};
 
     const SECRET: &str = "s3cr3t-value-must-not-leak";
 
@@ -351,6 +409,19 @@ mod tests {
         );
         assert!(!summary.contains("[31m"), "summary leaked a key: {summary}");
         assert_secret_free(&summary);
+    }
+
+    #[test]
+    fn export_counts_only_safe_booleans() {
+        let bytes = br#"{"system":{"hostname":" "},"wireless":{"interfaces":[
+            {"apMode":true,"ptpMode":false,"enabled":true},
+            {"apMode":false,"ptpMode":true,"enabled":false},
+            {"apMode":false,"ptpMode":true}
+        ]}}"#;
+        // Missing `enabled` counts as enabled; the disabled PTP radio is excluded.
+        assert_eq!(export_interface_counts(bytes), (2, 1, 1, true));
+        assert_eq!(export_interface_counts(b"not json"), (0, 0, 0, true));
+        assert_eq!(export_interface_counts(br"{}"), (0, 0, 0, true));
     }
 
     #[test]

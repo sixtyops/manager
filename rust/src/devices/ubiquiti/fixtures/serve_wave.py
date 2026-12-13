@@ -31,7 +31,11 @@ def handler(mode, traffic):
     ).handler()
     active_token = None
     config_reads = 0
-    ap = mode == "ap" or mode.startswith("ap_without_")
+    ap = (
+        mode == "ap"
+        or mode.startswith("ap_without_")
+        or mode in {"dual_radio", "all_disabled", "ap_conflict"}
+    )
     model = "Wave-AP" if ap else "Wave-Nano"
     identity = {"family": "wave", "model": model}
     export = AP_EXPORT if ap else CPE_EXPORT
@@ -126,6 +130,24 @@ def handler(mode, traffic):
                 elif mode == "ptp":
                     value = json.loads(export)
                     value["wireless"]["interfaces"][0]["ptpMode"] = True
+                elif mode == "dual_radio":
+                    value = json.loads(export)
+                    value["wireless"]["interfaces"] = [
+                        {"apMode": True, "ptpMode": False, "enabled": True},
+                        {"apMode": False, "ptpMode": True, "enabled": False},
+                    ]
+                elif mode == "all_disabled":
+                    value = json.loads(export)
+                    value["wireless"]["interfaces"] = [
+                        {"apMode": True, "ptpMode": False, "enabled": False},
+                        {"apMode": False, "ptpMode": True, "enabled": False},
+                    ]
+                elif mode == "ap_conflict":
+                    value = json.loads(export)
+                    value["wireless"]["interfaces"] = [
+                        {"apMode": True, "ptpMode": False, "enabled": True},
+                        {"apMode": False, "ptpMode": False, "enabled": True},
+                    ]
                 elif mode == "oversized":
                     value = b" " * (1024 * 1024 + 1)
                 config_reads += 1
