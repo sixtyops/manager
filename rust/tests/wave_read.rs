@@ -25,6 +25,8 @@ const LOGIN: &str = "POST /api/v1.0/user/login";
 const DEVICE: &str = "GET /api/v1.0/device";
 const EXPORT: &str = "GET /api/v1.0/system/airos/configuration";
 const LOGOUT: &str = "POST /api/v1.0/user/logout";
+const STATISTICS: &str = "GET /api/v1.0/statistics";
+const INTERFACES: &str = "GET /api/v1.0/interfaces";
 
 struct Fake {
     _child: FakeChild,
@@ -154,7 +156,13 @@ async fn wave_reads_ap_and_cpe_and_returns_raw_export() {
         assert_eq!(identity.firmware, "2.3.4");
         assert!(observed_at <= jiff::Timestamp::now());
         assert_eq!(native_export, fixture);
-        fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT]);
+        if role == Role::Ap {
+            fake.check_traffic(&[
+                PUBLIC, LOGIN, DEVICE, EXPORT, STATISTICS, INTERFACES, LOGOUT,
+            ]);
+        } else {
+            fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT]);
+        }
     }
 }
 
@@ -267,7 +275,13 @@ async fn wave_reads_export_without_services() {
         for section in ["network", "system", "wireless"] {
             assert!(parsed.get(section).is_some(), "missing {section}");
         }
-        fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT]);
+        if role == Role::Ap {
+            fake.check_traffic(&[
+                PUBLIC, LOGIN, DEVICE, EXPORT, STATISTICS, INTERFACES, LOGOUT,
+            ]);
+        } else {
+            fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT]);
+        }
     }
 }
 
@@ -285,7 +299,9 @@ async fn wave_dual_radio_reads_enabled_ap_and_ignores_disabled_ptp() {
     assert!(
         matches!(result, WaveReadOutcome::Verified { identity, .. } if identity.role == Role::Ap)
     );
-    fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT]);
+    fake.check_traffic(&[
+        PUBLIC, LOGIN, DEVICE, EXPORT, STATISTICS, INTERFACES, LOGOUT,
+    ]);
 }
 
 #[tokio::test]
@@ -526,6 +542,91 @@ async fn wave_serial_takes_precedence_over_mac() {
         "identity_mismatch",
     );
     fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, LOGOUT]);
+}
+
+#[tokio::test]
+async fn wave_ap_peers_from_statistics_populate_identity() {
+    let fake = Fake::start("ap_peers_statistics").await;
+    let result = fake
+        .poll(
+            &expected("Wave-AP", Role::Ap, Some("FIXTURE-SERIAL")),
+            Some(fake.pin),
+            2000,
+        )
+        .await
+        .unwrap();
+    let WaveReadOutcome::Verified { identity, .. } = result else {
+        unreachable!("AP peers poll must verify");
+    };
+    let peers = identity.peers.expect("statistics peers must populate");
+    assert_eq!(peers.len(), 2);
+    assert_eq!(peers[0].mac, "AC:8B:A9:BF:C7:96");
+    assert_eq!(peers[0].ipv4.as_deref(), Some("192.0.2.50"));
+    assert_eq!(peers[1].mac, "AC:8B:A9:BF:C7:97");
+    assert_eq!(peers[1].ipv4.as_deref(), Some("192.0.2.51"));
+    fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, STATISTICS, LOGOUT]);
+}
+
+#[tokio::test]
+async fn wave_ap_peers_fall_back_to_interfaces() {
+    let fake = Fake::start("ap_peers_interfaces").await;
+    let result = fake
+        .poll(
+            &expected("Wave-AP", Role::Ap, Some("FIXTURE-SERIAL")),
+            Some(fake.pin),
+            2000,
+        )
+        .await
+        .unwrap();
+    let WaveReadOutcome::Verified { identity, .. } = result else {
+        unreachable!("AP peers fallback must verify");
+    };
+    let peers = identity.peers.expect("interfaces peers must populate");
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].mac, "AC:8B:A9:BF:C7:98");
+    assert_eq!(peers[0].ipv4.as_deref(), Some("192.0.2.52"));
+    fake.check_traffic(&[
+        PUBLIC, LOGIN, DEVICE, EXPORT, STATISTICS, INTERFACES, LOGOUT,
+    ]);
+}
+
+#[tokio::test]
+async fn wave_ap_without_peer_endpoints_still_verifies() {
+    let fake = Fake::start("ap_peers_none").await;
+    let result = fake
+        .poll(
+            &expected("Wave-AP", Role::Ap, Some("FIXTURE-SERIAL")),
+            Some(fake.pin),
+            2000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        WaveReadOutcome::Verified { identity, .. } if identity.role == Role::Ap && identity.peers.is_none()
+    ));
+    fake.check_traffic(&[
+        PUBLIC, LOGIN, DEVICE, EXPORT, STATISTICS, INTERFACES, LOGOUT,
+    ]);
+}
+
+#[tokio::test]
+async fn wave_cpe_mac_populates_interface_macs() {
+    let fake = Fake::start("mac_only").await;
+    let result = fake
+        .poll(
+            &expected("Wave-Nano", Role::Cpe, None),
+            Some(fake.pin),
+            2000,
+        )
+        .await
+        .unwrap();
+    let WaveReadOutcome::Verified { identity, .. } = result else {
+        unreachable!("CPE mac poll must verify");
+    };
+    assert_eq!(identity.interface_macs, vec!["AC:8B:A9:BF:C7:95"]);
+    assert!(identity.peers.is_none());
+    fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT]);
 }
 
 fn assert_error(result: Result<WaveReadOutcome, WaveReadError>, expected: &str) {

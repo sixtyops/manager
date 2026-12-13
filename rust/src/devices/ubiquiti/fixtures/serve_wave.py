@@ -17,6 +17,8 @@ from acceptance.fakes.wave import API, CONFIG, LOGIN, SUCCESS, FakeWave
 PUBLIC = f"{API}/public/device"
 DEVICE = f"{API}/device"
 LOGOUT = f"{API}/user/logout"
+STATISTICS = f"{API}/statistics"
+INTERFACES = f"{API}/interfaces"
 AP_EXPORT = Path(__file__).with_name("ap-export.json").read_bytes()
 CPE_EXPORT = Path(__file__).with_name("cpe-export.json").read_bytes()
 HOST = "127.0.0.1"
@@ -34,6 +36,7 @@ def handler(mode, traffic):
     ap = (
         mode == "ap"
         or mode.startswith("ap_without_")
+        or mode.startswith("ap_peers")
         or mode in {"dual_radio", "all_disabled", "ap_conflict"}
     )
     model = "Wave-AP" if ap else "Wave-Nano"
@@ -84,6 +87,26 @@ def handler(mode, traffic):
                     if mode == "logout_json_success":
                         return self.reply(SUCCESS)
                     return self.reply(b"", 204)
+                case ("GET", path) if path in (STATISTICS, INTERFACES):
+                    if active_token is None or self.headers.get("x-auth-token") != active_token:
+                        return self.reply({"error": "unauthorized"}, 401)
+                    if path == STATISTICS:
+                        if mode == "ap_peers_statistics":
+                            return self.reply([
+                                {"wireless": {"stations": [
+                                    {"mac": "ac:8b:a9:bf:c7:96",
+                                     "remote": {"ipAddress": "192.0.2.50"}},
+                                    {"mac": "ac:8b:a9:bf:c7:97", "ipv4": "192.0.2.51"},
+                                ]}},
+                            ])
+                        return self.reply({"error": "not found"}, 404)
+                    if mode == "ap_peers_interfaces":
+                        return self.reply({"interfaces": [
+                            {"wireless": {"stations": [
+                                {"macAddress": "ac:8b:a9:bf:c7:98", "lastIp": "192.0.2.52"},
+                            ]}},
+                        ]})
+                    return self.reply({"error": "not found"}, 404)
                 case ("GET", path) if path in (DEVICE, CONFIG):
                     if active_token is None or self.headers.get("x-auth-token") != active_token:
                         return self.reply({"error": "unauthorized"}, 401)
