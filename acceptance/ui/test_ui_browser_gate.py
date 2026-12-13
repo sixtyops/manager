@@ -137,19 +137,28 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.get_by_role("button", name="Confirm & unlock").click()
             page.locator("#recovery-panel").wait_for(state="hidden", timeout=10000)
 
-            # 3. Onboard a Device with inline site creation through accessible <dialog>.
+            # 3. Onboard a radio with ONLY IP, username, and password through
+            # the accessible <dialog>. Manager discovers the rest; the device
+            # lands on the auto-created "Unassigned" site.
             page.get_by_role("button", name="Add radio").first.click()
             device_dialog = page.locator("#device-dialog")
-            device_dialog.get_by_label("Or create new site").fill("Lab Bench A")
+            field_names = [
+                device_dialog.locator("input, select").nth(i).get_attribute("name")
+                for i in range(device_dialog.locator("input, select").count())
+            ]
+            assert field_names == ["ip", "username", "password"], (
+                f"Add a radio modal must expose only ip/username/password, got {field_names}"
+            )
+            assert device_dialog.get_by_label("Radio model").count() == 0
+            assert device_dialog.get_by_label("Manufacturer").count() == 0
             device_dialog.get_by_label("Radio IP address").fill("100.66.52.249")
-            device_dialog.get_by_label("Radio model").fill("TNA-301")
             device_dialog.get_by_label("Radio login username").fill("admin")
             device_dialog.get_by_label("Radio login password").fill("bench-device-password")
             device_dialog.get_by_role("button", name="Add radio").click()
             device_dialog.wait_for(state="hidden", timeout=10000)
 
             page.get_by_role("cell", name="100.66.52.249").wait_for(timeout=10000)
-            page.get_by_role("cell", name="Lab Bench A").wait_for(timeout=10000)
+            page.get_by_role("cell", name="Unassigned").wait_for(timeout=10000)
 
             if screenshot_dir:
                 out = Path(screenshot_dir)
@@ -181,6 +190,109 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                 if screenshot_dir and tab_name == "Fleet":
                     page.screenshot(path=str(Path(screenshot_dir) / "desktop-dark-fleet.png"), full_page=True)
             page.emulate_media(color_scheme="light")
+
+            # 4c. SNMP location mismatch badge + YubiKey-routed fix action, in
+            # both themes. The fleet API is stubbed for this render check only;
+            # live state returns after unroute + reload.
+            import json as _json
+
+            def _mock_fleet(route):
+                url = route.request.url
+                if "/api/aps" in url:
+                    body = {
+                        "aps": [
+                            {
+                                "id": 9901,
+                                "ip": "100.66.52.249",
+                                "site_id": 91,
+                                "vendor": "tachyon",
+                                "model": "TNA-301",
+                                "role": "ap",
+                                "parent_device_id": None,
+                                "status": "online",
+                                "measured_status": "online",
+                                "last_seen_at": None,
+                                "last_seen": None,
+                                "firmware_version": "1.0",
+                                "observed_snmp_location": "Radio Tower TX",
+                                "snmp_location_mismatch": True,
+                                "pending_fingerprint": None,
+                            }
+                        ]
+                    }
+                elif "/api/sites" in url:
+                    body = {
+                        "sites": [
+                            {
+                                "id": 91,
+                                "name": "Lab Bench A",
+                                "location": None,
+                                "latitude": None,
+                                "longitude": None,
+                            }
+                        ]
+                    }
+                else:
+                    body = {}
+                route.fulfill(status=200, content_type="application/json", body=_json.dumps(body))
+
+            page.route("**/api/aps*", _mock_fleet)
+            page.route("**/api/sites*", _mock_fleet)
+            page.reload(wait_until="networkidle")
+            page.get_by_text(
+                'Radio says "Radio Tower TX" · Site expects "Lab Bench A"'
+            ).wait_for(timeout=10000)
+            page.get_by_role("button", name="Fix SNMP location").wait_for(timeout=10000)
+            page.get_by_role("button", name="Use radio's site").wait_for(timeout=10000)
+            _assert_axe_clean(page, "desktop light SNMP mismatch Fleet")
+            page.emulate_media(color_scheme="dark")
+            _assert_axe_clean(page, "desktop dark SNMP mismatch Fleet")
+            page.emulate_media(color_scheme="light")
+
+            # Staging "Fix SNMP location" must populate the YubiKey arming
+            # form with the exact staged plan digest and window. The stage
+            # endpoint is stubbed for this flow only; the Rust unit tests
+            # verify the real queue/admission/stage rows behind it.
+            staged_digest = "0123456789abcdef" * 4
+
+            def _mock_stage(route):
+                route.fulfill(
+                    status=201,
+                    content_type="application/json",
+                    body=_json.dumps(
+                        {
+                            "job_id": 7712,
+                            "plan_digest": staged_digest,
+                            "window_key": "2026-01-15",
+                            "device_id": 9901,
+                            "target_location": "Lab Bench A",
+                            "observed_location": "Radio Tower TX",
+                        }
+                    ),
+                )
+
+            page.route("**/snmp-location/stage*", _mock_stage)
+            page.get_by_role("button", name="Fix SNMP location").click()
+            page.get_by_role("button", name="Review arming").click()
+            from playwright.sync_api import expect as pw_expect
+
+            plan_digest_input = page.locator('#arm-work [name=plan_digest]')
+            pw_expect.poll(lambda: plan_digest_input.input_value()).to_eq(staged_digest)
+            pw_expect.poll(
+                lambda: page.locator('#arm-work [name=window_key]').input_value()
+            ).to_eq("2026-01-15")
+            arm_summary = page.locator("#arm-summary").inner_text()
+            assert "Job #7712" in arm_summary, arm_summary
+            assert "Lab Bench A" in arm_summary, arm_summary
+            _assert_axe_clean(page, "desktop light SNMP staged arming")
+            page.emulate_media(color_scheme="dark")
+            _assert_axe_clean(page, "desktop dark SNMP staged arming")
+            page.emulate_media(color_scheme="light")
+            page.unroute("**/snmp-location/stage*")
+            page.unroute("**/api/aps*")
+            page.unroute("**/api/sites*")
+            page.reload(wait_until="networkidle")
+            page.get_by_role("cell", name="100.66.52.249").wait_for(timeout=10000)
 
             # 5. Global Stop modal opens cleanly, Escape dismisses it, and activation updates UI.
             page.get_by_role("tab", name="Fleet").click()

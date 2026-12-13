@@ -273,14 +273,17 @@ impl Session {
                 &lease,
                 &fence,
                 observed_at.as_second(),
-                &PollResult::Verified(Identity {
-                    model: identity.model.clone(),
-                    serial: identity.serial.clone(),
-                    firmware: identity.firmware.clone(),
-                    role: identity.role,
-                    interface_macs: identity.interface_macs.clone(),
-                    peers: identity.peers.clone(),
-                }),
+                &PollResult::Verified {
+                    identity: Identity {
+                        model: identity.model.clone(),
+                        serial: identity.serial.clone(),
+                        firmware: identity.firmware.clone(),
+                        role: identity.role,
+                        interface_macs: identity.interface_macs.clone(),
+                        peers: identity.peers.clone(),
+                    },
+                    discovered: None,
+                },
                 clock,
             )
             .await?;

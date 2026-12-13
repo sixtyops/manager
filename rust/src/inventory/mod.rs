@@ -2,6 +2,7 @@ pub(crate) mod observation;
 pub(crate) mod poll_targets;
 mod realtime;
 mod relocation;
+pub(crate) mod snmp_sync;
 mod status;
 mod topology;
 mod web;
@@ -85,18 +86,24 @@ enum Role {
     Cpe,
 }
 
+/// Device create/update fields. Only `ip`, `username`, and `password` are
+/// required; omitted site, vendor, model, and role fall back to the existing
+/// record on update, or to auto-discovery placeholders on create.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeviceInput {
     ip: IpAddr,
-    site_id: i64,
-    vendor: String,
-    model: String,
-    role: Role,
+    site_id: Option<i64>,
+    vendor: Option<String>,
+    model: Option<String>,
+    role: Option<Role>,
     parent_device_id: Option<i64>,
     username: Option<Zeroizing<String>>,
     password: Option<Zeroizing<String>>,
 }
+
+const UNASSIGNED_SITE: &str = "Unassigned";
+const AUTO_DISCOVERED: &str = "unknown";
 
 #[derive(Serialize, sqlx::FromRow)]
 struct Device {
@@ -116,6 +123,10 @@ struct Device {
     last_error: Option<String>,
     #[sqlx(default)]
     firmware_version: Option<String>,
+    #[sqlx(default)]
+    observed_snmp_location: Option<String>,
+    #[sqlx(default)]
+    snmp_location_mismatch: bool,
 }
 
 enum Change {
@@ -163,8 +174,15 @@ impl Inventory {
         offset: i64,
     ) -> Result<Vec<Device>, InventoryError> {
         Ok(sqlx::query_as(
-            "SELECT s.*, s.last_seen_at AS last_seen, d.firmware_version, d.last_error
+            "SELECT s.*, s.last_seen_at AS last_seen, d.firmware_version, d.last_error,
+                    d.observed_snmp_location,
+                    CASE WHEN d.observed_snmp_location IS NOT NULL
+                              AND trim(d.observed_snmp_location) <> ''
+                              AND lower(trim(st.name)) <> 'unassigned'
+                              AND lower(trim(d.observed_snmp_location)) <> lower(trim(st.name))
+                         THEN 1 ELSE 0 END AS snmp_location_mismatch
              FROM inventory_device_state s JOIN devices d ON d.id = s.id
+             JOIN sites st ON st.id = d.site_id
              WHERE s.role = ? AND (? IS NULL OR s.site_id = ?) ORDER BY s.id LIMIT ? OFFSET ?",
         )
         .bind(role)
@@ -248,24 +266,68 @@ impl Inventory {
             (None, None) if id.is_some() => None,
             _ => return Err(InventoryError::Input),
         };
-        let secret_id: String = if let Some(id) = id {
-            sqlx::query_scalar("SELECT secret_id FROM devices WHERE id = ?")
+        for field in [&input.vendor, &input.model] {
+            if field.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                return Err(InventoryError::Input);
+            }
+        }
+        let existing: Option<(String, i64, String, String, Role)> = match id {
+            Some(id) => Some(
+                sqlx::query_as(
+                    "SELECT secret_id, site_id, vendor, model, role FROM devices WHERE id = ?",
+                )
                 .bind(id)
                 .fetch_optional(&mut **tx)
                 .await?
-                .ok_or(InventoryError::Missing)?
+                .ok_or(InventoryError::Missing)?,
+            ),
+            None => None,
+        };
+        let secret_id: String = if let Some((secret_id, _, _, _, _)) = &existing {
+            secret_id.clone()
         } else {
             sqlx::query_scalar("SELECT 'inventory.' || lower(hex(randomblob(16)))")
                 .fetch_one(&mut **tx)
                 .await?
         };
+        let site_id = match (input.site_id, &existing) {
+            (Some(site_id), _) => site_id,
+            (None, Some((_, site_id, _, _, _))) => *site_id,
+            (None, None) => find_or_create_site(tx, UNASSIGNED_SITE).await?,
+        };
+        let vendor = input
+            .vendor
+            .as_deref()
+            .map(str::trim)
+            .or(existing.as_ref().map(|(_, _, v, _, _)| v.trim()))
+            .unwrap_or(AUTO_DISCOVERED)
+            .to_string();
+        let model = input
+            .model
+            .as_deref()
+            .map(str::trim)
+            .or(existing.as_ref().map(|(_, _, _, m, _)| m.trim()))
+            .unwrap_or(AUTO_DISCOVERED)
+            .to_string();
+        let role = input
+            .role
+            .or(existing.as_ref().map(|(_, _, _, _, r)| *r))
+            .unwrap_or(Role::Ap);
         let version = if let Some(value) = credentials {
             Some(self.store.stage_secret_in(tx, &secret_id, &value).await?)
         } else {
             None
         };
         if let Some(id) = id {
-            Self::reset_replaced_device(tx, id, &input).await?;
+            Self::reset_replaced_device(
+                tx,
+                id,
+                &input.ip.to_canonical().to_string(),
+                &vendor,
+                &model,
+                role,
+            )
+            .await?;
         }
         let query = if id.is_some() {
             "UPDATE devices SET ip = ?, site_id = ?, vendor = ?, model = ?, role = ?,
@@ -278,10 +340,10 @@ impl Inventory {
         };
         let query = sqlx::query_scalar(query)
             .bind(input.ip.to_canonical().to_string())
-            .bind(input.site_id)
-            .bind(input.vendor.trim())
-            .bind(input.model.trim())
-            .bind(input.role)
+            .bind(site_id)
+            .bind(&vendor)
+            .bind(&model)
+            .bind(role)
             .bind(input.parent_device_id)
             .bind(version);
         let query = if let Some(id) = id {
@@ -291,6 +353,30 @@ impl Inventory {
         };
         Ok(query.fetch_one(&mut **tx).await?)
     }
+}
+
+/// Find a site by trimmed case-insensitive name, or create it. Runs inside
+/// the caller's `BEGIN IMMEDIATE` transaction, so the check and insert are atomic.
+async fn find_or_create_site(
+    tx: &mut Transaction<'_, Sqlite>,
+    name: &str,
+) -> Result<i64, InventoryError> {
+    let name = name.trim();
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM sites WHERE lower(trim(name)) = lower(trim(?)) ORDER BY id LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        return Ok(id);
+    }
+    Ok(
+        sqlx::query_scalar("INSERT INTO sites (name) VALUES (?) RETURNING id")
+            .bind(name)
+            .fetch_one(&mut **tx)
+            .await?,
+    )
 }
 
 #[derive(Serialize)]

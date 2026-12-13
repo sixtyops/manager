@@ -3,10 +3,10 @@ use sqlx::{Sqlite, Transaction};
 use crate::{
     auth::Admin,
     queue::{ClaimAudit, ClockReading, Lease, Queue, QueueError},
-    read_contract::{self, Fingerprint, Identity, ReadError},
+    read_contract::{self, DiscoveredIdentity, Fingerprint, Identity, ReadError},
 };
 
-use super::{DeviceInput, Inventory, InventoryError, Role};
+use super::{Inventory, InventoryError, Role};
 
 const VERIFIED_POLL_INTERVAL_SECONDS: i64 = 88;
 
@@ -23,7 +23,10 @@ pub(crate) struct PollFence<'a> {
 }
 
 pub(crate) enum PollResult {
-    Verified(Identity),
+    Verified {
+        identity: Identity,
+        discovered: Option<DiscoveredIdentity>,
+    },
     TrustPending(Fingerprint),
     CertificateChanged(Option<Fingerprint>),
     Failed(ReadError),
@@ -53,6 +56,7 @@ pub(crate) enum ObservationError {
 
 #[derive(sqlx::FromRow)]
 struct CurrentDevice {
+    vendor: String,
     model: String,
     role: Role,
     secret_id: String,
@@ -63,7 +67,24 @@ struct CurrentDevice {
 }
 
 impl CurrentDevice {
-    fn verifies(&self, identity: &Identity) -> bool {
+    fn verifies(&self, identity: &Identity, discovered: Option<&DiscoveredIdentity>) -> bool {
+        if self.vendor.eq_ignore_ascii_case("unknown") {
+            // Pending-discovery placeholder: only a probe that identified a
+            // real vendor may verify, and it replaces the placeholder once.
+            return self.pinned
+                && discovered.is_some_and(|found| {
+                    !found.vendor.trim().is_empty()
+                        && !found.vendor.eq_ignore_ascii_case("unknown")
+                        && found.model.eq_ignore_ascii_case(&identity.model)
+                        && found.role == identity.role
+                })
+                && !identity.serial.is_empty()
+                && !identity.firmware.is_empty()
+                && self
+                    .verified_serial
+                    .as_ref()
+                    .is_none_or(|serial| serial == &identity.serial);
+        }
         self.pinned
             && self.model.eq_ignore_ascii_case(&identity.model)
             && matches!(
@@ -83,7 +104,10 @@ impl Inventory {
     pub(super) async fn reset_replaced_device(
         tx: &mut Transaction<'_, Sqlite>,
         id: i64,
-        input: &DeviceInput,
+        ip: &str,
+        vendor: &str,
+        model: &str,
+        role: Role,
     ) -> sqlx::Result<()> {
         sqlx::query(
             "UPDATE devices SET measured_status = NULL, observed_at = NULL, last_seen_at = NULL,
@@ -94,10 +118,10 @@ impl Inventory {
                  OR model != ? COLLATE NOCASE OR role != ?)",
         )
         .bind(id)
-        .bind(input.ip.to_canonical().to_string())
-        .bind(input.vendor.trim())
-        .bind(input.model.trim())
-        .bind(input.role)
+        .bind(ip)
+        .bind(vendor)
+        .bind(model)
+        .bind(role)
         .execute(&mut **tx)
         .await?;
         sqlx::query(
@@ -108,10 +132,10 @@ impl Inventory {
         )
         .bind(id)
         .bind(id)
-        .bind(input.ip.to_canonical().to_string())
-        .bind(input.vendor.trim())
-        .bind(input.model.trim())
-        .bind(input.role)
+        .bind(ip)
+        .bind(vendor)
+        .bind(model)
+        .bind(role)
         .execute(&mut **tx)
         .await?;
         Ok(())
@@ -131,14 +155,14 @@ impl Inventory {
         result: &PollResult,
         read_clock: impl FnOnce() -> ClockReading,
     ) -> Result<PollCommit, ObservationError> {
-        let write = if matches!(result, PollResult::Verified(_)) {
+        let write = if matches!(result, PollResult::Verified { .. }) {
             Some(self.store.writes.lock().await)
         } else {
             None
         };
         let mut tx = self.store.database.begin_with("BEGIN IMMEDIATE").await?;
         let current: Option<CurrentDevice> = sqlx::query_as(
-            "SELECT model, role, secret_id, verified_serial, observed_at,
+            "SELECT vendor, model, role, secret_id, verified_serial, observed_at,
                  pinned_fingerprint IS NOT NULL AS pinned, unixepoch() AS now
              FROM devices WHERE id = ? AND poll_revision = ? AND site_id = ?
                  AND ip = ? AND secret_version = ?",
@@ -160,8 +184,14 @@ impl Inventory {
                 .is_none_or(|previous| previous <= observed_at)
         });
         let proof = match (current.as_ref(), result) {
-            (Some(device), PollResult::Verified(identity)) if device.verifies(identity) => {
-                Some((device, identity))
+            (
+                Some(device),
+                PollResult::Verified {
+                    identity,
+                    discovered,
+                },
+            ) if device.verifies(identity, discovered.as_ref()) => {
+                Some((device, identity, discovered))
             }
             _ => None,
         };
@@ -171,7 +201,7 @@ impl Inventory {
         else {
             return Ok(PollCommit::default());
         };
-        if let Some((device, _)) = proof {
+        if let Some((device, _, _)) = proof {
             self.store
                 .verify_secret_in(&mut tx, &device.secret_id, fence.secret_version)
                 .await
@@ -184,10 +214,10 @@ impl Inventory {
                 &key,
                 observed_at,
                 result,
-                proof.map(|(_, identity)| identity),
+                proof.map(|(_, identity, discovered)| (identity, discovered.as_ref())),
             )
             .await?;
-            if let Some((_, identity)) = proof
+            if let Some((_, identity, _)) = proof
                 && identity.role == read_contract::Role::Cpe
                 && !identity.interface_macs.is_empty()
             {
@@ -223,10 +253,12 @@ impl Inventory {
         key: &str,
         at: i64,
         result: &PollResult,
-        proof: Option<&Identity>,
+        proof: Option<(&Identity, Option<&DiscoveredIdentity>)>,
     ) -> sqlx::Result<()> {
         let (error, pending) = match result {
-            PollResult::Verified(_) => (proof.is_none().then(|| "identity_mismatch".into()), None),
+            PollResult::Verified { .. } => {
+                (proof.is_none().then(|| "identity_mismatch".into()), None)
+            }
             PollResult::TrustPending(pin) => (Some("trust_pending".into()), Some(pin.as_slice())),
             PollResult::CertificateChanged(pin) => (
                 Some("certificate_changed".into()),
@@ -241,6 +273,12 @@ impl Inventory {
                 | PollResult::Failed(ReadError::CertificateChanged)
         );
         Self::write_status(tx, id, proof.is_some(), at).await?;
+        let (proof_identity, discovered) = proof.unzip();
+        let discovered = discovered.flatten();
+        let discovered_role = discovered.map(|found| match found.role {
+            read_contract::Role::Ap => Role::Ap,
+            read_contract::Role::Cpe => Role::Cpe,
+        });
         sqlx::query(
             "UPDATE devices SET last_poll_operation_key = ?1, last_error = ?2, pending_fingerprint = ?3,
                  verified_serial = COALESCE(?4, verified_serial),
@@ -248,18 +286,26 @@ impl Inventory {
                  next_poll_at = CASE WHEN ?7 THEN ?8 ELSE unixepoch() + ?6 END,
                  pinned_fingerprint = CASE WHEN NOT ?9 THEN pinned_fingerprint END,
                  pin_approved_by = CASE WHEN NOT ?9 THEN pin_approved_by END,
-                 pin_approved_at = CASE WHEN NOT ?9 THEN pin_approved_at END WHERE id = ?10",
+                 pin_approved_at = CASE WHEN NOT ?9 THEN pin_approved_at END,
+                 vendor = CASE WHEN lower(vendor) = 'unknown' AND ?11 THEN ?12 ELSE vendor END,
+                 model = CASE WHEN lower(vendor) = 'unknown' AND ?11 THEN ?13 ELSE model END,
+                 role = CASE WHEN lower(vendor) = 'unknown' AND ?11 THEN ?14 ELSE role END
+             WHERE id = ?10",
         )
         .bind(key)
         .bind(error)
         .bind(pending)
-        .bind(proof.map(|identity| &identity.serial))
-        .bind(proof.map(|identity| &identity.firmware))
-        .bind(if proof.is_some() { VERIFIED_POLL_INTERVAL_SECONDS } else { 120 })
-        .bind(proof.is_some())
+        .bind(proof_identity.map(|identity| &identity.serial))
+        .bind(proof_identity.map(|identity| &identity.firmware))
+        .bind(if proof_identity.is_some() { VERIFIED_POLL_INTERVAL_SECONDS } else { 120 })
+        .bind(proof_identity.is_some())
         .bind(verified_poll_due_at(at))
         .bind(clear_pin)
         .bind(id)
+        .bind(discovered.is_some())
+        .bind(discovered.map(|found| found.vendor.as_str()))
+        .bind(discovered.map(|found| found.model.as_str()))
+        .bind(discovered_role)
         .execute(&mut **tx)
         .await?;
         Ok(())

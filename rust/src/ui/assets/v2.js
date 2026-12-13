@@ -259,9 +259,6 @@ function populateSiteSelectors() {
   filter.replaceChildren(node('option', 'All sites'));
   filter.firstChild.value = 'all';
 
-  const modalSelect = $('#device-site-select');
-  modalSelect.replaceChildren();
-
   const stdScope = $('#standards-scope');
   const prevScope = stdScope.value || 'global:all';
   stdScope.replaceChildren(node('option', 'Global'));
@@ -272,33 +269,12 @@ function populateSiteSelectors() {
     opt1.value = String(s.id);
     filter.append(opt1);
 
-    const opt2 = node('option', s.name);
-    opt2.value = String(s.id);
-    modalSelect.append(opt2);
-
     const opt3 = node('option', `Site: ${s.name}`);
     opt3.value = `site:${s.id}`;
     stdScope.append(opt3);
   }
-  if (!state.sites.length) {
-    const emptyOpt = node('option', 'No sites yet — type a new site name on the right');
-    emptyOpt.value = '';
-    modalSelect.append(emptyOpt);
-  }
   if (Array.from(filter.options).some((o) => o.value === prevFilter)) filter.value = prevFilter;
   if (Array.from(stdScope.options).some((o) => o.value === prevScope)) stdScope.value = prevScope;
-}
-
-function populateParentApSelector() {
-  const select = $('#device-parent-select');
-  select.replaceChildren(node('option', 'None'));
-  select.firstChild.value = '';
-  for (const d of state.devices) {
-    if (String(d.role).toLowerCase() !== 'ap') continue;
-    const opt = node('option', `${d.ip} · ${d.model} (${siteNameById(d.site_id)})`);
-    opt.value = String(d.id);
-    select.append(opt);
-  }
 }
 
 function renderFleet() {
@@ -347,6 +323,15 @@ function renderFleet() {
 
     const ipCell = node('td', value(d, 'ip', 'name', 'id'), 'mono');
     const siteCell = node('td', siteNameById(d.site_id));
+    if (d.snmp_location_mismatch && d.observed_snmp_location) {
+      siteCell.append(
+        node(
+          'span',
+          `Radio says "${d.observed_snmp_location}" · Site expects "${siteNameById(d.site_id)}"`,
+          'pill warning snmp-mismatch',
+        ),
+      );
+    }
     const vendorCell = node('td');
     vendorCell.append(node('span', value(d, 'vendor'), 'pill'));
     const modelCell = node('td', value(d, 'model'));
@@ -376,6 +361,51 @@ function renderFleet() {
         }
       });
       actions.append(approveBtn);
+    }
+    if (d.id && d.snmp_location_mismatch && d.observed_snmp_location) {
+      const siteName = siteNameById(d.site_id);
+      const useRadioBtn = node('button', "Use radio's site", 'button small');
+      useRadioBtn.type = 'button';
+      useRadioBtn.addEventListener('click', async () => {
+        try {
+          const result = await api(
+            `/api/devices/${encodeURIComponent(d.id)}/sync-site-from-snmp`,
+            json({}),
+          );
+          notice(
+            `Site for ${d.ip} now follows the radio: "${value(result, 'site_name', 'observed_snmp_location')}".`,
+          );
+          await loadFleet();
+        } catch (e) {
+          notice(e.message, true);
+        }
+      });
+      actions.append(useRadioBtn);
+      const fixBtn = node('button', 'Fix SNMP location', 'button small');
+      fixBtn.type = 'button';
+      fixBtn.addEventListener('click', () => {
+        openConfirm(
+          `Fix SNMP location on ${d.ip}?`,
+          `Set the SNMP location (sysLocation) on radio ${d.ip} to "${siteName}". The radio currently reports "${d.observed_snmp_location}". Manager will stage this exact change for Hardware YubiKey arming through the single write executor. Global Stop still applies.`,
+          'Review arming',
+          async () => {
+            try {
+              const result = await api(
+                `/api/devices/${encodeURIComponent(d.id)}/snmp-location/stage`,
+                json({}),
+              );
+              $('#arm-work [name=plan_digest]').value = value(result, 'plan_digest');
+              $('#arm-work [name=window_key]').value = value(result, 'window_key');
+              $('#arm-summary').textContent = `Fix SNMP location: Job #${value(result, 'job_id')} sets sysLocation to "${value(result, 'target_location')}" on ${d.ip} (radio reports "${value(result, 'observed_location')}"). Touch YubiKey to arm this exact change.`;
+              switchTab('arming');
+              notice('Ready to touch YubiKey for the SNMP location fix.');
+            } catch (e) {
+              notice(e.message, true);
+            }
+          },
+        );
+      });
+      actions.append(fixBtn);
     }
     if (d.ip) {
       const backupBtn = node('button', 'Back up config', 'button small');
@@ -432,7 +462,6 @@ async function loadFleet() {
       ...(switchesRes.switches || []),
     ];
     populateSiteSelectors();
-    populateParentApSelector();
 
     const total = state.devices.length;
     const online = state.devices.filter((d) => value(d, 'measured_status', 'status').toLowerCase() === 'online').length;
@@ -456,8 +485,6 @@ async function loadFleet() {
 function openDeviceModal() {
   $('#device-dialog-error').textContent = '';
   $('#device-form').reset();
-  populateSiteSelectors();
-  populateParentApSelector();
   $('#device-dialog').showModal();
 }
 
@@ -878,7 +905,8 @@ function bindEvents() {
   $('#step-yubikey-go').addEventListener('click', () => switchTab('arming'));
   $('#step-device-go').addEventListener('click', openDeviceModal);
 
-  // Add device dialog (supports creating a new site inline!)
+  // Add radio dialog: IP, username, and password only. Manager discovers the
+  // rest from the radio after the operator trusts its TLS certificate.
   $('#open-device-dialog').addEventListener('click', openDeviceModal);
   $('#device-cancel').addEventListener('click', () => $('#device-dialog').close());
   $('#device-form').addEventListener('submit', async (ev) => {
@@ -887,24 +915,11 @@ function bindEvents() {
     const f = formData(formEl);
     $('#device-dialog-error').textContent = '';
     try {
-      let siteId = Number(f.site_id);
-      if (f.new_site_name && f.new_site_name.trim()) {
-        const createdSite = await api('/api/sites', json({ name: f.new_site_name.trim() }));
-        siteId = Number(createdSite.id);
-      }
-      if (!siteId) {
-        throw Error('Pick an existing site or enter a new site name.');
-      }
       const payload = {
-        site_id: siteId,
         ip: f.ip.trim(),
-        vendor: f.vendor,
-        model: f.model.trim(),
-        role: f.role,
+        username: f.username.trim(),
+        password: f.password,
       };
-      if (f.parent_device_id) payload.parent_device_id = Number(f.parent_device_id);
-      if (f.username && f.username.trim()) payload.username = f.username.trim();
-      if (f.password) payload.password = f.password;
       const created = await api('/api/devices', json(payload));
       $('#device-dialog').close();
       await loadFleet();

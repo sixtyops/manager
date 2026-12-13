@@ -28,7 +28,9 @@ use crate::{
         poll_targets::PollDevice,
     },
     queue::{Lease, LeaseRequest, Queue, QueueError, poll::PollClaim},
-    read_contract::{AssociatedPeer, Credential, Fingerprint, ReadError, ReadOutcome, Target},
+    read_contract::{
+        AssociatedPeer, Credential, DiscoveredIdentity, Fingerprint, ReadError, ReadOutcome, Target,
+    },
 };
 mod cycle;
 mod peers;
@@ -41,8 +43,6 @@ use peers::identity_confirms_peer;
 #[cfg(feature = "bench")]
 use peers::mac_relation;
 #[cfg(feature = "bench")]
-use peers::normalize_mac;
-#[cfg(all(test, not(feature = "bench")))]
 use peers::normalize_mac;
 use peers::reconcile_ap_peers;
 
@@ -269,7 +269,7 @@ impl PollOutcome {
 
 fn observe_reason(result: &PollResult, commit_verified: bool) -> &'static str {
     match result {
-        PollResult::Verified(_) => {
+        PollResult::Verified { .. } => {
             if commit_verified {
                 "observe:verified:verified"
             } else {
@@ -395,7 +395,7 @@ async fn poll_device(
     };
     let read_elapsed = read_started.elapsed();
     let peers = match &result {
-        PollResult::Verified(identity) if device.is_ap() => identity.peers.clone(),
+        PollResult::Verified { identity, .. } if device.is_ap() => identity.peers.clone(),
         _ => None,
     };
     let status_started = Instant::now();
@@ -443,7 +443,7 @@ fn record_first_contact_timing(
 ) {
     if first_contact && load_timing_enabled() {
         let outcome = match result {
-            PollResult::Verified(_) => "verified",
+            PollResult::Verified { .. } => "verified",
             PollResult::TrustPending(_) => "trust_pending",
             PollResult::CertificateChanged(_) => "certificate_changed",
             PollResult::Failed(_) => "failed",
@@ -487,17 +487,26 @@ async fn observe(
     device: &PollDevice,
     deadline: Instant,
 ) -> (i64, PollResult) {
-    let result = match read(inventory, device, deadline).await {
-        Ok(ReadOutcome::Verified {
-            identity,
-            observed_at,
-        }) => {
-            return (observed_at.as_second(), PollResult::Verified(identity));
+    let result = match read_full(inventory, device, deadline).await {
+        Ok((
+            ReadOutcome::Verified {
+                identity,
+                observed_at,
+            },
+            discovered,
+        )) => {
+            return (
+                observed_at.as_second(),
+                PollResult::Verified {
+                    identity,
+                    discovered,
+                },
+            );
         }
-        Ok(ReadOutcome::TrustPending(pin)) => PollResult::TrustPending(pin),
+        Ok((ReadOutcome::TrustPending(pin), _)) => PollResult::TrustPending(pin),
         Err(ReadError::CertificateChanged) => {
             let pending = match read_target(device, deadline, None, None).await {
-                Ok(ReadOutcome::TrustPending(pin)) => Some(pin),
+                Ok((ReadOutcome::TrustPending(pin), _)) => Some(pin),
                 _ => None,
             };
             PollResult::CertificateChanged(pending)
@@ -512,6 +521,16 @@ async fn read(
     device: &PollDevice,
     deadline: Instant,
 ) -> Result<ReadOutcome, ReadError> {
+    read_full(inventory, device, deadline)
+        .await
+        .map(|(outcome, _)| outcome)
+}
+
+async fn read_full(
+    inventory: &Inventory,
+    device: &PollDevice,
+    deadline: Instant,
+) -> Result<(ReadOutcome, Option<DiscoveredIdentity>), ReadError> {
     let pin = device
         .pinned_fingerprint
         .as_deref()
@@ -534,7 +553,7 @@ async fn read_target(
     deadline: Instant,
     approved_pin: Option<Fingerprint>,
     secret: Option<&DeviceCredential>,
-) -> Result<ReadOutcome, ReadError> {
+) -> Result<(ReadOutcome, Option<DiscoveredIdentity>), ReadError> {
     let ip = device.ip.parse().map_err(|_| ReadError::InvalidResponse)?;
     let credential = Credential {
         username: secret.map_or("", |secret| secret.username.as_str()),

@@ -398,6 +398,7 @@ td.empty { text-align: center; color: var(--muted); padding: 22px 12px; white-sp
 .pill.warning, .pill.unknown { background: var(--warning-bg); color: var(--warning-text); }
 .pill.offline, .pill.drift, .pill.danger { background: var(--danger-bg); color: var(--danger-text); }
 .pill.info { background: var(--info-bg); color: var(--info-text); }
+.snmp-mismatch { margin-inline-start: 6px; }
 
 .dot {
   width: 8px;

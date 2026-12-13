@@ -55,6 +55,7 @@ when needed.
 ## Don't ask the user for input
 
 - **"There are no power users."** Zero-config bias. Climate auto-detects from IP geolocation. Antenna kit reads from the AP.
+- **Never ask for discoverable information.** Adding a radio takes only IP, username, and password. Manager discovers vendor, model, role, firmware, serial, connected CPEs, and Site from the radio (SNMP `sysLocation` after TLS pin). Reserve human input for YubiKey touch, TLS trust, and fleet policy intent. When a radio SNMP location differs from its assigned Site, show a plain-English mismatch badge and offer a YubiKey-armed fix; never silently overwrite an assigned Site.
 - **Allow override, never require it.** Climate override dropdown marks the auto-detected zone ("YOUR AREA" with a location pin).
 - **Sensible defaults log once, never nag.** Missing antenna kit → assume AK-150, log it, move on.
 - **Shipped settings.** Operators can set the maintenance window and safety defaults. The current backend default for Weather Guard is −4 °C / 25 °F (`min_temperature_c`). Weather data availability and sample time appear in the Updates drawer. Each save changes only the settings the operator edited.

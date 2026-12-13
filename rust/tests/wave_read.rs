@@ -150,7 +150,7 @@ async fn wave_reads_ap_and_cpe_and_returns_raw_export() {
         };
         assert_eq!(identity.model, model);
         assert_eq!(identity.serial, "FIXTURE-SERIAL");
-        assert!(identity.role == role);
+        assert_eq!(identity.role, role);
         assert_eq!(identity.firmware, "2.3.4");
         assert!(observed_at <= jiff::Timestamp::now());
         assert_eq!(native_export, fixture);

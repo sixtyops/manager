@@ -25,9 +25,15 @@ impl Inventory {
                 .await?;
         let rows: Vec<TopologyDevice> = sqlx::query_as(
             "SELECT s.id, s.ip, s.site_id, s.vendor, s.model, s.role, s.parent_device_id,
-                    s.last_seen_at, s.expires_at,
+                    s.last_seen_at, s.expires_at, d.firmware_version, d.observed_snmp_location,
+                    CASE WHEN d.observed_snmp_location IS NOT NULL
+                              AND trim(d.observed_snmp_location) <> ''
+                              AND lower(trim(st.name)) <> 'unassigned'
+                              AND lower(trim(d.observed_snmp_location)) <> lower(trim(st.name))
+                         THEN 1 ELSE 0 END AS snmp_location_mismatch,
                     CASE WHEN s.expires_at > ? THEN d.measured_status ELSE 'unknown' END AS status
-             FROM inventory_device_state s JOIN devices d ON d.id = s.id ORDER BY s.id",
+             FROM inventory_device_state s JOIN devices d ON d.id = s.id
+             JOIN sites st ON st.id = d.site_id ORDER BY s.id",
         )
         .bind(now.as_second())
         .fetch_all(&mut *tx)

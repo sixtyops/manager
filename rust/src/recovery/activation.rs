@@ -210,6 +210,9 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
         .execute(&mut *conn)
         .await?;
     }
+    if version >= 35 {
+        copy_observed_snmp_location(conn).await?;
+    }
     crate::snapshots::restore_history(conn, version).await?;
     restore_backup_results(conn, now).await?;
     if version >= 13 {
@@ -238,6 +241,16 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
         .execute(&mut *conn)
         .await?;
     }
+    Ok(())
+}
+
+async fn copy_observed_snmp_location(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE main.devices AS d SET observed_snmp_location = b.observed_snmp_location
+         FROM backup.devices AS b WHERE b.id = d.id",
+    )
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

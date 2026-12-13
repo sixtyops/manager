@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::{
     bootstrap::inventory::{
-        Change,
+        Change, DeviceInput,
         tests::{device as inventory_device, inventory},
     },
     queue::{ClaimEvent, LeaseRequest},
@@ -22,7 +22,7 @@ fn verified_poll_is_due_88_seconds_after_observation() {
 
 fn device(site_id: i64) -> DeviceInput {
     DeviceInput {
-        model: "tna-301".into(),
+        model: Some("tna-301".into()),
         ..inventory_device(site_id)
     }
 }
@@ -129,14 +129,186 @@ impl Fixture {
 }
 
 fn proof(serial: &str) -> PollResult {
-    PollResult::Verified(Identity {
-        model: "TNA-301".into(),
-        role: read_contract::Role::Ap,
-        serial: serial.into(),
-        firmware: "3.5".into(),
-        interface_macs: Vec::new(),
-        peers: None,
-    })
+    PollResult::Verified {
+        identity: Identity {
+            model: "TNA-301".into(),
+            role: read_contract::Role::Ap,
+            serial: serial.into(),
+            firmware: "3.5".into(),
+            interface_macs: Vec::new(),
+            peers: None,
+        },
+        discovered: None,
+    }
+}
+
+fn discovered_proof() -> PollResult {
+    PollResult::Verified {
+        identity: Identity {
+            model: "TNA-301".into(),
+            role: read_contract::Role::Ap,
+            serial: "discovered-serial".into(),
+            firmware: "3.5".into(),
+            interface_macs: Vec::new(),
+            peers: None,
+        },
+        discovered: Some(crate::read_contract::DiscoveredIdentity {
+            vendor: "tachyon".into(),
+            model: "TNA-301".into(),
+            role: read_contract::Role::Ap,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn three_field_device_polls_discovers_and_syncs_site() {
+    let root = tempfile::tempdir().unwrap();
+    let (inventory, actor, _site_id) = inventory(&root).await;
+    let input = DeviceInput {
+        ip: std::net::IpAddr::from([192, 0, 2, 77]),
+        site_id: None,
+        vendor: None,
+        model: None,
+        role: None,
+        parent_device_id: None,
+        username: Some(zeroize::Zeroizing::new("synthetic-user".into())),
+        password: Some(zeroize::Zeroizing::new("synthetic-password".into())),
+    };
+    let id = inventory
+        .change(&actor, Change::SaveDevice(None, input))
+        .await
+        .unwrap();
+    let db = &inventory.store.database;
+    let placeholders: (String, String, String) =
+        sqlx::query_as("SELECT vendor, model, role FROM devices WHERE id = ?")
+            .bind(id)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(
+        placeholders,
+        ("unknown".into(), "unknown".into(), "ap".into())
+    );
+    let due = inventory.due_polls(0).await.unwrap();
+    assert!(due.iter().any(|(due_id, ..)| *due_id == id));
+    let revision: i64 = sqlx::query_scalar("SELECT poll_revision FROM devices WHERE id = ?")
+        .bind(id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let device = inventory.poll_device(id, revision).await.unwrap();
+    assert!(device.is_some());
+    let device = device.unwrap();
+    assert_eq!(device.vendor, "unknown");
+    let now = ClockReading {
+        utc_ms: jiff::Timestamp::now().as_millisecond(),
+        monotonic: Instant::now(),
+    };
+    let queue = Queue::new(db.clone(), TestAudit, || now).await.unwrap();
+    let fence = device.fence();
+    let request = LeaseRequest::new("test-poll", now, now.utc_ms + 10_000).unwrap();
+    let lease = queue
+        .claim_poll(id, revision, &device.site_id.to_string(), &request, || now)
+        .await
+        .unwrap()
+        .unwrap();
+    let pin = [7; 32];
+    let at = now.utc_ms / 1000;
+    let commit = inventory
+        .record_poll_status(
+            &queue,
+            &lease,
+            &fence,
+            at,
+            &PollResult::TrustPending(pin),
+            || now,
+        )
+        .await
+        .unwrap();
+    assert!(commit.applied && !commit.verified);
+    inventory
+        .approve_poll_pin(&Admin::for_test(), id, &pin)
+        .await
+        .unwrap();
+    let device = inventory
+        .poll_device(id, revision + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let fence = device.fence();
+    let next_now = ClockReading {
+        utc_ms: now.utc_ms + 180_000,
+        monotonic: now.monotonic,
+    };
+    let request = LeaseRequest::new("test-poll", next_now, next_now.utc_ms + 10_000).unwrap();
+    let lease = queue
+        .claim_poll(
+            id,
+            revision + 1,
+            &device.site_id.to_string(),
+            &request,
+            || next_now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let commit = inventory
+        .record_poll_status(&queue, &lease, &fence, at, &discovered_proof(), || next_now)
+        .await
+        .unwrap();
+    assert!(commit.applied && commit.verified);
+    assert_discovered_identity_saved(&inventory, id).await;
+}
+
+async fn assert_discovered_identity_saved(inventory: &Inventory, id: i64) {
+    let db = &inventory.store.database;
+    let saved: (String, String, String, String, String) = sqlx::query_as(
+        "SELECT vendor, model, role, verified_serial, firmware_version FROM devices WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        saved,
+        (
+            "tachyon".into(),
+            "TNA-301".into(),
+            "ap".into(),
+            "discovered-serial".into(),
+            "3.5".into()
+        )
+    );
+    let backup_eligible: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM devices JOIN secret_versions USING (secret_id)
+         WHERE devices.id = ? AND vendor IN ('tachyon', 'cambium', 'ubiquiti') COLLATE NOCASE
+           AND pending_fingerprint IS NULL AND pinned_fingerprint IS NOT NULL
+           AND length(verified_serial) > 0 AND version = secret_version AND state = 'verified')",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert!(backup_eligible);
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    crate::snapshots::apply_snmp_location(
+        &mut tx,
+        id,
+        "tachyon",
+        &serde_json::json!({"services": {"snmp": {"location": "Radio Tower TX"}}}),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let site: String = sqlx::query_scalar(
+        "SELECT s.name FROM devices d JOIN sites s ON s.id = d.site_id WHERE d.id = ?",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert_eq!(site, "Radio Tower TX");
+    db.close().await;
 }
 
 #[tokio::test]
@@ -263,7 +435,7 @@ async fn credential_edit_keeps_serial_and_bad_proof_cannot_promote() {
     );
 
     let mut edit = device(fixture.fence.site_id);
-    edit.model = "TNA-301".into();
+    edit.model = Some("TNA-301".into());
     fixture
         .inventory
         .change(
@@ -435,6 +607,41 @@ async fn readback_requires_the_job_key_and_current_device_result() {
     );
     assert_eq!(readback(id + 1, &key).await.unwrap(), None);
     assert_eq!(readback(id, "different-key").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn discovered_identity_never_overwrites_identified_device() {
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new(&root).await;
+    fixture.approve_first_pin().await;
+    let (lease, now) = fixture.claim(1).await;
+    let conflicting = PollResult::Verified {
+        identity: Identity {
+            model: "TNA-301".into(),
+            role: read_contract::Role::Ap,
+            serial: "identified-serial".into(),
+            firmware: "3.5".into(),
+            interface_macs: Vec::new(),
+            peers: None,
+        },
+        discovered: Some(crate::read_contract::DiscoveredIdentity {
+            vendor: "tachyon".into(),
+            model: "TNA-303X".into(),
+            role: read_contract::Role::Cpe,
+        }),
+    };
+    assert!(
+        fixture
+            .record(&lease, now, fixture.at(9), conflicting)
+            .await
+    );
+    let saved: (String, String, String) =
+        sqlx::query_as("SELECT vendor, model, role FROM devices WHERE id = ?")
+            .bind(fixture.fence.device_id)
+            .fetch_one(&fixture.inventory.store.database)
+            .await
+            .unwrap();
+    assert_eq!(saved, ("tachyon".into(), "tna-301".into(), "ap".into()));
 }
 
 #[tokio::test]

@@ -390,6 +390,16 @@ impl InventoryActor {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn admin_for_test() -> Self {
+        Self(User {
+            id: 2,
+            username: "test-admin".into(),
+            role: Role::Admin,
+            enabled: true,
+        })
+    }
+
     pub(crate) fn is_admin(&self) -> bool {
         self.0.role == Role::Admin
     }

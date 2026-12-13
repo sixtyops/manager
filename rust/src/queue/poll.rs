@@ -16,7 +16,8 @@ macro_rules! tachyon_poll_sql {
             $before,
             "((vendor = 'tachyon' COLLATE NOCASE AND model COLLATE NOCASE IN ('TNA-301', 'TNA-303X', 'TNA-303L-65'))
                OR (vendor = 'cambium' COLLATE NOCASE AND model COLLATE NOCASE IN ('ePMP 4600', 'ePMP 4616'))
-               OR (vendor = 'ubiquiti' COLLATE NOCASE AND model COLLATE NOCASE IN ('Wave-Nano', 'Wave-AP', 'Wave-AP-Micro')))
+               OR (vendor = 'ubiquiti' COLLATE NOCASE AND model COLLATE NOCASE IN ('Wave-Nano', 'Wave-AP', 'Wave-AP-Micro'))
+               OR (vendor = 'unknown' COLLATE NOCASE AND model = 'unknown' COLLATE NOCASE))
              AND role IN ('ap', 'cpe')",
             $after
         )
