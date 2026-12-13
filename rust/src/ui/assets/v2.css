@@ -605,3 +605,103 @@ dialog.modal p { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
 }
 .audit-verification { padding: 12px 16px; margin: 12px 0; border: 2px solid var(--success-text); border-radius: 6px; background: var(--success-bg); color: var(--success-text); font-weight: 700; }
 .audit-verification-alert { border-color: var(--danger-text); background: var(--danger); color: var(--danger-fill-text); }
+
+/* Topology tree, live pill, and filter chips */
+.filter-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+.chip {
+  border: 1px solid var(--control-border);
+  background: var(--surface-subtle);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font: 500 12.5px/1.2 var(--font-sans);
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.chip[aria-pressed="true"] { background: var(--primary-fill); border-color: var(--primary-fill); color: var(--primary-fill-text); }
+
+.site-row th.site-header-cell {
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-size: 13px;
+  white-space: normal;
+}
+.site-name { font-weight: 600; }
+.tree-toggle {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  padding: 2px 6px;
+  margin-right: 4px;
+  font: inherit;
+  line-height: 1;
+  min-height: 24px;
+  min-width: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+tr.level-1 td:first-child { padding-left: 28px; }
+tr.level-2 td:first-child { padding-left: 52px; }
+
+.status-dot { width: 10px; height: 10px; display: inline-block; flex: none; margin-right: 6px; vertical-align: middle; }
+.dot-good { background: var(--success); border-radius: 50%; }
+.dot-warn { background: var(--warning); clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.dot-bad { background: var(--danger); }
+.dot-offline { background: transparent; border: 2px solid var(--muted); }
+
+.viewer-banner {
+  border: 1px solid var(--warning);
+  border-left: 4px solid var(--warning);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  border-radius: 6px;
+  padding: 9px 14px;
+  font-size: 12.5px;
+}
+.viewer-banner p { margin: 0; }
+
+.backup-download { margin-left: 8px; text-decoration: none; display: inline-block; }
+a.ext-link { text-decoration: none; display: inline-block; font-family: var(--font-mono); font-size: 12px; }
+
+/* Colorized config diff */
+.diff-controls { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 8px 0 10px; }
+.diff-box {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 6px 0;
+  overflow-x: auto;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.diff-line { padding: 1px 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-add { background: var(--success-bg); color: var(--success-text); }
+.diff-remove { background: var(--danger-bg); color: var(--danger-text); }
+.diff-context { color: var(--text); }
+
+/* Styled auth pages (/login, /setup) sharing the dashboard tokens */
+.auth-page { background: var(--page-bg); color: var(--text); padding-bottom: 0; }
+.auth-shell { min-height: 100vh; display: grid; place-items: center; padding: 24px 16px; }
+.auth-card {
+  width: min(420px, 100%);
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--primary-fill);
+  border-radius: 8px;
+  padding: 24px;
+}
+.auth-card h1 { margin: 0 0 6px; font-size: 18px; }
+.auth-card form { margin: 12px 0 0; }
+.auth-card input { width: 100%; }
+.auth-card small { color: var(--muted); font-size: 12px; }
+.auth-card .notice-error { margin: 8px 0; }
+.auth-card button[type="submit"], .auth-card button:not([type]) { width: 100%; }
+
+@media (max-width: 768px) {
+  .diff-controls { grid-template-columns: 1fr; }
+  .chip { min-height: 44px; }
+}

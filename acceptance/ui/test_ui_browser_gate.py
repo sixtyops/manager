@@ -108,6 +108,11 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
 
             # 1. Setup -> Login flow using real browser forms and semantic locators.
             page.goto(f"{manager.url}/setup", wait_until="networkidle")
+            # Styled auth pages: /static/v2.css loads unauthenticated with 200.
+            css_resp = page.request.get(f"{manager.url}/static/v2.css")
+            assert css_resp.status == 200, f"/static/v2.css returned {css_resp.status}"
+            assert page.locator('link[rel="stylesheet"][href="/static/v2.css"]').count() == 1
+            _assert_axe_clean(page, "styled /setup page")
             page.get_by_label("Your username").fill("alex.smith")
             page.get_by_label("New password").fill(admin_password)
             page.get_by_label("Confirm password").fill(admin_password)
@@ -231,61 +236,67 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             import json as _json
 
             def _mock_pending(route):
-                url = route.request.url
-                if "/api/aps" in url:
-                    body = {
-                        "aps": [
-                            {
-                                "id": 9902,
-                                "ip": "100.66.52.250",
-                                "site_id": 91,
-                                "vendor": "unknown",
-                                "model": "unknown",
-                                "role": "ap",
-                                "parent_device_id": None,
-                                "status": "offline",
-                                "last_seen_at": None,
-                                "last_seen": None,
-                                "last_error": "trust_pending",
-                                "firmware_version": None,
-                                "observed_snmp_location": None,
-                                "snmp_location_mismatch": False,
-                                "pending_fingerprint": "ab" * 32,
-                                "pinned": False,
-                            }
-                        ]
-                    }
-                elif "/api/cpes" in url:
-                    body = {"cpes": []}
-                elif "/api/sites" in url:
-                    body = {
-                        "sites": [
-                            {
-                                "id": 91,
-                                "name": "Lab Bench A",
-                                "location": None,
-                                "latitude": None,
-                                "longitude": None,
-                            }
-                        ]
-                    }
-                else:
-                    body = {}
+                body = {
+                    "sites": [
+                        {
+                            "id": 91,
+                            "name": "Lab Bench A",
+                            "location": None,
+                            "latitude": None,
+                            "longitude": None,
+                            "aps": [
+                                {
+                                    "id": 9902,
+                                    "ip": "100.66.52.250",
+                                    "site_id": 91,
+                                    "vendor": "unknown",
+                                    "model": "unknown",
+                                    "role": "ap",
+                                    "parent_device_id": None,
+                                    "status": "offline",
+                                    "last_seen_at": None,
+                                    "last_seen": None,
+                                    "last_error": "trust_pending",
+                                    "firmware_version": None,
+                                    "observed_snmp_location": None,
+                                    "snmp_location_mismatch": False,
+                                    "pending_fingerprint": "ab" * 32,
+                                    "pinned": False,
+                                    "cpes": [],
+                                }
+                            ],
+                            "unlinked_cpes": [],
+                            "switches": [],
+                        }
+                    ],
+                    "total_aps": 1,
+                    "total_cpes": 0,
+                    "total_switches": 0,
+                    "overall_health": {"green": 0, "yellow": 1, "red": 0},
+                    "last_updated": "2026-01-01T00:00:00Z",
+                    "climate": None,
+                }
                 route.fulfill(status=200, content_type="application/json", body=_json.dumps(body))
 
-            page.route("**/api/aps*", _mock_pending)
-            page.route("**/api/cpes*", _mock_pending)
-            page.route("**/api/switches*", _mock_pending)
-            page.route("**/api/sites*", _mock_pending)
+            page.route("**/api/topology*", _mock_pending)
             page.reload(wait_until="domcontentloaded")
             page.locator("#fleet-rows .pill.warning", has_text="needs trust").first.wait_for(timeout=10000)
             page.get_by_role("button", name="Trust this radio").wait_for(timeout=10000)
             assert page.locator("#kpi-pins").inner_text().strip() == "1"
+            # Collapsible site hierarchy header renders for the topology site.
+            page.get_by_role("button", name="Collapse site Lab Bench A").wait_for(timeout=10000)
+            page.locator("#fleet-rows").get_by_text("Lab Bench A").first.wait_for(timeout=10000)
             _assert_axe_clean(page, "desktop light pending-trust Fleet")
-            page.unroute("**/api/aps*")
-            page.unroute("**/api/cpes*")
-            page.unroute("**/api/switches*")
-            page.unroute("**/api/sites*")
+            # Edit Radio modal opens with the device IP and closes cleanly.
+            from playwright.sync_api import expect as pw_expect
+
+            page.get_by_role("button", name="Edit").first.click()
+            edit_dialog = page.locator("#edit-device-dialog")
+            pw_expect(edit_dialog).to_be_visible()
+            pw_expect(edit_dialog.locator('[name=ip]')).to_have_value("100.66.52.250")
+            edit_dialog.get_by_role("button", name="Cancel").click()
+            pw_expect(edit_dialog).to_be_hidden()
+            page.unroute("**/api/topology*")
 
             # 4c. SNMP location mismatch badge + YubiKey-routed fix action, in
             # both themes. The fleet API is stubbed for this render check only;
@@ -293,48 +304,74 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             import json as _json
 
             def _mock_fleet(route):
-                url = route.request.url
-                if "/api/aps" in url:
-                    body = {
-                        "aps": [
-                            {
-                                "id": 9901,
-                                "ip": "100.66.52.249",
-                                "site_id": 91,
-                                "vendor": "tachyon",
-                                "model": "TNA-301",
-                                "role": "ap",
-                                "parent_device_id": None,
-                                "status": "online",
-                                "measured_status": "online",
-                                "last_seen_at": None,
-                                "last_seen": None,
-                                "firmware_version": "1.0",
-                                "observed_snmp_location": "Radio Tower TX",
-                                "snmp_location_mismatch": True,
-                                "pending_fingerprint": None,
-                            }
-                        ]
-                    }
-                elif "/api/sites" in url:
-                    body = {
-                        "sites": [
-                            {
-                                "id": 91,
-                                "name": "Lab Bench A",
-                                "location": None,
-                                "latitude": None,
-                                "longitude": None,
-                            }
-                        ]
-                    }
-                else:
-                    body = {}
+                ap = {
+                    "id": 9901,
+                    "ip": "100.66.52.249",
+                    "site_id": 91,
+                    "vendor": "tachyon",
+                    "model": "TNA-301",
+                    "role": "ap",
+                    "parent_device_id": None,
+                    "status": "online",
+                    "measured_status": "online",
+                    "last_seen_at": None,
+                    "last_seen": None,
+                    "firmware_version": "1.0",
+                    "observed_snmp_location": "Radio Tower TX",
+                    "snmp_location_mismatch": True,
+                    "pending_fingerprint": None,
+                    "pinned": True,
+                }
+                cpe = {
+                    "id": 9903,
+                    "ip": "100.66.52.251",
+                    "site_id": 91,
+                    "vendor": "tachyon",
+                    "model": "TNA-302",
+                    "role": "cpe",
+                    "parent_device_id": 9901,
+                    "status": "online",
+                    "measured_status": "online",
+                    "last_seen_at": None,
+                    "last_seen": None,
+                    "firmware_version": "1.0",
+                    "observed_snmp_location": None,
+                    "snmp_location_mismatch": False,
+                    "pending_fingerprint": None,
+                    "pinned": True,
+                }
+                ap["cpes"] = [cpe]
+                body = {
+                    "sites": [
+                        {
+                            "id": 91,
+                            "name": "Lab Bench A",
+                            "location": None,
+                            "latitude": None,
+                            "longitude": None,
+                            "aps": [ap],
+                            "unlinked_cpes": [],
+                            "switches": [],
+                        }
+                    ],
+                    "total_aps": 1,
+                    "total_cpes": 1,
+                    "total_switches": 0,
+                    "overall_health": {"green": 2, "yellow": 0, "red": 0},
+                    "last_updated": "2026-01-01T00:00:00Z",
+                    "climate": None,
+                }
                 route.fulfill(status=200, content_type="application/json", body=_json.dumps(body))
 
-            page.route("**/api/aps*", _mock_fleet)
-            page.route("**/api/sites*", _mock_fleet)
+            page.route("**/api/topology*", _mock_fleet)
             page.reload(wait_until="domcontentloaded")
+            # Hierarchy: the child CPE renders under its AP, and collapsing
+            # the site hides it until the site is expanded again.
+            page.get_by_role("cell", name="100.66.52.251").wait_for(timeout=10000)
+            page.get_by_role("button", name="Collapse site Lab Bench A").click()
+            pw_expect(page.get_by_role("cell", name="100.66.52.251")).to_be_hidden()
+            page.get_by_role("button", name="Expand site Lab Bench A").click()
+            page.get_by_role("cell", name="100.66.52.251").wait_for(timeout=10000)
             page.get_by_text(
                 'Radio says "Radio Tower TX" · Site expects "Lab Bench A"'
             ).wait_for(timeout=10000)
@@ -383,8 +420,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             _assert_axe_clean(page, "desktop dark SNMP staged arming")
             page.emulate_media(color_scheme="light")
             page.unroute("**/snmp-location/stage*")
-            page.unroute("**/api/aps*")
-            page.unroute("**/api/sites*")
+            page.unroute("**/api/topology*")
             page.reload(wait_until="domcontentloaded")
             page.get_by_role("cell", name="100.66.52.249").wait_for(timeout=10000)
 
@@ -393,8 +429,12 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             # The configs endpoints are stubbed for this render check only.
             page.get_by_role("tab", name="Fleet").click()
 
+            config_diff_urls: list[str] = []
+
             def _mock_configs(route):
                 url = route.request.url
+                if "/diff" in url:
+                    config_diff_urls.append(url)
                 if "/latest" in url:
                     body = {
                         "id": 2,
@@ -421,6 +461,33 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             pw_expect(page.locator("#config-view-dialog")).to_be_visible()
             pw_expect(page.locator("#config-view-latest")).to_contain_text("time.example.com")
             pw_expect(page.locator("#config-view-diff")).to_contain_text("/ntp")
+            # 2-snapshot picker: A defaults to oldest, B to newest, and the
+            # diff renders colorized addition and removal lines.
+            pw_expect(page.locator("#config-view-diff-controls")).to_be_visible()
+            pw_expect(page.locator("#config-diff-a")).to_have_value("1")
+            pw_expect(page.locator("#config-diff-b")).to_have_value("2")
+            pw_expect(page.locator("#config-view-diff .diff-add")).to_contain_text("time.example.com")
+            pw_expect(page.locator("#config-view-diff .diff-remove")).to_contain_text("old.example.com")
+            with page.expect_response(
+                lambda r: "/diff" in r.url and "a=2" in r.url and "b=2" in r.url,
+                timeout=10000,
+            ):
+                page.locator("#config-diff-a").select_option("2")
+            pw_expect(page.locator("#config-view-diff .diff-add")).to_contain_text("time.example.com")
+            with page.expect_response(
+                lambda r: "/diff" in r.url and "a=2" in r.url and "b=1" in r.url,
+                timeout=10000,
+            ):
+                page.locator("#config-diff-b").select_option("1")
+            pw_expect(page.locator("#config-view-diff")).to_contain_text("/ntp")
+            from urllib.parse import parse_qs, urlparse
+
+            diff_params = [
+                parse_qs(urlparse(u).query) for u in config_diff_urls
+            ]
+            assert any(
+                p.get("a") == ["2"] and p.get("b") == ["1"] for p in diff_params
+            ), f"changing diff selectors did not fire /diff with a=2&b=1: {config_diff_urls}"
             page.locator("#config-view-close").click()
             pw_expect(page.locator("#config-view-dialog")).to_be_hidden()
             page.get_by_role("button", name="View config").first.click()

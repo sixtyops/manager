@@ -41,6 +41,10 @@
       </div>
     </section>
 
+    <section class="viewer-banner" id="viewer-banner" role="status" hidden>
+      <p><strong>Read-only viewer.</strong> You can view radios, configs, and history. Write actions are hidden for the viewer role.</p>
+    </section>
+
     <section class="kpi-strip" aria-label="Fleet summary">
       <button type="button" class="stat-card" data-jump-tab="fleet" data-fleet-filter="all">
         <span class="stat-label">Radios online</span>
@@ -143,7 +147,14 @@
             <button type="button" id="open-site-dialog" class="button">Add site</button>
             <button type="button" id="open-device-dialog" class="button primary">Add radio</button>
             <button type="button" id="refresh-fleet" class="button">Refresh</button>
+            <span id="live-pill" class="pill warning" data-state="closed">Reconnecting…</span>
           </div>
+        </div>
+        <div class="filter-chips" role="group" aria-label="Fleet status filter">
+          <button type="button" class="chip" data-fleet-chip="all" aria-pressed="true">All (<span id="chip-count-all">0</span>)</button>
+          <button type="button" class="chip" data-fleet-chip="online" aria-pressed="false">Online (<span id="chip-count-online">0</span>)</button>
+          <button type="button" class="chip" data-fleet-chip="pending_pin" aria-pressed="false">Needs trust (<span id="chip-count-pending_pin">0</span>)</button>
+          <button type="button" class="chip" data-fleet-chip="offline" aria-pressed="false">Offline (<span id="chip-count-offline">0</span>)</button>
         </div>
         <div id="fleet-error" class="inline-alert danger" role="alert" hidden></div>
         <div class="table-wrap">
@@ -439,8 +450,16 @@
     <div id="config-view-history" class="stack"></div>
     <h3>Latest config</h3>
     <pre id="config-view-latest" class="mono-code"></pre>
-    <h3>Changes between oldest and newest backup</h3>
-    <pre id="config-view-diff" class="mono-code"></pre>
+    <h3>Changes between snapshots</h3>
+    <div id="config-view-diff-controls" class="diff-controls" hidden>
+      <label>Compare snapshot A
+        <select id="config-diff-a"></select>
+      </label>
+      <label>Compare snapshot B
+        <select id="config-diff-b"></select>
+      </label>
+    </div>
+    <div id="config-view-diff" class="diff-box" aria-live="polite"></div>
     <div class="modal-actions">
       <button type="button" id="config-view-close" class="button primary">Close</button>
     </div>
@@ -464,6 +483,33 @@
       <div class="modal-actions">
         <button type="button" id="site-cancel" class="button">Cancel</button>
         <button type="submit" class="button primary">Create site</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="edit-device-dialog" class="modal modal-wide" aria-labelledby="edit-device-dialog-title">
+    <h2 id="edit-device-dialog-title">Edit radio</h2>
+    <p>Update the radio address, site, role, or parent AP. Leave both blank to keep the current radio login, or enter both username and password to rotate credentials.</p>
+    <form id="edit-device-form">
+      <label>Radio IP address<input name="ip" required placeholder="e.g. 100.66.52.249"></label>
+      <label>Site
+        <select name="site_id" id="edit-site" required></select>
+      </label>
+      <label>Role
+        <select name="role" id="edit-role">
+          <option value="ap">AP radio</option>
+          <option value="cpe">CPE radio</option>
+        </select>
+      </label>
+      <label>Parent AP
+        <select name="parent_device_id" id="edit-parent"></select>
+      </label>
+      <label>Radio login username (blank to keep saved)<input name="username" autocomplete="off" placeholder="Leave blank to keep saved username"></label>
+      <label>Radio login password (blank to keep saved)<input name="password" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved password"></label>
+      <div id="edit-device-dialog-error" class="notice-error" role="alert"></div>
+      <div class="modal-actions">
+        <button type="button" id="edit-device-cancel" class="button">Cancel</button>
+        <button type="submit" class="button primary">Save changes</button>
       </div>
     </form>
   </dialog>
