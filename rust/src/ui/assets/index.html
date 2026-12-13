@@ -433,6 +433,15 @@
       <label>Radio login username<input name="username" required autocomplete="off" placeholder="admin"></label>
       <label>Radio login password<input name="password" required type="password" autocomplete="new-password"></label>
       <p class="subcopy">Manager discovers the manufacturer, model, role, firmware, and site from the radio after you trust its certificate.</p>
+      <div id="device-trust-panel" hidden>
+        <p id="device-probe-status" role="status"></p>
+        <p id="device-trust-row" hidden>Radio certificate fingerprint (SHA-256): <code id="device-trust-fingerprint" class="mono"></code></p>
+        <div class="modal-actions">
+          <button type="button" id="device-trust-back" class="button">Back</button>
+          <button type="button" id="device-trust-anyway" class="button" hidden>Add anyway (trust later)</button>
+          <button type="button" id="device-trust-connect" class="button primary" hidden>Trust &amp; connect</button>
+        </div>
+      </div>
       <div id="device-dialog-error" class="notice-error" role="alert"></div>
       <div class="modal-actions">
         <button type="button" id="device-cancel" class="button">Cancel</button>

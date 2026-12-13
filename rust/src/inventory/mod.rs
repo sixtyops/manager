@@ -1,5 +1,6 @@
 pub(crate) mod observation;
 pub(crate) mod poll_targets;
+pub(crate) mod probe;
 mod realtime;
 mod relocation;
 pub(crate) mod snmp_sync;
@@ -100,6 +101,7 @@ struct DeviceInput {
     parent_device_id: Option<i64>,
     username: Option<Zeroizing<String>>,
     password: Option<Zeroizing<String>>,
+    approved_fingerprint: Option<String>,
 }
 
 const UNASSIGNED_SITE: &str = "Unassigned";
@@ -127,6 +129,10 @@ struct Device {
     observed_snmp_location: Option<String>,
     #[sqlx(default)]
     snmp_location_mismatch: bool,
+    #[sqlx(default)]
+    pending_fingerprint: Option<String>,
+    #[sqlx(default)]
+    pinned: bool,
 }
 
 enum Change {
@@ -175,6 +181,8 @@ impl Inventory {
     ) -> Result<Vec<Device>, InventoryError> {
         Ok(sqlx::query_as(
             "SELECT s.*, s.last_seen_at AS last_seen, d.firmware_version, d.last_error,
+                    CASE WHEN d.pending_fingerprint IS NULL THEN NULL ELSE lower(hex(d.pending_fingerprint)) END AS pending_fingerprint,
+                    (d.pinned_fingerprint IS NOT NULL) AS pinned,
                     d.observed_snmp_location,
                     CASE WHEN d.observed_snmp_location IS NOT NULL
                               AND trim(d.observed_snmp_location) <> ''
@@ -208,14 +216,49 @@ impl Inventory {
                     "site.created"
                 },
             ),
-            Change::SaveDevice(id, input) => (
-                self.save_device(&mut tx, id, input).await?,
-                if id.is_some() {
-                    "device.updated"
-                } else {
-                    "device.created"
-                },
-            ),
+            Change::SaveDevice(id, input) => {
+                let approved_pin = match &input.approved_fingerprint {
+                    Some(value) => {
+                        Some(probe::parse_fingerprint(value).ok_or(InventoryError::Input)?)
+                    }
+                    None => None,
+                };
+                if approved_pin.is_some() {
+                    // Inline trust is create-only and admin-only. Re-pinning
+                    // an existing device must use pin-approval, which checks
+                    // the recorded pending fingerprint.
+                    if !actor.is_admin() {
+                        return Err(InventoryError::Forbidden);
+                    }
+                    if id.is_some() {
+                        return Err(InventoryError::Input);
+                    }
+                }
+                let device_id = self.save_device(&mut tx, id, input).await?;
+                if let Some(pin) = approved_pin {
+                    sqlx::query(
+                        "UPDATE devices SET pinned_fingerprint = ?1, pending_fingerprint = NULL,
+                         pin_approved_by = ?2, pin_approved_at = unixepoch(), next_poll_at = 0
+                         WHERE id = ?3",
+                    )
+                    .bind(pin.as_slice())
+                    .bind(actor.identity().1)
+                    .bind(device_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    actor
+                        .record(&mut tx, "device.pin_approved", device_id)
+                        .await?;
+                }
+                (
+                    device_id,
+                    if id.is_some() {
+                        "device.updated"
+                    } else {
+                        "device.created"
+                    },
+                )
+            }
             Change::DeleteSite(id) | Change::DeleteDevice(id) => {
                 let (query, action) = if matches!(change, Change::DeleteSite(_)) {
                     ("DELETE FROM sites WHERE id = ?", "site.deleted")
