@@ -90,7 +90,7 @@ pub(super) fn scrub(
 /// vendor case tries every known path. Native Cambium and Ubiquiti configs
 /// nest under `native`, so both shapes are accepted. Returns the trimmed
 /// location, or `None` when every candidate is missing or blank.
-pub(super) fn extract_snmp_location(vendor: &str, config: &Value) -> Option<String> {
+pub(crate) fn extract_snmp_location(vendor: &str, config: &Value) -> Option<String> {
     const TACHYON: [&str; 3] = [
         "/services/snmp/location",
         "/system/location",

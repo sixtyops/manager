@@ -68,6 +68,8 @@ pub use config::ConfigError;
 pub mod cambium;
 #[path = "../../src/devices/ubiquiti/read.rs"]
 pub mod ubiquiti;
+#[path = "../../src/devices/mod.rs"]
+pub mod devices;
 
 #[path = "session.rs"]
 mod session;

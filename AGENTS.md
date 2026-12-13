@@ -256,6 +256,7 @@ components, and operator terms for Manager 2.0 rather than redesigning from scra
 The design system and [North Star v3](docs/north-star.md) take precedence
 over generic design or marketing defaults. Distinguish shipped behavior from targets.
 
+For any PR touching `rust/src/devices/`, read `.claude/skills/vendor-driver/SKILL.md` and register models in `rust/src/devices/registry.rs`.
 Read `.claude/skills/manager-ui/SKILL.md` for all Manager 2.0 UI work
 (`rust/src/ui/assets/`, `static/`, and `updater/templates/`). Do not use
 `.claude/skills/frontend-design/SKILL.md` for the Manager operator console —

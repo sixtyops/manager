@@ -105,9 +105,7 @@ async fn read_document(
     let (identity, config, cookie) =
         read_session(&client, &base, credential, &verifier, target, true).await?;
     if identity.firmware != firmware
-        || !["TNA-301", "TNA-303X", "TNA-303L-65"]
-            .iter()
-            .any(|model| identity.model.eq_ignore_ascii_case(model))
+        || !crate::devices::registry::is_supported_tachyon_write_model(&identity.model)
     {
         return Err(ReadError::IdentityMismatch);
     }

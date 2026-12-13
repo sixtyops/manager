@@ -1,0 +1,274 @@
+//! Single source of truth for supported vendors and models.
+//!
+//! Register every supported model here first. The poll SQL, backup,
+//! SNMP location extraction, and the Tachyon write gate must agree with
+//! this registry. `scripts/lint_vendors.py` enforces the same agreement
+//! mechanically, and the conformance tests below fail closed on drift.
+//! See `.claude/skills/vendor-driver/SKILL.md` before adding a model.
+
+/// One supported vendor model and the capabilities proven for it.
+///
+/// Keep write and firmware flags `false` until live dev-hardware bench
+/// proof with two read-backs proves the capability for that exact model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // One flag per proven capability.
+pub struct ModelSpec {
+    pub vendor: &'static str,
+    pub model: &'static str,
+    pub family: &'static str,
+    pub supports_ap: bool,
+    pub supports_cpe: bool,
+    pub supports_backup: bool,
+    pub supports_snmp_location: bool,
+    pub supports_config_write: bool,
+    pub supports_firmware: bool,
+}
+
+/// Vendors Manager can poll, back up, and extract SNMP location from.
+pub const SUPPORTED_VENDORS: &[&str] = &["tachyon", "cambium", "ubiquiti"];
+
+/// Every supported `(vendor, model)` pair. Add new models here first.
+pub const SUPPORTED_MODELS: &[ModelSpec] = &[
+    ModelSpec {
+        vendor: "tachyon",
+        model: "TNA-301",
+        family: "tachyon",
+        supports_ap: true,
+        supports_cpe: true,
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: true,
+        supports_firmware: true,
+    },
+    ModelSpec {
+        vendor: "tachyon",
+        model: "TNA-303X",
+        family: "tachyon",
+        supports_ap: true,
+        supports_cpe: true,
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: true,
+        supports_firmware: true,
+    },
+    ModelSpec {
+        vendor: "tachyon",
+        model: "TNA-303L-65",
+        family: "tachyon",
+        supports_ap: true,
+        supports_cpe: true,
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: true,
+        supports_firmware: false,
+    },
+    ModelSpec {
+        vendor: "cambium",
+        model: "ePMP 4600",
+        family: "epmp",
+        supports_ap: true,
+        supports_cpe: false,
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: false,
+        supports_firmware: true,
+    },
+    ModelSpec {
+        vendor: "cambium",
+        model: "ePMP 4616",
+        family: "epmp",
+        supports_ap: false,
+        supports_cpe: true,
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: false,
+        supports_firmware: true,
+    },
+    ModelSpec {
+        vendor: "ubiquiti",
+        model: "Wave-Nano",
+        family: "wave",
+        supports_ap: false,
+        supports_cpe: true,
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: false,
+        supports_firmware: true,
+    },
+    ModelSpec {
+        vendor: "ubiquiti",
+        model: "Wave-AP",
+        family: "wave",
+        supports_ap: true,
+        supports_cpe: false,
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: false,
+        supports_firmware: true,
+    },
+    ModelSpec {
+        vendor: "ubiquiti",
+        model: "Wave-AP-Micro",
+        family: "wave",
+        supports_ap: true,
+        supports_cpe: false,
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: false,
+        supports_firmware: false,
+    },
+];
+
+/// Return true when `vendor` is a supported vendor. Matching ignores case.
+#[must_use]
+pub fn is_supported_vendor(vendor: &str) -> bool {
+    SUPPORTED_VENDORS
+        .iter()
+        .any(|supported| supported.eq_ignore_ascii_case(vendor))
+}
+
+/// Find the spec for one `(vendor, model)` pair. Matching ignores case.
+#[must_use]
+pub fn find_model(vendor: &str, model: &str) -> Option<&'static ModelSpec> {
+    SUPPORTED_MODELS.iter().find(|spec| {
+        spec.vendor.eq_ignore_ascii_case(vendor) && spec.model.eq_ignore_ascii_case(model)
+    })
+}
+
+/// Iterate every registered model for one vendor. Matching ignores case.
+pub fn models_for_vendor(vendor: &str) -> impl Iterator<Item = &'static ModelSpec> {
+    SUPPORTED_MODELS
+        .iter()
+        .filter(move |spec| spec.vendor.eq_ignore_ascii_case(vendor))
+}
+
+/// Return true when the Tachyon config write gate accepts `model`.
+///
+/// This is the one allowlist for full-document Tachyon writes. The gate
+/// stays fail-closed for unregistered models and for models without
+/// proven config-write support.
+#[must_use]
+pub fn is_supported_tachyon_write_model(model: &str) -> bool {
+    find_model("tachyon", model).is_some_and(|spec| spec.supports_config_write)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{
+        SUPPORTED_MODELS, SUPPORTED_VENDORS, find_model, is_supported_tachyon_write_model,
+        is_supported_vendor, models_for_vendor,
+    };
+    use crate::queue::poll::tachyon_poll_sql;
+
+    #[test]
+    fn registry_has_no_duplicates_and_only_supported_vendors() {
+        assert_eq!(SUPPORTED_MODELS.len(), 8);
+        for (index, spec) in SUPPORTED_MODELS.iter().enumerate() {
+            assert!(is_supported_vendor(spec.vendor), "{}", spec.vendor);
+            assert!(
+                SUPPORTED_MODELS[index + 1..]
+                    .iter()
+                    .all(|other| !(other.vendor.eq_ignore_ascii_case(spec.vendor)
+                        && other.model.eq_ignore_ascii_case(spec.model))),
+                "duplicate registry entry for {} {}",
+                spec.vendor,
+                spec.model
+            );
+        }
+        for vendor in SUPPORTED_VENDORS {
+            assert!(models_for_vendor(vendor).next().is_some(), "{vendor}");
+        }
+    }
+
+    #[test]
+    fn poll_sql_accepts_every_registered_model_and_rejects_unregistered() {
+        let sql = tachyon_poll_sql!("SELECT id FROM devices WHERE ", " AND 1");
+        for spec in SUPPORTED_MODELS {
+            assert!(
+                sql.contains(&format!("vendor = '{}'", spec.vendor)),
+                "poll SQL missing vendor {}",
+                spec.vendor
+            );
+            assert!(
+                sql.contains(&format!("'{}'", spec.model)),
+                "poll SQL missing model {} {}",
+                spec.vendor,
+                spec.model
+            );
+        }
+        assert!(!sql.contains("TNA-999"));
+        assert!(find_model("tachyon", "TNA-999").is_none());
+        assert!(find_model("tachyon", "ePMP 4600").is_none());
+    }
+
+    #[test]
+    fn every_vendor_is_accepted_by_snmp_location_extractor() {
+        for spec in SUPPORTED_MODELS {
+            assert!(
+                spec.supports_snmp_location,
+                "{} {}",
+                spec.vendor, spec.model
+            );
+        }
+        let cases: [(&str, serde_json::Value); 3] = [
+            ("tachyon", json!({"general": {"location": "Site A"}})),
+            (
+                "cambium",
+                json!({"device_props": {"snmpSystemLocation": "Site A"}}),
+            ),
+            (
+                "ubiquiti",
+                json!({"services": {"snmpAgent": {"location": "Site A"}}}),
+            ),
+        ];
+        for vendor in SUPPORTED_VENDORS {
+            let config = cases
+                .iter()
+                .find(|(case_vendor, _)| case_vendor == vendor)
+                .map(|(_, config)| config.clone());
+            assert!(config.is_some(), "no extractor case for {vendor}");
+            let location = crate::snapshots::scrub::extract_snmp_location(
+                vendor,
+                config.as_ref().unwrap_or(&json!({})),
+            );
+            assert_eq!(location.as_deref(), Some("Site A"), "{vendor}");
+        }
+    }
+
+    #[test]
+    fn every_vendor_is_recognized_by_polling_vendors() {
+        let source = include_str!("../polling/vendors.rs");
+        for vendor in SUPPORTED_VENDORS {
+            assert!(
+                source.contains(&format!("\"{vendor}\"")),
+                "polling/vendors.rs missing vendor {vendor}"
+            );
+        }
+    }
+
+    #[test]
+    fn tachyon_write_gate_is_case_insensitive_and_fail_closed() {
+        assert!(is_supported_tachyon_write_model("TNA-301"));
+        assert!(is_supported_tachyon_write_model("tna-303x"));
+        assert!(is_supported_tachyon_write_model("TNA-303L-65"));
+        assert!(!is_supported_tachyon_write_model("ePMP 4600"));
+        assert!(!is_supported_tachyon_write_model("TNA-999"));
+        assert!(!is_supported_tachyon_write_model(""));
+    }
+
+    #[test]
+    fn helper_lookups_match_the_registry() {
+        assert!(is_supported_vendor("Tachyon"));
+        assert!(!is_supported_vendor("bogus-vendor"));
+        assert_eq!(
+            find_model("CAMBium", "epmp 4600").map(|spec| spec.model),
+            Some("ePMP 4600")
+        );
+        assert_eq!(models_for_vendor("tachyon").count(), 3);
+        assert_eq!(models_for_vendor("cambium").count(), 2);
+        assert_eq!(models_for_vendor("ubiquiti").count(), 3);
+        assert_eq!(models_for_vendor("bogus").count(), 0);
+    }
+}
