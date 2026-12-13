@@ -351,6 +351,109 @@ async fn wave_only_retries_an_expired_authenticated_session() {
     }
 }
 
+#[tokio::test]
+async fn wave_mac_only_device_uses_namespaced_wave_mac_as_serial() {
+    let fake = Fake::start("mac_only").await;
+    let result = fake
+        .poll(
+            &expected("Wave-Nano", Role::Cpe, None),
+            Some(fake.pin),
+            2000,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, WaveReadOutcome::Verified { identity, .. } if identity.serial == "wave-mac:AC:8B:A9:BF:C7:95")
+    );
+    // Subsequent poll pinned to the stored namespaced identity matches.
+    let result = fake
+        .poll(
+            &expected("Wave-Nano", Role::Cpe, Some("wave-mac:AC:8B:A9:BF:C7:95")),
+            Some(fake.pin),
+            2000,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, WaveReadOutcome::Verified { identity, .. } if identity.serial == "wave-mac:AC:8B:A9:BF:C7:95")
+    );
+    fake.check_traffic(&[
+        PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT, PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT,
+    ]);
+
+    // A raw un-namespaced MAC pin fails closed against the namespaced identity.
+    let fake = Fake::start("mac_only").await;
+    assert_error(
+        fake.poll(
+            &expected("Wave-Nano", Role::Cpe, Some("AC:8B:A9:BF:C7:95")),
+            Some(fake.pin),
+            2000,
+        )
+        .await,
+        "identity_mismatch",
+    );
+    fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, LOGOUT]);
+
+    // A different MAC than the pinned serial rejects.
+    let fake = Fake::start("mac_only").await;
+    assert_error(
+        fake.poll(
+            &expected("Wave-Nano", Role::Cpe, Some("wave-mac:AC:8B:A9:BF:C7:96")),
+            Some(fake.pin),
+            2000,
+        )
+        .await,
+        "identity_mismatch",
+    );
+    fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, LOGOUT]);
+}
+
+#[tokio::test]
+async fn wave_mac_only_missing_or_dummy_mac_rejects() {
+    for mode in ["mac_missing", "mac_malformed", "mac_zero", "mac_broadcast"] {
+        let fake = Fake::start(mode).await;
+        assert_error(
+            fake.poll(
+                &expected("Wave-Nano", Role::Cpe, None),
+                Some(fake.pin),
+                2000,
+            )
+            .await,
+            "identity_mismatch",
+        );
+        fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, LOGOUT]);
+    }
+}
+
+#[tokio::test]
+async fn wave_serial_takes_precedence_over_mac() {
+    let fake = Fake::start("mac_and_serial").await;
+    let result = fake
+        .poll(
+            &expected("Wave-Nano", Role::Cpe, Some("FIXTURE-SERIAL")),
+            Some(fake.pin),
+            2000,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, WaveReadOutcome::Verified { identity, .. } if identity.serial == "FIXTURE-SERIAL")
+    );
+    fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT]);
+
+    let fake = Fake::start("mac_and_serial").await;
+    assert_error(
+        fake.poll(
+            &expected("Wave-Nano", Role::Cpe, Some("AC:8B:A9:BF:C7:95")),
+            Some(fake.pin),
+            2000,
+        )
+        .await,
+        "identity_mismatch",
+    );
+    fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, LOGOUT]);
+}
+
 fn assert_error(result: Result<WaveReadOutcome, WaveReadError>, expected: &str) {
     assert_eq!(
         result.err().map(|error| error.to_string()).as_deref(),

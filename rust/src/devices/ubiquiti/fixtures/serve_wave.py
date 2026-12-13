@@ -96,6 +96,19 @@ def handler(mode, traffic):
             if status == 200 and self.path == DEVICE:
                 value["identification"].update(identity)
                 value["identification"]["serialNumber"] = "FIXTURE-SERIAL"
+                mac_modes = {
+                    "mac_only": "ac:8b:a9:bf:c7:95",
+                    "mac_malformed": "ac:8b:a9:bf:c7:9g",
+                    "mac_zero": "00:00:00:00:00:00",
+                    "mac_broadcast": "ff:ff:ff:ff:ff:ff",
+                    "mac_and_serial": "ac:8b:a9:bf:c7:95",
+                }
+                if mode in mac_modes:
+                    value["identification"]["mac"] = mac_modes[mode]
+                if mode in mac_modes and mode != "mac_and_serial":
+                    del value["identification"]["serialNumber"]
+                elif mode == "mac_missing":
+                    del value["identification"]["serialNumber"]
                 if mode == "bad_firmware":
                     value["identification"]["firmwareVersion"] = " "
                 if mode == "changed_model":
