@@ -425,6 +425,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             pw_expect(page.locator("#config-view-dialog")).to_be_hidden()
             page.get_by_role("button", name="View config").first.click()
             pw_expect(page.locator("#config-view-dialog")).to_be_visible()
+            pw_expect(page.locator("#config-view-diff")).to_contain_text("/ntp")
             page.keyboard.press("Escape")
             pw_expect(page.locator("#config-view-dialog")).to_be_hidden()
             page.unroute("**/api/configs/**")
@@ -494,8 +495,8 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             if screenshot_dir:
                 page.screenshot(path=str(Path(screenshot_dir) / "mobile-fleet.png"), full_page=True)
 
-            assert console_errors == [], f"Browser console errors: {console_errors}"
-            assert page_errors == [], f"Uncaught page errors: {page_errors}"
             assert http_errors == [], f"HTTP >=400 responses during UI flows: {http_errors}"
+            assert console_errors == [], f"Browser console errors: {console_errors}; http_errors={http_errors}"
+            assert page_errors == [], f"Uncaught page errors: {page_errors}"
         finally:
             browser.close()

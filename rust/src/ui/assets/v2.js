@@ -455,7 +455,10 @@ function redactDiffLines(lines) {
   return (lines || []).map(redactDiffLine);
 }
 
+let configViewSeq = 0;
+
 async function openConfigView(ip) {
+  const seq = ++configViewSeq;
   const dialog = $('#config-view-dialog');
   const meta = $('#config-view-meta');
   const historyBox = $('#config-view-history');
@@ -470,6 +473,7 @@ async function openConfigView(ip) {
   let history = [];
   try {
     const result = await api(`/api/configs/${encIp}`);
+    if (seq !== configViewSeq || !dialog.open) return;
     history = result.history || [];
   } catch (e) {
     meta.textContent = `Could not load backup history for ${ip}: ${e.message}`;
@@ -487,6 +491,7 @@ async function openConfigView(ip) {
   if (history.length > 0) {
     try {
       const latest = await api(`/api/configs/${encIp}/latest`);
+      if (seq !== configViewSeq || !dialog.open) return;
       latestEl.textContent = JSON.stringify(redactConfig(latest.config_json ?? latest), null, 2);
       meta.textContent = `Backed-up config for ${ip} · latest backup #${value(latest, 'id')} · ${formatTime(latest.captured_at)}`;
     } catch (e) {
@@ -502,6 +507,7 @@ async function openConfigView(ip) {
       const newest = history[0].id;
       const oldest = history[history.length - 1].id;
       const diff = await api(`/api/configs/${encIp}/diff?a=${encodeURIComponent(oldest)}&b=${encodeURIComponent(newest)}`);
+      if (seq !== configViewSeq || !dialog.open) return;
       diffEl.textContent = diff.identical || !(diff.diff_lines || []).length
         ? 'No differences between the oldest and newest backups.'
         : redactDiffLines(diff.diff_lines).join('\n');
