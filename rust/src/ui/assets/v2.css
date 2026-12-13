@@ -81,6 +81,7 @@
     --warning-bg: #36270e;
     --warning-text: #fde68a;
     --danger: #b91c1c;
+    --cert-changed-accent: #f87171;
     --danger-fill-text: #ffffff;
     --danger-bg: #3b1518;
     --danger-text: #fca5a5;
@@ -92,6 +93,10 @@
   }
   /* Banner border token on dark --warning-bg keeps >= 3:1 contrast. */
   .https-disabled-banner { border-color: var(--https-off-banner-border); }
+  /* Dark --danger (#b91c1c) is under 3:1 on dark surfaces; the lighter red
+     keeps the cert-changed border and diamond dot visible. */
+  .pill.cert-changed { border-color: var(--cert-changed-accent); }
+  .dot-cert-changed { background: var(--cert-changed-accent); }
 }
 
 * { box-sizing: border-box; }
@@ -245,7 +250,7 @@ body {
 /* Fleet summary: one surface with hairline dividers. Only problem tiles get a tint. */
 .kpi-strip {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 1px;
   background: var(--border);
   border: 1px solid var(--border);
@@ -410,6 +415,8 @@ td.empty { text-align: center; color: var(--muted); padding: 22px 12px; white-sp
 .pill.warning, .pill.unknown { background: var(--warning-bg); color: var(--warning-text); }
 .pill.offline, .pill.drift, .pill.danger { background: var(--danger-bg); color: var(--danger-text); }
 .pill.https-off { background: var(--danger); color: var(--danger-fill-text); font-weight: 700; }
+.pill.not-manageable { background: var(--warning-bg); color: var(--warning-text); font-weight: 700; border: 1px solid var(--warning); }
+.pill.cert-changed { background: var(--danger-bg); color: var(--danger-text); font-weight: 700; border: 1px solid var(--danger); }
 a.button { display: inline-flex; align-items: center; text-decoration: none; }
 .https-off-action {
   background: var(--danger);
@@ -676,7 +683,6 @@ dialog.modal p { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
   .tabs { order: 3; width: 100%; border-top: 1px solid var(--rail-border); }
   .tab { padding: 10px 8px; }
   .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .stat-card:last-child { grid-column: 1 / -1; }
   .onboarding-steps { grid-template-columns: 1fr; }
   .grid.two { grid-template-columns: 1fr; }
 }
@@ -719,6 +725,7 @@ dialog.modal p { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
 .filter-chips {
   display: inline-flex;
   flex-wrap: wrap;
+  max-width: 100%;
   gap: 2px;
   padding: 3px;
   background: var(--surface-subtle);
@@ -830,6 +837,8 @@ tr.level-2 td:first-child { padding-left: 52px; }
 .dot-warn { background: var(--warning); clip-path: polygon(50% 0, 100% 100%, 0 100%); }
 .dot-bad { background: var(--danger); }
 .dot-https-off { background: var(--danger); border-radius: 50%; }
+.dot-not-manageable { background: var(--warning); clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
+.dot-cert-changed { background: var(--danger); clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
 .dot-offline { background: transparent; border: 2px solid var(--muted); }
 
 .viewer-banner {
