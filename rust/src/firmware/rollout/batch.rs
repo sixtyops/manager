@@ -9,7 +9,7 @@
 //! - Any failure in a wave immediately holds the rollout while letting sibling in-flight
 //!   attempts record their verified terminal results cleanly.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::{Json, http::StatusCode};
 use jiff::Timestamp;
@@ -345,6 +345,35 @@ async fn apply_wave_outcome(
     Ok(())
 }
 
+async fn record_wave_join_error(
+    db: &SqlitePool,
+    rollout_id: i64,
+    device_id: i64,
+) -> Result<(), RolloutError> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "UPDATE firmware_rollout_devices SET status='held' \
+         WHERE rollout_id=? AND device_id=? AND status='in_flight'",
+    )
+    .bind(rollout_id)
+    .bind(device_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE firmware_rollouts SET status='held', \
+         held_device_id=COALESCE(held_device_id, ?), \
+         held_reason=COALESCE(held_reason, 'wave_task_failed'), \
+         updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') \
+         WHERE id=? AND status IN ('queued','running','held')",
+    )
+    .bind(device_id)
+    .bind(rollout_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Dispatch a post-soak bounded parallel wave across independent sites (`max_concurrent` in `2..=16`).
 #[expect(
     clippy::too_many_lines,
@@ -450,12 +479,14 @@ pub(super) async fn execute_wave(
         .await
         .map_err(|error| err_response(&error))?;
     let mut tasks = JoinSet::new();
+    let mut task_devices = HashMap::new();
     for member in claimed {
         let store = store.clone();
         let admin = admin.clone();
         let window_key = rollout.window_key.clone();
         let plan_digest = rollout.plan_digest.clone();
-        tasks.spawn(async move {
+        let device_id = member.device_id;
+        let handle = tasks.spawn(async move {
             let device_id = member.device_id;
             let result = dispatch::create_rollout_attempt(
                 store,
@@ -476,6 +507,7 @@ pub(super) async fn execute_wave(
             .await;
             (device_id, result)
         });
+        task_devices.insert(handle.id(), device_id);
     }
 
     let mut first_error = None;
@@ -514,10 +546,13 @@ pub(super) async fn execute_wave(
                     first_error = Some((status, body));
                 }
             }
-            Err(_) => {
-                hold(&store.database, id, None, "wave_task_failed")
-                    .await
-                    .map_err(|error| err_response(&error))?;
+            Err(join_err) => {
+                let failed_device_id = task_devices.remove(&join_err.id());
+                if let Some(device_id) = failed_device_id {
+                    record_wave_join_error(&store.database, id, device_id)
+                        .await
+                        .map_err(|error| err_response(&error))?;
+                }
                 if first_error.is_none() {
                     first_error = Some((
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -526,6 +561,11 @@ pub(super) async fn execute_wave(
                 }
             }
         }
+    }
+    for device_id in task_devices.into_values() {
+        record_wave_join_error(&store.database, id, device_id)
+            .await
+            .map_err(|error| err_response(&error))?;
     }
     if let Some(error) = first_error {
         return Err(error);
@@ -643,6 +683,50 @@ mod tests {
         assert_eq!(held_rollout.status, Status::Held);
         assert_eq!(held_rollout.held_device_id, Some(3));
         assert_eq!(held_rollout.held_reason.as_deref(), Some("reboot_timeout"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn join_error_holds_member_preserves_attempt_and_resume_requeues()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = test_db().await?;
+        let evidence = vec![Evidence {
+            vendor: "tachyon".into(),
+            model: "TNA-301".into(),
+            sha256: "a".repeat(64),
+            target_version: "1.15.2.55273".into(),
+        }];
+        let id = create(
+            &db,
+            "join-error",
+            9_999_999_999_999,
+            2,
+            &evidence,
+            &HashSet::new(),
+            vec![target(1, 10, Kind::Cpe, "10.0.1.2")],
+        )
+        .await?;
+        sqlx::query("UPDATE firmware_rollout_devices SET status='in_flight', attempt_id=? WHERE rollout_id=? AND device_id=1")
+            .bind(None::<i64>).bind(id).execute(&db).await?;
+        sqlx::query("UPDATE firmware_rollouts SET status='running' WHERE id=?")
+            .bind(id)
+            .execute(&db)
+            .await?;
+        record_wave_join_error(&db, id, 1).await?;
+        let (status, preserved): (String, Option<i64>) = sqlx::query_as(
+            "SELECT status, attempt_id FROM firmware_rollout_devices WHERE rollout_id=? AND device_id=1",
+        ).bind(id).fetch_one(&db).await?;
+        assert_eq!(status, "held");
+        assert_eq!(preserved, None);
+        assert_eq!(load(&db, id).await?.status, Status::Held);
+        super::super::resume(&db, id, "join-error-resume").await?;
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM firmware_rollout_devices WHERE rollout_id=? AND device_id=1",
+        )
+        .bind(id)
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(status, "pending");
         Ok(())
     }
 }
