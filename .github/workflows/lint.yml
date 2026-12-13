@@ -31,7 +31,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: python3 scripts/lint_manager.py --base-ref origin/main
       - name: Run linter self-tests
-        run: python3 -m unittest discover -s tests -p "test_lint_manager.py" -v
+        run: python3 -m unittest discover -s tests -p "test_lint_*.py" -v
       - name: Verify PR subject and description carry the agent prompt
         if: github.event_name == 'pull_request'
         env:

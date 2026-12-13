@@ -255,9 +255,13 @@ components, and operator terms for Manager 2.0 rather than redesigning from scra
 The design system and [North Star v3](docs/north-star.md) take precedence
 over generic design or marketing defaults. Distinguish shipped behavior from targets.
 
-Read `.claude/skills/frontend-design/SKILL.md` for UI work, including `static/`
-and `updater/templates/`. Search named skills in repo `.claude/skills`, then
-`~/.claude/skills` and `~/.codex/skills`. Read relevant instructions before use.
+Read `.claude/skills/manager-ui/SKILL.md` for all Manager 2.0 UI work
+(`rust/src/ui/assets/`, `static/`, and `updater/templates/`). Do not use
+`.claude/skills/frontend-design/SKILL.md` for the Manager operator console —
+it targets consumer/marketing surfaces and conflicts with operator-console
+density, token, and accessibility rules enforced by `scripts/lint_ui.py`.
+Search named skills in repo `.claude/skills`, then `~/.claude/skills` and
+`~/.codex/skills`. Read relevant instructions before use.
 Honor explicitly named skills. Do not load every skill or install a skill,
 plugin, or dependency just to satisfy this rule. No dedicated STE skill is bundled.
 Use available accessibility or usability skills when useful. Check keyboard
