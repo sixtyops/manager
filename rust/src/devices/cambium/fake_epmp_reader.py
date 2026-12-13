@@ -85,7 +85,7 @@ class ReaderDevice(FakeEPMP):
                     peers = {}
                 if fault == "peers_invalid":
                     peers["cambiumAPConnectedSTATable"].append({})
-                return {"success": 1, "device_props": peers}, 200
+                return {"success": "1", "device_props": peers}, 200
             if form != {"act": "config_regular", "debug": "true"}:
                 return {"success": 0}, 400
             payload, status = super().params(endpoint, form)

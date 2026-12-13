@@ -428,10 +428,14 @@ async fn ap_status_fallback_preserves_backup_without_trusting_partial_tables() {
         let ReadOutcome::Verified { identity, .. } = poll.outcome else {
             unreachable!("pinned AP")
         };
-        assert_eq!(
-            identity.peers.map(|p| p.len()),
-            (fault == "peers_status").then_some(2)
-        );
+        if fault == "peers_status" {
+            let peers = identity.peers.expect("status table");
+            assert_eq!(peers.len(), 2);
+            assert_eq!(peers[0].model.as_deref(), Some("ePMP 4616"));
+            assert!(peers[1].model.is_none());
+        } else {
+            assert!(identity.peers.is_none());
+        }
         assert!(poll.native_export.is_some());
         fake.assert_traffic(&[
             "sku",
@@ -442,6 +446,21 @@ async fn ap_status_fallback_preserves_backup_without_trusting_partial_tables() {
             "logout",
         ]);
     }
+}
+
+#[test]
+fn peer_model_prefers_the_status_field_and_keeps_the_generic_fallback() {
+    let props = serde_json::from_value(serde_json::json!({
+        "cambiumAPConnectedSTATable": [
+            {"connectedSTAMAC": "02:00:00:00:00:01", "connectedSTAModelName": " SM ", "model": "generic"},
+            {"connectedSTAMAC": "02:00:00:00:00:02", "connectedSTAModelName": " ", "model": "legacy"},
+            {"connectedSTAMAC": "02:00:00:00:00:03", "model": "legacy"},
+            {"connectedSTAMAC": "02:00:00:00:00:04", "connectedSTAModelName": 42}
+        ]
+    })).expect("peer properties");
+    let peers = peers::parse(&props).expect("valid peer table");
+    let models: Vec<_> = peers.iter().map(|p| p.model.as_deref()).collect();
+    assert_eq!(models, [Some("SM"), Some("legacy"), Some("legacy"), None]);
 }
 
 #[test]
