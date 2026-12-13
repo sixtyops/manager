@@ -11,6 +11,7 @@ const state = {
   activeTab: 'fleet',
   confirmCallback: null,
   fleetRefreshTimer: null,
+  fleetRefreshTicks: 0,
   pendingProbe: null,
 };
 
@@ -175,21 +176,32 @@ function switchTab(name) {
   updateFleetAutoRefresh();
 }
 
+const MAX_FLEET_REFRESH_TICKS = 20;
+
 function deviceIsDiscovering(d) {
   const status = value(d, 'measured_status', 'status').toLowerCase();
   return Boolean(
     d.pinned
-    && status !== 'online'
+    && !d.last_error
     && !d.pending_fingerprint
-    && !d.last_seen_at
-    && !d.last_seen,
+    && ((status !== 'online' && !d.last_seen_at && !d.last_seen)
+      || value(d, 'vendor').toLowerCase() === 'unknown'),
   );
 }
 
 function fleetNeedsRefresh() {
-  return state.devices.some(
-    (d) => d.pending_fingerprint || deviceIsDiscovering(d) || value(d, 'vendor') === 'unknown',
-  );
+  return state.devices.some((d) => {
+    const status = value(d, 'measured_status', 'status').toLowerCase();
+    return Boolean(
+      d.pending_fingerprint
+      || (d.pinned && !d.last_error && ((status !== 'online' && !d.last_seen_at && !d.last_seen)
+        || value(d, 'vendor').toLowerCase() === 'unknown')),
+    );
+  });
+}
+
+function resetFleetRefreshTicks() {
+  state.fleetRefreshTicks = 0;
 }
 
 function stopFleetRefresh() {
@@ -200,11 +212,17 @@ function stopFleetRefresh() {
 }
 
 function updateFleetAutoRefresh() {
-  const wanted = state.activeTab === 'fleet' && !document.hidden && fleetNeedsRefresh();
+  const wanted = state.activeTab === 'fleet' && !document.hidden && fleetNeedsRefresh()
+    && state.fleetRefreshTicks < MAX_FLEET_REFRESH_TICKS;
   if (wanted && !state.fleetRefreshTimer) {
     state.fleetRefreshTimer = window.setInterval(() => {
       if (state.activeTab !== 'fleet' || document.hidden) {
         updateFleetAutoRefresh();
+        return;
+      }
+      state.fleetRefreshTicks += 1;
+      if (state.fleetRefreshTicks >= MAX_FLEET_REFRESH_TICKS) {
+        stopFleetRefresh();
         return;
       }
       loadFleet();
@@ -422,6 +440,7 @@ function renderFleet() {
         try {
           await api(`/api/devices/${encodeURIComponent(d.id)}/pin-approval`, json({ fingerprint: d.pending_fingerprint }));
           notice(`Trusted TLS certificate for ${d.ip}.`);
+          resetFleetRefreshTicks();
           await loadFleet();
         } catch (e) {
           notice(e.message, true);
@@ -571,6 +590,7 @@ function openDeviceModal() {
 async function submitDevice(payload, trusted) {
   const created = await api('/api/devices', json(payload));
   $('#device-dialog').close();
+  resetFleetRefreshTicks();
   await loadFleet();
   if (trusted) {
     notice(`Added & trusted ${created.ip} — discovering radio details and site…`);
@@ -885,7 +905,10 @@ function bindEvents() {
   $('#fleet-site-filter').addEventListener('change', renderFleet);
   $('#fleet-status-filter').addEventListener('change', renderFleet);
   $('#fleet-search').addEventListener('input', renderFleet);
-  $('#refresh-fleet').addEventListener('click', loadFleet);
+  $('#refresh-fleet').addEventListener('click', () => {
+    resetFleetRefreshTicks();
+    loadFleet();
+  });
   $('#refresh-drift').addEventListener('click', loadDrift);
   $('#refresh-audit').addEventListener('click', loadAudit);
   $('#refresh-all').addEventListener('click', refreshAll);
