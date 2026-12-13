@@ -241,7 +241,7 @@ impl Reader<'_> {
             return Err(ReadError::InvalidResponse.into());
         }
         let role = if first.ap_mode { Role::Ap } else { Role::Cpe };
-        if role != expected.role {
+        if !expected.model.eq_ignore_ascii_case("unknown") && role != expected.role {
             return Err(ReadError::IdentityMismatch.into());
         }
 
@@ -386,7 +386,8 @@ pub fn test_client(pin: Fingerprint) -> Result<Client> {
 
 fn verify_model(observed: &Model, expected: &ExpectedIdentity) -> Result<()> {
     if !observed.family.eq_ignore_ascii_case("wave")
-        || !observed.model.eq_ignore_ascii_case(&expected.model)
+        || (!expected.model.eq_ignore_ascii_case("unknown")
+            && !observed.model.eq_ignore_ascii_case(&expected.model))
         || observed.model.trim().is_empty()
     {
         return Err(ReadError::IdentityMismatch.into());

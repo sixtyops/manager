@@ -9,7 +9,7 @@ use tokio::time::Instant;
 
 pub type Fingerprint = [u8; 32];
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Ap,
@@ -22,6 +22,16 @@ pub struct ExpectedIdentity {
     pub model: String,
     pub role: Role,
     pub verified_serial: Option<String>,
+}
+
+/// Vendor identity discovered by probing a pending-discovery device.
+/// Carried with a verified read so inventory can replace the placeholder
+/// `unknown` vendor, model, and role exactly once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredIdentity {
+    pub vendor: String,
+    pub model: String,
+    pub role: Role,
 }
 
 /// The device facts observed in a verified poll.

@@ -145,6 +145,14 @@ impl SecretStore {
     ) -> Result<Decision, SnapshotError> {
         let (generation, keys, comparison_key) = self.snapshot_keys(tx).await?;
         let payload = scrub::scrub(export, device_id, &comparison_key)?;
+        if let Some(vendor) =
+            sqlx::query_scalar::<_, String>("SELECT vendor FROM devices WHERE id = ?")
+                .bind(device_id)
+                .fetch_optional(&mut **tx)
+                .await?
+        {
+            apply_snmp_location(tx, device_id, &vendor, &payload.config).await?;
+        }
         let config_hash = config_hash(&payload.config)?;
         let latest: Option<Row> = sqlx::query_as(
             "SELECT id, device_id, captured_at, schema_version, config_hash, generation, ciphertext
@@ -204,6 +212,60 @@ impl SecretStore {
             config_hash,
         })
     }
+}
+
+/// Persist the observed SNMP location and sync an Unassigned device to the
+/// site the radio reports. An explicitly assigned site is never overwritten;
+/// a differing location surfaces as `snmp_location_mismatch` instead.
+pub(crate) async fn apply_snmp_location(
+    tx: &mut Transaction<'_, Sqlite>,
+    device_id: i64,
+    vendor: &str,
+    config: &Value,
+) -> Result<(), SnapshotError> {
+    let observed = scrub::extract_snmp_location(vendor, config);
+    sqlx::query("UPDATE devices SET observed_snmp_location = ? WHERE id = ?")
+        .bind(&observed)
+        .bind(device_id)
+        .execute(&mut **tx)
+        .await?;
+    let Some(location) = observed else {
+        return Ok(());
+    };
+    let site: Option<(i64, String)> = sqlx::query_as(
+        "SELECT d.site_id, s.name FROM devices d JOIN sites s ON s.id = d.site_id WHERE d.id = ?",
+    )
+    .bind(device_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((site_id, site_name)) = site else {
+        return Ok(());
+    };
+    if !site_name.trim().eq_ignore_ascii_case("Unassigned") {
+        return Ok(());
+    }
+    let target: i64 = match sqlx::query_scalar(
+        "SELECT id FROM sites WHERE lower(trim(name)) = lower(trim(?)) ORDER BY id LIMIT 1",
+    )
+    .bind(&location)
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        Some(id) => id,
+        None => {
+            sqlx::query_scalar("INSERT INTO sites (name) VALUES (?) RETURNING id")
+                .bind(&location)
+                .fetch_one(&mut **tx)
+                .await?
+        }
+    };
+    sqlx::query("UPDATE devices SET site_id = ? WHERE id = ? AND site_id = ?")
+        .bind(target)
+        .bind(device_id)
+        .bind(site_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 pub(crate) async fn rotate(

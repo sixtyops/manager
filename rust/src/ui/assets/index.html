@@ -429,41 +429,10 @@
     <h2 id="device-dialog-title">Add a radio</h2>
     <p>Manager will contact the radio once to read its identity certificate, then ask you to click "Trust this radio" before logging in.</p>
     <form id="device-form">
-      <div class="grid two">
-        <label>Existing site
-          <select name="site_id" id="device-site-select"></select>
-        </label>
-        <label>Or create new site<input name="new_site_name" maxlength="120" placeholder="e.g. Lab Bench A"></label>
-      </div>
-      <div class="grid two">
-        <label>Radio IP address<input name="ip" required placeholder="e.g. 100.66.52.249"></label>
-        <label>Manufacturer
-          <select name="vendor" required>
-            <option value="tachyon">Tachyon</option>
-            <option value="cambium">Cambium</option>
-            <option value="ubiquiti">Ubiquiti</option>
-          </select>
-        </label>
-      </div>
-      <div class="grid two">
-        <label>Radio model<input name="model" required placeholder="e.g. TNA-301"></label>
-        <label>Role
-          <select name="role" required>
-            <option value="ap">Tower AP</option>
-            <option value="cpe">Customer CPE</option>
-            <option value="switch">Switch</option>
-          </select>
-        </label>
-      </div>
-      <label>Tower AP this customer connects to (optional, CPEs only)
-        <select name="parent_device_id" id="device-parent-select">
-          <option value="">None</option>
-        </select>
-      </label>
-      <div class="grid two">
-        <label>Radio login username<input name="username" autocomplete="off" placeholder="admin"></label>
-        <label>Radio login password<input name="password" type="password" autocomplete="new-password"></label>
-      </div>
+      <label>Radio IP address<input name="ip" required placeholder="e.g. 100.66.52.249"></label>
+      <label>Radio login username<input name="username" required autocomplete="off" placeholder="admin"></label>
+      <label>Radio login password<input name="password" required type="password" autocomplete="new-password"></label>
+      <p class="subcopy">Manager discovers the manufacturer, model, role, firmware, and site from the radio after you trust its certificate.</p>
       <div id="device-dialog-error" class="notice-error" role="alert"></div>
       <div class="modal-actions">
         <button type="button" id="device-cancel" class="button">Cancel</button>

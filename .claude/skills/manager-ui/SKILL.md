@@ -61,6 +61,7 @@ Typography & Density:
 - Require an accessible `<dialog>` confirmation before destructive or fleet-mutating actions (`Activate Global Stop`, `Revoke key`, `Cancel rollout`, `Run config job`). State plainly when an action cannot be undone.
 - Capture `const formEl = ev.currentTarget;` **synchronously before any `await`** in async event listeners.
 - Use `textContent` / `document.createElement` DOM construction exclusively (zero `innerHTML`).
+- **Never ask the operator for discoverable information.** The Add a radio modal exposes only IP address, login username, and login password (all required); Manager auto-discovers vendor, model, role, firmware, serial, connected CPEs, and Site from SNMP `sysLocation` after TLS pin. Reserve human input for YubiKey touch, TLS trust, and fleet policy intent. Show SNMP location mismatches in plain English (`Radio says "X" · Site expects "Y"`) with a "Fix SNMP location" action routed through Hardware YubiKey Arming.
 
 ### Don't
 - **Don't** use raw `window.prompt()`, `window.alert()`, or `window.confirm()`.

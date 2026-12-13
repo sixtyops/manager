@@ -40,6 +40,12 @@ pub(super) fn scrub(
     }
     let source = Value::Object(export);
     let mut config = scrub_network(&source)?;
+    if let Some(location) = source.pointer("/general/location") {
+        if !location.is_string() {
+            return Err(SnapshotError::Unsupported);
+        }
+        config["general"] = serde_json::json!({"location": location});
+    }
 
     let mut tags = BTreeMap::new();
     config["system"] = scrub_system(&source["system"], device, key, &mut tags)?;
@@ -76,6 +82,65 @@ pub(super) fn scrub(
     }
     config.sort_all_objects();
     Ok(Payload { config, tags })
+}
+
+/// Read the radio-reported SNMP `sysLocation` from a scrubbed config.
+///
+/// Known vendors check only their own paths. The `unknown` or unrecognized
+/// vendor case tries every known path. Native Cambium and Ubiquiti configs
+/// nest under `native`, so both shapes are accepted. Returns the trimmed
+/// location, or `None` when every candidate is missing or blank.
+pub(super) fn extract_snmp_location(vendor: &str, config: &Value) -> Option<String> {
+    const TACHYON: [&str; 3] = [
+        "/services/snmp/location",
+        "/system/location",
+        "/general/location",
+    ];
+    const CAMBIUM: [&str; 2] = [
+        "/device_props/snmpSystemLocation",
+        "/device_props/sysLocation",
+    ];
+    const UBIQUITI: [&str; 1] = ["/services/snmpAgent/location"];
+    let vendor = vendor.to_ascii_lowercase();
+    let mut paths: Vec<&str> = Vec::new();
+    let known_vendor = if vendor.contains("tachyon") {
+        paths.extend(TACHYON);
+        true
+    } else if vendor.contains("cambium") || vendor.contains("epmp") {
+        paths.extend(CAMBIUM);
+        true
+    } else if vendor.contains("ubiquiti") || vendor.contains("wave") {
+        paths.extend(UBIQUITI);
+        true
+    } else {
+        false
+    };
+    if !known_vendor {
+        paths.extend(TACHYON);
+        paths.extend(CAMBIUM);
+        paths.extend(UBIQUITI);
+    }
+    for path in paths {
+        for candidate in [
+            config.pointer(path),
+            config.pointer(&format!("/native{path}")),
+        ] {
+            if let Some(raw) = candidate.and_then(Value::as_str) {
+                let cleaned: String = raw
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(120)
+                    .collect::<String>()
+                    .trim_end()
+                    .trim()
+                    .to_string();
+                if !cleaned.is_empty() {
+                    return Some(cleaned);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn is_native_secret_field(path: &str, name: &str) -> bool {
@@ -210,7 +275,7 @@ fn scrub_system(
         clean.push(entry);
     }
     let mut config = serde_json::json!({"users": clean});
-    copy_fields(system, &mut config, &["name"], Value::is_string)?;
+    copy_fields(system, &mut config, &["name", "location"], Value::is_string)?;
     Ok(config)
 }
 
@@ -220,6 +285,7 @@ fn scrub_snmp(snmp: &Value) -> Result<Value, SnapshotError> {
         .and_then(Value::as_bool)
         .ok_or(SnapshotError::Unsupported)?;
     let mut config = serde_json::json!({"enabled": enabled});
+    copy_fields(snmp, &mut config, &["location"], Value::is_string)?;
     copy_fields(
         snmp,
         &mut config,
@@ -367,8 +433,146 @@ fn bind_tag(key: &[u8; 32], device: i64, path: &str, bytes: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
+    use super::extract_snmp_location;
     use super::scrub;
     use serde_json::{Map, Value, json};
+
+    #[test]
+    fn extracts_snmp_location_per_vendor_with_fallbacks() {
+        assert_eq!(
+            extract_snmp_location(
+                "tachyon",
+                &json!({"services": {"snmp": {"location": "  Radio Tower TX "}}})
+            ),
+            Some("Radio Tower TX".into())
+        );
+        assert_eq!(
+            extract_snmp_location(
+                "Tachyon",
+                &json!({"services": {"snmp": {}}, "system": {"location": "System Loc"}})
+            ),
+            Some("System Loc".into())
+        );
+        assert_eq!(
+            extract_snmp_location("tachyon", &json!({"general": {"location": "General Loc"}})),
+            Some("General Loc".into())
+        );
+        assert_eq!(
+            extract_snmp_location(
+                "cambium",
+                &json!({"device_props": {"snmpSystemLocation": "Cambium Site"}})
+            ),
+            Some("Cambium Site".into())
+        );
+        assert_eq!(
+            extract_snmp_location(
+                "Cambium ePMP",
+                &json!({"device_props": {"sysLocation": "EPMP Site"}})
+            ),
+            Some("EPMP Site".into())
+        );
+        assert_eq!(
+            extract_snmp_location(
+                "ubiquiti",
+                &json!({"services": {"snmpAgent": {"location": "Wave Site"}}})
+            ),
+            Some("Wave Site".into())
+        );
+        assert_eq!(
+            extract_snmp_location(
+                "ubiquiti",
+                &json!({"vendor": "ubiquiti", "native": {"services": {"snmpAgent": {"location": "Native Wave"}}}})
+            ),
+            Some("Native Wave".into())
+        );
+        // Known vendors check only their own paths.
+        assert_eq!(
+            extract_snmp_location(
+                "cambium",
+                &json!({"services": {"snmp": {"location": "Wrong Vendor Loc"}}})
+            ),
+            None
+        );
+        assert_eq!(
+            extract_snmp_location(
+                "tachyon",
+                &json!({"device_props": {"snmpSystemLocation": "Wrong Vendor Loc"}})
+            ),
+            None
+        );
+        // The `unknown` vendor case tries every known path.
+        assert_eq!(
+            extract_snmp_location(
+                "unknown",
+                &json!({"device_props": {"sysLocation": "Fallback Loc"}})
+            ),
+            Some("Fallback Loc".into())
+        );
+        assert_eq!(extract_snmp_location("tachyon", &json!({})), None);
+        assert_eq!(
+            extract_snmp_location(
+                "tachyon",
+                &json!({"services": {"snmp": {"location": "   "}}})
+            ),
+            None
+        );
+        assert_eq!(
+            extract_snmp_location("tachyon", &json!({"services": {"snmp": {"location": 7}}})),
+            None
+        );
+    }
+
+    #[test]
+    fn snmp_location_strips_control_chars_and_caps_at_120_chars() {
+        assert_eq!(
+            extract_snmp_location(
+                "tachyon",
+                &json!({"services": {"snmp": {"location": "\u{1}Tower\u{7f}\nTX\u{85} "}}})
+            ),
+            Some("TowerTX".into())
+        );
+        assert_eq!(
+            extract_snmp_location(
+                "tachyon",
+                &json!({"services": {"snmp": {"location": "\u{0}\u{1f}\u{7f}"}}})
+            ),
+            None
+        );
+        let long = format!("{} {}", "a".repeat(119), "b".repeat(50));
+        assert_eq!(
+            extract_snmp_location(
+                "tachyon",
+                &json!({"services": {"snmp": {"location": long}}})
+            ),
+            Some("a".repeat(119))
+        );
+        let capped = extract_snmp_location(
+            "tachyon",
+            &json!({"services": {"snmp": {"location": "x".repeat(200)}}}),
+        )
+        .unwrap();
+        assert_eq!(capped.chars().count(), 120);
+    }
+
+    #[test]
+    fn native_scrub_preserves_snmp_location_fields() {
+        let export = Map::from_iter([
+            ("_manager_vendor".into(), Value::String("cambium".into())),
+            (
+                "native".into(),
+                json!({"device_props": {"snmpSystemLocation": "Cambium Site", "password": "x"}}),
+            ),
+        ]);
+        let payload = scrub(export, 1, &[7; 32]).unwrap();
+        assert_eq!(
+            payload.config["native"]["device_props"]["snmpSystemLocation"],
+            "Cambium Site"
+        );
+        assert_eq!(
+            extract_snmp_location("cambium", &payload.config),
+            Some("Cambium Site".into())
+        );
+    }
 
     #[test]
     fn cambium_and_wave_native_exports_redact_secrets() {

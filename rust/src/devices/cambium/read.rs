@@ -137,7 +137,8 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
             .get(format!("{}/js/cambium_sku.js", radio.base));
         let sku = radio.reply(sku, MAX_STATUS).await?;
         let (model, firmware) = fingerprint(&sku)?;
-        if !model.eq_ignore_ascii_case(&target.expected.model) {
+        let discovery = target.expected.model.eq_ignore_ascii_case("unknown");
+        if !discovery && !model.eq_ignore_ascii_case(&target.expected.model) {
             return Err(ReadError::IdentityMismatch.into());
         }
 
@@ -304,7 +305,7 @@ impl Radio<'_> {
             .or(system_serial)
             .ok_or(ReadError::IdentityMismatch)?;
         let role = radio_role(props).ok_or(ReadError::IdentityMismatch)?;
-        if role != target.expected.role
+        if (!target.expected.model.eq_ignore_ascii_case("unknown") && role != target.expected.role)
             || system_serial.is_some_and(|other| other != serial)
             || target
                 .expected

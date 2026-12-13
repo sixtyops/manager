@@ -11,6 +11,7 @@ All work in this repository serves [Manager North Star v3](docs/north-star.md) a
 2. **Physical human arming of work.** Agents may inspect, preview, prepare, stage, and oversee operations, but arming fleet-mutating writes requires physical human proof via hardware YubiKey (FIDO2/WebAuthn touch bound to the exact plan and window).
 3. **Stay close to the v1 UI.** Reuse the proven Python v1 layout (`updater/templates/monitor.html` and [UI_STYLE_GUIDE.md](UI_STYLE_GUIDE.md)) for Manager 2.0 rather than inventing a speculative greenfield UI.
 4. **Lean scale.** Target 2,000 devices on one server (≤2 average CPU cores, ≤2 GiB RAM, <90s p95 health poll) with a clear path to 10,000 devices.
+5. **Frictionless setup.** Never ask a human operator to enter information Manager can discover from a radio, browser, or OS. Adding a radio takes only IP, username, and password; Manager auto-discovers vendor, model, role, firmware, serial, connected CPEs, and Site from SNMP `sysLocation` after one-click TLS certificate pin. Non-default configs on new devices are hints for agent prompts to suggest the off-box syslog IP and draft baseline standards for human approval. Reserve human attention for YubiKey touch, TLS trust, and fleet policy intent.
 
 Judge each change by one test: does it advance a wired vertical slice that removes a human step or prevents a customer-visible failure?
 

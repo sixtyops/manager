@@ -195,7 +195,7 @@ async fn reads_epmp_identity_and_returns_native_export() {
             unreachable!("approved pin must allow poll");
         };
         assert_eq!(identity.model, expected.model);
-        assert!(identity.role == role);
+        assert_eq!(identity.role, role);
         assert_eq!(identity.serial, SERIAL);
         assert_eq!(identity.firmware, "5.11.0");
         assert!(observed_at <= Timestamp::now());

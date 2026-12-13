@@ -140,14 +140,15 @@ async fn read_session(
             )
             .await?;
             let expected = target.expected;
+            let discovery = expected.model.eq_ignore_ascii_case("unknown");
             let mismatch = if identity.model.is_empty()
                 || identity.serial.is_empty()
                 || identity.firmware.is_empty()
             {
                 Some("empty_field")
-            } else if !identity.model.eq_ignore_ascii_case(&expected.model) {
+            } else if !discovery && !identity.model.eq_ignore_ascii_case(&expected.model) {
                 Some("model")
-            } else if identity.role != expected.role {
+            } else if !discovery && identity.role != expected.role {
                 Some("role")
             } else if expected
                 .verified_serial

@@ -41,6 +41,7 @@ SixtyOps Manager lets a small WISP operations team—and the AI agents assisting
 5. **Deterministic lint before agentic review.** Enforce architecture invariants, anti-bloat rules, safety rules, and PR prompt contracts in fast deterministic linters (`scripts/lint_manager.py`, `cargo clippy`, `cargo deny`). Use reviews for design and safety judgment, not style churn.
 6. **Stay close to the v1 UI.** Reuse the v1 information architecture, tokens, and workflows so operators do not relearn the product during the v2 cutover.
 7. **Always distinguish shipped from target.** Documentation and UI must state clearly what runs in production today versus what is planned or behind a gate.
+8. **Frictionless setup, reserved human attention.** Never ask a human operator to enter information Manager can discover from a radio, browser, or OS. Adding a radio takes only IP, username, and password; Manager auto-discovers vendor, model, role, firmware, serial, connected CPEs, and Site (from SNMP `sysLocation` after one-click TLS certificate pin). Non-default configs on new devices are hints for agent prompts to suggest Manager's off-box syslog IP and draft baseline standards for human approval. Human attention is reserved for physical authority (YubiKey touch), trust decisions (TLS pin), and fleet policy intent.
 
 ---
 

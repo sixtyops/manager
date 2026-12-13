@@ -30,6 +30,14 @@ pub(crate) fn router(inventory: Inventory) -> Router {
             axum::routing::put(edit_device).delete(delete_device),
         )
         .route(
+            "/api/devices/{id}/sync-site-from-snmp",
+            post(sync_site_from_snmp),
+        )
+        .route(
+            "/api/devices/{id}/snmp-location/stage",
+            post(stage_snmp_location),
+        )
+        .route(
             "/api/aps",
             get(devices).post(create_ap).layer(Extension(("ap", "aps"))),
         )
@@ -110,7 +118,7 @@ async fn create_ap(
     Extension(actor): Extension<InventoryActor>,
     body: Submission<DeviceInput>,
 ) -> Result<Json<Value>, InventoryError> {
-    if body.input.role != super::Role::Ap {
+    if body.input.role == Some(super::Role::Cpe) {
         return Err(InventoryError::Input);
     }
     let ip = body.input.ip.to_canonical();
@@ -151,6 +159,27 @@ async fn delete_site(
 ) -> Result<Json<Value>, InventoryError> {
     inventory.change(&actor, Change::DeleteSite(id)).await?;
     Ok(Json(json!({ "success": true })))
+}
+
+async fn sync_site_from_snmp(
+    State(inventory): State<Inventory>,
+    Extension(actor): Extension<InventoryActor>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, InventoryError> {
+    Ok(Json(
+        super::snmp_sync::sync_site_from_snmp(&inventory, &actor, id).await?,
+    ))
+}
+
+async fn stage_snmp_location(
+    State(inventory): State<Inventory>,
+    Extension(actor): Extension<InventoryActor>,
+    Path(id): Path<i64>,
+) -> Result<(StatusCode, Json<Value>), InventoryError> {
+    Ok((
+        StatusCode::CREATED,
+        Json(super::snmp_sync::stage_snmp_location(&inventory, &actor, id).await?),
+    ))
 }
 
 async fn delete_device(
