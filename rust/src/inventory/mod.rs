@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     auth::{AuthError, InventoryActor},
+    read_contract::Role,
     recovery::{SecretStore, StoreError},
 };
 
@@ -77,14 +78,6 @@ struct Site {
     #[serde(flatten)]
     #[sqlx(flatten)]
     fields: SiteFields,
-}
-
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize, sqlx::Type)]
-#[serde(rename_all = "lowercase")]
-#[sqlx(rename_all = "lowercase")]
-enum Role {
-    Ap,
-    Cpe,
 }
 
 /// Device create/update fields. Only `ip`, `username`, and `password` are
@@ -356,21 +349,17 @@ impl Inventory {
             .role
             .or(existing.as_ref().map(|(_, _, _, _, r)| *r))
             .unwrap_or(Role::Ap);
+        if role == Role::Router && input.parent_device_id.is_some() {
+            return Err(InventoryError::Input);
+        }
         let version = if let Some(value) = credentials {
             Some(self.store.stage_secret_in(tx, &secret_id, &value).await?)
         } else {
             None
         };
+        let ip = input.ip.to_canonical().to_string();
         if let Some(id) = id {
-            Self::reset_replaced_device(
-                tx,
-                id,
-                &input.ip.to_canonical().to_string(),
-                &vendor,
-                &model,
-                role,
-            )
-            .await?;
+            Self::reset_replaced_device(tx, id, &ip, &vendor, &model, role).await?;
         }
         let query = if id.is_some() {
             "UPDATE devices SET ip = ?, site_id = ?, vendor = ?, model = ?, role = ?,
@@ -382,7 +371,7 @@ impl Inventory {
              secret_version, secret_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"
         };
         let query = sqlx::query_scalar(query)
-            .bind(input.ip.to_canonical().to_string())
+            .bind(ip)
             .bind(site_id)
             .bind(&vendor)
             .bind(&model)

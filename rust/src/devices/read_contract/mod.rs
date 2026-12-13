@@ -7,13 +7,17 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::time::Instant;
 
+pub(crate) mod tls;
+
 pub type Fingerprint = [u8; 32];
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
+#[sqlx(rename_all = "lowercase")]
 pub enum Role {
     Ap,
     Cpe,
+    Router,
 }
 
 /// The identity checks for a poll. The first poll has no verified serial.

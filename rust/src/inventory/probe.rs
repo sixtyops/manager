@@ -17,12 +17,10 @@ use tokio::time::Instant;
 
 use crate::{
     auth::InventoryActor,
-    read_contract::{Credential, ExpectedIdentity, Fingerprint, ReadOutcome, Role, Target},
-    tachyon,
+    read_contract::{Fingerprint, tls},
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const PROBE_PORT: u16 = 443;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,20 +38,20 @@ pub(crate) async fn probe_tls(
             "Only administrators can probe a radio certificate.",
         );
     }
-    probe_tls_for(&input.ip, PROBE_PORT).await
+    probe_tls_for(&input.ip, tls::HTTPS_PORT).await
 }
 
 async fn probe_tls_for(ip: &str, port: u16) -> Response {
     let Ok(ip) = ip.parse::<IpAddr>() else {
         return reply(StatusCode::BAD_REQUEST, "Enter a valid radio IP address.");
     };
-    match probe_tls_cert(ip, port).await {
+    match tls::capture(SocketAddr::new(ip, port), Instant::now() + PROBE_TIMEOUT).await {
         Ok(fingerprint) => Json(json!({
             "ip": ip.to_canonical().to_string(),
             "fingerprint": hex_encode(&fingerprint),
         }))
         .into_response(),
-        Err(()) => reply(
+        Err(_) => reply(
             StatusCode::BAD_GATEWAY,
             "Manager could not reach the radio to read its certificate. Check the IP address and network, or add the radio and trust it later.",
         ),
@@ -84,31 +82,6 @@ pub(crate) fn hex_encode(pin: &Fingerprint) -> String {
         let _ = write!(out, "{byte:02x}");
         out
     })
-}
-
-/// Capture the certificate fingerprint at `ip:port` with a bounded
-/// handshake only. Empty credentials are never sent because the
-/// verifier stops the handshake before any HTTP request.
-pub(crate) async fn probe_tls_cert(ip: IpAddr, port: u16) -> Result<Fingerprint, ()> {
-    let expected = ExpectedIdentity {
-        model: "unknown".to_owned(),
-        role: Role::Ap,
-        verified_serial: None,
-    };
-    let target = Target {
-        address: SocketAddr::new(ip, port),
-        approved_pin: None,
-        expected: &expected,
-        deadline: Instant::now() + PROBE_TIMEOUT,
-    };
-    let credential = Credential {
-        username: "",
-        password: "",
-    };
-    match tachyon::poll(target, &credential).await {
-        Ok(ReadOutcome::TrustPending(pin)) => Ok(pin),
-        _ => Err(()),
-    }
 }
 
 #[cfg(test)]
@@ -195,9 +168,12 @@ mod tests {
                 Err(_) => 0_usize,
             }
         });
-        let pin = probe_tls_cert(IpAddr::from([127, 0, 0, 1]), port)
-            .await
-            .unwrap();
+        let pin = tls::capture(
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            Instant::now() + PROBE_TIMEOUT,
+        )
+        .await
+        .unwrap();
         let expected: Fingerprint = Sha256::digest(pem_der(CERT_PEM)).into();
         assert_eq!(pin, expected);
         assert_eq!(hex_encode(&pin).len(), 64);

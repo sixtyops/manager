@@ -15,7 +15,7 @@ pub(crate) struct PollDevice {
     pub ip: String,
     pub(crate) vendor: String,
     model: String,
-    role: super::Role,
+    role: Role,
     secret_id: String,
     secret_version: i64,
     pending_secret: bool,
@@ -29,7 +29,7 @@ impl PollDevice {
     }
 
     pub(crate) fn is_ap(&self) -> bool {
-        self.role == super::Role::Ap
+        self.role == Role::Ap
     }
 
     pub(crate) fn fence(&self) -> PollFence<'_> {
@@ -45,10 +45,7 @@ impl PollDevice {
     pub(crate) fn expected(&self) -> ExpectedIdentity {
         ExpectedIdentity {
             model: self.model.clone(),
-            role: match self.role {
-                super::Role::Ap => Role::Ap,
-                super::Role::Cpe => Role::Cpe,
-            },
+            role: self.role,
             verified_serial: self.verified_serial.clone(),
         }
     }

@@ -2,8 +2,7 @@
 
 #[path = "read/peers.rs"]
 mod peers;
-#[path = "read/tls.rs"]
-mod tls;
+use crate::read_contract::tls;
 #[cfg(feature = "bench")]
 use peers::print_peer_structure;
 use peers::{normalize_mac, parse_peers, print_identity_failure};
@@ -185,6 +184,26 @@ async fn read_session(
         }
     }
     Err(ReadError::SessionExpired)
+}
+
+pub(crate) async fn identify(
+    client: &Client,
+    base: &str,
+    verifier: &PinVerifier,
+) -> Result<(), ReadError> {
+    let request = client.get(format!("{base}/cgi.lua/status?type=system"));
+    // Only this credential-free status probe can receive a login challenge.
+    // The pinned reader handles the login and verifies the actual identity.
+    let (body, _) = match reply(request, verifier, false).await {
+        Err(ReadError::Authentication) => return Ok(()),
+        result => result?,
+    };
+    let status: SystemStatus =
+        serde_json::from_value(Value::Object(body)).map_err(|_| ReadError::InvalidResponse)?;
+    if status.system.model.trim().is_empty() || status.system.serial.trim().is_empty() {
+        return Err(ReadError::IdentityMismatch);
+    }
+    Ok(())
 }
 
 async fn login(

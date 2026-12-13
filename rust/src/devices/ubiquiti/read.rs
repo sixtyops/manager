@@ -1,15 +1,6 @@
 //! Read Ubiquiti Wave identity and native configuration over pinned HTTPS.
 
-#[expect(
-    clippy::duplicate_mod,
-    reason = "Wave reuses the Tachyon TLS source in the Manager build."
-)]
-#[allow(
-    unfulfilled_lint_expectations,
-    reason = "The standalone Wave reader contract test compiles without the Tachyon reader."
-)]
-#[path = "../tachyon/read/tls.rs"]
-mod tls;
+use crate::read_contract::tls;
 
 use std::time::Duration;
 

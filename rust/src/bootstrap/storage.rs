@@ -4,7 +4,7 @@ use std::{io, path::Path, time::Duration};
 use std::os::unix::fs::PermissionsExt;
 
 use sqlx::{
-    SqlitePool,
+    Connection, SqlitePool,
     migrate::Migrator,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
@@ -34,12 +34,7 @@ impl Database {
             .connect_with(options)
             .await
             .map_err(StartupError::Connect)?;
-        let mut transaction = database.begin().await.map_err(StartupError::Connect)?;
-        MIGRATIONS
-            .run(&mut *transaction)
-            .await
-            .map_err(StartupError::Migrate)?;
-        transaction.commit().await.map_err(StartupError::Connect)?;
+        migrate(&database).await.map_err(StartupError::Migrate)?;
         Ok(Self(database))
     }
 
@@ -51,6 +46,29 @@ impl Database {
         let probe = sqlx::query("SELECT 1 FROM settings LIMIT 1").fetch_optional(&self.0);
         matches!(timeout(Duration::from_secs(2), probe).await, Ok(Ok(_)))
     }
+}
+
+pub(crate) async fn migrate(database: &SqlitePool) -> Result<(), sqlx::migrate::MigrateError> {
+    // SQLite ignores changes to foreign_keys inside a transaction. Isolate the
+    // device rebuild and discard its connection even if a migration fails.
+    let mut connection = database.acquire().await?;
+    connection.close_on_drop();
+    for target in [35, 36, i64::MAX] {
+        if target == 36 {
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *connection)
+                .await?;
+        }
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+        MIGRATIONS.run_to(target, &mut *tx).await?;
+        tx.commit().await?;
+        if target == 36 {
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *connection)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -166,6 +184,62 @@ mod tests {
         let error = prepare_database_path(&path).await.unwrap_err();
         assert!(error.to_string().contains("file with mode 0600"));
         assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o644);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn router_migration_preserves_inventory_and_snapshot_links()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sqlx::SqliteConnection;
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("data/manager.db");
+        prepare_database_path(&path).await?;
+        let mut old =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path)).await?;
+        MIGRATIONS.run_to(35, &mut old).await?;
+        sqlx::raw_sql(
+            "INSERT INTO sites (name) VALUES ('lab');
+             INSERT INTO secret_versions VALUES ('a',1,'verified',1,'fixture'),
+                 ('b',1,'verified',1,'fixture'), ('c',1,'verified',1,'fixture');
+             INSERT INTO devices (id, ip, site_id, vendor, model, role, parent_device_id,
+                                  secret_id, secret_version, pinned_fingerprint, observed_snmp_location)
+             VALUES (1,'192.0.2.1',1,'tachyon','test','ap',NULL,'a',1,zeroblob(32),'lab'),
+                    (2,'192.0.2.2',1,'tachyon','test','cpe',1,'b',1,NULL,NULL);
+             INSERT INTO config_snapshots VALUES (1,1,1,1,hex(zeroblob(32)),1,'fixture');
+             INSERT INTO device_radio_macs VALUES (2,'test');
+             UPDATE sqlite_sequence SET seq = 10 WHERE name = 'devices';",
+        ).execute(&mut old).await?;
+        assert!(MIGRATIONS.run(&mut old).await.is_err());
+        old.close().await?;
+
+        let db = Database::open(&path).await?;
+        let pool = db.pool();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO devices (ip, site_id, vendor, model, role, secret_id, secret_version)
+             VALUES ('192.0.2.3',1,'unknown','unknown','router','c',1) RETURNING id",
+        )
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(id, 11);
+        let intact: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM devices ap
+              JOIN config_snapshots s ON s.device_id = ap.id
+              JOIN inventory_device_state c ON c.parent_device_id = ap.id
+              JOIN device_radio_macs m ON m.device_id = c.id
+              WHERE ap.pinned_fingerprint = zeroblob(32) AND ap.observed_snmp_location = 'lab'
+              AND c.role = 'cpe' AND c.id = 2 AND m.mac = 'test')",
+        )
+        .fetch_one(pool)
+        .await?;
+        assert!(intact);
+        for sql in [
+            "UPDATE devices SET parent_device_id = 11 WHERE id = 2",
+            "UPDATE devices SET parent_device_id = 1 WHERE id = 11",
+            "UPDATE devices SET role = 'other' WHERE id = 11",
+        ] {
+            assert!(sqlx::query(sql).execute(pool).await.is_err());
+        }
         Ok(())
     }
 

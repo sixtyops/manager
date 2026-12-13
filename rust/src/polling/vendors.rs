@@ -1,23 +1,87 @@
-use crate::read_contract::{
-    Credential, DiscoveredIdentity, Identity, ReadError, ReadOutcome, Target,
-};
+use crate::read_contract::{Credential, DiscoveredIdentity, ReadError, ReadOutcome, Target, tls};
 
 /// Poll one device. Known vendors keep their strict expected-identity checks.
-/// A placeholder `unknown` vendor enters the discovery path instead: first
-/// contact stops at the TLS handshake, and a trusted radio is probed with the
-/// read-only vendor readers until one verifies its identity.
+/// Discovery uses one pinned endpoint and one deadline across all public reads.
 pub(super) async fn poll(
     vendor: &str,
     target: Target<'_>,
     credential: &Credential<'_>,
 ) -> Result<(ReadOutcome, Option<DiscoveredIdentity>), ReadError> {
-    match vendor.to_ascii_lowercase().as_str() {
-        "tachyon" => crate::tachyon::poll(target, credential)
+    if target.expected.role == crate::read_contract::Role::Router && target.approved_pin.is_some() {
+        return Err(ReadError::IdentityMismatch);
+    }
+    if !vendor.eq_ignore_ascii_case("unknown") {
+        return read(vendor, target, credential)
             .await
-            .map(|outcome| (outcome, None)),
+            .map(|result| (result, None));
+    }
+    let Some(pin) = target.approved_pin else {
+        let pending = tls::capture(target.address, target.deadline).await?;
+        return Ok((ReadOutcome::TrustPending(pending), None));
+    };
+    tokio::time::timeout_at(target.deadline, async {
+        let vendor = identify(target.address, pin).await?;
+        let result = read(vendor, target, credential).await?;
+        let ReadOutcome::Verified { identity, .. } = &result else {
+            return Err(ReadError::IdentityMismatch);
+        };
+        let found = DiscoveredIdentity {
+            vendor: vendor.to_owned(),
+            model: identity.model.clone(),
+            role: identity.role,
+        };
+        Ok((result, Some(found)))
+    })
+    .await
+    .map_err(|_| ReadError::Deadline)?
+}
+
+async fn identify(
+    address: std::net::SocketAddr,
+    pin: crate::read_contract::Fingerprint,
+) -> Result<&'static str, ReadError> {
+    let (client, verifier) = tls::client(Some(pin))?;
+    let base = format!("https://{address}");
+    // Only a missing endpoint permits another probe. The selected Wave
+    // or ePMP reader checks its public identity document before login.
+    for (vendor, path) in [
+        ("ubiquiti", "/api/v1.0/public/device"),
+        ("cambium", "/js/cambium_sku.js"),
+    ] {
+        let response =
+            client
+                .get(format!("{base}{path}"))
+                .send()
+                .await
+                .map_err(|_| match verifier.refusal.get() {
+                    Some(tls::Refusal::Changed) => ReadError::CertificateChanged,
+                    Some(_) => ReadError::Tls,
+                    None => ReadError::Transport,
+                })?;
+        match response.status() {
+            reqwest::StatusCode::OK => return Ok(vendor),
+            reqwest::StatusCode::NOT_FOUND => (),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+                return Err(ReadError::Authentication);
+            }
+            status if status.is_redirection() => return Err(ReadError::Redirect),
+            _ => return Err(ReadError::InvalidResponse),
+        }
+    }
+    crate::tachyon_reader::identify(&client, &base, &verifier).await?;
+    Ok("tachyon")
+}
+
+async fn read(
+    vendor: &str,
+    target: Target<'_>,
+    credential: &Credential<'_>,
+) -> Result<ReadOutcome, ReadError> {
+    match vendor.to_ascii_lowercase().as_str() {
+        "tachyon" => crate::tachyon::poll(target, credential).await,
         "cambium" => crate::cambium::poll(target, credential)
             .await
-            .map(|result| (result.outcome, None))
+            .map(|result| result.outcome)
             .map_err(|error| match error {
                 crate::cambium::PollError::Read(error) => error,
                 crate::cambium::PollError::PasswordChangeRequired
@@ -29,115 +93,22 @@ pub(super) async fn poll(
             .await
             .map(|result| match result {
                 crate::ubiquiti::WaveReadOutcome::TrustPending(pin) => {
-                    (ReadOutcome::TrustPending(pin), None)
+                    ReadOutcome::TrustPending(pin)
                 }
                 crate::ubiquiti::WaveReadOutcome::Verified {
                     identity,
                     observed_at,
                     ..
-                } => (
-                    ReadOutcome::Verified {
-                        identity,
-                        observed_at,
-                    },
-                    None,
-                ),
+                } => ReadOutcome::Verified {
+                    identity,
+                    observed_at,
+                },
             })
             .map_err(|error| match error {
                 crate::ubiquiti::WaveReadError::Read(error) => error,
                 _ => ReadError::Authentication,
             }),
-        "unknown" => discover(target, credential).await,
         _ => Err(ReadError::IdentityMismatch),
-    }
-}
-
-fn probe_target<'a>(target: &Target<'a>) -> Target<'a> {
-    Target {
-        address: target.address,
-        approved_pin: target.approved_pin,
-        expected: target.expected,
-        deadline: target.deadline,
-    }
-}
-
-fn discovered(vendor: &str, identity: &Identity) -> DiscoveredIdentity {
-    DiscoveredIdentity {
-        vendor: vendor.to_string(),
-        model: identity.model.clone(),
-        role: identity.role,
-    }
-}
-
-async fn discover(
-    target: Target<'_>,
-    credential: &Credential<'_>,
-) -> Result<(ReadOutcome, Option<DiscoveredIdentity>), ReadError> {
-    if target.approved_pin.is_none() {
-        // First contact: the Tachyon reader performs only the TLS handshake
-        // when no pin is approved and never sends credentials. Its refusal
-        // carries the presented fingerprint for operator approval.
-        return crate::tachyon::poll(probe_target(&target), credential)
-            .await
-            .map(|outcome| (outcome, None));
-    }
-
-    match crate::tachyon::poll(probe_target(&target), credential).await {
-        Ok(ReadOutcome::Verified {
-            identity,
-            observed_at,
-        }) => {
-            let found = discovered("tachyon", &identity);
-            return Ok((
-                ReadOutcome::Verified {
-                    identity,
-                    observed_at,
-                },
-                Some(found),
-            ));
-        }
-        Ok(outcome) => return Ok((outcome, None)),
-        Err(ReadError::CertificateChanged) => return Err(ReadError::CertificateChanged),
-        Err(_) => {}
-    }
-
-    match crate::cambium::poll(probe_target(&target), credential).await {
-        Ok(result) => {
-            if let ReadOutcome::Verified { identity, .. } = &result.outcome {
-                let found = discovered("cambium", identity);
-                return Ok((result.outcome, Some(found)));
-            }
-            // Non-verified outcome (for example `TrustPending`): fall
-            // through and try the Ubiquiti probe.
-        }
-        Err(crate::cambium::PollError::Read(ReadError::CertificateChanged)) => {
-            return Err(ReadError::CertificateChanged);
-        }
-        Err(_) => {}
-    }
-
-    match crate::ubiquiti::poll(probe_target(&target), credential).await {
-        Ok(crate::ubiquiti::WaveReadOutcome::Verified {
-            identity,
-            observed_at,
-            ..
-        }) => {
-            let found = discovered("ubiquiti", &identity);
-            Ok((
-                ReadOutcome::Verified {
-                    identity,
-                    observed_at,
-                },
-                Some(found),
-            ))
-        }
-        Ok(crate::ubiquiti::WaveReadOutcome::TrustPending(pin)) => {
-            Ok((ReadOutcome::TrustPending(pin), None))
-        }
-        Err(crate::ubiquiti::WaveReadError::Read(ReadError::CertificateChanged)) => {
-            Err(ReadError::CertificateChanged)
-        }
-        Err(_) => Err(ReadError::IdentityMismatch),
     }
 }
 

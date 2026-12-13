@@ -684,7 +684,7 @@ async fn migrated_attempts_block_permits_until_recovery_finishes()
     )
     .execute(&pool)
     .await?;
-    MIGRATIONS.run(&pool).await?;
+    crate::bootstrap::storage::migrate(&pool).await?;
     let key_id: i64 = sqlx::query_scalar("INSERT INTO hardware_keys (user_id,credential_id,public_key_sec1,label) VALUES (1,X'01',X'04','executor fixture') RETURNING id")
         .fetch_one(&pool)
         .await?;
@@ -813,4 +813,22 @@ async fn retention_keeps_both_attempt_snapshots_and_prunes_unlinked_history() {
         .await
         .unwrap();
     assert_eq!(retained, snapshots[..2]);
+}
+
+#[tokio::test]
+async fn router_role_blocks_a_claimed_radio_write() {
+    let (_directory, service, store) = setup().await;
+    let lease = admitted_claim(&service, &store, "[2]").await;
+    sqlx::query("UPDATE devices SET role = 'router', parent_device_id = NULL WHERE id = 2")
+        .execute(service.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .queue
+            .grant_permit(&store, &lease, 2, &FENCE, clock)
+            .await,
+        Err(QueueError::TransitionRejected)
+    ));
+    assert_eq!(attempt_reservations(service.pool()).await, NO_ATTEMPTS);
 }

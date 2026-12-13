@@ -544,6 +544,36 @@ async fn restore_exit_child() {
 }
 
 #[tokio::test]
+async fn restore_keeps_router_identity_and_requires_fresh_pin_approval() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open(root.path()).await;
+    let admin = Admin::for_test();
+    let key = restore_fixture(&store, &admin).await;
+    sqlx::query(
+        "UPDATE devices SET role = 'router', vendor = 'unknown', model = 'unknown',
+          verified_serial = 'router-fixture', pinned_fingerprint = zeroblob(32) WHERE id = 1",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    store.export(11, admin.clone()).await.unwrap();
+    sqlx::query("DELETE FROM devices")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    store.activate(11, 12, Some(key), &admin).await.unwrap();
+    let restored: bool = sqlx::query_scalar(
+        "SELECT role = 'router' AND parent_device_id IS NULL AND verified_serial = 'router-fixture'
+          AND pinned_fingerprint IS NULL AND pending_fingerprint = zeroblob(32)
+          FROM devices WHERE id = 1",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert!(restored);
+}
+
+#[tokio::test]
 async fn abrupt_restore_exit_reopens_the_committed_slot() {
     for (phase, restored) in [("slot", false), ("commit", true)] {
         let root = tempfile::tempdir().unwrap();

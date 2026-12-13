@@ -33,6 +33,8 @@ use crate::{
     },
 };
 mod cycle;
+#[cfg(test)]
+mod discovery_tests;
 mod peers;
 mod vendors;
 use cycle::{PollKind, run_with_poll};
@@ -560,7 +562,7 @@ async fn read_target(
         password: secret.map_or("", |secret| secret.password.as_str()),
     };
     let target = Target {
-        address: SocketAddr::new(ip, 443),
+        address: SocketAddr::new(ip, crate::read_contract::tls::HTTPS_PORT),
         approved_pin,
         expected: &device.expected(),
         deadline,

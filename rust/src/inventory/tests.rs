@@ -445,7 +445,7 @@ fn device_input_accepts_three_field_and_explicit_bodies() {
     assert_eq!(explicit.site_id, Some(7));
     assert_eq!(explicit.vendor.as_deref(), Some("tachyon"));
     assert_eq!(explicit.model.as_deref(), Some("TNA-301"));
-    assert!(explicit.role == Some(Role::Ap));
+    assert_eq!(explicit.role, Some(Role::Ap));
 }
 
 #[tokio::test]
@@ -512,4 +512,21 @@ async fn status_keeps_last_success_and_becomes_unknown_when_stale() {
     let offline = inventory.topology().await.unwrap();
     assert_eq!(offline.devices[&id].status, Status::Offline);
     assert_eq!(offline.devices[&id].last_seen_at, Some(now - 2));
+}
+
+#[tokio::test]
+async fn router_parent_is_an_input_error() {
+    let root = tempfile::tempdir().unwrap();
+    let (inventory, actor, site_id) = inventory(&root).await;
+    let input = DeviceInput {
+        role: Some(Role::Router),
+        parent_device_id: Some(1),
+        ..device(site_id)
+    };
+    assert!(matches!(
+        inventory
+            .change(&actor, Change::SaveDevice(None, input))
+            .await,
+        Err(InventoryError::Input)
+    ));
 }

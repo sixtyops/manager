@@ -386,6 +386,7 @@ pub(super) async fn matches_inventory(
     let role = match target.expected.role {
         Role::Ap => "ap",
         Role::Cpe => "cpe",
+        Role::Router => return Ok(false),
     };
     if !crate::tachyon::ntp_port_allowed(target.address) {
         return Ok(false);
