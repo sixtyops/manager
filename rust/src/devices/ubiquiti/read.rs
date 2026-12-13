@@ -4,6 +4,8 @@
 mod diag;
 #[path = "read/identity.rs"]
 mod identity;
+#[path = "read/peers.rs"]
+mod peers;
 use crate::read_contract::tls;
 
 use std::time::Duration;
@@ -321,14 +323,23 @@ impl Reader<'_> {
         let Some(serial) = resolved else {
             return Err(ReadError::IdentityMismatch.into());
         };
+        let self_mac = running
+            .mac
+            .as_deref()
+            .and_then(identity::normalize_unicast_mac);
+        let peers = if role == Role::Ap {
+            peers::fetch(self, token, &device_bytes, self_mac.as_deref()).await?
+        } else {
+            None
+        };
         Ok(WaveReadOutcome::Verified {
             identity: Identity {
                 model: running.model.model,
                 serial,
                 role,
                 firmware: running.firmware_version,
-                interface_macs: Vec::new(),
-                peers: None,
+                interface_macs: identity::interface_macs(running.mac.as_deref()),
+                peers,
             },
             observed_at: Timestamp::now(),
             native_export,

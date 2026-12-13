@@ -36,11 +36,19 @@ pub(super) fn resolve_hardware_identity(
             return Some(trimmed.to_owned());
         }
     }
-    let mac = mac?.trim();
-    normalize_mac(mac).map(|normalized| format!("wave-mac:{normalized}"))
+    normalize_unicast_mac(mac?).map(|normalized| format!("wave-mac:{normalized}"))
 }
 
-fn normalize_mac(raw: &str) -> Option<String> {
+/// Return the validated unicast MAC as the only interface MAC, if any.
+pub(super) fn interface_macs(mac: Option<&str>) -> Vec<String> {
+    mac.and_then(normalize_unicast_mac).into_iter().collect()
+}
+
+/// Validate a MAC and return its uppercase colon form.
+///
+/// Rejects malformed, all-zero, and multicast or broadcast values.
+pub(super) fn normalize_unicast_mac(raw: &str) -> Option<String> {
+    let raw = raw.trim();
     let hex: String = if raw.len() == 17 {
         let bytes = raw.as_bytes();
         let separator = bytes[2];
