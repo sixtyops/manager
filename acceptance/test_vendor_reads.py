@@ -58,12 +58,13 @@ def read_tachyon():
     return read
 
 
-def _device_tls(directory, *, ca):
+def _device_tls(directory, *, ca, extra_exts=()):
     directory.mkdir()
     cert, key = (directory / name for name in ("device.crt", "device.key"))
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
          "-subj", "/CN=Fake Tachyon", "-addext", f"basicConstraints=critical,CA:{ca}",
+         *(name for ext in extra_exts for name in ("-addext", ext)),
          "-keyout", str(key), "-out", str(cert)],
         check=True, timeout=10, capture_output=True,
     )
@@ -186,7 +187,10 @@ def _device(context, handler):
 def device_tls():
     with TemporaryDirectory(prefix="tachyon-reader-") as directory:
         context, pin = _device_tls(Path(directory) / "valid", ca="FALSE")
-        invalid_context, invalid_pin = _device_tls(Path(directory) / "invalid", ca="TRUE")
+        invalid_context, invalid_pin = _device_tls(
+            Path(directory) / "invalid", ca="TRUE",
+            extra_exts=("keyUsage=critical,keyCertSign",),
+        )
     return context, pin, invalid_context, invalid_pin
 
 
