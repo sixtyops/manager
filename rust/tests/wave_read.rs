@@ -352,7 +352,7 @@ async fn wave_only_retries_an_expired_authenticated_session() {
 }
 
 #[tokio::test]
-async fn wave_mac_only_device_uses_normalized_mac_as_serial() {
+async fn wave_mac_only_device_uses_namespaced_wave_mac_as_serial() {
     let fake = Fake::start("mac_only").await;
     let result = fake
         .poll(
@@ -363,29 +363,42 @@ async fn wave_mac_only_device_uses_normalized_mac_as_serial() {
         .await
         .unwrap();
     assert!(
-        matches!(result, WaveReadOutcome::Verified { identity, .. } if identity.serial == "AC:8B:A9:BF:C7:95")
+        matches!(result, WaveReadOutcome::Verified { identity, .. } if identity.serial == "wave-mac:AC:8B:A9:BF:C7:95")
     );
-    // Subsequent poll pinned to the stored normalized MAC matches.
+    // Subsequent poll pinned to the stored namespaced identity matches.
     let result = fake
         .poll(
-            &expected("Wave-Nano", Role::Cpe, Some("AC:8B:A9:BF:C7:95")),
+            &expected("Wave-Nano", Role::Cpe, Some("wave-mac:AC:8B:A9:BF:C7:95")),
             Some(fake.pin),
             2000,
         )
         .await
         .unwrap();
     assert!(
-        matches!(result, WaveReadOutcome::Verified { identity, .. } if identity.serial == "AC:8B:A9:BF:C7:95")
+        matches!(result, WaveReadOutcome::Verified { identity, .. } if identity.serial == "wave-mac:AC:8B:A9:BF:C7:95")
     );
     fake.check_traffic(&[
         PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT, PUBLIC, LOGIN, DEVICE, EXPORT, LOGOUT,
     ]);
 
+    // A raw un-namespaced MAC pin fails closed against the namespaced identity.
+    let fake = Fake::start("mac_only").await;
+    assert_error(
+        fake.poll(
+            &expected("Wave-Nano", Role::Cpe, Some("AC:8B:A9:BF:C7:95")),
+            Some(fake.pin),
+            2000,
+        )
+        .await,
+        "identity_mismatch",
+    );
+    fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, LOGOUT]);
+
     // A different MAC than the pinned serial rejects.
     let fake = Fake::start("mac_only").await;
     assert_error(
         fake.poll(
-            &expected("Wave-Nano", Role::Cpe, Some("AC:8B:A9:BF:C7:96")),
+            &expected("Wave-Nano", Role::Cpe, Some("wave-mac:AC:8B:A9:BF:C7:96")),
             Some(fake.pin),
             2000,
         )

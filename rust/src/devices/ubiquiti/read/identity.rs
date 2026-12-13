@@ -2,15 +2,30 @@
 //!
 //! Some firmware (for example real `Wave-AP-Micro`) reports
 //! `identification.mac` and omits `identification.serialNumber`.
-//! A non-empty serial wins; otherwise a valid unicast MAC is the
-//! identity. Anything else resolves to `None` and the caller rejects.
+//! Local Ubiquiti Wave firmware (`GET /api/v1.0/device`) exposes no
+//! separate `serialNumber` field; its factory EEPROM board identifier
+//! is `identification.mac`. See the Ubiquiti Wave namespaced
+//! board-identity contract in `docs/rollout-logic.md`: for Wave only,
+//! when `serialNumber` is absent, a validated unicast
+//! `identification.mac` read after pinned-TLS handshake verification
+//! and authenticated login is stored as the explicitly namespaced
+//! hardware identity `wave-mac:<UPPERCASE-COLON-MAC>` (for example
+//! `wave-mac:AC:8B:A9:BF:C7:95`).
+//!
+//! A non-empty serial wins; otherwise a valid unicast MAC resolves
+//! to that namespaced identity. Anything else resolves to `None`
+//! and the caller rejects. Raw or unauthenticated MACs — peer,
+//! bridge, and interface MAC aliases — are never accepted as
+//! identity; the `wave-mac:` namespace cannot collide with raw
+//! serials or mutable MAC aliases.
 
 /// Resolve the verified serial from the device-reported fields.
 ///
 /// A non-empty trimmed `serial_number` wins and is returned trimmed.
 /// Otherwise `mac` must parse as a real 6-byte MAC address; the result
-/// is the canonical uppercase colon-separated form. Malformed,
-/// all-zero, and multicast (including broadcast) MACs resolve to `None`.
+/// is `wave-mac:` followed by the canonical uppercase colon-separated
+/// form (see the module contract above). Malformed, all-zero, and
+/// multicast (including broadcast) MACs resolve to `None`.
 pub(super) fn resolve_hardware_identity(
     serial_number: Option<&str>,
     mac: Option<&str>,
@@ -22,7 +37,7 @@ pub(super) fn resolve_hardware_identity(
         }
     }
     let mac = mac?.trim();
-    normalize_mac(mac)
+    normalize_mac(mac).map(|normalized| format!("wave-mac:{normalized}"))
 }
 
 fn normalize_mac(raw: &str) -> Option<String> {
@@ -92,15 +107,27 @@ mod tests {
         ] {
             assert_eq!(
                 resolve_hardware_identity(None, Some(raw)),
-                Some("AC:8B:A9:BF:C7:95".to_owned()),
+                Some("wave-mac:AC:8B:A9:BF:C7:95".to_owned()),
                 "raw={raw}"
             );
             assert_eq!(
                 resolve_hardware_identity(Some("  "), Some(raw)),
-                Some("AC:8B:A9:BF:C7:95".to_owned()),
+                Some("wave-mac:AC:8B:A9:BF:C7:95".to_owned()),
                 "blank serial raw={raw}"
             );
         }
+    }
+
+    #[test]
+    fn mac_fallback_is_namespaced_not_raw() {
+        assert_eq!(
+            resolve_hardware_identity(None, Some("ac:8b:a9:bf:c7:95")),
+            Some("wave-mac:AC:8B:A9:BF:C7:95".to_owned())
+        );
+        assert_ne!(
+            resolve_hardware_identity(None, Some("ac:8b:a9:bf:c7:95")),
+            Some("AC:8B:A9:BF:C7:95".to_owned())
+        );
     }
 
     #[test]

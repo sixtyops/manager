@@ -45,7 +45,21 @@ the existing migrated CPE; AP and switch IP conflicts remain errors.
 - Recovery confirms identity with an authenticated serial read. This is a
   device claim, not cryptographic hardware proof.
 - A MAC is a mutable alias, not identity. A device has **more than one MAC**
-  (Ethernet, radio, …). We keep all of them as aliases.
+  (Ethernet, radio, …). We keep all of them as aliases. Peer, bridge, and
+  interface MACs are mutable aliases only. They never prove identity.
+- **Ubiquiti Wave hardware identity (scoped exception).** Local Ubiquiti
+  Wave firmware (`GET /api/v1.0/device`) does not expose a separate
+  `serialNumber` field. Its factory EEPROM board identifier is
+  `identification.mac`, printed as the hardware serial. For Ubiquiti Wave
+  only, when `serialNumber` is absent, Manager accepts a validated unicast
+  `identification.mac` read after pinned-TLS handshake verification and
+  authenticated login. Manager stores it as an explicitly namespaced
+  hardware identity, `wave-mac:<UPPERCASE-COLON-MAC>` (for example
+  `wave-mac:AC:8B:A9:BF:C7:95`). The namespace cannot collide with raw
+  serials or mutable interface MAC aliases. Every subsequent poll and
+  recovery still requires the pinned TLS certificate, a matching
+  authenticated `wave-mac:` identity, and the expected model. A raw MAC
+  without the `wave-mac:` namespace never matches this identity.
 - A row never merges into another row on serial or MAC alone.
 - IP, name, model, and the AP a CPE is on are attributes. They can change.
 
@@ -128,7 +142,12 @@ credential-profile and certificate-pinning proposals are not planned.
   can change. Tachyon targets a fix in firmware 1.15.2 ([issue #777](https://github.com/sixtyops/manager/issues/777)).
 - A MAC only selects a candidate; it does not prove identity. Recovery
   confirms identity with an authenticated serial read. It does not scan
-  networks or promote addresses outside the active update operation.
+  networks or promote addresses outside the active update operation. The
+  scoped Ubiquiti Wave exception in §1 applies: peer, bridge, and interface
+  MACs remain mutable aliases and never prove identity. Only an
+  authenticated `wave-mac:<UPPERCASE-COLON-MAC>` read after pinned-TLS
+  verification counts as Wave hardware identity, and only when
+  `serialNumber` is absent.
 
 ### Detail
 
