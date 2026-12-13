@@ -333,6 +333,27 @@ async fn first_verified_discovery_is_due_for_immediate_backup_once() {
         .execute(&pool)
         .await
         .unwrap();
+    // A verified device in a named site (not "Unassigned") keeps the
+    // 1-hour initial delay and is not due immediately.
+    sqlx::query("UPDATE sites SET name = 'Lab' WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let due = backups.due_backups(0, now).await.unwrap();
+    assert!(
+        due.is_empty(),
+        "named-site device must wait for the initial delay: {due:?}"
+    );
+    // A newly onboarded device still in "Unassigned" is due immediately
+    // so the first backup can sync its SNMP location and site.
+    sqlx::query("INSERT INTO sites (id, name) VALUES (2, 'Unassigned')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE devices SET site_id = 2 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
     let due = backups.due_backups(0, now).await.unwrap();
     assert_eq!(due, [(1, "127.0.0.1".into())]);
 
@@ -360,6 +381,14 @@ async fn failed_first_backup_attempt_is_not_immediately_reselected() {
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query("INSERT INTO sites (id, name) VALUES (2, 'Unassigned')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE devices SET site_id = 2 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM config_snapshots")
             .fetch_one(&pool)
@@ -376,7 +405,7 @@ async fn failed_first_backup_attempt_is_not_immediately_reselected() {
     let day = now.div_euclid(DAILY_INTERVAL_MS);
     let key = format!("backup:1:0:daily-{day}");
     let lease = backups
-        .claim(1, "1", &key, &request)
+        .claim(1, "2", &key, &request)
         .await
         .unwrap()
         .unwrap();

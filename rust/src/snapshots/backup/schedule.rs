@@ -95,7 +95,8 @@ impl Backups {
                AND length(d.verified_serial) > 0
                AND (d.pin_approved_at <= ?
                     OR (d.observed_snmp_location IS NULL
-                        AND NOT EXISTS (SELECT 1 FROM config_snapshots cs WHERE cs.device_id = d.id)))
+                        AND NOT EXISTS (SELECT 1 FROM config_snapshots cs WHERE cs.device_id = d.id)
+                        AND EXISTS (SELECT 1 FROM sites s WHERE s.id = d.site_id AND lower(s.name) = 'unassigned')))
                AND (b.last_success_at IS NULL OR b.last_success_at <= ?)
                AND NOT EXISTS (
                    SELECT 1 FROM queue_jobs q JOIN queue_backup_jobs b2 ON b2.job_id = q.id
