@@ -7,7 +7,7 @@ use jiff::Timestamp;
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
-    read_contract::{Credential, Identity, ReadError, ReadOutcome, Target, tls},
+    read_contract::{Credential, Identity, ReadError, ReadOutcome, Role, Target, tls},
     ssh,
     transport::Transport,
 };
@@ -18,6 +18,9 @@ pub(crate) async fn poll(
     target: Target<'_>,
     credential: &Credential<'_>,
 ) -> Result<ReadOutcome, ReadError> {
+    if target.expected.role == Role::Cpe {
+        return Err(ReadError::IdentityMismatch);
+    }
     if target.deadline <= Instant::now() {
         return Err(ReadError::Deadline);
     }

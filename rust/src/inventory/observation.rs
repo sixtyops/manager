@@ -115,12 +115,20 @@ impl Inventory {
         role: Role,
     ) -> sqlx::Result<()> {
         sqlx::query(
-            "UPDATE devices SET measured_status = NULL, observed_at = NULL, last_seen_at = NULL,
-                 verified_serial = NULL, firmware_version = NULL, last_error = NULL,
-                 pinned_fingerprint = NULL, pending_fingerprint = NULL, pin_transport = 'tls',
+            "WITH edited AS (
+                 SELECT id AS edited_id, ip != ?2 AND pin_transport = 'ssh'
+                     AND vendor = 'mikrotik' COLLATE NOCASE AND vendor = ?3 COLLATE NOCASE
+                     AND model = ?4 COLLATE NOCASE AND role = ?5 AS ssh_move
+                 FROM devices WHERE id = ?1
+             )
+             UPDATE devices SET measured_status = NULL, observed_at = NULL, last_seen_at = NULL,
+                 verified_serial = CASE WHEN ssh_move THEN verified_serial END,
+                 pin_transport = CASE WHEN ssh_move THEN 'ssh' ELSE 'tls' END,
+                 firmware_version = NULL, last_error = NULL,
+                 pinned_fingerprint = NULL, pending_fingerprint = NULL,
                  pin_approved_by = NULL, pin_approved_at = NULL, last_poll_operation_key = NULL
-             WHERE id = ? AND (ip != ? OR vendor != ? COLLATE NOCASE
-                 OR model != ? COLLATE NOCASE OR role != ?)",
+             FROM edited WHERE id = edited_id AND (ip != ?2 OR vendor != ?3 COLLATE NOCASE
+                 OR model != ?4 COLLATE NOCASE OR role != ?5)",
         )
         .bind(id)
         .bind(ip)

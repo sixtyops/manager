@@ -155,13 +155,16 @@ async fn stalled_public_read_expires() {
     ));
 }
 
-async fn poll_unknown(port: u16) -> Result<(ReadOutcome, Option<DiscoveredIdentity>), ReadError> {
+async fn poll_unknown(
+    port: u16,
+    role: Role,
+) -> Result<(ReadOutcome, Option<DiscoveredIdentity>), ReadError> {
     let target = Target {
         address: ([127, 0, 0, 1], port).into(),
         approved_pin: Some(pin()),
         expected: &ExpectedIdentity {
             model: "unknown".into(),
-            role: Role::Ap,
+            role,
             verified_serial: None,
         },
         deadline: Instant::now() + Duration::from_secs(5),
@@ -202,7 +205,7 @@ async fn discover_registered_radios_without_vendor_or_model_input() {
         ("cambium", "cambium", "ePMP 4600"),
         ("ubiquiti", "ubiquiti", "Wave-Nano"),
     ] {
-        let (result, discovered) = poll_unknown(ports[endpoint]).await.unwrap();
+        let (result, discovered) = poll_unknown(ports[endpoint], Role::Ap).await.unwrap();
         let discovered = discovered.unwrap();
         assert_eq!(discovered.vendor, vendor);
         assert_eq!(discovered.model, model);
@@ -225,8 +228,12 @@ async fn discover_registered_radios_without_vendor_or_model_input() {
             assert_eq!(identity.peers.unwrap().len(), 1);
         }
     }
+    assert!(matches!(
+        poll_unknown(ports["cpe_router"], Role::Cpe).await,
+        Err(ReadError::IdentityMismatch)
+    ));
     for endpoint in ["ambiguous", "brand_only", "rejected"] {
-        let result = poll_unknown(ports[endpoint]).await;
+        let result = poll_unknown(ports[endpoint], Role::Ap).await;
         assert!(matches!(result, Err(ReadError::Authentication)));
     }
     // This radio challenges every GET. A generic challenge cannot select a vendor.

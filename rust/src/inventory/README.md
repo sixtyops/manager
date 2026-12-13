@@ -45,9 +45,13 @@ It is null until Manager reaches the device. Status becomes `unknown` 180
 seconds after the last observation. Manager retains the last successful time.
 
 Changing the registered IP address, vendor, model, or role clears the device's
-saved status, verified identity, transport and pin. Vendor and model
-comparisons ignore ASCII case. Site, parent, and credential changes keep the
-verified identity and pin. Each edit invalidates an in-flight observation.
+saved status and both pins. An SSH MikroTik router that changes only its
+address keeps SSH and its verified serial. Manager requires approval of
+the host key at the new address before login and checks the serial on the
+next read. Other replacements reset the transport and verified identity.
+Vendor and model comparisons ignore ASCII case. Site, parent, and credential
+changes keep the verified identity and pin. Each edit invalidates an
+in-flight observation.
 
 ### Discovery and trust
 

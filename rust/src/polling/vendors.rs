@@ -97,6 +97,10 @@ pub(super) async fn poll(
     };
     tokio::time::timeout_at(target.deadline, async {
         let vendor = identify(target.address, pin).await?;
+        // Peer discovery uses the parent AP's credentials. Stop before router login.
+        if vendor == "mikrotik" && target.expected.role == Role::Cpe {
+            return Err(ReadError::IdentityMismatch);
+        }
         let result = read(vendor, target, credential).await?;
         let ReadOutcome::Verified { identity, .. } = &result else {
             return Err(ReadError::IdentityMismatch);

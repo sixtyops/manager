@@ -29,6 +29,7 @@ def main():
     host = "127.0.0.1"
     devices = {
         "mikrotik": FakeMikroTik(),
+        "cpe_router": FakeMikroTik(),
         "ambiguous": FakeMikroTik(realm="private"),
         "brand_only": FakeMikroTik(realm="MikroTik"),
         "rejected": FakeMikroTik(reject=True),
@@ -46,6 +47,7 @@ def main():
         ports[vendor] = server.server_port
     print(json.dumps(ports), flush=True)
     sys.stdin.read()
+    assert not devices["cpe_router"].auth_paths
     assert not devices["ambiguous"].auth_paths
     assert not devices["brand_only"].auth_paths
     assert devices["rejected"].auth_paths == ["/rest/system/resource"]
