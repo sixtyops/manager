@@ -197,8 +197,8 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.unroute("**/api/devices/probe-tls*")
             page.unroute("**/api/devices")
 
-            page.get_by_role("cell", name="100.66.52.249").wait_for(timeout=10000)
-            page.get_by_role("cell", name="Unassigned").wait_for(timeout=10000)
+            page.get_by_role("cell", name="100.66.52.249", exact=True).wait_for(timeout=10000)
+            page.locator("#fleet-rows .site-row").filter(has_text="Unassigned").first.wait_for(timeout=10000)
 
             if screenshot_dir:
                 out = Path(screenshot_dir)
@@ -292,7 +292,12 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             # Edit Radio modal opens with the device IP and closes cleanly.
             from playwright.sync_api import expect as pw_expect
 
-            page.get_by_role("button", name="Edit").first.click()
+            # Secondary row actions sit in one overflow menu per row.
+            page.get_by_role("button", name="More actions for 100.66.52.250").click()
+            row_menu = page.locator("#row-menu")
+            pw_expect(row_menu).to_be_visible()
+            row_menu.get_by_role("button", name="Edit").click()
+            pw_expect(row_menu).to_be_hidden()
             edit_dialog = page.locator("#edit-device-dialog")
             pw_expect(edit_dialog).to_be_visible()
             pw_expect(edit_dialog.locator('[name=ip]')).to_have_value("100.66.52.250")
@@ -369,11 +374,11 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.reload(wait_until="domcontentloaded")
             # Hierarchy: the child CPE renders under its AP, and collapsing
             # the site hides it until the site is expanded again.
-            page.get_by_role("cell", name="100.66.52.251").wait_for(timeout=10000)
+            page.get_by_role("cell", name="100.66.52.251", exact=True).wait_for(timeout=10000)
             page.get_by_role("button", name="Collapse site Lab Bench A").click()
-            pw_expect(page.get_by_role("cell", name="100.66.52.251")).to_be_hidden()
+            pw_expect(page.get_by_role("cell", name="100.66.52.251", exact=True)).to_be_hidden()
             page.get_by_role("button", name="Expand site Lab Bench A").click()
-            page.get_by_role("cell", name="100.66.52.251").wait_for(timeout=10000)
+            page.get_by_role("cell", name="100.66.52.251", exact=True).wait_for(timeout=10000)
             page.get_by_text(
                 'Radio says "Radio Tower TX" · Site expects "Lab Bench A"'
             ).wait_for(timeout=10000)
@@ -424,7 +429,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.unroute("**/snmp-location/stage*")
             page.unroute("**/api/topology*")
             page.reload(wait_until="domcontentloaded")
-            page.get_by_role("cell", name="100.66.52.249").wait_for(timeout=10000)
+            page.get_by_role("cell", name="100.66.52.249", exact=True).wait_for(timeout=10000)
 
             # 4d. View backed-up config modal: history, latest, and diff render
             # cleanly and the dialog closes via Close button and via Escape.
