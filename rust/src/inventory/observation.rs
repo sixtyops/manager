@@ -335,6 +335,9 @@ impl Inventory {
             .execute(&mut **tx)
             .await?;
         for mac in macs {
+            if !super::cpe_onboarding::is_usable_radio_mac(mac) {
+                continue;
+            }
             sqlx::query("INSERT INTO device_radio_macs (device_id, mac) VALUES (?, ?)")
                 .bind(device_id)
                 .bind(mac)

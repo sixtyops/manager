@@ -5,7 +5,24 @@ const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 
 const state = {
   sites: [],
+  topologySites: [],
   devices: [],
+  meRole: null,
+  meUsername: null,
+  isViewer: true,
+  fleetStatus: 'all',
+  collapsedSites: new Set(),
+  collapsedAps: new Set(),
+  editingDeviceId: null,
+  configView: null,
+  ws: null,
+  wsRetryMs: 1000,
+  wsReconnectTimer: null,
+  wsRefreshTimer: null,
+  wsDisabled: false,
+  wsAuthFailed: false,
+  wsGotInitialSnapshot: false,
+  wsConnectedAt: null,
   recoveryVerified: false,
   activeKeyCount: 0,
   activeTab: 'fleet',
@@ -14,6 +31,7 @@ const state = {
   fleetRefreshTicks: 0,
   pendingProbe: null,
   stopStopped: false,
+  settingsLoaded: null,
 };
 
 function updateOnboarding() {
@@ -29,13 +47,14 @@ function updateOnboarding() {
   $('#step-recovery-hint').textContent = state.recoveryVerified
     ? 'Backup password verified'
     : 'Unlocks encrypted radio logins';
-  $('#step-recovery-go').hidden = state.recoveryVerified;
+  $('#step-recovery-go').hidden = state.recoveryVerified || state.isViewer;
 
   $('#step-yubikey').dataset.done = String(hasKeys);
   $('#step-yubikey-hint').textContent = hasKeys
     ? `${state.activeKeyCount} YubiKey ready`
     : 'Required to approve radio writes';
   $('#step-yubikey-go').textContent = hasKeys ? 'View' : 'Register';
+  $('#step-yubikey-go').hidden = state.isViewer;
 
   $('#step-device').dataset.done = String(hasDevices);
   $('#step-device-hint').textContent = hasDevices
@@ -96,9 +115,15 @@ async function api(path, options = {}) {
     data = { detail: text };
   }
   if (!response.ok) {
-    if (response.status === 401 || response.status === 403) stopFleetRefresh();
+    if (response.status === 401 || response.status === 403) {
+      stopFleetRefresh();
+      state.wsAuthFailed = true;
+    }
     const err = Error(data.detail || `Request failed (${response.status})`);
     err.status = response.status;
+    err.code = data.code;
+    err.http_reachable = data.http_reachable;
+    err.ip = data.ip;
     throw err;
   }
   return data;
@@ -113,6 +138,57 @@ function value(obj, ...keys) {
     }
   }
   return '—';
+}
+
+function uiUrlForScheme(ip, scheme) {
+  if (ip === null || ip === undefined) return null;
+  const trimmed = String(ip).trim();
+  if (!trimmed) return null;
+  if (/[^A-Za-z0-9.:\-\[\]]/.test(trimmed)) return null;
+  if (trimmed.includes('..')) return null;
+  let host = trimmed;
+  if (host.startsWith('[') && host.endsWith(']')) {
+    if (!host.slice(1, -1).includes(':')) return null;
+  } else if (host.includes(':')) {
+    host = `[${host}]`;
+  }
+  try {
+    return new URL(`${scheme}://${host}/`).href;
+  } catch {
+    return null;
+  }
+}
+
+function safeRadioUrl(ip) {
+  return uiUrlForScheme(ip, 'https');
+}
+
+function httpUiUrl(ip) {
+  // Strict IP literal only: the HTTP login link must never become an
+  // open redirect to a hostname or a disguised integer/hex address.
+  if (ip === null || ip === undefined) return '';
+  const raw = String(ip);
+  if (!raw || raw !== raw.trim()) return '';
+  if (raw.includes(':')) {
+    const inner = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+    if (!inner.includes(':') || !/^[0-9a-fA-F:]+$/.test(inner)) return '';
+    if ((inner.match(/::/g) || []).length > 1 || inner.includes(':::')) return '';
+    const groups = inner.split(':');
+    if (groups.some((g) => g.length > 4)) return '';
+    if (groups[0] === '' && !inner.startsWith('::')) return '';
+    if (groups[groups.length - 1] === '' && !inner.endsWith('::')) return '';
+    const filled = groups.filter(Boolean).length;
+    if (inner.includes('::') ? filled > 7 : filled !== 8) return '';
+    return `http://[${inner}]/`;
+  }
+  const octets = raw.split('.');
+  if (octets.length !== 4) return '';
+  for (const octet of octets) {
+    if (!/^\d+$/.test(octet) || octet.length > 3) return '';
+    if (octet.length > 1 && octet.startsWith('0')) return '';
+    if (Number(octet) > 255) return '';
+  }
+  return `http://${raw}/`;
 }
 
 function formatTime(raw) {
@@ -175,6 +251,8 @@ function switchTab(name) {
     panel.hidden = panel.id !== `panel-${name}`;
   }
   updateFleetAutoRefresh();
+  if (name === 'settings') loadSettingsTab();
+  if (name === 'firmware') loadFirmwareCatalog();
 }
 
 const MAX_FLEET_REFRESH_TICKS = 20;
@@ -212,8 +290,13 @@ function stopFleetRefresh() {
   }
 }
 
+function wsIsOpen() {
+  return Boolean(state.ws && state.ws.readyState === WebSocket.OPEN);
+}
+
 function updateFleetAutoRefresh() {
   const wanted = state.activeTab === 'fleet' && !document.hidden && fleetNeedsRefresh()
+    && !wsIsOpen()
     && state.fleetRefreshTicks < MAX_FLEET_REFRESH_TICKS;
   if (wanted && !state.fleetRefreshTimer) {
     state.fleetRefreshTimer = window.setInterval(() => {
@@ -257,13 +340,145 @@ function updateFreshness() {
   if (el) el.textContent = `Updated ${new Date().toISOString().slice(11, 19)} UTC`;
 }
 
+function setLivePill(open) {
+  const pill = $('#live-pill');
+  if (!pill) return;
+  pill.textContent = open ? 'Live' : 'Reconnecting…';
+  pill.dataset.state = open ? 'open' : 'closed';
+}
+
+function scheduleLiveRefresh() {
+  if (state.wsRefreshTimer) window.clearTimeout(state.wsRefreshTimer);
+  state.wsRefreshTimer = window.setTimeout(() => {
+    state.wsRefreshTimer = null;
+    loadFleet();
+  }, 250);
+}
+
+function scheduleWsReconnect() {
+  if (state.wsDisabled || state.wsAuthFailed) return;
+  if (state.wsReconnectTimer) return;
+  const delay = state.wsRetryMs;
+  state.wsRetryMs = Math.min(30000, state.wsRetryMs * 2);
+  state.wsReconnectTimer = window.setTimeout(() => {
+    state.wsReconnectTimer = null;
+    connectLiveWs();
+  }, delay);
+}
+
+function connectLiveWs() {
+  if (state.wsDisabled || state.wsAuthFailed) return;
+  if (wsIsOpen() || (state.ws && state.ws.readyState === WebSocket.CONNECTING)) return;
+  state.wsGotInitialSnapshot = false;
+  state.wsConnectedAt = null;
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  let socket;
+  try {
+    socket = new WebSocket(`${proto}//${location.host}/ws`);
+  } catch {
+    setLivePill(false);
+    scheduleWsReconnect();
+    return;
+  }
+  state.ws = socket;
+  socket.addEventListener('open', () => {
+    state.wsRetryMs = 1000;
+    state.wsGotInitialSnapshot = false;
+    state.wsConnectedAt = Date.now();
+    setLivePill(true);
+    stopFleetRefresh();
+  });
+  socket.addEventListener('message', (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'topology_update' && !state.wsGotInitialSnapshot) {
+        state.wsGotInitialSnapshot = true;
+        return;
+      }
+      if (['topology_update', 'topology.changed', 'status.changed'].includes(msg.type)) {
+        scheduleLiveRefresh();
+      }
+    } catch {
+      // Ignore malformed frames; the bounded poll fallback still runs.
+    }
+  });
+  socket.addEventListener('close', () => {
+    if (state.ws === socket) state.ws = null;
+    setLivePill(false);
+    scheduleWsReconnect();
+    updateFleetAutoRefresh();
+  });
+  socket.addEventListener('error', () => {
+    try { socket.close(); } catch { /* close handler schedules reconnect */ }
+  });
+}
+
+function deviceStatusInfo(d) {
+  const status = value(d, 'measured_status', 'status').toLowerCase();
+  if (status === 'online') return { key: 'good', label: 'online' };
+  if (d.last_error === 'https_disabled') return { key: 'https-off', label: 'HTTPS off' };
+  if (d.pending_fingerprint) return { key: 'warn', label: 'needs trust' };
+  if (deviceIsDiscovering(d)) return { key: 'warn', label: 'discovering…' };
+  if (status === 'unknown' || status === 'offline' || status === '—') {
+    return { key: 'offline', label: 'offline' };
+  }
+  return { key: 'bad', label: status };
+}
+
+function statusDot(info) {
+  const dot = node('span', '', `status-dot dot-${info.key}`);
+  dot.setAttribute('aria-hidden', 'true');
+  return dot;
+}
+
+function worstDeviceHealth(devices) {
+  const rank = { good: 0, warn: 1, 'https-off': 2, offline: 2, bad: 3 };
+  const label = { good: 'healthy', warn: 'needs attention', 'https-off': 'HTTPS off', offline: 'offline', bad: 'offline or error' };
+  let worst = { key: 'good', label: 'healthy' };
+  for (const d of devices) {
+    const info = deviceStatusInfo(d);
+    if (rank[info.key] > rank[worst.key]) worst = { key: info.key, label: label[info.key] };
+  }
+  return worst;
+}
+
+function applyViewerGating() {
+  const viewer = state.meRole !== 'admin' && state.meRole !== 'operator';
+  state.isViewer = viewer;
+  const banner = $('#viewer-banner');
+  if (banner) banner.hidden = !viewer;
+  for (const sel of ['#open-device-dialog', '#open-site-dialog', '#stop-action', '#step-device-go', '#step-yubikey-go', '#step-recovery-go', '#recovery-setup-btn', '#backup-create']) {
+    const el = $(sel);
+    if (el) el.hidden = viewer;
+  }
+  const stopResume = $('#stop-resume');
+  if (stopResume && viewer) stopResume.hidden = true;
+  for (const sel of ['#firmware-upload', '#firmware-approve', '#rollout-create', '#config-preview', '#key-register', '#arm-work', '#recovery-verify-form']) {
+    const form = $(sel);
+    if (!form) continue;
+    for (const el of form.querySelectorAll('button, input, select, textarea')) {
+      el.disabled = viewer;
+    }
+  }
+  if (state.devices.length) renderFleet();
+}
+
 async function loadIdentity() {
   try {
     const me = await api('/api/users/me');
     $('#signed-in').textContent = me.username;
     $('#role').textContent = me.role;
     $('#role').dataset.role = me.role;
+    state.meRole = me.role;
+    state.meUsername = me.username;
+    applyViewerGating();
+    applySettingsGating();
   } catch (e) {
+    state.meRole = null;
+    state.meUsername = null;
+    state.isViewer = true;
+    applyViewerGating();
+    applySettingsGating();
     notice(e.message, true);
   }
 }
@@ -282,7 +497,7 @@ async function loadStop() {
     pill.className = stopped ? 'pill danger' : 'pill online';
     state.stopStopped = stopped;
     const resumeBtn = $('#stop-resume');
-    if (resumeBtn) resumeBtn.hidden = !stopped;
+    if (resumeBtn) resumeBtn.hidden = !stopped || state.isViewer;
     const actionBtn = $('#stop-action');
     actionBtn.textContent = stopped ? 'Resume operations' : 'Global Stop';
     actionBtn.disabled = false;
@@ -457,6 +672,44 @@ function redactDiffLines(lines) {
 
 let configViewSeq = 0;
 
+function snapshotLabel(item) {
+  return `Backup #${value(item, 'id')} · ${formatTime(item.captured_at)}`;
+}
+
+function renderDiffLines(diffEl, lines) {
+  diffEl.replaceChildren();
+  for (const line of redactDiffLines(lines)) {
+    const cls = line.startsWith('+') ? 'diff-add' : line.startsWith('-') ? 'diff-remove' : 'diff-context';
+    diffEl.append(node('div', line, `diff-line ${cls}`));
+  }
+}
+
+async function loadConfigDiff() {
+  const view = state.configView;
+  if (!view) return;
+  const seq = ++configViewSeq;
+  const diffEl = $('#config-view-diff');
+  const a = $('#config-diff-a') ? $('#config-diff-a').value : '';
+  const b = $('#config-diff-b') ? $('#config-diff-b').value : '';
+  if (!a || !b) {
+    diffEl.textContent = 'Pick two snapshots to compare.';
+    return;
+  }
+  diffEl.textContent = 'Loading diff…';
+  try {
+    const diff = await api(`/api/configs/${view.encIp}/diff?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`);
+    if (seq !== configViewSeq || !$('#config-view-dialog').open) return;
+    if (diff.identical || !(diff.diff_lines || []).length) {
+      diffEl.replaceChildren(node('div', 'No differences between the selected backups.', 'diff-line diff-context'));
+    } else {
+      renderDiffLines(diffEl, diff.diff_lines);
+    }
+  } catch (e) {
+    if (seq !== configViewSeq || !$('#config-view-dialog').open) return;
+    diffEl.textContent = `Could not load diff: ${e.message}`;
+  }
+}
+
 async function openConfigView(ip) {
   const seq = ++configViewSeq;
   const dialog = $('#config-view-dialog');
@@ -468,6 +721,9 @@ async function openConfigView(ip) {
   historyBox.replaceChildren();
   latestEl.textContent = 'Loading…';
   diffEl.textContent = 'Loading…';
+  const diffControls = $('#config-view-diff-controls');
+  if (diffControls) diffControls.hidden = true;
+  state.configView = null;
   dialog.showModal();
   const encIp = encodeURIComponent(ip);
   let history = [];
@@ -502,27 +758,195 @@ async function openConfigView(ip) {
     latestEl.textContent = 'No backed-up config found for this radio yet.';
     meta.textContent = `No backed-up config for ${ip} yet.`;
   }
+  state.configView = { ip, encIp, history };
   if (history.length >= 2) {
-    try {
-      const newest = history[0].id;
-      const oldest = history[history.length - 1].id;
-      const diff = await api(`/api/configs/${encIp}/diff?a=${encodeURIComponent(oldest)}&b=${encodeURIComponent(newest)}`);
-      if (seq !== configViewSeq || !dialog.open) return;
-      diffEl.textContent = diff.identical || !(diff.diff_lines || []).length
-        ? 'No differences between the oldest and newest backups.'
-        : redactDiffLines(diff.diff_lines).join('\n');
-    } catch (e) {
-      diffEl.textContent = `Could not load diff: ${e.message}`;
-    }
+    const wrap = $('#config-view-diff-controls');
+    if (wrap) wrap.hidden = false;
+    const fill = (sel, selected) => {
+      if (!sel) return;
+      sel.replaceChildren();
+      for (const item of history) {
+        const opt = node('option', snapshotLabel(item));
+        opt.value = String(item.id);
+        sel.append(opt);
+      }
+      sel.value = String(selected);
+    };
+    fill($('#config-diff-a'), history[history.length - 1].id);
+    fill($('#config-diff-b'), history[0].id);
+    await loadConfigDiff();
   } else {
     diffEl.textContent = 'Diff needs at least two backups.';
   }
 }
 
+function updateFleetChips() {
+  const counts = { all: state.devices.length, online: 0, pending_pin: 0, offline: 0 };
+  for (const d of state.devices) {
+    const status = value(d, 'measured_status', 'status').toLowerCase();
+    if (status === 'online') counts.online += 1;
+    else if (d.pending_fingerprint) counts.pending_pin += 1;
+    else counts.offline += 1;
+  }
+  const current = state.fleetStatus;
+  for (const btn of $$('[data-fleet-chip]')) {
+    const key = btn.dataset.fleetChip;
+    btn.setAttribute('aria-pressed', String(current === key));
+    const countEl = $(`#chip-count-${key}`);
+    if (countEl) countEl.textContent = String(counts[key] ?? 0);
+  }
+}
+
+const FLEET_COLS = 8;
+
+function setFleetStatus(status) {
+  state.fleetStatus = status || 'all';
+  renderFleet();
+}
+
+// One reusable row-actions popover (top layer, so the table scroll box
+// does not clip it). Uses the disclosure pattern: Tab moves between items.
+const rowMenu = { trigger: null, key: null };
+
+function closeRowMenu() {
+  const menu = $('#row-menu');
+  if (menu && menu.matches(':popover-open')) menu.hidePopover();
+}
+
+function placeRowMenu() {
+  const menu = $('#row-menu');
+  if (!menu || !rowMenu.trigger || !rowMenu.trigger.isConnected) return;
+  const r = rowMenu.trigger.getBoundingClientRect();
+  const w = menu.offsetWidth;
+  const h = menu.offsetHeight;
+  const pad = 8;
+  const left = Math.max(pad, Math.min(r.right - w, window.innerWidth - w - pad));
+  let top = r.bottom + 4;
+  if (top + h > window.innerHeight - pad) top = Math.max(pad, r.top - h - 4);
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+}
+
+function openRowMenu(trigger, key, items) {
+  const menu = $('#row-menu');
+  if (!menu || typeof menu.showPopover !== 'function') return;
+  if (rowMenu.trigger === trigger && menu.matches(':popover-open')) {
+    menu.hidePopover();
+    return;
+  }
+  closeRowMenu();
+  menu.replaceChildren();
+  for (const item of items) {
+    if (item.separator) {
+      const sep = node('div', '', 'row-menu-sep');
+      sep.setAttribute('aria-hidden', 'true');
+      menu.append(sep);
+      continue;
+    }
+    const el = item.href
+      ? node('a', item.label, 'row-menu-item')
+      : node('button', item.label, `row-menu-item${item.danger ? ' danger' : ''}`);
+    if (item.href) {
+      el.setAttribute('href', item.href);
+      el.setAttribute('title', item.href);
+      el.setAttribute('rel', 'noopener noreferrer');
+      el.setAttribute('target', '_blank');
+    } else {
+      el.type = 'button';
+    }
+    el.addEventListener('click', () => {
+      const back = rowMenu.trigger;
+      menu.hidePopover();
+      if (back && back.isConnected) back.focus();
+      if (item.run) item.run();
+    });
+    menu.append(el);
+  }
+  menu.setAttribute('aria-label', trigger.getAttribute('aria-label') || 'Row actions');
+  rowMenu.trigger = trigger;
+  rowMenu.key = key;
+  menu.showPopover();
+  placeRowMenu();
+  trigger.setAttribute('aria-expanded', 'true');
+  const first = menu.querySelector('.row-menu-item');
+  if (first) first.focus();
+}
+
+function bindRowMenu() {
+  const menu = $('#row-menu');
+  if (!menu) return;
+  menu.addEventListener('toggle', (ev) => {
+    if (ev.newState !== 'closed') return;
+    const trigger = rowMenu.trigger;
+    rowMenu.trigger = null;
+    rowMenu.key = null;
+    if (!trigger) return;
+    trigger.setAttribute('aria-expanded', 'false');
+    const active = document.activeElement;
+    if (trigger.isConnected && (!active || active === document.body || menu.contains(active))) trigger.focus();
+  });
+  window.addEventListener('scroll', (ev) => {
+    if (!menu.contains(ev.target)) closeRowMenu();
+  }, { capture: true, passive: true });
+  window.addEventListener('resize', closeRowMenu, { passive: true });
+}
+
+function rowMenuTrigger(d, items) {
+  const key = String(d.id ?? d.ip);
+  const btn = node('button', '⋯', 'button icon row-menu-trigger');
+  btn.type = 'button';
+  btn.dataset.menuKey = key;
+  btn.setAttribute('aria-label', `More actions for ${value(d, 'ip', 'name', 'id')}`);
+  btn.setAttribute('aria-controls', 'row-menu');
+  btn.setAttribute('aria-expanded', 'false');
+  btn.addEventListener('click', () => openRowMenu(btn, key, items));
+  return btn;
+}
+
+function siteHeaderRow(entry) {
+  const tr = node('tr', '', 'site-row');
+  const th = document.createElement('th');
+  th.colSpan = FLEET_COLS;
+  th.scope = 'row';
+  th.className = 'site-header-cell';
+  const btn = node('button', entry.expanded ? '▾' : '▸', 'tree-toggle site-toggle');
+  btn.type = 'button';
+  btn.setAttribute('aria-expanded', String(entry.expanded));
+  btn.setAttribute('aria-label', `${entry.expanded ? 'Collapse' : 'Expand'} site ${entry.site.name}`);
+  btn.addEventListener('click', () => {
+    const key = String(entry.site.id);
+    if (state.collapsedSites.has(key)) state.collapsedSites.delete(key);
+    else state.collapsedSites.add(key);
+    renderFleet();
+  });
+  th.append(btn);
+  th.append(statusDot(entry.health));
+  th.append(node('span', String(entry.site.name), 'site-name'));
+  th.append(node('span', ` · ${entry.count} device${entry.count === 1 ? '' : 's'}`, 'item-meta'));
+  th.append(node('span', ` · ${entry.health.label}`, 'item-meta'));
+  tr.append(th);
+  return tr;
+}
+
 function renderFleet() {
+  renderFleetRows();
+  // A live refresh rebuilds the rows. Keep an open row menu tied to the new trigger.
+  const menu = $('#row-menu');
+  if (!menu || !rowMenu.key || !menu.matches(':popover-open')) return;
+  const next = $$('#fleet-rows .row-menu-trigger').find((b) => b.dataset.menuKey === rowMenu.key);
+  if (!next) {
+    closeRowMenu();
+    return;
+  }
+  rowMenu.trigger = next;
+  next.setAttribute('aria-expanded', 'true');
+  placeRowMenu();
+}
+
+function renderFleetRows() {
   const body = $('#fleet-rows');
   const siteFilter = $('#fleet-site-filter').value;
-  const statusFilter = $('#fleet-status-filter').value;
+  const statusFilter = state.fleetStatus;
   const query = ($('#fleet-search').value || '').trim().toLowerCase();
 
   const filtered = state.devices.filter((d) => {
@@ -538,11 +962,12 @@ function renderFleet() {
     return true;
   });
 
+  updateFleetChips();
   body.replaceChildren();
   if (!state.devices.length) {
     fillEmpty(
       body,
-      9,
+      FLEET_COLS,
       'No radios added yet. Add your first tower AP or lab radio to start checking health and backing up configs.',
       'Add your first radio',
       () => openDeviceModal(),
@@ -550,17 +975,89 @@ function renderFleet() {
     return;
   }
   if (!filtered.length) {
-    fillEmpty(body, 9, 'No devices match the active filter.');
+    fillEmpty(body, FLEET_COLS, 'No devices match the active filter.');
     return;
   }
 
+  const filteredIds = new Set(filtered.map((d) => String(d.id)));
+  const filterActive = siteFilter !== 'all' || statusFilter !== 'all' || Boolean(query);
+  const entries = [];
+  const seenDevices = new Set();
+  const pushDevice = (d, level) => {
+    if (!d || seenDevices.has(String(d.id))) return null;
+    seenDevices.add(String(d.id));
+    const entry = { device: d, level, childCount: 0, expanded: true };
+    entries.push(entry);
+    return entry;
+  };
+  const sitesForRender = Array.isArray(state.topologySites) && state.topologySites.length
+    ? state.topologySites
+    : state.sites.map((s) => ({
+      ...s,
+      aps: state.devices.filter((d) => String(d.site_id) === String(s.id) && String(d.role || '').toLowerCase() === 'ap'),
+      unlinked_cpes: state.devices.filter((d) => String(d.site_id) === String(s.id) && String(d.role || '').toLowerCase() !== 'ap'),
+      switches: [],
+      routers: [],
+    }));
+  for (const site of sitesForRender) {
+    if (siteFilter !== 'all' && String(site.id) !== siteFilter) continue;
+    const aps = (site.aps || []).filter((ap) => filteredIds.has(String(ap.id)));
+    const routers = (site.routers || []).filter((d) => filteredIds.has(String(d.id)));
+    const switches = (site.switches || []).filter((d) => filteredIds.has(String(d.id)));
+    const unlinked = (site.unlinked_cpes || []).filter((d) => filteredIds.has(String(d.id)));
+    const siteDevices = [
+      ...aps.flatMap((ap) => [ap, ...(ap.cpes || [])]),
+      ...routers,
+      ...switches,
+      ...unlinked,
+    ].filter((d) => filteredIds.has(String(d.id)));
+    if (!siteDevices.length) continue;
+    const siteExpanded = filterActive || !state.collapsedSites.has(String(site.id));
+    entries.push({
+      site,
+      count: siteDevices.length,
+      expanded: siteExpanded,
+      health: worstDeviceHealth(siteDevices),
+    });
+    if (!siteExpanded) {
+      for (const d of siteDevices) seenDevices.add(String(d.id));
+      continue;
+    }
+    for (const ap of aps) {
+      const kids = (ap.cpes || []).filter((c) => filteredIds.has(String(c.id)));
+      const apEntry = pushDevice(ap, 1);
+      if (apEntry) {
+        apEntry.childCount = kids.length;
+        apEntry.expanded = filterActive || !state.collapsedAps.has(String(ap.id));
+      }
+      if (apEntry && !apEntry.expanded) {
+        for (const cpe of kids) seenDevices.add(String(cpe.id));
+      }
+      if (apEntry && apEntry.expanded) {
+        for (const cpe of kids) pushDevice(cpe, 2);
+      }
+    }
+    for (const router of routers) pushDevice(router, 1);
+    for (const sw of switches) pushDevice(sw, 1);
+    for (const cpe of unlinked) pushDevice(cpe, 1);
+  }
   for (const d of filtered) {
+    if (!seenDevices.has(String(d.id))) pushDevice(d, 1);
+  }
+
+  for (const entry of entries) {
+    if (entry.site) {
+      body.append(siteHeaderRow(entry));
+      continue;
+    }
+    const d = entry.device;
+    const level = entry.level || 0;
     const status = value(d, 'measured_status', 'status').toLowerCase();
     const discovering = deviceIsDiscovering(d);
     const tr = node('tr');
     if (status === 'online') {
       // No row tint for a healthy radio.
-    } else if (d.pending_fingerprint) {
+    } else if (d.last_error === 'https_disabled' || d.pending_fingerprint) {
       tr.className = 'row-warning';
     } else if (discovering) {
       // Neutral while Manager completes first discovery.
@@ -568,10 +1065,39 @@ function renderFleet() {
       tr.className = 'row-danger';
     }
 
-    const ipCell = node('td', value(d, 'ip', 'name', 'id'), 'mono');
-    const siteCell = node('td', siteNameById(d.site_id));
+    tr.classList.add(`level-${level}`);
+    const ipCell = node('td', '', 'mono');
+    if (entry.childCount) {
+      const toggle = node('button', entry.expanded ? '▾' : '▸', 'tree-toggle ap-toggle');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', String(entry.expanded));
+      toggle.setAttribute('aria-label', `${entry.expanded ? 'Collapse' : 'Expand'} CPEs for ${d.ip}`);
+      toggle.addEventListener('click', () => {
+        const key = String(d.id);
+        if (state.collapsedAps.has(key)) state.collapsedAps.delete(key);
+        else state.collapsedAps.add(key);
+        renderFleet();
+      });
+      ipCell.append(toggle);
+    }
+    ipCell.append(node('span', value(d, 'ip', 'name', 'id')));
+    const vendorCell = node('td', value(d, 'vendor'));
+    const modelCell = node('td', value(d, 'model'));
+    const roleCell = node('td', value(d, 'role').toUpperCase());
+
+    const statusCell = node('td');
+    const info = deviceStatusInfo(d);
+    const tone = info.key === 'good' ? 'online' : info.key === 'warn' ? 'warning' : info.key === 'https-off' ? 'https-off' : info.key === 'offline' ? 'offline' : 'danger';
+    // Healthy is the quiet default: dot + word. Problems keep a tinted pill.
+    const statusPill = node('span', '', tone === 'online' ? 'status-text' : `pill ${tone}`);
+    statusPill.append(statusDot(info));
+    statusPill.append(document.createTextNode(info.label));
+    if (d.last_error === 'https_disabled') {
+      statusPill.title = 'HTTPS disabled \u2014 HTTP port 80 is reachable. Open HTTP login to enable HTTPS.';
+    }
+    statusCell.append(statusPill);
     if (d.snmp_location_mismatch && d.observed_snmp_location) {
-      siteCell.append(
+      statusCell.append(
         node(
           'span',
           `Radio says "${d.observed_snmp_location}" · Site expects "${siteNameById(d.site_id)}"`,
@@ -579,40 +1105,24 @@ function renderFleet() {
         ),
       );
     }
-    const vendorCell = node('td');
-    vendorCell.append(node('span', value(d, 'vendor'), 'pill'));
-    const modelCell = node('td', value(d, 'model'));
-    const roleCell = node('td', value(d, 'role').toUpperCase());
-
-    const statusCell = node('td');
-    let cue;
-    let tone;
-    let label;
-    if (status === 'online') {
-      cue = '● ';
-      tone = 'online';
-      label = 'online';
-    } else if (d.pending_fingerprint) {
-      cue = '▲ ';
-      tone = 'warning';
-      label = 'needs trust';
-    } else if (discovering) {
-      cue = '◌ ';
-      tone = 'info';
-      label = 'discovering…';
-    } else {
-      cue = '■ ';
-      tone = 'offline';
-      label = status === 'unknown' || status === '—' ? 'offline' : status;
-    }
-    statusCell.append(node('span', `${cue}${label}`, `pill ${tone}`));
 
     const fwCell = node('td', value(d, 'firmware_version', 'firmware'), 'mono');
     const seenCell = node('td', formatTime(d.last_seen_at ?? d.last_seen));
 
     const actionCell = node('td');
-    const actions = node('div', '', 'actions');
-    if (d.id && d.pending_fingerprint) {
+    const actions = node('div', '', 'actions row-actions');
+    if (d.last_error === 'https_disabled' && d.ip) {
+      const httpUrl = httpUiUrl(d.ip);
+      if (httpUrl) {
+        const httpLink = node('a', 'Open HTTP login', 'button https-off-action small');
+        httpLink.href = httpUrl;
+        httpLink.target = '_blank';
+        httpLink.rel = 'noopener noreferrer';
+        httpLink.setAttribute('aria-label', `Open HTTP login for ${d.ip} \u2014 enable HTTPS`);
+        actions.append(httpLink);
+      }
+    }
+    if (d.id && d.pending_fingerprint && !state.isViewer) {
       const approveBtn = node('button', 'Trust this radio', 'button primary small');
       approveBtn.type = 'button';
       approveBtn.addEventListener('click', async () => {
@@ -627,7 +1137,7 @@ function renderFleet() {
       });
       actions.append(approveBtn);
     }
-    if (d.id && d.snmp_location_mismatch && d.observed_snmp_location) {
+    if (d.id && d.snmp_location_mismatch && d.observed_snmp_location && !state.isViewer) {
       const siteName = siteNameById(d.site_id);
       const useRadioBtn = node('button', "Use radio's site", 'button small');
       useRadioBtn.type = 'button';
@@ -672,45 +1182,69 @@ function renderFleet() {
       });
       actions.append(fixBtn);
     }
+    const menuItems = [];
     if (d.ip) {
       const viewBtn = node('button', 'View config', 'button small');
       viewBtn.type = 'button';
       viewBtn.addEventListener('click', () => openConfigView(d.ip));
       actions.append(viewBtn);
-      const backupBtn = node('button', 'Back up config', 'button small');
-      backupBtn.type = 'button';
-      backupBtn.addEventListener('click', async () => {
-        try {
-          const result = await api(`/api/configs/${encodeURIComponent(d.ip)}/poll`, {
-            ...json({}),
-            headers: { 'Idempotency-Key': crypto.randomUUID() },
-          });
-          notice(`Config backup started for ${d.ip} (${value(result, 'status_url', 'id')}).`);
-        } catch (e) {
-          notice(e.message, true);
-        }
-      });
-      actions.append(backupBtn);
-    }
-    if (d.id) {
-      const delBtn = node('button', 'Remove', 'button small');
-      delBtn.type = 'button';
-      delBtn.addEventListener('click', () => {
-        openConfirm(
-          `Remove ${d.ip}?`,
-          `Remove ${d.vendor} ${d.model} (${d.ip}) from inventory. This cannot be undone.`,
-          'Remove device',
-          async () => {
-            await api(`/api/devices/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
-            notice(`Removed ${d.ip} from inventory.`);
-            await loadFleet();
+      if (!state.isViewer) {
+        menuItems.push({
+          label: 'Back up config',
+          run: async () => {
+            try {
+              const result = await api(`/api/configs/${encodeURIComponent(d.ip)}/poll`, {
+                ...json({}),
+                headers: { 'Idempotency-Key': crypto.randomUUID() },
+              });
+              notice(`Config backup started for ${d.ip} (${value(result, 'status_url', 'id')}).`);
+            } catch (e) {
+              notice(e.message, true);
+            }
           },
-        );
-      });
-      actions.append(delBtn);
+        });
+      }
     }
+    if (d.id && !state.isViewer) {
+      menuItems.push({ label: 'Edit', run: () => openEditDevice(d) });
+    }
+    if (d.ip) {
+      menuItems.push({
+        label: 'Copy IP',
+        run: async () => {
+          try {
+            await navigator.clipboard.writeText(d.ip);
+            notice(`Copied ${d.ip}.`);
+          } catch {
+            notice(`Copy this IP: ${d.ip}`);
+          }
+        },
+      });
+      const radioUrl = safeRadioUrl(d.ip);
+      if (radioUrl) menuItems.push({ label: 'Open radio UI', href: radioUrl });
+    }
+    if (d.id && !state.isViewer) {
+      menuItems.push({ separator: true });
+      menuItems.push({
+        label: 'Remove',
+        danger: true,
+        run: () => {
+          openConfirm(
+            `Remove ${d.ip}?`,
+            `Remove ${d.vendor} ${d.model} (${d.ip}) from inventory. This cannot be undone.`,
+            'Remove device',
+            async () => {
+              await api(`/api/devices/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
+              notice(`Removed ${d.ip} from inventory.`);
+              await loadFleet();
+            },
+          );
+        },
+      });
+    }
+    if (menuItems.length) actions.append(rowMenuTrigger(d, menuItems));
     actionCell.append(actions);
-    tr.append(ipCell, siteCell, vendorCell, modelCell, roleCell, statusCell, fwCell, seenCell, actionCell);
+    tr.append(ipCell, vendorCell, modelCell, roleCell, statusCell, fwCell, seenCell, actionCell);
     body.append(tr);
   }
 }
@@ -718,18 +1252,21 @@ function renderFleet() {
 async function loadFleet() {
   setInlineError('#fleet-error', '');
   try {
-    const [sitesRes, apsRes, cpesRes, switchesRes] = await Promise.all([
-      api('/api/sites'),
-      api('/api/aps'),
-      api('/api/cpes'),
-      api('/api/switches'),
-    ]);
-    state.sites = sitesRes.sites || [];
-    state.devices = [
-      ...(apsRes.aps || []),
-      ...(cpesRes.cpes || []),
-      ...(switchesRes.switches || []),
-    ];
+    const topology = await api('/api/topology');
+    const sites = topology.sites || [];
+    state.sites = sites;
+    state.topologySites = sites;
+    const devices = [];
+    for (const site of sites) {
+      for (const ap of site.aps || []) {
+        devices.push(ap);
+        for (const cpe of ap.cpes || []) devices.push(cpe);
+      }
+      for (const router of site.routers || []) devices.push(router);
+      for (const sw of site.switches || []) devices.push(sw);
+      for (const cpe of site.unlinked_cpes || []) devices.push(cpe);
+    }
+    state.devices = devices;
     populateSiteSelectors();
     populateConfigTarget();
     renderRolloutDevices();
@@ -755,6 +1292,37 @@ async function loadFleet() {
   }
 }
 
+function openEditDevice(d) {
+  state.editingDeviceId = d.id;
+  const form = $('#edit-device-form');
+  form.reset();
+  $('#edit-device-dialog-error').textContent = '';
+  const ipInput = form.querySelector('[name=ip]');
+  if (ipInput) ipInput.value = d.ip || '';
+  const editingDevice = d;
+  const siteSel = $('#edit-site');
+  siteSel.replaceChildren();
+  for (const s of state.sites) {
+    const opt = node('option', s.name);
+    opt.value = String(s.id);
+    siteSel.append(opt);
+  }
+  siteSel.value = d.site_id == null ? '' : String(d.site_id);
+  const roleSel = $('#edit-role');
+  if (roleSel) roleSel.value = String(d.role || 'ap').toLowerCase();
+  const parentSel = $('#edit-parent');
+  parentSel.replaceChildren(node('option', 'None (no parent AP)'));
+  parentSel.firstChild.value = '';
+  for (const other of state.devices) {
+    if (!other.id || !(String(other.role || '').toLowerCase() === 'ap' && other.id !== editingDevice.id)) continue;
+    const opt = node('option', `${other.ip} · ${value(other, 'role').toUpperCase()}`);
+    opt.value = String(other.id);
+    parentSel.append(opt);
+  }
+  parentSel.value = d.parent_device_id == null ? '' : String(d.parent_device_id);
+  $('#edit-device-dialog').showModal();
+}
+
 function resetDeviceTrustPanel() {
   state.pendingProbe = null;
   $('#device-trust-panel').hidden = true;
@@ -763,6 +1331,18 @@ function resetDeviceTrustPanel() {
   $('#device-trust-fingerprint').textContent = '';
   $('#device-trust-connect').hidden = true;
   $('#device-trust-anyway').hidden = true;
+  const banner = $('#device-https-disabled');
+  if (banner) banner.hidden = true;
+}
+
+function showHttpsDisabledBanner(ip) {
+  const banner = $('#device-https-disabled');
+  const link = $('#device-http-login');
+  if (!banner || !link) return;
+  const url = httpUiUrl(ip);
+  link.hidden = !url;
+  if (url) link.href = url;
+  banner.hidden = false;
 }
 
 function openDeviceModal() {
@@ -800,6 +1380,116 @@ async function loadRollouts() {
     }
   } catch (e) {
     box.replaceChildren(node('p', `Could not load rollouts: ${e.message}`, 'notice-error'));
+  }
+}
+
+function formatBytes(size) {
+  const n = Number(size);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  if (n < 1024) return `${n} B`;
+  const units = ['KB', 'MB', 'GB'];
+  let valueBytes = n / 1024;
+  let unit = units[0];
+  for (let i = 1; i < units.length && valueBytes >= 1024; i += 1) {
+    valueBytes /= 1024;
+    unit = units[i];
+  }
+  return `${valueBytes.toFixed(1)} ${unit}`;
+}
+
+function focusField(selector) {
+  const el = $(selector);
+  if (!el) return;
+  el.scrollIntoView({ block: 'center' });
+  el.focus({ preventScroll: true });
+}
+
+async function loadFirmwareCatalog() {
+  const box = $('#firmware-catalog-list');
+  if (!box) return;
+  if (state.meRole === null) await loadIdentity();
+  try {
+    const result = await api('/api/firmware/artifacts');
+    const artifacts = result.artifacts || [];
+    box.replaceChildren();
+    if (!artifacts.length) {
+      box.append(node('p', 'No firmware uploaded yet.', 'subcopy'));
+      return;
+    }
+    for (const artifact of artifacts) {
+      const sha256 = String(artifact.sha256 || '');
+      const approvals = Array.isArray(artifact.approvals) ? artifact.approvals : [];
+      const row = node('article', '', 'item firmware-catalog-item');
+      const main = node('div', '', 'item-main');
+      main.append(node('strong', String(artifact.filename || 'firmware')));
+      const shortSha = node('code', sha256 ? `${sha256.slice(0, 12)}…` : '—', 'mono');
+      if (sha256) shortSha.title = sha256;
+      const meta = node('span', '', 'item-meta');
+      meta.append(shortSha);
+      meta.append(document.createTextNode(` · ${formatBytes(artifact.size_bytes)} · Uploaded ${formatTime(artifact.uploaded_at)}`));
+      if (artifact.uploaded_by) meta.append(document.createTextNode(` by ${artifact.uploaded_by}`));
+      main.append(meta);
+      const pills = node('span', '', 'actions wrap');
+      if (approvals.length) {
+        for (const approval of approvals) {
+          pills.append(node('span', `Approved: ${approval.vendor} ${approval.model} → ${approval.target_version}`, 'pill safe'));
+        }
+      } else {
+        pills.append(node('span', 'Not yet approved', 'pill unknown'));
+      }
+      main.append(pills);
+      row.append(main);
+
+      const actions = node('div', '', 'actions wrap');
+      // Approve and rollout-create endpoints are admin-only, so only
+      // offer the picker buttons to admins.
+      if (sha256 && state.meRole === 'admin') {
+        const useBtn = node('button', 'Use in approval', 'button small');
+        useBtn.type = 'button';
+        useBtn.setAttribute('aria-label', `Use in approval: ${artifact.filename || 'firmware'}`);
+        useBtn.addEventListener('click', () => {
+          const first = approvals[0];
+          $('#firmware-approve [name=sha256]').value = sha256;
+          if (first) {
+            const vendor = $('#firmware-approve [name=vendor]');
+            if (vendor && [...vendor.options].some((o) => o.value === first.vendor)) vendor.value = first.vendor;
+            $('#firmware-approve [name=model]').value = first.model || '';
+            $('#firmware-approve [name=running_version]').value = first.running_version || '';
+            $('#firmware-approve [name=target_version]').value = first.target_version || '';
+          }
+          focusField('#firmware-approve [name=sha256]');
+        });
+        actions.append(useBtn);
+        if (approvals.length) {
+          const selectBtn = node('button', 'Select for rollout', 'button primary small');
+          selectBtn.type = 'button';
+          selectBtn.setAttribute('aria-label', `Select for rollout: ${artifact.filename || 'firmware'}`);
+          selectBtn.addEventListener('click', () => {
+            $('#rollout-create [name=sha256]').value = sha256;
+            focusField('#rollout-create [name=sha256]');
+          });
+          actions.append(selectBtn);
+        }
+      }
+      if (sha256) {
+        const copyBtn = node('button', 'Copy SHA-256', 'button small');
+        copyBtn.type = 'button';
+        copyBtn.setAttribute('aria-label', `Copy SHA-256 for ${artifact.filename || 'firmware'}`);
+        copyBtn.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(sha256);
+            notice('SHA-256 copied.');
+          } catch {
+            notice(sha256);
+          }
+        });
+        actions.append(copyBtn);
+      }
+      if (actions.children.length) row.append(actions);
+      box.append(row);
+    }
+  } catch (e) {
+    box.replaceChildren(node('p', `Could not load uploaded firmware: ${e.message}`, 'notice-error'));
   }
 }
 
@@ -1032,6 +1722,208 @@ async function loadAudit() {
   }
 }
 
+const SETTINGS_BOOL_FIELDS = [
+  'schedule_enabled', 'allow_downgrade', 'weather_check_enabled',
+  'firmware_beta_enabled', 'autoupdate_enabled',
+];
+const SETTINGS_TEXT_FIELDS = [
+  'schedule_days', 'timezone', 'schedule_scope_data', 'zip_code',
+  'min_temperature_c', 'firmware_canary_hold_days', 'firmware_update_cooldown_days',
+  'firmware_window_ramp_minutes', 'poller_concurrency',
+  'schedule_start_hour', 'schedule_end_hour',
+];
+const SETTINGS_SELECT_FIELDS = ['schedule_scope', 'bank_mode', 'temperature_unit'];
+
+function settingsField(form, name) {
+  return form ? form.querySelector(`[name="${name}"]`) : null;
+}
+
+function applySettingsGating() {
+  const admin = state.meRole === 'admin';
+  const form = $('#settings-form');
+  if (form) {
+    for (const el of form.querySelectorAll('input, select, textarea')) el.disabled = !admin;
+  }
+  const save = $('#settings-save');
+  if (save) save.hidden = !admin;
+  const card = $('#users-card');
+  if (card) card.hidden = !admin;
+}
+
+function applySettingsValues(values) {
+  state.settingsLoaded = { ...values };
+  const form = $('#settings-form');
+  if (!form) return;
+  const clearSlack = settingsField(form, 'clear_slack_webhook');
+  if (clearSlack) clearSlack.checked = false;
+  for (const name of SETTINGS_BOOL_FIELDS) {
+    const el = settingsField(form, name);
+    if (el) el.checked = values[name] === 'true' || values[name] === true;
+  }
+  for (const name of [...SETTINGS_TEXT_FIELDS, ...SETTINGS_SELECT_FIELDS]) {
+    const el = settingsField(form, name);
+    if (el && values[name] !== undefined && values[name] !== null) el.value = String(values[name]);
+  }
+  const slack = settingsField(form, 'slack_webhook_url');
+  if (slack) slack.value = values.slack_webhook_url || '';
+}
+
+const SETTINGS_OPTIONAL_TEXT_FIELDS = ['zip_code', 'schedule_scope_data'];
+
+function collectSettingsPayload(form) {
+  const loaded = state.settingsLoaded || {};
+  const payload = {};
+  for (const name of SETTINGS_BOOL_FIELDS) {
+    const el = settingsField(form, name);
+    if (!el) continue;
+    const loadedBool = loaded[name] === 'true' || loaded[name] === true;
+    if (el.checked !== loadedBool) payload[name] = el.checked;
+  }
+  for (const name of SETTINGS_SELECT_FIELDS) {
+    const el = settingsField(form, name);
+    if (!el || el.value === '') continue;
+    const loadedValue = loaded[name] === undefined || loaded[name] === null ? '' : String(loaded[name]);
+    if (el.value !== loadedValue) payload[name] = el.value;
+  }
+  for (const name of SETTINGS_TEXT_FIELDS) {
+    const el = settingsField(form, name);
+    if (!el) continue;
+    const text = el.value.trim();
+    const loadedText = loaded[name] === undefined || loaded[name] === null ? '' : String(loaded[name]).trim();
+    if (text === loadedText) continue;
+    if (text !== '') {
+      payload[name] = text;
+    } else if (SETTINGS_OPTIONAL_TEXT_FIELDS.includes(name)) {
+      payload[name] = '';
+    } else if (loadedText !== '') {
+      return { payload: null, error: name };
+    }
+  }
+  const clearSlack = settingsField(form, 'clear_slack_webhook');
+  const slack = settingsField(form, 'slack_webhook_url');
+  if (clearSlack && clearSlack.checked) {
+    payload.slack_webhook_url = '';
+  } else if (slack) {
+    const text = slack.value.trim();
+    const loadedSlack = loaded.slack_webhook_url || '';
+    if (text !== '' && text !== '********' && text !== loadedSlack) {
+      payload.slack_webhook_url = text;
+    }
+  }
+  return { payload, error: null };
+}
+
+async function loadSettings() {
+  const errorEl = $('#settings-error');
+  try {
+    const data = await api('/api/settings');
+    applySettingsValues(data.settings || {});
+    const resolved = $('#settings-resolved-temp');
+    if (resolved) {
+      resolved.textContent = data.resolved_temperature_unit
+        ? `Resolved temperature unit: ${data.resolved_temperature_unit === 'c' ? 'Celsius (°C)' : 'Fahrenheit (°F)'}`
+        : '';
+    }
+    if (errorEl) { errorEl.hidden = true; errorEl.textContent = ''; }
+    applySettingsGating();
+  } catch (e) {
+    if (errorEl) { errorEl.hidden = false; errorEl.textContent = e.message; }
+  }
+}
+
+function userIsDisabled(user) {
+  if (typeof user.disabled === 'boolean') return user.disabled;
+  return user.enabled === false;
+}
+
+async function patchUser(id, body) {
+  return api(`/api/users/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(body),
+  });
+}
+
+async function loadUsers() {
+  const body = $('#users-rows');
+  const card = $('#users-card');
+  if (!body || !card) return;
+  if (state.meRole !== 'admin') { card.hidden = true; return; }
+  card.hidden = false;
+  try {
+    const data = await api('/api/users');
+    const users = Array.isArray(data) ? data : (data.users || []);
+    body.replaceChildren();
+    if (!users.length) {
+      fillEmpty(body, 4, 'No users yet.');
+      return;
+    }
+    for (const user of users) {
+      const disabled = userIsDisabled(user);
+      const isSelf = Boolean(state.meUsername) && user.username === state.meUsername;
+      const tr = node('tr');
+      tr.append(node('td', user.username));
+      const roleTd = node('td');
+      const select = node('select');
+      select.setAttribute('aria-label', `Role for ${user.username}`);
+      for (const roleName of ['admin', 'operator', 'viewer']) {
+        const opt = node('option', roleName);
+        opt.value = roleName;
+        if (user.role === roleName) opt.selected = true;
+        select.append(opt);
+      }
+      if (isSelf) {
+        select.disabled = true;
+        select.title = 'You cannot disable or demote your own admin account.';
+      }
+      select.addEventListener('change', async () => {
+        const newRole = select.value;
+        try {
+          await patchUser(user.id, { role: newRole });
+          notice(`Updated role for ${user.username} to ${newRole}.`);
+          await loadUsers();
+        } catch (e) {
+          notice(e.message, true);
+          await loadUsers();
+        }
+      });
+      roleTd.append(select);
+      tr.append(roleTd);
+      const statusTd = node('td');
+      statusTd.append(node('span', disabled ? 'Disabled' : 'Active', disabled ? 'pill danger' : 'pill online'));
+      tr.append(statusTd);
+      const actionsTd = node('td');
+      const toggle = node('button', disabled ? 'Enable' : 'Disable', 'button small');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-label', `${disabled ? 'Enable' : 'Disable'} ${user.username}`);
+      if (isSelf) {
+        toggle.disabled = true;
+        toggle.title = 'You cannot disable or demote your own admin account.';
+      }
+      toggle.addEventListener('click', async () => {
+        try {
+          await patchUser(user.id, { disabled: !disabled });
+          notice(disabled ? `Enabled ${user.username}.` : `Disabled ${user.username}.`);
+          await loadUsers();
+        } catch (e) {
+          notice(e.message, true);
+          await loadUsers();
+        }
+      });
+      actionsTd.append(toggle);
+      tr.append(actionsTd);
+      body.append(tr);
+    }
+  } catch (e) {
+    fillEmpty(body, 4, `Users unavailable: ${e.message}`);
+  }
+}
+
+async function loadSettingsTab() {
+  await loadSettings();
+  if (state.meRole === 'admin') await loadUsers();
+  else applySettingsGating();
+}
+
 function bytesToBase64(bytes) {
   let binary = '';
   for (const b of bytes) binary += String.fromCharCode(b);
@@ -1074,8 +1966,8 @@ function formData(form) {
 }
 
 async function refreshAll() {
+  await loadIdentity();
   await Promise.all([
-    loadIdentity(),
     loadStop(),
     loadRecovery(),
     loadFleet(),
@@ -1096,10 +1988,7 @@ function bindEvents() {
   for (const statBtn of $$('.stat-card')) {
     statBtn.addEventListener('click', () => {
       if (statBtn.dataset.jumpTab) switchTab(statBtn.dataset.jumpTab);
-      if (statBtn.dataset.fleetFilter) {
-        $('#fleet-status-filter').value = statBtn.dataset.fleetFilter;
-        renderFleet();
-      }
+      if (statBtn.dataset.fleetFilter) setFleetStatus(statBtn.dataset.fleetFilter);
       if (statBtn.dataset.driftJump) {
         $('#drift-filter').value = statBtn.dataset.driftJump;
         loadDrift();
@@ -1107,9 +1996,53 @@ function bindEvents() {
     });
   }
 
+  bindRowMenu();
   $('#fleet-site-filter').addEventListener('change', renderFleet);
-  $('#fleet-status-filter').addEventListener('change', renderFleet);
   $('#fleet-search').addEventListener('input', renderFleet);
+  for (const chip of $$('[data-fleet-chip]')) {
+    chip.addEventListener('click', () => setFleetStatus(chip.dataset.fleetChip));
+  }
+  for (const sel of ['#config-diff-a', '#config-diff-b']) {
+    const el = $(sel);
+    if (el) el.addEventListener('change', loadConfigDiff);
+  }
+  const editCancel = $('#edit-device-cancel');
+  if (editCancel) editCancel.addEventListener('click', () => $('#edit-device-dialog').close());
+  const editForm = $('#edit-device-form');
+  if (editForm) {
+    editForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const formEl = ev.currentTarget;
+      const f = formData(formEl);
+      const user = (f.username || '').trim();
+      const pass = f.password || '';
+      if (Boolean(user) !== Boolean(pass)) {
+        const message = 'Enter both username and password, or leave both blank to keep existing credentials.';
+        $('#edit-device-dialog-error').textContent = message;
+        notice(message, true);
+        return;
+      }
+      const payload = {
+        ip: f.ip.trim(),
+        role: f.role,
+        parent_device_id: f.parent_device_id ? Number(f.parent_device_id) : null,
+      };
+      if (f.site_id) payload.site_id = Number(f.site_id);
+      if (user) payload.username = user;
+      if (pass) payload.password = pass;
+      try {
+        await api(`/api/devices/${encodeURIComponent(state.editingDeviceId)}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        $('#edit-device-dialog').close();
+        notice(`Updated ${payload.ip}.`);
+        await loadFleet();
+      } catch (e) {
+        $('#edit-device-dialog-error').textContent = e.message;
+      }
+    });
+  }
   $('#refresh-fleet').addEventListener('click', () => {
     resetFleetRefreshTicks();
     loadFleet();
@@ -1117,6 +2050,62 @@ function bindEvents() {
   $('#refresh-drift').addEventListener('click', loadDrift);
   $('#refresh-audit').addEventListener('click', loadAudit);
   $('#refresh-all').addEventListener('click', refreshAll);
+  $('#settings-refresh').addEventListener('click', loadSettingsTab);
+  $('#settings-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    const errorEl = $('#settings-error');
+    if (errorEl) { errorEl.hidden = true; errorEl.textContent = ''; }
+    const { payload, error } = collectSettingsPayload(formEl);
+    if (error) {
+      const message = `Please enter a value for ${error}.`;
+      if (errorEl) { errorEl.hidden = false; errorEl.textContent = message; }
+      setStatus('#settings-message', message, true);
+      const fieldEl = settingsField(formEl, error);
+      if (fieldEl) fieldEl.focus();
+      return;
+    }
+    if (!payload || !Object.keys(payload).length) {
+      setStatus('#settings-message', 'No settings changed.');
+      return;
+    }
+    const saveBtn = $('#settings-save');
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) });
+      setStatus('#settings-message', 'Settings saved.');
+      notice('Settings saved.');
+      await loadSettings();
+    } catch (e) {
+      if (errorEl) { errorEl.hidden = false; errorEl.textContent = e.message; }
+      setStatus('#settings-message', '', true);
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  });
+  $('#create-user-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    const f = formData(formEl);
+    const username = (f.username || '').trim();
+    const errorEl = $('#users-error');
+    if (errorEl) { errorEl.hidden = true; errorEl.textContent = ''; }
+    const createBtn = $('#create-user-btn');
+    if (createBtn) createBtn.disabled = true;
+    try {
+      await api('/api/users', json({ username, password: f.password || '', role: f.role }));
+      const passwordEl = formEl.querySelector('#create-password');
+      if (passwordEl) passwordEl.value = '';
+      formEl.reset();
+      setStatus('#users-message', `Created ${username}.`);
+      notice(`Created user ${username}.`);
+      await loadUsers();
+    } catch (e) {
+      if (errorEl) { errorEl.hidden = false; errorEl.textContent = e.message; }
+    } finally {
+      if (createBtn) createBtn.disabled = false;
+    }
+  });
   $('#drift-filter').addEventListener('change', loadDrift);
   $('#standards-scope').addEventListener('change', loadStandards);
 
@@ -1268,6 +2257,25 @@ function bindEvents() {
   });
   const logoutForm = $('form[action="/logout"]');
   if (logoutForm) logoutForm.addEventListener('submit', stopFleetRefresh);
+  async function runDeviceProbe(payload) {
+    $('#device-probe-status').textContent = 'Contacting radio to read its TLS certificate\u2026';
+    try {
+      const probed = await api('/api/devices/probe-tls', json({ ip: payload.ip }));
+      if (!state.pendingProbe || state.pendingProbe.ip !== payload.ip) return;
+      $('#device-trust-fingerprint').textContent = probed.fingerprint;
+      $('#device-trust-row').hidden = false;
+      $('#device-probe-status').textContent = 'Confirm this fingerprint belongs to the radio, then trust it.';
+      $('#device-trust-connect').hidden = false;
+      state.pendingProbe = { ...payload, approved_fingerprint: probed.fingerprint };
+    } catch (e) {
+      if (!state.pendingProbe || state.pendingProbe.ip !== payload.ip) return;
+      $('#device-probe-status').textContent = e.message;
+      if (e.code === 'https_disabled') {
+        showHttpsDisabledBanner(e.ip || payload.ip);
+      }
+      $('#device-trust-anyway').hidden = false;
+    }
+  }
   $('#device-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const f = formData(ev.currentTarget);
@@ -1280,20 +2288,16 @@ function bindEvents() {
     };
     state.pendingProbe = payload;
     $('#device-trust-panel').hidden = false;
-    $('#device-probe-status').textContent = 'Contacting radio to read its TLS certificate…';
-    try {
-      const probed = await api('/api/devices/probe-tls', json({ ip: payload.ip }));
-      if (!state.pendingProbe || state.pendingProbe.ip !== payload.ip) return;
-      $('#device-trust-fingerprint').textContent = probed.fingerprint;
-      $('#device-trust-row').hidden = false;
-      $('#device-probe-status').textContent = 'Confirm this fingerprint belongs to the radio, then trust it.';
-      $('#device-trust-connect').hidden = false;
-      state.pendingProbe = { ...payload, approved_fingerprint: probed.fingerprint };
-    } catch (e) {
-      if (!state.pendingProbe || state.pendingProbe.ip !== payload.ip) return;
-      $('#device-probe-status').textContent = e.message;
-      $('#device-trust-anyway').hidden = false;
-    }
+    await runDeviceProbe(payload);
+  });
+  $('#device-probe-retry').addEventListener('click', async () => {
+    if (!state.pendingProbe) return;
+    const { approved_fingerprint: _ignored, ...payload } = state.pendingProbe;
+    const banner = $('#device-https-disabled');
+    if (banner) banner.hidden = true;
+    $('#device-trust-row').hidden = true;
+    $('#device-trust-connect').hidden = true;
+    await runDeviceProbe(payload);
   });
   $('#device-trust-connect').addEventListener('click', async () => {
     if (!state.pendingProbe) return;
@@ -1536,12 +2540,65 @@ function bindEvents() {
   });
 
   // Firmware upload, approve, rollout
+  const dropzone = $('#firmware-dropzone');
+  const fileInput = $('#firmware-upload [name=file]');
+  const fileInfo = $('#firmware-file-info');
+  let droppedFirmwareFile = null;
+  const showSelectedFile = () => {
+    const file = (fileInput && fileInput.files && fileInput.files[0]) || droppedFirmwareFile;
+    if (fileInfo) fileInfo.textContent = file ? `${file.name} · ${formatBytes(file.size)}` : 'No file selected.';
+  };
+  if (fileInput) {
+    fileInput.addEventListener('change', () => {
+      droppedFirmwareFile = null;
+      showSelectedFile();
+    });
+  }
+  if (dropzone && fileInput) {
+    for (const eventName of ['dragenter', 'dragover']) {
+      dropzone.addEventListener(eventName, (ev) => {
+        ev.preventDefault();
+        dropzone.classList.add('dragover');
+      });
+    }
+    for (const eventName of ['dragleave', 'drop']) {
+      dropzone.addEventListener(eventName, (ev) => {
+        ev.preventDefault();
+        dropzone.classList.remove('dragover');
+        if (eventName === 'drop') {
+          const dropped = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+          if (dropped) {
+            droppedFirmwareFile = dropped;
+            try {
+              const transfer = new DataTransfer();
+              transfer.items.add(dropped);
+              fileInput.files = transfer.files;
+            } catch {
+              // Some browsers reject assigning to fileInput.files; the
+              // submit handler falls back to droppedFirmwareFile.
+            }
+            showSelectedFile();
+          }
+        }
+      });
+    }
+  }
+
+  $('#firmware-upload').addEventListener('reset', () => {
+    droppedFirmwareFile = null;
+    showSelectedFile();
+  });
+
   $('#firmware-upload').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const formEl = ev.currentTarget;
+    const submitBtn = formEl.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
     setStatus('#firmware-upload-status', '');
     try {
       const data = new FormData(formEl);
+      const picked = fileInput?.files?.[0] || droppedFirmwareFile;
+      if (picked) data.set('file', picked);
       const file = data.get('file');
       if (!(file instanceof File) || !file.size) throw Error('Select a non-empty firmware file.');
       if (!crypto.subtle) throw Error('SHA-256 hashing requires HTTPS or localhost.');
@@ -1561,9 +2618,14 @@ function bindEvents() {
       setStatus('#firmware-upload-status', `Uploaded (${digest.slice(0, 12)}…) · SHA-256 prefilled below.`);
       notice(`Firmware uploaded (${digest.slice(0, 12)}…).`);
       formEl.reset();
+      droppedFirmwareFile = null;
+      showSelectedFile();
+      await loadFirmwareCatalog();
     } catch (e) {
       setStatus('#firmware-upload-status', e.message, true);
       notice(e.message, true);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
@@ -1582,6 +2644,7 @@ function bindEvents() {
       }));
       setStatus('#firmware-approve-status', 'Firmware upgrade path approved.');
       notice('Firmware release approved.');
+      await loadFirmwareCatalog();
     } catch (e) {
       setStatus('#firmware-approve-status', e.message, true);
       notice(e.message, true);
@@ -1616,10 +2679,18 @@ function bindEvents() {
   });
 
   $('#backup-create').addEventListener('click', async () => {
-    setStatus('#backup-result', '');
+    const resultEl = $('#backup-result');
+    resultEl.replaceChildren();
+    resultEl.className = '';
     try {
       const result = await api('/api/backups', json({}));
-      setStatus('#backup-result', `Encrypted backup created: ${value(result, 'backup_id', 'id')}`);
+      const backupId = result.backup_id ?? result.id;
+      resultEl.replaceChildren(node('span', `Encrypted backup created: ${value(result, 'backup_id', 'id')}`, 'notice-ok'));
+      if (backupId !== undefined && backupId !== null && backupId !== '') {
+        const link = node('a', 'Download backup', 'button small backup-download');
+        link.setAttribute('href', `/api/backups/${encodeURIComponent(backupId)}/download`);
+        resultEl.append(link);
+      }
       notice('Encrypted backup created.');
       await loadAudit();
     } catch (e) {
@@ -1630,11 +2701,26 @@ function bindEvents() {
 }
 
 async function start() {
+  window.addEventListener('beforeunload', () => {
+    state.wsDisabled = true;
+    if (state.wsReconnectTimer) {
+      window.clearTimeout(state.wsReconnectTimer);
+      state.wsReconnectTimer = null;
+    }
+    if (state.wsRefreshTimer) {
+      window.clearTimeout(state.wsRefreshTimer);
+      state.wsRefreshTimer = null;
+    }
+    if (state.ws) {
+      try { state.ws.close(); } catch { /* socket already closing */ }
+    }
+  });
   bindEvents();
   const utc = new Date().toISOString().slice(0, 10);
   $('#arm-work [name=window_key]').value = utc;
   $('#rollout-create [name=window_key]').value = utc;
   await refreshAll();
+  connectLiveWs();
   window.setInterval(loadStop, 15000);
   document.addEventListener('visibilitychange', updateFleetAutoRefresh);
 }

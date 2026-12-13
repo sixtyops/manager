@@ -1217,3 +1217,516 @@ async fn target_count_includes_backoff_and_excludes_pending_trust() {
         .unwrap();
     assert_eq!(inventory.pollable_target_count().await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn reconcile_counts_each_peer_outcome() {
+    let (_root, database, inventory, ap) = onboarding_fixture().await;
+    let existing = add_move_cpe(
+        database.pool(),
+        "192.0.2.20",
+        "known-serial",
+        "02:00:00:00:00:20",
+    )
+    .await;
+    let peers = [
+        move_peer("02:00:00:00:00:21", None),
+        move_peer("02:00:00:00:00:22", Some("192.0.2.22")),
+        move_peer("02:00:00:00:00:23", Some("192.0.2.23")),
+        move_peer("02:00:00:00:00:24", Some("192.0.2.24")),
+        move_peer("02:00:00:00:00:20", Some("192.0.2.120")),
+    ];
+    let identities = fake_identities(&[(existing, "known-serial", "02:00:00:00:00:20")]);
+    let counts = super::peers::reconcile_ap_peers_counted(
+        &inventory,
+        &ap,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |target: PollDevice, _deadline: Instant| {
+            let (serial, mac) = identities
+                .get(&target.id)
+                .cloned()
+                .expect("only the seeded CPE is read");
+            async move {
+                Ok(ReadOutcome::Verified {
+                    identity: crate::read_contract::Identity {
+                        model: "TNA-303X".into(),
+                        serial,
+                        role: crate::read_contract::Role::Cpe,
+                        firmware: "fixture-version".into(),
+                        interface_macs: vec![mac],
+                        peers: None,
+                    },
+                    observed_at: jiff::Timestamp::now(),
+                })
+            }
+        },
+        |address: IpAddr, _deadline: Instant| async move {
+            match address.to_string().as_str() {
+                "192.0.2.22" => cpe_onboarding::NewPeerProbe::Unreachable,
+                "192.0.2.23" => verified_probe([3_u8; 32], "mismatch-serial", "02:00:00:00:00:99"),
+                _ => verified_probe([4_u8; 32], "new-serial", "02:00:00:00:00:24"),
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        counts,
+        super::peers::PeerReconcileCounts {
+            total_peers: 5,
+            onboarded: 1,
+            auth_failed: 0,
+            already_known: 1,
+            relocated: 1,
+            skipped_no_ipv4: 1,
+            skipped_bad_mac: 0,
+            skipped_duplicate_mac: 0,
+            skipped_blocked: 0,
+            skipped_unreachable: 1,
+            skipped_mac_mismatch: 1,
+            skipped_deadline: 0,
+            skipped_cap: 0,
+        }
+    );
+    assert_eq!(
+        cpe_location(database.pool(), existing).await,
+        ("192.0.2.120".into(), Some(ap.id))
+    );
+}
+
+async fn ap_locator_fixture() -> (tempfile::TempDir, Database, Inventory, PollDevice) {
+    let (root, database, _service, inventory) = poll_fixture("TNA-303X").await;
+    sqlx::query(
+        "UPDATE devices SET ip = '192.0.2.1', verified_serial = 'AP-SER-1',
+             pinned_fingerprint = zeroblob(32), measured_status = 'offline',
+             last_error = 'deadline' WHERE id = 1",
+    )
+    .execute(database.pool())
+    .await
+    .unwrap();
+    let cpe_id = add_move_cpe(
+        database.pool(),
+        "192.0.2.10",
+        "CPE-SER-1",
+        "02:00:00:00:00:10",
+    )
+    .await;
+    let cpe = inventory.poll_device(cpe_id, 0).await.unwrap().unwrap();
+    (root, database, inventory, cpe)
+}
+
+fn fake_ap_identity(serial: &str, role: crate::read_contract::Role) -> ReadOutcome {
+    ReadOutcome::Verified {
+        identity: crate::read_contract::Identity {
+            model: "TNA-303X".into(),
+            serial: serial.into(),
+            role,
+            firmware: "fixture-version".into(),
+            interface_macs: Vec::new(),
+            peers: None,
+        },
+        observed_at: jiff::Timestamp::now(),
+    }
+}
+
+async fn ap_ip(database: &Database) -> String {
+    sqlx::query_scalar("SELECT ip FROM devices WHERE id = 1")
+        .fetch_one(database.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn locator_relocates_missing_ap_from_cpe_peer_address() {
+    let (_root, database, inventory, cpe) = ap_locator_fixture().await;
+    let peers = [move_peer("02:00:00:00:00:aa", Some("192.0.2.99"))];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let moved = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok(fake_ap_identity("AP-SER-1", crate::read_contract::Role::Ap)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(moved);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ap_ip(&database).await, "192.0.2.99");
+    let row: (Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT measured_status, last_error, next_poll_at FROM devices WHERE id = 1",
+    )
+    .fetch_one(database.pool())
+    .await
+    .unwrap();
+    assert_eq!(row, (Some("online".into()), None, 0));
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'ap.relocated' AND actor = ?",
+    )
+    .bind(format!("cpe-peer:{}", cpe.id))
+    .fetch_one(database.pool())
+    .await
+    .unwrap();
+    assert_eq!(audits, 1);
+}
+
+#[tokio::test]
+async fn locator_rejects_wrong_serial_wrong_role_and_trust_pending() {
+    let (_root, database, inventory, cpe) = ap_locator_fixture().await;
+    let peers = [move_peer("02:00:00:00:00:aa", Some("192.0.2.99"))];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let wrong_serial = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        deadline,
+        |_target, _deadline| async {
+            Ok(fake_ap_identity(
+                "WRONG-SERIAL",
+                crate::read_contract::Role::Ap,
+            ))
+        },
+    )
+    .await
+    .unwrap();
+    let wrong_role = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        deadline,
+        |_target, _deadline| async {
+            Ok(fake_ap_identity(
+                "AP-SER-1",
+                crate::read_contract::Role::Cpe,
+            ))
+        },
+    )
+    .await
+    .unwrap();
+    let trust_pending = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        deadline,
+        |_target, _deadline| async { Ok(ReadOutcome::TrustPending([0; 32])) },
+    )
+    .await
+    .unwrap();
+    let cert_changed = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        deadline,
+        |_target, _deadline| async { Err(ReadError::CertificateChanged) },
+    )
+    .await
+    .unwrap();
+    assert!(!wrong_serial);
+    assert!(!wrong_role);
+    assert!(!trust_pending);
+    assert!(!cert_changed);
+    assert_eq!(ap_ip(&database).await, "192.0.2.1");
+}
+
+#[tokio::test]
+async fn locator_skips_destination_owned_by_another_device_without_probing() {
+    let (_root, database, inventory, cpe) = ap_locator_fixture().await;
+    add_move_cpe(
+        database.pool(),
+        "192.0.2.99",
+        "OTHER-SER-1",
+        "02:00:00:00:00:99",
+    )
+    .await;
+    let peers = [move_peer("02:00:00:00:00:aa", Some("192.0.2.99"))];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let moved = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok(fake_ap_identity("AP-SER-1", crate::read_contract::Role::Ap)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!moved);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ap_ip(&database).await, "192.0.2.1");
+}
+
+#[tokio::test]
+async fn locator_does_not_probe_a_healthy_ap() {
+    let (_root, database, inventory, cpe) = ap_locator_fixture().await;
+    sqlx::query("UPDATE devices SET measured_status = 'online', last_error = NULL WHERE id = 1")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    let peers = [move_peer("02:00:00:00:00:aa", Some("192.0.2.99"))];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let moved = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok(fake_ap_identity("AP-SER-1", crate::read_contract::Role::Ap)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!moved);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ap_ip(&database).await, "192.0.2.1");
+}
+
+#[tokio::test]
+async fn locator_rejects_model_mismatch() {
+    let (_root, database, inventory, cpe) = ap_locator_fixture().await;
+    let peers = [move_peer("02:00:00:00:00:aa", Some("192.0.2.99"))];
+    let moved = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| async {
+            let mut outcome = fake_ap_identity("AP-SER-1", crate::read_contract::Role::Ap);
+            if let ReadOutcome::Verified { identity, .. } = &mut outcome {
+                identity.model = "TNA-301".into();
+            }
+            Ok(outcome)
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!moved);
+    assert_eq!(ap_ip(&database).await, "192.0.2.1");
+}
+
+#[tokio::test]
+async fn locator_enforces_four_probe_cap() {
+    let (_root, database, inventory, cpe) = ap_locator_fixture().await;
+    let peers: Vec<_> = (0..5)
+        .map(|i| {
+            move_peer(
+                &format!("02:00:00:00:aa:{i:02x}"),
+                Some(&format!("192.0.2.{}", 101 + i)),
+            )
+        })
+        .collect();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let moved = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async {
+                Ok(fake_ap_identity(
+                    "WRONG-SERIAL",
+                    crate::read_contract::Role::Ap,
+                ))
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!moved);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(ap_ip(&database).await, "192.0.2.1");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn https_disabled_poll_saves_last_error_then_clears_when_https_returns() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    const CERT_PEM: &str = include_str!("../../../tests/fixtures/tls_probe/probe_cert.pem");
+    const KEY_PEM: &str = include_str!("../../../tests/fixtures/tls_probe/probe_key.pem");
+    fn pem_der(pem: &str) -> Vec<u8> {
+        use base64::Engine as _;
+        let body: String = pem
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .unwrap()
+    }
+    async fn claim_lease(service: &Service, utc_offset_ms: i64) -> (Lease, ClockReading) {
+        let start = clock();
+        let reading = ClockReading {
+            utc_ms: start.utc_ms + utc_offset_ms,
+            ..start
+        };
+        let request =
+            LeaseRequest::new("test-poll", reading, reading.utc_ms + POLL_LEASE_MILLIS).unwrap();
+        let lease = service
+            .queue()
+            .claim_poll(1, 0, "1", &request, || reading)
+            .await
+            .unwrap()
+            .unwrap();
+        (lease, reading)
+    }
+    async fn last_error(pool: &SqlitePool) -> Option<String> {
+        sqlx::query_scalar("SELECT last_error FROM devices WHERE id = 1")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    let (_root, database, service, inventory) = poll_fixture("TNA-303X").await;
+    sqlx::query("UPDATE devices SET ip = '127.0.0.1' WHERE id = 1")
+        .execute(database.pool())
+        .await
+        .unwrap();
+
+    // HTTPS port closed; HTTP responder answers with a status line.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    // One responder serves both fallback probes below (Transport, then
+    // Deadline).
+    let http_server = tokio::spawn(async move {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = http_listener.accept().await {
+                let mut buf = [0_u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
+            }
+        }
+    });
+
+    let mut device = inventory.poll_device(1, 0).await.unwrap().unwrap();
+    device.target_port = Some(closed_port);
+    device.http_probe_port = Some(http_port);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (at, result) = observe(&inventory, &device, deadline).await;
+    assert!(matches!(
+        result,
+        PollResult::Failed(ReadError::HttpsDisabled)
+    ));
+    let (lease, reading) = claim_lease(&service, 0).await;
+    inventory
+        .record_poll_status(
+            service.queue(),
+            &lease,
+            &device.fence(),
+            at,
+            &result,
+            || reading,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        last_error(database.pool()).await.as_deref(),
+        Some("https_disabled")
+    );
+
+    // Expired-deadline failure (a radio that drops port-443 SYNs hits
+    // `Deadline`): the fallback must still run its own bounded HTTP
+    // probe even though the poll deadline is already in the past.
+    let expired = Instant::now() - Duration::from_secs(1);
+    let (at, result) = observe(&inventory, &device, expired).await;
+    assert!(matches!(
+        result,
+        PollResult::Failed(ReadError::HttpsDisabled)
+    ));
+    sqlx::query("UPDATE devices SET next_poll_at = 0 WHERE id = 1")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    let (lease, reading) = claim_lease(&service, 89_000).await;
+    inventory
+        .record_poll_status(
+            service.queue(),
+            &lease,
+            &device.fence(),
+            at,
+            &result,
+            || reading,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        last_error(database.pool()).await.as_deref(),
+        Some("https_disabled")
+    );
+    http_server.await.unwrap();
+
+    // HTTPS comes back: a TLS handshake now reaches TrustPending and the
+    // saved https_disabled error clears.
+    let certs: Vec<_> = [pem_der(CERT_PEM)]
+        .iter()
+        .map(|der| rustls::pki_types::CertificateDer::from(der.clone()))
+        .collect();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(pem_der(KEY_PEM)).unwrap();
+    let mut config = rustls::ServerConfig::builder_with_protocol_versions(&[
+        &rustls::version::TLS13,
+        &rustls::version::TLS12,
+    ])
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_port = tls_listener.local_addr().unwrap().port();
+    let tls_server = tokio::spawn(async move {
+        if let Ok((stream, _)) = tls_listener.accept().await {
+            let _ = acceptor.accept(stream).await;
+        }
+    });
+
+    sqlx::query("UPDATE devices SET next_poll_at = 0 WHERE id = 1")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    let mut device = inventory.poll_device(1, 0).await.unwrap().unwrap();
+    device.target_port = Some(tls_port);
+    let (at, result) = observe(&inventory, &device, deadline).await;
+    assert!(matches!(result, PollResult::TrustPending(_)));
+    let (lease, reading) = claim_lease(&service, 178_000).await;
+    inventory
+        .record_poll_status(
+            service.queue(),
+            &lease,
+            &device.fence(),
+            at,
+            &result,
+            || reading,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        last_error(database.pool()).await.as_deref(),
+        Some("trust_pending")
+    );
+    tls_server.await.unwrap();
+}

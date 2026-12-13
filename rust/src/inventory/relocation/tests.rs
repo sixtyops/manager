@@ -278,3 +278,262 @@ async fn missing_or_ambiguous_identity_defers_only_that_cpe() {
         ]
     );
 }
+
+async fn prepare_ap_move(fixture: &Fixture) {
+    mark_ap_missing(fixture, fixture.ap_new).await;
+    sqlx::query("UPDATE devices SET parent_device_id = ? WHERE id = ?")
+        .bind(fixture.ap_new)
+        .bind(fixture.cpe_one)
+        .execute(&fixture.inventory.store.database)
+        .await
+        .unwrap();
+}
+
+async fn ap_move(fixture: &Fixture) -> bool {
+    fixture
+        .inventory
+        .commit_ap_move(
+            &fixture.ap_fence(),
+            fixture.cpe_one,
+            "AP-SER-1",
+            "192.0.2.99".parse().unwrap(),
+            1_800_000_000,
+        )
+        .await
+        .unwrap()
+}
+
+async fn mark_ap_missing(fixture: &Fixture, ap_id: i64) {
+    sqlx::query(
+        "UPDATE devices SET verified_serial = 'AP-SER-1', pinned_fingerprint = zeroblob(32),
+             measured_status = 'offline', last_error = 'deadline' WHERE id = ?",
+    )
+    .bind(ap_id)
+    .execute(&fixture.inventory.store.database)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn missing_parent_ap_requires_pin_serial_and_unhealthy_status() {
+    let fixture = Fixture::new().await;
+    assert!(
+        fixture
+            .inventory
+            .missing_parent_ap(fixture.ap_new)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    mark_ap_missing(&fixture, fixture.ap_new).await;
+    let ap = fixture
+        .inventory
+        .missing_parent_ap(fixture.ap_new)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ap.id, fixture.ap_new);
+    assert_eq!(ap.ip, "192.0.2.2");
+    assert!(ap.pinned_fingerprint.is_some());
+    assert_eq!(ap.verified_serial.as_deref(), Some("AP-SER-1"));
+    sqlx::query("UPDATE devices SET measured_status = 'online', last_error = NULL WHERE id = ?")
+        .bind(fixture.ap_new)
+        .execute(&fixture.inventory.store.database)
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .inventory
+            .missing_parent_ap(fixture.ap_new)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn commit_ap_move_relocates_missing_ap_and_records_audit() {
+    let fixture = Fixture::new().await;
+    prepare_ap_move(&fixture).await;
+    let moved = fixture
+        .inventory
+        .commit_ap_move(
+            &fixture.ap_fence(),
+            fixture.cpe_one,
+            "AP-SER-1",
+            "192.0.2.99".parse().unwrap(),
+            1_800_000_000,
+        )
+        .await
+        .unwrap();
+    assert!(moved);
+    let row: (String, Option<String>, Option<String>, i64, i64) = sqlx::query_as(
+        "SELECT ip, measured_status, last_error, next_poll_at, poll_revision
+         FROM devices WHERE id = ?",
+    )
+    .bind(fixture.ap_new)
+    .fetch_one(&fixture.inventory.store.database)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        ("192.0.2.99".into(), Some("online".into()), None, 0, 1)
+    );
+    let audit: (String, String) =
+        sqlx::query_as("SELECT actor, target FROM audit_events WHERE action = 'ap.relocated'")
+            .fetch_one(&fixture.inventory.store.database)
+            .await
+            .unwrap();
+    assert_eq!(
+        audit,
+        (
+            format!("cpe-peer:{}", fixture.cpe_one),
+            format!("ap:{}:192.0.2.2->192.0.2.99", fixture.ap_new)
+        )
+    );
+}
+
+#[tokio::test]
+async fn commit_ap_move_rejects_wrong_serial_and_taken_destination() {
+    let fixture = Fixture::new().await;
+    prepare_ap_move(&fixture).await;
+    let wrong_serial = fixture
+        .inventory
+        .commit_ap_move(
+            &fixture.ap_fence(),
+            fixture.cpe_one,
+            "WRONG-SERIAL",
+            "192.0.2.99".parse().unwrap(),
+            1_800_000_000,
+        )
+        .await
+        .unwrap();
+    let taken = fixture
+        .inventory
+        .commit_ap_move(
+            &fixture.ap_fence(),
+            fixture.cpe_one,
+            "AP-SER-1",
+            "192.0.2.1".parse().unwrap(),
+            1_800_000_000,
+        )
+        .await
+        .unwrap();
+    let same_ip = fixture
+        .inventory
+        .commit_ap_move(
+            &fixture.ap_fence(),
+            fixture.cpe_one,
+            "AP-SER-1",
+            "192.0.2.2".parse().unwrap(),
+            1_800_000_000,
+        )
+        .await
+        .unwrap();
+    let ip: String = sqlx::query_scalar("SELECT ip FROM devices WHERE id = ?")
+        .bind(fixture.ap_new)
+        .fetch_one(&fixture.inventory.store.database)
+        .await
+        .unwrap();
+    let audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'ap.relocated'")
+            .fetch_one(&fixture.inventory.store.database)
+            .await
+            .unwrap();
+    assert!(!wrong_serial);
+    assert!(!taken);
+    assert!(!same_ip);
+    assert_eq!(ip, "192.0.2.2");
+    assert_eq!(audits, 0);
+}
+
+#[tokio::test]
+async fn commit_ap_move_rejects_stale_poll_revision() {
+    let fixture = Fixture::new().await;
+    prepare_ap_move(&fixture).await;
+    let stale = PollFence {
+        revision: 99,
+        ..fixture.ap_fence()
+    };
+    let moved = fixture
+        .inventory
+        .commit_ap_move(
+            &stale,
+            fixture.cpe_one,
+            "AP-SER-1",
+            "192.0.2.99".parse().unwrap(),
+            1_800_000_000,
+        )
+        .await
+        .unwrap();
+    assert!(!moved);
+}
+
+#[tokio::test]
+async fn commit_ap_move_rejects_concurrent_ap_recovery() {
+    let fixture = Fixture::new().await;
+    prepare_ap_move(&fixture).await;
+    sqlx::query("UPDATE devices SET measured_status = 'online', last_error = NULL WHERE id = ?")
+        .bind(fixture.ap_new)
+        .execute(&fixture.inventory.store.database)
+        .await
+        .unwrap();
+    assert!(!ap_move(&fixture).await);
+}
+
+#[tokio::test]
+async fn commit_ap_move_rejects_pending_fingerprint() {
+    let fixture = Fixture::new().await;
+    prepare_ap_move(&fixture).await;
+    sqlx::query("UPDATE devices SET pending_fingerprint = zeroblob(32) WHERE id = ?")
+        .bind(fixture.ap_new)
+        .execute(&fixture.inventory.store.database)
+        .await
+        .unwrap();
+    assert!(!ap_move(&fixture).await);
+}
+
+#[tokio::test]
+async fn commit_ap_move_rejects_cpe_no_longer_parented_to_ap() {
+    let fixture = Fixture::new().await;
+    prepare_ap_move(&fixture).await;
+    sqlx::query("UPDATE devices SET parent_device_id = ? WHERE id = ?")
+        .bind(fixture.ap_old)
+        .bind(fixture.cpe_one)
+        .execute(&fixture.inventory.store.database)
+        .await
+        .unwrap();
+    assert!(!ap_move(&fixture).await);
+}
+
+#[tokio::test]
+async fn missing_parent_ap_ignores_empty_verified_serial() {
+    let fixture = Fixture::new().await;
+    prepare_ap_move(&fixture).await;
+    sqlx::query("UPDATE devices SET verified_serial = '' WHERE id = ?")
+        .bind(fixture.ap_new)
+        .execute(&fixture.inventory.store.database)
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .inventory
+            .missing_parent_ap(fixture.ap_new)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !fixture
+            .inventory
+            .commit_ap_move(
+                &fixture.ap_fence(),
+                fixture.cpe_one,
+                "",
+                "192.0.2.99".parse().unwrap(),
+                1_800_000_000,
+            )
+            .await
+            .unwrap()
+    );
+}

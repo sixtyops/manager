@@ -29,9 +29,11 @@ use crate::{
     },
     queue::{Lease, LeaseRequest, Queue, QueueError, poll::PollClaim},
     read_contract::{
-        AssociatedPeer, Credential, DiscoveredIdentity, Fingerprint, ReadError, ReadOutcome, Target,
+        AssociatedPeer, Credential, DiscoveredIdentity, Fingerprint, ReadError, ReadOutcome,
+        Target, tls::HTTPS_PORT,
     },
 };
+mod ap_locator;
 mod cpe_onboarding;
 mod cycle;
 #[cfg(test)]
@@ -49,7 +51,6 @@ use peers::mac_relation;
 use peers::normalize_mac;
 #[cfg(test)]
 use peers::reconcile_ap_peers;
-use peers::reconcile_committed_ap_peers;
 
 const DEFAULT_POLL_SLOTS: usize = 48;
 const FIRST_CONTACT_SLOTS: usize = 16;
@@ -286,6 +287,7 @@ fn observe_reason(result: &PollResult, commit_verified: bool) -> &'static str {
         PollResult::Failed(error) => match error {
             ReadError::Deadline => "observe:failed:deadline",
             ReadError::Transport => "observe:failed:transport",
+            ReadError::HttpsDisabled => "observe:failed:https_disabled",
             ReadError::Tls => "observe:failed:invalid_tls",
             ReadError::CertificateChanged => "observe:failed:certificate_changed",
             ReadError::Redirect => "observe:failed:redirect",
@@ -400,16 +402,14 @@ async fn poll_device(
     };
     let read_elapsed = read_started.elapsed();
     let peers = match &result {
-        // A first-contact device is stored as a placeholder AP, so its
-        // saved role alone cannot gate peer extraction. The freshly
-        // discovered identity role must also count.
-        PollResult::Verified { identity, .. }
-            if identity.role == crate::read_contract::Role::Ap || device.is_ap() =>
-        {
-            identity.peers.clone()
-        }
+        PollResult::Verified { identity, .. } => identity.peers.clone(),
         _ => None,
     };
+    // A first-contact device is stored as a placeholder AP, so its
+    // saved role alone cannot gate AP peer reconciliation. The freshly
+    // discovered identity role must also count.
+    let verified_is_ap = matches!(&result, PollResult::Verified { identity, .. }
+        if identity.role == crate::read_contract::Role::Ap);
     let status_started = Instant::now();
     let status_result = inventory
         .record_poll_status(queue, &lease, &device.fence(), at, &result, clock)
@@ -417,12 +417,17 @@ async fn poll_device(
     record_first_contact_timing(first_contact, id, read_elapsed, status_started, &result);
     match status_result {
         Ok(commit) => {
-            if commit.applied
-                && commit.verified
-                && let Some(peers) = peers.as_deref()
-            {
-                reconcile_committed_ap_peers(inventory, &device, id, revision, peers, deadline)
-                    .await?;
+            if commit.applied && commit.verified {
+                ap_locator::reconcile_verified_peers(
+                    inventory,
+                    &device,
+                    id,
+                    revision,
+                    peers.as_deref(),
+                    verified_is_ap,
+                    deadline,
+                )
+                .await?;
             }
             if commit.applied {
                 tracing::info!(device_id = id, verified = commit.verified, "poll.completed");
@@ -517,6 +522,20 @@ async fn observe(
             };
             PollResult::CertificateChanged(pending)
         }
+        Err(error @ (ReadError::Transport | ReadError::Deadline)) => {
+            // Credential-free HTTP fallback with its own bounded probe
+            // timeout: the HTTPS deadline is already expired here, so
+            // gating the probe on it would never run for `Deadline`.
+            let port = device
+                .http_probe_port
+                .unwrap_or(crate::bootstrap::inventory::probe::HTTP_PROBE_PORT);
+            let classify = crate::bootstrap::inventory::probe::classify_https_failure;
+            let classified = match device.ip.parse::<IpAddr>() {
+                Ok(ip) => classify(ip, port, error).await,
+                Err(_) => error,
+            };
+            PollResult::Failed(classified)
+        }
         Err(error) => PollResult::Failed(error),
     };
     (Timestamp::now().as_second(), result)
@@ -566,7 +585,7 @@ async fn read_target(
         password: secret.map_or("", |secret| secret.password.as_str()),
     };
     let target = Target {
-        address: SocketAddr::new(ip, crate::read_contract::tls::HTTPS_PORT),
+        address: SocketAddr::new(ip, device.target_port.unwrap_or(HTTPS_PORT)),
         approved_pin,
         expected: &device.expected(),
         deadline,

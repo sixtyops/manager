@@ -197,6 +197,16 @@ async fn reads_epmp_identity_and_returns_native_export() {
         };
         assert_eq!(identity.model, expected.model);
         assert_eq!(identity.role, role);
+        if role == Role::Ap {
+            let peers = identity.peers.expect("connected SMs");
+            assert_eq!(peers.len(), 2);
+            assert_eq!(peers[0].mac, "02:aa:00:00:00:01");
+            assert_eq!(peers[0].ipv4.as_deref(), Some("192.0.2.10"));
+            assert_eq!(peers[0].model.as_deref(), Some("ePMP 4616"));
+            assert!(peers[1].ipv4.is_none() && peers[1].model.is_none());
+        } else {
+            assert!(identity.peers.is_none());
+        }
         assert_eq!(identity.serial, SERIAL);
         assert_eq!(identity.firmware, "5.11.0");
         assert!(observed_at <= Timestamp::now());
@@ -406,4 +416,105 @@ async fn refuses_a_changed_pin_before_sending_http() {
         Err(PollError::Read(ReadError::CertificateChanged))
     ));
     fake.assert_traffic(&[]);
+}
+
+#[tokio::test]
+async fn ap_status_fallback_preserves_backup_without_trusting_partial_tables() {
+    for fault in ["peers_status", "peers_missing", "peers_invalid"] {
+        let fake = Fake::start("AP", fault);
+        let expected = registered(Role::Ap);
+        let pin = fake.discover(&expected).await;
+        let poll = fake.poll(&expected, Some(pin)).await.expect("AP read");
+        let ReadOutcome::Verified { identity, .. } = poll.outcome else {
+            unreachable!("pinned AP")
+        };
+        assert_eq!(
+            identity.peers.map(|p| p.len()),
+            (fault == "peers_status").then_some(2)
+        );
+        assert!(poll.native_export.is_some());
+        fake.assert_traffic(&[
+            "sku",
+            "login",
+            "get_param",
+            "config_export",
+            "get_param",
+            "logout",
+        ]);
+    }
+}
+
+#[test]
+fn peer_tables_distinguish_empty_from_unknown_and_reject_ambiguous_targets() {
+    use serde_json::json;
+    let parse = |rows| {
+        peers::parse(
+            &serde_json::from_value(json!({"cambiumAPConnectedSTAListTable": rows}))
+                .expect("props"),
+        )
+    };
+    assert!(parse(json!([])).expect("empty table").is_empty());
+    let row = json!({"connectedSTAListMAC":"02:00:00:00:00:01", "connectedSTAListIP":"192.0.2.11"});
+    assert_eq!(
+        parse(json!([row])).expect("list")[0].ipv4.as_deref(),
+        Some("192.0.2.11")
+    );
+    for bad in [
+        row.clone(),
+        json!({"connectedSTAListMAC":"02:00:00:00:00:02", "connectedSTAListIP":"192.0.2.11"}),
+        json!({"connectedSTAListMAC":"00:00:00:00:00:00"}),
+        json!({"connectedSTAListMAC":"01:00:00:00:00:00"}),
+        json!({"connectedSTAListMAC":"malformed"}),
+        json!({"connectedSTAListMAC":"02:00:00:00:00:02", "connectedSTAListIP":"127.0.0.1"}),
+        json!({"connectedSTAListMAC":"02:00:00:00:00:02", "connectedSTAListIP":"invalid"}),
+    ] {
+        assert!(parse(json!([row, bad])).is_none());
+    }
+}
+
+#[tokio::test]
+async fn rejected_status_logs_only_the_step_http_status_and_schema() {
+    use tracing::instrument::WithSubscriber;
+
+    let fake = Fake::start("SM", "firmware_mismatch");
+    let expected = registered(Role::Cpe);
+    let pin = fake.discover(&expected).await;
+    let log = tempfile::NamedTempFile::new().expect("fixture log");
+    let _fallback = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_target(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(log.reopen().expect("log writer"))
+        .finish();
+    let result = fake
+        .poll(&expected, Some(pin))
+        .with_subscriber(subscriber)
+        .await;
+    assert!(matches!(
+        result,
+        Err(PollError::Read(ReadError::IdentityMismatch))
+    ));
+    let event = std::fs::read_to_string(log.path()).expect("fixture log");
+    for field in [
+        "cambium.read_rejected",
+        "step=\"identity\"",
+        "status=200",
+        "device_props.cambiumCurrentuImageVersion:string",
+    ] {
+        assert!(event.contains(field), "missing diagnostic field {field}");
+    }
+    for value in [
+        SERIAL,
+        "5.11.1",
+        "fake-epmp",
+        "127.0.0.1",
+        "sysauth",
+        "stok",
+        "session-",
+    ] {
+        assert!(!event.contains(value), "unexpected response data");
+    }
+    fake.assert_traffic(&["sku", "login", "get_param", "logout"]);
 }

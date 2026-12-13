@@ -168,16 +168,31 @@ async fn onboard_blocked(
     .await?)
 }
 
+pub(super) fn is_usable_radio_mac(mac: &str) -> bool {
+    let trimmed = mac.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let digits: String = trimmed
+        .chars()
+        .filter(|ch| !matches!(ch, ':' | '-' | '.'))
+        .collect();
+    !(digits.len() == 12 && digits.bytes().all(|byte| byte == b'0'))
+}
+
 async fn register_macs(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     device_id: i64,
     peer_mac: &str,
     macs: &[String],
 ) -> Result<(), InventoryError> {
-    let mut registered = vec![peer_mac.to_string()];
+    let mut registered = Vec::new();
+    if is_usable_radio_mac(peer_mac) {
+        registered.push(peer_mac.to_string());
+    }
     for mac in macs {
         let mac = mac.trim().to_ascii_lowercase();
-        if !mac.is_empty() && !registered.contains(&mac) {
+        if is_usable_radio_mac(&mac) && !registered.contains(&mac) {
             registered.push(mac);
         }
     }

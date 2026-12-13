@@ -86,6 +86,8 @@ pub enum ReadError {
     Deadline,
     #[error("transport")]
     Transport,
+    #[error("https_disabled")]
+    HttpsDisabled,
     #[error("invalid_tls")]
     Tls,
     #[error("certificate_changed")]

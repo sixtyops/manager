@@ -2,11 +2,11 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     Form, Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -22,8 +22,7 @@ use super::{
 #[path = "../standards/mod.rs"]
 pub(crate) mod standards;
 
-const SECURITY_POLICY: &str =
-    "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const SECURITY_POLICY: &str = "default-src 'none'; script-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const DASHBOARD_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const SETUP: &str = r#"
 <form method="post" action="/setup">
@@ -74,6 +73,7 @@ pub(crate) fn router(
         .route("/logout", post(logout))
         .route("/api/users/me", get(me))
         .route("/api/users", get(list_users).post(create_user))
+        .route("/api/users/{id}", patch(update_user))
         .route("/api/settings", get(read_settings).put(update_settings))
         .with_state(web.clone())
         .merge(admin_routes.route_layer(middleware::from_fn_with_state(web.clone(), require_admin)))
@@ -344,6 +344,23 @@ async fn create_user(
     ))
 }
 
+async fn update_user(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    input: Result<Json<super::users::PatchUser>, axum::extract::rejection::JsonRejection>,
+) -> Result<impl IntoResponse, AuthError> {
+    let input = input.map(|Json(input)| input).map_err(|_| AuthError::Input);
+    let user = web.auth.update_user(session(&headers), id, input).await?;
+    Ok(Json(json!({
+        "id": user.id,
+        "username": user.username,
+        "role": user.role,
+        "disabled": user.disabled,
+        "enabled": user.enabled,
+    })))
+}
+
 async fn read_settings(
     State(web): State<Web>,
     headers: HeaderMap,
@@ -372,8 +389,9 @@ fn page(title: &str, form: &str, error: Option<&AuthError>) -> Html<String> {
     Html(format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title>
-</head><body><main>
-<h1>{title}</h1>{error}{form}</main></body></html>"#
+<link rel="stylesheet" href="/static/v2.css">
+</head><body class="auth-page"><main class="auth-shell"><section class="auth-card" aria-label="{title}">
+<h1>{title}</h1>{error}{form}</section></main></body></html>"#
     ))
 }
 
@@ -392,7 +410,10 @@ impl AuthError {
             Self::Input | Self::PasswordLength | Self::PasswordMismatch | Self::ClientIp => {
                 StatusCode::BAD_REQUEST
             }
-            Self::Duplicate | Self::Configured => StatusCode::CONFLICT,
+            Self::Duplicate | Self::Configured | Self::SelfAccount | Self::LastAdmin => {
+                StatusCode::CONFLICT
+            }
+            Self::NotFound => StatusCode::NOT_FOUND,
             Self::Unauthenticated | Self::BadCredentials => StatusCode::UNAUTHORIZED,
             Self::Forbidden | Self::Origin | Self::AttestationRootsUnconfigured => {
                 StatusCode::FORBIDDEN

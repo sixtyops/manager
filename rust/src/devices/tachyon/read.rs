@@ -286,9 +286,7 @@ async fn read_identity(
         role,
         firmware: system.system.version.firmux,
         interface_macs,
-        peers: (expected_role == Role::Ap)
-            .then(|| parse_peers(&wireless_document))
-            .flatten(),
+        peers: parse_peers(&wireless_document),
     })
 }
 

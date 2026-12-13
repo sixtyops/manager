@@ -108,6 +108,11 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
 
             # 1. Setup -> Login flow using real browser forms and semantic locators.
             page.goto(f"{manager.url}/setup", wait_until="networkidle")
+            # Styled auth pages: /static/v2.css loads unauthenticated with 200.
+            css_resp = page.request.get(f"{manager.url}/static/v2.css")
+            assert css_resp.status == 200, f"/static/v2.css returned {css_resp.status}"
+            assert page.locator('link[rel="stylesheet"][href="/static/v2.css"]').count() == 1
+            _assert_axe_clean(page, "styled /setup page")
             page.get_by_label("Your username").fill("alex.smith")
             page.get_by_label("New password").fill(admin_password)
             page.get_by_label("Confirm password").fill(admin_password)
@@ -192,8 +197,8 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.unroute("**/api/devices/probe-tls*")
             page.unroute("**/api/devices")
 
-            page.get_by_role("cell", name="100.66.52.249").wait_for(timeout=10000)
-            page.get_by_role("cell", name="Unassigned").wait_for(timeout=10000)
+            page.get_by_role("cell", name="100.66.52.249", exact=True).wait_for(timeout=10000)
+            page.locator("#fleet-rows .site-row").filter(has_text="Unassigned").first.wait_for(timeout=10000)
 
             if screenshot_dir:
                 out = Path(screenshot_dir)
@@ -207,11 +212,12 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                 "Config Compliance",
                 "Hardware YubiKey Arming",
                 "Audit",
+                "Settings",
             ):
                 page.get_by_role("tab", name=tab_name).click()
                 _assert_axe_clean(page, f"desktop light tab '{tab_name}'")
 
-            # 4b. Verify AUTOMATIC DARK MODE passes WCAG 2.2 AA across all 5 tabs!
+            # 4b. Verify AUTOMATIC DARK MODE passes WCAG 2.2 AA across all tabs!
             page.emulate_media(color_scheme="dark")
             for tab_name in (
                 "Fleet",
@@ -219,6 +225,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                 "Config Compliance",
                 "Hardware YubiKey Arming",
                 "Audit",
+                "Settings",
             ):
                 page.get_by_role("tab", name=tab_name).click()
                 _assert_axe_clean(page, f"desktop dark tab '{tab_name}'")
@@ -231,61 +238,181 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             import json as _json
 
             def _mock_pending(route):
-                url = route.request.url
-                if "/api/aps" in url:
-                    body = {
-                        "aps": [
-                            {
-                                "id": 9902,
-                                "ip": "100.66.52.250",
-                                "site_id": 91,
-                                "vendor": "unknown",
-                                "model": "unknown",
-                                "role": "ap",
-                                "parent_device_id": None,
-                                "status": "offline",
-                                "last_seen_at": None,
-                                "last_seen": None,
-                                "last_error": "trust_pending",
-                                "firmware_version": None,
-                                "observed_snmp_location": None,
-                                "snmp_location_mismatch": False,
-                                "pending_fingerprint": "ab" * 32,
-                                "pinned": False,
-                            }
-                        ]
-                    }
-                elif "/api/cpes" in url:
-                    body = {"cpes": []}
-                elif "/api/sites" in url:
-                    body = {
-                        "sites": [
-                            {
-                                "id": 91,
-                                "name": "Lab Bench A",
-                                "location": None,
-                                "latitude": None,
-                                "longitude": None,
-                            }
-                        ]
-                    }
-                else:
-                    body = {}
+                body = {
+                    "sites": [
+                        {
+                            "id": 91,
+                            "name": "Lab Bench A",
+                            "location": None,
+                            "latitude": None,
+                            "longitude": None,
+                            "aps": [
+                                {
+                                    "id": 9902,
+                                    "ip": "100.66.52.250",
+                                    "site_id": 91,
+                                    "vendor": "unknown",
+                                    "model": "unknown",
+                                    "role": "ap",
+                                    "parent_device_id": None,
+                                    "status": "offline",
+                                    "last_seen_at": None,
+                                    "last_seen": None,
+                                    "last_error": "trust_pending",
+                                    "firmware_version": None,
+                                    "observed_snmp_location": None,
+                                    "snmp_location_mismatch": False,
+                                    "pending_fingerprint": "ab" * 32,
+                                    "pinned": False,
+                                    "cpes": [],
+                                }
+                            ],
+                            "unlinked_cpes": [],
+                            "switches": [],
+                        }
+                    ],
+                    "total_aps": 1,
+                    "total_cpes": 0,
+                    "total_switches": 0,
+                    "overall_health": {"green": 0, "yellow": 1, "red": 0},
+                    "last_updated": "2026-01-01T00:00:00Z",
+                    "climate": None,
+                }
                 route.fulfill(status=200, content_type="application/json", body=_json.dumps(body))
 
-            page.route("**/api/aps*", _mock_pending)
-            page.route("**/api/cpes*", _mock_pending)
-            page.route("**/api/switches*", _mock_pending)
-            page.route("**/api/sites*", _mock_pending)
+            page.route("**/api/topology*", _mock_pending)
             page.reload(wait_until="domcontentloaded")
             page.locator("#fleet-rows .pill.warning", has_text="needs trust").first.wait_for(timeout=10000)
             page.get_by_role("button", name="Trust this radio").wait_for(timeout=10000)
             assert page.locator("#kpi-pins").inner_text().strip() == "1"
+            # Collapsible site hierarchy header renders for the topology site.
+            page.get_by_role("button", name="Collapse site Lab Bench A").wait_for(timeout=10000)
+            page.locator("#fleet-rows").get_by_text("Lab Bench A").first.wait_for(timeout=10000)
             _assert_axe_clean(page, "desktop light pending-trust Fleet")
-            page.unroute("**/api/aps*")
-            page.unroute("**/api/cpes*")
-            page.unroute("**/api/switches*")
-            page.unroute("**/api/sites*")
+            # Edit Radio modal opens with the device IP and closes cleanly.
+            from playwright.sync_api import expect as pw_expect
+
+            # Secondary row actions sit in one overflow menu per row.
+            page.get_by_role("button", name="More actions for 100.66.52.250").click()
+            row_menu = page.locator("#row-menu")
+            pw_expect(row_menu).to_be_visible()
+            row_menu.get_by_role("button", name="Edit").click()
+            pw_expect(row_menu).to_be_hidden()
+            edit_dialog = page.locator("#edit-device-dialog")
+            pw_expect(edit_dialog).to_be_visible()
+            pw_expect(edit_dialog.locator('[name=ip]')).to_have_value("100.66.52.250")
+            edit_dialog.get_by_role("button", name="Cancel").click()
+            pw_expect(edit_dialog).to_be_hidden()
+            page.unroute("**/api/topology*")
+
+            # 4b3. HTTPS-disabled radio: fleet row badge + HTTP login link,
+            # and the Add radio modal banner on a stubbed 502 probe-tls
+            # response. The modal closes/resets cleanly afterwards.
+            def _mock_https_off(route):
+                body = {
+                    "sites": [
+                        {
+                            "id": 91,
+                            "name": "Lab Bench A",
+                            "location": None,
+                            "latitude": None,
+                            "longitude": None,
+                            "aps": [
+                                {
+                                    "id": 9904,
+                                    "ip": "100.66.52.244",
+                                    "site_id": 91,
+                                    "vendor": "cambium",
+                                    "model": "ePMP",
+                                    "role": "ap",
+                                    "parent_device_id": None,
+                                    "status": "offline",
+                                    "measured_status": "offline",
+                                    "last_seen_at": None,
+                                    "last_seen": None,
+                                    "last_error": "https_disabled",
+                                    "firmware_version": None,
+                                    "observed_snmp_location": None,
+                                    "snmp_location_mismatch": False,
+                                    "pending_fingerprint": None,
+                                    "pinned": False,
+                                    "cpes": [],
+                                }
+                            ],
+                            "unlinked_cpes": [],
+                            "switches": [],
+                        }
+                    ],
+                    "total_aps": 1,
+                    "total_cpes": 0,
+                    "total_switches": 0,
+                    "overall_health": {"green": 0, "yellow": 1, "red": 0},
+                    "last_updated": "2026-01-01T00:00:00Z",
+                    "climate": None,
+                }
+                route.fulfill(status=200, content_type="application/json", body=_json.dumps(body))
+
+            page.route("**/api/topology*", _mock_https_off)
+            page.reload(wait_until="domcontentloaded")
+            pw_expect(page.locator("#fleet-rows .pill.https-off")).to_contain_text("HTTPS off")
+            fleet_http_link = page.locator('#fleet-rows a[href="http://100.66.52.244/"]')
+            pw_expect(fleet_http_link).to_be_visible()
+            pw_expect(fleet_http_link).to_contain_text("Open HTTP login")
+            assert fleet_http_link.get_attribute("target") == "_blank"
+            assert fleet_http_link.get_attribute("rel") == "noopener noreferrer"
+            _assert_axe_clean(page, "desktop light HTTPS-off Fleet")
+            page.emulate_media(color_scheme="dark")
+            _assert_axe_clean(page, "desktop dark HTTPS-off Fleet")
+            page.emulate_media(color_scheme="light")
+            page.unroute("**/api/topology*")
+            page.reload(wait_until="domcontentloaded")
+            page.get_by_role("cell", name="100.66.52.249", exact=True).wait_for(timeout=10000)
+
+            def _mock_probe_https_disabled(route):
+                route.fulfill(
+                    status=502,
+                    content_type="application/json",
+                    body=_json.dumps(
+                        {
+                            "code": "https_disabled",
+                            "http_reachable": True,
+                            "ip": "100.66.52.244",
+                            "detail": "HTTPS (port 443) is disabled on this device, "
+                            "but HTTP (port 80) is responding.",
+                        }
+                    ),
+                )
+
+            page.route("**/api/devices/probe-tls*", _mock_probe_https_disabled)
+            page.get_by_role("button", name="Add radio").first.click()
+            pw_expect(device_dialog).to_be_visible()
+            device_dialog.get_by_label("Radio IP address").fill("100.66.52.244")
+            device_dialog.get_by_label("Radio login username").fill("admin")
+            device_dialog.get_by_label("Radio login password").fill("bench-device-password")
+            pre_stub_console = len(console_errors)
+            device_dialog.get_by_role("button", name="Add radio").click()
+            banner = page.locator('#device-https-disabled[role="alert"]')
+            pw_expect(banner).to_be_visible()
+            pw_expect(banner).to_contain_text("HTTPS is turned off on this radio")
+            modal_http_link = page.locator("#device-http-login")
+            pw_expect(modal_http_link).to_be_visible()
+            assert modal_http_link.get_attribute("href") == "http://100.66.52.244/"
+            assert modal_http_link.get_attribute("target") == "_blank"
+            assert modal_http_link.get_attribute("rel") == "noopener noreferrer"
+            _assert_axe_clean(page, "desktop light HTTPS-off Add radio banner")
+            page.emulate_media(color_scheme="dark")
+            _assert_axe_clean(page, "desktop dark HTTPS-off Add radio banner")
+            page.emulate_media(color_scheme="light")
+            device_dialog.get_by_role("button", name="Cancel").click()
+            pw_expect(device_dialog).to_be_hidden()
+            page.unroute("**/api/devices/probe-tls*")
+            # The stubbed 502 above is intentional test data, not a real
+            # server error; drop only that entry from the error ledger.
+            http_errors[:] = [e for e in http_errors if "/api/devices/probe-tls" not in e]
+            for _idx in range(pre_stub_console, len(console_errors)):
+                if "status of 502 (Bad Gateway)" in console_errors[_idx]:
+                    del console_errors[_idx]
+                    break
 
             # 4c. SNMP location mismatch badge + YubiKey-routed fix action, in
             # both themes. The fleet API is stubbed for this render check only;
@@ -293,48 +420,74 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             import json as _json
 
             def _mock_fleet(route):
-                url = route.request.url
-                if "/api/aps" in url:
-                    body = {
-                        "aps": [
-                            {
-                                "id": 9901,
-                                "ip": "100.66.52.249",
-                                "site_id": 91,
-                                "vendor": "tachyon",
-                                "model": "TNA-301",
-                                "role": "ap",
-                                "parent_device_id": None,
-                                "status": "online",
-                                "measured_status": "online",
-                                "last_seen_at": None,
-                                "last_seen": None,
-                                "firmware_version": "1.0",
-                                "observed_snmp_location": "Radio Tower TX",
-                                "snmp_location_mismatch": True,
-                                "pending_fingerprint": None,
-                            }
-                        ]
-                    }
-                elif "/api/sites" in url:
-                    body = {
-                        "sites": [
-                            {
-                                "id": 91,
-                                "name": "Lab Bench A",
-                                "location": None,
-                                "latitude": None,
-                                "longitude": None,
-                            }
-                        ]
-                    }
-                else:
-                    body = {}
+                ap = {
+                    "id": 9901,
+                    "ip": "100.66.52.249",
+                    "site_id": 91,
+                    "vendor": "tachyon",
+                    "model": "TNA-301",
+                    "role": "ap",
+                    "parent_device_id": None,
+                    "status": "online",
+                    "measured_status": "online",
+                    "last_seen_at": None,
+                    "last_seen": None,
+                    "firmware_version": "1.0",
+                    "observed_snmp_location": "Radio Tower TX",
+                    "snmp_location_mismatch": True,
+                    "pending_fingerprint": None,
+                    "pinned": True,
+                }
+                cpe = {
+                    "id": 9903,
+                    "ip": "100.66.52.251",
+                    "site_id": 91,
+                    "vendor": "tachyon",
+                    "model": "TNA-302",
+                    "role": "cpe",
+                    "parent_device_id": 9901,
+                    "status": "online",
+                    "measured_status": "online",
+                    "last_seen_at": None,
+                    "last_seen": None,
+                    "firmware_version": "1.0",
+                    "observed_snmp_location": None,
+                    "snmp_location_mismatch": False,
+                    "pending_fingerprint": None,
+                    "pinned": True,
+                }
+                ap["cpes"] = [cpe]
+                body = {
+                    "sites": [
+                        {
+                            "id": 91,
+                            "name": "Lab Bench A",
+                            "location": None,
+                            "latitude": None,
+                            "longitude": None,
+                            "aps": [ap],
+                            "unlinked_cpes": [],
+                            "switches": [],
+                        }
+                    ],
+                    "total_aps": 1,
+                    "total_cpes": 1,
+                    "total_switches": 0,
+                    "overall_health": {"green": 2, "yellow": 0, "red": 0},
+                    "last_updated": "2026-01-01T00:00:00Z",
+                    "climate": None,
+                }
                 route.fulfill(status=200, content_type="application/json", body=_json.dumps(body))
 
-            page.route("**/api/aps*", _mock_fleet)
-            page.route("**/api/sites*", _mock_fleet)
+            page.route("**/api/topology*", _mock_fleet)
             page.reload(wait_until="domcontentloaded")
+            # Hierarchy: the child CPE renders under its AP, and collapsing
+            # the site hides it until the site is expanded again.
+            page.get_by_role("cell", name="100.66.52.251", exact=True).wait_for(timeout=10000)
+            page.get_by_role("button", name="Collapse site Lab Bench A").click()
+            pw_expect(page.get_by_role("cell", name="100.66.52.251", exact=True)).to_be_hidden()
+            page.get_by_role("button", name="Expand site Lab Bench A").click()
+            page.get_by_role("cell", name="100.66.52.251", exact=True).wait_for(timeout=10000)
             page.get_by_text(
                 'Radio says "Radio Tower TX" · Site expects "Lab Bench A"'
             ).wait_for(timeout=10000)
@@ -383,18 +536,21 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             _assert_axe_clean(page, "desktop dark SNMP staged arming")
             page.emulate_media(color_scheme="light")
             page.unroute("**/snmp-location/stage*")
-            page.unroute("**/api/aps*")
-            page.unroute("**/api/sites*")
+            page.unroute("**/api/topology*")
             page.reload(wait_until="domcontentloaded")
-            page.get_by_role("cell", name="100.66.52.249").wait_for(timeout=10000)
+            page.get_by_role("cell", name="100.66.52.249", exact=True).wait_for(timeout=10000)
 
             # 4d. View backed-up config modal: history, latest, and diff render
             # cleanly and the dialog closes via Close button and via Escape.
             # The configs endpoints are stubbed for this render check only.
             page.get_by_role("tab", name="Fleet").click()
 
+            config_diff_urls: list[str] = []
+
             def _mock_configs(route):
                 url = route.request.url
+                if "/diff" in url:
+                    config_diff_urls.append(url)
                 if "/latest" in url:
                     body = {
                         "id": 2,
@@ -421,6 +577,33 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             pw_expect(page.locator("#config-view-dialog")).to_be_visible()
             pw_expect(page.locator("#config-view-latest")).to_contain_text("time.example.com")
             pw_expect(page.locator("#config-view-diff")).to_contain_text("/ntp")
+            # 2-snapshot picker: A defaults to oldest, B to newest, and the
+            # diff renders colorized addition and removal lines.
+            pw_expect(page.locator("#config-view-diff-controls")).to_be_visible()
+            pw_expect(page.locator("#config-diff-a")).to_have_value("1")
+            pw_expect(page.locator("#config-diff-b")).to_have_value("2")
+            pw_expect(page.locator("#config-view-diff .diff-add")).to_contain_text("time.example.com")
+            pw_expect(page.locator("#config-view-diff .diff-remove")).to_contain_text("old.example.com")
+            with page.expect_response(
+                lambda r: "/diff" in r.url and "a=2" in r.url and "b=2" in r.url,
+                timeout=10000,
+            ):
+                page.locator("#config-diff-a").select_option("2")
+            pw_expect(page.locator("#config-view-diff .diff-add")).to_contain_text("time.example.com")
+            with page.expect_response(
+                lambda r: "/diff" in r.url and "a=2" in r.url and "b=1" in r.url,
+                timeout=10000,
+            ):
+                page.locator("#config-diff-b").select_option("1")
+            pw_expect(page.locator("#config-view-diff")).to_contain_text("/ntp")
+            from urllib.parse import parse_qs, urlparse
+
+            diff_params = [
+                parse_qs(urlparse(u).query) for u in config_diff_urls
+            ]
+            assert any(
+                p.get("a") == ["2"] and p.get("b") == ["1"] for p in diff_params
+            ), f"changing diff selectors did not fire /diff with a=2&b=1: {config_diff_urls}"
             page.locator("#config-view-close").click()
             pw_expect(page.locator("#config-view-dialog")).to_be_hidden()
             page.get_by_role("button", name="View config").first.click()
@@ -436,8 +619,82 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             pw_expect(page.locator("#rollout-site-filter")).to_be_visible()
             pw_expect(page.locator("#rollout-devices input[type=checkbox]").first).to_be_visible()
             pw_expect(page.locator("#rollout-list")).to_be_visible()
-            page.reload(wait_until="networkidle")
-            page.get_by_role("tab", name="Firmware & Rollouts").click()
+            pw_expect(page.locator("#firmware-dropzone")).to_be_visible()
+            pw_expect(page.locator("#firmware-catalog")).to_be_visible()
+            _assert_axe_clean(page, "desktop light Firmware & Rollouts dropzone catalog")
+            page.emulate_media(color_scheme="dark")
+            _assert_axe_clean(page, "desktop dark Firmware & Rollouts dropzone catalog")
+            page.emulate_media(color_scheme="light")
+
+            # Stubbed catalog render + Use in approval (isolated, then unroute).
+            # The stub is installed BEFORE the mobile check so that check
+            # genuinely audits rendered catalog rows, pills, and buttons.
+            import json as _fw_json
+
+            catalog_sha = "a" * 64
+            page.route(
+                "**/api/firmware/artifacts*",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=_fw_json.dumps(
+                        {
+                            "artifacts": [
+                                {
+                                    "sha256": catalog_sha,
+                                    "filename": "tna-30x.bin",
+                                    "size_bytes": 4404019,
+                                    "uploaded_at": 1700000000,
+                                    "uploaded_by": "alex.smith",
+                                    "approvals": [
+                                        {
+                                            "vendor": "tachyon",
+                                            "model": "TNA-301",
+                                            "running_version": "1.0",
+                                            "target_version": "1.15.2",
+                                            "approved_at": 1700000100,
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    ),
+                ),
+            )
+            try:
+                page.get_by_role("tab", name="Fleet").click()
+                page.get_by_role("tab", name="Firmware & Rollouts").click()
+                pw_expect(page.locator("#firmware-catalog")).to_contain_text("tna-30x.bin")
+                page.set_viewport_size({"width": 390, "height": 844})
+                page.wait_for_timeout(150)
+                mobile_fw_overflow = page.evaluate(
+                    "() => document.documentElement.scrollWidth - window.innerWidth"
+                )
+                assert mobile_fw_overflow <= 0, f"Mobile Firmware overflow detected: {mobile_fw_overflow}px"
+                _assert_axe_clean(page, "mobile 390x844 Firmware & Rollouts")
+            finally:
+                page.set_viewport_size({"width": 1280, "height": 800})
+                page.emulate_media(color_scheme="light")
+            pw_expect(page.locator("#firmware-catalog")).to_contain_text("aaaa")
+            pw_expect(page.locator("#firmware-catalog")).to_contain_text(
+                "Approved: tachyon TNA-301"
+            )
+            page.locator("#firmware-catalog").get_by_role(
+                "button", name="Use in approval: tna-30x.bin"
+            ).first.click()
+            pw_expect(page.locator("#firmware-approve [name=sha256]")).to_have_value(catalog_sha)
+            page.unroute("**/api/firmware/artifacts*")
+
+            # Reload against the real endpoint and wait for the artifacts
+            # response inside expect_response, so no fetch is left racing
+            # the reload and aborted.
+            with page.expect_response(
+                lambda r: "/api/firmware/artifacts" in r.url and r.status == 200,
+                timeout=10000,
+            ):
+                page.reload(wait_until="networkidle")
+                page.get_by_role("tab", name="Firmware & Rollouts").click()
+            pw_expect(page.locator("#firmware-catalog-list")).to_be_visible()
             pw_expect(page.locator("#rollout-devices input[type=checkbox]").first).to_be_visible()
             pw_expect(page.locator("#rollout-list")).to_be_visible()
 
@@ -456,6 +713,46 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             _assert_axe_clean(page, "desktop light Config Compliance selectors")
             page.emulate_media(color_scheme="dark")
             _assert_axe_clean(page, "desktop dark Config Compliance selectors")
+            page.emulate_media(color_scheme="light")
+
+            # 4g. Settings tab: real GET/PUT round-trip persists across
+            # reload, and the admin creates a second human user, then
+            # disables and re-enables them via PATCH /api/users/{id}.
+            page.get_by_role("tab", name="Settings").click()
+            pw_expect(page.locator("#settings-form [name=poller_concurrency]")).to_have_value("48")
+            pw_expect(page.locator("#users-card")).to_be_visible()
+            pw_expect(page.locator("#users-rows")).to_contain_text("alex.smith")
+            beta_toggle = page.locator("#settings-form [name=firmware_beta_enabled]")
+            beta_target = not beta_toggle.is_checked()
+            beta_toggle.set_checked(beta_target)
+            page.get_by_role("button", name="Save settings").click()
+            pw_expect(page.locator("#settings-message")).to_contain_text("Settings saved.")
+            page.reload(wait_until="networkidle")
+            page.get_by_role("tab", name="Settings").click()
+            beta_after = page.locator("#settings-form [name=firmware_beta_enabled]")
+            if beta_target:
+                pw_expect(beta_after).to_be_checked()
+            else:
+                pw_expect(beta_after).not_to_be_checked()
+
+            page.locator("#create-username").fill("jordan.lee")
+            page.locator("#create-role").select_option("operator")
+            page.locator("#create-password").fill("jordan-lee-browser-gate-password")
+            page.get_by_role("button", name="Create user").click()
+            user_row = page.locator("#users-rows tr", has_text="jordan.lee")
+            pw_expect(user_row).to_be_visible()
+            pw_expect(page.locator("#create-password")).to_have_value("")
+            pw_expect(user_row.locator("select")).to_have_value("operator")
+            pw_expect(user_row.get_by_text("Active", exact=True)).to_be_visible()
+            user_row.get_by_role("button", name="Disable jordan.lee").click()
+            pw_expect(user_row.get_by_text("Disabled", exact=True)).to_be_visible()
+            user_row.get_by_role("button", name="Enable jordan.lee").click()
+            pw_expect(user_row.get_by_text("Active", exact=True)).to_be_visible()
+            self_row = page.locator("#users-rows tr", has_text="alex.smith")
+            pw_expect(self_row.get_by_role("button", name="Disable alex.smith")).to_be_disabled()
+            _assert_axe_clean(page, "desktop light Settings after user flows")
+            page.emulate_media(color_scheme="dark")
+            _assert_axe_clean(page, "desktop dark Settings after user flows")
             page.emulate_media(color_scheme="light")
 
             # 5. Global Stop modal opens cleanly, Escape dismisses it, and activation updates UI.
@@ -492,8 +789,16 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             )
             assert overflow <= 0, f"Mobile horizontal overflow detected: {overflow}px"
             _assert_axe_clean(page, "mobile 390x844 Fleet")
+            page.get_by_role("tab", name="Settings").click()
+            pw_expect(page.locator("#settings-form")).to_be_visible()
+            page.wait_for_timeout(150)
+            mobile_overflow = page.evaluate(
+                "() => document.documentElement.scrollWidth - window.innerWidth"
+            )
+            assert mobile_overflow <= 0, f"Mobile Settings overflow detected: {mobile_overflow}px"
+            _assert_axe_clean(page, "mobile 390x844 Settings")
             if screenshot_dir:
-                page.screenshot(path=str(Path(screenshot_dir) / "mobile-fleet.png"), full_page=True)
+                page.screenshot(path=str(Path(screenshot_dir) / "mobile-settings.png"), full_page=True)
 
             assert http_errors == [], f"HTTP >=400 responses during UI flows: {http_errors}"
             assert console_errors == [], f"Browser console errors: {console_errors}; http_errors={http_errors}"

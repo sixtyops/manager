@@ -3,6 +3,7 @@ mod password;
 mod settings;
 mod socket;
 pub(crate) mod syslog;
+pub(crate) mod users;
 mod web;
 
 #[cfg(test)]
@@ -43,6 +44,12 @@ pub(crate) enum AuthError {
     Configured,
     #[error("This username already exists.")]
     Duplicate,
+    #[error("User not found.")]
+    NotFound,
+    #[error("You cannot disable or demote your own admin account.")]
+    SelfAccount,
+    #[error("At least one active admin account is required.")]
+    LastAdmin,
     #[error("Sign in to continue.")]
     Unauthenticated,
     #[error("The username or password is incorrect.")]
@@ -66,7 +73,7 @@ pub(crate) enum AuthError {
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize, sqlx::Type)]
 #[serde(rename_all = "lowercase")]
 #[sqlx(rename_all = "lowercase")]
-enum Role {
+pub(crate) enum Role {
     Admin,
     Operator,
     Viewer,
@@ -386,6 +393,16 @@ impl InventoryActor {
             id: 1,
             username: "test-operator".into(),
             role: Role::Operator,
+            enabled: true,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn viewer_for_test() -> Self {
+        Self(User {
+            id: 3,
+            username: "test-viewer".into(),
+            role: Role::Viewer,
             enabled: true,
         })
     }

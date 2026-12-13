@@ -13,14 +13,21 @@ pub(crate) struct PollDevice {
     pub(crate) revision: i64,
     pub(crate) site_id: i64,
     pub ip: String,
+    pub(crate) parent_device_id: Option<i64>,
     pub(crate) vendor: String,
-    model: String,
+    pub(crate) model: String,
     role: Role,
     secret_id: String,
     secret_version: i64,
     pending_secret: bool,
     pub(crate) verified_serial: Option<String>,
     pub pinned_fingerprint: Option<Vec<u8>>,
+    /// Test-overridable poll ports. `None` (the database value) means the
+    /// production defaults: HTTPS on 443, HTTP probe on 80.
+    #[sqlx(default)]
+    pub(crate) target_port: Option<u16>,
+    #[sqlx(default)]
+    pub(crate) http_probe_port: Option<u16>,
 }
 
 impl PollDevice {
@@ -36,19 +43,26 @@ impl PollDevice {
             revision: 0,
             site_id,
             ip,
+            parent_device_id: None,
             vendor: vendor.to_string(),
             model: "unknown".to_string(),
-            role: super::Role::Cpe,
+            role: Role::Cpe,
             secret_id: String::new(),
             secret_version: 0,
             pending_secret: false,
             verified_serial: None,
             pinned_fingerprint: None,
+            target_port: None,
+            http_probe_port: None,
         }
     }
 
     pub(crate) fn is_ap(&self) -> bool {
         self.role == Role::Ap
+    }
+
+    pub(crate) fn is_cpe(&self) -> bool {
+        self.role == Role::Cpe
     }
 
     pub(crate) fn fence(&self) -> PollFence<'_> {
@@ -90,7 +104,7 @@ impl Inventory {
         mac: &str,
     ) -> sqlx::Result<Vec<PollDevice>> {
         sqlx::query_as(
-            "SELECT d.id, d.ip, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
+            "SELECT d.id, d.ip, d.parent_device_id, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
                     d.secret_id, d.secret_version, 0 AS pending_secret,
                     d.verified_serial, d.pinned_fingerprint
              FROM device_radio_macs m JOIN devices d ON d.id = m.device_id
@@ -162,7 +176,7 @@ impl Inventory {
         revision: i64,
     ) -> sqlx::Result<Option<PollDevice>> {
         let sql = tachyon_poll_sql!(
-            "SELECT d.id, d.ip, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
+            "SELECT d.id, d.ip, d.parent_device_id, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
                     d.secret_id, d.secret_version, s.state = 'pending' AS pending_secret,
                     d.verified_serial, d.pinned_fingerprint
              FROM devices d JOIN secret_versions s

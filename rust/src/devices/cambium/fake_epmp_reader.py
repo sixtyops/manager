@@ -79,10 +79,19 @@ class ReaderDevice(FakeEPMP):
 
     def params(self, endpoint, form):
         if endpoint == "get_param":
+            peers = json.loads(Path(__file__).with_name("connected_sta.json").read_text())
+            if form == {"act": "status", "debug": "true"} and role == "AP":
+                if fault == "peers_missing":
+                    peers = {}
+                if fault == "peers_invalid":
+                    peers["cambiumAPConnectedSTATable"].append({})
+                return {"success": 1, "device_props": peers}, 200
             if form != {"act": "config_regular", "debug": "true"}:
                 return {"success": 0}, 400
             payload, status = super().params(endpoint, form)
             props = payload["device_props"]
+            if role == "AP" and not fault:
+                props.update(peers)
             if fault != "missing_serial":
                 props["cambiumDeviceSerialNumber"] = SERIAL
             if fault == "firmware_mismatch":
