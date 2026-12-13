@@ -22,6 +22,12 @@ pub(crate) struct PollDevice {
     pending_secret: bool,
     pub(crate) verified_serial: Option<String>,
     pub pinned_fingerprint: Option<Vec<u8>>,
+    /// Test-overridable poll ports. `None` (the database value) means the
+    /// production defaults: HTTPS on 443, HTTP probe on 80.
+    #[sqlx(default)]
+    pub(crate) target_port: Option<u16>,
+    #[sqlx(default)]
+    pub(crate) http_probe_port: Option<u16>,
 }
 
 impl PollDevice {
@@ -46,6 +52,8 @@ impl PollDevice {
             pending_secret: false,
             verified_serial: None,
             pinned_fingerprint: None,
+            target_port: None,
+            http_probe_port: None,
         }
     }
 

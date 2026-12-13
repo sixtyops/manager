@@ -1555,3 +1555,178 @@ async fn locator_enforces_four_probe_cap() {
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert_eq!(ap_ip(&database).await, "192.0.2.1");
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn https_disabled_poll_saves_last_error_then_clears_when_https_returns() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    const CERT_PEM: &str = include_str!("../../../tests/fixtures/tls_probe/probe_cert.pem");
+    const KEY_PEM: &str = include_str!("../../../tests/fixtures/tls_probe/probe_key.pem");
+    fn pem_der(pem: &str) -> Vec<u8> {
+        use base64::Engine as _;
+        let body: String = pem
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .unwrap()
+    }
+    async fn claim_lease(service: &Service, utc_offset_ms: i64) -> (Lease, ClockReading) {
+        let start = clock();
+        let reading = ClockReading {
+            utc_ms: start.utc_ms + utc_offset_ms,
+            ..start
+        };
+        let request =
+            LeaseRequest::new("test-poll", reading, reading.utc_ms + POLL_LEASE_MILLIS).unwrap();
+        let lease = service
+            .queue()
+            .claim_poll(1, 0, "1", &request, || reading)
+            .await
+            .unwrap()
+            .unwrap();
+        (lease, reading)
+    }
+    async fn last_error(pool: &SqlitePool) -> Option<String> {
+        sqlx::query_scalar("SELECT last_error FROM devices WHERE id = 1")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    let (_root, database, service, inventory) = poll_fixture("TNA-303X").await;
+    sqlx::query("UPDATE devices SET ip = '127.0.0.1' WHERE id = 1")
+        .execute(database.pool())
+        .await
+        .unwrap();
+
+    // HTTPS port closed; HTTP responder answers with a status line.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    // One responder serves both fallback probes below (Transport, then
+    // Deadline).
+    let http_server = tokio::spawn(async move {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = http_listener.accept().await {
+                let mut buf = [0_u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
+            }
+        }
+    });
+
+    let mut device = inventory.poll_device(1, 0).await.unwrap().unwrap();
+    device.target_port = Some(closed_port);
+    device.http_probe_port = Some(http_port);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (at, result) = observe(&inventory, &device, deadline).await;
+    assert!(matches!(
+        result,
+        PollResult::Failed(ReadError::HttpsDisabled)
+    ));
+    let (lease, reading) = claim_lease(&service, 0).await;
+    inventory
+        .record_poll_status(
+            service.queue(),
+            &lease,
+            &device.fence(),
+            at,
+            &result,
+            || reading,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        last_error(database.pool()).await.as_deref(),
+        Some("https_disabled")
+    );
+
+    // Expired-deadline failure (a radio that drops port-443 SYNs hits
+    // `Deadline`): the fallback must still run its own bounded HTTP
+    // probe even though the poll deadline is already in the past.
+    let expired = Instant::now() - Duration::from_secs(1);
+    let (at, result) = observe(&inventory, &device, expired).await;
+    assert!(matches!(
+        result,
+        PollResult::Failed(ReadError::HttpsDisabled)
+    ));
+    sqlx::query("UPDATE devices SET next_poll_at = 0 WHERE id = 1")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    let (lease, reading) = claim_lease(&service, 89_000).await;
+    inventory
+        .record_poll_status(
+            service.queue(),
+            &lease,
+            &device.fence(),
+            at,
+            &result,
+            || reading,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        last_error(database.pool()).await.as_deref(),
+        Some("https_disabled")
+    );
+    http_server.await.unwrap();
+
+    // HTTPS comes back: a TLS handshake now reaches TrustPending and the
+    // saved https_disabled error clears.
+    let certs: Vec<_> = [pem_der(CERT_PEM)]
+        .iter()
+        .map(|der| rustls::pki_types::CertificateDer::from(der.clone()))
+        .collect();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(pem_der(KEY_PEM)).unwrap();
+    let mut config = rustls::ServerConfig::builder_with_protocol_versions(&[
+        &rustls::version::TLS13,
+        &rustls::version::TLS12,
+    ])
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_port = tls_listener.local_addr().unwrap().port();
+    let tls_server = tokio::spawn(async move {
+        if let Ok((stream, _)) = tls_listener.accept().await {
+            let _ = acceptor.accept(stream).await;
+        }
+    });
+
+    sqlx::query("UPDATE devices SET next_poll_at = 0 WHERE id = 1")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    let mut device = inventory.poll_device(1, 0).await.unwrap().unwrap();
+    device.target_port = Some(tls_port);
+    let (at, result) = observe(&inventory, &device, deadline).await;
+    assert!(matches!(result, PollResult::TrustPending(_)));
+    let (lease, reading) = claim_lease(&service, 178_000).await;
+    inventory
+        .record_poll_status(
+            service.queue(),
+            &lease,
+            &device.fence(),
+            at,
+            &result,
+            || reading,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        last_error(database.pool()).await.as_deref(),
+        Some("trust_pending")
+    );
+    tls_server.await.unwrap();
+}

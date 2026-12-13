@@ -57,6 +57,7 @@ const READ_BUDGET: Duration = Duration::from_secs(15);
 const POLL_LEASE_MILLIS: i64 = 20_000;
 const POLL_COMMIT_MARGIN: Duration = Duration::from_secs(5);
 const POLL_LEASE_BUDGET: Duration = READ_BUDGET.saturating_add(POLL_COMMIT_MARGIN);
+const DEFAULT_TARGET_PORT: u16 = 443;
 const READBACK_BUDGET: Duration = Duration::from_millis(250);
 const DRAIN_BUDGET: Duration = Duration::from_secs(2);
 
@@ -284,6 +285,7 @@ fn observe_reason(result: &PollResult, commit_verified: bool) -> &'static str {
         PollResult::Failed(error) => match error {
             ReadError::Deadline => "observe:failed:deadline",
             ReadError::Transport => "observe:failed:transport",
+            ReadError::HttpsDisabled => "observe:failed:https_disabled",
             ReadError::Tls => "observe:failed:invalid_tls",
             ReadError::CertificateChanged => "observe:failed:certificate_changed",
             ReadError::Redirect => "observe:failed:redirect",
@@ -518,6 +520,20 @@ async fn observe(
             };
             PollResult::CertificateChanged(pending)
         }
+        Err(error @ (ReadError::Transport | ReadError::Deadline)) => {
+            // Credential-free HTTP fallback with its own bounded probe
+            // timeout: the HTTPS deadline is already expired here, so
+            // gating the probe on it would never run for `Deadline`.
+            let port = device
+                .http_probe_port
+                .unwrap_or(crate::bootstrap::inventory::probe::HTTP_PROBE_PORT);
+            let classify = crate::bootstrap::inventory::probe::classify_https_failure;
+            let classified = match device.ip.parse::<IpAddr>() {
+                Ok(ip) => classify(ip, port, error).await,
+                Err(_) => error,
+            };
+            PollResult::Failed(classified)
+        }
         Err(error) => PollResult::Failed(error),
     };
     (Timestamp::now().as_second(), result)
@@ -567,7 +583,7 @@ async fn read_target(
         password: secret.map_or("", |secret| secret.password.as_str()),
     };
     let target = Target {
-        address: SocketAddr::new(ip, 443),
+        address: SocketAddr::new(ip, device.target_port.unwrap_or(DEFAULT_TARGET_PORT)),
         approved_pin,
         expected: &device.expected(),
         deadline,

@@ -13,16 +13,24 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::time::Instant;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::Instant,
+};
 
 use crate::{
     auth::InventoryActor,
-    read_contract::{Credential, ExpectedIdentity, Fingerprint, ReadOutcome, Role, Target},
+    read_contract::{
+        Credential, ExpectedIdentity, Fingerprint, ReadError, ReadOutcome, Role, Target,
+    },
     tachyon,
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_PORT: u16 = 443;
+pub(crate) const HTTP_PROBE_PORT: u16 = 80;
+const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,24 +48,100 @@ pub(crate) async fn probe_tls(
             "Only administrators can probe a radio certificate.",
         );
     }
-    probe_tls_for(&input.ip, PROBE_PORT).await
+    probe_tls_for(&input.ip, PROBE_PORT, HTTP_PROBE_PORT).await
 }
 
-async fn probe_tls_for(ip: &str, port: u16) -> Response {
+async fn probe_tls_for(ip: &str, port: u16, http_port: u16) -> Response {
     let Ok(ip) = ip.parse::<IpAddr>() else {
         return reply(StatusCode::BAD_REQUEST, "Enter a valid radio IP address.");
     };
-    match probe_tls_cert(ip, port).await {
-        Ok(fingerprint) => Json(json!({
+    if let Ok(fingerprint) = probe_tls_cert(ip, port).await {
+        Json(json!({
             "ip": ip.to_canonical().to_string(),
             "fingerprint": hex_encode(&fingerprint),
         }))
-        .into_response(),
-        Err(()) => reply(
-            StatusCode::BAD_GATEWAY,
-            "Manager could not reach the radio to read its certificate. Check the IP address and network, or add the radio and trust it later.",
-        ),
+        .into_response()
+    } else {
+        let canonical = ip.to_canonical().to_string();
+        if probe_http_reachable(ip, http_port).await {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                "code": "https_disabled",
+                "ip": canonical,
+                "http_reachable": true,
+                "detail": "HTTPS (port 443) is disabled on this device, \
+                    but HTTP (port 80) is responding. Log in over HTTP to \
+                    enable HTTPS, then retry.",
+                })),
+            )
+                .into_response()
+        } else {
+            (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                    "code": "unreachable",
+                    "ip": canonical,
+                    "http_reachable": false,
+                    "detail": "Manager could not reach the radio to read its certificate. Check the IP address and network, or add the radio and trust it later.",
+                    })),
+                )
+                .into_response()
+        }
     }
+}
+
+/// Unauthenticated HTTP reachability probe. Runs only after HTTPS fails.
+/// Sends a minimal credential-free `HEAD /` request over raw TCP and
+/// returns `true` only when the peer replies with an `HTTP/` status line.
+/// No redirects are followed and no credentials ever leave Manager.
+pub(crate) async fn probe_http_reachable(ip: IpAddr, port: u16) -> bool {
+    tokio::time::timeout(HTTP_PROBE_TIMEOUT, probe_http_inner(ip, port))
+        .await
+        .unwrap_or(false)
+}
+
+/// Map a failed HTTPS read to `HttpsDisabled` when HTTP still answers.
+/// The HTTP probe runs with its own bounded timeout, independent of
+/// the caller's deadline. That matters for `Deadline` failures: the
+/// HTTPS poll deadline is already expired when the fallback runs, so
+/// gating the probe on that deadline would make it dead code.
+pub(crate) async fn classify_https_failure(
+    ip: IpAddr,
+    http_port: u16,
+    error: ReadError,
+) -> ReadError {
+    match error {
+        ReadError::Transport | ReadError::Deadline if probe_http_reachable(ip, http_port).await => {
+            ReadError::HttpsDisabled
+        }
+        other => other,
+    }
+}
+
+async fn probe_http_inner(ip: IpAddr, port: u16) -> bool {
+    let host = match ip {
+        IpAddr::V6(address) => format!("[{address}]"),
+        IpAddr::V4(address) => address.to_string(),
+    };
+    let request = format!("HEAD / HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let Ok(mut stream) = TcpStream::connect(SocketAddr::new(ip, port)).await else {
+        return false;
+    };
+    if stream.write_all(request.as_bytes()).await.is_err() {
+        return false;
+    }
+    // Read until at least 5 bytes arrive (or EOF): a status line split
+    // across tiny TCP segments must not false-negative as unreachable.
+    let mut buf = [0_u8; 64];
+    let mut filled = 0_usize;
+    while filled < 5 {
+        match stream.read(&mut buf[filled..]).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => filled += read,
+        }
+    }
+    buf[..filled].starts_with(b"HTTP/")
 }
 
 fn reply(status: StatusCode, detail: &str) -> Response {
@@ -209,9 +293,141 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        let response = probe_tls_for("127.0.0.1", port).await;
+        let response = probe_tls_for("127.0.0.1", port, port).await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["code"], "unreachable");
+        assert_eq!(parsed["http_reachable"], false);
+        assert_eq!(parsed["ip"], "127.0.0.1");
         assert!(String::from_utf8_lossy(&body).contains("could not reach"));
+    }
+
+    async fn closed_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    }
+
+    /// Spawn a one-shot raw TCP responder on an ephemeral port. Returns the
+    /// port and a handle holding the request bytes the probe sent.
+    async fn spawn_responder(
+        response: &'static [u8],
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 512];
+                if let Ok(read) = stream.read(&mut buf).await {
+                    sink.lock().unwrap().extend_from_slice(&buf[..read]);
+                }
+                let _ = stream.write_all(response).await;
+            }
+        });
+        (port, captured)
+    }
+
+    #[tokio::test]
+    async fn probe_reports_https_disabled_when_http_answers() {
+        let tls_port = closed_port().await;
+        let (http_port, captured) = spawn_responder(b"HTTP/1.1 200 OK\r\n\r\n").await;
+        let response = probe_tls_for("127.0.0.1", tls_port, http_port).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["code"], "https_disabled");
+        assert_eq!(parsed["http_reachable"], true);
+        assert_eq!(parsed["ip"], "127.0.0.1");
+        assert!(
+            parsed["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("HTTP (port 80) is responding"))
+        );
+        let request = String::from_utf8_lossy(&captured.lock().unwrap()).to_lowercase();
+        assert!(request.starts_with("head / http/1.0"), "request: {request}");
+        assert!(!request.contains("authorization"), "request: {request}");
+        assert!(!request.contains("cookie"), "request: {request}");
+        assert!(!request.contains("password"), "request: {request}");
+    }
+
+    #[tokio::test]
+    async fn probe_reports_unreachable_for_non_http_garbage() {
+        let tls_port = closed_port().await;
+        let (http_port, _captured) = spawn_responder(b"GARBAGE\r\n\r\n").await;
+        let response = probe_tls_for("127.0.0.1", tls_port, http_port).await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["code"], "unreachable");
+        assert_eq!(parsed["http_reachable"], false);
+    }
+
+    #[tokio::test]
+    async fn classify_maps_transport_and_deadline_to_https_disabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0_u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
+                }
+            }
+        });
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        assert!(matches!(
+            classify_https_failure(ip, http_port, ReadError::Transport).await,
+            ReadError::HttpsDisabled
+        ));
+        assert!(matches!(
+            classify_https_failure(ip, http_port, ReadError::Deadline).await,
+            ReadError::HttpsDisabled
+        ));
+        // Other errors pass through without probing HTTP.
+        assert!(matches!(
+            classify_https_failure(ip, http_port, ReadError::Tls).await,
+            ReadError::Tls
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_http_reads_status_line_split_across_segments() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 512];
+                let _ = stream.read(&mut buf).await;
+                for chunk in [&b"HT"[..], b"T", b"P/1.0 200 OK\r\n\r\n"] {
+                    let _ = stream.write_all(chunk).await;
+                    let _ = stream.flush().await;
+                }
+            }
+        });
+        assert!(
+            probe_http_reachable(IpAddr::from([127, 0, 0, 1]), port).await,
+            "status line split across TCP segments must still be detected"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_reports_unreachable_when_http_closed() {
+        let tls_port = closed_port().await;
+        let http_port = closed_port().await;
+        let response = probe_tls_for("127.0.0.1", tls_port, http_port).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["code"], "unreachable");
+        assert_eq!(parsed["http_reachable"], false);
     }
 }
