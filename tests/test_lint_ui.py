@@ -143,6 +143,19 @@ class LintUiTests(unittest.TestCase):
             self.assertTrue(any("style=" in err for err in errors), errors)
             self.assertTrue(any("on*=" in err for err in errors), errors)
 
+    def test_dark_mode_contrast_is_checked_automatically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_dark = GOOD_CSS + (
+                "\n@media (prefers-color-scheme: dark) { :root { "
+                "--page-bg: #0c1417; --card-bg: #131f24; --text: #edf3f2; --muted: #2a3438; "
+                "} }\n"
+            )
+            errors = lint_ui.check_ui(_write_ui(Path(tmp), css=bad_dark))
+            self.assertTrue(
+                any("[ui-contrast]" in err and "(dark)" in err and "--muted" in err for err in errors),
+                errors,
+            )
+
     def test_repo_ui_assets_pass_lint_ui(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
         self.assertEqual(lint_ui.check_ui(repo_root), [])
