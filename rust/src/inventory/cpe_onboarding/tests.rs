@@ -42,6 +42,7 @@ impl Fixture {
                         username: Some(Zeroizing::new("ap-user".into())),
                         password: Some(Zeroizing::new("ap-password".into())),
                         approved_fingerprint: None,
+                        approved_endpoint: None,
                     },
                 ),
             )
@@ -290,6 +291,7 @@ fn credential_rotation_input(site: i64, ap_id: i64) -> DeviceInput {
         username: Some(Zeroizing::new("cpe-user".into())),
         password: Some(Zeroizing::new("cpe-password".into())),
         approved_fingerprint: None,
+        approved_endpoint: None,
     }
 }
 

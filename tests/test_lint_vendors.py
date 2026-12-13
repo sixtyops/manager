@@ -170,6 +170,45 @@ class LintVendorsFixtureTests(unittest.TestCase):
                 errors,
             )
 
+    def test_disabled_vendor_must_stay_out_of_backup_and_snmp(self) -> None:
+        registry = GOOD_REGISTRY.replace(
+            'family: "epmp"',
+            'family: "epmp", supports_backup: false, supports_snmp_location: false',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_fixture(Path(tmp), registry=registry)
+            errors = lint_vendors.check_vendors(root)
+            self.assertTrue(any("[vendor-backup]" in e and "cambium" in e for e in errors))
+            self.assertTrue(any("[vendor-snmp-location]" in e and "cambium" in e for e in errors))
+            root = _write_fixture(
+                root, registry=registry,
+                backup=GOOD_BACKUP.replace(", 'cambium'", ""),
+                scrub=GOOD_SCRUB.replace('vendor.contains("cambium")', 'vendor.contains("epmp")'),
+            )
+            self.assertEqual(lint_vendors.check_vendors(root), [])
+
+    def test_one_disabled_model_does_not_exempt_a_vendor(self) -> None:
+        registry = GOOD_REGISTRY.replace(
+            'model: "TNA-301"',
+            'model: "TNA-301", supports_backup: false, supports_snmp_location: false',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_fixture(
+                Path(tmp), registry=registry,
+                backup=GOOD_BACKUP.replace("'tachyon', ", ""),
+                scrub=GOOD_SCRUB.replace('vendor.contains("tachyon")', 'vendor.contains("other")'),
+            )
+            errors = lint_vendors.check_vendors(root)
+            self.assertTrue(any("[vendor-backup]" in e and "tachyon" in e for e in errors))
+            self.assertTrue(any("[vendor-snmp-location]" in e and "tachyon" in e for e in errors))
+
+    def test_backup_query_rejects_unknown_vendors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            backup = GOOD_BACKUP.replace("'ubiquiti'", "'ubiquiti', 'unregistered'")
+            root = _write_fixture(Path(tmp), backup=backup)
+            errors = lint_vendors.check_vendors(root)
+            self.assertTrue(any("[vendor-backup]" in e and "unregistered" in e for e in errors))
+
     def test_vendor_missing_from_polling_vendors_fails(self) -> None:
         polling = GOOD_POLLING_VENDORS.replace('        "ubiquiti" => {}\n', "")
         with tempfile.TemporaryDirectory() as tmp:

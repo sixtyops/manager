@@ -1,3 +1,5 @@
+mod endpoint;
+
 use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 use tempfile::TempDir;
 
@@ -49,6 +51,7 @@ pub(super) fn device(site_id: i64) -> DeviceInput {
         username: Some(Zeroizing::new("synthetic-user".into())),
         password: Some(Zeroizing::new("synthetic-password".into())),
         approved_fingerprint: None,
+        approved_endpoint: None,
     }
 }
 
@@ -115,6 +118,7 @@ fn minimal_device(ip: [u8; 4]) -> DeviceInput {
         username: Some(Zeroizing::new("synthetic-user".into())),
         password: Some(Zeroizing::new("synthetic-password".into())),
         approved_fingerprint: None,
+        approved_endpoint: None,
     }
 }
 

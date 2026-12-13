@@ -49,6 +49,10 @@ mod health;
 pub mod queue;
 #[path = "../../src/devices/read_contract/mod.rs"]
 pub mod read_contract;
+#[path = "../../src/devices/read_contract/ssh.rs"]
+pub(crate) mod ssh;
+#[path = "../../src/devices/read_contract/transport.rs"]
+pub(crate) mod transport;
 #[path = "../../src/recovery/mod.rs"]
 pub mod recovery;
 #[path = "../../src/secrets/mod.rs"]
@@ -66,6 +70,8 @@ pub use config::ConfigError;
 
 # [path = "../../src/devices/cambium/read.rs"]
 pub mod cambium;
+#[path = "../../src/devices/mikrotik/mod.rs"]
+pub(crate) mod mikrotik;
 #[path = "../../src/devices/ubiquiti/read.rs"]
 pub mod ubiquiti;
 #[path = "../../src/devices/mod.rs"]

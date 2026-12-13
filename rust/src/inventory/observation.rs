@@ -6,7 +6,7 @@ use crate::{
     read_contract::{self, DiscoveredIdentity, Fingerprint, Identity, ReadError},
 };
 
-use super::{Inventory, InventoryError, Role};
+use super::{Inventory, InventoryError, Role, Transport, probe::Endpoint};
 
 const VERIFIED_POLL_INTERVAL_SECONDS: i64 = 88;
 const FAILED_POLL_INTERVAL_SECONDS: i64 = 120;
@@ -34,6 +34,7 @@ pub(crate) enum PollResult {
         discovered: Option<DiscoveredIdentity>,
     },
     TrustPending(Fingerprint),
+    SshTrustPending(Fingerprint),
     CertificateChanged(Option<Fingerprint>),
     Failed(ReadError),
 }
@@ -116,7 +117,7 @@ impl Inventory {
         sqlx::query(
             "UPDATE devices SET measured_status = NULL, observed_at = NULL, last_seen_at = NULL,
                  verified_serial = NULL, firmware_version = NULL, last_error = NULL,
-                 pinned_fingerprint = NULL, pending_fingerprint = NULL,
+                 pinned_fingerprint = NULL, pending_fingerprint = NULL, pin_transport = 'tls',
                  pin_approved_by = NULL, pin_approved_at = NULL, last_poll_operation_key = NULL
              WHERE id = ? AND (ip != ? OR vendor != ? COLLATE NOCASE
                  OR model != ? COLLATE NOCASE OR role != ?)",
@@ -273,7 +274,9 @@ impl Inventory {
             PollResult::Verified { .. } => {
                 (proof.is_none().then(|| "identity_mismatch".into()), None)
             }
-            PollResult::TrustPending(pin) => (Some("trust_pending".into()), Some(pin.as_slice())),
+            PollResult::TrustPending(pin) | PollResult::SshTrustPending(pin) => {
+                (Some("trust_pending".into()), Some(pin.as_slice()))
+            }
             PollResult::CertificateChanged(pin) => (
                 Some("certificate_changed".into()),
                 pin.as_ref().map(Fingerprint::as_slice),
@@ -283,6 +286,7 @@ impl Inventory {
         let clear_pin = matches!(
             result,
             PollResult::TrustPending(_)
+                | PollResult::SshTrustPending(_)
                 | PollResult::CertificateChanged(_)
                 | PollResult::Failed(ReadError::CertificateChanged)
         );
@@ -299,7 +303,9 @@ impl Inventory {
                  pin_approved_at = CASE WHEN NOT ?9 THEN pin_approved_at END,
                  vendor = CASE WHEN lower(vendor) = 'unknown' AND ?11 THEN ?12 ELSE vendor END,
                  model = CASE WHEN lower(vendor) = 'unknown' AND ?11 THEN ?13 ELSE model END,
-                 role = CASE WHEN lower(vendor) = 'unknown' AND ?11 THEN ?14 ELSE role END
+                 pin_transport = CASE WHEN ?15 THEN 'ssh' ELSE pin_transport END,
+                 role = CASE WHEN ?15 THEN 'router'
+                         WHEN lower(vendor) = 'unknown' AND ?11 THEN ?14 ELSE role END
              WHERE id = ?10",
         )
         .bind(key)
@@ -320,6 +326,7 @@ impl Inventory {
         .bind(discovered.map(|found| found.vendor.as_str()))
         .bind(discovered.map(|found| found.model.as_str()))
         .bind(discovered.map(|found| found.role))
+        .bind(matches!(result, PollResult::SshTrustPending(_)))
         .execute(&mut **tx)
         .await?;
         Ok(())
@@ -370,23 +377,31 @@ impl Inventory {
         }))
     }
 
-    /// Approve the exact pending certificate with the authenticated admin's audit identity.
+    /// Legacy requests can approve only TLS. A typed request must match the entire endpoint.
     pub(crate) async fn approve_poll_pin(
         &self,
         admin: &Admin,
         id: i64,
         pin: &Fingerprint,
+        endpoint: Option<Endpoint>,
     ) -> Result<(), InventoryError> {
+        let transport = endpoint
+            .map(Endpoint::checked_transport)
+            .transpose()?
+            .unwrap_or(Transport::Tls);
+        let address = endpoint.map(|value| value.ip.to_canonical().to_string());
         let mut tx = self.store.database.begin_with("BEGIN IMMEDIATE").await?;
         let updated = sqlx::query(
             "UPDATE devices SET pinned_fingerprint = ?1, pending_fingerprint = NULL,
                  pin_approved_by = ?2, pin_approved_at = unixepoch(),
                  poll_revision = poll_revision + 1, next_poll_at = 0
-             WHERE id = ?3 AND pending_fingerprint = ?1",
+             WHERE id = ?3 AND pending_fingerprint = ?1 AND pin_transport = ?4 AND (?5 IS NULL OR ip = ?5)",
         )
         .bind(pin.as_slice())
         .bind(admin.name())
         .bind(id)
+        .bind(transport)
+        .bind(address)
         .execute(&mut *tx)
         .await?;
         if updated.rows_affected() == 0 {

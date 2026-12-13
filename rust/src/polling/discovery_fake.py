@@ -7,6 +7,7 @@ from http.server import ThreadingHTTPServer
 from threading import Thread
 
 from acceptance.fakes.epmp import FakeEPMP
+from acceptance.fakes.mikrotik import FakeMikroTik
 from acceptance.fakes.tachyon import FakeTachyon, FakeTachyonConfig
 from acceptance.fakes.wave import FakeWave
 
@@ -27,6 +28,10 @@ def main():
     context.load_cert_chain("tests/fixtures/tls_probe/probe_cert.pem", "tests/fixtures/tls_probe/probe_key.pem")
     host = "127.0.0.1"
     devices = {
+        "mikrotik": FakeMikroTik(),
+        "ambiguous": FakeMikroTik(realm="private"),
+        "brand_only": FakeMikroTik(realm="MikroTik"),
+        "rejected": FakeMikroTik(reject=True),
         "tachyon": FakeTachyon(host),
         "protected": ProtectedTachyon(host),
         "private": FakeTachyonConfig({}, "1.0.0", []),
@@ -41,6 +46,12 @@ def main():
         ports[vendor] = server.server_port
     print(json.dumps(ports), flush=True)
     sys.stdin.read()
+    assert not devices["ambiguous"].auth_paths
+    assert not devices["brand_only"].auth_paths
+    assert devices["rejected"].auth_paths == ["/rest/system/resource"]
+    assert devices["mikrotik"].auth_paths == [
+        "/rest/system/resource", "/rest/system/license", "/rest/interface/ethernet", "/rest/ip/neighbor"
+    ]
     assert not devices["cambium"].write_requests and not devices["ubiquiti"].write_requests
 
 

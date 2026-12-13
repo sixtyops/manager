@@ -1,4 +1,74 @@
-use crate::read_contract::{Credential, DiscoveredIdentity, ReadError, ReadOutcome, Target, tls};
+use std::net::SocketAddr;
+
+use tokio::time::Instant;
+
+use super::{PollDevice, PollResult};
+use crate::{
+    bootstrap::inventory::probe::{HTTP_PROBE_PORT, classify_https_failure},
+    read_contract::{Credential, DiscoveredIdentity, ReadError, ReadOutcome, Role, Target, tls},
+    transport::Transport,
+};
+
+pub(super) async fn classify_failure(
+    device: &PollDevice,
+    deadline: Instant,
+    error: ReadError,
+) -> PollResult {
+    if device.pin_transport == Transport::Ssh
+        || device.vendor.eq_ignore_ascii_case("mikrotik")
+        || (device.vendor.eq_ignore_ascii_case("unknown") && !device.can_probe_ssh())
+    {
+        return PollResult::Failed(error);
+    }
+    let Ok(ip) = device.ip.parse() else {
+        return PollResult::Failed(error);
+    };
+    if device.can_probe_ssh() && deadline > Instant::now() {
+        let port = device
+            .ssh_probe_port
+            .unwrap_or_else(|| Transport::Ssh.port());
+        match crate::ssh::capture(SocketAddr::new(ip, port), deadline).await {
+            Ok(pin) => return PollResult::SshTrustPending(pin),
+            Err(ReadError::Transport | ReadError::Deadline) => (),
+            Err(other) => return PollResult::Failed(other),
+        }
+    }
+    // Keep the credential-free radio warning even when the poll budget ran out.
+    let port = device.http_probe_port.unwrap_or(HTTP_PROBE_PORT);
+    PollResult::Failed(classify_https_failure(ip, port, error).await)
+}
+
+pub(super) async fn on_transport(
+    device: &PollDevice,
+    mut target: Target<'_>,
+    credential: &Credential<'_>,
+) -> Result<(ReadOutcome, Option<DiscoveredIdentity>), ReadError> {
+    if device.can_probe_ssh() && target.approved_pin.is_none() {
+        target.deadline = target
+            .deadline
+            .min(Instant::now() + std::time::Duration::from_secs(5));
+    }
+    if device.pin_transport == Transport::Tls {
+        return poll(&device.vendor, target, credential).await;
+    }
+    let unknown = device.vendor.eq_ignore_ascii_case("unknown");
+    if target.expected.role != Role::Router
+        || device.parent_device_id.is_some()
+        || !(unknown || device.vendor.eq_ignore_ascii_case("mikrotik"))
+    {
+        return Err(ReadError::IdentityMismatch);
+    }
+    let outcome = crate::mikrotik::poll(Transport::Ssh, target, credential).await?;
+    let discovered = match &outcome {
+        ReadOutcome::Verified { identity, .. } if unknown => Some(DiscoveredIdentity {
+            vendor: "mikrotik".to_string(),
+            model: identity.model.clone(),
+            role: identity.role,
+        }),
+        _ => None,
+    };
+    Ok((outcome, discovered))
+}
 
 /// Poll one device. Known vendors keep their strict expected-identity checks.
 /// Discovery uses one pinned endpoint and one deadline across all public reads.
@@ -7,7 +77,13 @@ pub(super) async fn poll(
     target: Target<'_>,
     credential: &Credential<'_>,
 ) -> Result<(ReadOutcome, Option<DiscoveredIdentity>), ReadError> {
-    if target.expected.role == crate::read_contract::Role::Router && target.approved_pin.is_some() {
+    if vendor.eq_ignore_ascii_case("mikrotik") && target.expected.role != Role::Router {
+        return Err(ReadError::IdentityMismatch);
+    }
+    if target.expected.role == Role::Router
+        && target.approved_pin.is_some()
+        && !vendor.eq_ignore_ascii_case("mikrotik")
+    {
         return Err(ReadError::IdentityMismatch);
     }
     if !vendor.eq_ignore_ascii_case("unknown") {
@@ -68,6 +144,9 @@ async fn identify(
             _ => return Err(ReadError::InvalidResponse),
         }
     }
+    if crate::mikrotik::identify(&client, &base, &verifier).await? {
+        return Ok("mikrotik");
+    }
     crate::tachyon_reader::identify(&client, &base, &verifier).await?;
     Ok("tachyon")
 }
@@ -78,6 +157,7 @@ async fn read(
     credential: &Credential<'_>,
 ) -> Result<ReadOutcome, ReadError> {
     match vendor.to_ascii_lowercase().as_str() {
+        "mikrotik" => crate::mikrotik::poll(Transport::Tls, target, credential).await,
         "tachyon" => crate::tachyon::poll(target, credential).await,
         "cambium" => crate::cambium::poll(target, credential)
             .await

@@ -194,22 +194,7 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
                  FROM backup.devices;",
         ).execute(&mut *conn).await?;
     }
-    if version >= 19 {
-        sqlx::query(
-            "UPDATE main.devices AS d SET verified_serial = b.verified_serial,
-                 pending_fingerprint = coalesce(b.pending_fingerprint, b.pinned_fingerprint)
-             FROM backup.devices AS b WHERE b.id = d.id",
-        )
-        .execute(&mut *conn)
-        .await?;
-    } else if version >= 11 {
-        sqlx::query(
-            "UPDATE main.devices AS d SET pending_fingerprint = b.pending_fingerprint
-             FROM backup.devices AS b WHERE b.id = d.id",
-        )
-        .execute(&mut *conn)
-        .await?;
-    }
+    restore_pending_trust(conn, version).await?;
     if version >= 35 {
         copy_observed_snmp_location(conn).await?;
     }
@@ -237,6 +222,37 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
         sqlx::query(
             "INSERT INTO main.firmware_artifacts (id, sha256, filename, size)
                  SELECT id, sha256, filename, size FROM backup.firmware_artifacts",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn restore_pending_trust(
+    conn: &mut SqliteConnection,
+    version: i64,
+) -> Result<(), sqlx::Error> {
+    if version >= 19 {
+        sqlx::query(
+            "UPDATE main.devices AS d SET verified_serial = b.verified_serial,
+                 pending_fingerprint = coalesce(b.pending_fingerprint, b.pinned_fingerprint)
+             FROM backup.devices AS b WHERE b.id = d.id",
+        )
+        .execute(&mut *conn)
+        .await?;
+    } else if version >= 11 {
+        sqlx::query(
+            "UPDATE main.devices AS d SET pending_fingerprint = b.pending_fingerprint
+             FROM backup.devices AS b WHERE b.id = d.id",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    if version >= 37 {
+        sqlx::query(
+            "UPDATE main.devices AS d SET pin_transport = b.pin_transport
+             FROM backup.devices AS b WHERE b.id = d.id",
         )
         .execute(&mut *conn)
         .await?;

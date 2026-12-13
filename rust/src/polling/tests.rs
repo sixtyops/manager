@@ -1730,3 +1730,90 @@ async fn https_disabled_poll_saves_last_error_then_clears_when_https_returns() {
     );
     tls_server.await.unwrap();
 }
+
+#[tokio::test]
+async fn ssh_only_discovery_and_key_change_stay_on_the_approved_endpoint() {
+    use crate::{read_contract::Role, ssh::tests::Fake};
+
+    let (_root, database, inventory, _) = onboarding_fixture().await;
+    let fake = Fake::routeros();
+    let (ssh, pin) = fake.serve("SSH-2.0-ROSSSH").await;
+    let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    http.set_nonblocking(true).unwrap();
+    let tls = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = tls.local_addr().unwrap().port();
+    drop(tls);
+    sqlx::query(
+        "UPDATE devices SET ip = '127.0.0.1', vendor = 'unknown', model = 'unknown' WHERE id = 1",
+    )
+    .execute(database.pool())
+    .await
+    .unwrap();
+    let mut device = inventory.poll_device(1, 0).await.unwrap().unwrap();
+    device.target_port = Some(closed);
+    device.ssh_probe_port = Some(ssh.port());
+    device.http_probe_port = Some(http.local_addr().unwrap().port());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (_, result) = observe(&inventory, &device, deadline).await;
+    assert!(matches!(result, PollResult::SshTrustPending(found) if found == pin));
+    assert_eq!(fake.logins.load(Ordering::Relaxed), 0);
+
+    sqlx::query("UPDATE devices SET pin_transport = 'ssh', role = 'router', pinned_fingerprint = ? WHERE id = 1")
+        .bind(pin.as_slice()).execute(database.pool()).await.unwrap();
+    let mut device = inventory.poll_device(1, 0).await.unwrap().unwrap();
+    assert_eq!(device.pin_transport, Transport::Ssh);
+    device.target_port = Some(ssh.port());
+    device.http_probe_port = Some(http.local_addr().unwrap().port());
+    let (_, result) = observe(&inventory, &device, deadline).await;
+    assert!(
+        matches!(result, PollResult::Verified { discovered: Some(found), .. }
+        if found.role == Role::Router && found.vendor == "mikrotik" && found.model == "CHR")
+    );
+    assert_eq!(fake.logins.load(Ordering::Relaxed), 1);
+
+    let (changed, new_pin) = fake.serve("SSH-2.0-ROSSSH").await;
+    device.target_port = Some(changed.port());
+    let (_, result) = observe(&inventory, &device, deadline).await;
+    assert!(matches!(result, PollResult::CertificateChanged(Some(found)) if found == new_pin));
+    assert_eq!(fake.logins.load(Ordering::Relaxed), 1);
+    device.target_port = Some(closed);
+    let (_, result) = observe(&inventory, &device, deadline).await;
+    assert!(matches!(result, PollResult::Failed(ReadError::Transport)));
+    assert!(matches!(http.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+#[tokio::test]
+async fn tls_refusal_and_pinned_transport_failure_never_probe_ssh_or_http() {
+    use tokio::io::AsyncWriteExt;
+
+    let (_root, database, inventory, _) = onboarding_fixture().await;
+    sqlx::query(
+        "UPDATE devices SET ip = '127.0.0.1', vendor = 'unknown', model = 'unknown' WHERE id = 1",
+    )
+    .execute(database.pool())
+    .await
+    .unwrap();
+    let mut device = inventory.poll_device(1, 0).await.unwrap().unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    other.set_nonblocking(true).unwrap();
+    let port = other.local_addr().unwrap().port();
+    device.ssh_probe_port = Some(port);
+    device.http_probe_port = Some(port);
+    let tls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    device.target_port = Some(tls.local_addr().unwrap().port());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = tls.accept().await.unwrap();
+        stream.write_all(b"invalid TLS response").await.unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (_, result) = observe(&inventory, &device, deadline).await;
+    server.await.unwrap();
+    assert!(matches!(result, PollResult::Failed(ReadError::Tls)));
+    device.pinned_fingerprint = Some(vec![1; 32]);
+    for vendor in ["unknown", "mikrotik"] {
+        device.vendor = vendor.to_owned();
+        let result = vendors::classify_failure(&device, deadline, ReadError::Transport).await;
+        assert!(matches!(result, PollResult::Failed(ReadError::Transport)));
+    }
+    assert!(matches!(other.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock));
+}

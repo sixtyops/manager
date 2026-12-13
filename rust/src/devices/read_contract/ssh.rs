@@ -1,0 +1,186 @@
+//! SSH host key verification and bounded `RouterOS` reads.
+
+use std::{
+    future::ready,
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+};
+
+use russh::{
+    ChannelMsg, client,
+    keys::{Algorithm, PublicKeyOrCertificate},
+};
+use sha2::{Digest, Sha256};
+use tokio::time::{Instant, timeout_at};
+
+use crate::read_contract::{Credential, Fingerprint, ReadError, Target};
+
+#[cfg(test)]
+#[path = "ssh/tests.rs"]
+pub(crate) mod tests;
+
+pub(crate) const READ_COMMANDS: [&str; 5] = [
+    "/system resource print",
+    "/system routerboard print",
+    "/system license print",
+    "/interface ethernet print terse without-paging",
+    "/ip neighbor print terse without-paging",
+];
+
+const MAX_OUTPUT: usize = 1024 * 1024;
+
+struct Verifier {
+    approved: Option<Fingerprint>,
+    observed: Arc<OnceLock<Fingerprint>>,
+}
+
+impl From<russh::Error> for ReadError {
+    fn from(_: russh::Error) -> Self {
+        Self::Transport
+    }
+}
+
+impl Verifier {
+    fn verify(&self, offered: &PublicKeyOrCertificate) -> Result<bool, ReadError> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = offered else {
+            return Err(ReadError::IdentityMismatch);
+        };
+        let wire = key.to_bytes().map_err(|_| ReadError::InvalidResponse)?;
+        let pin: Fingerprint = Sha256::digest(wire).into();
+        if self.approved.is_some_and(|approved| approved != pin) {
+            return Err(ReadError::CertificateChanged);
+        }
+        self.observed
+            .set(pin)
+            .map_err(|_| ReadError::IdentityMismatch)?;
+        Ok(true)
+    }
+}
+
+impl client::Handler for Verifier {
+    type Error = ReadError;
+
+    fn check_server_key(
+        &mut self,
+        offered: &PublicKeyOrCertificate,
+    ) -> impl Future<Output = Result<bool, ReadError>> {
+        ready(self.verify(offered))
+    }
+
+    fn kex_done(
+        &mut self,
+        _: Option<&[u8]>,
+        _: &russh::Names,
+        session: &mut client::Session,
+    ) -> impl Future<Output = Result<(), ReadError>> {
+        // The exchange signature covers this identification. Ignore comments
+        // so an unrelated server cannot match by mentioning RouterOS there.
+        ready(
+            match session.remote_sshid().split(|byte| *byte == b' ').next() {
+                Some(b"SSH-2.0-ROSSSH" | b"SSH-2.0-ROSSH") => Ok(()),
+                _ => Err(ReadError::IdentityMismatch),
+            },
+        )
+    }
+}
+
+async fn handshake(
+    address: SocketAddr,
+    approved: Option<Fingerprint>,
+    deadline: Instant,
+) -> Result<(client::Handle<Verifier>, Fingerprint), ReadError> {
+    if Instant::now() >= deadline {
+        return Err(ReadError::Deadline);
+    }
+    let mut config = client::Config {
+        inactivity_timeout: Some(deadline.saturating_duration_since(Instant::now())),
+        channel_buffer_size: 8,
+        ..client::Config::default()
+    };
+    // Keep RSA with SHA-2. Do not negotiate the legacy ssh-rsa SHA-1 signature.
+    config
+        .preferred
+        .key
+        .to_mut()
+        .retain(|key| !matches!(key, Algorithm::Rsa { hash: None }));
+    let observed = Arc::new(OnceLock::new());
+    let verifier = Verifier {
+        approved,
+        observed: Arc::clone(&observed),
+    };
+    let handle = client::connect(Arc::new(config), address, verifier).await?;
+    Ok((handle, *observed.get().ok_or(ReadError::IdentityMismatch)?))
+}
+
+/// Return the SHA-256 digest of the signed SSH host key without requesting authentication.
+pub(crate) async fn capture(
+    address: SocketAddr,
+    deadline: Instant,
+) -> Result<Fingerprint, ReadError> {
+    let (_, pin) = timeout_at(deadline, handshake(address, None, deadline))
+        .await
+        .map_err(|_| ReadError::Deadline)??;
+    Ok(pin)
+}
+
+pub(crate) struct Session {
+    handle: client::Handle<Verifier>,
+    deadline: Instant,
+}
+
+pub(crate) async fn connect(
+    target: &Target<'_>,
+    credential: &Credential<'_>,
+) -> Result<Session, ReadError> {
+    let approved = target.approved_pin.ok_or(ReadError::IdentityMismatch)?;
+    let deadline = target.deadline;
+    timeout_at(deadline, async {
+        let (mut handle, _) = handshake(target.address, Some(approved), deadline).await?;
+        if Instant::now() >= deadline {
+            return Err(ReadError::Deadline);
+        }
+        if !handle
+            .authenticate_password(credential.username, credential.password)
+            .await?
+            .success()
+        {
+            return Err(ReadError::Authentication);
+        }
+        Ok(Session { handle, deadline })
+    })
+    .await
+    .map_err(|_| ReadError::Deadline)?
+}
+
+impl Session {
+    pub(crate) async fn read(&mut self, command: &'static str) -> Result<String, ReadError> {
+        if !READ_COMMANDS.contains(&command) {
+            return Err(ReadError::InvalidResponse);
+        }
+        timeout_at(self.deadline, async {
+            let mut channel = self.handle.channel_open_session().await?;
+            channel.exec(true, command).await?;
+            let mut stdout = Vec::new();
+            let mut succeeded = false;
+            while let Some(message) = channel.wait().await {
+                match message {
+                    ChannelMsg::Data { data } => {
+                        if data.len() > MAX_OUTPUT - stdout.len() {
+                            return Err(ReadError::ResponseTooLarge);
+                        }
+                        stdout.extend_from_slice(&data);
+                    }
+                    ChannelMsg::ExitStatus { exit_status: 0 } if !succeeded => succeeded = true,
+                    ChannelMsg::Close if succeeded => {
+                        return String::from_utf8(stdout).map_err(|_| ReadError::InvalidResponse);
+                    }
+                    ChannelMsg::Success | ChannelMsg::Eof | ChannelMsg::WindowAdjusted { .. } => {}
+                    _ => return Err(ReadError::InvalidResponse),
+                }
+            }
+            Err(ReadError::InvalidResponse)
+        })
+        .await
+        .map_err(|_| ReadError::Deadline)?
+    }
+}

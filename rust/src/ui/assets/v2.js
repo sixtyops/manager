@@ -1122,18 +1122,30 @@ function renderFleetRows() {
         actions.append(httpLink);
       }
     }
-    if (d.id && d.pending_fingerprint && !state.isViewer) {
+    if (d.id && d.pending_fingerprint && state.meRole === 'admin') {
       const approveBtn = node('button', 'Trust this radio', 'button primary small');
       approveBtn.type = 'button';
-      approveBtn.addEventListener('click', async () => {
-        try {
-          await api(`/api/devices/${encodeURIComponent(d.id)}/pin-approval`, json({ fingerprint: d.pending_fingerprint }));
-          notice(`Trusted TLS certificate for ${d.ip}.`);
-          resetFleetRefreshTicks();
-          await loadFleet();
-        } catch (e) {
-          notice(e.message, true);
-        }
+      approveBtn.addEventListener('click', () => {
+        const endpoint = { ip: d.ip, pin_transport: d.pin_transport, port: d.pin_transport === 'ssh' ? 22 : 443 };
+        const label = trustLabel(endpoint);
+        openConfirm(
+          'Trust this device?',
+          `Check the ${label} against a trusted record. SHA-256 fingerprint ${d.pending_fingerprint}`,
+          'Trust this device',
+          async () => {
+            try {
+              await api(`/api/devices/${encodeURIComponent(d.id)}/pin-approval`, json({
+                fingerprint: d.pending_fingerprint,
+                approved_endpoint: endpoint,
+              }));
+              notice(`Trusted the ${label}.`);
+              resetFleetRefreshTicks();
+              await loadFleet();
+            } catch (e) {
+              notice(e.message, true);
+            }
+          },
+        );
       });
       actions.append(approveBtn);
     }
@@ -1323,7 +1335,14 @@ function openEditDevice(d) {
   $('#edit-device-dialog').showModal();
 }
 
+function trustLabel(endpoint) {
+  const kind = endpoint.pin_transport === 'ssh' ? 'SSH host key' : 'TLS certificate';
+  const host = endpoint.ip.includes(':') ? `[${endpoint.ip}]` : endpoint.ip;
+  return `${kind} for ${host}:${endpoint.port}`;
+}
+
 function resetDeviceTrustPanel() {
+  $('#device-form button[type=submit]').hidden = false;
   state.pendingProbe = null;
   $('#device-trust-panel').hidden = true;
   $('#device-probe-status').textContent = '';
@@ -1360,7 +1379,7 @@ async function submitDevice(payload, trusted) {
   if (trusted) {
     notice(`Added & trusted ${created.ip} — discovering radio details and site…`);
   } else {
-    notice(`Added ${created.ip}. Click "Trust this radio" once Manager reads its certificate.`);
+    notice(`Added ${created.ip}. Click "Trust this radio" when Manager shows its fingerprint.`);
   }
 }
 
@@ -2246,8 +2265,7 @@ function bindEvents() {
   $('#step-yubikey-go').addEventListener('click', () => switchTab('arming'));
   $('#step-device-go').addEventListener('click', openDeviceModal);
 
-  // Add radio dialog: IP, username, and password only. Manager discovers the
-  // rest from the radio after the operator trusts its TLS certificate.
+  // Each probe belongs to one submission. An edit or a retry invalidates the old result.
   $('#open-device-dialog').addEventListener('click', openDeviceModal);
   $('#device-cancel').addEventListener('click', () => $('#device-dialog').close());
   $('#device-dialog').addEventListener('close', () => {
@@ -2258,17 +2276,27 @@ function bindEvents() {
   const logoutForm = $('form[action="/logout"]');
   if (logoutForm) logoutForm.addEventListener('submit', stopFleetRefresh);
   async function runDeviceProbe(payload) {
-    $('#device-probe-status').textContent = 'Contacting radio to read its TLS certificate\u2026';
+    resetDeviceTrustPanel();
+    state.pendingProbe = payload;
+    $('#device-form button[type=submit]').hidden = true;
+    $('#device-trust-panel').hidden = false;
+    $('#device-probe-status').textContent = 'Checking the device fingerprint…';
     try {
       const probed = await api('/api/devices/probe-tls', json({ ip: payload.ip }));
-      if (!state.pendingProbe || state.pendingProbe.ip !== payload.ip) return;
-      $('#device-trust-fingerprint').textContent = probed.fingerprint;
+      if (state.pendingProbe !== payload) return;
+      const { ip, pin_transport, port, fingerprint } = probed;
+      const endpoint = { ip, pin_transport, port };
+      if (!((pin_transport === 'tls' && port === 443) || (pin_transport === 'ssh' && port === 22))
+          || !/^[0-9a-f]{64}$/i.test(fingerprint)) {
+        throw Error('Manager could not verify the endpoint. Retry the check.');
+      }
+      $('#device-trust-fingerprint').textContent = fingerprint;
       $('#device-trust-row').hidden = false;
-      $('#device-probe-status').textContent = 'Confirm this fingerprint belongs to the radio, then trust it.';
+      $('#device-probe-status').textContent = `Check the ${trustLabel(endpoint)} against a trusted record.`;
       $('#device-trust-connect').hidden = false;
-      state.pendingProbe = { ...payload, approved_fingerprint: probed.fingerprint };
+      state.pendingProbe = { ...payload, approved_fingerprint: fingerprint, approved_endpoint: endpoint };
     } catch (e) {
-      if (!state.pendingProbe || state.pendingProbe.ip !== payload.ip) return;
+      if (state.pendingProbe !== payload) return;
       $('#device-probe-status').textContent = e.message;
       if (e.code === 'https_disabled') {
         showHttpsDisabledBanner(e.ip || payload.ip);
@@ -2276,6 +2304,7 @@ function bindEvents() {
       $('#device-trust-anyway').hidden = false;
     }
   }
+  $('#device-form').addEventListener('input', resetDeviceTrustPanel);
   $('#device-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const f = formData(ev.currentTarget);
@@ -2286,21 +2315,15 @@ function bindEvents() {
       username: f.username.trim(),
       password: f.password,
     };
-    state.pendingProbe = payload;
-    $('#device-trust-panel').hidden = false;
     await runDeviceProbe(payload);
   });
   $('#device-probe-retry').addEventListener('click', async () => {
     if (!state.pendingProbe) return;
-    const { approved_fingerprint: _ignored, ...payload } = state.pendingProbe;
-    const banner = $('#device-https-disabled');
-    if (banner) banner.hidden = true;
-    $('#device-trust-row').hidden = true;
-    $('#device-trust-connect').hidden = true;
-    await runDeviceProbe(payload);
+    const { ip, username, password } = state.pendingProbe;
+    await runDeviceProbe({ ip, username, password });
   });
   $('#device-trust-connect').addEventListener('click', async () => {
-    if (!state.pendingProbe) return;
+    if (!state.pendingProbe?.approved_endpoint) return;
     $('#device-dialog-error').textContent = '';
     try {
       await submitDevice(state.pendingProbe, true);
@@ -2311,9 +2334,9 @@ function bindEvents() {
   $('#device-trust-anyway').addEventListener('click', async () => {
     if (!state.pendingProbe) return;
     $('#device-dialog-error').textContent = '';
-    const { approved_fingerprint: _ignored, ...payload } = state.pendingProbe;
+    const { ip, username, password } = state.pendingProbe;
     try {
-      await submitDevice(payload, false);
+      await submitDevice({ ip, username, password }, false);
     } catch (e) {
       $('#device-dialog-error').textContent = e.message;
     }

@@ -551,7 +551,7 @@ async fn restore_keeps_router_identity_and_requires_fresh_pin_approval() {
     let key = restore_fixture(&store, &admin).await;
     sqlx::query(
         "UPDATE devices SET role = 'router', vendor = 'unknown', model = 'unknown',
-          verified_serial = 'router-fixture', pinned_fingerprint = zeroblob(32) WHERE id = 1",
+          verified_serial = 'router-fixture', pin_transport = 'ssh', pinned_fingerprint = zeroblob(32) WHERE id = 1",
     )
     .execute(&store.database)
     .await
@@ -564,7 +564,7 @@ async fn restore_keeps_router_identity_and_requires_fresh_pin_approval() {
     store.activate(11, 12, Some(key), &admin).await.unwrap();
     let restored: bool = sqlx::query_scalar(
         "SELECT role = 'router' AND parent_device_id IS NULL AND verified_serial = 'router-fixture'
-          AND pinned_fingerprint IS NULL AND pending_fingerprint = zeroblob(32)
+          AND pin_transport = 'ssh' AND pinned_fingerprint IS NULL AND pending_fingerprint = zeroblob(32)
           FROM devices WHERE id = 1",
     )
     .fetch_one(&store.database)
@@ -642,7 +642,7 @@ async fn abrupt_restore_exit_reopens_the_committed_slot() {
         assert_eq!(pending, restored.then(|| vec![0; 32]));
         if restored {
             Inventory::new(reopened.clone(), tokio::sync::watch::channel(()).0)
-                .approve_poll_pin(&admin, 1, &[0; 32])
+                .approve_poll_pin(&admin, 1, &[0; 32], None)
                 .await
                 .unwrap();
             let approved: bool = sqlx::query_scalar(

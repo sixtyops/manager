@@ -18,23 +18,37 @@ pub struct ModelSpec {
     pub family: &'static str,
     pub supports_ap: bool,
     pub supports_cpe: bool,
+    pub supports_router: bool,
     pub supports_backup: bool,
     pub supports_snmp_location: bool,
     pub supports_config_write: bool,
     pub supports_firmware: bool,
 }
 
-/// Vendors Manager can poll, back up, and extract SNMP location from.
-pub const SUPPORTED_VENDORS: &[&str] = &["tachyon", "cambium", "ubiquiti"];
+/// Vendors with polling support. Each model declares its other capabilities.
+pub const SUPPORTED_VENDORS: &[&str] = &["tachyon", "cambium", "ubiquiti", "mikrotik"];
 
 /// Every supported `(vendor, model)` pair. Add new models here first.
 pub const SUPPORTED_MODELS: &[ModelSpec] = &[
+    ModelSpec {
+        vendor: "mikrotik",
+        model: "CHR",
+        family: "routeros",
+        supports_ap: false,
+        supports_cpe: false,
+        supports_router: true,
+        supports_backup: false,
+        supports_snmp_location: false,
+        supports_config_write: false,
+        supports_firmware: false,
+    },
     ModelSpec {
         vendor: "tachyon",
         model: "TNA-301",
         family: "tachyon",
         supports_ap: true,
         supports_cpe: true,
+        supports_router: false,
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: true,
@@ -46,6 +60,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         family: "tachyon",
         supports_ap: true,
         supports_cpe: true,
+        supports_router: false,
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: true,
@@ -57,6 +72,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         family: "tachyon",
         supports_ap: true,
         supports_cpe: true,
+        supports_router: false,
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: true,
@@ -68,6 +84,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         family: "epmp",
         supports_ap: true,
         supports_cpe: false,
+        supports_router: false,
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
@@ -79,6 +96,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         family: "epmp",
         supports_ap: false,
         supports_cpe: true,
+        supports_router: false,
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
@@ -90,6 +108,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         family: "wave",
         supports_ap: false,
         supports_cpe: true,
+        supports_router: false,
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
@@ -101,6 +120,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         family: "wave",
         supports_ap: true,
         supports_cpe: false,
+        supports_router: false,
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
@@ -112,6 +132,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         family: "wave",
         supports_ap: true,
         supports_cpe: false,
+        supports_router: false,
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
@@ -164,7 +185,7 @@ mod tests {
 
     #[test]
     fn registry_has_no_duplicates_and_only_supported_vendors() {
-        assert_eq!(SUPPORTED_MODELS.len(), 8);
+        assert_eq!(SUPPORTED_MODELS.len(), 9);
         for (index, spec) in SUPPORTED_MODELS.iter().enumerate() {
             assert!(is_supported_vendor(spec.vendor), "{}", spec.vendor);
             assert!(
@@ -204,14 +225,20 @@ mod tests {
     }
 
     #[test]
-    fn every_vendor_is_accepted_by_snmp_location_extractor() {
-        for spec in SUPPORTED_MODELS {
-            assert!(
-                spec.supports_snmp_location,
-                "{} {}",
-                spec.vendor, spec.model
-            );
-        }
+    fn chr_is_poll_only_and_cannot_be_a_radio() {
+        assert!(find_model("MikroTik", "chr").is_some_and(|spec| {
+            spec.supports_router
+                && !spec.supports_ap
+                && !spec.supports_cpe
+                && !spec.supports_config_write
+                && !spec.supports_firmware
+                && !spec.supports_backup
+                && !spec.supports_snmp_location
+        }));
+    }
+
+    #[test]
+    fn snmp_location_fixtures_match_registered_capabilities() {
         let cases: [(&str, serde_json::Value); 3] = [
             ("tachyon", json!({"general": {"location": "Site A"}})),
             (
@@ -228,12 +255,23 @@ mod tests {
                 .iter()
                 .find(|(case_vendor, _)| case_vendor == vendor)
                 .map(|(_, config)| config.clone());
-            assert!(config.is_some(), "no extractor case for {vendor}");
+            for spec in models_for_vendor(vendor) {
+                assert_eq!(
+                    spec.supports_snmp_location,
+                    config.is_some(),
+                    "{vendor} {}",
+                    spec.model
+                );
+            }
             let location = crate::snapshots::scrub::extract_snmp_location(
                 vendor,
                 config.as_ref().unwrap_or(&json!({})),
             );
-            assert_eq!(location.as_deref(), Some("Site A"), "{vendor}");
+            assert_eq!(
+                location.as_deref(),
+                config.as_ref().map(|_| "Site A"),
+                "{vendor}"
+            );
         }
     }
 

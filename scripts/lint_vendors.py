@@ -90,6 +90,17 @@ def parse_registry(text: str) -> tuple[list[str], list[tuple[str, str]]]:
     return vendors, models
 
 
+def _disabled_vendors(text: str, capability: str) -> set[str]:
+    """Exempt a vendor only when every registered model explicitly opts out."""
+    disabled = re.compile(rf"(?:^|,)\s*{capability}\s*:\s*false\s*(?:,|$)")
+    by_vendor: dict[str, list[bool]] = {}
+    for block in MODEL_BLOCK_RE.findall(text):
+        vendor = VENDOR_FIELD_RE.search(block)
+        if vendor and MODEL_FIELD_RE.search(block):
+            by_vendor.setdefault(vendor.group(1).lower(), []).append(bool(disabled.search(block)))
+    return {vendor for vendor, flags in by_vendor.items() if all(flags)}
+
+
 def parse_poll_sql(text: str) -> set[tuple[str, str]]:
     """Return lowercased (vendor, model) pairs from tachyon_poll_sql!."""
     pairs: set[tuple[str, str]] = set()
@@ -230,7 +241,7 @@ def check_vendors(root: Path) -> list[str]:
                 "register it in rust/src/devices/registry.rs or remove it."
             )
 
-    # 2a. Every vendor in the backup vendor IN (...) query.
+    # 2a. The backup query must select exactly the enabled vendors.
     backup_text = _read(root, BACKUP_REL)
     if backup_text is None:
         errors.append(
@@ -241,15 +252,21 @@ def check_vendors(root: Path) -> list[str]:
         backup_vendors: set[str] = set()
         for vendor_list in BACKUP_VENDOR_IN_RE.findall(backup_text):
             backup_vendors.update(v.lower() for v in SQL_QUOTED_RE.findall(vendor_list))
-        for vendor in vendors:
-            if vendor.lower() not in backup_vendors:
-                errors.append(
-                    f"[vendor-backup] {BACKUP_REL.as_posix()}: vendor "
-                    f"{vendor!r} is missing from the `vendor IN (...)` "
-                    "backup query; the vendor would never be backed up."
-                )
+        expected = {vendor.lower() for vendor in vendors} - _disabled_vendors(
+            registry_text, "supports_backup"
+        )
+        for vendor in sorted(expected - backup_vendors):
+            errors.append(
+                f"[vendor-backup] {BACKUP_REL.as_posix()}: vendor {vendor!r} "
+                "is missing from the backup query."
+            )
+        for vendor in sorted(backup_vendors - expected):
+            errors.append(
+                f"[vendor-backup] {BACKUP_REL.as_posix()}: vendor {vendor!r} "
+                "is in the backup query without registered backup support."
+            )
 
-    # 2b. Every vendor in the SNMP location extractor.
+    # 2b. Explicit extractor paths must agree with each vendor's capability.
     scrub_text = _read(root, SCRUB_REL)
     if scrub_text is None:
         errors.append(
@@ -266,12 +283,14 @@ def check_vendors(root: Path) -> list[str]:
         next_fn = NEXT_FN_RE.search(extractor_body[len("fn extract_snmp_location"):])
         if next_fn:
             extractor_body = extractor_body[: len("fn extract_snmp_location") + next_fn.start()]
+        disabled = _disabled_vendors(registry_text, "supports_snmp_location")
         for vendor in vendors:
-            if f'"{vendor.lower()}"' not in extractor_body.lower():
+            handled = f'"{vendor.lower()}"' in extractor_body.lower()
+            if handled != (vendor.lower() not in disabled):
                 errors.append(
                     f"[vendor-snmp-location] {SCRUB_REL.as_posix()}: vendor "
-                    f"{vendor!r} is not handled by extract_snmp_location; "
-                    "SNMP sysLocation site sync would skip this vendor."
+                    f"{vendor!r} handling in extract_snmp_location disagrees with "
+                    "the registered SNMP location capability."
                 )
 
     # 2c. Every vendor in polling/vendors.rs dispatch.
