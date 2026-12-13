@@ -31,6 +31,7 @@ mod reconnect;
 use driver::{Preflighted, preflight_device};
 
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const STAGE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,12 +91,25 @@ impl Context {
         ),
         crate::read_contract::ReadError,
     > {
+        self.connect_with_timeout(DEVICE_TIMEOUT).await
+    }
+
+    async fn connect_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<
+        (
+            crate::tachyon_reader::firmware::Session,
+            crate::read_contract::Identity,
+        ),
+        crate::read_contract::ReadError,
+    > {
         crate::tachyon_reader::firmware::Session::connect(
             self.address,
             self.pin,
             &self.expected,
             &self.credential(),
-            Instant::now() + DEVICE_TIMEOUT,
+            Instant::now() + timeout,
         )
         .await
     }

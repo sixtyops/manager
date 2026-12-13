@@ -17,7 +17,7 @@ use tokio_util::io::ReaderStream;
 
 use crate::read_contract::{Credential, ExpectedIdentity, Fingerprint, ReadError, Target};
 
-use super::{read_session, tls};
+use super::{normalize_firmux, read_session, tls};
 
 const MAX_REPLY: usize = 256 * 1024;
 
@@ -168,7 +168,9 @@ impl Session {
         if status != StatusCode::OK {
             return Err(ReadError::InvalidResponse);
         }
-        serde_json::from_slice(&body).map_err(|_| ReadError::InvalidResponse)
+        let banks: BootBank =
+            serde_json::from_slice(&body).map_err(|_| ReadError::InvalidResponse)?;
+        Ok(normalize_banks(banks))
     }
 
     /// Read the live configuration through this authenticated pinned session.
@@ -222,6 +224,14 @@ impl Session {
     }
 }
 
+fn normalize_banks(mut banks: BootBank) -> BootBank {
+    let active = normalize_firmux(&banks.active.firmux);
+    banks.active.firmux = active;
+    let backup = normalize_firmux(&banks.backup.firmux);
+    banks.backup.firmux = backup;
+    banks
+}
+
 async fn bounded(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, ReadError> {
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
@@ -249,7 +259,7 @@ fn has_error(body: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BootBank, has_error};
+    use super::{BootBank, has_error, normalize_banks};
 
     #[test]
     fn bootbank_read_parses_both_firmware_banks() {
@@ -261,6 +271,35 @@ mod tests {
             assert_eq!(banks.active.bootbank, 1);
             assert_eq!(banks.backup.firmux, "1.0.0.2");
         }
+    }
+
+    #[test]
+    fn bootbank_rev_form_normalizes_both_banks() {
+        let banks: BootBank = serde_json::from_str(
+            r#"{"active":{"bootbank":1,"firmux":"1.15.2 rev 55273"},"backup":{"bootbank":2,"firmux":"1.15.1 rev 55177"}}"#,
+        )
+        .unwrap();
+        let banks = normalize_banks(banks);
+        assert_eq!(banks.active.firmux, "1.15.2.55273");
+        assert_eq!(banks.backup.firmux, "1.15.1.55177");
+    }
+
+    #[test]
+    fn bootbank_dotted_and_malformed_forms_pass_through_safely() {
+        let banks: BootBank = serde_json::from_str(
+            r#"{"active":{"bootbank":1,"firmux":"1.15.2.55273"},"backup":{"bootbank":2,"firmux":"1.0.0.1"}}"#,
+        )
+        .unwrap();
+        let banks = normalize_banks(banks);
+        assert_eq!(banks.active.firmux, "1.15.2.55273");
+        assert_eq!(banks.backup.firmux, "1.0.0.1");
+        let banks: BootBank = serde_json::from_str(
+            r#"{"active":{"bootbank":1,"firmux":"01.15.2 rev 55273"},"backup":{"bootbank":2,"firmux":"unknown"}}"#,
+        )
+        .unwrap();
+        let banks = normalize_banks(banks);
+        assert_eq!(banks.active.firmux, "01.15.2 rev 55273");
+        assert_eq!(banks.backup.firmux, "unknown");
     }
 
     #[test]

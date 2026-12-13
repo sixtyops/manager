@@ -450,6 +450,12 @@ async fn approve(
     if !policy::compatible(&input, &image.filename) {
         return Err(Error::Incompatible);
     }
+    let (Some(running_version), Some(target_version)) = (
+        policy::canonical_version(&input.running_version),
+        policy::canonical_version(&input.target_version),
+    ) else {
+        return Err(Error::Incompatible);
+    };
     if !check_blob(&store, &input.sha256, image.size).await? {
         return Err(Error::Missing);
     }
@@ -461,8 +467,8 @@ async fn approve(
     .bind(&input.sha256)
     .bind(&input.vendor)
     .bind(&input.model)
-    .bind(&input.running_version)
-    .bind(&input.target_version)
+    .bind(running_version)
+    .bind(target_version)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(id) = approval {
@@ -476,13 +482,26 @@ async fn eligibility(
     State(store): State<Store>,
     Form(input): Form<Match>,
 ) -> Result<Json<Value>, Error> {
-    let image: Option<Artifact> = sqlx::query_as(
-        "SELECT a.filename, a.size FROM firmware_artifacts a JOIN firmware_approvals p USING (sha256)
-         WHERE a.sha256 = ? AND p.vendor = ? AND p.model = ?
-           AND p.running_version = ? AND p.target_version = ?",
-    ).bind(&input.sha256).bind(&input.vendor).bind(&input.model)
-        .bind(&input.running_version).bind(&input.target_version)
-        .fetch_optional(&store.database).await?;
+    let image: Option<Artifact> = match (
+        policy::canonical_version(&input.running_version),
+        policy::canonical_version(&input.target_version),
+    ) {
+        (Some(running_version), Some(target_version)) => {
+            sqlx::query_as(
+                "SELECT a.filename, a.size FROM firmware_artifacts a JOIN firmware_approvals p USING (sha256)
+                 WHERE a.sha256 = ? AND p.vendor = ? AND p.model = ?
+                   AND p.running_version = ? AND p.target_version = ?",
+            )
+            .bind(&input.sha256)
+            .bind(&input.vendor)
+            .bind(&input.model)
+            .bind(running_version)
+            .bind(target_version)
+            .fetch_optional(&store.database)
+            .await?
+        }
+        _ => None,
+    };
     let eligible = match image {
         Some(image) if policy::compatible(&input, &image.filename) => {
             let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
