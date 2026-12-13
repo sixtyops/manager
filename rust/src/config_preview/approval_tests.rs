@@ -88,6 +88,53 @@ fn approved_revision_holds_on_changed_scope_class_or_inputs() {
     ));
 }
 
+#[test]
+fn window_key_falls_back_to_cutoff_utc_date_and_replay_uses_stored_key() {
+    // 1_700_000_000 seconds is 2023-11-14T22:13:20Z.
+    let cutoff = 1_700_000_000_000_i64;
+    for start_date in [json!(""), Value::Null] {
+        let window = (
+            json!({"start_date": start_date, "cutoff_utc_ms": cutoff}),
+            BTreeMap::new(),
+        );
+        assert_eq!(window_key_of(&window), "2023-11-14");
+    }
+    let window = (json!({"cutoff_utc_ms": cutoff}), BTreeMap::new());
+    assert_eq!(window_key_of(&window), "2023-11-14");
+    let window = (
+        json!({"start_date": "1970-01-01", "cutoff_utc_ms": cutoff}),
+        BTreeMap::new(),
+    );
+    assert_eq!(window_key_of(&window), "1970-01-01");
+
+    let draft: Request = serde_json::from_value(json!({
+        "scope": {"level":"ap", "id":"12"}, "apply_method": "live",
+        "standard": {"channel": 11},
+    }))
+    .unwrap();
+    let revision = Revision {
+        draft: [0; 32],
+        plan: [0; 32],
+        cutoff,
+    };
+    let stored = ApprovalEnvelope {
+        v: APPROVAL_VERSION,
+        draft,
+        approved_revision: revision.clone(),
+        window_key: "1970-01-01".into(),
+    };
+    assert_eq!(stored_window_key(&stored), "1970-01-01");
+
+    // Legacy envelopes without window_key fall back to the cutoff UTC date.
+    let legacy = serde_json::to_value(&stored).unwrap();
+    let legacy = legacy.as_object().unwrap().clone();
+    let mut legacy: serde_json::Map<String, Value> = legacy;
+    legacy.remove("window_key");
+    let decoded: ApprovalEnvelope = serde_json::from_value(Value::Object(legacy)).unwrap();
+    assert_eq!(decoded.window_key, "");
+    assert_eq!(stored_window_key(&decoded), "2023-11-14");
+}
+
 async fn open_store() -> (tempfile::TempDir, SecretStore) {
     let dir = tempfile::tempdir().unwrap();
     let db = crate::bootstrap::storage::Database::open(&dir.path().join("data/manager.db"))
@@ -120,6 +167,7 @@ async fn admitted_intent_without_current_envelope_cannot_pass_dispatch_check() {
             plan: [0; 32],
             cutoff: 300_000,
         },
+        window_key: "1970-01-01".into(),
     };
     assert!(ApprovalEnvelope::decode(&serde_json::to_string(&envelope).unwrap()).is_ok());
     envelope.v += 1;
@@ -202,6 +250,7 @@ async fn seed_applicable_target(store: &SecretStore, admin: &Admin, now: Timesta
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn approval_proof_stores_versioned_revision_and_one_audit_row() {
     let (_dir, store) = open_store().await;
     let admin = Admin::for_test();
@@ -256,7 +305,44 @@ async fn approval_proof_stores_versioned_revision_and_one_audit_row() {
     let (status, Json(response)) = submit(proof.clone()).await.unwrap();
     assert_eq!(status, StatusCode::ACCEPTED);
     let id = response["job_id"].as_i64().unwrap();
-    assert_eq!(submit(proof).await.unwrap().1.0, response);
+    assert_eq!(submit(proof.clone()).await.unwrap().1.0, response);
+    let plan_digest = response["plan_digest"].as_str().unwrap();
+    assert_eq!(plan_digest.len(), 64);
+    assert!(
+        plan_digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    );
+    assert_eq!(plan_digest, hex_digest(&digest(&draft_json)));
+    let stored_digest: Vec<u8> =
+        sqlx::query_scalar("SELECT intent_digest FROM config_job_admission WHERE job_id = ?")
+            .bind(id)
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    let stored: [u8; 32] = stored_digest.as_slice().try_into().unwrap();
+    assert_eq!(plan_digest, hex_digest(&stored));
+    assert_eq!(
+        response["window_key"].as_str().unwrap(),
+        window.0["start_date"].as_str().unwrap()
+    );
+    let fresh_window_key = response["window_key"].as_str().unwrap();
+    assert_ne!(fresh_window_key, "");
+    assert_eq!(fresh_window_key.len(), 10);
+    assert_eq!(&fresh_window_key[4..5], "-");
+    assert_eq!(&fresh_window_key[7..8], "-");
+    assert!(
+        fresh_window_key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'-')
+    );
+    // Idempotent replay returns the exact original response.
+    let (replay_status, Json(replay)) = submit(proof.clone()).await.unwrap();
+    assert_eq!(replay_status, StatusCode::ACCEPTED);
+    assert_eq!(replay, response);
+    assert_eq!(replay["window_key"].as_str().unwrap(), fresh_window_key);
+    assert_eq!(replay["plan_digest"].as_str().unwrap(), plan_digest);
+    assert_eq!(replay["plan_digest"].as_str().unwrap().len(), 64);
 
     let (intent, targets): (String, String) =
         sqlx::query_as("SELECT intent_json, target_ids FROM config_job_admission WHERE job_id = ?")
@@ -270,6 +356,7 @@ async fn approval_proof_stores_versioned_revision_and_one_audit_row() {
     assert_eq!(envelope.approved_revision.draft, expected.draft);
     assert_eq!(envelope.approved_revision.plan, expected.plan);
     assert_eq!(envelope.approved_revision.cutoff, expected.cutoff);
+    assert_eq!(envelope.window_key, fresh_window_key);
     assert_eq!(targets, "[1]");
 
     let rows: Vec<(String, String, String)> = sqlx::query_as(
@@ -329,10 +416,12 @@ pub(crate) async fn approve_fixture_job(store: &SecretStore, job: i64, now_ms: i
     .unwrap();
     let window = super::super::window::read(&mut tx, now).await.unwrap();
     let epoch = restore_epoch(&mut tx).await.unwrap();
+    let approved_revision = revision(&draft, &plan, &window, epoch).unwrap();
     let envelope = ApprovalEnvelope {
         v: APPROVAL_VERSION,
-        approved_revision: revision(&draft, &plan, &window, epoch).unwrap(),
+        approved_revision,
         draft,
+        window_key: window_key_of(&window),
     };
     sqlx::query("UPDATE config_job_admission SET intent_json = ? WHERE job_id = ?")
         .bind(serde_json::to_string(&envelope).unwrap())

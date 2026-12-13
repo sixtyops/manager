@@ -212,7 +212,10 @@ pub(crate) fn router(store: Store) -> Router {
         .route("/api/firmware/eligibility", get(eligibility))
         .route("/api/firmware/attempts", post(dispatch::create_attempt))
         .route("/api/firmware/attempts/{id}", get(dispatch::get_attempt))
-        .route("/api/firmware/rollouts", post(rollout::create_rollout))
+        .route(
+            "/api/firmware/rollouts",
+            post(rollout::create_rollout).get(rollout::list_rollouts),
+        )
         .route("/api/firmware/rollouts/{id}", get(rollout::get_rollout))
         .route(
             "/api/firmware/rollouts/{id}/step",
