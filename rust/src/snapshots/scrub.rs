@@ -96,10 +96,9 @@ pub(crate) fn extract_snmp_location(vendor: &str, config: &Value) -> Option<Stri
         "/system/location",
         "/general/location",
     ];
-    const CAMBIUM: [&str; 3] = [
+    const CAMBIUM: [&str; 2] = [
         "/device_props/snmpSystemLocation",
         "/device_props/sysLocation",
-        "/device_props/snmpLocation",
     ];
     const UBIQUITI: [&str; 1] = ["/services/snmpAgent/location"];
     let vendor = vendor.to_ascii_lowercase();
@@ -471,13 +470,6 @@ mod tests {
                 &json!({"device_props": {"sysLocation": "EPMP Site"}})
             ),
             Some("EPMP Site".into())
-        );
-        assert_eq!(
-            extract_snmp_location(
-                "cambium",
-                &json!({"native": {"device_props": {"snmpLocation": " AP site "}}})
-            ),
-            Some("AP site".into())
         );
         assert_eq!(
             extract_snmp_location(

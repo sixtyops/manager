@@ -71,7 +71,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: false,
+        supports_firmware: true,
     },
     ModelSpec {
         vendor: "cambium",
@@ -82,7 +82,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: false,
+        supports_firmware: true,
     },
     ModelSpec {
         vendor: "ubiquiti",
@@ -268,9 +268,6 @@ mod tests {
         );
         assert_eq!(models_for_vendor("tachyon").count(), 3);
         assert_eq!(models_for_vendor("cambium").count(), 2);
-        assert!(
-            models_for_vendor("cambium").all(|m| !m.supports_config_write && !m.supports_firmware)
-        );
         assert_eq!(models_for_vendor("ubiquiti").count(), 3);
         assert_eq!(models_for_vendor("bogus").count(), 0);
     }
