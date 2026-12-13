@@ -1,16 +1,99 @@
 use super::*;
 use crate::bootstrap::storage::Database;
+use std::{fs, os::unix::fs::PermissionsExt};
+
+fn private_temp_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn setup_rejects_generic_names_and_accepts_named_human()
+-> Result<(), Box<dyn std::error::Error>> {
+    for name in ["admin", "root", "agent", "bot"] {
+        let dir = private_temp_dir();
+        let db = Database::open(&dir.path().join("manager.db")).await?;
+        let auth = AuthService::new(db.pool().clone());
+        let password = password::random_id()?;
+        let result = auth
+            .setup(
+                Setup {
+                    username: Some(name.into()),
+                    new_password: password.clone(),
+                    confirm_password: password,
+                },
+                IpAddr::from([127, 0, 0, 1]),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(AuthError::Input)),
+            "{name} must be rejected"
+        );
+    }
+    let dir = private_temp_dir();
+    let db = Database::open(&dir.path().join("manager.db")).await?;
+    let auth = AuthService::new(db.pool().clone());
+    let password = password::random_id()?;
+    auth.setup(
+        Setup {
+            username: Some("alex.smith".into()),
+            new_password: password.clone(),
+            confirm_password: password.clone(),
+        },
+        IpAddr::from([127, 0, 0, 1]),
+    )
+    .await?;
+    let token = auth
+        .login(
+            Login {
+                username: "alex.smith".into(),
+                password,
+            },
+            IpAddr::from([127, 0, 0, 1]),
+        )
+        .await?;
+    for name in ["admin", "root", "agent", "bot"] {
+        let result = auth
+            .create_user(
+                Some(&token),
+                Ok(NewUser {
+                    username: name.into(),
+                    password: password::random_id()?,
+                    role: Role::Viewer,
+                }),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(AuthError::Input)),
+            "{name} must be rejected"
+        );
+    }
+    let named = auth
+        .create_user(
+            Some(&token),
+            Ok(NewUser {
+                username: "alex.smith2".into(),
+                password: password::random_id()?,
+                role: Role::Viewer,
+            }),
+        )
+        .await?;
+    assert_eq!(named.username, "alex.smith2");
+    Ok(())
+}
 
 #[tokio::test]
 async fn concurrent_setup_creates_one_admin_and_one_audit_event()
 -> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
+    let dir = private_temp_dir();
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
     let auth = AuthService::new(db.pool().clone());
     let ip = IpAddr::from([127, 0, 0, 1]);
     let input = || -> Result<Setup, AuthError> {
         let password = password::random_id()?;
         Ok(Setup {
+            username: Some("alex.smith".into()),
             new_password: password.clone(),
             confirm_password: password,
         })
@@ -42,6 +125,7 @@ async fn expired_session_stops_authorizing_requests() -> Result<(), Box<dyn std:
     let password = password::random_id()?;
     auth.setup(
         Setup {
+            username: Some("alex.smith".into()),
             new_password: password.clone(),
             confirm_password: password.clone(),
         },
@@ -51,7 +135,7 @@ async fn expired_session_stops_authorizing_requests() -> Result<(), Box<dyn std:
     let token = auth
         .login(
             Login {
-                username: "admin".into(),
+                username: "alex.smith".into(),
                 password: password.clone(),
             },
             ip,
@@ -77,7 +161,7 @@ async fn expired_session_stops_authorizing_requests() -> Result<(), Box<dyn std:
     let active = auth
         .login(
             Login {
-                username: "admin".into(),
+                username: "alex.smith".into(),
                 password,
             },
             ip,

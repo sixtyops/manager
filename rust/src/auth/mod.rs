@@ -2,6 +2,7 @@ mod limits;
 mod password;
 mod settings;
 mod socket;
+pub(crate) mod syslog;
 mod web;
 
 #[cfg(test)]
@@ -81,6 +82,8 @@ struct User {
 
 #[derive(Deserialize)]
 struct Setup {
+    #[serde(default)]
+    username: Option<String>,
     new_password: String,
     confirm_password: String,
 }
@@ -131,6 +134,17 @@ impl AuthService {
             return Err(AuthError::Configured);
         }
         self.limits()?.setup(ip)?;
+        let harness = allow_generic_admin_setup();
+        let username = input.username.unwrap_or_else(|| {
+            if harness {
+                "admin".into()
+            } else {
+                String::new()
+            }
+        });
+        if !valid_username(&username) || (!harness && is_generic_username(&username)) {
+            return Err(AuthError::Input);
+        }
         validate_password(&input.new_password)?;
         if input.new_password != input.confirm_password {
             return Err(AuthError::PasswordMismatch);
@@ -139,8 +153,9 @@ impl AuthService {
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         let inserted = sqlx::query(
             "INSERT INTO users (username, password_hash, role)
-             SELECT 'admin', ?, 'admin' WHERE NOT EXISTS (SELECT 1 FROM users)",
+             SELECT ?, ?, 'admin' WHERE NOT EXISTS (SELECT 1 FROM users)",
         )
+        .bind(&username)
         .bind(hash)
         .execute(&mut *tx)
         .await?;
@@ -148,7 +163,7 @@ impl AuthService {
             return Err(AuthError::Configured);
         }
         Audit::new()?
-            .record(&mut tx, Some("admin"), "setup.completed", Some("admin"))
+            .record(&mut tx, Some(&username), "setup.completed", Some(&username))
             .await?;
         tx.commit().await?;
         Ok(())
@@ -271,7 +286,9 @@ impl AuthService {
     ) -> Result<User, AuthError> {
         authenticate(&mut *self.db.acquire().await?, token, true).await?;
         let input = input?;
-        if !valid_username(&input.username) {
+        if !valid_username(&input.username)
+            || (!allow_generic_admin_setup() && is_generic_username(&input.username))
+        {
             return Err(AuthError::Input);
         }
         validate_password(&input.password)?;
@@ -296,6 +313,27 @@ impl AuthService {
         tx.commit().await?;
         Ok(user)
     }
+}
+
+fn allow_generic_admin_setup() -> bool {
+    std::env::var("MANAGER_ALLOW_GENERIC_ADMIN_SETUP").as_deref() == Ok("1")
+}
+
+fn is_generic_username(username: &str) -> bool {
+    matches!(
+        username.to_ascii_lowercase().as_str(),
+        "admin"
+            | "administrator"
+            | "root"
+            | "operator"
+            | "user"
+            | "guest"
+            | "service"
+            | "agent"
+            | "bot"
+            | "system"
+            | "test"
+    )
 }
 
 async fn authenticate(

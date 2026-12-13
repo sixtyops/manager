@@ -101,6 +101,21 @@ pub async fn serve_with_backup_clock(
         .map_err(StartupError::Signal)?;
 
     let database = storage::Database::open(&config.db_path).await?;
+    let (stop_syslog, syslog_stop) = watch::channel(false);
+    if let Ok(addr) = std::env::var("MANAGER_AUDIT_SYSLOG_ADDR") {
+        match crate::auth::syslog::SyslogTarget::parse(&addr) {
+            Ok(target) => {
+                crate::auth::syslog::start_audit_syslog_forwarder(
+                    database.pool().clone(),
+                    target,
+                    syslog_stop,
+                );
+            }
+            Err(_) => {
+                tracing::warn!("invalid MANAGER_AUDIT_SYSLOG_ADDR; audit forwarding disabled");
+            }
+        }
+    }
     config.validate_key_directory().await?;
     let mut backup_dir = config.db_path.as_os_str().to_owned();
     backup_dir.push(".backups");
@@ -217,6 +232,7 @@ pub async fn serve_with_backup_clock(
             async {
                 shutdown.await;
                 backups.stop_admission(Instant::now());
+                stop_syslog.send_replace(true);
                 stop_poll.send_replace(true);
                 stop_config_worker.send_replace(true);
             },

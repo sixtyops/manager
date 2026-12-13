@@ -108,13 +108,14 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
 
             # 1. Setup -> Login flow using real browser forms and semantic locators.
             page.goto(f"{manager.url}/setup", wait_until="networkidle")
+            page.get_by_label("Your username").fill("alex.smith")
             page.get_by_label("New password").fill(admin_password)
             page.get_by_label("Confirm password").fill(admin_password)
             with page.expect_navigation(timeout=15000):
                 page.get_by_role("button", name="Set password").click()
             assert page.url.endswith("/login"), f"Unexpected URL after setup: {page.url}; http={http_errors}; body={page.content()[:300]}"
 
-            page.get_by_label("Username").fill("admin")
+            page.get_by_label("Username").fill("alex.smith")
             page.get_by_label("Password").fill(admin_password)
             with page.expect_navigation(timeout=15000):
                 page.get_by_role("button", name="Sign in").click()
@@ -122,7 +123,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.wait_for_load_state("networkidle")
 
             # Wait for initial dashboard loads to settle.
-            page.get_by_role("banner").get_by_text("admin", exact=True).first.wait_for(timeout=10000)
+            page.get_by_role("banner").get_by_text("alex.smith", exact=True).first.wait_for(timeout=10000)
             page.get_by_role("button", name="Create backup password").wait_for(timeout=10000)
 
             # 2. Recovery key setup & verification directly from the UI.

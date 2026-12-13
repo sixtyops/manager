@@ -1,6 +1,7 @@
 //! Hardware-backed WebAuthn proof and durable work grants.
 
 mod attestation;
+mod verify_audit;
 mod web;
 pub(crate) use attestation::load_roots;
 

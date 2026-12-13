@@ -17,9 +17,9 @@ use crate::{
 };
 
 #[derive(Clone)]
-struct Web {
-    pool: SqlitePool,
-    origin: Url,
+pub(super) struct Web {
+    pub(super) pool: SqlitePool,
+    pub(super) origin: Url,
     roots: Vec<x509_cert::Certificate>,
 }
 
@@ -76,6 +76,7 @@ pub(crate) fn admin_router(
         .route("/api/arming/keys", post(register).get(list_keys))
         .route("/api/arming/keys/{id}", delete(revoke))
         .route("/api/arming/verify", post(verify))
+        .route("/api/audit/verify", get(super::verify_audit::verify_audit))
         .route("/api/arming/grants/{id}", get(grant_status))
         .route("/api/arming/grants/consume", post(consume))
         .with_state(web)
@@ -325,7 +326,7 @@ async fn verify(
     let uid = user_id(&web.pool, admin.username()).await?;
     let mut tx = web.pool.begin_with("BEGIN IMMEDIATE").await?;
     let row=sqlx::query("SELECT c.challenge,c.plan_digest,c.window_key,c.expires_at,c.used_at,unixepoch() AS now,k.id AS key_id,k.public_key_sec1,k.sign_count,k.revoked_at FROM arming_challenges c JOIN hardware_keys k ON k.user_id=? WHERE c.id=? AND c.purpose='arm' AND k.credential_id=?")
-        .bind(uid).bind(input.challenge_id).bind(credential).fetch_one(&mut *tx).await.map_err(|_|AuthError::Input)?;
+        .bind(uid).bind(input.challenge_id).bind(&credential).fetch_one(&mut *tx).await.map_err(|_|AuthError::Input)?;
     super::ensure_challenge_live(
         row.try_get("expires_at")?,
         row.try_get("used_at")?,
@@ -367,8 +368,24 @@ async fn verify(
     if key_updated.rows_affected() != 1 {
         return Err(AuthError::Input);
     }
-    let grant=sqlx::query("INSERT INTO armed_grants (plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at) VALUES (?,?,?,?,?,unixepoch(),unixepoch()+3600) RETURNING id,expires_at")
-        .bind(digest).bind(window).bind(key_id).bind(uid).bind(count).fetch_one(&mut *tx).await?;
+    let grant=sqlx::query("INSERT INTO armed_grants (plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at,assertion_client_data_json,assertion_authenticator_data,assertion_signature,assertion_credential_id,assertion_challenge) VALUES (?,?,?,?,?,unixepoch(),unixepoch()+3600,?,?,?,?,?) RETURNING id,expires_at")
+        .bind(&digest).bind(&window).bind(key_id).bind(uid).bind(count).bind(&client).bind(&auth_data).bind(&signature).bind(&credential).bind(&challenge).fetch_one(&mut *tx).await?;
+    let grant_id: i64 = grant.get("id");
+    let proof_digest = sha2::Sha256::digest(
+        [
+            client.as_slice(),
+            auth_data.as_slice(),
+            signature.as_slice(),
+        ]
+        .concat(),
+    );
+    let mut proof_sha256 = String::with_capacity(proof_digest.len() * 2);
+    for byte in proof_digest {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        proof_sha256.push(char::from(HEX[usize::from(byte >> 4)]));
+        proof_sha256.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    audit(&mut tx, admin.username(), admin.request_id(), "arming.grant.issued", grant_id, json!({"plan_digest":digest,"window_key":window,"key_id":key_id,"proof_sha256":proof_sha256})).await?;
     audit(
         &mut tx,
         admin.username(),

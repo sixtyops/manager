@@ -602,3 +602,5 @@ dialog.modal p { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
     transition: none !important;
   }
 }
+.audit-verification { padding: 12px 16px; margin: 12px 0; border: 2px solid var(--success-text); border-radius: 6px; background: var(--success-bg); color: var(--success-text); font-weight: 700; }
+.audit-verification-alert { border-color: var(--danger-text); background: var(--danger); color: var(--danger-fill-text); }

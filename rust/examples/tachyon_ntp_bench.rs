@@ -427,6 +427,7 @@ async fn open(input: &Input, command: Command) -> Result<Session, Error> {
                 "/setup",
                 "application/x-www-form-urlencoded",
                 form(&[
+                    ("username", "bench.operator"),
                     ("new_password", &input.manager_password),
                     ("confirm_password", &input.manager_password),
                 ]),
@@ -439,7 +440,10 @@ async fn open(input: &Input, command: Command) -> Result<Session, Error> {
             Method::POST,
             "/login",
             "application/x-www-form-urlencoded",
-            form(&[("username", "admin"), ("password", &input.manager_password)]),
+            form(&[
+                ("username", "bench.operator"),
+                ("password", &input.manager_password),
+            ]),
             None,
         )
         .await?;
