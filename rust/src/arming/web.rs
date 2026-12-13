@@ -236,7 +236,12 @@ async fn revoke(
     if updated.rows_affected() == 0 {
         return Err(AuthError::Input);
     }
-    sqlx::query("UPDATE armed_grants SET revoked_at=unixepoch() WHERE key_id=? AND consumed_at IS NULL AND revoked_at IS NULL").bind(id).execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE armed_grants SET revoked_at=unixepoch() WHERE key_id=? AND revoked_at IS NULL",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     audit(
         &mut tx,
         admin.username(),
@@ -267,7 +272,7 @@ async fn stage(
     let id:i64=sqlx::query_scalar("INSERT INTO arming_challenges (challenge,user_id,purpose,plan_digest,window_key,expires_at) VALUES (?,coalesce((SELECT user_id FROM hardware_keys WHERE revoked_at IS NULL ORDER BY id LIMIT 1),(SELECT id FROM users WHERE role='admin' AND enabled=1 ORDER BY id LIMIT 1)),'arm',?,?,unixepoch()+120) RETURNING id")
         .bind(&challenge).bind(input.plan_digest).bind(input.window_key).fetch_one(&pool).await?;
     let credentials: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT k.credential_id FROM hardware_keys k JOIN users u ON u.id=k.user_id AND u.enabled=1 WHERE k.revoked_at IS NULL ORDER BY k.id",
+        "SELECT k.credential_id FROM hardware_keys k JOIN users u ON u.id=k.user_id AND u.enabled=1 AND u.role='admin' WHERE k.revoked_at IS NULL ORDER BY k.id",
     )
     .fetch_all(&pool)
     .await?;
@@ -286,13 +291,9 @@ async fn consume(
     Json(input): Json<Consume>,
 ) -> Result<Json<serde_json::Value>, AuthError> {
     let mut tx = web.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let id = sqlx::query_scalar::<_, i64>("SELECT id FROM armed_grants WHERE plan_digest=? AND window_key=? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>unixepoch() ORDER BY armed_at DESC LIMIT 1")
-        .bind(&input.plan_digest).bind(&input.window_key).fetch_optional(&mut *tx).await?.ok_or(AuthError::Input)?;
-    let changed=sqlx::query("UPDATE armed_grants SET consumed_at=unixepoch() WHERE id=? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>unixepoch()")
-        .bind(id).execute(&mut *tx).await?;
-    if changed.rows_affected() != 1 {
-        return Err(AuthError::Input);
-    }
+    let id = super::consume_fresh_grant(&mut tx, &input.plan_digest, &input.window_key)
+        .await
+        .map_err(|_| AuthError::Input)?;
     audit(
         &mut tx,
         admin.username(),
@@ -306,6 +307,7 @@ async fn consume(
     Ok(Json(json!({"id":id,"consumed":true})))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn verify(
     State(web): State<Web>,
     admin: axum::Extension<Admin>,
@@ -325,6 +327,10 @@ async fn verify(
         .map_err(|_| AuthError::Input)?;
     let uid = user_id(&web.pool, admin.username()).await?;
     let mut tx = web.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if crate::stop::stopped(&mut tx).await? {
+        let _ = tx.rollback().await;
+        return Err(AuthError::Input);
+    }
     let row=sqlx::query("SELECT c.challenge,c.plan_digest,c.window_key,c.expires_at,c.used_at,unixepoch() AS now,k.id AS key_id,k.public_key_sec1,k.sign_count,k.revoked_at FROM arming_challenges c JOIN hardware_keys k ON k.user_id=? WHERE c.id=? AND c.purpose='arm' AND k.credential_id=?")
         .bind(uid).bind(input.challenge_id).bind(&credential).fetch_one(&mut *tx).await.map_err(|_|AuthError::Input)?;
     super::ensure_challenge_live(
@@ -368,8 +374,31 @@ async fn verify(
     if key_updated.rows_affected() != 1 {
         return Err(AuthError::Input);
     }
-    let grant=sqlx::query("INSERT INTO armed_grants (plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at,assertion_client_data_json,assertion_authenticator_data,assertion_signature,assertion_credential_id,assertion_challenge) VALUES (?,?,?,?,?,unixepoch(),unixepoch()+3600,?,?,?,?,?) RETURNING id,expires_at")
-        .bind(&digest).bind(&window).bind(key_id).bind(uid).bind(count).bind(&client).bind(&auth_data).bind(&signature).bind(&credential).bind(&challenge).fetch_one(&mut *tx).await?;
+    let now_s: i64 = row.try_get("now")?;
+    let scheduled_row = sqlx::query_as::<_, (String, Option<i64>, i64)>(
+        "SELECT status, start_utc_ms, cutoff_utc_ms FROM firmware_rollouts \
+         WHERE plan_digest=? AND window_key=? AND scheduled=1 \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&digest)
+    .bind(&window)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (scheduled, expires_at) = match scheduled_row {
+        Some((status, start_utc_ms, cutoff_utc_ms)) => {
+            if !matches!(status.as_str(), "queued" | "running" | "held") {
+                return Err(AuthError::Input);
+            }
+            (
+                true,
+                super::scheduled_grant_expiry(now_s, start_utc_ms, cutoff_utc_ms)
+                    .map_err(|_| AuthError::Input)?,
+            )
+        }
+        None => (false, now_s + 3600),
+    };
+    let grant=sqlx::query("INSERT INTO armed_grants (plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at,assertion_client_data_json,assertion_authenticator_data,assertion_signature,assertion_credential_id,assertion_challenge) VALUES (?,?,?,?,?,unixepoch(),?,?,?,?,?,?) RETURNING id,expires_at")
+        .bind(&digest).bind(&window).bind(key_id).bind(uid).bind(count).bind(expires_at).bind(&client).bind(&auth_data).bind(&signature).bind(&credential).bind(&challenge).fetch_one(&mut *tx).await?;
     let grant_id: i64 = grant.get("id");
     let proof_digest = sha2::Sha256::digest(
         [
@@ -385,7 +414,7 @@ async fn verify(
         proof_sha256.push(char::from(HEX[usize::from(byte >> 4)]));
         proof_sha256.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
-    audit(&mut tx, admin.username(), admin.request_id(), "arming.grant.issued", grant_id, json!({"plan_digest":digest,"window_key":window,"key_id":key_id,"proof_sha256":proof_sha256})).await?;
+    audit(&mut tx, admin.username(), admin.request_id(), "arming.grant.issued", grant_id, json!({"plan_digest":digest,"window_key":window,"key_id":key_id,"proof_sha256":proof_sha256,"scheduled":scheduled,"expires_at":expires_at})).await?;
     audit(
         &mut tx,
         admin.username(),

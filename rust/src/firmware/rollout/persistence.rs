@@ -7,6 +7,7 @@ use super::{Evidence, RolloutError, Target, bench_proven, family_proven, serial_
 
 /// Create a queued rollout. Held families and devices without bench
 /// evidence are excluded (fail closed); membership is frozen in serial order.
+#[cfg(test)]
 pub(crate) async fn create(
     db: &SqlitePool,
     window_key: &str,
@@ -14,9 +15,46 @@ pub(crate) async fn create(
     ramp_ordinal: i64,
     evidence: &[Evidence],
     held_families: &HashSet<String>,
+    targets: Vec<Target>,
+) -> Result<i64, RolloutError> {
+    create_scheduled(
+        db,
+        window_key,
+        cutoff_utc_ms,
+        ramp_ordinal,
+        false,
+        None,
+        evidence,
+        held_families,
+        targets,
+    )
+    .await
+}
+
+/// Create a rollout with an explicit schedule binding. `start_utc_ms` must
+/// precede `cutoff_utc_ms` for scheduled rollouts.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the frozen rollout insert and digest in one transaction"
+)]
+pub(crate) async fn create_scheduled(
+    db: &SqlitePool,
+    window_key: &str,
+    cutoff_utc_ms: i64,
+    ramp_ordinal: i64,
+    scheduled: bool,
+    start_utc_ms: Option<i64>,
+    evidence: &[Evidence],
+    held_families: &HashSet<String>,
     mut targets: Vec<Target>,
 ) -> Result<i64, RolloutError> {
     if window_key.trim().is_empty() || ramp_ordinal <= 0 {
+        return Err(RolloutError::Invalid);
+    }
+    if scheduled && start_utc_ms.is_none_or(|start| start >= cutoff_utc_ms) {
+        return Err(RolloutError::Invalid);
+    }
+    if !scheduled && start_utc_ms.is_some() {
         return Err(RolloutError::Invalid);
     }
     targets.retain(|target| {
@@ -35,12 +73,14 @@ pub(crate) async fn create(
         return Err(RolloutError::Invalid);
     }
     sqlx::query(
-        "INSERT INTO firmware_rollouts (status, window_key, cutoff_utc_ms, ramp_ordinal, job_id) \
-         VALUES ('queued', ?, ?, ?, '')",
+        "INSERT INTO firmware_rollouts (status, window_key, cutoff_utc_ms, ramp_ordinal, job_id, scheduled, start_utc_ms) \
+         VALUES ('queued', ?, ?, ?, '', ?, ?)",
     )
     .bind(window_key)
     .bind(cutoff_utc_ms)
     .bind(ramp_ordinal)
+    .bind(i64::from(scheduled))
+    .bind(start_utc_ms)
     .execute(&mut *tx)
     .await?;
     let id = sqlx::query_scalar("SELECT last_insert_rowid()")
@@ -87,7 +127,11 @@ pub(crate) async fn create(
         })
         .collect::<Vec<_>>()
         .join(",");
-    let canonical = format!("firmware_rollout:v1:{id}:{window_key}:{specification}");
+    let start_part = start_utc_ms.map_or_else(|| "-".to_string(), |start| start.to_string());
+    let canonical = format!(
+        "firmware_rollout:v2:{id}:{window_key}:{}:{start_part}:{cutoff_utc_ms}:{specification}",
+        i64::from(scheduled)
+    );
     let mut plan_digest = String::with_capacity(64);
     for byte in Sha256::digest(canonical.as_bytes()) {
         use std::fmt::Write as _;

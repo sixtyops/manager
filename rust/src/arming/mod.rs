@@ -82,7 +82,7 @@ pub(crate) async fn require_active_grant(
     window_key: &str,
     job_id: i64,
 ) -> Result<i64, ArmingError> {
-    let id = sqlx::query_scalar::<_, i64>("SELECT g.id FROM armed_grants g JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL JOIN users u ON u.id=g.user_id AND u.enabled=1 LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL AND g.expires_at > unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?) ORDER BY g.armed_at DESC LIMIT 1")
+    let id = sqlx::query_scalar::<_, i64>("SELECT g.id FROM armed_grants g JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL AND g.expires_at > unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?) ORDER BY g.armed_at DESC LIMIT 1")
         .bind(plan_digest).bind(window_key).bind(job_id).fetch_optional(conn).await?;
     id.ok_or(ArmingError::Rejected)
 }
@@ -93,10 +93,10 @@ pub(crate) async fn consume_fresh_grant(
     plan_digest: &str,
     window_key: &str,
 ) -> Result<i64, ArmingError> {
-    let id = sqlx::query_scalar::<_, i64>("SELECT g.id FROM armed_grants g JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL JOIN users u ON u.id=g.user_id AND u.enabled=1 WHERE g.plan_digest=? AND g.window_key=? AND g.consumed_at IS NULL AND g.revoked_at IS NULL AND g.expires_at>unixepoch() ORDER BY g.armed_at DESC LIMIT 1")
+    let id = sqlx::query_scalar::<_, i64>("SELECT g.id FROM armed_grants g JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' WHERE g.plan_digest=? AND g.window_key=? AND g.consumed_at IS NULL AND g.revoked_at IS NULL AND g.expires_at>unixepoch() ORDER BY g.armed_at DESC LIMIT 1")
         .bind(plan_digest).bind(window_key).fetch_optional(&mut *conn).await?;
     let id = id.ok_or(ArmingError::Rejected)?;
-    let changed = sqlx::query("UPDATE armed_grants SET consumed_at=unixepoch() WHERE id=? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>unixepoch() AND EXISTS (SELECT 1 FROM hardware_keys WHERE id=armed_grants.key_id AND revoked_at IS NULL) AND EXISTS (SELECT 1 FROM users WHERE id=armed_grants.user_id AND enabled=1)")
+    let changed = sqlx::query("UPDATE armed_grants SET consumed_at=unixepoch() WHERE id=? AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>unixepoch() AND EXISTS (SELECT 1 FROM hardware_keys WHERE id=armed_grants.key_id AND revoked_at IS NULL) AND EXISTS (SELECT 1 FROM users WHERE id=armed_grants.user_id AND enabled=1 AND role='admin')")
         .bind(id).execute(&mut *conn).await?.rows_affected();
     if changed != 1 {
         return Err(ArmingError::Rejected);
@@ -114,7 +114,7 @@ pub(crate) async fn bind_rollout_grant(
     let row = sqlx::query(
         "SELECT g.id, g.consumed_at FROM armed_grants g \
          JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL \
-         JOIN users u ON u.id=g.user_id AND u.enabled=1 \
+         JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' \
          LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id \
          WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL \
            AND g.expires_at>unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?) \
@@ -136,7 +136,7 @@ pub(crate) async fn bind_rollout_grant(
         "UPDATE armed_grants SET consumed_at=COALESCE(consumed_at,unixepoch()) \
          WHERE id=? AND revoked_at IS NULL AND expires_at>unixepoch() \
            AND EXISTS (SELECT 1 FROM hardware_keys WHERE id=armed_grants.key_id AND revoked_at IS NULL) \
-           AND EXISTS (SELECT 1 FROM users WHERE id=armed_grants.user_id AND enabled=1)",
+           AND EXISTS (SELECT 1 FROM users WHERE id=armed_grants.user_id AND enabled=1 AND role='admin')",
     )
     .bind(id)
     .execute(&mut *conn)
@@ -164,6 +164,65 @@ pub(crate) async fn bind_rollout_grant(
         return Err(ArmingError::Rejected);
     }
     Ok((id, was_consumed.is_none()))
+}
+
+/// True when an unrevoked, unexpired grant owned by an enabled admin with
+/// an unrevoked key is bound to this rollout, or is still unconsumed.
+pub(crate) async fn rollout_grant_is_active(
+    conn: &mut SqliteConnection,
+    plan_digest: &str,
+    window_key: &str,
+    rollout_id: i64,
+) -> Result<bool, ArmingError> {
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM armed_grants g \
+         JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL \
+         JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' \
+         LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id \
+         WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL \
+           AND g.expires_at>unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?))",
+    )
+    .bind(plan_digest)
+    .bind(window_key)
+    .bind(rollout_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(active)
+}
+
+/// True when one specific grant is still usable by an enabled admin.
+pub(crate) async fn grant_is_active_by_id(
+    conn: &mut SqliteConnection,
+    grant_id: i64,
+) -> Result<bool, ArmingError> {
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM armed_grants g \
+         JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL \
+         JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' \
+         WHERE g.id=? AND g.revoked_at IS NULL AND g.expires_at>unixepoch())",
+    )
+    .bind(grant_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(active)
+}
+
+/// Expiry for a grant bound to a scheduled rollout: the window cutoff,
+/// capped at 24 hours of advance signing. Manual grants keep one hour.
+pub(crate) fn scheduled_grant_expiry(
+    now_s: i64,
+    start_utc_ms: Option<i64>,
+    cutoff_utc_ms: i64,
+) -> Result<i64, ArmingError> {
+    let start = start_utc_ms.ok_or(ArmingError::Rejected)?;
+    if start >= cutoff_utc_ms {
+        return Err(ArmingError::Rejected);
+    }
+    let cutoff_s = cutoff_utc_ms / 1000;
+    if cutoff_s <= now_s || cutoff_s > now_s + 86_400 {
+        return Err(ArmingError::Rejected);
+    }
+    Ok(cutoff_s.min(now_s + 86_400))
 }
 
 fn valid_digest(value: &str) -> bool {

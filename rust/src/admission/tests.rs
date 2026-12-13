@@ -309,6 +309,18 @@ async fn stop_before_permit_rejects_even_a_live_eligible_claim() {
     stop::update(service.pool(), &Admin::for_test(), false, None)
         .await
         .unwrap();
+    // Global Stop revoked the pre-Stop grants; arm fresh grants so the
+    // permit check isolates Stop state, not grant revocation.
+    for window in ["2020-12-09", "2020-12-10", "2020-12-11", "2020-12-12"] {
+        sqlx::query(
+            "INSERT INTO armed_grants (plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at) \
+             VALUES ('01',?,(SELECT id FROM hardware_keys ORDER BY id LIMIT 1),1,1,unixepoch(),unixepoch()+86400)",
+        )
+        .bind(window)
+        .execute(service.pool())
+        .await
+        .unwrap();
+    }
     let _permit = service
         .queue
         .grant_permit(&store, &lease, 1, &FENCE, clock)

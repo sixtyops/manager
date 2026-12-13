@@ -105,6 +105,20 @@ struct Dispatch {
     database: SqlitePool,
     context: Context,
     filename: String,
+    gate: WriteGate,
+}
+
+/// Lower write-gate snapshot revalidated immediately before each mutating
+/// device write (`stage`, then `activate`). Read-only reconciliation after
+/// `activate` has been sent is never gated.
+#[derive(Clone)]
+struct WriteGate {
+    plan_digest: String,
+    window_key: String,
+    rollout_id: Option<i64>,
+    grant_id: i64,
+    start_utc_ms: Option<i64>,
+    cutoff_utc_ms: Option<i64>,
 }
 
 pub(super) async fn create_attempt(
@@ -122,6 +136,8 @@ pub(super) struct RolloutArm {
     pub first_step: bool,
     pub starting_version: String,
     pub target_version: String,
+    pub start_utc_ms: Option<i64>,
+    pub cutoff_utc_ms: i64,
 }
 
 pub(super) async fn create_rollout_attempt(
@@ -247,6 +263,81 @@ async fn create_attempt_inner(
         ));
     }
     let now_ms = Timestamp::now().as_millisecond();
+    let mut rollout_bounds: Option<(Option<i64>, i64)> = None;
+    if let Some(arm) = rollout_arm.as_ref() {
+        let (status, db_plan_digest, db_window_key, scheduled, start_utc_ms, cutoff_utc_ms): (
+            String,
+            String,
+            String,
+            i64,
+            Option<i64>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT status, plan_digest, window_key, scheduled, start_utc_ms, cutoff_utc_ms \
+             FROM firmware_rollouts WHERE id=?",
+        )
+        .bind(arm.rollout_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+        if status != "running" || db_plan_digest != arm.plan_digest || db_window_key != window_key {
+            let _ = tx.rollback().await;
+            return Err((
+                StatusCode::CONFLICT,
+                Json(
+                    serde_json::json!({"detail":"Rollout is not running for this plan and window."}),
+                ),
+            ));
+        }
+        if scheduled != 0 && start_utc_ms.is_none() {
+            let _ = tx.rollback().await;
+            return Err((
+                StatusCode::CONFLICT,
+                Json(
+                    serde_json::json!({"detail":"Scheduled maintenance window has not opened yet."}),
+                ),
+            ));
+        }
+        if start_utc_ms.is_some_and(|start| now_ms < start) {
+            let _ = tx.rollback().await;
+            return Err((
+                StatusCode::CONFLICT,
+                Json(
+                    serde_json::json!({"detail":"Scheduled maintenance window has not opened yet."}),
+                ),
+            ));
+        }
+        if now_ms >= cutoff_utc_ms {
+            let _ = tx.rollback().await;
+            return Err((
+                StatusCode::CONFLICT,
+                Json(
+                    serde_json::json!({"detail":"The rollout maintenance window cutoff has passed."}),
+                ),
+            ));
+        }
+        rollout_bounds = Some((start_utc_ms, cutoff_utc_ms));
+    } else {
+        let in_active_rollout = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM firmware_rollout_devices d \
+             JOIN firmware_rollouts r ON r.id = d.rollout_id \
+             WHERE d.device_id = ? AND d.status IN ('pending', 'in_flight') \
+               AND r.status IN ('queued', 'running'))",
+        )
+        .bind(input.device_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+        if in_active_rollout {
+            let _ = tx.rollback().await;
+            return Err((
+                StatusCode::CONFLICT,
+                Json(
+                    serde_json::json!({"detail":"Device is already part of an active firmware rollout."}),
+                ),
+            ));
+        }
+    }
     if store
         .recovery
         .save_config_snapshot(&mut tx, input.device_id, now_ms, config_export)
@@ -338,10 +429,33 @@ async fn create_attempt_inner(
     let mut attempt = Attempt::load(&store.database, id)
         .await
         .map_err(|_| internal(sqlx::Error::RowNotFound))?;
+    let gate = match rollout_arm.as_ref() {
+        Some(arm) => {
+            let (db_start_utc_ms, db_cutoff_utc_ms) =
+                rollout_bounds.unwrap_or((arm.start_utc_ms, arm.cutoff_utc_ms));
+            WriteGate {
+                plan_digest: arm.plan_digest.clone(),
+                window_key: window_key.clone(),
+                rollout_id: Some(arm.rollout_id),
+                grant_id,
+                start_utc_ms: db_start_utc_ms,
+                cutoff_utc_ms: Some(db_cutoff_utc_ms),
+            }
+        }
+        None => WriteGate {
+            plan_digest: attempt_plan_digest.clone(),
+            window_key: window_key.clone(),
+            rollout_id: None,
+            grant_id,
+            start_utc_ms: None,
+            cutoff_utc_ms: None,
+        },
+    };
     let dispatch = Dispatch {
         database: store.database.clone(),
         context,
         filename,
+        gate,
     };
     let stage_result = stage::stage_attempt(
         &store.database,
