@@ -1,0 +1,6 @@
+{
+  "cambiumAPConnectedSTATable": [
+    {"connectedSTAMAC": "02:AA:00:00:00:01", "connectedSTAIP": "192.0.2.10", "model": "ePMP 4616"},
+    {"connectedSTAMAC": "02:aa:00:00:00:02"}
+  ]
+}

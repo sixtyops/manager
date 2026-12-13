@@ -17,17 +17,28 @@ mod tests;
 #[path = "../tachyon/read/tls.rs"]
 mod tls;
 
+#[path = "diagnostics.rs"]
+mod diagnostics;
+#[path = "login.rs"]
+mod login;
+#[path = "peers.rs"]
+mod peers;
+
+use diagnostics::rejected;
+use login::{login_body_token, login_refusal, redirect_token, session_cookie};
 use std::time::Duration;
 
 use jiff::Timestamp;
-use reqwest::header::{COOKIE, HeaderValue, LOCATION, SET_COOKIE};
+use reqwest::header::{COOKIE, HeaderValue, LOCATION};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde_json::{Map, Value};
 use thiserror::Error;
 use tokio::time::{Instant, timeout_at};
 use zeroize::Zeroizing;
 
-use crate::read_contract::{Credential, Identity, ReadError, ReadOutcome, Role, Target};
+use crate::read_contract::{
+    AssociatedPeer, Credential, Identity, ReadError, ReadOutcome, Role, Target,
+};
 use tls::{PinVerifier, Refusal};
 
 const LUCI: &str = "/cgi-bin/luci";
@@ -135,10 +146,12 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
         let sku = radio
             .client
             .get(format!("{}/js/cambium_sku.js", radio.base));
-        let sku = radio.reply(sku, MAX_STATUS).await?;
-        let (model, firmware) = fingerprint(&sku)?;
+        let sku = radio.reply("sku", sku, MAX_STATUS).await?;
+        let (model, firmware) =
+            fingerprint(&sku).inspect_err(|_| rejected("sku", Some(StatusCode::OK), None))?;
         let discovery = target.expected.model.eq_ignore_ascii_case("unknown");
         if !discovery && !model.eq_ignore_ascii_case(&target.expected.model) {
+            rejected("model", Some(StatusCode::OK), None);
             return Err(ReadError::IdentityMismatch.into());
         }
 
@@ -195,7 +208,10 @@ impl Radio<'_> {
             .client
             .post(format!("{}{LUCI}", self.base))
             .form(credential);
-        let response = self.send(login).await?;
+        let response = self
+            .send(login)
+            .await
+            .inspect_err(|_| rejected("login", None, None))?;
         let status = response.status();
         let cookie = session_cookie(&response);
         let cookie = if status.is_redirection() {
@@ -219,6 +235,7 @@ impl Radio<'_> {
                     };
                     *session = stok.map(|stok| Session { stok, cookie });
                 }
+                rejected("login", Some(status), None);
                 return Err(ReadError::Redirect.into());
             };
             *session = cookie.map(|cookie| Session {
@@ -229,7 +246,9 @@ impl Radio<'_> {
         } else {
             cookie
         };
-        let bytes = body(response, MAX_STATUS).await?;
+        let bytes = body(response, MAX_STATUS)
+            .await
+            .inspect_err(|_| rejected("login", Some(status), None))?;
         let json = serde_json::from_slice::<Json>(&bytes).ok();
         if !status.is_redirection() {
             let stok = json.as_ref().and_then(login_body_token);
@@ -239,27 +258,35 @@ impl Radio<'_> {
             });
         }
         if let Some(error) = login_refusal(&bytes, json.as_ref()) {
+            rejected("login", Some(status), json.as_ref());
             return Err(error);
         }
-        if status == StatusCode::OK || status.is_redirection() {
+        if (status == StatusCode::OK || status.is_redirection()) && session.is_some() {
             Ok(())
         } else {
+            rejected("login", Some(status), json.as_ref());
             Err(ReadError::Authentication.into())
         }
     }
 
     async fn reply(
         &self,
+        step: &'static str,
         request: RequestBuilder,
         limit: usize,
     ) -> Result<Zeroizing<Vec<u8>>, ReadError> {
-        let response = self.send(request).await?;
-        match response.status() {
+        let response = self
+            .send(request)
+            .await
+            .inspect_err(|_| rejected(step, None, None))?;
+        let status = response.status();
+        match status {
             StatusCode::OK => body(response, limit).await,
             StatusCode::UNAUTHORIZED => Err(ReadError::SessionExpired),
             status if status.is_redirection() => Err(ReadError::Redirect),
             _ => Err(ReadError::InvalidResponse),
         }
+        .inspect_err(|_| rejected(step, Some(status), None))
     }
 
     fn post(&self, session: &Session, endpoint: &str) -> RequestBuilder {
@@ -273,12 +300,13 @@ impl Radio<'_> {
 
     async fn logout(&self, session: &Session) -> Result<(), ReadError> {
         let bytes = self
-            .reply(self.post(session, "logout").body(""), MAX_STATUS)
+            .reply("logout", self.post(session, "logout").body(""), MAX_STATUS)
             .await?;
-        let reply = json_reply(&bytes)?;
+        let reply = json_reply("logout", &bytes)?;
         if flag(reply.get("success"), 1) {
             Ok(())
         } else {
+            rejected("logout", Some(StatusCode::OK), Some(&reply));
             Err(ReadError::InvalidResponse)
         }
     }
@@ -293,53 +321,22 @@ impl Radio<'_> {
         let request = self
             .post(session, "get_param")
             .form(&[("act", "config_regular"), ("debug", "true")]);
-        let bytes = self.reply(request, MAX_STATUS).await?;
-        let status = json_reply(&bytes)?;
-        if !flag(status.get("success"), 1) {
-            return Err(ReadError::InvalidResponse.into());
-        }
-        let props = property_map(&status, "device_props").ok_or(ReadError::InvalidResponse)?;
-        let serial = string(props, "cambiumDeviceSerialNumber");
-        let system_serial = string(props, "systemConfigSerialNumber");
-        let serial = serial
-            .or(system_serial)
-            .ok_or(ReadError::IdentityMismatch)?;
-        let role = radio_role(props).ok_or(ReadError::IdentityMismatch)?;
-        if (!target.expected.model.eq_ignore_ascii_case("unknown") && role != target.expected.role)
-            || system_serial.is_some_and(|other| other != serial)
-            || target
-                .expected
-                .verified_serial
-                .as_deref()
-                .is_some_and(|verified| verified != serial)
-            || string(props, "cambiumCurrentuImageVersion") != Some(firmware)
-        {
-            return Err(ReadError::IdentityMismatch.into());
-        }
-
+        let bytes = self.reply("config_regular", request, MAX_STATUS).await?;
+        let status = json_reply("config_regular", &bytes)?;
+        let (props, serial, role) = identity(&status, target, firmware)
+            .inspect_err(|_| rejected("identity", Some(StatusCode::OK), Some(&status)))?;
         let request = self
             .post(session, "config_export")
             .form(&[("opts", "json")]);
-        let native_export = self.reply(request, MAX_EXPORT).await?;
-        let export = json_reply(&native_export)?;
-        let exported = property_map(&export, "device_props").ok_or(PollError::IncompleteExport)?;
-        if export
-            .get("success")
-            .is_some_and(|value| !flag(Some(value), 1))
-            || property_map(&export, "template_props").is_none()
-            || REQUIRED_EXPORT_SETTINGS.iter().any(|key| {
-                !matches!(
-                    exported.get(*key),
-                    Some(Value::String(_) | Value::Number(_))
-                )
-            })
-            || radio_role(exported) != Some(role)
-            || props
-                .get("systemConfigDeviceName")
-                .is_some_and(|name| exported.get("systemConfigDeviceName") != Some(name))
-        {
-            return Err(PollError::IncompleteExport);
-        }
+        let native_export = self.reply("config_export", request, MAX_EXPORT).await?;
+        let export = json_reply("config_export", &native_export)?;
+        validate_export(&export, props, role)
+            .inspect_err(|_| rejected("config_export", Some(StatusCode::OK), Some(&export)))?;
+        let peers = if role == Role::Ap {
+            self.connected(session, &status, props).await?
+        } else {
+            None
+        };
         Ok(Poll {
             outcome: ReadOutcome::Verified {
                 identity: Identity {
@@ -348,153 +345,91 @@ impl Radio<'_> {
                     role,
                     firmware: firmware.to_owned(),
                     interface_macs: Vec::new(),
-                    peers: None,
+                    peers,
                 },
                 observed_at: Timestamp::now(),
             },
             native_export: Some(native_export),
         })
     }
-}
 
-fn login_refusal(bytes: &[u8], json: Option<&Json>) -> Option<PollError> {
-    let html = String::from_utf8_lossy(bytes);
-    let message = match json {
-        Some(fields) => string(fields, "msg").unwrap_or_default(),
-        None => &html,
-    }
-    .to_ascii_lowercase();
-    if message.contains("max_user_number_reached") {
-        return Some(PollError::SessionLimit {
-            retry_after: Duration::from_secs(60),
-        });
-    }
-    if let Some((_, timer)) = message.split_once("account is locked") {
-        let minutes = lockout_minutes(timer).unwrap_or(1).max(1);
-        return Some(PollError::AccountLocked {
-            retry_after: Duration::from_secs(u64::from(minutes) * 60),
-        });
-    }
-    if json.map_or_else(|| password_change_message(&message), password_change_fields) {
-        return Some(PollError::PasswordChangeRequired);
-    }
-    json.filter(|fields| flag(fields.get("success"), 0) || flag(fields.get("statusCode"), 401))
-        .map(|_| ReadError::Authentication.into())
-}
-
-fn lockout_minutes(timer: &str) -> Option<u32> {
-    timer.match_indices("minute").find_map(|(index, marker)| {
-        let after = &timer[index + marker.len()..];
-        if !after
-            .strip_prefix('s')
-            .unwrap_or(after)
-            .trim_start()
-            .starts_with("left")
-        {
-            return None;
+    async fn connected(
+        &self,
+        session: &Session,
+        config: &Json,
+        props: &Json,
+    ) -> Result<Option<Vec<AssociatedPeer>>, ReadError> {
+        let status;
+        let document = if peers::has_table(props) {
+            config
+        } else {
+            let request = self
+                .post(session, "get_param")
+                .form(&[("act", "status"), ("debug", "true")]);
+            let bytes = self.reply("peers", request, MAX_STATUS).await?;
+            status = json_reply("peers", &bytes)?;
+            &status
+        };
+        let peers = property_map(document, "device_props")
+            .filter(|_| flag(document.get("success"), 1))
+            .and_then(peers::parse);
+        if peers.is_none() {
+            rejected("peers", Some(StatusCode::OK), Some(document));
         }
-        let before = timer[..index].trim_end();
-        let digits = before.rsplit(|ch: char| !ch.is_ascii_digit()).next()?;
-        digits.parse().ok()
-    })
-}
-
-fn password_change_message(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    [
-        "password_change_required",
-        "must change password",
-        "change your password",
-        "password must be changed",
-        "password_expired",
-        "changepassword",
-        "newpasswordrequired",
-    ]
-    .iter()
-    .any(|marker| message.contains(marker))
-}
-
-fn password_change_fields(fields: &Json) -> bool {
-    fields.iter().any(|(key, value)| {
-        if key == "stok" {
-            return false;
-        }
-        let is_flag = [
-            "changePassword",
-            "newPasswordRequired",
-            "password_change_required",
-            "password_expired",
-        ]
-        .iter()
-        .any(|name| key.eq_ignore_ascii_case(name));
-        (is_flag
-            && (value.as_bool() == Some(true)
-                || flag(Some(value), 1)
-                || value.as_str().is_some_and(|text| {
-                    ["true", "yes", "on", "1"]
-                        .iter()
-                        .any(|flag| text.trim().eq_ignore_ascii_case(flag))
-                })))
-            || password_change_value(value)
-    })
-}
-
-fn password_change_value(value: &Value) -> bool {
-    match value {
-        Value::String(text) => password_change_message(text),
-        Value::Object(fields) => password_change_fields(fields),
-        Value::Array(values) => values.iter().any(password_change_value),
-        _ => false,
+        Ok(peers)
     }
 }
 
-fn redirect_token(path: &str) -> Option<&str> {
-    let path = path.strip_prefix(SESSION_PATH)?;
-    path.strip_suffix("/admin")
-        .or_else(|| path.strip_suffix("/admin/"))
-        .filter(|token| safe_token(token))
+fn identity<'a>(
+    status: &'a Json,
+    target: &Target<'_>,
+    firmware: &str,
+) -> Result<(&'a Json, &'a str, Role), PollError> {
+    if !flag(status.get("success"), 1) {
+        return Err(ReadError::InvalidResponse.into());
+    }
+    let props = property_map(status, "device_props").ok_or(ReadError::InvalidResponse)?;
+    let serial = string(props, "cambiumDeviceSerialNumber");
+    let system_serial = string(props, "systemConfigSerialNumber");
+    let serial = serial
+        .or(system_serial)
+        .ok_or(ReadError::IdentityMismatch)?;
+    let role = radio_role(props).ok_or(ReadError::IdentityMismatch)?;
+    if (!target.expected.model.eq_ignore_ascii_case("unknown") && role != target.expected.role)
+        || system_serial.is_some_and(|other| other != serial)
+        || target
+            .expected
+            .verified_serial
+            .as_deref()
+            .is_some_and(|verified| verified != serial)
+        || string(props, "cambiumCurrentuImageVersion") != Some(firmware)
+    {
+        return Err(ReadError::IdentityMismatch.into());
+    }
+
+    Ok((props, serial, role))
 }
 
-fn login_body_token(fields: &Json) -> Option<&str> {
-    fields
-        .get("stok")?
-        .as_str()
-        .filter(|token| safe_token(token))
-}
-
-fn safe_token(token: &str) -> bool {
-    !token.is_empty()
-        && token.len() <= 128
-        && token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
-fn safe_cookie_name(name: &str) -> bool {
-    name.strip_prefix("sysauth_").is_some_and(|suffix| {
-        !suffix.is_empty()
-            && suffix.len() <= 128
-            && suffix
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-    })
-}
-
-fn session_cookie(response: &Response) -> Option<HeaderValue> {
-    let mut cookies = response.headers().get_all(SET_COOKIE).iter().filter_map(|value| {
-        let pair = value.to_str().ok()?.split(';').next()?;
-        let (name, value) = pair.split_once('=')?;
-        if !safe_cookie_name(name) || value.is_empty()
-            || !value.bytes().all(|byte| matches!(byte, b'!' | b'#'..=b'+' | b'-'..=b':' | b'<'..=b'[' | b']'..=b'~'))
-        {
-            return None;
-        }
-        let mut cookie = HeaderValue::from_str(pair).ok()?;
-        cookie.set_sensitive(true);
-        Some(cookie)
-    });
-    let cookie = cookies.next()?;
-    cookies.next().is_none().then_some(cookie)
+fn validate_export(export: &Json, props: &Json, role: Role) -> Result<(), PollError> {
+    let exported = property_map(export, "device_props").ok_or(PollError::IncompleteExport)?;
+    if export
+        .get("success")
+        .is_some_and(|value| !flag(Some(value), 1))
+        || property_map(export, "template_props").is_none()
+        || REQUIRED_EXPORT_SETTINGS.iter().any(|key| {
+            !matches!(
+                exported.get(*key),
+                Some(Value::String(_) | Value::Number(_))
+            )
+        })
+        || radio_role(exported) != Some(role)
+        || props
+            .get("systemConfigDeviceName")
+            .is_some_and(|name| exported.get("systemConfigDeviceName") != Some(name))
+    {
+        return Err(PollError::IncompleteExport);
+    }
+    Ok(())
 }
 
 async fn body(mut response: Response, limit: usize) -> Result<Zeroizing<Vec<u8>>, ReadError> {
@@ -514,9 +449,13 @@ async fn body(mut response: Response, limit: usize) -> Result<Zeroizing<Vec<u8>>
     Ok(bytes)
 }
 
-fn json_reply(bytes: &[u8]) -> Result<Json, ReadError> {
-    let json: Json = serde_json::from_slice(bytes).map_err(|_| ReadError::InvalidResponse)?;
+fn json_reply(step: &'static str, bytes: &[u8]) -> Result<Json, ReadError> {
+    let json: Json = serde_json::from_slice(bytes).map_err(|_| {
+        rejected(step, Some(StatusCode::OK), None);
+        ReadError::InvalidResponse
+    })?;
     if flag(json.get("statusCode"), 401) {
+        rejected(step, Some(StatusCode::OK), Some(&json));
         return Err(ReadError::SessionExpired);
     }
     Ok(json)
