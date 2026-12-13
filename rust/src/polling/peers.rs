@@ -19,14 +19,120 @@ use crate::bootstrap::inventory::observation::ObservationError;
 #[cfg(feature = "bench")]
 use crate::read_contract::Identity;
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct PeerReconcileCounts {
+    pub(super) total_peers: usize,
+    pub(super) onboarded: usize,
+    pub(super) auth_failed: usize,
+    pub(super) already_known: usize,
+    pub(super) relocated: usize,
+    pub(super) skipped_no_ipv4: usize,
+    pub(super) skipped_bad_mac: usize,
+    pub(super) skipped_duplicate_mac: usize,
+    pub(super) skipped_blocked: usize,
+    pub(super) skipped_unreachable: usize,
+    pub(super) skipped_mac_mismatch: usize,
+    pub(super) skipped_deadline: usize,
+    pub(super) skipped_cap: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerTargetSkip {
+    NoIpv4,
+    BadMac,
+    DuplicateMac,
+}
+
+impl PeerTargetSkip {
+    fn record(self, counts: &mut PeerReconcileCounts) {
+        match self {
+            Self::NoIpv4 => counts.skipped_no_ipv4 += 1,
+            Self::BadMac => counts.skipped_bad_mac += 1,
+            Self::DuplicateMac => counts.skipped_duplicate_mac += 1,
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    fn bench_reason(self) -> &'static str {
+        match self {
+            Self::NoIpv4 => "no_ipv4",
+            Self::BadMac => "bad_mac",
+            Self::DuplicateMac => "duplicate_mac",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewPeerOutcome {
+    CreatedVerified,
+    CreatedAuthFailed,
+    Blocked,
+    Deadline,
+    Unreachable,
+    MacMismatch,
+    NotCreated,
+}
+
+impl NewPeerOutcome {
+    fn probed(self) -> bool {
+        !matches!(self, Self::Blocked | Self::Deadline)
+    }
+
+    fn record(self, counts: &mut PeerReconcileCounts) {
+        match self {
+            Self::CreatedVerified => counts.onboarded += 1,
+            Self::CreatedAuthFailed => {
+                counts.onboarded += 1;
+                counts.auth_failed += 1;
+            }
+            Self::Blocked => counts.skipped_blocked += 1,
+            Self::Deadline => counts.skipped_deadline += 1,
+            Self::Unreachable => counts.skipped_unreachable += 1,
+            Self::MacMismatch => counts.skipped_mac_mismatch += 1,
+            Self::NotCreated => {}
+        }
+    }
+}
+
+enum RelocationOutcome {
+    Relocated,
+    NoVerifiedSerial,
+    DestinationUnavailable,
+    Unreachable {
+        kind: String,
+    },
+    IdentityMismatch {
+        identity: crate::read_contract::Identity,
+    },
+}
+
 pub(super) async fn reconcile_ap_peers<F, Fut, P, PFut>(
+    inventory: &Inventory,
+    ap: &PollDevice,
+    peers: &[AssociatedPeer],
+    deadline: Instant,
+    read_peer: F,
+    probe_new: P,
+) -> Result<(), ObservationError>
+where
+    F: FnMut(PollDevice, Instant) -> Fut,
+    Fut: Future<Output = Result<ReadOutcome, ReadError>>,
+    P: FnMut(IpAddr, Instant) -> PFut,
+    PFut: Future<Output = NewPeerProbe>,
+{
+    reconcile_ap_peers_counted(inventory, ap, peers, deadline, read_peer, probe_new)
+        .await
+        .map(|_| ())
+}
+
+pub(super) async fn reconcile_ap_peers_counted<F, Fut, P, PFut>(
     inventory: &Inventory,
     ap: &PollDevice,
     peers: &[AssociatedPeer],
     deadline: Instant,
     mut read_peer: F,
     mut probe_new: P,
-) -> Result<(), ObservationError>
+) -> Result<PeerReconcileCounts, ObservationError>
 where
     F: FnMut(PollDevice, Instant) -> Fut,
     Fut: Future<Output = Result<ReadOutcome, ReadError>>,
@@ -40,35 +146,43 @@ where
     #[cfg(feature = "bench")]
     let mut record = |reason: &str| *skipped.entry(reason.to_owned()).or_default() += 1;
     let peer_counts = count_peer_macs(peers);
-    let mut onboarded = 0_usize;
+    let mut counts = PeerReconcileCounts {
+        total_peers: peers.len(),
+        ..PeerReconcileCounts::default()
+    };
+    let mut cap_used = 0_usize;
     for peer in peers {
-        let Some((address, mac)) = peer_target(
-            peer,
-            &peer_counts,
-            #[cfg(feature = "bench")]
-            &mut record,
-        ) else {
-            continue;
+        let (address, mac) = match peer_target(peer, &peer_counts) {
+            Ok(target) => target,
+            Err(skip) => {
+                skip.record(&mut counts);
+                #[cfg(feature = "bench")]
+                record(skip.bench_reason());
+                continue;
+            }
         };
         let candidates = inventory.cpe_candidates_by_radio_mac(&mac).await?;
         if candidates.is_empty() {
             // No saved CPE matches this MAC. Trust-on-first-contact: pin
             // the CPE certificate, try the AP credentials, then persist.
-            if onboarded >= MAX_NEW_CPES_PER_POLL {
+            if cap_used >= MAX_NEW_CPES_PER_POLL {
+                counts.skipped_cap += 1;
                 #[cfg(feature = "bench")]
                 record("onboarding_cap");
                 continue;
             }
-            let (_created, probed) =
+            let outcome =
                 onboard_new_peer(inventory, ap, &mac, address, deadline, &mut probe_new).await?;
             // Every probe consumes cap budget, not only creations, so a
             // poll full of unreachable peers cannot probe all of them.
-            if probed {
-                onboarded += 1;
+            if outcome.probed() {
+                cap_used += 1;
             }
+            outcome.record(&mut counts);
             continue;
         }
         let [candidate] = candidates.as_slice() else {
+            counts.skipped_blocked += 1;
             #[cfg(feature = "bench")]
             {
                 record("candidate_count");
@@ -76,61 +190,126 @@ where
             }
             continue;
         };
-        let Some(serial) = candidate.verified_serial.as_deref() else {
-            #[cfg(feature = "bench")]
-            record("no_verified_serial");
-            continue;
-        };
+        counts.already_known += 1;
         let candidate = (*candidate).clone();
-        if !inventory
-            .destination_is_available(&address.to_string(), candidate.id)
-            .await?
-        {
-            #[cfg(feature = "bench")]
-            record("destination_unavailable");
-            continue;
-        }
-        let target = candidate.at_ip(address.to_string());
-        let read_result = read_peer(target, deadline).await;
-        let Ok(ReadOutcome::Verified {
-            identity,
-            observed_at: cpe_observed_at,
-        }) = read_result
-        else {
-            #[cfg(feature = "bench")]
-            {
-                let kind = match read_result {
-                    Err(error) => error.to_string(),
-                    Ok(ReadOutcome::TrustPending(_)) => "trust_pending".to_owned(),
-                    Ok(ReadOutcome::Verified { .. }) => unreachable!(),
-                };
-                details.push(format!("read_peer_error_kind={kind}"));
-                record("read_peer");
+        let serial = candidate.verified_serial.as_deref().unwrap_or_default();
+        let outcome = relocate_existing_peer(
+            inventory,
+            ap,
+            &candidate,
+            address,
+            &mac,
+            deadline,
+            &mut read_peer,
+        )
+        .await?;
+        match outcome {
+            RelocationOutcome::Relocated => counts.relocated += 1,
+            RelocationOutcome::NoVerifiedSerial => {
+                #[cfg(feature = "bench")]
+                record("no_verified_serial");
             }
-            continue;
-        };
-        if !identity_confirms_peer(&identity, serial, &mac) {
-            #[cfg(feature = "bench")]
-            record_peer_identity_mismatch(&identity, serial, &mac, &mut record, &mut details);
-            continue;
+            RelocationOutcome::DestinationUnavailable => {
+                counts.skipped_blocked += 1;
+                #[cfg(feature = "bench")]
+                record("destination_unavailable");
+            }
+            RelocationOutcome::Unreachable { kind } => {
+                let _ = &kind;
+                counts.skipped_unreachable += 1;
+                #[cfg(feature = "bench")]
+                {
+                    details.push(format!("read_peer_error_kind={kind}"));
+                    record("read_peer");
+                }
+            }
+            RelocationOutcome::IdentityMismatch { identity } => {
+                counts.skipped_mac_mismatch += 1;
+                let _ = &identity;
+                #[cfg(feature = "bench")]
+                record_peer_identity_mismatch(&identity, serial, &mac, &mut record, &mut details);
+            }
         }
-        inventory
-            .commit_cpe_move(
-                &ap.fence(),
-                &candidate.fence(),
-                serial,
-                &mac,
-                address,
-                cpe_observed_at.as_second(),
-            )
-            .await?;
     }
+    log_peer_reconcile_summary(ap.id, &counts);
     #[cfg(feature = "bench")]
     {
         drop(record);
         log_peer_bench_summary(skipped, details);
     }
-    Ok(())
+    Ok(counts)
+}
+
+async fn relocate_existing_peer<F, Fut>(
+    inventory: &Inventory,
+    ap: &PollDevice,
+    candidate: &PollDevice,
+    address: IpAddr,
+    mac: &str,
+    deadline: Instant,
+    read_peer: &mut F,
+) -> Result<RelocationOutcome, ObservationError>
+where
+    F: FnMut(PollDevice, Instant) -> Fut,
+    Fut: Future<Output = Result<ReadOutcome, ReadError>>,
+{
+    let Some(serial) = candidate.verified_serial.as_deref() else {
+        return Ok(RelocationOutcome::NoVerifiedSerial);
+    };
+    if !inventory
+        .destination_is_available(&address.to_string(), candidate.id)
+        .await?
+    {
+        return Ok(RelocationOutcome::DestinationUnavailable);
+    }
+    let target = candidate.at_ip(address.to_string());
+    let read_result = read_peer(target, deadline).await;
+    let Ok(ReadOutcome::Verified {
+        identity,
+        observed_at,
+    }) = read_result
+    else {
+        let kind = match read_result {
+            Err(error) => error.to_string(),
+            Ok(ReadOutcome::TrustPending(_)) => "trust_pending".to_owned(),
+            Ok(ReadOutcome::Verified { .. }) => unreachable!(),
+        };
+        return Ok(RelocationOutcome::Unreachable { kind });
+    };
+    if !identity_confirms_peer(&identity, serial, mac) {
+        return Ok(RelocationOutcome::IdentityMismatch { identity });
+    }
+    inventory
+        .commit_cpe_move(
+            &ap.fence(),
+            &candidate.fence(),
+            serial,
+            mac,
+            address,
+            observed_at.as_second(),
+        )
+        .await?;
+    Ok(RelocationOutcome::Relocated)
+}
+
+fn log_peer_reconcile_summary(ap_id: i64, counts: &PeerReconcileCounts) {
+    tracing::info!(
+        ap_id = ap_id,
+        total_peers = counts.total_peers,
+        onboarded = counts.onboarded,
+        auth_failed = counts.auth_failed,
+        already_known = counts.already_known,
+        relocated = counts.relocated,
+        skipped_no_ipv4 = counts.skipped_no_ipv4,
+        skipped_bad_mac = counts.skipped_bad_mac,
+        skipped_duplicate_mac = counts.skipped_duplicate_mac,
+        skipped_blocked = counts.skipped_blocked,
+        skipped_unreachable = counts.skipped_unreachable,
+        skipped_mac_mismatch = counts.skipped_mac_mismatch,
+        skipped_deadline = counts.skipped_deadline,
+        skipped_cap = counts.skipped_cap,
+        "ap.peers_reconciled"
+    );
 }
 
 pub(super) async fn reconcile_committed_ap_peers(
@@ -172,34 +351,25 @@ pub(super) async fn reconcile_committed_ap_peers(
 fn peer_target(
     peer: &AssociatedPeer,
     peer_counts: &HashMap<String, usize>,
-    #[cfg(feature = "bench")] record: &mut impl FnMut(&str),
-) -> Option<(IpAddr, String)> {
+) -> Result<(IpAddr, String), PeerTargetSkip> {
     let Some(address) = peer
         .ipv4
         .as_deref()
         .and_then(|value| value.parse::<IpAddr>().ok())
         .filter(|address| is_unicast_peer_address(*address))
     else {
-        #[cfg(feature = "bench")]
-        record("no_ipv4");
-        return None;
+        return Err(PeerTargetSkip::NoIpv4);
     };
     let Some(mac) = normalize_mac(&peer.mac) else {
-        #[cfg(feature = "bench")]
-        record("bad_mac");
-        return None;
+        return Err(PeerTargetSkip::BadMac);
     };
     if peer_counts.get(&mac) != Some(&1) {
-        #[cfg(feature = "bench")]
-        record("duplicate_mac");
-        return None;
+        return Err(PeerTargetSkip::DuplicateMac);
     }
-    Some((address, mac))
+    Ok((address, mac))
 }
 
-/// Probe and persist one peer that has no saved CPE row. Returns
-/// `(created, probed)`: `created` when a new device row was persisted and
-/// `probed` when `probe_new` actually ran, regardless of its outcome.
+/// Probe and persist one peer that has no saved CPE row.
 async fn onboard_new_peer<P, PFut>(
     inventory: &Inventory,
     ap: &PollDevice,
@@ -207,18 +377,19 @@ async fn onboard_new_peer<P, PFut>(
     address: IpAddr,
     deadline: Instant,
     probe_new: &mut P,
-) -> Result<(bool, bool), ObservationError>
+) -> Result<NewPeerOutcome, ObservationError>
 where
     P: FnMut(IpAddr, Instant) -> PFut,
     PFut: Future<Output = NewPeerProbe>,
 {
     if Instant::now() >= deadline {
-        return Ok((false, false));
+        return Ok(NewPeerOutcome::Deadline);
     }
     let ip = address.to_string();
     if inventory.cpe_onboarding_blocker(mac, &ip).await? {
-        return Ok((false, false));
+        return Ok(NewPeerOutcome::Blocked);
     }
+    let auth_failed;
     let (pin, verified, vendor, model) = match probe_new(address, deadline).await {
         NewPeerProbe::Verified {
             pin,
@@ -237,8 +408,9 @@ where
                         .iter()
                         .any(|value| normalize_mac(value).as_deref() == Some(mac)))
             {
-                return Ok((false, true));
+                return Ok(NewPeerOutcome::MacMismatch);
             }
+            auth_failed = false;
             let (vendor, model) = match &discovered {
                 Some(found) => (found.vendor.clone(), found.model.clone()),
                 None => (ap.vendor.clone(), identity.model.clone()),
@@ -260,12 +432,13 @@ where
             // would make the next poll fail discovery verification
             // forever; `unknown` lets a credential rotation re-discover
             // the real vendor, model, and serial cleanly.
+            auth_failed = true;
             (pin, None, "unknown".to_string(), "unknown".to_string())
         }
-        NewPeerProbe::Unreachable => return Ok((false, true)),
+        NewPeerProbe::Unreachable => return Ok(NewPeerOutcome::Unreachable),
     };
     let Ok(credential) = inventory.poll_credential(ap).await else {
-        return Ok((false, true));
+        return Ok(NewPeerOutcome::NotCreated);
     };
     let fence = ap.fence();
     let created = inventory
@@ -284,7 +457,11 @@ where
             verified,
         })
         .await?;
-    Ok((created.is_some(), true))
+    Ok(match (created, auth_failed) {
+        (Some(_), true) => NewPeerOutcome::CreatedAuthFailed,
+        (Some(_), false) => NewPeerOutcome::CreatedVerified,
+        (None, _) => NewPeerOutcome::NotCreated,
+    })
 }
 
 fn count_peer_macs(peers: &[AssociatedPeer]) -> HashMap<String, usize> {

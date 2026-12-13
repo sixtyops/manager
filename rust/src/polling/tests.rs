@@ -1217,3 +1217,79 @@ async fn target_count_includes_backoff_and_excludes_pending_trust() {
         .unwrap();
     assert_eq!(inventory.pollable_target_count().await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn reconcile_counts_each_peer_outcome() {
+    let (_root, database, inventory, ap) = onboarding_fixture().await;
+    let existing = add_move_cpe(
+        database.pool(),
+        "192.0.2.20",
+        "known-serial",
+        "02:00:00:00:00:20",
+    )
+    .await;
+    let peers = [
+        move_peer("02:00:00:00:00:21", None),
+        move_peer("02:00:00:00:00:22", Some("192.0.2.22")),
+        move_peer("02:00:00:00:00:23", Some("192.0.2.23")),
+        move_peer("02:00:00:00:00:24", Some("192.0.2.24")),
+        move_peer("02:00:00:00:00:20", Some("192.0.2.120")),
+    ];
+    let identities = fake_identities(&[(existing, "known-serial", "02:00:00:00:00:20")]);
+    let counts = super::peers::reconcile_ap_peers_counted(
+        &inventory,
+        &ap,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |target: PollDevice, _deadline: Instant| {
+            let (serial, mac) = identities
+                .get(&target.id)
+                .cloned()
+                .expect("only the seeded CPE is read");
+            async move {
+                Ok(ReadOutcome::Verified {
+                    identity: crate::read_contract::Identity {
+                        model: "TNA-303X".into(),
+                        serial,
+                        role: crate::read_contract::Role::Cpe,
+                        firmware: "fixture-version".into(),
+                        interface_macs: vec![mac],
+                        peers: None,
+                    },
+                    observed_at: jiff::Timestamp::now(),
+                })
+            }
+        },
+        |address: IpAddr, _deadline: Instant| async move {
+            match address.to_string().as_str() {
+                "192.0.2.22" => cpe_onboarding::NewPeerProbe::Unreachable,
+                "192.0.2.23" => verified_probe([3_u8; 32], "mismatch-serial", "02:00:00:00:00:99"),
+                _ => verified_probe([4_u8; 32], "new-serial", "02:00:00:00:00:24"),
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        counts,
+        super::peers::PeerReconcileCounts {
+            total_peers: 5,
+            onboarded: 1,
+            auth_failed: 0,
+            already_known: 1,
+            relocated: 1,
+            skipped_no_ipv4: 1,
+            skipped_bad_mac: 0,
+            skipped_duplicate_mac: 0,
+            skipped_blocked: 0,
+            skipped_unreachable: 1,
+            skipped_mac_mismatch: 1,
+            skipped_deadline: 0,
+            skipped_cap: 0,
+        }
+    );
+    assert_eq!(
+        cpe_location(database.pool(), existing).await,
+        ("192.0.2.120".into(), Some(ap.id))
+    );
+}
