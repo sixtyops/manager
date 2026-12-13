@@ -277,10 +277,8 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             from playwright.sync_api import expect as pw_expect
 
             plan_digest_input = page.locator('#arm-work [name=plan_digest]')
-            pw_expect.poll(lambda: plan_digest_input.input_value()).to_eq(staged_digest)
-            pw_expect.poll(
-                lambda: page.locator('#arm-work [name=window_key]').input_value()
-            ).to_eq("2026-01-15")
+            pw_expect(plan_digest_input).to_have_value(staged_digest)
+            pw_expect(page.locator('#arm-work [name=window_key]')).to_have_value('2026-01-15')
             arm_summary = page.locator("#arm-summary").inner_text()
             assert "Job #7712" in arm_summary, arm_summary
             assert "Lab Bench A" in arm_summary, arm_summary
