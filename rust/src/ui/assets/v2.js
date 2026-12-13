@@ -484,17 +484,18 @@ async function openConfigView(ip) {
       );
     }
   }
-  try {
-    const latest = await api(`/api/configs/${encIp}/latest`);
-    latestEl.textContent = JSON.stringify(redactConfig(latest.config_json ?? latest), null, 2);
-    meta.textContent = `Backed-up config for ${ip} · latest backup #${value(latest, 'id')} · ${formatTime(latest.captured_at)}`;
-  } catch (e) {
-    latestEl.textContent = 'No backed-up config found for this radio yet.';
-    if (!history.length) {
-      meta.textContent = `No backed-up config for ${ip} yet.`;
-    } else {
+  if (history.length > 0) {
+    try {
+      const latest = await api(`/api/configs/${encIp}/latest`);
+      latestEl.textContent = JSON.stringify(redactConfig(latest.config_json ?? latest), null, 2);
+      meta.textContent = `Backed-up config for ${ip} · latest backup #${value(latest, 'id')} · ${formatTime(latest.captured_at)}`;
+    } catch (e) {
+      latestEl.textContent = 'No backed-up config found for this radio yet.';
       meta.textContent = `Could not load the latest backed-up config for ${ip}: ${e.message}. Showing backup history.`;
     }
+  } else {
+    latestEl.textContent = 'No backed-up config found for this radio yet.';
+    meta.textContent = `No backed-up config for ${ip} yet.`;
   }
   if (history.length >= 2) {
     try {
