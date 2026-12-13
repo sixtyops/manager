@@ -36,6 +36,12 @@ pub(crate) struct ResumeRequest {
     resume_key: String,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StepRequest {
+    max_concurrent: Option<usize>,
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Keep rollout membership checks and durable creation in one request flow"
@@ -313,8 +319,22 @@ pub(crate) async fn step_rollout(
     State(store): State<Store>,
     Extension(admin): Extension<Admin>,
     UrlPath(id): UrlPath<i64>,
+    input: Option<Json<StepRequest>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    step(&store, &admin, id).await?;
+    let max_concurrent = input
+        .and_then(|Json(value)| value.max_concurrent)
+        .unwrap_or(1);
+    if max_concurrent == 0 || max_concurrent > super::batch::MAX_WAVE_CONCURRENCY {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid max_concurrent.",
+        ));
+    }
+    if max_concurrent > 1 {
+        super::batch::execute_wave(&store, &admin, id, max_concurrent).await?;
+    } else {
+        step(&store, &admin, id).await?;
+    }
     let rollout = load(&store.database, id)
         .await
         .map_err(|error| rollout_error(&error))?;

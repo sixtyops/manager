@@ -469,6 +469,12 @@ pub(super) async fn resume(
         return Err(RolloutError::Transition);
     }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "UPDATE firmware_rollout_devices SET status='pending' WHERE rollout_id=? AND status IN ('failed','held')",
+    )
+    .bind(rollout_id)
+    .execute(&mut *tx)
+    .await?;
     if let Some(device_id) = current.held_device_id {
         sqlx::query(
             "UPDATE firmware_rollout_devices SET status='pending' WHERE rollout_id=? AND device_id=? AND status!='succeeded'",
@@ -507,6 +513,7 @@ pub(super) async fn cancel(db: &SqlitePool, rollout_id: i64) -> Result<Rollout, 
     load(db, rollout_id).await
 }
 
+mod batch;
 mod web;
 pub(crate) use web::{cancel_rollout, create_rollout, get_rollout, resume_rollout, step_rollout};
 
@@ -767,6 +774,35 @@ mod tests {
             next_dispatch(&pool, id, 100, false, true).await.unwrap(),
             Decision::Complete
         );
+    }
+
+    #[tokio::test]
+    async fn resume_resets_every_failed_member_after_parallel_failures() {
+        let pool = pool().await;
+        let id = create(
+            &pool,
+            "parallel",
+            9_999,
+            2,
+            &evidence(),
+            &HashSet::new(),
+            fleet(),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE firmware_rollouts SET status='held', held_device_id=4, held_reason='failed' WHERE id=?")
+            .bind(id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE firmware_rollout_devices SET status='failed' WHERE rollout_id=? AND device_id IN (4,1)")
+            .bind(id).execute(&pool).await.unwrap();
+        resume(&pool, id, "parallel-resume").await.unwrap();
+        let failures: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM firmware_rollout_devices WHERE rollout_id=? AND status='failed'",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(failures, 0);
     }
 
     #[tokio::test]
