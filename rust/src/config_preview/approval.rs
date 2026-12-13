@@ -8,7 +8,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE};
 use fernet::Fernet;
-use jiff::Timestamp;
+use jiff::{Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -53,6 +53,8 @@ struct ApprovalEnvelope {
     v: u32,
     draft: Request,
     approved_revision: Revision,
+    #[serde(default)]
+    window_key: String,
 }
 
 impl ApprovalEnvelope {
@@ -249,7 +251,8 @@ pub(super) async fn approve(
         if prior != intent_digest {
             return Err(Error::Conflict);
         }
-        return Ok(accepted(id));
+        let window_key = stored_window_key_of(&mut tx, id).await?;
+        return Ok(accepted(id, &intent_digest, &window_key));
     }
 
     let now = Timestamp::now();
@@ -291,10 +294,12 @@ pub(super) async fn approve(
     let targets: Vec<_> = plan.targets.iter().map(|target| target.device_id).collect();
     let id = Queue::<ClaimWriter>::insert_admitted(&mut tx, request_id, site, now.as_millisecond())
         .await?;
+    let window_key = window_key_of(&window);
     let intent = ApprovalEnvelope {
         v: APPROVAL_VERSION,
         draft,
         approved_revision: approved,
+        window_key: window_key.clone(),
     };
     sqlx::query(
         "INSERT INTO config_job_admission
@@ -323,11 +328,79 @@ pub(super) async fn approve(
     .await?;
     tx.commit().await?;
     service.job_revision.send_replace(());
-    Ok(accepted(id))
+    Ok(accepted(id, &intent_digest, &window_key))
 }
 
-fn accepted(id: i64) -> (StatusCode, Json<Value>) {
-    (StatusCode::ACCEPTED, Json(json!({"job_id": id})))
+fn hex_digest(bytes: &[u8; 32]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn utc_date_of(cutoff_ms: i64) -> String {
+    Timestamp::from_millisecond(cutoff_ms).map_or_else(
+        |_| String::new(),
+        |timestamp| TimeZone::UTC.to_datetime(timestamp).date().to_string(),
+    )
+}
+
+fn window_key_of(window: &Window) -> String {
+    if let Some(start_date) = window.0["start_date"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+    {
+        return start_date.to_owned();
+    }
+    if let Some(cutoff) = window.0["cutoff_utc_ms"].as_i64() {
+        let key = utc_date_of(cutoff);
+        if !key.is_empty() {
+            return key;
+        }
+    }
+    utc_date_of(Timestamp::now().as_millisecond())
+}
+
+fn stored_window_key(envelope: &ApprovalEnvelope) -> String {
+    if !envelope.window_key.is_empty() {
+        return envelope.window_key.clone();
+    }
+    let key = utc_date_of(envelope.approved_revision.cutoff);
+    if !key.is_empty() {
+        return key;
+    }
+    utc_date_of(Timestamp::now().as_millisecond())
+}
+
+async fn stored_window_key_of(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    job_id: i64,
+) -> Result<String, Error> {
+    let intent: Option<String> =
+        sqlx::query_scalar("SELECT intent_json FROM config_job_admission WHERE job_id = ?")
+            .bind(job_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if let Some(envelope) = intent
+        .as_deref()
+        .and_then(|intent| ApprovalEnvelope::decode(intent).ok())
+    {
+        return Ok(stored_window_key(&envelope));
+    }
+    Ok(utc_date_of(Timestamp::now().as_millisecond()))
+}
+
+fn accepted(id: i64, intent_digest: &[u8; 32], window_key: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "job_id": id,
+            "plan_digest": hex_digest(intent_digest),
+            "window_key": window_key,
+        })),
+    )
 }
 
 async fn create_ap_stage(

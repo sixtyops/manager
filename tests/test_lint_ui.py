@@ -55,12 +55,20 @@ def _write_ui(
     css: str = GOOD_CSS,
     js: str = "'use strict';\n",
     html: str = GOOD_HTML,
+    rust_routes: tuple[str, ...] = ("/api/test",),
 ) -> Path:
     assets = root / "rust" / "src" / "ui" / "assets"
     assets.mkdir(parents=True, exist_ok=True)
     (assets / "v2.css").write_text(css, encoding="utf-8")
     (assets / "v2.js").write_text(js, encoding="utf-8")
     (assets / "index.html").write_text(html, encoding="utf-8")
+    if rust_routes:
+        routes_rs = root / "rust" / "src" / "stub_routes.rs"
+        lines = ["pub fn router() -> Router {"]
+        for route in rust_routes:
+            lines.append(f'    Router::new().route("{route}", get(stub));')
+        lines.append("}")
+        routes_rs.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return root
 
 
@@ -155,6 +163,176 @@ class LintUiTests(unittest.TestCase):
                 any("[ui-contrast]" in err and "(dark)" in err and "--muted" in err for err in errors),
                 errors,
             )
+
+    def test_unmounted_api_route_call_fails_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            js = "'use strict';\nawait api('/api/definitely-not-mounted');\n"
+            errors = lint_ui.check_ui(_write_ui(Path(tmp), js=js))
+            self.assertTrue(
+                any(
+                    "[ui-api-contract]" in err
+                    and "/api/definitely-not-mounted" in err
+                    for err in errors
+                ),
+                errors,
+            )
+
+    def test_mounted_template_route_and_query_string_pass_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            js = (
+                "'use strict';\n"
+                "await api(`/api/configs/${encodeURIComponent(ip)}/latest`);\n"
+                "await api('/api/test?limit=5');\n"
+            )
+            root = _write_ui(
+                Path(tmp),
+                js=js,
+                rust_routes=("/api/test", "/api/configs/{ip}/latest"),
+            )
+            self.assertEqual(lint_ui.check_ui(root), [])
+
+    def test_legacy_standard_server_keys_fail_contract(self) -> None:
+        for key in ("ntp_server", "syslog_server"):
+            with tempfile.TemporaryDirectory() as tmp:
+                js = f"'use strict';\nstandard.{key} = 'x';\n"
+                errors = lint_ui.check_ui(_write_ui(Path(tmp), js=js))
+                self.assertTrue(
+                    any("[ui-api-contract]" in err and key in err for err in errors),
+                    errors,
+                )
+
+    def _write_scope(self, root: Path) -> None:
+        scope_dir = root / "rust" / "src" / "standards" / "scope"
+        scope_dir.mkdir(parents=True, exist_ok=True)
+        (scope_dir / "mod.rs").write_text(
+            'pub(crate) fn precedence(level: &str) -> usize {\n'
+            '    ["global", "vendor", "model", "site", "ap_group", "ap", "cpe"]\n'
+            "        .iter()\n"
+            "        .position(|name| *name == level)\n"
+            "        .unwrap_or(0)\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+    def test_route_only_in_cfg_test_block_does_not_mask_unmounted_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_ui(
+                Path(tmp),
+                js="'use strict';\nawait api('/api/only-in-test');\n",
+                rust_routes=(),
+            )
+            (root / "rust" / "src" / "stub_routes.rs").write_text(
+                'pub fn router() -> Router { Router::new().route("/api/test", get(stub)) }\n'
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    pub fn test_router() -> Router {\n"
+                '        Router::new().route("/api/only-in-test", get(stub))\n'
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            errors = lint_ui.check_ui(root)
+            self.assertTrue(
+                any(
+                    "[ui-api-contract]" in err and "/api/only-in-test" in err
+                    for err in errors
+                ),
+                errors,
+            )
+
+    def test_production_route_before_cfg_test_block_still_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_ui(
+                Path(tmp),
+                js="'use strict';\nawait api('/api/test');\n",
+                rust_routes=("/api/test",),
+            )
+            routes = root / "rust" / "src" / "stub_routes.rs"
+            routes.write_text(
+                routes.read_text(encoding="utf-8")
+                + '#[cfg(test)]\nmod tests { fn t() { Router::new().route("/api/nope", get(stub)); } }\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(lint_ui.check_ui(root), [])
+
+    def test_route_in_tests_file_does_not_mask_unmounted_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_ui(
+                Path(tmp),
+                js="'use strict';\nawait api('/api/in-tests-file');\n",
+                rust_routes=(),
+            )
+            (root / "rust" / "src" / "stub_routes.rs").write_text(
+                'pub fn router() -> Router { Router::new().route("/api/test", get(stub)) }\n',
+                encoding="utf-8",
+            )
+            (root / "rust" / "src" / "stub_routes_tests.rs").write_text(
+                'pub fn t() { Router::new().route("/api/in-tests-file", get(stub)); }\n',
+                encoding="utf-8",
+            )
+            errors = lint_ui.check_ui(root)
+            self.assertTrue(
+                any("/api/in-tests-file" in err for err in errors), errors
+            )
+
+    def test_legacy_standard_server_keys_in_index_html_fail(self) -> None:
+        for key in ("ntp_server", "syslog_server"):
+            with tempfile.TemporaryDirectory() as tmp:
+                html = GOOD_HTML.replace(
+                    "</body>", f"<p>standard.{key}</p></body>"
+                )
+                errors = lint_ui.check_ui(_write_ui(Path(tmp), html=html))
+                self.assertTrue(
+                    any(
+                        "[ui-api-contract]" in err
+                        and "index.html" in err
+                        and key in err
+                        for err in errors
+                    ),
+                    errors,
+                )
+
+    def test_invalid_scope_level_in_js_and_html_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_ui(
+                Path(tmp),
+                js="'use strict';\nif (level === 'planet') { go(); }\n",
+            )
+            self._write_scope(root)
+            errors = lint_ui.check_ui(root)
+            self.assertTrue(
+                any("scope level `planet`" in err for err in errors), errors
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            html = GOOD_HTML.replace(
+                "</body>",
+                '<select name="level"><option value="planet">Planet</option></select></body>',
+            )
+            root = _write_ui(Path(tmp), html=html)
+            self._write_scope(root)
+            errors = lint_ui.check_ui(root)
+            self.assertTrue(
+                any("scope level `planet`" in err for err in errors), errors
+            )
+
+    def test_valid_scope_levels_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_ui(
+                Path(tmp),
+                js=(
+                    "'use strict';\n"
+                    "if (level === 'global' || level === 'ap_group') { go(); }\n"
+                ),
+                html=GOOD_HTML.replace(
+                    "</body>",
+                    '<select name="level">'
+                    '<option value="site">Site</option>'
+                    '<option value="cpe">CPE</option>'
+                    "</select></body>",
+                ),
+            )
+            self._write_scope(root)
+            self.assertEqual(lint_ui.check_ui(root), [])
 
     def test_repo_ui_assets_pass_lint_ui(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent

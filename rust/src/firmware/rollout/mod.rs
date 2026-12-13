@@ -515,7 +515,9 @@ pub(super) async fn cancel(db: &SqlitePool, rollout_id: i64) -> Result<Rollout, 
 
 mod batch;
 mod web;
-pub(crate) use web::{cancel_rollout, create_rollout, get_rollout, resume_rollout, step_rollout};
+pub(crate) use web::{
+    cancel_rollout, create_rollout, get_rollout, list_rollouts, resume_rollout, step_rollout,
+};
 
 #[cfg(test)]
 mod tests {
