@@ -285,7 +285,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             assert page.locator("#kpi-pins").inner_text().strip() == "1"
             # Collapsible site hierarchy header renders for the topology site.
             page.get_by_role("button", name="Collapse site Lab Bench A").wait_for(timeout=10000)
-            page.get_by_text("Lab Bench A").first.wait_for(timeout=10000)
+            page.locator("#fleet-rows").get_by_text("Lab Bench A").first.wait_for(timeout=10000)
             _assert_axe_clean(page, "desktop light pending-trust Fleet")
             # Edit Radio modal opens with the device IP and closes cleanly.
             from playwright.sync_api import expect as pw_expect
