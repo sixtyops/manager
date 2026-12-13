@@ -262,15 +262,14 @@ impl Worker {
         queue: &Queue<crate::admission::ClaimWriter>,
         job_id: i64,
     ) -> Result<(), Error> {
-        let digest: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT a.intent_digest FROM config_job_admission a JOIN queue_jobs j ON j.id = a.job_id
+        let Some((digest, site_id)) = sqlx::query_as::<_, (Vec<u8>, String)>(
+            "SELECT a.intent_digest, j.site_id FROM config_job_admission a JOIN queue_jobs j ON j.id = a.job_id
              JOIN config_job_stages s ON s.job_id = a.job_id
              WHERE a.job_id = ? AND a.cancelled_at IS NULL AND j.state = 'queued' AND s.state = 'ap_pending'",
         )
         .bind(job_id)
         .fetch_optional(pool)
-        .await?;
-        let Some(digest) = digest else {
+        .await? else {
             return Err(Error::NotEligible);
         };
         let mut digest_hex = String::with_capacity(64);
@@ -282,17 +281,24 @@ impl Worker {
         if !armed {
             return Err(Error::Unarmed);
         }
-        self.run_once(pool, queue, Some(job_id)).await?;
-        let state: Option<String> = sqlx::query_scalar("SELECT state FROM queue_jobs WHERE id = ?")
-            .bind(job_id)
-            .fetch_optional(pool)
-            .await?;
-        if state.as_deref() == Some("done")
-            && stages::load(pool, job_id).await?.state == StageState::Complete
-        {
-            Ok(())
-        } else {
-            Err(Error::NotEligible)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            ensure_manual_run_active(pool, job_id, &digest_hex).await?;
+            self.run_once(pool, queue, Some(job_id)).await?;
+            let (job_state, stage_state): (Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT j.state, s.state FROM queue_jobs j JOIN config_job_stages s ON s.job_id=j.id WHERE j.id=?",
+            ).bind(job_id).fetch_optional(pool).await?.unwrap_or((None, None));
+            if job_state.as_deref() == Some("done") && stage_state.as_deref() == Some("complete") {
+                return Ok(());
+            }
+            if job_state.as_deref() != Some("queued")
+                || stage_state.as_deref() != Some("ap_pending")
+                || tokio::time::Instant::now() >= deadline
+                || !transient_site_lease_held(pool, &site_id).await?
+            {
+                return Err(Error::NotEligible);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -334,6 +340,35 @@ impl Worker {
         .await
         .map_err(Error::from)
     }
+}
+
+async fn transient_site_lease_held(pool: &SqlitePool, site_id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM queue_site_leases l WHERE l.site_id=? AND l.job_id IS NOT NULL
+         AND (EXISTS(SELECT 1 FROM queue_poll_jobs p WHERE p.job_id=l.job_id)
+           OR EXISTS(SELECT 1 FROM queue_backup_jobs b WHERE b.job_id=l.job_id)))",
+    )
+    .bind(site_id)
+    .fetch_one(pool)
+    .await
+}
+
+async fn ensure_manual_run_active(
+    pool: &SqlitePool,
+    job_id: i64,
+    digest_hex: &str,
+) -> Result<(), Error> {
+    let active: bool = sqlx::query_scalar(
+        "SELECT stopped_at IS NULL AND NOT EXISTS(SELECT 1 FROM config_job_admission WHERE job_id=? AND cancelled_at IS NOT NULL)
+         FROM config_stop WHERE singleton=1",
+    ).bind(job_id).fetch_one(pool).await?;
+    if !active {
+        return Err(Error::NotEligible);
+    }
+    if !has_active_grant_hex(pool, digest_hex).await? {
+        return Err(Error::Unarmed);
+    }
+    Ok(())
 }
 
 async fn gate_config_for_job(pool: &SqlitePool, job_id: i64) -> Result<GateConfig, sqlx::Error> {
@@ -546,21 +581,89 @@ mod service_tests {
     use crate::{
         auth::standards::drift::{Plan, PlanKey},
         bootstrap::storage::Database,
+        config_jobs::health::{Evidence, EvidenceSource, Roster, Stamped},
         config_jobs::runner::{BoxFut, ReconcileOutcome, StageExecutor, WriteOutcome},
     };
 
     struct FakeExecutor;
+    struct CompletingExecutor(SqlitePool);
+
+    impl StageExecutor for CompletingExecutor {
+        fn observe<'a>(
+            &'a self,
+            job_id: i64,
+            targets: &'a [i64],
+            started: i64,
+            roster: Option<Vec<String>>,
+            verified: Option<bool>,
+        ) -> BoxFut<'a, Option<GateInput>> {
+            FakeExecutor.observe(job_id, targets, started, roster, verified)
+        }
+        fn outstanding_apply_attempt(&self, job: i64) -> BoxFut<'_, Option<i64>> {
+            FakeExecutor.outstanding_apply_attempt(job)
+        }
+        fn outstanding_rollback_attempt(&self, job: i64) -> BoxFut<'_, Option<i64>> {
+            FakeExecutor.outstanding_rollback_attempt(job)
+        }
+        fn apply(&self, job_id: i64, _targets: &[i64]) -> BoxFut<'_, WriteOutcome> {
+            Box::pin(async move {
+                let _ = sqlx::query("UPDATE queue_jobs SET state='done' WHERE id=?")
+                    .bind(job_id)
+                    .execute(&self.0)
+                    .await;
+                WriteOutcome::Verified { attempt_id: 1 }
+            })
+        }
+        fn rollback(
+            &self,
+            job: i64,
+            targets: &[i64],
+            snapshot: Option<&str>,
+        ) -> BoxFut<'_, WriteOutcome> {
+            FakeExecutor.rollback(job, targets, snapshot)
+        }
+        fn reconcile(&self, job: i64, attempt: i64) -> BoxFut<'_, ReconcileOutcome> {
+            FakeExecutor.reconcile(job, attempt)
+        }
+    }
 
     impl StageExecutor for FakeExecutor {
         fn observe<'a>(
             &'a self,
             _job_id: i64,
             _targets: &'a [i64],
-            _stage_started_at_ms: i64,
+            stage_started_at_ms: i64,
             _expected_roster: Option<Vec<String>>,
             _readback_verified: Option<bool>,
         ) -> BoxFut<'a, Option<GateInput>> {
-            Box::pin(async { None })
+            Box::pin(async move {
+                let at = stage_started_at_ms.saturating_add(1);
+                Some(GateInput {
+                    now_ms: at,
+                    stage_started_at_ms,
+                    evidence: vec![
+                        Evidence::Upstream(Stamped {
+                            source: EvidenceSource::UpstreamProbe,
+                            observed_at_ms: at,
+                            value: true,
+                        }),
+                        Evidence::ManagementReadback(Stamped {
+                            source: EvidenceSource::ExecutorReadback,
+                            observed_at_ms: at,
+                            value: true,
+                        }),
+                        Evidence::CpeRoster(Stamped {
+                            source: EvidenceSource::RosterObservation,
+                            observed_at_ms: at,
+                            value: Roster {
+                                expected: vec!["cpe1".into()],
+                                returned: vec!["cpe1".into()],
+                                completed_at_ms: Some(at),
+                            },
+                        }),
+                    ],
+                })
+            })
         }
 
         fn outstanding_apply_attempt(&self, _job_id: i64) -> BoxFut<'_, Option<i64>> {
@@ -587,6 +690,140 @@ mod service_tests {
         fn reconcile(&self, _job_id: i64, attempt_id: i64) -> BoxFut<'_, ReconcileOutcome> {
             Box::pin(async move { ReconcileOutcome::Verified { attempt_id } })
         }
+    }
+
+    async fn armed_pending_job(
+        pool: &SqlitePool,
+        worker: &Worker,
+        now: jiff::Timestamp,
+    ) -> Result<(i64, Vec<u8>), Box<dyn std::error::Error>> {
+        sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'test')")
+            .execute(pool)
+            .await?;
+        sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES (1, 'operator', 'x', 'admin')")
+            .execute(pool).await?;
+        sqlx::query("INSERT INTO hardware_keys (id,user_id,credential_id,public_key_sec1,label) VALUES (1,1,X'01',X'01','test')")
+            .execute(pool).await?;
+        let job = worker
+            .admit_safe_plan(
+                pool,
+                "1",
+                &Plan {
+                    key: PlanKey {
+                        device_id: 7,
+                        field: "ntp".into(),
+                        revision: 1,
+                    },
+                    expected: serde_json::json!("192.0.2.1"),
+                    assignment_id: 3,
+                },
+                now.as_millisecond(),
+            )
+            .await?;
+        let digest: Vec<u8> =
+            sqlx::query_scalar("SELECT intent_digest FROM config_job_admission WHERE job_id=?")
+                .bind(job)
+                .fetch_one(pool)
+                .await?;
+        sqlx::query("UPDATE config_job_admission SET intent_json=? WHERE job_id=?")
+            .bind(r#"{"draft":{"standard":{"ntp":"192.0.2.1"}}}"#)
+            .bind(job)
+            .execute(pool)
+            .await?;
+        sqlx::query("INSERT INTO armed_grants (plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at) VALUES (lower(hex(?)), '2026-12-12', 1, 1, 1, unixepoch(), unixepoch()+3600)")
+            .bind(&digest).execute(pool).await?;
+        let hour = TimeZone::UTC.to_datetime(now).hour();
+        let start = (hour + 23) % 24;
+        let end = (hour + 2) % 24;
+        sqlx::query("INSERT INTO settings (key,value) VALUES ('schedule_enabled','true'),('schedule_days','mon,tue,wed,thu,fri,sat,sun'),('schedule_start_hour',?),('schedule_end_hour',?),('timezone','UTC'),('firmware_window_ramp_minutes','[120]')")
+            .bind(start.to_string()).bind(end.to_string()).execute(pool).await?;
+        Ok((job, digest))
+    }
+
+    async fn hold_poll_lease(
+        pool: &SqlitePool,
+        queue: &Queue<crate::admission::ClaimWriter>,
+    ) -> Result<crate::queue::Lease, Box<dyn std::error::Error>> {
+        sqlx::query("INSERT INTO secret_versions (secret_id,version,state,generation,ciphertext) VALUES ('poll-device',1,'pending',1,'test')")
+            .execute(pool).await?;
+        sqlx::query("INSERT INTO devices (id,ip,site_id,vendor,model,role,secret_id,secret_version) VALUES (7,'192.0.2.7',1,'tachyon','TNA-303X','ap','poll-device',1)")
+            .execute(pool).await?;
+        let now = crate::admission::clock();
+        let request = LeaseRequest::new("poller", now, now.utc_ms + 60_000)?;
+        queue
+            .claim_poll(7, 0, "1", &request, crate::admission::clock)
+            .await?
+            .ok_or("poll claim unavailable".into())
+    }
+
+    #[tokio::test]
+    async fn run_approved_job_waits_for_transient_poll_site_lease()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let db = Database::open(&directory.path().join("data/manager.db")).await?;
+        let admission = crate::admission::Service::open(db.pool()).await?;
+        let pool = admission.pool().clone();
+        let worker = Worker::with_test_executor(Arc::new(CompletingExecutor(pool.clone())));
+        let (job, _) = armed_pending_job(&pool, &worker, jiff::Timestamp::now()).await?;
+        let queue = Arc::clone(admission.queue());
+        let poll_lease = hold_poll_lease(&pool, &queue).await?;
+        let release_queue = Arc::clone(&queue);
+        let release_pool = pool.clone();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let mut conn = release_pool.acquire().await.unwrap();
+            release_queue
+                .finish_poll(&mut conn, &poll_lease, 7, true, crate::admission::clock)
+                .await
+                .unwrap();
+        });
+        let run_pool = pool.clone();
+        let run =
+            tokio::spawn(async move { worker.run_approved_job(&run_pool, &queue, job).await });
+        let result = run.await?;
+        release.await?;
+        assert!(result.is_ok(), "{result:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_approved_job_aborts_lease_wait_on_global_stop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let db = Database::open(&directory.path().join("data/manager.db")).await?;
+        let admission = crate::admission::Service::open(db.pool()).await?;
+        let pool = admission.pool().clone();
+        let worker = Worker::with_test_executor(Arc::new(FakeExecutor));
+        let (job, _) = armed_pending_job(&pool, &worker, jiff::Timestamp::now()).await?;
+        let queue = Arc::clone(admission.queue());
+        let _poll_lease = hold_poll_lease(&pool, &queue).await?;
+        let stop_pool = pool.clone();
+        let run_pool = pool.clone();
+        let run =
+            tokio::spawn(async move { worker.run_approved_job(&run_pool, &queue, job).await });
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            sqlx::query("UPDATE config_stop SET actor='test',reason='stop',stopped_at=unixepoch() WHERE singleton=1")
+                .execute(&stop_pool).await.unwrap();
+        });
+        let result = run.await?;
+        stopper.await?;
+        assert!(
+            matches!(result, Err(Error::NotEligible)),
+            "unexpected result: {result:?}"
+        );
+        let state: String = sqlx::query_scalar("SELECT state FROM queue_jobs WHERE id=?")
+            .bind(job)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(state, "queued");
+        let attempts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM config_write_attempts WHERE job_id=?")
+                .bind(job)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(attempts, 0);
+        Ok(())
     }
 
     #[tokio::test]

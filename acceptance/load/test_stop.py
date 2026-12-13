@@ -390,7 +390,8 @@ def run_stop_contract(
                         ).fetchone()
                     manager_log = Path(target.work_dir, "manager.log").read_text(errors="replace")[-4000:]
                     run_result = first_run.result(timeout=1) if first_run.done() else "still running"
-                    pytest.fail(f"The first job did not reach the fake: {detail}; run={run_result}; stage={diagnostic}; event={event}; posts={barrier.post_paths}; manager_log={manager_log}")
+                    run_text = first_run.result(timeout=1).text if first_run.done() else "still running"
+                    pytest.fail(f"The first job did not reach the fake: {detail}; run={run_result}; run_response.text={run_text}; stage={diagnostic}; event={event}; posts={barrier.post_paths}; manager_log={manager_log}")
                 if target.name == "rust":
                     assert barrier.poll_in_flight.is_set(), "Health polling must overlap the in-flight write"
                 waiting = admit(client, active_target, "192.0.2.2")
