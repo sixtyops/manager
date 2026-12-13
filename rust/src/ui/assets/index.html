@@ -23,6 +23,17 @@
     <section class="section" aria-labelledby="arming-heading"><div class="section-head"><div><p class="eyebrow">Physical approval</p><h2 id="arming-heading">Hardware YubiKey Arming</h2></div></div><div class="grid two"><article class="panel"><h3>Register hardware key</h3><form id="key-register"><label>Key label<input name="label" required maxlength="120"></label><button class="button primary">Register key</button></form><div id="key-result" role="status"></div><h3 class="subhead">Registered keys</h3><div id="key-list" class="stack">Loading keys…</div></article><article class="panel"><h3>Arm work</h3><form id="arm-work"><label>Plan digest<input name="plan_digest" required></label><label>Window key<input name="window_key" required></label><button class="button primary">Touch YubiKey to arm</button></form><div id="grant-result" role="status"></div></article></div></section>
     <section class="section" aria-labelledby="audit-heading"><div class="section-head"><div><p class="eyebrow">Recent activity</p><h2 id="audit-heading">Audit</h2></div><button id="backup-create" class="button">Create encrypted backup</button></div><div class="table-wrap"><table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Result</th></tr></thead><tbody id="audit-rows"><tr><td colspan="4">Loading audit events…</td></tr></tbody></table></div><p id="backup-result" role="status"></p></section>
     <p id="notice" role="status" aria-live="polite"></p>
+    <dialog id="stop-dialog" class="modal" aria-labelledby="stop-dialog-title">
+      <h2 id="stop-dialog-title">Activate Global Stop</h2>
+      <p>New fleet writes and rollouts will halt immediately. In-flight device flashes will finish safely.</p>
+      <form id="stop-form">
+        <label>Reason for stopping fleet writes<input name="reason" required maxlength="200" autocomplete="off"></label>
+        <div class="modal-actions">
+          <button type="button" id="stop-cancel" class="button">Cancel</button>
+          <button type="submit" class="button danger">Activate Global Stop</button>
+        </div>
+      </form>
+    </dialog>
   </main>
 </body>
 </html>
