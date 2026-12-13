@@ -1,8 +1,7 @@
 //! Read-only TLS certificate probe for the inline trust flow.
 //!
-//! The probe performs only a TLS handshake. The pin-capture verifier
-//! rejects the handshake before any HTTP request is sent, so no
-//! credentials ever leave Manager during a probe.
+//! TLS pin capture stops before HTTP. If capture fails, a separate
+//! credential-free HTTP probe checks whether the device answers on port 80.
 
 use std::{net::IpAddr, net::SocketAddr, time::Duration};
 
@@ -21,14 +20,10 @@ use tokio::{
 
 use crate::{
     auth::InventoryActor,
-    read_contract::{
-        Credential, ExpectedIdentity, Fingerprint, ReadError, ReadOutcome, Role, Target,
-    },
-    tachyon,
+    read_contract::{Fingerprint, ReadError, tls},
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const PROBE_PORT: u16 = 443;
 pub(crate) const HTTP_PROBE_PORT: u16 = 80;
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -48,14 +43,16 @@ pub(crate) async fn probe_tls(
             "Only administrators can probe a radio certificate.",
         );
     }
-    probe_tls_for(&input.ip, PROBE_PORT, HTTP_PROBE_PORT).await
+    probe_tls_for(&input.ip, tls::HTTPS_PORT, HTTP_PROBE_PORT).await
 }
 
 async fn probe_tls_for(ip: &str, port: u16, http_port: u16) -> Response {
     let Ok(ip) = ip.parse::<IpAddr>() else {
         return reply(StatusCode::BAD_REQUEST, "Enter a valid radio IP address.");
     };
-    if let Ok(fingerprint) = probe_tls_cert(ip, port).await {
+    if let Ok(fingerprint) =
+        tls::capture(SocketAddr::new(ip, port), Instant::now() + PROBE_TIMEOUT).await
+    {
         Json(json!({
             "ip": ip.to_canonical().to_string(),
             "fingerprint": hex_encode(&fingerprint),
@@ -170,31 +167,6 @@ pub(crate) fn hex_encode(pin: &Fingerprint) -> String {
     })
 }
 
-/// Capture the certificate fingerprint at `ip:port` with a bounded
-/// handshake only. Empty credentials are never sent because the
-/// verifier stops the handshake before any HTTP request.
-pub(crate) async fn probe_tls_cert(ip: IpAddr, port: u16) -> Result<Fingerprint, ()> {
-    let expected = ExpectedIdentity {
-        model: "unknown".to_owned(),
-        role: Role::Ap,
-        verified_serial: None,
-    };
-    let target = Target {
-        address: SocketAddr::new(ip, port),
-        approved_pin: None,
-        expected: &expected,
-        deadline: Instant::now() + PROBE_TIMEOUT,
-    };
-    let credential = Credential {
-        username: "",
-        password: "",
-    };
-    match tachyon::poll(target, &credential).await {
-        Ok(ReadOutcome::TrustPending(pin)) => Ok(pin),
-        _ => Err(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use axum::body::to_bytes;
@@ -279,9 +251,12 @@ mod tests {
                 Err(_) => 0_usize,
             }
         });
-        let pin = probe_tls_cert(IpAddr::from([127, 0, 0, 1]), port)
-            .await
-            .unwrap();
+        let pin = tls::capture(
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            Instant::now() + PROBE_TIMEOUT,
+        )
+        .await
+        .unwrap();
         let expected: Fingerprint = Sha256::digest(pem_der(CERT_PEM)).into();
         assert_eq!(pin, expected);
         assert_eq!(hex_encode(&pin).len(), 64);

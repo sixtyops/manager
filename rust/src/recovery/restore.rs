@@ -343,26 +343,7 @@ mod tests {
             Migrator::with_migrations(
                 MIGRATIONS
                     .iter()
-                    .filter(|migration| {
-                        !matches!(
-                            migration.version,
-                            12 | 20
-                                | 21
-                                | 22
-                                | 23
-                                | 24
-                                | 25
-                                | 26
-                                | 28
-                                | 29
-                                | 30
-                                | 31
-                                | 32
-                                | 33
-                                | 34
-                                | 35
-                        )
-                    })
+                    .filter(|migration| migration.version < 20 && migration.version != 12)
                     .cloned()
                     .collect(),
             ),
@@ -377,6 +358,13 @@ mod tests {
                 MIGRATIONS
                     .iter()
                     .filter(|migration| migration.version != 18)
+                    .cloned()
+                    .collect(),
+            ),
+            Migrator::with_migrations(
+                MIGRATIONS
+                    .iter()
+                    .take_while(|migration| migration.version < 36)
                     .cloned()
                     .collect(),
             ),

@@ -16,7 +16,7 @@ pub(crate) struct PollDevice {
     pub(crate) parent_device_id: Option<i64>,
     pub(crate) vendor: String,
     pub(crate) model: String,
-    role: super::Role,
+    role: Role,
     secret_id: String,
     secret_version: i64,
     pending_secret: bool,
@@ -46,7 +46,7 @@ impl PollDevice {
             parent_device_id: None,
             vendor: vendor.to_string(),
             model: "unknown".to_string(),
-            role: super::Role::Cpe,
+            role: Role::Cpe,
             secret_id: String::new(),
             secret_version: 0,
             pending_secret: false,
@@ -58,11 +58,11 @@ impl PollDevice {
     }
 
     pub(crate) fn is_ap(&self) -> bool {
-        self.role == super::Role::Ap
+        self.role == Role::Ap
     }
 
     pub(crate) fn is_cpe(&self) -> bool {
-        self.role == super::Role::Cpe
+        self.role == Role::Cpe
     }
 
     pub(crate) fn fence(&self) -> PollFence<'_> {
@@ -78,10 +78,7 @@ impl PollDevice {
     pub(crate) fn expected(&self) -> ExpectedIdentity {
         ExpectedIdentity {
             model: self.model.clone(),
-            role: match self.role {
-                super::Role::Ap => Role::Ap,
-                super::Role::Cpe => Role::Cpe,
-            },
+            role: self.role,
             verified_serial: self.verified_serial.clone(),
         }
     }

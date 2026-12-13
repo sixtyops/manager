@@ -29,12 +29,15 @@ use crate::{
     },
     queue::{Lease, LeaseRequest, Queue, QueueError, poll::PollClaim},
     read_contract::{
-        AssociatedPeer, Credential, DiscoveredIdentity, Fingerprint, ReadError, ReadOutcome, Target,
+        AssociatedPeer, Credential, DiscoveredIdentity, Fingerprint, ReadError, ReadOutcome,
+        Target, tls::HTTPS_PORT,
     },
 };
 mod ap_locator;
 mod cpe_onboarding;
 mod cycle;
+#[cfg(test)]
+mod discovery_tests;
 mod peers;
 mod vendors;
 use cycle::{PollKind, run_with_poll};
@@ -57,7 +60,6 @@ const READ_BUDGET: Duration = Duration::from_secs(15);
 const POLL_LEASE_MILLIS: i64 = 20_000;
 const POLL_COMMIT_MARGIN: Duration = Duration::from_secs(5);
 const POLL_LEASE_BUDGET: Duration = READ_BUDGET.saturating_add(POLL_COMMIT_MARGIN);
-const DEFAULT_TARGET_PORT: u16 = 443;
 const READBACK_BUDGET: Duration = Duration::from_millis(250);
 const DRAIN_BUDGET: Duration = Duration::from_secs(2);
 
@@ -583,7 +585,7 @@ async fn read_target(
         password: secret.map_or("", |secret| secret.password.as_str()),
     };
     let target = Target {
-        address: SocketAddr::new(ip, device.target_port.unwrap_or(DEFAULT_TARGET_PORT)),
+        address: SocketAddr::new(ip, device.target_port.unwrap_or(HTTPS_PORT)),
         approved_pin,
         expected: &device.expected(),
         deadline,

@@ -55,6 +55,26 @@ async fn fixture() -> (tempfile::TempDir, sqlx::SqlitePool, Backups) {
 }
 
 #[tokio::test]
+async fn router_role_blocks_manual_and_scheduled_radio_backups() {
+    let (_directory, pool, backups) = fixture().await;
+    sqlx::query("UPDATE devices SET role = 'router', pin_approved_at = 0 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    assert!(
+        target(&mut pool.acquire().await.unwrap(), ip)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        backups.due_backups(0, clock().utc_ms).await.unwrap(),
+        Vec::<(i64, String)>::new()
+    );
+}
+
+#[tokio::test]
 async fn shutdown_refuses_a_backup_waiting_for_the_claim_transaction() {
     let (_directory, pool, backups) = fixture().await;
     let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();

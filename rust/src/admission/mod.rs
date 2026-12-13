@@ -151,7 +151,7 @@ impl Intent {
     async fn targets(&self, conn: &mut SqliteConnection) -> sqlx::Result<(String, String)> {
         let (site, ids) = match self {
             Self::Device { device_id, .. } => sqlx::query_as(
-                "SELECT CAST(site_id AS TEXT), json_array(id) FROM devices WHERE id = ?",
+                "SELECT CAST(site_id AS TEXT), json_array(id) FROM devices WHERE id = ? AND role IN ('ap', 'cpe')",
             )
             .bind(device_id.numeric())
             .fetch_optional(conn)
@@ -162,7 +162,7 @@ impl Intent {
                 let all = includes("site") || includes("fleet");
                 let ids = sqlx::query_scalar(
                     "SELECT json_group_array(id) FROM (
-                        SELECT id FROM devices WHERE site_id = ?
+                        SELECT id FROM devices WHERE site_id = ? AND role IN ('ap', 'cpe')
                         AND (? OR (role = 'ap' AND ?) OR (role = 'cpe' AND ?)) ORDER BY id
                      )",
                 )

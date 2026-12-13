@@ -78,6 +78,7 @@ impl CurrentDevice {
             // Pending-discovery placeholder: only a probe that identified a
             // real vendor may verify, and it replaces the placeholder once.
             return self.pinned
+                && (self.role != Role::Router || identity.role == Role::Router)
                 && discovered.is_some_and(|found| {
                     !found.vendor.trim().is_empty()
                         && !found.vendor.eq_ignore_ascii_case("unknown")
@@ -93,10 +94,7 @@ impl CurrentDevice {
         }
         self.pinned
             && self.model.eq_ignore_ascii_case(&identity.model)
-            && matches!(
-                (&self.role, identity.role),
-                (Role::Ap, read_contract::Role::Ap) | (Role::Cpe, read_contract::Role::Cpe)
-            )
+            && self.role == identity.role
             && !identity.serial.is_empty()
             && !identity.firmware.is_empty()
             && self
@@ -291,10 +289,6 @@ impl Inventory {
         Self::write_status(tx, id, proof.is_some(), at).await?;
         let (proof_identity, discovered) = proof.unzip();
         let discovered = discovered.flatten();
-        let discovered_role = discovered.map(|found| match found.role {
-            read_contract::Role::Ap => Role::Ap,
-            read_contract::Role::Cpe => Role::Cpe,
-        });
         sqlx::query(
             "UPDATE devices SET last_poll_operation_key = ?1, last_error = ?2, pending_fingerprint = ?3,
                  verified_serial = COALESCE(?4, verified_serial),
@@ -325,7 +319,7 @@ impl Inventory {
         .bind(discovered.is_some())
         .bind(discovered.map(|found| found.vendor.as_str()))
         .bind(discovered.map(|found| found.model.as_str()))
-        .bind(discovered_role)
+        .bind(discovered.map(|found| found.role))
         .execute(&mut **tx)
         .await?;
         Ok(())

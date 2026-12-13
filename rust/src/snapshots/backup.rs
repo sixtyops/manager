@@ -63,7 +63,7 @@ struct Device {
     vendor: String,
     site_id: i64,
     model: String,
-    role: String,
+    role: Role,
     poll_revision: i64,
     secret_id: String,
     secret_version: i64,
@@ -263,11 +263,7 @@ impl Backups {
         drop(conn);
         let expected = ExpectedIdentity {
             model: device.model.clone(),
-            role: if device.role == "ap" {
-                Role::Ap
-            } else {
-                Role::Cpe
-            },
+            role: device.role,
             verified_serial: Some(device.verified_serial.clone()),
         };
         let approved_pin = device
@@ -452,7 +448,8 @@ async fn target(conn: &mut sqlx::SqliteConnection, ip: IpAddr) -> sqlx::Result<O
         "SELECT id, vendor, site_id, model, role, poll_revision, secret_id, secret_version,
                 verified_serial, pinned_fingerprint
          FROM devices JOIN secret_versions USING (secret_id)
-         WHERE ip = ? AND vendor IN ('tachyon', 'cambium', 'ubiquiti') COLLATE NOCASE AND pending_fingerprint IS NULL
+         WHERE ip = ? AND role IN ('ap', 'cpe')
+           AND vendor IN ('tachyon', 'cambium', 'ubiquiti') COLLATE NOCASE AND pending_fingerprint IS NULL
            AND pinned_fingerprint IS NOT NULL AND length(verified_serial) > 0
            AND version = secret_version AND state = 'verified'",
     )

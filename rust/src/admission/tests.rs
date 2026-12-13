@@ -884,3 +884,25 @@ async fn changed_firmware_blocks_a_previously_approved_permit() {
         .unwrap();
     assert_eq!(attempts, 0);
 }
+
+#[tokio::test]
+async fn router_excluded_from_radio_targets() {
+    let (_directory, service, _store) = setup().await;
+    let mut conn = service.pool().acquire().await.unwrap();
+    sqlx::query("UPDATE devices SET role = 'router', parent_device_id = NULL WHERE id = 2")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let single = Intent::Device {
+        device_id: Id::Number(2),
+        changes: Map::new(),
+    };
+    assert_eq!(single.targets(&mut conn).await.unwrap().1, "[]");
+    for stage in ["site", "fleet"] {
+        let site = Intent::Site {
+            site_id: Id::Number(1),
+            stages: vec![stage.to_owned()],
+        };
+        assert_eq!(site.targets(&mut conn).await.unwrap().1, "[1]");
+    }
+}

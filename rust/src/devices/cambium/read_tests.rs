@@ -164,6 +164,7 @@ fn registered(role: Role) -> ExpectedIdentity {
     let model = match role {
         Role::Ap => "ePMP 4600",
         Role::Cpe => "ePMP 4616",
+        Role::Router => unreachable!("ePMP fixtures cover AP and CPE only"),
     };
     ExpectedIdentity {
         model: model.to_owned(),
@@ -227,6 +228,7 @@ async fn rejects_wrong_identity_before_export() {
         "model",
         "serial",
         "role",
+        "router",
         "missing_serial",
         "firmware_mismatch",
     ] {
@@ -236,6 +238,7 @@ async fn rejects_wrong_identity_before_export() {
             "model" => expected.model = "ePMP 4600".to_owned(),
             "serial" => expected.verified_serial = Some("other-serial".to_owned()),
             "role" => expected.role = Role::Ap,
+            "router" => expected.role = Role::Router,
             _ => {}
         }
         let pin = fake.discover(&expected).await;

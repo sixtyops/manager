@@ -146,7 +146,9 @@ async fn restore_from_before_snapshot_migration_clears_live_history_and_status()
     );
     let (store, key) = verified_store_with_schema(root.path(), &admin, &old_schema).await;
     let backup = store.export(1, admin.clone()).await.unwrap();
-    MIGRATIONS.run(&store.database).await.unwrap();
+    crate::bootstrap::storage::migrate(&store.database)
+        .await
+        .unwrap();
     let config = export(EXPORT, json!({"users": [{"username": "first"}]}));
     assert!(save(&store, 10, config.clone()).await.unwrap().changed);
 

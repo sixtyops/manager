@@ -9,9 +9,11 @@ the Manager origin with each request that changes inventory.
   fields keep their saved values. Delete a site with `DELETE /api/sites/{id}`.
 - List devices with `GET /api/aps`, `GET /api/cpes`, or `GET /api/switches`.
   Each list uses the matching response key. Filter a device list by `site_id`.
-- Register a device with `POST /api/devices`. Send `ip`, `site_id`, `vendor`,
-  `model`, `role` (`ap` or `cpe`), `username`, and `password`. Send
-  `parent_device_id` for a CPE. Manager returns `id` and the normalized `ip`.
+- Register a device with `POST /api/devices`. Send `ip`, `username`, and
+  `password`. Manager returns `id` and the normalized `ip`. The API also
+  accepts `site_id`, `vendor`, `model`, and `role` (`ap`, `cpe`, or `router`).
+  Only a CPE requires and accepts `parent_device_id`. Router inventory
+  cannot use a radio reader, backup job, or write permit.
   Switch registration requires a later slice.
 - Edit device fields with `PUT /api/devices/{id}`. Send the full device
   fields. Omit both credential fields to keep the saved version. Supply both
@@ -34,7 +36,8 @@ Manager does not contact the device during inventory changes.
 With a Manager session, read all sites and their APs with
 `GET /api/topology`. Each AP has a `cpes` list. A CPE whose AP is in another
 site appears in its site's `unlinked_cpes` list. Use the same device ID across
-inventory and topology.
+inventory and topology. Each site lists its routers in `routers`.
+The response includes `total_routers` across all sites.
 
 Inventory and topology report `online`, `offline`, or `unknown`.
 `last_seen_at` is the UTC Unix second of the last successful observation.
@@ -46,7 +49,15 @@ saved status, verified identity, and certificate pin. Vendor and model
 comparisons ignore ASCII case. Site, parent, and credential changes keep the
 verified identity and pin. Each edit invalidates an in-flight observation.
 
-### Tachyon observation and trust contract
+### HTTPS discovery and trust
+
+Manager probes the device IP on HTTPS port 443. First contact captures
+the certificate without sending HTTP. After approval, an unknown device
+gets one discovery deadline. Only a missing public endpoint (HTTP 404)
+allows the next probe. If both public radio paths are absent, the pinned
+Tachyon status endpoint can challenge Manager to log in. A failed login,
+redirect, or changed certificate stops discovery. Devices that return
+unexpected responses on other vendors’ paths may stay unknown.
 
 An administrator approves the leaf certificate SHA-256 pin in
 `devices.pinned_fingerprint`. Manager saves the approval and its audit row

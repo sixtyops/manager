@@ -49,9 +49,13 @@ struct Fixture {
 
 impl Fixture {
     async fn new(root: &TempDir) -> Self {
+        Self::with_input(root, device).await
+    }
+
+    async fn with_input(root: &TempDir, input: impl FnOnce(i64) -> DeviceInput) -> Self {
         let (inventory, actor, site_id) = inventory(root).await;
         let id = inventory
-            .change(&actor, Change::SaveDevice(None, device(site_id)))
+            .change(&actor, Change::SaveDevice(None, input(site_id)))
             .await
             .unwrap();
         let now = ClockReading {
@@ -661,4 +665,86 @@ async fn expired_claim_cannot_record_status() {
             )
             .await
     );
+}
+
+#[tokio::test]
+async fn explicit_router_placeholder_polls_but_rejects_radio_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::with_input(&root, |site_id| DeviceInput {
+        role: Some(serde_json::from_str(r#""router""#).unwrap()),
+        vendor: None,
+        model: None,
+        ..device(site_id)
+    })
+    .await;
+    let id = fixture.fence.device_id;
+    let device = fixture.inventory.poll_device(id, 0).await.unwrap().unwrap();
+    assert_eq!(device.expected().role, Role::Router);
+    assert!(!device.is_ap());
+    fixture.approve_first_pin().await;
+    let (lease, now) = fixture.claim(1).await;
+    let commit = fixture
+        .inventory
+        .record_poll_status(
+            &fixture.queue,
+            &lease,
+            &fixture.fence,
+            fixture.at(1),
+            &discovered_proof(),
+            || now,
+        )
+        .await
+        .unwrap();
+    assert!(commit.applied && !commit.verified);
+}
+
+#[tokio::test]
+async fn router_discovery_preserves_role_without_radio_topology() {
+    let role = Role::Router;
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::with_input(&root, |site_id| DeviceInput {
+        role: None,
+        vendor: None,
+        model: None,
+        ..device(site_id)
+    })
+    .await;
+    fixture.approve_first_pin().await;
+    let (lease, now) = fixture.claim(1).await;
+    let result = PollResult::Verified {
+        identity: Identity {
+            model: "test-router".into(),
+            role,
+            serial: "synthetic-serial".into(),
+            firmware: "test".into(),
+            interface_macs: vec![],
+            peers: None,
+        },
+        discovered: Some(DiscoveredIdentity {
+            vendor: "test-vendor".into(),
+            model: "test-router".into(),
+            role,
+        }),
+    };
+    let commit = fixture
+        .inventory
+        .record_poll_status(
+            &fixture.queue,
+            &lease,
+            &fixture.fence,
+            fixture.at(1),
+            &result,
+            || now,
+        )
+        .await
+        .unwrap();
+    assert!(commit.verified);
+    let snapshot = fixture.inventory.topology().await.unwrap().snapshot();
+    assert_eq!(snapshot["total_routers"], 1);
+    assert_eq!(snapshot["total_aps"], 0);
+    assert_eq!(snapshot["total_cpes"], 0);
+    let router = &snapshot["sites"][0]["routers"][0];
+    assert_eq!(router["role"], "router");
+    assert_eq!(router["model"], "test-router");
+    assert!(router["parent_device_id"].is_null());
 }

@@ -14,14 +14,14 @@ use sha2::{Digest, Sha256};
 use crate::read_contract::{Fingerprint, ReadError};
 
 #[derive(Debug)]
-pub(super) enum Refusal {
+pub(crate) enum Refusal {
     Pending(Fingerprint),
     Changed,
     InvalidTls,
 }
 
 #[derive(Debug)]
-pub(super) struct PinVerifier {
+pub(crate) struct PinVerifier {
     pin: Option<Fingerprint>,
     algorithms: WebPkiSupportedAlgorithms,
     pub refusal: OnceLock<Refusal>,
@@ -31,7 +31,7 @@ pub(super) struct PinVerifier {
     deprecated,
     reason = "The pinned reader uses ring for the static build."
 )]
-pub(super) fn client(pin: Option<Fingerprint>) -> Result<(Client, Arc<PinVerifier>), ReadError> {
+pub(crate) fn client(pin: Option<Fingerprint>) -> Result<(Client, Arc<PinVerifier>), ReadError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(PinVerifier {
         pin,
@@ -115,5 +115,24 @@ impl ServerCertVerifier for PinVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algorithms.supported_schemes()
+    }
+}
+
+pub(crate) const HTTPS_PORT: u16 = 443;
+
+/// Capture a pin on one HTTPS endpoint. The verifier stops TLS before HTTP.
+pub(crate) async fn capture(
+    address: std::net::SocketAddr,
+    deadline: tokio::time::Instant,
+) -> Result<Fingerprint, ReadError> {
+    let (client, verifier) = client(None)?;
+    let request = client.head(format!("https://{address}"));
+    let _ = tokio::time::timeout_at(deadline, request.send())
+        .await
+        .map_err(|_| ReadError::Deadline)?;
+    match verifier.refusal.get() {
+        Some(Refusal::Pending(pin)) => Ok(*pin),
+        Some(_) => Err(ReadError::Tls),
+        None => Err(ReadError::Transport),
     }
 }
