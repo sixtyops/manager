@@ -1,3 +1,4 @@
+pub(crate) mod cpe_onboarding;
 pub(crate) mod observation;
 pub(crate) mod poll_targets;
 pub(crate) mod probe;

@@ -28,6 +28,25 @@ impl PollDevice {
         Self { ip, ..self.clone() }
     }
 
+    /// Placeholder target for probing a CPE that has no saved row yet. The
+    /// `unknown` model puts every vendor reader into discovery mode.
+    pub(crate) fn peer_probe(ip: String, vendor: &str, site_id: i64) -> Self {
+        Self {
+            id: 0,
+            revision: 0,
+            site_id,
+            ip,
+            vendor: vendor.to_string(),
+            model: "unknown".to_string(),
+            role: super::Role::Cpe,
+            secret_id: String::new(),
+            secret_version: 0,
+            pending_secret: false,
+            verified_serial: None,
+            pinned_fingerprint: None,
+        }
+    }
+
     pub(crate) fn is_ap(&self) -> bool {
         self.role == super::Role::Ap
     }
