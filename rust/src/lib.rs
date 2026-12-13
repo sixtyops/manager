@@ -31,5 +31,6 @@ pub use config::ConfigError;
 
 #[path = "devices/cambium/read.rs"]
 pub mod cambium;
+pub mod devices;
 #[path = "devices/ubiquiti/read.rs"]
 pub mod ubiquiti;

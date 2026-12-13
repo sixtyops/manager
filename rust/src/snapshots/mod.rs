@@ -5,7 +5,7 @@ pub(crate) mod backup_api;
 mod diff;
 mod history;
 mod retention;
-mod scrub;
+pub(crate) mod scrub;
 pub(crate) mod web;
 
 use std::future::poll_fn;

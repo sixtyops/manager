@@ -17,6 +17,7 @@ import lint_baseline
 import lint_gate
 import lint_rust
 import lint_ui
+import lint_vendors
 
 ROOT = Path(__file__).resolve().parent.parent
 RUST_SRC = ROOT / "rust" / "src"
@@ -445,6 +446,7 @@ def main(argv: list[str] | None = None) -> int:
 
     errors = check_cargo_lints(root)
     errors.extend(lint_ui.check_ui(root))
+    errors.extend(lint_vendors.check_vendors(root))
     if args.base_ref is not None:
         errors.extend(lint_baseline.check_base(root, args.base_ref, baseline))
     ratchet_errors, shrink_notices = compare_against_baseline(metrics, baseline)
