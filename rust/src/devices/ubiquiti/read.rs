@@ -20,7 +20,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::read_contract::{
     Credential, ExpectedIdentity, Fingerprint, Identity, ReadError, Role, Target,
 };
-use diag::{json_key_summary, nested_key_summary};
+use diag::{json_key_summary, nested_key_summary, warn_export_rejected};
 use identity::resolve_hardware_identity as resolve_identity;
 use tls::{PinVerifier, Refusal};
 
@@ -77,13 +77,13 @@ struct Running {
 
 #[derive(Deserialize)]
 struct Export {
-    // Both roles require these four sections. The radio flags determine the role.
+    // Real Wave firmware omits `services`; the other three sections are required.
     system: System,
     wireless: Wireless,
     #[serde(rename = "network")]
     _network: Map<String, Value>,
-    #[serde(rename = "services")]
-    _services: Map<String, Value>,
+    #[serde(default, rename = "services")]
+    _services: Option<Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +117,12 @@ struct LogoutStatus {
 struct Interface {
     ap_mode: bool,
     ptp_mode: bool,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 struct Reader<'a> {
@@ -288,13 +294,18 @@ impl Reader<'_> {
         let (export, native_export) = self
             .get::<Export>("/system/airos/configuration", Some(token))
             .await?;
-        let interfaces = &export.wireless.interfaces;
-        let Some(first) = interfaces.first() else {
+        let enabled: Vec<&Interface> = export
+            .wireless
+            .interfaces
+            .iter()
+            .filter(|interface| interface.enabled)
+            .collect();
+        let Some(first) = enabled.first() else {
             warn_export_rejected(&native_export, "invalid_response", 200);
             return Err(ReadError::InvalidResponse.into());
         };
         if export.system.hostname.trim().is_empty()
-            || interfaces
+            || enabled
                 .iter()
                 .any(|interface| interface.ptp_mode || interface.ap_mode != first.ap_mode)
         {
@@ -536,20 +547,6 @@ fn step_for_path(path: &str) -> &'static str {
         "/system/airos/configuration" => "export",
         _ => "unknown",
     }
-}
-
-fn warn_export_rejected(bytes: &[u8], reason: &str, status: u16) {
-    tracing::warn!(
-        step = "export",
-        reason = reason,
-        status = status,
-        keys = %json_key_summary(bytes),
-        detail_keys = %nested_key_summary(bytes, &["system"]),
-        system_keys = %nested_key_summary(bytes, &["system"]),
-        wireless_keys = %nested_key_summary(bytes, &["wireless"]),
-        interfaces = %nested_key_summary(bytes, &["wireless", "interfaces"]),
-        "ubiquiti.read_rejected"
-    );
 }
 
 fn parse_json_object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {

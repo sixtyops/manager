@@ -100,7 +100,7 @@ pub(crate) fn extract_snmp_location(vendor: &str, config: &Value) -> Option<Stri
         "/device_props/snmpSystemLocation",
         "/device_props/sysLocation",
     ];
-    const UBIQUITI: [&str; 1] = ["/services/snmpAgent/location"];
+    const UBIQUITI: [&str; 2] = ["/services/snmpAgent/location", "/system/location"];
     let vendor = vendor.to_ascii_lowercase();
     let mut paths: Vec<&str> = Vec::new();
     let known_vendor = if vendor.contains("tachyon") {
@@ -552,6 +552,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(capped.chars().count(), 120);
+    }
+
+    #[test]
+    fn ubiquiti_system_location_extracts_and_snmp_agent_takes_precedence() {
+        // Real Wave firmware reports `system.location` and has no `services`.
+        assert_eq!(
+            extract_snmp_location(
+                "ubiquiti",
+                &json!({"system": {"location": "Wave System Site"}})
+            ),
+            Some("Wave System Site".into())
+        );
+        assert_eq!(
+            extract_snmp_location(
+                "Wave-AP-Micro",
+                &json!({"vendor": "ubiquiti", "native": {"system": {"location": "Native System Site"}}})
+            ),
+            Some("Native System Site".into())
+        );
+        // `services.snmpAgent.location` still wins when both exist.
+        assert_eq!(
+            extract_snmp_location(
+                "ubiquiti",
+                &json!({
+                    "services": {"snmpAgent": {"location": "SNMP Agent Site"}},
+                    "system": {"location": "System Site"}
+                })
+            ),
+            Some("SNMP Agent Site".into())
+        );
+        assert_eq!(
+            extract_snmp_location(
+                "ubiquiti",
+                &json!({"native": {
+                    "services": {"snmpAgent": {"location": "Native SNMP Site"}},
+                    "system": {"location": "Native System Site"}
+                }})
+            ),
+            Some("Native SNMP Site".into())
+        );
+        // A native-wrapped Ubiquiti snapshot scrubbed through `scrub` keeps
+        // `system.location` readable for automatic Site assignment.
+        let export = Map::from_iter([
+            ("_manager_vendor".into(), Value::String("ubiquiti".into())),
+            (
+                "native".into(),
+                json!({"system": {"hostname": "wave", "location": "Scrubbed Wave Site"}}),
+            ),
+        ]);
+        let payload = scrub(export, 1, &[7; 32]).unwrap();
+        assert_eq!(
+            extract_snmp_location("ubiquiti", &payload.config),
+            Some("Scrubbed Wave Site".into())
+        );
     }
 
     #[test]
