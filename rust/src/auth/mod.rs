@@ -82,6 +82,7 @@ struct User {
 
 #[derive(Deserialize)]
 struct Setup {
+    #[serde(default)]
     username: Option<String>,
     new_password: String,
     confirm_password: String,

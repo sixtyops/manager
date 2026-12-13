@@ -63,7 +63,6 @@ class Target:
             if self.db_path.exists():
                 raise ValueError("Use a fresh data directory for a database seed.")
             if self.name == "rust":
-                env["MANAGER_ALLOW_GENERIC_ADMIN_SETUP"] = "1"
                 self.db_path.touch(mode=0o600, exist_ok=False)
             shutil.copyfile(seed_db, self.db_path)
 
@@ -133,6 +132,7 @@ class Target:
 
             command = self.start_command
             if self.name == "rust":
+                env["MANAGER_ALLOW_GENERIC_ADMIN_SETUP"] = "1"
                 root_key = ec.generate_private_key(ec.SECP256R1())
                 name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Acceptance FIDO Root")])
                 root = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
