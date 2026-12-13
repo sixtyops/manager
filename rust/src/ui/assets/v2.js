@@ -854,13 +854,19 @@ function renderFleet() {
       expanded: siteExpanded,
       health: worstDeviceHealth(siteDevices),
     });
-    if (!siteExpanded) continue;
+    if (!siteExpanded) {
+      for (const d of siteDevices) seenDevices.add(String(d.id));
+      continue;
+    }
     for (const ap of aps) {
       const kids = (ap.cpes || []).filter((c) => filteredIds.has(String(c.id)));
       const apEntry = pushDevice(ap, 1);
       if (apEntry) {
         apEntry.childCount = kids.length;
         apEntry.expanded = filterActive || !state.collapsedAps.has(String(ap.id));
+      }
+      if (apEntry && !apEntry.expanded) {
+        for (const cpe of kids) seenDevices.add(String(cpe.id));
       }
       if (apEntry && apEntry.expanded) {
         for (const cpe of kids) pushDevice(cpe, 2);
