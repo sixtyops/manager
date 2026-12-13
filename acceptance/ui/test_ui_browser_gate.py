@@ -1,0 +1,205 @@
+"""Real headless-browser UI gate for SixtyOps Manager 2.0 (Playwright + axe-core).
+
+Enforces deterministic browser-level invariants against the compiled Rust binary:
+- Zero console errors, zero uncaught page errors, zero >= 400 HTTP responses across all tabs
+- Zero WCAG 2.2 AA violations (axe-core) on desktop (1280x800) and mobile (390x844)
+- Zero horizontal page overflow at 390px mobile viewport
+- Real operator E2E flows using semantic locators (setup -> login -> recovery setup & verify ->
+  create site -> onboard device -> switch tabs -> Global Stop modal & Escape dismissal)
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+playwright_sync = pytest.importorskip("playwright.sync_api")
+axe_mod = pytest.importorskip("axe_playwright_python.sync_playwright")
+
+sync_playwright = playwright_sync.sync_playwright
+Axe = axe_mod.Axe
+
+WCAG_AA_OPTIONS = {
+    "runOnly": {
+        "type": "tag",
+        "values": ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"],
+    }
+}
+
+
+def _find_chromium_executable() -> str | None:
+    """Use an already-cached Chromium binary if Playwright's pinned version differs locally."""
+    explicit = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE")
+    if explicit and Path(explicit).is_file():
+        return explicit
+    return None
+
+
+def _launch_browser(p):
+    executable = _find_chromium_executable()
+    if executable:
+        return p.chromium.launch(headless=True, executable_path=executable)
+    try:
+        return p.chromium.launch(headless=True)
+    except Exception:
+        # Fallback to any cached Playwright headless shell on developer hosts.
+        cache_roots = (
+            Path.home() / "Library" / "Caches" / "ms-playwright",
+            Path.home() / ".cache" / "ms-playwright",
+        )
+        for root in cache_roots:
+            if not root.is_dir():
+                continue
+            for candidate in sorted(root.glob("chromium*/**/chrome-headless-shell*"), reverse=True):
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return p.chromium.launch(headless=True, executable_path=str(candidate))
+            for candidate in sorted(root.glob("chromium*/**/Chromium"), reverse=True):
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return p.chromium.launch(headless=True, executable_path=str(candidate))
+        raise
+
+
+def _assert_axe_clean(page, label: str) -> None:
+    results = Axe().run(page, options=WCAG_AA_OPTIONS)
+    violations = results.response.get("violations", [])
+    if violations:
+        summary = [
+            f"{v['id']} ({v.get('impact')}): {v.get('help')} -> "
+            f"{[n.get('target') for n in v.get('nodes', [])[:3]]}"
+            for v in violations
+        ]
+        pytest.fail(f"WCAG 2.2 AA violation(s) on {label}:\n" + "\n".join(summary))
+
+
+@pytest.mark.known_bug(
+    reason="Python v1 does not serve the Rust v2 operator console.",
+    issue="https://github.com/sixtyops/manager/issues/1303",
+)
+def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    http_errors: list[str] = []
+    screenshot_dir = os.environ.get("MANAGER_UI_SCREENSHOT_DIR")
+
+    with sync_playwright() as p:
+        browser = _launch_browser(p)
+        try:
+            # bypass_csp enables axe-core script injection without weakening the app's real CSP.
+            context = browser.new_context(
+                viewport={"width": 1280, "height": 800},
+                bypass_csp=True,
+            )
+            page = context.new_page()
+            page.on(
+                "console",
+                lambda msg: console_errors.append(msg.text)
+                if msg.type == "error"
+                else None,
+            )
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.on(
+                "response",
+                lambda res: http_errors.append(f"{res.status} {res.url}")
+                if res.status >= 400
+                else None,
+            )
+
+            # 1. Setup -> Login flow using real browser forms and semantic locators.
+            page.goto(f"{manager.url}/setup", wait_until="networkidle")
+            page.get_by_label("New password").fill(admin_password)
+            page.get_by_label("Confirm password").fill(admin_password)
+            with page.expect_navigation(timeout=15000):
+                page.get_by_role("button", name="Set password").click()
+            assert page.url.endswith("/login"), f"Unexpected URL after setup: {page.url}; http={http_errors}; body={page.content()[:300]}"
+
+            page.get_by_label("Username").fill("admin")
+            page.get_by_label("Password").fill(admin_password)
+            with page.expect_navigation(timeout=15000):
+                page.get_by_role("button", name="Sign in").click()
+            assert page.url == f"{manager.url}/", f"Unexpected URL after login: {page.url}; http={http_errors}"
+            page.wait_for_load_state("networkidle")
+
+            # Wait for initial dashboard loads to settle.
+            page.get_by_role("banner").get_by_text("admin", exact=True).first.wait_for(timeout=10000)
+            page.get_by_role("button", name="Generate recovery key").wait_for(timeout=10000)
+
+            # 2. Recovery key setup & verification directly from the UI.
+            page.get_by_role("button", name="Generate recovery key").click()
+            recovery_key_el = page.locator("#recovery-key-value")
+            recovery_key_el.wait_for(state="visible", timeout=10000)
+            recovery_key = recovery_key_el.inner_text().strip()
+            assert len(recovery_key) >= 16
+
+            page.get_by_label("Confirm recovery key").fill(recovery_key)
+            page.get_by_role("button", name="Verify & unlock").click()
+            page.locator("#recovery-panel").wait_for(state="hidden", timeout=10000)
+
+            # 3. Create a Site and onboard a Device through accessible <dialog> modals.
+            page.get_by_role("button", name="Add site").click()
+            page.get_by_label("Site name").fill("Lab Bench A")
+            page.get_by_role("button", name="Create site").click()
+            page.locator("#site-dialog").wait_for(state="hidden", timeout=10000)
+
+            page.get_by_role("button", name="Add device").click()
+            device_dialog = page.locator("#device-dialog")
+            device_dialog.get_by_label("IP address").fill("100.66.52.249")
+            device_dialog.get_by_label("Model").fill("TNA-301")
+            device_dialog.get_by_label("Device username").fill("admin")
+            device_dialog.get_by_label("Device password").fill("bench-device-password")
+            device_dialog.get_by_role("button", name="Add device").click()
+            device_dialog.wait_for(state="hidden", timeout=10000)
+
+            page.get_by_role("cell", name="100.66.52.249").wait_for(timeout=10000)
+            page.get_by_role("cell", name="Lab Bench A").wait_for(timeout=10000)
+
+            if screenshot_dir:
+                out = Path(screenshot_dir)
+                out.mkdir(parents=True, exist_ok=True)
+                page.screenshot(path=str(out / "desktop-fleet.png"), full_page=True)
+
+            # 4. Walk every tab and verify WCAG 2.2 AA (axe-core) on desktop.
+            for tab_name in (
+                "Fleet",
+                "Firmware & Rollouts",
+                "Config Compliance",
+                "Hardware YubiKey Arming",
+                "Audit",
+            ):
+                page.get_by_role("tab", name=tab_name).click()
+                _assert_axe_clean(page, f"desktop tab '{tab_name}'")
+                if screenshot_dir and tab_name in ("Hardware YubiKey Arming", "Config Compliance"):
+                    slug = tab_name.lower().replace(" ", "-").replace("&", "and")
+                    page.screenshot(path=str(Path(screenshot_dir) / f"desktop-{slug}.png"), full_page=True)
+
+            # 5. Global Stop modal opens cleanly, Escape dismisses it, and activation updates UI.
+            page.get_by_role("tab", name="Fleet").click()
+            page.get_by_role("button", name="Global Stop").click()
+            stop_dialog = page.locator("#stop-dialog")
+            stop_dialog.wait_for(state="visible", timeout=5000)
+            page.keyboard.press("Escape")
+            stop_dialog.wait_for(state="hidden", timeout=5000)
+
+            page.get_by_role("button", name="Global Stop").click()
+            stop_dialog.get_by_label("Reason for stopping fleet writes").fill("Browser gate check")
+            stop_dialog.get_by_role("button", name="Activate Global Stop").click()
+            stop_dialog.wait_for(state="hidden", timeout=10000)
+            page.get_by_text("Browser gate check").first.wait_for(timeout=10000)
+
+            # 6. Mobile viewport (390x844): zero horizontal overflow + WCAG 2.2 AA clean.
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.wait_for_timeout(150)
+            overflow = page.evaluate(
+                "() => document.documentElement.scrollWidth - window.innerWidth"
+            )
+            assert overflow <= 0, f"Mobile horizontal overflow detected: {overflow}px"
+            _assert_axe_clean(page, "mobile 390x844 Fleet")
+            if screenshot_dir:
+                page.screenshot(path=str(Path(screenshot_dir) / "mobile-fleet.png"), full_page=True)
+
+            assert console_errors == [], f"Browser console errors: {console_errors}"
+            assert page_errors == [], f"Uncaught page errors: {page_errors}"
+            assert http_errors == [], f"HTTP >=400 responses during UI flows: {http_errors}"
+        finally:
+            browser.close()

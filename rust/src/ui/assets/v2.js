@@ -1,37 +1,1137 @@
 'use strict';
-const $=(selector)=>document.querySelector(selector);
-const node=(tag,text='',cls='')=>{const el=document.createElement(tag);el.textContent=text;if(cls)el.className=cls;return el;};
-const notice=(message,error=false)=>{const el=$('#notice');el.textContent=message;el.className=error?'notice-error':'';};
-async function api(path,options={}){const response=await fetch(path,{credentials:'same-origin',...options,headers:{...(options.body instanceof FormData?{}:{'Content-Type':'application/json'}),...(options.headers||{})}});const text=await response.text();let data={};try{data=text?JSON.parse(text):{};}catch{data={detail:text};}if(!response.ok)throw Error(data.detail||`Request failed (${response.status})`);return data;}
-const json=(value)=>({method:'POST',body:JSON.stringify(value)});
-function value(o,...keys){for(const key of keys){if(o&&o[key]!==undefined&&o[key]!==null)return String(o[key]);}return '—';}
-function fillEmpty(body,cols,msg){const tr=node('tr');const td=node('td',msg,'empty');td.colSpan=cols;tr.append(td);body.replaceChildren(tr);}
-async function loadIdentity(){try{const me=await api('/api/users/me');$('#signed-in').textContent=me.username;$('#role').textContent=me.role;$('#role').dataset.role=me.role;}catch(e){notice(e.message,true);}}
-async function loadStop(){try{const stop=await api('/api/config/stop');const banner=$('.stop-banner');banner.dataset.stopped=String(Boolean(stop.stopped));$('#stop-state').textContent=stop.stopped?`Active: ${stop.reason||'No reason supplied'}`:'Clear. New approved work can be admitted.';$('#stop-action').textContent=stop.stopped?'Global Stop is active':'Activate Global Stop';$('#stop-action').disabled=Boolean(stop.stopped);}catch(e){$('#stop-state').textContent=`Could not read stop state: ${e.message}`;}}
-async function loadFleet(){const body=$('#fleet-rows');try{const results=await Promise.all(['/api/aps','/api/cpes','/api/switches'].map((path)=>api(path)));const rows=results.flatMap((data)=>data.aps||data.cpes||data.switches||[]);body.replaceChildren();if(!rows.length){fillEmpty(body,9,'No devices in inventory.');return;}for(const d of rows){const tr=node('tr');const status=value(d,'measured_status','status');const vals=[value(d,'name','hostname','id'),value(d,'vendor'),value(d,'model'),value(d,'role').toUpperCase(),value(d,'ip'),status,value(d,'firmware_version','firmware'),value(d,'last_seen_at')];for(let i=0;i<vals.length;i++){const td=node('td');td.textContent=vals[i];if(i===5||i===1){const tone=i===5?(vals[i]==='online'?'online':vals[i]==='offline'?'offline':''):'vendor';const pill=node('span',vals[i],`pill ${tone}`);td.replaceChildren(pill);}tr.append(td);}const td=node('td');const actions=node('div','','actions');if(d.id&&d.pending_fingerprint){const b=node('button','Approve TLS pin','button small');b.type='button';b.addEventListener('click',async()=>{try{await api(`/api/devices/${encodeURIComponent(d.id)}/pin-approval`,json({fingerprint:d.pending_fingerprint}));notice('TLS pin approved.');await loadFleet();}catch(e){notice(e.message,true);}});actions.append(b);}if(d.ip){const b=node('button','Back up config','button small');b.type='button';b.addEventListener('click',async()=>{try{const result=await api(`/api/configs/${encodeURIComponent(d.ip)}/poll`,{...json({}),headers:{'Idempotency-Key':crypto.randomUUID()}});notice(`Config backup started: ${value(result,'status_url','id')}`);}catch(e){notice(e.message,true);}});actions.append(b);}td.append(actions);tr.append(td);body.append(tr);}}catch(e){fillEmpty(body,9,`Inventory unavailable: ${e.message}`);notice(`Inventory error: ${e.message}`,true);}}
-function showRollout(rollout){const box=$('#rollout-list'),id=value(rollout,'id','rollout_id');if(id==='—'){box.prepend(node('pre',JSON.stringify(rollout,null,2)));return;}const row=node('article','','item');const content=node('div','','item-main');content.append(node('strong',`Rollout ${id}`));content.append(node('p',`Order: CPE → AP → switch · Held: ${value(rollout,'held_reason','reason')}`));content.append(node('code',`Plan digest: ${value(rollout,'plan_digest')}`));row.append(content);const actions=node('div','','actions');const prefill=node('button','Arm this plan','button small');prefill.type='button';prefill.addEventListener('click',()=>{$('#arm-work [name=plan_digest]').value=value(rollout,'plan_digest');$('#arm-work [name=window_key]').value=value(rollout,'window_key');$('#arm-work').scrollIntoView({behavior:'smooth'});});actions.append(prefill);for(const action of ['Inspect','Step','Resume','Cancel']){const button=node('button',action,'button small');button.type='button';button.addEventListener('click',async()=>{try{const result=action==='Inspect'?await api(`/api/firmware/rollouts/${encodeURIComponent(id)}`):await api(`/api/firmware/rollouts/${encodeURIComponent(id)}/${action.toLowerCase()}`,json({}));if(action==='Inspect')showRollout(result);else notice(`Rollout ${action.toLowerCase()} request accepted.`);}catch(e){notice(e.message,true);}});actions.append(button);}row.append(actions);box.prepend(row);}
-async function loadKeys(){const box=$('#key-list');try{const result=await api('/api/arming/keys');const keys=Array.isArray(result)?result:(result.keys||[]);box.replaceChildren();if(!keys.length){box.append(node('p','No hardware keys registered.'));return;}for(const key of keys){const row=node('div','','item');row.append(node('span',`${value(key,'label')} · ${value(key,'credential_id','id')}`,'item-main'));if(!key.revoked_at){const b=node('button','Revoke','button small');b.type='button';b.addEventListener('click',async()=>{try{await api(`/api/arming/keys/${encodeURIComponent(key.id)}`,{method:'DELETE'});await loadKeys();notice('Hardware key revoked.');}catch(e){notice(e.message,true);}});row.append(b);}box.append(row);}}catch(e){box.textContent=`Could not load keys: ${e.message}`;}}
-async function loadStandards(){const box=$('#standards-list');try{const result=await api('/api/standards?scope=global');const data=Array.isArray(result)?result:(result.assignments||result.standards||[]);box.replaceChildren();if(!data.length){box.append(node('p','No scoped standards are configured.'));return;}for(const item of data){const row=node('div',`${value(item,'scope','scope_level')} · ${value(item,'key','name')} · ${value(item,'value')}`,'item');box.append(row);}}catch(e){box.textContent=`Could not load standards: ${e.message}`;}}
-async function loadDrift(){const body=$('#drift-rows'),summary=$('#drift-summary'),error=$('#drift-error'),status=$('#drift-filter').value;error.textContent='';fillEmpty(body,7,'Loading compliance…');try{const query=new URLSearchParams({limit:'200'});if(status!=='all')query.set('status',status);const result=await api(`/api/standards/drift?${query}`);const counts=result.summary||{};summary.replaceChildren();for(const [key,label] of [['compliant','Compliant'],['drift','Drift'],['unknown','Unknown']])summary.append(node('span',`${label}: ${value(counts,key)}`,`pill ${key}`));body.replaceChildren();if(!(result.items||[]).length){fillEmpty(body,7,'No matching managed fields.');return;}for(const item of result.items){const tr=node('tr');const cells=[value(item,'ip'),value(item,'vendor'),value(item,'field'),display(item.expected),display(item.observed),value(item,'status'),value(item,'source')];for(let i=0;i<cells.length;i++){const td=node('td');if(i===5){td.append(node('span',cells[i],`pill ${cells[i]}`));}else td.textContent=cells[i];tr.append(td);}body.append(tr);}}catch(e){summary.textContent='Compliance status unavailable';fillEmpty(body,7,'Compliance could not be loaded.');error.textContent=`Could not load fleet compliance: ${e.message}`;}}
-function display(value){if(value===null||value===undefined)return '—';if(typeof value==='object'&&value.secret)return 'Secret reference';return typeof value==='string'?value:JSON.stringify(value);}
-async function loadAudit(){const body=$('#audit-rows');try{const result=await api('/api/audit');const events=Array.isArray(result)?result:(result.items||result.events||result.audit||[]);body.replaceChildren();if(!events.length){fillEmpty(body,4,'No recent audit events.');return;}for(const event of events.slice(0,25)){const tr=node('tr');for(const v of [value(event,'timestamp','created_at','at'),value(event,'actor'),value(event,'action'),value(event,'result','outcome')])tr.append(node('td',v));body.append(tr);}}catch(e){fillEmpty(body,4,`Audit unavailable: ${e.message}`);}}
-function bytesToBase64(bytes){let binary='';for(const b of bytes)binary+=String.fromCharCode(b);return btoa(binary).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
-function decode64(s){return Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));}
-function cbor(bytes){let i=0;function read(){const first=bytes[i++],major=first>>5,ai=first&31;let n;if(ai<24)n=ai;else if(ai===24)n=bytes[i++];else if(ai===25){n=(bytes[i]<<8)|bytes[i+1];i+=2;}else if(ai===26){n=new DataView(bytes.buffer,bytes.byteOffset+i,4).getUint32(0);i+=4;}else if(ai===27){n=new DataView(bytes.buffer,bytes.byteOffset+i,8).getBigUint64(0);i+=8;}else throw Error('Unsupported CBOR length');if(major===0)return n;if(major===1)return -1-n;if(major===2){const v=bytes.slice(i,i+n);i+=n;return v;}if(major===3){const v=new TextDecoder().decode(bytes.slice(i,i+n));i+=n;return v;}if(major===4){const a=[];for(let j=0;j<n;j++)a.push(read());return a;}if(major===5){const m=new Map();for(let j=0;j<n;j++)m.set(read(),read());return m;}if(major===7&&ai===20)return false;if(major===7&&ai===21)return true;if(major===7&&ai===22)return null;throw Error('Unsupported CBOR value');}return {value:read(),offset:i};}
-function formData(form){return Object.fromEntries(new FormData(form).entries());}
-function bindForms(){
- $('#stop-action').addEventListener('click',()=>{$('#stop-form').reset();$('#stop-dialog').showModal();});
- $('#stop-cancel').addEventListener('click',()=>$('#stop-dialog').close());
- $('#stop-form').addEventListener('submit',async ev=>{ev.preventDefault();const formEl=ev.currentTarget;const reason=formData(formEl).reason.trim();if(!reason)return;try{await api('/api/config/stop',json({stopped:true,reason}));$('#stop-dialog').close();await loadStop();notice('Global Stop activated.');}catch(e){notice(e.message,true);}});
- $('#refresh-fleet').addEventListener('click',loadFleet);
- $('#drift-filter').addEventListener('change',loadDrift);
- $('#key-register').addEventListener('submit',async ev=>{ev.preventDefault();const formEl=ev.currentTarget,status=$('#key-result');status.textContent='';status.className='';try{if(!navigator.credentials)throw Error('This browser does not support WebAuthn.');const form=formData(formEl);const challenge=await api('/api/arming/keys/challenge',json({label:form.label}));const userId=new Uint8Array(8);new DataView(userId.buffer).setBigUint64(0,BigInt(challenge.id));const credential=await navigator.credentials.create({publicKey:{challenge:decode64(challenge.challenge),rp:{id:location.hostname,name:'SixtyOps Manager'},user:{id:userId,name:form.label,displayName:form.label},pubKeyCredParams:[{type:'public-key',alg:-7}],attestation:'direct',authenticatorSelection:{authenticatorAttachment:'cross-platform',residentKey:'discouraged',userVerification:'required'},timeout:60000}});const parsed=cbor(new Uint8Array(credential.response.attestationObject)).value;const authData=parsed.get('authData'),stmt=parsed.get('attStmt'),coseStart=55+new DataView(authData.buffer,authData.byteOffset,authData.byteLength).getUint16(53);const keyMap=cbor(authData.slice(coseStart)).value;const x=keyMap.get(-2),y=keyMap.get(-3);if(!(x instanceof Uint8Array)||!(y instanceof Uint8Array)||x.length!==32||y.length!==32)throw Error('Invalid P-256 public key');const publicKey=new Uint8Array(65);publicKey[0]=4;publicKey.set(x,1);publicKey.set(y,33);const x5c=stmt.get('x5c')||[];await api('/api/arming/keys',json({challenge_id:challenge.id,credential_id:bytesToBase64(new Uint8Array(credential.rawId)),public_key_sec1:bytesToBase64(publicKey),client_data_json:bytesToBase64(new Uint8Array(credential.response.clientDataJSON)),authenticator_data:bytesToBase64(authData),attestation_x5c:x5c.map(bytesToBase64),attestation_signature:bytesToBase64(stmt.get('sig')||new Uint8Array()),attestation_format:parsed.get('fmt'),label:form.label}));status.textContent=`Hardware key "${form.label}" registered.`;notice('Hardware key registered.');formEl.reset();await loadKeys();}catch(e){status.textContent=e.message;status.className='notice-error';notice(e.message,true);}});
- $('#arm-work').addEventListener('submit',async ev=>{ev.preventDefault();const formEl=ev.currentTarget,status=$('#grant-result');status.textContent='';status.className='';try{const form=formData(formEl);const challenge=await api('/api/arming/challenges',json({plan_digest:form.plan_digest,window_key:form.window_key}));const allowCredentials=(challenge.allow_credentials||[]).map(id=>({type:'public-key',id:decode64(id),transports:['usb','nfc']}));if(!allowCredentials.length)throw Error('No active hardware keys registered. Register a YubiKey first.');const assertion=await navigator.credentials.get({publicKey:{challenge:decode64(challenge.challenge),rpId:location.hostname,allowCredentials,userVerification:'required',timeout:60000}});const result=await api('/api/arming/verify',json({challenge_id:challenge.id,credential_id:bytesToBase64(new Uint8Array(assertion.rawId)),client_data_json:bytesToBase64(new Uint8Array(assertion.response.clientDataJSON)),authenticator_data:bytesToBase64(new Uint8Array(assertion.response.authenticatorData)),signature:bytesToBase64(new Uint8Array(assertion.response.signature))}));status.textContent=`Active grant ${value(result,'id')} expires ${value(result,'expires_at')}`;notice('Work armed with hardware key.');}catch(e){status.textContent=e.message;status.className='notice-error';notice(e.message,true);}});
- $('#config-preview').addEventListener('submit',async ev=>{ev.preventDefault();const f=formData(ev.currentTarget),result=$('#config-result');try{const draft={scope:{level:f.level,id:f.id},apply_method:f.apply_method,standard:JSON.parse(f.standard)};const preview=await api('/api/config-jobs/preview',json(draft));result.replaceChildren(node('p',`Classification: ${value(preview,'change_class')}`,'pill '+(preview.change_class==='Safe'?'safe':'unknown')));for(const target of preview.targets||[]){result.append(node('div',`${value(target,'vendor')} ${value(target,'model')} · ${value(target,'class')} · ${target.held?'Held':'Eligible'}`,'item'));}if(preview.proof&&preview.change_class==='Safe'){const actions=node('div','','actions');const approve=node('button','Approve preview','button primary');approve.type='button';approve.addEventListener('click',async()=>{try{const approved=await api('/api/config-jobs/approve',{...json({draft,proof:preview.proof}),headers:{'Idempotency-Key':crypto.randomUUID()}});const jobId=value(approved,'job_id','id');result.append(node('p',`Approved job ${jobId}`));const run=node('button','Run approved job','button');run.type='button';run.addEventListener('click',async()=>{try{const outcome=await api(`/api/config-jobs/${encodeURIComponent(jobId)}/run`,json({}));result.append(node('pre',JSON.stringify(outcome,null,2)));}catch(e){result.append(node('p',`Run held: ${e.message}`,'notice-error'));}});actions.append(run);notice(`Config job approved: ${jobId}`);}catch(e){notice(e.message,true);}});actions.append(approve);const arm=node('button','Arm this plan','button');arm.type='button';arm.addEventListener('click',()=>{$('#arm-work [name=plan_digest]').value=value(preview,'plan_digest');$('#arm-work').scrollIntoView({behavior:'smooth'});});actions.append(arm);result.append(actions);}else{result.append(node('p','Unknown or held capability. Approval is unavailable.','pill unknown'));}result.append(node('pre',JSON.stringify(preview,null,2)));}catch(e){result.replaceChildren(node('p',`Preview failed: ${e.message}`,'notice-error'));}});
- $('#rollout-create').addEventListener('submit',async ev=>{ev.preventDefault();try{const form=formData(ev.currentTarget);const result=await api('/api/firmware/rollouts',json(form));showRollout(result);notice(`Rollout created: ${value(result,'id','rollout_id')}`);}catch(e){notice(e.message,true);}});
- $('#firmware-upload').addEventListener('submit',async ev=>{ev.preventDefault();try{const data=new FormData(ev.currentTarget);const file=data.get('file');if(!(file instanceof File)||!file.size)throw Error('Select a non-empty firmware file.');if(!crypto.subtle)throw Error('SHA-256 hashing requires HTTPS or localhost.');const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer())),b=>b.toString(16).padStart(2,'0')).join('');data.set('sha256',digest);const response=await fetch('/api/upload-firmware',{method:'POST',credentials:'same-origin',body:data});if(!response.ok){let msg=`Request failed (${response.status})`;try{const body=await response.json();if(body.detail)msg=body.detail;}catch{}throw Error(msg);}notice(`Firmware uploaded (${digest.slice(0,12)}…).`);}catch(e){notice(e.message,true);}});
- $('#firmware-approve').addEventListener('submit',async ev=>{ev.preventDefault();try{const f=formData(ev.currentTarget);await api('/api/firmware/approve',json(f));notice('Firmware release approved.');}catch(e){notice(e.message,true);}});
- $('#backup-create').addEventListener('click',async()=>{try{const result=await api('/api/backups',json({}));$('#backup-result').textContent=`Encrypted backup created: ${value(result,'backup_id','id')}`;}catch(e){notice(e.message,true);}});
+
+const $ = (selector) => document.querySelector(selector);
+const $$ = (selector) => Array.from(document.querySelectorAll(selector));
+
+const state = {
+  sites: [],
+  devices: [],
+  activeTab: 'fleet',
+  confirmCallback: null,
+};
+
+function node(tag, text = '', cls = '') {
+  const el = document.createElement(tag);
+  if (text !== '') el.textContent = text;
+  if (cls) el.className = cls;
+  return el;
 }
-async function start(){bindForms();const utc=new Date().toISOString().slice(0,10);$('#arm-work [name=window_key]').value=utc;$('#rollout-create [name=window_key]').value=utc;await Promise.all([loadIdentity(),loadStop(),loadFleet(),loadKeys(),loadStandards(),loadDrift(),loadAudit()]);window.setInterval(loadStop,15000);}
-document.addEventListener('DOMContentLoaded',start);
+
+function notice(message, error = false) {
+  const el = $('#notice');
+  if (!el) return;
+  el.textContent = message;
+  el.className = error ? 'statusbar-notice notice-error' : 'statusbar-notice';
+}
+
+function setStatus(selector, message, error = false) {
+  const el = $(selector);
+  if (!el) return;
+  el.textContent = message;
+  el.className = error ? 'notice-error' : 'notice-ok';
+}
+
+function setInlineError(selector, message, retryFn = null) {
+  const el = $(selector);
+  if (!el) return;
+  el.replaceChildren();
+  if (!message) {
+    el.hidden = true;
+    return;
+  }
+  el.hidden = false;
+  el.append(node('span', message));
+  if (retryFn) {
+    const btn = node('button', 'Retry', 'button small');
+    btn.type = 'button';
+    btn.addEventListener('click', retryFn);
+    el.append(btn);
+  }
+}
+
+async function api(path, options = {}) {
+  const headers = {
+    ...(options.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+    ...(options.headers || {}),
+  };
+  const response = await fetch(path, { credentials: 'same-origin', ...options, headers });
+  const text = await response.text();
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { detail: text };
+  }
+  if (!response.ok) {
+    throw Error(data.detail || `Request failed (${response.status})`);
+  }
+  return data;
+}
+
+const json = (value) => ({ method: 'POST', body: JSON.stringify(value) });
+
+function value(obj, ...keys) {
+  for (const key of keys) {
+    if (obj && obj[key] !== undefined && obj[key] !== null && obj[key] !== '') {
+      return String(obj[key]);
+    }
+  }
+  return '—';
+}
+
+function formatTime(raw) {
+  if (raw === null || raw === undefined || raw === '' || raw === '—') return '—';
+  let ms;
+  if (typeof raw === 'number') {
+    ms = raw > 1e12 ? raw : raw * 1000;
+  } else if (/^\d+$/.test(String(raw))) {
+    const n = Number(raw);
+    ms = n > 1e12 ? n : n * 1000;
+  } else {
+    ms = Date.parse(String(raw));
+  }
+  if (!Number.isFinite(ms)) return String(raw);
+  const d = new Date(ms);
+  const iso = d.toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+  const diffSec = Math.round((ms - Date.now()) / 1000);
+  const abs = Math.abs(diffSec);
+  let rel = '';
+  if (abs < 60) rel = diffSec >= 0 ? `in ${abs}s` : `${abs}s ago`;
+  else if (abs < 3600) rel = diffSec >= 0 ? `in ${Math.round(abs / 60)}m` : `${Math.round(abs / 60)}m ago`;
+  else if (abs < 86400) rel = diffSec >= 0 ? `in ${Math.round(abs / 3600)}h` : `${Math.round(abs / 3600)}h ago`;
+  return rel ? `${iso} (${rel})` : iso;
+}
+
+function fillEmpty(body, cols, msg, actionLabel = '', actionFn = null) {
+  const tr = node('tr');
+  const td = node('td', '', 'empty');
+  td.colSpan = cols;
+  td.append(node('span', msg));
+  if (actionLabel && actionFn) {
+    td.append(document.createTextNode(' '));
+    const btn = node('button', actionLabel, 'button primary small');
+    btn.type = 'button';
+    btn.addEventListener('click', actionFn);
+    td.append(btn);
+  }
+  tr.append(td);
+  body.replaceChildren(tr);
+}
+
+function setKpi(id, text, tone = '', muted = false) {
+  const valueEl = $(id);
+  if (!valueEl) return;
+  valueEl.textContent = text;
+  const card = valueEl.closest('.stat-card');
+  if (!card) return;
+  if (tone) card.dataset.tone = tone;
+  else delete card.dataset.tone;
+  card.dataset.muted = String(Boolean(muted));
+}
+
+function switchTab(name) {
+  state.activeTab = name;
+  for (const btn of $$('.tab')) {
+    const active = btn.dataset.tab === name;
+    btn.setAttribute('aria-selected', String(active));
+  }
+  for (const panel of $$('.tab-panel')) {
+    panel.hidden = panel.id !== `panel-${name}`;
+  }
+}
+
+function openConfirm(title, message, acceptLabel, onConfirm) {
+  $('#confirm-title').textContent = title;
+  $('#confirm-message').textContent = message;
+  $('#confirm-accept').textContent = acceptLabel;
+  state.confirmCallback = onConfirm;
+  $('#confirm-dialog').showModal();
+}
+
+function display(val) {
+  if (val === null || val === undefined) return '—';
+  if (typeof val === 'object' && val.secret) return 'Secret reference';
+  return typeof val === 'string' ? val : JSON.stringify(val);
+}
+
+function siteNameById(id) {
+  const match = state.sites.find((s) => String(s.id) === String(id));
+  return match ? match.name : (id ? `Site ${id}` : '—');
+}
+
+function updateFreshness() {
+  const el = $('#bar-freshness');
+  if (el) el.textContent = `Updated ${new Date().toISOString().slice(11, 19)} UTC`;
+}
+
+async function loadIdentity() {
+  try {
+    const me = await api('/api/users/me');
+    $('#signed-in').textContent = me.username;
+    $('#role').textContent = me.role;
+    $('#role').dataset.role = me.role;
+  } catch (e) {
+    notice(e.message, true);
+  }
+}
+
+async function loadStop() {
+  try {
+    const stop = await api('/api/config/stop');
+    const stopped = Boolean(stop.stopped);
+    const banner = $('#stop-banner');
+    banner.dataset.stopped = String(stopped);
+    $('#stop-state').textContent = stopped
+      ? `Active: ${stop.reason || 'No reason supplied'}. New fleet writes are halted.`
+      : 'Clear. Approved and YubiKey-armed work can run.';
+    const pill = $('#stop-pill');
+    pill.textContent = stopped ? '■ Stopped' : '● Clear';
+    pill.className = stopped ? 'pill danger' : 'pill online';
+    const actionBtn = $('#stop-action');
+    actionBtn.textContent = stopped ? 'Stop active' : 'Global Stop';
+    actionBtn.disabled = stopped;
+    $('#bar-stop-dot').className = stopped ? 'dot danger' : 'dot online';
+    $('#bar-stop-text').textContent = stopped
+      ? `Global Stop ACTIVE: ${stop.reason || 'Halted'}`
+      : 'Global Stop: Clear';
+  } catch (e) {
+    $('#stop-state').textContent = `Could not read stop state: ${e.message}`;
+  }
+}
+
+async function loadRecovery() {
+  const panel = $('#recovery-panel');
+  try {
+    const res = await api('/api/recovery/status');
+    if (res.status === 'verified') {
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = false;
+    if (res.status === 'unverified') {
+      $('#recovery-copy').textContent = 'A recovery key was generated but not yet verified. Paste it below to unlock encrypted device credentials, or regenerate.';
+      $('#recovery-setup-btn').textContent = 'Regenerate unverified key';
+      $('#recovery-verify-form').hidden = false;
+    } else {
+      $('#recovery-copy').textContent = 'Generate and verify a recovery key before onboarding devices with encrypted credentials.';
+      $('#recovery-setup-btn').textContent = 'Generate recovery key';
+      $('#recovery-verify-form').hidden = true;
+    }
+  } catch {
+    panel.hidden = true;
+  }
+}
+
+function populateSiteSelectors() {
+  const filter = $('#fleet-site-filter');
+  const prevFilter = filter.value;
+  filter.replaceChildren(node('option', 'All sites'));
+  filter.firstChild.value = 'all';
+
+  const modalSelect = $('#device-site-select');
+  modalSelect.replaceChildren();
+
+  const stdScope = $('#standards-scope');
+  const prevScope = stdScope.value || 'global:all';
+  stdScope.replaceChildren(node('option', 'Global'));
+  stdScope.firstChild.value = 'global:all';
+
+  for (const s of state.sites) {
+    const opt1 = node('option', s.name);
+    opt1.value = String(s.id);
+    filter.append(opt1);
+
+    const opt2 = node('option', s.name);
+    opt2.value = String(s.id);
+    modalSelect.append(opt2);
+
+    const opt3 = node('option', `Site: ${s.name}`);
+    opt3.value = `site:${s.id}`;
+    stdScope.append(opt3);
+  }
+  if (!state.sites.length) {
+    const emptyOpt = node('option', 'Create a site first');
+    emptyOpt.value = '';
+    modalSelect.append(emptyOpt);
+  }
+  if (Array.from(filter.options).some((o) => o.value === prevFilter)) filter.value = prevFilter;
+  if (Array.from(stdScope.options).some((o) => o.value === prevScope)) stdScope.value = prevScope;
+}
+
+function populateParentApSelector() {
+  const select = $('#device-parent-select');
+  select.replaceChildren(node('option', 'None'));
+  select.firstChild.value = '';
+  for (const d of state.devices) {
+    if (String(d.role).toLowerCase() !== 'ap') continue;
+    const opt = node('option', `${d.ip} · ${d.model} (${siteNameById(d.site_id)})`);
+    opt.value = String(d.id);
+    select.append(opt);
+  }
+}
+
+function renderFleet() {
+  const body = $('#fleet-rows');
+  const siteFilter = $('#fleet-site-filter').value;
+  const statusFilter = $('#fleet-status-filter').value;
+  const query = ($('#fleet-search').value || '').trim().toLowerCase();
+
+  const filtered = state.devices.filter((d) => {
+    if (siteFilter !== 'all' && String(d.site_id) !== siteFilter) return false;
+    const status = value(d, 'measured_status', 'status').toLowerCase();
+    if (statusFilter === 'online' && status !== 'online') return false;
+    if (statusFilter === 'offline' && status === 'online') return false;
+    if (statusFilter === 'pending_pin' && !d.pending_fingerprint) return false;
+    if (query) {
+      const hay = `${d.ip} ${d.vendor} ${d.model} ${d.role} ${siteNameById(d.site_id)}`.toLowerCase();
+      if (!hay.includes(query)) return false;
+    }
+    return true;
+  });
+
+  body.replaceChildren();
+  if (!state.devices.length) {
+    fillEmpty(
+      body,
+      9,
+      'No devices onboarded yet.',
+      'Add first device',
+      () => openDeviceModal(),
+    );
+    return;
+  }
+  if (!filtered.length) {
+    fillEmpty(body, 9, 'No devices match the active filter.');
+    return;
+  }
+
+  for (const d of filtered) {
+    const status = value(d, 'measured_status', 'status').toLowerCase();
+    const tr = node('tr');
+    if (status === 'offline' || status === 'unreachable' || status === 'error') {
+      tr.className = 'row-danger';
+    } else if (d.pending_fingerprint) {
+      tr.className = 'row-warning';
+    }
+
+    const ipCell = node('td', value(d, 'ip', 'name', 'id'), 'mono');
+    const siteCell = node('td', siteNameById(d.site_id));
+    const vendorCell = node('td');
+    vendorCell.append(node('span', value(d, 'vendor'), 'pill'));
+    const modelCell = node('td', value(d, 'model'));
+    const roleCell = node('td', value(d, 'role').toUpperCase());
+
+    const statusCell = node('td');
+    const cue = status === 'online' ? '● ' : d.pending_fingerprint ? '▲ ' : '■ ';
+    const tone = status === 'online' ? 'online' : d.pending_fingerprint ? 'warning' : 'offline';
+    const label = d.pending_fingerprint && status !== 'online' ? 'pin pending' : status;
+    statusCell.append(node('span', `${cue}${label}`, `pill ${tone}`));
+
+    const fwCell = node('td', value(d, 'firmware_version', 'firmware'), 'mono');
+    const seenCell = node('td', formatTime(d.last_seen_at ?? d.last_seen));
+
+    const actionCell = node('td');
+    const actions = node('div', '', 'actions');
+    if (d.id && d.pending_fingerprint) {
+      const approveBtn = node('button', 'Approve TLS pin', 'button primary small');
+      approveBtn.type = 'button';
+      approveBtn.addEventListener('click', async () => {
+        try {
+          await api(`/api/devices/${encodeURIComponent(d.id)}/pin-approval`, json({ fingerprint: d.pending_fingerprint }));
+          notice(`TLS pin approved for ${d.ip}.`);
+          await loadFleet();
+        } catch (e) {
+          notice(e.message, true);
+        }
+      });
+      actions.append(approveBtn);
+    }
+    if (d.ip) {
+      const backupBtn = node('button', 'Back up config', 'button small');
+      backupBtn.type = 'button';
+      backupBtn.addEventListener('click', async () => {
+        try {
+          const result = await api(`/api/configs/${encodeURIComponent(d.ip)}/poll`, {
+            ...json({}),
+            headers: { 'Idempotency-Key': crypto.randomUUID() },
+          });
+          notice(`Config backup started for ${d.ip} (${value(result, 'status_url', 'id')}).`);
+        } catch (e) {
+          notice(e.message, true);
+        }
+      });
+      actions.append(backupBtn);
+    }
+    if (d.id) {
+      const delBtn = node('button', 'Remove', 'button small');
+      delBtn.type = 'button';
+      delBtn.addEventListener('click', () => {
+        openConfirm(
+          `Remove ${d.ip}?`,
+          `Remove ${d.vendor} ${d.model} (${d.ip}) from inventory. This cannot be undone.`,
+          'Remove device',
+          async () => {
+            await api(`/api/devices/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
+            notice(`Removed ${d.ip} from inventory.`);
+            await loadFleet();
+          },
+        );
+      });
+      actions.append(delBtn);
+    }
+    actionCell.append(actions);
+    tr.append(ipCell, siteCell, vendorCell, modelCell, roleCell, statusCell, fwCell, seenCell, actionCell);
+    body.append(tr);
+  }
+}
+
+async function loadFleet() {
+  setInlineError('#fleet-error', '');
+  try {
+    const [sitesRes, apsRes, cpesRes, switchesRes] = await Promise.all([
+      api('/api/sites'),
+      api('/api/aps'),
+      api('/api/cpes'),
+      api('/api/switches'),
+    ]);
+    state.sites = sitesRes.sites || [];
+    state.devices = [
+      ...(apsRes.aps || []),
+      ...(cpesRes.cpes || []),
+      ...(switchesRes.switches || []),
+    ];
+    populateSiteSelectors();
+    populateParentApSelector();
+
+    const total = state.devices.length;
+    const online = state.devices.filter((d) => value(d, 'measured_status', 'status').toLowerCase() === 'online').length;
+    const offline = total - online;
+    const pendingPins = state.devices.filter((d) => Boolean(d.pending_fingerprint)).length;
+
+    $('#fleet-meta').textContent = `${state.sites.length} site(s) · ${total} device(s)`;
+    setKpi('#kpi-online', total ? `${online} / ${total}` : '0', online > 0 ? 'ok' : '', total === 0);
+    setKpi('#kpi-offline', String(offline), offline > 0 ? 'danger' : '', offline === 0);
+    setKpi('#kpi-pins', String(pendingPins), pendingPins > 0 ? 'warning' : '', pendingPins === 0);
+
+    renderFleet();
+    updateFreshness();
+  } catch (e) {
+    setInlineError('#fleet-error', `Could not load fleet inventory: ${e.message}`, loadFleet);
+    fillEmpty($('#fleet-rows'), 9, 'Inventory unavailable.');
+  }
+}
+
+function openDeviceModal() {
+  $('#device-dialog-error').textContent = '';
+  if (!state.sites.length) {
+    notice('Create a site first before adding a device.', true);
+    $('#site-dialog-error').textContent = '';
+    $('#site-form').reset();
+    $('#site-dialog').showModal();
+    return;
+  }
+  $('#device-form').reset();
+  populateSiteSelectors();
+  populateParentApSelector();
+  $('#device-dialog').showModal();
+}
+
+function showRollout(rollout) {
+  const box = $('#rollout-list');
+  const id = value(rollout, 'id', 'rollout_id');
+  if (id === '—') {
+    box.prepend(node('pre', JSON.stringify(rollout, null, 2), 'mono-code'));
+    return;
+  }
+  const row = node('article', '', 'item');
+  const content = node('div', '', 'item-main');
+  content.append(node('strong', `Rollout #${id} · ${value(rollout, 'status')}`));
+  content.append(node('span', `Order: CPE → AP → Switch · Window: ${value(rollout, 'window_key')} · Held: ${value(rollout, 'held_reason', 'reason')}`, 'item-meta'));
+  content.append(node('code', `Digest: ${value(rollout, 'plan_digest')}`, 'mono'));
+  row.append(content);
+
+  const actions = node('div', '', 'actions wrap');
+  const prefill = node('button', 'Arm plan', 'button primary small');
+  prefill.type = 'button';
+  prefill.addEventListener('click', () => {
+    $('#arm-work [name=plan_digest]').value = value(rollout, 'plan_digest');
+    $('#arm-work [name=window_key]').value = value(rollout, 'window_key');
+    switchTab('arming');
+    notice(`Prefilled Rollout #${id} for YubiKey arming.`);
+  });
+  actions.append(prefill);
+
+  for (const action of ['Inspect', 'Step', 'Resume', 'Cancel']) {
+    const button = node('button', action, action === 'Cancel' ? 'button danger small' : 'button small');
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+      const runAction = async () => {
+        const result = action === 'Inspect'
+          ? await api(`/api/firmware/rollouts/${encodeURIComponent(id)}`)
+          : await api(`/api/firmware/rollouts/${encodeURIComponent(id)}/${action.toLowerCase()}`, json({}));
+        if (action === 'Inspect') showRollout(result);
+        else notice(`Rollout #${id} ${action.toLowerCase()} accepted.`);
+      };
+      if (action === 'Cancel') {
+        openConfirm(
+          `Cancel Rollout #${id}?`,
+          'Cancelling stops all remaining targets in this rollout permanently. Completed devices are unaffected.',
+          'Cancel rollout',
+          runAction,
+        );
+        return;
+      }
+      try {
+        await runAction();
+      } catch (e) {
+        notice(e.message, true);
+      }
+    });
+    actions.append(button);
+  }
+  row.append(actions);
+  box.prepend(row);
+}
+
+async function loadKeys() {
+  const box = $('#key-list');
+  try {
+    const result = await api('/api/arming/keys');
+    const keys = Array.isArray(result) ? result : (result.keys || []);
+    const activeCount = keys.filter((k) => !k.revoked_at).length;
+    setKpi('#kpi-keys', String(activeCount), activeCount === 0 ? 'warning' : 'ok', activeCount === 0);
+
+    box.replaceChildren();
+    if (!keys.length) {
+      box.append(node('p', 'No hardware keys registered yet. Register a YubiKey above to arm fleet writes.', 'subcopy'));
+      return;
+    }
+    for (const key of keys) {
+      const row = node('div', '', 'item');
+      const main = node('div', '', 'item-main');
+      main.append(node('strong', `${value(key, 'label')} (#${value(key, 'id')})`));
+      const meta = key.revoked_at
+        ? `Revoked ${formatTime(key.revoked_at)}`
+        : `Registered ${formatTime(key.registered_at)}`;
+      main.append(node('span', meta, 'item-meta'));
+      row.append(main);
+      if (key.revoked_at) {
+        row.append(node('span', 'Revoked', 'pill danger'));
+      } else {
+        const revokeBtn = node('button', 'Revoke', 'button small');
+        revokeBtn.type = 'button';
+        revokeBtn.addEventListener('click', () => {
+          openConfirm(
+            `Revoke hardware key "${key.label}"?`,
+            'This key can no longer arm work and any unused active grants issued by it are revoked immediately. This cannot be undone.',
+            'Revoke key',
+            async () => {
+              await api(`/api/arming/keys/${encodeURIComponent(key.id)}`, { method: 'DELETE' });
+              await loadKeys();
+              setStatus('#key-result', `Revoked key "${key.label}".`);
+              notice(`Hardware key "${key.label}" revoked.`);
+            },
+          );
+        });
+        row.append(revokeBtn);
+      }
+      box.append(row);
+    }
+  } catch (e) {
+    box.replaceChildren(node('p', `Could not load keys: ${e.message}`, 'notice-error'));
+  }
+}
+
+async function loadStandards() {
+  const box = $('#standards-list');
+  const scope = $('#standards-scope') ? $('#standards-scope').value : 'global:all';
+  const path = scope === 'global:all'
+    ? '/api/standards?scope=global:all'
+    : `/api/standards?scope=${encodeURIComponent(scope)}`;
+  try {
+    const result = await api(path);
+    const data = Array.isArray(result) ? result : (result.assignments || result.standards || []);
+    box.replaceChildren();
+    if (!data.length) {
+      box.append(node('p', 'No scoped standards are configured for this scope.', 'subcopy'));
+      return;
+    }
+    for (const item of data) {
+      const row = node('div', '', 'item');
+      const main = node('div', '', 'item-main');
+      main.append(node('strong', value(item, 'key', 'name')));
+      main.append(node('span', `${value(item, 'scope', 'scope_level')} · ${display(item.value)}`, 'item-meta'));
+      row.append(main);
+      box.append(row);
+    }
+  } catch (e) {
+    box.replaceChildren(node('p', `Could not load standards: ${e.message}`, 'notice-error'));
+  }
+}
+
+async function loadDrift() {
+  const body = $('#drift-rows');
+  const summary = $('#drift-summary');
+  const status = $('#drift-filter').value;
+  setInlineError('#drift-error', '');
+  fillEmpty(body, 7, 'Loading compliance…');
+  try {
+    const query = new URLSearchParams({ limit: '200' });
+    if (status !== 'all') query.set('status', status);
+    const result = await api(`/api/standards/drift?${query}`);
+    const counts = result.summary || {};
+    const driftCount = Number(counts.drift || 0);
+    setKpi('#kpi-drift', String(driftCount), driftCount > 0 ? 'danger' : 'ok', driftCount === 0);
+
+    summary.replaceChildren();
+    for (const [key, label] of [['compliant', '● Compliant'], ['drift', '■ Drift'], ['unknown', '▲ Unknown']]) {
+      summary.append(node('span', `${label}: ${value(counts, key)}`, `pill ${key}`));
+    }
+
+    body.replaceChildren();
+    const items = result.items || [];
+    if (!items.length) {
+      fillEmpty(body, 7, 'No matching managed fields.');
+      return;
+    }
+    for (const item of items) {
+      const tr = node('tr');
+      if (item.status === 'drift') tr.className = 'row-danger';
+      else if (item.status === 'unknown') tr.className = 'row-warning';
+      const cells = [
+        value(item, 'ip'),
+        value(item, 'vendor'),
+        value(item, 'field'),
+        display(item.expected),
+        display(item.observed),
+        value(item, 'status'),
+        value(item, 'source'),
+      ];
+      cells.forEach((cellVal, idx) => {
+        const td = node('td');
+        if (idx === 0) {
+          td.className = 'mono';
+          td.textContent = cellVal;
+        } else if (idx === 5) {
+          const cue = cellVal === 'compliant' ? '● ' : cellVal === 'drift' ? '■ ' : '▲ ';
+          td.append(node('span', `${cue}${cellVal}`, `pill ${cellVal}`));
+        } else {
+          td.textContent = cellVal;
+        }
+        tr.append(td);
+      });
+      body.append(tr);
+    }
+  } catch (e) {
+    summary.textContent = 'Compliance status unavailable';
+    setInlineError('#drift-error', `Could not load fleet compliance: ${e.message}`, loadDrift);
+    fillEmpty(body, 7, 'Compliance could not be loaded.');
+  }
+}
+
+async function loadAudit() {
+  const body = $('#audit-rows');
+  try {
+    const result = await api('/api/audit');
+    const events = Array.isArray(result) ? result : (result.items || result.events || result.audit || []);
+    body.replaceChildren();
+    if (!events.length) {
+      fillEmpty(body, 4, 'No recent audit events.');
+      return;
+    }
+    for (const event of events.slice(0, 40)) {
+      const tr = node('tr');
+      const resVal = value(event, 'result', 'outcome');
+      tr.append(node('td', formatTime(event.timestamp ?? event.created_at ?? event.at), 'mono'));
+      tr.append(node('td', value(event, 'actor')));
+      tr.append(node('td', value(event, 'action'), 'mono'));
+      const resTd = node('td');
+      const tone = resVal === 'accepted' || resVal === 'cleared' ? 'online' : resVal === 'refused' ? 'danger' : 'info';
+      resTd.append(node('span', resVal, `pill ${tone}`));
+      tr.append(resTd);
+      body.append(tr);
+    }
+  } catch (e) {
+    fillEmpty(body, 4, `Audit unavailable: ${e.message}`);
+  }
+}
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function decode64(str) {
+  return Uint8Array.from(atob(str.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+}
+
+function cbor(bytes) {
+  let i = 0;
+  function read() {
+    const first = bytes[i++];
+    const major = first >> 5;
+    const ai = first & 31;
+    let n;
+    if (ai < 24) n = ai;
+    else if (ai === 24) n = bytes[i++];
+    else if (ai === 25) { n = (bytes[i] << 8) | bytes[i + 1]; i += 2; }
+    else if (ai === 26) { n = new DataView(bytes.buffer, bytes.byteOffset + i, 4).getUint32(0); i += 4; }
+    else if (ai === 27) { n = new DataView(bytes.buffer, bytes.byteOffset + i, 8).getBigUint64(0); i += 8; }
+    else throw Error('Unsupported CBOR length');
+    if (major === 0) return n;
+    if (major === 1) return -1 - n;
+    if (major === 2) { const v = bytes.slice(i, i + n); i += n; return v; }
+    if (major === 3) { const v = new TextDecoder().decode(bytes.slice(i, i + n)); i += n; return v; }
+    if (major === 4) { const a = []; for (let j = 0; j < n; j++) a.push(read()); return a; }
+    if (major === 5) { const m = new Map(); for (let j = 0; j < n; j++) m.set(read(), read()); return m; }
+    if (major === 7 && ai === 20) return false;
+    if (major === 7 && ai === 21) return true;
+    if (major === 7 && ai === 22) return null;
+    throw Error('Unsupported CBOR value');
+  }
+  return { value: read(), offset: i };
+}
+
+function formData(form) {
+  return Object.fromEntries(new FormData(form).entries());
+}
+
+async function refreshAll() {
+  await Promise.all([
+    loadIdentity(),
+    loadStop(),
+    loadRecovery(),
+    loadFleet(),
+    loadKeys(),
+    loadStandards(),
+    loadDrift(),
+    loadAudit(),
+  ]);
+  updateFreshness();
+}
+
+function bindEvents() {
+  for (const tabBtn of $$('.tab')) {
+    tabBtn.addEventListener('click', () => switchTab(tabBtn.dataset.tab));
+  }
+
+  for (const statBtn of $$('.stat-card')) {
+    statBtn.addEventListener('click', () => {
+      if (statBtn.dataset.jumpTab) switchTab(statBtn.dataset.jumpTab);
+      if (statBtn.dataset.fleetFilter) {
+        $('#fleet-status-filter').value = statBtn.dataset.fleetFilter;
+        renderFleet();
+      }
+      if (statBtn.dataset.driftJump) {
+        $('#drift-filter').value = statBtn.dataset.driftJump;
+        loadDrift();
+      }
+    });
+  }
+
+  $('#fleet-site-filter').addEventListener('change', renderFleet);
+  $('#fleet-status-filter').addEventListener('change', renderFleet);
+  $('#fleet-search').addEventListener('input', renderFleet);
+  $('#refresh-fleet').addEventListener('click', loadFleet);
+  $('#refresh-drift').addEventListener('click', loadDrift);
+  $('#refresh-audit').addEventListener('click', loadAudit);
+  $('#refresh-all').addEventListener('click', refreshAll);
+  $('#drift-filter').addEventListener('change', loadDrift);
+  $('#standards-scope').addEventListener('change', loadStandards);
+
+  // Stop dialog
+  $('#stop-action').addEventListener('click', () => {
+    $('#stop-dialog-error').textContent = '';
+    $('#stop-form').reset();
+    $('#stop-dialog').showModal();
+  });
+  $('#stop-cancel').addEventListener('click', () => $('#stop-dialog').close());
+  $('#stop-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    const reason = formData(formEl).reason.trim();
+    if (!reason) return;
+    try {
+      await api('/api/config/stop', json({ stopped: true, reason }));
+      $('#stop-dialog').close();
+      await loadStop();
+      notice('Global Stop activated.');
+    } catch (e) {
+      $('#stop-dialog-error').textContent = e.message;
+    }
+  });
+
+  // Reusable confirm dialog
+  $('#confirm-cancel').addEventListener('click', () => {
+    state.confirmCallback = null;
+    $('#confirm-dialog').close();
+  });
+  $('#confirm-accept').addEventListener('click', async () => {
+    const fn = state.confirmCallback;
+    state.confirmCallback = null;
+    $('#confirm-dialog').close();
+    if (!fn) return;
+    try {
+      await fn();
+    } catch (e) {
+      notice(e.message, true);
+    }
+  });
+
+  // Recovery setup & verify
+  $('#recovery-setup-btn').addEventListener('click', async () => {
+    setStatus('#recovery-status-msg', '');
+    try {
+      const reset = $('#recovery-verify-form').hidden === false;
+      const res = await api('/api/recovery/setup', json({ reset_unverified: reset }));
+      $('#recovery-key-value').textContent = res.recovery_key;
+      $('#recovery-generated').hidden = false;
+      $('#recovery-verify-form').hidden = false;
+      setStatus('#recovery-status-msg', 'Recovery key generated. Save it securely, then paste below to verify.');
+    } catch (e) {
+      setStatus('#recovery-status-msg', e.message, true);
+    }
+  });
+  $('#recovery-copy-btn').addEventListener('click', async () => {
+    const key = $('#recovery-key-value').textContent;
+    if (!key) return;
+    try {
+      await navigator.clipboard.writeText(key);
+      setStatus('#recovery-status-msg', 'Recovery key copied to clipboard.');
+    } catch {
+      setStatus('#recovery-status-msg', 'Select and copy the key manually.', true);
+    }
+  });
+  $('#recovery-verify-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    try {
+      await api('/api/recovery/verify', json({ recovery_key: formData(formEl).recovery_key.trim() }));
+      formEl.reset();
+      $('#recovery-generated').hidden = true;
+      await loadRecovery();
+      notice('Encrypted secret store verified and unlocked.');
+    } catch (e) {
+      setStatus('#recovery-status-msg', e.message, true);
+    }
+  });
+
+  // Add site dialog
+  $('#open-site-dialog').addEventListener('click', () => {
+    $('#site-dialog-error').textContent = '';
+    $('#site-form').reset();
+    $('#site-dialog').showModal();
+  });
+  $('#site-cancel').addEventListener('click', () => $('#site-dialog').close());
+  $('#site-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    try {
+      const created = await api('/api/sites', json({ name: formData(formEl).name.trim() }));
+      $('#site-dialog').close();
+      await loadFleet();
+      notice(`Site "${created.name || 'created'}" added.`);
+    } catch (e) {
+      $('#site-dialog-error').textContent = e.message;
+    }
+  });
+
+  // Add device dialog
+  $('#open-device-dialog').addEventListener('click', openDeviceModal);
+  $('#device-cancel').addEventListener('click', () => $('#device-dialog').close());
+  $('#device-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    const f = formData(formEl);
+    const payload = {
+      site_id: Number(f.site_id),
+      ip: f.ip.trim(),
+      vendor: f.vendor,
+      model: f.model.trim(),
+      role: f.role,
+    };
+    if (f.parent_device_id) payload.parent_device_id = Number(f.parent_device_id);
+    if (f.username && f.username.trim()) payload.username = f.username.trim();
+    if (f.password) payload.password = f.password;
+    try {
+      const created = await api('/api/devices', json(payload));
+      $('#device-dialog').close();
+      await loadFleet();
+      notice(`Device ${created.ip} added. Wait for first contact to approve its TLS pin.`);
+    } catch (e) {
+      $('#device-dialog-error').textContent = e.message;
+    }
+  });
+
+  // Hardware YubiKey registration
+  $('#key-register').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    setStatus('#key-result', '');
+    try {
+      if (!navigator.credentials) throw Error('This browser does not support WebAuthn.');
+      const form = formData(formEl);
+      const challenge = await api('/api/arming/keys/challenge', json({ label: form.label }));
+      const userId = new Uint8Array(8);
+      new DataView(userId.buffer).setBigUint64(0, BigInt(challenge.id));
+      const credential = await navigator.credentials.create({
+        publicKey: {
+          challenge: decode64(challenge.challenge),
+          rp: { id: location.hostname, name: 'SixtyOps Manager' },
+          user: { id: userId, name: form.label, displayName: form.label },
+          pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+          attestation: 'direct',
+          authenticatorSelection: { authenticatorAttachment: 'cross-platform', residentKey:'discouraged', userVerification: 'required' },
+          timeout: 60000,
+        },
+      });
+      const parsed = cbor(new Uint8Array(credential.response.attestationObject)).value;
+      const authData = parsed.get('authData');
+      const stmt = parsed.get('attStmt');
+      const coseStart = 55 + new DataView(authData.buffer, authData.byteOffset, authData.byteLength).getUint16(53);
+      const keyMap = cbor(authData.slice(coseStart)).value;
+      const x = keyMap.get(-2);
+      const y = keyMap.get(-3);
+      if (!(x instanceof Uint8Array) || !(y instanceof Uint8Array) || x.length !== 32 || y.length !== 32) {
+        throw Error('Invalid P-256 public key');
+      }
+      const publicKey = new Uint8Array(65);
+      publicKey[0] = 4;
+      publicKey.set(x, 1);
+      publicKey.set(y, 33);
+      const x5c = stmt.get('x5c') || [];
+      await api('/api/arming/keys', json({
+        challenge_id: challenge.id,
+        credential_id: bytesToBase64(new Uint8Array(credential.rawId)),
+        public_key_sec1: bytesToBase64(publicKey),
+        client_data_json: bytesToBase64(new Uint8Array(credential.response.clientDataJSON)),
+        authenticator_data: bytesToBase64(authData),
+        attestation_x5c: x5c.map(bytesToBase64),
+        attestation_signature: bytesToBase64(stmt.get('sig') || new Uint8Array()),
+        attestation_format: parsed.get('fmt'),
+        label: form.label,
+      }));
+      setStatus('#key-result', `Hardware key "${form.label}" registered.`);
+      notice(`Hardware key "${form.label}" registered.`);
+      formEl.reset();
+      await loadKeys();
+    } catch (e) {
+      setStatus('#key-result', e.message, true);
+      notice(e.message, true);
+    }
+  });
+
+  // Hardware YubiKey work arming
+  $('#arm-work').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    setStatus('#grant-result', '');
+    try {
+      const form = formData(formEl);
+      const challenge = await api('/api/arming/challenges', json({
+        plan_digest: form.plan_digest.trim(),
+        window_key: form.window_key.trim(),
+      }));
+      const allowCredentials = (challenge.allow_credentials || []).map((id) => ({
+        type: 'public-key',
+        id: decode64(id),
+        transports: ['usb', 'nfc'],
+      }));
+      if (!allowCredentials.length) {
+        throw Error('No active hardware keys registered. Register a YubiKey first.');
+      }
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge: decode64(challenge.challenge),
+          rpId: location.hostname,
+          allowCredentials,
+          userVerification: 'required',
+          timeout: 60000,
+        },
+      });
+      const result = await api('/api/arming/verify', json({
+        challenge_id: challenge.id,
+        credential_id: bytesToBase64(new Uint8Array(assertion.rawId)),
+        client_data_json: bytesToBase64(new Uint8Array(assertion.response.clientDataJSON)),
+        authenticator_data: bytesToBase64(new Uint8Array(assertion.response.authenticatorData)),
+        signature: bytesToBase64(new Uint8Array(assertion.response.signature)),
+      }));
+      setStatus('#grant-result', `Grant #${value(result, 'id')} active · expires ${formatTime(result.expires_at)}`);
+      notice(`Armed Grant #${value(result, 'id')}.`);
+      await loadAudit();
+    } catch (e) {
+      setStatus('#grant-result', e.message, true);
+      notice(e.message, true);
+    }
+  });
+
+  // Safe config preview
+  $('#config-preview').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    const f = formData(formEl);
+    const result = $('#config-result');
+    try {
+      let standard = {};
+      if (f.standard && f.standard.trim()) {
+        standard = JSON.parse(f.standard);
+      } else {
+        if (f.ntp_server && f.ntp_server.trim()) standard.ntp_server = f.ntp_server.trim();
+        if (f.syslog_server && f.syslog_server.trim()) standard.syslog_server = f.syslog_server.trim();
+      }
+      const draft = { scope: { level: f.level, id: f.id.trim() }, apply_method: f.apply_method, standard };
+      const preview = await api('/api/config-jobs/preview', json(draft));
+      result.replaceChildren(node('span', `Classification: ${value(preview, 'change_class')}`, 'pill ' + (preview.change_class === 'Safe' ? 'safe' : 'unknown')));
+      for (const target of preview.targets || []) {
+        result.append(node('div', `${value(target, 'vendor')} ${value(target, 'model')} · ${value(target, 'class')} · ${target.held ? 'Held' : 'Eligible'}`, 'item'));
+      }
+      if (preview.proof && preview.change_class === 'Safe') {
+        const actions = node('div', '', 'actions wrap');
+        const approve = node('button', 'Approve preview', 'button primary small');
+        approve.type = 'button';
+        approve.addEventListener('click', async () => {
+          try {
+            const approved = await api('/api/config-jobs/approve', {
+              ...json({ draft, proof: preview.proof }),
+              headers: { 'Idempotency-Key': crypto.randomUUID() },
+            });
+            const jobId = value(approved, 'job_id', 'id');
+            result.append(node('p', `Approved job #${jobId}`, 'notice-ok'));
+            const run = node('button', 'Run approved job', 'button small');
+            run.type = 'button';
+            run.addEventListener('click', async () => {
+              try {
+                const outcome = await api(`/api/config-jobs/${encodeURIComponent(jobId)}/run`, json({}));
+                result.append(node('pre', JSON.stringify(outcome, null, 2), 'mono-code'));
+              } catch (e) {
+                result.append(node('p', `Run held: ${e.message}`, 'notice-error'));
+              }
+            });
+            actions.append(run);
+            notice(`Config job #${jobId} approved.`);
+          } catch (e) {
+            notice(e.message, true);
+          }
+        });
+        actions.append(approve);
+
+        const arm = node('button', 'Arm this plan', 'button small');
+        arm.type = 'button';
+        arm.addEventListener('click', () => {
+          $('#arm-work [name=plan_digest]').value = value(preview, 'plan_digest');
+          switchTab('arming');
+          notice('Prefilled config plan digest for YubiKey arming.');
+        });
+        actions.append(arm);
+        result.append(actions);
+      } else {
+        result.append(node('span', 'Unknown or held capability. Approval is unavailable.', 'pill unknown'));
+      }
+    } catch (e) {
+      result.replaceChildren(node('p', `Preview failed: ${e.message}`, 'notice-error'));
+    }
+  });
+
+  // Firmware upload, approve, rollout
+  $('#firmware-upload').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    setStatus('#firmware-upload-status', '');
+    try {
+      const data = new FormData(formEl);
+      const file = data.get('file');
+      if (!(file instanceof File) || !file.size) throw Error('Select a non-empty firmware file.');
+      if (!crypto.subtle) throw Error('SHA-256 hashing requires HTTPS or localhost.');
+      const digest = Array.from(
+        new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer())),
+        (b) => b.toString(16).padStart(2, '0'),
+      ).join('');
+      data.set('sha256', digest);
+      const response = await fetch('/api/upload-firmware', { method: 'POST', credentials: 'same-origin', body: data });
+      if (!response.ok) {
+        let msg = `Request failed (${response.status})`;
+        try { const body = await response.json(); if (body.detail) msg = body.detail; } catch {}
+        throw Error(msg);
+      }
+      $('#firmware-approve [name=sha256]').value = digest;
+      $('#rollout-create [name=sha256]').value = digest;
+      setStatus('#firmware-upload-status', `Uploaded (${digest.slice(0, 12)}…) · SHA-256 prefilled below.`);
+      notice(`Firmware uploaded (${digest.slice(0, 12)}…).`);
+      formEl.reset();
+    } catch (e) {
+      setStatus('#firmware-upload-status', e.message, true);
+      notice(e.message, true);
+    }
+  });
+
+  $('#firmware-approve').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    setStatus('#firmware-approve-status', '');
+    try {
+      const f = formData(formEl);
+      await api('/api/firmware/approve', json({
+        sha256: f.sha256.trim(),
+        vendor: f.vendor,
+        model: f.model.trim(),
+        running_version: f.running_version.trim(),
+        target_version: f.target_version.trim(),
+      }));
+      setStatus('#firmware-approve-status', 'Firmware upgrade path approved.');
+      notice('Firmware release approved.');
+    } catch (e) {
+      setStatus('#firmware-approve-status', e.message, true);
+      notice(e.message, true);
+    }
+  });
+
+  $('#rollout-create').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    setStatus('#rollout-status', '');
+    try {
+      const f = formData(formEl);
+      const ids = f.device_ids.split(',').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n > 0);
+      if (!ids.length) throw Error('Enter at least one valid numeric device ID.');
+      const cutoffMs = Date.now() + Number(f.cutoff_minutes || 120) * 60 * 1000;
+      const result = await api('/api/firmware/rollouts', json({
+        sha256: f.sha256.trim(),
+        device_ids: ids,
+        window_key: f.window_key.trim(),
+        ramp_ordinal: Number(f.ramp_ordinal || 1),
+        cutoff_utc_ms: cutoffMs,
+      }));
+      showRollout(result);
+      setStatus('#rollout-status', `Rollout #${value(result, 'id', 'rollout_id')} created.`);
+      notice(`Rollout #${value(result, 'id', 'rollout_id')} created.`);
+    } catch (e) {
+      setStatus('#rollout-status', e.message, true);
+      notice(e.message, true);
+    }
+  });
+
+  $('#backup-create').addEventListener('click', async () => {
+    setStatus('#backup-result', '');
+    try {
+      const result = await api('/api/backups', json({}));
+      setStatus('#backup-result', `Encrypted backup created: ${value(result, 'backup_id', 'id')}`);
+      notice('Encrypted backup created.');
+      await loadAudit();
+    } catch (e) {
+      setStatus('#backup-result', e.message, true);
+      notice(e.message, true);
+    }
+  });
+}
+
+async function start() {
+  bindEvents();
+  const utc = new Date().toISOString().slice(0, 10);
+  $('#arm-work [name=window_key]').value = utc;
+  $('#rollout-create [name=window_key]').value = utc;
+  await refreshAll();
+  window.setInterval(loadStop, 15000);
+}
+
+document.addEventListener('DOMContentLoaded', start);
