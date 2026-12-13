@@ -63,6 +63,7 @@ class Target:
             if self.db_path.exists():
                 raise ValueError("Use a fresh data directory for a database seed.")
             if self.name == "rust":
+                env["MANAGER_ALLOW_GENERIC_ADMIN_SETUP"] = "1"
                 self.db_path.touch(mode=0o600, exist_ok=False)
             shutil.copyfile(seed_db, self.db_path)
 

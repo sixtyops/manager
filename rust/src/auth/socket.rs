@@ -89,6 +89,7 @@ mod tests {
         let passphrase = password::random_id()?;
         auth.setup(
             Setup {
+                username: Some("alex.smith".into()),
                 new_password: passphrase.clone(),
                 confirm_password: passphrase.clone(),
             },
@@ -98,7 +99,7 @@ mod tests {
         let token = auth
             .login(
                 Login {
-                    username: "admin".into(),
+                    username: "alex.smith".into(),
                     password: passphrase,
                 },
                 ip,

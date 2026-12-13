@@ -380,6 +380,82 @@ fn post_json(
 
 #[cfg(unix)]
 #[test]
+fn named_user_routes_reject_shared_accounts_and_verify_audit()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    use zeroize::Zeroizing;
+    let _loopback = LOOPBACK_STARTUP.lock().unwrap();
+    let workspace = tempfile::tempdir()?;
+    let port = reserve_port()?.local_addr()?.port();
+    let mut process =
+        ManagerProcess::start(manager(workspace.path()).env("MANAGER_PORT", port.to_string()))?;
+    process.wait_for_health(port)?;
+    let password = Zeroizing::new(fernet::Fernet::generate_key());
+    for username in ["admin", "root", "agent", "bot"] {
+        let _ = post_json(
+            port,
+            "/setup",
+            "",
+            &json!({"username":username,"new_password":password.as_str(),"confirm_password":password.as_str()}),
+            400,
+        )?;
+    }
+    post_json(
+        port,
+        "/setup",
+        "",
+        &json!({"username":"alex.smith","new_password":password.as_str(),"confirm_password":password.as_str()}),
+        303,
+    )?;
+    let login = Zeroizing::new(post_json(
+        port,
+        "/login",
+        "",
+        &json!({"username":"alex.smith","password":password.as_str()}),
+        303,
+    )?);
+    let cookie = login
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            name.eq_ignore_ascii_case("set-cookie")
+                .then(|| value.split(';').next())
+                .flatten()
+        })
+        .ok_or("login cookie missing")?;
+    for username in ["admin", "root", "agent", "bot"] {
+        let _ = post_json(
+            port,
+            "/api/users",
+            cookie,
+            &json!({"username":username,"password":password.as_str(),"role":"viewer"}),
+            400,
+        )?;
+    }
+    post_json(
+        port,
+        "/api/users",
+        cookie,
+        &json!({"username":"jane.doe","password":password.as_str(),"role":"viewer"}),
+        200,
+    )?;
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
+    stream.set_read_timeout(Some(STARTUP_TIMEOUT))?;
+    write!(
+        stream,
+        "GET /api/audit/verify HTTP/1.1\r\nHost: {address}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.contains("\"verified\":true"), "{response}");
+    process.terminate()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn recovery_verification_and_backup_export_record_admin_audit_events()
 -> Result<(), Box<dyn std::error::Error>> {
     use serde_json::{Value, json};
@@ -397,14 +473,14 @@ fn recovery_verification_and_backup_export_record_admin_audit_events()
         port,
         "/setup",
         "",
-        &json!({"new_password": password.as_str(), "confirm_password": password.as_str()}),
+        &json!({"username":"alex.smith", "new_password": password.as_str(), "confirm_password": password.as_str()}),
         303,
     )?;
     let login = Zeroizing::new(post_json(
         port,
         "/login",
         "",
-        &json!({"username": "admin", "password": password.as_str()}),
+        &json!({"username": "alex.smith", "password": password.as_str()}),
         303,
     )?);
     let cookie = login
@@ -472,11 +548,11 @@ fn recovery_verification_and_backup_export_record_admin_audit_events()
             };
             assert_eq!(
                 (verify.as_str(), verify_actor.as_str(), generation.as_str()),
-                ("recovery.key_verified", "admin", "1")
+                ("recovery.key_verified", "alex.smith", "1")
             );
             assert_eq!(
                 (export.as_str(), export_actor.as_str(), backup.as_str()),
-                ("backup.ready", "admin", backup_id.to_string().as_str())
+                ("backup.ready", "alex.smith", backup_id.to_string().as_str())
             );
             assert!(!verify_request.is_empty() && !export_request.is_empty());
             assert_ne!(verify_request, export_request);

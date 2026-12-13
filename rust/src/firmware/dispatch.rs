@@ -259,7 +259,7 @@ async fn create_attempt_inner(
             Json(serde_json::json!({"detail":"Pre-update config snapshot failed."})),
         ));
     }
-    if let Some(arm) = rollout_arm.as_ref() {
+    let grant_id = if let Some(arm) = rollout_arm.as_ref() {
         let grant = crate::arming::bind_rollout_grant(
             &mut tx,
             &arm.plan_digest,
@@ -289,6 +289,7 @@ async fn create_attempt_inner(
                 .await
                 .map_err(|_| internal(sqlx::Error::RowNotFound))?;
         }
+        grant_id
     } else {
         let grant_id = match crate::arming::consume_fresh_grant(
             &mut tx,
@@ -315,9 +316,10 @@ async fn create_attempt_inner(
             .record(&mut tx, "arming.grant_consumed", grant_id)
             .await
             .map_err(|_| internal(sqlx::Error::RowNotFound))?;
-    }
-    let id = sqlx::query_scalar::<_, i64>("INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state) VALUES(?,?,?,?,?,'eligible') RETURNING id")
-        .bind(input.device_id).bind(&input.sha256).bind(&model).bind(&firmware).bind(&target_version).fetch_one(&mut *tx).await.map_err(internal)?;
+        grant_id
+    };
+    let id = sqlx::query_scalar::<_, i64>("INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state,grant_id) VALUES(?,?,?,?,?,'eligible',?) RETURNING id")
+        .bind(input.device_id).bind(&input.sha256).bind(&model).bind(&firmware).bind(&target_version).bind(grant_id).fetch_one(&mut *tx).await.map_err(internal)?;
     if let Some(arm) = rollout_arm.as_ref() {
         let linked = sqlx::query("UPDATE firmware_rollout_devices SET attempt_id=? WHERE rollout_id=? AND device_id=? AND status='in_flight'")
             .bind(id).bind(arm.rollout_id).bind(input.device_id).execute(&mut *tx).await.map_err(internal)?;

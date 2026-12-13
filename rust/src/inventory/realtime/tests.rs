@@ -99,7 +99,11 @@ impl SocketServer {
         let setup = client
             .post(format!("{origin}/setup"))
             .header(header::ORIGIN, &origin)
-            .form(&[("new_password", password), ("confirm_password", password)])
+            .form(&[
+                ("username", "alex.smith"),
+                ("new_password", password),
+                ("confirm_password", password),
+            ])
             .send()
             .await
             .unwrap();
@@ -107,7 +111,7 @@ impl SocketServer {
         let login = client
             .post(format!("{origin}/login"))
             .header(header::ORIGIN, &origin)
-            .form(&[("username", "admin"), ("password", password)])
+            .form(&[("username", "alex.smith"), ("password", password)])
             .send()
             .await
             .unwrap();

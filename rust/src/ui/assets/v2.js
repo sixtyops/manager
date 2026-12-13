@@ -660,6 +660,12 @@ async function loadDrift() {
 async function loadAudit() {
   const body = $('#audit-rows');
   try {
+    const verification = await api('/api/audit/verify');
+    const status = $('#audit-verification');
+    status.classList.toggle('audit-verification-alert', verification.verified === false);
+    status.textContent = verification.verified
+      ? `Manager writes verified. Off-box audit syslog ${verification.syslog_configured ? 'is configured' : 'is not configured'}. ${verification.legacy_unproven_grants} legacy grants have no stored proof.`
+      : `EMERGENCY: Manager write verification failed. ${verification.invalid_grants.length} invalid grants; ${verification.unsigned_manager_writes.length} unsigned Manager writes. Off-box syslog ${verification.syslog_configured ? 'is configured' : 'is not configured'}.`;
     const result = await api('/api/audit');
     const events = Array.isArray(result) ? result : (result.items || result.events || result.audit || []);
     body.replaceChildren();

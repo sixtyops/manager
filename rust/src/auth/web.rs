@@ -27,6 +27,9 @@ const SECURITY_POLICY: &str =
 const DASHBOARD_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const SETUP: &str = r#"
 <form method="post" action="/setup">
+  <div><label for="username">Your username</label>
+  <input id="username" name="username" autocomplete="username" required>
+  <small>Use your own name, such as alex.smith or jdoe. Shared accounts are blocked so every approval names a real person.</small></div>
   <div><label for="new_password">New password</label>
   <input id="new_password" name="new_password" type="password" autocomplete="new-password" minlength="12" required></div>
   <div><label for="confirm_password">Confirm password</label>
@@ -442,10 +445,11 @@ mod tests {
         let auth = AuthService::new(database.pool().clone());
         let ip = IpAddr::from([127, 0, 0, 1]);
         let other_ip = IpAddr::from([127, 0, 0, 2]);
-        let name = "admin";
+        let name = "alex.smith";
         let password = password::random_id()?;
         auth.setup(
             Setup {
+                username: Some("alex.smith".into()),
                 new_password: password.clone(),
                 confirm_password: password.clone(),
             },
