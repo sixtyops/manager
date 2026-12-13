@@ -3,25 +3,35 @@ use std::{collections::HashMap, future::Future, net::IpAddr};
 use tokio::time::Instant;
 
 use crate::{
-    bootstrap::inventory::{Inventory, poll_targets::PollDevice},
-    read_contract::{AssociatedPeer, ReadError, ReadOutcome},
+    bootstrap::inventory::{
+        Inventory,
+        cpe_onboarding::{AutoOnboardCpe, VerifiedAutoCpe},
+        poll_targets::PollDevice,
+    },
+    read_contract::{AssociatedPeer, ReadError, ReadOutcome, Role},
 };
 
-use super::is_unicast_peer_address;
+use super::{
+    cpe_onboarding::{MAX_NEW_CPES_PER_POLL, NewPeerProbe},
+    is_unicast_peer_address,
+};
 use crate::bootstrap::inventory::observation::ObservationError;
 #[cfg(feature = "bench")]
 use crate::read_contract::Identity;
 
-pub(super) async fn reconcile_ap_peers<F, Fut>(
+pub(super) async fn reconcile_ap_peers<F, Fut, P, PFut>(
     inventory: &Inventory,
     ap: &PollDevice,
     peers: &[AssociatedPeer],
     deadline: Instant,
     mut read_peer: F,
+    mut probe_new: P,
 ) -> Result<(), ObservationError>
 where
     F: FnMut(PollDevice, Instant) -> Fut,
     Fut: Future<Output = Result<ReadOutcome, ReadError>>,
+    P: FnMut(IpAddr, Instant) -> PFut,
+    PFut: Future<Output = NewPeerProbe>,
 {
     #[cfg(feature = "bench")]
     let mut skipped = HashMap::<String, usize>::new();
@@ -30,28 +40,34 @@ where
     #[cfg(feature = "bench")]
     let mut record = |reason: &str| *skipped.entry(reason.to_owned()).or_default() += 1;
     let peer_counts = count_peer_macs(peers);
+    let mut onboarded = 0_usize;
     for peer in peers {
-        let Some(address) = peer
-            .ipv4
-            .as_deref()
-            .and_then(|value| value.parse::<IpAddr>().ok())
-            .filter(|address| is_unicast_peer_address(*address))
-        else {
+        let Some((address, mac)) = peer_target(
+            peer,
+            &peer_counts,
             #[cfg(feature = "bench")]
-            record("no_ipv4");
+            &mut record,
+        ) else {
             continue;
         };
-        let Some(mac) = normalize_mac(&peer.mac) else {
-            #[cfg(feature = "bench")]
-            record("bad_mac");
-            continue;
-        };
-        if peer_counts.get(&mac) != Some(&1) {
-            #[cfg(feature = "bench")]
-            record("duplicate_mac");
+        let candidates = inventory.cpe_candidates_by_radio_mac(&mac).await?;
+        if candidates.is_empty() {
+            // No saved CPE matches this MAC. Trust-on-first-contact: pin
+            // the CPE certificate, try the AP credentials, then persist.
+            if onboarded >= MAX_NEW_CPES_PER_POLL {
+                #[cfg(feature = "bench")]
+                record("onboarding_cap");
+                continue;
+            }
+            let (_created, probed) =
+                onboard_new_peer(inventory, ap, &mac, address, deadline, &mut probe_new).await?;
+            // Every probe consumes cap budget, not only creations, so a
+            // poll full of unreachable peers cannot probe all of them.
+            if probed {
+                onboarded += 1;
+            }
             continue;
         }
-        let candidates = inventory.cpe_candidates_by_radio_mac(&mac).await?;
         let [candidate] = candidates.as_slice() else {
             #[cfg(feature = "bench")]
             {
@@ -112,14 +128,163 @@ where
     #[cfg(feature = "bench")]
     {
         drop(record);
-        for (reason, count) in skipped {
-            println!("rust-peer-poll: skip_reason={reason} count={count}");
-        }
-        for detail in details {
-            println!("rust-peer-poll: diagnostic {detail}");
-        }
+        log_peer_bench_summary(skipped, details);
     }
     Ok(())
+}
+
+pub(super) async fn reconcile_committed_ap_peers(
+    inventory: &Inventory,
+    device: &PollDevice,
+    id: i64,
+    revision: i64,
+    peers: &[AssociatedPeer],
+    deadline: Instant,
+) -> Result<(), ObservationError> {
+    // Re-read the AP just committed (for example after first-contact
+    // discovery replaced the placeholder vendor/model/role) so peer
+    // reconciling and new-CPE probing fence against the freshly verified
+    // row. Fall back to the polled snapshot only when the re-read misses;
+    // the inventory fences then best-effort reject.
+    let fresh_ap = inventory
+        .poll_device(id, revision)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| device.clone());
+    let ap_probe = fresh_ap.clone();
+    reconcile_ap_peers(
+        inventory,
+        &fresh_ap,
+        peers,
+        deadline,
+        |target, deadline| async move { super::read(inventory, &target, deadline).await },
+        move |address, deadline| {
+            let ap = ap_probe.clone();
+            async move {
+                super::cpe_onboarding::probe_new_cpe(inventory, &ap, address, deadline).await
+            }
+        },
+    )
+    .await
+}
+
+fn peer_target(
+    peer: &AssociatedPeer,
+    peer_counts: &HashMap<String, usize>,
+    #[cfg(feature = "bench")] record: &mut impl FnMut(&str),
+) -> Option<(IpAddr, String)> {
+    let Some(address) = peer
+        .ipv4
+        .as_deref()
+        .and_then(|value| value.parse::<IpAddr>().ok())
+        .filter(|address| is_unicast_peer_address(*address))
+    else {
+        #[cfg(feature = "bench")]
+        record("no_ipv4");
+        return None;
+    };
+    let Some(mac) = normalize_mac(&peer.mac) else {
+        #[cfg(feature = "bench")]
+        record("bad_mac");
+        return None;
+    };
+    if peer_counts.get(&mac) != Some(&1) {
+        #[cfg(feature = "bench")]
+        record("duplicate_mac");
+        return None;
+    }
+    Some((address, mac))
+}
+
+/// Probe and persist one peer that has no saved CPE row. Returns
+/// `(created, probed)`: `created` when a new device row was persisted and
+/// `probed` when `probe_new` actually ran, regardless of its outcome.
+async fn onboard_new_peer<P, PFut>(
+    inventory: &Inventory,
+    ap: &PollDevice,
+    mac: &str,
+    address: IpAddr,
+    deadline: Instant,
+    probe_new: &mut P,
+) -> Result<(bool, bool), ObservationError>
+where
+    P: FnMut(IpAddr, Instant) -> PFut,
+    PFut: Future<Output = NewPeerProbe>,
+{
+    if Instant::now() >= deadline {
+        return Ok((false, false));
+    }
+    let ip = address.to_string();
+    if inventory.cpe_onboarding_blocker(mac, &ip).await? {
+        return Ok((false, false));
+    }
+    let (pin, verified, vendor, model) = match probe_new(address, deadline).await {
+        NewPeerProbe::Verified {
+            pin,
+            identity,
+            discovered,
+            observed_at,
+        } => {
+            // Non-Tachyon readers may report no interface MACs. The AP
+            // already reported this MAC for the peer, so an empty list
+            // accepts the verified identity; a non-empty list must name it.
+            if identity.role != Role::Cpe
+                || identity.serial.is_empty()
+                || (!identity.interface_macs.is_empty()
+                    && !identity
+                        .interface_macs
+                        .iter()
+                        .any(|value| normalize_mac(value).as_deref() == Some(mac)))
+            {
+                return Ok((false, true));
+            }
+            let (vendor, model) = match &discovered {
+                Some(found) => (found.vendor.clone(), found.model.clone()),
+                None => (ap.vendor.clone(), identity.model.clone()),
+            };
+            (
+                pin,
+                Some(VerifiedAutoCpe {
+                    serial: identity.serial,
+                    firmware: identity.firmware,
+                    observed_at: observed_at.as_second(),
+                    interface_macs: identity.interface_macs,
+                }),
+                vendor,
+                model,
+            )
+        }
+        NewPeerProbe::AuthenticationFailed { pin } => {
+            // Keep the placeholder identity. Storing the AP vendor here
+            // would make the next poll fail discovery verification
+            // forever; `unknown` lets a credential rotation re-discover
+            // the real vendor, model, and serial cleanly.
+            (pin, None, "unknown".to_string(), "unknown".to_string())
+        }
+        NewPeerProbe::Unreachable => return Ok((false, true)),
+    };
+    let Ok(credential) = inventory.poll_credential(ap).await else {
+        return Ok((false, true));
+    };
+    let fence = ap.fence();
+    let created = inventory
+        .auto_onboard_cpe(AutoOnboardCpe {
+            ap_id: fence.device_id,
+            ap_revision: fence.revision,
+            site_id: fence.site_id,
+            ap_ip: fence.ip,
+            ap_secret_version: fence.secret_version,
+            ip: &ip,
+            mac,
+            vendor: &vendor,
+            model: &model,
+            pin,
+            credential: &credential,
+            verified,
+        })
+        .await?;
+    Ok((created.is_some(), true))
 }
 
 fn count_peer_macs(peers: &[AssociatedPeer]) -> HashMap<String, usize> {
@@ -130,6 +295,16 @@ fn count_peer_macs(peers: &[AssociatedPeer]) -> HashMap<String, usize> {
         }
     }
     counts
+}
+
+#[cfg(feature = "bench")]
+fn log_peer_bench_summary(skipped: HashMap<String, usize>, details: Vec<String>) {
+    for (reason, count) in skipped {
+        println!("rust-peer-poll: skip_reason={reason} count={count}");
+    }
+    for detail in details {
+        println!("rust-peer-poll: diagnostic {detail}");
+    }
 }
 
 #[cfg(feature = "bench")]

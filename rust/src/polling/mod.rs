@@ -32,6 +32,7 @@ use crate::{
         AssociatedPeer, Credential, DiscoveredIdentity, Fingerprint, ReadError, ReadOutcome, Target,
     },
 };
+mod cpe_onboarding;
 mod cycle;
 mod peers;
 mod vendors;
@@ -44,7 +45,9 @@ use peers::identity_confirms_peer;
 use peers::mac_relation;
 #[cfg(feature = "bench")]
 use peers::normalize_mac;
+#[cfg(test)]
 use peers::reconcile_ap_peers;
+use peers::reconcile_committed_ap_peers;
 
 const DEFAULT_POLL_SLOTS: usize = 48;
 const FIRST_CONTACT_SLOTS: usize = 16;
@@ -395,7 +398,14 @@ async fn poll_device(
     };
     let read_elapsed = read_started.elapsed();
     let peers = match &result {
-        PollResult::Verified { identity, .. } if device.is_ap() => identity.peers.clone(),
+        // A first-contact device is stored as a placeholder AP, so its
+        // saved role alone cannot gate peer extraction. The freshly
+        // discovered identity role must also count.
+        PollResult::Verified { identity, .. }
+            if identity.role == crate::read_contract::Role::Ap || device.is_ap() =>
+        {
+            identity.peers.clone()
+        }
         _ => None,
     };
     let status_started = Instant::now();
@@ -409,14 +419,8 @@ async fn poll_device(
                 && commit.verified
                 && let Some(peers) = peers.as_deref()
             {
-                reconcile_ap_peers(
-                    inventory,
-                    &device,
-                    peers,
-                    deadline,
-                    |target, deadline| async move { read(inventory, &target, deadline).await },
-                )
-                .await?;
+                reconcile_committed_ap_peers(inventory, &device, id, revision, peers, deadline)
+                    .await?;
             }
             if commit.applied {
                 tracing::info!(device_id = id, verified = commit.verified, "poll.completed");

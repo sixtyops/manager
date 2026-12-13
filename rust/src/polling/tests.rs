@@ -276,6 +276,7 @@ async fn run_fake_reconciliation(
         peers,
         Instant::now() + Duration::from_secs(10),
         &mut fake_read,
+        |_address, _deadline| async { cpe_onboarding::NewPeerProbe::Unreachable },
     )
     .await
     .unwrap();
@@ -869,6 +870,336 @@ fn cpe_move_identity_requires_saved_serial_and_a_matching_interface_mac() {
         "fixture-serial",
         "02:00:00:00:00:01"
     ));
+}
+
+async fn onboarding_fixture() -> (tempfile::TempDir, Database, Inventory, PollDevice) {
+    let root = tempfile::tempdir().unwrap();
+    let database = Database::open(&root.path().join("data/manager.sqlite"))
+        .await
+        .unwrap();
+    let store = SecretStore::open(
+        database.pool().clone(),
+        root.path().join("keys"),
+        root.path().join("backups"),
+    )
+    .await
+    .unwrap();
+    let key = store.setup(false).await.unwrap();
+    store
+        .verify(&key, &crate::auth::Admin::for_test())
+        .await
+        .unwrap();
+    let version = store
+        .stage_secret("test-ap", br#"{"username":"ap-user","password":"ap-pass"}"#)
+        .await
+        .unwrap();
+    let inventory = Inventory::new(store, watch::channel(()).0);
+    sqlx::raw_sql("INSERT INTO sites (id, name) VALUES (1, 'Test site');")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+         VALUES (1, '192.0.2.1', 1, 'Tachyon', 'TNA-303X', 'ap', 'test-ap', ?)",
+    )
+    .bind(version)
+    .execute(database.pool())
+    .await
+    .unwrap();
+    let ap = inventory.poll_device(1, 0).await.unwrap().unwrap();
+    (root, database, inventory, ap)
+}
+
+fn verified_probe(pin: [u8; 32], serial: &str, mac: &str) -> cpe_onboarding::NewPeerProbe {
+    cpe_onboarding::NewPeerProbe::Verified {
+        pin,
+        identity: crate::read_contract::Identity {
+            model: "TNA-301".into(),
+            serial: serial.into(),
+            role: crate::read_contract::Role::Cpe,
+            firmware: "fixture-version".into(),
+            interface_macs: vec![mac.into()],
+            peers: None,
+        },
+        discovered: None,
+        observed_at: jiff::Timestamp::now(),
+    }
+}
+
+#[tokio::test]
+async fn trusted_ap_poll_onboards_new_cpe_with_captured_pin() {
+    let (_root, database, inventory, ap) = onboarding_fixture().await;
+    let peers = [move_peer("02:00:00:00:00:61", Some("192.0.2.61"))];
+    reconcile_ap_peers(
+        &inventory,
+        &ap,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| async { panic!("existing CPE read must not run for a new peer") },
+        |_address, _deadline| async {
+            verified_probe([9_u8; 32], "new-serial", "02:00:00:00:00:61")
+        },
+    )
+    .await
+    .unwrap();
+    let row: (
+        String,
+        i64,
+        Option<i64>,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT ip, site_id, parent_device_id, vendor, model, verified_serial, firmware_version
+             FROM devices WHERE role = 'cpe'",
+    )
+    .fetch_one(database.pool())
+    .await
+    .unwrap();
+    assert_eq!(row.0, "192.0.2.61");
+    assert_eq!(row.1, ap.site_id);
+    assert_eq!(row.2, Some(ap.id));
+    assert_eq!(row.4, "TNA-301");
+    assert_eq!(row.5.as_deref(), Some("new-serial"));
+    assert_eq!(row.6.as_deref(), Some("fixture-version"));
+    let pin: Vec<u8> =
+        sqlx::query_scalar("SELECT pinned_fingerprint FROM devices WHERE role = 'cpe'")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+    assert_eq!(pin, vec![9_u8; 32]);
+    let macs: i64 = sqlx::query_scalar("SELECT count(*) FROM device_radio_macs")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(macs, 1);
+    let audit: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'cpe.auto_discovered'",
+    )
+    .fetch_one(database.pool())
+    .await
+    .unwrap();
+    assert_eq!(audit, 1);
+}
+
+#[tokio::test]
+async fn auth_failed_new_cpe_is_created_linked_once() {
+    let (_root, database, inventory, ap) = onboarding_fixture().await;
+    let peers = [move_peer("02:00:00:00:00:62", Some("192.0.2.62"))];
+    for _ in 0..2 {
+        reconcile_ap_peers(
+            &inventory,
+            &ap,
+            &peers,
+            Instant::now() + Duration::from_secs(10),
+            |_target, _deadline| async { panic!("existing CPE read must not run") },
+            |_address, _deadline| async {
+                cpe_onboarding::NewPeerProbe::AuthenticationFailed { pin: [5_u8; 32] }
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let row: (Option<i64>, Option<String>, Option<Vec<u8>>, String, String) = sqlx::query_as(
+        "SELECT parent_device_id, last_error, pinned_fingerprint, vendor, model
+         FROM devices WHERE role = 'cpe'",
+    )
+    .fetch_one(database.pool())
+    .await
+    .unwrap();
+    assert_eq!(row.0, Some(ap.id));
+    assert_eq!(row.1.as_deref(), Some("authentication_failed"));
+    assert_eq!(row.2, Some(vec![5_u8; 32]));
+    // Placeholder identity: a later credential rotation must re-discover
+    // the real vendor/model instead of failing verification forever.
+    assert_eq!(row.3, "unknown");
+    assert_eq!(row.4, "unknown");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM devices WHERE role = 'cpe'")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    let audit: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'cpe.auto_discovered_auth_failed'",
+    )
+    .fetch_one(database.pool())
+    .await
+    .unwrap();
+    assert_eq!(audit, 1);
+}
+
+#[tokio::test]
+async fn onboarding_cap_bounds_new_cpes_per_poll_and_skips_existing() {
+    let (_root, database, inventory, ap) = onboarding_fixture().await;
+    let existing = add_move_cpe(
+        database.pool(),
+        "192.0.2.70",
+        "existing-serial",
+        "02:00:00:00:00:70",
+    )
+    .await;
+    let mut peers = vec![move_peer("02:00:00:00:00:70", Some("192.0.2.71"))];
+    for index in 0..(cpe_onboarding::MAX_NEW_CPES_PER_POLL + 2) {
+        peers.push(move_peer(
+            &format!("02:00:00:00:00:{:02x}", 80 + index),
+            Some(&format!("192.0.2.{}", 80 + index)),
+        ));
+    }
+    let reads = {
+        let mut fake_read = |_target: PollDevice, _deadline: Instant| async move {
+            Ok(ReadOutcome::Verified {
+                identity: crate::read_contract::Identity {
+                    model: "TNA-303X".into(),
+                    serial: "existing-serial".into(),
+                    role: crate::read_contract::Role::Cpe,
+                    firmware: "fixture-version".into(),
+                    interface_macs: vec!["02:00:00:00:00:70".into()],
+                    peers: None,
+                },
+                observed_at: jiff::Timestamp::now(),
+            })
+        };
+        let counter = Arc::new(AtomicUsize::new(0));
+        let probe_counter = counter.clone();
+        let mut probe = move |address: IpAddr, _deadline: Instant| {
+            let count = probe_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let serial = format!("serial-{address}");
+            let mac = format!("02:00:00:00:00:{:02x}", 79 + count);
+            async move { verified_probe([3_u8; 32], &serial, &mac) }
+        };
+        reconcile_ap_peers(
+            &inventory,
+            &ap,
+            &peers,
+            Instant::now() + Duration::from_secs(10),
+            &mut fake_read,
+            &mut probe,
+        )
+        .await
+        .unwrap();
+        counter.load(Ordering::SeqCst)
+    };
+    assert_eq!(
+        cpe_location(database.pool(), existing).await.0,
+        "192.0.2.71"
+    );
+    assert_eq!(reads, cpe_onboarding::MAX_NEW_CPES_PER_POLL);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM devices WHERE role = 'cpe'")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        count,
+        1 + i64::try_from(cpe_onboarding::MAX_NEW_CPES_PER_POLL).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn ip_owned_by_another_device_blocks_onboarding_before_probe() {
+    let (_root, database, inventory, ap) = onboarding_fixture().await;
+    // The peer reports the AP's own IP: onboarding must stop at the
+    // blocker check and never probe the address.
+    let peers = [move_peer("02:00:00:00:00:63", Some("192.0.2.1"))];
+    let probes = Arc::new(AtomicUsize::new(0));
+    let probe_count = probes.clone();
+    reconcile_ap_peers(
+        &inventory,
+        &ap,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| async { panic!("existing CPE read must not run") },
+        move |_address, _deadline| {
+            probe_count.fetch_add(1, Ordering::SeqCst);
+            async { cpe_onboarding::NewPeerProbe::Unreachable }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(probes.load(Ordering::SeqCst), 0);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM devices WHERE role = 'cpe'")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn unreachable_probes_consume_onboarding_cap_budget() {
+    let (_root, _database, inventory, ap) = onboarding_fixture().await;
+    let mut peers = Vec::new();
+    for index in 0..=cpe_onboarding::MAX_NEW_CPES_PER_POLL {
+        peers.push(move_peer(
+            &format!("02:00:00:00:00:{:02x}", 90 + index),
+            Some(&format!("192.0.2.{}", 90 + index)),
+        ));
+    }
+    let probes = Arc::new(AtomicUsize::new(0));
+    let probe_count = probes.clone();
+    reconcile_ap_peers(
+        &inventory,
+        &ap,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| async { panic!("existing CPE read must not run") },
+        move |_address, _deadline| {
+            probe_count.fetch_add(1, Ordering::SeqCst);
+            async { cpe_onboarding::NewPeerProbe::Unreachable }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        cpe_onboarding::MAX_NEW_CPES_PER_POLL
+    );
+}
+
+#[tokio::test]
+async fn verified_cpe_without_interface_macs_onboards_on_ap_reported_mac() {
+    let (_root, database, inventory, ap) = onboarding_fixture().await;
+    let peers = [move_peer("02:00:00:00:00:64", Some("192.0.2.64"))];
+    reconcile_ap_peers(
+        &inventory,
+        &ap,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| async { panic!("existing CPE read must not run") },
+        |_address, _deadline| async {
+            cpe_onboarding::NewPeerProbe::Verified {
+                pin: [4_u8; 32],
+                identity: crate::read_contract::Identity {
+                    model: "Wave-Nano".into(),
+                    serial: "no-mac-serial".into(),
+                    role: crate::read_contract::Role::Cpe,
+                    firmware: "fixture-version".into(),
+                    interface_macs: Vec::new(),
+                    peers: None,
+                },
+                discovered: Some(crate::read_contract::DiscoveredIdentity {
+                    vendor: "ubiquiti".into(),
+                    model: "Wave-Nano".into(),
+                    role: crate::read_contract::Role::Cpe,
+                }),
+                observed_at: jiff::Timestamp::now(),
+            }
+        },
+    )
+    .await
+    .unwrap();
+    let row: (String, String, Option<String>) =
+        sqlx::query_as("SELECT vendor, model, verified_serial FROM devices WHERE role = 'cpe'")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+    assert_eq!(row.0, "ubiquiti");
+    assert_eq!(row.1, "Wave-Nano");
+    assert_eq!(row.2.as_deref(), Some("no-mac-serial"));
+    let macs: i64 = sqlx::query_scalar("SELECT count(*) FROM device_radio_macs")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(macs, 1);
 }
 
 #[tokio::test]
