@@ -147,6 +147,7 @@ pub async fn serve_with_backup_clock(
         backup_utc_ms,
     );
     let firmware = crate::firmware::Store::open(recovery.clone(), &config.db_path).await?;
+    let firmware_worker_store = firmware.clone();
     let listener = TcpListener::bind(bind_address)
         .await
         .map_err(StartupError::Bind)?;
@@ -199,7 +200,9 @@ pub async fn serve_with_backup_clock(
     };
     let (stop_poll, poll_stop) = watch::channel(false);
     let (stop_config_worker, config_worker_stop) = watch::channel(false);
+    let (stop_firmware_worker, firmware_worker_stop) = watch::channel(false);
     let (poll_done, poll_drained) = oneshot::channel();
+    let (firmware_done, firmware_drained) = oneshot::channel();
     let worker = async {
         polling::run(
             Arc::clone(&poll_queue),
@@ -225,6 +228,19 @@ pub async fn serve_with_backup_clock(
             tracing::error!(%error, "config_worker.task_failed");
         }
     };
+    let firmware_worker_task = crate::firmware::spawn_rollout_worker(
+        config.worker_enabled,
+        firmware_worker_store,
+        firmware_worker_stop,
+    );
+    let firmware_worker_join = async move {
+        if let Some(task) = firmware_worker_task
+            && let Err(error) = task.await
+        {
+            tracing::error!(%error, "firmware_rollout_worker.task_failed");
+        }
+        let _ = firmware_done.send(());
+    };
     let http = async {
         let result = serve_until_shutdown(
             listener,
@@ -235,9 +251,11 @@ pub async fn serve_with_backup_clock(
                 stop_syslog.send_replace(true);
                 stop_poll.send_replace(true);
                 stop_config_worker.send_replace(true);
+                stop_firmware_worker.send_replace(true);
             },
             async {
                 let _ = poll_drained.await;
+                let _ = firmware_drained.await;
                 drain(database.pool(), &queue_pool, &inventory, &backups, &gate).await;
             },
             HTTP_DRAIN_TIMEOUT,
@@ -246,13 +264,15 @@ pub async fn serve_with_backup_clock(
         backups.stop_admission(Instant::now());
         stop_poll.send_replace(true);
         stop_config_worker.send_replace(true);
+        stop_firmware_worker.send_replace(true);
         result
     };
     tokio::join!(
         http,
         worker,
         backups.run_schedule(gate.clone()),
-        config_worker_join
+        config_worker_join,
+        firmware_worker_join
     )
     .0
 }

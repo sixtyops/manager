@@ -239,7 +239,12 @@
               <div id="rollout-devices" class="stack">Loading radios…</div>
             </fieldset>
             <div class="grid two">
-              <label>Maintenance window date<input name="window_key" required></label>
+              <label>Window
+                <select name="schedule_mode" id="rollout-schedule-mode">
+                  <option value="scheduled">Next maintenance window (recommended)</option>
+                  <option value="manual">Manual / immediate window</option>
+                </select>
+              </label>
               <label>Rollout stage
                 <select name="ramp_ordinal">
                   <option value="1">Canary — 1 radio at a time (test first)</option>
@@ -247,7 +252,13 @@
                 </select>
               </label>
             </div>
-            <label>Stop starting new updates after (minutes)<input name="cutoff_minutes" type="number" min="5" max="1440" value="120" required></label>
+            <p id="rollout-next-window-summary" class="summary-callout" aria-live="polite">Checking the maintenance schedule…</p>
+            <div id="rollout-manual-fields">
+              <div class="grid two">
+                <label>Maintenance window date<input name="window_key" required></label>
+                <label>Stop starting new updates after (minutes)<input name="cutoff_minutes" type="number" min="5" max="1440" value="120" required></label>
+              </div>
+            </div>
             <button type="submit" class="button primary">Create rollout plan</button>
           </form>
           <div id="rollout-status" role="status"></div>

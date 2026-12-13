@@ -463,6 +463,35 @@ impl Admin {
         })
     }
 
+    /// Resolve the admin who armed this rollout plan, for worker audit.
+    ///
+    /// Returns `None` when no live grant from an enabled admin with a
+    /// non-revoked key matches the plan, window, and first-step rule.
+    pub(crate) async fn for_armed_rollout(
+        pool: &SqlitePool,
+        rollout_id: i64,
+        plan_digest: &str,
+        window_key: &str,
+        first_step: bool,
+    ) -> Result<Option<Self>, AuthError> {
+        let username: Option<String> = sqlx::query_scalar(
+            "SELECT u.username FROM armed_grants g \
+             JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL \
+             JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' \
+             LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id \
+             WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL \
+             AND g.expires_at>unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?) \
+             AND (?=0 OR g.consumed_at IS NULL) ORDER BY g.armed_at DESC LIMIT 1",
+        )
+        .bind(plan_digest)
+        .bind(window_key)
+        .bind(rollout_id)
+        .bind(i64::from(first_step))
+        .fetch_optional(pool)
+        .await?;
+        username.map(Self::new).transpose()
+    }
+
     pub(crate) fn name(&self) -> &str {
         &self.actor
     }

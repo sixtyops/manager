@@ -32,6 +32,8 @@ const state = {
   pendingProbe: null,
   stopStopped: false,
   settingsLoaded: null,
+  rolloutScheduleTouched: false,
+  nextWindow: null,
 };
 
 function updateOnboarding() {
@@ -1475,6 +1477,60 @@ async function submitDevice(payload, trusted) {
   }
 }
 
+function windowFormatter(timezone, options) {
+  try {
+    return new Intl.DateTimeFormat(undefined, { ...options, timeZone: timezone });
+  } catch {
+    return new Intl.DateTimeFormat(undefined, options);
+  }
+}
+
+function formatNextWindowSummary(data) {
+  const timezone = data.timezone || undefined;
+  const dateFmt = windowFormatter(timezone, { weekday: 'short', month: 'short', day: 'numeric' });
+  const timeFmt = windowFormatter(timezone, { hour: '2-digit', minute: '2-digit', hour12: false });
+  const start = new Date(Number(data.start_utc_ms));
+  const end = data.window_end_utc_ms ? new Date(Number(data.window_end_utc_ms)) : null;
+  const cutoff = data.cutoff_utc_ms ? new Date(Number(data.cutoff_utc_ms)) : null;
+  const zoneText = timezone ? ` (${timezone})` : '';
+  const range = end ? `${timeFmt.format(start)}–${timeFmt.format(end)}` : timeFmt.format(start);
+  const latest = cutoff ? ` · Latest start ${timeFmt.format(cutoff)}` : '';
+  const key = data.window_key ? ` · ${data.window_key}` : '';
+  return `Next window: ${dateFmt.format(start)}, ${range}${zoneText}${latest}${key}`;
+}
+
+function syncRolloutScheduleMode() {
+  const select = $('#rollout-schedule-mode');
+  const manual = !select || select.value === 'manual';
+  const wrap = $('#rollout-manual-fields');
+  if (wrap) wrap.hidden = !manual;
+  for (const name of ['window_key', 'cutoff_minutes']) {
+    const field = $(`#rollout-create [name="${name}"]`);
+    if (field) field.required = manual;
+  }
+}
+
+async function loadNextFirmwareWindow() {
+  if (state.meRole !== 'admin') return;
+  const summary = $('#rollout-next-window-summary');
+  if (!summary) return;
+  try {
+    const data = await api('/api/firmware/next-window');
+    state.nextWindow = data;
+    const select = $('#rollout-schedule-mode');
+    if (data.enabled) {
+      summary.textContent = formatNextWindowSummary(data);
+      if (select && !state.rolloutScheduleTouched) select.value = 'scheduled';
+    } else {
+      summary.textContent = 'Maintenance schedule is off. Enable it in Settings to schedule unattended rollouts, or use Manual window.';
+      if (select && !state.rolloutScheduleTouched) select.value = 'manual';
+    }
+  } catch (e) {
+    summary.textContent = `Could not load maintenance window: ${e.message}`;
+  }
+  syncRolloutScheduleMode();
+}
+
 async function loadRollouts() {
   const box = $('#rollout-list');
   if (!box) return;
@@ -1614,7 +1670,12 @@ function showRollout(rollout) {
   const row = node('article', '', 'item');
   const content = node('div', '', 'item-main');
   content.append(node('strong', `Rollout #${id} · ${value(rollout, 'status')}`));
-  content.append(node('span', `Order: CPE → AP → Switch · Window: ${value(rollout, 'window_key')} · Created: ${formatTime(rollout.created_at)} · Held: ${value(rollout, 'held_reason', 'reason')}`, 'item-meta'));
+  if (rollout.scheduled) content.append(node('span', 'Scheduled', 'pill info'));
+  let metaText = `Order: CPE → AP → Switch · Window: ${value(rollout, 'window_key')} · Created: ${formatTime(rollout.created_at)} · Held: ${value(rollout, 'held_reason', 'reason')}`;
+  if (rollout.scheduled) {
+    metaText += ` · Starts: ${formatTime(rollout.start_utc_ms)} · Latest start: ${formatTime(rollout.cutoff_utc_ms)}`;
+  }
+  content.append(node('span', metaText, 'item-meta'));
   content.append(node('code', `Digest: ${value(rollout, 'plan_digest')}`, 'mono'));
   row.append(content);
 
@@ -1624,7 +1685,9 @@ function showRollout(rollout) {
   prefill.addEventListener('click', () => {
     $('#arm-work [name=plan_digest]').value = value(rollout, 'plan_digest');
     $('#arm-work [name=window_key]').value = value(rollout, 'window_key');
-    $('#arm-summary').textContent = `Allowing Firmware Rollout #${id} for window ${value(rollout, 'window_key')} (CPEs first, then APs).`;
+    $('#arm-summary').textContent = rollout.scheduled
+      ? `Allowing Firmware Rollout #${id} for window ${value(rollout, 'window_key')} (CPEs first, then APs). Scheduled rollout — can be armed up to 24h before the window; writes begin automatically when the window opens.`
+      : `Allowing Firmware Rollout #${id} for window ${value(rollout, 'window_key')} (CPEs first, then APs).`;
     switchTab('arming');
     notice(`Ready to touch YubiKey for Rollout #${id}.`);
   });
@@ -2078,7 +2141,7 @@ function formData(form) {
 
 async function refreshAll() {
   await loadIdentity();
-  await Promise.all([
+  const jobs = [
     loadStop(),
     loadRecovery(),
     loadFleet(),
@@ -2087,7 +2150,9 @@ async function refreshAll() {
     loadDrift(),
     loadAudit(),
     loadRollouts(),
-  ]);
+  ];
+  if (state.meRole === 'admin') jobs.push(loadNextFirmwareWindow());
+  await Promise.all(jobs);
   updateFreshness();
 }
 
@@ -2187,6 +2252,7 @@ function bindEvents() {
       setStatus('#settings-message', 'Settings saved.');
       notice('Settings saved.');
       await loadSettings();
+      await loadNextFirmwareWindow();
     } catch (e) {
       if (errorEl) { errorEl.hidden = false; errorEl.textContent = e.message; }
       setStatus('#settings-message', '', true);
@@ -2766,6 +2832,15 @@ function bindEvents() {
     }
   });
 
+  const scheduleMode = $('#rollout-schedule-mode');
+  if (scheduleMode) {
+    scheduleMode.addEventListener('change', () => {
+      state.rolloutScheduleTouched = true;
+      syncRolloutScheduleMode();
+    });
+  }
+  syncRolloutScheduleMode();
+
   $('#rollout-create').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const formEl = ev.currentTarget;
@@ -2776,14 +2851,22 @@ function bindEvents() {
         .map((el) => Number(el.value))
         .filter((n) => Number.isInteger(n) && n > 0);
       if (!ids.length) throw Error('Select at least one radio to update.');
-      const cutoffMs = Date.now() + Number(f.cutoff_minutes || 120) * 60 * 1000;
-      const result = await api('/api/firmware/rollouts', json({
-        sha256: f.sha256.trim(),
-        device_ids: ids,
-        window_key: f.window_key.trim(),
-        ramp_ordinal: Number(f.ramp_ordinal || 1),
-        cutoff_utc_ms: cutoffMs,
-      }));
+      const scheduled = f.schedule_mode === 'scheduled';
+      const payload = scheduled
+        ? {
+            sha256: f.sha256.trim(),
+            device_ids: ids,
+            ramp_ordinal: Number(f.ramp_ordinal || 1),
+            scheduled: true,
+          }
+        : {
+            sha256: f.sha256.trim(),
+            device_ids: ids,
+            window_key: f.window_key.trim(),
+            ramp_ordinal: Number(f.ramp_ordinal || 1),
+            cutoff_utc_ms: Date.now() + Number(f.cutoff_minutes || 120) * 60 * 1000,
+          };
+      const result = await api('/api/firmware/rollouts', json(payload));
       await loadRollouts();
       setStatus('#rollout-status', `Rollout #${value(result, 'id', 'rollout_id')} created.`);
       notice(`Rollout #${value(result, 'id', 'rollout_id')} created.`);

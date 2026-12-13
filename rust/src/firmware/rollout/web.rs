@@ -412,6 +412,20 @@ pub(crate) async fn step_rollout(
     let max_concurrent = input
         .and_then(|Json(value)| value.max_concurrent)
         .unwrap_or(1);
+    advance_rollout(&store, &admin, id, max_concurrent).await?;
+    let rollout = load(&store.database, id)
+        .await
+        .map_err(|error| rollout_error(&error))?;
+    Ok(Json(view(&store.database, &rollout).await?))
+}
+
+/// Shared single write path for HTTP step and the scheduled worker.
+pub(crate) async fn advance_rollout(
+    store: &Store,
+    admin: &Admin,
+    id: i64,
+    max_concurrent: usize,
+) -> Result<(), (StatusCode, Json<Value>)> {
     if max_concurrent == 0 || max_concurrent > super::batch::MAX_WAVE_CONCURRENCY {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -419,14 +433,10 @@ pub(crate) async fn step_rollout(
         ));
     }
     if max_concurrent > 1 {
-        super::batch::execute_wave(&store, &admin, id, max_concurrent).await?;
+        super::batch::execute_wave(store, admin, id, max_concurrent).await
     } else {
-        step(&store, &admin, id).await?;
+        step(store, admin, id).await
     }
-    let rollout = load(&store.database, id)
-        .await
-        .map_err(|error| rollout_error(&error))?;
-    Ok(Json(view(&store.database, &rollout).await?))
 }
 
 #[expect(
