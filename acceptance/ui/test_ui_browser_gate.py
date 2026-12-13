@@ -389,6 +389,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             device_dialog.get_by_label("Radio IP address").fill("100.66.52.244")
             device_dialog.get_by_label("Radio login username").fill("admin")
             device_dialog.get_by_label("Radio login password").fill("bench-device-password")
+            pre_stub_console = len(console_errors)
             device_dialog.get_by_role("button", name="Add radio").click()
             banner = page.locator('#device-https-disabled[role="alert"]')
             pw_expect(banner).to_be_visible()
@@ -408,6 +409,10 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             # The stubbed 502 above is intentional test data, not a real
             # server error; drop only that entry from the error ledger.
             http_errors[:] = [e for e in http_errors if "/api/devices/probe-tls" not in e]
+            for _idx in range(pre_stub_console, len(console_errors)):
+                if "status of 502 (Bad Gateway)" in console_errors[_idx]:
+                    del console_errors[_idx]
+                    break
 
             # 4c. SNMP location mismatch badge + YubiKey-routed fix action, in
             # both themes. The fleet API is stubbed for this render check only;
