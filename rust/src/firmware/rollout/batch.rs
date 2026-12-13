@@ -733,6 +733,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cpe_with_non_ap_parent_does_not_defer_or_leapfrog()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = test_db().await?;
+        // CPE 1 (position 0) points at CPE 3 (position 1) as its live parent.
+        // CPE 3 is unfinished in the rollout but is not an AP, so CPE 1 must
+        // not defer to it and CPE 3 must not leapfrog ahead of CPE 1.
+        // Seed device 3 as an AP with no parent so CPE 1's composite FK
+        // (parent_device_id, parent_role='ap') REFERENCES devices(id, role)
+        // passes; flip its role to 'cpe' below, as a legacy row would look.
+        seed_device(&db, 3, "10.0.1.3", 10, "ap", None).await?;
+        seed_device(&db, 1, "10.0.1.2", 10, "cpe", Some(3)).await?;
+        let id = create(
+            &db,
+            "non-ap-parent",
+            9_999_999_999_999,
+            2,
+            &roam_evidence(),
+            &HashSet::new(),
+            vec![
+                target(1, 10, Kind::Cpe, "10.0.1.2"),
+                target(3, 10, Kind::Cpe, "10.0.1.3"),
+            ],
+        )
+        .await?;
+        {
+            let mut conn = db.acquire().await?;
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *conn)
+                .await?;
+            // A CPE row must have a parent (devices CHECK), so point it at
+            // device 1; foreign keys stay off only for this update.
+            sqlx::query("UPDATE devices SET role = 'cpe', parent_device_id = 1 WHERE id = 3")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *conn)
+                .await?;
+        }
+        let wave = select_wave_candidates(&db, id, 4).await?;
+        let picked: Vec<i64> = wave.iter().map(|c| c.device_id).collect();
+        assert_eq!(picked, vec![1]);
+        // The claiming path must also refuse the non-AP parent ahead of the CPE.
+        assert_eq!(
+            claim_wave(&db, id, 4, &[wave_candidate(3, 10)])
+                .await?
+                .len(),
+            0
+        );
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM firmware_rollout_devices WHERE rollout_id=? AND device_id=3",
+        )
+        .bind(id)
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(status, "pending");
+        // And the CPE head itself claims cleanly.
+        assert_eq!(claim_wave(&db, id, 4, &wave).await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn duplicate_live_site_in_claim_wave_skips_second_candidate_cleanly()
     -> Result<(), Box<dyn std::error::Error>> {
         let db = test_db().await?;

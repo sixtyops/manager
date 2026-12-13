@@ -16,24 +16,29 @@ use super::{MAX_WAVE_CONCURRENCY, WaveCandidate};
 use crate::firmware::attempt::Attempt;
 
 /// The unfinished live parent AP of a CPE, if the CPE must defer to it.
+/// `unfinished_aps` must contain only unfinished rollout members whose
+/// live role is `ap`; a non-AP parent never triggers deferral.
 fn deferred_parent(
     live_role: Option<&str>,
     live_parent: Option<i64>,
-    unfinished: &HashSet<i64>,
+    unfinished_aps: &HashSet<i64>,
 ) -> Option<i64> {
-    if live_role != Some("cpe") {
+    if !live_role.is_some_and(|role| role.eq_ignore_ascii_case("cpe")) {
         return None;
     }
-    live_parent.filter(|parent| unfinished.contains(parent))
+    live_parent.filter(|parent| unfinished_aps.contains(parent))
 }
 
-/// Unfinished members and live sites blocked by an in-flight, failed, or held member.
+/// Unfinished rollout members whose live role is `ap`, and live sites blocked
+/// by an in-flight, failed, or held member.
 async fn rollout_site_sets(
     db: &SqlitePool,
     rollout_id: i64,
 ) -> Result<(HashSet<i64>, HashSet<i64>), RolloutError> {
-    let unfinished: HashSet<i64> = sqlx::query_scalar(
-        "SELECT device_id FROM firmware_rollout_devices WHERE rollout_id=? AND status!='succeeded'",
+    let unfinished_aps: HashSet<i64> = sqlx::query_scalar(
+        "SELECT frd.device_id FROM firmware_rollout_devices frd \
+         JOIN devices d ON d.id = frd.device_id \
+         WHERE frd.rollout_id=? AND frd.status!='succeeded' AND LOWER(d.role)='ap'",
     )
     .bind(rollout_id)
     .fetch_all(db)
@@ -50,7 +55,7 @@ async fn rollout_site_sets(
     .await?
     .into_iter()
     .collect();
-    Ok((unfinished, blocked_sites))
+    Ok((unfinished_aps, blocked_sites))
 }
 
 /// Select up to `max_concurrent` site-head candidates (strictly <= 1 per `site_id`,
@@ -94,7 +99,7 @@ pub(crate) async fn select_wave_candidates(
         return Ok(Vec::new());
     }
 
-    let (unfinished, blocked_sites) = rollout_site_sets(db, rollout_id).await?;
+    let (unfinished_aps, blocked_sites) = rollout_site_sets(db, rollout_id).await?;
     let mut seen_sites = HashSet::new();
     let mut deferred_parents: HashMap<i64, HashSet<i64>> = HashMap::new();
     let mut selected = Vec::new();
@@ -119,7 +124,9 @@ pub(crate) async fn select_wave_candidates(
         } else {
             let live_role: Option<String> = row.try_get("live_role")?;
             let live_parent: Option<i64> = row.try_get("live_parent")?;
-            if let Some(parent) = deferred_parent(live_role.as_deref(), live_parent, &unfinished) {
+            if let Some(parent) =
+                deferred_parent(live_role.as_deref(), live_parent, &unfinished_aps)
+            {
                 deferred_parents.entry(site_id).or_default().insert(parent);
                 continue;
             }
@@ -170,21 +177,26 @@ async fn site_head_eligible(
     let Some((head_id, role, parent)) = head else {
         return Ok(false);
     };
-    if role.as_deref() != Some("cpe") {
+    if !role
+        .as_deref()
+        .is_some_and(|role| role.eq_ignore_ascii_case("cpe"))
+    {
         return Ok(candidate_id == head_id);
     }
     let Some(parent) = parent else {
         return Ok(candidate_id == head_id);
     };
-    let parent_unfinished: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM firmware_rollout_devices \
-         WHERE rollout_id=? AND device_id=? AND status!='succeeded')",
+    let parent_unfinished_ap: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM firmware_rollout_devices frd \
+         JOIN devices pd ON pd.id = frd.device_id \
+         WHERE frd.rollout_id=? AND frd.device_id=? AND frd.status!='succeeded' \
+         AND LOWER(pd.role)='ap')",
     )
     .bind(rollout_id)
     .bind(parent)
     .fetch_one(&mut *conn)
     .await?;
-    Ok(if parent_unfinished {
+    Ok(if parent_unfinished_ap {
         candidate_id == parent
     } else {
         candidate_id == head_id
