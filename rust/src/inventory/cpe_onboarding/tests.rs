@@ -511,3 +511,48 @@ async fn register_macs_never_steals_a_mac_owned_by_another_device() {
             .unwrap();
     assert_eq!(second_macs, vec!["02:00:00:00:00:51".to_string()]);
 }
+
+#[tokio::test]
+async fn all_zero_placeholder_macs_are_not_registered() {
+    assert!(!is_usable_radio_mac(""));
+    assert!(!is_usable_radio_mac("00:00:00:00:00:00"));
+    assert!(!is_usable_radio_mac("00-00-00-00-00-00"));
+    assert!(!is_usable_radio_mac("000000000000"));
+    assert!(is_usable_radio_mac("02:00:00:00:00:50"));
+    let fixture = Fixture::new().await;
+    let credential = br#"{"username":"ap-user","password":"ap-password"}"#.to_vec();
+    let id = fixture
+        .inventory
+        .auto_onboard_cpe(fixture.input(
+            &credential,
+            Some(VerifiedAutoCpe {
+                serial: "zero-mac-serial".into(),
+                firmware: "1.2.3".into(),
+                observed_at: 1_800_000_000,
+                interface_macs: vec![
+                    "00:00:00:00:00:00".into(),
+                    "00-00-00-00-00-00".into(),
+                    "02:00:00:00:00:50".into(),
+                ],
+            }),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let macs: Vec<String> =
+        sqlx::query_scalar("SELECT mac FROM device_radio_macs WHERE device_id = ? ORDER BY mac")
+            .bind(id)
+            .fetch_all(&fixture.inventory.store.database)
+            .await
+            .unwrap();
+    assert_eq!(macs, vec!["02:00:00:00:00:50".to_string()]);
+    let zeros: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM device_radio_macs WHERE mac IN (?, ?, ?)")
+            .bind("00:00:00:00:00:00")
+            .bind("00-00-00-00-00-00")
+            .bind("000000000000")
+            .fetch_one(&fixture.inventory.store.database)
+            .await
+            .unwrap();
+    assert_eq!(zeros, 0);
+}
