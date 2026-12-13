@@ -14,6 +14,8 @@ from acceptance.safety.arming import arm_firmware_attempt
 
 AP_IP = "127.0.0.1"
 CPE_IP = "::1"
+AP2_IP = "127.0.0.2"
+CPE2_IP = "::2"
 IMAGE = "tna-30x-1.15.1-r55177.bin"
 RUNNING = "1.12.3.55002"
 TARGET = "1.15.1.55177"
@@ -57,7 +59,7 @@ def register_device(client, manager, *, site_id, ip, role, fingerprint, parent_i
         time.sleep(0.1)
 
 
-def prepare_rollout(client, manager, fingerprint, sha, *, window_key):
+def prepare_rollout(client, manager, fingerprint, sha, *, window_key, ramp_ordinal=1):
     recovery = client.post("/api/recovery/setup", json={}).raise_for_status().json()
     assert client.post(
         "/api/recovery/verify", json={"recovery_key": recovery["recovery_key"]},
@@ -92,13 +94,81 @@ def prepare_rollout(client, manager, fingerprint, sha, *, window_key):
         "device_ids": [ap_id, cpe_id],
         "window_key": window_key,
         "cutoff_utc_ms": int((datetime.now(timezone.utc) + timedelta(minutes=10)).timestamp() * 1000),
-        "ramp_ordinal": 1,
+        "ramp_ordinal": ramp_ordinal,
     })
     assert response.status_code == 201, response.text
     rollout = response.json()
     assert [member["device_id"] for member in rollout["members"]] == [cpe_id, ap_id]
     assert [member["kind"] for member in rollout["members"]] == ["cpe", "ap"]
     return rollout, cpe_id, ap_id
+
+
+@pytest.mark.known_bug(
+    reason="Python v1 does not implement the v2 Rust /api/firmware/rollouts API.",
+    issue="https://github.com/sixtyops/manager/issues/1328",
+)
+def test_rollout_step_concurrency_validation_and_empty_body(target, admin_password):
+    requests, writes = [], []
+    handlers = {
+        AP_IP: firmware_handler(AP_IP, requests, version=RUNNING, write_attempts=writes),
+        CPE_IP: firmware_handler(CPE_IP, requests, version=RUNNING, write_attempts=writes, role="cpe"),
+    }
+    with serve_fake_devices(handlers) as fingerprint, target.start(fake_device_ips=(AP_IP, CPE_IP)) as manager, manager.client() as client:
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
+        digest = sha256(b"rollout firmware image").hexdigest()
+        rollout, _, _ = prepare_rollout(client, manager, fingerprint, digest, window_key=datetime.now(timezone.utc).date().isoformat())
+        arm_firmware_attempt(client, rollout["plan_digest"], rollout["window_key"])
+        path = f"/api/firmware/rollouts/{rollout['id']}/step"
+        assert client.post(path, json={"max_concurrent": 2}).status_code == 409
+        assert client.post(path, json={"max_concurrent": 0}).status_code == 400
+        assert client.post(path, json={"max_concurrent": 17}).status_code == 400
+        response = client.post(path, timeout=300)
+        assert response.status_code == 200, response.text
+
+
+@pytest.mark.known_bug(
+    reason="Python v1 does not implement Rust v2 /api/firmware/rollouts parallel waves.",
+    issue="https://github.com/sixtyops/manager/issues/1328",
+)
+def test_post_soak_cross_site_parallel_wave(target, admin_password):
+    requests, writes = [], []
+    ips = (AP_IP, CPE_IP, AP2_IP, CPE2_IP)
+    handlers = {
+        ip: firmware_handler(ip, requests, version=RUNNING, write_attempts=writes,
+                             strict_update=True, role="cpe" if ip in (CPE_IP, CPE2_IP) else "ap")
+        for ip in ips
+    }
+    with serve_fake_devices(handlers) as fingerprint, target.start(fake_device_ips=ips) as manager, manager.client() as client:
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
+        recovery = client.post("/api/recovery/setup", json={}).raise_for_status().json()
+        assert client.post("/api/recovery/verify", json={"recovery_key": recovery["recovery_key"]}).status_code == 200
+        site_a = client.post("/api/sites", json={"name": "Rollout site A"}).raise_for_status().json()["id"]
+        site_b = client.post("/api/sites", json={"name": "Rollout site B"}).raise_for_status().json()["id"]
+        ap_a = register_device(client, manager, site_id=site_a, ip=AP_IP, role="ap", fingerprint=fingerprint)
+        cpe_a = register_device(client, manager, site_id=site_a, ip=CPE_IP, role="cpe", fingerprint=fingerprint, parent_id=ap_a)
+        ap_b = register_device(client, manager, site_id=site_b, ip=AP2_IP, role="ap", fingerprint=fingerprint)
+        cpe_b = register_device(client, manager, site_id=site_b, ip=CPE2_IP, role="cpe", fingerprint=fingerprint, parent_id=ap_b)
+        content = b"rollout firmware image"
+        digest = sha256(content).hexdigest()
+        uploaded = client.post("/api/upload-firmware", files={"file": (IMAGE, content), "sha256": (None, digest)})
+        assert uploaded.status_code == 200, uploaded.text
+        assert client.post("/api/firmware/approve", json={"sha256": digest, "vendor": "tachyon", "model": "TNA-301", "running_version": RUNNING, "target_version": TARGET}).status_code == 200
+        window = datetime.now(timezone.utc).date().isoformat()
+        created = client.post("/api/firmware/rollouts", json={"sha256": digest, "device_ids": [ap_a, cpe_a, ap_b, cpe_b], "window_key": window, "cutoff_utc_ms": int((datetime.now(timezone.utc) + timedelta(minutes=10)).timestamp() * 1000), "ramp_ordinal": 2})
+        assert created.status_code == 201, created.text
+        rollout = created.json()
+        arm_firmware_attempt(client, rollout["plan_digest"], window)
+        response = client.post(f"/api/firmware/rollouts/{rollout['id']}/step", json={"max_concurrent": 2}, timeout=300)
+        assert response.status_code == 200, response.text
+        assert [entry[0] for entry in writes if entry[1] == "PUT"] == [CPE_IP, CPE2_IP]
+        assert response.json()["status"] == "running"
+        for expected in ([AP_IP], [AP2_IP]):
+            response = client.post(f"/api/firmware/rollouts/{rollout['id']}/step", json={"max_concurrent": 2}, timeout=300)
+            assert response.status_code == 200, response.text
+        assert response.json()["status"] == "complete"
+        assert [entry[0] for entry in writes if entry[1] == "PUT"] == [CPE_IP, CPE2_IP, AP_IP, AP2_IP]
 
 
 @pytest.mark.known_bug(
