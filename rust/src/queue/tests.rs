@@ -1180,3 +1180,318 @@ async fn backup_at_capacity_reclaims_an_expired_lease_at_another_site() -> Resul
     assert_eq!(records, MAX_BACKUP_RECORDS);
     Ok(())
 }
+
+async fn add_config_job(
+    pool: &SqlitePool,
+    site_id: &str,
+    operation_key: &str,
+    armed: bool,
+    cancelled_at: Option<i64>,
+    stage_state: &str,
+) -> sqlx::Result<i64> {
+    let job_id: i64 = sqlx::query_scalar(
+        "INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
+         VALUES (?, ?, 'queued', 1, 1) RETURNING id",
+    )
+    .bind(operation_key)
+    .bind(site_id)
+    .fetch_one(pool)
+    .await?;
+    // Mirror scheduler admission: a 32-byte intent digest,
+    // claim_window_ordinal = 1, and a runnable stage row.
+    sqlx::query(
+        "INSERT INTO config_job_admission
+         (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids, cancelled_at, claim_window_ordinal)
+         VALUES (?, 1, 'operator', ?, X'000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F', '{}', '[1]', ?, 1)",
+    )
+    .bind(job_id)
+    .bind(format!("request-{operation_key}"))
+    .bind(cancelled_at)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO config_job_stages (job_id, state, stage_targets_json, updated_at)
+         VALUES (?, ?, '[1]', 1)",
+    )
+    .bind(job_id)
+    .bind(stage_state)
+    .execute(pool)
+    .await?;
+    if armed {
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, role)
+             VALUES (1, 'operator', 'x', 'admin')",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO hardware_keys (id, user_id, credential_id, public_key_sec1, label)
+             VALUES (1, 1, X'01', X'01', 'test')",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO armed_grants (plan_digest, window_key, key_id, user_id, sign_count, armed_at, expires_at)
+             VALUES ('000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f', '2026-12-12', 1, 1, 1, unixepoch(), unixepoch() + 3600)",
+        )
+        .execute(pool)
+        .await?;
+    }
+    Ok(job_id)
+}
+
+#[tokio::test]
+async fn poll_and_backup_yield_to_armed_queued_config_job_when_global_stop_inactive()
+-> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    add_config_job(
+        &queue.pool,
+        &site,
+        "config:yield-armed",
+        true,
+        None,
+        "ap_pending",
+    )
+    .await?;
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("poller", clock.at(100), 400)?;
+    assert!(matches!(
+        queue
+            .try_claim_poll(1, 0, &site, &request, || clock.at(100))
+            .await?,
+        poll::PollClaim::SiteBusy
+    ));
+    let backup_request = LeaseRequest::new("backupper", clock.at(100), 400)?;
+    assert!(
+        queue
+            .claim_backup(1, &site, "backup:1:1:yield-check", &backup_request, || {
+                clock.at(100)
+            })
+            .await?
+            .is_none()
+    );
+    let leases: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM queue_site_leases WHERE site_id = ? AND job_id IS NOT NULL",
+    )
+    .bind(&site)
+    .fetch_one(&queue.pool)
+    .await?;
+    assert_eq!(leases, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn poll_does_not_yield_to_armed_queued_config_job_when_global_stop_active()
+-> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    add_config_job(
+        &queue.pool,
+        &site,
+        "config:stop-active",
+        true,
+        None,
+        "ap_pending",
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE config_stop SET actor = 'test', reason = 'stop', stopped_at = 100
+         WHERE singleton = 1",
+    )
+    .execute(&queue.pool)
+    .await?;
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("poller", clock.at(100), 400)?;
+    assert!(matches!(
+        queue
+            .try_claim_poll(1, 0, &site, &request, || clock.at(100))
+            .await?,
+        poll::PollClaim::Ready(_)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn poll_does_not_yield_to_unarmed_or_cancelled_queued_config_job() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    add_config_job(
+        &queue.pool,
+        &site,
+        "config:unarmed",
+        false,
+        None,
+        "ap_pending",
+    )
+    .await?;
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("poller", clock.at(100), 400)?;
+    assert!(matches!(
+        queue
+            .try_claim_poll(1, 0, &site, &request, || clock.at(100))
+            .await?,
+        poll::PollClaim::Ready(_)
+    ));
+
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    add_config_job(
+        &queue.pool,
+        &site,
+        "config:cancelled",
+        true,
+        Some(1),
+        "ap_pending",
+    )
+    .await?;
+    let request = LeaseRequest::new("poller", clock.at(100), 400)?;
+    assert!(matches!(
+        queue
+            .try_claim_poll(1, 0, &site, &request, || clock.at(100))
+            .await?,
+        poll::PollClaim::Ready(_)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn armed_config_job_on_other_site_does_not_block_poll() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    let other_site: i64 =
+        sqlx::query_scalar("INSERT INTO sites (name) VALUES ('Other site') RETURNING id")
+            .fetch_one(&queue.pool)
+            .await?;
+    add_config_job(
+        &queue.pool,
+        &other_site.to_string(),
+        "config:other-site",
+        true,
+        None,
+        "ap_pending",
+    )
+    .await?;
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("poller", clock.at(100), 400)?;
+    assert!(matches!(
+        queue
+            .try_claim_poll(1, 0, &site, &request, || clock.at(100))
+            .await?,
+        poll::PollClaim::Ready(_)
+    ));
+    Ok(())
+}
+
+async fn poll_claim_is_ready(queue: &Queue<TestAudit>, site: &str) -> Result<bool, TestError> {
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("poller", clock.at(100), 400)?;
+    Ok(matches!(
+        queue
+            .try_claim_poll(1, 0, site, &request, || clock.at(100))
+            .await?,
+        poll::PollClaim::Ready(_)
+    ))
+}
+
+#[tokio::test]
+async fn poll_does_not_yield_when_armed_job_stage_is_held_or_complete() -> Result<(), TestError> {
+    for stage_state in ["held", "complete"] {
+        let (_directory, queue) = setup().await?;
+        let site = add_poll_device(&queue.pool).await?.to_string();
+        add_config_job(
+            &queue.pool,
+            &site,
+            &format!("config:stage-{stage_state}"),
+            true,
+            None,
+            stage_state,
+        )
+        .await?;
+        assert!(
+            poll_claim_is_ready(&queue, &site).await?,
+            "poll yielded for stage {stage_state}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn poll_does_not_yield_when_armed_grant_is_expired() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    add_config_job(
+        &queue.pool,
+        &site,
+        "config:expired-grant",
+        true,
+        None,
+        "ap_pending",
+    )
+    .await?;
+    sqlx::query("UPDATE armed_grants SET expires_at = unixepoch()")
+        .execute(&queue.pool)
+        .await?;
+    assert!(poll_claim_is_ready(&queue, &site).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn poll_does_not_yield_when_armed_grant_is_revoked() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    add_config_job(
+        &queue.pool,
+        &site,
+        "config:revoked-grant",
+        true,
+        None,
+        "ap_pending",
+    )
+    .await?;
+    sqlx::query("UPDATE armed_grants SET revoked_at = unixepoch()")
+        .execute(&queue.pool)
+        .await?;
+    assert!(poll_claim_is_ready(&queue, &site).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn poll_does_not_yield_when_hardware_key_is_revoked() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    add_config_job(
+        &queue.pool,
+        &site,
+        "config:revoked-key",
+        true,
+        None,
+        "ap_pending",
+    )
+    .await?;
+    sqlx::query("UPDATE hardware_keys SET revoked_at = unixepoch() WHERE id = 1")
+        .execute(&queue.pool)
+        .await?;
+    assert!(poll_claim_is_ready(&queue, &site).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn poll_does_not_yield_when_armed_user_is_disabled() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    add_config_job(
+        &queue.pool,
+        &site,
+        "config:disabled-user",
+        true,
+        None,
+        "ap_pending",
+    )
+    .await?;
+    sqlx::query("UPDATE users SET enabled = 0 WHERE id = 1")
+        .execute(&queue.pool)
+        .await?;
+    assert!(poll_claim_is_ready(&queue, &site).await?);
+    Ok(())
+}

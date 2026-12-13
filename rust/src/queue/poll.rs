@@ -85,6 +85,11 @@ impl<A: ClaimAudit> Queue<A> {
             tx.rollback().await?;
             return Ok(PollClaim::SiteBusy);
         };
+        // Yield the site to an armed queued config job while Global Stop is inactive.
+        if super::yield_guard::should_yield_to_armed_config_job(&mut tx, site_id).await? {
+            tx.rollback().await?;
+            return Ok(PollClaim::SiteBusy);
+        }
         let retired = if current.is_some() {
             Self::retire_expired_read(&mut tx, site_id, now.utc_ms).await?
         } else {

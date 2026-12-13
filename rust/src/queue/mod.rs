@@ -16,9 +16,9 @@ pub(crate) mod backup;
 mod error;
 pub use error::QueueError;
 pub(crate) mod poll;
+pub(crate) mod yield_guard;
 
 use self::windows::{Admission, Decision, WindowSettings};
-
 #[path = "../windows/mod.rs"]
 pub mod windows;
 

@@ -298,7 +298,9 @@ impl Worker {
             {
                 return Err(Error::NotEligible);
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // 50ms bounds handoff latency once polls yield, without
+            // excessive DB polling.
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -697,7 +699,7 @@ mod service_tests {
         worker: &Worker,
         now: jiff::Timestamp,
     ) -> Result<(i64, Vec<u8>), Box<dyn std::error::Error>> {
-        sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'test')")
+        sqlx::query("INSERT OR IGNORE INTO sites (id, name) VALUES (1, 'test')")
             .execute(pool)
             .await?;
         sqlx::query("INSERT INTO users (id, username, password_hash, role) VALUES (1, 'operator', 'x', 'admin')")
@@ -744,16 +746,23 @@ mod service_tests {
         pool: &SqlitePool,
         queue: &Queue<crate::admission::ClaimWriter>,
     ) -> Result<crate::queue::Lease, Box<dyn std::error::Error>> {
+        sqlx::query("INSERT OR IGNORE INTO sites (id, name) VALUES (1, 'test')")
+            .execute(pool)
+            .await?;
         sqlx::query("INSERT INTO secret_versions (secret_id,version,state,generation,ciphertext) VALUES ('poll-device',1,'pending',1,'test')")
             .execute(pool).await?;
         sqlx::query("INSERT INTO devices (id,ip,site_id,vendor,model,role,secret_id,secret_version) VALUES (7,'192.0.2.7',1,'tachyon','TNA-303X','ap','poll-device',1)")
             .execute(pool).await?;
+        // Callers claim this lease before arming the config job, so the
+        // poll does not yield and Global Stop is never touched. That way
+        // Global Stop cannot be left active on error.
         let now = crate::admission::clock();
         let request = LeaseRequest::new("poller", now, now.utc_ms + 60_000)?;
-        queue
+        let lease = queue
             .claim_poll(7, 0, "1", &request, crate::admission::clock)
             .await?
-            .ok_or("poll claim unavailable".into())
+            .ok_or_else(|| -> Box<dyn std::error::Error> { "poll claim unavailable".into() })?;
+        Ok(lease)
     }
 
     #[tokio::test]
@@ -764,9 +773,10 @@ mod service_tests {
         let admission = crate::admission::Service::open(db.pool()).await?;
         let pool = admission.pool().clone();
         let worker = Worker::with_test_executor(Arc::new(CompletingExecutor(pool.clone())));
-        let (job, _) = armed_pending_job(&pool, &worker, jiff::Timestamp::now()).await?;
         let queue = Arc::clone(admission.queue());
+        // Claim the poll lease before arming the config job.
         let poll_lease = hold_poll_lease(&pool, &queue).await?;
+        let (job, _) = armed_pending_job(&pool, &worker, jiff::Timestamp::now()).await?;
         let release_queue = Arc::clone(&queue);
         let release_pool = pool.clone();
         let release = tokio::spawn(async move {
@@ -794,9 +804,10 @@ mod service_tests {
         let admission = crate::admission::Service::open(db.pool()).await?;
         let pool = admission.pool().clone();
         let worker = Worker::with_test_executor(Arc::new(FakeExecutor));
-        let (job, _) = armed_pending_job(&pool, &worker, jiff::Timestamp::now()).await?;
         let queue = Arc::clone(admission.queue());
+        // Claim the poll lease before arming the config job.
         let _poll_lease = hold_poll_lease(&pool, &queue).await?;
+        let (job, _) = armed_pending_job(&pool, &worker, jiff::Timestamp::now()).await?;
         let stop_pool = pool.clone();
         let run_pool = pool.clone();
         let run =
