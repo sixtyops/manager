@@ -20,6 +20,10 @@ UI_ASSETS_REL = Path("rust") / "src" / "ui" / "assets"
 HEX_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
 CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 ROOT_BLOCK_RE = re.compile(r":root\s*\{([^}]*)\}", re.DOTALL)
+DARK_MEDIA_ROOT_RE = re.compile(
+    r"@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{\s*:root\s*\{([^}]*)\}\s*\}",
+    re.DOTALL,
+)
 CSS_VAR_DECL_RE = re.compile(r"(--[a-zA-Z0-9_-]+)\s*:\s*([^;]+);")
 
 JS_DOM_XSS_RE = re.compile(
@@ -93,11 +97,47 @@ def contrast_ratio(fg: tuple[int, int, int], bg: tuple[int, int, int]) -> float:
 
 def extract_root_tokens(css: str) -> dict[str, str]:
     cleaned = CSS_COMMENT_RE.sub("", css)
+    without_dark = DARK_MEDIA_ROOT_RE.sub("", cleaned)
     tokens: dict[str, str] = {}
-    for match in ROOT_BLOCK_RE.finditer(cleaned):
+    for match in ROOT_BLOCK_RE.finditer(without_dark):
         for var_match in CSS_VAR_DECL_RE.finditer(match.group(1)):
             tokens[var_match.group(1)] = var_match.group(2).strip()
     return tokens
+
+
+def extract_dark_tokens(css: str) -> dict[str, str]:
+    cleaned = CSS_COMMENT_RE.sub("", css)
+    overrides: dict[str, str] = {}
+    for match in DARK_MEDIA_ROOT_RE.finditer(cleaned):
+        for var_match in CSS_VAR_DECL_RE.finditer(match.group(1)):
+            overrides[var_match.group(1)] = var_match.group(2).strip()
+    return overrides
+
+
+def _check_token_contrast(
+    tokens: dict[str, str], rel_path: str, theme: str
+) -> list[str]:
+    errors: list[str] = []
+    for fg_var, bg_var, min_ratio, label in CONTRAST_CHECKS:
+        fg_rgb = _resolve_token_hex(tokens, fg_var)
+        bg_rgb = _resolve_token_hex(tokens, bg_var)
+        if fg_rgb is None:
+            errors.append(
+                f"[ui-contrast] {rel_path} ({theme}): missing or non-hex :root token `{fg_var}` (needed for {label})"
+            )
+            continue
+        if bg_rgb is None:
+            errors.append(
+                f"[ui-contrast] {rel_path} ({theme}): missing or non-hex :root token `{bg_var}` (needed for {label})"
+            )
+            continue
+        ratio = contrast_ratio(fg_rgb, bg_rgb)
+        if ratio < min_ratio:
+            errors.append(
+                f"[ui-contrast] {rel_path} ({theme}): `{fg_var}` on `{bg_var}` ({label}) contrast is "
+                f"{ratio:.2f}:1, below WCAG 2.2 AA minimum {min_ratio:.1f}:1"
+            )
+    return errors
 
 
 def _resolve_token_hex(tokens: dict[str, str], name: str) -> tuple[int, int, int] | None:
@@ -123,7 +163,7 @@ def check_css(path: Path, rel_path: str) -> list[str]:
     raw = path.read_text(encoding="utf-8")
     cleaned = CSS_COMMENT_RE.sub("", raw)
 
-    outside_root = ROOT_BLOCK_RE.sub("", cleaned)
+    outside_root = ROOT_BLOCK_RE.sub("", DARK_MEDIA_ROOT_RE.sub("", cleaned))
     raw_hexes = sorted(set(HEX_RE.findall(outside_root)))
     if raw_hexes:
         errors.append(
@@ -141,26 +181,12 @@ def check_css(path: Path, rel_path: str) -> list[str]:
                 f"[ui-css-baseline] {rel_path}: missing required {label} (`{required}`)"
             )
 
-    tokens = extract_root_tokens(raw)
-    for fg_var, bg_var, min_ratio, label in CONTRAST_CHECKS:
-        fg_rgb = _resolve_token_hex(tokens, fg_var)
-        bg_rgb = _resolve_token_hex(tokens, bg_var)
-        if fg_rgb is None:
-            errors.append(
-                f"[ui-contrast] {rel_path}: missing or non-hex :root token `{fg_var}` (needed for {label})"
-            )
-            continue
-        if bg_rgb is None:
-            errors.append(
-                f"[ui-contrast] {rel_path}: missing or non-hex :root token `{bg_var}` (needed for {label})"
-            )
-            continue
-        ratio = contrast_ratio(fg_rgb, bg_rgb)
-        if ratio < min_ratio:
-            errors.append(
-                f"[ui-contrast] {rel_path}: `{fg_var}` on `{bg_var}` ({label}) contrast is "
-                f"{ratio:.2f}:1, below WCAG 2.2 AA minimum {min_ratio:.1f}:1"
-            )
+    light_tokens = extract_root_tokens(raw)
+    errors.extend(_check_token_contrast(light_tokens, rel_path, "light"))
+    dark_overrides = extract_dark_tokens(raw)
+    if dark_overrides:
+        dark_tokens = {**light_tokens, **dark_overrides}
+        errors.extend(_check_token_contrast(dark_tokens, rel_path, "dark"))
 
     return errors
 

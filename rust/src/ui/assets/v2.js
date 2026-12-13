@@ -6,9 +6,38 @@ const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 const state = {
   sites: [],
   devices: [],
+  recoveryVerified: false,
+  activeKeyCount: 0,
   activeTab: 'fleet',
   confirmCallback: null,
 };
+
+function updateOnboarding() {
+  const strip = $('#onboarding-strip');
+  if (!strip) return;
+  const hasDevices = state.devices.length > 0;
+  const hasKeys = state.activeKeyCount > 0;
+  const allDone = state.recoveryVerified && hasKeys && hasDevices;
+  strip.hidden = allDone;
+  if (allDone) return;
+
+  $('#step-recovery').dataset.done = String(state.recoveryVerified);
+  $('#step-recovery-hint').textContent = state.recoveryVerified
+    ? 'Backup password verified'
+    : 'Unlocks encrypted radio logins';
+  $('#step-recovery-go').hidden = state.recoveryVerified;
+
+  $('#step-yubikey').dataset.done = String(hasKeys);
+  $('#step-yubikey-hint').textContent = hasKeys
+    ? `${state.activeKeyCount} YubiKey ready`
+    : 'Required to approve radio writes';
+  $('#step-yubikey-go').textContent = hasKeys ? 'View' : 'Register';
+
+  $('#step-device').dataset.done = String(hasDevices);
+  $('#step-device-hint').textContent = hasDevices
+    ? `${state.devices.length} radio(s) added`
+    : 'Start monitoring & backing up configs';
+}
 
 function node(tag, text = '', cls = '') {
   const el = document.createElement(tag);
@@ -203,18 +232,20 @@ async function loadRecovery() {
   const panel = $('#recovery-panel');
   try {
     const res = await api('/api/recovery/status');
+    state.recoveryVerified = res.status === 'verified';
+    updateOnboarding();
     if (res.status === 'verified') {
       panel.hidden = true;
       return;
     }
     panel.hidden = false;
     if (res.status === 'unverified') {
-      $('#recovery-copy').textContent = 'A recovery key was generated but not yet verified. Paste it below to unlock encrypted device credentials, or regenerate.';
-      $('#recovery-setup-btn').textContent = 'Regenerate unverified key';
+      $('#recovery-copy').textContent = 'You created a backup password, but haven\'t confirmed it yet. Paste it below to unlock radio logins, or create a new one.';
+      $('#recovery-setup-btn').textContent = 'Create a new backup password';
       $('#recovery-verify-form').hidden = false;
     } else {
-      $('#recovery-copy').textContent = 'Generate and verify a recovery key before onboarding devices with encrypted credentials.';
-      $('#recovery-setup-btn').textContent = 'Generate recovery key';
+      $('#recovery-copy').textContent = 'Create a 1-time backup password so Manager can safely encrypt radio logins and restore them if you move servers.';
+      $('#recovery-setup-btn').textContent = 'Create backup password';
       $('#recovery-verify-form').hidden = true;
     }
   } catch {
@@ -250,7 +281,7 @@ function populateSiteSelectors() {
     stdScope.append(opt3);
   }
   if (!state.sites.length) {
-    const emptyOpt = node('option', 'Create a site first');
+    const emptyOpt = node('option', 'No sites yet — type a new site name on the right');
     emptyOpt.value = '';
     modalSelect.append(emptyOpt);
   }
@@ -294,8 +325,8 @@ function renderFleet() {
     fillEmpty(
       body,
       9,
-      'No devices onboarded yet.',
-      'Add first device',
+      'No radios added yet. Add your first tower AP or lab radio to start checking health and backing up configs.',
+      'Add your first radio',
       () => openDeviceModal(),
     );
     return;
@@ -333,12 +364,12 @@ function renderFleet() {
     const actionCell = node('td');
     const actions = node('div', '', 'actions');
     if (d.id && d.pending_fingerprint) {
-      const approveBtn = node('button', 'Approve TLS pin', 'button primary small');
+      const approveBtn = node('button', 'Trust this radio', 'button primary small');
       approveBtn.type = 'button';
       approveBtn.addEventListener('click', async () => {
         try {
           await api(`/api/devices/${encodeURIComponent(d.id)}/pin-approval`, json({ fingerprint: d.pending_fingerprint }));
-          notice(`TLS pin approved for ${d.ip}.`);
+          notice(`Trusted TLS certificate for ${d.ip}.`);
           await loadFleet();
         } catch (e) {
           notice(e.message, true);
@@ -414,6 +445,7 @@ async function loadFleet() {
     setKpi('#kpi-pins', String(pendingPins), pendingPins > 0 ? 'warning' : '', pendingPins === 0);
 
     renderFleet();
+    updateOnboarding();
     updateFreshness();
   } catch (e) {
     setInlineError('#fleet-error', `Could not load fleet inventory: ${e.message}`, loadFleet);
@@ -423,13 +455,6 @@ async function loadFleet() {
 
 function openDeviceModal() {
   $('#device-dialog-error').textContent = '';
-  if (!state.sites.length) {
-    notice('Create a site first before adding a device.', true);
-    $('#site-dialog-error').textContent = '';
-    $('#site-form').reset();
-    $('#site-dialog').showModal();
-    return;
-  }
   $('#device-form').reset();
   populateSiteSelectors();
   populateParentApSelector();
@@ -456,8 +481,9 @@ function showRollout(rollout) {
   prefill.addEventListener('click', () => {
     $('#arm-work [name=plan_digest]').value = value(rollout, 'plan_digest');
     $('#arm-work [name=window_key]').value = value(rollout, 'window_key');
+    $('#arm-summary').textContent = `Allowing Firmware Rollout #${id} for window ${value(rollout, 'window_key')} (CPEs first, then APs).`;
     switchTab('arming');
-    notice(`Prefilled Rollout #${id} for YubiKey arming.`);
+    notice(`Ready to touch YubiKey for Rollout #${id}.`);
   });
   actions.append(prefill);
 
@@ -499,7 +525,9 @@ async function loadKeys() {
     const result = await api('/api/arming/keys');
     const keys = Array.isArray(result) ? result : (result.keys || []);
     const activeCount = keys.filter((k) => !k.revoked_at).length;
+    state.activeKeyCount = activeCount;
     setKpi('#kpi-keys', String(activeCount), activeCount === 0 ? 'warning' : 'ok', activeCount === 0);
+    updateOnboarding();
 
     box.replaceChildren();
     if (!keys.length) {
@@ -837,28 +865,44 @@ function bindEvents() {
     }
   });
 
-  // Add device dialog
+  $('#step-recovery-go').addEventListener('click', () => {
+    switchTab('fleet');
+    $('#recovery-panel').scrollIntoView({ behavior: 'smooth' });
+  });
+  $('#step-yubikey-go').addEventListener('click', () => switchTab('arming'));
+  $('#step-device-go').addEventListener('click', openDeviceModal);
+
+  // Add device dialog (supports creating a new site inline!)
   $('#open-device-dialog').addEventListener('click', openDeviceModal);
   $('#device-cancel').addEventListener('click', () => $('#device-dialog').close());
   $('#device-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const formEl = ev.currentTarget;
     const f = formData(formEl);
-    const payload = {
-      site_id: Number(f.site_id),
-      ip: f.ip.trim(),
-      vendor: f.vendor,
-      model: f.model.trim(),
-      role: f.role,
-    };
-    if (f.parent_device_id) payload.parent_device_id = Number(f.parent_device_id);
-    if (f.username && f.username.trim()) payload.username = f.username.trim();
-    if (f.password) payload.password = f.password;
+    $('#device-dialog-error').textContent = '';
     try {
+      let siteId = Number(f.site_id);
+      if (f.new_site_name && f.new_site_name.trim()) {
+        const createdSite = await api('/api/sites', json({ name: f.new_site_name.trim() }));
+        siteId = Number(createdSite.id);
+      }
+      if (!siteId) {
+        throw Error('Pick an existing site or enter a new site name.');
+      }
+      const payload = {
+        site_id: siteId,
+        ip: f.ip.trim(),
+        vendor: f.vendor,
+        model: f.model.trim(),
+        role: f.role,
+      };
+      if (f.parent_device_id) payload.parent_device_id = Number(f.parent_device_id);
+      if (f.username && f.username.trim()) payload.username = f.username.trim();
+      if (f.password) payload.password = f.password;
       const created = await api('/api/devices', json(payload));
       $('#device-dialog').close();
       await loadFleet();
-      notice(`Device ${created.ip} added. Wait for first contact to approve its TLS pin.`);
+      notice(`Added ${created.ip}. Click "Trust this radio" once Manager reads its certificate.`);
     } catch (e) {
       $('#device-dialog-error').textContent = e.message;
     }
@@ -1020,8 +1064,9 @@ function bindEvents() {
         arm.type = 'button';
         arm.addEventListener('click', () => {
           $('#arm-work [name=plan_digest]').value = value(preview, 'plan_digest');
+          $('#arm-summary').textContent = `Allowing safe settings change (${f.level} ${f.id.trim()}, ${f.apply_method}).`;
           switchTab('arming');
-          notice('Prefilled config plan digest for YubiKey arming.');
+          notice('Ready to touch YubiKey for this settings change.');
         });
         actions.append(arm);
         result.append(actions);

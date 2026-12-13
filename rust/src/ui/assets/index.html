@@ -42,7 +42,7 @@
 
     <section class="kpi-strip" aria-label="Fleet summary">
       <button type="button" class="stat-card" data-jump-tab="fleet" data-fleet-filter="all">
-        <span class="stat-label">Devices online</span>
+        <span class="stat-label">Radios online</span>
         <span class="stat-value" id="kpi-online">—</span>
       </button>
       <button type="button" class="stat-card" data-jump-tab="fleet" data-fleet-filter="offline">
@@ -50,40 +50,70 @@
         <span class="stat-value" id="kpi-offline">—</span>
       </button>
       <button type="button" class="stat-card" data-jump-tab="fleet" data-fleet-filter="pending_pin">
-        <span class="stat-label">Pending TLS pins</span>
+        <span class="stat-label">Radios to trust</span>
         <span class="stat-value" id="kpi-pins">—</span>
       </button>
       <button type="button" class="stat-card" data-jump-tab="compliance" data-drift-jump="drift">
-        <span class="stat-label">Config drift</span>
+        <span class="stat-label">Settings out of sync</span>
         <span class="stat-value" id="kpi-drift">—</span>
       </button>
       <button type="button" class="stat-card" data-jump-tab="arming">
-        <span class="stat-label">Active YubiKeys</span>
+        <span class="stat-label">Ready YubiKeys</span>
         <span class="stat-value" id="kpi-keys">—</span>
       </button>
     </section>
 
+    <section class="onboarding-strip" id="onboarding-strip" aria-label="Quick setup checklist" hidden>
+      <div class="onboarding-head">
+        <strong>Quick setup (3 quick steps before your first radio change)</strong>
+        <span class="subcopy">Manager checks your radios safely and only changes them after you touch your YubiKey.</span>
+      </div>
+      <div class="onboarding-steps">
+        <div class="step-card" id="step-recovery" data-done="false">
+          <div class="step-card-text">
+            <strong>1. Save backup password</strong>
+            <span id="step-recovery-hint">Unlocks encrypted radio logins</span>
+          </div>
+          <button type="button" class="button small" id="step-recovery-go">Open</button>
+        </div>
+        <div class="step-card" id="step-yubikey" data-done="false">
+          <div class="step-card-text">
+            <strong>2. Plug in &amp; register YubiKey</strong>
+            <span id="step-yubikey-hint">Required to approve radio writes</span>
+          </div>
+          <button type="button" class="button small" id="step-yubikey-go">Register</button>
+        </div>
+        <div class="step-card" id="step-device" data-done="false">
+          <div class="step-card-text">
+            <strong>3. Add your first radio</strong>
+            <span id="step-device-hint">Start monitoring &amp; backing up configs</span>
+          </div>
+          <button type="button" class="button small primary" id="step-device-go">Add radio</button>
+        </div>
+      </div>
+    </section>
+
     <section class="tab-panel" id="panel-fleet" role="tabpanel" aria-labelledby="tab-fleet">
       <article class="panel alert-panel" id="recovery-panel" hidden>
-        <div class="section-head">
+        <div class="section-head wrap">
           <div>
-            <h2>Initialize encrypted secret store</h2>
-            <p class="subcopy" id="recovery-copy">Generate and verify a recovery key before onboarding devices with credentials.</p>
+            <h2>1-time backup password setup</h2>
+            <p class="subcopy" id="recovery-copy">Create a 1-time backup password so Manager can safely encrypt radio logins and restore them if you move servers.</p>
           </div>
           <div class="actions">
-            <button type="button" id="recovery-setup-btn" class="button primary">Generate recovery key</button>
+            <button type="button" id="recovery-setup-btn" class="button primary">Create backup password</button>
           </div>
         </div>
         <div id="recovery-generated" class="recovery-box" hidden>
-          <p class="subcopy">Save this recovery key in your password manager or offline vault, then verify it below to unlock device onboarding:</p>
+          <p class="subcopy">Copy and store this password in your vault (like 1Password), then paste it below to confirm you saved it:</p>
           <div class="code-row">
             <code id="recovery-key-value" class="mono-code"></code>
-            <button type="button" id="recovery-copy-btn" class="button small">Copy key</button>
+            <button type="button" id="recovery-copy-btn" class="button small">Copy</button>
           </div>
         </div>
         <form id="recovery-verify-form" class="inline-form" hidden>
-          <label>Confirm recovery key<input name="recovery_key" required autocomplete="off" placeholder="Paste recovery key to verify"></label>
-          <button type="submit" class="button primary">Verify &amp; unlock</button>
+          <label>Paste backup password to confirm<input name="recovery_key" required autocomplete="off" placeholder="Paste the password you just saved"></label>
+          <button type="submit" class="button primary">Confirm &amp; unlock</button>
         </form>
         <div id="recovery-status-msg" role="status"></div>
       </article>
@@ -91,8 +121,8 @@
       <article class="panel">
         <div class="section-head wrap">
           <div>
-            <h2>Fleet inventory</h2>
-            <p class="subcopy" id="fleet-meta">Loading sites and devices…</p>
+            <h2>Your radios</h2>
+            <p class="subcopy" id="fleet-meta">Loading sites and radios…</p>
           </div>
           <div class="actions wrap">
             <label class="inline-label">Site
@@ -103,14 +133,14 @@
                 <option value="all">All</option>
                 <option value="online">Online</option>
                 <option value="offline">Offline</option>
-                <option value="pending_pin">Pending TLS pin</option>
+                <option value="pending_pin">Needs trust</option>
               </select>
             </label>
-            <label class="inline-label">Search
-              <input id="fleet-search" type="search" placeholder="IP, vendor, model…">
+            <label class="inline-label">Find
+              <input id="fleet-search" type="search" placeholder="IP, site, model…">
             </label>
             <button type="button" id="open-site-dialog" class="button">Add site</button>
-            <button type="button" id="open-device-dialog" class="button primary">Add device</button>
+            <button type="button" id="open-device-dialog" class="button primary">Add radio</button>
             <button type="button" id="refresh-fleet" class="button">Refresh</button>
           </div>
         </div>
@@ -119,19 +149,19 @@
           <table>
             <thead>
               <tr>
-                <th>Device / IP</th>
+                <th>Radio IP</th>
                 <th>Site</th>
-                <th>Vendor</th>
+                <th>Brand</th>
                 <th>Model</th>
                 <th>Role</th>
                 <th>Status</th>
                 <th>Firmware</th>
-                <th>Last seen</th>
+                <th>Last checked</th>
                 <th>Actions</th>
               </tr>
             </thead>
             <tbody id="fleet-rows">
-              <tr><td colspan="9" class="empty">Loading inventory…</td></tr>
+              <tr><td colspan="9" class="empty">Loading your radios…</td></tr>
             </tbody>
           </table>
         </div>
@@ -141,48 +171,53 @@
     <section class="tab-panel" id="panel-firmware" role="tabpanel" aria-labelledby="tab-firmware" hidden>
       <div class="grid two">
         <article class="panel">
-          <h2>Firmware release</h2>
-          <p class="subcopy">Upload a vendor firmware image (SHA-256 computed locally), then approve the exact upgrade path.</p>
+          <h2>Step 1 &amp; 2: Upload &amp; approve firmware</h2>
+          <p class="subcopy">Upload a vendor firmware file (Manager verifies its checksum automatically), then say which radio model and starting version can safely upgrade to it.</p>
           <form id="firmware-upload">
-            <label>Firmware binary<input name="file" type="file" required></label>
+            <label>Step 1 — Firmware file<input name="file" type="file" required></label>
             <button type="submit" class="button primary">Upload firmware</button>
           </form>
           <div id="firmware-upload-status" role="status"></div>
 
-          <h3 class="subhead">Approve upgrade path</h3>
+          <h3 class="subhead">Step 2 — Approve upgrade path</h3>
           <form id="firmware-approve">
             <div class="grid two">
-              <label>Vendor
+              <label>Brand
                 <select name="vendor">
                   <option value="tachyon">Tachyon</option>
                   <option value="cambium">Cambium</option>
                   <option value="ubiquiti">Ubiquiti</option>
                 </select>
               </label>
-              <label>Model<input name="model" required placeholder="TNA-301"></label>
+              <label>Radio model<input name="model" required placeholder="e.g. TNA-301"></label>
             </div>
-            <label>Artifact SHA-256<input name="sha256" required maxlength="64" placeholder="64-character hex digest"></label>
+            <label>Firmware checksum (auto-filled after upload)<input name="sha256" required maxlength="64" placeholder="64-character SHA-256"></label>
             <div class="grid two">
-              <label>Running version<input name="running_version" required placeholder="1.15.0.54000"></label>
-              <label>Target version<input name="target_version" required placeholder="1.15.2.55273"></label>
+              <label>Current version on radio<input name="running_version" required placeholder="e.g. 1.15.0.54000"></label>
+              <label>New version to install<input name="target_version" required placeholder="e.g. 1.15.2.55273"></label>
             </div>
-            <button type="submit" class="button">Approve release</button>
+            <button type="submit" class="button">Approve upgrade path</button>
           </form>
           <div id="firmware-approve-status" role="status"></div>
         </article>
 
         <article class="panel">
-          <h2>Staged firmware rollout</h2>
-          <p class="subcopy">Enforces CPE → AP → Switch order per site, pre-write config backup, and hardware YubiKey arming.</p>
+          <h2>Step 3: Safe firmware rollout</h2>
+          <p class="subcopy">Manager always backs up each radio first, updates customer CPEs before their tower AP, and pauses automatically if anything looks wrong.</p>
           <form id="rollout-create">
-            <label>Artifact SHA-256<input name="sha256" required maxlength="64" placeholder="Approved artifact SHA-256"></label>
-            <label>Device IDs (comma-separated)<input name="device_ids" required placeholder="1, 2"></label>
+            <label>Approved firmware checksum<input name="sha256" required maxlength="64" placeholder="Auto-filled from Step 1"></label>
+            <label>Radio IDs to update (comma-separated)<input name="device_ids" required placeholder="e.g. 1, 2"></label>
             <div class="grid two">
-              <label>Maintenance window<input name="window_key" required></label>
-              <label>Ramp ordinal (1 = canary, 2+ = post-soak)<input name="ramp_ordinal" type="number" min="1" value="1" required></label>
+              <label>Maintenance window date<input name="window_key" required></label>
+              <label>Rollout stage
+                <select name="ramp_ordinal">
+                  <option value="1">Canary — 1 radio at a time (test first)</option>
+                  <option value="2">Post-soak — parallel across sites</option>
+                </select>
+              </label>
             </div>
-            <label>Cutoff (minutes from now)<input name="cutoff_minutes" type="number" min="5" max="1440" value="120" required></label>
-            <button type="submit" class="button primary">Create rollout</button>
+            <label>Stop starting new updates after (minutes)<input name="cutoff_minutes" type="number" min="5" max="1440" value="120" required></label>
+            <button type="submit" class="button primary">Create rollout plan</button>
           </form>
           <div id="rollout-status" role="status"></div>
           <div id="rollout-list" class="stack"></div>
@@ -194,16 +229,17 @@
       <article class="panel drift-panel">
         <div class="section-head wrap">
           <div>
-            <h2>Fleet config drift</h2>
-            <div id="drift-summary" class="drift-summary" aria-live="polite">Loading compliance…</div>
+            <h2>Settings out of sync</h2>
+            <p class="subcopy">Compares each radio's live settings against your saved standards.</p>
+            <div id="drift-summary" class="drift-summary" aria-live="polite">Checking radios…</div>
           </div>
           <div class="actions">
-            <label class="inline-label">Status
+            <label class="inline-label">Show
               <select id="drift-filter">
-                <option value="all">All</option>
-                <option value="drift">Drift</option>
-                <option value="unknown">Unknown</option>
-                <option value="compliant">Compliant</option>
+                <option value="all">Everything</option>
+                <option value="drift">Out of sync only</option>
+                <option value="unknown">Not checked yet</option>
+                <option value="compliant">Matching</option>
               </select>
             </label>
             <button type="button" id="refresh-drift" class="button">Refresh</button>
@@ -214,17 +250,17 @@
           <table>
             <thead>
               <tr>
-                <th>Device</th>
-                <th>Vendor</th>
-                <th>Field</th>
-                <th>Expected</th>
-                <th>Observed</th>
+                <th>Radio IP</th>
+                <th>Brand</th>
+                <th>Setting</th>
+                <th>Should be</th>
+                <th>Currently on radio</th>
                 <th>Status</th>
-                <th>Source</th>
+                <th>Rule source</th>
               </tr>
             </thead>
             <tbody id="drift-rows">
-              <tr><td colspan="7" class="empty">Loading compliance…</td></tr>
+              <tr><td colspan="7" class="empty">Checking settings…</td></tr>
             </tbody>
           </table>
         </div>
@@ -233,10 +269,13 @@
       <div class="grid two compliance-tools">
         <article class="panel">
           <div class="section-head">
-            <h3>Scoped standards</h3>
-            <label class="inline-label">Scope
+            <div>
+              <h3>Saved standards</h3>
+              <p class="subcopy">Default settings that radios should match.</p>
+            </div>
+            <label class="inline-label">Apply to
               <select id="standards-scope">
-                <option value="global:all">Global</option>
+                <option value="global:all">All radios (Global)</option>
               </select>
             </label>
           </div>
@@ -244,34 +283,34 @@
         </article>
 
         <article class="panel">
-          <h3>Preview a safe config change</h3>
-          <p class="subcopy">Classifies every target against verified firmware capability proofs before approval or arming.</p>
+          <h3>Preview a settings change</h3>
+          <p class="subcopy">Dry-run first: Manager checks every radio before asking for your YubiKey touch. Nothing changes during preview.</p>
           <form id="config-preview">
             <div class="grid two">
-              <label>Scope level
+              <label>Change scope
                 <select name="level">
-                  <option value="site">Site</option>
-                  <option value="device">Device</option>
-                  <option value="global">Global</option>
+                  <option value="site">One site</option>
+                  <option value="device">One radio</option>
+                  <option value="global">All radios</option>
                 </select>
               </label>
-              <label>Scope ID<input name="id" required placeholder="Site or device ID"></label>
+              <label>Site or radio ID<input name="id" required placeholder="e.g. 1 (or 'all' for global)"></label>
             </div>
             <div class="grid two">
-              <label>Apply method
+              <label>How to apply
                 <select name="apply_method">
-                  <option value="live">Live</option>
-                  <option value="reboot">Reboot</option>
+                  <option value="live">Apply live (no reboot)</option>
+                  <option value="reboot">Apply with reboot</option>
                 </select>
               </label>
-              <label>NTP server (optional)<input name="ntp_server" placeholder="time.cloudflare.com"></label>
+              <label>Time server (NTP)<input name="ntp_server" placeholder="e.g. time.cloudflare.com"></label>
             </div>
-            <label>Syslog server (optional)<input name="syslog_server" placeholder="10.0.0.10:514"></label>
+            <label>Log server (Syslog)<input name="syslog_server" placeholder="e.g. 10.0.0.10:514"></label>
             <details class="disclosure">
-              <summary>Advanced standard JSON override</summary>
-              <label>Standard JSON<textarea name="standard" rows="3" placeholder='{"ntp_server":"time.cloudflare.com"}'></textarea></label>
+              <summary>Advanced: custom settings JSON</summary>
+              <label>Settings JSON<textarea name="standard" rows="3" placeholder='{"ntp_server":"time.cloudflare.com"}'></textarea></label>
             </details>
-            <button type="submit" class="button primary">Preview change</button>
+            <button type="submit" class="button primary">Preview what will change</button>
           </form>
           <div id="config-result" class="stack"></div>
         </article>
@@ -281,24 +320,25 @@
     <section class="tab-panel" id="panel-arming" role="tabpanel" aria-labelledby="tab-arming" hidden>
       <div class="grid two">
         <article class="panel">
-          <h2>Register hardware key</h2>
-          <p class="subcopy">Requires a hardware-attested FIDO2 security key (YubiKey) with PIN and physical touch. Synced cloud passkeys are rejected.</p>
+          <h2>Step 1: Register your YubiKey (once)</h2>
+          <p class="subcopy">Plug in your physical YubiKey, give it a nickname, enter your YubiKey PIN, and tap it. Manager rejects cloud-synced passkeys so only a human in the room can approve radio writes.</p>
           <form id="key-register">
-            <label>Key label<input name="label" required maxlength="120" placeholder="e.g. YubiKey 5C Nano"></label>
-            <button type="submit" class="button primary">Register key</button>
+            <label>YubiKey nickname<input name="label" required maxlength="120" placeholder="e.g. Desk YubiKey Nano"></label>
+            <button type="submit" class="button primary">Register YubiKey</button>
           </form>
           <div id="key-result" role="status"></div>
-          <h3 class="subhead">Registered keys</h3>
+          <h3 class="subhead">Your registered YubiKeys</h3>
           <div id="key-list" class="stack">Loading keys…</div>
         </article>
 
         <article class="panel">
-          <h2>Arm work</h2>
-          <p class="subcopy">Binds physical human approval to one exact plan digest and maintenance window.</p>
+          <h2>Step 2: Touch YubiKey to allow a change</h2>
+          <p class="subcopy">Every firmware update or settings push needs a fresh YubiKey tap tied to one exact plan and date. Agents cannot tap your YubiKey for you.</p>
+          <div id="arm-summary" class="summary-callout">Pick a rollout or config preview first, or paste a plan fingerprint below.</div>
           <form id="arm-work">
-            <label>Plan digest (SHA-256)<input name="plan_digest" required maxlength="64" placeholder="Prefilled from preview or rollout"></label>
+            <label>Plan fingerprint (auto-filled when you click "Arm plan")<input name="plan_digest" required maxlength="64" placeholder="64-character plan SHA-256"></label>
             <label>Maintenance window<input name="window_key" required></label>
-            <button type="submit" class="button primary">Touch YubiKey to arm</button>
+            <button type="submit" class="button primary">Touch YubiKey to allow</button>
           </form>
           <div id="grant-result" role="status"></div>
         </article>
@@ -309,12 +349,12 @@
       <article class="panel">
         <div class="section-head wrap">
           <div>
-            <h2>Audit trail &amp; encrypted backups</h2>
-            <p class="subcopy">Recent administrative actions, arming grants, and write decisions.</p>
+            <h2>Activity history &amp; encrypted backups</h2>
+            <p class="subcopy">Every login, YubiKey approval, and radio change is logged here so you always know who changed what.</p>
           </div>
           <div class="actions">
             <button type="button" id="refresh-audit" class="button">Refresh</button>
-            <button type="button" id="backup-create" class="button primary">Create encrypted backup</button>
+            <button type="button" id="backup-create" class="button primary">Save encrypted backup</button>
           </div>
         </div>
         <div id="backup-result" role="status"></div>
@@ -323,13 +363,13 @@
             <thead>
               <tr>
                 <th>Time (UTC)</th>
-                <th>Actor</th>
-                <th>Action</th>
-                <th>Result</th>
+                <th>Who</th>
+                <th>What happened</th>
+                <th>Outcome</th>
               </tr>
             </thead>
             <tbody id="audit-rows">
-              <tr><td colspan="4" class="empty">Loading audit events…</td></tr>
+              <tr><td colspan="4" class="empty">Loading history…</td></tr>
             </tbody>
           </table>
         </div>
@@ -340,7 +380,7 @@
   <footer class="statusbar" aria-label="System status bar">
     <div class="statusbar-left">
       <span id="bar-stop-dot" class="dot online" aria-hidden="true"></span>
-      <span id="bar-stop-text">Global Stop: Clear</span>
+      <span id="bar-stop-text">Emergency Stop: Clear</span>
     </div>
     <p id="notice" class="statusbar-notice" role="status" aria-live="polite"></p>
     <div class="statusbar-right">
@@ -351,13 +391,13 @@
 
   <dialog id="stop-dialog" class="modal" aria-labelledby="stop-dialog-title">
     <h2 id="stop-dialog-title">Activate Global Stop</h2>
-    <p>New fleet writes and rollouts will halt immediately. In-flight device flashes finish safely. You must clear Global Stop explicitly before writes resume.</p>
+    <p>Stops all new radio updates and config changes immediately. Any flash already mid-write finishes safely so radios don't brick.</p>
     <form id="stop-form">
-      <label>Reason for stopping fleet writes<input name="reason" required maxlength="200" autocomplete="off" placeholder="e.g. Investigating tower outage"></label>
+      <label>Why are you pausing changes?<input name="reason" required maxlength="200" autocomplete="off" placeholder="e.g. Investigating tower outage"></label>
       <div id="stop-dialog-error" class="notice-error" role="alert"></div>
       <div class="modal-actions">
         <button type="button" id="stop-cancel" class="button">Cancel</button>
-        <button type="submit" class="button danger">Activate Global Stop</button>
+        <button type="submit" class="button danger">Pause all radio changes</button>
       </div>
     </form>
   </dialog>
@@ -373,9 +413,9 @@
 
   <dialog id="site-dialog" class="modal" aria-labelledby="site-dialog-title">
     <h2 id="site-dialog-title">Add site</h2>
-    <p>Group tower APs, switches, and subscriber CPEs by physical site so rollouts isolate per site.</p>
+    <p>Group tower radios and customer CPEs by location so firmware updates only touch one site at a time.</p>
     <form id="site-form">
-      <label>Site name<input name="name" required maxlength="120" placeholder="e.g. Lab Bench A"></label>
+      <label>Site name<input name="name" required maxlength="120" placeholder="e.g. North Tower or Lab Bench A"></label>
       <div id="site-dialog-error" class="notice-error" role="alert"></div>
       <div class="modal-actions">
         <button type="button" id="site-cancel" class="button">Cancel</button>
@@ -385,47 +425,48 @@
   </dialog>
 
   <dialog id="device-dialog" class="modal modal-wide" aria-labelledby="device-dialog-title">
-    <h2 id="device-dialog-title">Add device</h2>
-    <p>Onboard a radio or switch into inventory. First contact captures its TLS fingerprint for your approval before credentials are used.</p>
+    <h2 id="device-dialog-title">Add a radio</h2>
+    <p>Manager will contact the radio once to read its identity certificate, then ask you to click "Trust this radio" before logging in.</p>
     <form id="device-form">
       <div class="grid two">
-        <label>Site
-          <select name="site_id" id="device-site-select" required></select>
+        <label>Existing site
+          <select name="site_id" id="device-site-select"></select>
         </label>
-        <label>IP address<input name="ip" required placeholder="100.66.52.249"></label>
+        <label>Or create new site<input name="new_site_name" maxlength="120" placeholder="e.g. Lab Bench A"></label>
       </div>
       <div class="grid two">
-        <label>Vendor
+        <label>Radio IP address<input name="ip" required placeholder="e.g. 100.66.52.249"></label>
+        <label>Manufacturer
           <select name="vendor" required>
             <option value="tachyon">Tachyon</option>
             <option value="cambium">Cambium</option>
             <option value="ubiquiti">Ubiquiti</option>
           </select>
         </label>
-        <label>Model<input name="model" required placeholder="TNA-301"></label>
       </div>
       <div class="grid two">
+        <label>Radio model<input name="model" required placeholder="e.g. TNA-301"></label>
         <label>Role
           <select name="role" required>
-            <option value="ap">AP (tower radio)</option>
-            <option value="cpe">CPE (subscriber)</option>
+            <option value="ap">Tower AP</option>
+            <option value="cpe">Customer CPE</option>
             <option value="switch">Switch</option>
           </select>
         </label>
-        <label>Parent AP (optional, for CPEs)
-          <select name="parent_device_id" id="device-parent-select">
-            <option value="">None</option>
-          </select>
-        </label>
       </div>
+      <label>Tower AP this customer connects to (optional, CPEs only)
+        <select name="parent_device_id" id="device-parent-select">
+          <option value="">None</option>
+        </select>
+      </label>
       <div class="grid two">
-        <label>Device username<input name="username" autocomplete="off" placeholder="admin"></label>
-        <label>Device password<input name="password" type="password" autocomplete="new-password"></label>
+        <label>Radio login username<input name="username" autocomplete="off" placeholder="admin"></label>
+        <label>Radio login password<input name="password" type="password" autocomplete="new-password"></label>
       </div>
       <div id="device-dialog-error" class="notice-error" role="alert"></div>
       <div class="modal-actions">
         <button type="button" id="device-cancel" class="button">Cancel</button>
-        <button type="submit" class="button primary">Add device</button>
+        <button type="submit" class="button primary">Add radio</button>
       </div>
     </form>
   </dialog>

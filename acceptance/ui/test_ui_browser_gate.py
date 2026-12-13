@@ -123,32 +123,28 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
 
             # Wait for initial dashboard loads to settle.
             page.get_by_role("banner").get_by_text("admin", exact=True).first.wait_for(timeout=10000)
-            page.get_by_role("button", name="Generate recovery key").wait_for(timeout=10000)
+            page.get_by_role("button", name="Create backup password").wait_for(timeout=10000)
 
             # 2. Recovery key setup & verification directly from the UI.
-            page.get_by_role("button", name="Generate recovery key").click()
+            page.get_by_role("button", name="Create backup password").click()
             recovery_key_el = page.locator("#recovery-key-value")
             recovery_key_el.wait_for(state="visible", timeout=10000)
             recovery_key = recovery_key_el.inner_text().strip()
             assert len(recovery_key) >= 16
 
-            page.get_by_label("Confirm recovery key").fill(recovery_key)
-            page.get_by_role("button", name="Verify & unlock").click()
+            page.get_by_label("Paste backup password to confirm").fill(recovery_key)
+            page.get_by_role("button", name="Confirm & unlock").click()
             page.locator("#recovery-panel").wait_for(state="hidden", timeout=10000)
 
-            # 3. Create a Site and onboard a Device through accessible <dialog> modals.
-            page.get_by_role("button", name="Add site").click()
-            page.get_by_label("Site name").fill("Lab Bench A")
-            page.get_by_role("button", name="Create site").click()
-            page.locator("#site-dialog").wait_for(state="hidden", timeout=10000)
-
-            page.get_by_role("button", name="Add device").click()
+            # 3. Onboard a Device with inline site creation through accessible <dialog>.
+            page.get_by_role("button", name="Add radio").first.click()
             device_dialog = page.locator("#device-dialog")
-            device_dialog.get_by_label("IP address").fill("100.66.52.249")
-            device_dialog.get_by_label("Model").fill("TNA-301")
-            device_dialog.get_by_label("Device username").fill("admin")
-            device_dialog.get_by_label("Device password").fill("bench-device-password")
-            device_dialog.get_by_role("button", name="Add device").click()
+            device_dialog.get_by_label("Or create new site").fill("Lab Bench A")
+            device_dialog.get_by_label("Radio IP address").fill("100.66.52.249")
+            device_dialog.get_by_label("Radio model").fill("TNA-301")
+            device_dialog.get_by_label("Radio login username").fill("admin")
+            device_dialog.get_by_label("Radio login password").fill("bench-device-password")
+            device_dialog.get_by_role("button", name="Add radio").click()
             device_dialog.wait_for(state="hidden", timeout=10000)
 
             page.get_by_role("cell", name="100.66.52.249").wait_for(timeout=10000)
@@ -157,9 +153,9 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             if screenshot_dir:
                 out = Path(screenshot_dir)
                 out.mkdir(parents=True, exist_ok=True)
-                page.screenshot(path=str(out / "desktop-fleet.png"), full_page=True)
+                page.screenshot(path=str(out / "desktop-light-fleet.png"), full_page=True)
 
-            # 4. Walk every tab and verify WCAG 2.2 AA (axe-core) on desktop.
+            # 4. Walk every tab and verify WCAG 2.2 AA (axe-core) in LIGHT mode.
             for tab_name in (
                 "Fleet",
                 "Firmware & Rollouts",
@@ -168,10 +164,22 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                 "Audit",
             ):
                 page.get_by_role("tab", name=tab_name).click()
-                _assert_axe_clean(page, f"desktop tab '{tab_name}'")
-                if screenshot_dir and tab_name in ("Hardware YubiKey Arming", "Config Compliance"):
-                    slug = tab_name.lower().replace(" ", "-").replace("&", "and")
-                    page.screenshot(path=str(Path(screenshot_dir) / f"desktop-{slug}.png"), full_page=True)
+                _assert_axe_clean(page, f"desktop light tab '{tab_name}'")
+
+            # 4b. Verify AUTOMATIC DARK MODE passes WCAG 2.2 AA across all 5 tabs!
+            page.emulate_media(color_scheme="dark")
+            for tab_name in (
+                "Fleet",
+                "Firmware & Rollouts",
+                "Config Compliance",
+                "Hardware YubiKey Arming",
+                "Audit",
+            ):
+                page.get_by_role("tab", name=tab_name).click()
+                _assert_axe_clean(page, f"desktop dark tab '{tab_name}'")
+                if screenshot_dir and tab_name == "Fleet":
+                    page.screenshot(path=str(Path(screenshot_dir) / "desktop-dark-fleet.png"), full_page=True)
+            page.emulate_media(color_scheme="light")
 
             # 5. Global Stop modal opens cleanly, Escape dismisses it, and activation updates UI.
             page.get_by_role("tab", name="Fleet").click()
@@ -182,8 +190,8 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             stop_dialog.wait_for(state="hidden", timeout=5000)
 
             page.get_by_role("button", name="Global Stop").click()
-            stop_dialog.get_by_label("Reason for stopping fleet writes").fill("Browser gate check")
-            stop_dialog.get_by_role("button", name="Activate Global Stop").click()
+            stop_dialog.get_by_label("Why are you pausing changes?").fill("Browser gate check")
+            stop_dialog.get_by_role("button", name="Pause all radio changes").click()
             stop_dialog.wait_for(state="hidden", timeout=10000)
             page.get_by_text("Browser gate check").first.wait_for(timeout=10000)
 
