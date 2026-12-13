@@ -103,6 +103,10 @@ def prepare_rollout(client, manager, fingerprint, sha, *, window_key, ramp_ordin
     return rollout, cpe_id, ap_id
 
 
+@pytest.mark.known_bug(
+    reason="Python v1 does not implement the v2 Rust /api/firmware/rollouts API.",
+    issue="https://github.com/sixtyops/manager/issues/1328",
+)
 def test_rollout_step_concurrency_validation_and_empty_body(target, admin_password):
     requests, writes = [], []
     handlers = {
@@ -123,6 +127,10 @@ def test_rollout_step_concurrency_validation_and_empty_body(target, admin_passwo
         assert response.status_code == 200, response.text
 
 
+@pytest.mark.known_bug(
+    reason="Python v1 does not implement Rust v2 /api/firmware/rollouts parallel waves.",
+    issue="https://github.com/sixtyops/manager/issues/1328",
+)
 def test_post_soak_cross_site_parallel_wave(target, admin_password):
     requests, writes = [], []
     ips = (AP_IP, CPE_IP, AP2_IP, CPE2_IP)
