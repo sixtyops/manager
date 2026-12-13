@@ -621,6 +621,7 @@
         <select name="role" id="edit-role">
           <option value="ap">AP radio</option>
           <option value="cpe">CPE radio</option>
+          <option value="router">Router</option>
         </select>
       </label>
       <label>Parent AP
@@ -638,23 +639,23 @@
 
   <dialog id="device-dialog" class="modal modal-wide" aria-labelledby="device-dialog-title">
     <h2 id="device-dialog-title">Add a radio</h2>
-    <p>Manager will contact the radio once to read its identity certificate, then ask you to click "Trust this radio" before logging in.</p>
+    <p>Manager checks the device fingerprint before sending your login details.</p>
     <form id="device-form">
       <label>Radio IP address<input name="ip" required placeholder="e.g. 100.66.52.249"></label>
       <label>Radio login username<input name="username" required autocomplete="off" placeholder="admin"></label>
       <label>Radio login password<input name="password" required type="password" autocomplete="new-password"></label>
-      <p class="subcopy">Manager discovers the manufacturer, model, role, firmware, and site from the radio after you trust its certificate.</p>
+      <p class="subcopy">Manager discovers the device details after you approve its fingerprint.</p>
       <div id="device-trust-panel" hidden>
         <div id="device-https-disabled" class="https-disabled-banner" role="alert" hidden>
           <p class="https-disabled-title"><span class="https-disabled-icon" aria-hidden="true">!</span> HTTPS is turned off on this radio</p>
-          <p>Manager requires HTTPS and never sends passwords over HTTP. Open the radio login over HTTP, turn HTTPS on, then retry. Manager never sends your radio password over HTTP.</p>
+          <p>Manager found no supported secure connection. Enable HTTPS, then retry. Manager never sends your radio password over HTTP.</p>
           <div class="actions wrap">
             <a id="device-http-login" class="button https-off-action" href="#" target="_blank" rel="noopener noreferrer">Open HTTP login to enable HTTPS</a>
             <button type="button" id="device-probe-retry" class="button">Retry HTTPS check</button>
           </div>
         </div>
         <p id="device-probe-status" role="status"></p>
-        <p id="device-trust-row" hidden>Radio certificate fingerprint (SHA-256): <code id="device-trust-fingerprint" class="mono"></code></p>
+        <p id="device-trust-row" hidden>SHA-256 fingerprint <code id="device-trust-fingerprint" class="mono"></code></p>
         <div class="modal-actions">
           <button type="button" id="device-trust-back" class="button">Back</button>
           <button type="button" id="device-trust-anyway" class="button" hidden>Add anyway (trust later)</button>

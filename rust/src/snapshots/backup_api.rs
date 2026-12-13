@@ -13,7 +13,10 @@ use serde_json::json;
 use crate::{
     auth::{Admin, AuthError, InventoryActor, Submission},
     bootstrap::{
-        inventory::{Inventory, InventoryError},
+        inventory::{
+            Inventory, InventoryError,
+            probe::{Endpoint, parse_fingerprint},
+        },
         write_gate::SharedWritePermit,
     },
     queue::backup::{BackupOutcome, BackupStatus, valid_key},
@@ -137,6 +140,7 @@ pub(crate) fn pin_router(inventory: Inventory) -> Router {
 #[serde(deny_unknown_fields)]
 struct Approval {
     fingerprint: String,
+    approved_endpoint: Option<Endpoint>,
 }
 
 async fn approve_pin(
@@ -145,15 +149,9 @@ async fn approve_pin(
     Path(id): Path<i64>,
     Submission { input, .. }: Submission<Approval>,
 ) -> Result<StatusCode, InventoryError> {
-    let hex = input.fingerprint.as_bytes();
-    if hex.len() != 64 || !hex.iter().all(u8::is_ascii_hexdigit) {
-        return Err(InventoryError::Input);
-    }
-    let mut pin = [0; 32];
-    for (pair, byte) in hex.as_chunks::<2>().0.iter().zip(&mut pin) {
-        let digits = std::str::from_utf8(pair).map_err(|_| InventoryError::Input)?;
-        *byte = u8::from_str_radix(digits, 16).map_err(|_| InventoryError::Input)?;
-    }
-    inventory.approve_poll_pin(&admin, id, &pin).await?;
+    let pin = parse_fingerprint(&input.fingerprint).ok_or(InventoryError::Input)?;
+    inventory
+        .approve_poll_pin(&admin, id, &pin, input.approved_endpoint)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }

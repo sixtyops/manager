@@ -1,7 +1,5 @@
-//! Read-only TLS certificate probe for the inline trust flow.
-//!
-//! TLS pin capture stops before HTTP. If capture fails, a separate
-//! credential-free HTTP probe checks whether the device answers on port 80.
+//! Capture the endpoint fingerprint before device authentication.
+//! Only an unavailable TLS endpoint permits first contact over SSH.
 
 use std::{net::IpAddr, net::SocketAddr, time::Duration};
 
@@ -21,6 +19,8 @@ use tokio::{
 use crate::{
     auth::InventoryActor,
     read_contract::{Fingerprint, ReadError, tls},
+    ssh,
+    transport::Transport,
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,6 +33,23 @@ pub(crate) struct ProbeInput {
     ip: String,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Endpoint {
+    pub(crate) ip: IpAddr,
+    pub(crate) pin_transport: Transport,
+    pub(crate) port: u16,
+}
+
+impl Endpoint {
+    pub(super) fn checked_transport(self) -> Result<Transport, super::InventoryError> {
+        if self.port != self.pin_transport.port() {
+            return Err(super::InventoryError::Input);
+        }
+        Ok(self.pin_transport)
+    }
+}
+
 pub(crate) async fn probe_tls(
     Extension(actor): Extension<InventoryActor>,
     Json(input): Json<ProbeInput>,
@@ -40,51 +57,75 @@ pub(crate) async fn probe_tls(
     if !actor.is_admin() {
         return reply(
             StatusCode::FORBIDDEN,
-            "Only administrators can probe a radio certificate.",
+            "Only administrators can probe a device fingerprint.",
         );
     }
-    probe_tls_for(&input.ip, tls::HTTPS_PORT, HTTP_PROBE_PORT).await
+    probe_tls_for(
+        &input.ip,
+        Transport::Tls.port(),
+        Transport::Ssh.port(),
+        HTTP_PROBE_PORT,
+    )
+    .await
 }
 
-async fn probe_tls_for(ip: &str, port: u16, http_port: u16) -> Response {
+async fn probe_tls_for(ip: &str, tls_port: u16, ssh_port: u16, http_port: u16) -> Response {
     let Ok(ip) = ip.parse::<IpAddr>() else {
         return reply(StatusCode::BAD_REQUEST, "Enter a valid radio IP address.");
     };
-    if let Ok(fingerprint) =
-        tls::capture(SocketAddr::new(ip, port), Instant::now() + PROBE_TIMEOUT).await
-    {
+    let ip = ip.to_canonical();
+    let captured = |pin_transport: Transport, port: u16, fingerprint: Fingerprint| {
         Json(json!({
-            "ip": ip.to_canonical().to_string(),
+            "ip": ip,
+            "pin_transport": pin_transport,
+            "port": port,
             "fingerprint": hex_encode(&fingerprint),
         }))
         .into_response()
-    } else {
-        let canonical = ip.to_canonical().to_string();
-        if probe_http_reachable(ip, http_port).await {
-            (
+    };
+    match tls::capture(
+        SocketAddr::new(ip, tls_port),
+        Instant::now() + PROBE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(pin) => return captured(Transport::Tls, tls_port, pin),
+        Err(ReadError::Transport | ReadError::Deadline) => (),
+        Err(_) => {
+            return reply(
                 StatusCode::BAD_GATEWAY,
-                Json(json!({
-                "code": "https_disabled",
-                "ip": canonical,
-                "http_reachable": true,
-                "detail": "HTTPS (port 443) is disabled on this device, \
-                    but HTTP (port 80) is responding. Log in over HTTP to \
-                    enable HTTPS, then retry.",
-                })),
-            )
-                .into_response()
-        } else {
-            (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({
-                    "code": "unreachable",
-                    "ip": canonical,
-                    "http_reachable": false,
-                    "detail": "Manager could not reach the radio to read its certificate. Check the IP address and network, or add the radio and trust it later.",
-                    })),
-                )
-                .into_response()
+                "TLS verification failed. Check the certificate before retrying.",
+            );
         }
+    }
+    if let Ok(pin) = ssh::capture(
+        SocketAddr::new(ip, ssh_port),
+        Instant::now() + PROBE_TIMEOUT,
+    )
+    .await
+    {
+        return captured(Transport::Ssh, ssh_port, pin);
+    }
+    if probe_http_reachable(ip, http_port).await {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "code": "https_disabled",
+                "ip": ip,
+                "http_reachable": true,
+                "detail": "HTTPS (port 443) is disabled on this device, but HTTP (port 80) is responding. Enable HTTPS, then retry.",
+            })),
+        ).into_response()
+    } else {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "code": "unreachable",
+                "ip": ip,
+                "http_reachable": false,
+                "detail": "Manager could not reach the device over HTTPS or SSH. Check the IP address and network, or add it and trust it later.",
+            })),
+        ).into_response()
     }
 }
 
@@ -251,16 +292,40 @@ mod tests {
                 Err(_) => 0_usize,
             }
         });
-        let pin = tls::capture(
-            SocketAddr::from(([127, 0, 0, 1], port)),
-            Instant::now() + PROBE_TIMEOUT,
-        )
-        .await
-        .unwrap();
+        let response = probe_tls_for("127.0.0.1", port, port, port).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let expected: Fingerprint = Sha256::digest(pem_der(CERT_PEM)).into();
-        assert_eq!(pin, expected);
-        assert_eq!(hex_encode(&pin).len(), 64);
+        assert_eq!(parsed["pin_transport"], "tls");
+        assert_eq!(parsed["port"], port);
+        assert_eq!(parsed["fingerprint"], hex_encode(&expected));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unavailable_https_probes_ssh_before_http_without_authentication() {
+        let fake = crate::ssh::tests::Fake::default();
+        let (addr, pin) = fake.serve("SSH-2.0-ROSSSH").await;
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        http.set_nonblocking(true).unwrap();
+        let response = probe_tls_for(
+            "127.0.0.1",
+            closed_port().await,
+            addr.port(),
+            http.local_addr().unwrap().port(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["pin_transport"], "ssh");
+        assert_eq!(parsed["port"], addr.port());
+        assert_eq!(parsed["fingerprint"], hex_encode(&pin));
+        assert_eq!(fake.logins.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(
+            matches!(http.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
     }
 
     #[tokio::test]
@@ -268,7 +333,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        let response = probe_tls_for("127.0.0.1", port, port).await;
+        let response = probe_tls_for("127.0.0.1", port, port, port).await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -311,7 +376,7 @@ mod tests {
     async fn probe_reports_https_disabled_when_http_answers() {
         let tls_port = closed_port().await;
         let (http_port, captured) = spawn_responder(b"HTTP/1.1 200 OK\r\n\r\n").await;
-        let response = probe_tls_for("127.0.0.1", tls_port, http_port).await;
+        let response = probe_tls_for("127.0.0.1", tls_port, tls_port, http_port).await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -334,7 +399,7 @@ mod tests {
     async fn probe_reports_unreachable_for_non_http_garbage() {
         let tls_port = closed_port().await;
         let (http_port, _captured) = spawn_responder(b"GARBAGE\r\n\r\n").await;
-        let response = probe_tls_for("127.0.0.1", tls_port, http_port).await;
+        let response = probe_tls_for("127.0.0.1", tls_port, tls_port, http_port).await;
         let status = response.status();
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         assert_eq!(status, StatusCode::BAD_GATEWAY);
@@ -398,7 +463,7 @@ mod tests {
     async fn probe_reports_unreachable_when_http_closed() {
         let tls_port = closed_port().await;
         let http_port = closed_port().await;
-        let response = probe_tls_for("127.0.0.1", tls_port, http_port).await;
+        let response = probe_tls_for("127.0.0.1", tls_port, tls_port, http_port).await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();

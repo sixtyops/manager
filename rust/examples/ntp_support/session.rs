@@ -398,7 +398,7 @@ async fn approve_pin(
     Path(id): Path<i64>,
     Json(pin): Json<Fingerprint>,
 ) -> Result<Json<Value>, InventoryError> {
-    inventory.approve_poll_pin(&admin, id, &pin).await?;
+    inventory.approve_poll_pin(&admin, id, &pin, None).await?;
     Ok(Json(json!({"approved": true})))
 }
 

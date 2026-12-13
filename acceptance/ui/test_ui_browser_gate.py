@@ -156,24 +156,32 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             )
             assert device_dialog.get_by_label("Radio model").count() == 0
             assert device_dialog.get_by_label("Manufacturer").count() == 0
-            device_dialog.get_by_label("Radio IP address").fill("100.66.52.249")
+            device_dialog.get_by_label("Radio IP address").fill("127.0.0.2")
             device_dialog.get_by_label("Radio login username").fill("admin")
             device_dialog.get_by_label("Radio login password").fill("bench-device-password")
 
-            # Inline TLS trust: the probe is stubbed because no lab radio
-            # answers at this address in the gate. The real probe endpoint
-            # is covered by Rust unit tests against a local TLS listener.
+            # Loopback tests cover both handshakes. Check the dialog and its
+            # request payloads here without contacting a device.
             import json as _gate_json
+            from playwright.sync_api import expect as pw_expect
 
             probed_fingerprint = "0123456789abcdef" * 4
             created_bodies: list[dict] = []
 
             def _mock_probe(route):
+                request = _gate_json.loads(route.request.post_data or "{}")
+                assert set(request) == {"ip"}
+                ssh = request["ip"] == "127.0.0.1"
                 route.fulfill(
                     status=200,
                     content_type="application/json",
                     body=_gate_json.dumps(
-                        {"ip": "100.66.52.249", "fingerprint": probed_fingerprint}
+                        {
+                            "ip": request["ip"],
+                            "fingerprint": probed_fingerprint,
+                            "pin_transport": "ssh" if ssh else "tls",
+                            "port": 22 if ssh else 443,
+                        }
                     ),
                 )
 
@@ -183,10 +191,20 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
 
             page.route("**/api/devices/probe-tls*", _mock_probe)
             page.route("**/api/devices", _capture_create)
+            address = device_dialog.get_by_label("Radio IP address")
+            address.fill("127.0.0.1")
+            device_dialog.get_by_role("button", name="Add radio").click()
+            status = device_dialog.locator("#device-probe-status")
+            pw_expect(status).to_contain_text("SSH host key for 127.0.0.1:22")
+            pw_expect(device_dialog.get_by_role("button", name="Trust & connect")).to_be_visible()
+            address.fill("127.0.0.2")
+            pw_expect(device_dialog.locator("#device-trust-panel")).to_be_hidden()
+            assert not created_bodies
             device_dialog.get_by_role("button", name="Add radio").click()
             device_dialog.locator("#device-trust-fingerprint").wait_for(
                 state="visible", timeout=10000
             )
+            pw_expect(status).to_contain_text("TLS certificate for 127.0.0.2:443")
             assert probed_fingerprint in device_dialog.locator(
                 "#device-trust-fingerprint"
             ).inner_text()
@@ -194,10 +212,15 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             device_dialog.wait_for(state="hidden", timeout=10000)
             assert created_bodies, "POST /api/devices was not sent"
             assert created_bodies[-1].get("approved_fingerprint") == probed_fingerprint
+            assert created_bodies[-1].get("approved_endpoint") == {
+                "ip": "127.0.0.2",
+                "pin_transport": "tls",
+                "port": 443,
+            }
             page.unroute("**/api/devices/probe-tls*")
             page.unroute("**/api/devices")
 
-            page.get_by_role("cell", name="100.66.52.249", exact=True).wait_for(timeout=10000)
+            page.get_by_role("cell", name="127.0.0.2", exact=True).wait_for(timeout=10000)
             page.locator("#fleet-rows .site-row").filter(has_text="Unassigned").first.wait_for(timeout=10000)
 
             if screenshot_dir:
@@ -249,7 +272,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                             "aps": [
                                 {
                                     "id": 9902,
-                                    "ip": "100.66.52.250",
+                                    "ip": "127.0.0.3",
                                     "site_id": 91,
                                     "vendor": "unknown",
                                     "model": "unknown",
@@ -263,6 +286,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                                     "observed_snmp_location": None,
                                     "snmp_location_mismatch": False,
                                     "pending_fingerprint": "ab" * 32,
+                                    "pin_transport": "tls",
                                     "pinned": False,
                                     "cpes": [],
                                 }
@@ -289,18 +313,22 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.get_by_role("button", name="Collapse site Lab Bench A").wait_for(timeout=10000)
             page.locator("#fleet-rows").get_by_text("Lab Bench A").first.wait_for(timeout=10000)
             _assert_axe_clean(page, "desktop light pending-trust Fleet")
-            # Edit Radio modal opens with the device IP and closes cleanly.
-            from playwright.sync_api import expect as pw_expect
+            page.get_by_role("button", name="Trust this radio").click()
+            pw_expect(page.locator("#confirm-message")).to_contain_text(
+                "TLS certificate for 127.0.0.3:443"
+            )
+            pw_expect(page.locator("#confirm-message")).to_contain_text("ab" * 32)
+            page.locator("#confirm-cancel").click()
 
             # Secondary row actions sit in one overflow menu per row.
-            page.get_by_role("button", name="More actions for 100.66.52.250").click()
+            page.get_by_role("button", name="More actions for 127.0.0.3").click()
             row_menu = page.locator("#row-menu")
             pw_expect(row_menu).to_be_visible()
             row_menu.get_by_role("button", name="Edit").click()
             pw_expect(row_menu).to_be_hidden()
             edit_dialog = page.locator("#edit-device-dialog")
             pw_expect(edit_dialog).to_be_visible()
-            pw_expect(edit_dialog.locator('[name=ip]')).to_have_value("100.66.52.250")
+            pw_expect(edit_dialog.locator('[name=ip]')).to_have_value("127.0.0.3")
             edit_dialog.get_by_role("button", name="Cancel").click()
             pw_expect(edit_dialog).to_be_hidden()
             page.unroute("**/api/topology*")
@@ -320,7 +348,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                             "aps": [
                                 {
                                     "id": 9904,
-                                    "ip": "100.66.52.244",
+                                    "ip": "127.0.0.4",
                                     "site_id": 91,
                                     "vendor": "cambium",
                                     "model": "ePMP",
@@ -355,7 +383,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.route("**/api/topology*", _mock_https_off)
             page.reload(wait_until="domcontentloaded")
             pw_expect(page.locator("#fleet-rows .pill.https-off")).to_contain_text("HTTPS off")
-            fleet_http_link = page.locator('#fleet-rows a[href="http://100.66.52.244/"]')
+            fleet_http_link = page.locator('#fleet-rows a[href="http://127.0.0.4/"]')
             pw_expect(fleet_http_link).to_be_visible()
             pw_expect(fleet_http_link).to_contain_text("Open HTTP login")
             assert fleet_http_link.get_attribute("target") == "_blank"
@@ -366,7 +394,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.emulate_media(color_scheme="light")
             page.unroute("**/api/topology*")
             page.reload(wait_until="domcontentloaded")
-            page.get_by_role("cell", name="100.66.52.249", exact=True).wait_for(timeout=10000)
+            page.get_by_role("cell", name="127.0.0.2", exact=True).wait_for(timeout=10000)
 
             def _mock_probe_https_disabled(route):
                 route.fulfill(
@@ -376,7 +404,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                         {
                             "code": "https_disabled",
                             "http_reachable": True,
-                            "ip": "100.66.52.244",
+                            "ip": "127.0.0.4",
                             "detail": "HTTPS (port 443) is disabled on this device, "
                             "but HTTP (port 80) is responding.",
                         }
@@ -386,7 +414,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.route("**/api/devices/probe-tls*", _mock_probe_https_disabled)
             page.get_by_role("button", name="Add radio").first.click()
             pw_expect(device_dialog).to_be_visible()
-            device_dialog.get_by_label("Radio IP address").fill("100.66.52.244")
+            device_dialog.get_by_label("Radio IP address").fill("127.0.0.4")
             device_dialog.get_by_label("Radio login username").fill("admin")
             device_dialog.get_by_label("Radio login password").fill("bench-device-password")
             pre_stub_console = len(console_errors)
@@ -396,7 +424,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             pw_expect(banner).to_contain_text("HTTPS is turned off on this radio")
             modal_http_link = page.locator("#device-http-login")
             pw_expect(modal_http_link).to_be_visible()
-            assert modal_http_link.get_attribute("href") == "http://100.66.52.244/"
+            assert modal_http_link.get_attribute("href") == "http://127.0.0.4/"
             assert modal_http_link.get_attribute("target") == "_blank"
             assert modal_http_link.get_attribute("rel") == "noopener noreferrer"
             _assert_axe_clean(page, "desktop light HTTPS-off Add radio banner")
@@ -422,7 +450,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             def _mock_fleet(route):
                 ap = {
                     "id": 9901,
-                    "ip": "100.66.52.249",
+                    "ip": "127.0.0.2",
                     "site_id": 91,
                     "vendor": "tachyon",
                     "model": "TNA-301",
@@ -440,7 +468,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                 }
                 cpe = {
                     "id": 9903,
-                    "ip": "100.66.52.251",
+                    "ip": "127.0.0.5",
                     "site_id": 91,
                     "vendor": "tachyon",
                     "model": "TNA-302",
@@ -483,11 +511,11 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.reload(wait_until="domcontentloaded")
             # Hierarchy: the child CPE renders under its AP, and collapsing
             # the site hides it until the site is expanded again.
-            page.get_by_role("cell", name="100.66.52.251", exact=True).wait_for(timeout=10000)
+            page.get_by_role("cell", name="127.0.0.5", exact=True).wait_for(timeout=10000)
             page.get_by_role("button", name="Collapse site Lab Bench A").click()
-            pw_expect(page.get_by_role("cell", name="100.66.52.251", exact=True)).to_be_hidden()
+            pw_expect(page.get_by_role("cell", name="127.0.0.5", exact=True)).to_be_hidden()
             page.get_by_role("button", name="Expand site Lab Bench A").click()
-            page.get_by_role("cell", name="100.66.52.251", exact=True).wait_for(timeout=10000)
+            page.get_by_role("cell", name="127.0.0.5", exact=True).wait_for(timeout=10000)
             page.get_by_text(
                 'Radio says "Radio Tower TX" · Site expects "Lab Bench A"'
             ).wait_for(timeout=10000)
@@ -523,7 +551,6 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.route("**/snmp-location/stage*", _mock_stage)
             page.get_by_role("button", name="Fix SNMP location").click()
             page.get_by_role("button", name="Review arming").click()
-            from playwright.sync_api import expect as pw_expect
 
             plan_digest_input = page.locator('#arm-work [name=plan_digest]')
             pw_expect(plan_digest_input).to_have_value(staged_digest)
@@ -538,7 +565,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.unroute("**/snmp-location/stage*")
             page.unroute("**/api/topology*")
             page.reload(wait_until="domcontentloaded")
-            page.get_by_role("cell", name="100.66.52.249", exact=True).wait_for(timeout=10000)
+            page.get_by_role("cell", name="127.0.0.2", exact=True).wait_for(timeout=10000)
 
             # 4d. View backed-up config modal: history, latest, and diff render
             # cleanly and the dialog closes via Close button and via Escape.
@@ -555,7 +582,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                     body = {
                         "id": 2,
                         "captured_at": 1767225600000,
-                        "ip": "100.66.52.249",
+                        "ip": "127.0.0.2",
                         "config_json": {"ntp": "time.example.com"},
                     }
                 elif "/diff" in url:

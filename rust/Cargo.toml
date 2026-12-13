@@ -41,6 +41,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"] 
 getrandom = "0.4"
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 reqwest = { version = "0.12", default-features = false, features = ["multipart", "rustls-tls-manual-roots-no-provider", "stream"] }
+russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "key-rsa"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
@@ -50,6 +51,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["macros", "mig
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = "1"
 tracing = "0.1"
@@ -60,4 +62,3 @@ x509-cert = { version = "0.2", features = ["pem"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

@@ -94,7 +94,7 @@ impl Inventory {
         let sql = tachyon_poll_sql!(
             "SELECT d.id, d.ip, d.parent_device_id, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
                     d.secret_id, d.secret_version, s.state = 'pending' AS pending_secret,
-                    d.verified_serial, d.pinned_fingerprint
+                    d.verified_serial, d.pinned_fingerprint, d.pin_transport
              FROM devices d JOIN secret_versions s
                ON s.secret_id = d.secret_id AND s.version = d.secret_version
              WHERE d.id = ? AND ",

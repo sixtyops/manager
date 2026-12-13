@@ -31,7 +31,7 @@ pub(crate) struct PinVerifier {
     deprecated,
     reason = "The pinned reader uses ring for the static build."
 )]
-pub(crate) fn client(pin: Option<Fingerprint>) -> Result<(Client, Arc<PinVerifier>), ReadError> {
+fn config(pin: Option<Fingerprint>) -> Result<(ClientConfig, Arc<PinVerifier>), ReadError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(PinVerifier {
         pin,
@@ -45,6 +45,11 @@ pub(crate) fn client(pin: Option<Fingerprint>) -> Result<(Client, Arc<PinVerifie
         .with_custom_certificate_verifier(Arc::clone(&verifier) as Arc<dyn ServerCertVerifier>)
         .with_no_client_auth();
     tls.resumption = Resumption::disabled();
+    Ok((tls, verifier))
+}
+
+pub(crate) fn client(pin: Option<Fingerprint>) -> Result<(Client, Arc<PinVerifier>), ReadError> {
+    let (tls, verifier) = config(pin)?;
     let client = Client::builder()
         .use_preconfigured_tls(tls)
         .https_only(true)
@@ -125,14 +130,20 @@ pub(crate) async fn capture(
     address: std::net::SocketAddr,
     deadline: tokio::time::Instant,
 ) -> Result<Fingerprint, ReadError> {
-    let (client, verifier) = client(None)?;
-    let request = client.head(format!("https://{address}"));
-    let _ = tokio::time::timeout_at(deadline, request.send())
+    let (tls, verifier) = config(None)?;
+    let stream = tokio::time::timeout_at(deadline, tokio::net::TcpStream::connect(address))
         .await
-        .map_err(|_| ReadError::Deadline)?;
+        .map_err(|_| ReadError::Deadline)?
+        .map_err(|_| ReadError::Transport)?;
+    // Once TCP connects, a failed or stalled handshake is a TLS refusal.
+    // Only an unavailable TCP endpoint permits SSH discovery.
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+    let handshake = connector.connect(ServerName::from(address.ip()), stream);
+    let _ = tokio::time::timeout_at(deadline, handshake)
+        .await
+        .map_err(|_| ReadError::Tls)?;
     match verifier.refusal.get() {
         Some(Refusal::Pending(pin)) => Ok(*pin),
-        Some(_) => Err(ReadError::Tls),
-        None => Err(ReadError::Transport),
+        _ => Err(ReadError::Tls),
     }
 }

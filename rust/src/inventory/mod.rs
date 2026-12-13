@@ -24,6 +24,7 @@ use crate::{
     auth::{AuthError, InventoryActor},
     read_contract::Role,
     recovery::{SecretStore, StoreError},
+    transport::Transport,
 };
 
 pub(super) use web::router;
@@ -96,6 +97,31 @@ struct DeviceInput {
     username: Option<Zeroizing<String>>,
     password: Option<Zeroizing<String>>,
     approved_fingerprint: Option<String>,
+    approved_endpoint: Option<probe::Endpoint>,
+}
+
+impl DeviceInput {
+    fn inline_transport(&self) -> Result<Transport, InventoryError> {
+        let Some(endpoint) = self.approved_endpoint else {
+            return Ok(Transport::Tls);
+        };
+        if self.approved_fingerprint.is_none()
+            || endpoint.ip.to_canonical() != self.ip.to_canonical()
+        {
+            return Err(InventoryError::Input);
+        }
+        let transport = endpoint.checked_transport()?;
+        if transport == Transport::Ssh
+            && (self.vendor.as_deref().is_some_and(|vendor| {
+                !vendor.eq_ignore_ascii_case(AUTO_DISCOVERED)
+                    && !vendor.eq_ignore_ascii_case("mikrotik")
+            }) || self.role.is_some_and(|role| role != Role::Router)
+                || self.parent_device_id.is_some())
+        {
+            return Err(InventoryError::Input);
+        }
+        Ok(transport)
+    }
 }
 
 const UNASSIGNED_SITE: &str = "Unassigned";
@@ -125,6 +151,7 @@ struct Device {
     snmp_location_mismatch: bool,
     #[sqlx(default)]
     pending_fingerprint: Option<String>,
+    pin_transport: Transport,
     #[sqlx(default)]
     pinned: bool,
 }
@@ -176,7 +203,7 @@ impl Inventory {
         Ok(sqlx::query_as(
             "SELECT s.*, s.last_seen_at AS last_seen, d.firmware_version, d.last_error,
                     CASE WHEN d.pending_fingerprint IS NULL THEN NULL ELSE lower(hex(d.pending_fingerprint)) END AS pending_fingerprint,
-                    (d.pinned_fingerprint IS NOT NULL) AS pinned,
+                    (d.pinned_fingerprint IS NOT NULL) AS pinned, d.pin_transport,
                     d.observed_snmp_location,
                     CASE WHEN d.observed_snmp_location IS NOT NULL
                               AND trim(d.observed_snmp_location) <> ''
@@ -210,7 +237,7 @@ impl Inventory {
                     "site.created"
                 },
             ),
-            Change::SaveDevice(id, input) => {
+            Change::SaveDevice(id, mut input) => {
                 let approved_pin = match &input.approved_fingerprint {
                     Some(value) => {
                         Some(probe::parse_fingerprint(value).ok_or(InventoryError::Input)?)
@@ -228,16 +255,21 @@ impl Inventory {
                         return Err(InventoryError::Input);
                     }
                 }
+                let transport = input.inline_transport()?;
+                if transport == Transport::Ssh {
+                    input.role = Some(Role::Router);
+                }
                 let device_id = self.save_device(&mut tx, id, input).await?;
                 if let Some(pin) = approved_pin {
                     sqlx::query(
                         "UPDATE devices SET pinned_fingerprint = ?1, pending_fingerprint = NULL,
-                         pin_approved_by = ?2, pin_approved_at = unixepoch(), next_poll_at = 0
+                         pin_approved_by = ?2, pin_approved_at = unixepoch(), next_poll_at = 0, pin_transport = ?4
                          WHERE id = ?3",
                     )
                     .bind(pin.as_slice())
                     .bind(actor.identity().1)
                     .bind(device_id)
+                    .bind(transport)
                     .execute(&mut *tx)
                     .await?;
                     actor

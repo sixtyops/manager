@@ -20,10 +20,14 @@ pub mod read_contract;
 pub mod recovery;
 mod secrets;
 pub mod snapshots;
+#[path = "devices/read_contract/ssh.rs"]
+pub(crate) mod ssh;
 mod stop;
 mod system_backup;
 #[path = "devices/tachyon/read.rs"]
 pub mod tachyon;
+#[path = "devices/read_contract/transport.rs"]
+pub(crate) mod transport;
 pub(crate) use tachyon as tachyon_reader;
 
 pub use bootstrap::{StartupError, serve};
@@ -32,5 +36,7 @@ pub use config::ConfigError;
 #[path = "devices/cambium/read.rs"]
 pub mod cambium;
 pub mod devices;
+#[path = "devices/mikrotik/mod.rs"]
+pub(crate) mod mikrotik;
 #[path = "devices/ubiquiti/read.rs"]
 pub mod ubiquiti;

@@ -45,26 +45,38 @@ It is null until Manager reaches the device. Status becomes `unknown` 180
 seconds after the last observation. Manager retains the last successful time.
 
 Changing the registered IP address, vendor, model, or role clears the device's
-saved status, verified identity, and certificate pin. Vendor and model
-comparisons ignore ASCII case. Site, parent, and credential changes keep the
-verified identity and pin. Each edit invalidates an in-flight observation.
+saved status and both pins. An SSH MikroTik router that changes only its
+address keeps SSH and its verified serial. Manager requires approval of
+the host key at the new address before login and checks the serial on the
+next read. Other replacements reset the transport and verified identity.
+Vendor and model comparisons ignore ASCII case. Site, parent, and credential
+changes keep the verified identity and pin. Each edit invalidates an
+in-flight observation.
 
-### HTTPS discovery and trust
+### Discovery and trust
 
-Manager probes the device IP on HTTPS port 443. First contact captures
-the certificate without sending HTTP. After approval, an unknown device
-gets one discovery deadline. Only a missing public endpoint (HTTP 404)
-allows the next probe. If both public radio paths are absent, the pinned
-Tachyon status endpoint can challenge Manager to log in. A failed login,
-redirect, or changed certificate stops discovery. Devices that return
-unexpected responses on other vendors’ paths may stay unknown.
+Add Radio probes TLS on port 443 without sending HTTP. If that endpoint
+is unavailable, Manager checks for a RouterOS SSH host key on port 22.
+A certificate validation failure stops the probe. No device credentials
+leave Manager before an administrator approves the fingerprint.
 
-An administrator approves the leaf certificate SHA-256 pin in
-`devices.pinned_fingerprint`. Manager saves the approval and its audit row
-in the same transaction. A fingerprint in `devices.pending_fingerprint`
-still needs approval. Manager clears the approved pin when the device
-presents a different certificate. Restore keeps the observed fingerprint as
-pending. An administrator must approve the pin again.
+The probe returns `ip`, `pin_transport`, `port` and `fingerprint`. Send the
+first three fields as `approved_endpoint` alongside `approved_fingerprint`
+on create, or alongside `fingerprint` on pending approval. The address
+must match the device. The transport fixes the port. Legacy requests
+that omit the endpoint can approve only TLS on port 443.
+
+Manager saves `devices.pin_transport`, the SHA-256 fingerprint and the
+audit row in one transaction. A changed certificate or host key clears
+the approval. A pending key stays on the same transport. Restore also
+retains the transport and requires fresh approval. Pre-37 backups contain
+TLS pins only.
+
+HTTPS discovery uses one deadline. A missing public radio endpoint
+(HTTP 404) allows the next radio probe. If both public radio paths are
+absent, the pinned Tachyon status endpoint can challenge Manager to log
+in. A failed login, redirect or changed certificate stops discovery.
+Ambiguous devices stay on hold.
 
 `devices.verified_serial` stores the serial from an authenticated read.
 Manager saves the serial only while the poll claim and device snapshot

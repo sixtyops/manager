@@ -666,6 +666,9 @@ dialog.modal-wide { max-width: 580px; }
 dialog.modal::backdrop { background: var(--overlay); }
 dialog.modal h2 { margin: 0 0 6px; font-size: 16px; }
 dialog.modal p { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+#device-trust-fingerprint { display: block; overflow-wrap: anywhere; }
+#device-probe-status, #confirm-message { overflow-wrap: anywhere; }
+#device-trust-panel .modal-actions { flex-wrap: wrap; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 
 @media (max-width: 960px) {

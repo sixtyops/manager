@@ -120,6 +120,7 @@ async fn save_device(
                     username: Some(Zeroizing::new("fake-user".into())),
                     password: Some(Zeroizing::new("fake-password".into())),
                     approved_fingerprint: None,
+                    approved_endpoint: None,
                 },
             ),
         )

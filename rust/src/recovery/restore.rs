@@ -368,6 +368,13 @@ mod tests {
                     .cloned()
                     .collect(),
             ),
+            Migrator::with_migrations(
+                MIGRATIONS
+                    .iter()
+                    .take_while(|migration| migration.version < 37)
+                    .cloned()
+                    .collect(),
+            ),
             Migrator::with_migrations(MIGRATIONS.iter().cloned().collect()),
         ]
         .into_iter()

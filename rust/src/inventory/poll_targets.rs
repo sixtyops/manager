@@ -2,6 +2,7 @@ use crate::{
     queue::poll::tachyon_poll_sql,
     read_contract::{ExpectedIdentity, Role},
     recovery::StoreError,
+    transport::Transport,
 };
 use zeroize::Zeroizing;
 
@@ -22,8 +23,11 @@ pub(crate) struct PollDevice {
     pending_secret: bool,
     pub(crate) verified_serial: Option<String>,
     pub pinned_fingerprint: Option<Vec<u8>>,
+    pub(crate) pin_transport: Transport,
+    #[sqlx(default)]
+    pub(crate) ssh_probe_port: Option<u16>,
     /// Test-overridable poll ports. `None` (the database value) means the
-    /// production defaults: HTTPS on 443, HTTP probe on 80.
+    /// production defaults for the recorded transport.
     #[sqlx(default)]
     pub(crate) target_port: Option<u16>,
     #[sqlx(default)]
@@ -52,9 +56,20 @@ impl PollDevice {
             pending_secret: false,
             verified_serial: None,
             pinned_fingerprint: None,
+            pin_transport: Transport::Tls,
+            ssh_probe_port: None,
             target_port: None,
             http_probe_port: None,
         }
+    }
+
+    pub(crate) fn can_probe_ssh(&self) -> bool {
+        self.pin_transport == Transport::Tls
+            && self.pinned_fingerprint.is_none()
+            && self.verified_serial.is_none()
+            && self.parent_device_id.is_none()
+            && self.vendor.eq_ignore_ascii_case("unknown")
+            && self.model.eq_ignore_ascii_case("unknown")
     }
 
     pub(crate) fn is_ap(&self) -> bool {
@@ -106,7 +121,7 @@ impl Inventory {
         sqlx::query_as(
             "SELECT d.id, d.ip, d.parent_device_id, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
                     d.secret_id, d.secret_version, 0 AS pending_secret,
-                    d.verified_serial, d.pinned_fingerprint
+                    d.verified_serial, d.pinned_fingerprint, d.pin_transport
              FROM device_radio_macs m JOIN devices d ON d.id = m.device_id
              JOIN secret_versions s ON s.secret_id = d.secret_id AND s.version = d.secret_version
              WHERE m.mac = ? AND d.role = 'cpe' AND d.vendor = 'tachyon' COLLATE NOCASE
@@ -178,7 +193,7 @@ impl Inventory {
         let sql = tachyon_poll_sql!(
             "SELECT d.id, d.ip, d.parent_device_id, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
                     d.secret_id, d.secret_version, s.state = 'pending' AS pending_secret,
-                    d.verified_serial, d.pinned_fingerprint
+                    d.verified_serial, d.pinned_fingerprint, d.pin_transport
              FROM devices d JOIN secret_versions s
                ON s.secret_id = d.secret_id AND s.version = d.secret_version
              WHERE d.id = ? AND d.poll_revision = ? AND ",

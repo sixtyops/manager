@@ -111,7 +111,7 @@ impl Fixture {
 
     async fn approve(&mut self, pin: &Fingerprint) {
         self.inventory
-            .approve_poll_pin(&Admin::for_test(), self.fence.device_id, pin)
+            .approve_poll_pin(&Admin::for_test(), self.fence.device_id, pin, None)
             .await
             .unwrap();
         self.fence.revision += 1;
@@ -165,6 +165,71 @@ fn discovered_proof() -> PollResult {
 }
 
 #[tokio::test]
+async fn pending_ssh_and_key_rotation_preserve_the_transport() {
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::with_input(&root, |site_id| DeviceInput {
+        vendor: None,
+        model: None,
+        role: None,
+        ..inventory_device(site_id)
+    })
+    .await;
+    let id = fixture.fence.device_id;
+    let (lease, now) = fixture.claim(0).await;
+    assert!(
+        fixture
+            .record(
+                &lease,
+                now,
+                fixture.at(10),
+                PollResult::SshTrustPending([1; 32])
+            )
+            .await
+    );
+    let endpoint = Endpoint {
+        ip: [192, 0, 2, 31].into(),
+        pin_transport: Transport::Ssh,
+        port: 22,
+    };
+    fixture
+        .inventory
+        .approve_poll_pin(&Admin::for_test(), id, &[1; 32], Some(endpoint))
+        .await
+        .unwrap();
+    fixture.fence.revision += 1;
+    let (lease, now) = fixture.claim(1).await;
+    assert!(
+        fixture
+            .record(
+                &lease,
+                now,
+                fixture.at(1),
+                PollResult::CertificateChanged(Some([2; 32]))
+            )
+            .await
+    );
+    let topology = fixture.inventory.topology().await.unwrap();
+    let row = &topology.devices[&id];
+    assert_eq!(row.pin_transport, Transport::Ssh);
+    assert_eq!(row.role, Role::Router);
+    assert_eq!(row.pending_fingerprint, Some("02".repeat(32)));
+    assert!(!row.pinned);
+    let admin = Admin::for_test();
+    assert!(
+        fixture
+            .inventory
+            .approve_poll_pin(&admin, id, &[1; 32], Some(endpoint))
+            .await
+            .is_err()
+    );
+    fixture
+        .inventory
+        .approve_poll_pin(&admin, id, &[2; 32], Some(endpoint))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn three_field_device_polls_discovers_and_syncs_site() {
     let root = tempfile::tempdir().unwrap();
     let (inventory, actor, _site_id) = inventory(&root).await;
@@ -178,6 +243,7 @@ async fn three_field_device_polls_discovers_and_syncs_site() {
         username: Some(zeroize::Zeroizing::new("synthetic-user".into())),
         password: Some(zeroize::Zeroizing::new("synthetic-password".into())),
         approved_fingerprint: None,
+        approved_endpoint: None,
     };
     let id = inventory
         .change(&actor, Change::SaveDevice(None, input))
@@ -232,7 +298,7 @@ async fn three_field_device_polls_discovers_and_syncs_site() {
         .unwrap();
     assert!(commit.applied && !commit.verified);
     inventory
-        .approve_poll_pin(&Admin::for_test(), id, &pin)
+        .approve_poll_pin(&Admin::for_test(), id, &pin, None)
         .await
         .unwrap();
     let device = inventory
@@ -500,7 +566,7 @@ async fn certificate_change_requires_matching_audited_approval() {
     assert!(matches!(
         fixture
             .inventory
-            .approve_poll_pin(&admin, id, &[3; 32])
+            .approve_poll_pin(&admin, id, &[3; 32], None)
             .await,
         Err(InventoryError::Conflict)
     ));
@@ -516,7 +582,7 @@ async fn certificate_change_requires_matching_audited_approval() {
     assert!(
         fixture
             .inventory
-            .approve_poll_pin(&admin, id, &pin)
+            .approve_poll_pin(&admin, id, &pin, None)
             .await
             .is_err()
     );
@@ -537,7 +603,7 @@ async fn certificate_change_requires_matching_audited_approval() {
         .unwrap();
     fixture
         .inventory
-        .approve_poll_pin(&admin, id, &pin)
+        .approve_poll_pin(&admin, id, &pin, None)
         .await
         .unwrap();
     let approved: (Vec<u8>, String, String) = sqlx::query_as(

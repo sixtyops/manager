@@ -10,7 +10,8 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 
 use crate::read_contract::{
-    Credential, ExpectedIdentity, Fingerprint, ReadError, ReadOutcome, Role, Target,
+    Credential, DiscoveredIdentity, ExpectedIdentity, Fingerprint, ReadError, ReadOutcome, Role,
+    Target,
 };
 
 const CERT: &[u8] = include_bytes!("../../../tests/fixtures/tls_probe/probe_cert.pem");
@@ -142,7 +143,7 @@ async fn disconnected_public_probe_stops_before_another_vendor() {
 async fn missing_public_endpoints_never_trigger_login() {
     assert!(matches!(
         probe(Some(pin()), Reply::Status(404)).await,
-        (Err(_), 3)
+        (Err(_), 4)
     ));
 }
 
@@ -152,6 +153,31 @@ async fn stalled_public_read_expires() {
         probe(Some(pin()), Reply::Stall).await,
         (Err(ReadError::Deadline), 1)
     ));
+}
+
+async fn poll_unknown(
+    port: u16,
+    role: Role,
+) -> Result<(ReadOutcome, Option<DiscoveredIdentity>), ReadError> {
+    let target = Target {
+        address: ([127, 0, 0, 1], port).into(),
+        approved_pin: Some(pin()),
+        expected: &ExpectedIdentity {
+            model: "unknown".into(),
+            role,
+            verified_serial: None,
+        },
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
+    super::vendors::poll(
+        "unknown",
+        target,
+        &Credential {
+            username: "admin",
+            password: "fake",
+        },
+    )
+    .await
 }
 
 #[tokio::test]
@@ -173,39 +199,42 @@ async fn discover_registered_radios_without_vendor_or_model_input() {
         .unwrap();
     let ports: std::collections::HashMap<String, u16> = serde_json::from_str(&line).unwrap();
     for (endpoint, vendor, model) in [
+        ("mikrotik", "mikrotik", "CHR"),
         ("tachyon", "tachyon", "TNA-301"),
         ("protected", "tachyon", "TNA-301"),
         ("cambium", "cambium", "ePMP 4600"),
         ("ubiquiti", "ubiquiti", "Wave-Nano"),
     ] {
-        let target = Target {
-            address: ([127, 0, 0, 1], ports[endpoint]).into(),
-            approved_pin: Some(pin()),
-            expected: &ExpectedIdentity {
-                model: "unknown".into(),
-                role: Role::Ap,
-                verified_serial: None,
-            },
-            deadline: Instant::now() + Duration::from_secs(5),
-        };
-        let (result, discovered) = super::vendors::poll(
-            "unknown",
-            target,
-            &Credential {
-                username: "admin",
-                password: "fake",
-            },
-        )
-        .await
-        .unwrap();
+        let (result, discovered) = poll_unknown(ports[endpoint], Role::Ap).await.unwrap();
         let discovered = discovered.unwrap();
         assert_eq!(discovered.vendor, vendor);
         assert_eq!(discovered.model, model);
-        assert_eq!(discovered.role, Role::Ap);
+        assert_eq!(
+            discovered.role,
+            if vendor == "mikrotik" {
+                Role::Router
+            } else {
+                Role::Ap
+            }
+        );
         let ReadOutcome::Verified { identity, .. } = result else {
             panic!("expected verified {vendor}");
         };
         assert!(!identity.serial.is_empty() && !identity.firmware.is_empty());
+        if vendor == "mikrotik" {
+            assert_eq!(identity.serial, "chr:Fixture01");
+            assert_eq!(identity.firmware, "7.20");
+            assert_eq!(identity.interface_macs, ["02:00:00:00:00:aa"]);
+            assert_eq!(identity.peers.unwrap().len(), 1);
+        }
+    }
+    assert!(matches!(
+        poll_unknown(ports["cpe_router"], Role::Cpe).await,
+        Err(ReadError::IdentityMismatch)
+    ));
+    for endpoint in ["ambiguous", "brand_only", "rejected"] {
+        let result = poll_unknown(ports[endpoint], Role::Ap).await;
+        assert!(matches!(result, Err(ReadError::Authentication)));
     }
     // This radio challenges every GET. A generic challenge cannot select a vendor.
     for vendor in ["unknown", "tachyon"] {

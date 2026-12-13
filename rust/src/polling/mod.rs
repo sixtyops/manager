@@ -29,9 +29,9 @@ use crate::{
     },
     queue::{Lease, LeaseRequest, Queue, QueueError, poll::PollClaim},
     read_contract::{
-        AssociatedPeer, Credential, DiscoveredIdentity, Fingerprint, ReadError, ReadOutcome,
-        Target, tls::HTTPS_PORT,
+        AssociatedPeer, Credential, DiscoveredIdentity, Fingerprint, ReadError, ReadOutcome, Target,
     },
+    transport::Transport,
 };
 mod ap_locator;
 mod cpe_onboarding;
@@ -282,7 +282,9 @@ fn observe_reason(result: &PollResult, commit_verified: bool) -> &'static str {
                 "observe:verified:commit_not_verified"
             }
         }
-        PollResult::TrustPending(_) => "observe:trust_pending:trust_pending",
+        PollResult::TrustPending(_) | PollResult::SshTrustPending(_) => {
+            "observe:trust_pending:trust_pending"
+        }
         PollResult::CertificateChanged(_) => "observe:certificate_changed:certificate_changed",
         PollResult::Failed(error) => match error {
             ReadError::Deadline => "observe:failed:deadline",
@@ -455,7 +457,7 @@ fn record_first_contact_timing(
     if first_contact && load_timing_enabled() {
         let outcome = match result {
             PollResult::Verified { .. } => "verified",
-            PollResult::TrustPending(_) => "trust_pending",
+            PollResult::TrustPending(_) | PollResult::SshTrustPending(_) => "trust_pending",
             PollResult::CertificateChanged(_) => "certificate_changed",
             PollResult::Failed(_) => "failed",
         };
@@ -514,7 +516,10 @@ async fn observe(
                 },
             );
         }
-        Ok((ReadOutcome::TrustPending(pin), _)) => PollResult::TrustPending(pin),
+        Ok((ReadOutcome::TrustPending(pin), _)) => match device.pin_transport {
+            Transport::Tls => PollResult::TrustPending(pin),
+            Transport::Ssh => PollResult::SshTrustPending(pin),
+        },
         Err(ReadError::CertificateChanged) => {
             let pending = match read_target(device, deadline, None, None).await {
                 Ok((ReadOutcome::TrustPending(pin), _)) => Some(pin),
@@ -523,18 +528,7 @@ async fn observe(
             PollResult::CertificateChanged(pending)
         }
         Err(error @ (ReadError::Transport | ReadError::Deadline)) => {
-            // Credential-free HTTP fallback with its own bounded probe
-            // timeout: the HTTPS deadline is already expired here, so
-            // gating the probe on it would never run for `Deadline`.
-            let port = device
-                .http_probe_port
-                .unwrap_or(crate::bootstrap::inventory::probe::HTTP_PROBE_PORT);
-            let classify = crate::bootstrap::inventory::probe::classify_https_failure;
-            let classified = match device.ip.parse::<IpAddr>() {
-                Ok(ip) => classify(ip, port, error).await,
-                Err(_) => error,
-            };
-            PollResult::Failed(classified)
+            vendors::classify_failure(device, deadline, error).await
         }
         Err(error) => PollResult::Failed(error),
     };
@@ -580,17 +574,21 @@ async fn read_target(
     secret: Option<&DeviceCredential>,
 ) -> Result<(ReadOutcome, Option<DiscoveredIdentity>), ReadError> {
     let ip = device.ip.parse().map_err(|_| ReadError::InvalidResponse)?;
+    let port = device
+        .target_port
+        .unwrap_or_else(|| device.pin_transport.port());
     let credential = Credential {
         username: secret.map_or("", |secret| secret.username.as_str()),
         password: secret.map_or("", |secret| secret.password.as_str()),
     };
     let target = Target {
-        address: SocketAddr::new(ip, device.target_port.unwrap_or(HTTPS_PORT)),
+        address: SocketAddr::new(ip, port),
         approved_pin,
         expected: &device.expected(),
         deadline,
     };
-    timeout_at_read(deadline, vendors::poll(&device.vendor, target, &credential)).await?
+    let poll = vendors::on_transport(device, target, &credential);
+    timeout_at_read(deadline, Box::pin(poll)).await?
 }
 
 #[cfg(test)]
