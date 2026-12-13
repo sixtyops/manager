@@ -5,7 +5,22 @@ const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 
 const state = {
   sites: [],
+  topologySites: [],
   devices: [],
+  meRole: null,
+  isViewer: true,
+  collapsedSites: new Set(),
+  collapsedAps: new Set(),
+  editingDeviceId: null,
+  configView: null,
+  ws: null,
+  wsRetryMs: 1000,
+  wsReconnectTimer: null,
+  wsRefreshTimer: null,
+  wsDisabled: false,
+  wsAuthFailed: false,
+  wsGotInitialSnapshot: false,
+  wsConnectedAt: null,
   recoveryVerified: false,
   activeKeyCount: 0,
   activeTab: 'fleet',
@@ -29,13 +44,14 @@ function updateOnboarding() {
   $('#step-recovery-hint').textContent = state.recoveryVerified
     ? 'Backup password verified'
     : 'Unlocks encrypted radio logins';
-  $('#step-recovery-go').hidden = state.recoveryVerified;
+  $('#step-recovery-go').hidden = state.recoveryVerified || state.isViewer;
 
   $('#step-yubikey').dataset.done = String(hasKeys);
   $('#step-yubikey-hint').textContent = hasKeys
     ? `${state.activeKeyCount} YubiKey ready`
     : 'Required to approve radio writes';
   $('#step-yubikey-go').textContent = hasKeys ? 'View' : 'Register';
+  $('#step-yubikey-go').hidden = state.isViewer;
 
   $('#step-device').dataset.done = String(hasDevices);
   $('#step-device-hint').textContent = hasDevices
@@ -96,7 +112,10 @@ async function api(path, options = {}) {
     data = { detail: text };
   }
   if (!response.ok) {
-    if (response.status === 401 || response.status === 403) stopFleetRefresh();
+    if (response.status === 401 || response.status === 403) {
+      stopFleetRefresh();
+      state.wsAuthFailed = true;
+    }
     const err = Error(data.detail || `Request failed (${response.status})`);
     err.status = response.status;
     throw err;
@@ -113,6 +132,25 @@ function value(obj, ...keys) {
     }
   }
   return '—';
+}
+
+function safeRadioUrl(ip) {
+  if (ip === null || ip === undefined) return null;
+  const trimmed = String(ip).trim();
+  if (!trimmed) return null;
+  if (/[^A-Za-z0-9.:\-\[\]]/.test(trimmed)) return null;
+  if (trimmed.includes('..')) return null;
+  let host = trimmed;
+  if (host.startsWith('[') && host.endsWith(']')) {
+    if (!host.slice(1, -1).includes(':')) return null;
+  } else if (host.includes(':')) {
+    host = `[${host}]`;
+  }
+  try {
+    return new URL(`https://${host}/`).href;
+  } catch {
+    return null;
+  }
 }
 
 function formatTime(raw) {
@@ -212,8 +250,13 @@ function stopFleetRefresh() {
   }
 }
 
+function wsIsOpen() {
+  return Boolean(state.ws && state.ws.readyState === WebSocket.OPEN);
+}
+
 function updateFleetAutoRefresh() {
   const wanted = state.activeTab === 'fleet' && !document.hidden && fleetNeedsRefresh()
+    && !wsIsOpen()
     && state.fleetRefreshTicks < MAX_FLEET_REFRESH_TICKS;
   if (wanted && !state.fleetRefreshTimer) {
     state.fleetRefreshTimer = window.setInterval(() => {
@@ -257,13 +300,141 @@ function updateFreshness() {
   if (el) el.textContent = `Updated ${new Date().toISOString().slice(11, 19)} UTC`;
 }
 
+function setLivePill(open) {
+  const pill = $('#live-pill');
+  if (!pill) return;
+  pill.textContent = open ? 'Live' : 'Reconnecting…';
+  pill.className = open ? 'pill online' : 'pill warning';
+  pill.dataset.state = open ? 'open' : 'closed';
+}
+
+function scheduleLiveRefresh() {
+  if (state.wsRefreshTimer) window.clearTimeout(state.wsRefreshTimer);
+  state.wsRefreshTimer = window.setTimeout(() => {
+    state.wsRefreshTimer = null;
+    loadFleet();
+  }, 250);
+}
+
+function scheduleWsReconnect() {
+  if (state.wsDisabled || state.wsAuthFailed) return;
+  if (state.wsReconnectTimer) return;
+  const delay = state.wsRetryMs;
+  state.wsRetryMs = Math.min(30000, state.wsRetryMs * 2);
+  state.wsReconnectTimer = window.setTimeout(() => {
+    state.wsReconnectTimer = null;
+    connectLiveWs();
+  }, delay);
+}
+
+function connectLiveWs() {
+  if (state.wsDisabled || state.wsAuthFailed) return;
+  if (wsIsOpen() || (state.ws && state.ws.readyState === WebSocket.CONNECTING)) return;
+  state.wsGotInitialSnapshot = false;
+  state.wsConnectedAt = null;
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  let socket;
+  try {
+    socket = new WebSocket(`${proto}//${location.host}/ws`);
+  } catch {
+    setLivePill(false);
+    scheduleWsReconnect();
+    return;
+  }
+  state.ws = socket;
+  socket.addEventListener('open', () => {
+    state.wsRetryMs = 1000;
+    state.wsGotInitialSnapshot = false;
+    state.wsConnectedAt = Date.now();
+    setLivePill(true);
+    stopFleetRefresh();
+  });
+  socket.addEventListener('message', (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'topology_update' && !state.wsGotInitialSnapshot) {
+        state.wsGotInitialSnapshot = true;
+        return;
+      }
+      if (['topology_update', 'topology.changed', 'status.changed'].includes(msg.type)) {
+        scheduleLiveRefresh();
+      }
+    } catch {
+      // Ignore malformed frames; the bounded poll fallback still runs.
+    }
+  });
+  socket.addEventListener('close', () => {
+    if (state.ws === socket) state.ws = null;
+    setLivePill(false);
+    scheduleWsReconnect();
+    updateFleetAutoRefresh();
+  });
+  socket.addEventListener('error', () => {
+    try { socket.close(); } catch { /* close handler schedules reconnect */ }
+  });
+}
+
+function deviceStatusInfo(d) {
+  const status = value(d, 'measured_status', 'status').toLowerCase();
+  if (status === 'online') return { key: 'good', label: 'online' };
+  if (d.pending_fingerprint) return { key: 'warn', label: 'needs trust' };
+  if (deviceIsDiscovering(d)) return { key: 'warn', label: 'discovering…' };
+  if (status === 'unknown' || status === 'offline' || status === '—') {
+    return { key: 'offline', label: 'offline' };
+  }
+  return { key: 'bad', label: status };
+}
+
+function statusDot(info) {
+  const dot = node('span', '', `status-dot dot-${info.key}`);
+  dot.setAttribute('aria-hidden', 'true');
+  return dot;
+}
+
+function worstDeviceHealth(devices) {
+  const rank = { good: 0, warn: 1, offline: 2, bad: 3 };
+  const label = { good: 'healthy', warn: 'needs attention', offline: 'offline', bad: 'offline or error' };
+  let worst = { key: 'good', label: 'healthy' };
+  for (const d of devices) {
+    const info = deviceStatusInfo(d);
+    if (rank[info.key] > rank[worst.key]) worst = { key: info.key, label: label[info.key] };
+  }
+  return worst;
+}
+
+function applyViewerGating() {
+  const viewer = state.meRole !== 'admin' && state.meRole !== 'operator';
+  state.isViewer = viewer;
+  const banner = $('#viewer-banner');
+  if (banner) banner.hidden = !viewer;
+  for (const sel of ['#open-device-dialog', '#open-site-dialog', '#stop-action', '#step-device-go', '#step-yubikey-go', '#step-recovery-go', '#recovery-setup-btn', '#backup-create']) {
+    const el = $(sel);
+    if (el) el.hidden = viewer;
+  }
+  const stopResume = $('#stop-resume');
+  if (stopResume && viewer) stopResume.hidden = true;
+  for (const sel of ['#firmware-upload', '#firmware-approve', '#rollout-create', '#config-preview', '#key-register', '#arm-work', '#recovery-verify-form']) {
+    const form = $(sel);
+    if (!form) continue;
+    for (const el of form.querySelectorAll('button, input, select, textarea')) {
+      el.disabled = viewer;
+    }
+  }
+  if (state.devices.length) renderFleet();
+}
+
 async function loadIdentity() {
   try {
     const me = await api('/api/users/me');
     $('#signed-in').textContent = me.username;
     $('#role').textContent = me.role;
     $('#role').dataset.role = me.role;
+    state.meRole = me.role;
+    applyViewerGating();
   } catch (e) {
+    state.meRole = null;
+    state.isViewer = true;
+    applyViewerGating();
     notice(e.message, true);
   }
 }
@@ -282,7 +453,7 @@ async function loadStop() {
     pill.className = stopped ? 'pill danger' : 'pill online';
     state.stopStopped = stopped;
     const resumeBtn = $('#stop-resume');
-    if (resumeBtn) resumeBtn.hidden = !stopped;
+    if (resumeBtn) resumeBtn.hidden = !stopped || state.isViewer;
     const actionBtn = $('#stop-action');
     actionBtn.textContent = stopped ? 'Resume operations' : 'Global Stop';
     actionBtn.disabled = false;
@@ -457,6 +628,44 @@ function redactDiffLines(lines) {
 
 let configViewSeq = 0;
 
+function snapshotLabel(item) {
+  return `Backup #${value(item, 'id')} · ${formatTime(item.captured_at)}`;
+}
+
+function renderDiffLines(diffEl, lines) {
+  diffEl.replaceChildren();
+  for (const line of redactDiffLines(lines)) {
+    const cls = line.startsWith('+') ? 'diff-add' : line.startsWith('-') ? 'diff-remove' : 'diff-context';
+    diffEl.append(node('div', line, `diff-line ${cls}`));
+  }
+}
+
+async function loadConfigDiff() {
+  const view = state.configView;
+  if (!view) return;
+  const seq = ++configViewSeq;
+  const diffEl = $('#config-view-diff');
+  const a = $('#config-diff-a') ? $('#config-diff-a').value : '';
+  const b = $('#config-diff-b') ? $('#config-diff-b').value : '';
+  if (!a || !b) {
+    diffEl.textContent = 'Pick two snapshots to compare.';
+    return;
+  }
+  diffEl.textContent = 'Loading diff…';
+  try {
+    const diff = await api(`/api/configs/${view.encIp}/diff?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`);
+    if (seq !== configViewSeq || !$('#config-view-dialog').open) return;
+    if (diff.identical || !(diff.diff_lines || []).length) {
+      diffEl.replaceChildren(node('div', 'No differences between the selected backups.', 'diff-line diff-context'));
+    } else {
+      renderDiffLines(diffEl, diff.diff_lines);
+    }
+  } catch (e) {
+    if (seq !== configViewSeq || !$('#config-view-dialog').open) return;
+    diffEl.textContent = `Could not load diff: ${e.message}`;
+  }
+}
+
 async function openConfigView(ip) {
   const seq = ++configViewSeq;
   const dialog = $('#config-view-dialog');
@@ -468,6 +677,9 @@ async function openConfigView(ip) {
   historyBox.replaceChildren();
   latestEl.textContent = 'Loading…';
   diffEl.textContent = 'Loading…';
+  const diffControls = $('#config-view-diff-controls');
+  if (diffControls) diffControls.hidden = true;
+  state.configView = null;
   dialog.showModal();
   const encIp = encodeURIComponent(ip);
   let history = [];
@@ -502,21 +714,68 @@ async function openConfigView(ip) {
     latestEl.textContent = 'No backed-up config found for this radio yet.';
     meta.textContent = `No backed-up config for ${ip} yet.`;
   }
+  state.configView = { ip, encIp, history };
   if (history.length >= 2) {
-    try {
-      const newest = history[0].id;
-      const oldest = history[history.length - 1].id;
-      const diff = await api(`/api/configs/${encIp}/diff?a=${encodeURIComponent(oldest)}&b=${encodeURIComponent(newest)}`);
-      if (seq !== configViewSeq || !dialog.open) return;
-      diffEl.textContent = diff.identical || !(diff.diff_lines || []).length
-        ? 'No differences between the oldest and newest backups.'
-        : redactDiffLines(diff.diff_lines).join('\n');
-    } catch (e) {
-      diffEl.textContent = `Could not load diff: ${e.message}`;
-    }
+    const wrap = $('#config-view-diff-controls');
+    if (wrap) wrap.hidden = false;
+    const fill = (sel, selected) => {
+      if (!sel) return;
+      sel.replaceChildren();
+      for (const item of history) {
+        const opt = node('option', snapshotLabel(item));
+        opt.value = String(item.id);
+        sel.append(opt);
+      }
+      sel.value = String(selected);
+    };
+    fill($('#config-diff-a'), history[history.length - 1].id);
+    fill($('#config-diff-b'), history[0].id);
+    await loadConfigDiff();
   } else {
     diffEl.textContent = 'Diff needs at least two backups.';
   }
+}
+
+function updateFleetChips() {
+  const counts = { all: state.devices.length, online: 0, pending_pin: 0, offline: 0 };
+  for (const d of state.devices) {
+    const status = value(d, 'measured_status', 'status').toLowerCase();
+    if (status === 'online') counts.online += 1;
+    else if (d.pending_fingerprint) counts.pending_pin += 1;
+    else counts.offline += 1;
+  }
+  const current = $('#fleet-status-filter') ? $('#fleet-status-filter').value : 'all';
+  for (const btn of $$('[data-fleet-chip]')) {
+    const key = btn.dataset.fleetChip;
+    btn.setAttribute('aria-pressed', String(current === key));
+    const countEl = $(`#chip-count-${key}`);
+    if (countEl) countEl.textContent = String(counts[key] ?? 0);
+  }
+}
+
+function siteHeaderRow(entry) {
+  const tr = node('tr', '', 'site-row');
+  const th = document.createElement('th');
+  th.colSpan = 9;
+  th.scope = 'row';
+  th.className = 'site-header-cell';
+  const btn = node('button', entry.expanded ? '▾' : '▸', 'tree-toggle site-toggle');
+  btn.type = 'button';
+  btn.setAttribute('aria-expanded', String(entry.expanded));
+  btn.setAttribute('aria-label', `${entry.expanded ? 'Collapse' : 'Expand'} site ${entry.site.name}`);
+  btn.addEventListener('click', () => {
+    const key = String(entry.site.id);
+    if (state.collapsedSites.has(key)) state.collapsedSites.delete(key);
+    else state.collapsedSites.add(key);
+    renderFleet();
+  });
+  th.append(btn);
+  th.append(statusDot(entry.health));
+  th.append(node('span', String(entry.site.name), 'site-name'));
+  th.append(node('span', ` · ${entry.count} device${entry.count === 1 ? '' : 's'}`, 'item-meta'));
+  th.append(node('span', ` · ${entry.health.label}`, 'item-meta'));
+  tr.append(th);
+  return tr;
 }
 
 function renderFleet() {
@@ -538,6 +797,7 @@ function renderFleet() {
     return true;
   });
 
+  updateFleetChips();
   body.replaceChildren();
   if (!state.devices.length) {
     fillEmpty(
@@ -554,7 +814,73 @@ function renderFleet() {
     return;
   }
 
+  const filteredIds = new Set(filtered.map((d) => String(d.id)));
+  const filterActive = siteFilter !== 'all' || statusFilter !== 'all' || Boolean(query);
+  const entries = [];
+  const seenDevices = new Set();
+  const pushDevice = (d, level) => {
+    if (!d || seenDevices.has(String(d.id))) return null;
+    seenDevices.add(String(d.id));
+    const entry = { device: d, level, childCount: 0, expanded: true };
+    entries.push(entry);
+    return entry;
+  };
+  const sitesForRender = Array.isArray(state.topologySites) && state.topologySites.length
+    ? state.topologySites
+    : state.sites.map((s) => ({
+      ...s,
+      aps: state.devices.filter((d) => String(d.site_id) === String(s.id) && String(d.role || '').toLowerCase() === 'ap'),
+      unlinked_cpes: state.devices.filter((d) => String(d.site_id) === String(s.id) && String(d.role || '').toLowerCase() !== 'ap'),
+      switches: [],
+      routers: [],
+    }));
+  for (const site of sitesForRender) {
+    if (siteFilter !== 'all' && String(site.id) !== siteFilter) continue;
+    const aps = (site.aps || []).filter((ap) => filteredIds.has(String(ap.id)));
+    const routers = (site.routers || []).filter((d) => filteredIds.has(String(d.id)));
+    const switches = (site.switches || []).filter((d) => filteredIds.has(String(d.id)));
+    const unlinked = (site.unlinked_cpes || []).filter((d) => filteredIds.has(String(d.id)));
+    const siteDevices = [
+      ...aps.flatMap((ap) => [ap, ...(ap.cpes || [])]),
+      ...routers,
+      ...switches,
+      ...unlinked,
+    ].filter((d) => filteredIds.has(String(d.id)));
+    if (!siteDevices.length) continue;
+    const siteExpanded = filterActive || !state.collapsedSites.has(String(site.id));
+    entries.push({
+      site,
+      count: siteDevices.length,
+      expanded: siteExpanded,
+      health: worstDeviceHealth(siteDevices),
+    });
+    if (!siteExpanded) continue;
+    for (const ap of aps) {
+      const kids = (ap.cpes || []).filter((c) => filteredIds.has(String(c.id)));
+      const apEntry = pushDevice(ap, 1);
+      if (apEntry) {
+        apEntry.childCount = kids.length;
+        apEntry.expanded = filterActive || !state.collapsedAps.has(String(ap.id));
+      }
+      if (apEntry && apEntry.expanded) {
+        for (const cpe of kids) pushDevice(cpe, 2);
+      }
+    }
+    for (const router of routers) pushDevice(router, 1);
+    for (const sw of switches) pushDevice(sw, 1);
+    for (const cpe of unlinked) pushDevice(cpe, 1);
+  }
   for (const d of filtered) {
+    if (!seenDevices.has(String(d.id))) pushDevice(d, 1);
+  }
+
+  for (const entry of entries) {
+    if (entry.site) {
+      body.append(siteHeaderRow(entry));
+      continue;
+    }
+    const d = entry.device;
+    const level = entry.level || 0;
     const status = value(d, 'measured_status', 'status').toLowerCase();
     const discovering = deviceIsDiscovering(d);
     const tr = node('tr');
@@ -568,7 +894,22 @@ function renderFleet() {
       tr.className = 'row-danger';
     }
 
-    const ipCell = node('td', value(d, 'ip', 'name', 'id'), 'mono');
+    tr.classList.add(`level-${level}`);
+    const ipCell = node('td', '', 'mono');
+    if (entry.childCount) {
+      const toggle = node('button', entry.expanded ? '▾' : '▸', 'tree-toggle ap-toggle');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', String(entry.expanded));
+      toggle.setAttribute('aria-label', `${entry.expanded ? 'Collapse' : 'Expand'} CPEs for ${d.ip}`);
+      toggle.addEventListener('click', () => {
+        const key = String(d.id);
+        if (state.collapsedAps.has(key)) state.collapsedAps.delete(key);
+        else state.collapsedAps.add(key);
+        renderFleet();
+      });
+      ipCell.append(toggle);
+    }
+    ipCell.append(node('span', value(d, 'ip', 'name', 'id')));
     const siteCell = node('td', siteNameById(d.site_id));
     if (d.snmp_location_mismatch && d.observed_snmp_location) {
       siteCell.append(
@@ -585,34 +926,19 @@ function renderFleet() {
     const roleCell = node('td', value(d, 'role').toUpperCase());
 
     const statusCell = node('td');
-    let cue;
-    let tone;
-    let label;
-    if (status === 'online') {
-      cue = '● ';
-      tone = 'online';
-      label = 'online';
-    } else if (d.pending_fingerprint) {
-      cue = '▲ ';
-      tone = 'warning';
-      label = 'needs trust';
-    } else if (discovering) {
-      cue = '◌ ';
-      tone = 'info';
-      label = 'discovering…';
-    } else {
-      cue = '■ ';
-      tone = 'offline';
-      label = status === 'unknown' || status === '—' ? 'offline' : status;
-    }
-    statusCell.append(node('span', `${cue}${label}`, `pill ${tone}`));
+    const info = deviceStatusInfo(d);
+    const tone = info.key === 'good' ? 'online' : info.key === 'warn' ? 'warning' : info.key === 'offline' ? 'offline' : 'danger';
+    const statusPill = node('span', '', `pill ${tone}`);
+    statusPill.append(statusDot(info));
+    statusPill.append(document.createTextNode(info.label));
+    statusCell.append(statusPill);
 
     const fwCell = node('td', value(d, 'firmware_version', 'firmware'), 'mono');
     const seenCell = node('td', formatTime(d.last_seen_at ?? d.last_seen));
 
     const actionCell = node('td');
     const actions = node('div', '', 'actions');
-    if (d.id && d.pending_fingerprint) {
+    if (d.id && d.pending_fingerprint && !state.isViewer) {
       const approveBtn = node('button', 'Trust this radio', 'button primary small');
       approveBtn.type = 'button';
       approveBtn.addEventListener('click', async () => {
@@ -627,7 +953,7 @@ function renderFleet() {
       });
       actions.append(approveBtn);
     }
-    if (d.id && d.snmp_location_mismatch && d.observed_snmp_location) {
+    if (d.id && d.snmp_location_mismatch && d.observed_snmp_location && !state.isViewer) {
       const siteName = siteNameById(d.site_id);
       const useRadioBtn = node('button', "Use radio's site", 'button small');
       useRadioBtn.type = 'button';
@@ -678,6 +1004,7 @@ function renderFleet() {
       viewBtn.addEventListener('click', () => openConfigView(d.ip));
       actions.append(viewBtn);
       const backupBtn = node('button', 'Back up config', 'button small');
+      if (state.isViewer) backupBtn.hidden = true;
       backupBtn.type = 'button';
       backupBtn.addEventListener('click', async () => {
         try {
@@ -692,7 +1019,34 @@ function renderFleet() {
       });
       actions.append(backupBtn);
     }
-    if (d.id) {
+    if (d.id && !state.isViewer) {
+      const editBtn = node('button', 'Edit', 'button small');
+      editBtn.type = 'button';
+      editBtn.addEventListener('click', () => openEditDevice(d));
+      actions.append(editBtn);
+    }
+    if (d.ip) {
+      const copyBtn = node('button', 'Copy IP', 'button small');
+      copyBtn.type = 'button';
+      copyBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(d.ip);
+          notice(`Copied ${d.ip}.`);
+        } catch {
+          notice(`Copy this IP: ${d.ip}`);
+        }
+      });
+      actions.append(copyBtn);
+      const radioUrl = safeRadioUrl(d.ip);
+      if (radioUrl) {
+        const extLink = node('a', radioUrl, 'button small ext-link');
+        extLink.setAttribute('href', radioUrl);
+        extLink.setAttribute('rel', 'noopener noreferrer');
+        extLink.setAttribute('target', '_blank');
+        actions.append(extLink);
+      }
+    }
+    if (d.id && !state.isViewer) {
       const delBtn = node('button', 'Remove', 'button small');
       delBtn.type = 'button';
       delBtn.addEventListener('click', () => {
@@ -718,18 +1072,21 @@ function renderFleet() {
 async function loadFleet() {
   setInlineError('#fleet-error', '');
   try {
-    const [sitesRes, apsRes, cpesRes, switchesRes] = await Promise.all([
-      api('/api/sites'),
-      api('/api/aps'),
-      api('/api/cpes'),
-      api('/api/switches'),
-    ]);
-    state.sites = sitesRes.sites || [];
-    state.devices = [
-      ...(apsRes.aps || []),
-      ...(cpesRes.cpes || []),
-      ...(switchesRes.switches || []),
-    ];
+    const topology = await api('/api/topology');
+    const sites = topology.sites || [];
+    state.sites = sites;
+    state.topologySites = sites;
+    const devices = [];
+    for (const site of sites) {
+      for (const ap of site.aps || []) {
+        devices.push(ap);
+        for (const cpe of ap.cpes || []) devices.push(cpe);
+      }
+      for (const router of site.routers || []) devices.push(router);
+      for (const sw of site.switches || []) devices.push(sw);
+      for (const cpe of site.unlinked_cpes || []) devices.push(cpe);
+    }
+    state.devices = devices;
     populateSiteSelectors();
     populateConfigTarget();
     renderRolloutDevices();
@@ -753,6 +1110,37 @@ async function loadFleet() {
     setInlineError('#fleet-error', `Could not load fleet inventory: ${e.message}`, loadFleet);
     fillEmpty($('#fleet-rows'), 9, 'Inventory unavailable.');
   }
+}
+
+function openEditDevice(d) {
+  state.editingDeviceId = d.id;
+  const form = $('#edit-device-form');
+  form.reset();
+  $('#edit-device-dialog-error').textContent = '';
+  const ipInput = form.querySelector('[name=ip]');
+  if (ipInput) ipInput.value = d.ip || '';
+  const editingDevice = d;
+  const siteSel = $('#edit-site');
+  siteSel.replaceChildren();
+  for (const s of state.sites) {
+    const opt = node('option', s.name);
+    opt.value = String(s.id);
+    siteSel.append(opt);
+  }
+  siteSel.value = d.site_id == null ? '' : String(d.site_id);
+  const roleSel = $('#edit-role');
+  if (roleSel) roleSel.value = String(d.role || 'ap').toLowerCase();
+  const parentSel = $('#edit-parent');
+  parentSel.replaceChildren(node('option', 'None (no parent AP)'));
+  parentSel.firstChild.value = '';
+  for (const other of state.devices) {
+    if (!other.id || !(String(other.role || '').toLowerCase() === 'ap' && other.id !== editingDevice.id)) continue;
+    const opt = node('option', `${other.ip} · ${value(other, 'role').toUpperCase()}`);
+    opt.value = String(other.id);
+    parentSel.append(opt);
+  }
+  parentSel.value = d.parent_device_id == null ? '' : String(d.parent_device_id);
+  $('#edit-device-dialog').showModal();
 }
 
 function resetDeviceTrustPanel() {
@@ -1074,8 +1462,8 @@ function formData(form) {
 }
 
 async function refreshAll() {
+  await loadIdentity();
   await Promise.all([
-    loadIdentity(),
     loadStop(),
     loadRecovery(),
     loadFleet(),
@@ -1110,6 +1498,53 @@ function bindEvents() {
   $('#fleet-site-filter').addEventListener('change', renderFleet);
   $('#fleet-status-filter').addEventListener('change', renderFleet);
   $('#fleet-search').addEventListener('input', renderFleet);
+  for (const chip of $$('[data-fleet-chip]')) {
+    chip.addEventListener('click', () => {
+      $('#fleet-status-filter').value = chip.dataset.fleetChip;
+      renderFleet();
+    });
+  }
+  for (const sel of ['#config-diff-a', '#config-diff-b']) {
+    const el = $(sel);
+    if (el) el.addEventListener('change', loadConfigDiff);
+  }
+  const editCancel = $('#edit-device-cancel');
+  if (editCancel) editCancel.addEventListener('click', () => $('#edit-device-dialog').close());
+  const editForm = $('#edit-device-form');
+  if (editForm) {
+    editForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const formEl = ev.currentTarget;
+      const f = formData(formEl);
+      const user = (f.username || '').trim();
+      const pass = f.password || '';
+      if (Boolean(user) !== Boolean(pass)) {
+        const message = 'Enter both username and password, or leave both blank to keep existing credentials.';
+        $('#edit-device-dialog-error').textContent = message;
+        notice(message, true);
+        return;
+      }
+      const payload = {
+        ip: f.ip.trim(),
+        role: f.role,
+        parent_device_id: f.parent_device_id ? Number(f.parent_device_id) : null,
+      };
+      if (f.site_id) payload.site_id = Number(f.site_id);
+      if (user) payload.username = user;
+      if (pass) payload.password = pass;
+      try {
+        await api(`/api/devices/${encodeURIComponent(state.editingDeviceId)}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        $('#edit-device-dialog').close();
+        notice(`Updated ${payload.ip}.`);
+        await loadFleet();
+      } catch (e) {
+        $('#edit-device-dialog-error').textContent = e.message;
+      }
+    });
+  }
   $('#refresh-fleet').addEventListener('click', () => {
     resetFleetRefreshTicks();
     loadFleet();
@@ -1616,10 +2051,18 @@ function bindEvents() {
   });
 
   $('#backup-create').addEventListener('click', async () => {
-    setStatus('#backup-result', '');
+    const resultEl = $('#backup-result');
+    resultEl.replaceChildren();
+    resultEl.className = '';
     try {
       const result = await api('/api/backups', json({}));
-      setStatus('#backup-result', `Encrypted backup created: ${value(result, 'backup_id', 'id')}`);
+      const backupId = result.backup_id ?? result.id;
+      resultEl.replaceChildren(node('span', `Encrypted backup created: ${value(result, 'backup_id', 'id')}`, 'notice-ok'));
+      if (backupId !== undefined && backupId !== null && backupId !== '') {
+        const link = node('a', 'Download backup', 'button small backup-download');
+        link.setAttribute('href', `/api/backups/${encodeURIComponent(backupId)}/download`);
+        resultEl.append(link);
+      }
       notice('Encrypted backup created.');
       await loadAudit();
     } catch (e) {
@@ -1630,11 +2073,26 @@ function bindEvents() {
 }
 
 async function start() {
+  window.addEventListener('beforeunload', () => {
+    state.wsDisabled = true;
+    if (state.wsReconnectTimer) {
+      window.clearTimeout(state.wsReconnectTimer);
+      state.wsReconnectTimer = null;
+    }
+    if (state.wsRefreshTimer) {
+      window.clearTimeout(state.wsRefreshTimer);
+      state.wsRefreshTimer = null;
+    }
+    if (state.ws) {
+      try { state.ws.close(); } catch { /* socket already closing */ }
+    }
+  });
   bindEvents();
   const utc = new Date().toISOString().slice(0, 10);
   $('#arm-work [name=window_key]').value = utc;
   $('#rollout-create [name=window_key]').value = utc;
   await refreshAll();
+  connectLiveWs();
   window.setInterval(loadStop, 15000);
   document.addEventListener('visibilitychange', updateFleetAutoRefresh);
 }

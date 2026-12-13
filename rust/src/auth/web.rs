@@ -22,8 +22,7 @@ use super::{
 #[path = "../standards/mod.rs"]
 pub(crate) mod standards;
 
-const SECURITY_POLICY: &str =
-    "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const SECURITY_POLICY: &str = "default-src 'none'; script-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const DASHBOARD_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const SETUP: &str = r#"
 <form method="post" action="/setup">
@@ -372,8 +371,9 @@ fn page(title: &str, form: &str, error: Option<&AuthError>) -> Html<String> {
     Html(format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title>
-</head><body><main>
-<h1>{title}</h1>{error}{form}</main></body></html>"#
+<link rel="stylesheet" href="/static/v2.css">
+</head><body class="auth-page"><main class="auth-shell"><section class="auth-card" aria-label="{title}">
+<h1>{title}</h1>{error}{form}</section></main></body></html>"#
     ))
 }
 
