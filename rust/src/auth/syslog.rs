@@ -4,6 +4,7 @@ use sqlx::{Row, SqlitePool};
 use tokio::{
     io::AsyncWriteExt,
     net::{TcpStream, UdpSocket},
+    sync::watch,
 };
 
 #[derive(Clone, Debug)]
@@ -28,18 +29,29 @@ impl SyslogTarget {
     }
 }
 
-pub(crate) fn start_audit_syslog_forwarder(pool: SqlitePool, target: SyslogTarget) {
+pub(crate) fn start_audit_syslog_forwarder(
+    pool: SqlitePool,
+    target: SyslogTarget,
+    mut shutdown: watch::Receiver<bool>,
+) {
     tokio::spawn(async move {
         let mut last_sent_id = 0_i64;
+        let mut backoff = Backoff::default();
         loop {
-            let Ok(rows) = sqlx::query("SELECT id,actor,action,target,request_id FROM audit_events WHERE id > ? ORDER BY id ASC LIMIT 64")
-                .bind(last_sent_id).fetch_all(&pool).await else {
-                tracing::warn!("audit syslog poll failed");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
+            let rows = tokio::select! {
+                () = shutdown_signal(&mut shutdown) => break,
+                rows = sqlx::query("SELECT id,actor,action,target,request_id FROM audit_events WHERE id > ? ORDER BY id ASC LIMIT 64")
+                    .bind(last_sent_id).fetch_all(&pool) => if let Ok(rows) = rows { rows } else {
+                        tracing::warn!("audit syslog poll failed");
+                        if wait_backoff(&mut backoff, &mut shutdown).await { break; }
+                        continue;
+                    }
             };
             if rows.is_empty() {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                if tokio::select! { () = shutdown_signal(&mut shutdown) => true, () = tokio::time::sleep(Duration::from_secs(1)) => false }
+                {
+                    break;
+                }
                 continue;
             }
             for row in rows {
@@ -66,14 +78,52 @@ pub(crate) fn start_audit_syslog_forwarder(pool: SqlitePool, target: SyslogTarge
                     sd,
                     action
                 );
-                if send(&target, line.as_bytes()).await.is_err() {
+                let send_result = tokio::select! {
+                    () = shutdown_signal(&mut shutdown) => break,
+                    result = send(&target, line.as_bytes()) => result,
+                };
+                if send_result.is_err() {
                     tracing::warn!(event_id = id, "audit syslog send failed");
+                    if wait_backoff(&mut backoff, &mut shutdown).await {
+                        return;
+                    }
                     break;
                 }
                 last_sent_id = id;
+                backoff.reset();
             }
         }
     });
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Backoff {
+    seconds: u64,
+}
+
+impl Backoff {
+    fn next(&mut self) -> Duration {
+        let next = if self.seconds == 0 {
+            1
+        } else {
+            (self.seconds * 2).min(30)
+        };
+        self.seconds = next;
+        Duration::from_secs(next)
+    }
+
+    fn reset(&mut self) {
+        self.seconds = 0;
+    }
+}
+
+async fn shutdown_signal(shutdown: &mut watch::Receiver<bool>) {
+    while !*shutdown.borrow() && shutdown.changed().await.is_ok() {}
+}
+
+async fn wait_backoff(backoff: &mut Backoff, shutdown: &mut watch::Receiver<bool>) -> bool {
+    let delay = backoff.next();
+    tokio::select! { () = shutdown_signal(shutdown) => true, () = tokio::time::sleep(delay) => false }
 }
 
 fn sd_escape(s: &str) -> String {
@@ -111,7 +161,8 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.set_broadcast(false).unwrap();
         let addr = socket.local_addr().unwrap();
-        start_audit_syslog_forwarder(db.pool().clone(), SyslogTarget::Udp(addr));
+        let (_stop, receiver) = watch::channel(false);
+        start_audit_syslog_forwarder(db.pool().clone(), SyslogTarget::Udp(addr), receiver);
         let mut buf = [0_u8; 2048];
         let (n, _) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
             .await
@@ -122,4 +173,12 @@ mod tests {
         assert!(msg.contains("event_id=\"1\""));
         assert!(msg.contains("action=\"security.test\""));
     }
+}
+#[test]
+fn backoff_doubles_to_thirty_seconds_and_resets() {
+    let mut backoff = Backoff::default();
+    let delays: Vec<_> = (0..8).map(|_| backoff.next().as_secs()).collect();
+    assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30, 30]);
+    backoff.reset();
+    assert_eq!(backoff.next(), Duration::from_secs(1));
 }
