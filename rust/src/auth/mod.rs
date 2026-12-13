@@ -134,7 +134,7 @@ impl AuthService {
             return Err(AuthError::Configured);
         }
         self.limits()?.setup(ip)?;
-        let harness = std::env::var("MANAGER_ALLOW_GENERIC_ADMIN_SETUP").as_deref() == Ok("1");
+        let harness = allow_generic_admin_setup();
         let username = input.username.unwrap_or_else(|| {
             if harness {
                 "admin".into()
@@ -142,7 +142,7 @@ impl AuthService {
                 String::new()
             }
         });
-        if !valid_username(&username) || (!harness && generic_username(&username)) {
+        if !valid_username(&username) || (!harness && is_generic_username(&username)) {
             return Err(AuthError::Input);
         }
         validate_password(&input.new_password)?;
@@ -286,7 +286,9 @@ impl AuthService {
     ) -> Result<User, AuthError> {
         authenticate(&mut *self.db.acquire().await?, token, true).await?;
         let input = input?;
-        if !valid_username(&input.username) || generic_username(&input.username) {
+        if !valid_username(&input.username)
+            || (!allow_generic_admin_setup() && is_generic_username(&input.username))
+        {
             return Err(AuthError::Input);
         }
         validate_password(&input.password)?;
@@ -313,7 +315,11 @@ impl AuthService {
     }
 }
 
-fn generic_username(username: &str) -> bool {
+fn allow_generic_admin_setup() -> bool {
+    std::env::var("MANAGER_ALLOW_GENERIC_ADMIN_SETUP").as_deref() == Ok("1")
+}
+
+fn is_generic_username(username: &str) -> bool {
     matches!(
         username.to_ascii_lowercase().as_str(),
         "admin"
