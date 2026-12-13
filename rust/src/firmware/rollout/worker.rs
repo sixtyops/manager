@@ -17,6 +17,17 @@ use tokio::{sync::watch, time::MissedTickBehavior};
 use crate::auth::Admin;
 
 use super::super::Store;
+use super::Status;
+
+/// Number of consecutive dispatch errors that raises an operator alert
+/// through the off-box audit and syslog path.
+const FAILURE_ALERT_THRESHOLD: u32 = 3;
+
+/// Persistent worker state carried across ticks.
+#[derive(Debug, Default)]
+struct WorkerState {
+    consecutive_failures: u32,
+}
 
 #[derive(sqlx::FromRow)]
 struct Candidate {
@@ -26,7 +37,6 @@ struct Candidate {
     window_key: String,
     start_utc_ms: Option<i64>,
     cutoff_utc_ms: i64,
-    ramp_ordinal: i64,
 }
 
 /// Spawn the scheduled rollout worker when enabled.
@@ -41,6 +51,7 @@ pub(crate) fn spawn(
 async fn run_loop(store: Store, mut stop: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut state = WorkerState::default();
     loop {
         if *stop.borrow() {
             return;
@@ -49,16 +60,16 @@ async fn run_loop(store: Store, mut stop: watch::Receiver<bool>) {
             biased;
             _ = stop.changed() => return,
             _ = tick.tick() => {
-                run_once(&store, Timestamp::now().as_millisecond()).await;
+                run_once(&store, Timestamp::now().as_millisecond(), &mut state).await;
             }
         }
     }
 }
 
 /// One worker tick at `now_utc_ms`, dispatching through the shared executor.
-pub(crate) async fn run_once(store: &Store, now_utc_ms: i64) {
+async fn run_once(store: &Store, now_utc_ms: i64, state: &mut WorkerState) {
     let dispatch_store = store.clone();
-    run_once_with(store, now_utc_ms, |admin, id, max_concurrent| {
+    run_once_with(store, now_utc_ms, state, |admin, id, max_concurrent| {
         let dispatch_store = dispatch_store.clone();
         async move {
             super::web::advance_rollout(&dispatch_store, &admin, id, max_concurrent).await
@@ -67,7 +78,74 @@ pub(crate) async fn run_once(store: &Store, now_utc_ms: i64) {
     .await;
 }
 
-async fn run_once_with<F, Fut>(store: &Store, now_utc_ms: i64, mut step: F)
+async fn record_audit(store: &Store, admin: &Admin, action: &str, id: i64) {
+    let result = async {
+        let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
+        admin.record(&mut tx, action, id).await?;
+        tx.commit().await?;
+        Ok::<(), sqlx::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(
+            rollout_id = id,
+            action,
+            error = ?error,
+            "firmware_rollout_worker.audit_failed"
+        );
+    }
+}
+
+async fn handle_dispatch_result(
+    store: &Store,
+    state: &mut WorkerState,
+    audit_admin: &Admin,
+    id: i64,
+    result: Result<(), (StatusCode, Json<Value>)>,
+) {
+    match result {
+        Ok(()) => {
+            state.consecutive_failures = 0;
+            match super::load(&store.database, id).await {
+                Ok(rollout) if rollout.status == Status::Complete => {
+                    tracing::info!(rollout_id = id, "firmware_worker.rollout_completed");
+                    record_audit(store, audit_admin, "firmware.worker.rollout_completed", id).await;
+                }
+                Ok(rollout) if rollout.status == Status::Held => {
+                    tracing::warn!(rollout_id = id, "firmware_worker.rollout_held");
+                    record_audit(store, audit_admin, "firmware.worker.alert", id).await;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        rollout_id = id,
+                        error = ?error,
+                        "firmware_rollout_worker.status_reload_failed"
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                rollout_id = id,
+                status = error.0.as_u16(),
+                "firmware_rollout_worker.step_failed"
+            );
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            if state.consecutive_failures >= FAILURE_ALERT_THRESHOLD {
+                tracing::error!(
+                    rollout_id = id,
+                    consecutive_failures = state.consecutive_failures,
+                    threshold = FAILURE_ALERT_THRESHOLD,
+                    "firmware_worker.failure_threshold_reached"
+                );
+                record_audit(store, audit_admin, "firmware.worker.alert", id).await;
+            }
+        }
+    }
+}
+
+async fn run_once_with<F, Fut>(store: &Store, now_utc_ms: i64, state: &mut WorkerState, mut step: F)
 where
     F: FnMut(Admin, i64, usize) -> Fut,
     Fut: Future<Output = Result<(), (StatusCode, Json<Value>)>>,
@@ -92,7 +170,7 @@ where
         return;
     }
     let candidates: Vec<Candidate> = match sqlx::query_as(
-        "SELECT id, status, plan_digest, window_key, start_utc_ms, cutoff_utc_ms, ramp_ordinal \
+        "SELECT id, status, plan_digest, window_key, start_utc_ms, cutoff_utc_ms \
          FROM firmware_rollouts WHERE scheduled = 1 AND status IN ('queued', 'running') \
          ORDER BY id ASC",
     )
@@ -146,18 +224,12 @@ where
         let Some(admin) = admin else {
             continue;
         };
-        let max_concurrent = if candidate.ramp_ordinal <= 1 {
-            1
-        } else {
-            super::batch::MAX_WAVE_CONCURRENCY
-        };
-        if let Err(error) = step(admin, candidate.id, max_concurrent).await {
-            tracing::warn!(
-                rollout_id = candidate.id,
-                status = error.0.as_u16(),
-                "firmware_rollout_worker.step_failed"
-            );
-        }
+        // Scheduled dispatch is strictly serial for every ramp ordinal:
+        // one ordered device write and recovery at a time.
+        let max_concurrent = 1;
+        let audit_admin = admin.clone();
+        let result = step(admin, candidate.id, max_concurrent).await;
+        handle_dispatch_result(store, state, &audit_admin, candidate.id, result).await;
     }
 }
 
@@ -291,18 +363,56 @@ mod tests {
     async fn run_recorded(store: &Store, now_utc_ms: i64) -> Vec<(String, i64, usize)> {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&calls);
-        run_once_with(store, now_utc_ms, move |admin, id, max_concurrent| {
-            let recorded = Arc::clone(&recorded);
+        let mut state = WorkerState::default();
+        run_once_with(
+            store,
+            now_utc_ms,
+            &mut state,
+            move |admin, id, max_concurrent| {
+                let recorded = Arc::clone(&recorded);
+                async move {
+                    recorded.lock().unwrap().push((
+                        admin.username().to_owned(),
+                        id,
+                        max_concurrent,
+                    ));
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        calls.lock().unwrap().clone()
+    }
+
+    async fn audit_actions(store: &Store, id: i64) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT action FROM audit_events \
+             WHERE target=? AND action LIKE 'firmware.worker.%' ORDER BY rowid",
+        )
+        .bind(id.to_string())
+        .fetch_all(&store.database)
+        .await
+        .unwrap()
+    }
+
+    async fn run_with_resulting_status(store: &Store, now_utc_ms: i64, new_status: &str) {
+        let dispatch_store = store.clone();
+        let new_status = new_status.to_owned();
+        let mut state = WorkerState::default();
+        run_once_with(store, now_utc_ms, &mut state, move |_admin, id, _max| {
+            let dispatch_store = dispatch_store.clone();
+            let new_status = new_status.clone();
             async move {
-                recorded
-                    .lock()
-                    .unwrap()
-                    .push((admin.username().to_owned(), id, max_concurrent));
+                sqlx::query("UPDATE firmware_rollouts SET status=? WHERE id=?")
+                    .bind(new_status)
+                    .bind(id)
+                    .execute(&dispatch_store.database)
+                    .await
+                    .unwrap();
                 Ok(())
             }
         })
         .await;
-        calls.lock().unwrap().clone()
     }
 
     async fn status(store: &Store, id: i64) -> (String, Option<String>) {
@@ -393,16 +503,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatches_post_soak_wave_at_window_start() {
+    async fn dispatches_post_soak_serially_at_window_start() {
         let fx = fixture(2, true).await;
         let calls = run_recorded(&fx.store, at(START_UTC_MS)).await;
+        assert_eq!(calls, vec![("window-admin".to_string(), fx.rollout_id, 1)]);
+    }
+
+    #[test]
+    fn firmware_worker_enabled_defaults_to_false() {
+        assert!(!crate::config::Config::default().firmware_worker_enabled);
+    }
+
+    #[tokio::test]
+    async fn completing_rollout_records_completion_audit_alert() {
+        let fx = fixture(1, true).await;
+        run_with_resulting_status(&fx.store, at(START_UTC_MS), "complete").await;
         assert_eq!(
-            calls,
-            vec![(
-                "window-admin".to_string(),
-                fx.rollout_id,
-                super::super::batch::MAX_WAVE_CONCURRENCY
-            )]
+            audit_actions(&fx.store, fx.rollout_id).await,
+            vec!["firmware.worker.rollout_completed".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn held_rollout_records_alert_audit_alert() {
+        let fx = fixture(1, true).await;
+        run_with_resulting_status(&fx.store, at(START_UTC_MS), "held").await;
+        assert_eq!(
+            audit_actions(&fx.store, fx.rollout_id).await,
+            vec!["firmware.worker.alert".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn third_consecutive_failure_records_alert_audit_alert() {
+        let fx = fixture(1, true).await;
+        let mut state = WorkerState::default();
+        for _ in 0..FAILURE_ALERT_THRESHOLD {
+            run_once_with(
+                &fx.store,
+                at(START_UTC_MS),
+                &mut state,
+                |_admin, _id, _max| async {
+                    Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"detail": "boom"})),
+                    ))
+                },
+            )
+            .await;
+        }
+        assert_eq!(state.consecutive_failures, FAILURE_ALERT_THRESHOLD);
+        assert_eq!(
+            audit_actions(&fx.store, fx.rollout_id).await,
+            vec!["firmware.worker.alert".to_string()]
         );
     }
 

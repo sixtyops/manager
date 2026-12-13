@@ -229,7 +229,7 @@ pub async fn serve_with_backup_clock(
         }
     };
     let firmware_worker_task = crate::firmware::spawn_rollout_worker(
-        config.worker_enabled,
+        config.firmware_worker_enabled,
         firmware_worker_store,
         firmware_worker_stop,
     );
