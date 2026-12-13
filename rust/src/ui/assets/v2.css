@@ -705,3 +705,12 @@ a.ext-link { text-decoration: none; display: inline-block; font-family: var(--fo
   .diff-controls { grid-template-columns: 1fr; }
   .chip { min-height: 44px; }
 }
+
+/* Settings & users */
+#settings-form label:has(> input[type="checkbox"]) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#settings-form input[type="checkbox"] { width: 24px; height: 24px; min-width: 24px; min-height: 24px; flex: none; }
+#users-rows select { min-width: 110px; }

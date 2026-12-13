@@ -212,11 +212,12 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                 "Config Compliance",
                 "Hardware YubiKey Arming",
                 "Audit",
+                "Settings",
             ):
                 page.get_by_role("tab", name=tab_name).click()
                 _assert_axe_clean(page, f"desktop light tab '{tab_name}'")
 
-            # 4b. Verify AUTOMATIC DARK MODE passes WCAG 2.2 AA across all 5 tabs!
+            # 4b. Verify AUTOMATIC DARK MODE passes WCAG 2.2 AA across all tabs!
             page.emulate_media(color_scheme="dark")
             for tab_name in (
                 "Fleet",
@@ -224,6 +225,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                 "Config Compliance",
                 "Hardware YubiKey Arming",
                 "Audit",
+                "Settings",
             ):
                 page.get_by_role("tab", name=tab_name).click()
                 _assert_axe_clean(page, f"desktop dark tab '{tab_name}'")
@@ -525,6 +527,46 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             _assert_axe_clean(page, "desktop dark Config Compliance selectors")
             page.emulate_media(color_scheme="light")
 
+            # 4g. Settings tab: real GET/PUT round-trip persists across
+            # reload, and the admin creates a second human user, then
+            # disables and re-enables them via PATCH /api/users/{id}.
+            page.get_by_role("tab", name="Settings").click()
+            pw_expect(page.locator("#settings-form [name=poller_concurrency]")).to_have_value("48")
+            pw_expect(page.locator("#users-card")).to_be_visible()
+            pw_expect(page.locator("#users-rows")).to_contain_text("alex.smith")
+            beta_toggle = page.locator("#settings-form [name=firmware_beta_enabled]")
+            beta_target = not beta_toggle.is_checked()
+            beta_toggle.set_checked(beta_target)
+            page.get_by_role("button", name="Save settings").click()
+            pw_expect(page.locator("#settings-message")).to_contain_text("Settings saved.")
+            page.reload(wait_until="networkidle")
+            page.get_by_role("tab", name="Settings").click()
+            beta_after = page.locator("#settings-form [name=firmware_beta_enabled]")
+            if beta_target:
+                pw_expect(beta_after).to_be_checked()
+            else:
+                pw_expect(beta_after).not_to_be_checked()
+
+            page.locator("#create-username").fill("jordan.lee")
+            page.locator("#create-role").select_option("operator")
+            page.locator("#create-password").fill("jordan-lee-browser-gate-password")
+            page.get_by_role("button", name="Create user").click()
+            user_row = page.locator("#users-rows tr", has_text="jordan.lee")
+            pw_expect(user_row).to_be_visible()
+            pw_expect(page.locator("#create-password")).to_have_value("")
+            pw_expect(user_row.locator("select")).to_have_value("operator")
+            pw_expect(user_row.get_by_text("Active", exact=True)).to_be_visible()
+            user_row.get_by_role("button", name="Disable jordan.lee").click()
+            pw_expect(user_row.get_by_text("Disabled", exact=True)).to_be_visible()
+            user_row.get_by_role("button", name="Enable jordan.lee").click()
+            pw_expect(user_row.get_by_text("Active", exact=True)).to_be_visible()
+            self_row = page.locator("#users-rows tr", has_text="alex.smith")
+            pw_expect(self_row.get_by_role("button", name="Disable alex.smith")).to_be_disabled()
+            _assert_axe_clean(page, "desktop light Settings after user flows")
+            page.emulate_media(color_scheme="dark")
+            _assert_axe_clean(page, "desktop dark Settings after user flows")
+            page.emulate_media(color_scheme="light")
+
             # 5. Global Stop modal opens cleanly, Escape dismisses it, and activation updates UI.
             page.get_by_role("tab", name="Fleet").click()
             page.get_by_role("button", name="Global Stop").click()
@@ -559,8 +601,16 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             )
             assert overflow <= 0, f"Mobile horizontal overflow detected: {overflow}px"
             _assert_axe_clean(page, "mobile 390x844 Fleet")
+            page.get_by_role("tab", name="Settings").click()
+            pw_expect(page.locator("#settings-form")).to_be_visible()
+            page.wait_for_timeout(150)
+            mobile_overflow = page.evaluate(
+                "() => document.documentElement.scrollWidth - window.innerWidth"
+            )
+            assert mobile_overflow <= 0, f"Mobile Settings overflow detected: {mobile_overflow}px"
+            _assert_axe_clean(page, "mobile 390x844 Settings")
             if screenshot_dir:
-                page.screenshot(path=str(Path(screenshot_dir) / "mobile-fleet.png"), full_page=True)
+                page.screenshot(path=str(Path(screenshot_dir) / "mobile-settings.png"), full_page=True)
 
             assert http_errors == [], f"HTTP >=400 responses during UI flows: {http_errors}"
             assert console_errors == [], f"Browser console errors: {console_errors}; http_errors={http_errors}"
