@@ -1293,3 +1293,265 @@ async fn reconcile_counts_each_peer_outcome() {
         ("192.0.2.120".into(), Some(ap.id))
     );
 }
+
+async fn ap_locator_fixture() -> (tempfile::TempDir, Database, Inventory, PollDevice) {
+    let (root, database, _service, inventory) = poll_fixture("TNA-303X").await;
+    sqlx::query(
+        "UPDATE devices SET ip = '192.0.2.1', verified_serial = 'AP-SER-1',
+             pinned_fingerprint = zeroblob(32), measured_status = 'offline',
+             last_error = 'deadline' WHERE id = 1",
+    )
+    .execute(database.pool())
+    .await
+    .unwrap();
+    let cpe_id = add_move_cpe(
+        database.pool(),
+        "192.0.2.10",
+        "CPE-SER-1",
+        "02:00:00:00:00:10",
+    )
+    .await;
+    let cpe = inventory.poll_device(cpe_id, 0).await.unwrap().unwrap();
+    (root, database, inventory, cpe)
+}
+
+fn fake_ap_identity(serial: &str, role: crate::read_contract::Role) -> ReadOutcome {
+    ReadOutcome::Verified {
+        identity: crate::read_contract::Identity {
+            model: "TNA-303X".into(),
+            serial: serial.into(),
+            role,
+            firmware: "fixture-version".into(),
+            interface_macs: Vec::new(),
+            peers: None,
+        },
+        observed_at: jiff::Timestamp::now(),
+    }
+}
+
+async fn ap_ip(database: &Database) -> String {
+    sqlx::query_scalar("SELECT ip FROM devices WHERE id = 1")
+        .fetch_one(database.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn locator_relocates_missing_ap_from_cpe_peer_address() {
+    let (_root, database, inventory, cpe) = ap_locator_fixture().await;
+    let peers = [move_peer("02:00:00:00:00:aa", Some("192.0.2.99"))];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let moved = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok(fake_ap_identity("AP-SER-1", crate::read_contract::Role::Ap)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(moved);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ap_ip(&database).await, "192.0.2.99");
+    let row: (Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT measured_status, last_error, next_poll_at FROM devices WHERE id = 1",
+    )
+    .fetch_one(database.pool())
+    .await
+    .unwrap();
+    assert_eq!(row, (Some("online".into()), None, 0));
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events WHERE action = 'ap.relocated' AND actor = ?",
+    )
+    .bind(format!("cpe-peer:{}", cpe.id))
+    .fetch_one(database.pool())
+    .await
+    .unwrap();
+    assert_eq!(audits, 1);
+}
+
+#[tokio::test]
+async fn locator_rejects_wrong_serial_wrong_role_and_trust_pending() {
+    let (_root, database, inventory, cpe) = ap_locator_fixture().await;
+    let peers = [move_peer("02:00:00:00:00:aa", Some("192.0.2.99"))];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let wrong_serial = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        deadline,
+        |_target, _deadline| async {
+            Ok(fake_ap_identity(
+                "WRONG-SERIAL",
+                crate::read_contract::Role::Ap,
+            ))
+        },
+    )
+    .await
+    .unwrap();
+    let wrong_role = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        deadline,
+        |_target, _deadline| async {
+            Ok(fake_ap_identity(
+                "AP-SER-1",
+                crate::read_contract::Role::Cpe,
+            ))
+        },
+    )
+    .await
+    .unwrap();
+    let trust_pending = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        deadline,
+        |_target, _deadline| async { Ok(ReadOutcome::TrustPending([0; 32])) },
+    )
+    .await
+    .unwrap();
+    let cert_changed = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        deadline,
+        |_target, _deadline| async { Err(ReadError::CertificateChanged) },
+    )
+    .await
+    .unwrap();
+    assert!(!wrong_serial);
+    assert!(!wrong_role);
+    assert!(!trust_pending);
+    assert!(!cert_changed);
+    assert_eq!(ap_ip(&database).await, "192.0.2.1");
+}
+
+#[tokio::test]
+async fn locator_skips_destination_owned_by_another_device_without_probing() {
+    let (_root, database, inventory, cpe) = ap_locator_fixture().await;
+    add_move_cpe(
+        database.pool(),
+        "192.0.2.99",
+        "OTHER-SER-1",
+        "02:00:00:00:00:99",
+    )
+    .await;
+    let peers = [move_peer("02:00:00:00:00:aa", Some("192.0.2.99"))];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let moved = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok(fake_ap_identity("AP-SER-1", crate::read_contract::Role::Ap)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!moved);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ap_ip(&database).await, "192.0.2.1");
+}
+
+#[tokio::test]
+async fn locator_does_not_probe_a_healthy_ap() {
+    let (_root, database, inventory, cpe) = ap_locator_fixture().await;
+    sqlx::query("UPDATE devices SET measured_status = 'online', last_error = NULL WHERE id = 1")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    let peers = [move_peer("02:00:00:00:00:aa", Some("192.0.2.99"))];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let moved = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok(fake_ap_identity("AP-SER-1", crate::read_contract::Role::Ap)) }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!moved);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ap_ip(&database).await, "192.0.2.1");
+}
+
+#[tokio::test]
+async fn locator_rejects_model_mismatch() {
+    let (_root, database, inventory, cpe) = ap_locator_fixture().await;
+    let peers = [move_peer("02:00:00:00:00:aa", Some("192.0.2.99"))];
+    let moved = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| async {
+            let mut outcome = fake_ap_identity("AP-SER-1", crate::read_contract::Role::Ap);
+            if let ReadOutcome::Verified { identity, .. } = &mut outcome {
+                identity.model = "TNA-301".into();
+            }
+            Ok(outcome)
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!moved);
+    assert_eq!(ap_ip(&database).await, "192.0.2.1");
+}
+
+#[tokio::test]
+async fn locator_enforces_four_probe_cap() {
+    let (_root, database, inventory, cpe) = ap_locator_fixture().await;
+    let peers: Vec<_> = (0..5)
+        .map(|i| {
+            move_peer(
+                &format!("02:00:00:00:aa:{i:02x}"),
+                Some(&format!("192.0.2.{}", 101 + i)),
+            )
+        })
+        .collect();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let moved = ap_locator::locate_missing_ap_from_cpe(
+        &inventory,
+        &cpe,
+        1,
+        &peers,
+        Instant::now() + Duration::from_secs(10),
+        |_target, _deadline| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async {
+                Ok(fake_ap_identity(
+                    "WRONG-SERIAL",
+                    crate::read_contract::Role::Ap,
+                ))
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!moved);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(ap_ip(&database).await, "192.0.2.1");
+}

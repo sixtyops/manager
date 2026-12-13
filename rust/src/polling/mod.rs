@@ -32,6 +32,7 @@ use crate::{
         AssociatedPeer, Credential, DiscoveredIdentity, Fingerprint, ReadError, ReadOutcome, Target,
     },
 };
+mod ap_locator;
 mod cpe_onboarding;
 mod cycle;
 mod peers;
@@ -47,7 +48,6 @@ use peers::mac_relation;
 use peers::normalize_mac;
 #[cfg(test)]
 use peers::reconcile_ap_peers;
-use peers::reconcile_committed_ap_peers;
 
 const DEFAULT_POLL_SLOTS: usize = 48;
 const FIRST_CONTACT_SLOTS: usize = 16;
@@ -398,16 +398,14 @@ async fn poll_device(
     };
     let read_elapsed = read_started.elapsed();
     let peers = match &result {
-        // A first-contact device is stored as a placeholder AP, so its
-        // saved role alone cannot gate peer extraction. The freshly
-        // discovered identity role must also count.
-        PollResult::Verified { identity, .. }
-            if identity.role == crate::read_contract::Role::Ap || device.is_ap() =>
-        {
-            identity.peers.clone()
-        }
+        PollResult::Verified { identity, .. } => identity.peers.clone(),
         _ => None,
     };
+    // A first-contact device is stored as a placeholder AP, so its
+    // saved role alone cannot gate AP peer reconciliation. The freshly
+    // discovered identity role must also count.
+    let verified_is_ap = matches!(&result, PollResult::Verified { identity, .. }
+        if identity.role == crate::read_contract::Role::Ap);
     let status_started = Instant::now();
     let status_result = inventory
         .record_poll_status(queue, &lease, &device.fence(), at, &result, clock)
@@ -415,12 +413,17 @@ async fn poll_device(
     record_first_contact_timing(first_contact, id, read_elapsed, status_started, &result);
     match status_result {
         Ok(commit) => {
-            if commit.applied
-                && commit.verified
-                && let Some(peers) = peers.as_deref()
-            {
-                reconcile_committed_ap_peers(inventory, &device, id, revision, peers, deadline)
-                    .await?;
+            if commit.applied && commit.verified {
+                ap_locator::reconcile_verified_peers(
+                    inventory,
+                    &device,
+                    id,
+                    revision,
+                    peers.as_deref(),
+                    verified_is_ap,
+                    deadline,
+                )
+                .await?;
             }
             if commit.applied {
                 tracing::info!(device_id = id, verified = commit.verified, "poll.completed");
