@@ -10,6 +10,7 @@ const state = {
   meRole: null,
   meUsername: null,
   isViewer: true,
+  fleetStatus: 'all',
   collapsedSites: new Set(),
   collapsedAps: new Set(),
   editingDeviceId: null,
@@ -307,7 +308,6 @@ function setLivePill(open) {
   const pill = $('#live-pill');
   if (!pill) return;
   pill.textContent = open ? 'Live' : 'Reconnecting…';
-  pill.className = open ? 'pill online' : 'pill warning';
   pill.dataset.state = open ? 'open' : 'closed';
 }
 
@@ -751,7 +751,7 @@ function updateFleetChips() {
     else if (d.pending_fingerprint) counts.pending_pin += 1;
     else counts.offline += 1;
   }
-  const current = $('#fleet-status-filter') ? $('#fleet-status-filter').value : 'all';
+  const current = state.fleetStatus;
   for (const btn of $$('[data-fleet-chip]')) {
     const key = btn.dataset.fleetChip;
     btn.setAttribute('aria-pressed', String(current === key));
@@ -760,10 +760,116 @@ function updateFleetChips() {
   }
 }
 
+const FLEET_COLS = 8;
+
+function setFleetStatus(status) {
+  state.fleetStatus = status || 'all';
+  renderFleet();
+}
+
+// One reusable row-actions popover (top layer, so the table scroll box
+// does not clip it). Uses the disclosure pattern: Tab moves between items.
+const rowMenu = { trigger: null, key: null };
+
+function closeRowMenu() {
+  const menu = $('#row-menu');
+  if (menu && menu.matches(':popover-open')) menu.hidePopover();
+}
+
+function placeRowMenu() {
+  const menu = $('#row-menu');
+  if (!menu || !rowMenu.trigger || !rowMenu.trigger.isConnected) return;
+  const r = rowMenu.trigger.getBoundingClientRect();
+  const w = menu.offsetWidth;
+  const h = menu.offsetHeight;
+  const pad = 8;
+  const left = Math.max(pad, Math.min(r.right - w, window.innerWidth - w - pad));
+  let top = r.bottom + 4;
+  if (top + h > window.innerHeight - pad) top = Math.max(pad, r.top - h - 4);
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+}
+
+function openRowMenu(trigger, key, items) {
+  const menu = $('#row-menu');
+  if (!menu || typeof menu.showPopover !== 'function') return;
+  if (rowMenu.trigger === trigger && menu.matches(':popover-open')) {
+    menu.hidePopover();
+    return;
+  }
+  closeRowMenu();
+  menu.replaceChildren();
+  for (const item of items) {
+    if (item.separator) {
+      const sep = node('div', '', 'row-menu-sep');
+      sep.setAttribute('aria-hidden', 'true');
+      menu.append(sep);
+      continue;
+    }
+    const el = item.href
+      ? node('a', item.label, 'row-menu-item')
+      : node('button', item.label, `row-menu-item${item.danger ? ' danger' : ''}`);
+    if (item.href) {
+      el.setAttribute('href', item.href);
+      el.setAttribute('title', item.href);
+      el.setAttribute('rel', 'noopener noreferrer');
+      el.setAttribute('target', '_blank');
+    } else {
+      el.type = 'button';
+    }
+    el.addEventListener('click', () => {
+      const back = rowMenu.trigger;
+      menu.hidePopover();
+      if (back && back.isConnected) back.focus();
+      if (item.run) item.run();
+    });
+    menu.append(el);
+  }
+  menu.setAttribute('aria-label', trigger.getAttribute('aria-label') || 'Row actions');
+  rowMenu.trigger = trigger;
+  rowMenu.key = key;
+  menu.showPopover();
+  placeRowMenu();
+  trigger.setAttribute('aria-expanded', 'true');
+  const first = menu.querySelector('.row-menu-item');
+  if (first) first.focus();
+}
+
+function bindRowMenu() {
+  const menu = $('#row-menu');
+  if (!menu) return;
+  menu.addEventListener('toggle', (ev) => {
+    if (ev.newState !== 'closed') return;
+    const trigger = rowMenu.trigger;
+    rowMenu.trigger = null;
+    rowMenu.key = null;
+    if (!trigger) return;
+    trigger.setAttribute('aria-expanded', 'false');
+    const active = document.activeElement;
+    if (trigger.isConnected && (!active || active === document.body || menu.contains(active))) trigger.focus();
+  });
+  window.addEventListener('scroll', (ev) => {
+    if (!menu.contains(ev.target)) closeRowMenu();
+  }, { capture: true, passive: true });
+  window.addEventListener('resize', closeRowMenu, { passive: true });
+}
+
+function rowMenuTrigger(d, items) {
+  const key = String(d.id ?? d.ip);
+  const btn = node('button', '⋯', 'button icon row-menu-trigger');
+  btn.type = 'button';
+  btn.dataset.menuKey = key;
+  btn.setAttribute('aria-label', `More actions for ${value(d, 'ip', 'name', 'id')}`);
+  btn.setAttribute('aria-controls', 'row-menu');
+  btn.setAttribute('aria-expanded', 'false');
+  btn.addEventListener('click', () => openRowMenu(btn, key, items));
+  return btn;
+}
+
 function siteHeaderRow(entry) {
   const tr = node('tr', '', 'site-row');
   const th = document.createElement('th');
-  th.colSpan = 9;
+  th.colSpan = FLEET_COLS;
   th.scope = 'row';
   th.className = 'site-header-cell';
   const btn = node('button', entry.expanded ? '▾' : '▸', 'tree-toggle site-toggle');
@@ -786,9 +892,24 @@ function siteHeaderRow(entry) {
 }
 
 function renderFleet() {
+  renderFleetRows();
+  // A live refresh rebuilds the rows. Keep an open row menu tied to the new trigger.
+  const menu = $('#row-menu');
+  if (!menu || !rowMenu.key || !menu.matches(':popover-open')) return;
+  const next = $$('#fleet-rows .row-menu-trigger').find((b) => b.dataset.menuKey === rowMenu.key);
+  if (!next) {
+    closeRowMenu();
+    return;
+  }
+  rowMenu.trigger = next;
+  next.setAttribute('aria-expanded', 'true');
+  placeRowMenu();
+}
+
+function renderFleetRows() {
   const body = $('#fleet-rows');
   const siteFilter = $('#fleet-site-filter').value;
-  const statusFilter = $('#fleet-status-filter').value;
+  const statusFilter = state.fleetStatus;
   const query = ($('#fleet-search').value || '').trim().toLowerCase();
 
   const filtered = state.devices.filter((d) => {
@@ -809,7 +930,7 @@ function renderFleet() {
   if (!state.devices.length) {
     fillEmpty(
       body,
-      9,
+      FLEET_COLS,
       'No radios added yet. Add your first tower AP or lab radio to start checking health and backing up configs.',
       'Add your first radio',
       () => openDeviceModal(),
@@ -817,7 +938,7 @@ function renderFleet() {
     return;
   }
   if (!filtered.length) {
-    fillEmpty(body, 9, 'No devices match the active filter.');
+    fillEmpty(body, FLEET_COLS, 'No devices match the active filter.');
     return;
   }
 
@@ -923,9 +1044,20 @@ function renderFleet() {
       ipCell.append(toggle);
     }
     ipCell.append(node('span', value(d, 'ip', 'name', 'id')));
-    const siteCell = node('td', siteNameById(d.site_id));
+    const vendorCell = node('td', value(d, 'vendor'));
+    const modelCell = node('td', value(d, 'model'));
+    const roleCell = node('td', value(d, 'role').toUpperCase());
+
+    const statusCell = node('td');
+    const info = deviceStatusInfo(d);
+    const tone = info.key === 'good' ? 'online' : info.key === 'warn' ? 'warning' : info.key === 'offline' ? 'offline' : 'danger';
+    // Healthy is the quiet default: dot + word. Problems keep a tinted pill.
+    const statusPill = node('span', '', tone === 'online' ? 'status-text' : `pill ${tone}`);
+    statusPill.append(statusDot(info));
+    statusPill.append(document.createTextNode(info.label));
+    statusCell.append(statusPill);
     if (d.snmp_location_mismatch && d.observed_snmp_location) {
-      siteCell.append(
+      statusCell.append(
         node(
           'span',
           `Radio says "${d.observed_snmp_location}" · Site expects "${siteNameById(d.site_id)}"`,
@@ -933,24 +1065,12 @@ function renderFleet() {
         ),
       );
     }
-    const vendorCell = node('td');
-    vendorCell.append(node('span', value(d, 'vendor'), 'pill'));
-    const modelCell = node('td', value(d, 'model'));
-    const roleCell = node('td', value(d, 'role').toUpperCase());
-
-    const statusCell = node('td');
-    const info = deviceStatusInfo(d);
-    const tone = info.key === 'good' ? 'online' : info.key === 'warn' ? 'warning' : info.key === 'offline' ? 'offline' : 'danger';
-    const statusPill = node('span', '', `pill ${tone}`);
-    statusPill.append(statusDot(info));
-    statusPill.append(document.createTextNode(info.label));
-    statusCell.append(statusPill);
 
     const fwCell = node('td', value(d, 'firmware_version', 'firmware'), 'mono');
     const seenCell = node('td', formatTime(d.last_seen_at ?? d.last_seen));
 
     const actionCell = node('td');
-    const actions = node('div', '', 'actions');
+    const actions = node('div', '', 'actions row-actions');
     if (d.id && d.pending_fingerprint && !state.isViewer) {
       const approveBtn = node('button', 'Trust this radio', 'button primary small');
       approveBtn.type = 'button';
@@ -1011,74 +1131,69 @@ function renderFleet() {
       });
       actions.append(fixBtn);
     }
+    const menuItems = [];
     if (d.ip) {
       const viewBtn = node('button', 'View config', 'button small');
       viewBtn.type = 'button';
       viewBtn.addEventListener('click', () => openConfigView(d.ip));
       actions.append(viewBtn);
-      const backupBtn = node('button', 'Back up config', 'button small');
-      if (state.isViewer) backupBtn.hidden = true;
-      backupBtn.type = 'button';
-      backupBtn.addEventListener('click', async () => {
-        try {
-          const result = await api(`/api/configs/${encodeURIComponent(d.ip)}/poll`, {
-            ...json({}),
-            headers: { 'Idempotency-Key': crypto.randomUUID() },
-          });
-          notice(`Config backup started for ${d.ip} (${value(result, 'status_url', 'id')}).`);
-        } catch (e) {
-          notice(e.message, true);
-        }
-      });
-      actions.append(backupBtn);
-    }
-    if (d.id && !state.isViewer) {
-      const editBtn = node('button', 'Edit', 'button small');
-      editBtn.type = 'button';
-      editBtn.addEventListener('click', () => openEditDevice(d));
-      actions.append(editBtn);
-    }
-    if (d.ip) {
-      const copyBtn = node('button', 'Copy IP', 'button small');
-      copyBtn.type = 'button';
-      copyBtn.addEventListener('click', async () => {
-        try {
-          await navigator.clipboard.writeText(d.ip);
-          notice(`Copied ${d.ip}.`);
-        } catch {
-          notice(`Copy this IP: ${d.ip}`);
-        }
-      });
-      actions.append(copyBtn);
-      const radioUrl = safeRadioUrl(d.ip);
-      if (radioUrl) {
-        const extLink = node('a', 'Open UI', 'button small ext-link');
-        extLink.setAttribute('href', radioUrl);
-        extLink.setAttribute('title', radioUrl);
-        extLink.setAttribute('rel', 'noopener noreferrer');
-        extLink.setAttribute('target', '_blank');
-        actions.append(extLink);
+      if (!state.isViewer) {
+        menuItems.push({
+          label: 'Back up config',
+          run: async () => {
+            try {
+              const result = await api(`/api/configs/${encodeURIComponent(d.ip)}/poll`, {
+                ...json({}),
+                headers: { 'Idempotency-Key': crypto.randomUUID() },
+              });
+              notice(`Config backup started for ${d.ip} (${value(result, 'status_url', 'id')}).`);
+            } catch (e) {
+              notice(e.message, true);
+            }
+          },
+        });
       }
     }
     if (d.id && !state.isViewer) {
-      const delBtn = node('button', 'Remove', 'button small');
-      delBtn.type = 'button';
-      delBtn.addEventListener('click', () => {
-        openConfirm(
-          `Remove ${d.ip}?`,
-          `Remove ${d.vendor} ${d.model} (${d.ip}) from inventory. This cannot be undone.`,
-          'Remove device',
-          async () => {
-            await api(`/api/devices/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
-            notice(`Removed ${d.ip} from inventory.`);
-            await loadFleet();
-          },
-        );
-      });
-      actions.append(delBtn);
+      menuItems.push({ label: 'Edit', run: () => openEditDevice(d) });
     }
+    if (d.ip) {
+      menuItems.push({
+        label: 'Copy IP',
+        run: async () => {
+          try {
+            await navigator.clipboard.writeText(d.ip);
+            notice(`Copied ${d.ip}.`);
+          } catch {
+            notice(`Copy this IP: ${d.ip}`);
+          }
+        },
+      });
+      const radioUrl = safeRadioUrl(d.ip);
+      if (radioUrl) menuItems.push({ label: 'Open radio UI', href: radioUrl });
+    }
+    if (d.id && !state.isViewer) {
+      menuItems.push({ separator: true });
+      menuItems.push({
+        label: 'Remove',
+        danger: true,
+        run: () => {
+          openConfirm(
+            `Remove ${d.ip}?`,
+            `Remove ${d.vendor} ${d.model} (${d.ip}) from inventory. This cannot be undone.`,
+            'Remove device',
+            async () => {
+              await api(`/api/devices/${encodeURIComponent(d.id)}`, { method: 'DELETE' });
+              notice(`Removed ${d.ip} from inventory.`);
+              await loadFleet();
+            },
+          );
+        },
+      });
+    }
+    if (menuItems.length) actions.append(rowMenuTrigger(d, menuItems));
     actionCell.append(actions);
-    tr.append(ipCell, siteCell, vendorCell, modelCell, roleCell, statusCell, fwCell, seenCell, actionCell);
+    tr.append(ipCell, vendorCell, modelCell, roleCell, statusCell, fwCell, seenCell, actionCell);
     body.append(tr);
   }
 }
@@ -1700,10 +1815,7 @@ function bindEvents() {
   for (const statBtn of $$('.stat-card')) {
     statBtn.addEventListener('click', () => {
       if (statBtn.dataset.jumpTab) switchTab(statBtn.dataset.jumpTab);
-      if (statBtn.dataset.fleetFilter) {
-        $('#fleet-status-filter').value = statBtn.dataset.fleetFilter;
-        renderFleet();
-      }
+      if (statBtn.dataset.fleetFilter) setFleetStatus(statBtn.dataset.fleetFilter);
       if (statBtn.dataset.driftJump) {
         $('#drift-filter').value = statBtn.dataset.driftJump;
         loadDrift();
@@ -1711,14 +1823,11 @@ function bindEvents() {
     });
   }
 
+  bindRowMenu();
   $('#fleet-site-filter').addEventListener('change', renderFleet);
-  $('#fleet-status-filter').addEventListener('change', renderFleet);
   $('#fleet-search').addEventListener('input', renderFleet);
   for (const chip of $$('[data-fleet-chip]')) {
-    chip.addEventListener('click', () => {
-      $('#fleet-status-filter').value = chip.dataset.fleetChip;
-      renderFleet();
-    });
+    chip.addEventListener('click', () => setFleetStatus(chip.dataset.fleetChip));
   }
   for (const sel of ['#config-diff-a', '#config-diff-b']) {
     const el = $(sel);

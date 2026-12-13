@@ -25,8 +25,8 @@
     <div class="identity">
       <button type="button" id="stop-action" class="button danger small">Global Stop</button>
       <span id="signed-in" class="identity-name">Loading…</span>
-      <span id="role" class="pill">…</span>
-      <form method="post" action="/logout"><button class="button small">Sign out</button></form>
+      <span id="role" class="identity-role">…</span>
+      <form method="post" action="/logout"><button class="button ghost small">Sign out</button></form>
     </div>
   </header>
 
@@ -130,32 +130,28 @@
             <h2>Your radios</h2>
             <p class="subcopy" id="fleet-meta">Loading sites and radios…</p>
           </div>
-          <div class="actions wrap">
+          <div class="actions">
+            <button type="button" id="open-site-dialog" class="button ghost">Add site</button>
+            <button type="button" id="open-device-dialog" class="button primary">Add radio</button>
+          </div>
+        </div>
+        <div class="fleet-toolbar">
+          <div class="filter-chips" role="group" aria-label="Fleet status filter">
+            <button type="button" class="chip" data-fleet-chip="all" aria-pressed="true">All <span class="chip-count" id="chip-count-all">0</span></button>
+            <button type="button" class="chip" data-fleet-chip="online" aria-pressed="false">Online <span class="chip-count" id="chip-count-online">0</span></button>
+            <button type="button" class="chip" data-fleet-chip="pending_pin" aria-pressed="false">Needs trust <span class="chip-count" id="chip-count-pending_pin">0</span></button>
+            <button type="button" class="chip" data-fleet-chip="offline" aria-pressed="false">Offline <span class="chip-count" id="chip-count-offline">0</span></button>
+          </div>
+          <div class="fleet-tools">
             <label class="inline-label">Site
               <select id="fleet-site-filter"><option value="all">All sites</option></select>
-            </label>
-            <label class="inline-label">Status
-              <select id="fleet-status-filter">
-                <option value="all">All</option>
-                <option value="online">Online</option>
-                <option value="offline">Offline</option>
-                <option value="pending_pin">Needs trust</option>
-              </select>
             </label>
             <label class="inline-label">Find
               <input id="fleet-search" type="search" placeholder="IP, site, model…">
             </label>
-            <button type="button" id="open-site-dialog" class="button">Add site</button>
-            <button type="button" id="open-device-dialog" class="button primary">Add radio</button>
-            <button type="button" id="refresh-fleet" class="button">Refresh</button>
-            <span id="live-pill" class="pill warning" data-state="closed">Reconnecting…</span>
+            <button type="button" id="refresh-fleet" class="button ghost">Refresh</button>
+            <span id="live-pill" class="live-indicator" data-state="closed">Reconnecting…</span>
           </div>
-        </div>
-        <div class="filter-chips" role="group" aria-label="Fleet status filter">
-          <button type="button" class="chip" data-fleet-chip="all" aria-pressed="true">All (<span id="chip-count-all">0</span>)</button>
-          <button type="button" class="chip" data-fleet-chip="online" aria-pressed="false">Online (<span id="chip-count-online">0</span>)</button>
-          <button type="button" class="chip" data-fleet-chip="pending_pin" aria-pressed="false">Needs trust (<span id="chip-count-pending_pin">0</span>)</button>
-          <button type="button" class="chip" data-fleet-chip="offline" aria-pressed="false">Offline (<span id="chip-count-offline">0</span>)</button>
         </div>
         <div id="fleet-error" class="inline-alert danger" role="alert" hidden></div>
         <div class="table-wrap">
@@ -163,7 +159,6 @@
             <thead>
               <tr>
                 <th>Radio IP</th>
-                <th>Site</th>
                 <th>Brand</th>
                 <th>Model</th>
                 <th>Role</th>
@@ -174,7 +169,7 @@
               </tr>
             </thead>
             <tbody id="fleet-rows">
-              <tr><td colspan="9" class="empty">Loading your radios…</td></tr>
+              <tr><td colspan="8" class="empty">Loading your radios…</td></tr>
             </tbody>
           </table>
         </div>
@@ -518,6 +513,8 @@
       </div>
     </section>
   </main>
+
+  <div id="row-menu" class="row-menu" role="group" popover></div>
 
   <footer class="statusbar" aria-label="System status bar">
     <div class="statusbar-left">
