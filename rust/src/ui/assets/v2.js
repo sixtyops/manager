@@ -8,6 +8,7 @@ const state = {
   topologySites: [],
   devices: [],
   meRole: null,
+  meUsername: null,
   isViewer: true,
   collapsedSites: new Set(),
   collapsedAps: new Set(),
@@ -29,6 +30,7 @@ const state = {
   fleetRefreshTicks: 0,
   pendingProbe: null,
   stopStopped: false,
+  settingsLoaded: null,
 };
 
 function updateOnboarding() {
@@ -213,6 +215,7 @@ function switchTab(name) {
     panel.hidden = panel.id !== `panel-${name}`;
   }
   updateFleetAutoRefresh();
+  if (name === 'settings') loadSettingsTab();
 }
 
 const MAX_FLEET_REFRESH_TICKS = 20;
@@ -430,11 +433,15 @@ async function loadIdentity() {
     $('#role').textContent = me.role;
     $('#role').dataset.role = me.role;
     state.meRole = me.role;
+    state.meUsername = me.username;
     applyViewerGating();
+    applySettingsGating();
   } catch (e) {
     state.meRole = null;
+    state.meUsername = null;
     state.isViewer = true;
     applyViewerGating();
+    applySettingsGating();
     notice(e.message, true);
   }
 }
@@ -1427,6 +1434,208 @@ async function loadAudit() {
   }
 }
 
+const SETTINGS_BOOL_FIELDS = [
+  'schedule_enabled', 'allow_downgrade', 'weather_check_enabled',
+  'firmware_beta_enabled', 'autoupdate_enabled',
+];
+const SETTINGS_TEXT_FIELDS = [
+  'schedule_days', 'timezone', 'schedule_scope_data', 'zip_code',
+  'min_temperature_c', 'firmware_canary_hold_days', 'firmware_update_cooldown_days',
+  'firmware_window_ramp_minutes', 'poller_concurrency',
+  'schedule_start_hour', 'schedule_end_hour',
+];
+const SETTINGS_SELECT_FIELDS = ['schedule_scope', 'bank_mode', 'temperature_unit'];
+
+function settingsField(form, name) {
+  return form ? form.querySelector(`[name="${name}"]`) : null;
+}
+
+function applySettingsGating() {
+  const admin = state.meRole === 'admin';
+  const form = $('#settings-form');
+  if (form) {
+    for (const el of form.querySelectorAll('input, select, textarea')) el.disabled = !admin;
+  }
+  const save = $('#settings-save');
+  if (save) save.hidden = !admin;
+  const card = $('#users-card');
+  if (card) card.hidden = !admin;
+}
+
+function applySettingsValues(values) {
+  state.settingsLoaded = { ...values };
+  const form = $('#settings-form');
+  if (!form) return;
+  const clearSlack = settingsField(form, 'clear_slack_webhook');
+  if (clearSlack) clearSlack.checked = false;
+  for (const name of SETTINGS_BOOL_FIELDS) {
+    const el = settingsField(form, name);
+    if (el) el.checked = values[name] === 'true' || values[name] === true;
+  }
+  for (const name of [...SETTINGS_TEXT_FIELDS, ...SETTINGS_SELECT_FIELDS]) {
+    const el = settingsField(form, name);
+    if (el && values[name] !== undefined && values[name] !== null) el.value = String(values[name]);
+  }
+  const slack = settingsField(form, 'slack_webhook_url');
+  if (slack) slack.value = values.slack_webhook_url || '';
+}
+
+const SETTINGS_OPTIONAL_TEXT_FIELDS = ['zip_code', 'schedule_scope_data'];
+
+function collectSettingsPayload(form) {
+  const loaded = state.settingsLoaded || {};
+  const payload = {};
+  for (const name of SETTINGS_BOOL_FIELDS) {
+    const el = settingsField(form, name);
+    if (!el) continue;
+    const loadedBool = loaded[name] === 'true' || loaded[name] === true;
+    if (el.checked !== loadedBool) payload[name] = el.checked;
+  }
+  for (const name of SETTINGS_SELECT_FIELDS) {
+    const el = settingsField(form, name);
+    if (!el || el.value === '') continue;
+    const loadedValue = loaded[name] === undefined || loaded[name] === null ? '' : String(loaded[name]);
+    if (el.value !== loadedValue) payload[name] = el.value;
+  }
+  for (const name of SETTINGS_TEXT_FIELDS) {
+    const el = settingsField(form, name);
+    if (!el) continue;
+    const text = el.value.trim();
+    const loadedText = loaded[name] === undefined || loaded[name] === null ? '' : String(loaded[name]).trim();
+    if (text === loadedText) continue;
+    if (text !== '') {
+      payload[name] = text;
+    } else if (SETTINGS_OPTIONAL_TEXT_FIELDS.includes(name)) {
+      payload[name] = '';
+    } else if (loadedText !== '') {
+      return { payload: null, error: name };
+    }
+  }
+  const clearSlack = settingsField(form, 'clear_slack_webhook');
+  const slack = settingsField(form, 'slack_webhook_url');
+  if (clearSlack && clearSlack.checked) {
+    payload.slack_webhook_url = '';
+  } else if (slack) {
+    const text = slack.value.trim();
+    const loadedSlack = loaded.slack_webhook_url || '';
+    if (text !== '' && text !== '********' && text !== loadedSlack) {
+      payload.slack_webhook_url = text;
+    }
+  }
+  return { payload, error: null };
+}
+
+async function loadSettings() {
+  const errorEl = $('#settings-error');
+  try {
+    const data = await api('/api/settings');
+    applySettingsValues(data.settings || {});
+    const resolved = $('#settings-resolved-temp');
+    if (resolved) {
+      resolved.textContent = data.resolved_temperature_unit
+        ? `Resolved temperature unit: ${data.resolved_temperature_unit === 'c' ? 'Celsius (°C)' : 'Fahrenheit (°F)'}`
+        : '';
+    }
+    if (errorEl) { errorEl.hidden = true; errorEl.textContent = ''; }
+    applySettingsGating();
+  } catch (e) {
+    if (errorEl) { errorEl.hidden = false; errorEl.textContent = e.message; }
+  }
+}
+
+function userIsDisabled(user) {
+  if (typeof user.disabled === 'boolean') return user.disabled;
+  return user.enabled === false;
+}
+
+async function patchUser(id, body) {
+  return api(`/api/users/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(body),
+  });
+}
+
+async function loadUsers() {
+  const body = $('#users-rows');
+  const card = $('#users-card');
+  if (!body || !card) return;
+  if (state.meRole !== 'admin') { card.hidden = true; return; }
+  card.hidden = false;
+  try {
+    const data = await api('/api/users');
+    const users = Array.isArray(data) ? data : (data.users || []);
+    body.replaceChildren();
+    if (!users.length) {
+      fillEmpty(body, 4, 'No users yet.');
+      return;
+    }
+    for (const user of users) {
+      const disabled = userIsDisabled(user);
+      const isSelf = Boolean(state.meUsername) && user.username === state.meUsername;
+      const tr = node('tr');
+      tr.append(node('td', user.username));
+      const roleTd = node('td');
+      const select = node('select');
+      select.setAttribute('aria-label', `Role for ${user.username}`);
+      for (const roleName of ['admin', 'operator', 'viewer']) {
+        const opt = node('option', roleName);
+        opt.value = roleName;
+        if (user.role === roleName) opt.selected = true;
+        select.append(opt);
+      }
+      if (isSelf) {
+        select.disabled = true;
+        select.title = 'You cannot disable or demote your own admin account.';
+      }
+      select.addEventListener('change', async () => {
+        const newRole = select.value;
+        try {
+          await patchUser(user.id, { role: newRole });
+          notice(`Updated role for ${user.username} to ${newRole}.`);
+          await loadUsers();
+        } catch (e) {
+          notice(e.message, true);
+          await loadUsers();
+        }
+      });
+      roleTd.append(select);
+      tr.append(roleTd);
+      const statusTd = node('td');
+      statusTd.append(node('span', disabled ? 'Disabled' : 'Active', disabled ? 'pill danger' : 'pill online'));
+      tr.append(statusTd);
+      const actionsTd = node('td');
+      const toggle = node('button', disabled ? 'Enable' : 'Disable', 'button small');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-label', `${disabled ? 'Enable' : 'Disable'} ${user.username}`);
+      if (isSelf) {
+        toggle.disabled = true;
+        toggle.title = 'You cannot disable or demote your own admin account.';
+      }
+      toggle.addEventListener('click', async () => {
+        try {
+          await patchUser(user.id, { disabled: !disabled });
+          notice(disabled ? `Enabled ${user.username}.` : `Disabled ${user.username}.`);
+          await loadUsers();
+        } catch (e) {
+          notice(e.message, true);
+          await loadUsers();
+        }
+      });
+      actionsTd.append(toggle);
+      tr.append(actionsTd);
+      body.append(tr);
+    }
+  } catch (e) {
+    fillEmpty(body, 4, `Users unavailable: ${e.message}`);
+  }
+}
+
+async function loadSettingsTab() {
+  await loadSettings();
+  if (state.meRole === 'admin') await loadUsers();
+  else applySettingsGating();
+}
+
 function bytesToBase64(bytes) {
   let binary = '';
   for (const b of bytes) binary += String.fromCharCode(b);
@@ -1559,6 +1768,62 @@ function bindEvents() {
   $('#refresh-drift').addEventListener('click', loadDrift);
   $('#refresh-audit').addEventListener('click', loadAudit);
   $('#refresh-all').addEventListener('click', refreshAll);
+  $('#settings-refresh').addEventListener('click', loadSettingsTab);
+  $('#settings-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    const errorEl = $('#settings-error');
+    if (errorEl) { errorEl.hidden = true; errorEl.textContent = ''; }
+    const { payload, error } = collectSettingsPayload(formEl);
+    if (error) {
+      const message = `Please enter a value for ${error}.`;
+      if (errorEl) { errorEl.hidden = false; errorEl.textContent = message; }
+      setStatus('#settings-message', message, true);
+      const fieldEl = settingsField(formEl, error);
+      if (fieldEl) fieldEl.focus();
+      return;
+    }
+    if (!payload || !Object.keys(payload).length) {
+      setStatus('#settings-message', 'No settings changed.');
+      return;
+    }
+    const saveBtn = $('#settings-save');
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) });
+      setStatus('#settings-message', 'Settings saved.');
+      notice('Settings saved.');
+      await loadSettings();
+    } catch (e) {
+      if (errorEl) { errorEl.hidden = false; errorEl.textContent = e.message; }
+      setStatus('#settings-message', '', true);
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  });
+  $('#create-user-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const formEl = ev.currentTarget;
+    const f = formData(formEl);
+    const username = (f.username || '').trim();
+    const errorEl = $('#users-error');
+    if (errorEl) { errorEl.hidden = true; errorEl.textContent = ''; }
+    const createBtn = $('#create-user-btn');
+    if (createBtn) createBtn.disabled = true;
+    try {
+      await api('/api/users', json({ username, password: f.password || '', role: f.role }));
+      const passwordEl = formEl.querySelector('#create-password');
+      if (passwordEl) passwordEl.value = '';
+      formEl.reset();
+      setStatus('#users-message', `Created ${username}.`);
+      notice(`Created user ${username}.`);
+      await loadUsers();
+    } catch (e) {
+      if (errorEl) { errorEl.hidden = false; errorEl.textContent = e.message; }
+    } finally {
+      if (createBtn) createBtn.disabled = false;
+    }
+  });
   $('#drift-filter').addEventListener('change', loadDrift);
   $('#standards-scope').addEventListener('change', loadStandards);
 

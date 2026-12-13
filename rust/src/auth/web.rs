@@ -2,11 +2,11 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     Form, Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -73,6 +73,7 @@ pub(crate) fn router(
         .route("/logout", post(logout))
         .route("/api/users/me", get(me))
         .route("/api/users", get(list_users).post(create_user))
+        .route("/api/users/{id}", patch(update_user))
         .route("/api/settings", get(read_settings).put(update_settings))
         .with_state(web.clone())
         .merge(admin_routes.route_layer(middleware::from_fn_with_state(web.clone(), require_admin)))
@@ -343,6 +344,23 @@ async fn create_user(
     ))
 }
 
+async fn update_user(
+    State(web): State<Web>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    input: Result<Json<super::users::PatchUser>, axum::extract::rejection::JsonRejection>,
+) -> Result<impl IntoResponse, AuthError> {
+    let input = input.map(|Json(input)| input).map_err(|_| AuthError::Input);
+    let user = web.auth.update_user(session(&headers), id, input).await?;
+    Ok(Json(json!({
+        "id": user.id,
+        "username": user.username,
+        "role": user.role,
+        "disabled": user.disabled,
+        "enabled": user.enabled,
+    })))
+}
+
 async fn read_settings(
     State(web): State<Web>,
     headers: HeaderMap,
@@ -392,7 +410,10 @@ impl AuthError {
             Self::Input | Self::PasswordLength | Self::PasswordMismatch | Self::ClientIp => {
                 StatusCode::BAD_REQUEST
             }
-            Self::Duplicate | Self::Configured => StatusCode::CONFLICT,
+            Self::Duplicate | Self::Configured | Self::SelfAccount | Self::LastAdmin => {
+                StatusCode::CONFLICT
+            }
+            Self::NotFound => StatusCode::NOT_FOUND,
             Self::Unauthenticated | Self::BadCredentials => StatusCode::UNAUTHORIZED,
             Self::Forbidden | Self::Origin | Self::AttestationRootsUnconfigured => {
                 StatusCode::FORBIDDEN
