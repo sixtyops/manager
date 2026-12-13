@@ -55,6 +55,10 @@
         <span class="stat-label">Offline</span>
         <span class="stat-value" id="kpi-offline">—</span>
       </button>
+      <button type="button" class="stat-card" data-jump-tab="fleet" data-fleet-filter="not_manageable">
+        <span class="stat-label">Not manageable</span>
+        <span class="stat-value" id="kpi-not-manageable">—</span>
+      </button>
       <button type="button" class="stat-card" data-jump-tab="fleet" data-fleet-filter="pending_pin">
         <span class="stat-label">Radios to trust</span>
         <span class="stat-value" id="kpi-pins">—</span>
@@ -140,6 +144,7 @@
             <button type="button" class="chip" data-fleet-chip="all" aria-pressed="true">All <span class="chip-count" id="chip-count-all">0</span></button>
             <button type="button" class="chip" data-fleet-chip="online" aria-pressed="false">Online <span class="chip-count" id="chip-count-online">0</span></button>
             <button type="button" class="chip" data-fleet-chip="pending_pin" aria-pressed="false">Needs trust <span class="chip-count" id="chip-count-pending_pin">0</span></button>
+            <button type="button" class="chip" data-fleet-chip="not_manageable" aria-pressed="false">Not manageable <span class="chip-count" id="chip-count-not_manageable">0</span></button>
             <button type="button" class="chip" data-fleet-chip="offline" aria-pressed="false">Offline <span class="chip-count" id="chip-count-offline">0</span></button>
           </div>
           <div class="fleet-tools">

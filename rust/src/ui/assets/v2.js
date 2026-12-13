@@ -413,11 +413,101 @@ function connectLiveWs() {
   });
 }
 
+const NOT_MANAGEABLE_ERRORS = new Set([
+  'https_disabled',
+  // A changed certificate with no pending fingerprint has no actionable
+  // Trust button yet; it is not manageable until the next poll captures one.
+  // With a pending fingerprint, isNeedsTrust(d) takes precedence instead.
+  'certificate_changed',
+  'invalid_tls',
+  'authentication_failed',
+  'identity_mismatch',
+  'invalid_response',
+  'response_too_large',
+]);
+
+// Bucket precedence, shared with deviceStatusInfo(d): needs trust first,
+// then not manageable, then online, then discovering/offline. A changed
+// certificate joins Needs trust only with a pending fingerprint, so its
+// row keeps an actionable Trust button instead of a dead end.
+function isNeedsTrust(d) {
+  return Boolean(d.pending_fingerprint) || (d.last_error === 'trust_pending' && !d.pinned);
+}
+
+function isNotManageable(d) {
+  return !isNeedsTrust(d) && NOT_MANAGEABLE_ERRORS.has(d.last_error);
+}
+
+function isOnlineDevice(d) {
+  const status = value(d, 'measured_status', 'status').toLowerCase();
+  return status === 'online' && !isNeedsTrust(d) && !isNotManageable(d);
+}
+
+function isOffline(d) {
+  // Truly unreachable only: reachable-but-unmanageable and needs-trust
+  // devices responded on the network, so they are never Offline.
+  return !isOnlineDevice(d) && !isNeedsTrust(d) && !isNotManageable(d);
+}
+
 function deviceStatusInfo(d) {
   const status = value(d, 'measured_status', 'status').toLowerCase();
-  if (status === 'online') return { key: 'good', label: 'online' };
-  if (d.last_error === 'https_disabled') return { key: 'https-off', label: 'HTTPS off' };
-  if (d.pending_fingerprint) return { key: 'warn', label: 'needs trust' };
+  // Exact bucket precedence: needs trust, not manageable, online,
+  // discovering, offline. Keep this order in sync with the helpers above.
+  if (isNeedsTrust(d)) {
+    if (d.last_error === 'certificate_changed') {
+      return {
+        key: 'cert-changed',
+        label: 'Cert changed',
+        title: 'Device is reachable, but its TLS certificate changed since it was trusted. Verify the new certificate, then trust it again.',
+      };
+    }
+    return { key: 'warn', label: 'needs trust' };
+  }
+  if (isNotManageable(d)) {
+    if (d.last_error === 'https_disabled') {
+      return {
+        key: 'https-off',
+        label: 'HTTPS off',
+        title: 'HTTPS disabled \u2014 HTTP port 80 is reachable. Open HTTP login to enable HTTPS.',
+      };
+    }
+    if (d.last_error === 'certificate_changed') {
+      return {
+        key: 'cert-changed',
+        label: 'Cert changed',
+        title: 'Certificate changed; waiting for next poll to capture the new fingerprint.',
+      };
+    }
+    if (d.last_error === 'invalid_tls') {
+      return {
+        key: 'not-manageable',
+        label: 'TLS cert rejected',
+        title: 'Device responded on HTTPS, but its TLS certificate was rejected (weak key or invalid cert).',
+      };
+    }
+    if (d.last_error === 'authentication_failed') {
+      return {
+        key: 'not-manageable',
+        label: 'Auth failed',
+        title: 'Device is reachable, but Manager login failed. Update credentials in Edit.',
+      };
+    }
+    if (d.last_error === 'identity_mismatch') {
+      return {
+        key: 'not-manageable',
+        label: 'Identity mismatch',
+        title: 'Device is reachable, but its reported model, role, or hardware identity did not match.',
+      };
+    }
+    if (d.last_error === 'invalid_response' || d.last_error === 'response_too_large') {
+      return {
+        key: 'not-manageable',
+        label: 'Unrecognized API',
+        title: 'Device is reachable over HTTPS, but its response could not be parsed.',
+      };
+    }
+  }
+  if (isOnlineDevice(d)) return { key: 'good', label: 'online' };
   if (deviceIsDiscovering(d)) return { key: 'warn', label: 'discovering…' };
   if (status === 'unknown' || status === 'offline' || status === '—') {
     return { key: 'offline', label: 'offline' };
@@ -432,8 +522,8 @@ function statusDot(info) {
 }
 
 function worstDeviceHealth(devices) {
-  const rank = { good: 0, warn: 1, 'https-off': 2, offline: 2, bad: 3 };
-  const label = { good: 'healthy', warn: 'needs attention', 'https-off': 'HTTPS off', offline: 'offline', bad: 'offline or error' };
+  const rank = { good: 0, warn: 1, 'https-off': 2, 'not-manageable': 2, 'cert-changed': 2, offline: 2, bad: 3 };
+  const label = { good: 'healthy', warn: 'needs attention', 'https-off': 'HTTPS off', 'not-manageable': 'not manageable', 'cert-changed': 'cert changed', offline: 'offline', bad: 'offline or error' };
   let worst = { key: 'good', label: 'healthy' };
   for (const d of devices) {
     const info = deviceStatusInfo(d);
@@ -781,11 +871,11 @@ async function openConfigView(ip) {
 }
 
 function updateFleetChips() {
-  const counts = { all: state.devices.length, online: 0, pending_pin: 0, offline: 0 };
+  const counts = { all: state.devices.length, online: 0, pending_pin: 0, not_manageable: 0, offline: 0 };
   for (const d of state.devices) {
-    const status = value(d, 'measured_status', 'status').toLowerCase();
-    if (status === 'online') counts.online += 1;
-    else if (d.pending_fingerprint) counts.pending_pin += 1;
+    if (isOnlineDevice(d)) counts.online += 1;
+    else if (isNeedsTrust(d)) counts.pending_pin += 1;
+    else if (isNotManageable(d)) counts.not_manageable += 1;
     else counts.offline += 1;
   }
   const current = state.fleetStatus;
@@ -951,10 +1041,10 @@ function renderFleetRows() {
 
   const filtered = state.devices.filter((d) => {
     if (siteFilter !== 'all' && String(d.site_id) !== siteFilter) return false;
-    const status = value(d, 'measured_status', 'status').toLowerCase();
-    if (statusFilter === 'online' && status !== 'online') return false;
-    if (statusFilter === 'offline' && status === 'online') return false;
-    if (statusFilter === 'pending_pin' && !d.pending_fingerprint) return false;
+    if (statusFilter === 'online' && !isOnlineDevice(d)) return false;
+    if (statusFilter === 'not_manageable' && !isNotManageable(d)) return false;
+    if (statusFilter === 'offline' && !isOffline(d)) return false;
+    if (statusFilter === 'pending_pin' && !isNeedsTrust(d)) return false;
     if (query) {
       const hay = `${d.ip} ${d.vendor} ${d.model} ${d.role} ${siteNameById(d.site_id)}`.toLowerCase();
       if (!hay.includes(query)) return false;
@@ -1055,9 +1145,9 @@ function renderFleetRows() {
     const status = value(d, 'measured_status', 'status').toLowerCase();
     const discovering = deviceIsDiscovering(d);
     const tr = node('tr');
-    if (status === 'online') {
+    if (isOnlineDevice(d)) {
       // No row tint for a healthy radio.
-    } else if (d.last_error === 'https_disabled' || d.pending_fingerprint) {
+    } else if (isNotManageable(d) || isNeedsTrust(d)) {
       tr.className = 'row-warning';
     } else if (discovering) {
       // Neutral while Manager completes first discovery.
@@ -1087,13 +1177,13 @@ function renderFleetRows() {
 
     const statusCell = node('td');
     const info = deviceStatusInfo(d);
-    const tone = info.key === 'good' ? 'online' : info.key === 'warn' ? 'warning' : info.key === 'https-off' ? 'https-off' : info.key === 'offline' ? 'offline' : 'danger';
+    const tone = info.key === 'good' ? 'online' : info.key === 'warn' ? 'warning' : info.key === 'https-off' ? 'https-off' : info.key === 'not-manageable' ? 'not-manageable' : info.key === 'cert-changed' ? 'cert-changed' : info.key === 'offline' ? 'offline' : 'danger';
     // Healthy is the quiet default: dot + word. Problems keep a tinted pill.
     const statusPill = node('span', '', tone === 'online' ? 'status-text' : `pill ${tone}`);
     statusPill.append(statusDot(info));
     statusPill.append(document.createTextNode(info.label));
-    if (d.last_error === 'https_disabled') {
-      statusPill.title = 'HTTPS disabled \u2014 HTTP port 80 is reachable. Open HTTP login to enable HTTPS.';
+    if (info.title) {
+      statusPill.title = info.title;
     }
     statusCell.append(statusPill);
     if (d.snmp_location_mismatch && d.observed_snmp_location) {
@@ -1284,13 +1374,15 @@ async function loadFleet() {
     renderRolloutDevices();
 
     const total = state.devices.length;
-    const online = state.devices.filter((d) => value(d, 'measured_status', 'status').toLowerCase() === 'online').length;
-    const offline = total - online;
-    const pendingPins = state.devices.filter((d) => Boolean(d.pending_fingerprint)).length;
+    const online = state.devices.filter((d) => isOnlineDevice(d)).length;
+    const notManageable = state.devices.filter((d) => isNotManageable(d)).length;
+    const offline = state.devices.filter((d) => isOffline(d)).length;
+    const pendingPins = state.devices.filter((d) => isNeedsTrust(d)).length;
 
     $('#fleet-meta').textContent = `${state.sites.length} site(s) · ${total} device(s)`;
     setKpi('#kpi-online', total ? `${online} / ${total}` : '0', online > 0 ? 'ok' : '', total === 0);
     setKpi('#kpi-offline', String(offline), offline > 0 ? 'danger' : '', offline === 0);
+    setKpi('#kpi-not-manageable', String(notManageable), notManageable > 0 ? 'warning' : '', notManageable === 0);
     setKpi('#kpi-pins', String(pendingPins), pendingPins > 0 ? 'warning' : '', pendingPins === 0);
 
     renderFleet();

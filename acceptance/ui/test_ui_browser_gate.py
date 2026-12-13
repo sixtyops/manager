@@ -442,6 +442,137 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                     del console_errors[_idx]
                     break
 
+            # 4b4. Reachable-but-not-manageable radios are NOT offline:
+            # invalid_tls renders "TLS cert rejected" and
+            # authentication_failed renders "Auth failed"; both are hidden
+            # from the truly-Offline KPI/filter, and the Not manageable
+            # chip shows only them. A certificate_changed radio with a
+            # pending fingerprint belongs to Needs trust instead: it
+            # renders "Cert changed" with an actionable Trust button, and
+            # axe scans that pill and button in both themes.
+            def _nm_device(dev_id, ip, status, measured, last_error, pending_fingerprint=None):
+                return {
+                    "id": dev_id,
+                    "ip": ip,
+                    "site_id": 91,
+                    "vendor": "tachyon",
+                    "model": "TNA-301",
+                    "role": "ap",
+                    "parent_device_id": None,
+                    "status": status,
+                    "measured_status": measured,
+                    "last_seen_at": None,
+                    "last_seen": None,
+                    "last_error": last_error,
+                    "firmware_version": None,
+                    "observed_snmp_location": None,
+                    "snmp_location_mismatch": False,
+                    "pending_fingerprint": pending_fingerprint,
+                    "pinned": True,
+                    "cpes": [],
+                }
+
+            def _mock_not_manageable(route):
+                body = {
+                    "sites": [
+                        {
+                            "id": 91,
+                            "name": "Lab Bench A",
+                            "location": None,
+                            "latitude": None,
+                            "longitude": None,
+                            "aps": [
+                                _nm_device(9906, "127.0.0.6", "offline", "offline", "invalid_tls"),
+                                _nm_device(9907, "127.0.0.7", "offline", "offline", "authentication_failed"),
+                                _nm_device(9908, "127.0.0.8", "online", "online", None),
+                                _nm_device(9909, "127.0.0.9", "offline", "offline", "deadline"),
+                                _nm_device(
+                                    9910, "127.0.0.10", "offline", "offline",
+                                    "certificate_changed",
+                                    pending_fingerprint=(
+                                        "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:"
+                                        "66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:"
+                                        "22:33:44:55:66:77:88:99"
+                                    ),
+                                ),
+                            ],
+                            "unlinked_cpes": [],
+                            "switches": [],
+                        }
+                    ],
+                    "total_aps": 5,
+                    "total_cpes": 0,
+                    "total_switches": 0,
+                    "overall_health": {"green": 1, "yellow": 3, "red": 1},
+                    "last_updated": "2026-01-01T00:00:00Z",
+                    "climate": None,
+                }
+                route.fulfill(status=200, content_type="application/json", body=_json.dumps(body))
+
+            page.route("**/api/topology*", _mock_not_manageable)
+            page.reload(wait_until="domcontentloaded")
+            tls_row = page.locator("#fleet-rows tr", has_text="127.0.0.6")
+            auth_row = page.locator("#fleet-rows tr", has_text="127.0.0.7")
+            cert_row = page.locator("#fleet-rows tr", has_text="127.0.0.10")
+            pw_expect(tls_row.locator(".pill.not-manageable")).to_contain_text("TLS cert rejected")
+            pw_expect(auth_row.locator(".pill.not-manageable")).to_contain_text("Auth failed")
+            pw_expect(cert_row.locator(".pill.cert-changed")).to_contain_text("Cert changed")
+            pw_expect(tls_row.locator(".pill.offline")).to_have_count(0)
+            pw_expect(auth_row.locator(".pill.offline")).to_have_count(0)
+            pw_expect(cert_row.locator(".pill.offline")).to_have_count(0)
+            pw_expect(cert_row.locator(".pill.not-manageable")).to_have_count(0)
+            pw_expect(cert_row.get_by_role("button", name="Trust this radio")).to_be_visible()
+            assert "TLS certificate was rejected" in (
+                tls_row.locator(".pill.not-manageable").get_attribute("title") or ""
+            )
+            assert "Manager login failed" in (
+                auth_row.locator(".pill.not-manageable").get_attribute("title") or ""
+            )
+            assert "trust it again" in (
+                cert_row.locator(".pill.cert-changed").get_attribute("title") or ""
+            )
+            assert page.locator("#kpi-online").inner_text().strip() == "1 / 5"
+            assert page.locator("#kpi-not-manageable").inner_text().strip() == "2"
+            assert page.locator("#kpi-offline").inner_text().strip() == "1"
+            assert page.locator("#kpi-pins").inner_text().strip() == "1"
+            assert page.locator("#chip-count-not_manageable").inner_text().strip() == "2"
+            assert page.locator("#chip-count-offline").inner_text().strip() == "1"
+            assert page.locator("#chip-count-pending_pin").inner_text().strip() == "1"
+            page.locator('[data-fleet-chip="not_manageable"]').click()
+            pw_expect(page.get_by_role("cell", name="127.0.0.6", exact=True)).to_be_visible()
+            pw_expect(page.get_by_role("cell", name="127.0.0.7", exact=True)).to_be_visible()
+            pw_expect(page.get_by_role("cell", name="127.0.0.8", exact=True)).to_be_hidden()
+            pw_expect(page.get_by_role("cell", name="127.0.0.9", exact=True)).to_be_hidden()
+            pw_expect(page.get_by_role("cell", name="127.0.0.10", exact=True)).to_be_hidden()
+            _assert_axe_clean(page, "desktop light Not manageable Fleet")
+            page.emulate_media(color_scheme="dark")
+            _assert_axe_clean(page, "desktop dark Not manageable Fleet")
+            page.emulate_media(color_scheme="light")
+            # The cert-changed row lives in Needs trust: scan its pill and
+            # Trust button with axe in both themes.
+            page.locator('[data-fleet-chip="pending_pin"]').click()
+            pw_expect(page.get_by_role("cell", name="127.0.0.10", exact=True)).to_be_visible()
+            pw_expect(page.get_by_role("cell", name="127.0.0.6", exact=True)).to_be_hidden()
+            pw_expect(cert_row.locator(".pill.cert-changed")).to_be_visible()
+            pw_expect(cert_row.get_by_role("button", name="Trust this radio")).to_be_visible()
+            _assert_axe_clean(page, "desktop light Cert changed Fleet")
+            page.emulate_media(color_scheme="dark")
+            _assert_axe_clean(page, "desktop dark Cert changed Fleet")
+            page.emulate_media(color_scheme="light")
+            page.locator('[data-fleet-chip="not_manageable"]').click()
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.wait_for_timeout(150)
+            nm_overflow = page.evaluate(
+                "() => document.documentElement.scrollWidth - window.innerWidth"
+            )
+            assert nm_overflow <= 0, f"Mobile Not manageable overflow detected: {nm_overflow}px"
+            _assert_axe_clean(page, "mobile 390x844 Not manageable Fleet")
+            page.set_viewport_size({"width": 1280, "height": 800})
+            page.locator('[data-fleet-chip="all"]').click()
+            page.unroute("**/api/topology*")
+            page.reload(wait_until="domcontentloaded")
+            page.get_by_role("cell", name="127.0.0.2", exact=True).wait_for(timeout=10000)
+
             # 4c. SNMP location mismatch badge + YubiKey-routed fix action, in
             # both themes. The fleet API is stubbed for this render check only;
             # live state returns after unroute + reload.
