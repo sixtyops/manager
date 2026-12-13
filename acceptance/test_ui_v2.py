@@ -44,6 +44,6 @@ def test_rust_v2_dashboard_and_embedded_assets(manager, admin_password):
         assert "navigator.credentials.get" in script
         assert "residentKey:'discouraged'" in script
         assert "allowCredentials" in script
-        assert "/api/standards?scope=global" in script
+        assert "/api/standards?scope=global:all" in script
         assert "/api/arming/keys/challenge" in script
         assert "/api/arming/challenges" in script
