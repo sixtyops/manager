@@ -1039,8 +1039,9 @@ function renderFleet() {
       actions.append(copyBtn);
       const radioUrl = safeRadioUrl(d.ip);
       if (radioUrl) {
-        const extLink = node('a', radioUrl, 'button small ext-link');
+        const extLink = node('a', 'Open UI', 'button small ext-link');
         extLink.setAttribute('href', radioUrl);
+        extLink.setAttribute('title', radioUrl);
         extLink.setAttribute('rel', 'noopener noreferrer');
         extLink.setAttribute('target', '_blank');
         actions.append(extLink);
