@@ -566,7 +566,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                 "Approved: tachyon TNA-301"
             )
             page.locator("#firmware-catalog").get_by_role(
-                "button", name="Use tna-30x.bin in approval"
+                "button", name="Use in approval: tna-30x.bin"
             ).first.click()
             pw_expect(page.locator("#firmware-approve [name=sha256]")).to_have_value(catalog_sha)
             page.unroute("**/api/firmware/artifacts*")

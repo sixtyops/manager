@@ -1269,7 +1269,7 @@ async function loadFirmwareCatalog() {
       if (sha256 && state.meRole === 'admin') {
         const useBtn = node('button', 'Use in approval', 'button small');
         useBtn.type = 'button';
-        useBtn.setAttribute('aria-label', `Use ${artifact.filename || 'firmware'} in approval`);
+        useBtn.setAttribute('aria-label', `Use in approval: ${artifact.filename || 'firmware'}`);
         useBtn.addEventListener('click', () => {
           const first = approvals[0];
           $('#firmware-approve [name=sha256]').value = sha256;
@@ -1286,7 +1286,7 @@ async function loadFirmwareCatalog() {
         if (approvals.length) {
           const selectBtn = node('button', 'Select for rollout', 'button primary small');
           selectBtn.type = 'button';
-          selectBtn.setAttribute('aria-label', `Select ${artifact.filename || 'firmware'} for rollout`);
+          selectBtn.setAttribute('aria-label', `Select for rollout: ${artifact.filename || 'firmware'}`);
           selectBtn.addEventListener('click', () => {
             $('#rollout-create [name=sha256]').value = sha256;
             focusField('#rollout-create [name=sha256]');
@@ -1297,7 +1297,7 @@ async function loadFirmwareCatalog() {
       if (sha256) {
         const copyBtn = node('button', 'Copy SHA-256', 'button small');
         copyBtn.type = 'button';
-        copyBtn.setAttribute('aria-label', `Copy full SHA-256 for ${artifact.filename || 'firmware'}`);
+        copyBtn.setAttribute('aria-label', `Copy SHA-256 for ${artifact.filename || 'firmware'}`);
         copyBtn.addEventListener('click', async () => {
           try {
             await navigator.clipboard.writeText(sha256);
