@@ -37,7 +37,7 @@
   --danger-text: #991b1b;
   --info-bg: #dbeafe;
   --info-text: #1d4ed8;
-  --focus-ring: rgba(13, 148, 136, 0.75);
+  --focus-ring: rgba(15, 118, 110, 0.9);
   --overlay: rgba(15, 27, 31, 0.58);
   --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -400,6 +400,26 @@ td.empty { text-align: center; color: var(--muted); padding: 22px 12px; white-sp
 .pill.info { background: var(--info-bg); color: var(--info-text); }
 .snmp-mismatch { margin-inline-start: 6px; }
 
+.dropzone {
+  border: 2px dashed var(--control-border);
+  border-radius: 8px;
+  padding: 14px;
+  display: grid;
+  gap: 8px;
+  background: var(--card-bg);
+}
+.dropzone.dragover {
+  border-color: var(--primary);
+  background: var(--surface-subtle);
+}
+.dropzone:focus-within {
+  border-color: var(--primary);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.dropzone-title { margin: 0; font-weight: 600; }
+.firmware-catalog-item { display: grid; gap: 6px; }
+
 .dot {
   width: 8px;
   height: 8px;
@@ -476,7 +496,7 @@ input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-
 }
 
 .item-main { min-width: 0; overflow-wrap: anywhere; display: grid; gap: 2px; }
-.item-meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.item-meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 
 .inline-alert {
   border-radius: 5px;

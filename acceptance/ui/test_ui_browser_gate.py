@@ -505,8 +505,82 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             pw_expect(page.locator("#rollout-site-filter")).to_be_visible()
             pw_expect(page.locator("#rollout-devices input[type=checkbox]").first).to_be_visible()
             pw_expect(page.locator("#rollout-list")).to_be_visible()
-            page.reload(wait_until="networkidle")
-            page.get_by_role("tab", name="Firmware & Rollouts").click()
+            pw_expect(page.locator("#firmware-dropzone")).to_be_visible()
+            pw_expect(page.locator("#firmware-catalog")).to_be_visible()
+            _assert_axe_clean(page, "desktop light Firmware & Rollouts dropzone catalog")
+            page.emulate_media(color_scheme="dark")
+            _assert_axe_clean(page, "desktop dark Firmware & Rollouts dropzone catalog")
+            page.emulate_media(color_scheme="light")
+
+            # Stubbed catalog render + Use in approval (isolated, then unroute).
+            # The stub is installed BEFORE the mobile check so that check
+            # genuinely audits rendered catalog rows, pills, and buttons.
+            import json as _fw_json
+
+            catalog_sha = "a" * 64
+            page.route(
+                "**/api/firmware/artifacts*",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=_fw_json.dumps(
+                        {
+                            "artifacts": [
+                                {
+                                    "sha256": catalog_sha,
+                                    "filename": "tna-30x.bin",
+                                    "size_bytes": 4404019,
+                                    "uploaded_at": 1700000000,
+                                    "uploaded_by": "alex.smith",
+                                    "approvals": [
+                                        {
+                                            "vendor": "tachyon",
+                                            "model": "TNA-301",
+                                            "running_version": "1.0",
+                                            "target_version": "1.15.2",
+                                            "approved_at": 1700000100,
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    ),
+                ),
+            )
+            try:
+                page.get_by_role("tab", name="Fleet").click()
+                page.get_by_role("tab", name="Firmware & Rollouts").click()
+                pw_expect(page.locator("#firmware-catalog")).to_contain_text("tna-30x.bin")
+                page.set_viewport_size({"width": 390, "height": 844})
+                page.wait_for_timeout(150)
+                mobile_fw_overflow = page.evaluate(
+                    "() => document.documentElement.scrollWidth - window.innerWidth"
+                )
+                assert mobile_fw_overflow <= 0, f"Mobile Firmware overflow detected: {mobile_fw_overflow}px"
+                _assert_axe_clean(page, "mobile 390x844 Firmware & Rollouts")
+            finally:
+                page.set_viewport_size({"width": 1280, "height": 800})
+                page.emulate_media(color_scheme="light")
+            pw_expect(page.locator("#firmware-catalog")).to_contain_text("aaaa")
+            pw_expect(page.locator("#firmware-catalog")).to_contain_text(
+                "Approved: tachyon TNA-301"
+            )
+            page.locator("#firmware-catalog").get_by_role(
+                "button", name="Use in approval: tna-30x.bin"
+            ).first.click()
+            pw_expect(page.locator("#firmware-approve [name=sha256]")).to_have_value(catalog_sha)
+            page.unroute("**/api/firmware/artifacts*")
+
+            # Reload against the real endpoint and wait for the artifacts
+            # response inside expect_response, so no fetch is left racing
+            # the reload and aborted.
+            with page.expect_response(
+                lambda r: "/api/firmware/artifacts" in r.url and r.status == 200,
+                timeout=10000,
+            ):
+                page.reload(wait_until="networkidle")
+                page.get_by_role("tab", name="Firmware & Rollouts").click()
+            pw_expect(page.locator("#firmware-catalog-list")).to_be_visible()
             pw_expect(page.locator("#rollout-devices input[type=checkbox]").first).to_be_visible()
             pw_expect(page.locator("#rollout-list")).to_be_visible()
 

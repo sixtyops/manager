@@ -187,10 +187,21 @@
           <h2>Step 1 &amp; 2: Upload &amp; approve firmware</h2>
           <p class="subcopy">Upload a vendor firmware file (Manager verifies its checksum automatically), then say which radio model and starting version can safely upgrade to it.</p>
           <form id="firmware-upload">
-            <label>Step 1 — Firmware file<input name="file" type="file" required></label>
+            <div id="firmware-dropzone" class="dropzone">
+              <p class="dropzone-title">Drag a firmware file here, or choose a file below.</p>
+              <label>Step 1 — Firmware file<input name="file" type="file" required aria-describedby="firmware-file-info"></label>
+              <p id="firmware-file-info" class="item-meta" aria-live="polite">No file selected.</p>
+            </div>
             <button type="submit" class="button primary">Upload firmware</button>
           </form>
           <div id="firmware-upload-status" role="status"></div>
+
+          <section id="firmware-catalog" aria-labelledby="firmware-catalog-heading">
+            <h3 id="firmware-catalog-heading" class="subhead">Uploaded firmware</h3>
+            <div id="firmware-catalog-list" class="stack">
+              <p class="subcopy">Loading uploaded firmware…</p>
+            </div>
+          </section>
 
           <h3 class="subhead">Step 2 — Approve upgrade path</h3>
           <form id="firmware-approve">
