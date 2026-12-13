@@ -2,6 +2,8 @@
 
 #[path = "read/diag.rs"]
 mod diag;
+#[path = "read/identity.rs"]
+mod identity;
 #[expect(
     clippy::duplicate_mod,
     reason = "Wave reuses the Tachyon TLS source in the Manager build."
@@ -28,6 +30,7 @@ use crate::read_contract::{
     Credential, ExpectedIdentity, Fingerprint, Identity, ReadError, Role, Target,
 };
 use diag::{json_key_summary, nested_key_summary};
+use identity::resolve_hardware_identity as resolve_identity;
 use tls::{PinVerifier, Refusal};
 
 const TOKEN: &str = "x-auth-token";
@@ -76,7 +79,8 @@ struct Model {
 struct Running {
     #[serde(flatten)]
     model: Model,
-    serial_number: String,
+    serial_number: Option<String>,
+    mac: Option<String>,
     firmware_version: String,
 }
 
@@ -253,7 +257,9 @@ impl Reader<'_> {
     ) -> Result<WaveReadOutcome> {
         let (device, device_bytes) = self.get::<Device<Running>>("/device", Some(token)).await?;
         let running = device.identification;
-        let has_serial = !running.serial_number.trim().is_empty();
+        let serial = running.serial_number.as_deref();
+        let has_serial = serial.is_some_and(|s| !s.trim().is_empty());
+        let resolved = resolve_identity(serial, running.mac.as_deref());
         let has_firmware = !running.firmware_version.trim().is_empty();
         if let Err(error) = verify_model(&running.model, expected) {
             tracing::warn!(
@@ -262,17 +268,18 @@ impl Reader<'_> {
                 keys = %json_key_summary(&device_bytes),
                 detail_keys = %nested_key_summary(&device_bytes, &["identification"]),
                 has_serial = has_serial,
+                has_identity = resolved.is_some(),
                 has_firmware = has_firmware,
                 "ubiquiti.read_rejected"
             );
             return Err(error);
         }
-        if !has_serial
+        if resolved.is_none()
             || !has_firmware
             || expected
                 .verified_serial
                 .as_ref()
-                .is_some_and(|serial| serial != &running.serial_number)
+                .is_some_and(|serial| resolved.as_ref() != Some(serial))
         {
             tracing::warn!(
                 step = "device",
@@ -280,6 +287,7 @@ impl Reader<'_> {
                 keys = %json_key_summary(&device_bytes),
                 detail_keys = %nested_key_summary(&device_bytes, &["identification"]),
                 has_serial = has_serial,
+                has_identity = resolved.is_some(),
                 has_firmware = has_firmware,
                 "ubiquiti.read_rejected"
             );
@@ -308,10 +316,13 @@ impl Reader<'_> {
             return Err(ReadError::IdentityMismatch.into());
         }
 
+        let Some(serial) = resolved else {
+            return Err(ReadError::IdentityMismatch.into());
+        };
         Ok(WaveReadOutcome::Verified {
             identity: Identity {
                 model: running.model.model,
-                serial: running.serial_number,
+                serial,
                 role,
                 firmware: running.firmware_version,
                 interface_macs: Vec::new(),
