@@ -28,7 +28,7 @@ pub(crate) async fn should_yield_to_armed_config_job(
                  AND EXISTS (
                      SELECT 1 FROM armed_grants g
                      JOIN hardware_keys k ON k.id = g.key_id AND k.revoked_at IS NULL
-                     JOIN users u ON u.id = g.user_id AND u.enabled = 1
+                     JOIN users u ON u.id = g.user_id AND u.enabled = 1 AND u.role = 'admin'
                      WHERE g.plan_digest = lower(hex(a.intent_digest))
                        AND g.revoked_at IS NULL AND g.expires_at > unixepoch()
                  )

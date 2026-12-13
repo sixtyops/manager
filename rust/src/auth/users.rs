@@ -128,7 +128,7 @@ impl AuthService {
         if !new_enabled || (was_admin && new_role != Role::Admin) {
             sqlx::query(
                 "UPDATE armed_grants SET revoked_at = unixepoch() \
-                 WHERE user_id = ? AND consumed_at IS NULL AND revoked_at IS NULL",
+                 WHERE user_id = ? AND revoked_at IS NULL",
             )
             .bind(id)
             .execute(&mut *tx)

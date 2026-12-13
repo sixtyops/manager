@@ -625,3 +625,401 @@ fn hardware_attestation_enforces_path_len_constraint() -> Result<(), &'static st
     );
     Ok(())
 }
+
+#[test]
+fn scheduled_grant_expiry_caps_at_cutoff_and_rejects_far_or_stale_windows() {
+    let now_s = 1_800_000_000;
+    // Cutoff 2h away: expiry is the cutoff, not now + 24h and not now + 1h.
+    assert_eq!(
+        super::scheduled_grant_expiry(now_s, Some((now_s + 3600) * 1000), (now_s + 7200) * 1000)
+            .ok(),
+        Some(now_s + 7200)
+    );
+    // Cutoff exactly 24h away is allowed (advance signing bound).
+    assert_eq!(
+        super::scheduled_grant_expiry(now_s, Some(now_s * 1000), (now_s + 86_400) * 1000).ok(),
+        Some(now_s + 86_400)
+    );
+    // More than 24h away is rejected.
+    assert!(
+        super::scheduled_grant_expiry(
+            now_s,
+            Some((now_s + 86_400) * 1000),
+            (now_s + 90_000) * 1000
+        )
+        .is_err()
+    );
+    // Stale cutoff and missing/inverted start are rejected.
+    assert!(
+        super::scheduled_grant_expiry(now_s, Some((now_s - 7200) * 1000), now_s * 1000).is_err()
+    );
+    assert!(super::scheduled_grant_expiry(now_s, None, (now_s + 3600) * 1000).is_err());
+    assert!(
+        super::scheduled_grant_expiry(now_s, Some((now_s + 3600) * 1000), (now_s + 3600) * 1000)
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn bound_grant_stops_counting_after_demotion_revocation_or_key_revoke() {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    crate::bootstrap::storage::MIGRATIONS
+        .run(&pool)
+        .await
+        .unwrap();
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, password_hash, role) VALUES ('boss', '', 'admin') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let key_id: i64 = sqlx::query_scalar(
+        "INSERT INTO hardware_keys (user_id, credential_id, public_key_sec1, label) \
+         VALUES (?, ?, ?, 'k') RETURNING id",
+    )
+    .bind(user_id)
+    .bind(vec![1u8; 16])
+    .bind(vec![2u8; 65])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let digest = "ab".repeat(32);
+    let grant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO armed_grants (plan_digest, window_key, key_id, user_id, sign_count, armed_at, expires_at, consumed_at) \
+         VALUES (?, 'sched:w', ?, ?, 1, unixepoch(), unixepoch() + 3600, unixepoch()) RETURNING id",
+    )
+    .bind(&digest)
+    .bind(key_id)
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id, job_id) VALUES (?, 7)")
+        .bind(grant_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        super::rollout_grant_is_active(&mut conn, &digest, "sched:w", 7)
+            .await
+            .unwrap()
+    );
+    // Demotion between stage and activate kills the bound grant.
+    sqlx::query("UPDATE users SET role='viewer' WHERE id=?")
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !super::rollout_grant_is_active(&mut conn, &digest, "sched:w", 7)
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE users SET role='admin' WHERE id=?")
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        super::rollout_grant_is_active(&mut conn, &digest, "sched:w", 7)
+            .await
+            .unwrap()
+    );
+    // Explicit revocation (demote/disable/Global Stop path) also kills it.
+    sqlx::query("UPDATE armed_grants SET revoked_at=unixepoch() WHERE id=?")
+        .bind(grant_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !super::rollout_grant_is_active(&mut conn, &digest, "sched:w", 7)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !super::grant_is_active_by_id(&mut conn, grant_id)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn verify_binds_held_scheduled_rollout_and_rejects_terminal_states() {
+    use axum::{Extension, ServiceExt, body::Body, extract::Request, http::StatusCode};
+    use std::convert::Infallible;
+
+    async fn send(
+        mut app: impl ServiceExt<Request, Response = axum::response::Response, Error = Infallible>,
+        request: Request,
+    ) -> axum::response::Response {
+        app.call(request).await.unwrap()
+    }
+    async fn fixture(
+        status: &str,
+    ) -> (
+        axum::Router,
+        sqlx::SqlitePool,
+        i64,
+        SigningKey,
+        Vec<u8>,
+        i64,
+    ) {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::bootstrap::storage::MIGRATIONS
+            .run(&pool)
+            .await
+            .unwrap();
+        let user_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role) VALUES ('test-admin', '', 'admin') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let key = SigningKey::from_bytes((&[7u8; 32]).into()).unwrap();
+        let cred = vec![9u8; 16];
+        let _key_id: i64 = sqlx::query_scalar(
+            "INSERT INTO hardware_keys (user_id, credential_id, public_key_sec1, label) VALUES (?,?,?,'k') RETURNING id",
+        )
+        .bind(user_id)
+        .bind(&cred)
+        .bind(key.verifying_key().to_sec1_point(false).as_bytes())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let now_s: i64 = sqlx::query_scalar("SELECT unixepoch()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let challenge = vec![42u8; 32];
+        let challenge_id: i64 = sqlx::query_scalar(
+            "INSERT INTO arming_challenges (challenge,user_id,purpose,plan_digest,window_key,expires_at) VALUES (?,?,'arm',?,'sched:w',unixepoch()+120) RETURNING id",
+        )
+        .bind(&challenge)
+        .bind(user_id)
+        .bind("ab".repeat(32))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO firmware_rollouts (status,window_key,cutoff_utc_ms,ramp_ordinal,job_id,plan_digest,scheduled,start_utc_ms) VALUES (?, 'sched:w', ?, 1, 'fw-1', ?, 1, ?)",
+        )
+        .bind(status)
+        .bind((now_s + 7200) * 1000)
+        .bind("ab".repeat(32))
+        .bind((now_s + 3600) * 1000)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let origin = Url::parse("https://manager.example").unwrap();
+        let app = super::web::admin_router(pool.clone(), &origin, Vec::new())
+            .layer(Extension(crate::auth::Admin::for_test()));
+        (app, pool, challenge_id, key, cred, now_s)
+    }
+    async fn verify(
+        app: axum::Router,
+        challenge_id: i64,
+        key: &SigningKey,
+        cred: &[u8],
+    ) -> axum::http::StatusCode {
+        let (client, auth, sig) =
+            signed_assertion(5, 1, "https://manager.example", &[42u8; 32], key);
+        let body = json!({
+            "challenge_id": challenge_id,
+            "credential_id": URL_SAFE_NO_PAD.encode(cred),
+            "client_data_json": URL_SAFE_NO_PAD.encode(&client),
+            "authenticator_data": URL_SAFE_NO_PAD.encode(&auth),
+            "signature": URL_SAFE_NO_PAD.encode(&sig),
+        });
+        let request = Request::post("/api/arming/verify")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = send(app, request).await;
+        response.status()
+    }
+    // Held scheduled rollout: expiry is the cutoff, never now + 1h manual.
+    let (app, pool, cid, key, cred, now_s) = fixture("held").await;
+    assert_eq!(verify(app, cid, &key, &cred).await, StatusCode::OK);
+    let expires_at: i64 = sqlx::query_scalar("SELECT expires_at FROM armed_grants")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(expires_at, now_s + 7200);
+    assert!(expires_at > now_s + 3600);
+    for status in ["cancelled", "complete"] {
+        let (app, pool, cid, key, cred, _) = fixture(status).await;
+        assert_ne!(
+            verify(app, cid, &key, &cred).await,
+            StatusCode::OK,
+            "{status}"
+        );
+        let grants: i64 = sqlx::query_scalar("SELECT count(*) FROM armed_grants")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(grants, 0, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn revoking_key_marks_consumed_bound_grants_revoked() {
+    use axum::{Extension, ServiceExt, body::Body, extract::Request};
+    use std::convert::Infallible;
+
+    async fn send(
+        mut app: impl ServiceExt<Request, Response = axum::response::Response, Error = Infallible>,
+        request: Request,
+    ) -> axum::response::Response {
+        app.call(request).await.unwrap()
+    }
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    crate::bootstrap::storage::MIGRATIONS
+        .run(&pool)
+        .await
+        .unwrap();
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, password_hash, role) VALUES ('test-admin', '', 'admin') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let key_id: i64 = sqlx::query_scalar(
+        "INSERT INTO hardware_keys (user_id, credential_id, public_key_sec1, label) VALUES (?,?,?,'k') RETURNING id",
+    )
+    .bind(user_id)
+    .bind(vec![1u8; 16])
+    .bind(vec![2u8; 65])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let grant_id: i64 = sqlx::query_scalar(
+        "INSERT INTO armed_grants (plan_digest, window_key, key_id, user_id, sign_count, armed_at, expires_at, consumed_at) VALUES (?, 'sched:w', ?, ?, 1, unixepoch(), unixepoch()+3600, unixepoch()) RETURNING id",
+    )
+    .bind("ab".repeat(32))
+    .bind(key_id)
+    .bind(user_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id, job_id) VALUES (?, 7)")
+        .bind(grant_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let origin = Url::parse("https://manager.example").unwrap();
+    let app = super::web::admin_router(pool.clone(), &origin, Vec::new())
+        .layer(Extension(crate::auth::Admin::for_test()));
+    let request = Request::builder()
+        .method("DELETE")
+        .uri(format!("/api/arming/keys/{key_id}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = send(app, request).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let revoked_at: Option<i64> =
+        sqlx::query_scalar("SELECT revoked_at FROM armed_grants WHERE id=?")
+            .bind(grant_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(revoked_at.is_some());
+}
+
+#[tokio::test]
+async fn verify_is_rejected_while_global_stop_is_engaged() {
+    use axum::{Extension, ServiceExt, body::Body, extract::Request, http::StatusCode};
+    use std::convert::Infallible;
+
+    async fn send(
+        mut app: impl ServiceExt<Request, Response = axum::response::Response, Error = Infallible>,
+        request: Request,
+    ) -> axum::response::Response {
+        app.call(request).await.unwrap()
+    }
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    crate::bootstrap::storage::MIGRATIONS
+        .run(&pool)
+        .await
+        .unwrap();
+    let user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, password_hash, role) VALUES ('test-admin', '', 'admin') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let key = SigningKey::from_bytes((&[7u8; 32]).into()).unwrap();
+    let cred = vec![9u8; 16];
+    sqlx::query(
+        "INSERT INTO hardware_keys (user_id, credential_id, public_key_sec1, label) VALUES (?,?,?,'k')",
+    )
+    .bind(user_id)
+    .bind(&cred)
+    .bind(key.verifying_key().to_sec1_point(false).as_bytes())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let challenge_id: i64 = sqlx::query_scalar(
+        "INSERT INTO arming_challenges (challenge,user_id,purpose,plan_digest,window_key,expires_at) VALUES (?,?,'arm',?,'manual:w',unixepoch()+120) RETURNING id",
+    )
+    .bind(vec![42u8; 32])
+    .bind(user_id)
+    .bind("ab".repeat(32))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE config_stop SET actor='test-admin', reason='halt', stopped_at=unixepoch() WHERE singleton=1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let origin = Url::parse("https://manager.example").unwrap();
+    let app = super::web::admin_router(pool.clone(), &origin, Vec::new())
+        .layer(Extension(crate::auth::Admin::for_test()));
+    let (client, auth, sig) = signed_assertion(5, 1, "https://manager.example", &[42u8; 32], &key);
+    let make_request = |app: axum::Router| {
+        let body = json!({
+            "challenge_id": challenge_id,
+            "credential_id": URL_SAFE_NO_PAD.encode(&cred),
+            "client_data_json": URL_SAFE_NO_PAD.encode(&client),
+            "authenticator_data": URL_SAFE_NO_PAD.encode(&auth),
+            "signature": URL_SAFE_NO_PAD.encode(&sig),
+        });
+        let request = Request::post("/api/arming/verify")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        send(app, request)
+    };
+    let response = make_request(app.clone()).await;
+    assert_ne!(response.status(), StatusCode::OK);
+    let grants: i64 = sqlx::query_scalar("SELECT count(*) FROM armed_grants")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(grants, 0);
+    // The challenge was not consumed: after Clear Stop the same
+    // assertion arms successfully.
+    sqlx::query(
+        "UPDATE config_stop SET actor=NULL, reason=NULL, stopped_at=NULL WHERE singleton=1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let response = make_request(app).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}

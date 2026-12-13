@@ -134,6 +134,8 @@ pub(super) struct Rollout {
     pub status: Status,
     pub window_key: String,
     pub cutoff_utc_ms: i64,
+    pub start_utc_ms: Option<i64>,
+    pub scheduled: bool,
     pub ramp_ordinal: i64,
     pub held_device_id: Option<i64>,
     pub held_reason: Option<String>,
@@ -157,6 +159,8 @@ pub(super) enum RolloutError {
     Transition,
     #[error("device is not the rollout head")]
     Stale,
+    #[error("Scheduled maintenance window has not opened yet.")]
+    NotYetOpen,
     #[error(transparent)]
     Attempt(#[from] AttemptError),
     #[error(transparent)]
@@ -195,6 +199,8 @@ fn rollout_from(row: &sqlx::sqlite::SqliteRow) -> Result<Rollout, RolloutError> 
         status: Status::parse(&status).ok_or(RolloutError::Transition)?,
         window_key: row.try_get("window_key")?,
         cutoff_utc_ms: row.try_get("cutoff_utc_ms")?,
+        start_utc_ms: row.try_get("start_utc_ms")?,
+        scheduled: row.try_get::<i64, _>("scheduled")? != 0,
         ramp_ordinal: row.try_get("ramp_ordinal")?,
         held_device_id: row.try_get("held_device_id")?,
         held_reason: row.try_get("held_reason")?,
@@ -245,7 +251,17 @@ async fn hold(
 }
 
 mod persistence;
-pub(crate) use persistence::{create, members};
+pub(super) mod present;
+mod schedule;
+pub(crate) use persistence::{create_scheduled, members};
+pub(crate) use schedule::next_window;
+
+/// True when a scheduled rollout must stay queued until `start_utc_ms`.
+pub(super) fn not_yet_open(rollout: &Rollout, now_utc_ms: i64) -> bool {
+    // Fail closed: a scheduled rollout with no start time never opens.
+    (rollout.scheduled && rollout.start_utc_ms.is_none())
+        || rollout.start_utc_ms.is_some_and(|start| now_utc_ms < start)
+}
 
 /// Decide the next dispatch. Stop, cutoff, or failed live eligibility
 /// freezes the rollout at the head; nothing later is dispatched.
@@ -267,6 +283,9 @@ pub(super) async fn next_dispatch(
             });
         }
         Status::Queued | Status::Running => {}
+    }
+    if not_yet_open(&rollout, now_utc_ms) {
+        return Err(RolloutError::NotYetOpen);
     }
     let Some(head) = head(db, rollout_id).await? else {
         sqlx::query("UPDATE firmware_rollouts SET status='complete' WHERE id=? AND status IN ('queued','running')")
@@ -521,6 +540,7 @@ pub(crate) use web::{
 
 #[cfg(test)]
 mod tests {
+    use super::persistence::create;
     use super::*;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     use std::collections::HashSet;
@@ -885,5 +905,139 @@ mod tests {
                 reason: "ineligible".into()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn scheduled_rollout_refuses_before_start_and_dispatches_at_exact_start() {
+        let pool = pool().await;
+        // 03:00 CT window in UTC ms: start 9_000, cutoff 9_000 + 45min.
+        let id = create_scheduled(
+            &pool,
+            "sched:2026-12-15T03:00..04:00@America/Chicago",
+            11_700,
+            3,
+            true,
+            Some(9_000),
+            &evidence(),
+            &HashSet::new(),
+            fleet(),
+        )
+        .await
+        .unwrap();
+        // 02:59 CT: refused, rollout stays queued, nothing held or failed.
+        assert!(matches!(
+            next_dispatch(&pool, id, 8_999, false, true).await,
+            Err(RolloutError::NotYetOpen)
+        ));
+        let rollout = load(&pool, id).await.unwrap();
+        assert_eq!(rollout.status, Status::Queued);
+        assert!(rollout.scheduled);
+        assert_eq!(rollout.start_utc_ms, Some(9_000));
+        // Exact start instant is allowed.
+        assert_eq!(
+            next_dispatch(&pool, id, 9_000, false, true).await.unwrap(),
+            Decision::Dispatch { device_id: 4 }
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_digest_binds_window_start_cutoff_and_scheduled_flag() {
+        // Each variant gets its own fresh database so the rollout id is
+        // identical; only scheduled, start, or cutoff can differ.
+        let manual_pool = pool().await;
+        let manual = create(
+            &manual_pool,
+            "w",
+            9_999,
+            1,
+            &evidence(),
+            &HashSet::new(),
+            fleet(),
+        )
+        .await
+        .unwrap();
+        let scheduled_pool = pool().await;
+        let scheduled = create_scheduled(
+            &scheduled_pool,
+            "w",
+            9_999,
+            1,
+            true,
+            Some(1_000),
+            &evidence(),
+            &HashSet::new(),
+            fleet(),
+        )
+        .await
+        .unwrap();
+        let other_start_pool = pool().await;
+        let other_start = create_scheduled(
+            &other_start_pool,
+            "w",
+            9_999,
+            1,
+            true,
+            Some(2_000),
+            &evidence(),
+            &HashSet::new(),
+            fleet(),
+        )
+        .await
+        .unwrap();
+        let other_cutoff_pool = pool().await;
+        let other_cutoff = create_scheduled(
+            &other_cutoff_pool,
+            "w",
+            8_888,
+            1,
+            true,
+            Some(1_000),
+            &evidence(),
+            &HashSet::new(),
+            fleet(),
+        )
+        .await
+        .unwrap();
+        let digests = [
+            load(&manual_pool, manual).await.unwrap().plan_digest,
+            load(&scheduled_pool, scheduled).await.unwrap().plan_digest,
+            load(&other_start_pool, other_start)
+                .await
+                .unwrap()
+                .plan_digest,
+            load(&other_cutoff_pool, other_cutoff)
+                .await
+                .unwrap()
+                .plan_digest,
+        ];
+        assert_ne!(digests[0], digests[1]);
+        assert_ne!(digests[1], digests[2]);
+        assert_ne!(digests[1], digests[3]);
+        assert!(digests.iter().all(|d| d.len() == 64));
+    }
+
+    #[tokio::test]
+    async fn concurrent_step_calls_dispatch_the_head_device_once() {
+        let pool = pool().await;
+        let id = create(
+            &pool,
+            "race",
+            9_999,
+            1,
+            &evidence(),
+            &HashSet::new(),
+            fleet(),
+        )
+        .await
+        .unwrap();
+        let (first, second) = tokio::join!(
+            next_dispatch(&pool, id, 100, false, true),
+            next_dispatch(&pool, id, 100, false, true),
+        );
+        let dispatched = [first, second]
+            .iter()
+            .filter(|r| matches!(r, Ok(Decision::Dispatch { device_id: 4 })))
+            .count();
+        assert_eq!(dispatched, 1);
     }
 }

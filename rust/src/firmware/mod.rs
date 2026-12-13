@@ -210,6 +210,7 @@ impl Artifact {
 pub(crate) fn router(store: Store) -> Router {
     Router::new()
         .route("/api/firmware/approve", post(approve))
+        .route("/api/firmware/next-window", get(rollout::next_window))
         .route("/api/firmware/eligibility", get(eligibility))
         .route("/api/firmware/attempts", post(dispatch::create_attempt))
         .route("/api/firmware/attempts/{id}", get(dispatch::get_attempt))

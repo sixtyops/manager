@@ -6,7 +6,6 @@ use axum::{
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::SqlitePool;
 
 use crate::auth::Admin;
 
@@ -15,9 +14,10 @@ use super::super::{
     attempt::State as AttemptState,
     dispatch::{self, CreateAttempt},
 };
+use super::present::{api_error, audit, grant_is_active, rollout_error, view};
 use super::{
-    Decision, Evidence, Kind, Rollout, RolloutError, Status, Target, cancel, create, load, members,
-    next_dispatch, record_result, resume,
+    Decision, Evidence, Kind, Status, Target, cancel, create_scheduled, load, next_dispatch,
+    not_yet_open, record_result, resume,
 };
 
 #[derive(Deserialize)]
@@ -25,9 +25,13 @@ use super::{
 pub(crate) struct CreateRollout {
     sha256: String,
     device_ids: Vec<i64>,
+    #[serde(default)]
     window_key: String,
+    #[serde(default)]
     cutoff_utc_ms: i64,
     ramp_ordinal: i64,
+    #[serde(default)]
+    scheduled: bool,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +55,32 @@ pub(crate) async fn create_rollout(
     Extension(admin): Extension<Admin>,
     Json(input): Json<CreateRollout>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let now_utc_ms = Timestamp::now().as_millisecond();
+    // Scheduled rollouts ignore caller window values; the server resolves
+    // the window from settings. Manual rollouts keep the existing contract.
+    let resolved = if input.scheduled {
+        match super::schedule::resolve_next(&store.database, now_utc_ms, Some(input.ramp_ordinal))
+            .await
+        {
+            Ok(window)
+                if window.start_utc_ms < window.cutoff_utc_ms
+                    && now_utc_ms < window.cutoff_utc_ms =>
+            {
+                Some(window)
+            }
+            Ok(_) => {
+                return Err(api_error(
+                    StatusCode::CONFLICT,
+                    "Scheduled maintenance window has expired.",
+                ));
+            }
+            Err(error) => {
+                return Err(api_error(StatusCode::CONFLICT, error.message()));
+            }
+        }
+    } else {
+        None
+    };
     if input.sha256.len() != 64
         || !input
             .sha256
@@ -58,9 +88,10 @@ pub(crate) async fn create_rollout(
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         || input.device_ids.is_empty()
         || input.device_ids.iter().any(|id| *id <= 0)
-        || input.cutoff_utc_ms <= Timestamp::now().as_millisecond()
-        || input.window_key.trim().is_empty()
-        || input.window_key.chars().count() > 200
+        || resolved.is_none()
+            && (input.cutoff_utc_ms <= now_utc_ms
+                || input.window_key.trim().is_empty()
+                || input.window_key.chars().count() > 200)
         || input.ramp_ordinal <= 0
     {
         return Err(api_error(
@@ -68,6 +99,14 @@ pub(crate) async fn create_rollout(
             "Invalid firmware rollout request.",
         ));
     }
+    let (window_key, cutoff_utc_ms, start_utc_ms) = match &resolved {
+        Some(window) => (
+            window.window_key.clone(),
+            window.cutoff_utc_ms,
+            Some(window.start_utc_ms),
+        ),
+        None => (input.window_key.clone(), input.cutoff_utc_ms, None),
+    };
     let mut requested = input.device_ids.clone();
     requested.sort_unstable();
     requested.dedup();
@@ -234,11 +273,13 @@ pub(crate) async fn create_rollout(
             version: target_versions[0].clone(),
         });
     }
-    let id = create(
+    let id = create_scheduled(
         &store.database,
-        &input.window_key,
-        input.cutoff_utc_ms,
+        &window_key,
+        cutoff_utc_ms,
         input.ramp_ordinal,
+        input.scheduled,
+        start_utc_ms,
         &evidence,
         &HashSet::new(),
         targets,
@@ -283,8 +324,8 @@ pub(crate) async fn list_rollouts(
     State(store): State<Store>,
     Extension(_admin): Extension<Admin>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let rows = sqlx::query_as::<_, (i64, String, String, String, Option<String>, String)>(
-        "SELECT id, status, plan_digest, window_key, held_reason, created_at \
+    let rows = sqlx::query_as::<_, (i64, String, String, String, Option<String>, String, i64, Option<i64>, i64)>(
+        "SELECT id, status, plan_digest, window_key, held_reason, created_at, scheduled, start_utc_ms, cutoff_utc_ms \
          FROM firmware_rollouts ORDER BY id DESC LIMIT 25",
     )
     .fetch_all(&store.database)
@@ -298,7 +339,17 @@ pub(crate) async fn list_rollouts(
     let rollouts: Vec<Value> = rows
         .into_iter()
         .map(
-            |(id, status, plan_digest, window_key, held_reason, created_at)| {
+            |(
+                id,
+                status,
+                plan_digest,
+                window_key,
+                held_reason,
+                created_at,
+                scheduled,
+                start_utc_ms,
+                cutoff_utc_ms,
+            )| {
                 json!({
                     "id": id,
                     "status": status,
@@ -306,6 +357,9 @@ pub(crate) async fn list_rollouts(
                     "window_key": window_key,
                     "held_reason": held_reason,
                     "created_at": created_at,
+                    "scheduled": scheduled != 0,
+                    "start_utc_ms": start_utc_ms,
+                    "cutoff_utc_ms": cutoff_utc_ms,
                 })
             },
         )
@@ -404,6 +458,12 @@ async fn step(store: &Store, admin: &Admin, id: i64) -> Result<(), (StatusCode, 
         )
     })?;
     let now_utc_ms = Timestamp::now().as_millisecond();
+    if not_yet_open(&rollout, now_utc_ms) {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "Scheduled maintenance window has not opened yet.",
+        ));
+    }
     if !stopped && now_utc_ms >= rollout.cutoff_utc_ms {
         next_dispatch(&store.database, id, now_utc_ms, false, false)
             .await
@@ -468,6 +528,8 @@ async fn step(store: &Store, admin: &Admin, id: i64) -> Result<(), (StatusCode, 
                 first_step: rollout.status == Status::Queued,
                 starting_version,
                 target_version,
+                start_utc_ms: rollout.start_utc_ms,
+                cutoff_utc_ms: rollout.cutoff_utc_ms,
             },
         )
         .await;
@@ -507,94 +569,11 @@ async fn step(store: &Store, admin: &Admin, id: i64) -> Result<(), (StatusCode, 
     Ok(())
 }
 
-async fn grant_is_active(
-    db: &SqlitePool,
-    rollout: &Rollout,
-) -> Result<bool, (StatusCode, Json<Value>)> {
-    let first = rollout.status == Status::Queued;
-    sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM armed_grants g \
-         JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL \
-         JOIN users u ON u.id=g.user_id AND u.enabled=1 \
-         LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id \
-         WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL \
-           AND g.expires_at>unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?) \
-           AND (?=0 OR g.consumed_at IS NULL))",
-    )
-    .bind(&rollout.plan_digest)
-    .bind(&rollout.window_key)
-    .bind(rollout.id)
-    .bind(first)
-    .fetch_one(db)
-    .await
-    .map_err(|_| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Hardware arming state is unavailable.",
-        )
-    })
-}
-
-async fn view(db: &SqlitePool, rollout: &Rollout) -> Result<Value, (StatusCode, Json<Value>)> {
-    Ok(json!({
-        "id": rollout.id,
-        "job_id": rollout.job_id,
-        "status": rollout.status.as_str(),
-        "window_key": rollout.window_key,
-        "plan_digest": rollout.plan_digest,
-        "held_device_id": rollout.held_device_id,
-        "held_reason": rollout.held_reason,
-        "members": members(db, rollout.id).await.map_err(|error| rollout_error(&error))?,
-    }))
-}
-
-async fn audit(
-    db: &SqlitePool,
-    admin: &Admin,
-    event: &str,
-    id: i64,
-) -> Result<(), (StatusCode, Json<Value>)> {
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await.map_err(|_| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Firmware rollout audit failed.",
-        )
-    })?;
-    admin.record(&mut tx, event, id).await.map_err(|_| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Firmware rollout audit failed.",
-        )
-    })?;
-    tx.commit().await.map_err(|_| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Firmware rollout audit failed.",
-        )
-    })?;
-    Ok(())
-}
-
-fn rollout_error(error: &RolloutError) -> (StatusCode, Json<Value>) {
-    let detail = error.to_string();
-    let status = match error {
-        RolloutError::Empty | RolloutError::Invalid => StatusCode::BAD_REQUEST,
-        RolloutError::Transition | RolloutError::Stale | RolloutError::Attempt(_) => {
-            StatusCode::CONFLICT
-        }
-        RolloutError::Database(sqlx::Error::RowNotFound) => StatusCode::NOT_FOUND,
-        RolloutError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    api_error(status, &detail)
-}
-
-fn api_error(status: StatusCode, detail: &str) -> (StatusCode, Json<Value>) {
-    (status, Json(json!({"detail":detail})))
-}
 use std::collections::HashSet;
 
 #[cfg(test)]
 mod tests {
+    use super::super::persistence::create;
     use super::*;
     use crate::{auth::Admin, bootstrap::storage::Database, recovery::SecretStore};
     use axum::{Router, ServiceExt, body::Body, extract::Request, routing::get};

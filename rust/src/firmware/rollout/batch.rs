@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use tokio::task::JoinSet;
 
-use super::{Rollout, RolloutError, Status, hold, load};
+use super::{Rollout, RolloutError, Status, hold, load, not_yet_open};
 use crate::{
     auth::Admin,
     firmware::{
@@ -139,13 +139,19 @@ pub(super) async fn execute_wave(
             Json(json!({"detail": "Global Stop state is unavailable."})),
         )
     })?;
+    let now_utc_ms = Timestamp::now().as_millisecond();
+    if not_yet_open(&rollout, now_utc_ms) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"detail": "Scheduled maintenance window has not opened yet."})),
+        ));
+    }
     let candidates = select_wave_candidates(&store.database, id, max_concurrent)
         .await
         .map_err(|error| err_response(&error))?;
     let Some(first_candidate) = candidates.first() else {
         return Ok(());
     };
-    let now_utc_ms = Timestamp::now().as_millisecond();
     if stopped {
         hold(&store.database, id, Some(first_candidate.device_id), "stop")
             .await
@@ -219,6 +225,8 @@ pub(super) async fn execute_wave(
                     first_step: false,
                     starting_version: member.starting_version,
                     target_version: member.target_version,
+                    start_utc_ms: rollout.start_utc_ms,
+                    cutoff_utc_ms: rollout.cutoff_utc_ms,
                 },
             )
             .await;
@@ -293,9 +301,10 @@ pub(super) async fn execute_wave(
 fn err_response(error: &RolloutError) -> (StatusCode, Json<Value>) {
     let status = match error {
         RolloutError::Empty | RolloutError::Invalid => StatusCode::BAD_REQUEST,
-        RolloutError::Transition | RolloutError::Stale | RolloutError::Attempt(_) => {
-            StatusCode::CONFLICT
-        }
+        RolloutError::Transition
+        | RolloutError::Stale
+        | RolloutError::NotYetOpen
+        | RolloutError::Attempt(_) => StatusCode::CONFLICT,
         RolloutError::Database(sqlx::Error::RowNotFound) => StatusCode::NOT_FOUND,
         RolloutError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -307,7 +316,8 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-    use crate::firmware::rollout::{Evidence, Kind, Target, create};
+    use crate::firmware::rollout::persistence::create;
+    use crate::firmware::rollout::{Evidence, Kind, Target};
 
     async fn test_db() -> Result<SqlitePool, Box<dyn std::error::Error>> {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()

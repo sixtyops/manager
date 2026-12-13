@@ -379,3 +379,20 @@ fn unknown_patch_fields_are_rejected_by_serde() {
     assert!(serde_json::from_str::<PatchUser>(r#"{"disabled":true}"#).is_ok());
     assert!(serde_json::from_str::<PatchUser>(r#"{"role":"superuser"}"#).is_err());
 }
+
+#[tokio::test]
+async fn demoting_admin_revokes_already_consumed_bound_grants() -> TestResult {
+    let (_dir, auth, token) = harness().await?;
+    let (victim, _) = make_user(&auth, &token, "bound.admin", Role::Admin).await?;
+    insert_armed_grant(&auth, victim.id, 9).await?;
+    // Simulate a rollout-bound grant: consumed and bound to a dispatch.
+    sqlx::query("UPDATE armed_grants SET consumed_at = unixepoch() WHERE user_id = ?")
+        .bind(victim.id)
+        .execute(&auth.db)
+        .await?;
+    assert!(grant_revoked_at(&auth, victim.id).await?.is_none());
+    auth.update_user(Some(&token), victim.id, Ok(patch_role(Role::Viewer)))
+        .await?;
+    assert!(grant_revoked_at(&auth, victim.id).await?.is_some());
+    Ok(())
+}
