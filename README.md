@@ -94,6 +94,7 @@ The app listens on port 8000. See [docs/deployment.md](docs/deployment.md) for d
 - **[Scheduled Firmware Queue](docs/gradual-rollout.md)** — Queue order, ramp, cutoff, and recovery
 - **[Rust Standards](docs/rust-standards.md)** — Manager 2.0 Rust engineering and safety rules
 - **[API Reference](docs/api.md)** — REST endpoints and WebSocket protocol
+- **[MCP Server](docs/mcp-setup.md)** — Read-only stdio MCP tools and fleet config-hinting prompts for operator AI agents
 - **[Architecture](docs/architecture.md)** — Current v1 design and data flow
 - **[Troubleshooting](docs/troubleshooting.md)** — Top failure modes with symptom → diagnose → recover
 
