@@ -173,6 +173,7 @@ async fn three_field_device_polls_discovers_and_syncs_site() {
         parent_device_id: None,
         username: Some(zeroize::Zeroizing::new("synthetic-user".into())),
         password: Some(zeroize::Zeroizing::new("synthetic-password".into())),
+        approved_fingerprint: None,
     };
     let id = inventory
         .change(&actor, Change::SaveDevice(None, input))

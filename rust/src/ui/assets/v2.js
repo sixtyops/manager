@@ -10,6 +10,8 @@ const state = {
   activeKeyCount: 0,
   activeTab: 'fleet',
   confirmCallback: null,
+  fleetRefreshTimer: null,
+  pendingProbe: null,
 };
 
 function updateOnboarding() {
@@ -92,7 +94,10 @@ async function api(path, options = {}) {
     data = { detail: text };
   }
   if (!response.ok) {
-    throw Error(data.detail || `Request failed (${response.status})`);
+    if (response.status === 401 || response.status === 403) stopFleetRefresh();
+    const err = Error(data.detail || `Request failed (${response.status})`);
+    err.status = response.status;
+    throw err;
   }
   return data;
 }
@@ -166,6 +171,46 @@ function switchTab(name) {
   }
   for (const panel of $$('.tab-panel')) {
     panel.hidden = panel.id !== `panel-${name}`;
+  }
+  updateFleetAutoRefresh();
+}
+
+function deviceIsDiscovering(d) {
+  const status = value(d, 'measured_status', 'status').toLowerCase();
+  return Boolean(
+    d.pinned
+    && status !== 'online'
+    && !d.pending_fingerprint
+    && !d.last_seen_at
+    && !d.last_seen,
+  );
+}
+
+function fleetNeedsRefresh() {
+  return state.devices.some(
+    (d) => d.pending_fingerprint || deviceIsDiscovering(d) || value(d, 'vendor') === 'unknown',
+  );
+}
+
+function stopFleetRefresh() {
+  if (state.fleetRefreshTimer) {
+    window.clearInterval(state.fleetRefreshTimer);
+    state.fleetRefreshTimer = null;
+  }
+}
+
+function updateFleetAutoRefresh() {
+  const wanted = state.activeTab === 'fleet' && !document.hidden && fleetNeedsRefresh();
+  if (wanted && !state.fleetRefreshTimer) {
+    state.fleetRefreshTimer = window.setInterval(() => {
+      if (state.activeTab !== 'fleet' || document.hidden) {
+        updateFleetAutoRefresh();
+        return;
+      }
+      loadFleet();
+    }, 3000);
+  } else if (!wanted) {
+    stopFleetRefresh();
   }
 }
 
@@ -314,11 +359,16 @@ function renderFleet() {
 
   for (const d of filtered) {
     const status = value(d, 'measured_status', 'status').toLowerCase();
+    const discovering = deviceIsDiscovering(d);
     const tr = node('tr');
-    if (status === 'offline' || status === 'unreachable' || status === 'error') {
-      tr.className = 'row-danger';
+    if (status === 'online') {
+      // No row tint for a healthy radio.
     } else if (d.pending_fingerprint) {
       tr.className = 'row-warning';
+    } else if (discovering) {
+      // Neutral while Manager completes first discovery.
+    } else {
+      tr.className = 'row-danger';
     }
 
     const ipCell = node('td', value(d, 'ip', 'name', 'id'), 'mono');
@@ -338,9 +388,26 @@ function renderFleet() {
     const roleCell = node('td', value(d, 'role').toUpperCase());
 
     const statusCell = node('td');
-    const cue = status === 'online' ? '● ' : d.pending_fingerprint ? '▲ ' : '■ ';
-    const tone = status === 'online' ? 'online' : d.pending_fingerprint ? 'warning' : 'offline';
-    const label = d.pending_fingerprint && status !== 'online' ? 'pin pending' : status;
+    let cue;
+    let tone;
+    let label;
+    if (status === 'online') {
+      cue = '● ';
+      tone = 'online';
+      label = 'online';
+    } else if (d.pending_fingerprint) {
+      cue = '▲ ';
+      tone = 'warning';
+      label = 'needs trust';
+    } else if (discovering) {
+      cue = '◌ ';
+      tone = 'info';
+      label = 'discovering…';
+    } else {
+      cue = '■ ';
+      tone = 'offline';
+      label = status === 'unknown' || status === '—' ? 'offline' : status;
+    }
     statusCell.append(node('span', `${cue}${label}`, `pill ${tone}`));
 
     const fwCell = node('td', value(d, 'firmware_version', 'firmware'), 'mono');
@@ -476,16 +543,40 @@ async function loadFleet() {
     renderFleet();
     updateOnboarding();
     updateFreshness();
+    updateFleetAutoRefresh();
   } catch (e) {
+    if (e.status === 401 || e.status === 403) stopFleetRefresh();
     setInlineError('#fleet-error', `Could not load fleet inventory: ${e.message}`, loadFleet);
     fillEmpty($('#fleet-rows'), 9, 'Inventory unavailable.');
   }
 }
 
+function resetDeviceTrustPanel() {
+  state.pendingProbe = null;
+  $('#device-trust-panel').hidden = true;
+  $('#device-probe-status').textContent = '';
+  $('#device-trust-row').hidden = true;
+  $('#device-trust-fingerprint').textContent = '';
+  $('#device-trust-connect').hidden = true;
+  $('#device-trust-anyway').hidden = true;
+}
+
 function openDeviceModal() {
   $('#device-dialog-error').textContent = '';
   $('#device-form').reset();
+  resetDeviceTrustPanel();
   $('#device-dialog').showModal();
+}
+
+async function submitDevice(payload, trusted) {
+  const created = await api('/api/devices', json(payload));
+  $('#device-dialog').close();
+  await loadFleet();
+  if (trusted) {
+    notice(`Added & trusted ${created.ip} — discovering radio details and site…`);
+  } else {
+    notice(`Added ${created.ip}. Click "Trust this radio" once Manager reads its certificate.`);
+  }
 }
 
 function showRollout(rollout) {
@@ -909,24 +1000,61 @@ function bindEvents() {
   // rest from the radio after the operator trusts its TLS certificate.
   $('#open-device-dialog').addEventListener('click', openDeviceModal);
   $('#device-cancel').addEventListener('click', () => $('#device-dialog').close());
+  $('#device-dialog').addEventListener('close', () => {
+    resetDeviceTrustPanel();
+    $('#device-form').reset();
+    $('#device-dialog-error').textContent = '';
+  });
+  const logoutForm = $('form[action="/logout"]');
+  if (logoutForm) logoutForm.addEventListener('submit', stopFleetRefresh);
   $('#device-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const formEl = ev.currentTarget;
-    const f = formData(formEl);
+    const f = formData(ev.currentTarget);
+    $('#device-dialog-error').textContent = '';
+    resetDeviceTrustPanel();
+    const payload = {
+      ip: f.ip.trim(),
+      username: f.username.trim(),
+      password: f.password,
+    };
+    state.pendingProbe = payload;
+    $('#device-trust-panel').hidden = false;
+    $('#device-probe-status').textContent = 'Contacting radio to read its TLS certificate…';
+    try {
+      const probed = await api('/api/devices/probe-tls', json({ ip: payload.ip }));
+      if (!state.pendingProbe || state.pendingProbe.ip !== payload.ip) return;
+      $('#device-trust-fingerprint').textContent = probed.fingerprint;
+      $('#device-trust-row').hidden = false;
+      $('#device-probe-status').textContent = 'Confirm this fingerprint belongs to the radio, then trust it.';
+      $('#device-trust-connect').hidden = false;
+      state.pendingProbe = { ...payload, approved_fingerprint: probed.fingerprint };
+    } catch (e) {
+      if (!state.pendingProbe || state.pendingProbe.ip !== payload.ip) return;
+      $('#device-probe-status').textContent = e.message;
+      $('#device-trust-anyway').hidden = false;
+    }
+  });
+  $('#device-trust-connect').addEventListener('click', async () => {
+    if (!state.pendingProbe) return;
     $('#device-dialog-error').textContent = '';
     try {
-      const payload = {
-        ip: f.ip.trim(),
-        username: f.username.trim(),
-        password: f.password,
-      };
-      const created = await api('/api/devices', json(payload));
-      $('#device-dialog').close();
-      await loadFleet();
-      notice(`Added ${created.ip}. Click "Trust this radio" once Manager reads its certificate.`);
+      await submitDevice(state.pendingProbe, true);
     } catch (e) {
       $('#device-dialog-error').textContent = e.message;
     }
+  });
+  $('#device-trust-anyway').addEventListener('click', async () => {
+    if (!state.pendingProbe) return;
+    $('#device-dialog-error').textContent = '';
+    const { approved_fingerprint: _ignored, ...payload } = state.pendingProbe;
+    try {
+      await submitDevice(payload, false);
+    } catch (e) {
+      $('#device-dialog-error').textContent = e.message;
+    }
+  });
+  $('#device-trust-back').addEventListener('click', () => {
+    resetDeviceTrustPanel();
   });
 
   // Hardware YubiKey registration
@@ -1198,6 +1326,7 @@ async function start() {
   $('#rollout-create [name=window_key]').value = utc;
   await refreshAll();
   window.setInterval(loadStop, 15000);
+  document.addEventListener('visibilitychange', updateFleetAutoRefresh);
 }
 
 document.addEventListener('DOMContentLoaded', start);

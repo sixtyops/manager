@@ -154,8 +154,43 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             device_dialog.get_by_label("Radio IP address").fill("100.66.52.249")
             device_dialog.get_by_label("Radio login username").fill("admin")
             device_dialog.get_by_label("Radio login password").fill("bench-device-password")
+
+            # Inline TLS trust: the probe is stubbed because no lab radio
+            # answers at this address in the gate. The real probe endpoint
+            # is covered by Rust unit tests against a local TLS listener.
+            import json as _gate_json
+
+            probed_fingerprint = "0123456789abcdef" * 4
+            created_bodies: list[dict] = []
+
+            def _mock_probe(route):
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=_gate_json.dumps(
+                        {"ip": "100.66.52.249", "fingerprint": probed_fingerprint}
+                    ),
+                )
+
+            def _capture_create(route):
+                created_bodies.append(_gate_json.loads(route.request.post_data or "{}"))
+                route.continue_()
+
+            page.route("**/api/devices/probe-tls*", _mock_probe)
+            page.route("**/api/devices", _capture_create)
             device_dialog.get_by_role("button", name="Add radio").click()
+            device_dialog.locator("#device-trust-fingerprint").wait_for(
+                state="visible", timeout=10000
+            )
+            assert probed_fingerprint in device_dialog.locator(
+                "#device-trust-fingerprint"
+            ).inner_text()
+            device_dialog.get_by_role("button", name="Trust & connect").click()
             device_dialog.wait_for(state="hidden", timeout=10000)
+            assert created_bodies, "POST /api/devices was not sent"
+            assert created_bodies[-1].get("approved_fingerprint") == probed_fingerprint
+            page.unroute("**/api/devices/probe-tls*")
+            page.unroute("**/api/devices")
 
             page.get_by_role("cell", name="100.66.52.249").wait_for(timeout=10000)
             page.get_by_role("cell", name="Unassigned").wait_for(timeout=10000)
@@ -190,6 +225,67 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                 if screenshot_dir and tab_name == "Fleet":
                     page.screenshot(path=str(Path(screenshot_dir) / "desktop-dark-fleet.png"), full_page=True)
             page.emulate_media(color_scheme="light")
+
+            # 4b2. A pending-fingerprint radio renders "needs trust" (never
+            # red offline) with the Trust button and a trust count of 1.
+            import json as _json
+
+            def _mock_pending(route):
+                url = route.request.url
+                if "/api/aps" in url:
+                    body = {
+                        "aps": [
+                            {
+                                "id": 9902,
+                                "ip": "100.66.52.250",
+                                "site_id": 91,
+                                "vendor": "unknown",
+                                "model": "unknown",
+                                "role": "ap",
+                                "parent_device_id": None,
+                                "status": "offline",
+                                "last_seen_at": None,
+                                "last_seen": None,
+                                "last_error": "trust_pending",
+                                "firmware_version": None,
+                                "observed_snmp_location": None,
+                                "snmp_location_mismatch": False,
+                                "pending_fingerprint": "ab" * 32,
+                                "pinned": False,
+                            }
+                        ]
+                    }
+                elif "/api/cpes" in url:
+                    body = {"cpes": []}
+                elif "/api/sites" in url:
+                    body = {
+                        "sites": [
+                            {
+                                "id": 91,
+                                "name": "Lab Bench A",
+                                "location": None,
+                                "latitude": None,
+                                "longitude": None,
+                            }
+                        ]
+                    }
+                else:
+                    body = {}
+                route.fulfill(status=200, content_type="application/json", body=_json.dumps(body))
+
+            page.route("**/api/aps*", _mock_pending)
+            page.route("**/api/cpes*", _mock_pending)
+            page.route("**/api/switches*", _mock_pending)
+            page.route("**/api/sites*", _mock_pending)
+            page.reload(wait_until="domcontentloaded")
+            page.locator("#fleet-rows .pill.warning", has_text="needs trust").first.wait_for(timeout=10000)
+            page.get_by_role("button", name="Trust this radio").wait_for(timeout=10000)
+            assert page.locator("#kpi-pins").inner_text().strip() == "1"
+            _assert_axe_clean(page, "desktop light pending-trust Fleet")
+            page.unroute("**/api/aps*")
+            page.unroute("**/api/cpes*")
+            page.unroute("**/api/switches*")
+            page.unroute("**/api/sites*")
 
             # 4c. SNMP location mismatch badge + YubiKey-routed fix action, in
             # both themes. The fleet API is stubbed for this render check only;
@@ -238,7 +334,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
 
             page.route("**/api/aps*", _mock_fleet)
             page.route("**/api/sites*", _mock_fleet)
-            page.reload(wait_until="networkidle")
+            page.reload(wait_until="domcontentloaded")
             page.get_by_text(
                 'Radio says "Radio Tower TX" · Site expects "Lab Bench A"'
             ).wait_for(timeout=10000)
@@ -289,7 +385,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.unroute("**/snmp-location/stage*")
             page.unroute("**/api/aps*")
             page.unroute("**/api/sites*")
-            page.reload(wait_until="networkidle")
+            page.reload(wait_until="domcontentloaded")
             page.get_by_role("cell", name="100.66.52.249").wait_for(timeout=10000)
 
             # 5. Global Stop modal opens cleanly, Escape dismisses it, and activation updates UI.

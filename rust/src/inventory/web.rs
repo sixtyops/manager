@@ -25,6 +25,7 @@ pub(crate) fn router(inventory: Inventory) -> Router {
             axum::routing::put(edit_site).delete(delete_site),
         )
         .route("/api/devices", post(create_device))
+        .route("/api/devices/probe-tls", post(super::probe::probe_tls))
         .route(
             "/api/devices/{id}",
             axum::routing::put(edit_device).delete(delete_device),

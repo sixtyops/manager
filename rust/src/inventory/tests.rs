@@ -48,6 +48,7 @@ pub(super) fn device(site_id: i64) -> DeviceInput {
         parent_device_id: None,
         username: Some(Zeroizing::new("synthetic-user".into())),
         password: Some(Zeroizing::new("synthetic-password".into())),
+        approved_fingerprint: None,
     }
 }
 
@@ -113,6 +114,7 @@ fn minimal_device(ip: [u8; 4]) -> DeviceInput {
         parent_device_id: None,
         username: Some(Zeroizing::new("synthetic-user".into())),
         password: Some(Zeroizing::new("synthetic-password".into())),
+        approved_fingerprint: None,
     }
 }
 
@@ -253,6 +255,174 @@ async fn snmp_location_syncs_unassigned_device_and_flags_explicit_site_mismatch(
     let listed = inventory.devices("ap", None, 100, 0).await.unwrap();
     let listed_explicit = listed.iter().find(|d| d.id == explicit).unwrap();
     assert!(listed_explicit.snmp_location_mismatch);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn apis_expose_pending_fingerprint_pinned_and_last_error() {
+    let root = tempfile::tempdir().unwrap();
+    let (inventory, actor, site_id) = inventory(&root).await;
+    let database = &inventory.store.database;
+    let pending = inventory
+        .change(
+            &actor,
+            Change::SaveDevice(None, minimal_device([192, 0, 2, 71])),
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE devices SET pending_fingerprint = zeroblob(32), last_error = 'trust_pending'
+         WHERE id = ?",
+    )
+    .bind(pending)
+    .execute(database)
+    .await
+    .unwrap();
+    let expected_pending = "00".repeat(32);
+    let aps = inventory.devices("ap", None, 100, 0).await.unwrap();
+    let row = aps.iter().find(|d| d.id == pending).unwrap();
+    assert_eq!(
+        row.pending_fingerprint.as_deref(),
+        Some(expected_pending.as_str())
+    );
+    assert!(!row.pinned);
+    assert_eq!(row.last_error.as_deref(), Some("trust_pending"));
+    let topology = inventory.topology().await.unwrap();
+    let topo_row = &topology.devices[&pending];
+    assert_eq!(
+        topo_row.pending_fingerprint.as_deref(),
+        Some(expected_pending.as_str())
+    );
+    assert!(!topo_row.pinned);
+    assert_eq!(topo_row.last_error.as_deref(), Some("trust_pending"));
+    let cpes = inventory.devices("cpe", None, 100, 0).await.unwrap();
+    assert!(cpes.is_empty());
+    let mut pinned_input = minimal_device([192, 0, 2, 72]);
+    pinned_input.approved_fingerprint = Some("ab".repeat(32));
+    let pinned_id = inventory
+        .change(
+            &InventoryActor::admin_for_test(),
+            Change::SaveDevice(None, pinned_input),
+        )
+        .await
+        .unwrap();
+    let aps = inventory.devices("ap", None, 100, 0).await.unwrap();
+    let ap = aps.iter().find(|d| d.id == pinned_id).unwrap();
+    assert!(ap.pinned);
+    assert_eq!(ap.pending_fingerprint, None);
+    let _ = site_id;
+    database.close().await;
+}
+
+#[tokio::test]
+async fn approved_fingerprint_pins_atomically_on_create() {
+    let root = tempfile::tempdir().unwrap();
+    let (inventory, _actor, _site_id) = inventory(&root).await;
+    let database = &inventory.store.database;
+    let mut input = minimal_device([192, 0, 2, 73]);
+    input.approved_fingerprint = Some("cd".repeat(32));
+    let id = inventory
+        .change(
+            &InventoryActor::admin_for_test(),
+            Change::SaveDevice(None, input),
+        )
+        .await
+        .unwrap();
+    let row: (bool, bool, String, i64) = sqlx::query_as(
+        "SELECT pinned_fingerprint = zeroblob(0) OR length(pinned_fingerprint) = 32,
+                pending_fingerprint IS NULL, pin_approved_by, next_poll_at
+         FROM devices WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(database)
+    .await
+    .unwrap();
+    assert!(row.0);
+    assert!(row.1);
+    assert_eq!(row.2, "test-admin");
+    assert_eq!(row.3, 0);
+    let pin: Vec<u8> = sqlx::query_scalar("SELECT pinned_fingerprint FROM devices WHERE id = ?")
+        .bind(id)
+        .fetch_one(database)
+        .await
+        .unwrap();
+    assert_eq!(pin, vec![0xcd; 32]);
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE action = 'device.pin_approved' AND target = ?",
+    )
+    .bind(id.to_string())
+    .fetch_one(database)
+    .await
+    .unwrap();
+    assert_eq!(audits, 1);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn malformed_approved_fingerprint_is_rejected_without_create() {
+    let root = tempfile::tempdir().unwrap();
+    let (inventory, actor, _site_id) = inventory(&root).await;
+    let database = &inventory.store.database;
+    let mut input = minimal_device([192, 0, 2, 74]);
+    input.approved_fingerprint = Some("not-hex".into());
+    let result = inventory
+        .change(&actor, Change::SaveDevice(None, input))
+        .await;
+    assert!(matches!(result, Err(InventoryError::Input)));
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+        .fetch_one(database)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn non_admin_operator_with_approved_fingerprint_on_create_is_forbidden() {
+    let root = tempfile::tempdir().unwrap();
+    let (inventory, actor, _site_id) = inventory(&root).await;
+    let database = &inventory.store.database;
+    let mut input = minimal_device([192, 0, 2, 75]);
+    input.approved_fingerprint = Some("ef".repeat(32));
+    let result = inventory
+        .change(&actor, Change::SaveDevice(None, input))
+        .await;
+    assert!(matches!(result, Err(InventoryError::Forbidden)));
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+        .fetch_one(database)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    database.close().await;
+}
+
+#[tokio::test]
+async fn admin_with_approved_fingerprint_on_update_is_input_and_keeps_pin() {
+    let root = tempfile::tempdir().unwrap();
+    let (inventory, _actor, _site_id) = inventory(&root).await;
+    let database = &inventory.store.database;
+    let admin = InventoryActor::admin_for_test();
+    let mut create = minimal_device([192, 0, 2, 76]);
+    create.approved_fingerprint = Some("ab".repeat(32));
+    let id = inventory
+        .change(&admin, Change::SaveDevice(None, create))
+        .await
+        .unwrap();
+
+    let mut edit = minimal_device([192, 0, 2, 76]);
+    edit.username = None;
+    edit.password = None;
+    edit.approved_fingerprint = Some("cd".repeat(32));
+    let result = inventory
+        .change(&admin, Change::SaveDevice(Some(id), edit))
+        .await;
+    assert!(matches!(result, Err(InventoryError::Input)));
+    let pin: Vec<u8> = sqlx::query_scalar("SELECT pinned_fingerprint FROM devices WHERE id = ?")
+        .bind(id)
+        .fetch_one(database)
+        .await
+        .unwrap();
+    assert_eq!(pin, vec![0xab; 32]);
     database.close().await;
 }
 

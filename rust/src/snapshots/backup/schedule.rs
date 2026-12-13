@@ -92,7 +92,10 @@ impl Backups {
              LEFT JOIN config_backup_status b ON b.device_id = d.id
              WHERE d.id > ? AND d.vendor IN ('tachyon', 'cambium', 'ubiquiti') COLLATE NOCASE AND s.state = 'verified'
                AND d.pending_fingerprint IS NULL AND d.pinned_fingerprint IS NOT NULL
-               AND length(d.verified_serial) > 0 AND d.pin_approved_at <= ?
+               AND length(d.verified_serial) > 0
+               AND (d.pin_approved_at <= ?
+                    OR (d.observed_snmp_location IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM config_snapshots cs WHERE cs.device_id = d.id)))
                AND (b.last_success_at IS NULL OR b.last_success_at <= ?)
                AND NOT EXISTS (
                    SELECT 1 FROM queue_jobs q JOIN queue_backup_jobs b2 ON b2.job_id = q.id

@@ -324,6 +324,94 @@ async fn manual_completion_after_scan_prevents_scheduled_export() {
     assert!(backups.tasks.lock().await.is_empty());
 }
 
+#[tokio::test]
+async fn first_verified_discovery_is_due_for_immediate_backup_once() {
+    let (_directory, pool, backups) = fixture().await;
+    let now = backups.clock().utc_ms;
+    sqlx::query("UPDATE devices SET pin_approved_at = ? WHERE id = 1")
+        .bind(now.div_euclid(1_000))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let due = backups.due_backups(0, now).await.unwrap();
+    assert_eq!(due, [(1, "127.0.0.1".into())]);
+
+    sqlx::query(
+        "INSERT INTO config_snapshots (device_id, captured_at, schema_version, config_hash, generation, ciphertext)
+         VALUES (1, ?, 1, ?, 1, '')",
+    )
+    .bind(now)
+    .bind("0".repeat(64))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let due = backups.due_backups(0, now).await.unwrap();
+    assert!(due.is_empty(), "snapshot exists: no immediate re-backup");
+}
+
+#[tokio::test]
+async fn failed_first_backup_attempt_is_not_immediately_reselected() {
+    use crate::queue::backup::DAILY_INTERVAL_MS;
+
+    let (_directory, pool, backups) = fixture().await;
+    let now = backups.clock().utc_ms;
+    sqlx::query("UPDATE devices SET pin_approved_at = ? WHERE id = 1")
+        .bind(now.div_euclid(1_000))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM config_snapshots")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let due = backups.due_backups(0, now).await.unwrap();
+    assert_eq!(due, [(1, "127.0.0.1".into())]);
+
+    let reading = backups.clock();
+    let request =
+        LeaseRequest::new("first-backup-test", reading, reading.utc_ms + LEASE_MS).unwrap();
+    let day = now.div_euclid(DAILY_INTERVAL_MS);
+    let key = format!("backup:1:0:daily-{day}");
+    let lease = backups
+        .claim(1, "1", &key, &request)
+        .await
+        .unwrap()
+        .unwrap();
+    let ip = "127.0.0.1".parse().unwrap();
+    let device = target(&mut pool.acquire().await.unwrap(), ip)
+        .await
+        .unwrap()
+        .unwrap();
+    backups
+        .finish(
+            &lease,
+            ip,
+            &device,
+            "system:backup-scheduler",
+            &key,
+            Err(BackupFailure::ReadFailed),
+        )
+        .await
+        .unwrap();
+    backups.queue.forget_backup(&lease).await;
+
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM config_snapshots")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let due = backups.due_backups(0, now + 1_000).await.unwrap();
+    assert!(
+        due.is_empty(),
+        "failed recorded attempt must hold the daily cooldown: {due:?}"
+    );
+}
+
 mod alerts;
 
 #[tokio::test]

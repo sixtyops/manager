@@ -25,7 +25,10 @@ impl Inventory {
                 .await?;
         let rows: Vec<TopologyDevice> = sqlx::query_as(
             "SELECT s.id, s.ip, s.site_id, s.vendor, s.model, s.role, s.parent_device_id,
-                    s.last_seen_at, s.expires_at, d.firmware_version, d.observed_snmp_location,
+                    s.last_seen_at, s.expires_at, d.firmware_version, d.last_error,
+                    CASE WHEN d.pending_fingerprint IS NULL THEN NULL ELSE lower(hex(d.pending_fingerprint)) END AS pending_fingerprint,
+                    (d.pinned_fingerprint IS NOT NULL) AS pinned,
+                    d.observed_snmp_location,
                     CASE WHEN d.observed_snmp_location IS NOT NULL
                               AND trim(d.observed_snmp_location) <> ''
                               AND lower(trim(st.name)) <> 'unassigned'
