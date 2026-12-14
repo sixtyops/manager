@@ -102,6 +102,10 @@ impl SiteLease {
         }
         Ok(())
     }
+
+    pub(crate) fn retain(mut self) {
+        self.owner = None;
+    }
 }
 
 impl Drop for SiteLease {
@@ -318,5 +322,51 @@ impl Recovery {
             .await?;
         tx.commit().await?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cleanup, SiteLease};
+
+    #[tokio::test]
+    async fn retained_held_attempt_lease_blocks_another_attempt() -> Result<(), sqlx::Error> {
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        crate::bootstrap::storage::MIGRATIONS.run(&db).await?;
+        sqlx::query("INSERT INTO sites(id,name) VALUES(1,'site')")
+            .execute(&db)
+            .await?;
+        sqlx::query("INSERT INTO secret_versions VALUES ('s',1,'pending',1,'')")
+            .execute(&db)
+            .await?;
+        sqlx::query("INSERT INTO devices(id,ip,site_id,vendor,model,role,secret_id,secret_version) VALUES(1,'192.0.2.1',1,'tachyon','TNA-301','ap','s',1)")
+            .execute(&db)
+            .await?;
+        let cleanup = Cleanup::default();
+        let mut tx = db.begin().await?;
+        let lease = SiteLease::reserve(&mut tx, &db, &cleanup, 1, 10)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?;
+        tx.commit().await?;
+        lease.retain();
+
+        let retained: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM queue_site_leases WHERE site_id='1' AND job_id IS NOT NULL)",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert!(retained, "held attempt must keep its site lease");
+        let mut tx = db.begin().await?;
+        assert!(
+            SiteLease::reserve(&mut tx, &db, &cleanup, 1, 11)
+                .await?
+                .is_none()
+        );
+        tx.rollback().await?;
+        cleanup.drain().await;
+        Ok(())
     }
 }

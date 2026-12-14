@@ -534,7 +534,11 @@ async fn create_attempt_inner(
     let attempt = Attempt::load(&store.database, id)
         .await
         .map_err(|_| internal(sqlx::Error::RowNotFound))?;
-    lease.release().await.map_err(internal)?;
+    if attempt.state == AttemptState::Held {
+        lease.retain();
+    } else {
+        lease.release().await.map_err(internal)?;
+    }
     Ok(attempt)
 }
 
