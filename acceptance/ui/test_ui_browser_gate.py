@@ -892,6 +892,28 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             ).first.click()
             pw_expect(page.locator("#firmware-approve [name=sha256]")).to_have_value(catalog_sha)
             page.unroute("**/api/firmware/artifacts*")
+
+            # Resume sends a resume_key. The server rejects an empty body with 422.
+            held_rollout = {"rollouts": [{"id": 7, "status": "held", "window_key": "2026-12-15",
+                                          "scheduled": False, "members": []}]}
+            resume_bodies = []
+
+            def _capture_resume(route):
+                resume_bodies.append(_fw_json.loads(route.request.post_data or "{}"))
+                route.fulfill(status=200, content_type="application/json",
+                              body=_fw_json.dumps({"id": 7, "status": "running"}))
+
+            page.route("**/api/firmware/rollouts", _fw_stub(held_rollout))
+            page.route("**/api/firmware/rollouts/7/resume", _capture_resume)
+            page.get_by_role("tab", name="Fleet").click()
+            page.get_by_role("tab", name="Firmware & Rollouts").click()
+            page.locator("#rollout-list").get_by_role("button", name="Resume").click()
+            pw_expect(page.locator("#notice")).to_contain_text("Rollout #7 resumed")
+            assert len(resume_bodies) == 1, resume_bodies
+            assert set(resume_bodies[0]) == {"resume_key"}, resume_bodies
+            assert resume_bodies[0]["resume_key"].startswith("rollout-7-"), resume_bodies
+            page.unroute("**/api/firmware/rollouts/7/resume")
+            page.unroute("**/api/firmware/rollouts")
             page.unroute("**/api/firmware/plan-preview*")
             page.unroute("**/api/firmware/releases*")
 

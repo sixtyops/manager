@@ -1987,8 +1987,10 @@ function rolloutCard(rollout) {
     });
   }
   if (state.meRole === 'admin' && status === 'held') {
+    // One key per card render. A repeated click resends the same key, and the server treats it as a no-op.
+    const resumeKey = `rollout-${id}-${crypto.randomUUID()}`;
     addButton('Resume', 'button small', async () => {
-      await api(`/api/firmware/rollouts/${encodeURIComponent(id)}/resume`, json({}));
+      await api(`/api/firmware/rollouts/${encodeURIComponent(id)}/resume`, json({ resume_key: resumeKey }));
       notice(`Rollout #${id} resumed.`);
       await loadRollouts();
     });
