@@ -64,6 +64,22 @@ pub enum StartupError {
     /// Active HTTP or database work did not finish before the shutdown deadline.
     #[error("The Manager shutdown deadline expired.")]
     ShutdownDeadline,
+    /// The scheduled firmware worker was enabled without a valid external alert target.
+    #[error(
+        "The scheduled firmware worker requires a valid MANAGER_AUDIT_SYSLOG_ADDR external alert target."
+    )]
+    FirmwareWorkerAlertTargetRequired,
+}
+
+fn validate_firmware_worker_alert_target(
+    firmware_worker_enabled: bool,
+    has_valid_syslog_target: bool,
+) -> Result<(), StartupError> {
+    if firmware_worker_enabled && !has_valid_syslog_target {
+        Err(StartupError::FirmwareWorkerAlertTargetRequired)
+    } else {
+        Ok(())
+    }
 }
 
 /// Load configuration, migrate SQLite, and serve HTTP until shutdown.
@@ -101,20 +117,24 @@ pub async fn serve_with_backup_clock(
         .map_err(StartupError::Signal)?;
 
     let database = storage::Database::open(&config.db_path).await?;
-    let (stop_syslog, syslog_stop) = watch::channel(false);
-    if let Ok(addr) = std::env::var("MANAGER_AUDIT_SYSLOG_ADDR") {
-        match crate::auth::syslog::SyslogTarget::parse(&addr) {
-            Ok(target) => {
-                crate::auth::syslog::start_audit_syslog_forwarder(
-                    database.pool().clone(),
-                    target,
-                    syslog_stop,
-                );
-            }
-            Err(_) => {
+    let syslog_target = std::env::var("MANAGER_AUDIT_SYSLOG_ADDR")
+        .ok()
+        .and_then(|addr| {
+            if let Ok(target) = crate::auth::syslog::SyslogTarget::parse(&addr) {
+                Some(target)
+            } else {
                 tracing::warn!("invalid MANAGER_AUDIT_SYSLOG_ADDR; audit forwarding disabled");
+                None
             }
-        }
+        });
+    validate_firmware_worker_alert_target(config.firmware_worker_enabled, syslog_target.is_some())?;
+    let (stop_syslog, syslog_stop) = watch::channel(false);
+    if let Some(target) = syslog_target {
+        crate::auth::syslog::start_audit_syslog_forwarder(
+            database.pool().clone(),
+            target,
+            syslog_stop,
+        );
     }
     config.validate_key_directory().await?;
     let mut backup_dir = config.db_path.as_os_str().to_owned();
@@ -382,5 +402,24 @@ mod tests {
         .expect("HTTP server must stop after the drain deadline");
         assert!(matches!(result, Err(StartupError::ShutdownDeadline)));
         Ok(())
+    }
+
+    #[test]
+    fn firmware_worker_without_syslog_target_fails_closed() {
+        let result = validate_firmware_worker_alert_target(true, false);
+        assert!(matches!(
+            result,
+            Err(StartupError::FirmwareWorkerAlertTargetRequired)
+        ));
+    }
+
+    #[test]
+    fn firmware_worker_disabled_needs_no_syslog_target() {
+        assert!(validate_firmware_worker_alert_target(false, false).is_ok());
+    }
+
+    #[test]
+    fn firmware_worker_with_syslog_target_starts() {
+        assert!(validate_firmware_worker_alert_target(true, true).is_ok());
     }
 }
