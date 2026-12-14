@@ -1577,10 +1577,11 @@ async function loadPlanPreview() {
   setHeroArm('Touch YubiKey to arm', false);
   try {
     const preview = await api('/api/firmware/plan-preview');
-    state.planPreview = preview;
+    // A stale plan can come back with no digest. Treat it as no rollout, so arming never signs an empty plan.
+    const rollout = preview.rollout && /^[0-9a-f]{64}$/.test(String(preview.rollout.plan_digest || '')) ? preview.rollout : null;
+    state.planPreview = { ...preview, rollout };
     const win = preview.window || {};
     const groups = Array.isArray(preview.groups) ? preview.groups : [];
-    const rollout = preview.rollout || null;
     if (!win.enabled) {
       windowEl.textContent = 'No maintenance schedule is set. Set one on the Settings tab.';
     } else {
