@@ -82,6 +82,7 @@ pub(super) async fn write_gate_allows(
             &mut conn,
             &gate.plan_digest,
             &gate.window_key,
+            crate::arming::DispatchJobKind::FirmwareRollout,
             rollout_id,
         )
         .await
@@ -428,7 +429,7 @@ mod gate_tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id, job_id) VALUES (?, 7)")
+        sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id, job_kind, job_id) VALUES (?, 'firmware_rollout', 7)")
             .bind(grant_id)
             .execute(&pool)
             .await

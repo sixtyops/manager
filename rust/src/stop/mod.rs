@@ -165,7 +165,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id, job_id) VALUES (?, 3)")
+        sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id, job_kind, job_id) VALUES (?, 'firmware_rollout', 3)")
             .bind(grant_id)
             .execute(&pool)
             .await
@@ -185,9 +185,15 @@ mod tests {
         // Pre-Stop grant stays revoked: resume requires fresh YubiKey arming.
         let mut conn = pool.acquire().await.unwrap();
         assert!(
-            !crate::arming::rollout_grant_is_active(&mut conn, &digest, "sched:w", 3)
-                .await
-                .unwrap()
+            !crate::arming::rollout_grant_is_active(
+                &mut conn,
+                &digest,
+                "sched:w",
+                crate::arming::DispatchJobKind::FirmwareRollout,
+                3
+            )
+            .await
+            .unwrap()
         );
     }
 
@@ -231,7 +237,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id, job_id) VALUES (?, 3)")
+        sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id, job_kind, job_id) VALUES (?, 'firmware_rollout', 3)")
             .bind(grant_id)
             .execute(&pool)
             .await
@@ -245,9 +251,15 @@ mod tests {
         assert_eq!(active, 0);
         let mut conn = pool.acquire().await.unwrap();
         assert!(
-            !crate::arming::rollout_grant_is_active(&mut conn, &digest, "sched:w", 3)
-                .await
-                .unwrap()
+            !crate::arming::rollout_grant_is_active(
+                &mut conn,
+                &digest,
+                "sched:w",
+                crate::arming::DispatchJobKind::FirmwareRollout,
+                3
+            )
+            .await
+            .unwrap()
         );
     }
 }

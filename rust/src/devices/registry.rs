@@ -88,7 +88,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: true,
+        supports_firmware: false,
     },
     ModelSpec {
         vendor: "cambium",
@@ -100,7 +100,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: true,
+        supports_firmware: false,
     },
     ModelSpec {
         vendor: "ubiquiti",
@@ -112,7 +112,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: true,
+        supports_firmware: false,
     },
     ModelSpec {
         vendor: "ubiquiti",
@@ -124,7 +124,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: true,
+        supports_firmware: false,
     },
     ModelSpec {
         vendor: "ubiquiti",
@@ -294,6 +294,13 @@ mod tests {
         assert!(!is_supported_tachyon_write_model("ePMP 4600"));
         assert!(!is_supported_tachyon_write_model("TNA-999"));
         assert!(!is_supported_tachyon_write_model(""));
+    }
+
+    #[test]
+    fn unmounted_drivers_do_not_advertise_firmware() {
+        for vendor in ["cambium", "ubiquiti"] {
+            assert!(models_for_vendor(vendor).all(|model| !model.supports_firmware));
+        }
     }
 
     #[test]
