@@ -803,6 +803,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                      "target": {"version": "1.15.2", "sha256": "b" * 64, "pinned": False},
                      "latest_stable": {"version": "1.15.2", "sha256": "b" * 64},
                      "releases": [
+                         {"version": "1.15.3.56001", "sha256": "d" * 64, "channel": "stable", "downloaded": False},
                          {"version": "1.15.2", "sha256": "b" * 64, "channel": "stable", "downloaded": True},
                          {"version": "1.15.0", "sha256": "c" * 64, "channel": "stable", "downloaded": True},
                      ]},
@@ -821,6 +822,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             pw_expect(page.locator("#hero-groups")).to_contain_text("Canary")
             pw_expect(page.get_by_role("button", name="Touch YubiKey to arm")).to_be_enabled()
             pw_expect(page.locator("#firmware-targets")).to_contain_text("Tachyon TNA-30x")
+            pw_expect(page.locator('#firmware-targets option[value="1.15.3.56001"]')).to_be_disabled()
             pw_expect(page.locator("#rollout-list")).to_be_visible()
             pw_expect(page.locator("#firmware-dropzone")).to_be_hidden()
             page.locator("#firmware-advanced > summary").click()

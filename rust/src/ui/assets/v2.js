@@ -1665,6 +1665,7 @@ function targetCard(fam) {
   for (const r of releases) {
     const opt = node('option', `${r.version}${r.channel && r.channel !== 'stable' ? ` (${r.channel})` : ''}${r.downloaded === false ? ' · not downloaded' : ''}`);
     opt.value = r.version;
+    opt.disabled = r.downloaded === false;
     select.append(opt);
   }
   const target = fam.target || {};
@@ -1755,6 +1756,8 @@ async function fetchFirmware(ev) {
     await Promise.all([loadReleases(), loadPlanPreview()]);
   } catch (e) {
     setStatus('#targets-status', e.message, true);
+    // A failed source can still leave new releases in other families.
+    await Promise.all([loadReleases(), loadPlanPreview()]);
   } finally {
     btn.disabled = false;
   }
