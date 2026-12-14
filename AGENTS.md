@@ -51,17 +51,17 @@ Operational how-to documents do not grant approval to exceed these limits.
 
 ### Must not do
 
-- Keep integration tests in `tests/integration` out of ordinary worker runs.
-  A worker assigned by the owner to a named dev host run under
+- Keep integration tests in `tests/integration` out of ordinary agent runs.
+  An owner on a named dev host run under
   [docs/dev-hardware-validation.md](docs/dev-hardware-validation.md#dev-host-run-procedure)
   may run only the integration tests named in that run brief, against the
   authorized dev host and dedicated lab devices.
 - Create, move, or push a release tag, bump the release version, or run the
   Release workflow. Release tags must be GPG-signed by the release key.
 - Only the epic owner merges, and only after every review, CI, sign-off, and bench
-  gate passes. Workers do not merge. Do not cancel a CI run, bypass a
+  gate passes. Other agents do not merge. Do not cancel a CI run, bypass a
   denial, or weaken a review gate.
-- Send direct Signal messages from owner or worker sessions.
+- Send direct Signal messages from owner or peer sessions.
 
 ### Stop and label agent:needs-human if
 
@@ -81,7 +81,7 @@ pytest -v
 docker build -t firmware-updater:ci .
 ```
 
-For an offline worker run, exclude the integration directory before `pytest -v`:
+For an offline run, exclude the integration directory before `pytest -v`:
 
 ```bash
 export PYTEST_ADDOPTS="--ignore=tests/integration"
@@ -139,25 +139,24 @@ paseo run --workspace "$ws"
 
 Use an assigned worktree when the task provides one.
 
-## Owner and worker roles
+## Owner and peer roles
 
 Read [the owner operations SOP](docs/owner-operations-sop.md) before owner work.
-It owns the fresh-start procedure, authority history, delegation, review routing,
+It owns the fresh-start procedure, authority history, review routing,
 and sign-off gates. Update it with lasting lessons.
 
-Each epic has one long-lived feature owner, as defined in the
-[feature owner model](https://github.com/isolson/personal-processes/blob/master/docs/feature-owner.md).
-The epic issue body is the owner's only memory. Workers complete one sub-issue each as followers.
-Hold overlapping work if ownership is unclear. The owner delegates implementation,
-investigation, testing, and detailed PR reviews. Obtain independent review;
-the owner cannot be the designated reviewer for its team's work. Reuse active
-agents for their own task and send review fixes to a new fix worker, as described
-in [the owner operations SOP](docs/owner-operations-sop.md#priority-and-delegation).
+Each epic has one long-lived feature owner under the
+[octopus model](https://github.com/isolson/agentic-processes/blob/master/docs/octopus.md).
+The owner does the work itself: design, code, tests, review fixes, and delivery.
+No coordinator or sub-worker. The epic issue body is the owner's only state.
+A second peer joins only for a distinct outcome behind an agreed interface, with
+its own issue, worktree, and PR. If files overlap or ownership is unclear, one
+peer does the work. Obtain independent review; the owner cannot be the
+designated reviewer for its own work.
 Preserve locks, budgets, cooldowns, and round limits. If capacity is full, queue work.
-Run delegated Paseo workers in `auto` permission mode with safety review on.
-Use the file-overlap worker schedule in the
-[owner operations SOP](docs/owner-operations-sop.md#priority-and-delegation).
+Run Paseo agents in `auto` permission mode with safety review on.
 Finish active fixes first.
+For human-triggered actions, send a message on Signal.
 Prioritize system functionality under North Star and one-right-way; defer website work.
 Keep the epic body, task assignees, evidence, and the next action current.
 
@@ -165,7 +164,7 @@ Read fresh `gh` state before reporting or acting on a PR. After a denied or
 failed command, read back state before retrying; the command may have changed it.
 Do not resolve another reviewer's thread. Engine and driver changes need bench
 proof on the exact head from the operator or an approved owner; a skip does not pass.
-Start worker completion messages with `DONE from <id> (<title>):`.
+Start completion messages with `DONE from <id> (<title>):`.
 
 ### Owner merge authority
 
@@ -173,7 +172,7 @@ The epic owner merges a PR after every review, CI, sign-off, and bench gate pass
 (operator decision, 2026-11-01; the repo lead held it until 2026-11-10).
 Use an explicit subject and an empty body. A merge does not approve a release, a production install, or a fleet rollout. Read back each merge on `main`. Follow
 [the owner operations SOP](docs/owner-operations-sop.md#review-merge-and-development-release-gates).
-Workers never merge.
+Other agents never merge.
 
 #### Slices and reviews
 
@@ -184,8 +183,7 @@ Workers never merge.
   runner, `updater/scheduler.py`, `updater/rollout_gate.py`, or
   `updater/database.py`. Also split a slice that plans more than about 300
   changed lines of engine code.
-- For each engine slice, ask a Luna worker at high reasoning to write a one-page
-  design note. The note lists every write boundary, every state, and the
+- For each engine slice, write a one-page design note at high reasoning. The note lists every write boundary, every state, and the
   fail-closed rule for each. Require the design to use only Manager's data and
   the device APIs it calls. Send one narrow hard open question to the advisor
   (see Models) at medium reasoning. Ask the reviewer to check the code against the note.
@@ -197,7 +195,7 @@ Workers never merge.
   does not make it worse, create a new slice issue in the epic and do not block
   the PR for that gap.
 - Assign one reviewer to each PR. Keep that reviewer for every review round and
-  ask them to check their earlier findings. Send fixes to a new fix worker.
+  ask them to check their earlier findings. The owner fixes the findings.
 - Hold the base during review. Merge `main` into a PR or rebuild it only to
   resolve a conflict.
 - Treat bench proof as its own gate. The designated reviewer approves the code.
@@ -205,18 +203,15 @@ Workers never merge.
 
 ## Models
 
-Use GPT workers only. Luna is the default. Use Sol only after Luna fails at a
-named step or for a hard design question named by a reviewer. For each
+Follow the [agent models](https://github.com/isolson/agentic-processes/blob/master/docs/worker-models.md) table. For each
 architecture decision, ask one advisor from the other provider for a design and
 follow that design: a Claude owner asks Astra, a Codex owner asks Fable. Never
 ask both. The owner asks the operator for major product and safety decisions and
 brings a recommendation. The owner brings an architecture decision to the operator
 only when the owner strongly disagrees with the advisor design. Follow the model
-routing in [the owner operations SOP](docs/owner-operations-sop.md#priority-and-delegation).
-Fable and Astra are never workers.
+routing in [the owner operations SOP](docs/owner-operations-sop.md#priority-and-peers).
+Fable and Astra are never peers.
 Verify installed provider, model, and reasoning IDs before launch.
-
-Give an architect's design to a coding worker for implementation.
 
 For Manager review-round caps or disputed findings, ask Astra once and record the
 ruling on the PR. The operator decides disputes that involve major product or

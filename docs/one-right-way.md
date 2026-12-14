@@ -61,13 +61,12 @@ Every engine or driver change needs real Tachyon bench proof on the exact PR
 head before merge. Unit tests do not prove device behavior. Only the operator names
 bench devices. The epic owner agent may merge under the operator's 2026-10-02
 delegation after independent review, current-head CI and sign-off, and any
-required exact-head bench proof pass. Worker agents do not merge. This
+required exact-head bench proof pass. Other agents do not merge. This
 delegation does not grant authority to write production devices or publish
 stable releases. This work never touches the Treehouse production fleet.
-The owner assigns bounded implementation, investigation, testing, and detailed
-review work to subagents under the
-[repository delegation rules](owner-operations-sop.md#priority-and-delegation).
-Delegation does not grant workers merge or release authority.
+The owner does the implementation, investigation, and testing itself under the
+[repository peer rules](owner-operations-sop.md#priority-and-peers).
+No other agent gets merge or release authority.
 
 ## Gaps, in priority order
 

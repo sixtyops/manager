@@ -5,36 +5,36 @@
 **Detail:** [AGENTS.md](../AGENTS.md#agent-rules) and [North Star v3](north-star.md) own
 repository authority and rules. This procedure explains how to apply them.
 Latest operator intent takes precedence. The loop limits in AGENTS.md apply to
-workers. Operational procedures below require the operator or an owner with
+every agent. Operational procedures below require the operator or an owner with
 explicit approval for the named action. Historical grants do not override
 those limits or task-specific restrictions. See the authority history below.
-Workers hand work to review; they do not merge or release. Shared hub
+Only the epic owner merges, after the gates. No agent releases. Shared hub
 procedures do not extend Manager authority.
 
 ### Anti-long-tail & PR rules (2026-12-11 reset)
 
 - **Vertical slices only:** Never queue a slice that adds new `dead_code` suppressions, `#[cfg(test)]`-only production vendor drivers, orphaned files under `rust/src/`, or empty `&[]` proof tables without a wired production caller.
-- **Deterministic linter first:** Every worker runs `python3 scripts/lint_manager.py` and Cargo/pytest checks before opening a PR. Prefer tightening deterministic lint rules over adding extra agentic review rounds.
-- **PR subject & description = agent prompt:** When launching a worker, pass a clear prompt and require the PR title to summarize that prompt and the PR body's `## Prompt` section to quote the exact prompt given to the agent.
+- **Deterministic linter first:** Every PR author runs `python3 scripts/lint_manager.py` and Cargo/pytest checks before opening a PR. Prefer tightening deterministic lint rules over adding extra agentic review rounds.
+- **PR subject & description = agent prompt:** Require the PR title to summarize the issue or prompt that started the work, and the PR body's `## Prompt` section to quote it exactly.
 - **v1-aligned UI & YubiKey arming:** Keep Manager 2.0 UI close to Python v1 (`monitor.html` + `UI_STYLE_GUIDE.md`), and require physical hardware YubiKey (FIDO2/WebAuthn) arming at the activation boundary for fleet-mutating work.
 
 ## Feature owner model
 
-**Key points:** One long-lived owner runs each epic. The epic body is its only memory.
+**Key points:** One long-lived owner runs each epic and does the work itself. The epic body is its only state.
 
-**Detail:** Follow the canonical [feature owner model](https://github.com/isolson/personal-processes/blob/master/docs/feature-owner.md).
+**Detail:** Follow the canonical [octopus model](https://github.com/isolson/agentic-processes/blob/master/docs/octopus.md) and [feature owner model](https://github.com/isolson/agentic-processes/blob/master/docs/feature-owner.md).
 The operator starts one owner for each epic, by desk, and talks to that owner
-directly. There is no PM, orchestrator, or standing repository lead in the
-current model. Older records may use these role names; confirm current ownership
+directly. There is no coordinator, PM, orchestrator, repository lead, or
+sub-worker in the current model. Older records may use these role names; confirm current ownership
 before using them. Keep the
 Context, Decisions with a why, Next, log, and sub-issues in the epic body.
-Workers are Luna. Each worker takes one sub-issue in a fresh session and a
-worktree, and ends with a `DONE` line. Never run two workers on dependent
-sub-issues. Keep at most three open PRs for each epic. For each decision, ask
+The owner does each sub-issue itself in a worktree. Do dependent sub-issues in
+order. A second peer joins only for a distinct outcome behind an agreed
+interface, with its own issue, worktree, and PR. Keep at most three open PRs for each epic. For each decision, ask
 one advisor from the other provider: a Claude owner asks Astra, a Codex owner
 asks Fable. Never ask both, and never use a panel. The advisor treats code as a
 liability and recommends the smallest change. Fable and Astra are never
-workers. No rotation is forced. Restart an owner from the epic body when its
+peers. No rotation is forced. Restart an owner from the epic body when its
 context is large, or when it idled more than 24 hours with an unblocked Next.
 
 ## Authority history
@@ -43,7 +43,7 @@ context is large, or when it idled more than 24 hours with an unblocked Next.
 
 **Detail:** Since 2026-11-01 the agent in charge merges ready PRs after every
 review, CI, sign-off, and bench gate passes. The repository lead held this right
-until 2026-11-10; the epic owner holds it now. Workers never merge. Before
+until 2026-11-10; the epic owner holds it now. Other agents never merge. Before
 2026-11-01 the operator merged in daily batches. A merge does not approve a release.
 See [Review, merge and development release gates](#review-merge-and-development-release-gates).
 
@@ -69,13 +69,13 @@ gives no exemption from locks or pacing gates.
    branch/head, queue, lock, budget, cooldown, review and fix-round evidence.
    Before reporting missing lab access, follow [Private access records](dev-hardware-validation.md#private-access-records).
    For dev host access, check the recorded SSH alias and private system record before reporting it missing.
-   An idle daemon does not prove that an event-started job or worker is idle.
-   Check `paseo permit ls` for pending worker requests at each wake. A request
+   An idle daemon does not prove that an event-started job or agent is idle.
+   Check `paseo permit ls` for pending agent requests at each wake. A request
    may not wake the owner. Allow only a task-authorized action, then read back
    the result. Do not bypass safety review.
    Keep the goal, ordered slices, assignees, operator waits, and next action current.
    For each open PR, check its current head, CI, review threads, labels, and
-   sign-off packet. Give findings to a worker. Reply `addressed in <sha>` after
+   sign-off packet. Fix the findings. Reply `addressed in <sha>` after
    a fix and leave Codex threads for Codex. Run each merged PR's named
    post-merge checks.
 3. Inspect all open PR file lists and relevant local retained diffs for overlap.
@@ -84,14 +84,14 @@ gives no exemption from locks or pacing gates.
 4. Select one dependency-ready system slice. Record assignee, scope, worktree,
    base/head and next action before building. Use an isolated worktree from
    fetched `origin/main`; keep the shared loop clone and other worktrees intact.
-5. Follow the review-fix rule in [Priority and delegation](#priority-and-delegation).
+5. Follow the review-fix rule in [Priority and peers](#priority-and-peers).
    Complete or hold the work with evidence. Append the result and next
    assignee and action to the epic log. Read back each GitHub mutation and durable status append.
 
-## Priority and delegation
+## Priority and peers
 
 **Key points:** System safety and working fleet management come before website
-polish. Run parallel workers when their files do not overlap.
+polish. The owner does the work. A second peer runs in parallel only when files do not overlap.
 
 **Detail:** Follow North Star and the one-right-way delivery order. Distinguish
 shipped behavior from target behavior. Fix current defects before new builds.
@@ -99,52 +99,44 @@ Defer website work while system priorities need attention; do not resume a
 parked website PR merely because CI or review passed. Record specific holds in
 live issues and durable status, rather than hardcoding their IDs into this SOP.
 Use proven management software and existing architecture before proposing a
-new tool or design. The owner owns the goal, directs the work, and tracks it
-through completion or until every remaining step needs an operator. It
-delegates implementation, investigation, testing, and detailed PR reviews.
-Run as many Luna workers in parallel as have no file overlap. Run workers that
-change the same rollout core file one after another: the `updater/app.py` job
-runner, `updater/scheduler.py`, `updater/rollout_gate.py`, or
-`updater/database.py`. Keep at most three open PRs for each epic.
-The owner does not perform these tasks, even for a small change. It must get
-independent review and cannot serve as the designated reviewer for work from
-its own team. If no worker capacity exists, leave the work queued.
+new tool or design. The owner owns the goal and does the work: implementation, investigation,
+testing, and review fixes, through completion or until every remaining step
+needs an operator. Do changes to the same rollout core file one after another:
+the `updater/app.py` job runner, `updater/scheduler.py`,
+`updater/rollout_gate.py`, or `updater/database.py`. Keep at most three open
+PRs for each epic. The owner must get independent review and cannot serve as
+the designated reviewer for its own work. If no capacity exists, leave the
+work queued.
 
 The shared review-fix loop stays off for Manager under [#599](https://github.com/sixtyops/manager/pull/599),
-because its shared script starts only Claude workers ([personal-processes #515](https://github.com/isolson/personal-processes/issues/515)).
-Send each review fix to a new Luna worker.
+because its shared script starts only Claude agents ([personal-processes #515](https://github.com/isolson/personal-processes/issues/515)).
+The owner fixes each review finding.
 
-The operator starts one owner for each epic. Every other agent
-is a follower: it completes one bounded assignment, reports evidence and any
-blocker to its owner, and stops. A follower does not create a wake job or
-delegate unless its brief explicitly asks it to. Hold overlapping work if two
-agents claim ownership of one epic, and report the conflict.
+The operator starts one owner for each epic. There are no followers or
+sub-workers. Hold overlapping work if two agents claim ownership of one epic,
+and report the conflict.
 
-When a pre-review, system review or designated review asks for changes, launch
-a new fix worker and name the review report in its brief. If the builder has
-unpushed work, run the fix worker in the builder's workspace and have it verify
-that work first. Reuse a worker only for a follow-up inside its own task, such
-as a test rerun.
+When a pre-review, system review or designated review asks for changes, the
+owner fixes them on its branch and names the review report in the fix commit
+or reply.
 
-Use GPT workers only. Use Luna as the default worker for nearly all work, including safety-path work
-at high reasoning. Assign docs and small code at low or medium reasoning. Assign
-pre-reviews, re-reviews, designated reviews, and bench or dev-host runs at high
-reasoning. Use Sol at medium only after Luna fails at a named step, or for a
-hard design question named by a reviewer. For each architecture decision, ask
+Choose models from the [agent models](https://github.com/isolson/agentic-processes/blob/master/docs/worker-models.md)
+table. Run pre-reviews, re-reviews, designated reviews, and bench or dev-host
+runs at high reasoning. For each architecture decision, ask
 the one advisor named in [Feature owner model](#feature-owner-model) for a design
 and follow that design. The owner asks the operator for major product and safety
 decisions and brings a recommendation. The owner brings an architecture decision
 to the operator only when the owner strongly disagrees with the advisor design.
-[AGENTS.md](../AGENTS.md#models) points here for model routing. Do not use Claude workers.
-Do not give implementation work to an architect; give its design to a coding worker.
+[AGENTS.md](../AGENTS.md#models) points here for model routing. An advisor
+gives a design; the owner implements it.
 Verify installed provider/model/thinking IDs before sending work. Follow the
-review-fix rule in [Priority and delegation](#priority-and-delegation). Preserve
-active jobs. Give each worker a bounded task with evidence. Assign one writer
-per branch. Honor
+review-fix rule in [Priority and peers](#priority-and-peers). Preserve
+active jobs. Assign one writer per branch. Honor
 the repository skill guidance; use factual copywriter/STE, and frontend-design
 plus UI guides when UI is in scope.
-Run delegated Paseo workers in `auto` permission mode with safety review on.
-Do not send direct Signal messages from owner or worker sessions. Check the
+Run Paseo agents in `auto` permission mode with safety review on.
+For human-triggered actions, send a message on Signal through the approved
+`ask-operator` workflow. Check the
 authorized private lab records and [hardware SOP](dev-hardware-validation.md)
 before asking the operator for access already provided. Keep private values out of
 the public repository.
@@ -156,24 +148,22 @@ rules. If the skill is unavailable, follow [AGENTS.md Writing and style](../AGEN
 and report that limit. Before handoff or merge, check changed text against both
 rules and verify its factual claims. Apply this gate to future edits to this
 SOP.
-Each assignment names intent, issue, exact files, dependencies, acceptance,
-required instructions, tests, forbidden actions, evidence path and handoff.
-Require progress updates and completion through a reviewable PR or a concrete
-blocker. Keep detailed logs outside owner context and summaries concise.
-For dev host runs, name the lock holder and give the worker the exact approved
+Each issue names intent, exact files, dependencies, acceptance, tests,
+forbidden actions, and evidence path. Complete it through a reviewable PR or a
+concrete blocker. Keep detailed logs outside owner context and summaries concise.
+For dev host runs, name the lock holder and use the exact approved
 backup, verify, and restore commands for the dev host over SSH with
 non-interactive `sudo -n`. Record the backup name as soon as the command
 returns.
 Require a backup listing and test extraction before deploy, and sandbox
-escalation for each HTTPS call to the dev host or lab devices. A worker
-`URLError` usually means the sandbox blocked the request; have the worker
-request escalation before diagnosing the endpoint.
+escalation for each HTTPS call to the dev host or lab devices. A
+`URLError` usually means the sandbox blocked the request; request escalation before diagnosing the endpoint.
 Reuse issues. Size each slice S/M; split L work before pickup. Mark `agent:ready`
 only after scope and dependencies are verified, including required hardware or
 access proof. A closed dependency alone is insufficient if acceptance proof is
-missing. Keep blocked work queued with named prerequisites. A direct delegated
-claim removes queued/ready and adds in-progress with readback; do not expose
-it to pickup while another worker owns it.
+missing. Keep blocked work queued with named prerequisites. A direct claim
+removes queued/ready and adds in-progress with readback; do not expose it to
+pickup while another agent owns it.
 Ask the user only for unresolved intent or a material product/safety decision.
 Do not ask routine preference or implementation questions. Report missing
 access, named bench proof or a protected-write denial as a technical
@@ -185,16 +175,16 @@ override task-specific approval requirements. If required access or proof is
 outside the named scope, report it as a missing prerequisite. Standing authority
 does not override a tool denial.
 
-### Follower handoff
+### Second peer
 
-**Key points:** A follower completes one bounded assignment and reports to its
-owner.
+**Key points:** A second peer owns one distinct outcome behind an agreed
+interface.
 
-**Detail:** Work in the assigned worktree and branch. Run the checks named in
-the brief. Do not grow the scope or start a wake job. Ask the owner about an
-unclear brief or new risk. Report the PR link, changes, check results, evidence,
-and open items. Start the completion message with
-`DONE from <id> (<title>):`. Stop when the assignment is done.
+**Detail:** Claim your own issue. Work in your own worktree and branch. Keep to
+the agreed files and pass the boundary test. Do not grow the scope or start a
+wake job. Record a wrong contract or new risk on the issue. Report the PR link,
+changes, check results, evidence, and open items. Start the completion message
+with `DONE from <id> (<title>):`. Stop when the outcome is delivered.
 
 ### Owner stop condition
 
@@ -304,7 +294,7 @@ not treat an unrelated bot comment as receipt proof.
 
 **Key points:** Exact-head evidence gates every handoff. A label is insufficient.
 
-**Detail:** Workers run full offline `pytest -v` in a compatible private
+**Detail:** The PR author runs full offline `pytest -v` in a compatible private
 environment before commit, plus scoped checks and documentation verification.
 Keep the shared test virtual environment outside `/tmp`; macOS may remove
 temporary files while a review is running.
@@ -325,12 +315,12 @@ The reviewer daemon checks every 120 seconds. It allows up to 20 runs per hour
 and 200 runs per day, with a 60-second cooldown. These limits apply only to
 reviews. Keep the existing locks, generic fix and pickup budgets, and review
 round limits. When the existing review process flags a PR for
-higher-level review, follow the model policy in [Priority and delegation](#priority-and-delegation).
-An independent Luna worker pre-reviews every PR against the system review
+higher-level review, follow the model policy in [Priority and peers](#priority-and-peers).
+An independent reviewer agent pre-reviews every PR against the system review
 criteria before it enters review. The pre-review checks that the PR can pass
 on the first round. A final pre-review reports all remaining findings in one
 pass. Record the review result and follow the review-fix rule in [Priority and
-delegation](#priority-and-delegation).
+peers](#priority-and-peers).
 Reviewers compare the PR with `git diff origin/main...HEAD`; the three-dot diff
 uses the merge base. A two-dot diff against newer `main` can show other merged
 PRs as reverts. If the review loop reports "no eligible PR" while CI runs,
@@ -345,9 +335,9 @@ merge. Then update open PRs from `main` in one pass, run benches one PR at a
 time, and collect designated approvals. Follow
 [Squash source checks](#squash-source-checks) before marking a PR ready.
 
-Before a merge batch, have a worker create a scratch worktree detached at the
+Before a merge batch, the owner creates a scratch worktree detached at the
 current `origin/main`. In batch order, squash-apply each queued PR at its
-approved head, then run the full offline test suite. The worker pushes nothing
+approved head, then runs the full offline test suite. The owner pushes nothing
 and removes the worktree when the trial ends. Move a PR to the next batch if
 it conflicts or introduces a test failure. The trial adds no approval; every
 merge gate still applies.
@@ -371,7 +361,7 @@ posted after merge is retrospective and cannot meet the pre-merge gate.
 
 If a merge occurs before the review proof is complete, preserve the event times
 and evidence. A missing or late review record does not by itself require an
-automatic code rollback. The owner delegates code and release-impact review,
+automatic code rollback. The owner gets an independent code and release-impact review,
 evaluates the returned evidence, and records a separate rollback decision. A
 later review does not change the pre-merge timeline.
 
@@ -394,10 +384,10 @@ that head, duplicate/overlap sweep, acceptance and post-merge check/rollback.
 Engine/driver changes also require named real-device bench evidence on that
 commit. Skips and synthetic tests do not provide bench proof. Missing, stale or
 unreadable evidence holds the action. A changed head needs fresh gates.
-The bench session-proof lane may be refused by a worker's safety reviewer.
+The bench session-proof lane may be refused by an agent's safety reviewer.
 The bench brief must cite the trusted wrapper lane and standing lab approval
 in [dev-hardware-validation.md](dev-hardware-validation.md).
-Start the bench worker with `--env LEAD_AP_ACCESS_FILE=<AP lab file>` and
+Start the bench run with `--env LEAD_AP_ACCESS_FILE=<AP lab file>` and
 `--env LEAD_SWITCH_ACCESS_FILE=<switch lab file>`. Use the private paths
 recorded under [Private access records](dev-hardware-validation.md#private-access-records),
 never paths from the repository. State in the brief that lab access is
@@ -414,9 +404,9 @@ valid head when the local reference is stale.
 the ready label. The owner uses the approved explicit subject and an empty
 merge body.
 
-**Detail:** Workers commit as the bot account. Before the owner applies
+**Detail:** Agents commit as the bot account. Before the owner applies
 `agent:ready-for-signoff`, inspect every source commit message, PR title, and
-PR body for co-author trailers and personal names. Ask a worker to remove any
+PR body for co-author trailers and personal names. Remove any
 such text before the PR enters the sign-off batch. Read back the merge subject,
 empty body, and resulting head on `main` after each owner merge.
 
@@ -456,7 +446,7 @@ configuration and each loop status; do not dump credential files or environments
 
 **Key points:** Use the current review-loop and dev-host procedures.
 
-**Detail:** Worker GitHub label edits do not wake the review loop; the owner re-adds `agent:review`. Set bench session-proof timeout to at least 600 seconds. Use the shared bench reservation in the dev hardware procedure. The sign-off packet usually arrives in about five minutes. When a safety reviewer requires live-write approval, use the approved
+**Detail:** Agent GitHub label edits do not wake the review loop; the owner re-adds `agent:review`. Set bench session-proof timeout to at least 600 seconds. Use the shared bench reservation in the dev hardware procedure. The sign-off packet usually arrives in about five minutes. When a safety reviewer requires live-write approval, use the approved
 `ask-operator` workflow and set `needs live-write`. Do not send a direct Signal
 message. Standing lab and dev-host approval is recorded in
 [dev-hardware-validation.md](dev-hardware-validation.md#lab-firmware-authority).
@@ -464,8 +454,8 @@ message. Standing lab and dev-host approval is recorded in
 ### Dev host runs
 
 The operator or the Manager owner under [AGENTS.md authority](../AGENTS.md#host-access)
-may run these procedures. A worker may run them only when the owner assigns the
-worker a named run.
+may run these procedures. A reviewer agent may run them only when the owner assigns it a
+named run.
 
 Follow [Reserve the shared bench](dev-hardware-validation.md#reserve-the-shared-bench)
 before starting a dev host write run. Release the lock at the end of the run.
@@ -474,8 +464,8 @@ Before any device write, save and verify the device config snapshot through
 Manager so a restore can be proved by comparison.
 
 Run integration tests with `pytest tests/integration -v --tb=no -rN` for the
-shared record. Keep full failure output only in a private mode-600 file; have
-the worker read it, summarize only sanitized details, and delete it.
+shared record. Keep full failure output only in a private mode-600 file; read
+it, summarize only sanitized details, and delete it.
 
 Run these observations in the discovered adapter clone:
 
@@ -496,7 +486,7 @@ bash dev-host/scripts/agent-issue-pickup.sh --status
 
 These labels are host-local examples; verify installed labels and top-level
 state/PID and interval. User-domain `launchctl list` alone can miss system jobs. Inspect
-event-started jobs, Paseo workers and locks as separate activity evidence.
+event-started jobs, Paseo agents and locks as separate activity evidence.
 Observed baseline: reviewer/pickup 3600s, review-fix 1800s, sync 120s. These
 are separate from the owner heartbeat; recheck them before any future override.
 
@@ -515,24 +505,21 @@ The supported packet preview is `bash "$hub/scripts/agent-signoff.sh" --config
 "$adapter/dev-host/config/sixtyops-manager-loop.env" --pr "$pr" --dry-run`.
 Set hub/adapter from verified paths. Load the reviewer bot identity before
 posting or regenerating a sign-off packet. Publication still uses normal gates.
-For a follow-up inside a worker's own task, the verified CLI supports `paseo
-send "$worker_id" --prompt-file "$task_file" --no-wait`. For review findings,
-launch a new worker with a brief that names the review report. If the builder
-has unpushed work, use the builder's workspace and require the new worker to
-verify that work first. Run a read-only worker for review, bench run, diagnosis,
-or tracker edit in the owner's workspace with `paseo run --workspace <owner
-workspace id>`. A read-only worker makes no worktree. Give a worker that writes
-code or docs a worktree workspace. For new capacity, inspect `paseo run --help`
-and provider capabilities, then use a bounded prompt and isolated workspace.
+For a follow-up inside an agent's own task, the verified CLI supports `paseo
+send "$agent_id" --prompt-file "$task_file" --no-wait`. Run a read-only
+reviewer or helper for review, bench run, or diagnosis in the owner's
+workspace with `paseo run --workspace <owner workspace id>`. A read-only agent
+makes no worktree. A second peer that writes code or docs gets its own worktree
+workspace. Inspect `paseo run --help` and provider capabilities first.
 `paseo run` ignores `--cwd`; use `--workspace <id>` or
 `--new-workspace worktree --worktree-mode branch-off|checkout-pr`.
-Pass secrets only through `--env`. Codex workers need escalated sandbox
+Pass secrets only through `--env`. Codex agents need escalated sandbox
 permission for network access, including `gh` and `git fetch`; state this in
 every brief. Keep briefs in the owner state folder, not `/tmp`. Do not
-copy stale IDs, spawn a second writer, or use bypass mode. Do not install/restart
+copy stale IDs, start a second writer on one branch, or use bypass mode. Do not install/restart
 services as part of resuming work.
 
-When a worker task or its PR ends, confirm that its branch is pushed or merged.
+When an agent task or its PR ends, confirm that its branch is pushed or merged.
 Then archive its workspace with `paseo workspace archive <id>`.
 
 ## Durable record and fresh-session prompt
@@ -548,11 +535,11 @@ The next owner checks live state again and preserves locks, budgets and active
 jobs. A stale heartbeat prompt is not live queue authority. Reconcile durable
 status with current GitHub and job evidence before acting. Add durable lessons
 to this SOP; keep its entrypoint in `AGENTS.md` and do not create a parallel
-procedure. Keep transient task and worker IDs in durable status, not here.
+procedure. Keep transient task and agent IDs in durable status, not here.
 
 Temporary overrides need a recorded grant, scope, expiry, baseline and restore
 evidence. Check time and effective settings at each wake. Restore only when
-affected jobs/workers are idle; never interrupt them or clear their locks.
+affected jobs/agents are idle; never interrupt them or clear their locks.
 Restore the normal reviewer and pickup cadence and each other recorded
 baseline interval; verify system launchd and heartbeat readbacks separately.
 If a job is active at expiry, hold new affected work and defer restoration
@@ -568,10 +555,10 @@ Paste into a fresh owner session:
 > epic413 and the epic body. Confirm role ownership. Choose models by job
 > within the Manager safety policy. Verify live agents/jobs, all queue pages, locks/budgets/expiry,
 > worktrees and open PR overlap. Discover IDs. Follow the review-fix rule in
-> [Priority and delegation](#priority-and-delegation). Finish fixes first,
-> WIP3, system functionality before deferred website work. Delegate bounded
-> slices with skills and proof gates. The owner does not implement, investigate,
-> test, or review detailed diffs. Require independent review. Preserve
+> [Priority and peers](#priority-and-peers). Finish fixes first,
+> WIP3, system functionality before deferred website work. Do each slice
+> yourself with skills and proof gates; start no sub-workers. Require
+> independent review. Preserve
 > parked/denied work. Ask only about unresolved
 > intent or material decisions. Require exact-head independent/shared review,
 > packet, checks, zero threads, duplicates and bench proof where required. No production,
