@@ -29,8 +29,8 @@ use super::{
 mod driver;
 mod preview;
 mod reconnect;
-pub(super) use preview::preview_attempt;
 use driver::{Preflighted, preflight_device};
+pub(super) use preview::preview_attempt;
 
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const STAGE_TIMEOUT: Duration = Duration::from_secs(300);
