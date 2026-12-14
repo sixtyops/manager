@@ -5,13 +5,51 @@ use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::AsyncWriteExt,
-    sync::{RwLock, watch},
+    sync::{RwLock, RwLockReadGuard, watch},
 };
 use transport::binary_name;
 mod tachyon;
 mod transport;
 
 const SYNC_STALE_SECONDS: i64 = 36 * 60 * 60;
+
+struct ScheduledSync<'a> {
+    gate: &'a RwLock<()>,
+    restore_id: i64,
+}
+
+impl<'g> ScheduledSync<'g> {
+    async fn permit<'a>(&'a self, store: &Store) -> Result<RwLockReadGuard<'a, ()>, Error> {
+        let permit = self.gate.read().await;
+        let restore_id: i64 =
+            sqlx::query_scalar("SELECT COALESCE(max(id), 0) FROM recovery_restores")
+                .fetch_one(&store.database)
+                .await?;
+        if restore_id != self.restore_id {
+            return Err(Error::Busy);
+        }
+        Ok(permit)
+    }
+
+    async fn capture(gate: &'g RwLock<()>, store: &Store) -> Result<Self, Error> {
+        let _permit = gate.read().await;
+        let restore_id: i64 =
+            sqlx::query_scalar("SELECT COALESCE(max(id), 0) FROM recovery_restores")
+                .fetch_one(&store.database)
+                .await?;
+        Ok(Self { gate, restore_id })
+    }
+}
+
+async fn local_permit<'a>(
+    scheduled: Option<&'a ScheduledSync<'_>>,
+    store: &Store,
+) -> Result<Option<RwLockReadGuard<'a, ()>>, Error> {
+    match scheduled {
+        Some(sync) => sync.permit(store).await.map(Some),
+        None => Ok(None),
+    }
+}
 
 #[derive(serde::Serialize)]
 pub(super) struct SourceFamily {
@@ -102,30 +140,42 @@ impl Release {
         store: &Store,
         source: &dyn FirmwareSource,
         admin: Option<&Admin>,
+        scheduled: Option<&ScheduledSync<'_>>,
     ) -> Result<bool, Error> {
         let filename = binary_name(source, &self.url)?;
-        let existing: Option<(String, String, String, i64, String)> = sqlx::query_as(
-            "SELECT checksum, channel, sha256, size, filename
-             FROM firmware_releases JOIN firmware_artifacts USING(sha256)
-             WHERE vendor=? AND family=? AND version=?",
-        )
-        .bind(self.family.vendor)
-        .bind(self.family.family)
-        .bind(&self.version)
-        .fetch_optional(&store.database)
-        .await?;
-        let new = existing.is_none();
-        if let Some((checksum, channel, sha, size, name)) = existing {
-            if checksum != self.checksum || filename != name {
-                return Err(Error::Vendor);
-            }
-            if channel == self.channel && super::check_blob(store, &sha, size).await? {
-                return Ok(false);
-            }
+        let (new, cached): (bool, bool) = {
+            let _permit = local_permit(scheduled, store).await?;
+            let existing: Option<(String, String, String, i64, String)> = sqlx::query_as(
+                "SELECT checksum, channel, sha256, size, filename
+                 FROM firmware_releases JOIN firmware_artifacts USING(sha256)
+                 WHERE vendor=? AND family=? AND version=?",
+            )
+            .bind(self.family.vendor)
+            .bind(self.family.family)
+            .bind(&self.version)
+            .fetch_optional(&store.database)
+            .await?;
+            let new = existing.is_none();
+            let cached = if let Some((checksum, channel, sha, size, name)) = existing {
+                if checksum != self.checksum || filename != name {
+                    return Err(Error::Vendor);
+                }
+                channel == self.channel && super::check_blob(store, &sha, size).await?
+            } else {
+                false
+            };
+            (new, cached)
+        };
+        if cached {
+            return Ok(false);
         }
-        self.discover(store).await?;
+        {
+            let _permit = local_permit(scheduled, store).await?;
+            self.discover(store).await?;
+        }
         let response = transport::image(source, &self.url).await?;
-        self.install(store, admin, filename, response).await?;
+        self.install(store, admin, filename, response, scheduled)
+            .await?;
         Ok(new)
     }
 
@@ -135,8 +185,8 @@ impl Release {
         admin: Option<&Admin>,
         filename: &str,
         mut response: reqwest::Response,
+        scheduled: Option<&ScheduledSync<'_>>,
     ) -> Result<(), Error> {
-        let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
         let advertised = response.content_length();
         let (mut file, path) = staging(&store.directory).await?;
         let mut sha = Sha256::new();
@@ -163,6 +213,8 @@ impl Release {
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
+        let _gate = local_permit(scheduled, store).await?;
+        let _io = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
         if let Err(error) = publish(
             store,
             Publication::Fetch(self, admin),
@@ -182,7 +234,11 @@ impl Release {
     }
 }
 
-async fn sync(store: &Store, admin: Option<&Admin>) -> Result<Value, Error> {
+async fn sync(
+    store: &Store,
+    admin: Option<&Admin>,
+    scheduled: Option<&ScheduledSync<'_>>,
+) -> Result<Value, Error> {
     let _permit = store.fetch_permit.try_acquire().map_err(|_| Error::Busy)?;
     let mut count = 0;
     let mut failed = false;
@@ -200,7 +256,7 @@ async fn sync(store: &Store, admin: Option<&Admin>) -> Result<Value, Error> {
                 continue;
             };
             for release in releases {
-                match release.download(store, source, admin).await {
+                match release.download(store, source, admin, scheduled).await {
                     Ok(new) => count += usize::from(new),
                     Err(error) => {
                         tracing::warn!(family = family.family, %error, "firmware.download_failed");
@@ -214,7 +270,10 @@ async fn sync(store: &Store, admin: Option<&Admin>) -> Result<Value, Error> {
         return Err(Error::Vendor);
     }
     let checked = jiff::Timestamp::now().as_second();
-    record_sync_success(store, checked).await?;
+    {
+        let _permit = local_permit(scheduled, store).await?;
+        record_sync_success(store, checked).await?;
+    }
     Ok(json!({"checked_at":checked,"new_releases":count}))
 }
 
@@ -234,8 +293,13 @@ async fn record_sync_success(store: &Store, checked: i64) -> Result<(), Error> {
     Ok(())
 }
 
-async fn scheduled_sync_failed(store: &Store, error: &Error) -> Result<(), Error> {
+async fn scheduled_sync_failed(
+    store: &Store,
+    error: &Error,
+    scheduled: Option<&ScheduledSync<'_>>,
+) -> Result<(), Error> {
     tracing::error!(name: "firmware.sync_failed", %error, "firmware.sync_failed");
+    let _permit = local_permit(scheduled, store).await?;
     let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "INSERT INTO audit_events(request_id,action,target,detail_json) VALUES(?,'firmware.sync_failed','scheduled',?)",
@@ -310,7 +374,7 @@ pub(super) async fn fetch(
     Extension(admin): Extension<Admin>,
     Json(_): Json<Empty>,
 ) -> Result<Json<Value>, Error> {
-    sync(&store, Some(&admin)).await.map(Json)
+    sync(&store, Some(&admin), None).await.map(Json)
 }
 
 impl Store {
@@ -330,9 +394,15 @@ impl Store {
                 _ = stop.changed() => break,
                 () = async {
                     interval.tick().await;
-                    let _gate = gate.read().await;
-                    if let Err(error) = sync(self, None).await
-                        && let Err(audit_error) = scheduled_sync_failed(self, &error).await
+                    let scheduled = match ScheduledSync::capture(&gate, self).await {
+                        Ok(scheduled) => scheduled,
+                        Err(error) => {
+                            tracing::error!(%error, "firmware.sync_failure_audit_failed");
+                            return;
+                        }
+                    };
+                    if let Err(error) = sync(self, None, Some(&scheduled)).await
+                        && let Err(audit_error) = scheduled_sync_failed(self, &error, Some(&scheduled)).await
                     {
                         tracing::error!(%audit_error, "firmware.sync_failure_audit_failed");
                     }

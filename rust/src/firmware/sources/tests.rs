@@ -6,6 +6,9 @@ use crate::{
 };
 use axum::http::StatusCode;
 
+mod hold;
+mod restore;
+
 const TNA: &str =
     include_str!("../../../../tests/fixtures/tachyon_firmware/tna_300_beta_label.html");
 const PREVIEW: &str = "/api/firmware/plan-preview";
@@ -81,21 +84,24 @@ fn response(bytes: &'static str) -> reqwest::Response {
 
 async fn seed(store: &Store) {
     let source = SOURCES[0];
-    let mut rows = source.parse(&source.families()[0], TNA).unwrap();
+    let fixture = TNA
+        .replace("20260728", "20000101")
+        .replace("20261202", "20000102");
+    let mut rows = source.parse(&source.families()[0], &fixture).unwrap();
     rows[0].checksum = "900150983cd24fb0d6963f7d28e17f72".into();
     rows[1].checksum = hex_digest(Sha256::new_with_prefix(b"beta"));
     for (row, bytes) in rows.iter().zip(["abc", "beta"]) {
         row.discover(store).await.unwrap();
         let name = binary_name(source, &row.url).unwrap();
         assert!(
-            row.install(store, None, name, response("bad"))
+            row.install(store, None, name, response("bad"), None)
                 .await
                 .is_err()
         );
-        row.install(store, None, name, response(bytes))
+        row.install(store, None, name, response(bytes), None)
             .await
             .unwrap();
-        assert!(!row.download(store, source, None).await.unwrap());
+        assert!(!row.download(store, source, None, None).await.unwrap());
     }
     let count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action='firmware.fetched'")
@@ -209,7 +215,7 @@ async fn discovery_cannot_approve_an_incomplete_download() {
     row.discover(&store).await.unwrap();
     let name = binary_name(source, &row.url).unwrap();
     assert!(
-        row.install(&store, None, name, response("truncated"))
+        row.install(&store, None, name, response("truncated"), None)
             .await
             .is_err()
     );
@@ -261,11 +267,15 @@ async fn scheduled_sync_failures_audit_and_stale_alerts_survive_restart() {
         .await
         .unwrap();
 
-    scheduled_sync_failed(&store, &Error::Vendor).await.unwrap();
+    scheduled_sync_failed(&store, &Error::Vendor, None)
+        .await
+        .unwrap();
     store.database.close().await;
     drop(store);
     let store = open(dir.path()).await;
-    scheduled_sync_failed(&store, &Error::Vendor).await.unwrap();
+    scheduled_sync_failed(&store, &Error::Vendor, None)
+        .await
+        .unwrap();
     let counts: (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM audit_events WHERE action='firmware.sync_failed'),\
                 (SELECT count(*) FROM audit_events WHERE action='firmware.sync_stale')",
@@ -296,7 +306,9 @@ async fn scheduled_sync_failures_audit_and_stale_alerts_survive_restart() {
 async fn first_failure_starts_the_stale_clock_without_claiming_success() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;
-    scheduled_sync_failed(&store, &Error::Vendor).await.unwrap();
+    scheduled_sync_failed(&store, &Error::Vendor, None)
+        .await
+        .unwrap();
     let first: (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM audit_events WHERE action='firmware.sync_failed'),
                 (SELECT count(*) FROM audit_events WHERE action='firmware.sync_stale'),
@@ -311,7 +323,9 @@ async fn first_failure_starts_the_stale_clock_without_claiming_success() {
         .execute(&store.database)
         .await
         .unwrap();
-    scheduled_sync_failed(&store, &Error::Vendor).await.unwrap();
+    scheduled_sync_failed(&store, &Error::Vendor, None)
+        .await
+        .unwrap();
     let stale: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action='firmware.sync_stale'")
             .fetch_one(&store.database)
@@ -394,6 +408,17 @@ async fn corrupt_artifact_and_changed_membership_fail_closed() {
         .execute(&store.database)
         .await
         .unwrap();
+    let (status, preview) = call(app.clone(), "GET", PREVIEW, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["window"]["enabled"], true);
+    assert!(preview["rollout"].is_null());
+    let groups = preview["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert!(
+        groups
+            .iter()
+            .all(|group| group["canary"] == false && group["blocked_reason"].is_string())
+    );
     assert_eq!(
         call(app, "POST", AUTO, Some(json!({}))).await.0,
         StatusCode::CONFLICT

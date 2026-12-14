@@ -2,7 +2,10 @@ use super::{Error, FirmwareSource};
 use crate::firmware::policy;
 use reqwest::{Client, Response, Url};
 use rustls::pki_types::pem::PemObject as _;
-use std::{net::IpAddr, time::Duration};
+use std::{net::IpAddr, sync::Arc, time::Duration};
+use tokio::sync::OnceCell;
+
+static SYSTEM_TLS: OnceCell<Arc<rustls::ClientConfig>> = OnceCell::const_new();
 
 pub(super) fn binary_name<'a>(source: &dyn FirmwareSource, url: &'a str) -> Result<&'a str, Error> {
     let path = url.strip_prefix(source.binaries()).ok_or(Error::Vendor)?;
@@ -30,6 +33,7 @@ fn public(address: IpAddr) -> bool {
         )
 }
 
+#[expect(deprecated, reason = "Use the ring provider for the static build.")]
 async fn get(raw: &str, limit: usize) -> Result<Response, Error> {
     let url = Url::parse(raw).map_err(|_| Error::Vendor)?;
     let host = url.domain().ok_or(Error::Vendor)?;
@@ -41,22 +45,36 @@ async fn get(raw: &str, limit: usize) -> Result<Response, Error> {
             .map_err(|_| Error::Vendor)?
             .find(|addr| public(addr.ip()))
             .ok_or(Error::Vendor)?;
-    let bundle = match tokio::fs::read("/etc/ssl/certs/ca-certificates.crt").await {
-        Ok(bundle) => bundle,
-        Err(_) => tokio::fs::read("/etc/ssl/cert.pem").await?,
-    };
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(
-        rustls::pki_types::CertificateDer::pem_slice_iter(&bundle).filter_map(Result::ok),
-    );
-    if roots.is_empty() {
-        return Err(Error::Vendor);
-    }
-    let tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let tls = SYSTEM_TLS
+        .get_or_try_init(|| async {
+            tokio::task::spawn_blocking(|| {
+                let bundle = match std::fs::read("/etc/ssl/certs/ca-certificates.crt") {
+                    Ok(bundle) => bundle,
+                    Err(_) => std::fs::read("/etc/ssl/cert.pem").map_err(|_| Error::Vendor)?,
+                };
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add_parsable_certificates(
+                    rustls::pki_types::CertificateDer::pem_slice_iter(&bundle)
+                        .filter_map(Result::ok),
+                );
+                if roots.is_empty() {
+                    return Err(Error::Vendor);
+                }
+                let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| Error::Vendor)?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+                Ok(Arc::new(tls))
+            })
+            .await
+            .map_err(|_| Error::Vendor)?
+        })
+        .await?;
     let response = Client::builder()
-        .use_preconfigured_tls(tls)
+        .use_preconfigured_tls(tls.as_ref().clone())
         .https_only(true)
         .no_proxy()
         .resolve(host, address)

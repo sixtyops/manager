@@ -14,6 +14,8 @@ use std::{
     net::IpAddr,
 };
 
+mod hold;
+
 #[derive(sqlx::FromRow)]
 struct Device {
     id: i64,
@@ -92,6 +94,7 @@ struct Plan {
     members: Vec<Target>,
     approvals: BTreeMap<(String, String, String), Match>,
     images: BTreeMap<String, i64>,
+    held_families: HashSet<String>,
 }
 
 async fn resolve(conn: &mut SqliteConnection) -> Result<Plan, Error> {
@@ -99,6 +102,8 @@ async fn resolve(conn: &mut SqliteConnection) -> Result<Plan, Error> {
     for family in sources::families() {
         catalogs.push(targets::catalog(conn, family).await?);
     }
+    let held_families =
+        hold::held_families(conn, &catalogs, Timestamp::now().as_millisecond()).await?;
     let devices = sqlx::query_as::<_, Device>(
         "SELECT d.id,d.site_id,d.ip,p.ip AS parent,d.role,d.model,lower(d.vendor) AS vendor,
             coalesce(d.firmware_version,'') AS running,
@@ -107,7 +112,10 @@ async fn resolve(conn: &mut SqliteConnection) -> Result<Plan, Error> {
     )
     .fetch_all(conn)
     .await?;
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        held_families,
+        ..Plan::default()
+    };
     let mut groups = BTreeMap::new();
     for device in &devices {
         let Some(catalog) = catalogs.iter().find(|c| {
@@ -119,23 +127,27 @@ async fn resolve(conn: &mut SqliteConnection) -> Result<Plan, Error> {
         if version.is_some() && policy::canonical_version(&device.running).as_deref() == version {
             continue;
         }
-        let reason = match device.candidate(catalog) {
-            Ok((target, input)) => {
-                if let Some(image) = catalog.target() {
-                    plan.images.insert(image.sha256.clone(), image.size);
+        let reason = if plan.held_families.contains(catalog.family.family) {
+            Some(hold::BLOCKED_REASON)
+        } else {
+            match device.candidate(catalog) {
+                Ok((target, input)) => {
+                    if let Some(image) = catalog.target() {
+                        plan.images.insert(image.sha256.clone(), image.size);
+                    }
+                    plan.approvals.insert(
+                        (
+                            input.sha256.clone(),
+                            input.model.clone(),
+                            input.running_version.clone(),
+                        ),
+                        input,
+                    );
+                    plan.members.push(target);
+                    None
                 }
-                plan.approvals.insert(
-                    (
-                        input.sha256.clone(),
-                        input.model.clone(),
-                        input.running_version.clone(),
-                    ),
-                    input,
-                );
-                plan.members.push(target);
-                None
+                Err(reason) => Some(reason),
             }
-            Err(reason) => Some(reason),
         };
         let rank = match device.role.as_str() {
             "cpe" => 0,
@@ -203,12 +215,49 @@ async fn existing(
     Ok(Some(rollout))
 }
 
+const FAILURE_REASON: &str = "A prior scheduled firmware failure needs resolution.";
+
+async fn has_unresolved_failure(
+    conn: &mut SqliteConnection,
+    window_key: &str,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(
+            SELECT 1 FROM firmware_rollouts r
+            WHERE r.scheduled=1
+              AND r.status IN ('held','cancelled')
+              AND ((r.status='held' OR r.window_key=?)
+                   AND r.held_reason IS NOT NULL AND r.held_reason!='cutoff'
+                OR EXISTS (SELECT 1 FROM firmware_rollout_devices d
+                           WHERE d.rollout_id=r.id AND d.status='failed'
+                             AND (r.status='held' OR r.window_key=?
+                               OR NOT EXISTS (SELECT 1 FROM firmware_attempts a
+                                              WHERE a.device_id=d.device_id
+                                                AND a.artifact_sha256=d.artifact_sha256
+                                                AND a.model=d.model
+                                                AND a.target_version=d.target_version
+                                                AND a.state='succeeded' AND a.outcome='verified'
+                                                AND a.updated_at>coalesce((SELECT f.updated_at
+                                                                           FROM firmware_attempts f
+                                                                           WHERE f.id=d.attempt_id),r.updated_at)
+                                                AND a.id=(SELECT max(latest.id)
+                                                          FROM firmware_attempts latest
+                                                          WHERE latest.device_id=d.device_id))))
+              )
+        )",
+    )
+    .bind(window_key)
+    .bind(window_key)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
 pub(crate) async fn preview(
     State(store): State<Store>,
     Extension(_): Extension<Admin>,
 ) -> Result<Json<Value>, Error> {
     let mut tx = store.database.begin().await?;
-    let plan = resolve(&mut tx).await?;
+    let mut plan = resolve(&mut tx).await?;
     let window =
         match schedule::resolve_next(&mut *tx, Timestamp::now().as_millisecond(), Some(1)).await {
             Ok(w) => w,
@@ -219,9 +268,24 @@ pub(crate) async fn preview(
             }
             Err(e) => return Err(Error::Conflict(e.message())),
         };
-    let current = existing(&mut tx, &window, &plan).await?;
+    let (current, drift_reason) = match existing(&mut tx, &window, &plan).await {
+        Ok(current) => (current, None),
+        Err(Error::Conflict(reason)) => (None, Some(reason)),
+        Err(error) => return Err(error),
+    };
+    let blocked_by_failure = has_unresolved_failure(&mut tx, &window.window_key).await?;
+    if let Some(reason) = drift_reason.or(blocked_by_failure.then_some(FAILURE_REASON)) {
+        for group in &mut plan.groups {
+            if group["blocked_reason"].is_null() {
+                group["blocked_reason"] = json!(reason);
+            }
+            group["canary"] = json!(false);
+        }
+    }
     tx.commit().await?;
-    let rollout = if let Some(r) = current {
+    let rollout = if blocked_by_failure {
+        Value::Null
+    } else if let Some(r) = current {
         let armed = present::grant_is_active(&store.database, &r)
             .await
             .map_err(|_| Error::Conflict("Check the arming state."))?;
@@ -269,7 +333,11 @@ pub(crate) async fn create(
     if plan.images != images {
         return Err(Error::Conflict("The target changed. Refresh the plan."));
     }
-    let (id, status) = if let Some(r) = existing(&mut tx, &window, &plan).await? {
+    let existing_rollout = existing(&mut tx, &window, &plan).await?;
+    if existing_rollout.is_none() && has_unresolved_failure(&mut tx, &window.window_key).await? {
+        return Err(Error::Conflict(FAILURE_REASON));
+    }
+    let (id, status) = if let Some(r) = existing_rollout {
         (r.id, StatusCode::OK)
     } else {
         let mut evidence = Vec::new();
@@ -297,7 +365,7 @@ pub(crate) async fn create(
             true,
             Some(window.start_utc_ms),
             &evidence,
-            &HashSet::new(),
+            &plan.held_families,
             plan.members,
         )
         .await
