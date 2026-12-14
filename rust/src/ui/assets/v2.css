@@ -831,6 +831,36 @@ dialog.modal p { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
 }
 tr.level-1 td:first-child { padding-left: 28px; }
 tr.level-2 td:first-child { padding-left: 52px; }
+tr.level-2 td:first-child { position: relative; }
+tr.level-2 td:first-child::before,
+tr.level-2 td:first-child::after {
+  content: "";
+  position: absolute;
+  left: 34px;
+  border-color: var(--border);
+  border-style: solid;
+  pointer-events: none;
+}
+tr.level-2 td:first-child::before {
+  top: 0;
+  bottom: 50%;
+  border-width: 0 0 0 1px;
+}
+tr.level-2 td:first-child::after {
+  top: 50%;
+  width: 12px;
+  height: 50%;
+  border-width: 1px 0 0 1px;
+}
+.cpe-count {
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  margin-right: 6px;
+  white-space: nowrap;
+}
+.fleet-ip-link { color: var(--action-text); text-decoration: underline; text-underline-offset: 2px; }
+.fleet-ip-link:hover { color: var(--primary-fill); }
 
 .status-dot { width: 10px; height: 10px; display: inline-block; flex: none; margin-right: 6px; vertical-align: middle; }
 .dot-good { background: var(--success); border-radius: 50%; }
