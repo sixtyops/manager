@@ -463,7 +463,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(run_recorded(&f.store, at(START_UTC_MS)).await.is_empty());
+        assert_eq!(run_recorded(&f.store, at(START_UTC_MS)).await, Vec::new());
     }
 
     #[tokio::test]

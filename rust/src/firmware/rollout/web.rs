@@ -20,6 +20,9 @@ use super::{
     not_yet_open, record_result, resume,
 };
 
+mod advance;
+pub(crate) use advance::advance_rollout;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateRollout {
@@ -417,46 +420,6 @@ pub(crate) async fn step_rollout(
         .await
         .map_err(|error| rollout_error(&error))?;
     Ok((StatusCode::OK, Json(view(&store.database, &rollout).await?)))
-}
-
-/// Shared single write path for HTTP step and the scheduled worker.
-pub(crate) async fn advance_rollout(
-    store: &Store,
-    admin: &Admin,
-    id: i64,
-    max_concurrent: usize,
-) -> Result<(), (StatusCode, Json<Value>)> {
-    if max_concurrent == 0 || max_concurrent > super::batch::MAX_WAVE_CONCURRENCY {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "Invalid max_concurrent.",
-        ));
-    }
-    let (admission, mut response) = tokio::sync::mpsc::channel(1);
-    let task_store = store.clone();
-    if !store.cleanup.spawn_step(id, async move {
-        let result = if max_concurrent > 1 {
-            super::batch::execute_wave(&task_store, &admin, id, max_concurrent, &admission).await
-        } else {
-            step(&task_store, &admin, id, &admission).await
-        };
-        if let Err((status, _)) = &result {
-            tracing::warn!(rollout_id = id, %status, "firmware.step_failed");
-        }
-        let _ = admission.try_send(result.map(|()| StatusCode::OK));
-    }) {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "A rollout step is already running or capacity is full.",
-        ));
-    }
-    response.recv().await.ok_or_else(|| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Firmware step ended before admission.",
-        )
-    })??;
-    Ok(())
 }
 
 #[expect(
