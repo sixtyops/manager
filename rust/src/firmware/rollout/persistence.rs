@@ -46,6 +46,38 @@ pub(crate) async fn create_scheduled(
     start_utc_ms: Option<i64>,
     evidence: &[Evidence],
     held_families: &HashSet<String>,
+    targets: Vec<Target>,
+) -> Result<i64, RolloutError> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let id = insert(
+        &mut tx,
+        window_key,
+        cutoff_utc_ms,
+        ramp_ordinal,
+        scheduled,
+        start_utc_ms,
+        evidence,
+        held_families,
+        targets,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The caller can commit approvals and the scheduled plan together"
+)]
+pub(super) async fn insert(
+    tx: &mut sqlx::SqliteConnection,
+    window_key: &str,
+    cutoff_utc_ms: i64,
+    ramp_ordinal: i64,
+    scheduled: bool,
+    start_utc_ms: Option<i64>,
+    evidence: &[Evidence],
+    held_families: &HashSet<String>,
     mut targets: Vec<Target>,
 ) -> Result<i64, RolloutError> {
     if window_key.trim().is_empty() || ramp_ordinal <= 0 {
@@ -67,7 +99,7 @@ pub(crate) async fn create_scheduled(
     if targets.is_empty() {
         return Err(RolloutError::Empty);
     }
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+
     let mut seen = HashSet::with_capacity(targets.len());
     if targets.iter().any(|target| !seen.insert(target.device_id)) {
         return Err(RolloutError::Invalid);
@@ -111,6 +143,31 @@ pub(crate) async fn create_scheduled(
         .execute(&mut *tx)
         .await?;
     }
+    let plan_digest = digest(
+        id,
+        window_key,
+        start_utc_ms,
+        cutoff_utc_ms,
+        scheduled,
+        &targets,
+    );
+    sqlx::query("UPDATE firmware_rollouts SET plan_digest=? WHERE id=?")
+        .bind(plan_digest)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+    Ok(id)
+}
+
+pub(super) fn digest(
+    id: i64,
+    window_key: &str,
+    start_utc_ms: Option<i64>,
+    cutoff_utc_ms: i64,
+    scheduled: bool,
+    targets: &[Target],
+) -> String {
     let specification = targets
         .iter()
         .map(|target| {
@@ -137,13 +194,7 @@ pub(crate) async fn create_scheduled(
         use std::fmt::Write as _;
         let _ = write!(plan_digest, "{byte:02x}");
     }
-    sqlx::query("UPDATE firmware_rollouts SET plan_digest=? WHERE id=?")
-        .bind(plan_digest)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(id)
+    plan_digest
 }
 
 pub(crate) async fn members(db: &SqlitePool, id: i64) -> Result<Vec<MemberView>, RolloutError> {
