@@ -771,9 +771,59 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             pw_expect(page.locator("#config-view-dialog")).to_be_hidden()
             page.unroute("**/api/configs/**")
 
-            # 4e. Firmware Rollouts tab: rollouts load from the real list
-            # endpoint (survives refresh) and the radio checkbox picker shows.
+            # 4e. Firmware Rollouts tab: the automatic-rollout hero, target
+            # strip, and rollout list show first. The manual upload, approval,
+            # and rollout forms sit in the Advanced disclosure.
+            import json as _fw_json
+
+            hero_preview = {
+                "window": {
+                    "enabled": True,
+                    "window_key": "sched:2026-12-15T03:00..04:00@America/Chicago",
+                    "start_utc_ms": 1765789200000,
+                    "window_end_utc_ms": 1765792800000,
+                    "cutoff_utc_ms": 1765791900000,
+                    "timezone": "America/Chicago",
+                },
+                "rollout": None,
+                "groups": [
+                    {"kind": "cpe", "vendor": "tachyon", "family": "tna-30x", "model": "TNA-301",
+                     "running_version": "1.12.3", "target_version": "1.15.2", "device_count": 4,
+                     "canary": True, "blocked_reason": None},
+                    {"kind": "ap", "vendor": "tachyon", "family": "tna-30x", "model": "TNA-303L",
+                     "running_version": "1.12.3", "target_version": "1.15.2", "device_count": 1,
+                     "canary": False, "blocked_reason": "No approved firmware for 1.12.3"},
+                ],
+            }
+            hero_releases = {
+                "last_checked_at": 1765700000,
+                "families": [
+                    {"vendor": "tachyon", "family": "tna-30x", "label": "Tachyon TNA-30x",
+                     "models": ["TNA-301", "TNA-302", "TNA-303L"],
+                     "target": {"version": "1.15.2", "sha256": "b" * 64, "pinned": False},
+                     "latest_stable": {"version": "1.15.2", "sha256": "b" * 64},
+                     "releases": [
+                         {"version": "1.15.2", "sha256": "b" * 64, "channel": "stable", "downloaded": True},
+                         {"version": "1.15.0", "sha256": "c" * 64, "channel": "stable", "downloaded": True},
+                     ]},
+                ],
+            }
+
+            def _fw_stub(body):
+                return lambda route: route.fulfill(
+                    status=200, content_type="application/json", body=_fw_json.dumps(body)
+                )
+
+            page.route("**/api/firmware/plan-preview*", _fw_stub(hero_preview))
+            page.route("**/api/firmware/releases*", _fw_stub(hero_releases))
             page.get_by_role("tab", name="Firmware & Rollouts").click()
+            pw_expect(page.locator("#hero-window")).to_contain_text("03:00–04:00")
+            pw_expect(page.locator("#hero-groups")).to_contain_text("Canary")
+            pw_expect(page.get_by_role("button", name="Touch YubiKey to arm")).to_be_enabled()
+            pw_expect(page.locator("#firmware-targets")).to_contain_text("Tachyon TNA-30x")
+            pw_expect(page.locator("#rollout-list")).to_be_visible()
+            pw_expect(page.locator("#firmware-dropzone")).to_be_hidden()
+            page.locator("#firmware-advanced > summary").click()
             pw_expect(page.locator("#rollout-site-filter")).to_be_visible()
             pw_expect(page.locator("#rollout-devices input[type=checkbox]").first).to_be_visible()
             pw_expect(page.locator("#rollout-list")).to_be_visible()
@@ -787,8 +837,6 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             # Stubbed catalog render + Use in approval (isolated, then unroute).
             # The stub is installed BEFORE the mobile check so that check
             # genuinely audits rendered catalog rows, pills, and buttons.
-            import json as _fw_json
-
             catalog_sha = "a" * 64
             page.route(
                 "**/api/firmware/artifacts*",
@@ -842,6 +890,8 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             ).first.click()
             pw_expect(page.locator("#firmware-approve [name=sha256]")).to_have_value(catalog_sha)
             page.unroute("**/api/firmware/artifacts*")
+            page.unroute("**/api/firmware/plan-preview*")
+            page.unroute("**/api/firmware/releases*")
 
             # Reload against the real endpoint and wait for the artifacts
             # response inside expect_response, so no fetch is left racing
@@ -852,6 +902,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             ):
                 page.reload(wait_until="networkidle")
                 page.get_by_role("tab", name="Firmware & Rollouts").click()
+            page.locator("#firmware-advanced > summary").click()
             pw_expect(page.locator("#firmware-catalog-list")).to_be_visible()
             pw_expect(page.locator("#rollout-devices input[type=checkbox]").first).to_be_visible()
             pw_expect(page.locator("#rollout-list")).to_be_visible()
