@@ -251,6 +251,127 @@ async fn shutdown_interrupts_the_initial_wait() {
 }
 
 #[tokio::test]
+async fn scheduled_sync_failures_audit_and_stale_alerts_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    let old = jiff::Timestamp::now().as_second() - SYNC_STALE_SECONDS - 1;
+    sqlx::query("INSERT INTO settings(key,value) VALUES('firmware.last_checked_at',?)")
+        .bind(old.to_string())
+        .execute(&store.database)
+        .await
+        .unwrap();
+
+    scheduled_sync_failed(&store, &Error::Vendor).await.unwrap();
+    store.database.close().await;
+    drop(store);
+    let store = open(dir.path()).await;
+    scheduled_sync_failed(&store, &Error::Vendor).await.unwrap();
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM audit_events WHERE action='firmware.sync_failed'),\
+                (SELECT count(*) FROM audit_events WHERE action='firmware.sync_stale')",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(counts, (2, 1));
+
+    let now = jiff::Timestamp::now().as_second();
+    record_sync_success(&store, now).await.unwrap();
+    let checked: String =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key='firmware.last_checked_at'")
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    assert_eq!(checked, now.to_string());
+    let stale_state: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM settings WHERE key IN ('firmware.sync_failure_started_at','firmware.sync_stale_alerted_at')",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(stale_state, 0);
+}
+
+#[tokio::test]
+async fn first_failure_starts_the_stale_clock_without_claiming_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    scheduled_sync_failed(&store, &Error::Vendor).await.unwrap();
+    let first: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM audit_events WHERE action='firmware.sync_failed'),
+                (SELECT count(*) FROM audit_events WHERE action='firmware.sync_stale'),
+                (SELECT count(*) FROM settings WHERE key='firmware.last_checked_at')",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(first, (1, 0, 0));
+    sqlx::query("UPDATE settings SET value=? WHERE key='firmware.sync_failure_started_at'")
+        .bind((jiff::Timestamp::now().as_second() - SYNC_STALE_SECONDS).to_string())
+        .execute(&store.database)
+        .await
+        .unwrap();
+    scheduled_sync_failed(&store, &Error::Vendor).await.unwrap();
+    let stale: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action='firmware.sync_stale'")
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    assert_eq!(stale, 1);
+}
+
+#[tokio::test]
+async fn cutoff_freezes_scheduled_rollout_and_preview_uses_current_schedule() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    seed(&store).await;
+    schedule(&store).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let (status, rollout_json) = call(app.clone(), "POST", AUTO, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{rollout_json}");
+    assert_eq!(rollout_json["members"].as_array().unwrap().len(), 2);
+    let id = rollout_json["id"].as_i64().unwrap();
+    let rollout = crate::firmware::rollout::load(&store.database, id)
+        .await
+        .unwrap();
+    assert_eq!(rollout.ramp_ordinal, 1);
+    assert_eq!(
+        rollout.cutoff_utc_ms,
+        rollout.start_utc_ms.unwrap() + 30 * 60 * 1_000
+    );
+    let decision = crate::firmware::rollout::next_dispatch(
+        &store.database,
+        id,
+        rollout.cutoff_utc_ms,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(decision, crate::firmware::rollout::Decision::Held { reason, .. } if reason == "cutoff")
+    );
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM firmware_attempts")
+        .fetch_one(&store.database)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 0);
+
+    sqlx::raw_sql(
+        "UPDATE devices SET firmware_version='1.15.1.55177' WHERE id=1;
+        UPDATE settings SET value='4' WHERE key='schedule_start_hour';
+        UPDATE settings SET value='6' WHERE key='schedule_end_hour';",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    let (_, preview) = call(app, "GET", PREVIEW, None).await;
+    assert!(preview["rollout"].is_null());
+    assert_eq!(preview["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["groups"][0]["model"], "TNA-303X");
+}
+
+#[tokio::test]
 async fn corrupt_artifact_and_changed_membership_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;

@@ -689,6 +689,13 @@ async fn restore_keeps_firmware_checksums_and_clears_approvals_and_upload_marker
         .execute(&store.database)
         .await
         .unwrap();
+    sqlx::query(
+        "INSERT INTO settings VALUES ('firmware.last_checked_at','100'),
+            ('firmware.sync_failure_started_at','200'), ('firmware.sync_stale_alerted_at','300')",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
     store.export(1, admin.clone()).await.unwrap();
     sqlx::query("INSERT INTO firmware_pending_uploads (sha256) VALUES (?)")
         .bind("c".repeat(64))
@@ -712,6 +719,14 @@ async fn restore_keeps_firmware_checksums_and_clears_approvals_and_upload_marker
         .fetch_one(&store.database)
         .await
         .unwrap();
+    let sync_state: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM settings WHERE key IN ('firmware.last_checked_at',
+          'firmware.sync_failure_started_at','firmware.sync_stale_alerted_at')",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(sync_state, 0);
     assert_eq!(markers, 0);
 }
 

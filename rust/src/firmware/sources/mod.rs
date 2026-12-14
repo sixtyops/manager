@@ -11,6 +11,8 @@ use transport::binary_name;
 mod tachyon;
 mod transport;
 
+const SYNC_STALE_SECONDS: i64 = 36 * 60 * 60;
+
 #[derive(serde::Serialize)]
 pub(super) struct SourceFamily {
     pub vendor: &'static str,
@@ -212,14 +214,91 @@ async fn sync(store: &Store, admin: Option<&Admin>) -> Result<Value, Error> {
         return Err(Error::Vendor);
     }
     let checked = jiff::Timestamp::now().as_second();
+    record_sync_success(store, checked).await?;
+    Ok(json!({"checked_at":checked,"new_releases":count}))
+}
+
+async fn record_sync_success(store: &Store, checked: i64) -> Result<(), Error> {
+    let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "INSERT INTO settings VALUES('firmware.last_checked_at',?)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value",
     )
     .bind(checked.to_string())
-    .execute(&store.database)
+    .execute(&mut *tx)
     .await?;
-    Ok(json!({"checked_at":checked,"new_releases":count}))
+    sqlx::query("DELETE FROM settings WHERE key IN ('firmware.sync_failure_started_at','firmware.sync_stale_alerted_at')")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn scheduled_sync_failed(store: &Store, error: &Error) -> Result<(), Error> {
+    tracing::error!(name: "firmware.sync_failed", %error, "firmware.sync_failed");
+    let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "INSERT INTO audit_events(request_id,action,target,detail_json) VALUES(?,'firmware.sync_failed','scheduled',?)",
+    )
+    .bind(crate::auth::request_id()?)
+    .bind(json!({"error":error.to_string()}).to_string())
+    .execute(&mut *tx)
+    .await?;
+
+    let now = jiff::Timestamp::now().as_second();
+    let last_success: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key='firmware.last_checked_at'")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if last_success.is_none() {
+        sqlx::query(
+            "INSERT INTO settings(key,value) VALUES('firmware.sync_failure_started_at',?) ON CONFLICT(key) DO NOTHING",
+        )
+        .bind(now.to_string())
+        .execute(&mut *tx)
+        .await?;
+    }
+    let baseline = match &last_success {
+        Some(value) => value.parse::<i64>().unwrap_or(now),
+        None => sqlx::query_scalar::<_, String>(
+            "SELECT value FROM settings WHERE key='firmware.sync_failure_started_at'",
+        )
+        .fetch_one(&mut *tx)
+        .await?
+        .parse::<i64>()
+        .unwrap_or(now),
+    };
+    if now.saturating_sub(baseline) < SYNC_STALE_SECONDS {
+        tx.commit().await?;
+        return Ok(());
+    }
+    let last_alert: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key='firmware.sync_stale_alerted_at'")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if last_alert
+        .and_then(|value| value.parse::<i64>().ok())
+        .is_some_and(|at| now.saturating_sub(at) < SYNC_STALE_SECONDS)
+    {
+        tx.commit().await?;
+        return Ok(());
+    }
+    tracing::error!(name: "firmware.sync_stale", hours = now.saturating_sub(baseline) / 3600, "firmware.sync_stale");
+    sqlx::query(
+        "INSERT INTO audit_events(request_id,action,target,detail_json) VALUES(?,'firmware.sync_stale','scheduled',?)",
+    )
+    .bind(crate::auth::request_id()?)
+    .bind(json!({"last_success_at":last_success,"stale_after_seconds":SYNC_STALE_SECONDS}).to_string())
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO settings(key,value) VALUES('firmware.sync_stale_alerted_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+    )
+    .bind(now.to_string())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -252,8 +331,10 @@ impl Store {
                 () = async {
                     interval.tick().await;
                     let _gate = gate.read().await;
-                    if let Err(error) = sync(self, None).await {
-                        tracing::warn!(%error, "firmware.sync_failed");
+                    if let Err(error) = sync(self, None).await
+                        && let Err(audit_error) = scheduled_sync_failed(self, &error).await
+                    {
+                        tracing::error!(%audit_error, "firmware.sync_failure_audit_failed");
                     }
                 } => {}
             }

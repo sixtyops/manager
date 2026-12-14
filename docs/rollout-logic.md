@@ -36,6 +36,20 @@ rows remain in history and are hidden from current scheduler status. Startup
 migration resolves duplicate legacy CPE rows by mapping newer observations to
 the existing migrated CPE; AP and switch IP conflicts remain errors.
 
+### Rust v2 automatic plans
+
+**Key points:** Each automatic plan covers one resolved maintenance window.
+The server derives candidates from current inventory and verified targets
+when it previews the plan and again when it creates the rollout.
+
+**Detail:** The YubiKey challenge binds the ordered device list, exact images,
+versions, window, and cutoff. Manager saves this list so the operator can
+authorize the exact plan. A change to the list requires a new plan and touch.
+The first ramp allows one write and recovery sequence at a time. The executor
+checks the stored cutoff before each start. At cutoff it holds pending devices
+and lets active recovery finish. The next window derives candidates again
+from inventory. It cannot reuse the prior window's plan or grant.
+
 ## 1. Device identity
 
 ### Key points
