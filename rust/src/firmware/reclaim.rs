@@ -155,7 +155,7 @@ mod tests {
         let actor = InventoryActor::for_test();
         let failed = publish(
             &store,
-            &actor,
+            crate::firmware::Publication::Upload(&actor),
             staged.into_temp_path(),
             "test.bin",
             &digest,

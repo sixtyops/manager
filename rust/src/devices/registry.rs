@@ -28,6 +28,11 @@ pub struct ModelSpec {
 /// Vendors with polling support. Each model declares its other capabilities.
 pub const SUPPORTED_VENDORS: &[&str] = &["tachyon", "cambium", "ubiquiti", "mikrotik"];
 
+// Download families include models that still need device write proof.
+pub(crate) const TNA_30X: &[&str] = &["TNA-301", "TNA-302", "TNA-303X"];
+pub(crate) const TNA_303L: &[&str] = &["TNA-303L", "TNA-303L-65"];
+pub(crate) const TNS_100: &str = "TNS-100";
+
 /// Every supported `(vendor, model)` pair. Add new models here first.
 pub const SUPPORTED_MODELS: &[ModelSpec] = &[
     ModelSpec {

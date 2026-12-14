@@ -1,0 +1,280 @@
+use super::*;
+use crate::{
+    bootstrap::storage::Database,
+    firmware::{downgrade_tests::call, router},
+    recovery::SecretStore,
+};
+use axum::http::StatusCode;
+
+const TNA: &str =
+    include_str!("../../../../tests/fixtures/tachyon_firmware/tna_300_beta_label.html");
+const PREVIEW: &str = "/api/firmware/plan-preview";
+const AUTO: &str = "/api/firmware/rollouts/auto";
+const TARGETS: &str = "/api/firmware/targets";
+
+#[test]
+fn vendor_rows_bind_channel_family_build_and_checksum() {
+    let source = SOURCES[0];
+    let rows = source.parse(&source.families()[0], TNA).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].version, "1.15.1.55177");
+    assert_eq!(rows[0].channel, "stable");
+    assert_eq!(rows[1].channel, "beta");
+    assert_eq!(rows[1].checksum, "827ea7aebb538e34bd05642b034c82eb");
+    let other = source
+        .parse(
+            &source.families()[1],
+            include_str!("../../../../tests/fixtures/tachyon_firmware/tna_303l_live.html"),
+        )
+        .unwrap();
+    assert_eq!(other.len(), 1);
+    assert_eq!(other[0].version, "1.15.1.8541");
+    let switch = source
+        .parse(
+            &source.families()[2],
+            include_str!("../../../../tests/fixtures/tachyon_firmware/tns_100.html"),
+        )
+        .unwrap();
+    assert_eq!(switch[0].checksum, "3".repeat(32));
+}
+
+#[test]
+fn reject_ambiguous_missing_or_foreign_images() {
+    let source = SOURCES[0];
+    for page in [
+        TNA.repeat(2),
+        TNA.replace("c96334184446ac1289d24d97494a9dff", ""),
+        TNA.replace("tna-30x-", "tna-303l-"),
+        TNA.replace("Latest stable", "Latest stable beta"),
+        TNA.replace("v1.15.1</a>", "v1.15.2</a>"),
+    ] {
+        assert!(source.parse(&source.families()[0], &page).is_err());
+    }
+    for url in [
+        "http://tachyon-networks.com/fw/test.bin",
+        "https://tachyon-networks.com.evil/fw/test.bin",
+        "https://tachyon-networks.com/fw/../test.bin",
+        "https://tachyon-networks.com/fw/a%2fb.bin",
+        "https://tachyon-networks.com/fw/x?file=.bin",
+        "https://127.0.0.1/fw/test.bin",
+    ] {
+        assert!(binary_name(source, url).is_err());
+    }
+}
+
+async fn open(root: &std::path::Path) -> Store {
+    let path = root.join("data/manager.db");
+    let database = Database::open(&path).await.unwrap();
+    let recovery = SecretStore::open(
+        database.pool().clone(),
+        root.join("keys"),
+        root.join("backups"),
+    )
+    .await
+    .unwrap();
+    Store::open(recovery, &path).await.unwrap()
+}
+
+fn response(bytes: &'static str) -> reqwest::Response {
+    axum::http::Response::new(bytes).into()
+}
+
+async fn seed(store: &Store) {
+    let source = SOURCES[0];
+    let mut rows = source.parse(&source.families()[0], TNA).unwrap();
+    rows[0].checksum = "900150983cd24fb0d6963f7d28e17f72".into();
+    rows[1].checksum = hex_digest(Sha256::new_with_prefix(b"beta"));
+    for (row, bytes) in rows.iter().zip(["abc", "beta"]) {
+        row.discover(store).await.unwrap();
+        let name = binary_name(source, &row.url).unwrap();
+        assert!(
+            row.install(store, None, name, response("bad"))
+                .await
+                .is_err()
+        );
+        row.install(store, None, name, response(bytes))
+            .await
+            .unwrap();
+        assert!(!row.download(store, source, None).await.unwrap());
+    }
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action='firmware.fetched'")
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    assert_eq!(count, 2);
+    sqlx::raw_sql("INSERT INTO sites(name) VALUES('lab');
+        INSERT INTO secret_versions VALUES ('a',1,'verified',1,'fixture'),('b',1,'verified',1,'fixture');
+        INSERT INTO devices(id,ip,site_id,vendor,model,role,parent_device_id,secret_id,secret_version,pinned_fingerprint,verified_serial,firmware_version)
+        VALUES (1,'192.0.2.1',1,'tachyon','TNA-301','ap',NULL,'a',1,zeroblob(32),'a','1.12.3.55002'),
+        (2,'192.0.2.2',1,'tachyon','TNA-303X','cpe',1,'b',1,zeroblob(32),'b','1.12.3.55002');")
+        .execute(&store.database).await.unwrap();
+}
+
+async fn schedule(store: &Store) {
+    sqlx::raw_sql("INSERT INTO settings VALUES ('schedule_enabled','true'),('schedule_days','mon,tue,wed,thu,fri,sat,sun'),
+    ('timezone','UTC'),('schedule_start_hour','3'),('schedule_end_hour','5');").execute(&store.database).await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_queues_once_without_grants_or_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    seed(&store).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let (_, catalog) = call(app.clone(), "GET", "/api/firmware/releases", None).await;
+    let family = &catalog["families"][0];
+    assert_eq!(family["releases"][0]["channel"], "beta");
+    assert_eq!(family["target"]["version"], "1.15.1.55177");
+    assert_eq!(
+        call(app.clone(), "POST", AUTO, Some(json!({}))).await.0,
+        StatusCode::CONFLICT
+    );
+    schedule(&store).await;
+    let (_, preview) = call(app.clone(), "GET", PREVIEW, None).await;
+    assert_eq!(preview["groups"][0]["kind"], "cpe");
+    assert_eq!(preview["groups"][0]["canary"], true);
+    assert!(preview["rollout"].is_null());
+    let (status, view) = call(app.clone(), "POST", AUTO, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{view}");
+    assert_eq!(view["members"][0]["device_id"], 2);
+    let (status, again) = call(app.clone(), "POST", AUTO, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again, view);
+    let (_, preview) = call(app, "GET", PREVIEW, None).await;
+    assert_eq!(preview["rollout"]["armed"], false);
+    let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM firmware_approvals),(SELECT count(*) FROM armed_grants),(SELECT count(*) FROM firmware_attempts)").fetch_one(&store.database).await.unwrap();
+    assert_eq!(counts, (2, 0, 0));
+}
+
+#[tokio::test]
+async fn confirmation_stop_and_rollback_protect_approvals() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    seed(&store).await;
+    schedule(&store).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    sqlx::query("UPDATE devices SET firmware_version='1.16.0.1'")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    let mut pin = json!({"vendor":"tachyon","family":"tna-30x","version":"1.15.1.55177"});
+    let (status, detail) = call(app.clone(), "POST", TARGETS, Some(pin.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(detail["code"], "downgrade_requires_confirmation");
+    pin["allow_downgrade"] = json!(true);
+    assert_eq!(
+        call(app.clone(), "POST", TARGETS, Some(pin.clone()))
+            .await
+            .1["target"]["pinned"],
+        true
+    );
+    sqlx::query("UPDATE config_stop SET actor='admin',reason='test',stopped_at=1")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(app.clone(), "POST", AUTO, Some(json!({}))).await.1["detail"],
+        "Global Stop is active."
+    );
+    sqlx::raw_sql("UPDATE config_stop SET actor=NULL,reason=NULL,stopped_at=NULL;
+    CREATE TRIGGER reject_plan BEFORE INSERT ON firmware_rollouts BEGIN SELECT RAISE(ABORT,'reject'); END;").execute(&store.database).await.unwrap();
+    assert_eq!(
+        call(app.clone(), "POST", AUTO, Some(json!({}))).await.1["detail"],
+        "Cannot queue this rollout."
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM firmware_approvals")
+        .fetch_one(&store.database)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    pin["version"] = Value::Null;
+    assert_eq!(
+        call(app.clone(), "POST", TARGETS, Some(pin)).await.1["target"]["pinned"],
+        false
+    );
+    assert_eq!(
+        call(app, "POST", AUTO, Some(json!({}))).await.1["detail"],
+        "No eligible radios."
+    );
+}
+
+#[tokio::test]
+async fn discovery_cannot_approve_an_incomplete_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    let source = SOURCES[0];
+    let rows = source.parse(&source.families()[0], TNA).unwrap();
+    let row = &rows[0];
+    row.discover(&store).await.unwrap();
+    let name = binary_name(source, &row.url).unwrap();
+    assert!(
+        row.install(&store, None, name, response("truncated"))
+            .await
+            .is_err()
+    );
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let (_, catalog) = call(app.clone(), "GET", "/api/firmware/releases", None).await;
+    let family = &catalog["families"][0];
+    assert_eq!(family["releases"][0]["downloaded"], false);
+    assert!(family["target"].is_null());
+    let pin = json!({"vendor":"tachyon","family":"tna-30x","version":row.version});
+    assert_eq!(
+        call(app.clone(), "POST", TARGETS, Some(pin)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let _busy = store.fetch_permit.acquire().await.unwrap();
+    assert_eq!(
+        call(app, "POST", "/api/firmware/fetch", Some(json!({})))
+            .await
+            .0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(std::fs::read_dir(&store.directory).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_the_initial_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    let (stop, receiver) = watch::channel(false);
+    let worker = store.sync_releases(Arc::new(RwLock::new(())), receiver);
+    let signal = async {
+        tokio::task::yield_now().await;
+        stop.send_replace(true);
+    };
+    tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(worker, signal);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn corrupt_artifact_and_changed_membership_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    seed(&store).await;
+    schedule(&store).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let sha = hex_digest(Sha256::new_with_prefix(b"abc"));
+    let path = store.directory.join(sha);
+    std::fs::write(&path, b"bad").unwrap();
+    assert_eq!(
+        call(app.clone(), "POST", AUTO, Some(json!({}))).await.0,
+        StatusCode::CONFLICT
+    );
+    std::fs::write(&path, b"abc").unwrap();
+    assert_eq!(
+        call(app.clone(), "POST", AUTO, Some(json!({}))).await.0,
+        StatusCode::CREATED
+    );
+    sqlx::query("UPDATE devices SET verified_serial=NULL WHERE id=1")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(app, "POST", AUTO, Some(json!({}))).await.0,
+        StatusCode::CONFLICT
+    );
+}
