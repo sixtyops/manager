@@ -101,6 +101,7 @@ pub(super) async fn execute_wave(
     admin: &Admin,
     id: i64,
     max_concurrent: usize,
+    admission: &dispatch::Admission,
 ) -> Result<(), (StatusCode, Json<Value>)> {
     if max_concurrent == 0 || max_concurrent > MAX_WAVE_CONCURRENCY {
         return Err((
@@ -209,6 +210,7 @@ pub(super) async fn execute_wave(
         let window_key = rollout.window_key.clone();
         let plan_digest = rollout.plan_digest.clone();
         let device_id = member.device_id;
+        let admission = admission.clone();
         let handle = tasks.spawn(async move {
             let device_id = member.device_id;
             let result = dispatch::create_rollout_attempt(
@@ -225,9 +227,8 @@ pub(super) async fn execute_wave(
                     first_step: false,
                     starting_version: member.starting_version,
                     target_version: member.target_version,
-                    start_utc_ms: rollout.start_utc_ms,
-                    cutoff_utc_ms: rollout.cutoff_utc_ms,
                 },
+                &admission,
             )
             .await;
             (device_id, result)
@@ -248,50 +249,50 @@ async fn finish_wave(
 ) -> Result<(), (StatusCode, Json<Value>)> {
     let mut first_error = None;
     while let Some(joined) = tasks.join_next_with_id().await {
-        match joined {
-            Ok((task_id, (device_id, Ok(attempt)))) => {
-                task_devices.remove(&task_id);
-                let succeeded = attempt.state == AttemptState::Succeeded;
-                let reason = attempt
-                    .outcome
-                    .as_deref()
-                    .or_else(|| Some(attempt.state.as_str()));
-                record_wave_result(db, id, device_id, Some(attempt.id), succeeded, reason)
-                    .await
-                    .map_err(|error| err_response(&error))?;
-            }
-            Ok((task_id, (device_id, Err((status, body))))) => {
-                task_devices.remove(&task_id);
-                let reason = body
-                    .0
-                    .get("detail")
-                    .and_then(Value::as_str)
-                    .unwrap_or("dispatch_failed");
-                record_wave_result(db, id, device_id, None, false, Some(reason))
-                    .await
-                    .map_err(|error| err_response(&error))?;
-                hold(db, id, Some(device_id), reason)
-                    .await
-                    .map_err(|error| err_response(&error))?;
-                if first_error.is_none() {
-                    first_error = Some((status, body));
-                }
-            }
-            Err(join_err) => {
-                let failed_device_id = task_devices.remove(&join_err.id());
-                if let Some(device_id) = failed_device_id {
-                    record_wave_join_error(db, id, device_id)
+        let result = async {
+            match joined {
+                Ok((task_id, (device_id, Ok(attempt)))) => {
+                    task_devices.remove(&task_id);
+                    let succeeded = attempt.state == AttemptState::Succeeded;
+                    let reason = attempt
+                        .outcome
+                        .as_deref()
+                        .or_else(|| Some(attempt.state.as_str()));
+                    record_wave_result(db, id, device_id, Some(attempt.id), succeeded, reason)
                         .await
                         .map_err(|error| err_response(&error))?;
+                    Ok(())
                 }
-                if first_error.is_none() {
-                    first_error = Some((
+                Ok((task_id, (device_id, Err((status, body))))) => {
+                    task_devices.remove(&task_id);
+                    let reason = body
+                        .0
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .unwrap_or("dispatch_failed");
+                    record_wave_result(db, id, device_id, None, false, Some(reason))
+                        .await
+                        .map_err(|error| err_response(&error))?;
+                    hold(db, id, Some(device_id), reason)
+                        .await
+                        .map_err(|error| err_response(&error))?;
+                    Err((status, body))
+                }
+                Err(join_err) => {
+                    if let Some(device_id) = task_devices.remove(&join_err.id()) {
+                        record_wave_join_error(db, id, device_id)
+                            .await
+                            .map_err(|error| err_response(&error))?;
+                    }
+                    Err((
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(json!({"detail": "Firmware wave task failed."})),
-                    ));
+                    ))
                 }
             }
         }
+        .await;
+        first_error = first_error.or_else(|| result.err());
     }
     for device_id in task_devices.into_values() {
         record_wave_join_error(db, id, device_id)

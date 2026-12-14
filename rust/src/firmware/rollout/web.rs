@@ -408,7 +408,7 @@ pub(crate) async fn step_rollout(
     Extension(admin): Extension<Admin>,
     UrlPath(id): UrlPath<i64>,
     input: Option<Json<StepRequest>>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let max_concurrent = input
         .and_then(|Json(value)| value.max_concurrent)
         .unwrap_or(1);
@@ -418,22 +418,46 @@ pub(crate) async fn step_rollout(
             "Invalid max_concurrent.",
         ));
     }
-    if max_concurrent > 1 {
-        super::batch::execute_wave(&store, &admin, id, max_concurrent).await?;
-    } else {
-        step(&store, &admin, id).await?;
+    let (admission, mut response) = tokio::sync::mpsc::channel(1);
+    let task_store = store.clone();
+    if !store.cleanup.spawn_step(id, async move {
+        let result = if max_concurrent > 1 {
+            super::batch::execute_wave(&task_store, &admin, id, max_concurrent, &admission).await
+        } else {
+            step(&task_store, &admin, id, &admission).await
+        };
+        if let Err((status, _)) = &result {
+            tracing::warn!(rollout_id = id, %status, "firmware.step_failed");
+        }
+        let _ = admission.try_send(result.map(|()| StatusCode::OK));
+    }) {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "A rollout step is already running or capacity is full.",
+        ));
     }
+    let status = response.recv().await.ok_or_else(|| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Firmware step ended before admission.",
+        )
+    })??;
     let rollout = load(&store.database, id)
         .await
         .map_err(|error| rollout_error(&error))?;
-    Ok(Json(view(&store.database, &rollout).await?))
+    Ok((status, Json(view(&store.database, &rollout).await?)))
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "Keep rollout admission, durable head selection and dispatch result handling together"
 )]
-async fn step(store: &Store, admin: &Admin, id: i64) -> Result<(), (StatusCode, Json<Value>)> {
+async fn step(
+    store: &Store,
+    admin: &Admin,
+    id: i64,
+    admission: &dispatch::Admission,
+) -> Result<(), (StatusCode, Json<Value>)> {
     let rollout = load(&store.database, id)
         .await
         .map_err(|error| rollout_error(&error))?;
@@ -528,9 +552,8 @@ async fn step(store: &Store, admin: &Admin, id: i64) -> Result<(), (StatusCode, 
                 first_step: rollout.status == Status::Queued,
                 starting_version,
                 target_version,
-                start_utc_ms: rollout.start_utc_ms,
-                cutoff_utc_ms: rollout.cutoff_utc_ms,
             },
+            admission,
         )
         .await;
         match attempt {
