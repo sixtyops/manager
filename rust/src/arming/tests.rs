@@ -640,15 +640,10 @@ fn scheduled_grant_expiry_caps_at_cutoff_and_rejects_far_or_stale_windows() {
         super::scheduled_grant_expiry(now_s, Some(now_s * 1000), (now_s + 86_400) * 1000).ok(),
         Some(now_s + 86_400)
     );
-    // More than 24h away is rejected.
-    assert!(
-        super::scheduled_grant_expiry(
-            now_s,
-            Some((now_s + 86_400) * 1000),
-            (now_s + 90_000) * 1000
-        )
-        .is_err()
-    );
+    assert!(matches!(
+        super::scheduled_grant_expiry(now_s, Some(now_s * 1000), (now_s + 86_400) * 1000 + 1,),
+        Err(super::ScheduledWindowError::CutoffTooFar)
+    ));
     // Stale cutoff and missing/inverted start are rejected.
     assert!(
         super::scheduled_grant_expiry(now_s, Some((now_s - 7200) * 1000), now_s * 1000).is_err()
@@ -870,15 +865,8 @@ async fn verify_binds_held_scheduled_rollout_and_rejects_terminal_states() {
 
 #[tokio::test]
 async fn revoking_key_marks_consumed_bound_grants_revoked() {
-    use axum::{Extension, ServiceExt, body::Body, extract::Request};
-    use std::convert::Infallible;
+    use axum::Extension;
 
-    async fn send(
-        mut app: impl ServiceExt<Request, Response = axum::response::Response, Error = Infallible>,
-        request: Request,
-    ) -> axum::response::Response {
-        app.call(request).await.unwrap()
-    }
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -894,15 +882,9 @@ async fn revoking_key_marks_consumed_bound_grants_revoked() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    let key_id: i64 = sqlx::query_scalar(
-        "INSERT INTO hardware_keys (user_id, credential_id, public_key_sec1, label) VALUES (?,?,?,'k') RETURNING id",
-    )
-    .bind(user_id)
-    .bind(vec![1u8; 16])
-    .bind(vec![2u8; 65])
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let key = SigningKey::from_bytes((&[21u8; 32]).into()).unwrap();
+    let key_id = insert_test_key(&pool, user_id, b"target", &key).await;
+    insert_test_key(&pool, user_id, b"authorizer", &key).await;
     let grant_id: i64 = sqlx::query_scalar(
         "INSERT INTO armed_grants (plan_digest, window_key, key_id, user_id, sign_count, armed_at, expires_at, consumed_at) VALUES (?, 'sched:w', ?, ?, 1, unixepoch(), unixepoch()+3600, unixepoch()) RETURNING id",
     )
@@ -920,13 +902,25 @@ async fn revoking_key_marks_consumed_bound_grants_revoked() {
     let origin = Url::parse("https://manager.example").unwrap();
     let app = super::web::admin_router(pool.clone(), &origin, Vec::new())
         .layer(Extension(crate::auth::Admin::for_test()));
-    let request = Request::builder()
-        .method("DELETE")
-        .uri(format!("/api/arming/keys/{key_id}"))
-        .body(Body::empty())
-        .unwrap();
-    let response = send(app, request).await;
+    let path = format!("/api/arming/keys/{key_id}");
+    let missing = arming_request(app.clone(), "DELETE", &path, None).await;
+    assert_eq!(missing.status(), axum::http::StatusCode::FORBIDDEN);
+    let challenge =
+        key_operation_challenge(&app, json!({"operation":"revoke","key_id":key_id})).await;
+    let proof = assertion_body(&challenge, b"authorizer", &key, 1);
+    let wrong_target = format!("/api/arming/keys/{}", key_id + 1);
+    let wrong = arming_request(app.clone(), "DELETE", &wrong_target, Some(&proof)).await;
+    assert_eq!(wrong.status(), axum::http::StatusCode::FORBIDDEN);
+    let response = arming_request(app.clone(), "DELETE", &path, Some(&proof)).await;
     assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let last = arming_request(app.clone(), "DELETE", &wrong_target, None).await;
+    assert_eq!(last.status(), axum::http::StatusCode::CONFLICT);
+    assert!(
+        response_json(last).await["detail"]
+            .as_str()
+            .unwrap()
+            .contains("last active YubiKey")
+    );
     let revoked_at: Option<i64> =
         sqlx::query_scalar("SELECT revoked_at FROM armed_grants WHERE id=?")
             .bind(grant_id)
@@ -1023,4 +1017,301 @@ async fn verify_is_rejected_while_global_stop_is_engaged() {
     .unwrap();
     let response = make_request(app).await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+async fn arming_request(
+    mut app: impl axum::ServiceExt<
+        axum::extract::Request,
+        Response = axum::response::Response,
+        Error = std::convert::Infallible,
+    >,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> axum::response::Response {
+    use axum::{body::Body, extract::Request};
+    let request = Request::builder().method(method).uri(path);
+    let request = match body {
+        Some(value) => request
+            .header("content-type", "application/json")
+            .body(Body::from(value.to_string())),
+        None => request.body(Body::empty()),
+    };
+    app.call(request.unwrap()).await.unwrap()
+}
+
+async fn response_json(response: axum::response::Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn key_operation_challenge(
+    app: &axum::Router,
+    operation: serde_json::Value,
+) -> serde_json::Value {
+    let response = arming_request(
+        app.clone(),
+        "POST",
+        "/api/arming/keys/assertion-challenge",
+        Some(&operation),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    response_json(response).await
+}
+
+fn assertion_body(
+    challenge: &serde_json::Value,
+    credential: &[u8],
+    key: &SigningKey,
+    count: u32,
+) -> serde_json::Value {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(challenge["challenge"].as_str().unwrap())
+        .unwrap();
+    let (client, auth, signature) =
+        signed_assertion(5, count, "https://manager.example", &bytes, key);
+    json!({
+        "challenge_id": challenge["id"],
+        "credential_id": URL_SAFE_NO_PAD.encode(credential),
+        "client_data_json": URL_SAFE_NO_PAD.encode(client),
+        "authenticator_data": URL_SAFE_NO_PAD.encode(auth),
+        "signature": URL_SAFE_NO_PAD.encode(signature)
+    })
+}
+
+async fn arming_test_pool() -> sqlx::SqlitePool {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    crate::bootstrap::storage::MIGRATIONS
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (id, username, password_hash, role) VALUES
+         (1, 'first-admin', '', 'admin'), (2, 'test-admin', '', 'admin')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool
+}
+
+async fn insert_test_key(
+    pool: &sqlx::SqlitePool,
+    user_id: i64,
+    credential: &[u8],
+    key: &SigningKey,
+) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO hardware_keys (user_id, credential_id, public_key_sec1, label)
+         VALUES (?,?,?,'test key') RETURNING id",
+    )
+    .bind(user_id)
+    .bind(credential)
+    .bind(key.verifying_key().to_sec1_point(false).as_bytes())
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn registration_body(
+    app: &axum::Router,
+    fixture: &AttestationFixture,
+    certificate: &Certificate,
+    credential: u8,
+    key: &SigningKey,
+) -> serde_json::Value {
+    let challenge = response_json(
+        arming_request(app.clone(), "POST", "/api/arming/keys/challenge", None).await,
+    )
+    .await;
+    let client = json!({
+        "type":"webauthn.create", "challenge":challenge["challenge"], "origin":"https://manager.example"
+    }).to_string();
+    let sec1 = key.verifying_key().to_sec1_point(false);
+    let bytes = sec1.as_bytes();
+    let mut auth = Sha256::digest(b"manager.example").to_vec();
+    auth.push(0x45);
+    auth.extend(0_u32.to_be_bytes());
+    auth.extend([0_u8; 16]);
+    auth.extend(1_u16.to_be_bytes());
+    auth.push(credential);
+    auth.extend([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]);
+    auth.extend_from_slice(&bytes[1..33]);
+    auth.extend([0x22, 0x58, 0x20]);
+    auth.extend_from_slice(&bytes[33..65]);
+    let mut signed = auth.clone();
+    signed.extend(Sha256::digest(client.as_bytes()));
+    let signature: p256::ecdsa::Signature = fixture.att_key.sign(&signed);
+    json!({
+        "challenge_id": challenge["id"],
+        "credential_id": URL_SAFE_NO_PAD.encode([credential]),
+        "public_key_sec1": URL_SAFE_NO_PAD.encode(bytes),
+        "client_data_json": URL_SAFE_NO_PAD.encode(client),
+        "authenticator_data": URL_SAFE_NO_PAD.encode(auth),
+        "attestation_x5c": [URL_SAFE_NO_PAD.encode(certificate.to_der().unwrap())],
+        "attestation_signature": URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes()),
+        "attestation_format":"packed",
+        "label":"test key"
+    })
+}
+
+#[tokio::test]
+async fn enrollment_bootstraps_then_requires_fresh_enrollment_proof() {
+    use axum::{Extension, http::StatusCode};
+    let pool = arming_test_pool().await;
+    let fx = attestation_fixture().unwrap();
+    let cert = build_test_cert(
+        &fx.root_key,
+        &fx.att_key,
+        "CN=Test FIDO Root",
+        "CN=Test FIDO Leaf",
+        false,
+        fx.before,
+        fx.after,
+    )
+    .unwrap();
+    let origin = Url::parse("https://manager.example").unwrap();
+    let app = super::admin_router(pool.clone(), &origin, vec![fx.root.clone()])
+        .layer(Extension(crate::auth::Admin::for_test()));
+    let first_key = &fx.cred_key;
+    let path = "/api/arming/keys";
+    let first = registration_body(&app, &fx, &cert, 1, first_key).await;
+    assert_eq!(
+        arming_request(app.clone(), "POST", path, Some(&first))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let second_key = SigningKey::from_bytes((&[23_u8; 32]).into()).unwrap();
+    let mut second = registration_body(&app, &fx, &cert, 2, &second_key).await;
+    assert_eq!(
+        arming_request(app.clone(), "POST", path, Some(&second))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let wrong_purpose =
+        key_operation_challenge(&app, json!({"operation":"revoke","key_id":1})).await;
+    second["assertion"] = assertion_body(&wrong_purpose, &[1], first_key, 1);
+    assert_eq!(
+        arming_request(app.clone(), "POST", path, Some(&second))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let challenge = key_operation_challenge(&app, json!({"operation":"enroll"})).await;
+    let assertion = assertion_body(&challenge, &[1], first_key, 0);
+    second["assertion"] = assertion.clone();
+    assert_eq!(
+        arming_request(app.clone(), "POST", path, Some(&second))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let mut third = registration_body(&app, &fx, &cert, 3, &second_key).await;
+    third["assertion"] = assertion;
+    assert_eq!(
+        arming_request(app.clone(), "POST", path, Some(&third))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let challenge = key_operation_challenge(&app, json!({"operation":"enroll"})).await;
+    third["assertion"] = assertion_body(&challenge, &[1], first_key, 1);
+    sqlx::query("UPDATE hardware_keys SET revoked_at=unixepoch() WHERE credential_id=x'01'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        arming_request(app.clone(), "POST", path, Some(&third))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let expired = key_operation_challenge(&app, json!({"operation":"enroll"})).await;
+    sqlx::query("UPDATE arming_challenges SET expires_at=unixepoch() WHERE id=?")
+        .bind(expired["id"].as_i64().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    third["assertion"] = assertion_body(&expired, &[2], &second_key, 1);
+    assert_eq!(
+        arming_request(app.clone(), "POST", path, Some(&third))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn second_admin_stages_and_verifies_only_with_their_own_key() {
+    use axum::{Extension, http::StatusCode};
+    let pool = arming_test_pool().await;
+    let key = SigningKey::from_bytes((&[31_u8; 32]).into()).unwrap();
+    insert_test_key(&pool, 1, b"other", &key).await;
+    insert_test_key(&pool, 2, b"own", &key).await;
+    let revoked = insert_test_key(&pool, 2, b"revoked", &key).await;
+    sqlx::query("UPDATE hardware_keys SET revoked_at=unixepoch() WHERE id=?")
+        .bind(revoked)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let origin = Url::parse("https://manager.example").unwrap();
+    let app = super::admin_router(pool.clone(), &origin, vec![])
+        .layer(Extension(crate::auth::Admin::for_test()))
+        .merge(
+            super::operator_router(pool.clone())
+                .layer(Extension(crate::auth::InventoryActor::admin_for_test())),
+        );
+    let stage = json!({"plan_digest":"ab".repeat(32), "window_key":"sched:w"});
+    let path = "/api/arming/challenges";
+    let staged = arming_request(app.clone(), "POST", path, Some(&stage)).await;
+    assert_eq!(staged.status(), StatusCode::OK);
+    let challenge = response_json(staged).await;
+    assert_eq!(
+        challenge["allow_credentials"],
+        json!([URL_SAFE_NO_PAD.encode(b"own")])
+    );
+    let verify = "/api/arming/verify";
+    let wrong_key = assertion_body(&challenge, b"other", &key, 1);
+    assert_eq!(
+        arming_request(app.clone(), "POST", verify, Some(&wrong_key))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let own_key = assertion_body(&challenge, b"own", &key, 1);
+    assert_eq!(
+        arming_request(app.clone(), "POST", verify, Some(&own_key))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    sqlx::query(
+        "INSERT INTO firmware_rollouts (status,window_key,cutoff_utc_ms,ramp_ordinal,job_id,plan_digest,scheduled,start_utc_ms)
+         VALUES ('held','sched:w',(unixepoch()+90000)*1000,1,'fw-1',?,1,(unixepoch()+88000)*1000)",
+    )
+    .bind("ab".repeat(32)).execute(&pool).await.unwrap();
+    let staged = arming_request(app.clone(), "POST", path, Some(&stage)).await;
+    let challenge = response_json(staged).await;
+    let own_key = assertion_body(&challenge, b"own", &key, 2);
+    let denied = arming_request(app.clone(), "POST", verify, Some(&own_key)).await;
+    assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response_json(denied).await["detail"],
+        "The scheduled cutoff must be within 24 hours. Arm closer to the cutoff."
+    );
 }

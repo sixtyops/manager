@@ -185,11 +185,66 @@ def test_hardware_key_register_arm_replay_and_revoke(manager, admin_password):
         bad_proof.update(challenge_id=staged_bad.json()["id"], credential_id=_b64(credential_id))
         assert client.post("/api/arming/verify", json=bad_proof).status_code == 400
 
-        revoke = client.delete(f"/api/arming/keys/{key_id}")
-        assert revoke.status_code == 200
+        key_path = f"/api/arming/keys/{key_id}"
+        assertion_path = "/api/arming/keys/assertion-challenge"
+        last_key = client.post(assertion_path, json={"operation": "revoke", "key_id": key_id})
+        assert last_key.status_code == 200, last_key.text
+        last_proof = _assertion(key, origin, last_key.json()["challenge"], 2)
+        last_proof.update(challenge_id=last_key.json()["id"], credential_id=_b64(credential_id))
+        denied = client.request("DELETE", key_path, json=last_proof)
+        assert denied.status_code == 409, denied.text
+        assert "last active YubiKey" in denied.json()["detail"]
+        assert client.get(f"/api/arming/grants/{grant_id}").json()["status"] == "active"
+
+        second_key = ec.generate_private_key(ec.SECP256R1())
+        second_credential = b"acceptance-second-yubikey"
+        second_public_key = second_key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+        challenge = client.post("/api/arming/keys/challenge")
+        assert challenge.status_code == 200, challenge.text
+        second_client_data = _client_data("webauthn.create", challenge.json()["challenge"], origin)
+        second_auth_data = _registration_data(origin, second_credential, second_public_key)
+        second_registration = dict(
+            registration,
+            challenge_id=challenge.json()["id"],
+            credential_id=_b64(second_credential),
+            public_key_sec1=_b64(second_public_key),
+            client_data_json=second_client_data,
+            authenticator_data=_b64(second_auth_data),
+            attestation_signature=_registration_signature(
+                attestation_key, base64.urlsafe_b64decode(second_client_data + "=="), second_auth_data
+            ),
+        )
+        denied = client.post("/api/arming/keys", json=second_registration)
+        assert denied.status_code == 403, denied.text
+        enroll = client.post(assertion_path, json={"operation": "enroll"})
+        assert enroll.status_code == 200, enroll.text
+        assert enroll.json()["allow_credentials"] == [_b64(credential_id)]
+        enroll_proof = _assertion(key, origin, enroll.json()["challenge"], 2)
+        enroll_proof.update(challenge_id=enroll.json()["id"], credential_id=_b64(credential_id))
+        registered = client.post("/api/arming/keys", json=dict(second_registration, assertion=enroll_proof))
+        assert registered.status_code == 200, registered.text
+
+        assert client.delete(key_path).status_code == 403
+        assert client.request("DELETE", key_path, json=enroll_proof).status_code == 403
+        revoke = client.post(assertion_path, json={"operation": "revoke", "key_id": key_id})
+        assert revoke.status_code == 200, revoke.text
+        revoke_proof = _assertion(second_key, origin, revoke.json()["challenge"], 1)
+        revoke_proof.update(challenge_id=revoke.json()["id"], credential_id=_b64(second_credential))
+        revoked = client.request("DELETE", key_path, json=revoke_proof)
+        assert revoked.status_code == 200, revoked.text
         assert client.get(f"/api/arming/grants/{grant_id}").json()["status"] == "revoked"
+
         staged_revoked = client.post("/api/arming/challenges", json={"plan_digest": digest, "window_key": "2026-12-11T14:00Z"})
-        assert staged_revoked.json()["allow_credentials"] == []
-        revoked_proof = _assertion(key, origin, staged_revoked.json()["challenge"], 2)
+        assert staged_revoked.status_code == 200, staged_revoked.text
+        assert staged_revoked.json()["allow_credentials"] == [_b64(second_credential)]
+        revoked_proof = _assertion(key, origin, staged_revoked.json()["challenge"], 3)
         revoked_proof.update(challenge_id=staged_revoked.json()["id"], credential_id=_b64(credential_id))
         assert client.post("/api/arming/verify", json=revoked_proof).status_code == 400
+
+        second_key_id = registered.json()["id"]
+        last_key = client.post(assertion_path, json={"operation": "revoke", "key_id": second_key_id})
+        assert last_key.status_code == 200, last_key.text
+        last_proof = _assertion(second_key, origin, last_key.json()["challenge"], 2)
+        last_proof.update(challenge_id=last_key.json()["id"], credential_id=_b64(second_credential))
+        denied = client.request("DELETE", f"/api/arming/keys/{second_key_id}", json=last_proof)
+        assert denied.status_code == 409, denied.text
