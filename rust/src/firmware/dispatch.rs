@@ -423,8 +423,13 @@ async fn create_attempt_inner(
             .map_err(|_| internal(sqlx::Error::RowNotFound))?;
         grant_id
     };
-    let id = sqlx::query_scalar::<_, i64>("INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state,grant_id) VALUES(?,?,?,?,?,'eligible',?) RETURNING id")
-        .bind(input.device_id).bind(&input.sha256).bind(&model).bind(&firmware).bind(&target_version).bind(grant_id).fetch_one(&mut *tx).await.map_err(internal)?;
+    let id = sqlx::query_scalar::<_, i64>("INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state,grant_id) VALUES(?,?,?,?,?,'eligible',?)
+        ON CONFLICT(device_id) WHERE state NOT IN ('succeeded','failed') DO NOTHING RETURNING id")
+        .bind(input.device_id).bind(&input.sha256).bind(&model).bind(&firmware).bind(&target_version).bind(grant_id)
+        .fetch_optional(&mut *tx).await.map_err(internal)?.ok_or_else(|| (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"An active firmware attempt already owns this device."})),
+        ))?;
     if let Some(arm) = rollout_arm.as_ref() {
         let linked = sqlx::query("UPDATE firmware_rollout_devices SET attempt_id=? WHERE rollout_id=? AND device_id=? AND status='in_flight'")
             .bind(id).bind(arm.rollout_id).bind(input.device_id).execute(&mut *tx).await.map_err(internal)?;
@@ -439,6 +444,21 @@ async fn create_attempt_inner(
         .record(&mut tx, "firmware.attempt", id)
         .await
         .map_err(|_| internal(sqlx::Error::RowNotFound))?;
+    let lease = super::leases::SiteLease::reserve(
+        &mut tx,
+        &store.database,
+        &store.cleanup,
+        input.device_id,
+        id,
+    )
+    .await
+    .map_err(internal)?
+    .ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"Firmware site is busy or unavailable."})),
+        )
+    })?;
     tx.commit().await.map_err(internal)?;
     let mut attempt = Attempt::load(&store.database, id)
         .await
@@ -511,6 +531,7 @@ async fn create_attempt_inner(
     let attempt = Attempt::load(&store.database, id)
         .await
         .map_err(|_| internal(sqlx::Error::RowNotFound))?;
+    lease.release().await.map_err(internal)?;
     Ok(attempt)
 }
 

@@ -101,21 +101,6 @@ pub async fn serve_with_backup_clock(
         .map_err(StartupError::Signal)?;
 
     let database = storage::Database::open(&config.db_path).await?;
-    let (stop_syslog, syslog_stop) = watch::channel(false);
-    if let Ok(addr) = std::env::var("MANAGER_AUDIT_SYSLOG_ADDR") {
-        match crate::auth::syslog::SyslogTarget::parse(&addr) {
-            Ok(target) => {
-                crate::auth::syslog::start_audit_syslog_forwarder(
-                    database.pool().clone(),
-                    target,
-                    syslog_stop,
-                );
-            }
-            Err(_) => {
-                tracing::warn!("invalid MANAGER_AUDIT_SYSLOG_ADDR; audit forwarding disabled");
-            }
-        }
-    }
     config.validate_key_directory().await?;
     let mut backup_dir = config.db_path.as_os_str().to_owned();
     backup_dir.push(".backups");
@@ -123,6 +108,30 @@ pub async fn serve_with_backup_clock(
         recovery::SecretStore::open(database.pool().clone(), config.key_dir, backup_dir.into())
             .await?;
     let admission = crate::admission::Service::open(database.pool()).await?;
+    let syslog = match std::env::var("MANAGER_AUDIT_SYSLOG_ADDR")
+        .ok()
+        .map(|addr| auth::syslog::SyslogTarget::parse(&addr))
+    {
+        Some(Ok(target)) => Some((
+            target,
+            auth::syslog::cursor(database.pool())
+                .await
+                .map_err(StartupError::Connect)?,
+        )),
+        Some(Err(_)) => {
+            tracing::warn!("invalid MANAGER_AUDIT_SYSLOG_ADDR; audit forwarding disabled");
+            None
+        }
+        None => None,
+    };
+    crate::firmware::leases::reconcile(database.pool())
+        .await
+        .map_err(StartupError::Connect)?;
+    if config.worker_enabled {
+        crate::config_jobs::worker::release_interrupted_config_leases(database.pool())
+            .await
+            .map_err(StartupError::Connect)?;
+    }
     let queue_pool = admission.pool().clone();
     let config_executor = crate::config_jobs::tachyon_executor::TachyonExecutor::new(
         queue_pool.clone(),
@@ -147,6 +156,7 @@ pub async fn serve_with_backup_clock(
         backup_utc_ms,
     );
     let firmware = crate::firmware::Store::open(recovery.clone(), &config.db_path).await?;
+    let cleanup = firmware.cleanup.clone();
     let listener = TcpListener::bind(bind_address)
         .await
         .map_err(StartupError::Bind)?;
@@ -197,6 +207,24 @@ pub async fn serve_with_backup_clock(
         #[cfg(not(unix))]
         log_signal_error(tokio::signal::ctrl_c().await);
     };
+    let (stop_syslog, syslog_stop) = watch::channel(false);
+    let (syslog_done, syslog_drained) = oneshot::channel();
+    let syslog_task = syslog.map(|(target, cursor)| {
+        auth::syslog::start_audit_syslog_forwarder(
+            database.pool().clone(),
+            target,
+            syslog_stop,
+            cursor,
+        )
+    });
+    let syslog_join = async {
+        if let Some(task) = syslog_task
+            && let Err(error) = task.await
+        {
+            tracing::error!(%error, "audit_syslog.task_failed");
+        }
+        let _ = syslog_done.send(());
+    };
     let (stop_poll, poll_stop) = watch::channel(false);
     let (stop_config_worker, config_worker_stop) = watch::channel(false);
     let (poll_done, poll_drained) = oneshot::channel();
@@ -238,12 +266,15 @@ pub async fn serve_with_backup_clock(
             },
             async {
                 let _ = poll_drained.await;
+                let _ = syslog_drained.await;
+                cleanup.drain().await;
                 drain(database.pool(), &queue_pool, &inventory, &backups, &gate).await;
             },
             HTTP_DRAIN_TIMEOUT,
         )
         .await;
         backups.stop_admission(Instant::now());
+        stop_syslog.send_replace(true);
         stop_poll.send_replace(true);
         stop_config_worker.send_replace(true);
         result
@@ -252,7 +283,8 @@ pub async fn serve_with_backup_clock(
         http,
         worker,
         backups.run_schedule(gate.clone()),
-        config_worker_join
+        config_worker_join,
+        syslog_join
     )
     .0
 }

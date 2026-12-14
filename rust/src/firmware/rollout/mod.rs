@@ -630,6 +630,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_fails_activation_and_holds_rollout_once() {
+        let db = pool().await;
+        let id = started_rollout(&db).await;
+        let active = attempt(&db, 4, "activating").await;
+        sqlx::query(
+            "UPDATE firmware_rollout_devices SET attempt_id=? WHERE rollout_id=? AND device_id=4",
+        )
+        .bind(active)
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO queue_jobs VALUES(1,'firmware-attempt-1','1','claimed',0,0);
+            INSERT INTO queue_site_leases VALUES('1',1,'firmware-attempt-1',1000,1);",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            crate::firmware::leases::reconcile(&db).await.unwrap();
+        }
+        let rollout = load(&db, id).await.unwrap();
+        assert_eq!(rollout.status, Status::Held);
+        assert_eq!(
+            rollout.held_reason.as_deref(),
+            Some("interrupted_by_restart")
+        );
+        assert_eq!(rollout.held_device_id, Some(4));
+        let failed = Attempt::load(&db, active).await.unwrap();
+        assert_eq!(failed.state, AttemptState::Failed);
+        assert_eq!(failed.outcome.as_deref(), Some("interrupted_by_restart"));
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT status FROM firmware_rollout_devices WHERE attempt_id=?"
+            )
+            .bind(active)
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            "held"
+        );
+        for sql in [
+            "SELECT count(*) FROM queue_jobs WHERE state='claimed'",
+            "SELECT count(*) FROM queue_site_leases WHERE job_id IS NOT NULL",
+        ] {
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(sql)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_events WHERE action='firmware.attempt.interrupted_by_restart'").fetch_one(&db).await.unwrap(),1);
+        attempt(&db, 4, "eligible").await;
+    }
+
+    #[tokio::test]
     async fn success_without_attempt_holds_rollout() {
         let db = pool().await;
         let id = started_rollout(&db).await;

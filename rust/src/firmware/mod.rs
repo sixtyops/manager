@@ -41,6 +41,7 @@ mod catalog;
 mod dispatch;
 mod eligibility;
 mod framing;
+pub(crate) mod leases;
 mod policy;
 mod reclaim;
 mod rollout;
@@ -119,6 +120,7 @@ pub(crate) struct Store {
     recovery: SecretStore,
     directory: Arc<Path>,
     io_permit: Arc<Semaphore>,
+    pub(crate) cleanup: leases::Cleanup,
 }
 
 impl Store {
@@ -133,6 +135,7 @@ impl Store {
             database: recovery.database.clone(),
             recovery,
             directory: directory.into(),
+            cleanup: leases::Cleanup::default(),
             io_permit: Arc::new(Semaphore::new(1)),
         };
         store.reclaim(None).await?;

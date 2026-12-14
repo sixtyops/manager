@@ -211,6 +211,18 @@ impl<A: ClaimAudit> Queue<A> {
         device: i64,
         now: ClockReading,
     ) -> Result<bool, QueueError> {
+        // A device can move sites while the original site still owns its flash.
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM firmware_attempts a JOIN queue_site_leases l
+             ON l.owner GLOB ('firmware-attempt-' || a.id || '-*') WHERE a.device_id=?
+             AND a.state NOT IN ('failed','succeeded'))",
+        )
+        .bind(device)
+        .fetch_one(&mut *conn)
+        .await?
+        {
+            return Ok(false);
+        }
         let leases: Vec<(String, i64)> = sqlx::query_as(
             "SELECT l.site_id, l.generation FROM queue_site_leases l
              WHERE l.job_id IS NOT NULL AND (

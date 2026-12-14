@@ -472,16 +472,14 @@ pub(crate) fn spawn(
 ) -> Option<tokio::task::JoinHandle<()>> {
     enabled.then(|| {
         tokio::spawn(async move {
-            if let Err(error) = release_interrupted_config_leases(&pool).await {
-                tracing::error!(%error, "config_worker.startup_recovery_failed");
-                return;
-            }
             supervise(worker, pool, queue, stop).await;
         })
     })
 }
 
-async fn release_interrupted_config_leases(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+pub(crate) async fn release_interrupted_config_leases(
+    pool: &SqlitePool,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE queue_site_leases
          SET job_id = NULL, owner = NULL, expires_at = NULL, generation = generation + 1

@@ -1495,3 +1495,79 @@ async fn poll_does_not_yield_when_armed_user_is_disabled() -> Result<(), TestErr
     assert!(poll_claim_is_ready(&queue, &site).await?);
     Ok(())
 }
+
+#[tokio::test]
+async fn firmware_owns_site_until_release_or_cancellation() -> Result<(), TestError> {
+    use crate::firmware::leases::{Cleanup, SiteLease};
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("poller", clock.at(100), 400)?;
+    let cleanup = Cleanup::default();
+    sqlx::query("INSERT INTO firmware_artifacts(sha256,filename,size) VALUES (?, 'test.bin', 1)")
+        .bind("a".repeat(64))
+        .execute(&queue.pool)
+        .await?;
+    for id in [1, 2] {
+        let mut tx = queue.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("INSERT INTO firmware_attempts(id,device_id,artifact_sha256,model,starting_version,target_version,state)
+                     VALUES (?,1,?,'TNA-303X','1','2','activating')")
+            .bind(id).bind("a".repeat(64)).execute(&mut *tx).await?;
+        let lease = SiteLease::reserve(&mut tx, &queue.pool, &cleanup, 1, id)
+            .await?
+            .ok_or(TestError::NoReadyClaim)?;
+        tx.commit().await?;
+        assert!(
+            queue
+                .claim_poll(1, 0, &site, &request, || clock.at(100))
+                .await?
+                .is_none()
+        );
+        assert!(
+            queue
+                .claim_backup(1, &site, "backup:1:0:daily-1", &request, || clock.at(100))
+                .await?
+                .is_none()
+        );
+        if id == 1 {
+            sqlx::query("UPDATE firmware_attempts SET state='succeeded' WHERE id=1")
+                .execute(&queue.pool)
+                .await?;
+            lease.release().await?;
+        } else {
+            sqlx::raw_sql(
+                "INSERT INTO sites(id,name) VALUES(2,'Moved');
+                UPDATE devices SET site_id=2,poll_revision=1 WHERE id=1;",
+            )
+            .execute(&queue.pool)
+            .await?;
+            assert!(
+                queue
+                    .claim_poll(1, 1, "2", &request, || clock.at(100))
+                    .await?
+                    .is_none()
+            );
+            drop(lease);
+            cleanup.drain().await;
+            let outcome: String = sqlx::query_scalar(
+                "SELECT outcome FROM firmware_attempts WHERE id=2 AND state='failed'",
+            )
+            .fetch_one(&queue.pool)
+            .await?;
+            assert_eq!(outcome, "interrupted_by_cancellation");
+        }
+    }
+    assert!(
+        queue
+            .claim_poll(1, 1, "2", &request, || clock.at(100))
+            .await?
+            .is_some()
+    );
+    let mut tx = queue.pool.begin_with("BEGIN IMMEDIATE").await?;
+    assert!(
+        SiteLease::reserve(&mut tx, &queue.pool, &cleanup, 1, 3)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
