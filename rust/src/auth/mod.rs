@@ -480,11 +480,13 @@ impl Admin {
              JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' \
              LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id \
              WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL \
-             AND g.expires_at>unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?) \
+             AND g.expires_at>unixepoch() AND ((g.consumed_at IS NULL AND b.grant_id IS NULL) \
+                OR (b.job_kind=? AND b.job_id=?)) \
              AND (?=0 OR g.consumed_at IS NULL) ORDER BY g.armed_at DESC LIMIT 1",
         )
         .bind(plan_digest)
         .bind(window_key)
+        .bind(crate::arming::DispatchJobKind::FirmwareRollout.as_str())
         .bind(rollout_id)
         .bind(i64::from(first_step))
         .fetch_optional(pool)

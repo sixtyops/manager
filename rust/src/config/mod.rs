@@ -116,9 +116,13 @@ impl Config {
                 .map_err(|_| ConfigError::Override("MANAGER_CONFIG_WORKER_ENABLED"))?;
         }
         if let Some(enabled) = env_value("MANAGER_FIRMWARE_WORKER_ENABLED")? {
-            config.firmware_worker_enabled = enabled
-                .parse()
-                .map_err(|_| ConfigError::Override("MANAGER_FIRMWARE_WORKER_ENABLED"))?;
+            config.firmware_worker_enabled = match enabled.as_str() {
+                "1" => true,
+                "0" => false,
+                _ => enabled
+                    .parse()
+                    .map_err(|_| ConfigError::Override("MANAGER_FIRMWARE_WORKER_ENABLED"))?,
+            };
         }
         if let Some(path) = env_value("MANAGER_ARMING_ATTESTATION_ROOTS_PEM")? {
             config.arming_attestation_roots_pem = Some(path);

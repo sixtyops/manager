@@ -441,6 +441,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skips_running_rollout_with_config_grant_bound_to_same_id() {
+        let f = fixture(1, true).await;
+        sqlx::query("UPDATE firmware_rollouts SET status='running' WHERE id=?")
+            .bind(f.rollout_id)
+            .execute(&f.store.database)
+            .await
+            .unwrap();
+        let grant_id: i64 =
+            sqlx::query_scalar("UPDATE armed_grants SET consumed_at=unixepoch() RETURNING id")
+                .fetch_one(&f.store.database)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO armed_grant_dispatch_bindings (grant_id, job_id, job_kind) VALUES (?, ?, ?)",
+        )
+        .bind(grant_id)
+        .bind(f.rollout_id)
+        .bind(crate::arming::DispatchJobKind::ConfigJob.as_str())
+        .execute(&f.store.database)
+        .await
+        .unwrap();
+
+        assert!(run_recorded(&f.store, at(START_UTC_MS)).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn skips_when_global_stop_is_engaged() {
         let fx = fixture(1, true).await;
         sqlx::query(

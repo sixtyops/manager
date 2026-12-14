@@ -182,89 +182,128 @@
     </section>
 
     <section class="tab-panel" id="panel-firmware" role="tabpanel" aria-labelledby="tab-firmware" hidden>
-      <div class="grid two">
-        <article class="panel">
-          <h2>Step 1 &amp; 2: Upload &amp; approve firmware</h2>
-          <p class="subcopy">Upload a vendor firmware file (Manager verifies its checksum automatically), then say which radio model and starting version can safely upgrade to it.</p>
-          <form id="firmware-upload">
-            <div id="firmware-dropzone" class="dropzone">
-              <p class="dropzone-title">Drag a firmware file here, or choose a file below.</p>
-              <label>Step 1 — Firmware file<input name="file" type="file" required aria-describedby="firmware-file-info"></label>
-              <p id="firmware-file-info" class="item-meta" aria-live="polite">No file selected.</p>
+      <div class="stack">
+        <article class="panel firmware-hero" id="firmware-hero" aria-labelledby="firmware-hero-heading">
+          <div class="section-head wrap">
+            <div>
+              <h2 id="firmware-hero-heading">Next automatic rollout</h2>
+              <p class="subcopy" id="hero-window">Loading the next maintenance window…</p>
             </div>
-            <button type="submit" class="button primary">Upload firmware</button>
-          </form>
-          <div id="firmware-upload-status" role="status"></div>
-
-          <section id="firmware-catalog" aria-labelledby="firmware-catalog-heading">
-            <h3 id="firmware-catalog-heading" class="subhead">Uploaded firmware</h3>
-            <div id="firmware-catalog-list" class="stack">
-              <p class="subcopy">Loading uploaded firmware…</p>
-            </div>
-          </section>
-
-          <h3 class="subhead">Step 2 — Approve upgrade path</h3>
-          <form id="firmware-approve">
-            <div class="grid two">
-              <label>Brand
-                <select name="vendor">
-                  <option value="tachyon">Tachyon</option>
-                  <option value="cambium">Cambium</option>
-                  <option value="ubiquiti">Ubiquiti</option>
-                </select>
-              </label>
-              <label>Radio model<input name="model" required placeholder="e.g. TNA-301"></label>
-            </div>
-            <label>Firmware checksum (auto-filled after upload)<input name="sha256" required maxlength="64" placeholder="64-character SHA-256"></label>
-            <div class="grid two">
-              <label>Current version on radio<input name="running_version" required placeholder="e.g. 1.15.0.54000"></label>
-              <label>New version to install<input name="target_version" required placeholder="e.g. 1.15.2.55273"></label>
-            </div>
-            <label><input type="checkbox" name="allow_downgrade"> Allow downgrade (target version older than current)</label>
-            <button type="submit" class="button">Approve upgrade path</button>
-          </form>
-          <div id="firmware-approve-status" role="status"></div>
+            <span id="hero-armed" class="pill unknown">Not armed</span>
+          </div>
+          <p class="subcopy">Manager backs up each radio first. It updates CPEs, then APs, then switches. The canary group runs one radio at a time.</p>
+          <div id="hero-groups" class="stack" aria-live="polite"></div>
+          <div class="actions wrap hero-actions">
+            <button type="button" id="hero-arm" class="button primary">Touch YubiKey to arm</button>
+            <button type="button" id="hero-manual" class="button ghost">Manual rollout…</button>
+          </div>
+          <div id="hero-status" role="status"></div>
         </article>
 
-        <article class="panel">
-          <h2>Step 3: Safe firmware rollout</h2>
-          <p class="subcopy">Manager always backs up each radio first, updates customer CPEs before their tower AP, and pauses automatically if anything looks wrong.</p>
-          <form id="rollout-create">
-            <label>Approved firmware checksum<input name="sha256" required maxlength="64" placeholder="Auto-filled from Step 1"></label>
-            <label>Site filter
-              <select id="rollout-site-filter"><option value="all">All sites</option></select>
-            </label>
-            <fieldset>
-              <legend>Radios to update</legend>
-              <label><input type="checkbox" id="rollout-select-all"> Select all radios</label>
-              <div id="rollout-devices" class="stack">Loading radios…</div>
-            </fieldset>
-            <div class="grid two">
-              <label>Window
-                <select name="schedule_mode" id="rollout-schedule-mode">
-                  <option value="scheduled">Next maintenance window (recommended)</option>
-                  <option value="manual">Manual / immediate window</option>
-                </select>
-              </label>
-              <label>Rollout stage
-                <select name="ramp_ordinal">
-                  <option value="1">Canary — 1 radio at a time (test first)</option>
-                  <option value="2">Post-soak — parallel across sites</option>
-                </select>
-              </label>
+        <article class="panel" aria-labelledby="firmware-targets-heading">
+          <div class="section-head wrap">
+            <div>
+              <h2 id="firmware-targets-heading">Firmware targets</h2>
+              <p class="subcopy" id="targets-checked">Manager downloads vendor firmware and targets the latest stable release.</p>
             </div>
-            <p id="rollout-next-window-summary" class="summary-callout" aria-live="polite">Checking the maintenance schedule…</p>
-            <div id="rollout-manual-fields">
-              <div class="grid two">
-                <label>Maintenance window date<input name="window_key" required></label>
-                <label>Stop starting new updates after (minutes)<input name="cutoff_minutes" type="number" min="5" max="1440" value="120" required></label>
-              </div>
-            </div>
-            <button type="submit" class="button primary">Create rollout plan</button>
-          </form>
-          <div id="rollout-status" role="status"></div>
+            <button type="button" id="firmware-fetch" class="button ghost small">Check for updates</button>
+          </div>
+          <div id="firmware-targets" class="target-strip"></div>
+          <div id="targets-status" role="status"></div>
+        </article>
+
+        <article class="panel" aria-labelledby="rollout-list-heading">
+          <h2 id="rollout-list-heading">Active &amp; recent rollouts</h2>
           <div id="rollout-list" class="stack"></div>
         </article>
+
+        <details class="disclosure" id="firmware-advanced">
+          <summary>Advanced: upload custom firmware or manual approval</summary>
+          <div class="grid two">
+            <article class="panel">
+              <h2>Upload &amp; approve custom firmware</h2>
+              <p class="subcopy">Upload a vendor firmware file (Manager verifies its checksum automatically), then say which radio model and starting version can safely upgrade to it.</p>
+              <form id="firmware-upload">
+                <div id="firmware-dropzone" class="dropzone">
+                  <p class="dropzone-title">Drag a firmware file here, or choose a file below.</p>
+                  <label>Firmware file<input name="file" type="file" required aria-describedby="firmware-file-info"></label>
+                  <p id="firmware-file-info" class="item-meta" aria-live="polite">No file selected.</p>
+                </div>
+                <button type="submit" class="button">Upload firmware</button>
+              </form>
+              <div id="firmware-upload-status" role="status"></div>
+
+              <section id="firmware-catalog" aria-labelledby="firmware-catalog-heading">
+                <h3 id="firmware-catalog-heading" class="subhead">Uploaded firmware</h3>
+                <div id="firmware-catalog-list" class="stack">
+                  <p class="subcopy">Loading uploaded firmware…</p>
+                </div>
+              </section>
+
+              <h3 class="subhead">Approve upgrade path</h3>
+              <form id="firmware-approve">
+                <div class="grid two">
+                  <label>Brand
+                    <select name="vendor">
+                      <option value="tachyon">Tachyon</option>
+                      <option value="cambium">Cambium</option>
+                      <option value="ubiquiti">Ubiquiti</option>
+                    </select>
+                  </label>
+                  <label>Radio model<input name="model" required placeholder="e.g. TNA-301"></label>
+                </div>
+                <label>Firmware checksum (auto-filled after upload)<input name="sha256" required maxlength="64" placeholder="64-character SHA-256"></label>
+                <div class="grid two">
+                  <label>Current version on radio<input name="running_version" required placeholder="e.g. 1.15.0.54000"></label>
+                  <label>New version to install<input name="target_version" required placeholder="e.g. 1.15.2.55273"></label>
+                </div>
+                <label><input type="checkbox" name="allow_downgrade"> Allow downgrade (target version older than current)</label>
+                <button type="submit" class="button">Approve upgrade path</button>
+              </form>
+              <div id="firmware-approve-status" role="status"></div>
+            </article>
+
+            <article class="panel">
+              <h2>Custom rollout</h2>
+              <p class="subcopy">Manager always backs up each radio first, updates customer CPEs before their tower AP, and pauses automatically if anything looks wrong.</p>
+              <form id="rollout-create">
+                <label>Approved firmware checksum<input name="sha256" required maxlength="64" placeholder="Auto-filled after upload"></label>
+                <label>Site filter
+                  <select id="rollout-site-filter"><option value="all">All sites</option></select>
+                </label>
+                <fieldset>
+                  <legend>Radios to update</legend>
+                  <label><input type="checkbox" id="rollout-select-all"> Select all radios</label>
+                  <div id="rollout-devices" class="stack">Loading radios…</div>
+                </fieldset>
+                <div class="grid two">
+                  <label>Window
+                    <select name="schedule_mode" id="rollout-schedule-mode">
+                      <option value="scheduled">Next maintenance window</option>
+                      <option value="manual">Manual window</option>
+                    </select>
+                  </label>
+                  <label>Rollout stage
+                    <select name="ramp_ordinal">
+                      <option value="1">Canary — 1 radio at a time (test first)</option>
+                      <option value="2">Post-soak — parallel across sites</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="actions wrap">
+                  <p id="rollout-next-window-summary" role="status">Checking the maintenance schedule…</p>
+                  <button type="button" id="rollout-window-retry" class="button small" hidden>Retry</button>
+                </div>
+                <div id="rollout-manual-fields" class="grid two" hidden>
+                  <label>Maintenance window date<input name="window_key" disabled></label>
+                  <label>Stop starting new updates after (minutes)<input name="cutoff_minutes" type="number" min="5" max="1440" value="120" disabled></label>
+                </div>
+                <button type="submit" class="button">Create rollout plan</button>
+              </form>
+              <div id="rollout-status" role="status"></div>
+            </article>
+          </div>
+        </details>
       </div>
     </section>
 

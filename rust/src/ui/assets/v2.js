@@ -27,13 +27,12 @@ const state = {
   activeKeyCount: 0,
   activeTab: 'fleet',
   confirmCallback: null,
+  planPreview: null,
   fleetRefreshTimer: null,
   fleetRefreshTicks: 0,
   pendingProbe: null,
   stopStopped: false,
   settingsLoaded: null,
-  rolloutScheduleTouched: false,
-  nextWindow: null,
 };
 
 function updateOnboarding() {
@@ -252,9 +251,11 @@ function switchTab(name) {
   for (const panel of $$('.tab-panel')) {
     panel.hidden = panel.id !== `panel-${name}`;
   }
+  // Open each tab at the top, not at the last tab's scroll offset.
+  window.scrollTo(0, 0);
   updateFleetAutoRefresh();
   if (name === 'settings') loadSettingsTab();
-  if (name === 'firmware') loadFirmwareCatalog();
+  if (name === 'firmware') loadFirmwareTab();
 }
 
 const MAX_FLEET_REFRESH_TICKS = 20;
@@ -1171,8 +1172,19 @@ function renderFleetRows() {
         renderFleet();
       });
       ipCell.append(toggle);
+      ipCell.append(node('span', `${entry.childCount} CPE${entry.childCount === 1 ? '' : 's'}`, 'cpe-count'));
     }
-    ipCell.append(node('span', value(d, 'ip', 'name', 'id')));
+    const ip = value(d, 'ip', 'name', 'id');
+    const radioUrl = httpUiUrl(d.ip);
+    if (radioUrl) {
+      const ipLink = node('a', ip, 'fleet-ip-link');
+      ipLink.href = radioUrl;
+      ipLink.target = '_blank';
+      ipLink.rel = 'noopener noreferrer';
+      ipCell.append(ipLink);
+    } else {
+      ipCell.append(node('span', ip));
+    }
     const vendorCell = node('td', value(d, 'vendor'));
     const modelCell = node('td', value(d, 'model'));
     const roleCell = node('td', value(d, 'role').toUpperCase());
@@ -1477,58 +1489,339 @@ async function submitDevice(payload, trusted) {
   }
 }
 
-function windowFormatter(timezone, options) {
+const TERMINAL_ROLLOUT = new Set(['complete', 'cancelled']);
+const VENDOR_LABEL = { tachyon: 'Tachyon', ubiquiti: 'Ubiquiti', cambium: 'Cambium', mikrotik: 'MikroTik' };
+
+function vendorLabel(vendor) {
+  return VENDOR_LABEL[vendor] || String(vendor || '');
+}
+
+// Scheduled window keys end in "@<IANA zone>".
+function windowZone(windowKey) {
+  const m = /@([A-Za-z0-9_+\-/]+)$/.exec(String(windowKey || ''));
+  return m ? m[1] : undefined;
+}
+
+// Format a window in the schedule's own time zone, for example
+// "Tue, Dec 15 · 03:00–04:00 CST". An unknown zone falls back to local time.
+function formatWindow(startMs, endMs, cutoffMs, timeZone) {
+  const fmt = (opts) => {
+    try {
+      return new Intl.DateTimeFormat('en-US', { timeZone, ...opts });
+    } catch {
+      return new Intl.DateTimeFormat('en-US', opts);
+    }
+  };
+  const start = new Date(startMs);
+  const day = fmt({ weekday: 'short', month: 'short', day: 'numeric' }).format(start);
+  const hm = fmt({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const zonePart = fmt({ timeZoneName: 'short' }).formatToParts(start).find((p) => p.type === 'timeZoneName');
+  const zone = zonePart ? ` ${zonePart.value}` : '';
+  const range = endMs ? `${hm.format(start)}–${hm.format(new Date(endMs))}` : hm.format(start);
+  return {
+    range: `${day} · ${range}${zone}`,
+    cutoff: cutoffMs ? `${hm.format(new Date(cutoffMs))}${zone}` : '',
+  };
+}
+
+// One hardware-key touch: challenge, WebAuthn assertion, verify.
+async function armPlan(planDigest, windowKey) {
+  const challenge = await api('/api/arming/challenges', json({
+    plan_digest: String(planDigest || '').trim(),
+    window_key: String(windowKey || '').trim(),
+  }));
+  const allowCredentials = (challenge.allow_credentials || []).map((id) => ({
+    type: 'public-key',
+    id: decode64(id),
+    transports: ['usb', 'nfc'],
+  }));
+  if (!allowCredentials.length) {
+    throw Error('No active hardware keys registered. Register a YubiKey on the Hardware YubiKey Arming tab first.');
+  }
+  const assertion = await navigator.credentials.get({
+    publicKey: {
+      challenge: decode64(challenge.challenge),
+      rpId: location.hostname,
+      allowCredentials,
+      userVerification: 'required',
+      timeout: 60000,
+    },
+  });
+  const result = await api('/api/arming/verify', json({
+    challenge_id: challenge.id,
+    credential_id: bytesToBase64(new Uint8Array(assertion.rawId)),
+    client_data_json: bytesToBase64(new Uint8Array(assertion.response.clientDataJSON)),
+    authenticator_data: bytesToBase64(new Uint8Array(assertion.response.authenticatorData)),
+    signature: bytesToBase64(new Uint8Array(assertion.response.signature)),
+  }));
+  loadAudit();
+  return result;
+}
+
+function setHeroArm(label, enabled) {
+  const btn = $('#hero-arm');
+  if (!btn) return;
+  btn.textContent = label;
+  btn.disabled = !enabled;
+}
+
+function setPill(el, text, tone) {
+  if (!el) return;
+  el.textContent = text;
+  el.className = `pill ${tone}`;
+}
+
+async function loadPlanPreview() {
+  const windowEl = $('#hero-window');
+  const groupsEl = $('#hero-groups');
+  if (!windowEl || !groupsEl) return;
+  if (state.meRole === null) await loadIdentity();
+  if (state.meRole !== 'admin') {
+    state.planPreview = null;
+    windowEl.textContent = 'Only admins can see and arm the automatic rollout.';
+    groupsEl.replaceChildren();
+    setPill($('#hero-armed'), 'Admin only', 'unknown');
+    setHeroArm('Touch YubiKey to arm', false);
+    return;
+  }
+  windowEl.textContent = 'Loading the next maintenance window…';
+  setHeroArm('Touch YubiKey to arm', false);
   try {
-    return new Intl.DateTimeFormat(undefined, { ...options, timeZone: timezone });
-  } catch {
-    return new Intl.DateTimeFormat(undefined, options);
+    const preview = await api('/api/firmware/plan-preview');
+    // A stale plan can come back with no digest. Treat it as no rollout, so arming never signs an empty plan.
+    const rollout = preview.rollout && /^[0-9a-f]{64}$/.test(String(preview.rollout.plan_digest || '')) ? preview.rollout : null;
+    state.planPreview = { ...preview, rollout };
+    const win = preview.window || {};
+    const groups = Array.isArray(preview.groups) ? preview.groups : [];
+    if (!win.enabled) {
+      windowEl.textContent = 'No maintenance schedule is set. Set one on the Settings tab.';
+    } else {
+      const w = formatWindow(win.start_utc_ms, win.window_end_utc_ms, win.cutoff_utc_ms, win.timezone);
+      windowEl.textContent = w.cutoff ? `${w.range} · no new updates after ${w.cutoff}` : w.range;
+    }
+    groupsEl.replaceChildren();
+    if (!groups.length) {
+      groupsEl.append(node('p', win.enabled ? 'All radios run their target firmware. Nothing to update.' : 'Set a schedule to plan a rollout.', 'subcopy'));
+    }
+    let ready = 0;
+    for (const g of groups) {
+      const row = node('div', '', 'item hero-group');
+      const main = node('div', '', 'item-main');
+      main.append(node('strong', `${vendorLabel(g.vendor)} ${g.model || g.family || ''} · ${String(g.kind || '').toUpperCase()}`.trim()));
+      const count = Number(g.device_count) || 0;
+      main.append(node('span', `${count} radio${count === 1 ? '' : 's'} · ${g.running_version || '—'} → ${g.target_version || '—'}`, 'item-meta'));
+      row.append(main);
+      const pills = node('span', '', 'actions wrap');
+      if (g.canary) pills.append(node('span', 'Canary', 'pill info'));
+      if (g.blocked_reason) pills.append(node('span', g.blocked_reason, 'pill warning'));
+      else ready += count;
+      row.append(pills);
+      groupsEl.append(row);
+    }
+    if (rollout && rollout.armed) {
+      setPill($('#hero-armed'), 'Armed', 'safe');
+      setHeroArm('Armed for this window', false);
+    } else {
+      setPill($('#hero-armed'), rollout ? 'Plan ready · not armed' : 'Not armed', rollout ? 'warning' : 'unknown');
+      setHeroArm('Touch YubiKey to arm', Boolean(win.enabled && (rollout || ready)));
+    }
+  } catch (e) {
+    state.planPreview = null;
+    setPill($('#hero-armed'), 'Unknown', 'unknown');
+    windowEl.textContent = '';
+    groupsEl.replaceChildren();
+    const box = node('div', '', 'inline-alert danger');
+    box.append(node('span', `Could not load the rollout plan: ${e.message}`));
+    const retry = node('button', 'Retry', 'button small');
+    retry.type = 'button';
+    retry.addEventListener('click', loadPlanPreview);
+    box.append(retry);
+    groupsEl.append(box);
   }
 }
 
-function formatNextWindowSummary(data) {
-  const timezone = data.timezone || undefined;
-  const dateFmt = windowFormatter(timezone, { weekday: 'short', month: 'short', day: 'numeric' });
-  const timeFmt = windowFormatter(timezone, { hour: '2-digit', minute: '2-digit', hour12: false });
-  const start = new Date(Number(data.start_utc_ms));
-  const end = data.window_end_utc_ms ? new Date(Number(data.window_end_utc_ms)) : null;
-  const cutoff = data.cutoff_utc_ms ? new Date(Number(data.cutoff_utc_ms)) : null;
-  const zoneText = timezone ? ` (${timezone})` : '';
-  const range = end ? `${timeFmt.format(start)}–${timeFmt.format(end)}` : timeFmt.format(start);
-  const latest = cutoff ? ` · Latest start ${timeFmt.format(cutoff)}` : '';
-  const key = data.window_key ? ` · ${data.window_key}` : '';
-  return `Next window: ${dateFmt.format(start)}, ${range}${zoneText}${latest}${key}`;
+async function heroArm(ev) {
+  const btn = ev.currentTarget;
+  btn.disabled = true;
+  setStatus('#hero-status', '');
+  try {
+    let rollout = state.planPreview && state.planPreview.rollout;
+    if (!rollout) {
+      setStatus('#hero-status', 'Creating the scheduled plan…');
+      rollout = await api('/api/firmware/rollouts/auto', json({}));
+    }
+    setStatus('#hero-status', 'Touch your YubiKey now.');
+    const grant = await armPlan(rollout.plan_digest, rollout.window_key);
+    setStatus('#hero-status', `Armed Rollout #${value(rollout, 'id')}. The grant expires ${formatTime(grant.expires_at)}.`);
+    notice(`Armed Rollout #${value(rollout, 'id')}.`);
+  } catch (e) {
+    setStatus('#hero-status', e.message, true);
+    notice(e.message, true);
+  } finally {
+    await Promise.all([loadPlanPreview(), loadRollouts()]);
+  }
+}
+
+function targetCard(fam) {
+  const card = node('div', '', 'target-card');
+  const head = node('div', '', 'item-main');
+  head.append(node('strong', fam.label || `${vendorLabel(fam.vendor)} ${fam.family}`));
+  const models = Array.isArray(fam.models) ? fam.models.join(', ') : '';
+  const latest = fam.latest_stable && fam.latest_stable.version;
+  head.append(node('span', [models, latest ? `Latest stable ${latest}` : 'No stable release yet'].filter(Boolean).join(' · '), 'item-meta'));
+  card.append(head);
+  const releases = Array.isArray(fam.releases) ? fam.releases : [];
+  const label = node('label', 'Target version');
+  const select = node('select');
+  const follow = node('option', latest ? `Latest stable (${latest})` : 'Latest stable');
+  follow.value = '';
+  select.append(follow);
+  for (const r of releases) {
+    const opt = node('option', `${r.version}${r.channel && r.channel !== 'stable' ? ` (${r.channel})` : ''}${r.downloaded === false ? ' · not downloaded' : ''}`);
+    opt.value = r.version;
+    opt.disabled = r.downloaded === false;
+    select.append(opt);
+  }
+  const target = fam.target || {};
+  const current = target.pinned ? String(target.version || '') : '';
+  select.value = current;
+  label.append(select);
+  card.append(label);
+  select.addEventListener('change', async () => {
+    const chosen = select.value || null;
+    select.value = current;
+    const send = async (allowDowngrade) => {
+      await api('/api/firmware/targets', json({
+        vendor: fam.vendor,
+        family: fam.family,
+        version: chosen,
+        allow_downgrade: allowDowngrade,
+      }));
+      setStatus('#targets-status', `${fam.label || fam.family} now targets ${chosen || 'the latest stable release'}.`);
+      await Promise.all([loadReleases(), loadPlanPreview()]);
+    };
+    try {
+      await send(false);
+    } catch (e) {
+      if (e.code === 'downgrade_requires_confirmation') {
+        openConfirm(
+          `Downgrade ${fam.label || fam.family} to ${chosen}?`,
+          `${chosen} is older than the firmware on some radios. Manager installs it in the next window. Downgrades can remove features or reset settings.`,
+          'Downgrade',
+          async () => {
+            try {
+              await send(true);
+            } catch (err) {
+              setStatus('#targets-status', err.message, true);
+            }
+          },
+        );
+        return;
+      }
+      setStatus('#targets-status', e.message, true);
+    }
+  });
+  return card;
+}
+
+async function loadReleases() {
+  const box = $('#firmware-targets');
+  if (!box) return;
+  if (state.meRole === null) await loadIdentity();
+  const fetchBtn = $('#firmware-fetch');
+  if (fetchBtn) fetchBtn.hidden = state.meRole !== 'admin';
+  if (state.meRole !== 'admin') {
+    box.replaceChildren(node('p', 'Only admins can change firmware targets.', 'subcopy'));
+    return;
+  }
+  box.replaceChildren(node('p', 'Loading firmware releases…', 'subcopy'));
+  try {
+    const result = await api('/api/firmware/releases');
+    const families = Array.isArray(result.families) ? result.families : [];
+    $('#targets-checked').textContent = result.last_checked_at
+      ? `Last checked ${formatTime(result.last_checked_at)}.`
+      : 'Manager has not checked for vendor firmware yet.';
+    box.replaceChildren();
+    if (!families.length) {
+      box.append(node('p', 'No firmware families yet. Click Check for updates.', 'subcopy'));
+      return;
+    }
+    for (const fam of families) box.append(targetCard(fam));
+  } catch (e) {
+    box.replaceChildren();
+    const alertBox = node('div', '', 'inline-alert danger');
+    alertBox.append(node('span', `Could not load firmware releases: ${e.message}`));
+    const retry = node('button', 'Retry', 'button small');
+    retry.type = 'button';
+    retry.addEventListener('click', loadReleases);
+    alertBox.append(retry);
+    box.append(alertBox);
+  }
+}
+
+async function fetchFirmware(ev) {
+  const btn = ev.currentTarget;
+  btn.disabled = true;
+  setStatus('#targets-status', 'Checking vendor sites…');
+  try {
+    const result = await api('/api/firmware/fetch', json({}));
+    const n = Number(result.new_releases) || 0;
+    setStatus('#targets-status', n ? `Found ${n} new release${n === 1 ? '' : 's'}.` : 'No new releases.');
+    await Promise.all([loadReleases(), loadPlanPreview()]);
+  } catch (e) {
+    setStatus('#targets-status', e.message, true);
+    // A failed source can still leave new releases in other families.
+    await Promise.all([loadReleases(), loadPlanPreview()]);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function syncRolloutScheduleMode() {
-  const select = $('#rollout-schedule-mode');
-  const manual = !select || select.value === 'manual';
-  const wrap = $('#rollout-manual-fields');
-  if (wrap) wrap.hidden = !manual;
+  const form = $('#rollout-create');
+  const manual = form.elements.schedule_mode.value === 'manual';
+  $('#rollout-manual-fields').hidden = !manual;
   for (const name of ['window_key', 'cutoff_minutes']) {
-    const field = $(`#rollout-create [name="${name}"]`);
-    if (field) field.required = manual;
+    form.elements[name].disabled = !manual;
+    form.elements[name].required = manual;
   }
 }
 
 async function loadNextFirmwareWindow() {
-  if (state.meRole !== 'admin') return;
+  if (state.meRole === null) await loadIdentity();
   const summary = $('#rollout-next-window-summary');
-  if (!summary) return;
+  const retry = $('#rollout-window-retry');
+  retry.hidden = true;
+  if (state.meRole !== 'admin') {
+    summary.textContent = 'Only admins can schedule firmware rollouts.';
+    return;
+  }
+  summary.textContent = 'Checking the maintenance schedule…';
   try {
-    const data = await api('/api/firmware/next-window');
-    state.nextWindow = data;
-    const select = $('#rollout-schedule-mode');
-    if (data.enabled) {
-      summary.textContent = formatNextWindowSummary(data);
-      if (select && !state.rolloutScheduleTouched) select.value = 'scheduled';
-    } else {
-      summary.textContent = 'Maintenance schedule is off. Enable it in Settings to schedule unattended rollouts, or use Manual window.';
-      if (select && !state.rolloutScheduleTouched) select.value = 'manual';
+    const win = await api('/api/firmware/next-window');
+    const mode = $('#rollout-schedule-mode');
+    if (!mode.dataset.touched) {
+      mode.value = win.enabled ? 'scheduled' : 'manual';
+      syncRolloutScheduleMode();
     }
+    if (!win.enabled) {
+      summary.textContent = 'Enable the maintenance schedule in Settings, or choose Manual window.';
+      return;
+    }
+    const w = formatWindow(win.start_utc_ms, win.window_end_utc_ms, win.cutoff_utc_ms, win.timezone);
+    summary.textContent = `Next window: ${w.range} · no new updates after ${w.cutoff}`;
   } catch (e) {
     summary.textContent = `Could not load maintenance window: ${e.message}`;
+    retry.hidden = false;
   }
-  syncRolloutScheduleMode();
+}
+
+function loadFirmwareTab() {
+  loadPlanPreview();
+  loadNextFirmwareWindow();
+  loadReleases();
+  loadRollouts();
+  loadFirmwareCatalog();
 }
 
 async function loadRollouts() {
@@ -1542,11 +1835,16 @@ async function loadRollouts() {
       box.append(node('p', 'No firmware rollouts yet.', 'subcopy'));
       return;
     }
-    for (const rollout of [...rollouts].reverse()) {
-      showRollout(rollout);
-    }
+    for (const rollout of rollouts) box.append(rolloutCard(rollout));
   } catch (e) {
-    box.replaceChildren(node('p', `Could not load rollouts: ${e.message}`, 'notice-error'));
+    box.replaceChildren();
+    const alertBox = node('div', '', 'inline-alert danger');
+    alertBox.append(node('span', `Could not load rollouts: ${e.message}`));
+    const retry = node('button', 'Retry', 'button small');
+    retry.type = 'button';
+    retry.addEventListener('click', loadRollouts);
+    alertBox.append(retry);
+    box.append(alertBox);
   }
 }
 
@@ -1660,69 +1958,115 @@ async function loadFirmwareCatalog() {
   }
 }
 
-function showRollout(rollout) {
-  const box = $('#rollout-list');
+const ROLLOUT_TONE = { queued: 'info', running: 'info', held: 'warning', complete: 'safe', cancelled: 'unknown' };
+
+function rolloutCard(rollout) {
   const id = value(rollout, 'id', 'rollout_id');
-  if (id === '—') {
-    box.prepend(node('pre', JSON.stringify(rollout, null, 2), 'mono-code'));
-    return;
+  const status = String(rollout.status || '');
+  const card = node('article', '', 'item rollout-card');
+  const main = node('div', '', 'item-main');
+  const title = node('span', '', 'actions wrap');
+  title.append(node('strong', `Rollout #${id}`));
+  title.append(node('span', status ? status[0].toUpperCase() + status.slice(1) : 'Unknown', `pill ${ROLLOUT_TONE[status] || 'unknown'}`));
+  if (rollout.scheduled) title.append(node('span', 'Scheduled', 'pill info'));
+  main.append(title);
+  let when = `Window ${value(rollout, 'window_key')}`;
+  if (rollout.start_utc_ms) {
+    const w = formatWindow(rollout.start_utc_ms, null, rollout.cutoff_utc_ms, windowZone(rollout.window_key));
+    when = w.cutoff ? `Starts ${w.range} · no new updates after ${w.cutoff}` : `Starts ${w.range}`;
   }
-  const row = node('article', '', 'item');
-  const content = node('div', '', 'item-main');
-  content.append(node('strong', `Rollout #${id} · ${value(rollout, 'status')}`));
-  if (rollout.scheduled) content.append(node('span', 'Scheduled', 'pill info'));
-  let metaText = `Order: CPE → AP → Switch · Window: ${value(rollout, 'window_key')} · Created: ${formatTime(rollout.created_at)} · Held: ${value(rollout, 'held_reason', 'reason')}`;
-  if (rollout.scheduled) {
-    metaText += ` · Starts: ${formatTime(rollout.start_utc_ms)} · Latest start: ${formatTime(rollout.cutoff_utc_ms)}`;
-  }
-  content.append(node('span', metaText, 'item-meta'));
-  content.append(node('code', `Digest: ${value(rollout, 'plan_digest')}`, 'mono'));
-  row.append(content);
+  main.append(node('span', `${when} · Created ${formatTime(rollout.created_at)}`, 'item-meta'));
+  if (rollout.held_reason) main.append(node('span', `Held: ${rollout.held_reason}`, 'notice-error'));
+  const detail = node('div', '', 'stack');
+  detail.hidden = true;
+  main.append(detail);
+  const result = node('div', '');
+  result.setAttribute('role', 'status');
+  main.append(result);
+  card.append(main);
 
   const actions = node('div', '', 'actions wrap');
-  const prefill = node('button', 'Arm plan', 'button primary small');
-  prefill.type = 'button';
-  prefill.addEventListener('click', () => {
-    $('#arm-work [name=plan_digest]').value = value(rollout, 'plan_digest');
-    $('#arm-work [name=window_key]').value = value(rollout, 'window_key');
-    $('#arm-summary').textContent = rollout.scheduled
-      ? `Allowing Firmware Rollout #${id} for window ${value(rollout, 'window_key')} (CPEs first, then APs). Scheduled rollout — can be armed up to 24h before the window; writes begin automatically when the window opens.`
-      : `Allowing Firmware Rollout #${id} for window ${value(rollout, 'window_key')} (CPEs first, then APs).`;
-    switchTab('arming');
-    notice(`Ready to touch YubiKey for Rollout #${id}.`);
-  });
-  actions.append(prefill);
-
-  for (const action of ['Inspect', 'Step', 'Resume', 'Cancel']) {
-    const button = node('button', action, action === 'Cancel' ? 'button danger small' : 'button small');
-    button.type = 'button';
-    button.addEventListener('click', async () => {
-      const runAction = async () => {
-        const result = action === 'Inspect'
-          ? await api(`/api/firmware/rollouts/${encodeURIComponent(id)}`)
-          : await api(`/api/firmware/rollouts/${encodeURIComponent(id)}/${action.toLowerCase()}`, json({}));
-        if (action === 'Inspect') showRollout(result);
-        else notice(`Rollout #${id} ${action.toLowerCase()} accepted.`);
-      };
-      if (action === 'Cancel') {
-        openConfirm(
-          `Cancel Rollout #${id}?`,
-          'Cancelling stops all remaining targets in this rollout permanently. Completed devices are unaffected.',
-          'Cancel rollout',
-          runAction,
-        );
-        return;
-      }
+  const addButton = (label, cls, fn) => {
+    const btn = node('button', label, cls);
+    btn.type = 'button';
+    btn.setAttribute('aria-label', `${label} Rollout #${id}`);
+    btn.addEventListener('click', async (ev) => {
+      const el = ev.currentTarget;
+      el.disabled = true;
       try {
-        await runAction();
+        await fn();
       } catch (e) {
-        notice(e.message, true);
+        result.textContent = e.message;
+        result.className = 'notice-error';
+      } finally {
+        el.disabled = false;
       }
     });
-    actions.append(button);
+    actions.append(btn);
+  };
+  const active = !TERMINAL_ROLLOUT.has(status);
+  if (active && state.meRole === 'admin') {
+    addButton('Arm', 'button small', async () => {
+      result.textContent = 'Touch your YubiKey now.';
+      result.className = 'notice-ok';
+      const grant = await armPlan(rollout.plan_digest, rollout.window_key);
+      result.textContent = `Armed. The grant expires ${formatTime(grant.expires_at)}.`;
+      notice(`Armed Rollout #${id}.`);
+      loadPlanPreview();
+    });
   }
-  row.append(actions);
-  box.prepend(row);
+  addButton('Inspect', 'button small', async () => {
+    if (!detail.hidden) {
+      detail.hidden = true;
+      return;
+    }
+    const full = await api(`/api/firmware/rollouts/${encodeURIComponent(id)}`);
+    const members = Array.isArray(full.members) ? full.members : [];
+    detail.replaceChildren(node('code', `Plan ${value(full, 'plan_digest')}`, 'mono item-meta'));
+    if (!members.length) detail.append(node('span', 'No radios in this rollout.', 'item-meta'));
+    for (const m of members) {
+      const dev = state.devices.find((d) => String(d.id) === String(m.device_id));
+      const name = dev ? (dev.name || dev.ip) : `Radio #${m.device_id}`;
+      detail.append(node('span', `${m.position}. ${name} · ${String(m.kind || '').toUpperCase()} · ${m.status}`, 'item-meta'));
+    }
+    detail.hidden = false;
+  });
+  if (state.meRole === 'admin' && !rollout.scheduled && (status === 'queued' || status === 'running')) {
+    addButton('Step', 'button small', async () => {
+      await api(`/api/firmware/rollouts/${encodeURIComponent(id)}/step`, json({}));
+      notice(`Rollout #${id} step accepted.`);
+      await loadRollouts();
+    });
+  }
+  if (state.meRole === 'admin' && status === 'held') {
+    // One key per card render. A repeated click resends the same key, and the server treats it as a no-op.
+    const resumeKey = `rollout-${id}-${crypto.randomUUID()}`;
+    addButton('Resume', 'button small', async () => {
+      await api(`/api/firmware/rollouts/${encodeURIComponent(id)}/resume`, json({ resume_key: resumeKey }));
+      notice(`Rollout #${id} resumed.`);
+      await loadRollouts();
+    });
+  }
+  if (active && state.meRole === 'admin') {
+    addButton('Cancel', 'button small quiet-danger', async () => {
+      openConfirm(
+        `Cancel Rollout #${id}?`,
+        'Cancelling stops all remaining radios in this rollout permanently. Radios that already updated keep their firmware.',
+        'Cancel rollout',
+        async () => {
+          try {
+            await api(`/api/firmware/rollouts/${encodeURIComponent(id)}/cancel`, json({}));
+            notice(`Rollout #${id} cancelled.`);
+            await Promise.all([loadRollouts(), loadPlanPreview()]);
+          } catch (e) {
+            notice(e.message, true);
+          }
+        },
+      );
+    });
+  }
+  card.append(actions);
+  return card;
 }
 
 async function loadKeys() {
@@ -2141,7 +2485,7 @@ function formData(form) {
 
 async function refreshAll() {
   await loadIdentity();
-  const jobs = [
+  await Promise.all([
     loadStop(),
     loadRecovery(),
     loadFleet(),
@@ -2150,9 +2494,7 @@ async function refreshAll() {
     loadDrift(),
     loadAudit(),
     loadRollouts(),
-  ];
-  if (state.meRole === 'admin') jobs.push(loadNextFirmwareWindow());
-  await Promise.all(jobs);
+  ]);
   updateFreshness();
 }
 
@@ -2251,8 +2593,7 @@ function bindEvents() {
       await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) });
       setStatus('#settings-message', 'Settings saved.');
       notice('Settings saved.');
-      await loadSettings();
-      await loadNextFirmwareWindow();
+      await Promise.all([loadSettings(), loadPlanPreview(), loadNextFirmwareWindow()]);
     } catch (e) {
       if (errorEl) { errorEl.hidden = false; errorEl.textContent = e.message; }
       setStatus('#settings-message', '', true);
@@ -2561,6 +2902,13 @@ function bindEvents() {
     }
   });
 
+  $('#hero-arm').addEventListener('click', heroArm);
+  $('#firmware-fetch').addEventListener('click', fetchFirmware);
+  $('#hero-manual').addEventListener('click', () => {
+    $('#firmware-advanced').open = true;
+    focusField('#rollout-create [name=sha256]');
+  });
+
   // Hardware YubiKey work arming
   $('#arm-work').addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -2568,37 +2916,9 @@ function bindEvents() {
     setStatus('#grant-result', '');
     try {
       const form = formData(formEl);
-      const challenge = await api('/api/arming/challenges', json({
-        plan_digest: form.plan_digest.trim(),
-        window_key: form.window_key.trim(),
-      }));
-      const allowCredentials = (challenge.allow_credentials || []).map((id) => ({
-        type: 'public-key',
-        id: decode64(id),
-        transports: ['usb', 'nfc'],
-      }));
-      if (!allowCredentials.length) {
-        throw Error('No active hardware keys registered. Register a YubiKey first.');
-      }
-      const assertion = await navigator.credentials.get({
-        publicKey: {
-          challenge: decode64(challenge.challenge),
-          rpId: location.hostname,
-          allowCredentials,
-          userVerification: 'required',
-          timeout: 60000,
-        },
-      });
-      const result = await api('/api/arming/verify', json({
-        challenge_id: challenge.id,
-        credential_id: bytesToBase64(new Uint8Array(assertion.rawId)),
-        client_data_json: bytesToBase64(new Uint8Array(assertion.response.clientDataJSON)),
-        authenticator_data: bytesToBase64(new Uint8Array(assertion.response.authenticatorData)),
-        signature: bytesToBase64(new Uint8Array(assertion.response.signature)),
-      }));
+      const result = await armPlan(form.plan_digest, form.window_key);
       setStatus('#grant-result', `Grant #${value(result, 'id')} active · expires ${formatTime(result.expires_at)}`);
       notice(`Armed Grant #${value(result, 'id')}.`);
-      await loadAudit();
     } catch (e) {
       setStatus('#grant-result', e.message, true);
       notice(e.message, true);
@@ -2835,15 +3155,11 @@ function bindEvents() {
     }
   });
 
-  const scheduleMode = $('#rollout-schedule-mode');
-  if (scheduleMode) {
-    scheduleMode.addEventListener('change', () => {
-      state.rolloutScheduleTouched = true;
-      syncRolloutScheduleMode();
-    });
-  }
-  syncRolloutScheduleMode();
-
+  $('#rollout-schedule-mode').addEventListener('change', (ev) => {
+    ev.currentTarget.dataset.touched = 'true';
+    syncRolloutScheduleMode();
+  });
+  $('#rollout-window-retry').addEventListener('click', loadNextFirmwareWindow);
   $('#rollout-create').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const formEl = ev.currentTarget;
@@ -2854,22 +3170,18 @@ function bindEvents() {
         .map((el) => Number(el.value))
         .filter((n) => Number.isInteger(n) && n > 0);
       if (!ids.length) throw Error('Select at least one radio to update.');
-      const scheduled = f.schedule_mode === 'scheduled';
-      const payload = scheduled
-        ? {
-            sha256: f.sha256.trim(),
-            device_ids: ids,
-            ramp_ordinal: Number(f.ramp_ordinal || 1),
-            scheduled: true,
-          }
+      const windowFields = f.schedule_mode === 'scheduled'
+        ? { scheduled: true }
         : {
-            sha256: f.sha256.trim(),
-            device_ids: ids,
-            window_key: f.window_key.trim(),
-            ramp_ordinal: Number(f.ramp_ordinal || 1),
-            cutoff_utc_ms: Date.now() + Number(f.cutoff_minutes || 120) * 60 * 1000,
-          };
-      const result = await api('/api/firmware/rollouts', json(payload));
+          window_key: f.window_key.trim(),
+          cutoff_utc_ms: Date.now() + Number(f.cutoff_minutes || 120) * 60 * 1000,
+        };
+      const result = await api('/api/firmware/rollouts', json({
+        sha256: f.sha256.trim(),
+        device_ids: ids,
+        ...windowFields,
+        ramp_ordinal: Number(f.ramp_ordinal || 1),
+      }));
       await loadRollouts();
       setStatus('#rollout-status', `Rollout #${value(result, 'id', 'rollout_id')} created.`);
       notice(`Rollout #${value(result, 'id', 'rollout_id')} created.`);

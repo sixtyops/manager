@@ -625,6 +625,24 @@ input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-
 
 .disclosure summary { cursor: pointer; font-size: 12.5px; font-weight: 500; color: var(--label-text); }
 
+/* Firmware tab: automatic rollout hero, target strip, rollout cards */
+.firmware-hero { border-left: 3px solid var(--primary-fill); }
+.hero-actions { margin-top: 12px; }
+.target-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; }
+.target-card {
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 8px;
+  background: var(--card-bg);
+  min-width: 0;
+}
+.rollout-card { align-items: flex-start; flex-wrap: wrap; }
+.hero-group { flex-wrap: wrap; }
+#firmware-advanced > .grid { margin-top: 10px; }
+.button.small.quiet-danger { color: var(--danger-text); }
+
 .drift-panel { margin-bottom: 12px; }
 .drift-summary { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .compliance-tools { margin-top: 12px; }
@@ -831,6 +849,36 @@ dialog.modal p { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
 }
 tr.level-1 td:first-child { padding-left: 28px; }
 tr.level-2 td:first-child { padding-left: 52px; }
+tr.level-2 td:first-child { position: relative; }
+tr.level-2 td:first-child::before,
+tr.level-2 td:first-child::after {
+  content: "";
+  position: absolute;
+  left: 34px;
+  border-color: var(--border);
+  border-style: solid;
+  pointer-events: none;
+}
+tr.level-2 td:first-child::before {
+  top: 0;
+  bottom: 50%;
+  border-width: 0 0 0 1px;
+}
+tr.level-2 td:first-child::after {
+  top: 50%;
+  width: 12px;
+  height: 50%;
+  border-width: 1px 0 0 1px;
+}
+.cpe-count {
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  margin-right: 6px;
+  white-space: nowrap;
+}
+.fleet-ip-link { color: var(--action-text); text-decoration: underline; text-underline-offset: 2px; }
+.fleet-ip-link:hover { color: var(--primary-fill); }
 
 .status-dot { width: 10px; height: 10px; display: inline-block; flex: none; margin-right: 6px; vertical-align: middle; }
 .dot-good { background: var(--success); border-radius: 50%; }

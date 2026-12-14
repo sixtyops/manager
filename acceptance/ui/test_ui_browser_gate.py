@@ -383,7 +383,9 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.route("**/api/topology*", _mock_https_off)
             page.reload(wait_until="domcontentloaded")
             pw_expect(page.locator("#fleet-rows .pill.https-off")).to_contain_text("HTTPS off")
-            fleet_http_link = page.locator('#fleet-rows a[href="http://127.0.0.4/"]')
+            fleet_http_link = page.locator(
+                '#fleet-rows a.https-off-action[href="http://127.0.0.4/"]'
+            )
             pw_expect(fleet_http_link).to_be_visible()
             pw_expect(fleet_http_link).to_contain_text("Open HTTP login")
             assert fleet_http_link.get_attribute("target") == "_blank"
@@ -643,6 +645,41 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             # Hierarchy: the child CPE renders under its AP, and collapsing
             # the site hides it until the site is expanded again.
             page.get_by_role("cell", name="127.0.0.5", exact=True).wait_for(timeout=10000)
+            ap_ip = page.get_by_role("link", name="127.0.0.2", exact=True)
+            cpe_ip = page.get_by_role("link", name="127.0.0.5", exact=True)
+            assert ap_ip.get_attribute("href") == "http://127.0.0.2/"
+            assert cpe_ip.get_attribute("href") == "http://127.0.0.5/"
+            assert ap_ip.get_attribute("target") == "_blank"
+            assert cpe_ip.get_attribute("target") == "_blank"
+            assert ap_ip.get_attribute("rel") == "noopener noreferrer"
+            assert cpe_ip.get_attribute("rel") == "noopener noreferrer"
+            ap_row = page.locator("#fleet-rows tr.level-1").filter(has=ap_ip)
+            cpe_row = page.locator("#fleet-rows tr.level-2").filter(has=cpe_ip)
+            pw_expect(ap_row).to_contain_text("1 CPE")
+            assert cpe_row.count() == 1
+            assert "level-2" in (cpe_row.get_attribute("class") or "")
+            if screenshot_dir:
+                screenshot_path = Path(screenshot_dir)
+                screenshot_path.mkdir(parents=True, exist_ok=True)
+                page.set_viewport_size({"width": 1440, "height": 900})
+                page.screenshot(path=str(screenshot_path / "fleet-1440.png"), full_page=True)
+                page.set_viewport_size({"width": 375, "height": 812})
+                page.screenshot(path=str(screenshot_path / "fleet-375.png"), full_page=True)
+                page.set_viewport_size({"width": 1280, "height": 800})
+            context.route(
+                "http://127.0.0.2/**",
+                lambda route: route.fulfill(
+                    status=200, content_type="text/plain", body="Radio UI test page"
+                ),
+            )
+            with page.expect_popup() as ap_popup:
+                ap_ip.click()
+            assert ap_popup.value.url == "http://127.0.0.2/"
+            ap_popup.value.close()
+            context.unroute("http://127.0.0.2/**")
+            pw_expect(ap_row.get_by_role("button", name="Collapse CPEs for 127.0.0.2")).to_have_attribute(
+                "aria-expanded", "true"
+            )
             page.get_by_role("button", name="Collapse site Lab Bench A").click()
             pw_expect(page.get_by_role("cell", name="127.0.0.5", exact=True)).to_be_hidden()
             page.get_by_role("button", name="Expand site Lab Bench A").click()
@@ -771,10 +808,72 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             pw_expect(page.locator("#config-view-dialog")).to_be_hidden()
             page.unroute("**/api/configs/**")
 
-            # 4e. Firmware Rollouts tab: rollouts load from the real list
-            # endpoint (survives refresh) and the radio checkbox picker shows.
+            # 4e. Firmware Rollouts tab: the automatic-rollout hero, target
+            # strip, and rollout list show first. The manual upload, approval,
+            # and rollout forms sit in the Advanced disclosure.
+            import json as _fw_json
+
+            hero_preview = {
+                "window": {
+                    "enabled": True,
+                    "window_key": "sched:2026-12-15T03:00..04:00@America/Chicago",
+                    "start_utc_ms": 1765789200000,
+                    "window_end_utc_ms": 1765792800000,
+                    "cutoff_utc_ms": 1765791900000,
+                    "timezone": "America/Chicago",
+                },
+                "rollout": None,
+                "groups": [
+                    {"kind": "cpe", "vendor": "tachyon", "family": "tna-30x", "model": "TNA-301",
+                     "running_version": "1.12.3", "target_version": "1.15.2", "device_count": 4,
+                     "canary": True, "blocked_reason": None},
+                    {"kind": "ap", "vendor": "tachyon", "family": "tna-30x", "model": "TNA-303L",
+                     "running_version": "1.12.3", "target_version": "1.15.2", "device_count": 1,
+                     "canary": False, "blocked_reason": "No approved firmware for 1.12.3"},
+                ],
+            }
+            hero_releases = {
+                "last_checked_at": 1765700000,
+                "families": [
+                    {"vendor": "tachyon", "family": "tna-30x", "label": "Tachyon TNA-30x",
+                     "models": ["TNA-301", "TNA-302", "TNA-303L"],
+                     "target": {"version": "1.15.2", "sha256": "b" * 64, "pinned": False},
+                     "latest_stable": {"version": "1.15.2", "sha256": "b" * 64},
+                     "releases": [
+                         {"version": "1.15.3.56001", "sha256": "d" * 64, "channel": "stable", "downloaded": False},
+                         {"version": "1.15.2", "sha256": "b" * 64, "channel": "stable", "downloaded": True},
+                         {"version": "1.15.0", "sha256": "c" * 64, "channel": "stable", "downloaded": True},
+                     ]},
+                ],
+            }
+
+            def _fw_stub(body):
+                return lambda route: route.fulfill(
+                    status=200, content_type="application/json", body=_fw_json.dumps(body)
+                )
+
+            page.route("**/api/firmware/next-window*", _fw_stub(hero_preview["window"]))
+            page.route("**/api/firmware/plan-preview*", _fw_stub(hero_preview))
+            page.route("**/api/firmware/releases*", _fw_stub(hero_releases))
             page.get_by_role("tab", name="Firmware & Rollouts").click()
+            pw_expect(page.locator("#hero-window")).to_contain_text("03:00–04:00")
+            pw_expect(page.locator("#hero-groups")).to_contain_text("Canary")
+            pw_expect(page.get_by_role("button", name="Touch YubiKey to arm")).to_be_enabled()
+            pw_expect(page.locator("#firmware-targets")).to_contain_text("Tachyon TNA-30x")
+            pw_expect(page.locator('#firmware-targets option[value="1.15.3.56001"]')).to_be_disabled()
+            pw_expect(page.locator("#rollout-list")).to_be_visible()
+            pw_expect(page.locator("#firmware-dropzone")).to_be_hidden()
+            page.locator("#firmware-advanced > summary").click()
             pw_expect(page.locator("#rollout-site-filter")).to_be_visible()
+            window_mode = page.get_by_role("combobox", name="Window", exact=True)
+            manual_date = page.get_by_label("Maintenance window date")
+            pw_expect(page.get_by_text("Next window:", exact=False)).to_contain_text("03:00")
+            pw_expect(window_mode).to_have_value("scheduled")
+            pw_expect(manual_date).to_be_hidden()
+            window_mode.select_option("manual")
+            pw_expect(manual_date).to_be_enabled()
+            window_mode.select_option("scheduled")
+            pw_expect(manual_date).to_be_hidden()
             pw_expect(page.locator("#rollout-devices input[type=checkbox]").first).to_be_visible()
             pw_expect(page.locator("#rollout-list")).to_be_visible()
             pw_expect(page.locator("#firmware-dropzone")).to_be_visible()
@@ -787,8 +886,6 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             # Stubbed catalog render + Use in approval (isolated, then unroute).
             # The stub is installed BEFORE the mobile check so that check
             # genuinely audits rendered catalog rows, pills, and buttons.
-            import json as _fw_json
-
             catalog_sha = "a" * 64
             page.route(
                 "**/api/firmware/artifacts*",
@@ -843,6 +940,31 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             pw_expect(page.locator("#firmware-approve [name=sha256]")).to_have_value(catalog_sha)
             page.unroute("**/api/firmware/artifacts*")
 
+            # Resume sends a resume_key. The server rejects an empty body with 422.
+            held_rollout = {"rollouts": [{"id": 7, "status": "held", "window_key": "2026-12-15",
+                                          "scheduled": False, "members": []}]}
+            resume_bodies = []
+
+            def _capture_resume(route):
+                resume_bodies.append(_fw_json.loads(route.request.post_data or "{}"))
+                route.fulfill(status=200, content_type="application/json",
+                              body=_fw_json.dumps({"id": 7, "status": "running"}))
+
+            page.route("**/api/firmware/rollouts", _fw_stub(held_rollout))
+            page.route("**/api/firmware/rollouts/7/resume", _capture_resume)
+            page.get_by_role("tab", name="Fleet").click()
+            page.get_by_role("tab", name="Firmware & Rollouts").click()
+            page.locator("#rollout-list").get_by_role("button", name="Resume").click()
+            pw_expect(page.locator("#notice")).to_contain_text("Rollout #7 resumed")
+            assert len(resume_bodies) == 1, resume_bodies
+            assert set(resume_bodies[0]) == {"resume_key"}, resume_bodies
+            assert resume_bodies[0]["resume_key"].startswith("rollout-7-"), resume_bodies
+            page.unroute("**/api/firmware/rollouts/7/resume")
+            page.unroute("**/api/firmware/rollouts")
+            page.unroute("**/api/firmware/next-window*")
+            page.unroute("**/api/firmware/plan-preview*")
+            page.unroute("**/api/firmware/releases*")
+
             # Reload against the real endpoint and wait for the artifacts
             # response inside expect_response, so no fetch is left racing
             # the reload and aborted.
@@ -852,6 +974,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             ):
                 page.reload(wait_until="networkidle")
                 page.get_by_role("tab", name="Firmware & Rollouts").click()
+            page.locator("#firmware-advanced > summary").click()
             pw_expect(page.locator("#firmware-catalog-list")).to_be_visible()
             pw_expect(page.locator("#rollout-devices input[type=checkbox]").first).to_be_visible()
             pw_expect(page.locator("#rollout-list")).to_be_visible()
