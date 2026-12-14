@@ -123,8 +123,10 @@ pub async fn arm_acceptance_job(
         .ok_or_else(|| io::Error::other("Manager origin has no host"))?;
     let key = SigningKey::from_bytes((&[7_u8; 32]).into())
         .map_err(|_| io::Error::other("Acceptance key generation failed"))?;
-    let credential_id = Sha256::digest(job_id.to_be_bytes()).to_vec();
-    register_key(session, &key, &origin, rp_id, &credential_id).await?;
+    let (credential_id, sign_count) = acceptance_credential(session, &key, &origin, rp_id).await?;
+    let next_count = sign_count
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("Acceptance key counter exhausted"))?;
     let digest: Vec<u8> =
         sqlx::query_scalar("SELECT intent_digest FROM config_job_admission WHERE job_id = ?")
             .bind(job_id)
@@ -142,7 +144,7 @@ pub async fn arm_acceptance_job(
     let client_json = client_data("webauthn.get", &staged, &origin)?;
     let mut auth_data = Sha256::digest(rp_id.as_bytes()).to_vec();
     auth_data.push(0x05);
-    auth_data.extend(1_u32.to_be_bytes());
+    auth_data.extend(next_count.to_be_bytes());
     let mut signed = auth_data.clone();
     signed.extend(Sha256::digest(&client_json));
     let signature: p256::ecdsa::Signature = key.sign(&signed);
@@ -161,6 +163,29 @@ pub async fn arm_acceptance_job(
         )
         .await?;
     Ok(())
+}
+
+async fn acceptance_credential(
+    session: &Session,
+    key: &SigningKey,
+    origin: &url::Url,
+    rp_id: &str,
+) -> Result<(Vec<u8>, u32), Error> {
+    let public_key = key.verifying_key().to_sec1_point(false);
+    let enrolled: Option<(Vec<u8>, u32)> = sqlx::query_as(
+        "SELECT credential_id, sign_count FROM hardware_keys
+         WHERE public_key_sec1 = ? AND revoked_at IS NULL ORDER BY id LIMIT 1",
+    )
+    .bind(public_key.as_bytes())
+    .fetch_optional(&session.store.database)
+    .await?;
+    if let Some(credential) = enrolled {
+        return Ok(credential);
+    }
+
+    let credential_id = Sha256::digest(public_key.as_bytes()).to_vec();
+    register_key(session, key, origin, rp_id, &credential_id).await?;
+    Ok((credential_id, 0))
 }
 
 async fn register_key(
