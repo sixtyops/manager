@@ -234,6 +234,7 @@ pub(crate) fn router(store: Store) -> Router {
         .route("/api/firmware/next-window", get(rollout::next_window))
         .route("/api/firmware/eligibility", get(eligibility))
         .route("/api/firmware/attempts", post(dispatch::create_attempt))
+        .route("/api/firmware/attempts/preview", get(dispatch::preview_attempt))
         .route("/api/firmware/attempts/{id}", get(dispatch::get_attempt))
         .route(
             "/api/firmware/rollouts",

@@ -27,7 +27,9 @@ use super::{
 };
 
 mod driver;
+mod preview;
 mod reconnect;
+pub(super) use preview::preview_attempt;
 use driver::{Preflighted, preflight_device};
 
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(30);

@@ -7,6 +7,7 @@ const state = {
   sites: [],
   topologySites: [],
   devices: [],
+  firmwareArtifacts: [],
   meRole: null,
   meUsername: null,
   isViewer: true,
@@ -1204,6 +1205,44 @@ function renderFleetRows() {
 
     const actionCell = node('td');
     const actions = node('div', '', 'actions row-actions');
+    const updateApproval = state.firmwareArtifacts.flatMap((artifact) =>
+      (artifact.approvals || []).map((approval) => ({ artifact, approval })),
+    ).find(({ artifact, approval }) => d.id && state.meRole === 'admin'
+      && String(d.role || '').toLowerCase() === 'cpe'
+      && String(d.vendor || '').toLowerCase() === 'tachyon'
+      && String(approval.vendor || '').toLowerCase() === 'tachyon'
+      && approval.model === d.model
+      && approval.running_version === value(d, 'firmware_version', 'firmware'));
+    if (updateApproval) {
+      const updateNow = node('button', 'Update now', 'button primary small');
+      updateNow.type = 'button';
+      updateNow.addEventListener('click', () => {
+        const targetVersion = updateApproval.approval.target_version;
+        openConfirm(
+          `Update CPE ${d.ip} now?`,
+          `Update to ${targetVersion}. The radio reboots, and its subscriber has no service for some minutes.`,
+          'Update now',
+          async () => {
+            const localResult = node('span', 'Preparing YubiKey arming…', 'item-meta');
+            actions.prepend(localResult);
+            try {
+              const preview = await api(`/api/firmware/attempts/preview?device_id=${encodeURIComponent(d.id)}&sha256=${encodeURIComponent(updateApproval.artifact.sha256)}`);
+              await armPlan(preview.plan_digest, preview.window_key);
+              const result = await api('/api/firmware/attempts', json({ device_id: Number(d.id), sha256: updateApproval.artifact.sha256, window_key: preview.window_key }));
+              localResult.textContent = `Update ${value(result, 'state')}: ${value(result, 'starting_version')} → ${value(result, 'target_version')}.`;
+              localResult.setAttribute('role', 'status');
+            } catch (e) {
+              localResult.textContent = e.status === 409
+                ? 'The CPE state changed or the request is no longer eligible. Retry Update now to preview and arm again.'
+                : e.message;
+              localResult.className = 'notice-error';
+              localResult.setAttribute('role', 'alert');
+            }
+          },
+        );
+      });
+      actions.append(updateNow);
+    }
     if (d.last_error === 'https_disabled' && d.ip) {
       const httpUrl = httpUiUrl(d.ip);
       if (httpUrl) {
@@ -1372,6 +1411,14 @@ async function loadFleet() {
       for (const cpe of site.unlinked_cpes || []) devices.push(cpe);
     }
     state.devices = devices;
+    if (state.meRole === 'admin') {
+      try {
+        const catalog = await api('/api/firmware/artifacts');
+        state.firmwareArtifacts = catalog.artifacts || [];
+      } catch {
+        state.firmwareArtifacts = [];
+      }
+    }
     populateSiteSelectors();
     populateConfigTarget();
     renderRolloutDevices();
