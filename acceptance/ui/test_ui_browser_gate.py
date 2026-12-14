@@ -763,6 +763,8 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                 },
               }),
             })""")
+            page.get_by_role("tab", name="Fleet").click()
+            page.get_by_role("cell", name="127.0.0.5", exact=True).wait_for(timeout=10000)
             page.get_by_role("button", name="Schedule update", exact=True).nth(1).click()
             rollout_dialog = page.get_by_role("dialog", name="Schedule update")
             pw_expect(rollout_dialog).to_contain_text("1.15.2")
