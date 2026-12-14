@@ -1,100 +1,35 @@
 services:
   sixtyops-mgmt:
     build: .
+    image: ghcr.io/sixtyops/manager:${MANAGER_IMAGE_TAG:-latest}
     container_name: sixtyops-management
-    # Host port publishes are env-overridable so site-specific deployments
-    # (e.g. a fork that needs to bind a single host IP, or shift the host
-    # port off 8000 because something else owns it) don't have to
-    # hand-edit this file before every release — which would block the
-    # in-app self-update path. Set BIND_IP / HOST_PORT
-    # in a .env file next to this one or in the shell that runs
-    # `docker compose up`. Defaults match the historical 0.0.0.0:8000 /
-    # 0.0.0.0:8000 publish.
-    ports:
-      # Default app port to loopback only — nginx (this stack, on the
-      # docker bridge) is the one that needs to reach 8000. Operators
-      # who terminate TLS elsewhere can set BIND_IP=0.0.0.0 (or a
-      # specific NIC).
-      - "${BIND_IP:-127.0.0.1}:${HOST_PORT:-8000}:8000"
+    network_mode: host
     volumes:
-      # Persist firmware files
-      - ./firmware:/app/firmware
-      # Persist database
       - ./data:/app/data
-      # Git backup repository
-      - ./backups:/app/backups
-      # Docker socket for self-update capability
-      - /var/run/docker.sock:/var/run/docker.sock
-      # Mount repo root for self-update (git pull + docker compose build)
-      - .:/app/repo
-      # Mount compose file(s) for self-update (read-only)
-      - ./docker-compose.yml:/app/docker-compose.yml:ro
+      - ./keys:/app/keys
     environment:
-      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
-      # ADMIN_PASSWORD is optional - if not set, you'll be prompted to create
-      # a password on first run via the web interface
-      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
-      # Set SEED_DATA=1 to populate sample devices/sites/templates on startup
-      - SEED_DATA=${SEED_DATA:-}
-      # Optional GitHub PAT — release-check works anonymously since the repo
-      # is public, but a token raises the API rate limit from 60 to 5000
-      # req/hour. Set in .env next to this file if you want the headroom.
-      - SIXTYOPS_GH_TOKEN=${SIXTYOPS_GH_TOKEN:-}
-
+      - MANAGER_PUBLIC_ORIGIN
+      - MANAGER_KEY_DIR=/app/keys
+      - MANAGER_ARMING_ATTESTATION_ROOTS_PEM
+      - MANAGER_AUDIT_SYSLOG_ADDR
+      - MANAGER_FIRMWARE_WORKER_ENABLED=${MANAGER_FIRMWARE_WORKER_ENABLED:-false}
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/healthz"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 15s
-    # Drop every Linux capability, then add back the minimum the entrypoint
-    # needs while it's still running as root (it chowns the bind-mounted
-    # repo for self-update, manages the docker-socket group, and gosu-drops
-    # to appuser). The app process — what actually serves traffic — runs
-    # as the unprivileged appuser (UID 1500) and has no caps; what's
-    # kept here is strictly for the few seconds of root bootstrap. The
-    # default Docker cap set includes NET_RAW / NET_ADMIN / SYS_PTRACE /
-    # MKNOD / KILL etc., none of which this stack needs.
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN          # chown the bind-mounted repo for self-update
-      - DAC_OVERRIDE   # write /etc/group via groupadd / usermod
-      - FOWNER         # chown crossing owner boundaries
-      - SETUID         # gosu -> appuser
-      - SETGID         # gosu -> appuser, groupadd
     security_opt:
       - no-new-privileges:true
-    mem_limit: 512m
-    cpus: "1.0"
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 2g
+    cpus: "2.0"
     restart: unless-stopped
     stop_grace_period: 120s
-    logging:
-      driver: json-file
-      options:
-        max-size: "50m"
-        max-file: "5"
-
-  nginx:
-    image: nginx:1.31.9-alpine
-    container_name: sixtyops-nginx
-    volumes:
-      - ./nginx/conf.d:/etc/nginx/conf.d:ro
-      - ./nginx/ssl:/etc/nginx/ssl
-      - ./nginx/entrypoint.sh:/entrypoint.sh:ro
-    entrypoint: ["/bin/sh", "/entrypoint.sh"]
-    depends_on:
-      sixtyops-mgmt:
-        condition: service_healthy
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
-    healthcheck:
-      test: ["CMD", "nginx", "-t"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
     logging:
       driver: json-file
       options:

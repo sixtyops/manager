@@ -11,7 +11,7 @@ set -e
 
 INSTALL_DIR="${SIXTYOPS_INSTALL_DIR:-/opt/sixtyops}"
 BRANCH="${SIXTYOPS_BRANCH:-main}"
-COMPOSE="docker compose -f docker-compose.yml -f docker-compose.standalone.yml"
+COMPOSE="docker compose -f docker-compose.yml"
 
 echo "=========================================="
 echo "  SixtyOps Manager - Installer"
@@ -74,14 +74,10 @@ else
     cd "$INSTALL_DIR"
 fi
 
-# Create directories
-mkdir -p firmware data nginx/ssl nginx/conf.d certbot/www certbot/conf backups
-
-# Set ownership to match container's appuser (UID/GID 1500)
-# Docker bind mounts use host-side permissions, so these must be writable by appuser
-chown 1500:1500 data firmware backups nginx/conf.d
-chmod 700 data
-chmod 755 firmware backups nginx/conf.d
+# Create the persistent Rust Manager directories. The service runs as UID 10001.
+mkdir -p data keys
+chown 10001:10001 data keys
+chmod 700 data keys
 
 # Strip the token from the persisted remote URL. sixtyops/manager is public,
 # so the self-update path (anonymous `git fetch`) works without it; the
@@ -92,12 +88,6 @@ chmod 755 firmware backups nginx/conf.d
 CLEAN_REPO_URL="${SIXTYOPS_REPO_URL:-https://github.com/sixtyops/manager.git}"
 git -c safe.directory="$INSTALL_DIR" remote set-url origin "$CLEAN_REPO_URL"
 
-# Make repo writable by appuser for self-update (git pull from inside container)
-chown -R 1500:1500 .git
-chmod -R u+w .git
-# Defense-in-depth even though the token has been stripped above.
-chmod 600 .git/config
-
 # Build and start
 echo "Building and starting services..."
 $COMPOSE up -d --build
@@ -106,7 +96,7 @@ $COMPOSE up -d --build
 echo "Waiting for services to start..."
 HEALTHY=false
 for i in $(seq 1 30); do
-    if curl -sk -o /dev/null -w "%{http_code}" https://localhost/login 2>/dev/null | grep -q "200\|302"; then
+    if curl --fail --silent --show-error -o /dev/null http://127.0.0.1:8000/healthz 2>/dev/null; then
         HEALTHY=true
         break
     fi
@@ -135,8 +125,8 @@ RemainAfterExit=yes
 NoNewPrivileges=true
 PrivateTmp=true
 WorkingDirectory=$INSTALL_DIR
-ExecStart=/usr/bin/docker compose -f docker-compose.yml -f docker-compose.standalone.yml up -d
-ExecStop=/usr/bin/docker compose -f docker-compose.yml -f docker-compose.standalone.yml down
+ExecStart=/usr/bin/docker compose -f docker-compose.yml up -d
+ExecStop=/usr/bin/docker compose -f docker-compose.yml down
 
 [Install]
 WantedBy=multi-user.target
@@ -155,13 +145,10 @@ echo "=========================================="
 echo
 echo "Installed to: $INSTALL_DIR"
 echo
-echo "Access: https://$(hostname -I | awk '{print $1}')"
-echo "        (Accept the self-signed certificate warning)"
+echo "Local access: http://127.0.0.1:8000"
+echo "For remote access, use an HTTPS reverse proxy on this host and set MANAGER_PUBLIC_ORIGIN."
 echo
-echo "On first run, you'll be prompted to create an admin password."
-echo
-echo "The setup wizard will then guide you through:"
-echo "  1. HTTPS certificate (self-signed by default, optional Let's Encrypt)"
+echo "On first run, create the first admin account in Manager."
 echo
 echo "Commands:"
 echo "  cd $INSTALL_DIR && $COMPOSE logs -f    # View logs"

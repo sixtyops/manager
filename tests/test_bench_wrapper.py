@@ -174,13 +174,12 @@ def test_portal_credential_test_is_deselected():
     assert PORTAL_TEST in _read_list(DESELECT_TESTS)
 
 
-def test_bench_and_release_share_the_readonly_allowlist():
-    wrapper = WRAPPER.read_text()
+def test_rust_release_keeps_bench_evidence_gate():
     workflow = (REPO / ".github" / "workflows" / "release.yml").read_text()
-    assert '"$bench_dir/readonly-tests.txt"' in wrapper
-    assert '"$bench_dir/readonly-deselect.txt"' in wrapper
-    assert "scripts/bench/readonly-tests.txt" in workflow
-    assert "scripts/bench/readonly-deselect.txt" in workflow
+    assert "verify-release-bench" in workflow
+    assert "scripts/verify_release_bench.py" in workflow
+    assert "needs.verify-release-bench.outputs.digest" in workflow
+    assert "scripts/bench/readonly-tests.txt" not in workflow
 
 
 def test_wrapper_has_no_tracing_or_environment_dump():
