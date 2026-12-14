@@ -367,10 +367,11 @@ async fn create_attempt_inner(
         ));
     }
     let grant_id = if let Some(arm) = rollout_arm.as_ref() {
-        let grant = crate::arming::bind_rollout_grant(
+        let grant = crate::arming::bind_dispatch_grant(
             &mut tx,
             &arm.plan_digest,
             &window_key,
+            crate::arming::DispatchJobKind::FirmwareRollout,
             arm.rollout_id,
             arm.first_step,
         )

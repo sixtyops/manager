@@ -547,6 +547,7 @@ pub(super) async fn cancel(db: &SqlitePool, rollout_id: i64) -> Result<Rollout, 
     load(db, rollout_id).await
 }
 
+pub(super) mod auto;
 mod batch;
 mod web;
 pub(crate) use web::{
