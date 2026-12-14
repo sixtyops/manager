@@ -213,9 +213,12 @@ impl<A: ClaimAudit> Queue<A> {
     ) -> Result<bool, QueueError> {
         // A device can move sites while the original site still owns its flash.
         if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM firmware_attempts a JOIN queue_site_leases l
-             ON l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*')
-             WHERE a.device_id=?)",
+            concat!(
+                "SELECT ", crate::firmware::leases::pending_firmware_recovery!("?1"),
+                " OR EXISTS (SELECT 1 FROM firmware_attempts a JOIN queue_site_leases l
+                  ON l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*')
+                  WHERE a.device_id=?1)"
+            ),
         )
         .bind(device)
         .fetch_one(&mut *conn)

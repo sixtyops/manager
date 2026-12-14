@@ -5,6 +5,7 @@ use std::{net::IpAddr, net::SocketAddr, time::Duration};
 
 use axum::{
     Extension, Json,
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -51,6 +52,7 @@ impl Endpoint {
 }
 
 pub(crate) async fn probe_tls(
+    State(inventory): State<super::Inventory>,
     Extension(actor): Extension<InventoryActor>,
     Json(input): Json<ProbeInput>,
 ) -> Response {
@@ -59,6 +61,32 @@ pub(crate) async fn probe_tls(
             StatusCode::FORBIDDEN,
             "Only administrators can probe a device fingerprint.",
         );
+    }
+    let Ok(ip) = input.ip.parse::<IpAddr>() else {
+        return reply(StatusCode::BAD_REQUEST, "Enter a valid radio IP address.");
+    };
+    let pending = sqlx::query_scalar::<_, bool>(concat!(
+        "SELECT EXISTS (SELECT 1 FROM devices d WHERE d.ip=? AND ",
+        crate::firmware::leases::pending_firmware_recovery!("d.id"),
+        ")"
+    ))
+    .bind(ip.to_canonical().to_string())
+    .fetch_one(&inventory.store.database)
+    .await;
+    match pending {
+        Ok(false) => {}
+        Ok(true) => {
+            return reply(
+                StatusCode::CONFLICT,
+                "Confirm firmware recovery before probing this device.",
+            );
+        }
+        Err(_) => {
+            return reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Cannot check firmware recovery.",
+            );
+        }
     }
     probe_tls_for(
         &input.ip,
@@ -243,7 +271,10 @@ mod tests {
 
     #[tokio::test]
     async fn probe_rejects_non_admin_and_invalid_ip() {
+        let root = tempfile::tempdir().unwrap();
+        let (inventory, _, _) = super::super::tests::inventory(&root).await;
         let response = probe_tls(
+            State(inventory.clone()),
             Extension(InventoryActor::for_test()),
             Json(ProbeInput {
                 ip: "127.0.0.1".to_owned(),
@@ -253,6 +284,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
         let response = probe_tls(
+            State(inventory),
             Extension(InventoryActor::admin_for_test()),
             Json(ProbeInput {
                 ip: "not-an-ip".to_owned(),

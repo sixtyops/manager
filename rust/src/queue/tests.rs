@@ -1673,3 +1673,135 @@ async fn restart_blocks_polls_and_backups_until_firmware_readback() -> Result<()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn restart_recovers_firmware_without_a_site_lease() -> Result<(), TestError> {
+    assert_leaseless_firmware_recovery(false).await
+}
+
+#[tokio::test]
+async fn restart_recovers_firmware_when_another_job_owns_the_site() -> Result<(), TestError> {
+    assert_leaseless_firmware_recovery(true).await
+}
+
+async fn assert_leaseless_firmware_recovery(occupied: bool) -> Result<(), TestError> {
+    use crate::firmware::leases::{Recovery, reconcile};
+
+    let (_directory, queue) = setup().await?;
+    let pool = &queue.pool;
+    let site = add_poll_device(pool).await?.to_string();
+    sqlx::raw_sql(
+        "INSERT INTO firmware_artifacts(sha256,filename,size) VALUES (hex(zeroblob(32)), 'test.bin',1);
+         INSERT INTO firmware_attempts(id,device_id,artifact_sha256,model,starting_version,target_version,state)
+         VALUES (1,1,hex(zeroblob(32)),'TNA-303X','1','2','rebooting');",
+    )
+    .execute(pool)
+    .await?;
+    if occupied {
+        sqlx::raw_sql(
+            "INSERT INTO queue_jobs VALUES (1,'other-job','1','claimed',0,0);
+             INSERT INTO queue_site_leases VALUES ('1',1,'other-worker',9223372036854775807,1);",
+        )
+        .execute(pool)
+        .await?;
+    }
+    reconcile(pool).await?;
+    let admin = crate::auth::Admin::for_test();
+    let pending = Recovery::pending(pool, 1)
+        .await?
+        .ok_or(TestError::NoRecoveryClaim)?;
+    assert!(!pending.confirm(pool, &admin, "TNA-303X", "1", "2").await?);
+    let (probe_site, revision) = if occupied {
+        sqlx::raw_sql(
+            "INSERT INTO sites(id,name) VALUES(2,'Moved');
+             UPDATE devices SET site_id=2,poll_revision=1 WHERE id=1;",
+        )
+        .execute(pool)
+        .await?;
+        ("2", 1)
+    } else {
+        (site.as_str(), 0)
+    };
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("poller", clock.at(100), 400)?;
+    assert!(
+        queue
+            .claim_poll(1, revision, probe_site, &request, || clock.at(100))
+            .await?
+            .is_none()
+    );
+    assert!(
+        queue
+            .claim_backup(1, probe_site, "backup:1:0:daily-1", &request, || clock
+                .at(100))
+            .await?
+            .is_none()
+    );
+    let revision = if occupied {
+        sqlx::query("UPDATE devices SET site_id=1,poll_revision=2 WHERE id=1")
+            .execute(pool)
+            .await?;
+        2
+    } else {
+        revision
+    };
+    let pending = Recovery::pending(pool, 1)
+        .await?
+        .ok_or(TestError::NoRecoveryClaim)?;
+    assert!(pending.confirm(pool, &admin, "TNA-303X", "2", "2").await?);
+    assert!(Recovery::pending(pool, 1).await?.is_none());
+    if occupied {
+        let owner: String =
+            sqlx::query_scalar("SELECT owner FROM queue_site_leases WHERE site_id='1'")
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(owner, "other-worker");
+        sqlx::raw_sql(
+            "UPDATE queue_jobs SET state='done' WHERE id=1;
+             UPDATE queue_site_leases SET owner=NULL,job_id=NULL,expires_at=NULL WHERE site_id='1';",
+        )
+        .execute(pool)
+        .await?;
+    }
+    assert!(
+        queue
+            .claim_poll(1, revision, &site, &request, || clock.at(100))
+            .await?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_preserves_completed_legacy_firmware_recovery() -> Result<(), TestError> {
+    use crate::firmware::leases::{Recovery, reconcile};
+
+    let (_directory, queue) = setup().await?;
+    let pool = &queue.pool;
+    let site = add_poll_device(pool).await?.to_string();
+    sqlx::raw_sql(
+        "INSERT INTO firmware_artifacts(sha256,filename,size) VALUES (hex(zeroblob(32)), 'test.bin',1);
+         INSERT INTO firmware_attempts
+           (id,device_id,artifact_sha256,model,starting_version,target_version,state,outcome)
+         VALUES (1,1,hex(zeroblob(32)),'TNA-303X','1','2','failed','interrupted_by_restart'),
+                (2,1,hex(zeroblob(32)),'TNA-303X','1','2','failed','interrupted_by_cancellation');
+         INSERT INTO audit_events(actor,request_id,action,target,detail_json)
+         VALUES ('admin','readback','firmware.attempt.recovery_verified','1','{}'),
+                ('system','firmware-attempt-2','firmware.attempt.interrupted_by_cancellation','2',
+                 json_object('phase','eligible','readback_required',0));",
+    )
+    .execute(pool)
+    .await?;
+    reconcile(pool).await?;
+    assert!(Recovery::pending(pool, 1).await?.is_none());
+    assert!(Recovery::pending(pool, 2).await?.is_none());
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("poller", clock.at(100), 400)?;
+    assert!(
+        queue
+            .claim_poll(1, 0, &site, &request, || clock.at(100))
+            .await?
+            .is_some()
+    );
+    Ok(())
+}

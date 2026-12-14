@@ -103,15 +103,17 @@ impl Inventory {
     pub(crate) async fn destination_is_available(
         &self,
         address: &str,
-        cpe_id: i64,
+        device_id: i64,
     ) -> sqlx::Result<bool> {
-        let owner: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM devices WHERE ip = ? AND id != ?")
-                .bind(address)
-                .bind(cpe_id)
-                .fetch_optional(&self.store.database)
-                .await?;
-        Ok(owner.is_none())
+        sqlx::query_scalar(concat!(
+            "SELECT NOT EXISTS (SELECT 1 FROM devices WHERE ip=?1 AND id!=?2)
+               AND NOT ",
+            crate::firmware::leases::pending_firmware_recovery!("?2")
+        ))
+        .bind(address)
+        .bind(device_id)
+        .fetch_one(&self.store.database)
+        .await
     }
 
     pub(crate) async fn cpe_candidates_by_radio_mac(

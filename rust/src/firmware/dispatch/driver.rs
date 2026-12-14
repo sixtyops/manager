@@ -174,17 +174,19 @@ pub(super) async fn preflight_device(
     sha256: &str,
     frozen_versions: Option<(&str, &str)>,
 ) -> Result<Preflighted, (StatusCode, Json<serde_json::Value>)> {
-    let blocked: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM devices d JOIN queue_site_leases l
+    if sqlx::query_scalar::<_, bool>(
+        concat!(
+            "SELECT ", super::super::leases::pending_firmware_recovery!("?1"),
+            " OR EXISTS(SELECT 1 FROM devices d JOIN queue_site_leases l
            ON l.site_id=CAST(d.site_id AS TEXT) OR EXISTS (
              SELECT 1 FROM firmware_attempts a WHERE a.device_id=d.id
                AND (l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*')))
-         WHERE d.id=? AND l.owner GLOB 'firmware-attempt-*')"
-    ).bind(device_id).fetch_one(&store.database).await.map_err(internal)?;
-    if blocked {
+         WHERE d.id=?1 AND l.owner GLOB 'firmware-attempt-*')"
+        )
+    ).bind(device_id).fetch_one(&store.database).await.map_err(internal)? {
         return Err((
             StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Firmware work or recovery still owns this site."})),
+            Json(serde_json::json!({"detail":"Firmware work or recovery blocks this device."})),
         ));
     }
     let context = device_context(store, device_id).await?;

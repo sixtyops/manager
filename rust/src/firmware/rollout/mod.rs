@@ -488,11 +488,18 @@ pub(super) async fn resume(
         return Err(RolloutError::Transition);
     }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let awaiting_readback: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM firmware_rollout_devices d JOIN queue_site_leases l
-          ON l.owner='firmware-attempt-' || d.attempt_id OR l.owner GLOB ('firmware-attempt-' || d.attempt_id || '-*')
-          WHERE d.rollout_id=?)",
-    ).bind(rollout_id).fetch_one(&mut *tx).await?;
+    let awaiting_readback: bool = sqlx::query_scalar(concat!(
+        "SELECT EXISTS(SELECT 1 FROM firmware_rollout_devices d
+             WHERE d.rollout_id=? AND (",
+        super::leases::pending_firmware_recovery!("d.device_id"),
+        "
+               OR EXISTS (SELECT 1 FROM queue_site_leases l
+                 WHERE l.owner='firmware-attempt-' || d.attempt_id
+                    OR l.owner GLOB ('firmware-attempt-' || d.attempt_id || '-*'))))"
+    ))
+    .bind(rollout_id)
+    .fetch_one(&mut *tx)
+    .await?;
     if awaiting_readback {
         return Err(RolloutError::Transition);
     }
