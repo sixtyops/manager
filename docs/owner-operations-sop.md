@@ -11,31 +11,26 @@ those limits or task-specific restrictions. See the authority history below.
 Workers hand work to review; they do not merge or release. Shared hub
 procedures do not extend Manager authority.
 
-### Anti-long-tail & PR rules (2026-12-11 reset)
+### Anti-long-tail & PR rules
 
 - **Vertical slices only:** Never queue a slice that adds new `dead_code` suppressions, `#[cfg(test)]`-only production vendor drivers, orphaned files under `rust/src/`, or empty `&[]` proof tables without a wired production caller.
-- **Deterministic linter first:** Every worker runs `python3 scripts/lint_manager.py` and Cargo/pytest checks before opening a PR. Prefer tightening deterministic lint rules over adding extra agentic review rounds.
-- **PR subject & description = agent prompt:** When launching a worker, pass a clear prompt and require the PR title to summarize that prompt and the PR body's `## Prompt` section to quote the exact prompt given to the agent.
+- **Deterministic linter first:** Run `python3 scripts/lint_manager.py` and Cargo/pytest checks before opening a PR. Prefer tightening deterministic lint rules over extra agentic review rounds.
+- **Terse PRs and comments:** Keep PR descriptions, issue updates, and review comments terse—code is what matters. Start the PR body with `## Prompt` quoting the exact prompt.
+- **Documentation model rule:** Only **Opus** or **Sol** may update documentation (`AGENTS.md`, `CLAUDE.md`, `docs/**`, SOPs, design notes, READMEs). Never use Luna or Haiku for docs.
 - **v1-aligned UI & YubiKey arming:** Keep Manager 2.0 UI close to Python v1 (`monitor.html` + `UI_STYLE_GUIDE.md`), and require physical hardware YubiKey (FIDO2/WebAuthn) arming at the activation boundary for fleet-mutating work.
 
 ## Feature owner model
 
-**Key points:** One long-lived owner runs each epic. The epic body is its only memory.
+**Key points:** Octopus peer model. One owner runs each epic and does the work itself. The epic body is its only state; no agent memory.
 
-**Detail:** Follow the canonical [feature owner model](https://github.com/isolson/personal-processes/blob/master/docs/feature-owner.md).
-The operator starts one owner for each epic, by desk, and talks to that owner
-directly. There is no PM, orchestrator, or standing repository lead in the
-current model. Older records may use these role names; confirm current ownership
-before using them. Keep the
-Context, Decisions with a why, Next, log, and sub-issues in the epic body.
-Workers are Luna. Each worker takes one sub-issue in a fresh session and a
-worktree, and ends with a `DONE` line. Never run two workers on dependent
-sub-issues. Keep at most three open PRs for each epic. For each decision, ask
-one advisor from the other provider: a Claude owner asks Astra, a Codex owner
-asks Fable. Never ask both, and never use a panel. The advisor treats code as a
-liability and recommends the smallest change. Fable and Astra are never
-workers. No rotation is forced. Restart an owner from the epic body when its
-context is large, or when it idled more than 24 hours with an unblocked Next.
+**Detail:** Follow the [octopus model](https://github.com/isolson/agentic-processes/blob/master/docs/octopus.md).
+Each epic has one owner that handles design, code, tests, PR, review fixes, and delivery.
+No coordinator, Brain, PM, orchestrator, repository lead, or sub-worker.
+A second peer joins only for a distinct outcome behind an agreed interface (inputs, outputs, file ownership, and one boundary test on the issue), with its own issue, worktree, and PR. Neither peer directs the other.
+Keep at most three open PRs per epic.
+For each design decision, ask one advisor from the other provider: Claude asks Astra; Codex asks Fable. Never ask both; never use a panel; Fable and Astra are never peers.
+For human-triggered actions, send a Signal message.
+Restart an owner from the epic body when context is large or idle >24 hours with an unblocked Next.
 
 ## Authority history
 
