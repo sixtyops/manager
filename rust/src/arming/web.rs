@@ -1,6 +1,12 @@
+mod key_proof;
+
+use key_proof::{KeyOperation, active_key_count, authorize_key_change, key_challenge};
+
 use axum::{
     Json, Router,
     extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -13,7 +19,7 @@ use url::Url;
 
 use crate::{
     arming::{valid_digest, verify_assertion},
-    auth::{Admin, AuthError},
+    auth::{Admin, AuthError, InventoryActor},
 };
 
 #[derive(Clone)]
@@ -39,6 +45,7 @@ struct Register {
     attestation_signature: String,
     attestation_format: Option<String>,
     label: String,
+    assertion: Option<Verify>,
 }
 #[derive(Deserialize)]
 struct Verify {
@@ -48,6 +55,36 @@ struct Verify {
     authenticator_data: String,
     signature: String,
 }
+#[derive(Debug, thiserror::Error)]
+enum WebError {
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+    #[error("Touch an existing YubiKey to authorize this key change.")]
+    KeyProofRequired,
+    #[error("You cannot revoke the last active YubiKey. Use out-of-band recovery.")]
+    LastKey,
+    #[error(transparent)]
+    ScheduledWindow(#[from] super::ScheduledWindowError),
+}
+
+impl From<sqlx::Error> for WebError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Auth(error.into())
+    }
+}
+
+impl IntoResponse for WebError {
+    fn into_response(self) -> Response {
+        let status = match self {
+            Self::Auth(error) => return error.into_response(),
+            Self::KeyProofRequired => StatusCode::FORBIDDEN,
+            Self::LastKey => StatusCode::CONFLICT,
+            Self::ScheduledWindow(_) => StatusCode::BAD_REQUEST,
+        };
+        (status, Json(json!({"detail": self.to_string()}))).into_response()
+    }
+}
+
 #[derive(Deserialize)]
 struct Consume {
     plan_digest: String,
@@ -73,6 +110,7 @@ pub(crate) fn admin_router(
     };
     Router::new()
         .route("/api/arming/keys/challenge", post(register_challenge))
+        .route("/api/arming/keys/assertion-challenge", post(key_challenge))
         .route("/api/arming/keys", post(register).get(list_keys))
         .route("/api/arming/keys/{id}", delete(revoke))
         .route("/api/arming/verify", post(verify))
@@ -89,11 +127,13 @@ pub(crate) fn operator_router(pool: SqlitePool) -> Router {
 }
 
 async fn user_id(pool: &SqlitePool, username: &str) -> Result<i64, AuthError> {
-    sqlx::query_scalar("SELECT id FROM users WHERE username=? COLLATE NOCASE AND enabled=1")
-        .bind(username)
-        .fetch_one(pool)
-        .await
-        .map_err(AuthError::from)
+    sqlx::query_scalar(
+        "SELECT id FROM users WHERE username=? COLLATE NOCASE AND enabled=1 AND role='admin'",
+    )
+    .bind(username)
+    .fetch_one(pool)
+    .await
+    .map_err(AuthError::from)
 }
 
 async fn register_challenge(
@@ -122,7 +162,7 @@ async fn register(
     State(web): State<Web>,
     admin: axum::Extension<Admin>,
     Json(input): Json<Register>,
-) -> Result<Json<Key>, AuthError> {
+) -> Result<Json<Key>, WebError> {
     let credential = URL_SAFE_NO_PAD
         .decode(input.credential_id)
         .map_err(|_| AuthError::Input)?;
@@ -130,7 +170,7 @@ async fn register(
         .decode(input.public_key_sec1)
         .map_err(|_| AuthError::Input)?;
     if public_key.len() != 65 || public_key.first() != Some(&4) {
-        return Err(AuthError::Input);
+        return Err(AuthError::Input.into());
     }
     VerifyingKey::from_sec1_bytes(&public_key).map_err(|_| AuthError::Input)?;
     let client_json = URL_SAFE_NO_PAD
@@ -140,21 +180,31 @@ async fn register(
         .decode(input.authenticator_data)
         .map_err(|_| AuthError::Input)?;
     if input.label.trim().is_empty() || input.label.len() > 120 {
-        return Err(AuthError::Input);
+        return Err(AuthError::Input.into());
     }
     if credential.is_empty() || credential.len() > 1024 {
-        return Err(AuthError::Input);
+        return Err(AuthError::Input.into());
     }
     if input.attestation_format.as_deref() != Some("packed") {
         tracing::warn!(
             format = input.attestation_format.as_deref().unwrap_or("missing"),
             "arming.key_register_rejected_format"
         );
-        return Err(AuthError::Input);
+        return Err(AuthError::Input.into());
     }
     let id = user_id(&web.pool, admin.username()).await?;
     let mut tx = web.pool.begin_with("BEGIN IMMEDIATE").await?;
-    let row=sqlx::query("SELECT challenge,expires_at,used_at,unixepoch() AS now FROM arming_challenges WHERE id=? AND user_id=? AND purpose='register'")
+    if active_key_count(&mut tx).await? > 0 {
+        authorize_key_change(
+            &mut tx,
+            &web.origin,
+            id,
+            KeyOperation::Enroll,
+            input.assertion,
+        )
+        .await?;
+    }
+    let row=sqlx::query("SELECT challenge,expires_at,used_at,unixepoch() AS now FROM arming_challenges WHERE id=? AND user_id=? AND purpose='register' AND window_key IS NULL")
         .bind(input.challenge_id).bind(id).fetch_optional(&mut *tx).await?.ok_or(AuthError::Input)?;
     let challenge: Vec<u8> = row.try_get("challenge")?;
     super::ensure_challenge_live(
@@ -190,7 +240,7 @@ async fn register(
     let used=sqlx::query("UPDATE arming_challenges SET used_at=unixepoch() WHERE id=? AND used_at IS NULL AND expires_at>unixepoch()")
         .bind(input.challenge_id).execute(&mut *tx).await?;
     if used.rows_affected() != 1 {
-        return Err(AuthError::Input);
+        return Err(AuthError::Input.into());
     }
     let key = sqlx::query("INSERT INTO hardware_keys (user_id,credential_id,public_key_sec1,label) VALUES (?,?,?,?) RETURNING id,registered_at,revoked_at")
         .bind(id).bind(credential).bind(public_key).bind(&input.label).fetch_one(&mut *tx).await?;
@@ -225,8 +275,21 @@ async fn revoke(
     State(web): State<Web>,
     admin: axum::Extension<Admin>,
     Path(id): Path<i64>,
-) -> Result<Json<serde_json::Value>, AuthError> {
+    assertion: Option<Json<Verify>>,
+) -> Result<Json<serde_json::Value>, WebError> {
+    let uid = user_id(&web.pool, admin.username()).await?;
     let mut tx = web.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if active_key_count(&mut tx).await? <= 1 {
+        return Err(WebError::LastKey);
+    }
+    authorize_key_change(
+        &mut tx,
+        &web.origin,
+        uid,
+        KeyOperation::Revoke { key_id: id },
+        assertion.map(|Json(proof)| proof),
+    )
+    .await?;
     let updated = sqlx::query(
         "UPDATE hardware_keys SET revoked_at=unixepoch() WHERE id=? AND revoked_at IS NULL",
     )
@@ -234,7 +297,7 @@ async fn revoke(
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {
-        return Err(AuthError::Input);
+        return Err(AuthError::Input.into());
     }
     sqlx::query(
         "UPDATE armed_grants SET revoked_at=unixepoch() WHERE key_id=? AND revoked_at IS NULL",
@@ -257,6 +320,7 @@ async fn revoke(
 
 async fn stage(
     State(pool): State<SqlitePool>,
+    axum::Extension(actor): axum::Extension<InventoryActor>,
     Json(input): Json<Stage>,
 ) -> Result<Json<serde_json::Value>, AuthError> {
     if !valid_digest(&input.plan_digest)
@@ -265,15 +329,20 @@ async fn stage(
     {
         return Err(AuthError::Input);
     }
+    if !actor.is_admin() {
+        return Err(AuthError::Forbidden);
+    }
+    let (uid, _) = actor.identity();
     let challenge = random_challenge()?;
     sqlx::query("DELETE FROM arming_challenges WHERE expires_at <= unixepoch()")
         .execute(&pool)
         .await?;
-    let id:i64=sqlx::query_scalar("INSERT INTO arming_challenges (challenge,user_id,purpose,plan_digest,window_key,expires_at) VALUES (?,coalesce((SELECT user_id FROM hardware_keys WHERE revoked_at IS NULL ORDER BY id LIMIT 1),(SELECT id FROM users WHERE role='admin' AND enabled=1 ORDER BY id LIMIT 1)),'arm',?,?,unixepoch()+120) RETURNING id")
-        .bind(&challenge).bind(input.plan_digest).bind(input.window_key).fetch_one(&pool).await?;
+    let id:i64=sqlx::query_scalar("INSERT INTO arming_challenges (challenge,user_id,purpose,plan_digest,window_key,expires_at) VALUES (?,?,'arm',?,?,unixepoch()+120) RETURNING id")
+        .bind(&challenge).bind(uid).bind(input.plan_digest).bind(input.window_key).fetch_one(&pool).await?;
     let credentials: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT k.credential_id FROM hardware_keys k JOIN users u ON u.id=k.user_id AND u.enabled=1 AND u.role='admin' WHERE k.revoked_at IS NULL ORDER BY k.id",
+        "SELECT k.credential_id FROM hardware_keys k JOIN users u ON u.id=k.user_id AND u.enabled=1 AND u.role='admin' WHERE k.user_id=? AND k.revoked_at IS NULL ORDER BY k.id",
     )
+    .bind(uid)
     .fetch_all(&pool)
     .await?;
     let allow_credentials: Vec<String> = credentials
@@ -312,7 +381,7 @@ async fn verify(
     State(web): State<Web>,
     admin: axum::Extension<Admin>,
     Json(input): Json<Verify>,
-) -> Result<Json<serde_json::Value>, AuthError> {
+) -> Result<Json<serde_json::Value>, WebError> {
     let credential = URL_SAFE_NO_PAD
         .decode(input.credential_id)
         .map_err(|_| AuthError::Input)?;
@@ -329,9 +398,9 @@ async fn verify(
     let mut tx = web.pool.begin_with("BEGIN IMMEDIATE").await?;
     if crate::stop::stopped(&mut tx).await? {
         let _ = tx.rollback().await;
-        return Err(AuthError::Input);
+        return Err(AuthError::Input.into());
     }
-    let row=sqlx::query("SELECT c.challenge,c.plan_digest,c.window_key,c.expires_at,c.used_at,unixepoch() AS now,k.id AS key_id,k.public_key_sec1,k.sign_count,k.revoked_at FROM arming_challenges c JOIN hardware_keys k ON k.user_id=? WHERE c.id=? AND c.purpose='arm' AND k.credential_id=?")
+    let row=sqlx::query("SELECT c.challenge,c.plan_digest,c.window_key,c.expires_at,c.used_at,unixepoch() AS now,k.id AS key_id,k.public_key_sec1,k.sign_count,k.revoked_at FROM arming_challenges c JOIN hardware_keys k ON k.user_id=c.user_id WHERE c.user_id=? AND c.id=? AND c.purpose='arm' AND k.credential_id=?")
         .bind(uid).bind(input.challenge_id).bind(&credential).fetch_one(&mut *tx).await.map_err(|_|AuthError::Input)?;
     super::ensure_challenge_live(
         row.try_get("expires_at")?,
@@ -361,7 +430,7 @@ async fn verify(
         .execute(&mut *tx)
         .await?;
     if challenge_used.rows_affected() != 1 {
-        return Err(AuthError::Input);
+        return Err(AuthError::Input.into());
     }
     let key_updated = sqlx::query(
         "UPDATE hardware_keys SET sign_count=? WHERE id=? AND sign_count=? AND revoked_at IS NULL",
@@ -372,7 +441,7 @@ async fn verify(
     .execute(&mut *tx)
     .await?;
     if key_updated.rows_affected() != 1 {
-        return Err(AuthError::Input);
+        return Err(AuthError::Input.into());
     }
     let now_s: i64 = row.try_get("now")?;
     let scheduled_row = sqlx::query_as::<_, (String, Option<i64>, i64)>(
@@ -387,12 +456,11 @@ async fn verify(
     let (scheduled, expires_at) = match scheduled_row {
         Some((status, start_utc_ms, cutoff_utc_ms)) => {
             if !matches!(status.as_str(), "queued" | "running" | "held") {
-                return Err(AuthError::Input);
+                return Err(AuthError::Input.into());
             }
             (
                 true,
-                super::scheduled_grant_expiry(now_s, start_utc_ms, cutoff_utc_ms)
-                    .map_err(|_| AuthError::Input)?,
+                super::scheduled_grant_expiry(now_s, start_utc_ms, cutoff_utc_ms)?,
             )
         }
         None => (false, now_s + 3600),

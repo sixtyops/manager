@@ -217,22 +217,30 @@ pub(crate) async fn grant_is_active_by_id(
     Ok(active)
 }
 
+#[derive(Debug, Error)]
+pub(crate) enum ScheduledWindowError {
+    #[error("Arming proof was rejected.")]
+    Invalid,
+    #[error("The scheduled cutoff must be within 24 hours. Arm closer to the cutoff.")]
+    CutoffTooFar,
+}
+
 /// Expiry for a grant bound to a scheduled rollout: the window cutoff,
 /// capped at 24 hours of advance signing. Manual grants keep one hour.
 pub(crate) fn scheduled_grant_expiry(
     now_s: i64,
     start_utc_ms: Option<i64>,
     cutoff_utc_ms: i64,
-) -> Result<i64, ArmingError> {
-    let start = start_utc_ms.ok_or(ArmingError::Rejected)?;
-    if start >= cutoff_utc_ms {
-        return Err(ArmingError::Rejected);
-    }
+) -> Result<i64, ScheduledWindowError> {
+    let start = start_utc_ms.ok_or(ScheduledWindowError::Invalid)?;
     let cutoff_s = cutoff_utc_ms / 1000;
-    if cutoff_s <= now_s || cutoff_s > now_s + 86_400 {
-        return Err(ArmingError::Rejected);
+    if start >= cutoff_utc_ms || cutoff_s <= now_s {
+        return Err(ScheduledWindowError::Invalid);
     }
-    Ok(cutoff_s.min(now_s + 86_400))
+    if cutoff_utc_ms > now_s.saturating_add(86_400).saturating_mul(1000) {
+        return Err(ScheduledWindowError::CutoffTooFar);
+    }
+    Ok(cutoff_s)
 }
 
 fn valid_digest(value: &str) -> bool {
