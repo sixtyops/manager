@@ -251,11 +251,17 @@ impl<A: ClaimAudit> Queue<A> {
             use std::fmt::Write as _;
             write!(&mut digest_hex, "{byte:02x}").map_err(|_| QueueError::TransitionRejected)?;
         }
-        let grant_result =
-            crate::arming::require_active_grant(&mut tx, &digest_hex, &window_date, lease.job_id)
-                .await;
-        let grant_id = match grant_result {
-            Ok(id) => id,
+        match crate::arming::bind_dispatch_grant(
+            &mut tx,
+            &digest_hex,
+            &window_date,
+            crate::arming::DispatchJobKind::ConfigJob,
+            lease.job_id,
+            false,
+        )
+        .await
+        {
+            Ok(_) => {}
             Err(crate::arming::ArmingError::Rejected) => {
                 Self::record_preflight_hold(&mut tx, lease, now.utc_ms).await?;
                 tx.commit().await.map_err(QueueError::Commit)?;
@@ -265,21 +271,7 @@ impl<A: ClaimAudit> Queue<A> {
             Err(crate::arming::ArmingError::Storage(error)) => {
                 return Err(QueueError::Storage(error));
             }
-        };
-        let bound = sqlx::query("UPDATE armed_grants SET consumed_at=COALESCE(consumed_at,unixepoch()) WHERE id=? AND revoked_at IS NULL AND expires_at>unixepoch() AND EXISTS (SELECT 1 FROM hardware_keys WHERE id=armed_grants.key_id AND revoked_at IS NULL) AND (consumed_at IS NULL OR EXISTS (SELECT 1 FROM armed_grant_dispatch_bindings WHERE grant_id=? AND job_id=?))")
-            .bind(grant_id)
-            .bind(grant_id)
-            .bind(lease.job_id)
-            .execute(&mut *tx)
-            .await?;
-        if bound.rows_affected() != 1 {
-            return Err(QueueError::HardwareArmingRequired);
         }
-        sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id,job_id) VALUES (?,?) ON CONFLICT(grant_id) DO NOTHING")
-            .bind(grant_id)
-            .bind(lease.job_id)
-            .execute(&mut *tx)
-            .await?;
         let observed_at = jiff::Timestamp::from_millisecond(now.utc_ms)
             .map_err(|_| QueueError::TransitionRejected)?;
         let firmware_fresh_until_ms = match approval::check_permit(

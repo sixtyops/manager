@@ -41,6 +41,7 @@ mod catalog;
 mod dispatch;
 mod eligibility;
 mod framing;
+pub(crate) mod leases;
 mod policy;
 mod reclaim;
 mod rollout;
@@ -53,6 +54,7 @@ const MAX_BODY: usize = MAX_IMAGE + 4096;
 const MAX_STORAGE: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_BLOBS: usize = 4096;
 const STAGING: &str = ".upload-";
+const UPLOAD_DEADLINE: Duration = Duration::from_secs(300);
 const DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
@@ -134,6 +136,8 @@ pub(crate) struct Store {
     directory: Arc<Path>,
     fetch_permit: Arc<Semaphore>,
     io_permit: Arc<Semaphore>,
+    readback_permit: Arc<Semaphore>,
+    pub(crate) cleanup: leases::Cleanup,
 }
 
 impl Store {
@@ -149,7 +153,9 @@ impl Store {
             recovery,
             directory: directory.into(),
             fetch_permit: Arc::new(Semaphore::new(1)),
+            cleanup: leases::Cleanup::default(),
             io_permit: Arc::new(Semaphore::new(1)),
+            readback_permit: Arc::new(Semaphore::new(1)),
         };
         store.reclaim(None).await?;
         Ok(store)
@@ -236,6 +242,10 @@ pub(crate) fn router(store: Store) -> Router {
         .route("/api/firmware/attempts", post(dispatch::create_attempt))
         .route("/api/firmware/attempts/{id}", get(dispatch::get_attempt))
         .route(
+            "/api/firmware/attempts/{id}/readback",
+            post(dispatch::readback),
+        )
+        .route(
             "/api/firmware/rollouts",
             post(rollout::create_rollout).get(rollout::list_rollouts),
         )
@@ -281,10 +291,12 @@ async fn upload(
     }
     let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
     let (framing, multipart) = Framing::multipart(request).await?;
-    let (staged, filename, digest, size) =
-        timeout(DEADLINE, receive(multipart, &framing, &store.directory))
-            .await
-            .map_err(|_| Error::Timeout)??;
+    let (staged, filename, digest, size) = timeout(
+        UPLOAD_DEADLINE,
+        receive(multipart, &framing, &store.directory),
+    )
+    .await
+    .map_err(|_| Error::Timeout)??;
     // The HTTP write gate drains uploads before restore clears their markers.
     if let Err(error) = publish(
         &store,

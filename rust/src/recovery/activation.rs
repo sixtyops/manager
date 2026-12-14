@@ -174,7 +174,8 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
          DELETE FROM main.secret_versions;
          DELETE FROM main.recovery_rotations;
          INSERT INTO main.settings (key, value) SELECT key, value FROM backup.settings
-             WHERE key != 'firmware.last_checked_at';
+             WHERE key NOT IN ('firmware.last_checked_at', 'firmware.sync_failure_started_at',
+                               'firmware.sync_stale_alerted_at');
          INSERT INTO main.users (id, username, password_hash, role, enabled)
              SELECT id, username, password_hash, role, enabled FROM backup.users;
          INSERT INTO main.secret_versions (secret_id, version, state, generation, ciphertext)

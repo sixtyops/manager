@@ -36,6 +36,38 @@ rows remain in history and are hidden from current scheduler status. Startup
 migration resolves duplicate legacy CPE rows by mapping newer observations to
 the existing migrated CPE; AP and switch IP conflicts remain errors.
 
+### Rust v2 automatic plans
+
+**Key points:** Each automatic plan covers one resolved maintenance window.
+The server derives candidates from current inventory and verified targets
+when it previews the plan and again when it creates the rollout.
+
+**Detail:** The YubiKey challenge binds the ordered device list, exact images,
+versions, window, and cutoff. Manager saves this list so the operator can
+authorize the exact plan. A change to the list requires a new plan and touch.
+The first ramp allows one write and recovery sequence at a time. The executor
+checks the stored cutoff before each start. At cutoff it holds pending devices
+and lets active recovery finish. The next window derives candidates again
+from inventory. It cannot reuse the prior window's plan or grant.
+
+The preview shows a blocked reason for families under Firmware Hold. Manager
+excludes those devices from approvals and from the plan. For Tachyon, Manager
+uses the date in the vendor filename and the configured hold period
+(`firmware_canary_hold_days`, 6 to 365 days, default 6). A successful update
+can clear the hold early only when a verified AP or switch in that family
+is online, has a fresh observation with no error, and still runs the target
+version. Its latest attempt must have verified the exact image.
+
+A failed device closes the window to new automatic plans. Cancelling the
+rollout cannot reopen that window. Resolve the failed rollout before planning
+another window. After cancellation, each failed device needs a newer verified
+success on its exact image. A cutoff alone allows a new plan for a later window.
+
+If inventory or targets change after plan creation, the preview still shows
+the current window and groups. It blocks arming from the preview and omits
+the old digest. Inspect the existing rollout before creating a new plan.
+A preview does not revoke an existing grant.
+
 ## 1. Device identity
 
 ### Key points

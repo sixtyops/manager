@@ -1,44 +1,35 @@
-FROM python:3.12-slim
+FROM rust:1.100.1-bookworm AS build
+
+RUN apt-get update && apt-get install -y --no-install-recommends lld musl-tools \
+    && rm -rf /var/lib/apt/lists/*
+RUN rustup target add x86_64-unknown-linux-musl
+
+WORKDIR /src
+COPY rust/Cargo.toml rust/Cargo.lock rust/build.rs ./rust/
+COPY rust/src ./rust/src
+COPY rust/migrations ./rust/migrations
+COPY static/favicon.svg ./static/
+RUN CC_x86_64_unknown_linux_musl=musl-gcc \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld" \
+    cargo build --manifest-path rust/Cargo.toml --release --locked \
+    --bin sixtyops-manager --target x86_64-unknown-linux-musl
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 manager \
+    && useradd --system --uid 10001 --gid manager --home-dir /app --no-create-home manager \
+    && install -d -o manager -g manager -m 0750 /app/data /app/keys
 
 WORKDIR /app
+COPY --from=build --chown=manager:manager \
+    /src/rust/target/x86_64-unknown-linux-musl/release/sixtyops-manager \
+    /usr/local/bin/sixtyops-manager
 
-# Install curl, ping, git, ssh, and Docker CLI (for self-update via mounted socket)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    iputils-ping \
-    git \
-    openssh-client \
-    ca-certificates \
-    gnupg \
-    && install -m 0755 -d /etc/apt/keyrings \
-    && curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg \
-    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian $(. /etc/os-release && echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends docker-ce-cli docker-compose-plugin gosu \
-    && rm -rf /var/lib/apt/lists/*
-
-# Create non-root user with fixed UID/GID so host-side scripts can set matching ownership on bind-mounted dirs
-RUN groupadd -r -g 1500 appuser && useradd -r -u 1500 -g 1500 -m -d /home/appuser -s /bin/false appuser
-
-# Install Python dependencies
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-# Copy application code
-COPY updater/ ./updater/
-COPY static/ ./static/
-COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
-
-
-# Create directories for uploads, data, backups, and SSH with restricted permissions
-RUN mkdir -p /app/firmware /app/data /app/backups /app/.ssh /app/nginx-conf \
-    && chown -R appuser:appuser /app/firmware /app/data /app/backups /app/.ssh /app/nginx-conf \
-    && chmod 700 /app/data /app/.ssh
-
-# Expose ports
+ENV MANAGER_HOST=127.0.0.1 \
+    MANAGER_PORT=8000 \
+    MANAGER_DB_PATH=/app/data/manager.db
 EXPOSE 8000
-
-# Entrypoint matches Docker socket GID then drops to appuser via gosu
-ENTRYPOINT ["/entrypoint.sh"]
-CMD ["python", "-m", "updater.app"]
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/sixtyops-manager"]
