@@ -117,25 +117,6 @@ pub async fn serve_with_backup_clock(
         .map_err(StartupError::Signal)?;
 
     let database = storage::Database::open(&config.db_path).await?;
-    let syslog_target = std::env::var("MANAGER_AUDIT_SYSLOG_ADDR")
-        .ok()
-        .and_then(|addr| {
-            if let Ok(target) = crate::auth::syslog::SyslogTarget::parse(&addr) {
-                Some(target)
-            } else {
-                tracing::warn!("invalid MANAGER_AUDIT_SYSLOG_ADDR; audit forwarding disabled");
-                None
-            }
-        });
-    validate_firmware_worker_alert_target(config.firmware_worker_enabled, syslog_target.is_some())?;
-    let (stop_syslog, syslog_stop) = watch::channel(false);
-    if let Some(target) = syslog_target {
-        crate::auth::syslog::start_audit_syslog_forwarder(
-            database.pool().clone(),
-            target,
-            syslog_stop,
-        );
-    }
     config.validate_key_directory().await?;
     let mut backup_dir = config.db_path.as_os_str().to_owned();
     backup_dir.push(".backups");
@@ -143,6 +124,26 @@ pub async fn serve_with_backup_clock(
         recovery::SecretStore::open(database.pool().clone(), config.key_dir, backup_dir.into())
             .await?;
     let admission = crate::admission::Service::open(database.pool()).await?;
+    let syslog = match std::env::var("MANAGER_AUDIT_SYSLOG_ADDR")
+        .ok()
+        .map(|addr| auth::syslog::SyslogTarget::parse(&addr))
+    {
+        Some(Ok(target)) => Some((
+            target,
+            auth::syslog::cursor(database.pool())
+                .await
+                .map_err(StartupError::Connect)?,
+        )),
+        Some(Err(_)) => {
+            tracing::warn!("invalid MANAGER_AUDIT_SYSLOG_ADDR; audit forwarding disabled");
+            None
+        }
+        None => None,
+    };
+    validate_firmware_worker_alert_target(config.firmware_worker_enabled, syslog.is_some())?;
+    crate::firmware::leases::reconcile(database.pool())
+        .await
+        .map_err(StartupError::Connect)?;
     let queue_pool = admission.pool().clone();
     let config_executor = crate::config_jobs::tachyon_executor::TachyonExecutor::new(
         queue_pool.clone(),
@@ -168,6 +169,7 @@ pub async fn serve_with_backup_clock(
     );
     let firmware = crate::firmware::Store::open(recovery.clone(), &config.db_path).await?;
     let firmware_worker_store = firmware.clone();
+    let cleanup = firmware.cleanup.clone();
     let listener = TcpListener::bind(bind_address)
         .await
         .map_err(StartupError::Bind)?;
@@ -202,7 +204,7 @@ pub async fn serve_with_backup_clock(
                 .merge(snapshots::backup_api::router(backups.clone()))
                 .merge(crate::admission::router(admission))
                 .merge(arming::operator_router(database.pool().clone()))
-                .merge(crate::firmware::upload_router(firmware))
+                .merge(crate::firmware::upload_router(firmware.clone()))
                 .merge(snapshots::web::router(recovery)),
         ));
     let app = app.layer(axum::middleware::from_fn_with_state(
@@ -218,7 +220,26 @@ pub async fn serve_with_backup_clock(
         #[cfg(not(unix))]
         log_signal_error(tokio::signal::ctrl_c().await);
     };
+    let (stop_syslog, syslog_stop) = watch::channel(false);
+    let (syslog_done, syslog_drained) = oneshot::channel();
+    let syslog_task = syslog.map(|(target, cursor)| {
+        auth::syslog::start_audit_syslog_forwarder(
+            database.pool().clone(),
+            target,
+            syslog_stop,
+            cursor,
+        )
+    });
+    let syslog_join = async {
+        if let Some(task) = syslog_task
+            && let Err(error) = task.await
+        {
+            tracing::error!(%error, "audit_syslog.task_failed");
+        }
+        let _ = syslog_done.send(());
+    };
     let (stop_poll, poll_stop) = watch::channel(false);
+    let firmware_stop = poll_stop.clone();
     let (stop_config_worker, config_worker_stop) = watch::channel(false);
     let (stop_firmware_worker, firmware_worker_stop) = watch::channel(false);
     let (poll_done, poll_drained) = oneshot::channel();
@@ -276,12 +297,15 @@ pub async fn serve_with_backup_clock(
             async {
                 let _ = poll_drained.await;
                 let _ = firmware_drained.await;
+                let _ = syslog_drained.await;
+                cleanup.drain().await;
                 drain(database.pool(), &queue_pool, &inventory, &backups, &gate).await;
             },
             HTTP_DRAIN_TIMEOUT,
         )
         .await;
         backups.stop_admission(Instant::now());
+        stop_syslog.send_replace(true);
         stop_poll.send_replace(true);
         stop_config_worker.send_replace(true);
         stop_firmware_worker.send_replace(true);
@@ -292,7 +316,9 @@ pub async fn serve_with_backup_clock(
         worker,
         backups.run_schedule(gate.clone()),
         config_worker_join,
-        firmware_worker_join
+        firmware.sync_releases(gate.clone(), firmware_stop),
+        firmware_worker_join,
+        syslog_join
     )
     .0
 }

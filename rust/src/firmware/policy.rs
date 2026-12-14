@@ -16,25 +16,47 @@ pub(super) fn digest(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-pub(super) fn compatible(input: &Match, filename: &str) -> bool {
-    match (input.vendor.as_str(), input.model.as_str()) {
-        ("tachyon", "TNA-301" | "TNA-303X") => (),
-        _ => return false,
+pub(super) fn is_downgrade(input: &Match) -> bool {
+    match (
+        version(&input.running_version),
+        version(&input.target_version),
+    ) {
+        (Some(running), Some(target)) => target < running,
+        _ => false,
     }
+}
+
+pub(super) fn compatible(input: &Match, filename: &str) -> bool {
+    compatible_with_downgrade(input, filename, false)
+}
+
+pub(super) fn compatible_with_downgrade(
+    input: &Match,
+    filename: &str,
+    allow_downgrade: bool,
+) -> bool {
+    let expected_prefix = match (input.vendor.as_str(), input.model.as_str()) {
+        ("tachyon", "TNA-301" | "TNA-302" | "TNA-303X") => "tna-30x-",
+        ("tachyon", "TNA-303L" | "TNA-303L-65") => "tna-303l-",
+        _ => return false,
+    };
     let (Some(running), Some(target)) = (
         version(&input.running_version),
         version(&input.target_version),
     ) else {
         return false;
     };
-    if target <= running {
+    if target == running || (target < running && !allow_downgrade) {
         return false;
     }
-    let Some((release, build)) = input.target_version.rsplit_once('.') else {
+    let Some(canonical_target) = canonical_version(&input.target_version) else {
+        return false;
+    };
+    let Some((release, build)) = canonical_target.rsplit_once('.') else {
         return false;
     };
     let Some(image) = filename
-        .strip_prefix("tna-30x-")
+        .strip_prefix(expected_prefix)
         .and_then(|name| name.strip_suffix(".bin"))
     else {
         return false;
@@ -45,35 +67,70 @@ pub(super) fn compatible(input: &Match, filename: &str) -> bool {
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('-'))
 }
 
-fn version(value: &str) -> Option<[u32; 4]> {
+/// Canonicalize `"A.B.C.D"` or `"A.B.C rev D"` to `"A.B.C.D"`.
+///
+/// Every component must be a canonical `u32`: ASCII digits with exact
+/// round-trip formatting, so no leading zeros, spaces, or other garbage.
+pub(super) fn canonical_version(value: &str) -> Option<String> {
+    let version = components(value)?;
+    Some(format!(
+        "{}.{}.{}.{}",
+        version[0], version[1], version[2], version[3]
+    ))
+}
+
+fn component(part: &str) -> Option<u32> {
+    if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number: u32 = part.parse().ok()?;
+    (number.to_string() == part).then_some(number)
+}
+
+pub(super) fn components(value: &str) -> Option<[u32; 4]> {
+    if let Some((base, build)) = value.split_once(" rev ") {
+        if base.split('.').count() != 3 {
+            return None;
+        }
+        let mut version = [0; 4];
+        for (number, part) in version[..3].iter_mut().zip(base.split('.')) {
+            *number = component(part)?;
+        }
+        version[3] = component(build)?;
+        return Some(version);
+    }
     let mut parts = value.split('.');
     let mut version = [0; 4];
     for number in &mut version {
-        let part = parts.next()?;
-        if !part.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        *number = part.parse().ok()?;
-        if number.to_string() != part {
-            return None;
-        }
+        *number = component(parts.next()?)?;
     }
     parts.next().is_none().then_some(version)
 }
 
+fn version(value: &str) -> Option<[u32; 4]> {
+    components(value)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Match, compatible};
+    use super::{Match, canonical_version, compatible, compatible_with_downgrade};
 
     const FILENAME: &str = "tna-30x-1.10.1-r55177.bin";
+    const IMAGE_30X: &str = "tna-30x-1.15.2-r55273-20261202-sysupgrade.bin";
+    const IMAGE_303L: &str = "tna-303l-1.15.2-r8648-20261202-sysupgrade.bin";
 
     fn facts(running: &str, target: &str) -> Match {
+        facts_for("TNA-301", running, target)
+    }
+
+    fn facts_for(model: &str, running: &str, target: &str) -> Match {
         Match {
             sha256: String::new(),
             vendor: "tachyon".into(),
-            model: "TNA-301".into(),
+            model: model.into(),
             running_version: running.into(),
             target_version: target.into(),
+            allow_downgrade: false,
         }
     }
 
@@ -93,6 +150,179 @@ mod tests {
     #[test]
     fn newer_image_is_eligible() {
         assert!(compatible(&facts("1.9.1.99999", "1.10.1.55177"), FILENAME));
+    }
+
+    #[test]
+    fn canonical_version_accepts_dotted_and_rev_forms() {
+        assert_eq!(
+            canonical_version("1.15.1.55177").as_deref(),
+            Some("1.15.1.55177")
+        );
+        assert_eq!(
+            canonical_version("1.15.1 rev 55177").as_deref(),
+            Some("1.15.1.55177")
+        );
+        assert_eq!(
+            canonical_version("1.15.2 rev 55273").as_deref(),
+            Some("1.15.2.55273")
+        );
+        assert_eq!(canonical_version("0.0.0.0").as_deref(), Some("0.0.0.0"));
+    }
+
+    #[test]
+    fn canonical_version_rejects_non_canonical_forms() {
+        for raw in [
+            "",
+            "unknown",
+            "1.15.1",
+            "1.15.1.55177.1",
+            "01.15.1.55177",
+            "1.15.1.055177",
+            "1.15.1 rev 055177",
+            " 1.15.1.55177",
+            "1.15.1.55177 ",
+            "1.15.1  rev  55177",
+            "1.15 rev 55177",
+            "1.15.1.55177 rev 1",
+            "1.15.1 rev abc",
+            "99999999999999999999.15.1.55177",
+        ] {
+            assert_eq!(canonical_version(raw), None, "input {raw:?}");
+        }
+    }
+
+    #[test]
+    fn rev_form_upgrade_is_eligible() {
+        assert!(compatible(
+            &facts("1.15.1 rev 55177", "1.15.2 rev 55273"),
+            IMAGE_30X,
+        ));
+    }
+
+    #[test]
+    fn dotted_form_upgrade_is_eligible() {
+        assert!(compatible(
+            &facts("1.15.1.55177", "1.15.2.55273"),
+            IMAGE_30X,
+        ));
+        assert!(compatible(
+            &facts("1.15.1 rev 55177", "1.15.2.55273"),
+            IMAGE_30X,
+        ));
+        assert!(compatible(
+            &facts("1.15.1.55177", "1.15.2 rev 55273"),
+            IMAGE_30X,
+        ));
+    }
+
+    #[test]
+    fn tna_302_uses_30x_image_family() {
+        assert!(compatible(
+            &facts_for("TNA-302", "1.15.1.55177", "1.15.2.55273"),
+            IMAGE_30X,
+        ));
+        assert!(compatible(
+            &facts_for("TNA-303X", "1.15.1 rev 55177", "1.15.2 rev 55273"),
+            IMAGE_30X,
+        ));
+    }
+
+    #[test]
+    fn tna_303l_models_use_303l_image_family() {
+        for model in ["TNA-303L", "TNA-303L-65"] {
+            assert!(
+                compatible(&facts_for(model, "1.15.1.8541", "1.15.2.8648"), IMAGE_303L,),
+                "model {model}"
+            );
+            assert!(
+                compatible(
+                    &facts_for(model, "1.15.1 rev 8541", "1.15.2 rev 8648"),
+                    IMAGE_303L,
+                ),
+                "model {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_family_images_are_rejected() {
+        assert!(!compatible(
+            &facts_for("TNA-303L", "1.15.1.8541", "1.15.2.8648"),
+            IMAGE_30X,
+        ));
+        assert!(!compatible(
+            &facts_for("TNA-303L-65", "1.15.1.8541", "1.15.2.8648"),
+            IMAGE_30X,
+        ));
+        assert!(!compatible(
+            &facts_for("TNA-301", "1.15.1.55177", "1.15.2.55273"),
+            IMAGE_303L,
+        ));
+        assert!(!compatible(
+            &facts_for("TNA-302", "1.15.1.55177", "1.15.2.55273"),
+            IMAGE_303L,
+        ));
+    }
+
+    #[test]
+    fn unknown_model_and_rev_downgrade_are_rejected() {
+        assert!(!compatible(
+            &facts_for("TNA-305", "1.15.1.55177", "1.15.2.55273"),
+            IMAGE_30X,
+        ));
+        assert!(!compatible(
+            &facts_for("TNA-305", "1.15.1.8541", "1.15.2.8648"),
+            IMAGE_303L,
+        ));
+        assert!(!compatible(
+            &facts("1.15.2 rev 55273", "1.15.1 rev 55177"),
+            "tna-30x-1.15.1-r55177-20261202-sysupgrade.bin",
+        ));
+        assert!(!compatible(
+            &facts("1.15.2 rev 55273", "1.15.2 rev 55273"),
+            IMAGE_30X,
+        ));
+    }
+
+    #[test]
+    fn explicit_downgrade_is_eligible_only_with_opt_in() {
+        let image = "tna-30x-v1.15.1-r55177-20260728-tn-110-prs-squashfs-sysupgrade.bin";
+        assert!(!compatible(&facts("1.15.2.55273", "1.15.1.55177"), image));
+        assert!(compatible_with_downgrade(
+            &facts("1.15.2.55273", "1.15.1.55177"),
+            image,
+            true,
+        ));
+        assert!(compatible_with_downgrade(
+            &facts("1.15.2 rev 55273", "1.15.1 rev 55177"),
+            image,
+            true,
+        ));
+        assert!(!compatible_with_downgrade(
+            &facts("1.15.2 rev 55273", "1.15.1 rev 55177"),
+            image,
+            false,
+        ));
+    }
+
+    #[test]
+    fn opt_in_still_rejects_same_version_cross_family_and_unknown_model() {
+        let image = "tna-30x-v1.15.1-r55177-20260728-tn-110-prs-squashfs-sysupgrade.bin";
+        assert!(!compatible_with_downgrade(
+            &facts("1.15.2.55273", "1.15.2.55273"),
+            "tna-30x-1.15.2-r55273-20260728-sysupgrade.bin",
+            true,
+        ));
+        assert!(!compatible_with_downgrade(
+            &facts_for("TNA-301", "1.15.2.55273", "1.15.1.55177"),
+            "tna-303l-1.15.1-r55177-20260728-sysupgrade.bin",
+            true,
+        ));
+        assert!(!compatible_with_downgrade(
+            &facts_for("TNA-305", "1.15.2.55273", "1.15.1.55177"),
+            image,
+            true,
+        ));
     }
 
     #[test]

@@ -41,10 +41,13 @@ mod catalog;
 mod dispatch;
 mod eligibility;
 mod framing;
+pub(crate) mod leases;
 mod policy;
 mod reclaim;
 mod rollout;
+mod sources;
 mod stage;
+mod targets;
 
 /// Spawn the background scheduled rollout worker when enabled.
 pub(crate) use rollout::spawn as spawn_rollout_worker;
@@ -54,10 +57,17 @@ const MAX_BODY: usize = MAX_IMAGE + 4096;
 const MAX_STORAGE: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_BLOBS: usize = 4096;
 const STAGING: &str = ".upload-";
+const UPLOAD_DEADLINE: Duration = Duration::from_secs(300);
 const DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 enum Error {
+    #[error("The vendor release or download failed verification.")]
+    Vendor,
+    #[error("{0}")]
+    Conflict(&'static str),
+    #[error("Confirm the older target version.")]
+    Downgrade,
     #[error(transparent)]
     Auth(#[from] AuthError),
     #[error("Send one file and its SHA-256 checksum.")]
@@ -106,7 +116,13 @@ impl IntoResponse for Error {
             Self::Busy => StatusCode::TOO_MANY_REQUESTS,
             Self::Timeout => StatusCode::REQUEST_TIMEOUT,
             Self::Missing => StatusCode::NOT_FOUND,
-            Self::FilenameConflict => StatusCode::CONFLICT,
+            Self::Vendor => StatusCode::BAD_GATEWAY,
+            Self::Downgrade => return (
+                StatusCode::CONFLICT,
+                Json(json!({"detail": self.to_string(), "code":"downgrade_requires_confirmation"})),
+            )
+                .into_response(),
+            Self::Conflict(_) | Self::FilenameConflict => StatusCode::CONFLICT,
             Self::Io(_) | Self::Database(_) | Self::Task(_) => {
                 tracing::error!(error = ?self, "firmware.storage_failed");
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -121,7 +137,10 @@ pub(crate) struct Store {
     database: SqlitePool,
     recovery: SecretStore,
     directory: Arc<Path>,
+    fetch_permit: Arc<Semaphore>,
     io_permit: Arc<Semaphore>,
+    readback_permit: Arc<Semaphore>,
+    pub(crate) cleanup: leases::Cleanup,
 }
 
 impl Store {
@@ -136,7 +155,10 @@ impl Store {
             database: recovery.database.clone(),
             recovery,
             directory: directory.into(),
+            fetch_permit: Arc::new(Semaphore::new(1)),
+            cleanup: leases::Cleanup::default(),
             io_permit: Arc::new(Semaphore::new(1)),
+            readback_permit: Arc::new(Semaphore::new(1)),
         };
         store.reclaim(None).await?;
         Ok(store)
@@ -165,7 +187,7 @@ impl Store {
     }
 }
 
-fn hex_digest(hash: Sha256) -> String {
+fn hex_digest(hash: impl Digest) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     hash.finalize()
         .into_iter()
@@ -212,11 +234,20 @@ impl Artifact {
 
 pub(crate) fn router(store: Store) -> Router {
     Router::new()
+        .route("/api/firmware/fetch", post(sources::fetch))
+        .route("/api/firmware/releases", get(targets::releases))
+        .route("/api/firmware/targets", post(targets::pin))
+        .route("/api/firmware/plan-preview", get(rollout::auto::preview))
+        .route("/api/firmware/rollouts/auto", post(rollout::auto::create))
         .route("/api/firmware/approve", post(approve))
         .route("/api/firmware/next-window", get(rollout::next_window))
         .route("/api/firmware/eligibility", get(eligibility))
         .route("/api/firmware/attempts", post(dispatch::create_attempt))
         .route("/api/firmware/attempts/{id}", get(dispatch::get_attempt))
+        .route(
+            "/api/firmware/attempts/{id}/readback",
+            post(dispatch::readback),
+        )
         .route(
             "/api/firmware/rollouts",
             post(rollout::create_rollout).get(rollout::list_rollouts),
@@ -263,12 +294,23 @@ async fn upload(
     }
     let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
     let (framing, multipart) = Framing::multipart(request).await?;
-    let (staged, filename, digest, size) =
-        timeout(DEADLINE, receive(multipart, &framing, &store.directory))
-            .await
-            .map_err(|_| Error::Timeout)??;
+    let (staged, filename, digest, size) = timeout(
+        UPLOAD_DEADLINE,
+        receive(multipart, &framing, &store.directory),
+    )
+    .await
+    .map_err(|_| Error::Timeout)??;
     // The HTTP write gate drains uploads before restore clears their markers.
-    if let Err(error) = publish(&store, &actor, staged, &filename, &digest, size).await {
+    if let Err(error) = publish(
+        &store,
+        Publication::Upload(&actor),
+        staged,
+        &filename,
+        &digest,
+        size,
+    )
+    .await
+    {
         if let Err(cleanup) = store.reclaim(Some(&digest)).await {
             tracing::error!(error = ?cleanup, "firmware.cleanup_failed");
         }
@@ -279,9 +321,14 @@ async fn upload(
     ))
 }
 
+enum Publication<'a> {
+    Upload(&'a InventoryActor),
+    Fetch(&'a sources::Release, Option<&'a Admin>),
+}
+
 async fn publish(
     store: &Store,
-    actor: &InventoryActor,
+    publication: Publication<'_>,
     staged: TempPath,
     filename: &str,
     digest: &str,
@@ -313,17 +360,24 @@ async fn publish(
     .bind(size)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some(id) = id {
-        actor.record(&mut tx, "firmware.upload", id).await?;
+    let artifact_id = if let Some(id) = id {
+        if let Publication::Upload(actor) = publication {
+            actor.record(&mut tx, "firmware.upload", id).await?;
+        }
+        id
     } else {
-        let existing: String =
-            sqlx::query_scalar("SELECT filename FROM firmware_artifacts WHERE sha256 = ?")
+        let (id, existing, bytes): (i64, String, i64) =
+            sqlx::query_as("SELECT id, filename, size FROM firmware_artifacts WHERE sha256 = ?")
                 .bind(digest)
                 .fetch_one(&mut *tx)
                 .await?;
-        if existing != filename {
+        if existing != filename || bytes != size {
             return Err(Error::FilenameConflict);
         }
+        id
+    };
+    if let Publication::Fetch(release, admin) = publication {
+        release.record(&mut tx, admin, artifact_id, digest).await?;
     }
     sqlx::query("DELETE FROM firmware_pending_uploads WHERE sha256 = ?")
         .bind(digest)
@@ -352,6 +406,18 @@ fn install(staged: TempPath, directory: &Path, path: &Path) -> Result<(), Error>
     Ok(())
 }
 
+async fn staging(dir: &Path) -> Result<(File, TempPath), Error> {
+    let directory = dir.to_owned();
+    let (file, path) = spawn_blocking(move || {
+        tempfile::Builder::new()
+            .prefix(STAGING)
+            .tempfile_in(directory)
+    })
+    .await??
+    .into_parts();
+    Ok((File::from_std(file), path))
+}
+
 async fn receive(
     mut body: Multipart,
     framing: &Framing,
@@ -372,15 +438,7 @@ async fn receive(
                     .filter(|name| policy::filename(name))
                     .ok_or(Error::InvalidUpload)?
                     .to_owned();
-                let directory = dir.to_owned();
-                let (file, path) = spawn_blocking(move || {
-                    tempfile::Builder::new()
-                        .prefix(STAGING)
-                        .tempfile_in(directory)
-                })
-                .await??
-                .into_parts();
-                let mut file = File::from_std(file);
+                let (mut file, path) = staging(dir).await?;
                 let mut hash = Sha256::new();
                 let mut size = 0;
                 while let Some(bytes) = field.chunk().await? {
@@ -433,6 +491,8 @@ struct Match {
     model: String,
     running_version: String,
     target_version: String,
+    #[serde(default)]
+    allow_downgrade: bool,
 }
 
 async fn check_blob(store: &Store, digest: &str, size: i64) -> Result<bool, Error> {
@@ -450,13 +510,36 @@ async fn approve(
     let image = Artifact::find(&store.database, &input.sha256)
         .await?
         .ok_or(Error::Missing)?;
-    if !policy::compatible(&input, &image.filename) {
+    let allowed = if input.allow_downgrade {
+        policy::compatible_with_downgrade(&input, &image.filename, true)
+    } else {
+        policy::compatible(&input, &image.filename)
+    };
+    if !allowed {
         return Err(Error::Incompatible);
     }
+    let (Some(running_version), Some(target_version)) = (
+        policy::canonical_version(&input.running_version),
+        policy::canonical_version(&input.target_version),
+    ) else {
+        return Err(Error::Incompatible);
+    };
     if !check_blob(&store, &input.sha256, image.size).await? {
         return Err(Error::Missing);
     }
     let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
+    record_approval(&mut tx, &admin, &input, &running_version, &target_version).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "approved": true })))
+}
+
+async fn record_approval(
+    conn: &mut sqlx::SqliteConnection,
+    admin: &Admin,
+    input: &Match,
+    running_version: &str,
+    target_version: &str,
+) -> Result<(), Error> {
     let approval = sqlx::query_scalar::<_, i64>(
         "INSERT INTO firmware_approvals (sha256, vendor, model, running_version, target_version)
          VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id",
@@ -464,34 +547,181 @@ async fn approve(
     .bind(&input.sha256)
     .bind(&input.vendor)
     .bind(&input.model)
-    .bind(&input.running_version)
-    .bind(&input.target_version)
-    .fetch_optional(&mut *tx)
+    .bind(running_version)
+    .bind(target_version)
+    .fetch_optional(&mut *conn)
     .await?;
     if let Some(id) = approval {
-        admin.record(&mut tx, "firmware.approve", id).await?;
+        let action = if input.allow_downgrade && policy::is_downgrade(input) {
+            "firmware.approve_downgrade"
+        } else {
+            "firmware.approve"
+        };
+        admin.record(conn, action, id).await?;
     }
-    tx.commit().await?;
-    Ok(Json(json!({ "approved": true })))
+    Ok(())
 }
 
 async fn eligibility(
     State(store): State<Store>,
     Form(input): Form<Match>,
 ) -> Result<Json<Value>, Error> {
-    let image: Option<Artifact> = sqlx::query_as(
-        "SELECT a.filename, a.size FROM firmware_artifacts a JOIN firmware_approvals p USING (sha256)
-         WHERE a.sha256 = ? AND p.vendor = ? AND p.model = ?
-           AND p.running_version = ? AND p.target_version = ?",
-    ).bind(&input.sha256).bind(&input.vendor).bind(&input.model)
-        .bind(&input.running_version).bind(&input.target_version)
-        .fetch_optional(&store.database).await?;
+    let image: Option<Artifact> = match (
+        policy::canonical_version(&input.running_version),
+        policy::canonical_version(&input.target_version),
+    ) {
+        (Some(running_version), Some(target_version)) => {
+            sqlx::query_as(
+                "SELECT a.filename, a.size FROM firmware_artifacts a JOIN firmware_approvals p USING (sha256)
+                 WHERE a.sha256 = ? AND p.vendor = ? AND p.model = ?
+                   AND p.running_version = ? AND p.target_version = ?",
+            )
+            .bind(&input.sha256)
+            .bind(&input.vendor)
+            .bind(&input.model)
+            .bind(running_version)
+            .bind(target_version)
+            .fetch_optional(&store.database)
+            .await?
+        }
+        _ => None,
+    };
     let eligible = match image {
-        Some(image) if policy::compatible(&input, &image.filename) => {
+        // The approval row only exists after an explicit admin approval,
+        // so an approved downgrade is eligible here.
+        Some(image) if policy::compatible_with_downgrade(&input, &image.filename, true) => {
             let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
             check_blob(&store, &input.sha256, image.size).await?
         }
         _ => false,
     };
     Ok(Json(json!({ "eligible": eligible })))
+}
+
+#[cfg(test)]
+mod downgrade_tests {
+    use axum::{
+        Router, ServiceExt,
+        body::Body,
+        extract::Request,
+        http::{StatusCode, header},
+    };
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    use super::{Store, hex_digest, router};
+    use crate::{auth::Admin, bootstrap::storage::Database, recovery::SecretStore};
+
+    const FILENAME: &str = "tna-30x-v1.15.1-r55177-20260728-tn-110-prs-squashfs-sysupgrade.bin";
+
+    async fn open_app(root: &std::path::Path, bytes: &[u8]) -> (Router, Store, String) {
+        let db_path = root.join("data/manager.db");
+        let database = Database::open(&db_path).await.unwrap();
+        let recovery = SecretStore::open(
+            database.pool().clone(),
+            root.join("keys"),
+            root.join("backups"),
+        )
+        .await
+        .unwrap();
+        let store = Store::open(recovery, &db_path).await.unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let sha256 = hex_digest(hasher);
+        std::fs::write(store.directory.join(&sha256), bytes).unwrap();
+        sqlx::query("INSERT INTO firmware_artifacts (sha256, filename, size) VALUES (?, ?, ?)")
+            .bind(&sha256)
+            .bind(FILENAME)
+            .bind(i64::try_from(bytes.len()).unwrap())
+            .execute(&store.database)
+            .await
+            .unwrap();
+        let app = router(store.clone()).layer(axum::Extension(Admin::for_test()));
+        (app, store, sha256)
+    }
+
+    pub(super) async fn call(
+        mut app: impl ServiceExt<
+            Request,
+            Response = axum::response::Response,
+            Error = std::convert::Infallible,
+        >,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let payload = match body {
+            Some(value) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = app.call(builder.body(payload).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    fn approve_body(sha256: &str, running: &str, target: &str) -> Value {
+        json!({
+            "sha256": sha256,
+            "vendor": "tachyon",
+            "model": "TNA-301",
+            "running_version": running,
+            "target_version": target,
+        })
+    }
+
+    #[tokio::test]
+    async fn downgrade_requires_opt_in_and_then_is_eligible() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, store, sha256) = open_app(root.path(), b"firmware-image-bytes").await;
+        let downgrade = approve_body(&sha256, "1.15.2.55273", "1.15.1.55177");
+
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/api/firmware/approve",
+            Some(downgrade.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let query = format!(
+            "/api/firmware/eligibility?sha256={sha256}&vendor=tachyon&model=TNA-301\
+             &running_version=1.15.2.55273&target_version=1.15.1.55177"
+        );
+        let (status, body) = call(app.clone(), "GET", &query, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "eligible": false }));
+
+        let mut opted_in = downgrade.clone();
+        opted_in["allow_downgrade"] = json!(true);
+        let (status, body) =
+            call(app.clone(), "POST", "/api/firmware/approve", Some(opted_in)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({ "approved": true }));
+
+        let action: Option<String> = sqlx::query_scalar(
+            "SELECT action FROM audit_events WHERE action = 'firmware.approve_downgrade'",
+        )
+        .fetch_optional(&store.database)
+        .await
+        .unwrap();
+        assert_eq!(action.as_deref(), Some("firmware.approve_downgrade"));
+
+        let (status, body) = call(app.clone(), "GET", &query, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "eligible": true }));
+
+        let mut same_version = approve_body(&sha256, "1.15.1.55177", "1.15.1.55177");
+        same_version["allow_downgrade"] = json!(true);
+        let (status, _) = call(app, "POST", "/api/firmware/approve", Some(same_version)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
 }

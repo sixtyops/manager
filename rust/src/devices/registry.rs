@@ -28,6 +28,11 @@ pub struct ModelSpec {
 /// Vendors with polling support. Each model declares its other capabilities.
 pub const SUPPORTED_VENDORS: &[&str] = &["tachyon", "cambium", "ubiquiti", "mikrotik"];
 
+// Download families include models that still need device write proof.
+pub(crate) const TNA_30X: &[&str] = &["TNA-301", "TNA-302", "TNA-303X"];
+pub(crate) const TNA_303L: &[&str] = &["TNA-303L", "TNA-303L-65"];
+pub(crate) const TNS_100: &str = "TNS-100";
+
 /// Every supported `(vendor, model)` pair. Add new models here first.
 pub const SUPPORTED_MODELS: &[ModelSpec] = &[
     ModelSpec {
@@ -88,7 +93,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: true,
+        supports_firmware: false,
     },
     ModelSpec {
         vendor: "cambium",
@@ -100,7 +105,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: true,
+        supports_firmware: false,
     },
     ModelSpec {
         vendor: "ubiquiti",
@@ -112,7 +117,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: true,
+        supports_firmware: false,
     },
     ModelSpec {
         vendor: "ubiquiti",
@@ -124,7 +129,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: true,
+        supports_firmware: false,
     },
     ModelSpec {
         vendor: "ubiquiti",
@@ -294,6 +299,13 @@ mod tests {
         assert!(!is_supported_tachyon_write_model("ePMP 4600"));
         assert!(!is_supported_tachyon_write_model("TNA-999"));
         assert!(!is_supported_tachyon_write_model(""));
+    }
+
+    #[test]
+    fn unmounted_drivers_do_not_advertise_firmware() {
+        for vendor in ["cambium", "ubiquiti"] {
+            assert!(models_for_vendor(vendor).all(|model| !model.supports_firmware));
+        }
     }
 
     #[test]

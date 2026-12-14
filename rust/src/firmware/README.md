@@ -7,16 +7,19 @@ routes make no device calls.
 | Route | Input | Success |
 | --- | --- | --- |
 | POST `/api/upload-firmware` | Multipart fields `file` and `sha256` | 200 with `filename`, `size` in bytes and lowercase hex `sha256` |
-| POST `/api/firmware/approve` | JSON fields `sha256`, `vendor`, `model`, `running_version` and `target_version` | 200 with `approved: true` |
+| POST `/api/firmware/approve` | JSON fields `sha256`, `vendor`, `model`, `running_version`, `target_version` and optional `allow_downgrade` (default `false`) | 200 with `approved: true` |
 | GET `/api/firmware/eligibility` | Query parameters with the same fields as approval | 200 with `eligible: true` or `eligible: false` |
 
-Pass full versions in `major.minor.patch.build` form. For example, an admin can
+Pass full versions in `major.minor.patch.build` form, or in
+`major.minor.patch rev build` form. Manager stores the canonical dotted
+form. For example, an admin can
 approve `tna-30x-1.15.1-r55177.bin` for vendor `tachyon`, model `TNA-301`,
 running version `1.12.3.55002`, and target version `1.15.1.55177`.
 The filename must match the model's image family and target version.
 The digest identifies the exact bytes. Approval applies to one model and
-one version pair. The current evidence covers TNA-301 and TNA-303X with
-the TNA-30x image family. Other vendors and models remain ineligible.
+one version pair. The current evidence covers TNA-301, TNA-302 and TNA-303X
+with the `tna-30x-` image family, and TNA-303L and TNA-303L-65 with the
+`tna-303l-` image family. Other vendors and models remain ineligible.
 
 Eligibility checks the supplied facts and local artifact. A future firmware
 job must read the device's identity and running version again before it
@@ -39,3 +42,17 @@ Database backups include image metadata and checksums. Keep the blob
 directory with the backups. Restore clears all approvals and upload markers.
 An administrator must approve each image again through the API. Manager records each new
 approval in the audit log. An absent or changed blob makes an image ineligible.
+
+## Read back an interrupted attempt
+
+The site stays reserved after an interrupted firmware write. An administrator
+can send `POST /api/firmware/attempts/{id}/readback` with the Manager origin
+and no request body. Manager waits for the boot delay, authenticates using
+the approved TLS pin and verified serial, and reads the running version and
+boot banks. It sends no device write.
+
+Manager releases the lease only if the running and active bank versions
+match the starting or target version. HTTP 200 includes the running version.
+The attempt remains failed and the rollout stays held for operator review.
+If verification fails, check device connectivity and identity before trying
+the readback again.

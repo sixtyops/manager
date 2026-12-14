@@ -2816,13 +2816,16 @@ function bindEvents() {
     setStatus('#firmware-approve-status', '');
     try {
       const f = formData(formEl);
+      const allow_downgrade = Boolean(formEl.elements.allow_downgrade?.checked);
       await api('/api/firmware/approve', json({
         sha256: f.sha256.trim(),
         vendor: f.vendor,
         model: f.model.trim(),
         running_version: f.running_version.trim(),
         target_version: f.target_version.trim(),
+        allow_downgrade,
       }));
+      if (formEl.elements.allow_downgrade) formEl.elements.allow_downgrade.checked = false;
       setStatus('#firmware-approve-status', 'Firmware upgrade path approved.');
       notice('Firmware release approved.');
       await loadFirmwareCatalog();

@@ -77,11 +77,13 @@ async fn inspect(pool: &SqlitePool, origin: &Url) -> Result<Value, AuthError> {
     {
         let id: i64 = row.get("id");
         let window: String = row.get("window_key");
-        let bound: Option<i64> =
-            sqlx::query_scalar("SELECT grant_id FROM armed_grant_dispatch_bindings WHERE job_id=?")
-                .bind(id)
-                .fetch_optional(pool)
-                .await?;
+        let bound: Option<i64> = sqlx::query_scalar(
+            "SELECT grant_id FROM armed_grant_dispatch_bindings WHERE job_kind=? AND job_id=?",
+        )
+        .bind(super::DispatchJobKind::FirmwareRollout.as_str())
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
         if !bound.is_some_and(|gid| {
             valid.iter().any(|(g, _, w)| *g == gid && w == &window) || legacy_ids.contains(&gid)
         }) {
@@ -94,11 +96,13 @@ async fn inspect(pool: &SqlitePool, origin: &Url) -> Result<Value, AuthError> {
             .await?
     {
         let id: i64 = row.get("job_id");
-        let bound: Option<i64> =
-            sqlx::query_scalar("SELECT grant_id FROM armed_grant_dispatch_bindings WHERE job_id=?")
-                .bind(id)
-                .fetch_optional(pool)
-                .await?;
+        let bound: Option<i64> = sqlx::query_scalar(
+            "SELECT grant_id FROM armed_grant_dispatch_bindings WHERE job_kind=? AND job_id=?",
+        )
+        .bind(super::DispatchJobKind::ConfigJob.as_str())
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
         if !bound
             .is_some_and(|gid| valid.iter().any(|(g, _, _)| *g == gid) || legacy_ids.contains(&gid))
         {
@@ -191,7 +195,7 @@ mod tests {
         let (_dir, database) = db().await;
         let (grant_id, _, _, _, _, _) = signed_grant(&database).await;
         let rollout_id = rollout(&database, "running").await;
-        sqlx::query("INSERT INTO armed_grant_dispatch_bindings(grant_id,job_id) VALUES(?,?)")
+        sqlx::query("INSERT INTO armed_grant_dispatch_bindings(grant_id,job_kind,job_id) VALUES(?,'firmware_rollout',?)")
             .bind(grant_id)
             .bind(rollout_id)
             .execute(database.pool())
@@ -211,6 +215,47 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn firmware_binding_cannot_authorize_or_sign_config_with_same_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::arming::{
+            DispatchJobKind, bind_dispatch_grant, require_active_grant, rollout_grant_is_active,
+        };
+        let (_dir, database) = db().await;
+        signed_grant(&database).await;
+        let id = rollout(&database, "running").await;
+        assert_eq!(id, 1);
+        let mut conn = database.pool().acquire().await?;
+        let window = "2026-12-12";
+        bind_dispatch_grant(
+            &mut conn,
+            "digest",
+            window,
+            DispatchJobKind::FirmwareRollout,
+            id,
+            true,
+        )
+        .await?;
+        assert!(matches!(
+            require_active_grant(&mut conn, "digest", window, DispatchJobKind::ConfigJob, id).await,
+            Err(crate::arming::ArmingError::Rejected)
+        ));
+        assert!(
+            !rollout_grant_is_active(&mut conn, "digest", window, DispatchJobKind::ConfigJob, id)
+                .await?
+        );
+        sqlx::query("INSERT INTO queue_jobs(id,operation_key,site_id,state,created_at,updated_at) VALUES(1,'config','1','done',1,1)").execute(&mut *conn).await?;
+        sqlx::query("INSERT INTO config_job_admission(job_id,actor_id,actor,request_id,intent_digest,intent_json,target_ids) VALUES(1,1,'admin','request',zeroblob(32),'{}','[]')").execute(&mut *conn).await?;
+        sqlx::query("INSERT INTO config_job_stages(job_id,state,stage_targets_json,updated_at) VALUES(1,'complete','[]',unixepoch())").execute(&mut *conn).await?;
+        drop(conn);
+        let result = inspect(database.pool(), &Url::parse("https://manager.example")?).await?;
+        assert_eq!(
+            result["unsigned_manager_writes"],
+            json!([{"kind":"config_job_stages","id":1}])
+        );
+        Ok(())
     }
 
     #[tokio::test]

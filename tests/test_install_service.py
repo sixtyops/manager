@@ -81,7 +81,7 @@ def test_generated_service_security_and_compose_semantics(tmp_path, install_dir)
     ]
     service = [(key, value) for key, value in sections["Service"]
                if key not in CONTROLS]
-    compose = "/usr/bin/docker compose -f docker-compose.yml -f docker-compose.standalone.yml"
+    compose = "/usr/bin/docker compose -f docker-compose.yml"
     assert service == [
         ("Type", "oneshot"), ("RemainAfterExit", "yes"),
         ("WorkingDirectory", install_dir or "/opt/sixtyops"),
@@ -128,3 +128,11 @@ def test_installer_bash_syntax_without_execution():
         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, check=True,
         capture_output=True, text=True,
     )
+
+
+def test_installer_uses_rust_compose_and_loopback_healthcheck():
+    source = INSTALLER.read_text()
+    assert 'COMPOSE="docker compose -f docker-compose.yml"' in source
+    assert "http://127.0.0.1:8000/healthz" in source
+    assert "nginx" not in source
+    assert "certbot" not in source

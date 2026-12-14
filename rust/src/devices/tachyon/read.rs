@@ -284,7 +284,7 @@ async fn read_identity(
         model: system.system.model,
         serial: system.system.serial,
         role,
-        firmware: system.system.version.firmux,
+        firmware: normalize_firmux(&system.system.version.firmux),
         interface_macs,
         peers: parse_peers(&wireless_document),
     })
@@ -435,6 +435,33 @@ fn network_error(error: &reqwest::Error, verifier: &PinVerifier) -> ReadError {
     }
 }
 
+/// Normalize a Tachyon `firmux` version to dotted `a.b.c.d` form.
+///
+/// Converts `"a.b.c rev d"` to `"a.b.c.d"` when each component is a
+/// canonical `u32` (ASCII digits, exact round-trip). All other values,
+/// including already-normalized forms, pass through trimmed and unchanged.
+pub(crate) fn normalize_firmux(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some((base, build)) = trimmed.split_once(" rev ") else {
+        return trimmed.to_owned();
+    };
+    let base = base.trim();
+    let build = build.trim();
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && part
+                .parse::<u32>()
+                .is_ok_and(|number| number.to_string() == part)
+    };
+    let valid_base = base.split('.').count() == 3 && base.split('.').all(valid);
+    if valid_base && valid(build) {
+        format!("{base}.{build}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "bench")]
@@ -469,6 +496,42 @@ mod tests {
             mac_relation("aa:bb:cc:dd:ee:10", "00:11:22:33:44:55"),
             "different"
         );
+    }
+
+    #[test]
+    fn firmux_rev_form_normalizes_to_dotted_form() {
+        assert_eq!(normalize_firmux("1.15.2 rev 55273"), "1.15.2.55273");
+        assert_eq!(normalize_firmux("1.15.1 rev 55177"), "1.15.1.55177");
+        assert_eq!(normalize_firmux(" 1.15.2 rev 55273 "), "1.15.2.55273");
+        assert_eq!(normalize_firmux("0.0.0 rev 0"), "0.0.0.0");
+    }
+
+    #[test]
+    fn firmux_dotted_form_stays_unchanged() {
+        assert_eq!(normalize_firmux("1.15.2.55273"), "1.15.2.55273");
+        assert_eq!(normalize_firmux("1.0.0.1"), "1.0.0.1");
+        assert_eq!(normalize_firmux(" 1.15.2.55273 "), "1.15.2.55273");
+    }
+
+    #[test]
+    fn firmux_malformed_forms_pass_through_without_panicking() {
+        for raw in [
+            "",
+            "unknown",
+            "1.15 rev 55273",
+            "1.15.2.3 rev 55273",
+            "01.15.2 rev 55273",
+            "1.15.2 rev 055273",
+            "1.15.2 rev abc",
+            "1.15.2 rev 99999999999999999999",
+            "1.15.2rev55273",
+            "1.15.x rev 55273",
+            "1.15.2 rev 55273 extra",
+            "1.15.2 rev",
+            "rev 55273",
+        ] {
+            assert_eq!(normalize_firmux(raw), raw.trim(), "input {raw:?}");
+        }
     }
 
     #[test]

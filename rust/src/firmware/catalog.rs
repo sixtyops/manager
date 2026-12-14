@@ -78,7 +78,7 @@ async fn approvals_by_sha256(
     let rows = sqlx::query_as::<_, (String, String, String, String, String, Option<i64>)>(
         "SELECT p.sha256, p.vendor, p.model, p.running_version, p.target_version, \
          (SELECT at FROM audit_events \
-          WHERE action = 'firmware.approve' \
+          WHERE action IN ('firmware.approve', 'firmware.approve_downgrade') \
             AND (target = CAST(p.id AS TEXT) OR target = p.sha256) \
           ORDER BY id DESC LIMIT 1) AS approved_at \
          FROM firmware_approvals p \
