@@ -625,6 +625,24 @@ input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-
 
 .disclosure summary { cursor: pointer; font-size: 12.5px; font-weight: 500; color: var(--label-text); }
 
+/* Firmware tab: automatic rollout hero, target strip, rollout cards */
+.firmware-hero { border-left: 3px solid var(--primary-fill); }
+.hero-actions { margin-top: 12px; }
+.target-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; }
+.target-card {
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 8px;
+  background: var(--card-bg);
+  min-width: 0;
+}
+.rollout-card { align-items: flex-start; flex-wrap: wrap; }
+.hero-group { flex-wrap: wrap; }
+#firmware-advanced > .grid { margin-top: 10px; }
+.button.small.quiet-danger { color: var(--danger-text); }
+
 .drift-panel { margin-bottom: 12px; }
 .drift-summary { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .compliance-tools { margin-top: 12px; }
