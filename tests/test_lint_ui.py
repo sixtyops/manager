@@ -78,6 +78,42 @@ class LintUiTests(unittest.TestCase):
             root = _write_ui(Path(tmp))
             self.assertEqual(lint_ui.check_ui(root), [])
 
+    def test_discoverable_metadata_inputs_fail_outside_advanced_form(self) -> None:
+        html = GOOD_HTML.replace(
+            "</body>",
+            '<form><label>Radio model<input name="model"></label>'
+            '<label>Current version on radio<input name="running_version"></label>'
+            "</form></body>",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            errors = lint_ui.check_ui(_write_ui(Path(tmp), html=html))
+            self.assertTrue(
+                any("[ui-north-star]" in error and "Radio model" in error for error in errors),
+                errors,
+            )
+            self.assertTrue(
+                any("[ui-north-star]" in error and "version" in error.lower() for error in errors),
+                errors,
+            )
+
+    def test_advanced_manual_metadata_and_clean_forms_pass(self) -> None:
+        html = GOOD_HTML.replace(
+            "</body>",
+            '<form><label>Radio IP address<input name="ip"></label></form>'
+            '<details id="firmware-advanced"><form>'
+            '<label>Radio model<input name="model"></label>'
+            '<label>Current version on radio<input name="running_version"></label>'
+            "</form></details></body>",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(lint_ui.check_ui(_write_ui(Path(tmp), html=html)), [])
+
+    def test_discoverable_metadata_inputs_in_javascript_fail(self) -> None:
+        js = "const form = `<label>Radio model<input name=\"model\"></label>`;\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            errors = lint_ui.check_ui(_write_ui(Path(tmp), js=js))
+            self.assertTrue(any("[ui-north-star]" in error for error in errors), errors)
+
     def test_raw_hex_outside_root_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bad_css = GOOD_CSS + "\n.badge { color: #ff0000; }\n"

@@ -40,6 +40,30 @@ JS_ASYNC_EVENT_HANDLER_RE = re.compile(
 )
 HTML_INLINE_STYLE_RE = re.compile(r"""\sstyle\s*=\s*["']""", re.IGNORECASE)
 HTML_INLINE_EVENT_RE = re.compile(r"""\son[a-z]+\s*=\s*["']""", re.IGNORECASE)
+HTML_LABEL_INPUT_RE = re.compile(
+    r"<label\b[^>]*>(.*?)</label\s*>", re.IGNORECASE | re.DOTALL
+)
+HTML_INPUT_RE = re.compile(r"<input\b[^>]*>", re.IGNORECASE | re.DOTALL)
+HTML_ATTR_RE = re.compile(r"([\w:-]+)\s*=\s*([\"'])(.*?)\2", re.DOTALL)
+DISCOVERABLE_METADATA_RE = re.compile(
+    r"\b(?:radio\s+model|current\s+version(?:\s+on\s+radio)?|"
+    r"starting[_ -]version|firmware[_ -]version|model|vendor|manufacturer|"
+    r"sha[_ -]?256|checksum)\b",
+    re.IGNORECASE,
+)
+JS_METADATA_FIELD_RE = re.compile(
+    r"(?:<label\b[^>]*>[^<]*(?:radio\s+model|current\s+version|"
+    r"starting[_ -]version|firmware[_ -]version|model|vendor|manufacturer|"
+    r"sha[_ -]?256|checksum)[^<]*<input\b|"
+    r"(?:name|id)\s*:\s*['\"](?:model|vendor|manufacturer|"
+    r"(?:running|starting|firmware|current)_?version|sha256|checksum)['\"])",
+    re.IGNORECASE,
+)
+HTML_ADVANCED_BLOCK_RE = re.compile(
+    r"<(details|form)\b(?=[^>]*(?:id\s*=\s*['\"]firmware-advanced['\"]|"
+    r"data-allow-manual-entry\s*=\s*['\"]true['\"]))[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
 
 # UI-to-API contract patterns.
 ROUTE_LITERAL_RE = re.compile(r"""\.route\(\s*"([^"]+)"\s*,""")
@@ -553,6 +577,43 @@ def check_html(path: Path, rel_path: str) -> list[str]:
         errors.append(
             f"[ui-html-hygiene] {rel_path}: forbidden inline `on*=` event handler attribute (violates strict CSP)"
         )
+    errors.extend(check_discoverable_metadata_fields(text, rel_path))
+    return errors
+
+
+def check_discoverable_metadata_fields(text: str, rel_path: str) -> list[str]:
+    """Reject free-text inputs for metadata Manager should discover itself."""
+    errors: list[str] = []
+    primary_html = HTML_ADVANCED_BLOCK_RE.sub("", text)
+    for label_match in HTML_LABEL_INPUT_RE.finditer(primary_html):
+        label_body = label_match.group(1)
+        label_text = re.sub(
+            r"<[^>]+>", " ", re.split(r"<input\b", label_body, maxsplit=1, flags=re.IGNORECASE)[0]
+        )
+        for input_match in HTML_INPUT_RE.finditer(label_body):
+            attrs = {name.lower(): value for name, _, value in HTML_ATTR_RE.findall(input_match.group(0))}
+            input_type = attrs.get("type", "text").lower()
+            if input_type not in {"text", "search", "email", "url", "tel", "password"}:
+                continue
+            metadata = " ".join((label_text, attrs.get("name", ""), attrs.get("id", "")))
+            match = DISCOVERABLE_METADATA_RE.search(metadata)
+            if match:
+                errors.append(
+                    f"[ui-north-star] {rel_path}: free-text input for discoverable metadata "
+                    f"`{match.group(0)}`; use Manager discovery or mark the manual escape hatch"
+                )
+    return errors
+
+
+def check_js_metadata_fields(path: Path, rel_path: str) -> list[str]:
+    """Catch source-defined free-text metadata controls in JavaScript templates."""
+    text = path.read_text(encoding="utf-8")
+    errors = check_discoverable_metadata_fields(text, rel_path)
+    if JS_METADATA_FIELD_RE.search(text):
+        errors.append(
+            f"[ui-north-star] {rel_path}: free-text input for discoverable metadata; "
+            "use Manager discovery or mark the manual escape hatch"
+        )
     return errors
 
 
@@ -570,6 +631,7 @@ def check_ui(root: Path) -> list[str]:
             errors.extend(check_css(path, rel_path))
         elif suffix == ".js":
             errors.extend(check_js(path, rel_path))
+            errors.extend(check_js_metadata_fields(path, rel_path))
         elif suffix == ".html":
             errors.extend(check_html(path, rel_path))
     errors.extend(check_js_api_contract(root))
