@@ -666,10 +666,17 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                 page.set_viewport_size({"width": 375, "height": 812})
                 page.screenshot(path=str(screenshot_path / "fleet-375.png"), full_page=True)
                 page.set_viewport_size({"width": 1280, "height": 800})
+            context.route(
+                "http://127.0.0.2/**",
+                lambda route: route.fulfill(
+                    status=200, content_type="text/plain", body="Radio UI test page"
+                ),
+            )
             with page.expect_popup() as ap_popup:
                 ap_ip.click()
             assert ap_popup.value.url == "http://127.0.0.2/"
             ap_popup.value.close()
+            context.unroute("http://127.0.0.2/**")
             pw_expect(ap_row.get_by_role("button", name="Collapse CPEs for 127.0.0.2")).to_have_attribute(
                 "aria-expanded", "true"
             )
