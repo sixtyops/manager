@@ -127,11 +127,6 @@ pub async fn serve_with_backup_clock(
     crate::firmware::leases::reconcile(database.pool())
         .await
         .map_err(StartupError::Connect)?;
-    if config.worker_enabled {
-        crate::config_jobs::worker::release_interrupted_config_leases(database.pool())
-            .await
-            .map_err(StartupError::Connect)?;
-    }
     let queue_pool = admission.pool().clone();
     let config_executor = crate::config_jobs::tachyon_executor::TachyonExecutor::new(
         queue_pool.clone(),

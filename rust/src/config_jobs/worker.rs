@@ -472,14 +472,16 @@ pub(crate) fn spawn(
 ) -> Option<tokio::task::JoinHandle<()>> {
     enabled.then(|| {
         tokio::spawn(async move {
+            if let Err(error) = release_interrupted_config_leases(&pool).await {
+                tracing::error!(%error, "config_worker.startup_recovery_failed");
+                return;
+            }
             supervise(worker, pool, queue, stop).await;
         })
     })
 }
 
-pub(crate) async fn release_interrupted_config_leases(
-    pool: &SqlitePool,
-) -> Result<(), sqlx::Error> {
+async fn release_interrupted_config_leases(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE queue_site_leases
          SET job_id = NULL, owner = NULL, expires_at = NULL, generation = generation + 1
@@ -895,6 +897,69 @@ mod service_tests {
                 .fetch_optional(&pool)
                 .await?;
         assert!(claimed.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restarting_worker_releases_interrupted_lease_while_stopped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::open(&directory.path().join("data/manager.db")).await?;
+        let pool = database.pool();
+        sqlx::raw_sql(
+            "UPDATE config_stop SET actor='operator', reason='test', stopped_at=unixepoch();
+             INSERT INTO queue_jobs VALUES (3,'config:3','1','dispatching',1,1);
+             INSERT INTO config_job_admission
+                (job_id,actor_id,actor,request_id,intent_digest,intent_json,target_ids)
+                VALUES (3,1,'operator','test',X'01','{}','[7]');
+             INSERT INTO config_job_stages(job_id,state,stage_targets_json,updated_at)
+                VALUES (3,'ap_applying','[7]',1);
+             INSERT INTO audit_events(id,request_id,action) VALUES (20,'test','write');
+             INSERT INTO config_write_attempts
+                (id,job_id,target_id,ap_id,lease_generation,intent_digest,started_at)
+                VALUES (20,3,7,7,1,X'01',1);
+             INSERT INTO queue_site_leases
+                VALUES ('1',3,'config-worker',unixepoch()*1000+120000,1);",
+        )
+        .execute(pool)
+        .await?;
+
+        // Restore the live deadline before starting the worker, as the recovery probe does.
+        let admission = crate::admission::Service::open(pool).await?;
+        let (stop, receiver) = watch::channel(false);
+        let task = spawn(
+            true,
+            Worker::with_test_executor(Arc::new(FakeExecutor)),
+            pool.clone(),
+            Arc::clone(admission.queue()),
+            receiver,
+        )
+        .ok_or("worker did not start")?;
+        let released = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let free: bool = sqlx::query_scalar(
+                    "SELECT job_id IS NULL AND owner IS NULL AND expires_at IS NULL AND generation=2
+                     FROM queue_site_leases WHERE site_id='1'",
+                ).fetch_one(pool).await?;
+                if free {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stop.send_replace(true);
+        task.await?;
+        released??;
+        let now = crate::admission::clock();
+        let request = LeaseRequest::new("recovery", now, now.utc_ms + 60_000)?;
+        assert!(matches!(
+            admission
+                .queue()
+                .claim("1", &request, crate::admission::clock)
+                .await?,
+            Some(crate::queue::Claim::Recover(_))
+        ));
         Ok(())
     }
 
