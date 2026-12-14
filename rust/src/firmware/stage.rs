@@ -113,8 +113,10 @@ pub(super) async fn stage_attempt<D: StageDispatch>(
         model: attempt.model.clone(),
         running_version: attempt.starting_version.clone(),
         target_version: attempt.target_version.clone(),
+        // The exact approval row above only exists after explicit approval.
+        allow_downgrade: true,
     };
-    if !super::policy::compatible(&candidate_match, &filename) {
+    if !super::policy::compatible_with_downgrade(&candidate_match, &filename, true) {
         return Err(StageError::Blocked(
             super::eligibility::HoldReason::ApprovalMismatch,
         ));

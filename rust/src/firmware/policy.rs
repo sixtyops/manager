@@ -16,7 +16,25 @@ pub(super) fn digest(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+pub(super) fn is_downgrade(input: &Match) -> bool {
+    match (
+        version(&input.running_version),
+        version(&input.target_version),
+    ) {
+        (Some(running), Some(target)) => target < running,
+        _ => false,
+    }
+}
+
 pub(super) fn compatible(input: &Match, filename: &str) -> bool {
+    compatible_with_downgrade(input, filename, false)
+}
+
+pub(super) fn compatible_with_downgrade(
+    input: &Match,
+    filename: &str,
+    allow_downgrade: bool,
+) -> bool {
     let expected_prefix = match (input.vendor.as_str(), input.model.as_str()) {
         ("tachyon", "TNA-301" | "TNA-302" | "TNA-303X") => "tna-30x-",
         ("tachyon", "TNA-303L" | "TNA-303L-65") => "tna-303l-",
@@ -28,7 +46,7 @@ pub(super) fn compatible(input: &Match, filename: &str) -> bool {
     ) else {
         return false;
     };
-    if target <= running {
+    if target == running || (target < running && !allow_downgrade) {
         return false;
     }
     let Some(canonical_target) = canonical_version(&input.target_version) else {
@@ -95,7 +113,7 @@ fn version(value: &str) -> Option<[u32; 4]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Match, canonical_version, compatible};
+    use super::{Match, canonical_version, compatible, compatible_with_downgrade};
 
     const FILENAME: &str = "tna-30x-1.10.1-r55177.bin";
     const IMAGE_30X: &str = "tna-30x-1.15.2-r55273-20261202-sysupgrade.bin";
@@ -112,6 +130,7 @@ mod tests {
             model: model.into(),
             running_version: running.into(),
             target_version: target.into(),
+            allow_downgrade: false,
         }
     }
 
@@ -262,6 +281,47 @@ mod tests {
         assert!(!compatible(
             &facts("1.15.2 rev 55273", "1.15.2 rev 55273"),
             IMAGE_30X,
+        ));
+    }
+
+    #[test]
+    fn explicit_downgrade_is_eligible_only_with_opt_in() {
+        let image = "tna-30x-v1.15.1-r55177-20260728-tn-110-prs-squashfs-sysupgrade.bin";
+        assert!(!compatible(&facts("1.15.2.55273", "1.15.1.55177"), image));
+        assert!(compatible_with_downgrade(
+            &facts("1.15.2.55273", "1.15.1.55177"),
+            image,
+            true,
+        ));
+        assert!(compatible_with_downgrade(
+            &facts("1.15.2 rev 55273", "1.15.1 rev 55177"),
+            image,
+            true,
+        ));
+        assert!(!compatible_with_downgrade(
+            &facts("1.15.2 rev 55273", "1.15.1 rev 55177"),
+            image,
+            false,
+        ));
+    }
+
+    #[test]
+    fn opt_in_still_rejects_same_version_cross_family_and_unknown_model() {
+        let image = "tna-30x-v1.15.1-r55177-20260728-tn-110-prs-squashfs-sysupgrade.bin";
+        assert!(!compatible_with_downgrade(
+            &facts("1.15.2.55273", "1.15.2.55273"),
+            "tna-30x-1.15.2-r55273-20260728-sysupgrade.bin",
+            true,
+        ));
+        assert!(!compatible_with_downgrade(
+            &facts_for("TNA-301", "1.15.2.55273", "1.15.1.55177"),
+            "tna-303l-1.15.1-r55177-20260728-sysupgrade.bin",
+            true,
+        ));
+        assert!(!compatible_with_downgrade(
+            &facts_for("TNA-305", "1.15.2.55273", "1.15.1.55177"),
+            image,
+            true,
         ));
     }
 

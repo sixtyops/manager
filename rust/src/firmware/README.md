@@ -7,7 +7,7 @@ routes make no device calls.
 | Route | Input | Success |
 | --- | --- | --- |
 | POST `/api/upload-firmware` | Multipart fields `file` and `sha256` | 200 with `filename`, `size` in bytes and lowercase hex `sha256` |
-| POST `/api/firmware/approve` | JSON fields `sha256`, `vendor`, `model`, `running_version` and `target_version` | 200 with `approved: true` |
+| POST `/api/firmware/approve` | JSON fields `sha256`, `vendor`, `model`, `running_version`, `target_version` and optional `allow_downgrade` (default `false`) | 200 with `approved: true` |
 | GET `/api/firmware/eligibility` | Query parameters with the same fields as approval | 200 with `eligible: true` or `eligible: false` |
 
 Pass full versions in `major.minor.patch.build` form, or in

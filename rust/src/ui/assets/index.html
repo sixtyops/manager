@@ -220,6 +220,7 @@
               <label>Current version on radio<input name="running_version" required placeholder="e.g. 1.15.0.54000"></label>
               <label>New version to install<input name="target_version" required placeholder="e.g. 1.15.2.55273"></label>
             </div>
+            <label><input type="checkbox" name="allow_downgrade"> Allow downgrade (target version older than current)</label>
             <button type="submit" class="button">Approve upgrade path</button>
           </form>
           <div id="firmware-approve-status" role="status"></div>
