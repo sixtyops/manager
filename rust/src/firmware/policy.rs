@@ -87,7 +87,7 @@ fn component(part: &str) -> Option<u32> {
     (number.to_string() == part).then_some(number)
 }
 
-fn components(value: &str) -> Option<[u32; 4]> {
+pub(super) fn components(value: &str) -> Option<[u32; 4]> {
     if let Some((base, build)) = value.split_once(" rev ") {
         if base.split('.').count() != 3 {
             return None;

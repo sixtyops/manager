@@ -27,6 +27,7 @@ use super::{
 };
 
 mod driver;
+pub(super) mod preview;
 mod reconnect;
 use driver::{Preflighted, preflight_device};
 
