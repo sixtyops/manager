@@ -162,6 +162,7 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
          DELETE FROM main.hardware_keys;
          DELETE FROM main.firmware_pending_uploads;
          DELETE FROM main.firmware_approvals;
+         DELETE FROM main.firmware_releases;
          DELETE FROM main.firmware_artifacts;
          DELETE FROM main.standard_assignments;
          DELETE FROM main.ap_group_memberships;
@@ -172,7 +173,9 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
          DELETE FROM main.settings;
          DELETE FROM main.secret_versions;
          DELETE FROM main.recovery_rotations;
-         INSERT INTO main.settings (key, value) SELECT key, value FROM backup.settings;
+         INSERT INTO main.settings (key, value) SELECT key, value FROM backup.settings
+             WHERE key NOT IN ('firmware.last_checked_at', 'firmware.sync_failure_started_at',
+                               'firmware.sync_stale_alerted_at');
          INSERT INTO main.users (id, username, password_hash, role, enabled)
              SELECT id, username, password_hash, role, enabled FROM backup.users;
          INSERT INTO main.secret_versions (secret_id, version, state, generation, ciphertext)

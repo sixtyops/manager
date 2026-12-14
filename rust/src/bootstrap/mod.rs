@@ -181,7 +181,7 @@ pub async fn serve_with_backup_clock(
                 .merge(snapshots::backup_api::router(backups.clone()))
                 .merge(crate::admission::router(admission))
                 .merge(arming::operator_router(database.pool().clone()))
-                .merge(crate::firmware::upload_router(firmware))
+                .merge(crate::firmware::upload_router(firmware.clone()))
                 .merge(snapshots::web::router(recovery)),
         ));
     let app = app.layer(axum::middleware::from_fn_with_state(
@@ -198,6 +198,7 @@ pub async fn serve_with_backup_clock(
         log_signal_error(tokio::signal::ctrl_c().await);
     };
     let (stop_poll, poll_stop) = watch::channel(false);
+    let firmware_stop = poll_stop.clone();
     let (stop_config_worker, config_worker_stop) = watch::channel(false);
     let (poll_done, poll_drained) = oneshot::channel();
     let worker = async {
@@ -252,6 +253,7 @@ pub async fn serve_with_backup_clock(
         http,
         worker,
         backups.run_schedule(gate.clone()),
+        firmware.sync_releases(gate.clone(), firmware_stop),
         config_worker_join
     )
     .0
