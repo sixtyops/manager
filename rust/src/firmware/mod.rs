@@ -53,6 +53,7 @@ const MAX_BODY: usize = MAX_IMAGE + 4096;
 const MAX_STORAGE: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_BLOBS: usize = 4096;
 const STAGING: &str = ".upload-";
+const UPLOAD_DEADLINE: Duration = Duration::from_secs(300);
 const DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
@@ -281,10 +282,12 @@ async fn upload(
     }
     let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
     let (framing, multipart) = Framing::multipart(request).await?;
-    let (staged, filename, digest, size) =
-        timeout(DEADLINE, receive(multipart, &framing, &store.directory))
-            .await
-            .map_err(|_| Error::Timeout)??;
+    let (staged, filename, digest, size) = timeout(
+        UPLOAD_DEADLINE,
+        receive(multipart, &framing, &store.directory),
+    )
+    .await
+    .map_err(|_| Error::Timeout)??;
     // The HTTP write gate drains uploads before restore clears their markers.
     if let Err(error) = publish(
         &store,
