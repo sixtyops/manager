@@ -33,6 +33,9 @@ const state = {
   pendingProbe: null,
   stopStopped: false,
   settingsLoaded: null,
+  siteRollout: null,
+  siteRolloutCreated: null,
+  firmwareFamilies: [],
 };
 
 function updateOnboarding() {
@@ -1017,6 +1020,17 @@ function siteHeaderRow(entry) {
   th.append(node('span', String(entry.site.name), 'site-name'));
   th.append(node('span', ` · ${entry.count} device${entry.count === 1 ? '' : 's'}`, 'item-meta'));
   th.append(node('span', ` · ${entry.health.label}`, 'item-meta'));
+  if (state.meRole === 'admin') {
+    const schedule = node('button', 'Schedule update', 'button small');
+    schedule.type = 'button';
+    schedule.addEventListener('click', () => {
+      const ids = state.devices
+        .filter((device) => String(device.site_id) === String(entry.site.id))
+        .map((device) => Number(device.id));
+      openScopedRollout('site', entry.site, ids);
+    });
+    th.append(schedule);
+  }
   tr.append(th);
   return tr;
 }
@@ -1204,6 +1218,15 @@ function renderFleetRows() {
 
     const actionCell = node('td');
     const actions = node('div', '', 'actions row-actions');
+    if (String(d.role || '').toLowerCase() === 'ap' && d.id && state.meRole === 'admin') {
+      const schedule = node('button', 'Schedule update', 'button small');
+      schedule.type = 'button';
+      schedule.addEventListener('click', () => {
+        const ids = [d, ...(d.cpes || [])].map((item) => Number(item.id)).filter((id) => Number.isInteger(id) && id > 0);
+        openScopedRollout('ap', d, ids);
+      });
+      actions.append(schedule);
+    }
     if (d.last_error === 'https_disabled' && d.ip) {
       const httpUrl = httpUiUrl(d.ip);
       if (httpUrl) {
@@ -1726,6 +1749,7 @@ async function loadReleases() {
   try {
     const result = await api('/api/firmware/releases');
     const families = Array.isArray(result.families) ? result.families : [];
+    state.firmwareFamilies = families;
     $('#targets-checked').textContent = result.last_checked_at
       ? `Last checked ${formatTime(result.last_checked_at)}.`
       : 'Manager has not checked for vendor firmware yet.';
@@ -1744,6 +1768,94 @@ async function loadReleases() {
     retry.addEventListener('click', loadReleases);
     alertBox.append(retry);
     box.append(alertBox);
+  }
+}
+
+async function openScopedRollout(scope, subject, deviceIds) {
+  const uniqueIds = [...new Set(deviceIds)].filter((id) => Number.isInteger(id) && id > 0);
+  const devices = uniqueIds.map((id) => state.devices.find((d) => Number(d.id) === id)).filter(Boolean);
+  if (!state.firmwareFamilies.length) await loadReleases();
+  const family = state.firmwareFamilies.find((item) => {
+    const models = Array.isArray(item.models) ? item.models.map((model) => String(model).toLowerCase()) : [];
+    const matchesAll = devices.length > 0 && devices.every((device) =>
+      String(device.vendor || '').toLowerCase() === String(item.vendor || '').toLowerCase()
+      && models.includes(String(device.model || '').toLowerCase()),
+    );
+    return matchesAll && item.target && item.target.sha256 && item.target.version;
+  });
+  const dialog = $('#site-rollout-dialog');
+  const form = $('#site-rollout-form');
+  form.reset();
+  $('#site-rollout-error').textContent = '';
+  $('#site-rollout-status').textContent = '';
+  $('#site-rollout-summary').textContent = family
+    ? `${scope === 'ap' ? 'AP' : 'Site'} ${subject.name || subject.ip || subject.id} · target ${family.target.version}`
+    : `No single downloaded firmware target matches every radio in this ${scope}.`;
+  const list = $('#site-rollout-devices');
+  list.replaceChildren();
+  if (devices.length) {
+    for (const device of devices) {
+      const role = String(device.role || '').toUpperCase();
+      list.append(node('div', `${device.ip || device.name} · ${role} · ${value(device, 'firmware_version', 'firmware')}`, 'item-meta'));
+    }
+  } else {
+    list.append(node('p', 'No radios are available for this selection.', 'subcopy'));
+  }
+  state.siteRollout = family ? { sha256: family.target.sha256, deviceIds: uniqueIds, subject } : null;
+  state.siteRolloutCreated = null;
+  const submit = form.querySelector('button[type="submit"]');
+  submit.disabled = !state.siteRollout;
+  $('#site-rollout-warning').hidden = true;
+  $('#site-rollout-cutoff-wrap').hidden = true;
+  dialog.showModal();
+}
+
+function updateScopedRolloutMode() {
+  const exception = $('#site-rollout-form [name=window_mode][value=exception]').checked;
+  $('#site-rollout-warning').hidden = !exception;
+  $('#site-rollout-cutoff-wrap').hidden = !exception;
+  $('#site-rollout-form [name=cutoff_minutes]').required = exception;
+}
+
+async function submitScopedRollout(ev) {
+  ev.preventDefault();
+  const formEl = ev.currentTarget;
+  const selected = state.siteRollout;
+  if (!selected) return;
+  const submit = formEl.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  const error = $('#site-rollout-error');
+  const status = $('#site-rollout-status');
+  error.textContent = '';
+  status.textContent = 'Creating rollout…';
+  try {
+    let rollout = state.siteRolloutCreated;
+    if (!rollout) {
+      const scheduled = formEl.elements.window_mode.value === 'scheduled';
+      const payload = { sha256: selected.sha256, device_ids: selected.deviceIds, ramp_ordinal: 1, scheduled };
+      if (!scheduled) {
+        const minutes = Number(formEl.elements.cutoff_minutes.value || 60);
+        if (!Number.isFinite(minutes) || minutes < 5 || minutes > 1440) throw Error('Choose a cutoff from 5 to 1440 minutes.');
+        payload.window_key = `exception:${new Date().toISOString()}`;
+        payload.cutoff_utc_ms = Date.now() + minutes * 60 * 1000;
+      }
+      rollout = await api('/api/firmware/rollouts', json(payload));
+      state.siteRolloutCreated = rollout;
+      await loadRollouts();
+    }
+    status.textContent = `Rollout #${value(rollout, 'id', 'rollout_id')} created. Touch your YubiKey to arm this plan.`;
+    await armPlan(rollout.plan_digest, rollout.window_key);
+    status.textContent = `Rollout #${value(rollout, 'id', 'rollout_id')} created and armed.`;
+    notice(`Armed Rollout #${value(rollout, 'id', 'rollout_id')}.`);
+    await loadRollouts();
+    dialog.close();
+  } catch (e) {
+    error.textContent = e.message;
+    status.textContent = '';
+    if (state.siteRolloutCreated) submit.textContent = 'Retry arming';
+    await loadRollouts();
+  } finally {
+    submit.disabled = false;
   }
 }
 
@@ -2445,6 +2557,9 @@ async function refreshAll() {
 }
 
 function bindEvents() {
+  $('#site-rollout-cancel').addEventListener('click', () => $('#site-rollout-dialog').close());
+  $('#site-rollout-form').addEventListener('change', updateScopedRolloutMode);
+  $('#site-rollout-form').addEventListener('submit', submitScopedRollout);
   for (const tabBtn of $$('.tab')) {
     tabBtn.addEventListener('click', () => switchTab(tabBtn.dataset.tab));
   }

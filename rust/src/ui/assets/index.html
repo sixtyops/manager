@@ -713,5 +713,26 @@
       </div>
     </form>
   </dialog>
+
+  <dialog id="site-rollout-dialog" class="modal modal-wide" aria-labelledby="site-rollout-title">
+    <h2 id="site-rollout-title">Schedule update</h2>
+    <p id="site-rollout-summary"></p>
+    <form id="site-rollout-form">
+      <div id="site-rollout-devices" class="stack"></div>
+      <fieldset>
+        <legend>When to run</legend>
+        <label><input type="radio" name="window_mode" value="scheduled" checked> Next maintenance window</label>
+        <label><input type="radio" name="window_mode" value="exception"> Exception window</label>
+      </fieldset>
+      <p id="site-rollout-warning" class="inline-alert danger" hidden>Runs outside the normal maintenance window and causes radio downtime.</p>
+      <label id="site-rollout-cutoff-wrap" hidden>Stop starting updates after (minutes)<input name="cutoff_minutes" type="number" min="5" max="1440" value="60"></label>
+      <div id="site-rollout-error" class="notice-error" role="alert"></div>
+      <div id="site-rollout-status" role="status"></div>
+      <div class="modal-actions">
+        <button type="button" id="site-rollout-cancel" class="button">Cancel</button>
+        <button type="submit" class="button primary">Create and arm update</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>
