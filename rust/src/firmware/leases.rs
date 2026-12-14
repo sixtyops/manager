@@ -1,4 +1,10 @@
-use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, Mutex},
+};
+use tokio::time::Instant;
 
 use sqlx::{SqliteConnection, SqlitePool};
 use tokio::task::JoinSet;
@@ -8,34 +14,94 @@ macro_rules! pending_firmware_recovery {
         concat!(
             "EXISTS (SELECT 1 FROM firmware_attempts recovery
                     WHERE recovery.device_id=", $device, "
-                    AND recovery.state='failed'
-                    AND recovery.outcome IN ('interrupted_by_restart','interrupted_by_cancellation'))"
+                    AND ((recovery.state='failed'
+                          AND recovery.outcome IN ('interrupted_by_restart','interrupted_by_cancellation'))
+                       OR (recovery.state='held' AND EXISTS (
+                           SELECT 1 FROM queue_site_leases l
+                           WHERE l.owner='firmware-attempt-' || recovery.id
+                              OR l.owner GLOB ('firmware-attempt-' || recovery.id || '-*')))))"
         )
     };
 }
 pub(crate) use pending_firmware_recovery;
 
 #[derive(Clone, Default)]
-pub(crate) struct Cleanup(Arc<Mutex<JoinSet<()>>>);
+pub(crate) struct Cleanup(Arc<Mutex<CleanupTasks>>);
+
+#[derive(Default)]
+struct CleanupTasks {
+    tasks: JoinSet<()>,
+    steps: HashMap<i64, tokio::task::AbortHandle>,
+}
+
+impl CleanupTasks {
+    fn spawn(
+        &mut self,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) -> tokio::task::AbortHandle {
+        while let Some(result) = self.tasks.try_join_next() {
+            observe(result);
+        }
+        self.tasks.spawn(work)
+    }
+}
 
 impl Cleanup {
+    pub(crate) fn spawn_step(
+        &self,
+        rollout: i64,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) -> bool {
+        let mut tasks = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tasks.steps.retain(|_, task| !task.is_finished());
+        if tasks.steps.contains_key(&rollout) || tasks.steps.len() >= 16 {
+            return false;
+        }
+        let handle = tasks.spawn(work);
+        tasks.steps.insert(rollout, handle);
+        true
+    }
+
     pub(crate) async fn drain(&self) {
-        let mut tasks = std::mem::take(
-            &mut *self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        while let Some(result) = tasks.join_next().await {
-            observe(result);
+        loop {
+            let mut tasks = {
+                let mut state = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::mem::take(&mut state.tasks)
+            };
+            if tasks.is_empty() {
+                break;
+            }
+            while let Some(result) = tasks.join_next().await {
+                observe(result);
+            }
         }
     }
 }
 
 fn observe(result: Result<(), tokio::task::JoinError>) {
     if let Err(error) = result {
-        tracing::error!(%error, "firmware.lease_cleanup_failed");
+        tracing::error!(%error, "firmware.task_failed");
     }
+}
+
+pub(crate) enum Reservation {
+    Reserved(SiteLease),
+    PollOrBackupBusy,
+    WriteOrRecoveryConflict,
+}
+
+pub(super) async fn wait_for_read_lease(reservation: Reservation, until: Instant) -> bool {
+    if !matches!(reservation, Reservation::PollOrBackupBusy) || Instant::now() >= until {
+        return false;
+    }
+    tokio::time::sleep_until((Instant::now() + Duration::from_millis(200)).min(until)).await;
+    true
 }
 
 pub(crate) struct SiteLease {
@@ -51,28 +117,56 @@ impl SiteLease {
         cleanup: &Cleanup,
         device: i64,
         attempt: i64,
-    ) -> sqlx::Result<Option<Self>> {
+    ) -> sqlx::Result<Reservation> {
+        let site: Option<String> = sqlx::query_scalar(concat!(
+            "SELECT CAST(site_id AS TEXT) FROM devices d
+             WHERE id=? AND site_id IS NOT NULL AND NOT ",
+            pending_firmware_recovery!("d.id")
+        ))
+        .bind(device)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(site) = site else {
+            return Ok(Reservation::WriteOrRecoveryConflict);
+        };
+        let (reads, conflicts): (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE read_lease),
+                    count(*) FILTER (WHERE NOT read_lease)
+             FROM (
+                 SELECT j.state='claimed' AND l.job_id IS NOT NULL
+                        AND (p.job_id IS NOT NULL OR b.job_id IS NOT NULL) AS read_lease
+                 FROM queue_jobs j
+                 LEFT JOIN queue_site_leases l ON l.job_id=j.id
+                 LEFT JOIN queue_poll_jobs p ON p.job_id=j.id
+                 LEFT JOIN queue_backup_jobs b ON b.job_id=j.id
+                 WHERE l.site_id=?1 OR (l.job_id IS NOT NULL AND (p.device_id=?2 OR b.device_id=?2))
+                    OR (j.site_id=?1 AND j.state IN ('claimed','dispatching','uncertain'))
+             )",
+        )
+        .bind(&site)
+        .bind(device)
+        .fetch_one(&mut *conn)
+        .await?;
+        if conflicts != 0 {
+            return Ok(Reservation::WriteOrRecoveryConflict);
+        }
+        if reads != 0 {
+            return Ok(Reservation::PollOrBackupBusy);
+        }
+
         // SQLite can reuse an attempt ID if cancellation races a rolled-back commit.
         let token: String = sqlx::query_scalar("SELECT hex(randomblob(16))")
             .fetch_one(&mut *conn)
             .await?;
         let owner = format!("firmware-attempt-{attempt}-{token}");
-        let job: Option<(i64, String)> = sqlx::query_as(
-            concat!("INSERT INTO queue_jobs(operation_key,site_id,state,created_at,updated_at)
-             SELECT ?, CAST(d.site_id AS TEXT), 'claimed', unixepoch()*1000, unixepoch()*1000
-             FROM devices d WHERE d.id=? AND d.site_id IS NOT NULL
-               AND NOT ", pending_firmware_recovery!("d.id"), "
-               AND NOT EXISTS (SELECT 1 FROM queue_site_leases WHERE site_id=CAST(d.site_id AS TEXT) AND job_id IS NOT NULL)
-               AND NOT EXISTS (SELECT 1 FROM queue_site_leases l
-                   LEFT JOIN queue_poll_jobs p ON p.job_id=l.job_id
-                   LEFT JOIN queue_backup_jobs b ON b.job_id=l.job_id
-                   WHERE p.device_id=d.id OR b.device_id=d.id)
-               AND NOT EXISTS (SELECT 1 FROM queue_jobs WHERE site_id=CAST(d.site_id AS TEXT) AND state IN ('claimed','dispatching','uncertain'))
-             RETURNING id,site_id"),
-        ).bind(&owner).bind(device).fetch_optional(&mut *conn).await?;
-        let Some((job, site)) = job else {
-            return Ok(None);
-        };
+        let job: i64 = sqlx::query_scalar(
+            "INSERT INTO queue_jobs(operation_key,site_id,state,created_at,updated_at)
+             VALUES (?,?,'claimed',unixepoch()*1000,unixepoch()*1000) RETURNING id",
+        )
+        .bind(&owner)
+        .bind(&site)
+        .fetch_one(&mut *conn)
+        .await?;
         // Only completion or restart recovery can release a flash in progress.
         sqlx::query(
             "INSERT INTO queue_site_leases(site_id,job_id,owner,expires_at,generation)
@@ -86,7 +180,7 @@ impl SiteLease {
         .bind(i64::MAX)
         .execute(conn)
         .await?;
-        Ok(Some(Self {
+        Ok(Reservation::Reserved(Self {
             pool: pool.clone(),
             cleanup: cleanup.clone(),
             owner: Some(owner),
@@ -103,8 +197,18 @@ impl SiteLease {
         Ok(())
     }
 
-    pub(crate) fn retain(mut self) {
-        self.owner = None;
+    pub(crate) async fn hold(mut self) -> sqlx::Result<()> {
+        if let Some(owner) = &self.owner {
+            sqlx::query(
+                "UPDATE queue_jobs SET state='uncertain',updated_at=unixepoch()*1000
+                 WHERE id IN (SELECT job_id FROM queue_site_leases WHERE owner=?)",
+            )
+            .bind(owner)
+            .execute(&self.pool)
+            .await?;
+            self.owner = None;
+        }
+        Ok(())
     }
 }
 
@@ -119,9 +223,6 @@ impl Drop for SiteLease {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while let Some(result) = tasks.try_join_next() {
-            observe(result);
-        }
         tasks.spawn(async move {
             if let Err(error) = recover(&pool, Some(&owner)).await {
                 tracing::error!(%error, %owner, "firmware.lease_release_failed");
@@ -186,7 +287,7 @@ async fn recover(pool: &SqlitePool, owner: Option<&str>) -> sqlx::Result<()> {
     let attempts: Vec<(i64, String)> = sqlx::query_as(
         "SELECT id,state FROM firmware_attempts a
          WHERE (?1 IS NULL AND state IN ('staging','staged','activating','rebooting','reconnecting','verifying'))
-            OR (state IN ('eligible','staging','staged','activating','rebooting','reconnecting','verifying')
+            OR (state IN ('held','eligible','staging','staged','activating','rebooting','reconnecting','verifying')
                 AND EXISTS (SELECT 1 FROM queue_site_leases l
                     WHERE (l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*'))
                       AND (?1 IS NULL OR l.owner=?1)))"
@@ -270,8 +371,9 @@ impl Recovery {
              FROM firmware_attempts a LEFT JOIN queue_site_leases l
                ON (l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*'))
                AND EXISTS (SELECT 1 FROM queue_jobs j WHERE j.id=l.job_id AND j.state='uncertain')
-             WHERE a.id=? AND a.state='failed'
-               AND a.outcome IN ('interrupted_by_restart','interrupted_by_cancellation')",
+             WHERE a.id=? AND ((a.state='failed'
+               AND a.outcome IN ('interrupted_by_restart','interrupted_by_cancellation'))
+               OR (a.state='held' AND l.owner IS NOT NULL))",
         ).bind(id).fetch_optional(pool).await
     }
 
@@ -292,13 +394,13 @@ impl Recovery {
         }
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let current: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM firmware_attempts WHERE id=? AND state='failed'
-                 AND outcome IN ('interrupted_by_restart','interrupted_by_cancellation'))
-             AND (? OR EXISTS(SELECT 1 FROM queue_site_leases l JOIN queue_jobs j ON j.id=l.job_id
-              WHERE l.owner=? AND l.generation=? AND j.state='uncertain'))",
+            "SELECT EXISTS(SELECT 1 FROM firmware_attempts WHERE id=?1
+                 AND ((state='failed' AND outcome IN ('interrupted_by_restart','interrupted_by_cancellation'))
+                      OR (state='held' AND ?2 IS NOT NULL)))
+             AND (?2 IS NULL OR EXISTS(SELECT 1 FROM queue_site_leases l JOIN queue_jobs j ON j.id=l.job_id
+              WHERE l.owner=?2 AND l.generation=?3 AND j.state='uncertain'))",
         )
         .bind(self.attempt_id)
-        .bind(self.owner.is_none())
         .bind(&self.owner)
         .bind(self.generation)
         .fetch_one(&mut *tx)
@@ -316,10 +418,12 @@ impl Recovery {
         if let Some(owner) = &self.owner {
             release(&mut tx, owner, "failed").await?;
         }
-        sqlx::query("UPDATE firmware_attempts SET outcome='recovery_verified' WHERE id=?")
-            .bind(self.attempt_id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE firmware_attempts SET state='failed',outcome='recovery_verified' WHERE id=?",
+        )
+        .bind(self.attempt_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -327,10 +431,9 @@ impl Recovery {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cleanup, SiteLease};
+    use super::*;
 
-    #[tokio::test]
-    async fn retained_held_attempt_lease_blocks_another_attempt() -> Result<(), sqlx::Error> {
+    async fn fixture() -> sqlx::Result<SqlitePool> {
         let db = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -345,13 +448,31 @@ mod tests {
         sqlx::query("INSERT INTO devices(id,ip,site_id,vendor,model,role,secret_id,secret_version) VALUES(1,'192.0.2.1',1,'tachyon','TNA-301','ap','s',1)")
             .execute(&db)
             .await?;
+        Ok(db)
+    }
+
+    #[tokio::test]
+    async fn held_attempt_blocks_until_startup_recovery_and_readback() -> sqlx::Result<()> {
+        let db = fixture().await?;
+        sqlx::query(
+            "INSERT INTO firmware_artifacts(sha256,filename,size) VALUES (?, 'test.bin', 1)",
+        )
+        .bind("a".repeat(64))
+        .execute(&db)
+        .await?;
+        sqlx::query("INSERT INTO firmware_attempts(id,device_id,artifact_sha256,model,starting_version,target_version,state)
+                     VALUES (10,1,?,'TNA-301','1','2','held')")
+            .bind("a".repeat(64)).execute(&db).await?;
         let cleanup = Cleanup::default();
         let mut tx = db.begin().await?;
-        let lease = SiteLease::reserve(&mut tx, &db, &cleanup, 1, 10)
-            .await?
-            .ok_or(sqlx::Error::RowNotFound)?;
+        let Reservation::Reserved(lease) =
+            SiteLease::reserve(&mut tx, &db, &cleanup, 1, 10).await?
+        else {
+            return Err(sqlx::Error::RowNotFound);
+        };
         tx.commit().await?;
-        lease.retain();
+        lease.hold().await?;
+        assert!(Recovery::pending(&db, 10).await?.is_some());
 
         let retained: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM queue_site_leases WHERE site_id='1' AND job_id IS NOT NULL)",
@@ -360,13 +481,83 @@ mod tests {
         .await?;
         assert!(retained, "held attempt must keep its site lease");
         let mut tx = db.begin().await?;
-        assert!(
-            SiteLease::reserve(&mut tx, &db, &cleanup, 1, 11)
-                .await?
-                .is_none()
-        );
+        assert!(matches!(
+            SiteLease::reserve(&mut tx, &db, &cleanup, 1, 11).await?,
+            Reservation::WriteOrRecoveryConflict
+        ));
         tx.rollback().await?;
+        reconcile(&db).await?;
+        reconcile(&db).await?;
+        let recovery = Recovery::pending(&db, 10)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?;
+        assert!(
+            recovery
+                .confirm(&db, &crate::auth::Admin::for_test(), "TNA-301", "2", "2")
+                .await?
+        );
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+        let Reservation::Reserved(lease) =
+            SiteLease::reserve(&mut tx, &db, &cleanup, 1, 11).await?
+        else {
+            return Err(sqlx::Error::RowNotFound);
+        };
+        tx.commit().await?;
+        lease.release().await?;
         cleanup.drain().await;
         Ok(())
+    }
+    #[tokio::test]
+    async fn only_background_read_leases_retry_in_a_new_transaction() -> sqlx::Result<()> {
+        let db = fixture().await?;
+        let cleanup = Cleanup::default();
+        sqlx::raw_sql(
+            "INSERT INTO queue_jobs VALUES (1,'poll','1','claimed',0,0);
+             INSERT INTO queue_site_leases VALUES ('1',1,'poll',999,1);
+             INSERT INTO queue_poll_jobs VALUES (1,1);",
+        )
+        .execute(&db)
+        .await?;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+        let miss = SiteLease::reserve(&mut tx, &db, &cleanup, 1, 10).await?;
+        assert!(matches!(miss, Reservation::PollOrBackupBusy));
+        tx.rollback().await?;
+        let until = Instant::now() + Duration::from_secs(12);
+        let (retry, released) = tokio::join!(wait_for_read_lease(miss, until), async {
+            let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+            release(&mut tx, "poll", "done").await?;
+            tx.commit().await
+        });
+        assert!(retry);
+        released?;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+        let Reservation::Reserved(lease) =
+            SiteLease::reserve(&mut tx, &db, &cleanup, 1, 10).await?
+        else {
+            return Err(sqlx::Error::RowNotFound);
+        };
+        let conflict = SiteLease::reserve(&mut tx, &db, &cleanup, 1, 11).await?;
+        assert!(matches!(conflict, Reservation::WriteOrRecoveryConflict));
+        tx.commit().await?;
+        assert!(!wait_for_read_lease(conflict, until).await);
+        lease.release().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supervised_step_finishes_after_response_receiver_is_dropped() {
+        let cleanup = Cleanup::default();
+        let (admit, response) = tokio::sync::oneshot::channel::<()>();
+        let (proceed, admitted) = tokio::sync::oneshot::channel();
+        let (finish, finished) = tokio::sync::oneshot::channel();
+        assert!(cleanup.spawn_step(1, async move {
+            assert!(admitted.await.is_ok());
+            assert!(admit.send(()).is_err());
+            let _ = finish.send(());
+        }));
+        drop(response);
+        assert!(proceed.send(()).is_ok());
+        cleanup.drain().await;
+        assert!(finished.await.is_ok());
     }
 }

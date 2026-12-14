@@ -103,6 +103,23 @@ def prepare_rollout(client, manager, fingerprint, sha, *, window_key, ramp_ordin
     return rollout, cpe_id, ap_id
 
 
+def step_and_wait(client, rollout_id, device_ids, **body):
+    path = f"/api/firmware/rollouts/{rollout_id}"
+    response = client.post(f"{path}/step", json=body, timeout=30)
+    assert response.status_code == 202, response.text
+    deadline = time.monotonic() + 30
+    while True:
+        rollout = client.get(path).raise_for_status().json()
+        succeeded = {
+            member["device_id"] for member in rollout["members"]
+            if member["status"] == "succeeded"
+        }
+        if succeeded.issuperset(device_ids):
+            return rollout
+        assert rollout["status"] != "held" and time.monotonic() < deadline, rollout
+        time.sleep(0.1)
+
+
 @pytest.mark.known_bug(
     reason="Python v1 does not implement the v2 Rust /api/firmware/rollouts API.",
     issue="https://github.com/sixtyops/manager/issues/1328",
@@ -124,7 +141,7 @@ def test_rollout_step_concurrency_validation_and_empty_body(target, admin_passwo
         assert client.post(path, json={"max_concurrent": 0}).status_code == 400
         assert client.post(path, json={"max_concurrent": 17}).status_code == 400
         response = client.post(path, timeout=300)
-        assert response.status_code == 200, response.text
+        assert response.status_code == 202, response.text
 
 
 @pytest.mark.known_bug(
@@ -160,15 +177,12 @@ def test_post_soak_cross_site_parallel_wave(target, admin_password):
         assert created.status_code == 201, created.text
         rollout = created.json()
         arm_firmware_attempt(client, rollout["plan_digest"], window)
-        response = client.post(f"/api/firmware/rollouts/{rollout['id']}/step", json={"max_concurrent": 2}, timeout=300)
-        assert response.status_code == 200, response.text
-        assert [entry[0] for entry in writes if entry[1] == "PUT"] == [CPE_IP, CPE2_IP]
-        assert response.json()["status"] == "running"
-        for expected in ([AP_IP], [AP2_IP]):
-            response = client.post(f"/api/firmware/rollouts/{rollout['id']}/step", json={"max_concurrent": 2}, timeout=300)
-            assert response.status_code == 200, response.text
-        assert response.json()["status"] == "complete"
-        assert [entry[0] for entry in writes if entry[1] == "PUT"] == [CPE_IP, CPE2_IP, AP_IP, AP2_IP]
+        first = step_and_wait(client, rollout["id"], [cpe_a, cpe_b], max_concurrent=2)
+        assert first["status"] == "running"
+        assert sorted(entry[0] for entry in writes if entry[1] == "PUT") == sorted((CPE_IP, CPE2_IP))
+        completed = step_and_wait(client, rollout["id"], [ap_a, ap_b], max_concurrent=2)
+        assert completed["status"] == "complete"
+        assert sorted(entry[0] for entry in writes if entry[1] == "PUT") == sorted(ips)
 
 
 @pytest.mark.known_bug(
@@ -200,9 +214,8 @@ def test_rollout_arms_once_snapshots_and_updates_cpe_before_ap(
         assert unarmed.status_code == 409
         assert writes == []
         arm_firmware_attempt(client, rollout["plan_digest"], window)
-        first = client.post(f"/api/firmware/rollouts/{rollout['id']}/step", timeout=300)
-        assert first.status_code == 200, first.text
-        assert first.json()["status"] == "running"
+        first = step_and_wait(client, rollout["id"], [cpe_id])
+        assert first["status"] == "running"
         assert [entry[0] for entry in writes if entry[1] == "PUT"] == [CPE_IP]
         with sqlite3.connect(manager.db_path) as database:
             assert database.execute(
@@ -214,11 +227,10 @@ def test_rollout_arms_once_snapshots_and_updates_cpe_before_ap(
         cpe_update = next(i for i, entry in enumerate(requests)
                           if entry[0] == CPE_IP and entry[1:3] == ("PUT", "/cgi.lua/update"))
         assert cpe_config < cpe_update
-        second = client.post(f"/api/firmware/rollouts/{rollout['id']}/step", timeout=300)
-        assert second.status_code == 200, second.text
-        assert second.json()["status"] == "complete"
+        second = step_and_wait(client, rollout["id"], [ap_id])
+        assert second["status"] == "complete"
         assert [entry[0] for entry in writes if entry[1] == "PUT"] == [CPE_IP, AP_IP]
-        assert [member["device_id"] for member in second.json()["members"]] == [cpe_id, ap_id]
+        assert [member["device_id"] for member in second["members"]] == [cpe_id, ap_id]
 
 
 @pytest.mark.known_bug(
@@ -242,7 +254,7 @@ def test_rollout_halts_on_failure_and_resume_retries_head_first(target, admin_pa
         login(client, "admin", admin_password)
         window = datetime.now(timezone.utc).date().isoformat()
         digest = sha256(b"rollout firmware image").hexdigest()
-        rollout, cpe_id, _ap_id = prepare_rollout(
+        rollout, cpe_id, ap_id = prepare_rollout(
             client, manager, fingerprint, digest, window_key=window,
         )
         arm_firmware_attempt(client, rollout["plan_digest"], window)
@@ -258,13 +270,10 @@ def test_rollout_halts_on_failure_and_resume_retries_head_first(target, admin_pa
             "resume_key": "retry-head-after-fault-clear",
         })
         assert resumed.status_code == 200, resumed.text
-        retried = client.post(f"/api/firmware/rollouts/{rollout['id']}/step", timeout=300)
-        assert retried.status_code == 200, retried.text
-        assert retried.json()["members"][0]["status"] == "succeeded", retried.json()
+        step_and_wait(client, rollout["id"], [cpe_id])
         assert [entry[0] for entry in writes if entry[1] == "PUT"] == [CPE_IP]
-        completed = client.post(f"/api/firmware/rollouts/{rollout['id']}/step", timeout=300)
-        assert completed.status_code == 200, completed.text
-        assert completed.json()["status"] == "complete"
+        completed = step_and_wait(client, rollout["id"], [ap_id])
+        assert completed["status"] == "complete"
         assert [entry[0] for entry in writes if entry[1] == "PUT"] == [CPE_IP, AP_IP]
 
 

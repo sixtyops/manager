@@ -1497,8 +1497,42 @@ async fn poll_does_not_yield_when_armed_user_is_disabled() -> Result<(), TestErr
 }
 
 #[tokio::test]
+async fn poll_and_backup_yield_to_an_armed_firmware_rollout() -> Result<(), TestError> {
+    let (_directory, queue) = setup().await?;
+    let site = add_poll_device(&queue.pool).await?.to_string();
+    sqlx::raw_sql(
+        "INSERT INTO users(id,username,password_hash,role) VALUES (1,'admin','x','admin');
+         INSERT INTO hardware_keys(id,user_id,credential_id,public_key_sec1,label)
+             VALUES (1,1,X'01',X'01','test');
+         INSERT INTO firmware_rollouts(id,status,window_key,cutoff_utc_ms,ramp_ordinal,job_id,plan_digest)
+             VALUES (1,'queued','w',(unixepoch()+60)*1000,1,'fw-1',printf('%064d',0));
+         INSERT INTO armed_grants(plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at)
+             SELECT plan_digest,window_key,1,1,1,unixepoch(),unixepoch()+60 FROM firmware_rollouts;
+         INSERT INTO firmware_rollout_devices
+             (rollout_id,position,device_id,site_id,kind,family,vendor,model,artifact_sha256,target_version)
+             SELECT 1,0,id,site_id,'ap','test',vendor,model,'test','2' FROM devices WHERE id=1;",
+    ).execute(&queue.pool).await?;
+
+    assert!(!poll_claim_is_ready(&queue, &site).await?);
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("backup", clock.at(100), 400)?;
+    assert!(
+        queue
+            .claim_backup(1, &site, "backup:1:0:daily-1", &request, || clock.at(100))
+            .await?
+            .is_none()
+    );
+
+    sqlx::query("UPDATE armed_grants SET revoked_at=unixepoch()")
+        .execute(&queue.pool)
+        .await?;
+    assert!(poll_claim_is_ready(&queue, &site).await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelled_firmware_keeps_moved_device_blocked_until_readback() -> Result<(), TestError> {
-    use crate::firmware::leases::{Cleanup, SiteLease};
+    use crate::firmware::leases::{Cleanup, Reservation, SiteLease};
     let (_directory, queue) = setup().await?;
     let site = add_poll_device(&queue.pool).await?.to_string();
     let clock = TestClock(Instant::now());
@@ -1513,9 +1547,11 @@ async fn cancelled_firmware_keeps_moved_device_blocked_until_readback() -> Resul
         sqlx::query("INSERT INTO firmware_attempts(id,device_id,artifact_sha256,model,starting_version,target_version,state)
                      VALUES (?,1,?,'TNA-303X','1','2','activating')")
             .bind(id).bind("a".repeat(64)).execute(&mut *tx).await?;
-        let lease = SiteLease::reserve(&mut tx, &queue.pool, &cleanup, 1, id)
-            .await?
-            .ok_or(TestError::NoReadyClaim)?;
+        let Reservation::Reserved(lease) =
+            SiteLease::reserve(&mut tx, &queue.pool, &cleanup, 1, id).await?
+        else {
+            return Err(TestError::NoReadyClaim);
+        };
         tx.commit().await?;
         assert!(
             queue
@@ -1584,11 +1620,10 @@ async fn cancelled_firmware_keeps_moved_device_blocked_until_readback() -> Resul
             .is_some()
     );
     let mut tx = queue.pool.begin_with("BEGIN IMMEDIATE").await?;
-    assert!(
-        SiteLease::reserve(&mut tx, &queue.pool, &cleanup, 1, 3)
-            .await?
-            .is_none()
-    );
+    assert!(matches!(
+        SiteLease::reserve(&mut tx, &queue.pool, &cleanup, 1, 3).await?,
+        Reservation::PollOrBackupBusy
+    ));
     Ok(())
 }
 
