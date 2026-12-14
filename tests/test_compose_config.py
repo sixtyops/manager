@@ -59,3 +59,17 @@ def test_image_runs_as_non_root_user():
     dockerfile = DOCKERFILE_PATH.read_text()
     assert "USER 10001:10001" in dockerfile
     assert "ENTRYPOINT [\"/usr/local/bin/sixtyops-manager\"]" in dockerfile
+
+
+def test_docker_build_sources_exist_in_the_build_context():
+    dockerfile = DOCKERFILE_PATH.read_text()
+    ignored = (ROOT / ".dockerignore").read_text().splitlines()
+    assert "COPY static/favicon.svg ./static/" in dockerfile
+    assert "COPY rust/src ./rust/src" in dockerfile
+    assert (ROOT / "static/favicon.svg").is_file()
+    assert (ROOT / "rust/src/ui/assets/v2.css").is_file()
+    assert (ROOT / "rust/src/ui/assets/v2.js").is_file()
+    assert "static/favicon.svg" not in ignored
+    assert "rust/src/ui/assets/v2.css" not in ignored
+    assert "rust/src/ui/assets/v2.js" not in ignored
+    assert "MANAGER_KEY_DIR" not in dockerfile

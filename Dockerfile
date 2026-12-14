@@ -8,7 +8,7 @@ WORKDIR /src
 COPY rust/Cargo.toml rust/Cargo.lock rust/build.rs ./rust/
 COPY rust/src ./rust/src
 COPY rust/migrations ./rust/migrations
-COPY static/favicon.svg static/v2.css static/v2.js ./static/
+COPY static/favicon.svg ./static/
 RUN CC_x86_64_unknown_linux_musl=musl-gcc \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld" \
     cargo build --manifest-path rust/Cargo.toml --release --locked \
@@ -29,8 +29,7 @@ COPY --from=build --chown=manager:manager \
 
 ENV MANAGER_HOST=127.0.0.1 \
     MANAGER_PORT=8000 \
-    MANAGER_DB_PATH=/app/data/manager.db \
-    MANAGER_KEY_DIR=/app/keys
+    MANAGER_DB_PATH=/app/data/manager.db
 EXPOSE 8000
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/sixtyops-manager"]
