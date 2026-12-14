@@ -16,7 +16,7 @@ procedures do not extend Manager authority.
 - **Vertical slices only:** Never queue a slice that adds new `dead_code` suppressions, `#[cfg(test)]`-only production vendor drivers, orphaned files under `rust/src/`, or empty `&[]` proof tables without a wired production caller.
 - **Deterministic linter first:** Run `python3 scripts/lint_manager.py` and Cargo/pytest checks before opening a PR. Prefer tightening deterministic lint rules over extra agentic review rounds.
 - **Terse PRs and comments:** Keep PR descriptions, issue updates, and review comments terse—code is what matters. Start the PR body with `## Prompt` quoting the exact prompt.
-- **Documentation model rule:** Only **Opus** or **Sol** may update documentation (`AGENTS.md`, `CLAUDE.md`, `docs/**`, SOPs, design notes, READMEs). Never use Luna or Haiku for docs.
+- **Documentation model rule:** Only **Neon** (preferred), **Astra**, or **Fable** may update documentation (`AGENTS.md`, `CLAUDE.md`, `docs/**`, SOPs, design notes, READMEs). Never use Luna or Haiku for docs; test other models before allowing them on docs.
 - **v1-aligned UI & YubiKey arming:** Keep Manager 2.0 UI close to Python v1 (`monitor.html` + `UI_STYLE_GUIDE.md`), and require physical hardware YubiKey (FIDO2/WebAuthn) arming at the activation boundary for fleet-mutating work.
 
 ## Feature owner model

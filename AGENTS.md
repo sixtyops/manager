@@ -178,7 +178,7 @@ Other agents never merge.
   runner, `updater/scheduler.py`, `updater/rollout_gate.py`, or
   `updater/database.py`. Also split a slice that plans more than about 300
   changed lines of engine code.
-- For each engine slice, write a terse one-page design note (Opus or Sol only; never Luna) listing every write boundary, state, and fail-closed rule. Use only Manager's data and direct device APIs. Send one narrow hard open question to the advisor (see Models) at medium reasoning. Ask the reviewer to check the code against the note.
+- For each engine slice, write a terse one-page design note (Neon preferred, or Astra/Fable; never Luna) listing every write boundary, state, and fail-closed rule. Use only Manager's data and direct device APIs. Send one narrow hard open question to the advisor (see Models) at medium reasoning. Ask the reviewer to check the code against the note.
 - Require the first review to list every finding at once and mark each one
   `BLOCKING` or `NON-BLOCKING`. Treat wording, link, and test-name findings as
   `NON-BLOCKING`.
@@ -195,9 +195,9 @@ Other agents never merge.
 
 ## Models
 
-- **Documentation updates** (`AGENTS.md`, `CLAUDE.md`, `docs/**`, SOPs, design notes, READMEs): **Opus** or **Sol** only. Lower models (**Luna**, **Haiku**) must never update documentation.
+- **Documentation updates** (`AGENTS.md`, `CLAUDE.md`, `docs/**`, SOPs, design notes, READMEs): **Neon** (preferred), **Astra**, or **Fable** only. Lower models (**Luna**, **Haiku**) must never update documentation; test other models before allowing them on docs.
 - **Code:** Luna is the default for bounded code slices; use Sol or Opus for complex code, risky paths, or after Luna fails a named step.
-- **Advisor:** one per architecture decision from the other provider: a Claude owner asks Astra; a Codex owner asks Fable. Never ask both. Fable and Astra are never peers.
+- **Advisor:** one per architecture decision from the other provider: a Claude owner asks Astra; a Codex owner asks Fable. Never ask both. Fable and Astra are never coding peers.
 - Ask the operator for major product and safety decisions with a recommendation, or when strongly disagreeing with the advisor design.
 - Verify installed provider, model, and reasoning IDs before launch.
 
