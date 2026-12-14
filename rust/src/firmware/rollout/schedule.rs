@@ -12,7 +12,6 @@ use jiff::{
     tz::TimeZone,
 };
 use serde_json::{Value, json};
-use sqlx::SqlitePool;
 
 use crate::auth::Admin;
 
@@ -47,7 +46,7 @@ impl ScheduleError {
 
 /// Read the schedule settings and resolve the active or next window.
 pub(crate) async fn resolve_next(
-    db: &SqlitePool,
+    db: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
     now_utc_ms: i64,
     ramp_ordinal: Option<i64>,
 ) -> Result<ScheduledWindow, ScheduleError> {

@@ -75,15 +75,31 @@ fn verify_assertion(
     Ok(count)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DispatchJobKind {
+    FirmwareRollout,
+    ConfigJob,
+}
+
+impl DispatchJobKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::FirmwareRollout => "firmware_rollout",
+            Self::ConfigJob => "config_job",
+        }
+    }
+}
+
 /// Confirm that a grant is available for this exact plan and window.
 pub(crate) async fn require_active_grant(
     conn: &mut SqliteConnection,
     plan_digest: &str,
     window_key: &str,
+    job_kind: DispatchJobKind,
     job_id: i64,
 ) -> Result<i64, ArmingError> {
-    let id = sqlx::query_scalar::<_, i64>("SELECT g.id FROM armed_grants g JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL AND g.expires_at > unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?) ORDER BY g.armed_at DESC LIMIT 1")
-        .bind(plan_digest).bind(window_key).bind(job_id).fetch_optional(conn).await?;
+    let id = sqlx::query_scalar::<_, i64>("SELECT g.id FROM armed_grants g JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL AND g.expires_at > unixepoch() AND ((g.consumed_at IS NULL AND b.grant_id IS NULL) OR (b.job_kind=? AND b.job_id=?)) ORDER BY g.armed_at DESC LIMIT 1")
+        .bind(plan_digest).bind(window_key).bind(job_kind.as_str()).bind(job_id).fetch_optional(conn).await?;
     id.ok_or(ArmingError::Rejected)
 }
 
@@ -104,10 +120,11 @@ pub(crate) async fn consume_fresh_grant(
     Ok(id)
 }
 
-pub(crate) async fn bind_rollout_grant(
+pub(crate) async fn bind_dispatch_grant(
     conn: &mut SqliteConnection,
     plan_digest: &str,
     window_key: &str,
+    job_kind: DispatchJobKind,
     job_id: i64,
     first_step: bool,
 ) -> Result<(i64, bool), ArmingError> {
@@ -117,13 +134,13 @@ pub(crate) async fn bind_rollout_grant(
          JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' \
          LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id \
          WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL \
-           AND g.expires_at>unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?) \
+           AND g.expires_at>unixepoch() AND ((g.consumed_at IS NULL AND b.grant_id IS NULL) OR (b.job_kind=? AND b.job_id=?)) \
            AND (?=0 OR g.consumed_at IS NULL) \
          ORDER BY g.armed_at DESC LIMIT 1",
     )
     .bind(plan_digest)
     .bind(window_key)
-    .bind(job_id)
+    .bind(job_kind.as_str()).bind(job_id)
     .bind(first_step)
     .fetch_optional(&mut *conn)
     .await?;
@@ -146,18 +163,19 @@ pub(crate) async fn bind_rollout_grant(
         return Err(ArmingError::Rejected);
     }
     sqlx::query(
-        "INSERT INTO armed_grant_dispatch_bindings (grant_id, job_id) VALUES (?, ?) \
+        "INSERT INTO armed_grant_dispatch_bindings (grant_id, job_kind, job_id) VALUES (?, ?, ?) \
          ON CONFLICT(grant_id) DO NOTHING",
     )
     .bind(id)
+    .bind(job_kind.as_str())
     .bind(job_id)
     .execute(&mut *conn)
     .await?;
     let bound: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM armed_grant_dispatch_bindings WHERE grant_id=? AND job_id=?)",
+        "SELECT EXISTS(SELECT 1 FROM armed_grant_dispatch_bindings WHERE grant_id=? AND job_kind=? AND job_id=?)",
     )
     .bind(id)
-    .bind(job_id)
+    .bind(job_kind.as_str()).bind(job_id)
     .fetch_one(&mut *conn)
     .await?;
     if !bound {
@@ -172,22 +190,14 @@ pub(crate) async fn rollout_grant_is_active(
     conn: &mut SqliteConnection,
     plan_digest: &str,
     window_key: &str,
+    job_kind: DispatchJobKind,
     rollout_id: i64,
 ) -> Result<bool, ArmingError> {
-    let active: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM armed_grants g \
-         JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL \
-         JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' \
-         LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id \
-         WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL \
-           AND g.expires_at>unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?))",
-    )
-    .bind(plan_digest)
-    .bind(window_key)
-    .bind(rollout_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok(active)
+    match require_active_grant(conn, plan_digest, window_key, job_kind, rollout_id).await {
+        Ok(_) => Ok(true),
+        Err(ArmingError::Rejected) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// True when one specific grant is still usable by an enabled admin.

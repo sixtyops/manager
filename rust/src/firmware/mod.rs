@@ -44,17 +44,26 @@ mod framing;
 mod policy;
 mod reclaim;
 mod rollout;
+mod sources;
 mod stage;
+mod targets;
 
 const MAX_IMAGE: usize = 500 * 1024 * 1024;
 const MAX_BODY: usize = MAX_IMAGE + 4096;
 const MAX_STORAGE: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_BLOBS: usize = 4096;
 const STAGING: &str = ".upload-";
+const UPLOAD_DEADLINE: Duration = Duration::from_secs(300);
 const DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 enum Error {
+    #[error("The vendor release or download failed verification.")]
+    Vendor,
+    #[error("{0}")]
+    Conflict(&'static str),
+    #[error("Confirm the older target version.")]
+    Downgrade,
     #[error(transparent)]
     Auth(#[from] AuthError),
     #[error("Send one file and its SHA-256 checksum.")]
@@ -103,7 +112,13 @@ impl IntoResponse for Error {
             Self::Busy => StatusCode::TOO_MANY_REQUESTS,
             Self::Timeout => StatusCode::REQUEST_TIMEOUT,
             Self::Missing => StatusCode::NOT_FOUND,
-            Self::FilenameConflict => StatusCode::CONFLICT,
+            Self::Vendor => StatusCode::BAD_GATEWAY,
+            Self::Downgrade => return (
+                StatusCode::CONFLICT,
+                Json(json!({"detail": self.to_string(), "code":"downgrade_requires_confirmation"})),
+            )
+                .into_response(),
+            Self::Conflict(_) | Self::FilenameConflict => StatusCode::CONFLICT,
             Self::Io(_) | Self::Database(_) | Self::Task(_) => {
                 tracing::error!(error = ?self, "firmware.storage_failed");
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -118,6 +133,7 @@ pub(crate) struct Store {
     database: SqlitePool,
     recovery: SecretStore,
     directory: Arc<Path>,
+    fetch_permit: Arc<Semaphore>,
     io_permit: Arc<Semaphore>,
 }
 
@@ -133,6 +149,7 @@ impl Store {
             database: recovery.database.clone(),
             recovery,
             directory: directory.into(),
+            fetch_permit: Arc::new(Semaphore::new(1)),
             io_permit: Arc::new(Semaphore::new(1)),
         };
         store.reclaim(None).await?;
@@ -162,7 +179,7 @@ impl Store {
     }
 }
 
-fn hex_digest(hash: Sha256) -> String {
+fn hex_digest(hash: impl Digest) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     hash.finalize()
         .into_iter()
@@ -209,6 +226,11 @@ impl Artifact {
 
 pub(crate) fn router(store: Store) -> Router {
     Router::new()
+        .route("/api/firmware/fetch", post(sources::fetch))
+        .route("/api/firmware/releases", get(targets::releases))
+        .route("/api/firmware/targets", post(targets::pin))
+        .route("/api/firmware/plan-preview", get(rollout::auto::preview))
+        .route("/api/firmware/rollouts/auto", post(rollout::auto::create))
         .route("/api/firmware/approve", post(approve))
         .route("/api/firmware/next-window", get(rollout::next_window))
         .route("/api/firmware/eligibility", get(eligibility))
@@ -260,12 +282,23 @@ async fn upload(
     }
     let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
     let (framing, multipart) = Framing::multipart(request).await?;
-    let (staged, filename, digest, size) =
-        timeout(DEADLINE, receive(multipart, &framing, &store.directory))
-            .await
-            .map_err(|_| Error::Timeout)??;
+    let (staged, filename, digest, size) = timeout(
+        UPLOAD_DEADLINE,
+        receive(multipart, &framing, &store.directory),
+    )
+    .await
+    .map_err(|_| Error::Timeout)??;
     // The HTTP write gate drains uploads before restore clears their markers.
-    if let Err(error) = publish(&store, &actor, staged, &filename, &digest, size).await {
+    if let Err(error) = publish(
+        &store,
+        Publication::Upload(&actor),
+        staged,
+        &filename,
+        &digest,
+        size,
+    )
+    .await
+    {
         if let Err(cleanup) = store.reclaim(Some(&digest)).await {
             tracing::error!(error = ?cleanup, "firmware.cleanup_failed");
         }
@@ -276,9 +309,14 @@ async fn upload(
     ))
 }
 
+enum Publication<'a> {
+    Upload(&'a InventoryActor),
+    Fetch(&'a sources::Release, Option<&'a Admin>),
+}
+
 async fn publish(
     store: &Store,
-    actor: &InventoryActor,
+    publication: Publication<'_>,
     staged: TempPath,
     filename: &str,
     digest: &str,
@@ -310,17 +348,24 @@ async fn publish(
     .bind(size)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some(id) = id {
-        actor.record(&mut tx, "firmware.upload", id).await?;
+    let artifact_id = if let Some(id) = id {
+        if let Publication::Upload(actor) = publication {
+            actor.record(&mut tx, "firmware.upload", id).await?;
+        }
+        id
     } else {
-        let existing: String =
-            sqlx::query_scalar("SELECT filename FROM firmware_artifacts WHERE sha256 = ?")
+        let (id, existing, bytes): (i64, String, i64) =
+            sqlx::query_as("SELECT id, filename, size FROM firmware_artifacts WHERE sha256 = ?")
                 .bind(digest)
                 .fetch_one(&mut *tx)
                 .await?;
-        if existing != filename {
+        if existing != filename || bytes != size {
             return Err(Error::FilenameConflict);
         }
+        id
+    };
+    if let Publication::Fetch(release, admin) = publication {
+        release.record(&mut tx, admin, artifact_id, digest).await?;
     }
     sqlx::query("DELETE FROM firmware_pending_uploads WHERE sha256 = ?")
         .bind(digest)
@@ -349,6 +394,18 @@ fn install(staged: TempPath, directory: &Path, path: &Path) -> Result<(), Error>
     Ok(())
 }
 
+async fn staging(dir: &Path) -> Result<(File, TempPath), Error> {
+    let directory = dir.to_owned();
+    let (file, path) = spawn_blocking(move || {
+        tempfile::Builder::new()
+            .prefix(STAGING)
+            .tempfile_in(directory)
+    })
+    .await??
+    .into_parts();
+    Ok((File::from_std(file), path))
+}
+
 async fn receive(
     mut body: Multipart,
     framing: &Framing,
@@ -369,15 +426,7 @@ async fn receive(
                     .filter(|name| policy::filename(name))
                     .ok_or(Error::InvalidUpload)?
                     .to_owned();
-                let directory = dir.to_owned();
-                let (file, path) = spawn_blocking(move || {
-                    tempfile::Builder::new()
-                        .prefix(STAGING)
-                        .tempfile_in(directory)
-                })
-                .await??
-                .into_parts();
-                let mut file = File::from_std(file);
+                let (mut file, path) = staging(dir).await?;
                 let mut hash = Sha256::new();
                 let mut size = 0;
                 while let Some(bytes) = field.chunk().await? {
@@ -467,6 +516,18 @@ async fn approve(
         return Err(Error::Missing);
     }
     let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
+    record_approval(&mut tx, &admin, &input, &running_version, &target_version).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "approved": true })))
+}
+
+async fn record_approval(
+    conn: &mut sqlx::SqliteConnection,
+    admin: &Admin,
+    input: &Match,
+    running_version: &str,
+    target_version: &str,
+) -> Result<(), Error> {
     let approval = sqlx::query_scalar::<_, i64>(
         "INSERT INTO firmware_approvals (sha256, vendor, model, running_version, target_version)
          VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id",
@@ -476,18 +537,17 @@ async fn approve(
     .bind(&input.model)
     .bind(running_version)
     .bind(target_version)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?;
     if let Some(id) = approval {
-        let action = if input.allow_downgrade && policy::is_downgrade(&input) {
+        let action = if input.allow_downgrade && policy::is_downgrade(input) {
             "firmware.approve_downgrade"
         } else {
             "firmware.approve"
         };
-        admin.record(&mut tx, action, id).await?;
+        admin.record(conn, action, id).await?;
     }
-    tx.commit().await?;
-    Ok(Json(json!({ "approved": true })))
+    Ok(())
 }
 
 async fn eligibility(
@@ -568,7 +628,7 @@ mod downgrade_tests {
         (app, store, sha256)
     }
 
-    async fn call(
+    pub(super) async fn call(
         mut app: impl ServiceExt<
             Request,
             Response = axum::response::Response,

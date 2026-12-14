@@ -45,12 +45,12 @@ pub(super) async fn grant_is_active(
          JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' \
          LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id \
          WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL \
-           AND g.expires_at>unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?) \
+           AND g.expires_at>unixepoch() AND ((g.consumed_at IS NULL AND b.grant_id IS NULL) OR (b.job_kind=? AND b.job_id=?)) \
            AND (?=0 OR g.consumed_at IS NULL))",
     )
     .bind(&rollout.plan_digest)
     .bind(&rollout.window_key)
-    .bind(rollout.id)
+    .bind(crate::arming::DispatchJobKind::FirmwareRollout.as_str()).bind(rollout.id)
     .bind(first)
     .fetch_one(db)
     .await

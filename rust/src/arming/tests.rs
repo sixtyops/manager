@@ -662,6 +662,7 @@ fn scheduled_grant_expiry_caps_at_cutoff_and_rejects_far_or_stale_windows() {
 
 #[tokio::test]
 async fn bound_grant_stops_counting_after_demotion_revocation_or_key_revoke() {
+    let kind = crate::arming::DispatchJobKind::FirmwareRollout;
     let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
     crate::bootstrap::storage::MIGRATIONS
         .run(&pool)
@@ -694,14 +695,14 @@ async fn bound_grant_stops_counting_after_demotion_revocation_or_key_revoke() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id, job_id) VALUES (?, 7)")
+    sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id, job_kind, job_id) VALUES (?, 'firmware_rollout', 7)")
         .bind(grant_id)
         .execute(&pool)
         .await
         .unwrap();
     let mut conn = pool.acquire().await.unwrap();
     assert!(
-        super::rollout_grant_is_active(&mut conn, &digest, "sched:w", 7)
+        super::rollout_grant_is_active(&mut conn, &digest, "sched:w", kind, 7)
             .await
             .unwrap()
     );
@@ -712,7 +713,7 @@ async fn bound_grant_stops_counting_after_demotion_revocation_or_key_revoke() {
         .await
         .unwrap();
     assert!(
-        !super::rollout_grant_is_active(&mut conn, &digest, "sched:w", 7)
+        !super::rollout_grant_is_active(&mut conn, &digest, "sched:w", kind, 7)
             .await
             .unwrap()
     );
@@ -722,7 +723,7 @@ async fn bound_grant_stops_counting_after_demotion_revocation_or_key_revoke() {
         .await
         .unwrap();
     assert!(
-        super::rollout_grant_is_active(&mut conn, &digest, "sched:w", 7)
+        super::rollout_grant_is_active(&mut conn, &digest, "sched:w", kind, 7)
             .await
             .unwrap()
     );
@@ -733,7 +734,7 @@ async fn bound_grant_stops_counting_after_demotion_revocation_or_key_revoke() {
         .await
         .unwrap();
     assert!(
-        !super::rollout_grant_is_active(&mut conn, &digest, "sched:w", 7)
+        !super::rollout_grant_is_active(&mut conn, &digest, "sched:w", kind, 7)
             .await
             .unwrap()
     );
@@ -911,7 +912,7 @@ async fn revoking_key_marks_consumed_bound_grants_revoked() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id, job_id) VALUES (?, 7)")
+    sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id, job_kind, job_id) VALUES (?, 'firmware_rollout', 7)")
         .bind(grant_id)
         .execute(&pool)
         .await
