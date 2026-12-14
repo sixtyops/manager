@@ -10,6 +10,7 @@ use crate::{
     admission::{ClaimWriter, clock},
     config_jobs::health::{Evidence, EvidenceSource, GateInput, Roster, Stamped},
     config_jobs::runner::{BoxFut, ReconcileOutcome, StageExecutor, WriteOutcome},
+    firmware::leases::pending_firmware_recovery,
     queue::{DispatchFence, Lease, Queue},
     read_contract::{Credential, ExpectedIdentity, ReadOutcome, Role, Target},
     recovery::SecretStore,
@@ -48,15 +49,17 @@ impl TachyonExecutor {
                 i64,
                 String,
             ),
-        >(
+        >(concat!(
             "SELECT w.target_id, d.ip, d.model, d.verified_serial, d.pinned_fingerprint,
                     d.secret_id, d.secret_version, a.intent_json
              FROM config_write_attempts w
              JOIN config_job_admission a ON a.job_id = w.job_id
              JOIN devices d ON d.id = w.target_id
              WHERE w.id = ? AND w.job_id = ? AND w.outcome IS NULL
-               AND d.vendor = 'tachyon' COLLATE NOCASE AND d.role = 'ap'",
-        )
+               AND d.vendor = 'tachyon' COLLATE NOCASE AND d.role = 'ap'
+                   AND NOT ",
+            pending_firmware_recovery!("d.id")
+        ))
         .bind(attempt_id)
         .bind(job_id)
         .fetch_optional(&self.pool)
@@ -263,8 +266,9 @@ impl TachyonExecutor {
         let observed = async {
             let target_id = targets.first().copied().filter(|_| targets.len() == 1)?;
             let row = sqlx::query_as::<_, (String, String, Option<String>, Option<Vec<u8>>, String, i64)>(
-                "SELECT d.ip, d.model, d.verified_serial, d.pinned_fingerprint, d.secret_id, d.secret_version
-                 FROM devices d WHERE d.id = ? AND d.vendor = 'tachyon' COLLATE NOCASE AND d.role = 'ap'",
+                concat!("SELECT d.ip, d.model, d.verified_serial, d.pinned_fingerprint, d.secret_id, d.secret_version
+                 FROM devices d WHERE d.id = ? AND d.vendor = 'tachyon' COLLATE NOCASE AND d.role = 'ap'
+                   AND NOT ", pending_firmware_recovery!("d.id")),
             )
             .bind(target_id)
             .fetch_optional(&self.pool)
@@ -364,12 +368,14 @@ impl TachyonExecutor {
                 String,
                 Vec<u8>,
             ),
-        >(
+        >(concat!(
             "SELECT d.ip, d.model, d.firmware_version, d.verified_serial, d.pinned_fingerprint,
                     d.secret_id, d.secret_version, a.intent_json, a.intent_digest
              FROM devices d JOIN config_job_admission a ON a.job_id = ?
-             WHERE d.id = ? AND d.vendor = 'tachyon' COLLATE NOCASE AND d.role = 'ap'",
-        )
+             WHERE d.id = ? AND d.vendor = 'tachyon' COLLATE NOCASE AND d.role = 'ap'
+                   AND NOT ",
+            pending_firmware_recovery!("d.id")
+        ))
         .bind(job_id)
         .bind(target_id)
         .fetch_optional(&self.pool)

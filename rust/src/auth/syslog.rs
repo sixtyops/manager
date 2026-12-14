@@ -29,13 +29,32 @@ impl SyslogTarget {
     }
 }
 
+const CURSOR: &str = "audit_syslog_last_sent_id";
+const TCP_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) async fn cursor(pool: &SqlitePool) -> sqlx::Result<i64> {
+    let value: String = sqlx::query_scalar(
+        "INSERT INTO settings(key,value) VALUES (?, (SELECT COALESCE(MAX(id),0) FROM audit_events))
+         ON CONFLICT(key) DO UPDATE SET value=settings.value RETURNING value",
+    )
+    .bind(CURSOR)
+    .fetch_one(pool)
+    .await?;
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id >= 0)
+        .ok_or_else(|| sqlx::Error::Protocol("Invalid audit syslog cursor".into()))
+}
+
 pub(crate) fn start_audit_syslog_forwarder(
     pool: SqlitePool,
     target: SyslogTarget,
     mut shutdown: watch::Receiver<bool>,
-) {
+    mut last_sent_id: i64,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut last_sent_id = 0_i64;
+        let mut udp = None;
         let mut backoff = Backoff::default();
         loop {
             let rows = tokio::select! {
@@ -78,22 +97,30 @@ pub(crate) fn start_audit_syslog_forwarder(
                     sd,
                     action
                 );
-                let send_result = tokio::select! {
-                    () = shutdown_signal(&mut shutdown) => break,
-                    result = send(&target, line.as_bytes()) => result,
-                };
-                if send_result.is_err() {
-                    tracing::warn!(event_id = id, "audit syslog send failed");
+                if *shutdown.borrow() {
+                    return;
+                }
+                if let Err(error) = send(&target, &mut udp, line.as_bytes()).await {
+                    tracing::warn!(event_id = id, %error, "audit syslog send failed");
                     if wait_backoff(&mut backoff, &mut shutdown).await {
                         return;
                     }
                     break;
                 }
+                // Retry the checkpoint without sending the same alert again.
+                while let Err(error) = sqlx::query(
+                    "INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+                ).bind(CURSOR).bind(id.to_string()).execute(&pool).await {
+                    tracing::warn!(event_id = id, %error, "audit syslog checkpoint failed");
+                    if wait_backoff(&mut backoff, &mut shutdown).await {
+                        return;
+                    }
+                }
                 last_sent_id = id;
                 backoff.reset();
             }
         }
-    });
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -131,16 +158,29 @@ fn sd_escape(s: &str) -> String {
         .replace('"', "\\\"")
         .replace(']', "\\]")
 }
-async fn send(target: &SyslogTarget, bytes: &[u8]) -> std::io::Result<()> {
+async fn send(
+    target: &SyslogTarget,
+    udp: &mut Option<UdpSocket>,
+    bytes: &[u8],
+) -> std::io::Result<()> {
     match target {
-        SyslogTarget::Udp(addr) => UdpSocket::bind("0.0.0.0:0")
-            .await?
-            .send_to(bytes, addr)
-            .await
-            .map(|_| ()),
+        SyslogTarget::Udp(addr) => {
+            let socket = match udp {
+                Some(socket) => socket,
+                None => udp.insert(
+                    UdpSocket::bind(if addr.is_ipv4() {
+                        "0.0.0.0:0"
+                    } else {
+                        "[::]:0"
+                    })
+                    .await?,
+                ),
+            };
+            socket.send_to(bytes, addr).await.map(|_| ())
+        }
         SyslogTarget::Tcp(addr) => {
-            let mut stream = TcpStream::connect(addr).await?;
-            stream.write_all(bytes).await
+            let mut stream = tokio::time::timeout(TCP_TIMEOUT, TcpStream::connect(addr)).await??;
+            tokio::time::timeout(TCP_TIMEOUT, stream.write_all(bytes)).await?
         }
     }
 }
@@ -151,7 +191,7 @@ mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[tokio::test]
-    async fn sends_committed_audit_row_as_rfc5424() {
+    async fn first_boot_skips_history_and_restart_sends_only_pending_rfc5424_events() {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let db = crate::bootstrap::storage::Database::open(&dir.path().join("manager.db"))
@@ -159,19 +199,57 @@ mod tests {
             .unwrap();
         sqlx::query("INSERT INTO audit_events(actor,request_id,action,target) VALUES ('alice','req-1','security.test','target-1')").execute(db.pool()).await.unwrap();
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket.set_broadcast(false).unwrap();
-        let addr = socket.local_addr().unwrap();
-        let (_stop, receiver) = watch::channel(false);
-        start_audit_syslog_forwarder(db.pool().clone(), SyslogTarget::Udp(addr), receiver);
-        let mut buf = [0_u8; 2048];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+        let target = SyslogTarget::Udp(socket.local_addr().unwrap());
+        for id in [2, 3] {
+            if id == 3 {
+                insert_event(db.pool()).await;
+            }
+            let initial = cursor(db.pool()).await.unwrap();
+            assert_eq!(initial, id - 1);
+            let (stop, receiver) = watch::channel(false);
+            let task =
+                start_audit_syslog_forwarder(db.pool().clone(), target.clone(), receiver, initial);
+            if id == 2 {
+                insert_event(db.pool()).await;
+            }
+            let mut buf = [0_u8; 2048];
+            let (n, _) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let msg = std::str::from_utf8(&buf[..n]).unwrap();
+            assert!(msg.starts_with("<130>1 "));
+            assert!(msg.contains(&format!("event_id=\"{id}\"")));
+            assert!(msg.contains("action=\"security.test\""));
+            stop.send_replace(true);
+            task.await.unwrap();
+            assert_eq!(cursor(db.pool()).await.unwrap(), id);
+            assert_eq!(
+                socket.try_recv(&mut buf).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    async fn insert_event(pool: &SqlitePool) {
+        sqlx::query("INSERT INTO audit_events(request_id,action) VALUES ('req','security.test')")
+            .execute(pool)
             .await
-            .unwrap()
             .unwrap();
-        let msg = std::str::from_utf8(&buf[..n]).unwrap();
-        assert!(msg.starts_with("<130>1 "));
-        assert!(msg.contains("event_id=\"1\""));
-        assert!(msg.contains("action=\"security.test\""));
+    }
+
+    #[tokio::test]
+    async fn stalled_tcp_peer_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = SyslogTarget::Tcp(listener.local_addr().unwrap());
+        let bytes = vec![0; 16 * 1024 * 1024];
+        let mut udp = None;
+        let (_peer, result) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(listener.accept(), send(&target, &mut udp, &bytes))
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 }
 #[test]

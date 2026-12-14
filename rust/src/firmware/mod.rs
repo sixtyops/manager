@@ -41,6 +41,7 @@ mod catalog;
 mod dispatch;
 mod eligibility;
 mod framing;
+pub(crate) mod leases;
 mod policy;
 mod reclaim;
 mod rollout;
@@ -135,6 +136,8 @@ pub(crate) struct Store {
     directory: Arc<Path>,
     fetch_permit: Arc<Semaphore>,
     io_permit: Arc<Semaphore>,
+    readback_permit: Arc<Semaphore>,
+    pub(crate) cleanup: leases::Cleanup,
 }
 
 impl Store {
@@ -150,7 +153,9 @@ impl Store {
             recovery,
             directory: directory.into(),
             fetch_permit: Arc::new(Semaphore::new(1)),
+            cleanup: leases::Cleanup::default(),
             io_permit: Arc::new(Semaphore::new(1)),
+            readback_permit: Arc::new(Semaphore::new(1)),
         };
         store.reclaim(None).await?;
         Ok(store)
@@ -236,6 +241,10 @@ pub(crate) fn router(store: Store) -> Router {
         .route("/api/firmware/eligibility", get(eligibility))
         .route("/api/firmware/attempts", post(dispatch::create_attempt))
         .route("/api/firmware/attempts/{id}", get(dispatch::get_attempt))
+        .route(
+            "/api/firmware/attempts/{id}/readback",
+            post(dispatch::readback),
+        )
         .route(
             "/api/firmware/rollouts",
             post(rollout::create_rollout).get(rollout::list_rollouts),

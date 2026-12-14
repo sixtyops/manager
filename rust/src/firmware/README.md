@@ -42,3 +42,17 @@ Database backups include image metadata and checksums. Keep the blob
 directory with the backups. Restore clears all approvals and upload markers.
 An administrator must approve each image again through the API. Manager records each new
 approval in the audit log. An absent or changed blob makes an image ineligible.
+
+## Read back an interrupted attempt
+
+The site stays reserved after an interrupted firmware write. An administrator
+can send `POST /api/firmware/attempts/{id}/readback` with the Manager origin
+and no request body. Manager waits for the boot delay, authenticates using
+the approved TLS pin and verified serial, and reads the running version and
+boot banks. It sends no device write.
+
+Manager releases the lease only if the running and active bank versions
+match the starting or target version. HTTP 200 includes the running version.
+The attempt remains failed and the rollout stays held for operator review.
+If verification fails, check device connectivity and identity before trying
+the readback again.
