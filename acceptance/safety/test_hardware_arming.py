@@ -240,3 +240,11 @@ def test_hardware_key_register_arm_replay_and_revoke(manager, admin_password):
         revoked_proof = _assertion(key, origin, staged_revoked.json()["challenge"], 3)
         revoked_proof.update(challenge_id=staged_revoked.json()["id"], credential_id=_b64(credential_id))
         assert client.post("/api/arming/verify", json=revoked_proof).status_code == 400
+
+        second_key_id = registered.json()["id"]
+        last_key = client.post(assertion_path, json={"operation": "revoke", "key_id": second_key_id})
+        assert last_key.status_code == 200, last_key.text
+        last_proof = _assertion(second_key, origin, last_key.json()["challenge"], 2)
+        last_proof.update(challenge_id=last_key.json()["id"], credential_id=_b64(second_credential))
+        denied = client.request("DELETE", f"/api/arming/keys/{second_key_id}", json=last_proof)
+        assert denied.status_code == 409, denied.text
