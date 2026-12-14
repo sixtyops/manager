@@ -251,6 +251,8 @@ function switchTab(name) {
   for (const panel of $$('.tab-panel')) {
     panel.hidden = panel.id !== `panel-${name}`;
   }
+  // Open each tab at the top, not at the last tab's scroll offset.
+  window.scrollTo(0, 0);
   updateFleetAutoRefresh();
   if (name === 'settings') loadSettingsTab();
   if (name === 'firmware') loadFirmwareTab();
