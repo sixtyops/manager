@@ -693,6 +693,117 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.emulate_media(color_scheme="dark")
             _assert_axe_clean(page, "desktop dark SNMP staged arming")
             page.emulate_media(color_scheme="light")
+
+            # AP and site rollout actions must create only the selected scope,
+            # then request hardware-key arming for the created plan.
+            rollout_family = {
+                "families": [{
+                    "vendor": "tachyon", "family": "tna-30x",
+                    "models": ["TNA-301", "TNA-302"],
+                    "target": {"version": "1.15.2", "sha256": "b" * 64},
+                    "releases": [],
+                }],
+            }
+            page.route(
+                "**/api/firmware/releases*",
+                lambda route: route.fulfill(
+                    status=200, content_type="application/json", body=_json.dumps(rollout_family)
+                ),
+            )
+            rollout_posts: list[dict] = []
+            rollout_order: list[str] = []
+            rollout_records: list[dict] = []
+
+            def _create_scoped_rollout(route):
+                rollout_posts.append(_json.loads(route.request.post_data or "{}"))
+                rollout_order.append("create")
+                rollout_id = 8800 + len(rollout_posts)
+                record = {
+                    "id": rollout_id,
+                    "plan_digest": "b" * 64,
+                    "window_key": "2026-12-14@UTC" if rollout_posts[-1]["scheduled"] else rollout_posts[-1]["window_key"],
+                    "status": "queued",
+                    "scheduled": rollout_posts[-1]["scheduled"],
+                    "created_at": "2026-12-13T12:00:00Z",
+                }
+                rollout_records.append(record)
+                route.fulfill(status=201, content_type="application/json", body=_json.dumps({
+                    **record,
+                }))
+
+            def _list_scoped_rollouts(route):
+                route.fulfill(status=200, content_type="application/json", body=_json.dumps({"rollouts": rollout_records}))
+
+            def _mock_arm_challenge(route):
+                rollout_order.append("challenge")
+                route.fulfill(status=200, content_type="application/json", body=_json.dumps({
+                    "id": "browser-gate-challenge",
+                    "challenge": "AQI=",
+                    "allow_credentials": ["AQI="],
+                }))
+
+            def _mock_arm_verify(route):
+                rollout_order.append("verify")
+                route.fulfill(status=200, content_type="application/json", body=_json.dumps({
+                    "expires_at": "2026-12-14T00:00:00Z",
+                }))
+
+            page.route("**/api/firmware/rollouts", lambda route: _create_scoped_rollout(route)
+                       if route.request.method == "POST" else _list_scoped_rollouts(route))
+            page.route("**/api/arming/challenges", _mock_arm_challenge)
+            page.route("**/api/arming/verify", _mock_arm_verify)
+            page.evaluate("""() => Object.defineProperty(navigator.credentials, 'get', {
+              configurable: true,
+              value: async () => ({
+                rawId: Uint8Array.from([1, 2]).buffer,
+                response: {
+                  clientDataJSON: Uint8Array.from([1]).buffer,
+                  authenticatorData: Uint8Array.from([2]).buffer,
+                  signature: Uint8Array.from([3]).buffer,
+                },
+              }),
+            })""")
+            page.get_by_role("button", name="Schedule update", exact=True).nth(1).click()
+            rollout_dialog = page.get_by_role("dialog", name="Schedule update")
+            pw_expect(rollout_dialog).to_contain_text("1.15.2")
+            pw_expect(rollout_dialog).to_contain_text("127.0.0.2")
+            pw_expect(rollout_dialog).to_contain_text("127.0.0.5")
+            rollout_dialog.get_by_role("button", name="Cancel").click()
+            pw_expect(rollout_dialog).to_be_hidden()
+            assert rollout_posts == [] and rollout_order == [], "Cancel must not create or arm a rollout"
+
+            page.get_by_role("button", name="Schedule update", exact=True).nth(1).click()
+            rollout_dialog.get_by_role("button", name="Create and arm update").click()
+            pw_expect(rollout_dialog).to_be_hidden(timeout=10000)
+            assert rollout_posts[0]["scheduled"] is True
+            assert rollout_posts[0]["device_ids"] == [9901, 9903]
+            assert rollout_order[:3] == ["create", "challenge", "verify"]
+
+            page.get_by_role("button", name="Schedule update", exact=True).nth(1).click()
+            rollout_dialog.get_by_label("Exception window").check()
+            cutoff_input = rollout_dialog.get_by_label("Stop starting updates after (minutes)")
+            pw_expect(cutoff_input).to_be_visible()
+            cutoff_input.fill("45")
+            rollout_dialog.get_by_role("button", name="Create and arm update").click()
+            pw_expect(rollout_dialog).to_be_hidden(timeout=10000)
+            exception = rollout_posts[1]
+            assert exception["scheduled"] is False
+            assert exception["device_ids"] == [9901, 9903]
+            assert exception["cutoff_utc_ms"] > 0
+            assert exception["cutoff_utc_ms"] > int(__import__("time").time() * 1000)
+            assert exception["window_key"].startswith("exception:")
+            assert rollout_order[3:6] == ["create", "challenge", "verify"]
+            page.get_by_role("button", name="Schedule update", exact=True).first.click()
+            site_rollout_dialog = page.get_by_role("dialog", name="Schedule update")
+            pw_expect(site_rollout_dialog).to_contain_text("Site Lab Bench A")
+            pw_expect(site_rollout_dialog).to_contain_text("127.0.0.2")
+            pw_expect(site_rollout_dialog).to_contain_text("127.0.0.5")
+            site_rollout_dialog.get_by_role("button", name="Cancel").click()
+            assert len(rollout_posts) == 2, "Opening and cancelling the site plan must send no rollout request"
+            page.unroute("**/api/firmware/rollouts")
+            page.unroute("**/api/arming/challenges")
+            page.unroute("**/api/arming/verify")
+            page.unroute("**/api/firmware/releases*")
             page.unroute("**/snmp-location/stage*")
             page.unroute("**/api/topology*")
             page.reload(wait_until="domcontentloaded")
