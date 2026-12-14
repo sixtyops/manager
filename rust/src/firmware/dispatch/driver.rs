@@ -1,6 +1,7 @@
 use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
 };
 
 use axum::{Json, http::StatusCode};
@@ -15,13 +16,32 @@ use super::super::{
     eligibility::{Approval, Candidate, check_eligibility},
 };
 use super::{
-    Context, DEVICE_TIMEOUT, Device, DeviceSecret, Dispatch, STAGE_TIMEOUT, WriteGate,
+    Context, DEVICE_TIMEOUT, Device, DeviceSecret, Dispatch, STAGE_TIMEOUT,
     activate::{ActivateDispatch, ActivateError, RunningVersion},
     internal,
     reconnect::{ReconnectPolicy, wait_for_reconnect},
     stage::{DispatchReply, StageDispatch, StageError, StagingState},
     stopped,
 };
+
+/// Lower write-gate snapshot revalidated immediately before each mutating
+/// device write (`stage`, then `activate`). Read-only reconciliation after
+/// `activate` has been sent is never gated.
+#[derive(Clone)]
+pub(super) struct WriteGate {
+    pub(super) plan_digest: String,
+    pub(super) window_key: String,
+    pub(super) rollout_id: Option<i64>,
+    pub(super) grant_id: i64,
+    pub(super) start_utc_ms: Option<i64>,
+    pub(super) cutoff_utc_ms: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WritePhase {
+    Start,
+    Continue,
+}
 
 /// Revalidate Global Stop, the scheduled window bounds, and the bound
 /// admin grant immediately before a mutating write is sent. Callers must
@@ -30,16 +50,19 @@ pub(super) async fn write_gate_allows(
     database: &sqlx::SqlitePool,
     gate: &WriteGate,
     now_utc_ms: i64,
+    phase: WritePhase,
 ) -> bool {
+    let starting = matches!(phase, WritePhase::Start);
     if stopped(database).await.unwrap_or(true) {
         return false;
     }
-    if gate.start_utc_ms.is_some_and(|start| now_utc_ms < start) {
+    if starting && gate.start_utc_ms.is_some_and(|start| now_utc_ms < start) {
         return false;
     }
-    if gate
-        .cutoff_utc_ms
-        .is_some_and(|cutoff| now_utc_ms >= cutoff)
+    if starting
+        && gate
+            .cutoff_utc_ms
+            .is_some_and(|cutoff| now_utc_ms >= cutoff)
     {
         return false;
     }
@@ -66,17 +89,37 @@ pub(super) async fn write_gate_allows(
         else {
             return false;
         };
-        if status != "running"
+        if (status != "running" && (starting || status != "held"))
             || db_plan_digest != gate.plan_digest
             || db_window_key != gate.window_key
         {
             return false;
         }
-        if scheduled != 0
+        if starting
+            && scheduled != 0
             && !db_start_utc_ms
                 .is_some_and(|start| start <= now_utc_ms && now_utc_ms < db_cutoff_utc_ms)
         {
             return false;
+        }
+        if !starting {
+            // Scheduled grants expire at cutoff. The bound grant authorizes this device's
+            // active flash through recovery, subject to Stop and revocation.
+            return sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM armed_grants g
+                 JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id
+                 JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL
+                 JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin'
+                 WHERE g.id=? AND g.revoked_at IS NULL AND g.plan_digest=? AND g.window_key=?
+                   AND b.job_kind='firmware_rollout' AND b.job_id=?)",
+            )
+            .bind(gate.grant_id)
+            .bind(&gate.plan_digest)
+            .bind(&gate.window_key)
+            .bind(rollout_id)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap_or(false);
         }
         crate::arming::rollout_grant_is_active(
             &mut conn,
@@ -286,15 +329,22 @@ impl StageDispatch for Dispatch {
             .connect_with_timeout(STAGE_TIMEOUT)
             .await
             .map_err(|_| StageError::Dispatch)?;
+        let phase = if self.stage_started.load(Ordering::Relaxed) {
+            WritePhase::Continue
+        } else {
+            WritePhase::Start
+        };
         if !write_gate_allows(
             &self.database,
             &self.gate,
             Timestamp::now().as_millisecond(),
+            phase,
         )
         .await
         {
             return Err(StageError::Dispatch);
         }
+        self.stage_started.store(true, Ordering::Relaxed);
         match session.stage(artifact, &self.filename).await {
             Ok(()) => Ok(DispatchReply::Accepted),
             Err(_) => Ok(DispatchReply::LostReply),
@@ -333,6 +383,7 @@ impl ActivateDispatch for Dispatch {
             &self.database,
             &self.gate,
             Timestamp::now().as_millisecond(),
+            WritePhase::Continue,
         )
         .await
         {
@@ -357,6 +408,7 @@ impl ActivateDispatch for Dispatch {
             &self.database,
             &self.gate,
             Timestamp::now().as_millisecond(),
+            WritePhase::Continue,
         )
         .await
         {
@@ -412,8 +464,8 @@ impl ActivateDispatch for Dispatch {
 
 #[cfg(test)]
 mod gate_tests {
-    use super::write_gate_allows;
-    use crate::firmware::dispatch::WriteGate;
+    use super::WriteGate;
+    use super::{WritePhase, write_gate_allows};
     use sqlx::SqlitePool;
 
     async fn fixture() -> (SqlitePool, WriteGate, i64) {
@@ -475,31 +527,31 @@ mod gate_tests {
     async fn gate_enforces_start_cutoff_demotion_revocation_and_stop() {
         let (pool, gate, user_id) = fixture().await;
         // 02:59 CT equivalent: before start refuses; exact start allows.
-        assert!(!write_gate_allows(&pool, &gate, 9_999).await);
-        assert!(write_gate_allows(&pool, &gate, 10_000).await);
+        assert!(!write_gate_allows(&pool, &gate, 9_999, WritePhase::Start).await);
+        assert!(write_gate_allows(&pool, &gate, 10_000, WritePhase::Start).await);
         // Effective cutoff (03:45 CT with the 15-minute reserve): refuses.
-        assert!(write_gate_allows(&pool, &gate, 12_699).await);
-        assert!(!write_gate_allows(&pool, &gate, 12_700).await);
+        assert!(write_gate_allows(&pool, &gate, 12_699, WritePhase::Start).await);
+        assert!(!write_gate_allows(&pool, &gate, 12_700, WritePhase::Start).await);
         // Demotion between stage and activate blocks the next write.
         sqlx::query("UPDATE users SET role='viewer' WHERE id=?")
             .bind(user_id)
             .execute(&pool)
             .await
             .unwrap();
-        assert!(!write_gate_allows(&pool, &gate, 10_500).await);
+        assert!(!write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await);
         sqlx::query("UPDATE users SET role='admin' WHERE id=?")
             .bind(user_id)
             .execute(&pool)
             .await
             .unwrap();
-        assert!(write_gate_allows(&pool, &gate, 10_500).await);
+        assert!(write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await);
         // Revocation blocks.
         sqlx::query("UPDATE armed_grants SET revoked_at=unixepoch() WHERE id=?")
             .bind(gate.grant_id)
             .execute(&pool)
             .await
             .unwrap();
-        assert!(!write_gate_allows(&pool, &gate, 10_500).await);
+        assert!(!write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await);
         // Global Stop blocks even an otherwise valid gate.
         sqlx::query("UPDATE armed_grants SET revoked_at=NULL WHERE id=?")
             .bind(gate.grant_id)
@@ -512,13 +564,31 @@ mod gate_tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(!write_gate_allows(&pool, &gate, 10_500).await);
+        assert!(!write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await);
+    }
+
+    #[tokio::test]
+    async fn started_flash_can_finish_after_cutoff_and_grant_expiry() {
+        let (pool, gate, _) = fixture().await;
+        assert!(write_gate_allows(&pool, &gate, 12_699, WritePhase::Start).await);
+        sqlx::query("UPDATE armed_grants SET armed_at=1, expires_at=2")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(!write_gate_allows(&pool, &gate, 12_700, WritePhase::Start).await);
+        assert!(write_gate_allows(&pool, &gate, 12_700, WritePhase::Continue).await);
+        sqlx::query("UPDATE armed_grants SET revoked_at=unixepoch()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!write_gate_allows(&pool, &gate, 12_700, WritePhase::Continue).await);
     }
 
     #[tokio::test]
     async fn cancelling_or_holding_rollout_blocks_gate_even_with_active_grant() {
         let (pool, gate, _user_id) = fixture().await;
-        assert!(write_gate_allows(&pool, &gate, 10_500).await);
+        assert!(write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await);
         for status in ["cancelled", "held"] {
             sqlx::query("UPDATE firmware_rollouts SET status=? WHERE id=7")
                 .bind(status)
@@ -526,7 +596,7 @@ mod gate_tests {
                 .await
                 .unwrap();
             assert!(
-                !write_gate_allows(&pool, &gate, 10_500).await,
+                !write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await,
                 "rollout status {status} must block the gate"
             );
         }
@@ -534,6 +604,6 @@ mod gate_tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(write_gate_allows(&pool, &gate, 10_500).await);
+        assert!(write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await);
     }
 }
