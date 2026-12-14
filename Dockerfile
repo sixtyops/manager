@@ -1,6 +1,6 @@
 FROM rust:1.100.1-bookworm AS build
 
-RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
+RUN apt-get update && apt-get install -y --no-install-recommends lld musl-tools \
     && rm -rf /var/lib/apt/lists/*
 RUN rustup target add x86_64-unknown-linux-musl
 
