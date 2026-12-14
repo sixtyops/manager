@@ -120,6 +120,7 @@ pub(crate) struct Store {
     recovery: SecretStore,
     directory: Arc<Path>,
     io_permit: Arc<Semaphore>,
+    readback_permit: Arc<Semaphore>,
     pub(crate) cleanup: leases::Cleanup,
 }
 
@@ -137,6 +138,7 @@ impl Store {
             directory: directory.into(),
             cleanup: leases::Cleanup::default(),
             io_permit: Arc::new(Semaphore::new(1)),
+            readback_permit: Arc::new(Semaphore::new(1)),
         };
         store.reclaim(None).await?;
         Ok(store)
@@ -217,6 +219,10 @@ pub(crate) fn router(store: Store) -> Router {
         .route("/api/firmware/eligibility", get(eligibility))
         .route("/api/firmware/attempts", post(dispatch::create_attempt))
         .route("/api/firmware/attempts/{id}", get(dispatch::get_attempt))
+        .route(
+            "/api/firmware/attempts/{id}/readback",
+            post(dispatch::readback),
+        )
         .route(
             "/api/firmware/rollouts",
             post(rollout::create_rollout).get(rollout::list_rollouts),

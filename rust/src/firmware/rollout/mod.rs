@@ -488,6 +488,14 @@ pub(super) async fn resume(
         return Err(RolloutError::Transition);
     }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let awaiting_readback: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM firmware_rollout_devices d JOIN queue_site_leases l
+          ON l.owner='firmware-attempt-' || d.attempt_id OR l.owner GLOB ('firmware-attempt-' || d.attempt_id || '-*')
+          WHERE d.rollout_id=?)",
+    ).bind(rollout_id).fetch_one(&mut *tx).await?;
+    if awaiting_readback {
+        return Err(RolloutError::Transition);
+    }
     sqlx::query(
         "UPDATE firmware_rollout_devices SET status='pending' WHERE rollout_id=? AND status IN ('failed','held')",
     )
@@ -672,18 +680,16 @@ mod tests {
             .unwrap(),
             "held"
         );
-        for sql in [
-            "SELECT count(*) FROM queue_jobs WHERE state='claimed'",
-            "SELECT count(*) FROM queue_site_leases WHERE job_id IS NOT NULL",
-        ] {
-            assert_eq!(
-                sqlx::query_scalar::<_, i64>(sql)
-                    .fetch_one(&db)
-                    .await
-                    .unwrap(),
-                0
-            );
-        }
+        assert!(matches!(
+            resume(&db, id, "resume").await,
+            Err(RolloutError::Transition)
+        ));
+        assert!(
+            crate::firmware::leases::Recovery::pending(&db, active)
+                .await
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_events WHERE action='firmware.attempt.interrupted_by_restart'").fetch_one(&db).await.unwrap(),1);
         attempt(&db, 4, "eligible").await;
     }

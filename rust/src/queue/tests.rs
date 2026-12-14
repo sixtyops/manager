@@ -1497,7 +1497,7 @@ async fn poll_does_not_yield_when_armed_user_is_disabled() -> Result<(), TestErr
 }
 
 #[tokio::test]
-async fn firmware_owns_site_until_release_or_cancellation() -> Result<(), TestError> {
+async fn cancelled_firmware_keeps_moved_device_blocked_until_readback() -> Result<(), TestError> {
     use crate::firmware::leases::{Cleanup, SiteLease};
     let (_directory, queue) = setup().await?;
     let site = add_poll_device(&queue.pool).await?.to_string();
@@ -1555,6 +1555,26 @@ async fn firmware_owns_site_until_release_or_cancellation() -> Result<(), TestEr
             .fetch_one(&queue.pool)
             .await?;
             assert_eq!(outcome, "interrupted_by_cancellation");
+            assert!(
+                queue
+                    .claim_poll(1, 1, "2", &request, || clock.at(100))
+                    .await?
+                    .is_none()
+            );
+            let recovery = crate::firmware::leases::Recovery::pending(&queue.pool, id)
+                .await?
+                .ok_or(TestError::NoRecoveryClaim)?;
+            assert!(
+                recovery
+                    .confirm(
+                        &queue.pool,
+                        &crate::auth::Admin::for_test(),
+                        "TNA-303X",
+                        "2",
+                        "2"
+                    )
+                    .await?
+            );
         }
     }
     assert!(
@@ -1568,6 +1588,88 @@ async fn firmware_owns_site_until_release_or_cancellation() -> Result<(), TestEr
         SiteLease::reserve(&mut tx, &queue.pool, &cleanup, 1, 3)
             .await?
             .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_blocks_polls_and_backups_until_firmware_readback() -> Result<(), TestError> {
+    use crate::firmware::leases::{Recovery, reconcile};
+    let (_directory, queue) = setup().await?;
+    let pool = &queue.pool;
+    let site = add_poll_device(pool).await?.to_string();
+    sqlx::query("INSERT INTO firmware_artifacts(sha256,filename,size) VALUES (?, 'test.bin',1)")
+        .bind("a".repeat(64))
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO firmware_attempts(id,device_id,artifact_sha256,model,starting_version,target_version,state)
+                 VALUES (1,1,?,'TNA-303X','1','2','rebooting')")
+        .bind("a".repeat(64)).execute(pool).await?;
+    sqlx::raw_sql(
+        "INSERT INTO queue_jobs VALUES (1,'firmware-attempt-1-token','1','claimed',0,0),
+                                        (2,'firmware-attempt-10-orphan','2','claimed',0,0);
+         INSERT INTO queue_site_leases VALUES ('1',1,'firmware-attempt-1-token',1,1),
+                                             ('2',2,'firmware-attempt-10-orphan',1,1);",
+    )
+    .execute(pool)
+    .await?;
+    let clock = TestClock(Instant::now());
+    let request = LeaseRequest::new("poller", clock.at(100), 400)?;
+    let admin = crate::auth::Admin::for_test();
+    for _ in 0..2 {
+        reconcile(pool).await?;
+        let orphan_released: bool = sqlx::query_scalar(
+            "SELECT l.job_id IS NULL AND j.state='failed' FROM queue_site_leases l
+             JOIN queue_jobs j ON j.site_id=l.site_id WHERE l.site_id='2'",
+        )
+        .fetch_one(pool)
+        .await?;
+        assert!(orphan_released);
+        let pending = Recovery::pending(pool, 1)
+            .await?
+            .ok_or(TestError::NoRecoveryClaim)?;
+        assert!(!pending.confirm(pool, &admin, "TNA-303X", "1", "2").await?);
+        assert!(
+            queue
+                .claim_poll(1, 0, &site, &request, || clock.at(100))
+                .await?
+                .is_none()
+        );
+        assert!(
+            queue
+                .claim_backup(1, &site, "backup:1:0:daily-1", &request, || clock.at(100))
+                .await?
+                .is_none()
+        );
+    }
+    let pending = Recovery::pending(pool, 1)
+        .await?
+        .ok_or(TestError::NoRecoveryClaim)?;
+    let stale = Recovery::pending(pool, 1)
+        .await?
+        .ok_or(TestError::NoRecoveryClaim)?;
+    assert!(pending.confirm(pool, &admin, "TNA-303X", "2", "2").await?);
+    reconcile(pool).await?;
+    assert!(Recovery::pending(pool, 1).await?.is_none());
+    let lease = queue
+        .claim_poll(1, 0, &site, &request, || clock.at(100))
+        .await?
+        .ok_or(TestError::NoReadyClaim)?;
+    assert!(!stale.confirm(pool, &admin, "TNA-303X", "2", "2").await?);
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    assert!(
+        queue
+            .finish_poll(&mut tx, &lease, 1, true, || clock.at(110))
+            .await?
+            .is_some()
+    );
+    tx.commit().await?;
+    queue.forget_poll(&lease).await;
+    assert!(
+        queue
+            .claim_backup(1, &site, "backup:1:0:daily-1", &request, || clock.at(120))
+            .await?
+            .is_some()
     );
     Ok(())
 }

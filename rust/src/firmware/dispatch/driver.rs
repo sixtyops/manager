@@ -104,16 +104,10 @@ pub(super) struct Preflighted {
     pub(super) path: PathBuf,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Keep pinned identity, live poll, approval, and artifact checks in one reviewable flow"
-)]
-pub(super) async fn preflight_device(
+pub(super) async fn device_context(
     store: &Store,
     device_id: i64,
-    sha256: &str,
-    frozen_versions: Option<(&str, &str)>,
-) -> Result<Preflighted, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Context, (StatusCode, Json<serde_json::Value>)> {
     let device = sqlx::query_as::<_, Device>("SELECT ip, model, role, verified_serial, pinned_fingerprint, secret_id, secret_version FROM devices WHERE id=? AND vendor='tachyon' COLLATE NOCASE")
         .bind(device_id).fetch_optional(&store.database).await.map_err(internal)?
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(serde_json::json!({"detail":"Tachyon device not found."}))))?;
@@ -166,16 +160,38 @@ pub(super) async fn preflight_device(
         role,
         verified_serial: device.verified_serial.clone(),
     };
-    let context = Context {
+    Ok(Context {
         address,
         pin,
         expected,
         secret,
-    };
+    })
+}
+
+pub(super) async fn preflight_device(
+    store: &Store,
+    device_id: i64,
+    sha256: &str,
+    frozen_versions: Option<(&str, &str)>,
+) -> Result<Preflighted, (StatusCode, Json<serde_json::Value>)> {
+    let blocked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM devices d JOIN queue_site_leases l
+           ON l.site_id=CAST(d.site_id AS TEXT) OR EXISTS (
+             SELECT 1 FROM firmware_attempts a WHERE a.device_id=d.id
+               AND (l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*')))
+         WHERE d.id=? AND l.owner GLOB 'firmware-attempt-*')"
+    ).bind(device_id).fetch_one(&store.database).await.map_err(internal)?;
+    if blocked {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"Firmware work or recovery still owns this site."})),
+        ));
+    }
+    let context = device_context(store, device_id).await?;
     let credential = context.credential();
     let read_target = Target {
-        address,
-        approved_pin: Some(pin),
+        address: context.address,
+        approved_pin: Some(context.pin),
         expected: &context.expected,
         deadline: Instant::now() + DEVICE_TIMEOUT,
     };

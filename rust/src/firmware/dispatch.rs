@@ -27,6 +27,8 @@ use super::{
 };
 
 mod driver;
+mod readback;
+pub(super) use readback::readback;
 mod reconnect;
 use driver::{Preflighted, preflight_device};
 

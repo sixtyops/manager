@@ -142,15 +142,28 @@ async fn recover(pool: &SqlitePool, owner: Option<&str>) -> sqlx::Result<()> {
     } else {
         "interrupted_by_restart"
     };
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "UPDATE firmware_attempts SET state='failed',outcome=?1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-         WHERE (?2 IS NULL AND state IN ('staging','activating','rebooting','reconnecting','verifying'))
+    let attempts: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id,state FROM firmware_attempts a
+         WHERE (?1 IS NULL AND state IN ('staging','activating','rebooting','reconnecting','verifying'))
             OR (state IN ('eligible','staging','staged','activating','rebooting','reconnecting','verifying')
                 AND EXISTS (SELECT 1 FROM queue_site_leases l
-                    WHERE l.owner GLOB ('firmware-attempt-' || firmware_attempts.id || '-*')
-                      AND (?2 IS NULL OR l.owner=?2))) RETURNING id"
-    ).bind(reason).bind(owner).fetch_all(&mut *tx).await?;
-    for id in ids {
+                    WHERE (l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*'))
+                      AND (?1 IS NULL OR l.owner=?1)))"
+    ).bind(owner).fetch_all(&mut *tx).await?;
+    for (id, phase) in attempts {
+        let needs_readback = phase != "eligible";
+        if needs_readback {
+            sqlx::query(
+                "UPDATE queue_jobs SET state='uncertain',updated_at=unixepoch()*1000
+                 WHERE id IN (SELECT job_id FROM queue_site_leases
+                    WHERE owner=?1 OR owner GLOB (?1 || '-*'))",
+            )
+            .bind(format!("firmware-attempt-{id}"))
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("UPDATE firmware_attempts SET state='failed',outcome=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?")
+            .bind(reason).bind(id).execute(&mut *tx).await?;
         sqlx::query("UPDATE firmware_rollout_devices SET status='held' WHERE attempt_id=?")
             .bind(id)
             .execute(&mut *tx)
@@ -169,18 +182,89 @@ async fn recover(pool: &SqlitePool, owner: Option<&str>) -> sqlx::Result<()> {
         sqlx::query(
             "INSERT INTO audit_events(actor,request_id,action,target,detail_json)
                      VALUES ('system','firmware-attempt-' || ?1,'firmware.attempt.' || ?2,?1,
-                     json_object('outcome',?2,'readback_required',1))",
+                     json_object('outcome',?2,'readback_required',?3,'phase',?4))",
         )
         .bind(id)
         .bind(reason)
+        .bind(needs_readback)
+        .bind(phase)
         .execute(&mut *tx)
         .await?;
     }
     let owners: Vec<String> = sqlx::query_scalar(
-        "SELECT owner FROM queue_site_leases WHERE owner GLOB 'firmware-attempt-*' AND (?1 IS NULL OR owner=?1)"
+        "SELECT l.owner FROM queue_site_leases l
+         WHERE l.owner GLOB 'firmware-attempt-*' AND (?1 IS NULL OR l.owner=?1)
+           AND NOT EXISTS (SELECT 1 FROM queue_jobs j JOIN firmware_attempts a
+             ON l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*')
+             WHERE j.id=l.job_id AND j.state='uncertain' AND a.state='failed'
+               AND a.outcome IN ('interrupted_by_restart','interrupted_by_cancellation'))"
     ).bind(owner).fetch_all(&mut *tx).await?;
     for token in owners {
         release(&mut tx, &token, "failed").await?;
     }
     tx.commit().await
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct Recovery {
+    pub(crate) device_id: i64,
+    pub(crate) starting_version: String,
+    target_version: String,
+    model: String,
+    attempt_id: i64,
+    owner: String,
+    generation: i64,
+}
+
+impl Recovery {
+    pub(crate) async fn pending(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Self>> {
+        sqlx::query_as(
+            "SELECT a.id AS attempt_id,a.device_id,a.starting_version,a.target_version,a.model,
+                    l.owner,l.generation
+             FROM firmware_attempts a JOIN queue_site_leases l
+               ON l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*')
+             JOIN queue_jobs j ON j.id=l.job_id
+             WHERE a.id=? AND a.state='failed' AND j.state='uncertain'
+               AND a.outcome IN ('interrupted_by_restart','interrupted_by_cancellation')",
+        ).bind(id).fetch_optional(pool).await
+    }
+
+    pub(crate) async fn confirm(
+        self,
+        pool: &SqlitePool,
+        admin: &crate::auth::Admin,
+        model: &str,
+        running: &str,
+        active_bank: &str,
+    ) -> sqlx::Result<bool> {
+        if model != self.model
+            || running.is_empty()
+            || running != active_bank
+            || (running != self.starting_version && running != self.target_version)
+        {
+            return Ok(false);
+        }
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM queue_site_leases l JOIN queue_jobs j ON j.id=l.job_id
+              WHERE l.owner=? AND l.generation=? AND j.state='uncertain')",
+        )
+        .bind(&self.owner)
+        .bind(self.generation)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !current {
+            return Ok(false);
+        }
+        admin
+            .record(
+                &mut tx,
+                "firmware.attempt.recovery_verified",
+                self.attempt_id,
+            )
+            .await?;
+        release(&mut tx, &self.owner, "failed").await?;
+        tx.commit().await?;
+        Ok(true)
+    }
 }
