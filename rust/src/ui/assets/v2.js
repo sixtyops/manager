@@ -1169,8 +1169,19 @@ function renderFleetRows() {
         renderFleet();
       });
       ipCell.append(toggle);
+      ipCell.append(node('span', `${entry.childCount} CPE${entry.childCount === 1 ? '' : 's'}`, 'cpe-count'));
     }
-    ipCell.append(node('span', value(d, 'ip', 'name', 'id')));
+    const ip = value(d, 'ip', 'name', 'id');
+    const radioUrl = httpUiUrl(d.ip);
+    if (radioUrl) {
+      const ipLink = node('a', ip, 'fleet-ip-link');
+      ipLink.href = radioUrl;
+      ipLink.target = '_blank';
+      ipLink.rel = 'noopener noreferrer';
+      ipCell.append(ipLink);
+    } else {
+      ipCell.append(node('span', ip));
+    }
     const vendorCell = node('td', value(d, 'vendor'));
     const modelCell = node('td', value(d, 'model'));
     const roleCell = node('td', value(d, 'role').toUpperCase());

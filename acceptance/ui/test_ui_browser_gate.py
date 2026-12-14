@@ -383,7 +383,9 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.route("**/api/topology*", _mock_https_off)
             page.reload(wait_until="domcontentloaded")
             pw_expect(page.locator("#fleet-rows .pill.https-off")).to_contain_text("HTTPS off")
-            fleet_http_link = page.locator('#fleet-rows a[href="http://127.0.0.4/"]')
+            fleet_http_link = page.locator(
+                '#fleet-rows a.https-off-action[href="http://127.0.0.4/"]'
+            )
             pw_expect(fleet_http_link).to_be_visible()
             pw_expect(fleet_http_link).to_contain_text("Open HTTP login")
             assert fleet_http_link.get_attribute("target") == "_blank"
@@ -643,6 +645,41 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             # Hierarchy: the child CPE renders under its AP, and collapsing
             # the site hides it until the site is expanded again.
             page.get_by_role("cell", name="127.0.0.5", exact=True).wait_for(timeout=10000)
+            ap_ip = page.get_by_role("link", name="127.0.0.2", exact=True)
+            cpe_ip = page.get_by_role("link", name="127.0.0.5", exact=True)
+            assert ap_ip.get_attribute("href") == "http://127.0.0.2/"
+            assert cpe_ip.get_attribute("href") == "http://127.0.0.5/"
+            assert ap_ip.get_attribute("target") == "_blank"
+            assert cpe_ip.get_attribute("target") == "_blank"
+            assert ap_ip.get_attribute("rel") == "noopener noreferrer"
+            assert cpe_ip.get_attribute("rel") == "noopener noreferrer"
+            ap_row = page.locator("#fleet-rows tr.level-1").filter(has=ap_ip)
+            cpe_row = page.locator("#fleet-rows tr.level-2").filter(has=cpe_ip)
+            pw_expect(ap_row).to_contain_text("1 CPE")
+            assert cpe_row.count() == 1
+            assert "level-2" in (cpe_row.get_attribute("class") or "")
+            if screenshot_dir:
+                screenshot_path = Path(screenshot_dir)
+                screenshot_path.mkdir(parents=True, exist_ok=True)
+                page.set_viewport_size({"width": 1440, "height": 900})
+                page.screenshot(path=str(screenshot_path / "fleet-1440.png"), full_page=True)
+                page.set_viewport_size({"width": 375, "height": 812})
+                page.screenshot(path=str(screenshot_path / "fleet-375.png"), full_page=True)
+                page.set_viewport_size({"width": 1280, "height": 800})
+            context.route(
+                "http://127.0.0.2/**",
+                lambda route: route.fulfill(
+                    status=200, content_type="text/plain", body="Radio UI test page"
+                ),
+            )
+            with page.expect_popup() as ap_popup:
+                ap_ip.click()
+            assert ap_popup.value.url == "http://127.0.0.2/"
+            ap_popup.value.close()
+            context.unroute("http://127.0.0.2/**")
+            pw_expect(ap_row.get_by_role("button", name="Collapse CPEs for 127.0.0.2")).to_have_attribute(
+                "aria-expanded", "true"
+            )
             page.get_by_role("button", name="Collapse site Lab Bench A").click()
             pw_expect(page.get_by_role("cell", name="127.0.0.5", exact=True)).to_be_hidden()
             page.get_by_role("button", name="Expand site Lab Bench A").click()
