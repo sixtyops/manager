@@ -1848,7 +1848,7 @@ async function submitScopedRollout(ev) {
     status.textContent = `Rollout #${value(rollout, 'id', 'rollout_id')} created and armed.`;
     notice(`Armed Rollout #${value(rollout, 'id', 'rollout_id')}.`);
     await loadRollouts();
-    dialog.close();
+    $('#site-rollout-dialog').close();
   } catch (e) {
     error.textContent = e.message;
     status.textContent = '';
