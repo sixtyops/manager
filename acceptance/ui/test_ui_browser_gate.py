@@ -383,7 +383,9 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             page.route("**/api/topology*", _mock_https_off)
             page.reload(wait_until="domcontentloaded")
             pw_expect(page.locator("#fleet-rows .pill.https-off")).to_contain_text("HTTPS off")
-            fleet_http_link = page.locator('#fleet-rows a[href="http://127.0.0.4/"]')
+            fleet_http_link = page.locator(
+                '#fleet-rows a.https-off-action[href="http://127.0.0.4/"]'
+            )
             pw_expect(fleet_http_link).to_be_visible()
             pw_expect(fleet_http_link).to_contain_text("Open HTTP login")
             assert fleet_http_link.get_attribute("target") == "_blank"
