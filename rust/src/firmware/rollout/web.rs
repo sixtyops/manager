@@ -419,7 +419,10 @@ pub(crate) async fn step_rollout(
     let rollout = load(&store.database, id)
         .await
         .map_err(|error| rollout_error(&error))?;
-    Ok((StatusCode::OK, Json(view(&store.database, &rollout).await?)))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(view(&store.database, &rollout).await?),
+    ))
 }
 
 #[expect(
