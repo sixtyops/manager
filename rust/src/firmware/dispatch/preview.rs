@@ -10,7 +10,7 @@ use crate::auth::Admin;
 use super::super::Store;
 
 #[derive(Serialize)]
-pub(super) struct AttemptPreview {
+pub(in crate::firmware) struct AttemptPreview {
     plan_digest: String,
     window_key: String,
     model: String,
@@ -18,16 +18,15 @@ pub(super) struct AttemptPreview {
     target_version: String,
 }
 
-pub async fn preview_attempt(
+pub(in crate::firmware) async fn preview_attempt(
     State(store): State<Store>,
     Extension(_admin): Extension<Admin>,
     uri: Uri,
 ) -> Result<Json<AttemptPreview>, (StatusCode, Json<serde_json::Value>)> {
-    let query: std::collections::HashMap<String, String> = url::form_urlencoded::parse(
-        uri.query().unwrap_or_default().as_bytes(),
-    )
-    .into_owned()
-    .collect();
+    let query: std::collections::HashMap<String, String> =
+        url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+            .into_owned()
+            .collect();
     let device_id = query
         .get("device_id")
         .and_then(|value| value.parse::<i64>().ok())

@@ -236,7 +236,7 @@ pub(crate) fn router(store: Store) -> Router {
         .route("/api/firmware/attempts", post(dispatch::create_attempt))
         .route(
             "/api/firmware/attempts/preview",
-            get(dispatch::preview_attempt),
+            get(dispatch::preview::preview_attempt),
         )
         .route("/api/firmware/attempts/{id}", get(dispatch::get_attempt))
         .route(
