@@ -4,13 +4,26 @@ Design: [../v2.1-sveltekit-ui.md](../v2.1-sveltekit-ui.md). Open each HTML file 
 
 | File | Screen | Scheme | Renders |
 |---|---|---|---|
-| `fleet.html` | Fleet, Quick setup, signal margin and raw RF columns, link detail card | light | `shots/fleet-1440.png`, `shots/fleet-375-full.png` |
-| `firmware.html` | Firmware and Rollouts, window picker, arming drawer open, error toast | dark | `shots/firmware-1440-full.png`, `shots/firmware-375-full.png` |
-| `arming.html` | YubiKey Arming, Global Stop on, armed window held | dark | `shots/arming-1440.png`, `shots/arming-375-full.png` |
-| `compliance.html` | Config Compliance drift table and standards | dark | `shots/compliance-1440.png`, `shots/compliance-375-full.png` |
+| `fleet.html` | Fleet, Quick setup, signal columns; drawer: link detail | light | `fleet-1440.png`, `fleet-375-full.png`, `fleet-1440-drawer.png`, `fleet-375-drawer.png` |
+| `firmware.html` | Firmware and Rollouts, window picker, error toast; drawer: arm window | dark | `firmware-*` |
+| `arming.html` | YubiKey Arming, Global Stop on; drawer: register key | dark | `arming-*` |
+| `compliance.html` | Config Compliance drift table; drawer: preview fix and arm | dark | `compliance-*` |
 
 Render: `PLAYWRIGHT_NODE_MODULES=~/repos/wifi/ui/node_modules/ node ~/.claude/skills/ui-review-checks/scripts/shoot.mjs <file> shots --label <name> --sizes phone,desktop`.
-Mockup-only: the bottom bar is static and the drawer is absolute so full-page captures show them in place. In the app both are sticky or fixed.
+Mockup-only: the bottom bar and table headers are static, and the desktop drawer is absolute, so full-page captures show them in place. In the app they are sticky or fixed. `*-drawer.png` at 375 is a viewport capture because the bottom sheet is fixed.
+
+## ux-heuristics audit, 2026-12-14 (round 4, single column and drawer system)
+
+Verdict: PASS
+User and task: same as round 3.
+
+Changes asked for and done: no side-by-side panels; one drawer system (right slide-over at desktop, bottom sheet at 375) on all four pages for link detail, arming, key enroll, and drift fix.
+
+Findings: none new. The compliance fix drawer shows Global Stop as a failed gate and keeps the touch button disabled, which agrees with the rail and the bottom bar.
+Passed: all eight heuristics.
+Not checked: 320 px, swipe to close, live data.
+
+DONE: verdict PASS, 0 findings
 
 ## ux-heuristics audit, 2026-12-14 (round 3, after operator feedback)
 

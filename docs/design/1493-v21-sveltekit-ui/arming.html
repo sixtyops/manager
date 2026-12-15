@@ -51,32 +51,36 @@
     <button class="kpi"><span class="l">Ready YubiKeys</span><span class="v">2</span></button>
   </section>
 
-  <div class="grid2">
-    <section class="panel" aria-labelledby="arm-h">
-      <div class="head">
-        <h2 id="arm-h">YubiKeys</h2>
-        <button class="btn primary sm"><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg>Register</button>
-      </div>
-      <div class="tablewrap">
-        <table class="keys">
-          <thead><tr><th>Key</th><th>Holder</th><th>Added</th><th>Last touch</th><th></th></tr></thead>
-          <tbody>
-            <tr><td><svg class="ic ok" aria-label="ready"><use href="#i-ok"/></svg> Ops desk A <span class="sub">USB</span></td><td>ops@treehouse</td><td>2026-11-02</td><td>Today 09:12</td><td><button class="btn ghost sm">Revoke…</button></td></tr>
-            <tr><td><svg class="ic ok" aria-label="ready"><use href="#i-ok"/></svg> Field laptop <span class="sub">NFC</span></td><td>tech2@treehouse</td><td>2026-11-20</td><td>9 Dec 03:01</td><td><button class="btn ghost sm">Revoke…</button></td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+  <section class="panel" aria-labelledby="arm-h">
+    <div class="head">
+      <div><h2 id="arm-h">YubiKeys</h2><div class="summary"><span class="pill ok"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>2 ready</span><span class="pill warn"><svg class="ic warn" aria-hidden="true"><use href="#i-warn"/></svg>1 window armed · held</span><span class="pill"><svg class="ic mute" aria-hidden="true"><use href="#i-wait"/></svg>1 job needs touch</span><span class="pill crit"><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg>Global Stop ON</span></div></div>
+      <button class="btn primary sm" aria-expanded="true"><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg>Register</button>
+    </div>
+    <div class="tablewrap">
+      <table class="keys">
+        <thead><tr><th>Key</th><th>Model</th><th>Holder</th><th>Added</th><th>Last touch</th><th>Touches</th><th></th></tr></thead>
+        <tbody>
+          <tr><td><svg class="ic ok" aria-label="ready"><use href="#i-ok"/></svg> Ops desk A</td><td>YubiKey 5C NFC <span class="sub">USB</span></td><td>ops@treehouse</td><td>2026-11-02</td><td>Today 09:12</td><td class="num">38</td><td><button class="btn ghost sm">Revoke…</button></td></tr>
+          <tr><td><svg class="ic ok" aria-label="ready"><use href="#i-ok"/></svg> Field laptop</td><td>YubiKey 5 NFC <span class="sub">NFC</span></td><td>tech2@treehouse</td><td>2026-11-20</td><td>9 Dec 03:01</td><td class="num">6</td><td><button class="btn ghost sm">Revoke…</button></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
 
-    <section class="panel" aria-labelledby="aw-h">
-      <div class="head"><h2 id="aw-h">Armed work</h2><span class="pill crit"><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg>Held by Global Stop</span></div>
-      <div class="stack">
-        <div class="list-item"><svg class="ic warn" aria-label="held"><use href="#i-warn"/></svg><span class="grow"><strong>Tue 16 Dec 03:00 window</strong> · 12 CPEs, 3 APs</span><span class="raw">7f3a…c912</span><span class="sub">Ops desk A · until 04:00</span><button class="btn ghost sm">Disarm…</button></div>
-        <div class="list-item"><svg class="ic mute" aria-label="waiting"><use href="#i-wait"/></svg><span class="grow"><strong>Set syslog</strong> · 3 radios</span><span class="raw">2c81…e04f</span><span class="sub">needs touch</span><button class="btn sm" disabled><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg>Touch</button></div>
-      </div>
-      <p class="sub"><svg class="ic bad" aria-hidden="true"><use href="#i-stop"/></svg> Nothing runs until you resume writes.</p>
-    </section>
-  </div>
+  <section class="panel" aria-labelledby="aw-h">
+    <div class="head"><h2 id="aw-h">Armed work</h2></div>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>State</th><th>Work</th><th>Plan</th><th>Key</th><th>Valid</th><th></th></tr></thead>
+        <tbody>
+          <tr data-tone="warn"><td><span class="sig"><svg class="ic warn" aria-hidden="true"><use href="#i-warn"/></svg>armed · held</span></td><td><strong>Tue 16 Dec 03:00 window</strong> · 12 CPEs, 3 APs</td><td class="raw">7f3a…c912</td><td>Ops desk A</td><td>until Tue 04:00</td><td><button class="btn ghost sm">Disarm…</button></td></tr>
+          <tr><td><span class="sig"><svg class="ic mute" aria-hidden="true"><use href="#i-wait"/></svg>needs touch</span></td><td><strong>Set syslog</strong> · 3 radios</td><td class="raw">2c81…e04f</td><td>—</td><td>—</td><td><button class="btn sm" disabled><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg>Touch</button></td></tr>
+          <tr><td><span class="sig"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>used</span></td><td><strong>Ridge North CPEs</strong> · 11 radios</td><td class="raw">91d0…4b7e</td><td>Ops desk A</td><td>9 Dec 03:00 to 04:00</td><td><button class="btn ghost sm">Open</button></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="sub"><svg class="ic bad" aria-hidden="true"><use href="#i-stop"/></svg> Nothing runs until you resume writes.</p>
+  </section>
 </main>
 
 <footer class="bottom" role="status">
@@ -84,5 +88,25 @@
   <span><svg class="ic warn" aria-hidden="true"><use href="#i-warn"/></svg> Tue 03:00 window armed · held</span>
   <span class="right"><svg class="ic bad" aria-hidden="true"><use href="#i-stop"/></svg> Global Stop ON 09:35 CT · ops@treehouse · “tower power work”</span>
 </footer>
+
+<div class="scrim"></div>
+<aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="reg-h">
+  <header>
+    <div><h2 id="reg-h">Register a YubiKey</h2><p class="sub">Plug in or tap, then touch when it blinks</p></div>
+    <button class="btn ghost sm" aria-label="Close"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+  </header>
+  <div class="body">
+    <div class="gates">
+      <div class="gate"><svg class="ic ok" aria-label="done"><use href="#i-ok"/></svg><span class="grow">Key detected</span><span class="chip">YubiKey 5C NFC <span class="src">from browser</span></span></div>
+      <div class="gate"><svg class="ic ok" aria-label="done"><use href="#i-ok"/></svg><span class="grow">Holder</span><span class="chip">ops@treehouse <span class="src">signed in</span></span></div>
+      <div class="gate"><svg class="ic info" aria-label="now"><use href="#i-run"/></svg><span class="grow">Touch the key</span><span class="raw">waiting · 28 s</span></div>
+    </div>
+    <div class="field"><label for="kn">Name <span class="sub">optional</span></label><input id="kn" placeholder="Ops desk B"></div>
+  </div>
+  <footer>
+    <button class="btn ghost">Cancel</button>
+    <button class="btn primary" disabled><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg>Waiting for touch…</button>
+  </footer>
+</aside>
 </body>
 </html>

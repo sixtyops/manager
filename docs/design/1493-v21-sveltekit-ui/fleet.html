@@ -93,12 +93,24 @@
       </table>
     </div>
 
-    <article class="panel" aria-labelledby="ld-h">
-      <div class="head">
-        <div><h3 id="ld-h"><svg class="ic warn" aria-hidden="true"><use href="#i-link"/></svg> cpe-4418 ↔ RN-AP-1 · link detail</h3><p class="sub">Measured 09:41:08 CT · 5 min average</p></div>
-        <div class="actions"><span class="pill warn"><svg class="ic warn" aria-hidden="true"><use href="#i-warn"/></svg>Survives heavy rain, not the local storm</span><button class="btn ghost sm" aria-label="Close">✕</button></div>
-      </div>
-      <div class="kv">
+  </section>
+</main>
+
+<footer class="bottom" role="status">
+  <span><svg class="ic ok" aria-hidden="true"><use href="#i-dot"/></svg> Live · 09:41:08 CT</span>
+  <span>Next window Tue 16 Dec 03:00 to 04:00 CT · not armed</span>
+  <span class="right">Global Stop clear · Hold: ePMP 5.11.2 until 20 Dec</span>
+</footer>
+
+<div class="scrim"></div>
+<aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="ld-h">
+  <header>
+    <div><h2 id="ld-h"><svg class="ic warn" aria-hidden="true"><use href="#i-link"/></svg> cpe-4418 ↔ RN-AP-1</h2><p class="sub">Link · measured 09:41:08 CT · 5 min average</p></div>
+    <button class="btn ghost sm" aria-label="Close"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+  </header>
+  <div class="body">
+    <span class="pill warn"><svg class="ic warn" aria-hidden="true"><use href="#i-warn"/></svg>Survives heavy rain, not the local storm</span>
+    <div class="kv two">
         <div><span class="k">RSSI</span><span class="v">−65 dBm<small>ch0 −66 · ch1 −64</small></span></div>
         <div><span class="k">Expected at 2.1 km · 5.8 GHz</span><span class="v">−61 dBm<small>FSPL 114 dB + 23 dBi + 19 dBi</small></span></div>
         <div><span class="k">Heavy-rain fade (99.9 %)</span><span class="v">4 dB<small>Memphis region</small></span></div>
@@ -108,14 +120,12 @@
         <div><span class="k">SNR · MCS</span><span class="v">24 dB<small>MCS 7 of 9</small></span></div>
         <div><span class="k">Capacity</span><span class="v">142 Mb/s<small>↓ 118 · ↑ 24</small></span></div>
       </div>
-    </article>
-  </section>
-</main>
-
-<footer class="bottom" role="status">
-  <span><svg class="ic ok" aria-hidden="true"><use href="#i-dot"/></svg> Live · 09:41:08 CT</span>
-  <span>Next window Tue 16 Dec 03:00 to 04:00 CT · not armed</span>
-  <span class="right">Global Stop clear · Hold: ePMP 5.11.2 until 20 Dec</span>
-</footer>
+    <details><summary>Radio</summary><p class="sub mono">TNA-301 · SN T301-0048812 · 1.14.9 · uptime 12 d 4 h · 10.20.1.48</p></details>
+  </div>
+  <footer>
+    <button class="btn ghost">Back up config</button>
+    <button class="btn">Edit radio…</button>
+  </footer>
+</aside>
 </body>
 </html>

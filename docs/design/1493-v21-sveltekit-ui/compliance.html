@@ -51,48 +51,30 @@
     <button class="kpi"><span class="l">Ready YubiKeys</span><span class="v">2</span></button>
   </section>
 
-  <div class="grid2 wide">
-    <section class="panel" aria-labelledby="cc-h">
-      <div class="head"><div><h2 id="cc-h">Drift</h2><p class="sub">Checked 09:41 CT · 41 of 44 match</p></div></div>
-      <div class="filters" role="group" aria-label="Filter">
-        <button aria-pressed="true">Out of sync 3</button>
-        <button aria-pressed="false">Compliant 41</button>
-        <button aria-pressed="false">Not read 0</button>
-        <button aria-pressed="false">Safe 3</button>
-        <button aria-pressed="false">Can break link 0</button>
-      </div>
-      <div class="tablewrap">
-        <table>
-          <thead><tr><th>Radio</th><th>Setting</th><th>Radio has</th><th>Standard</th><th>Impact</th></tr></thead>
-          <tbody>
-            <tr data-tone="warn"><td>cpe-4418 <span class="sub">Ridge North</span></td><td>syslog</td><td class="mono">none</td><td class="mono">10.20.0.5 <span class="sub">site</span></td><td><span class="sig"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>Safe</span></td></tr>
-            <tr data-tone="warn"><td>RN-AP-2 <span class="sub">Ridge North</span></td><td>NTP</td><td class="mono">pool.ntp.org</td><td class="mono">10.20.0.5 <span class="sub">global</span></td><td><span class="sig"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>Safe</span></td></tr>
-            <tr data-tone="warn"><td>MC-AP-1 <span class="sub">Mill Creek</span></td><td>SNMP community</td><td class="mono">public</td><td class="mono">•••••• <span class="sub">global</span></td><td><span class="sig"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>Safe</span></td></tr>
-          </tbody>
-        </table>
-      </div>
-      <div class="row">
-        <button class="btn primary">Preview fix · 3 radios</button>
-        <span class="sub"><svg class="ic mute" aria-hidden="true"><use href="#i-key"/></svg> Preview → YubiKey → write → readback</span>
-      </div>
-    </section>
-
-    <section class="panel" aria-labelledby="st-h">
-      <div class="head"><h2 id="st-h">Standards</h2><button class="btn sm">Edit</button></div>
-      <div class="tablewrap">
-        <table class="scopes">
-          <thead><tr><th>Scope</th><th>Settings</th><th>Radios</th></tr></thead>
-          <tbody>
-            <tr><td>Global</td><td>NTP · SNMP · syslog</td><td class="num">44</td></tr>
-            <tr><td>Tachyon</td><td>SNMP location</td><td class="num">31</td></tr>
-            <tr><td>Ridge North</td><td>syslog</td><td class="num">22</td></tr>
-            <tr><td>Mill Creek</td><td>syslog</td><td class="num">18</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <p class="sub">Most specific scope wins · 0 drafts waiting</p>
-    </section>
-  </div>
+  <section class="panel" aria-labelledby="cc-h">
+    <div class="head">
+      <div><h2 id="cc-h">Drift</h2><div class="summary"><span class="pill ok"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>41 match</span><span class="pill warn"><svg class="ic warn" aria-hidden="true"><use href="#i-warn"/></svg>3 out of sync</span><span class="pill">0 not read</span><span class="pill">checked 09:41 CT</span></div></div>
+      <div class="actions"><button class="btn sm">Standards…</button><button class="btn primary sm" aria-expanded="true">Preview fix · 3</button></div>
+    </div>
+    <div class="filters" role="group" aria-label="Filter">
+      <button aria-pressed="true">Out of sync 3</button>
+      <button aria-pressed="false">Compliant 41</button>
+      <button aria-pressed="false">Not read 0</button>
+      <button aria-pressed="false">Safe 3</button>
+      <button aria-pressed="false">Brief CPE drop 0</button>
+      <button aria-pressed="false">Can break link 0</button>
+    </div>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Radio</th><th>Site</th><th>Setting</th><th>Radio has</th><th>Standard</th><th>Scope</th><th>Impact</th><th>Since</th></tr></thead>
+        <tbody>
+          <tr data-tone="warn"><td>cpe-4418</td><td>Ridge North</td><td>syslog</td><td class="mono">none</td><td class="mono">10.20.0.5</td><td>site</td><td><span class="sig"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>Safe</span></td><td>12 Dec</td></tr>
+          <tr data-tone="warn"><td>RN-AP-2</td><td>Ridge North</td><td>NTP</td><td class="mono">pool.ntp.org</td><td class="mono">10.20.0.5</td><td>global</td><td><span class="sig"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>Safe</span></td><td>9 Dec</td></tr>
+          <tr data-tone="warn"><td>MC-AP-1</td><td>Mill Creek</td><td>SNMP community</td><td class="mono">public</td><td class="mono">••••••</td><td>global</td><td><span class="sig"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>Safe</span></td><td>2 Dec</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
 </main>
 
 <footer class="bottom" role="status">
@@ -100,5 +82,33 @@
   <span><svg class="ic warn" aria-hidden="true"><use href="#i-warn"/></svg> Tue 03:00 window armed · held</span>
   <span class="right"><svg class="ic bad" aria-hidden="true"><use href="#i-stop"/></svg> Global Stop ON 09:35 CT · ops@treehouse · “tower power work”</span>
 </footer>
+
+<div class="scrim"></div>
+<aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="pf-h">
+  <header>
+    <div><h2 id="pf-h">Fix 3 settings</h2><p class="sub">3 radios · all Safe · readback after each write</p></div>
+    <button class="btn ghost sm" aria-label="Close"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+  </header>
+  <div class="body">
+    <div class="stack">
+      <div class="diff"><span class="who">cpe-4418 · syslog</span><span class="mono">none</span><span class="arrow">→</span><span class="mono">10.20.0.5</span></div>
+      <div class="diff"><span class="who">RN-AP-2 · NTP</span><span class="mono">pool.ntp.org</span><span class="arrow">→</span><span class="mono">10.20.0.5</span></div>
+      <div class="diff"><span class="who">MC-AP-1 · SNMP community</span><span class="mono">public</span><span class="arrow">→</span><span class="mono">••••••</span></div>
+    </div>
+    <div class="stack">
+      <h3>Gates</h3>
+      <div class="gates">
+        <div class="gate"><svg class="ic bad" aria-label="blocked"><use href="#i-stop"/></svg><span class="grow">Global Stop ON · resume writes first</span></div>
+        <div class="gate"><svg class="ic ok" aria-label="pass"><use href="#i-ok"/></svg><span class="grow">Config backups</span><span class="raw">3 of 3 fresh</span></div>
+        <div class="gate"><svg class="ic ok" aria-label="pass"><use href="#i-ok"/></svg><span class="grow">Impact</span><span class="raw">Safe · no link change</span></div>
+      </div>
+    </div>
+    <div class="row"><span class="chip"><span class="mono">2c81…e04f</span></span><button class="btn ghost sm">Copy</button></div>
+  </div>
+  <footer>
+    <button class="btn ghost">Cancel</button>
+    <button class="btn primary" disabled><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg>Touch your YubiKey</button>
+  </footer>
+</aside>
 </body>
 </html>
