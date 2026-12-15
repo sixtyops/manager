@@ -33,7 +33,7 @@ SYSTEM = "/cgi.lua/status?type=system"
 @pytest.fixture
 def clock(target):
     start = datetime.now(timezone.utc).replace(hour=10, minute=30, second=0, microsecond=0)
-    return FirmwareClock(target, start, freeze_python=True)
+    return FirmwareClock(target, start)
 
 
 def observation(role, now, case="valid"):

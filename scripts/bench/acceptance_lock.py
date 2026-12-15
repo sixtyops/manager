@@ -11,6 +11,30 @@ import sys
 import time
 
 
+class LockSessionLost(RuntimeError):
+    """The remote hardware lock holder did not confirm the challenge."""
+
+
+def require_lock_session(read_fd: int, write_fd: int, timeout: float = 10) -> None:
+    challenge = secrets.token_hex(16).encode("ascii") + b"\n"
+    deadline = time.monotonic() + timeout
+    message = "SSH lock session unavailable"
+    try:
+        if os.write(write_fd, challenge) != len(challenge):
+            raise LockSessionLost(message)
+        response = b""
+        while len(response) < len(challenge):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([read_fd], [], [], remaining)[0]:
+                raise LockSessionLost(message)
+            data = os.read(read_fd, len(challenge) - len(response))
+            response += data
+            if not data or not challenge.startswith(response):
+                raise LockSessionLost(message)
+    except (OSError, ValueError) as exc:
+        raise LockSessionLost(message) from exc
+
+
 def exchange(read_fd, write_fd, command, data=None):
     nonce = secrets.token_hex(16)
     packet = json.dumps([nonce, command, data], separators=(",", ":")).encode() + b"\n"

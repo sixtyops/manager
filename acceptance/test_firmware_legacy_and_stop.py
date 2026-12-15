@@ -66,7 +66,7 @@ class LegacyRolloutIdentityUnavailable(AssertionError):
 def test_scheduler_uses_live_inventory_independently_of_legacy_rollout(
     target, admin_password, membership,
 ):
-    clock = FirmwareClock(target, START, freeze_python=True)
+    clock = FirmwareClock(target, START)
     legacy = {
         "id": 7,
         "firmware_file": RADIO_IMAGE if membership else "tna-30x-1.12.2-r55001-20200101-x.bin",
@@ -160,7 +160,7 @@ def test_scheduler_uses_live_inventory_independently_of_legacy_rollout(
 @SCHEDULED_TIMING_BUG
 @pytest.mark.timeout(150)
 def test_fw05_first_failed_upload_stops_the_admitted_queue_across_restart(target, admin_password):
-    clock = FirmwareClock(target, START, freeze_python=True)
+    clock = FirmwareClock(target, START)
     requests = []
     handlers = {
         FIRST: switch(FIRST, requests, reject_upload=lambda: True),

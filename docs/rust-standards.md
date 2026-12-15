@@ -8,7 +8,6 @@ over the general advice in the [vendored skill](../.claude/skills/rust-best-prac
 ## Crates and modules
 
 - Keep the Cargo workspace and all first-party Rust code in `rust/`.
-  Python remains the default service until the 2.0.0 cutover.
 - Start with one application package, a thin `main.rs`, and application modules in `lib.rs`.
   This keeps startup separate from code that tests need to call.
 - Group code by responsibility. Put HTTP and templates, job execution, storage, and vendor I/O in separate modules.

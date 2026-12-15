@@ -245,6 +245,7 @@ def host(tmp_path, monkeypatch):
     setup_hook.write_text(f"#!{sys.executable}\n" + FAKE_CLI)
     setup_hook.chmod(0o755)
     monkeypatch.setattr(controller, "HOOK", setup_hook)
+    setup_hook.with_name("rust-memory-probe").touch()
     monkeypatch.setattr(controller, "PREFLIGHT_HELPER", setup_hook)
     trusted_path = controller.trusted_path
     monkeypatch.setattr(controller, "trusted_path", lambda path, kind, mode:
@@ -676,20 +677,20 @@ def test_candidate_from_tagged_image_restores_original(host, monkeypatch):
     assert "--predicate-type" in attestations[1]
     args = next(call for call in commands(host) if call[0] == "run")
     for option, value in (
-        ("--user", "1500:1500"), ("--entrypoint", "python"), ("--cgroupns", "private"),
+        ("--user", "10001:10001"), ("--entrypoint", "/usr/local/bin/sixtyops-manager"), ("--cgroupns", "private"),
         ("--cap-drop", "ALL"), ("--log-driver", "none"), ("--network", "none"),
         ("--security-opt", "no-new-privileges"), ("--pull", "never"),
     ):
         assert args[args.index(option) + 1] == value
     assert "--read-only" in args
-    assert args[-3:] == [image, "-m", "updater.app"]
+    assert args[-1] == image
     assert all("volume-nocopy" in args[i + 1] for i, item in enumerate(args) if item == "--mount")
     volume_creates = [call for call in commands(host) if call[:2] == ["volume", "create"]]
     assert len(volume_creates) == 3
     for call, (_, size) in zip(volume_creates, controller.DATA_MOUNTS):
         assert "type=tmpfs" in call and f"o=size={size},mode=1777,nosuid,nodev,noexec" in call
     execs = [call for call in commands(host) if call[0] == "exec"]
-    assert execs[0][1] == CANDIDATE and "TemporaryFile" in execs[0][-1] and "uid_map" in execs[0][-1]
+    assert execs[0][1] == CANDIDATE and "mktemp" in execs[0][-1] and "uid_map" in execs[0][-1]
     assert [call[1] for call in execs[1:]] == [CANDIDATE, ORIGINAL]
     hook = commands(host, "timeout")
     assert len(hook) == 2
@@ -1012,7 +1013,7 @@ def test_install_checks_hook_and_runner_before_enabling_pickup():
     install = (BENCH / "INSTALL.md").read_text()
     pickup = install.index("systemctl enable --now sixtyops-bench.path")
     for check in ("/root/sixtyops-manager/scripts/bench/controller_hook.py /usr/local/libexec/sixtyops-bench-hook",
-                  "/root/sixtyops-manager/scripts/bench/memory_probe.py",
+                  "/usr/local/libexec/rust-memory-probe",
                   "/root/sixtyops-manager/scripts/bench/memory_probe_contract.py",
                   "sudo -l -U gh-runner-bench", "runuser -u gh-runner-bench",
                   "/usr/local/sbin/sixtyops-bench-controller --preflight"):

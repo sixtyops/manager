@@ -4,7 +4,6 @@ import shutil
 import signal
 import socket
 import subprocess
-import sys
 import time
 from datetime import datetime, timedelta, timezone
 from contextlib import ExitStack, contextmanager, suppress
@@ -46,7 +45,7 @@ class RunningManager:
 class Target:
     name: str
     work_dir: Path
-    start_command: list[str] | None
+    start_command: list[str]
     public_host: str = HOST
 
     @property
@@ -59,25 +58,16 @@ class Target:
 
     @contextmanager
     def start(self, *, seed_db: Path | None = None, fake_device_ips: tuple[str, ...] = ()):
-        self.data_dir.mkdir(mode=0o700 if self.name == "rust" else 0o777, exist_ok=True)
+        self.data_dir.mkdir(mode=0o700, exist_ok=True)
         if seed_db is not None:
             if self.db_path.exists():
                 raise ValueError("Use a fresh data directory for a database seed.")
-            if self.name == "rust":
-                self.db_path.touch(mode=0o600, exist_ok=False)
+            self.db_path.touch(mode=0o600, exist_ok=False)
             shutil.copyfile(seed_db, self.db_path)
-
-        if self.name == "python" and not (self.work_dir / "updater").exists():
-            for directory in ("updater", "static"):
-                shutil.copytree(
-                    REPO / directory,
-                    self.work_dir / directory,
-                    ignore=shutil.ignore_patterns("__pycache__"),
-                )
 
         log_path = self.work_dir / "manager.log"
         used_ports: set[int] = set()
-        attempts = CUSTOM_START_ATTEMPTS if self.start_command else 1
+        attempts = CUSTOM_START_ATTEMPTS
         for attempt in range(attempts):
             log_offset = log_path.stat().st_size if log_path.exists() else 0
             with self._launch(log_path, used_ports, fake_device_ips) as (process, manager):
@@ -87,17 +77,15 @@ class Target:
                     if attempt + 1 == attempts or not _address_in_use(log_path, log_offset):
                         raise
                     continue
-                if self.name == "rust":
-                    os.environ["MANAGER_ARMING_ATTESTATION_ROOTS_PEM"] = str(self.work_dir / "arming-root.pem")
-                    os.environ["ACCEPTANCE_ARMING_ROOT_KEY"] = str(self.work_dir / "arming-root-key.pem")
+                os.environ["MANAGER_ARMING_ATTESTATION_ROOTS_PEM"] = str(self.work_dir / "arming-root.pem")
+                os.environ["ACCEPTANCE_ARMING_ROOT_KEY"] = str(self.work_dir / "arming-root-key.pem")
                 try:
                     yield manager
                 finally:
-                    if self.name == "rust":
-                        os.environ.pop("MANAGER_ARMING_ATTESTATION_ROOTS_PEM", None)
-                        os.environ.pop("ACCEPTANCE_ARMING_ROOT_KEY", None)
-                        (self.work_dir / "arming-root.pem").unlink(missing_ok=True)
-                        (self.work_dir / "arming-root-key.pem").unlink(missing_ok=True)
+                    os.environ.pop("MANAGER_ARMING_ATTESTATION_ROOTS_PEM", None)
+                    os.environ.pop("ACCEPTANCE_ARMING_ROOT_KEY", None)
+                    (self.work_dir / "arming-root.pem").unlink(missing_ok=True)
+                    (self.work_dir / "arming-root-key.pem").unlink(missing_ok=True)
                 return
 
     @contextmanager
@@ -132,42 +120,32 @@ class Target:
                 env["MANAGER_LOAD_TIMINGS"] = os.environ["MANAGER_LOAD_TIMINGS"]
 
             command = self.start_command
-            if self.name == "rust":
-                env["MANAGER_ALLOW_GENERIC_ADMIN_SETUP"] = "1"
-                root_key = ec.generate_private_key(ec.SECP256R1())
-                name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Acceptance FIDO Root")])
-                root = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
-                    .public_key(root_key.public_key()).serial_number(x509.random_serial_number())
-                    .not_valid_before(datetime.now(timezone.utc) - timedelta(minutes=1))
-                    .not_valid_after(datetime.now(timezone.utc) + timedelta(days=1))
-                    .add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)
-                    .sign(root_key, hashes.SHA256()))
-                root_path = self.work_dir / "arming-root.pem"
-                root_path.write_bytes(root.public_bytes(serialization.Encoding.PEM))
-                root_key_path = self.work_dir / "arming-root-key.pem"
-                root_key_path.write_bytes(root_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-                env["MANAGER_ARMING_ATTESTATION_ROOTS_PEM"] = str(root_path)
-                env["ACCEPTANCE_ARMING_ROOT_KEY"] = str(root_key_path)
-                env.update(
-                    MANAGER_HOST=HOST,
-                    MANAGER_PUBLIC_ORIGIN=manager.url,
-                    MANAGER_PORT=str(port),
-                    MANAGER_DB_PATH=str(self.db_path),
-                )
-            pass_fds = ()
-            if command is None:
-                fd = listener.fileno()
-                pass_fds = (fd,)
-                command = [
-                    sys.executable, "-m", "uvicorn", "updater.app:app",
-                    "--fd", str(fd),
-                ]
-            else:
-                command = [
-                    arg.format(host=HOST, port=port, data_dir=self.data_dir, db_path=self.db_path)
-                    for arg in command
-                ]
-                listener.close()
+            env["MANAGER_ALLOW_GENERIC_ADMIN_SETUP"] = "1"
+            root_key = ec.generate_private_key(ec.SECP256R1())
+            name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Acceptance FIDO Root")])
+            root = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                .public_key(root_key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(datetime.now(timezone.utc) - timedelta(minutes=1))
+                .not_valid_after(datetime.now(timezone.utc) + timedelta(days=1))
+                .add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)
+                .sign(root_key, hashes.SHA256()))
+            root_path = self.work_dir / "arming-root.pem"
+            root_path.write_bytes(root.public_bytes(serialization.Encoding.PEM))
+            root_key_path = self.work_dir / "arming-root-key.pem"
+            root_key_path.write_bytes(root_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            env["MANAGER_ARMING_ATTESTATION_ROOTS_PEM"] = str(root_path)
+            env["ACCEPTANCE_ARMING_ROOT_KEY"] = str(root_key_path)
+            env.update(
+                MANAGER_HOST=HOST,
+                MANAGER_PUBLIC_ORIGIN=manager.url,
+                MANAGER_PORT=str(port),
+                MANAGER_DB_PATH=str(self.db_path),
+            )
+            command = [
+                arg.format(host=HOST, port=port, data_dir=self.data_dir, db_path=self.db_path)
+                for arg in command
+            ]
+            listener.close()
 
             with log_path.open("ab") as log:
                 log_offset = log.tell()
@@ -179,7 +157,6 @@ class Target:
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
-                    pass_fds=pass_fds,
                 )
             try:
                 listener.close()
@@ -245,10 +222,10 @@ def _stop_process(process: subprocess.Popen) -> None:
 
 
 def configured_target(work_dir: Path) -> Target:
-    name = os.environ.get("ACCEPTANCE_TARGET", "python")
+    name = os.environ.get("ACCEPTANCE_TARGET", "rust")
     command = shlex.split(os.environ.get("ACCEPTANCE_START_COMMAND", "")) or None
-    if name not in ("python", "rust"):
-        raise ValueError("Set ACCEPTANCE_TARGET to python or rust.")
-    if name == "rust" and command is None:
+    if name != "rust":
+        raise ValueError("Set ACCEPTANCE_TARGET to rust.")
+    if command is None:
         raise ValueError("Set ACCEPTANCE_START_COMMAND to launch the Rust target.")
     return Target(name, work_dir, command)
