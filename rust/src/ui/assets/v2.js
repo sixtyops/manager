@@ -25,6 +25,10 @@ const state = {
   wsConnectedAt: null,
   recoveryVerified: false,
   activeKeyCount: 0,
+  usableKeyCount: 0,
+  requireHardwareKey: true,
+  armingPolicyLoaded: false,
+  savingArmingPolicy: false,
   activeTab: 'fleet',
   confirmCallback: null,
   planPreview: null,
@@ -39,7 +43,7 @@ function updateOnboarding() {
   const strip = $('#onboarding-strip');
   if (!strip) return;
   const hasDevices = state.devices.length > 0;
-  const hasKeys = state.activeKeyCount > 0;
+  const hasKeys = state.usableKeyCount > 0;
   const allDone = state.recoveryVerified && hasKeys && hasDevices;
   strip.hidden = allDone;
   if (allDone) return;
@@ -52,7 +56,7 @@ function updateOnboarding() {
 
   $('#step-yubikey').dataset.done = String(hasKeys);
   $('#step-yubikey-hint').textContent = hasKeys
-    ? `${state.activeKeyCount} YubiKey ready`
+    ? `${state.usableKeyCount} ready`
     : 'Required to approve radio writes';
   $('#step-yubikey-go').textContent = hasKeys ? 'View' : 'Register';
   $('#step-yubikey-go').hidden = state.isViewer;
@@ -116,7 +120,7 @@ async function api(path, options = {}) {
     data = { detail: text };
   }
   if (!response.ok) {
-    if (response.status === 401 || response.status === 403) {
+    if (response.status === 401 || (response.status === 403 && data.code !== 'arming_key_proof_required')) {
       stopFleetRefresh();
       state.wsAuthFailed = true;
     }
@@ -906,7 +910,7 @@ function applyViewerGating() {
     const form = $(sel);
     if (!form) continue;
     for (const el of form.querySelectorAll('button, input, select, textarea')) {
-      el.disabled = viewer;
+      el.disabled = viewer || (['#key-register', '#arm-work'].includes(sel) && state.meRole !== 'admin');
     }
   }
   if (state.devices.length) renderFleet();
@@ -940,7 +944,7 @@ async function loadStop() {
     banner.dataset.stopped = String(stopped);
     $('#stop-state').textContent = stopped
       ? `Active: ${stop.reason || 'No reason supplied'}. New fleet writes are halted.`
-      : 'Clear. Approved and YubiKey-armed work can run.';
+      : 'Clear. Approved and armed work can run.';
     const pill = $('#stop-pill');
     pill.textContent = stopped ? '■ Stopped' : '● Clear';
     pill.className = stopped ? 'pill danger' : 'pill online';
@@ -1636,7 +1640,7 @@ function renderFleetRows() {
       fixBtn.addEventListener('click', () => {
         openConfirm(
           `Fix SNMP location on ${d.ip}?`,
-          `Set the SNMP location (sysLocation) on radio ${d.ip} to "${siteName}". The radio currently reports "${d.observed_snmp_location}". Manager will stage this exact change for Hardware YubiKey arming through the single write executor. Global Stop still applies.`,
+          `Set the SNMP location (sysLocation) on radio ${d.ip} to "${siteName}". The radio currently reports "${d.observed_snmp_location}". Manager will stage this exact change for arming. Global Stop still applies.`,
           'Review arming',
           async () => {
             try {
@@ -1646,9 +1650,9 @@ function renderFleetRows() {
               );
               $('#arm-work [name=plan_digest]').value = value(result, 'plan_digest');
               $('#arm-work [name=window_key]').value = value(result, 'window_key');
-              $('#arm-summary').textContent = `Fix SNMP location: Job #${value(result, 'job_id')} sets sysLocation to "${value(result, 'target_location')}" on ${d.ip} (radio reports "${value(result, 'observed_location')}"). Touch YubiKey to arm this exact change.`;
+              $('#arm-summary').textContent = `Fix SNMP location: Job #${value(result, 'job_id')} sets sysLocation to "${value(result, 'target_location')}" on ${d.ip} (radio reports "${value(result, 'observed_location')}"). Verify with an arming key to allow this change.`;
               switchTab('arming');
-              notice('Ready to touch YubiKey for the SNMP location fix.');
+              notice('Ready to arm the SNMP location fix.');
             } catch (e) {
               notice(e.message, true);
             }
@@ -1888,20 +1892,13 @@ function formatWindow(startMs, endMs, cutoffMs, timeZone) {
   };
 }
 
-// One hardware-key touch: challenge, WebAuthn assertion, verify.
-async function armPlan(planDigest, windowKey) {
-  const challenge = await api('/api/arming/challenges', json({
-    plan_digest: String(planDigest || '').trim(),
-    window_key: String(windowKey || '').trim(),
-  }));
+async function getArmingAssertion(challenge) {
   const allowCredentials = (challenge.allow_credentials || []).map((id) => ({
     type: 'public-key',
     id: decode64(id),
-    transports: ['usb', 'nfc'],
   }));
-  if (!allowCredentials.length) {
-    throw Error('No active hardware keys registered. Register a YubiKey on the Hardware YubiKey Arming tab first.');
-  }
+  if (!allowCredentials.length) throw Error('Register an eligible key on the Arming tab first.');
+  if (!navigator.credentials) throw Error('This browser does not support WebAuthn.');
   const assertion = await navigator.credentials.get({
     publicKey: {
       challenge: decode64(challenge.challenge),
@@ -1911,13 +1908,26 @@ async function armPlan(planDigest, windowKey) {
       timeout: 60000,
     },
   });
-  const result = await api('/api/arming/verify', json({
+  return {
     challenge_id: challenge.id,
     credential_id: bytesToBase64(new Uint8Array(assertion.rawId)),
     client_data_json: bytesToBase64(new Uint8Array(assertion.response.clientDataJSON)),
     authenticator_data: bytesToBase64(new Uint8Array(assertion.response.authenticatorData)),
     signature: bytesToBase64(new Uint8Array(assertion.response.signature)),
+  };
+}
+
+async function proveKeyChange(operation) {
+  const challenge = await api('/api/arming/keys/assertion-challenge', json(operation));
+  return getArmingAssertion(challenge);
+}
+
+async function armPlan(planDigest, windowKey) {
+  const challenge = await api('/api/arming/challenges', json({
+    plan_digest: String(planDigest || '').trim(),
+    window_key: String(windowKey || '').trim(),
   }));
+  const result = await api('/api/arming/verify', json(await getArmingAssertion(challenge)));
   loadAudit();
   return result;
 }
@@ -1945,11 +1955,11 @@ async function loadPlanPreview() {
     windowEl.textContent = 'Only admins can see and arm the automatic rollout.';
     groupsEl.replaceChildren();
     setPill($('#hero-armed'), 'Admin only', 'unknown');
-    setHeroArm('Touch YubiKey to arm', false);
+    setHeroArm(state.requireHardwareKey ? 'Touch YubiKey to arm' : 'Verify to arm', false);
     return;
   }
   windowEl.textContent = 'Loading the next maintenance window…';
-  setHeroArm('Touch YubiKey to arm', false);
+  setHeroArm(state.requireHardwareKey ? 'Touch YubiKey to arm' : 'Verify to arm', false);
   try {
     const preview = await api('/api/firmware/plan-preview');
     // A stale plan can come back with no digest. Treat it as no rollout, so arming never signs an empty plan.
@@ -1987,7 +1997,7 @@ async function loadPlanPreview() {
       setHeroArm('Armed for this window', false);
     } else {
       setPill($('#hero-armed'), rollout ? 'Plan ready · not armed' : 'Not armed', rollout ? 'warning' : 'unknown');
-      setHeroArm('Touch YubiKey to arm', Boolean(win.enabled && (rollout || ready)));
+      setHeroArm(state.requireHardwareKey ? 'Touch YubiKey to arm' : 'Verify to arm', Boolean(win.enabled && (rollout || ready)));
     }
   } catch (e) {
     state.planPreview = null;
@@ -2014,7 +2024,7 @@ async function heroArm(ev) {
       setStatus('#hero-status', 'Creating the scheduled plan…');
       rollout = await api('/api/firmware/rollouts/auto', json({}));
     }
-    setStatus('#hero-status', 'Touch your YubiKey now.');
+    setStatus('#hero-status', 'Follow the browser instructions to arm the plan.');
     const grant = await armPlan(rollout.plan_digest, rollout.window_key);
     setStatus('#hero-status', `Armed Rollout #${value(rollout, 'id')}. The grant expires ${formatTime(grant.expires_at)}.`);
     notice(`Armed Rollout #${value(rollout, 'id')}.`);
@@ -2371,7 +2381,7 @@ function rolloutCard(rollout) {
   const active = !TERMINAL_ROLLOUT.has(status);
   if (active && state.meRole === 'admin') {
     addButton('Arm', 'button small', async () => {
-      result.textContent = 'Touch your YubiKey now.';
+      result.textContent = 'Follow the browser instructions to arm the plan.';
       result.className = 'notice-ok';
       const grant = await armPlan(rollout.plan_digest, rollout.window_key);
       result.textContent = `Armed. The grant expires ${formatTime(grant.expires_at)}.`;
@@ -2435,43 +2445,55 @@ function rolloutCard(rollout) {
 
 async function loadKeys() {
   const box = $('#key-list');
+  if (state.meRole !== 'admin') {
+    box.replaceChildren(node('p', 'Only administrators can manage arming keys.', 'subcopy'));
+    return;
+  }
   try {
     const result = await api('/api/arming/keys');
     const keys = Array.isArray(result) ? result : (result.keys || []);
-    const activeCount = keys.filter((k) => !k.revoked_at).length;
-    state.activeKeyCount = activeCount;
-    setKpi('#kpi-keys', String(activeCount), activeCount === 0 ? 'warning' : 'ok', activeCount === 0);
+    const activeKeys = keys.filter((key) => !key.revoked_at);
+    state.activeKeyCount = activeKeys.length;
+    state.usableKeyCount = activeKeys.filter((key) => key.hardware_attested || !state.requireHardwareKey).length;
+    const ready = state.usableKeyCount;
+    setKpi('#kpi-keys', String(ready), ready === 0 ? 'warning' : 'ok', ready === 0);
     updateOnboarding();
 
     box.replaceChildren();
     if (!keys.length) {
-      box.append(node('p', 'No hardware keys registered yet. Register a YubiKey above to arm fleet writes.', 'subcopy'));
+      box.append(node('p', 'Register an arming key to arm fleet writes.', 'subcopy'));
       return;
     }
     for (const key of keys) {
       const row = node('div', '', 'item');
       const main = node('div', '', 'item-main');
       main.append(node('strong', `${value(key, 'label')} (#${value(key, 'id')})`));
-      const meta = key.revoked_at
+      const keyType = key.hardware_attested ? 'Hardware key' : 'Passkey';
+      const status = key.revoked_at
         ? `Revoked ${formatTime(key.revoked_at)}`
         : `Registered ${formatTime(key.registered_at)}`;
-      main.append(node('span', meta, 'item-meta'));
+      main.append(node('span', `${keyType} · ${status}`, 'item-meta'));
       row.append(main);
       if (key.revoked_at) {
         row.append(node('span', 'Revoked', 'pill danger'));
       } else {
+        if (!key.hardware_attested && state.requireHardwareKey) {
+          row.append(node('span', 'Blocked by hardware key policy', 'pill warning'));
+        }
         const revokeBtn = node('button', 'Revoke', 'button small');
         revokeBtn.type = 'button';
+        revokeBtn.disabled = activeKeys.length <= 1;
         revokeBtn.addEventListener('click', () => {
           openConfirm(
-            `Revoke hardware key "${key.label}"?`,
-            'This key can no longer arm work and any unused active grants issued by it are revoked immediately. This cannot be undone.',
+            `Revoke ${keyType.toLowerCase()} "${key.label}"?`,
+            'Verify with an existing arming key. Revoking this key also revokes its grants.',
             'Revoke key',
             async () => {
-              await api(`/api/arming/keys/${encodeURIComponent(key.id)}`, { method: 'DELETE' });
+              const assertion = await proveKeyChange({ operation: 'revoke', key_id: key.id });
+              await api(`/api/arming/keys/${encodeURIComponent(key.id)}`, { method: 'DELETE', body: JSON.stringify(assertion) });
               await loadKeys();
               setStatus('#key-result', `Revoked key "${key.label}".`);
-              notice(`Hardware key "${key.label}" revoked.`);
+              notice(`${keyType} "${key.label}" revoked.`);
             },
           );
         });
@@ -2632,12 +2654,15 @@ function applySettingsGating() {
   }
   const save = $('#settings-save');
   if (save) save.hidden = !admin;
+  $('#require-hardware-key').disabled = !admin || !state.armingPolicyLoaded || state.savingArmingPolicy;
   const card = $('#users-card');
   if (card) card.hidden = !admin;
 }
 
 function applySettingsValues(values) {
   state.settingsLoaded = { ...values };
+  state.armingPolicyLoaded = true;
+  applyArmingPolicy(values['arming.require_hardware_key'] !== 'false');
   const form = $('#settings-form');
   if (!form) return;
   const clearSlack = settingsField(form, 'clear_slack_webhook');
@@ -2652,6 +2677,59 @@ function applySettingsValues(values) {
   }
   const slack = settingsField(form, 'slack_webhook_url');
   if (slack) slack.value = values.slack_webhook_url || '';
+}
+
+function applyArmingPolicy(required) {
+  state.requireHardwareKey = required;
+  $('#require-hardware-key').checked = required;
+  const tab = $('#tab-arming');
+  tab.setAttribute('aria-label', required ? 'Hardware YubiKey Arming' : 'Arming');
+  tab.title = required ? 'YubiKey' : 'Arming';
+  const suffix = $('#arm-tab-suffix');
+  $('#arm-tab-prefix').textContent = required ? 'Hardware ' : '';
+  suffix.previousSibling.textContent = tab.title;
+  suffix.textContent = required ? ' Arming' : '';
+  $('#step-key-title').textContent = required ? '2. Register a YubiKey' : '2. Register an arming key';
+  $('#key-register-help').textContent = required
+    ? 'Plug in your YubiKey and follow the browser instructions.'
+    : 'Use a YubiKey or save a passkey with your device or passkey provider.';
+  $('#key-register button').textContent = required ? 'Register YubiKey' : 'Register an arming key';
+  $('#arm-work-help').textContent = required
+    ? 'Use your YubiKey to arm the selected plan and window.'
+    : 'Use a YubiKey or passkey to arm the selected plan and window.';
+  $('#arm-work button').textContent = required ? 'Touch YubiKey to allow' : 'Verify to arm';
+}
+
+async function saveArmingPolicy(ev) {
+  const required = ev.currentTarget.checked;
+  state.savingArmingPolicy = true;
+  applySettingsGating();
+  setStatus('#hardware-key-result', 'Saving arming policy…');
+  const payload = { 'arming.require_hardware_key': String(required) };
+  const save = () => api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) });
+  const prove = async () => {
+    setStatus('#hardware-key-result', 'Verify with an existing arming key to allow passkeys.');
+    payload.assertion = await proveKeyChange({ operation: 'allow_passkeys' });
+  };
+  try {
+    if (!required && state.activeKeyCount > 0) await prove();
+    try {
+      await save();
+    } catch (e) {
+      if (required || payload.assertion || e.code !== 'arming_key_proof_required') throw e;
+      await prove();
+      await save();
+    }
+    applyArmingPolicy(required);
+    setStatus('#hardware-key-result', required ? 'Hardware key required.' : 'Passkeys allowed.');
+    await Promise.all([loadKeys(), loadAudit(), loadPlanPreview()]);
+  } catch (e) {
+    $('#require-hardware-key').checked = state.requireHardwareKey;
+    setStatus('#hardware-key-result', e.message, true);
+  } finally {
+    state.savingArmingPolicy = false;
+    applySettingsGating();
+  }
 }
 
 const SETTINGS_OPTIONAL_TEXT_FIELDS = ['zip_code', 'schedule_scope_data'];
@@ -2854,10 +2932,10 @@ function formData(form) {
 async function refreshAll() {
   await loadIdentity();
   await Promise.all([
+    loadSettings().then(loadKeys),
     loadStop(),
     loadRecovery(),
     loadFleet(),
-    loadKeys(),
     loadStandards(),
     loadDrift(),
     loadAudit(),
@@ -2939,6 +3017,7 @@ function bindEvents() {
   $('#refresh-audit').addEventListener('click', loadAudit);
   $('#refresh-all').addEventListener('click', refreshAll);
   $('#settings-refresh').addEventListener('click', loadSettingsTab);
+  $('#require-hardware-key').addEventListener('change', saveArmingPolicy);
   $('#settings-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const formEl = ev.currentTarget;
@@ -3214,25 +3293,31 @@ function bindEvents() {
     resetDeviceTrustPanel();
   });
 
-  // Hardware YubiKey registration
   $('#key-register').addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const formEl = ev.currentTarget;
+    const button = $('#key-register button');
+    button.disabled = true;
     setStatus('#key-result', '');
     try {
       if (!navigator.credentials) throw Error('This browser does not support WebAuthn.');
-      const form = formData(formEl);
-      const challenge = await api('/api/arming/keys/challenge', json({ label: form.label }));
+      const challenge = await api('/api/arming/keys/challenge', json({}));
+      const required = challenge.require_hardware_key !== false;
+      applyArmingPolicy(required);
+      const label = required ? 'YubiKey' : 'Passkey';
       const userId = new Uint8Array(8);
       new DataView(userId.buffer).setBigUint64(0, BigInt(challenge.id));
       const credential = await navigator.credentials.create({
         publicKey: {
           challenge: decode64(challenge.challenge),
           rp: { id: location.hostname, name: 'SixtyOps Manager' },
-          user: { id: userId, name: form.label, displayName: form.label },
+          user: { id: userId, name: state.meUsername, displayName: state.meUsername },
           pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
-          attestation: 'direct',
-          authenticatorSelection: { authenticatorAttachment: 'cross-platform', residentKey:'discouraged', userVerification: 'required' },
+          attestation: required ? 'direct' : 'none',
+          authenticatorSelection: {
+            ...(required ? { authenticatorAttachment: 'cross-platform' } : {}),
+            residentKey: required ? 'discouraged' : 'preferred',
+            userVerification: 'required',
+          },
           timeout: 60000,
         },
       });
@@ -3251,7 +3336,12 @@ function bindEvents() {
       publicKey.set(x, 1);
       publicKey.set(y, 33);
       const x5c = stmt.get('x5c') || [];
-      await api('/api/arming/keys', json({
+      let assertion;
+      if (challenge.active_key_count > 0) {
+        setStatus('#key-result', 'Verify with an existing arming key to finish registration.');
+        assertion = await proveKeyChange({ operation: 'enroll' });
+      }
+      const registered = await api('/api/arming/keys', json({
         challenge_id: challenge.id,
         credential_id: bytesToBase64(new Uint8Array(credential.rawId)),
         public_key_sec1: bytesToBase64(publicKey),
@@ -3260,15 +3350,18 @@ function bindEvents() {
         attestation_x5c: x5c.map(bytesToBase64),
         attestation_signature: bytesToBase64(stmt.get('sig') || new Uint8Array()),
         attestation_format: parsed.get('fmt'),
-        label: form.label,
+        label,
+        assertion,
       }));
-      setStatus('#key-result', `Hardware key "${form.label}" registered.`);
-      notice(`Hardware key "${form.label}" registered.`);
-      formEl.reset();
+      const message = registered.hardware_attested ? 'Hardware key registered.' : 'Passkey registered.';
+      setStatus('#key-result', message);
+      notice(message);
       await loadKeys();
     } catch (e) {
       setStatus('#key-result', e.message, true);
       notice(e.message, true);
+    } finally {
+      button.disabled = state.meRole !== 'admin';
     }
   });
 
@@ -3279,7 +3372,6 @@ function bindEvents() {
     focusField('#rollout-create [name=sha256]');
   });
 
-  // Hardware YubiKey work arming
   $('#arm-work').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const formEl = ev.currentTarget;
@@ -3368,7 +3460,7 @@ function bindEvents() {
               }
             });
             actions.append(run);
-            const armApproved = node('button', 'Arm with YubiKey', 'button primary small');
+            const armApproved = node('button', 'Arm this plan', 'button primary small');
             armApproved.type = 'button';
             armApproved.addEventListener('click', () => {
               const digestVal = value(approved, 'plan_digest') !== '—' ? value(approved, 'plan_digest') : value(preview, 'plan_digest');
@@ -3377,9 +3469,9 @@ function bindEvents() {
                 : (preview.window && preview.window.start_date) || $('#arm-work [name=window_key]').value;
               $('#arm-work [name=plan_digest]').value = digestVal;
               $('#arm-work [name=window_key]').value = windowVal;
-              $('#arm-summary').textContent = `Allowing Config Job #${jobId} for window ${windowVal}. Touch YubiKey to arm this exact settings change.`;
+              $('#arm-summary').textContent = `Allowing Config Job #${jobId} for window ${windowVal}. Verify with an arming key to allow this settings change.`;
               switchTab('arming');
-              notice(`Ready to touch YubiKey for Config Job #${jobId}.`);
+              notice(`Ready to arm Config Job #${jobId}.`);
             });
             actions.append(armApproved);
             notice(`Config job #${jobId} approved.`);
@@ -3398,7 +3490,7 @@ function bindEvents() {
           }
           $('#arm-summary').textContent = `Allowing safe settings change (${scope.level} ${scope.id}, ${f.apply_method}).`;
           switchTab('arming');
-          notice('Ready to touch YubiKey for this settings change.');
+          notice('Ready to arm this settings change.');
         });
         actions.append(arm);
         result.append(actions);

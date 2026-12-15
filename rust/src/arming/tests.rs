@@ -405,6 +405,46 @@ fn rejects_non_increasing_sign_count() {
         4,
     );
 }
+
+#[test]
+fn accepts_zero_count_for_synced_passkey() {
+    let key = SigningKey::from_bytes((&[7u8; 32]).into()).unwrap();
+    let origin = Url::parse("https://manager.example").unwrap();
+    let challenge = b"passkey challenge";
+    let (client, auth, sig) = signed_assertion(
+        0x1d,
+        0,
+        origin.as_str().trim_end_matches('/'),
+        challenge,
+        &key,
+    );
+    let public_key = key.verifying_key().to_sec1_point(false);
+    assert_eq!(
+        verify_assertion(
+            &origin,
+            challenge,
+            &client,
+            &auth,
+            &sig,
+            public_key.as_bytes(),
+            0
+        )
+        .ok(),
+        Some(0)
+    );
+    assert!(
+        verify_assertion(
+            &origin,
+            challenge,
+            &client,
+            &auth,
+            &sig,
+            public_key.as_bytes(),
+            1
+        )
+        .is_err()
+    );
+}
 #[test]
 fn rejects_invalid_signature() {
     let key = SigningKey::from_bytes((&[8u8; 32]).into());
@@ -919,7 +959,7 @@ async fn revoking_key_marks_consumed_bound_grants_revoked() {
         response_json(last).await["detail"]
             .as_str()
             .unwrap()
-            .contains("last active YubiKey")
+            .contains("last active arming key")
     );
     let revoked_at: Option<i64> =
         sqlx::query_scalar("SELECT revoked_at FROM armed_grants WHERE id=?")

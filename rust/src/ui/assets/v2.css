@@ -949,12 +949,13 @@ a.ext-link { text-decoration: none; display: inline-block; font-family: var(--fo
 }
 
 /* Settings & users */
-#settings-form label:has(> input[type="checkbox"]) {
+#panel-settings label:has(> input[type="checkbox"]) {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-#settings-form input[type="checkbox"] { width: 24px; height: 24px; min-width: 24px; min-height: 24px; flex: none; }
+#panel-settings input[type="checkbox"] { width: 24px; height: 24px; min-width: 24px; min-height: 24px; flex: none; }
+#settings-form input[type="number"] { min-height: 44px; }
 #users-rows select { min-width: 110px; }
 
 .workspace:has(#panel-overview:not([hidden])) .kpi-strip { display: none; }

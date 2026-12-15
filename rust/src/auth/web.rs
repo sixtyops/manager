@@ -59,7 +59,7 @@ pub(crate) fn router(
 ) -> Router {
     let web = Web {
         auth: AuthService::new(db.clone()),
-        settings: SettingsService::new(db),
+        settings: SettingsService::new(db, public_origin.clone()),
         origin: public_origin.origin(),
         secure: public_origin.scheme() == "https",
     };
@@ -415,9 +415,10 @@ impl AuthError {
             }
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Unauthenticated | Self::BadCredentials => StatusCode::UNAUTHORIZED,
-            Self::Forbidden | Self::Origin | Self::AttestationRootsUnconfigured => {
-                StatusCode::FORBIDDEN
-            }
+            Self::Forbidden
+            | Self::Origin
+            | Self::AttestationRootsUnconfigured
+            | Self::ArmingKeyProofRequired => StatusCode::FORBIDDEN,
             Self::Limited(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Crypto | Self::Storage(_) => {
                 tracing::error!("auth.unavailable");
@@ -437,12 +438,11 @@ impl AuthError {
 
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
-        (
-            self.status(),
-            self.response_headers(),
-            Json(json!({ "detail": self.to_string() })),
-        )
-            .into_response()
+        let mut body = json!({ "detail": self.to_string() });
+        if matches!(self, Self::ArmingKeyProofRequired) {
+            body["code"] = json!("arming_key_proof_required");
+        }
+        (self.status(), self.response_headers(), Json(body)).into_response()
     }
 }
 
@@ -482,10 +482,11 @@ mod tests {
             let attempt = limits.reserve(ip, name.into())?;
             assert!(limits.reject(ip, name, attempt)?.is_none());
         }
+        let origin = Url::parse("http://127.0.0.1")?;
         let web = Web {
             auth: auth.clone(),
-            settings: SettingsService::new(database.pool().clone()),
-            origin: Url::parse("http://127.0.0.1")?.origin(),
+            settings: SettingsService::new(database.pool().clone(), origin.clone()),
+            origin: origin.origin(),
             secure: false,
         };
         {

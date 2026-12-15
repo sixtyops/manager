@@ -5,14 +5,15 @@ use serde_json::json;
 use sqlx::{Row, SqliteConnection};
 use url::Url;
 
-use super::{Verify, Web, WebError, random_challenge, user_id, verify_assertion};
-use crate::auth::Admin;
+use super::{Verify, Web, random_challenge, user_id, verify_assertion};
+use crate::auth::{Admin, AuthError};
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub(super) enum KeyOperation {
     Enroll,
     Revoke { key_id: i64 },
+    AllowPasskeys,
 }
 
 impl KeyOperation {
@@ -20,6 +21,7 @@ impl KeyOperation {
         match self {
             Self::Enroll => "key:enroll".into(),
             Self::Revoke { key_id } => format!("key:revoke:{key_id}"),
+            Self::AllowPasskeys => "policy:allow-passkeys".into(),
         }
     }
 }
@@ -28,7 +30,7 @@ pub(super) async fn key_challenge(
     State(web): State<Web>,
     Extension(admin): Extension<Admin>,
     Json(operation): Json<KeyOperation>,
-) -> Result<Json<serde_json::Value>, WebError> {
+) -> Result<Json<serde_json::Value>, AuthError> {
     let uid = user_id(&web.pool, admin.username()).await?;
     let credentials: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT credential_id FROM hardware_keys WHERE revoked_at IS NULL ORDER BY id",
@@ -36,7 +38,7 @@ pub(super) async fn key_challenge(
     .fetch_all(&web.pool)
     .await?;
     if credentials.is_empty() {
-        return Err(WebError::KeyProofRequired);
+        return Err(AuthError::ArmingKeyProofRequired);
     }
     let challenge = random_challenge()?;
     sqlx::query("DELETE FROM arming_challenges WHERE expires_at <= unixepoch()")
@@ -70,12 +72,12 @@ pub(super) async fn authorize_key_change(
     uid: i64,
     operation: KeyOperation,
     input: Option<Verify>,
-) -> Result<(), WebError> {
-    let input = input.ok_or(WebError::KeyProofRequired)?;
+) -> Result<(), AuthError> {
+    let input = input.ok_or(AuthError::ArmingKeyProofRequired)?;
     let decode = |value: &str| {
         URL_SAFE_NO_PAD
             .decode(value)
-            .map_err(|_| WebError::KeyProofRequired)
+            .map_err(|_| AuthError::ArmingKeyProofRequired)
     };
     let credential = decode(&input.credential_id)?;
     let row = sqlx::query(
@@ -91,7 +93,7 @@ pub(super) async fn authorize_key_change(
     .bind(operation.scope())
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or(WebError::KeyProofRequired)?;
+    .ok_or(AuthError::ArmingKeyProofRequired)?;
     let challenge: Vec<u8> = row.try_get("challenge")?;
     let public_key: Vec<u8> = row.try_get("public_key_sec1")?;
     let count = verify_assertion(
@@ -103,7 +105,7 @@ pub(super) async fn authorize_key_change(
         &public_key,
         row.try_get("sign_count")?,
     )
-    .map_err(|_| WebError::KeyProofRequired)?;
+    .map_err(|_| AuthError::ArmingKeyProofRequired)?;
     let used = sqlx::query(
         "UPDATE arming_challenges SET used_at=unixepoch() WHERE id=? AND expires_at>unixepoch()",
     )
@@ -111,7 +113,7 @@ pub(super) async fn authorize_key_change(
     .execute(&mut *tx)
     .await?;
     if used.rows_affected() != 1 {
-        return Err(WebError::KeyProofRequired);
+        return Err(AuthError::ArmingKeyProofRequired);
     }
     sqlx::query("UPDATE hardware_keys SET sign_count=? WHERE id=?")
         .bind(count)
