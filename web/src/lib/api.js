@@ -96,9 +96,9 @@ export async function preview() {
     throw e;
   }
 }
-export async function saveSettings(initial, changes) {
+export async function saveSettings(initial, changes, reviewedFields = []) {
   const { settings } = await api('settings');
-  for (const key of Object.keys(changes)) {
+  for (const key of new Set([...Object.keys(changes), ...reviewedFields])) {
     if (settings[key] !== initial[key]) throw Error('Settings changed. Reload this page before saving.');
   }
   await api('settings', changes, 'PUT');

@@ -3,14 +3,12 @@
   import { untrack } from 'svelte';
   import Load from './Load.svelte';
   import { api, saveSettings } from './api';
+  import { scheduleZones } from './timezones';
   let { initial, route, refresh, admin } = $props();
   const days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+  const windowFields = ['schedule_days', 'schedule_start_hour', 'schedule_end_hour'];
+  const scheduleFields = ['schedule_enabled', 'timezone', ...windowFields];
   const labels = {
-    schedule_enabled: 'Schedule',
-    schedule_days: 'Days',
-    schedule_start_hour: 'Start hour',
-    schedule_end_hour: 'End hour',
-    timezone: 'Time zone',
     firmware_window_ramp_minutes: 'Window limits in minutes',
     firmware_canary_hold_days: 'Firmware Hold in days',
     firmware_update_cooldown_days: 'Cooldown in days',
@@ -28,6 +26,7 @@
     allow_downgrade: 'Downgrade preference',
   };
   const start = untrack(() => initial);
+  const zones = untrack(() => (route === 'timing' ? scheduleZones(start.timezone) : null));
   const limits = JSON.parse(start.firmware_window_ramp_minutes);
   const baseline = {
     schedule_enabled: start.schedule_enabled === 'true',
@@ -38,7 +37,7 @@
         .filter(Boolean) ?? [],
     schedule_start_hour: start.schedule_start_hour ?? '',
     schedule_end_hour: start.schedule_end_hour ?? '',
-    timezone: start.timezone ?? '',
+    timezone: zones?.selected ?? start.timezone ?? '',
     firmware_window_ramp_minutes: limits,
     firmware_canary_hold_days: Number(start.firmware_canary_hold_days ?? 6),
     firmware_update_cooldown_days:
@@ -75,10 +74,19 @@
             ? value.join(',')
             : value;
     }
+    if (
+      zones &&
+      !zones.configured &&
+      draft.timezone &&
+      (draft.schedule_enabled || windowFields.some((key) => Object.hasOwn(result, key)))
+    ) {
+      result.timezone = draft.timezone;
+    }
     if (clearWebhook) result.slack_webhook_url = '';
     else if (webhook.trim()) result.slack_webhook_url = webhook.trim();
     return result;
   });
+  let reviewSchedule = $derived(zones && scheduleFields.some((key) => Object.hasOwn(changes, key)));
   let valid = $derived(
     route === 'settings'
       ? draft.schedule_scope === 'all' || draft.schedule_scope_data.length > 0
@@ -95,7 +103,7 @@
     if (pending) return;
     pending = true;
     try {
-      await saveSettings(initial, changes);
+      await saveSettings(initial, changes, reviewSchedule ? scheduleFields : []);
       dialog.close();
       refresh();
     } catch (e) {
@@ -117,9 +125,21 @@
   <fieldset disabled={!admin || pending} class="stack">
     {#if route === 'timing'}
       <section class="card stack">
-        <label class="between">
-          Maintenance window<input type="checkbox" bind:checked={draft.schedule_enabled} />
-        </label>
+        <button
+          type="button"
+          class="row schedule-switch"
+          role="switch"
+          aria-checked={draft.schedule_enabled}
+          aria-describedby="schedule-help"
+          onclick={() => (draft.schedule_enabled = !draft.schedule_enabled)}
+        >
+          <span class="toggle" aria-hidden="true"></span>
+          <span>Scheduled firmware updates</span>
+          <span aria-hidden="true">{draft.schedule_enabled ? 'On' : 'Off'}</span>
+        </button>
+        <small id="schedule-help">
+          Set the maintenance window here. Arm each rollout on Versions.
+        </small>
         <div class="pair">
           {#each ['schedule_start_hour', 'schedule_end_hour'] as key}
             <label>
@@ -148,20 +168,23 @@
           {/each}
         </div>
         <label>
-          Time zone<input
-            bind:value={draft.timezone}
-            placeholder={Intl.DateTimeFormat().resolvedOptions().timeZone}
-            required={draft.schedule_enabled}
-          />
+          Time zone
+          <select bind:value={draft.timezone} required={draft.schedule_enabled}>
+            {#if !zones.selected}<option disabled value="">Choose a time zone</option>{/if}
+            {#each zones.choices as zone}
+              <option value={zone}>{zone}{zone === zones.browser ? ' (this browser)' : ''}</option>
+            {/each}
+          </select>
         </label>
-        <button
-          type="button"
-          onclick={() => (draft.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone)}
-        >
-          Use browser time zone
-        </button>
+        {#if !zones.configured && zones.browser && draft.timezone === zones.browser}
+          <small> Manager keeps this time zone when you travel. </small>
+        {/if}
         {#if !valid}<p role="status">
-            Choose different start and end hours, a time zone and at least one day.
+            {#if !draft.timezone}Choose a time zone.{/if}
+            {#if !draft.schedule_days.length}Select at least one day.{/if}
+            {#if !draft.schedule_start_hour || !draft.schedule_end_hour || draft.schedule_start_hour === draft.schedule_end_hour}
+              Choose different start and end hours.
+            {/if}
           </p>{/if}
       </section>
       <section class="card stack">
@@ -324,7 +347,19 @@
 >
   <div class="stack">
     <h2 id="changes-title">Save changes?</h2>
-    {#each Object.entries(changes) as [key, value]}<p>
+    {#if reviewSchedule}
+      <p>Scheduled firmware updates · {draft.schedule_enabled ? 'On' : 'Off'}</p>
+      {#if draft.schedule_days.length}<p>
+          {draft.schedule_days.map((day) => day[0].toUpperCase() + day.slice(1)).join(', ')}
+        </p>{/if}
+      {#if draft.schedule_start_hour && draft.schedule_end_hour}
+        <p>
+          {draft.schedule_start_hour.padStart(2, '0')}:00 – {draft.schedule_end_hour.padStart(2, '0')}:00
+        </p>
+      {/if}
+      {#if draft.timezone}<p>Time zone · {draft.timezone}</p>{/if}
+    {/if}
+    {#each Object.entries(changes).filter(([key]) => !scheduleFields.includes(key)) as [key, value]}<p>
         {labels[key]} · {key === 'slack_webhook_url'
           ? clearWebhook
             ? 'Remove'
