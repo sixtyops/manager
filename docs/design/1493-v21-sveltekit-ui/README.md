@@ -4,7 +4,7 @@ Design: [../v2.1-sveltekit-ui.md](../v2.1-sveltekit-ui.md). Open each HTML file 
 
 | File | Screen | Scheme | Renders |
 |---|---|---|---|
-| `fleet.html` | Fleet and Quick setup | light | `shots/fleet-1440.png`, `shots/fleet-375-full.png` |
+| `fleet.html` | Fleet, Quick setup, signal margin and raw RF columns, link detail card | light | `shots/fleet-1440.png`, `shots/fleet-375-full.png` |
 | `firmware.html` | Firmware and Rollouts, window picker, arming drawer open, error toast | dark | `shots/firmware-1440-full.png`, `shots/firmware-375-full.png` |
 | `arming.html` | YubiKey Arming, Global Stop on, armed window held | dark | `shots/arming-1440.png`, `shots/arming-375-full.png` |
 | `compliance.html` | Config Compliance drift table and standards | dark | `shots/compliance-1440.png`, `shots/compliance-375-full.png` |
@@ -12,7 +12,22 @@ Design: [../v2.1-sveltekit-ui.md](../v2.1-sveltekit-ui.md). Open each HTML file 
 Render: `PLAYWRIGHT_NODE_MODULES=~/repos/wifi/ui/node_modules/ node ~/.claude/skills/ui-review-checks/scripts/shoot.mjs <file> shots --label <name> --sizes phone,desktop`.
 Mockup-only: the bottom bar is static and the drawer is absolute so full-page captures show them in place. In the app both are sticky or fixed.
 
-## ux-heuristics audit, 2026-12-14
+## ux-heuristics audit, 2026-12-14 (round 3, after operator feedback)
+
+Verdict: PASS
+User and task: WISP operator scans fleet RF health, sets the window, arms it, fixes drift.
+
+Changes asked for and done: prose cut to one sub line per panel, SVG state icons with terse labels, signal margin tied to distance and band with raw RSSI, distance, and frequency beside it, link detail card with full telemetry.
+
+Fixed before posting:
+1. blocks, fleet 375: sticky table header blanked the first rows in the full-page capture. Fix: header static in the mockup.
+
+Passed: system status, status agreement (KPIs match rows, quick setup matches key count, armed work matches Global Stop), recognition and zero manual entry, real-world terms, layout, error prevention, consistency, minimal text.
+Not checked: 320 px, hover popovers, live data.
+
+DONE: verdict PASS, 1 finding fixed
+
+## ux-heuristics audit, 2026-12-14 (rounds 1 and 2)
 
 Verdict: PASS after fixes (second pass 2026-12-14 found 3 more on the arming page)
 User and task: WISP operator checks fleet state, sets the maintenance window, arms it with a YubiKey, and fixes config drift.

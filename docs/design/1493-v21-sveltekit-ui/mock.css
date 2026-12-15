@@ -52,7 +52,7 @@ a { color: var(--action-text); }
 .tab { flex: none; appearance: none; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--rail-muted); font: inherit; font-size: 14px; padding: 0 10px; min-height: 48px; cursor: pointer; white-space: nowrap; }
 .tab[aria-selected="true"] { color: var(--rail-text); border-bottom-color: var(--rail-accent); }
 .rail-right { margin-left: auto; display: flex; align-items: center; gap: 10px; }
-.stop { display: flex; align-items: center; gap: 8px; padding: 4px 6px 4px 10px; border: 1px solid var(--stop-idle-border); border-radius: 999px; font-size: 12px; }
+.stop { display: flex; align-items: center; gap: 6px; padding: 4px 6px 4px 10px; border: 1px solid var(--stop-idle-border); border-radius: 999px; font-size: 12px; }
 .stop .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); display: inline-block; }
 .stop[data-stopped="true"] { border-color: var(--danger); background: #3b1518; }
 .stop[data-stopped="true"] .dot { background: var(--danger); }
@@ -208,3 +208,21 @@ body { position: relative; }
 @media (max-width: 1024px) { .grid2.wide { grid-template-columns: 1fr; } }
 table.scopes { min-width: 0; }
 table.keys { min-width: 560px; }
+
+/* Icons */
+.ic { width: 14px; height: 14px; fill: currentColor; vertical-align: -2px; flex: none; }
+.ic.ok { fill: var(--success); } .ic.warn { fill: var(--warning); } .ic.bad { fill: var(--danger); } .ic.info { fill: var(--info-text); } .ic.mute { fill: var(--muted); }
+.pill .ic { width: 12px; height: 12px; }
+.sig { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+.sig .ic { width: 13px; height: 13px; }
+.raw { color: var(--muted); font-family: var(--font-mono); font-size: 12px; }
+.step .ic { width: 22px; height: 22px; }
+.step .n.ic-wrap { border: 0; }
+.kv { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px 16px; }
+.kv div { display: flex; flex-direction: column; gap: 1px; }
+.kv .k { font-size: 11px; color: var(--muted); }
+.kv .v { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.kv .v small { font-weight: 400; color: var(--muted); font-size: 11px; margin-left: 3px; }
+.gate .ic, .list-item .ic { width: 16px; height: 16px; }
+@media (max-width: 768px) { .kv { grid-template-columns: repeat(2, 1fr); } }
+th { position: static; } /* mockup only: sticky in the app */

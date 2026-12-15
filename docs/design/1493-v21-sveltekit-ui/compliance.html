@@ -7,6 +7,20 @@
 <link rel="stylesheet" href="mock.css">
 </head>
 <body>
+<svg width="0" height="0" class="sr" aria-hidden="true"><defs>
+<symbol id="i-ok" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7"/><path d="M4.5 8.2l2.3 2.3 4.7-4.8" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-warn" viewBox="0 0 16 16"><path d="M8 1.5L15 14H1z"/><path d="M8 6v3.6M8 11.6v.4" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round"/></symbol>
+<symbol id="i-stop" viewBox="0 0 16 16"><rect x="1.5" y="1.5" width="13" height="13" rx="2"/><path d="M5.2 5.2l5.6 5.6M10.8 5.2l-5.6 5.6" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></symbol>
+<symbol id="i-run" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7"/><path d="M6.3 5l4.2 3-4.2 3z" fill="#fff"/></symbol>
+<symbol id="i-wait" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 4.5V8l2.4 1.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+<symbol id="i-key" viewBox="0 0 16 16"><circle cx="5.5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8.7 8h6M12 8v2.6M14.2 8v2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+<symbol id="i-up" viewBox="0 0 16 16"><path d="M8 13V3M4 7l4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-link" viewBox="0 0 16 16"><path d="M6.5 9.5l3-3M5 11l-1.2 1.2a2.2 2.2 0 01-3-3L3 7m10 2l1.2-1.2a2.2 2.2 0 00-3-3L10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+<symbol id="i-radio" viewBox="0 0 16 16"><circle cx="8" cy="8" r="1.8"/><path d="M4.5 4.5a5 5 0 000 7M11.5 4.5a5 5 0 010 7M2.3 2.3a8 8 0 000 11.4M13.7 2.3a8 8 0 010 11.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+<symbol id="i-shield" viewBox="0 0 16 16"><path d="M8 1.5l5.5 2v4.3c0 3.3-2.3 5.8-5.5 6.7C4.8 13.6 2.5 11.1 2.5 7.8V3.5z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
+<symbol id="i-x" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+<symbol id="i-dot" viewBox="0 0 16 16"><circle cx="8" cy="8" r="4"/></symbol>
+</defs></svg>
 <header class="rail">
   <div class="rail-row">
     <a class="brand" href="#"><span class="logo"></span>SixtyOps Manager</a>
@@ -19,12 +33,13 @@
       <button class="tab" role="tab" aria-selected="false">Settings</button>
     </nav>
     <div class="rail-right">
-      <span class="stop" data-stopped="true"><span class="dot"></span>Global Stop ON · all writes blocked <button class="btn sm">Resume writes</button></span>
+      <span class="stop" data-stopped="true"><svg class="ic bad" aria-hidden="true"><use href="#i-stop"/></svg>Global Stop ON <button class="btn sm">Resume writes</button></span>
       <span class="identity"><span>ops@treehouse</span><span class="role">Administrator</span></span>
       <button class="btn ghost sm">Sign out</button>
     </div>
   </div>
 </header>
+
 
 <main class="work">
   <section class="kpis" aria-label="Fleet summary">
@@ -36,56 +51,54 @@
     <button class="kpi"><span class="l">Ready YubiKeys</span><span class="v">2</span></button>
   </section>
 
-  <div class="grid2 wide"><section class="panel" aria-labelledby="cc-h">
-      <div class="head">
-        <div><h2 id="cc-h">Config compliance</h2><p class="sub">Compared to standards 09:41 CT. 41 of 44 radios match.</p></div>
-        
-      </div>
+  <div class="grid2 wide">
+    <section class="panel" aria-labelledby="cc-h">
+      <div class="head"><div><h2 id="cc-h">Drift</h2><p class="sub">Checked 09:41 CT · 41 of 44 match</p></div></div>
       <div class="filters" role="group" aria-label="Filter">
         <button aria-pressed="true">Out of sync 3</button>
         <button aria-pressed="false">Compliant 41</button>
         <button aria-pressed="false">Not read 0</button>
-        <button aria-pressed="false">Safe to fix 3</button>
+        <button aria-pressed="false">Safe 3</button>
         <button aria-pressed="false">Can break link 0</button>
       </div>
       <div class="tablewrap">
         <table>
           <thead><tr><th>Radio</th><th>Setting</th><th>Radio has</th><th>Standard</th><th>Impact</th></tr></thead>
           <tbody>
-            <tr data-tone="warn"><td>cpe-4418 <span class="sub">Ridge North</span></td><td>syslog server</td><td class="mono">none</td><td class="mono">10.20.0.5 <span class="sub">site</span></td><td><span class="pill ok">✓ Safe</span></td></tr>
-            <tr data-tone="warn"><td>RN-AP-2 <span class="sub">Ridge North</span></td><td>NTP server</td><td class="mono">pool.ntp.org</td><td class="mono">10.20.0.5 <span class="sub">global</span></td><td><span class="pill ok">✓ Safe</span></td></tr>
-            <tr data-tone="warn"><td>MC-AP-1 <span class="sub">Mill Creek</span></td><td>SNMP community</td><td class="mono">public</td><td class="mono">•••••• <span class="sub">global</span></td><td><span class="pill ok">✓ Safe</span></td></tr>
+            <tr data-tone="warn"><td>cpe-4418 <span class="sub">Ridge North</span></td><td>syslog</td><td class="mono">none</td><td class="mono">10.20.0.5 <span class="sub">site</span></td><td><span class="sig"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>Safe</span></td></tr>
+            <tr data-tone="warn"><td>RN-AP-2 <span class="sub">Ridge North</span></td><td>NTP</td><td class="mono">pool.ntp.org</td><td class="mono">10.20.0.5 <span class="sub">global</span></td><td><span class="sig"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>Safe</span></td></tr>
+            <tr data-tone="warn"><td>MC-AP-1 <span class="sub">Mill Creek</span></td><td>SNMP community</td><td class="mono">public</td><td class="mono">•••••• <span class="sub">global</span></td><td><span class="sig"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>Safe</span></td></tr>
           </tbody>
         </table>
       </div>
       <div class="row">
-        <button class="btn primary">Preview fix for 3 radios</button>
-        <span class="sub">Preview shows each write, then opens YubiKey arming. Manager reads each radio back after the write.</span>
+        <button class="btn primary">Preview fix · 3 radios</button>
+        <span class="sub"><svg class="ic mute" aria-hidden="true"><use href="#i-key"/></svg> Preview → YubiKey → write → readback</span>
       </div>
     </section>
-  
+
     <section class="panel" aria-labelledby="st-h">
-      <div class="head"><div><h2 id="st-h">Standards</h2><p class="sub">Most specific scope wins.</p></div><button class="btn sm">Edit standards</button></div>
+      <div class="head"><h2 id="st-h">Standards</h2><button class="btn sm">Edit</button></div>
       <div class="tablewrap">
         <table class="scopes">
           <thead><tr><th>Scope</th><th>Settings</th><th>Radios</th></tr></thead>
           <tbody>
-            <tr><td>Global</td><td>NTP, SNMP community, syslog</td><td class="num">44</td></tr>
-            <tr><td>Tachyon</td><td>SNMP location format</td><td class="num">31</td></tr>
-            <tr><td>Site · Ridge North</td><td>syslog server</td><td class="num">22</td></tr>
-            <tr><td>Site · Mill Creek</td><td>syslog server</td><td class="num">18</td></tr>
+            <tr><td>Global</td><td>NTP · SNMP · syslog</td><td class="num">44</td></tr>
+            <tr><td>Tachyon</td><td>SNMP location</td><td class="num">31</td></tr>
+            <tr><td>Ridge North</td><td>syslog</td><td class="num">22</td></tr>
+            <tr><td>Mill Creek</td><td>syslog</td><td class="num">18</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="sub">Drafts from new radios wait for your approval. None waiting.</p>
+      <p class="sub">Most specific scope wins · 0 drafts waiting</p>
     </section>
   </div>
 </main>
 
 <footer class="bottom" role="status">
-  <span><span class="dot ok"></span>Live link up · polled 09:41:08 CT</span>
-  <span>No rollout running · next window Tue 16 Dec 03:00 to 04:00 CT · armed, held by Global Stop</span>
-  <span class="right">Global Stop ON since 09:35 CT by ops@treehouse: “tower power work”</span>
+  <span><svg class="ic ok" aria-hidden="true"><use href="#i-dot"/></svg> Live · 09:41:08 CT</span>
+  <span><svg class="ic warn" aria-hidden="true"><use href="#i-warn"/></svg> Tue 03:00 window armed · held</span>
+  <span class="right"><svg class="ic bad" aria-hidden="true"><use href="#i-stop"/></svg> Global Stop ON 09:35 CT · ops@treehouse · “tower power work”</span>
 </footer>
 </body>
 </html>

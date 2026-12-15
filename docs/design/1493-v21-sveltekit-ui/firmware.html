@@ -7,6 +7,20 @@
 <link rel="stylesheet" href="mock.css">
 </head>
 <body>
+<svg width="0" height="0" class="sr" aria-hidden="true"><defs>
+<symbol id="i-ok" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7"/><path d="M4.5 8.2l2.3 2.3 4.7-4.8" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-warn" viewBox="0 0 16 16"><path d="M8 1.5L15 14H1z"/><path d="M8 6v3.6M8 11.6v.4" fill="none" stroke="#000" stroke-width="1.6" stroke-linecap="round"/></symbol>
+<symbol id="i-stop" viewBox="0 0 16 16"><rect x="1.5" y="1.5" width="13" height="13" rx="2"/><path d="M5.2 5.2l5.6 5.6M10.8 5.2l-5.6 5.6" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></symbol>
+<symbol id="i-run" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7"/><path d="M6.3 5l4.2 3-4.2 3z" fill="#fff"/></symbol>
+<symbol id="i-wait" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 4.5V8l2.4 1.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+<symbol id="i-key" viewBox="0 0 16 16"><circle cx="5.5" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8.7 8h6M12 8v2.6M14.2 8v2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+<symbol id="i-up" viewBox="0 0 16 16"><path d="M8 13V3M4 7l4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-link" viewBox="0 0 16 16"><path d="M6.5 9.5l3-3M5 11l-1.2 1.2a2.2 2.2 0 01-3-3L3 7m10 2l1.2-1.2a2.2 2.2 0 00-3-3L10 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+<symbol id="i-radio" viewBox="0 0 16 16"><circle cx="8" cy="8" r="1.8"/><path d="M4.5 4.5a5 5 0 000 7M11.5 4.5a5 5 0 010 7M2.3 2.3a8 8 0 000 11.4M13.7 2.3a8 8 0 010 11.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></symbol>
+<symbol id="i-shield" viewBox="0 0 16 16"><path d="M8 1.5l5.5 2v4.3c0 3.3-2.3 5.8-5.5 6.7C4.8 13.6 2.5 11.1 2.5 7.8V3.5z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
+<symbol id="i-x" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+<symbol id="i-dot" viewBox="0 0 16 16"><circle cx="8" cy="8" r="4"/></symbol>
+</defs></svg>
 <header class="rail">
   <div class="rail-row">
     <a class="brand" href="#"><span class="logo"></span>SixtyOps Manager</a>
@@ -19,15 +33,16 @@
       <button class="tab" role="tab" aria-selected="false">Settings</button>
     </nav>
     <div class="rail-right">
-      <span class="stop" data-stopped="false"><span class="dot"></span>Global Stop clear <button class="btn danger sm">Stop all writes</button></span>
+      <span class="stop" data-stopped="false"><svg class="ic ok" aria-hidden="true"><use href="#i-dot"/></svg>Global Stop clear <button class="btn danger sm"><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg>Stop writes</button></span>
       <span class="identity"><span>ops@treehouse</span><span class="role">Administrator</span></span>
       <button class="btn ghost sm">Sign out</button>
     </div>
   </div>
   <div class="toasts" aria-live="assertive">
-    <div class="toast error" role="alert"><span>Could not read firmware targets: vendor site timed out (HTTP 504).</span><button class="btn sm">Retry</button><button class="btn ghost sm" aria-label="Dismiss">✕</button></div>
+    <div class="toast error" role="alert"><svg class="ic bad" aria-hidden="true"><use href="#i-warn"/></svg><span>Firmware targets: vendor site timed out (HTTP 504)</span><button class="btn sm">Retry</button><button class="btn ghost sm" aria-label="Dismiss"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
   </div>
 </header>
+
 
 <main class="work">
   <section class="kpis" aria-label="Fleet summary">
@@ -41,8 +56,8 @@
 
   <section class="panel" aria-labelledby="hero-h">
     <div class="head">
-      <div><h2 id="hero-h">Next automatic rollout</h2><p class="sub">Tue 16 Dec, 03:00 to 04:00 CT · 01:00 to 02:00 your time · in 27 h</p></div>
-      <span class="pill">○ Not armed</span>
+      <div><h2 id="hero-h">Next automatic rollout</h2><p class="sub"><svg class="ic mute" aria-hidden="true"><use href="#i-wait"/></svg> Tue 16 Dec 03:00 to 04:00 CT · 01:00 your time · in 27 h</p></div>
+      <span class="pill"><svg class="ic mute" aria-hidden="true"><use href="#i-key"/></svg>Not armed</span>
     </div>
 
     <div class="stack" role="group" aria-labelledby="win-h">
@@ -59,85 +74,80 @@
         </div>
         <div class="field hour"><label for="h1">Start</label><select id="h1"><option>03:00</option></select></div>
         <div class="field hour"><label for="h2">End</label><select id="h2"><option>04:00</option></select></div>
-        <div class="field"><label>Fleet time zone</label><span class="chip">America/Chicago <span class="src">from this computer</span> <button class="btn ghost sm">Change</button></span></div>
+        <div class="field"><label>Fleet zone</label><span class="chip">America/Chicago <span class="src">from this computer</span> <button class="btn ghost sm">Change</button></span></div>
       </div>
-      <p class="sub">First window for TNA 1.15.2 runs 30 min. Later windows run the full hour. New starts stop at 04:00; a running radio finishes its recovery.</p>
+      <p class="sub">First window for TNA 1.15.2: 30 min ramp. New starts stop at 04:00.</p>
     </div>
 
     <div class="groups" aria-label="Order of work">
-      <div class="group"><strong>1. CPEs</strong><span class="count">12</span><span class="sub">TNA-301 1.14.9 → 1.15.2 · Ridge North, Mill Creek</span></div>
-      <div class="group"><strong>2. APs</strong><span class="count">3</span><span class="sub">TNA-303L 1.14.9 → 1.15.2 · after their CPEs return</span></div>
-      <div class="group"><strong>3. Switches</strong><span class="count">0</span><span class="sub">None due</span></div>
+      <div class="group"><strong>1 · CPEs</strong><span class="count">12</span><span class="sub">TNA-301 1.14.9 → 1.15.2</span></div>
+      <div class="group"><strong>2 · APs</strong><span class="count">3</span><span class="sub">TNA-303L 1.14.9 → 1.15.2</span></div>
+      <div class="group"><strong>3 · Switches</strong><span class="count">0</span><span class="sub">none due</span></div>
     </div>
-    <p class="sub">Canary runs one radio at a time. Manager backs up each radio first and stops the queue on the first failed check.</p>
     <div class="row">
-      <button class="btn primary">Touch YubiKey to arm this window</button>
-      <button class="btn">Save window only</button>
+      <button class="btn primary"><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg>Touch YubiKey to arm</button>
+      <button class="btn">Save window</button>
       <button class="btn ghost">Manual rollout…</button>
     </div>
   </section>
 
   <section class="panel" aria-labelledby="tg-h">
     <div class="head">
-      <div><h2 id="tg-h">Firmware targets</h2><p class="sub">Read from vendor sites 09:30 CT. Each family targets its latest stable release.</p></div>
-      <button class="btn sm">Check for updates</button>
+      <div><h2 id="tg-h">Firmware targets</h2><p class="sub">From vendor sites 09:30 CT</p></div>
+      <button class="btn sm">Check now</button>
     </div>
     <div class="targets">
-      <div class="target"><strong>Tachyon TNA-30x</strong><span class="chip"><span class="mono">1.15.2.55273</span><span class="src">from vendor</span></span><span class="sub">15 radios behind · <span class="pill ok">✓ Hold passed 12 Dec</span></span></div>
-      <div class="target"><strong>Cambium ePMP 3000</strong><span class="chip"><span class="mono">5.11.1</span><span class="src">from vendor</span></span><span class="sub">0 radios behind · <span class="pill ok">✓ fleet current</span></span></div>
-      <div class="target"><strong>Ubiquiti Wave</strong><span class="chip"><span class="mono">1.0.4</span><span class="src">from vendor</span></span><span class="sub">0 radios behind · <span class="pill ok">✓ fleet current</span></span></div>
+      <div class="target"><strong>Tachyon TNA-30x</strong><span class="chip"><span class="mono">1.15.2.55273</span><span class="src">vendor</span></span><span class="sig"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>Hold passed · 15 behind</span></div>
+      <div class="target"><strong>Cambium ePMP 3000</strong><span class="chip"><span class="mono">5.11.1</span><span class="src">vendor</span></span><span class="sig"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>Fleet current</span></div>
+      <div class="target"><strong>Ubiquiti Wave</strong><span class="chip"><span class="mono">1.0.4</span><span class="src">vendor</span></span><span class="sig"><svg class="ic ok" aria-hidden="true"><use href="#i-ok"/></svg>Fleet current</span></div>
     </div>
   </section>
 
   <section class="panel" aria-labelledby="rl-h">
-    <h2 id="rl-h">Active and recent rollouts</h2>
+    <h2 id="rl-h">Rollouts</h2>
     <div class="stack">
-      <div class="list-item"><span class="pill info">● running</span><span class="grow"><strong>Mill Creek CPEs</strong> · TNA-301 → 1.15.2 · manual canary, started 09:12 CT by Ops desk A</span><span class="bar" aria-label="4 of 7 done"><i class="w57"></i></span><span class="num">4 of 7</span><span class="sub">cpe-5102 rebooting, 2 min</span><button class="btn sm">Stop queue</button></div>
-      <div class="list-item"><span class="pill ok">✓ done</span><span class="grow"><strong>Ridge North CPEs</strong> · TNA-301 → 1.15.2</span><span class="num">11 of 11</span><span class="sub">Tue 9 Dec 03:48 CT · armed by Ops desk A</span><button class="btn ghost sm">Details</button></div>
-      <div class="list-item"><span class="pill crit">■ stopped</span><span class="grow"><strong>Mill Creek APs</strong> · TNA-303L → 1.15.2</span><span class="num">0 of 3</span><span class="sub">Tue 9 Dec: MC-AP-3 did not return after reboot. Resolved 10 Dec. APs re-queued for Tue 16 Dec.</span><button class="btn ghost sm">Details</button></div>
+      <div class="list-item"><svg class="ic info" aria-label="running"><use href="#i-run"/></svg><span class="grow"><strong>Mill Creek CPEs</strong> · TNA-301 → 1.15.2 · manual canary · Ops desk A</span><span class="bar" aria-label="4 of 7 done"><i class="w57"></i></span><span class="num">4 of 7</span><span class="sub">cpe-5102 rebooting · 2 min</span><button class="btn sm">Stop queue</button></div>
+      <div class="list-item"><svg class="ic ok" aria-label="done"><use href="#i-ok"/></svg><span class="grow"><strong>Ridge North CPEs</strong> · TNA-301 → 1.15.2</span><span class="num">11 of 11</span><span class="sub">9 Dec 03:48 CT · Ops desk A</span><button class="btn ghost sm">Open</button></div>
+      <div class="list-item"><svg class="ic bad" aria-label="stopped"><use href="#i-stop"/></svg><span class="grow"><strong>Mill Creek APs</strong> · TNA-303L → 1.15.2</span><span class="num">0 of 3</span><span class="sub">9 Dec · MC-AP-3 no return · resolved 10 Dec · re-queued 16 Dec</span><button class="btn ghost sm">Open</button></div>
     </div>
   </section>
 
-  <details><summary>Advanced: upload custom firmware or manual approval</summary><p class="sub">Upload a vendor file. Manager reads the checksum, model, and version from the file. You pick the starting version from the fleet list.</p></details>
+  <details><summary>Advanced: custom firmware upload</summary><p class="sub">Checksum, model, and version are read from the file.</p></details>
 </main>
 
 <footer class="bottom" role="status">
-  <span><span class="dot ok"></span>Live link up · polled 09:41:08 CT</span>
-  <span>Rollout running: Mill Creek CPEs 4 of 7</span>
-  <span class="right">Global Stop clear · no Firmware Hold active</span>
+  <span><svg class="ic ok" aria-hidden="true"><use href="#i-dot"/></svg> Live · 09:41:08 CT</span>
+  <span><svg class="ic info" aria-hidden="true"><use href="#i-run"/></svg> Mill Creek CPEs 4 of 7</span>
+  <span class="right">Global Stop clear · no Hold</span>
 </footer>
 
 <div class="scrim"></div>
 <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="arm-h">
   <header>
-    <div><h2 id="arm-h">Arm the Tue 03:00 window</h2><p class="sub">12 CPEs, then 3 APs at Ridge North and Mill Creek · 03:00 to 04:00 CT</p></div>
-    <button class="btn ghost sm" aria-label="Close">✕</button>
+    <div><h2 id="arm-h">Arm Tue 03:00 window</h2><p class="sub">12 CPEs → 3 APs · Ridge North, Mill Creek</p></div>
+    <button class="btn ghost sm" aria-label="Close"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
   </header>
   <div class="body">
     <div class="stack">
       <h3>Gates</h3>
       <div class="gates">
-        <div class="gate"><span class="pill ok">✓</span><span class="grow">Global Stop clear</span></div>
-        <div class="gate"><span class="pill ok">✓</span><span class="grow">Weather Guard · 4 °C at Ridge North, limit −4 °C</span></div>
-        <div class="gate"><span class="pill ok">✓</span><span class="grow">Clock drift 0.2 s</span></div>
-        <div class="gate"><span class="pill ok">✓</span><span class="grow">Config backups fresh for all 15 radios</span></div>
-        <div class="gate"><span class="pill warn">▲</span><span class="grow">MC-AP-3 is offline. Its 4 CPEs and the AP stay in the queue and start when it returns.</span></div>
+        <div class="gate"><svg class="ic ok" aria-label="pass"><use href="#i-ok"/></svg><span class="grow">Global Stop clear</span></div>
+        <div class="gate"><svg class="ic ok" aria-label="pass"><use href="#i-ok"/></svg><span class="grow">Weather Guard</span><span class="raw">4 °C · limit −4 °C</span></div>
+        <div class="gate"><svg class="ic ok" aria-label="pass"><use href="#i-ok"/></svg><span class="grow">Clock drift</span><span class="raw">0.2 s</span></div>
+        <div class="gate"><svg class="ic ok" aria-label="pass"><use href="#i-ok"/></svg><span class="grow">Config backups</span><span class="raw">15 of 15 fresh</span></div>
+        <div class="gate"><svg class="ic warn" aria-label="caution"><use href="#i-warn"/></svg><span class="grow">MC-AP-3 offline · its 5 radios wait</span></div>
       </div>
     </div>
     <div class="stack">
       <h3>Plan</h3>
-      <div class="row"><span class="chip"><span class="mono">plan 7f3a…c912</span></span><button class="btn ghost sm">Copy full digest</button></div>
-      <p class="sub">The key signs this plan and this window. A changed plan needs a new touch.</p>
+      <div class="row"><span class="chip"><span class="mono">7f3a…c912</span></span><button class="btn ghost sm">Copy</button><span class="sub">Key signs this plan and window.</span></div>
     </div>
-    <div class="stack">
-      <h3>Key</h3>
-      <div class="field"><label for="key">YubiKey</label><select id="key"><option>Ops desk A (USB) · last used today</option><option>Field laptop (NFC)</option></select></div>
-    </div>
-    <details><summary>Full plan digest</summary><p class="mono sub">7f3a9e02b1c44d7e8a52f0c3e9d1b6a4c2f8e7d5a3b1c9e0f4d2a6b8c7e5f3a1c912</p></details>
+    <div class="field"><label for="key">YubiKey</label><select id="key"><option>Ops desk A · USB · used today</option><option>Field laptop · NFC</option></select></div>
+    <details><summary>Full digest</summary><p class="mono sub">7f3a9e02b1c44d7e8a52f0c3e9d1b6a4c2f8e7d5a3b1c9e0f4d2a6b8c7e5f3a1c912</p></details>
   </div>
   <footer>
     <button class="btn ghost">Cancel</button>
-    <button class="btn primary">Touch your YubiKey</button>
+    <button class="btn primary"><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg>Touch your YubiKey</button>
   </footer>
 </aside>
 </body>
