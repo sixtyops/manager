@@ -15,6 +15,8 @@ class TachyonDriver(VendorDriver):
     SUPPORTED_PROTOCOLS = ["https"]
     HAS_DUAL_BANK = True
     HAS_CPE_DISCOVERY = True
+    # Config paths returned by Tachyon that contain stored password hashes.
+    CONFIG_SECRET_PATHS = (("system", "users", "*", "password"),)
 
     _FIRMWARE_TYPES = [
         {"key": "tna-30x", "label": "TNA-30x AP/CPE", "pattern": r"tna-30x.*\.bin"},
