@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte';
-  let { load, label, children, interval = 15000 } = $props();
+  let { load, label, children, fallback, interval = 15000 } = $props();
   let data = $state.raw(null),
     error = $state(''),
     sequence = 0;
@@ -35,6 +35,7 @@
   <div class="card stack" role="alert">
     Could not refresh {label}. {error}<button class="action" onclick={refresh}>Retry</button>
   </div>
+  {@render fallback?.()}
 {:else if data === null}
   <p role="status">Loading {label}…</p>
 {:else}

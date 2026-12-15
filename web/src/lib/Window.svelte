@@ -1,7 +1,7 @@
 <script>
-  import { go, preview, saveSettings, count } from './api';
+  import { go, preview, saveSettings, count, clock } from './api';
   import { project } from './forecast';
-  let { data, plan, stopped, refresh } = $props();
+  let { data, plan, paused, refresh, children } = $props();
   let win = $derived(plan?.window);
   let ramp = $derived(data.ramp_minutes);
   let pace = $state(null),
@@ -9,7 +9,7 @@
     pending = $state(false),
     error = $state('');
   let minutes = $derived(pace ?? ramp?.[0]);
-  let paused = $derived(stopped !== false || plan?.rollout?.status === 'held');
+  let scheduleButton = $state();
   let forecast = $derived(project(data, plan, minutes));
   let reserve = $derived(data.windows.find(([start]) => start === win.start_utc_ms)?.[1]);
   let cutoff = $derived(
@@ -18,9 +18,8 @@
   let marker = $derived(
     (320 * (cutoff - win.start_utc_ms)) / (win.window_end_utc_ms - win.start_utc_ms),
   );
-  const format = (ms, opts) => new Date(ms).toLocaleString('en-US', { ...opts, timeZone: win.timezone });
-  const clock = (ms) => format(ms, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-  const day = (ms) => format(ms, { month: 'short', day: 'numeric' });
+  const day = (ms) =>
+    new Date(ms).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: win.timezone });
   async function save() {
     if (pending) return;
     pending = true;
@@ -36,6 +35,7 @@
       dialog.close();
       await refresh();
       pace = null;
+      scheduleButton?.focus();
     } catch (e) {
       error = e.message;
     } finally {
@@ -45,25 +45,30 @@
 </script>
 
 {#if !win?.enabled}
-  <button class="window stack" onclick={() => go('timing')}>
-    <span>Maintenance window</span><strong>{win ? 'Schedule off' : 'Check schedule'}</strong><span>
-      Open timing →
-    </span>
+  <button class="window stack schedule-off" onclick={() => go('timing')}>
+    <strong>{win ? 'Schedule off' : 'Check schedule'}</strong>
+    <span class="window-link">Set maintenance window →</span>
   </button>
+  {@render children([], false)}
 {:else if !ramp?.length || !reserve}
   <p role="alert">The schedule changed. <button onclick={refresh}>Refresh schedule</button></p>
+  {@render children([], false)}
 {:else}
-  <button class="window stack" onclick={() => go('timing')}>
+  <button bind:this={scheduleButton} class="window stack" onclick={() => go('timing')}>
     <span class="between">
-      <b>{paused ? 'Paused' : win.start_utc_ms <= data.now_ms ? 'Window open' : 'Next wave'}</b><span>
+      <b>
+        {paused ? 'Paused' : win.start_utc_ms <= data.now_ms ? 'Window open' : 'Maintenance window'}
+      </b><span>
         {day(win.start_utc_ms)} ›
       </span>
     </span>
-    <strong>{clock(win.start_utc_ms)} → {clock(win.window_end_utc_ms)}</strong>
+    <strong>
+      {clock(win.start_utc_ms, win.timezone)} → {clock(win.window_end_utc_ms, win.timezone)}
+    </strong>
     <span class="between">
       <span>{win.timezone}</span><span>
         {pace !== null && pace !== ramp[0] ? 'Draft cutoff' : 'Cutoff'}
-        {clock(cutoff)}
+        {clock(cutoff, win.timezone)}
       </span>
     </span>
     <svg viewBox="0 0 320 24" preserveAspectRatio="none" aria-hidden="true">
@@ -76,14 +81,14 @@
           opacity=".7"
         />{/each}
     </svg>
-    {#if !paused && forecast.eligible}<span class="between nights">
-        <span>Updates/night</span>
-        {#each forecast.nights as n}<span>{day(n.start)} <b>{n.count}</b></span>{/each}
-      </span>{/if}
   </button>
-  <section class="card stack">
-    <details>
-      <summary class="between">
+  {@render children(paused ? [] : forecast.nights, minutes !== ramp[0])}
+  <details class="surface pace">
+    <summary class="between">
+      <span>Update pace</span><span>{minutes} min <span aria-hidden="true">⌄</span></span>
+    </summary>
+    <div class="inset stack">
+      <div class="between">
         <span>Estimated finish</span><b>
           {paused
             ? 'Paused'
@@ -91,31 +96,31 @@
               ? 'No eligible updates'
               : forecast.finish
                 ? day(forecast.finish)
-                : 'Beyond forecast'} ›
+                : 'Beyond forecast'}
         </b>
-      </summary>
-      <p>
+      </div>
+      <small>
         {count(forecast.eligible, 'eligible device')}. Estimate uses {Math.ceil(
           data.seconds_per_update || 300,
         )} seconds per update, one device at a time, and this limit for each window. Each window needs approval.
-      </p>
-    </details>
-    <label class="between" for="pace">Pace · First window <b class="iris">{minutes} min</b></label>
-    <input
-      id="pace"
-      type="range"
-      min="30"
-      max={ramp[1] ?? 120}
-      step="1"
-      value={minutes}
-      disabled={!!plan.rollout || ramp[1] === 30}
-      oninput={(e) => (pace = Number(e.currentTarget.value))}
-    />
-    {#if plan.rollout}<small>Review the existing plan before changing timing.</small>{/if}
-    {#if minutes !== ramp[0]}<button class="action" onclick={() => dialog.showModal()}>
-        Save pace
-      </button>{/if}
-  </section>
+      </small>
+      <label class="between" for="pace">Pace · First window <b class="iris">{minutes} min</b></label>
+      <input
+        id="pace"
+        type="range"
+        min="30"
+        max={ramp[1] ?? 120}
+        step="1"
+        value={minutes}
+        disabled={!!plan.rollout || ramp[1] === 30}
+        oninput={(e) => (pace = Number(e.currentTarget.value))}
+      />
+      {#if plan.rollout}<small>Review the existing plan before changing timing.</small>{/if}
+      {#if minutes !== ramp[0]}<button class="action" onclick={() => dialog.showModal()}>
+          Save pace
+        </button>{/if}
+    </div>
+  </details>
   <dialog
     bind:this={dialog}
     aria-labelledby="save-pace"

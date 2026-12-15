@@ -1,45 +1,28 @@
 <script>
+  import Coverage from './Coverage.svelte';
   import Recovery from './Recovery.svelte';
+  import Inventory from './Inventory.svelte';
   import Live from './Live.svelte';
   import Window from './Window.svelte';
   import Trend from './Trend.svelte';
   import Row from './Row.svelte';
   import { api, preview, go, flatten, count } from './api';
+  import { fleetHealth, hasHold, nextAction, hasActivity, inWindow, firmwareSummary } from './overview';
   let { admin, stopped } = $props();
+  let editor = $state();
+  const loadFirmware = () =>
+    Promise.all([api('firmware/overview'), preview(), api('firmware/rollouts')]).then(
+      ([data, plan, recent]) => ({ data, plan, rollouts: recent.rollouts }),
+    );
 </script>
 
-<div class="stack">
-  {#if admin}<Recovery compact />{/if}
-  <Live load={() => api('topology')} label="fleet health">
-    {#snippet children(topology)}
-      {@const devices = topology.sites.flatMap(flatten)}
-      {@const offline = devices.filter((d) => d.status === 'offline').length}
-      <div class="between stats">
-        <button onclick={() => go('fleet')}>{count(topology.sites.length, 'site')}</button>
-        <button onclick={() => go('fleet')}>
-          {count(
-            devices.filter((d) => d.role === 'cpe' && d.status === 'online').length,
-            'connected CPE',
-          )}
-        </button>
-        <button class:red={offline > 0} onclick={() => go('alerts')}>{offline} offline ›</button>
-      </div>
-    {/snippet}
-  </Live>
-  {#if admin}
-    <Live load={() => Promise.all([api('firmware/overview'), preview()])} label="maintenance schedule">
-      {#snippet children([data, plan], refresh)}
-        <Window {data} {plan} {stopped} {refresh} />
-        <Trend {data} />
-      {/snippet}
-    </Live>
-  {/if}
+{#snippet drift()}
   <Live load={() => api('standards/drift?limit=1')} label="config status">
     {#snippet children(data)}
       <div class="surface">
         <Row
           title="Config drift"
-          sub="{data.summary.unknown} unknown"
+          sub={data.summary.unknown ? data.summary.unknown + ' unknown' : ''}
           icon="drift"
           tag={count(data.summary.drift, 'field')}
           tone={data.summary.drift ? 'gold' : ''}
@@ -48,5 +31,96 @@
       </div>
     {/snippet}
   </Live>
-  {#if admin}<button class="action" onclick={() => go('review')}>Review plan →</button>{/if}
+{/snippet}
+
+{#snippet fleet(health, sites, active)}
+  <div class="between stats">
+    <button onclick={() => go('fleet')}>{count(sites, 'site')} ›</button>
+    {#if health.offlineCpes}
+      <button onclick={() => go('offline-cpes')}>{count(health.offlineCpes, 'CPE')} offline ›</button>
+    {/if}
+    {#if health.offline}
+      <button class:red={active} onclick={() => go('alerts')}>{health.outage} offline ›</button>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet updates(firmware, health)}
+  {@const { data, plan, rollouts } = firmware}
+  {@const step = nextAction(health, plan, rollouts, stopped, data.now_ms)}
+  <Recovery compact>
+    {#if step}
+      <section class="next-step" aria-label="Next step">
+        <div class="grow">
+          <h2>{step.title}</h2>
+          {#if step.detail}<small>{step.detail}</small>{/if}
+        </div>
+        {#if step.action}
+          <button
+            class="action"
+            onclick={() => (step.to === 'add' ? editor.open('radio') : go(step.to))}
+          >
+            {step.action} <span aria-hidden="true">→</span>
+          </button>
+        {/if}
+      </section>
+    {:else}
+      <Row title="Firmware updates" sub={firmwareSummary(plan?.groups)} icon="firmware" to="versions" />
+    {/if}
+  </Recovery>
+{/snippet}
+
+{#snippet priorities(firmware, health, nights, draft)}
+  {#if firmware}
+    <div class="surface">
+      {#if firmware.plan?.fleet?.total}
+        <Coverage
+          fleet={firmware.plan.fleet}
+          timezone={firmware.plan.window.timezone}
+          {nights}
+          {draft}
+        />
+      {/if}
+      {@render updates(firmware, health)}
+    </div>
+  {/if}
+  {@render drift()}
+{/snippet}
+
+{#snippet summary(firmware, nights, draft)}
+  <Live load={() => api('topology')} label="fleet health">
+    {#snippet children(topology, refreshFleet)}
+      {@const health = fleetHealth(topology.sites.flatMap(flatten))}
+      {#if admin}
+        <Inventory bind:this={editor} sites={topology.sites} refresh={refreshFleet} {admin} />
+      {/if}
+      {@render priorities(firmware, health, nights, draft)}
+      {@render fleet(
+        health,
+        topology.sites.length,
+        firmware && inWindow(firmware.plan, firmware.data.now_ms),
+      )}
+    {/snippet}
+    {#snippet fallback()}
+      {@render priorities(firmware, null, nights, draft)}
+    {/snippet}
+  </Live>
+{/snippet}
+
+<div class="stack">
+  {#if admin}
+    <Live load={loadFirmware} label="firmware status" fallback={summary}>
+      {#snippet children(firmware, refresh)}
+        {@const { data, plan } = firmware}
+        <Window {data} {plan} paused={stopped !== false || hasHold(plan, firmware.rollouts)} {refresh}>
+          {#snippet children(nights, draft)}
+            {@render summary(firmware, nights, draft)}
+          {/snippet}
+        </Window>
+        {#if hasActivity(data.hourly)}<Trend {data} />{/if}
+      {/snippet}
+    </Live>
+  {:else}
+    {@render summary(null, [], false)}
+  {/if}
 </div>

@@ -88,8 +88,16 @@ impl Device {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+struct FleetVersions {
+    total: usize,
+    on_target: usize,
+    without_target: usize,
+}
+
 #[derive(Default)]
 struct Plan {
+    fleet: FleetVersions,
     groups: Vec<Value>,
     members: Vec<Target>,
     approvals: BTreeMap<(String, String, String), Match>,
@@ -117,14 +125,19 @@ async fn resolve(conn: &mut SqliteConnection) -> Result<Plan, Error> {
         ..Plan::default()
     };
     let mut groups = BTreeMap::new();
+    plan.fleet.total = devices.len();
     for device in &devices {
         let Some(catalog) = catalogs.iter().find(|c| {
             c.family.vendor == device.vendor && c.family.models.contains(&device.model.as_str())
         }) else {
+            plan.fleet.without_target += 1;
             continue;
         };
         let version = catalog.target().map(|i| i.version.as_str());
-        if version.is_some() && policy::canonical_version(&device.running).as_deref() == version {
+        if version.is_none() {
+            plan.fleet.without_target += 1;
+        } else if policy::canonical_version(&device.running).as_deref() == version {
+            plan.fleet.on_target += 1;
             continue;
         }
         let reason = if plan.held_families.contains(catalog.family.family) {
@@ -258,16 +271,17 @@ pub(crate) async fn preview(
 ) -> Result<Json<Value>, Error> {
     let mut tx = store.database.begin().await?;
     let mut plan = resolve(&mut tx).await?;
-    let window =
-        match schedule::resolve_next(&mut *tx, Timestamp::now().as_millisecond(), Some(1)).await {
-            Ok(w) => w,
-            Err(schedule::ScheduleError::Disabled) => {
-                return Ok(Json(
-                    json!({"window":{"enabled":false},"groups":plan.groups,"rollout":null}),
-                ));
-            }
-            Err(e) => return Err(Error::Conflict(e.message())),
-        };
+    let window = match schedule::resolve_next(&mut *tx, Timestamp::now().as_millisecond(), Some(1))
+        .await
+    {
+        Ok(w) => w,
+        Err(schedule::ScheduleError::Disabled) => {
+            return Ok(Json(
+                json!({"window":{"enabled":false},"fleet":plan.fleet,"groups":plan.groups,"rollout":null}),
+            ));
+        }
+        Err(e) => return Err(Error::Conflict(e.message())),
+    };
     let (current, drift_reason) = match existing(&mut tx, &window, &plan).await {
         Ok(current) => (current, None),
         Err(Error::Conflict(reason)) => (None, Some(reason)),
@@ -296,7 +310,7 @@ pub(crate) async fn preview(
     Ok(Json(
         json!({"window":{"enabled":true,"window_key":window.window_key,"start_utc_ms":window.start_utc_ms,
         "window_end_utc_ms":window.window_end_utc_ms,"cutoff_utc_ms":window.cutoff_utc_ms,"timezone":window.timezone},
-        "rollout":rollout,"groups":plan.groups}),
+        "rollout":rollout,"fleet":plan.fleet,"groups":plan.groups}),
     ))
 }
 

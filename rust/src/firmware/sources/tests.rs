@@ -123,6 +123,38 @@ async fn schedule(store: &Store) {
 }
 
 #[tokio::test]
+async fn preview_counts_versions_even_with_scheduling_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    seed(&store).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    sqlx::raw_sql(
+        "UPDATE devices SET firmware_version='1.15.1 rev 55177' WHERE id=1;
+         UPDATE devices SET firmware_version=NULL WHERE id=2;",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    let (_, preview) = call(app.clone(), "GET", PREVIEW, None).await;
+    assert_eq!(preview["window"]["enabled"], false);
+    assert_eq!(
+        preview["fleet"],
+        json!({"total":2,"on_target":1,"without_target":0})
+    );
+    schedule(&store).await;
+    sqlx::query("UPDATE devices SET model='unknown' WHERE id=2")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    let (_, preview) = call(app, "GET", PREVIEW, None).await;
+    assert_eq!(
+        preview["fleet"],
+        json!({"total":2,"on_target":1,"without_target":1})
+    );
+    assert_eq!(preview["groups"], json!([]));
+}
+
+#[tokio::test]
 async fn auto_queues_once_without_grants_or_dispatch() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;

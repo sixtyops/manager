@@ -81,11 +81,22 @@ header .danger,header .action{font-size:14px;padding-inline:12px}
 .firmware-bar [aria-current],button[aria-pressed=true],.chosen{background:var(--soft);color:var(--iris)}
 .week{display:grid;grid-template-columns:repeat(7,1fr);gap:3px}
 .stats{font-size:14px;margin:-6px 0 -9px}
+.next-step{display:flex;align-items:center;gap:10px;padding:10px 16px}
+.coverage{padding:13px 16px 0;border-bottom:1px solid var(--line)}
+.coverage small{margin:6px 0 12px}
+.coverage summary,.forecast-key{color:var(--muted);font-size:13px}
+.forecast-key{display:flex;align-items:center;gap:6px}
+.forecast-key::before{content:"";width:22px;border-top:2px dashed var(--iris)}
+.coverage ol{padding:0;margin:0 0 12px}
+.coverage li{padding-block:4px;font-size:14px}
+.pace summary{padding:6px 16px}
+.pace summary span+span{color:var(--muted)}
+.next-step .action{flex:none}
+@media(max-width:390px){.next-step,.coverage{padding-inline:10px}.next-step{flex-wrap:wrap}.next-step .grow{min-width:110px}.next-step .action{max-width:100%}}
 .window{background:var(--window);color:white;padding:16px;gap:5px;width:100%}
 .window strong{font-size:clamp(32px,9vw,42px);letter-spacing:-1.4px;line-height:1.25}
-.window svg{height:40px;width:100%}
-.nights{border-top:1px solid white;padding-top:9px;font-size:14px}
-.nights b{font-size:19px}
+.window:not(.schedule-off) strong{font-size:clamp(22px,7.5vw,36px);letter-spacing:-.8px}
+.window svg{height:30px;width:100%}
 .chart{color:var(--iris);touch-action:pan-y;cursor:crosshair}
 .chart text{font-size:11px;fill:var(--muted)}
 .prior{color:var(--prior);font-size:14px}
@@ -102,13 +113,12 @@ dialog .pair button{text-align:center}
  .window svg{grid-area:1/2/3/3;height:56px;align-self:center}
  .window>.between:nth-child(3){grid-column:2;grid-row:3}
  .window strong{grid-column:1;grid-row:2/4}
- .nights{grid-column:1/-1}
+ .window:not(.schedule-off) strong{font-size:min(3.75vw,36px)}
  .choices button{max-width:170px}
  .chart{max-width:100%}
  .chart svg{display:block}
 }
 @media(max-width:500px){
- .nights span:not(:first-child){display:grid;text-align:center}
  .choices,.stats{gap:4px}
  .week button,.stats button,.choices button,.firmware-bar button{font-size:13px}
 }
@@ -117,7 +127,6 @@ dialog .pair button{text-align:center}
  header{justify-content:space-between}
  nav button,.stats button,.choices button,.week button,.firmware-bar button{font-size:12px}
  .item,.inset,.card{padding-inline:10px}
- .nights{font-size:12px}
 }
 .auth-page{padding:16px;display:grid;place-items:center;min-height:100dvh}
 .auth-shell{width:min(100%,420px);padding:0}
@@ -131,3 +140,10 @@ dialog{overflow-wrap:anywhere;max-height:90dvh}
 select.fit{width:auto}
 textarea{font:inherit;font-size:16px;resize:vertical;border:1px solid var(--border);padding:8px;border-radius:12px}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto}}
+.stats button{color:var(--muted);text-align:center}
+.stats button.red{color:var(--red)}
+.window-link{font-size:15px}
+@media(min-width:680px){.schedule-off{grid-template-columns:1fr auto;align-items:center}.schedule-off strong{grid-row:1}.schedule-off .window-link{grid-column:2;grid-row:1}}
+.coverage svg{display:block;margin-top:10px}
+.coverage text{font-size:16px;font-weight:650;fill:var(--ink)}
+.coverage text.axis{font-size:13px;font-weight:500;fill:var(--muted)}

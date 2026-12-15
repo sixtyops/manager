@@ -22,7 +22,15 @@
       .toLowerCase()
       .includes(term);
   }
+  const offlineCpes = $derived(route === 'offline-cpes');
   function visible(group) {
+    if (offlineCpes)
+      return flatten(group).filter(
+        (d) =>
+          d.role === 'cpe' &&
+          d.status === 'offline' &&
+          (group.name.toLowerCase().includes(term) || matches(d)),
+      );
     if (route !== 'alerts' && !term)
       return [...group.aps, ...group.routers, ...group.switches, ...group.unlinked_cpes];
     return flatten(group).filter(
@@ -43,7 +51,9 @@
           {d.role.toUpperCase()} · {d.model}{d.cpes ? ' · ' + count(d.cpes.length, 'CPE') : ''}
         </small>
       </span>
-      <span class:gold={!!problem(d)}>{d.pending_fingerprint ? 'Trust pending' : d.status}</span>
+      <span class:gold={!!problem(d) && !offlineCpes}>
+        {d.pending_fingerprint ? 'Trust pending' : d.status}
+      </span>
     </summary>
     <div class="stack inset">
       {#if href}
@@ -132,14 +142,18 @@
               </button>{/if}{/if}
         </div>{/if}
       <div class="surface">
-        {#if route === 'alerts' || site || term}
+        {#if route === 'alerts' || offlineCpes || site || term}
           {#each (site ? [site] : data.sites)
             .map((group) => ({ group, devices: visible(group) }))
             .filter((entry) => entry.devices.length) as { group, devices } (group.id)}
             {#if !site}<h3 class="inset">{group.name}</h3>{/if}
             {#each devices as d (d.id)}{@render device(d, refresh)}{/each}
           {:else}<p class="inset">
-              {route === 'alerts' ? 'No matching alerts.' : 'No matching radios.'}
+              {offlineCpes
+                ? 'No matching offline CPEs.'
+                : route === 'alerts'
+                  ? 'No matching alerts.'
+                  : 'No matching radios.'}
             </p>{/each}
         {:else}
           {#each data.sites as s (s.id)}

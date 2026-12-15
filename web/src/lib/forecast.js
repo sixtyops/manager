@@ -10,7 +10,7 @@ export function project(data, plan, pace) {
     const capacity = Math.ceil((cutoff - begin) / duration);
     if (capacity <= 0) continue;
     const count = Math.min(remaining, capacity);
-    if (nights.length < 3) nights.push({ start, count });
+    nights.push({ start, count });
     remaining -= count;
     if (!remaining) return { nights, eligible, finish: begin + count * duration };
   }
@@ -33,4 +33,25 @@ export function series(data, days, column, prior = false) {
     if (at >= start && at <= end) values[Math.floor((at - start) / step)] += row[column];
   }
   return { start, step, values, total: values.reduce((n, value) => n + value, 0) };
+}
+
+export function coverage(fleet, nights) {
+  let current = fleet.on_target;
+  const point = (start) => ({
+    start,
+    count: current,
+    percent: (100 * current) / fleet.total,
+  });
+  const points = [point(null)];
+  for (const night of nights) {
+    current += night.count;
+    points.push(point(night.start));
+  }
+  return points;
+}
+
+export function percent(value) {
+  if (value > 0 && value < 1) return '<1%';
+  if (value > 99 && value < 100) return '>99%';
+  return Math.round(value) + '%';
 }

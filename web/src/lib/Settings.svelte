@@ -2,7 +2,7 @@
   import Policy from './Policy.svelte';
   import { untrack } from 'svelte';
   import Load from './Load.svelte';
-  import { api, saveSettings } from './api';
+  import { api, saveSettings, scheduleHour } from './api';
   let { initial, route, refresh, admin } = $props();
   const days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
   const labels = {
@@ -127,7 +127,7 @@
               <select bind:value={draft[key]} required={draft.schedule_enabled}>
                 <option disabled value="">Select hour</option>
                 {#each Array(24) as _, hour}<option value={String(hour)}>
-                    {String(hour).padStart(2, '0')}:00
+                    {scheduleHour(hour)}
                   </option>{/each}
               </select>
             </label>
@@ -329,7 +329,9 @@
           ? clearWebhook
             ? 'Remove'
             : 'Replace'
-          : String(value) || 'None'}
+          : key === 'schedule_start_hour' || key === 'schedule_end_hour'
+            ? scheduleHour(value)
+            : String(value) || 'None'}
       </p>{/each}
     {#if error}<p role="alert">{error}</p>{/if}
     <div class="pair">
