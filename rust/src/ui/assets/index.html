@@ -15,10 +15,11 @@
       <span>SixtyOps Manager</span>
     </a>
     <nav class="tabs" role="tablist" aria-label="Console sections">
+      <button type="button" class="tab" role="tab" id="tab-overview" aria-selected="false" aria-controls="panel-overview" data-tab="overview">Overview</button>
       <button type="button" class="tab" role="tab" id="tab-fleet" aria-selected="true" aria-controls="panel-fleet" data-tab="fleet">Fleet</button>
-      <button type="button" class="tab" role="tab" id="tab-firmware" aria-selected="false" aria-controls="panel-firmware" data-tab="firmware">Firmware &amp; Rollouts</button>
-      <button type="button" class="tab" role="tab" id="tab-compliance" aria-selected="false" aria-controls="panel-compliance" data-tab="compliance">Config Compliance</button>
-      <button type="button" class="tab" role="tab" id="tab-arming" aria-selected="false" aria-controls="panel-arming" data-tab="arming">Hardware YubiKey Arming</button>
+      <button type="button" class="tab" role="tab" id="tab-firmware" aria-selected="false" aria-controls="panel-firmware" data-tab="firmware" aria-label="Firmware &amp; Rollouts">Firmware<span> &amp; Rollouts</span></button>
+      <button type="button" class="tab" role="tab" id="tab-compliance" aria-selected="false" aria-controls="panel-compliance" data-tab="compliance" aria-label="Config Compliance">Config<span> Compliance</span></button>
+      <button type="button" class="tab" role="tab" id="tab-arming" aria-selected="false" aria-controls="panel-arming" data-tab="arming" aria-label="Hardware YubiKey Arming"><span>Hardware </span>YubiKey<span> Arming</span></button>
       <button type="button" class="tab" role="tab" id="tab-audit" aria-selected="false" aria-controls="panel-audit" data-tab="audit">Audit</button>
       <button type="button" class="tab" role="tab" id="tab-settings" aria-selected="false" aria-controls="panel-settings" data-tab="settings">Settings</button>
     </nav>
@@ -100,6 +101,66 @@
           </div>
           <button type="button" class="button small primary" id="step-device-go">Add radio</button>
         </div>
+      </div>
+    </section>
+
+    <section class="tab-panel" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" hidden>
+      <div class="overview-line">
+        <button type="button" class="button" id="overview-health">Checking sites…</button>
+        <button type="button" class="button" id="overview-pins" hidden></button>
+        <button type="button" class="button" id="overview-drift">Checking config…</button>
+      </div>
+      <div id="overview-error" class="inline-alert danger" role="alert" hidden></div>
+      <p id="overview-status" role="status"></p>
+      <div class="overview-layout" id="overview-data" hidden>
+        <div class="overview-plan">
+          <button type="button" class="window-card" id="overview-timing">
+            <span class="overview-line"><span id="overview-window-label">Next window</span><span id="overview-date"></span></span>
+            <strong id="overview-time"></strong>
+            <span id="overview-cutoff"></span>
+            <span class="night-strip" id="overview-nights"></span>
+          </button>
+          <div class="overview-card" id="overview-projection">
+            <div class="overview-line">
+              <span>Estimated finish</span>
+              <strong id="overview-finish" aria-live="polite"></strong>
+            </div>
+            <div class="overview-line">
+              <label for="overview-pace">Pace · first window</label>
+              <output for="overview-pace" id="overview-limit"></output>
+            </div>
+            <span id="overview-lock" class="subcopy"></span>
+            <input type="range" min="30" max="120" step="1" id="overview-pace">
+            <div class="overview-line">
+              <details><summary>Estimate details</summary><p id="overview-basis"></p></details>
+              <button type="button" class="button primary" id="overview-save" hidden>Save pace</button>
+            </div>
+            <div id="overview-save-error" role="alert" class="inline-alert danger" hidden></div>
+          </div>
+          <button type="button" class="button" id="overview-review">Review plan</button>
+        </div>
+        <section class="overview-card overview-history" aria-label="Activity history">
+          <div class="overview-options" id="overview-metrics" role="group" aria-label="Activity">
+            <button type="button" aria-pressed="true">Updates</button>
+            <button type="button" aria-pressed="false">Config fixes</button>
+            <button type="button" aria-pressed="false">Failures</button>
+          </div>
+          <div class="overview-line" aria-live="polite">
+            <strong id="overview-total"></strong>
+            <span id="overview-prior"></span>
+          </div>
+          <div id="overview-chart"></div>
+          <div class="overview-line">
+            <div class="overview-options" id="overview-period" role="group" aria-label="History range">
+              <button type="button" value="1" aria-pressed="false">24H</button>
+              <button type="button" value="7" aria-pressed="false">7D</button>
+              <button type="button" value="30" aria-pressed="true">30D</button>
+              <button type="button" value="90" aria-pressed="false">90D</button>
+              <button type="button" value="365" aria-pressed="false">1Y</button>
+            </div>
+            <label class="overview-compare"><input type="checkbox" id="overview-compare"> Last year</label>
+          </div>
+        </section>
       </div>
     </section>
 
