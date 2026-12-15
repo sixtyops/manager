@@ -82,7 +82,7 @@ const AX_EXPORT_SETTINGS: [&str; 1] = ["cambiumGPSConfigPrioritizeUSB"];
 type Json = Map<String, Value>;
 
 /// ePMP hardware generation. SKUs differ by region and antenna, but each
-/// generation uses the same LuCI API and the same firmware image.
+/// generation uses the same web API and the same firmware image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Generation {
     Ac,
