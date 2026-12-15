@@ -77,13 +77,7 @@ pub(super) async fn poll(
     target: Target<'_>,
     credential: &Credential<'_>,
 ) -> Result<(ReadOutcome, Option<DiscoveredIdentity>), ReadError> {
-    if vendor.eq_ignore_ascii_case("mikrotik") && target.expected.role != Role::Router {
-        return Err(ReadError::IdentityMismatch);
-    }
-    if target.expected.role == Role::Router
-        && target.approved_pin.is_some()
-        && !vendor.eq_ignore_ascii_case("mikrotik")
-    {
+    if vendor.eq_ignore_ascii_case("mikrotik") || target.expected.role == Role::Router {
         return Err(ReadError::IdentityMismatch);
     }
     if !vendor.eq_ignore_ascii_case("unknown") {
@@ -97,10 +91,6 @@ pub(super) async fn poll(
     };
     tokio::time::timeout_at(target.deadline, async {
         let vendor = identify(target.address, pin).await?;
-        // Peer discovery uses the parent AP's credentials. Stop before router login.
-        if vendor == "mikrotik" && target.expected.role == Role::Cpe {
-            return Err(ReadError::IdentityMismatch);
-        }
         let result = read(vendor, target, credential).await?;
         let ReadOutcome::Verified { identity, .. } = &result else {
             return Err(ReadError::IdentityMismatch);
@@ -148,9 +138,6 @@ async fn identify(
             _ => return Err(ReadError::InvalidResponse),
         }
     }
-    if crate::mikrotik::identify(&client, &base, &verifier).await? {
-        return Ok("mikrotik");
-    }
     crate::tachyon_reader::identify(&client, &base, &verifier).await?;
     Ok("tachyon")
 }
@@ -161,7 +148,6 @@ async fn read(
     credential: &Credential<'_>,
 ) -> Result<ReadOutcome, ReadError> {
     match vendor.to_ascii_lowercase().as_str() {
-        "mikrotik" => crate::mikrotik::poll(Transport::Tls, target, credential).await,
         "tachyon" => crate::tachyon::poll(target, credential).await,
         "cambium" => crate::cambium::poll(target, credential)
             .await
@@ -236,7 +222,11 @@ mod tests {
 
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
-        for (vendor, model) in [("tachyon", "TNA-301"), ("unknown", "unknown")] {
+        for (vendor, model) in [
+            ("mikrotik", "CHR"),
+            ("tachyon", "TNA-301"),
+            ("unknown", "unknown"),
+        ] {
             let target = Target {
                 address: listener.local_addr()?,
                 approved_pin: Some([1; 32]),

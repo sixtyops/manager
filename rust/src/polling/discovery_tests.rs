@@ -143,7 +143,7 @@ async fn disconnected_public_probe_stops_before_another_vendor() {
 async fn missing_public_endpoints_never_trigger_login() {
     assert!(matches!(
         probe(Some(pin()), Reply::Status(404)).await,
-        (Err(_), 4)
+        (Err(_), 3)
     ));
 }
 
@@ -199,7 +199,6 @@ async fn discover_registered_radios_without_vendor_or_model_input() {
         .unwrap();
     let ports: std::collections::HashMap<String, u16> = serde_json::from_str(&line).unwrap();
     for (endpoint, vendor, model) in [
-        ("mikrotik", "mikrotik", "CHR"),
         ("tachyon", "tachyon", "TNA-301"),
         ("protected", "tachyon", "TNA-301"),
         ("cambium", "cambium", "ePMP 4600"),
@@ -209,32 +208,11 @@ async fn discover_registered_radios_without_vendor_or_model_input() {
         let discovered = discovered.unwrap();
         assert_eq!(discovered.vendor, vendor);
         assert_eq!(discovered.model, model);
-        assert_eq!(
-            discovered.role,
-            if vendor == "mikrotik" {
-                Role::Router
-            } else {
-                Role::Ap
-            }
-        );
+        assert_eq!(discovered.role, Role::Ap);
         let ReadOutcome::Verified { identity, .. } = result else {
             panic!("expected verified {vendor}");
         };
         assert!(!identity.serial.is_empty() && !identity.firmware.is_empty());
-        if vendor == "mikrotik" {
-            assert_eq!(identity.serial, "chr:Fixture01");
-            assert_eq!(identity.firmware, "7.20");
-            assert_eq!(identity.interface_macs, ["02:00:00:00:00:aa"]);
-            assert_eq!(identity.peers.unwrap().len(), 1);
-        }
-    }
-    assert!(matches!(
-        poll_unknown(ports["cpe_router"], Role::Cpe).await,
-        Err(ReadError::IdentityMismatch)
-    ));
-    for endpoint in ["ambiguous", "brand_only", "rejected"] {
-        let result = poll_unknown(ports[endpoint], Role::Ap).await;
-        assert!(matches!(result, Err(ReadError::Authentication)));
     }
     // This radio challenges every GET. A generic challenge cannot select a vendor.
     for vendor in ["unknown", "tachyon"] {

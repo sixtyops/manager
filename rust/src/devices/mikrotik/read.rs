@@ -29,11 +29,7 @@ impl Resource {
         })
     }
 
-    pub(super) fn verify(
-        &self,
-        expected: &ExpectedIdentity,
-        rest: bool,
-    ) -> Result<Board, ReadError> {
+    pub(super) fn verify(&self, expected: &ExpectedIdentity) -> Result<Board, ReadError> {
         // CHR appends the hypervisor's board description on some releases.
         let board = self
             .board_name
@@ -56,8 +52,7 @@ impl Resource {
             .ok_or(ReadError::InvalidResponse)?;
         let mut parts = firmware.split('.');
         match parts.next() {
-            Some("7") => (),
-            Some("6") if !rest => (),
+            Some("6" | "7") => (),
             _ => return Err(ReadError::IdentityMismatch),
         }
         if firmware.len() > 32
