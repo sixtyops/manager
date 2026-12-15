@@ -158,3 +158,198 @@ async fn evaluate_fleet_drift_pages_two_thousand_devices() {
     assert_eq!(stale.items[0].source, "stale");
     assert_eq!(stale.items[0].observed, None);
 }
+
+async fn seed_mixed_drift_fixture() -> (tempfile::TempDir, SecretStore) {
+    let root = tempfile::tempdir().unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    let store = SecretStore::open(pool, root.path().join("keys"), root.path().join("backups"))
+        .await
+        .unwrap();
+    let recovery_key = store.setup(false).await.unwrap();
+    store
+        .verify(&recovery_key, &crate::auth::Admin::for_test())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'mixed')")
+        .execute(&store.database)
+        .await
+        .unwrap();
+
+    for (id, ip, vendor, model, role, parent_id) in [
+        (1_i64, "192.0.2.1", "tachyon", "TNA-303L-65", "ap", None),
+        (
+            2_i64,
+            "192.0.2.2",
+            "tachyon",
+            "TNA-303L-65",
+            "cpe",
+            Some(1_i64),
+        ),
+        (3_i64, "192.0.2.3", "mikrotik", "CHR", "router", None),
+        (4_i64, "192.0.2.4", "tachyon", "TNA-303L-65", "router", None),
+    ] {
+        let secret_id = format!("device-{id}");
+        sqlx::query("INSERT INTO secret_versions VALUES (?, 1, 'verified', 1, '')")
+            .bind(&secret_id)
+            .execute(&store.database)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO devices (id, ip, site_id, vendor, model, role, parent_device_id, secret_id, secret_version)
+             VALUES (?, ?, 1, ?, ?, ?, ?, ?, 1)",
+        )
+        .bind(id)
+        .bind(ip)
+        .bind(vendor)
+        .bind(model)
+        .bind(role)
+        .bind(parent_id)
+        .bind(&secret_id)
+        .execute(&store.database)
+        .await
+        .unwrap();
+    }
+
+    for (scope_level, scope_id) in [
+        ("global", "all"),
+        ("site", "1"),
+        ("vendor", "mikrotik"),
+        ("vendor", "tachyon"),
+        ("model", "mikrotik:CHR"),
+        ("ap", "1"),
+        ("cpe", "2"),
+    ] {
+        sqlx::query(
+            "INSERT INTO standard_assignments (scope_level, scope_id, field, value_json, actor)
+             VALUES (?, ?, 'ntp', '\"time.example\"', 'test')",
+        )
+        .bind(scope_level)
+        .bind(scope_id)
+        .execute(&store.database)
+        .await
+        .unwrap();
+    }
+
+    let compliant_export = tachyon_config().as_object().unwrap().clone();
+    let mut drifted_value = tachyon_config();
+    drifted_value["services"]["ntp"]["servers"] = json!(["drift.example"]);
+    let drifted_export = drifted_value.as_object().unwrap().clone();
+    {
+        let _write = store.writes.lock().await;
+        let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        store
+            .save_config_snapshot(&mut tx, 1, 10_000_000, compliant_export)
+            .await
+            .unwrap();
+        store
+            .save_config_snapshot(&mut tx, 2, 10_000_000, drifted_export)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    (root, store)
+}
+
+#[tokio::test]
+async fn evaluate_fleet_drift_excludes_routers_from_items_counts_filters_and_pagination() {
+    let (_root, store) = seed_mixed_drift_fixture().await;
+    let base = Filters {
+        offset: None,
+        limit: None,
+        device_id: None,
+        vendor: None,
+        status: None,
+        max_age_seconds: None,
+    };
+    let ids = |r: &Response| -> Vec<i64> { r.items.iter().map(|i| i.device_id).collect() };
+
+    let all = store.evaluate_fleet_drift(&base, 10_030_000).await.unwrap();
+    assert_eq!(
+        (
+            all.summary.total,
+            all.summary.compliant,
+            all.summary.drift,
+            all.summary.unknown,
+            all.total,
+        ),
+        (2, 1, 1, 0, 2)
+    );
+    assert_eq!(ids(&all), vec![1, 2]);
+    assert_eq!(all.items[0].status, Status::Compliant);
+    assert_eq!(all.items[1].status, Status::Drift);
+
+    for filters in [
+        Filters {
+            device_id: Some(3),
+            ..base.clone()
+        },
+        Filters {
+            device_id: Some(4),
+            ..base.clone()
+        },
+        Filters {
+            vendor: Some("mikrotik".into()),
+            ..base.clone()
+        },
+        Filters {
+            status: Some("unknown".into()),
+            ..base.clone()
+        },
+    ] {
+        let empty = store
+            .evaluate_fleet_drift(&filters, 10_030_000)
+            .await
+            .unwrap();
+        assert_eq!((empty.summary.unknown, empty.total), (0, 0));
+        assert!(empty.items.is_empty());
+    }
+
+    let tachyon = store
+        .evaluate_fleet_drift(
+            &Filters {
+                vendor: Some("tachyon".into()),
+                ..base.clone()
+            },
+            10_030_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!((tachyon.summary.total, ids(&tachyon)), (2, vec![1, 2]));
+
+    let page1 = store
+        .evaluate_fleet_drift(
+            &Filters {
+                offset: Some(0),
+                limit: Some(1),
+                ..base.clone()
+            },
+            10_030_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (page1.total, page1.next_offset, ids(&page1)),
+        (2, Some(1), vec![1])
+    );
+
+    let page2 = store
+        .evaluate_fleet_drift(
+            &Filters {
+                offset: Some(1),
+                limit: Some(1),
+                ..base
+            },
+            10_030_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (page2.total, page2.next_offset, ids(&page2)),
+        (2, None, vec![2])
+    );
+}

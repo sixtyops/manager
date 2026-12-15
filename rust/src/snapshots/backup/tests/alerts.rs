@@ -379,3 +379,64 @@ async fn slack_send_failure_keeps_the_schedule_running_and_redacts_webhook() {
     assert!(!log.contains(MARKER));
     assert!(!log.contains(receiver.url.as_str()));
 }
+
+#[tokio::test]
+async fn router_with_stale_backup_history_creates_no_alert_while_ap_still_alerts() {
+    let (_directory, pool, backups) = fixture().await;
+    approve_at(&pool).await;
+    for (id, ip, vendor, model, secret_id) in [
+        (2_i64, "127.0.0.2", "tachyon", "TNA-301", "tachyon-router"),
+        (3_i64, "127.0.0.3", "mikrotik", "CHR", "mikrotik-router"),
+    ] {
+        let version = backups.store.stage_secret(secret_id, b"{}").await.unwrap();
+        sqlx::query(
+            "INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+             VALUES (?, ?, 1, ?, ?, 'router', ?, ?)",
+        )
+        .bind(id)
+        .bind(ip)
+        .bind(vendor)
+        .bind(model)
+        .bind(secret_id)
+        .bind(version)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO config_backup_status VALUES (?, 0)")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO config_backup_alerts (device_id, failures, alerted) VALUES (?, 2, 0)",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let mut receiver = Receiver::open(StatusCode::OK).await;
+    receiver.configure(&pool).await;
+
+    scan(&backups, STALE_AT + 1).await;
+
+    receiver.expect_one("Tachyon device 1.");
+    assert_eq!(audit_actions(&pool).await, ["backup.stale"]);
+    let targets: Vec<String> = sqlx::query_scalar(
+        "SELECT target FROM audit_events
+         WHERE action IN ('backup.stale', 'backup.repeated_failure') ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(targets, ["1"]);
+    let alerted_routers: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM config_backup_alerts
+         WHERE device_id IN (2, 3) AND alerted != 0",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(alerted_routers, 0);
+}
