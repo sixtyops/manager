@@ -4,7 +4,7 @@ import { defineConfig } from 'vite';
 export default defineConfig({
   plugins: [
     sveltekit({
-      paths: { base: '/next', relative: false },
+      paths: { relative: false },
       output: { bundleStrategy: 'single' },
       adapter: adapter({ fallback: 'index.html' }),
     }),

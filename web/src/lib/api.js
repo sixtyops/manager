@@ -1,10 +1,11 @@
-export async function api(path, body, method = body ? 'POST' : 'GET') {
+export async function api(path, body, method = body ? 'POST' : 'GET', headers = {}) {
+  const multipart = body instanceof FormData;
   const response = await fetch('/api/' + path, {
     method,
     credentials: 'same-origin',
     cache: 'no-store',
-    headers: body ? { 'Content-Type': 'application/json' } : {},
-    body: body ? JSON.stringify(body) : undefined,
+    headers: body && !multipart ? { 'Content-Type': 'application/json', ...headers } : headers,
+    body: multipart ? body : body ? JSON.stringify(body) : undefined,
   });
   if (response.status === 401) {
     location.assign('/login');
@@ -17,7 +18,8 @@ export async function api(path, body, method = body ? 'POST' : 'GET') {
       code: error.code,
     });
   }
-  return response.status === 204 ? null : response.json();
+  const text = await response.text();
+  return text ? JSON.parse(text) : null;
 }
 
 export const tabs = {
@@ -34,6 +36,7 @@ export const firmware = {
   progress: 'Progress',
 };
 export const tools = {
+  users: 'Users',
   keys: 'Arming keys',
   audit: 'Activity history',
   settings: 'System settings',
@@ -103,4 +106,23 @@ export async function saveSettings(initial, changes) {
 
 export function count(n, noun) {
   return n + ' ' + noun + (n === 1 ? '' : 's');
+}
+
+export const VENDOR_LABEL = {
+  tachyon: 'Tachyon',
+  ubiquiti: 'Ubiquiti',
+  cambium: 'Cambium',
+  mikrotik: 'MikroTik',
+};
+
+export function radioUrl(ip, http = false) {
+  if (typeof ip !== 'string' || !/^[\da-f.:]+$/i.test(ip)) return null;
+  const v6 = ip.includes(':');
+  if (!v6 && !/^\d+\.\d+\.\d+\.\d+$/.test(ip)) return null;
+  try {
+    const url = new URL((http ? 'http://' : 'https://') + (v6 ? '[' + ip + ']' : ip));
+    return v6 || url.hostname === ip ? url.href : null;
+  } catch {
+    return null;
+  }
 }

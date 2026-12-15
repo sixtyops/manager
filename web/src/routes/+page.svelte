@@ -26,6 +26,7 @@
 <Load load={() => api('users/me')} label="your account">
   {#snippet children(user)}
     {@const admin = user.role === 'admin'}
+    {@const viewer = user.role === 'viewer'}
     <header>
       <button class="brand row" onclick={() => go('overview')}>
         <img src="/static/favicon.svg" alt="" width="26" height="26" />SixtyOps
@@ -50,11 +51,11 @@
         {#if tab === 'overview'}
           <Overview {admin} {stopped} />
         {:else if tab === 'fleet'}
-          <Fleet {route} />
+          <Fleet {route} {admin} {viewer} {stopped} />
         {:else if tab === 'versions'}
-          <Firmware {route} {admin} {stopped} />
+          <Firmware {route} {viewer} {admin} {stopped} />
         {:else if tab === 'config'}
-          <Config {route} {admin} />
+          <Config {route} {stopped} {admin} />
         {:else}
           <More {route} {admin} {user} />
         {/if}

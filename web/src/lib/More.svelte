@@ -1,4 +1,9 @@
 <script>
+  import Keys from './Keys.svelte';
+  import Recovery from './Recovery.svelte';
+  import Users from './Users.svelte';
+
+  import Live from './Live.svelte';
   import Load from './Load.svelte';
   import Settings from './Settings.svelte';
   import Row from './Row.svelte';
@@ -23,6 +28,7 @@
     {#if admin}
       <h2>Operations</h2>
       <div class="surface">
+        <Row title="Users" sub="Accounts and roles" icon="config" to="users" />
         <Row title="Activity history" sub="Audit events and syslog" icon="monitor" to="audit" />
         <Row title="Backups" sub="Recovery status and snapshots" icon="backup" to="backups" />
       </div>
@@ -43,7 +49,6 @@
         <button class="iris">Sign out</button>
       </form>
     </div>
-    <a href="/" data-sveltekit-reload>Open current console →</a>
   {:else if route === 'settings'}
     <Load load={() => api('settings')} label="system settings">
       {#snippet children(data, refresh)}
@@ -53,27 +58,9 @@
   {:else if !admin}
     <p>Only administrators can access this screen.</p>
   {:else if route === 'keys'}
-    <Load load={() => Promise.all([api('arming/keys'), api('settings')])} label="arming keys">
-      {#snippet children([data, settings])}
-        {@const hardware = settings.settings['arming.require_hardware_key'] !== 'false'}
-        <p>{hardware ? 'Hardware key required' : 'Passkeys allowed'}</p>
-        <div class="surface">
-          {#each data.keys ?? data as key}
-            <div class="item">
-              <b>{key.label}</b> · {key.hardware_attested ? 'Hardware key' : 'Passkey'}
-              <small>
-                {key.revoked_at
-                  ? 'Revoked ' + time(key.revoked_at)
-                  : !key.hardware_attested && hardware
-                    ? 'Blocked by policy'
-                    : 'Registered ' + time(key.registered_at)}
-              </small>
-            </div>
-          {:else}<p class="inset">No keys registered. Register a key to arm work.</p>{/each}
-        </div>
-      {/snippet}
-    </Load>
-    <a href="/#arming">Register or revoke keys and arm work in current console →</a>
+    <Keys {user} />
+  {:else if route === 'users'}
+    <Users {user} />
   {:else if route === 'audit'}
     <Load load={() => api('audit/verify')} label="audit verification">
       {#snippet children(check)}
@@ -82,9 +69,7 @@
             {check.verified ? 'Manager writes verified' : 'Write verification failed'}
           </b>
           <p>Off-box syslog · {check.syslog_configured ? 'Configured' : 'Not configured'}</p>
-          {#if !check.verified || check.legacy_unproven_grants}<a href="/#audit">
-              Check audit evidence in current console →
-            </a>{/if}
+          {#if check.legacy_unproven_grants}<p class="gold">Some older grants lack key proof.</p>{/if}
         </div>
       {/snippet}
     </Load>
@@ -96,35 +81,33 @@
       </div>
       <button class="action">Filter events</button>
     </form>
-    <Load load={() => api('audit?limit=40&offset=' + offset + '&' + filter)} label="activity">
-      {#snippet children(data, refresh)}
-        <div class="between">
-          <span>{data.total} events</span><button class="iris" onclick={refresh}>Refresh</button>
-        </div>
-        <div class="surface">
-          {#each data.items as event}
-            <div class="item">
-              <b>{event.action}</b> · {event.result || 'Recorded'}<small>
-                {event.actor || 'Manager'} · {time(event.timestamp)}
-              </small>
-            </div>
-          {:else}<p class="inset">No matching events. Check the filters.</p>{/each}
-        </div>
-        <div class="between">
-          <button disabled={!offset} onclick={() => (offset -= 40)}>Previous</button><button
-            disabled={offset + 40 >= data.total}
-            onclick={() => (offset += 40)}
-          >
-            Next
-          </button>
-        </div>
-      {/snippet}
-    </Load>
+    {#key filter + ':' + offset}
+      <Live load={() => api('audit?limit=40&offset=' + offset + '&' + filter)} label="activity">
+        {#snippet children(data, refresh)}
+          <div class="between">
+            <span>{data.total} events</span><button class="iris" onclick={refresh}>Refresh</button>
+          </div>
+          <div class="surface">
+            {#each data.items as event}
+              <div class="item">
+                <b>{event.action}</b> · {event.result || 'Recorded'}<small>
+                  {event.actor || 'Manager'} · {time(event.timestamp)}
+                </small>
+              </div>
+            {:else}<p class="inset">No matching events. Check the filters.</p>{/each}
+          </div>
+          <div class="between">
+            <button disabled={!offset} onclick={() => (offset -= 40)}>Previous</button><button
+              disabled={offset + 40 >= data.total}
+              onclick={() => (offset += 40)}
+            >
+              Next
+            </button>
+          </div>
+        {/snippet}
+      </Live>
+    {/key}
   {:else if route === 'backups'}
-    <Load load={() => api('recovery/status')} label="backup recovery status">
-      {#snippet children(data)}<div class="card">Backup password · {data.status}</div>{/snippet}
-    </Load>
-    <a href="/#fleet">Verify recovery and compare radio snapshots →</a>
-    <a href="/#audit">Create an encrypted backup in current console →</a>
+    <Recovery />
   {/if}
 </div>

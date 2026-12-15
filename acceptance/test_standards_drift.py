@@ -96,7 +96,8 @@ def test_standards_drift_auth_readback_filters_paging_and_secret_redaction(targe
                 assert not any(event[0] in {"write", "dry_run"} for event in read_events)
                 page = admin.get("/")
                 assert page.status_code == 200
-                assert 'id="drift-rows"' in page.text
+                assert 'src="/static/start.js"' in page.text
+                assert "standards/drift" in admin.get("/static/app.js").text
                 assert "'unsafe-inline'" not in page.headers["content-security-policy"]
 
 

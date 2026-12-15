@@ -1,4 +1,13 @@
 :root {
+ --page-bg:var(--bg);--card-bg:#ffffff;--text:var(--ink);
+ --primary-fill:var(--iris);--primary-fill-text:var(--card-bg);
+ --danger:var(--red);--danger-fill-text:var(--card-bg);
+ --success-bg:#d1fae5;--success-text:#065f46;
+ --warning-bg:#fef3c7;--warning-text:var(--orange);
+ --danger-bg:#fee2e2;--danger-text:var(--red);
+ --info-bg:var(--soft);--info-text:var(--iris);
+ --neutral-bg:var(--bg);--neutral-text:var(--muted);
+ --control-border:var(--border);
  scroll-padding-block:calc(124px + env(safe-area-inset-top)) calc(76px + env(safe-area-inset-bottom));
  color-scheme:light;
  --bg:#f3f5f9;--line:#dfe4ef;--ink:#121d33;--muted:#52617a;
@@ -110,3 +119,15 @@ dialog .pair button{text-align:center}
  .item,.inset,.card{padding-inline:10px}
  .nights{font-size:12px}
 }
+.auth-page{padding:16px;display:grid;place-items:center;min-height:100dvh}
+.auth-shell{width:min(100%,420px);padding:0}
+.auth-card{padding:24px;background:white;border-radius:var(--radius);box-shadow:var(--shadow)}
+.auth-card label{margin:12px 0 5px}
+.auth-card button{background:var(--iris);color:white;text-align:center;border-radius:12px;width:100%;margin-top:16px}
+.auth-card button:focus-visible{outline-color:white}
+.drop{padding:16px;border-radius:12px;border:2px dashed var(--border)}
+pre,code,.lines{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
+dialog{overflow-wrap:anywhere;max-height:90dvh}
+select.fit{width:auto}
+textarea{font:inherit;font-size:16px;resize:vertical;border:1px solid var(--border);padding:8px;border-radius:12px}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto}}

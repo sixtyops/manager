@@ -1,8 +1,16 @@
 <script>
-  import Load from './Load.svelte';
+  import Live from './Live.svelte';
+  import Inventory from './Inventory.svelte';
+  import Snapshots from './Snapshots.svelte';
+  import Recovery from './Recovery.svelte';
+  import Confirm from './Confirm.svelte';
+  import ConfigJob from './ConfigJob.svelte';
   import Row from './Row.svelte';
-  import { api, flatten, time, count } from './api';
-  let { route } = $props();
+  import { api, flatten, time, count, radioUrl } from './api';
+  let { route, admin, viewer, stopped } = $props();
+  let editor = $state(),
+    dialog,
+    job = $state(null);
   let query = $state(''),
     selected = $state(null);
   let term = $derived(query.trim().toLowerCase());
@@ -22,13 +30,12 @@
         (route !== 'alerts' || problem(d)) && (group.name.toLowerCase().includes(term) || matches(d)),
     );
   }
-  function address(d) {
-    const value = d.ip.includes(':') ? '[' + d.ip + ']' : d.ip;
-    return 'https://' + value + '/';
-  }
 </script>
 
-{#snippet device(d)}
+{#snippet device(d, refresh)}
+  {@const http = d.last_error === 'https_disabled'}
+  {@const href = radioUrl(d.ip, http)}
+
   <details class="device">
     <summary class="between">
       <span class="grow">
@@ -39,23 +46,74 @@
       <span class:gold={!!problem(d)}>{d.pending_fingerprint ? 'Trust pending' : d.status}</span>
     </summary>
     <div class="stack inset">
-      <a href={address(d)} target="_blank" rel="noopener noreferrer">{d.ip} ↗</a>
+      {#if href}
+        {#if http}<span class="gold">
+            HTTPS is disabled. HTTP does not encrypt credentials. Enable HTTPS on the radio.
+          </span>{/if}
+        <a {href} target="_blank" rel="noopener noreferrer">
+          {http ? 'Open HTTP login · ' : ''}{d.ip} ↗
+        </a>
+      {/if}
       <span>{d.vendor} · Firmware {d.firmware_version || 'unknown'}</span>
       <small>Last seen {time(d.last_seen_at ?? d.last_seen)}</small>
       {#if d.last_error}<span class="gold">{d.last_error.replaceAll('_', ' ')}</span>{/if}
       {#if d.snmp_location_mismatch}<span class="gold">
           Radio reports {d.observed_snmp_location}. Check the site assignment.
         </span>{/if}
-      <a href="/#fleet">Manage radio and trust in current console →</a>
+      {#if admin && d.pending_fingerprint}
+        <button class="action" onclick={() => editor.trust(d)}>Trust this radio</button>
+      {/if}
+      {#if !viewer && d.snmp_location_mismatch}
+        <button
+          class="iris"
+          onclick={() =>
+            dialog.ask('Use reported site?', d.observed_snmp_location, 'Use radio site', async () => {
+              await api(`devices/${d.id}/sync-site-from-snmp`, {});
+              await refresh();
+            })}
+        >
+          Use radio site
+        </button>
+        {#if admin}<button
+            onclick={() =>
+              dialog.ask(
+                'Stage location fix?',
+                d.ip + ' · Change the SNMP location to match the assigned site.',
+                'Stage fix',
+                async () => {
+                  job = await api(`devices/${d.id}/snmp-location/stage`, {});
+                },
+              )}
+          >
+            Fix SNMP location
+          </button>{/if}
+      {/if}
+      <Snapshots device={d} {viewer} />
+      {#if !viewer}<div class="between">
+          <button class="iris" onclick={() => editor.open('radio', d)}>Edit radio</button>
+          <button class="red" onclick={() => editor.remove(d)}>Remove radio</button>
+        </div>{/if}
       {#if d.cpes?.length}<h3>Connected CPEs</h3>
-        {#each d.cpes as child (child.id)}{@render device(child)}{/each}{/if}
+        {#each d.cpes as child (child.id)}{@render device(child, refresh)}{/each}{/if}
     </div>
   </details>
 {/snippet}
-<Load load={() => api('topology')} label="sites">
+<Live load={() => api('topology')} label="sites">
   {#snippet children(data, refresh)}
     {@const site = data.sites.find((s) => s.id === selected)}
     <div class="stack">
+      {#if admin}<Recovery compact />{/if}
+      {#if !viewer}
+        <Inventory bind:this={editor} sites={data.sites} {refresh} {admin} />
+        <div class="between">
+          <button class="action" onclick={() => editor.open('radio')}>Add radio</button>
+          <button class="iris" onclick={() => editor.open('site')}>Add site</button>
+        </div>
+      {/if}
+      {#if job}
+        <p>Set SNMP location to {job.target_location}</p>
+        <ConfigJob {job} {stopped} />
+      {/if}
       <div class="row">
         <input
           type="search"
@@ -66,14 +124,20 @@
         /><button class="iris" onclick={refresh}>Refresh</button>
       </div>
       {#if site}<button class="iris" onclick={() => (selected = null)}>‹ All sites</button>
-        <h2>{site.name}</h2>{/if}
+        <div class="between">
+          <h2>{site.name}</h2>
+          {#if !viewer}<button class="iris" onclick={() => editor.open('site', site)}>Edit site</button>
+            {#if !flatten(site).length}<button class="red" onclick={() => editor.remove(site, true)}>
+                Remove site
+              </button>{/if}{/if}
+        </div>{/if}
       <div class="surface">
         {#if route === 'alerts' || site || term}
           {#each (site ? [site] : data.sites)
             .map((group) => ({ group, devices: visible(group) }))
             .filter((entry) => entry.devices.length) as { group, devices } (group.id)}
             {#if !site}<h3 class="inset">{group.name}</h3>{/if}
-            {#each devices as d (d.id)}{@render device(d)}{/each}
+            {#each devices as d (d.id)}{@render device(d, refresh)}{/each}
           {:else}<p class="inset">
               {route === 'alerts' ? 'No matching alerts.' : 'No matching radios.'}
             </p>{/each}
@@ -92,7 +156,8 @@
           {:else}<p class="inset">No sites yet. Add a radio to start discovery.</p>{/each}
         {/if}
       </div>
-      <a href="/#fleet">Manage radios, sites and credentials in current console →</a>
     </div>
   {/snippet}
-</Load>
+</Live>
+
+<Confirm bind:this={dialog} />
