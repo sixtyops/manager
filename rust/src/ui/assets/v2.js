@@ -31,7 +31,7 @@ const state = {
   fleetRefreshTimer: null,
   fleetRefreshTicks: 0,
   pendingProbe: null,
-  stopStopped: false,
+  stopStopped: null,
   settingsLoaded: null,
 };
 
@@ -242,8 +242,364 @@ function setKpi(id, text, tone = '', muted = false) {
   card.dataset.muted = String(Boolean(muted));
 }
 
+let overview = null;
+let overviewRequest = 0;
+
+function refreshOverviewHealth() {
+  const sites = state.topologySites.map((site) => [
+    ...(site.aps || []), ...(site.routers || []), ...(site.switches || []),
+  ]).filter((units) => units.length);
+  const healthy = sites.filter((units) => units.every(isOnlineDevice)).length;
+  const customers = state.devices.filter((d) => d.role === 'cpe' && isOnlineDevice(d)).length;
+  const pending = state.devices.filter(isNeedsTrust).length;
+  $('#overview-pins').hidden = pending === 0;
+  $('#overview-pins').textContent = `${pending} to trust →`;
+  $('#overview-health strong').textContent = sites.length ? `${healthy}/${sites.length}` : '—';
+  $('#overview-health').classList.toggle('attention', healthy < sites.length);
+  $('#overview-customers strong').textContent = customers.toLocaleString();
+}
+
+function projectNights(data, pace) {
+  const { preview, windows, now_ms: now } = data;
+  const duration = Math.ceil(data.seconds_per_update || 300) * 1000;
+  const eligible = preview.groups.filter((group) => !group.blocked_reason)
+    .reduce((total, group) => total + group.device_count, 0);
+  const blocked = preview.groups.reduce((total, group) => total + group.device_count, 0) - eligible;
+  let remaining = eligible;
+  const nights = [];
+  let finish = null;
+  for (const [start, reserve] of windows) {
+    if (start < preview.window.start_utc_ms) continue;
+    const begin = Math.max(start, now);
+    const cutoff = Math.min(reserve, start + pace * 60000);
+    const capacity = Math.ceil((cutoff - begin) / duration);
+    if (capacity <= 0) continue;
+    const count = Math.min(remaining, capacity);
+    if (nights.length < 3) nights.push({ start, count });
+    remaining -= count;
+    if (!remaining) {
+      if (eligible) finish = begin + count * duration;
+      break;
+    }
+  }
+  return { eligible, blocked, nights, finish, duration };
+}
+
+function svgNode(tag, attrs) {
+  const item = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [name, attr] of Object.entries(attrs)) item.setAttribute(name, attr);
+  return item;
+}
+
+function renderWaveScale(win) {
+  const scale = $('.wave-scale');
+  scale.toggleAttribute('hidden', !win?.enabled);
+  if (!win?.enabled) return;
+  const hour = 3600000;
+  const duration = win.window_end_utc_ms - win.start_utc_ms;
+  const step = Math.ceil(duration / (5 * hour)) * hour;
+  const intervals = Math.ceil(duration / step) + 2;
+  const width = 94 / intervals;
+  const clock = new Intl.DateTimeFormat('en-US', {
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: win.timezone,
+  });
+  const band = $('#wave-window');
+  band.setAttribute('x', `${3 + width}%`);
+  band.setAttribute('width', `${width * duration / step}%`);
+  const ticks = $('#wave-ticks');
+  ticks.replaceChildren();
+  for (let i = 0; i <= intervals * 4; i += 1) {
+    const x = `${3 + width * i / 4}%`;
+    const major = i % 4 === 0;
+    ticks.append(svgNode('line', { x1: x, x2: x, y1: 20, y2: major ? 25 : 22 }));
+    if (major) {
+      const label = svgNode('text', { x, y: 38 });
+      label.textContent = clock.format(win.start_utc_ms + (i / 4 - 1) * step).replace(/:00$/, '');
+      ticks.append(label);
+    }
+  }
+}
+
+function renderProjection() {
+  if (!overview?.preview?.window.enabled) return;
+  const { preview, ramp_minutes: ramp } = overview;
+  const slider = $('#overview-pace');
+  const pace = Number(slider.value);
+  const day = new Intl.DateTimeFormat('en-US', {
+    month: 'short', day: 'numeric', timeZone: preview.window.timezone,
+  });
+  const { eligible, blocked, nights, finish, duration } = projectNights(overview, pace);
+  const paused = state.stopStopped !== false || preview.rollout?.status === 'held';
+  const finishEl = $('#overview-finish');
+  finishEl.classList.toggle('has-date', Boolean(finish && !paused));
+  if (finish && !paused) {
+    const year = new Intl.DateTimeFormat('en-US', { year: 'numeric', timeZone: preview.window.timezone });
+    finishEl.textContent = day.format(finish);
+    if (year.format(finish) !== year.format(overview.now_ms)) {
+      finishEl.append(node('small', year.format(finish)));
+    }
+  } else {
+    finishEl.textContent = paused ? 'Paused' : eligible ? 'Beyond forecast'
+      : blocked ? 'Blocked' : 'No eligible updates';
+  }
+  const win = preview.window;
+  const starts = overview.windows.find(([start]) => start === win.start_utc_ms);
+  const dirty = pace !== ramp[0];
+  const draftCutoff = dirty
+    ? Math.min(starts?.[1] ?? win.cutoff_utc_ms, win.start_utc_ms + pace * 60000)
+    : win.cutoff_utc_ms;
+  const fraction = (draftCutoff - win.start_utc_ms) / (win.window_end_utc_ms - win.start_utc_ms);
+  const marker = `${100 * fraction}%`;
+  $('#wave-starts').setAttribute('width', marker);
+  $('#wave-cutoff').setAttribute('x1', marker);
+  $('#wave-cutoff').setAttribute('x2', marker);
+  $('#overview-window-label').textContent = win.start_utc_ms <= overview.now_ms
+    ? 'Window open' : eligible && !paused ? 'Next wave' : 'Next window';
+  const cutoff = new Intl.DateTimeFormat('en-US', {
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: win.timezone,
+  }).format(draftCutoff);
+  $('#overview-cutoff').textContent = `${dirty ? 'Draft cutoff' : 'Cutoff'} ${cutoff}`;
+  const strip = $('#overview-nights');
+  strip.replaceChildren();
+  $('#overview-night-card').hidden = !eligible || paused || !nights.length;
+  if (!$('#overview-night-card').hidden) {
+    const dates = nights.map((night) => day.format(night.start));
+    const sameCount = nights.every((night) => night.count === nights[0].count);
+    if (sameCount) {
+      const label = node('span');
+      label.append(node('strong', nights[0].count), ' updates/night');
+      strip.append(label, node('span', dates.join(' · ')));
+    } else {
+      const counts = node('div');
+      nights.forEach((night, index) => {
+        const slot = node('span');
+        slot.append(node('strong', night.count), node('span', dates[index]));
+        counts.append(slot);
+      });
+      strip.append(node('span', 'Updates/night'), counts);
+    }
+  }
+  $('#overview-limit').textContent = `${pace} min`;
+  slider.setAttribute('aria-valuetext', `${pace} minutes`);
+  $('#overview-save').hidden = pace === ramp[0] || slider.disabled;
+  const source = overview.seconds_per_update ? 'Recent average' : 'Planning estimate';
+  $('#overview-basis').textContent = `${eligible} eligible · ${blocked} blocked. ${source} of ${Math.ceil(duration / 6000) / 10} min per device. Assumes approval for each window and no failures. Each automatic plan uses the first time limit and updates one device at a time.`;
+  const review = $('#overview-review');
+  const count = blocked ? `${blocked} blocked` : '';
+  review.querySelector('strong').textContent = count;
+  review.classList.toggle('attention', blocked > 0);
+  review.setAttribute('aria-label', `${count} Review plan`.trim());
+}
+
+function renderOverviewPlan() {
+  const { preview, ramp_minutes: ramp } = overview;
+  const win = preview?.window;
+  renderWaveScale(win);
+  $('#overview-projection').hidden = !win?.enabled;
+  $('#overview-timing').hidden = false;
+  $('#overview-date').textContent = '';
+  $('#overview-nights').replaceChildren();
+  if (!win?.enabled) {
+    $('#overview-window-label').textContent = 'Maintenance';
+    $('#overview-time').textContent = win ? 'Schedule off' : 'Check schedule';
+    $('#overview-cutoff').textContent = 'Open settings →';
+    return;
+  }
+  const time = formatWindow(win.start_utc_ms, win.window_end_utc_ms, win.cutoff_utc_ms, win.timezone);
+  const [date, range] = time.range.split(' · ');
+  $('#overview-date').textContent = date;
+  $('#overview-time').textContent = range;
+  const slider = $('#overview-pace');
+  slider.max = ramp[1] ?? 120;
+  slider.value = ramp[0];
+  slider.disabled = Boolean(preview.rollout) || Number(slider.max) <= 30;
+  $('#overview-lock').textContent = preview.rollout ? 'Plan created. Review it before changing timing.'
+    : slider.disabled ? 'The second window caps the first at 30 minutes.' : '';
+  renderProjection();
+}
+
+function renderHistory() {
+  if (!overview) return;
+  const metrics = $$('#overview-metrics button');
+  const column = metrics.findIndex((button) => button.getAttribute('aria-pressed') === 'true') + 1;
+  const days = Number($('#overview-period [aria-pressed="true"]').value);
+  const compare = $('#overview-compare').checked;
+  const count = days === 1 ? 24 : days;
+  const step = days === 1 ? 3600000 : 86400000;
+  const current = new Date(overview.now_ms);
+  const previous = new Date(current);
+  previous.setUTCFullYear(previous.getUTCFullYear() - 1);
+  if (previous.getUTCMonth() !== current.getUTCMonth()) previous.setUTCDate(0);
+  const aggregate = (end) => {
+    const start = Math.floor(end / step) * step - (count - 1) * step;
+    const values = Array(count).fill(0);
+    for (const row of overview.hourly) {
+      const time = row[0] * 1000;
+      if (time >= start && time <= end) values[Math.floor((time - start) / step)] += row[column];
+    }
+    return { start, values, total: values.reduce((sum, n) => sum + n, 0) };
+  };
+  const series = aggregate(current);
+  const prior = compare ? aggregate(previous) : null;
+  const chart = $('#overview-chart');
+  const readout = (index) => {
+    const stamp = new Date(series.start + index * step);
+    const date = days === 1 ? stamp.toISOString().slice(11, 16)
+      : stamp.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+    $('#overview-total').textContent = index === null ? series.total.toLocaleString()
+      : `${series.values[index]} · ${date} UTC`;
+    $('#overview-prior').textContent = prior
+      ? `${index === null ? prior.total.toLocaleString() : prior.values[index]} last year` : '';
+  };
+  readout(null);
+  if (!series.total && !prior?.total) {
+    chart.replaceChildren(node('p', 'No recorded activity in this period.', 'subcopy'));
+    return;
+  }
+  const max = Math.max(...series.values, ...(prior?.values || []));
+  const bars = svgNode('svg', {
+    viewBox: '0 0 600 160', preserveAspectRatio: 'none', 'aria-hidden': 'true', class: 'overview-bars',
+  });
+  const x = (index) => 5 + index * 590 / (count - 1);
+  const y = (value) => 154 - 146 * value / max;
+  for (const level of [0, max / 2, max]) {
+    bars.append(svgNode('path', { d: `M5 ${y(level)}h590`, class: 'history-guide' }));
+  }
+  for (const line of [prior, series]) {
+    if (!line) continue;
+    const path = line.values.map((n, i) => `${i ? 'L' : 'M'}${x(i)} ${y(n)}`).join(' ');
+    if (line === series) bars.append(svgNode('path', { d: path + 'V154H5Z', class: 'history-fill' }));
+    bars.append(svgNode('path', { d: path, class: line === series ? 'history-line' : 'history-prior' }));
+  }
+  const cursor = svgNode('path', { class: 'history-cursor' });
+  bars.append(cursor);
+  const inspect = node('input');
+  inspect.type = 'range';
+  inspect.min = 0;
+  inspect.max = count - 1;
+  inspect.value = count - 1;
+  inspect.setAttribute('aria-label', 'Inspect activity by ' + (days === 1 ? 'hour' : 'day'));
+  function select(index) {
+    readout(index);
+    cursor.setAttribute('d', index === null ? '' : `M${x(index)} 0v160`);
+    inspect.setAttribute('aria-valuetext', $('#overview-total').textContent + ' ' + $('#overview-prior').textContent);
+  }
+  inspect.addEventListener('input', () => select(Number(inspect.value)));
+  inspect.addEventListener('focus', () => select(Number(inspect.value)));
+  inspect.addEventListener('blur', () => select(null));
+  const labels = node('div', '', 'overview-line');
+  const start = new Date(series.start);
+  labels.append(node('span', days === 1 ? start.toISOString().slice(11, 16) + ' UTC'
+    : start.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })), node('span', 'Now'));
+  const scale = node('div', '', 'history-scale');
+  scale.setAttribute('aria-hidden', 'true');
+  scale.append(node('span', max.toLocaleString()), node('span', '0'));
+  chart.replaceChildren(scale, bars, inspect, labels);
+}
+
+async function loadOverview() {
+  const request = ++overviewRequest;
+  overview = null;
+  $('#overview-data').hidden = true;
+  $('#overview-timing').hidden = true;
+  setInlineError('#overview-error', '');
+  setInlineError('#overview-save-error', '');
+  const status = $('#overview-status');
+  if (state.meRole !== 'admin') {
+    status.textContent = 'Only admins can view the rollout plan and activity.';
+    return;
+  }
+  status.textContent = 'Checking schedule…';
+  try {
+    const [data, plan] = await Promise.all([
+      api('/api/firmware/overview'),
+      api('/api/firmware/plan-preview').catch((error) => {
+        if (error.status !== 409) throw error;
+        return null;
+      }),
+    ]);
+    if (request !== overviewRequest || state.activeTab !== 'overview') return;
+    if (plan?.window.enabled && (!data.ramp_minutes?.length
+      || !data.windows.some(([start]) => start === plan.window.start_utc_ms))) {
+      throw new Error('The schedule changed. Refresh to see the next window.');
+    }
+    overview = { ...data, preview: plan };
+    status.textContent = '';
+    if (!plan) setInlineError('#overview-error', 'Check the schedule and plan in Settings.', loadOverview);
+    renderOverviewPlan();
+    renderHistory();
+    $('#overview-data').hidden = false;
+  } catch (error) {
+    if (request !== overviewRequest) return;
+    overview = null;
+    status.textContent = '';
+    setInlineError('#overview-error', error.message, loadOverview);
+  }
+}
+
+function bindOverview() {
+  $('#overview-health').addEventListener('click', () => {
+    switchTab('fleet');
+    setFleetStatus('all');
+  });
+  $('#overview-customers').addEventListener('click', () => $('#overview-health').click());
+  $('#overview-pins').addEventListener('click', () => $('#kpi-pins').closest('button').click());
+  $('#overview-drift').addEventListener('click', () => $('#kpi-drift').closest('button').click());
+  $('#overview-timing').addEventListener('click', () => {
+    switchTab('settings');
+    focusField('#settings-form [name="schedule_enabled"]');
+  });
+  $('#overview-review').addEventListener('click', () => switchTab('firmware'));
+  $('#overview-pace').addEventListener('input', renderProjection);
+  $('#overview-save').addEventListener('click', () => {
+    const draft = overview;
+    const pace = Number($('#overview-pace').value);
+    openConfirm('Save first-window limit?', `Allow new starts for up to ${pace} minutes. This does not arm a rollout.`,
+      'Save limit', async () => {
+        if (!draft || draft !== overview || state.meRole !== 'admin') return;
+        const button = $('#overview-save');
+        button.disabled = true;
+        try {
+          const [latest, currentPlan] = await Promise.all([
+            api('/api/settings'), api('/api/firmware/plan-preview'),
+          ]);
+          if (draft !== overview || currentPlan.rollout || !currentPlan.window.enabled
+            || currentPlan.window.start_utc_ms !== draft.preview.window.start_utc_ms
+            || currentPlan.window.window_end_utc_ms !== draft.preview.window.window_end_utc_ms) {
+            throw new Error('The plan changed. Refresh before saving.');
+          }
+          const saved = JSON.parse(latest.settings.firmware_window_ramp_minutes);
+          if (JSON.stringify(saved) !== JSON.stringify(draft.ramp_minutes)) {
+            throw new Error('The pace changed. Refresh before saving.');
+          }
+          const payload = { firmware_window_ramp_minutes: [pace, ...saved.slice(1)] };
+          await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) });
+          notice('First-window limit saved.');
+          if (state.activeTab === 'overview') await loadOverview();
+        } catch (error) {
+          setInlineError('#overview-save-error', error.message, loadOverview);
+        } finally {
+          button.disabled = false;
+        }
+      });
+  });
+  for (const group of $$('.overview-options')) {
+    for (const button of group.children) {
+      button.addEventListener('click', () => {
+        for (const option of group.children) option.setAttribute('aria-pressed', String(option === button));
+        renderHistory();
+      });
+    }
+  }
+  $('#overview-compare').addEventListener('change', renderHistory);
+}
+
 function switchTab(name) {
   state.activeTab = name;
+  if (name === 'overview') {
+    loadOverview();
+    loadDrift();
+  }
   for (const btn of $$('.tab')) {
     const active = btn.dataset.tab === name;
     btn.setAttribute('aria-selected', String(active));
@@ -589,6 +945,7 @@ async function loadStop() {
     pill.textContent = stopped ? '■ Stopped' : '● Clear';
     pill.className = stopped ? 'pill danger' : 'pill online';
     state.stopStopped = stopped;
+    if (state.activeTab === 'overview') renderProjection();
     const resumeBtn = $('#stop-resume');
     if (resumeBtn) resumeBtn.hidden = !stopped || state.isViewer;
     const actionBtn = $('#stop-action');
@@ -599,6 +956,8 @@ async function loadStop() {
       ? `Global Stop ACTIVE: ${stop.reason || 'Halted'}`
       : 'Global Stop: Clear';
   } catch (e) {
+    state.stopStopped = null;
+    if (state.activeTab === 'overview') renderProjection();
     $('#stop-state').textContent = `Could not read stop state: ${e.message}`;
   }
 }
@@ -1383,6 +1742,7 @@ async function loadFleet() {
       for (const cpe of site.unlinked_cpes || []) devices.push(cpe);
     }
     state.devices = devices;
+    refreshOverviewHealth();
     populateSiteSelectors();
     populateConfigTarget();
     renderRolloutDevices();
@@ -1406,6 +1766,10 @@ async function loadFleet() {
   } catch (e) {
     if (e.status === 401 || e.status === 403) stopFleetRefresh();
     setInlineError('#fleet-error', `Could not load fleet inventory: ${e.message}`, loadFleet);
+    $('#overview-pins').hidden = true;
+    $('#overview-health strong').textContent = '—';
+    $('#overview-customers strong').textContent = '—';
+    $('#overview-health').classList.remove('attention');
     fillEmpty($('#fleet-rows'), 9, 'Inventory unavailable.');
   }
 }
@@ -2159,6 +2523,8 @@ async function loadDrift() {
     const result = await api(`/api/standards/drift?${query}`);
     const counts = result.summary || {};
     const driftCount = Number(counts.drift || 0);
+    $('#overview-drift strong').textContent = driftCount.toLocaleString();
+    $('#overview-drift').classList.toggle('attention', driftCount > 0);
     setKpi('#kpi-drift', String(driftCount), driftCount > 0 ? 'danger' : 'ok', driftCount === 0);
 
     summary.replaceChildren();
@@ -2201,6 +2567,8 @@ async function loadDrift() {
       body.append(tr);
     }
   } catch (e) {
+    $('#overview-drift strong').textContent = '—';
+    $('#overview-drift').classList.remove('attention');
     summary.textContent = 'Compliance status unavailable';
     setInlineError('#drift-error', `Could not load fleet compliance: ${e.message}`, loadDrift);
     fillEmpty(body, 7, 'Compliance could not be loaded.');
@@ -2494,11 +2862,13 @@ async function refreshAll() {
     loadDrift(),
     loadAudit(),
     loadRollouts(),
+    state.activeTab === 'overview' ? loadOverview() : null,
   ]);
   updateFreshness();
 }
 
 function bindEvents() {
+  bindOverview();
   for (const tabBtn of $$('.tab')) {
     tabBtn.addEventListener('click', () => switchTab(tabBtn.dataset.tab));
   }
@@ -3233,6 +3603,7 @@ async function start() {
   $('#arm-work [name=window_key]').value = utc;
   $('#rollout-create [name=window_key]').value = utc;
   await refreshAll();
+  if ($('#onboarding-strip').hidden && state.meRole === 'admin' && state.activeTab === 'fleet') switchTab('overview');
   connectLiveWs();
   window.setInterval(loadStop, 15000);
   document.addEventListener('visibilitychange', updateFleetAutoRefresh);

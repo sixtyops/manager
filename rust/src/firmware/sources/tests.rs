@@ -424,3 +424,33 @@ async fn corrupt_artifact_and_changed_membership_fail_closed() {
         StatusCode::CONFLICT
     );
 }
+
+#[tokio::test]
+async fn overview_reads_completed_attempts_without_creating_a_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    seed(&store).await;
+    schedule(&store).await;
+    sqlx::query(
+        "INSERT INTO firmware_attempts
+          (device_id, artifact_sha256, model, starting_version, target_version, state, created_at)
+         SELECT 1, sha256, 'TNA-301', '1', '2', 'succeeded', datetime('now','-240 seconds')
+         FROM firmware_artifacts LIMIT 1",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let (status, view) = call(app, "GET", "/api/firmware/overview", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["ramp_minutes"], json!([30, 120]));
+    assert_eq!(view["seconds_per_update"], 240.0);
+    assert_eq!(view["hourly"][0][1], 1);
+    assert_eq!(view["hourly"][0][3], 0);
+    assert!(view["windows"].as_array().unwrap().len() >= 365);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM firmware_rollouts")
+        .fetch_one(&store.database)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}

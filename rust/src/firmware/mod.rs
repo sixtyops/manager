@@ -33,8 +33,6 @@ use crate::{
     recovery::{SecretStore, StoreError, sync_directory},
 };
 
-use self::framing::Framing;
-
 mod activate;
 mod attempt;
 mod catalog;
@@ -237,6 +235,7 @@ pub(crate) fn router(store: Store) -> Router {
         .route("/api/firmware/fetch", post(sources::fetch))
         .route("/api/firmware/releases", get(targets::releases))
         .route("/api/firmware/targets", post(targets::pin))
+        .route("/api/firmware/overview", get(rollout::overview::read))
         .route("/api/firmware/plan-preview", get(rollout::auto::preview))
         .route("/api/firmware/rollouts/auto", post(rollout::auto::create))
         .route("/api/firmware/approve", post(approve))
@@ -293,7 +292,7 @@ async fn upload(
         return Err(Error::TooLarge);
     }
     let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
-    let (framing, multipart) = Framing::multipart(request).await?;
+    let (framing, multipart) = framing::Framing::multipart(request).await?;
     let (staged, filename, digest, size) = timeout(
         UPLOAD_DEADLINE,
         receive(multipart, &framing, &store.directory),
@@ -420,7 +419,7 @@ async fn staging(dir: &Path) -> Result<(File, TempPath), Error> {
 
 async fn receive(
     mut body: Multipart,
-    framing: &Framing,
+    framing: &framing::Framing,
     dir: &Path,
 ) -> Result<(TempPath, String, String, i64), Error> {
     let mut upload = None;

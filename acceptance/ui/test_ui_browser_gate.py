@@ -230,6 +230,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
 
             # 4. Walk every tab and verify WCAG 2.2 AA (axe-core) in LIGHT mode.
             for tab_name in (
+                "Overview",
                 "Fleet",
                 "Firmware & Rollouts",
                 "Config Compliance",
@@ -243,6 +244,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             # 4b. Verify AUTOMATIC DARK MODE passes WCAG 2.2 AA across all tabs!
             page.emulate_media(color_scheme="dark")
             for tab_name in (
+                "Overview",
                 "Fleet",
                 "Firmware & Rollouts",
                 "Config Compliance",
@@ -1084,5 +1086,148 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             assert http_errors == [], f"HTTP >=400 responses during UI flows: {http_errors}"
             assert console_errors == [], f"Browser console errors: {console_errors}; http_errors={http_errors}"
             assert page_errors == [], f"Uncaught page errors: {page_errors}"
+        finally:
+            browser.close()
+
+
+@pytest.mark.known_bug(
+    reason="The Overview tab is part of the Rust console.",
+    issue="https://github.com/sixtyops/manager/issues/1496",
+)
+def test_overview_schedule_and_pace(manager, admin_client):
+    from playwright.sync_api import expect
+
+    def settings():
+        return admin_client.get("/api/settings").json()["settings"]
+
+    with sync_playwright() as playwright:
+        browser = _launch_browser(playwright)
+        try:
+            context = browser.new_context(bypass_csp=True, has_touch=True)
+            context.add_cookies([{
+                "name": "session_id",
+                "value": admin_client.cookies["session_id"],
+                "url": manager.url,
+            }])
+            page = context.new_page()
+            page.set_default_timeout(7000)
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("response", lambda res: errors.append(res.url) if res.status >= 400 else None)
+            page.goto(manager.url, wait_until="networkidle")
+            tab = page.get_by_role("tab", name="Overview")
+            tab.click()
+            panel = page.get_by_role("tabpanel", name="Overview")
+            expect(panel.get_by_text("Schedule off")).to_be_visible()
+            scale = panel.locator(".wave-scale")
+            expect(scale).to_be_hidden()
+            expect(panel.get_by_text("No recorded activity in this period.")).to_be_visible()
+            panel.get_by_role("button", name="Open settings").click()
+            expect(page.get_by_role("tabpanel", name="Settings")).to_be_visible()
+            response = admin_client.put("/api/settings", json={
+                "schedule_enabled": True,
+                "schedule_days": "mon,tue,wed,thu,fri,sat,sun",
+                "schedule_start_hour": 2,
+                "schedule_end_hour": 5,
+                "timezone": "America/Chicago",
+                "firmware_window_ramp_minutes": [30, 90, 120],
+            })
+            assert response.is_success
+            tab.click()
+            pace = panel.get_by_role("slider", name="Pace · first window")
+            expect(pace).to_have_value("30")
+            expect(scale).to_be_visible()
+            pace.press("End")
+            expect(pace).to_have_value("90")
+            panel.get_by_role("button", name="Save pace").click()
+            page.get_by_role("dialog").get_by_role("button", name="Cancel").click()
+            assert settings()["firmware_window_ramp_minutes"] == "[30,90,120]"
+            pace.press("ArrowLeft")
+            panel.get_by_role("button", name="Save pace").click()
+            page.get_by_role("dialog").get_by_role("button", name="Save limit").click()
+            expect(panel.get_by_role("button", name="Save pace")).to_be_hidden()
+            expect(pace).to_be_visible()
+            expect(pace).to_have_value("89")
+            assert settings()["firmware_window_ramp_minutes"] == "[89,90,120]"
+            assert admin_client.get("/api/firmware/rollouts").json()["rollouts"] == []
+            # Use fixed dates to check the estimate, prior year, and held devices across every size.
+            start = 1797321600000
+            history = [
+                [start // 1000 - 7200 - offset * 86400, 8 + (offset * 13) % 19, 3, 0]
+                for offset in range(30)
+            ]
+            data = {
+                "now_ms": start - 3600000,
+                "ramp_minutes": [30, 120],
+                "seconds_per_update": 300,
+                "windows": [[start + i * 86400000, start + i * 86400000 + 9900000] for i in range(30)],
+                "hourly": history + [[hour - 365 * 86400, count // 2, 0, 0] for hour, count, _, _ in history],
+            }
+            plan = {
+                "window": {
+                    "enabled": True, "start_utc_ms": start, "timezone": "America/Chicago",
+                    "window_end_utc_ms": start + 10800000, "cutoff_utc_ms": start + 1800000,
+                },
+                "groups": [{"device_count": 96}, {"device_count": 9, "blocked_reason": "Hold"}],
+            }
+            page.route("**/api/firmware/overview", lambda route: route.fulfill(json=data))
+            page.route("**/api/firmware/plan-preview", lambda route: route.fulfill(json=plan))
+            tab.click()
+            expect(panel.get_by_role("button", name="9 blocked Review plan")).to_be_visible()
+            expect(pace).to_have_value("30")
+            expect(panel.get_by_role("button", name="Next wave")).to_be_visible()
+            hours = scale.locator("#wave-ticks text")
+            expect(hours).to_have_text(["01", "02", "03", "04", "05", "06"])
+            marker = scale.locator("#wave-cutoff")
+            assert float(marker.get_attribute("x1").rstrip("%")) == pytest.approx(100 / 6)
+            details = panel.get_by_text("Estimate details", exact=True)
+            expect(details).to_be_hidden()
+            panel.get_by_role("button", name="Est. finish").tap()
+            expect(details).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(details).to_be_hidden()
+            first_finish = panel.locator("#overview-finish").inner_text()
+            pace.press("End")
+            expect(panel.locator("#overview-finish")).not_to_have_text(first_finish)
+            nights = panel.locator("#overview-nights")
+            expect(nights).to_contain_text("24 updates/night")
+            expect(nights).to_contain_text("Dec 15 · Dec 16 · Dec 17")
+            expect(panel.locator("#overview-cutoff")).to_have_text("Draft cutoff 04:00")
+            assert float(marker.get_attribute("x1").rstrip("%")) == pytest.approx(200 / 3)
+            expect(panel.locator("#overview-finish")).to_have_text("Dec 18")
+            pace.press("Home")
+            panel.get_by_label("Last year").check()
+            expect(panel.get_by_text(f"{sum(n // 2 for _, n, _, _ in history)} last year")).to_be_visible()
+            panel.get_by_role("slider", name="Inspect activity by day").press("Home")
+            expect(panel.locator("#overview-total")).to_contain_text("UTC")
+            panel.get_by_role("button", name="Config fixes").click()
+            expect(panel.locator("#overview-total")).to_have_text("90")
+            panel.get_by_role("button", name="Updates", exact=True).click()
+            for width, height in [(1440, 900), (1280, 800), (890, 626), (669, 867), (466, 678), (382, 580), (320, 568)]:
+                page.set_viewport_size({"width": width, "height": height})
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                expect(page.get_by_role("button", name="Global Stop", exact=True)).to_be_visible()
+                _assert_axe_clean(page, f"Overview {width}")
+                if output := os.environ.get("MANAGER_UI_SCREENSHOT_DIR"):
+                    Path(output).mkdir(parents=True, exist_ok=True)
+                    page.screenshot(path=str(Path(output) / f"overview-{width}.png"), full_page=True)
+            plan["groups"][0]["device_count"] = 14
+            tab.click()
+            expect(nights.locator("strong")).to_have_text(["6", "6", "2"])
+            late = start - 3 * 3600000
+            data.update(now_ms=late - 3600000, windows=[[late, late + 45 * 60000]])
+            plan["window"].update(
+                start_utc_ms=late, window_end_utc_ms=late + 3600000, cutoff_utc_ms=late + 30 * 60000,
+            )
+            tab.click()
+            expect(hours).to_have_text(["22", "23", "00", "01"])
+            pace.press("End")
+            expect(marker).to_have_attribute("x1", "75%")
+            expect(panel.locator("#overview-cutoff")).to_have_text("Draft cutoff 23:45")
+            page.unroute("**/api/firmware/plan-preview")
+            page.unroute("**/api/firmware/overview")
+            panel.get_by_role("button", name="Review plan").tap()
+            expect(page.get_by_role("tabpanel", name="Firmware & Rollouts")).to_be_visible()
+            assert not errors
         finally:
             browser.close()
