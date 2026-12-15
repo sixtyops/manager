@@ -1,5 +1,5 @@
 use crate::{
-    queue::poll::tachyon_poll_sql,
+    queue::poll::poll_sql,
     read_contract::{ExpectedIdentity, Role},
     recovery::StoreError,
     transport::Transport,
@@ -156,7 +156,7 @@ impl Inventory {
     }
 
     pub(crate) async fn due_polls(&self, after: i64) -> sqlx::Result<Vec<(i64, i64, i64, bool)>> {
-        let sql = tachyon_poll_sql!(
+        let sql = poll_sql(
             "WITH eligible AS (
                  SELECT id, poll_revision, site_id, pinned_fingerprint IS NULL AS first_contact,
                         row_number() OVER (PARTITION BY site_id ORDER BY next_poll_at, id) AS site_rank
@@ -175,12 +175,12 @@ impl Inventory {
     }
 
     pub(crate) async fn pollable_target_count(&self) -> sqlx::Result<i64> {
-        let sql = tachyon_poll_sql!(
+        let sql = poll_sql(
             "SELECT count(*) FROM devices d WHERE ",
             " AND pending_fingerprint IS NULL AND EXISTS (
                  SELECT 1 FROM secret_versions s
                  WHERE s.secret_id = d.secret_id AND s.version = d.secret_version
-                   AND s.state IN ('pending', 'verified'))"
+                   AND s.state IN ('pending', 'verified'))",
         );
         sqlx::query_scalar(sql)
             .fetch_one(&self.store.database)
@@ -192,7 +192,7 @@ impl Inventory {
         id: i64,
         revision: i64,
     ) -> sqlx::Result<Option<PollDevice>> {
-        let sql = tachyon_poll_sql!(
+        let sql = poll_sql(
             "SELECT d.id, d.ip, d.parent_device_id, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
                     d.secret_id, d.secret_version, s.state = 'pending' AS pending_secret,
                     d.verified_serial, d.pinned_fingerprint, d.pin_transport
