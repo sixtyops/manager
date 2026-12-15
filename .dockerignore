@@ -34,3 +34,7 @@ firmware/*.gz
 .DS_Store
 *.log
 .env
+
+web/node_modules/
+web/.svelte-kit/
+web/build/

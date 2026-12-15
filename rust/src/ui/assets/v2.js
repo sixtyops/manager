@@ -3695,7 +3695,9 @@ async function start() {
   $('#arm-work [name=window_key]').value = utc;
   $('#rollout-create [name=window_key]').value = utc;
   await refreshAll();
-  if ($('#onboarding-strip').hidden && state.meRole === 'admin' && state.activeTab === 'fleet') switchTab('overview');
+  const requested = location.hash.slice(1);
+  if ($$('.tab').some((tab) => tab.dataset.tab === requested)) switchTab(requested);
+  else if ($('#onboarding-strip').hidden && state.meRole === 'admin' && state.activeTab === 'fleet') switchTab('overview');
   connectLiveWs();
   window.setInterval(loadStop, 15000);
   document.addEventListener('visibilitychange', updateFleetAutoRefresh);
