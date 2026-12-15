@@ -39,7 +39,7 @@ def test_cambium_and_wave_discovery_poll_and_config_backup(target, admin_passwor
             assert site.status_code == 200
             site_id = site.json()["id"]
             devices = [
-                (epmp, "cambium", "ePMP 4600", "fixture", "fixture"),
+                (epmp, "cambium", "ePMP AX", "fixture", "fixture"),
                 (wave, "ubiquiti", "Wave-Nano", "admin", "fake"),
             ]
             ids = {}

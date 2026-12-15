@@ -85,10 +85,10 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
     },
     ModelSpec {
         vendor: "cambium",
-        model: "ePMP 4600",
-        family: "epmp",
+        model: "ePMP AC",
+        family: "epmp-ac",
         supports_ap: true,
-        supports_cpe: false,
+        supports_cpe: true,
         supports_router: false,
         supports_backup: true,
         supports_snmp_location: true,
@@ -97,9 +97,9 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
     },
     ModelSpec {
         vendor: "cambium",
-        model: "ePMP 4616",
-        family: "epmp",
-        supports_ap: false,
+        model: "ePMP AX",
+        family: "epmp-ax",
+        supports_ap: true,
         supports_cpe: true,
         supports_router: false,
         supports_backup: true,
@@ -226,7 +226,7 @@ mod tests {
         }
         assert!(!sql.contains("TNA-999"));
         assert!(find_model("tachyon", "TNA-999").is_none());
-        assert!(find_model("tachyon", "ePMP 4600").is_none());
+        assert!(find_model("tachyon", "ePMP AX").is_none());
     }
 
     #[test]
@@ -296,7 +296,7 @@ mod tests {
         assert!(is_supported_tachyon_write_model("TNA-301"));
         assert!(is_supported_tachyon_write_model("tna-303x"));
         assert!(is_supported_tachyon_write_model("TNA-303L-65"));
-        assert!(!is_supported_tachyon_write_model("ePMP 4600"));
+        assert!(!is_supported_tachyon_write_model("ePMP AX"));
         assert!(!is_supported_tachyon_write_model("TNA-999"));
         assert!(!is_supported_tachyon_write_model(""));
     }
@@ -313,8 +313,8 @@ mod tests {
         assert!(is_supported_vendor("Tachyon"));
         assert!(!is_supported_vendor("bogus-vendor"));
         assert_eq!(
-            find_model("CAMBium", "epmp 4600").map(|spec| spec.model),
-            Some("ePMP 4600")
+            find_model("CAMBium", "epmp ax").map(|spec| spec.model),
+            Some("ePMP AX")
         );
         assert_eq!(models_for_vendor("tachyon").count(), 3);
         assert_eq!(models_for_vendor("cambium").count(), 2);

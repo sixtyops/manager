@@ -19,7 +19,7 @@ mod login;
 #[path = "peers.rs"]
 mod peers;
 
-use diagnostics::rejected;
+use diagnostics::{discovered, rejected};
 use login::{login_body_token, login_refusal, redirect_token, session_cookie};
 use std::time::Duration;
 
@@ -40,13 +40,13 @@ const LUCI: &str = "/cgi-bin/luci";
 const SESSION_PATH: &str = "/cgi-bin/luci/;stok=";
 const MAX_STATUS: usize = 256 * 1024;
 const MAX_EXPORT: usize = 1024 * 1024;
-// Require the shared settings from the 4600 5.10.4 and 4616 5.11.1 known-good values maps.
+// Require the shared settings from the 4600 5.10.4, 4616 5.11.1 and Force 300-25 5.11.1
+// known-good values maps. AX exports also carry `AX_EXPORT_SETTINGS`.
 const REQUIRED_EXPORT_SETTINGS: &[&str] = &[
     "cambiumDeviceAgentCNSURL",
     "cambiumDeviceAgentEnable",
     "cambiumDeviceAgentMGMTRoutingEnable",
     "cambiumDeviceAgentZeroTouchEnable",
-    "cambiumGPSConfigPrioritizeUSB",
     "cambiumGPSConfigResetTimeout",
     "cambiumSSHServerEnable",
     "cambiumTelnetServerEnable",
@@ -78,7 +78,34 @@ const REQUIRED_EXPORT_SETTINGS: &[&str] = &[
     "wirelessInterfaceScanFrequencyBandwidth",
     "wirelessInterfaceTDDAntennaGain",
 ];
+const AX_EXPORT_SETTINGS: [&str; 1] = ["cambiumGPSConfigPrioritizeUSB"];
 type Json = Map<String, Value>;
+
+/// ePMP hardware generation. SKUs differ by region and antenna, but each
+/// generation uses the same LuCI API and the same firmware image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Generation {
+    Ac,
+    Ax,
+}
+
+impl Generation {
+    /// Cambium numbers every ePMP AX SKU in the 53000 range.
+    fn from_sku(sku: u32) -> Self {
+        if (53_000..54_000).contains(&sku) {
+            Self::Ax
+        } else {
+            Self::Ac
+        }
+    }
+
+    fn model(self) -> &'static str {
+        match self {
+            Self::Ac => "ePMP AC",
+            Self::Ax => "ePMP AX",
+        }
+    }
+}
 
 pub struct Poll {
     pub outcome: ReadOutcome,
@@ -142,10 +169,14 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
             .client
             .get(format!("{}/js/cambium_sku.js", radio.base));
         let sku = radio.reply("sku", sku, MAX_STATUS).await?;
-        let (model, firmware) =
+        let (sku, generation, firmware) =
             fingerprint(&sku).inspect_err(|_| rejected("sku", Some(StatusCode::OK), None))?;
         let discovery = target.expected.model.eq_ignore_ascii_case("unknown");
-        if !discovery && !model.eq_ignore_ascii_case(&target.expected.model) {
+        if !discovery
+            && !generation
+                .model()
+                .eq_ignore_ascii_case(&target.expected.model)
+        {
             rejected("model", Some(StatusCode::OK), None);
             return Err(ReadError::IdentityMismatch.into());
         }
@@ -158,7 +189,9 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
             let result = timeout_at(read_deadline, async {
                 radio.login(credential, &mut session).await?;
                 let session = session.as_ref().ok_or(ReadError::Authentication)?;
-                radio.read(session, &target, model, firmware).await
+                radio
+                    .read(session, &target, (sku, generation), firmware)
+                    .await
             })
             .await
             .unwrap_or(Err(ReadError::Deadline.into()));
@@ -310,7 +343,7 @@ impl Radio<'_> {
         &self,
         session: &Session,
         target: &Target<'_>,
-        model: &str,
+        (sku, generation): (u32, Generation),
         firmware: &str,
     ) -> Result<Poll, PollError> {
         let request = self
@@ -320,12 +353,15 @@ impl Radio<'_> {
         let status = json_reply("config_regular", &bytes)?;
         let (props, serial, role) = identity(&status, target, firmware)
             .inspect_err(|_| rejected("identity", Some(StatusCode::OK), Some(&status)))?;
+        if target.expected.model.eq_ignore_ascii_case("unknown") {
+            discovered(sku, generation.model(), firmware, props);
+        }
         let request = self
             .post(session, "config_export")
             .form(&[("opts", "json")]);
         let native_export = self.reply("config_export", request, MAX_EXPORT).await?;
         let export = json_reply("config_export", &native_export)?;
-        validate_export(&export, props, role)
+        validate_export(&export, props, role, generation)
             .inspect_err(|_| rejected("config_export", Some(StatusCode::OK), Some(&export)))?;
         let peers = if role == Role::Ap {
             self.connected(session, &status, props).await?
@@ -335,7 +371,7 @@ impl Radio<'_> {
         Ok(Poll {
             outcome: ReadOutcome::Verified {
                 identity: Identity {
-                    model: model.to_owned(),
+                    model: generation.model().to_owned(),
                     serial: serial.to_owned(),
                     role,
                     firmware: firmware.to_owned(),
@@ -397,7 +433,8 @@ fn identity<'a>(
             .verified_serial
             .as_deref()
             .is_some_and(|verified| verified != serial)
-        || string(props, "cambiumCurrentuImageVersion") != Some(firmware)
+        || string(props, "cambiumCurrentuImageVersion").and_then(version_core)
+            != version_core(firmware)
     {
         return Err(ReadError::IdentityMismatch.into());
     }
@@ -405,18 +442,30 @@ fn identity<'a>(
     Ok((props, serial, role))
 }
 
-fn validate_export(export: &Json, props: &Json, role: Role) -> Result<(), PollError> {
+fn validate_export(
+    export: &Json,
+    props: &Json,
+    role: Role,
+    generation: Generation,
+) -> Result<(), PollError> {
     let exported = property_map(export, "device_props").ok_or(PollError::IncompleteExport)?;
     if export
         .get("success")
         .is_some_and(|value| !flag(Some(value), 1))
         || property_map(export, "template_props").is_none()
-        || REQUIRED_EXPORT_SETTINGS.iter().any(|key| {
-            !matches!(
-                exported.get(*key),
-                Some(Value::String(_) | Value::Number(_))
+        || REQUIRED_EXPORT_SETTINGS
+            .iter()
+            .chain(
+                AX_EXPORT_SETTINGS
+                    .iter()
+                    .filter(|_| generation == Generation::Ax),
             )
-        })
+            .any(|key| {
+                !matches!(
+                    exported.get(*key),
+                    Some(Value::String(_) | Value::Number(_))
+                )
+            })
         || radio_role(exported) != Some(role)
         || props
             .get("systemConfigDeviceName")
@@ -488,20 +537,22 @@ fn radio_role(props: &Json) -> Option<Role> {
     }
 }
 
-fn fingerprint(bytes: &[u8]) -> Result<(&str, &str), ReadError> {
+/// Read the public SKU script. Any Cambium SKU maps to its generation.
+fn fingerprint(bytes: &[u8]) -> Result<(u32, Generation, &str), ReadError> {
     let script = std::str::from_utf8(bytes).map_err(|_| ReadError::InvalidResponse)?;
-    let (mut model, mut firmware) = (None, None);
+    let (mut sku, mut firmware) = (None, None);
     for statement in script.split(';') {
         let Some((key, value)) = statement.split_once('=') else {
             continue;
         };
         match key.trim() {
-            "window.sku" if model.is_none() => {
-                model = Some(match value.trim() {
-                    "53264" => "ePMP 4600",
-                    "53560" => "ePMP 4616",
-                    _ => return Err(ReadError::IdentityMismatch),
-                });
+            "window.sku" if sku.is_none() => {
+                sku = Some(
+                    value
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| ReadError::InvalidResponse)?,
+                );
             }
             "window.cambiumFWVersion" if firmware.is_none() => {
                 let value = value.trim();
@@ -523,12 +574,21 @@ fn fingerprint(bytes: &[u8]) -> Result<(&str, &str), ReadError> {
         }
     }
     let firmware = firmware.ok_or(ReadError::InvalidResponse)?;
-    if firmware.split('.').count() < 3
-        || !firmware
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-    {
-        return Err(ReadError::InvalidResponse);
-    }
-    Ok((model.ok_or(ReadError::IdentityMismatch)?, firmware))
+    version_core(firmware).ok_or(ReadError::InvalidResponse)?;
+    let sku = sku.ok_or(ReadError::IdentityMismatch)?;
+    Ok((sku, Generation::from_sku(sku), firmware))
+}
+
+/// Return the numeric `x.y.z` part of a version such as `4.6.2STA`.
+/// The suffix may hold only ASCII letters and digits.
+fn version_core(version: &str) -> Option<&str> {
+    let end = version
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(version.len());
+    let (core, suffix) = version.split_at(end);
+    let parts = core.split('.');
+    (parts.clone().count() >= 3
+        && parts.into_iter().all(|part| !part.is_empty())
+        && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    .then_some(core)
 }

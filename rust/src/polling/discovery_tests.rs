@@ -202,7 +202,7 @@ async fn discover_registered_radios_without_vendor_or_model_input() {
         ("mikrotik", "mikrotik", "CHR"),
         ("tachyon", "tachyon", "TNA-301"),
         ("protected", "tachyon", "TNA-301"),
-        ("cambium", "cambium", "ePMP 4600"),
+        ("cambium", "cambium", "ePMP AX"),
         ("ubiquiti", "ubiquiti", "Wave-Nano"),
     ] {
         let (result, discovered) = poll_unknown(ports[endpoint], Role::Ap).await.unwrap();

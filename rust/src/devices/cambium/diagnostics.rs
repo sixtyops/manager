@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use super::{Json, REQUIRED_EXPORT_SETTINGS, StatusCode, Value};
+use super::{AX_EXPORT_SETTINGS, Json, REQUIRED_EXPORT_SETTINGS, StatusCode, Value};
 
 // A device can use a MAC, serial or session token as an object key.
 fn schema(json: &Json) -> BTreeSet<String> {
@@ -37,6 +37,7 @@ fn schema(json: &Json) -> BTreeSet<String> {
                     | "staList"
                     | "stations"
             ) && !REQUIRED_EXPORT_SETTINGS.contains(&key.as_str())
+                && !AX_EXPORT_SETTINGS.contains(&key.as_str())
             {
                 continue;
             }
@@ -86,6 +87,30 @@ pub(super) fn rejected(step: &'static str, status: Option<StatusCode>, json: Opt
     );
 }
 
+// Calibrate generation markers without logging values. Device keys can hold a
+// MAC or serial, so keep only camelCase names with a static hardware hint.
+fn hardware_keys(props: &Json) -> BTreeSet<String> {
+    const HINTS: [&str; 8] = [
+        "Model", "Product", "Sku", "SKU", "HW", "Hardware", "Platform", "Board",
+    ];
+    props
+        .iter()
+        .filter(|(key, _)| {
+            key.len() <= 64
+                && key.starts_with(|c: char| c.is_ascii_lowercase())
+                && key.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                && HINTS.iter().any(|hint| key.contains(hint))
+        })
+        .map(|(key, value)| format!("{key}:{}", kind(value)))
+        .collect()
+}
+
+/// Log the public SKU, generation and firmware of a newly discovered radio.
+pub(super) fn discovered(sku: u32, model: &str, firmware: &str, props: &Json) {
+    let keys = hardware_keys(props);
+    tracing::info!(sku, model, firmware, ?keys, "cambium.discovered");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +135,20 @@ mod tests {
                 "msg:string",
                 "success:number"
             ]
+        );
+    }
+
+    #[test]
+    fn hardware_keys_drop_values_and_device_identifiers() {
+        let props = serde_json::json!({
+            "cambiumHWInfo": 3, "systemProductModel": "private",
+            "aa:bb:cc:dd:ee:ff": "Model", "E6XX123Model": 1, "networkMode": "1",
+            "cambiumDeviceSerialNumber": "private"
+        });
+        let keys = hardware_keys(props.as_object().expect("fixture"));
+        assert_eq!(
+            keys.into_iter().collect::<Vec<_>>(),
+            ["cambiumHWInfo:number", "systemProductModel:string"]
         );
     }
 }
