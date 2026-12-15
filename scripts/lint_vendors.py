@@ -5,7 +5,7 @@ The single source of truth for supported vendors and models is
 ``rust/src/devices/registry.rs``. This linter statically verifies that
 every other allowlist agrees with the registry, in both directions:
 
-- ``rust/src/queue/poll.rs`` poll SQL ``IN (...)`` lists (and vice versa)
+- ``rust/src/queue/poll.rs`` poll SQL, generated from the registry (no literal model lists)
 - ``rust/src/snapshots/backup.rs`` ``vendor IN (...)`` backup query
 - ``rust/src/snapshots/scrub.rs`` SNMP ``sysLocation`` extractor
 - ``rust/src/polling/vendors.rs`` poll/discovery dispatch
@@ -41,7 +41,7 @@ RUST_SRC_REL = Path("rust") / "src"
 REQUIRED_SKILL_SECTIONS = ("Track A", "Track B", "Frictionless Human Setup")
 
 # Files allowed to hardcode model lists, plus directory prefixes.
-ALLOWED_MODEL_LIST_FILES = {REGISTRY_REL.as_posix(), POLL_REL.as_posix()}
+ALLOWED_MODEL_LIST_FILES = {REGISTRY_REL.as_posix()}
 ALLOWED_MODEL_LIST_PREFIXES = ("rust/src/standards/capability/",)
 
 VENDOR_CONST_RE = re.compile(r"SUPPORTED_VENDORS\s*:\s*&\[&str\]\s*=\s*&\[([^\]]*)\]", re.DOTALL)
@@ -102,7 +102,7 @@ def _disabled_vendors(text: str, capability: str) -> set[str]:
 
 
 def parse_poll_sql(text: str) -> set[tuple[str, str]]:
-    """Return lowercased (vendor, model) pairs from tachyon_poll_sql!."""
+    """Return lowercased (vendor, model) pairs from literal poll SQL."""
     pairs: set[tuple[str, str]] = set()
     for vendor, model_list in POLL_CLAUSE_RE.findall(text):
         if vendor.lower() == "unknown":
@@ -226,19 +226,18 @@ def check_vendors(root: Path) -> list[str]:
             "verify poll SQL against the registry."
         )
     else:
-        poll_pairs = parse_poll_sql(poll_text)
-        registry_pairs = {_normalize(v, m) for v, m in models}
-        for vendor, model in sorted(registry_pairs - poll_pairs):
+        # Poll eligibility is generated from SUPPORTED_MODELS, so it cannot
+        # drift. Fail if someone reintroduces a literal model list or stops
+        # reading the registry.
+        if "SUPPORTED_MODELS" not in poll_text:
             errors.append(
-                f"[vendor-poll-sql] {POLL_REL.as_posix()}: registered model "
-                f"({vendor!r}, {model!r}) is missing from tachyon_poll_sql!; "
-                "the device would never be polled."
+                f"[vendor-poll-sql] {POLL_REL.as_posix()}: poll SQL must be "
+                "generated from SUPPORTED_MODELS."
             )
-        for vendor, model in sorted(poll_pairs - registry_pairs):
+        if parse_poll_sql(_production_prefix(poll_text)):
             errors.append(
-                f"[vendor-poll-sql] {POLL_REL.as_posix()}: poll SQL model "
-                f"({vendor!r}, {model!r}) is not in SUPPORTED_MODELS; "
-                "register it in rust/src/devices/registry.rs or remove it."
+                f"[vendor-poll-sql] {POLL_REL.as_posix()}: literal model list "
+                "in poll SQL; register models in rust/src/devices/registry.rs."
             )
 
     # 2a. The backup query must select exactly the enabled vendors.

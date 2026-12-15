@@ -6,6 +6,8 @@
 //! mechanically, and the conformance tests below fail closed on drift.
 //! See `.claude/skills/vendor-driver/SKILL.md` before adding a model.
 
+use crate::read_contract::Role;
+
 /// One supported vendor model and the capabilities proven for it.
 ///
 /// Keep write and firmware flags `false` until live dev-hardware bench
@@ -16,9 +18,8 @@ pub struct ModelSpec {
     pub vendor: &'static str,
     pub model: &'static str,
     pub family: &'static str,
-    pub supports_ap: bool,
-    pub supports_cpe: bool,
-    pub supports_router: bool,
+    /// Roles this model can hold. Poll eligibility is generated from this list.
+    pub roles: &'static [Role],
     pub supports_backup: bool,
     pub supports_snmp_location: bool,
     pub supports_config_write: bool,
@@ -39,9 +40,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         vendor: "mikrotik",
         model: "CHR",
         family: "routeros",
-        supports_ap: false,
-        supports_cpe: false,
-        supports_router: true,
+        roles: &[Role::Router],
         supports_backup: false,
         supports_snmp_location: false,
         supports_config_write: false,
@@ -51,9 +50,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         vendor: "tachyon",
         model: "TNA-301",
         family: "tachyon",
-        supports_ap: true,
-        supports_cpe: true,
-        supports_router: false,
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: true,
@@ -63,9 +60,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         vendor: "tachyon",
         model: "TNA-303X",
         family: "tachyon",
-        supports_ap: true,
-        supports_cpe: true,
-        supports_router: false,
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: true,
@@ -75,9 +70,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         vendor: "tachyon",
         model: "TNA-303L-65",
         family: "tachyon",
-        supports_ap: true,
-        supports_cpe: true,
-        supports_router: false,
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: true,
@@ -87,9 +80,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         vendor: "cambium",
         model: "ePMP 4600",
         family: "epmp",
-        supports_ap: true,
-        supports_cpe: false,
-        supports_router: false,
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
@@ -99,9 +90,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         vendor: "cambium",
         model: "ePMP 4616",
         family: "epmp",
-        supports_ap: false,
-        supports_cpe: true,
-        supports_router: false,
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
@@ -111,9 +100,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         vendor: "ubiquiti",
         model: "Wave-Nano",
         family: "wave",
-        supports_ap: false,
-        supports_cpe: true,
-        supports_router: false,
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
@@ -123,9 +110,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         vendor: "ubiquiti",
         model: "Wave-AP",
         family: "wave",
-        supports_ap: true,
-        supports_cpe: false,
-        supports_router: false,
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
@@ -135,9 +120,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         vendor: "ubiquiti",
         model: "Wave-AP-Micro",
         family: "wave",
-        supports_ap: true,
-        supports_cpe: false,
-        supports_router: false,
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
@@ -186,7 +169,8 @@ mod tests {
         SUPPORTED_MODELS, SUPPORTED_VENDORS, find_model, is_supported_tachyon_write_model,
         is_supported_vendor, models_for_vendor,
     };
-    use crate::queue::poll::tachyon_poll_sql;
+    use crate::queue::poll::poll_sql;
+    use crate::read_contract::Role;
 
     #[test]
     fn registry_has_no_duplicates_and_only_supported_vendors() {
@@ -210,7 +194,7 @@ mod tests {
 
     #[test]
     fn poll_sql_accepts_every_registered_model_and_rejects_unregistered() {
-        let sql = tachyon_poll_sql!("SELECT id FROM devices WHERE ", " AND 1");
+        let sql = poll_sql("SELECT id FROM devices WHERE ", " AND 1").0;
         for spec in SUPPORTED_MODELS {
             assert!(
                 sql.contains(&format!("vendor = '{}'", spec.vendor)),
@@ -230,11 +214,23 @@ mod tests {
     }
 
     #[test]
+    fn poll_sql_restricts_roles_per_model_group_and_globally() {
+        let sql = poll_sql("", "").0;
+        assert!(sql.contains("model COLLATE NOCASE IN ('CHR') AND role IN ('router'))"));
+        assert!(sql.contains("AND role IN ('ap', 'cpe'))"));
+        assert!(sql.ends_with("AND role IN ('ap', 'cpe', 'router')"));
+        assert!(sql.contains("vendor = 'unknown' COLLATE NOCASE AND model = 'unknown'"));
+        assert!(Role::ALL.iter().all(|role| {
+            SUPPORTED_MODELS
+                .iter()
+                .any(|spec| spec.roles.contains(role))
+        }));
+    }
+
+    #[test]
     fn chr_is_poll_only_and_cannot_be_a_radio() {
         assert!(find_model("MikroTik", "chr").is_some_and(|spec| {
-            spec.supports_router
-                && !spec.supports_ap
-                && !spec.supports_cpe
+            spec.roles == [Role::Router]
                 && !spec.supports_config_write
                 && !spec.supports_firmware
                 && !spec.supports_backup
