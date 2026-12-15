@@ -68,7 +68,7 @@ fn settings_accept_both_slack_hosts_and_empty_values() {
 async fn settings_reads_require_a_session_and_writes_require_admin() -> TestResult {
     let dir = tempfile::tempdir()?;
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
-    let service = SettingsService::new(db.pool().clone());
+    let service = SettingsService::new(db.pool().clone(), Url::parse("https://manager.example")?);
 
     assert!(matches!(
         service.read(None).await,
@@ -99,7 +99,7 @@ async fn settings_reads_require_a_session_and_writes_require_admin() -> TestResu
 async fn settings_patch_preserves_other_rows_and_audits_each_change_once() -> TestResult {
     let dir = tempfile::tempdir()?;
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
-    let service = SettingsService::new(db.pool().clone());
+    let service = SettingsService::new(db.pool().clone(), Url::parse("https://manager.example")?);
     let admin = session(db.pool(), "admin").await?;
     let token = Some(admin.as_str());
     sqlx::query(
@@ -178,7 +178,7 @@ async fn invalid_patch_and_audit_failure_leave_settings_unchanged() -> TestResul
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
     let admin = session(db.pool(), "admin").await?;
     let token = Some(admin.as_str());
-    let service = SettingsService::new(db.pool().clone());
+    let service = SettingsService::new(db.pool().clone(), Url::parse("https://manager.example")?);
     let mut patch = temperature();
     patch.insert("timezone".into(), "../invalid".into());
     assert!(matches!(

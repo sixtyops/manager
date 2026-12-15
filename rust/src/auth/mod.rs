@@ -56,6 +56,8 @@ pub(crate) enum AuthError {
     BadCredentials,
     #[error("This action requires an administrator.")]
     Forbidden,
+    #[error("Verify with an existing arming key to continue.")]
+    ArmingKeyProofRequired,
     #[error("attestation_roots_unconfigured")]
     AttestationRootsUnconfigured,
     #[error("Send this request from the Manager origin.")]

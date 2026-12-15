@@ -24,7 +24,7 @@
       <button type="button" class="tab" role="tab" id="tab-compliance" aria-selected="false" aria-controls="panel-compliance" data-tab="compliance" aria-label="Config Compliance" title="Config">
         <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m6 0h8M3 17h8m6 0h4M7 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0M11 17a3 3 0 1 0 6 0 3 3 0 1 0-6 0"/></svg>Config<span> Compliance</span></button>
       <button type="button" class="tab" role="tab" id="tab-arming" aria-selected="false" aria-controls="panel-arming" data-tab="arming" aria-label="Hardware YubiKey Arming" title="YubiKey">
-        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 13a6 6 0 1 1 3 3l-5 5H3v-4l2-2h3v-2zM17 7h.1"/></svg><span>Hardware </span>YubiKey<span> Arming</span></button>
+        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 13a6 6 0 1 1 3 3l-5 5H3v-4l2-2h3v-2zM17 7h.1"/></svg><span id="arm-tab-prefix">Hardware </span>YubiKey<span id="arm-tab-suffix"> Arming</span></button>
       <button type="button" class="tab" role="tab" id="tab-audit" aria-selected="false" aria-controls="panel-audit" data-tab="audit" aria-label="Audit" title="Audit">
         <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10a9 9 0 1 1 2 8M3 5v5h5m4-3v6l3 2"/></svg>Audit</button>
       <button type="button" class="tab" role="tab" id="tab-settings" aria-selected="false" aria-controls="panel-settings" data-tab="settings" aria-label="Settings" title="Settings">
@@ -76,7 +76,7 @@
         <span class="stat-value" id="kpi-drift">—</span>
       </button>
       <button type="button" class="stat-card" data-jump-tab="arming">
-        <span class="stat-label">Ready YubiKeys</span>
+        <span class="stat-label">Ready arming keys</span>
         <span class="stat-value" id="kpi-keys">—</span>
       </button>
     </section>
@@ -84,7 +84,7 @@
     <section class="onboarding-strip" id="onboarding-strip" aria-label="Quick setup checklist" hidden>
       <div class="onboarding-head">
         <strong>Quick setup (3 quick steps before your first radio change)</strong>
-        <span class="subcopy">Manager checks your radios safely and only changes them after you touch your YubiKey.</span>
+        <span class="subcopy">Manager checks your radios and requires arming before it changes them.</span>
       </div>
       <div class="onboarding-steps">
         <div class="step-card" id="step-recovery" data-done="false">
@@ -96,7 +96,7 @@
         </div>
         <div class="step-card" id="step-yubikey" data-done="false">
           <div class="step-card-text">
-            <strong>2. Plug in &amp; register YubiKey</strong>
+            <strong id="step-key-title">2. Register a YubiKey</strong>
             <span id="step-yubikey-hint">Required to approve radio writes</span>
           </div>
           <button type="button" class="button small" id="step-yubikey-go">Register</button>
@@ -473,7 +473,7 @@
 
         <article class="panel">
           <h3>Preview a settings change</h3>
-          <p class="subcopy">Dry-run first: Manager checks every radio before asking for your YubiKey touch. Nothing changes during preview.</p>
+          <p class="subcopy">Dry-run first: Manager checks every radio before asking you to arm the plan. Nothing changes during preview.</p>
           <form id="config-preview">
             <div class="grid two">
               <label>Change scope
@@ -517,20 +517,19 @@
     <section class="tab-panel" id="panel-arming" role="tabpanel" aria-labelledby="tab-arming" hidden>
       <div class="grid two">
         <article class="panel">
-          <h2>Step 1: Register your YubiKey (once)</h2>
-          <p class="subcopy">Plug in your physical YubiKey, give it a nickname, enter your YubiKey PIN, and tap it. Manager rejects cloud-synced passkeys so only a human in the room can approve radio writes.</p>
+          <h2>Register an arming key</h2>
+          <p class="subcopy" id="key-register-help">Plug in your YubiKey and follow the browser instructions.</p>
           <form id="key-register">
-            <label>YubiKey nickname<input name="label" required maxlength="120" placeholder="e.g. Desk YubiKey Nano"></label>
             <button type="submit" class="button primary">Register YubiKey</button>
           </form>
           <div id="key-result" role="status"></div>
-          <h3 class="subhead">Your registered YubiKeys</h3>
+          <h3 class="subhead">Registered arming keys</h3>
           <div id="key-list" class="stack">Loading keys…</div>
         </article>
 
         <article class="panel">
-          <h2>Step 2: Touch YubiKey to allow a change</h2>
-          <p class="subcopy">Every firmware update or settings push needs a fresh YubiKey tap tied to one exact plan and date. Agents cannot tap your YubiKey for you.</p>
+          <h2>Arm a change</h2>
+          <p class="subcopy" id="arm-work-help">Use your YubiKey to arm the selected plan and window.</p>
           <div id="arm-summary" class="summary-callout">Pick a rollout or config preview first, or paste a plan fingerprint below.</div>
           <form id="arm-work">
             <label>Plan fingerprint (auto-filled when you click "Arm plan")<input name="plan_digest" required maxlength="64" placeholder="64-character plan SHA-256"></label>
@@ -547,7 +546,7 @@
         <div class="section-head wrap">
           <div>
             <h2>Activity history &amp; encrypted backups</h2>
-            <p class="subcopy">Every login, YubiKey approval, and radio change is logged here so you always know who changed what.</p>
+            <p class="subcopy">Review logins, arming approvals, and radio changes.</p>
           </div>
           <div class="actions">
             <button type="button" id="refresh-audit" class="button">Refresh</button>
@@ -648,6 +647,13 @@
           </form>
         </article>
 
+        <article class="panel">
+          <h2>Arming</h2>
+          <label><input id="require-hardware-key" type="checkbox" role="switch" aria-describedby="hardware-key-help" checked disabled> Require hardware key</label>
+          <p class="subcopy" id="hardware-key-help">Turn off to allow passkeys. Turning this on revokes active passkey grants.</p>
+          <div id="hardware-key-result" role="status"></div>
+        </article>
+
         <article class="panel" id="users-card" hidden>
           <h2>Human Users &amp; Roles</h2>
           <p class="subcopy">Create named operator accounts and control who can sign in. You cannot disable or demote your own admin account.</p>
@@ -717,7 +723,7 @@
 
   <dialog id="resume-dialog" class="modal" aria-labelledby="resume-dialog-title">
     <h2 id="resume-dialog-title">Resume operations</h2>
-    <p>Allow new radio updates and config changes again. Approved and YubiKey-armed work can run.</p>
+    <p>Allow new radio updates and config changes again. Approved and armed work can run.</p>
     <form id="resume-form">
       <label>Why are you resuming changes?<input name="reason" required maxlength="200" autocomplete="off" placeholder="e.g. Tower outage resolved"></label>
       <div id="resume-dialog-error" class="notice-error" role="alert"></div>

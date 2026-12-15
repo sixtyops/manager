@@ -192,6 +192,7 @@ where
         };
         counts.already_known += 1;
         let candidate = (*candidate).clone();
+        #[cfg(feature = "bench")]
         let serial = candidate.verified_serial.as_deref().unwrap_or_default();
         let outcome = relocate_existing_peer(
             inventory,
