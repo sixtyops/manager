@@ -2,7 +2,6 @@
 
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
-import os
 import sqlite3
 import time
 
@@ -278,10 +277,6 @@ def test_rollout_halts_on_failure_and_resume_retries_head_first(target, admin_pa
         assert [entry[0] for entry in writes if entry[1] == "PUT"] == [CPE_IP, AP_IP]
 
 
-@pytest.mark.skipif(
-    os.environ.get("ACCEPTANCE_TARGET") != "rust",
-    reason="Requires the Rust firmware rollout API.",
-)
 def test_version_mismatch_releases_site_for_polling(target, admin_password):
     requests = []
     writes = []

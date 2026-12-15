@@ -18,7 +18,7 @@ BOOTBANK = "/cgi.lua/bootbank"
 def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
                      peer=None, reject_upload=lambda: False, on_upload=lambda: None,
                      write_attempts=None, strict_update=False, fail_config_read=False,
-                     role="ap", reboot_delay_reads=0, installed_version=None):
+                     role="ap", reboot_delay_reads=0, installed_version=None, system_reads=None):
     base = FakeTachyon(ip, version).handler()
     active, backup = [1, version], [2, version]
     uptime = 2**30
@@ -76,7 +76,8 @@ def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
                         self.finish_update()
                     else:
                         pre_reboot_reads -= 1
-                banks = (active[1], uptime)
+                if system_reads is not None:
+                    system_reads.append((len(requests), active[1], uptime))
             requests.append((ip, "GET", self.path, banks))
             fail_config = (fail_config_read.get("value", False) if isinstance(fail_config_read, dict)
                            else fail_config_read[0] if isinstance(fail_config_read, list)

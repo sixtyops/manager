@@ -114,11 +114,12 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
     client = admin_client
     writes = []
     requests = []
+    system_reads = []
     fail_config_read = [False]
     loopback = "127.0.0.1"
     fake = firmware_handler(
         loopback, requests, version=RUNNING, write_attempts=writes, strict_update=True,
-        fail_config_read=fail_config_read, reboot_delay_reads=2,
+        fail_config_read=fail_config_read, reboot_delay_reads=2, system_reads=system_reads,
     )
     with serve_fake_devices({loopback: fake}) as fingerprint:
         registration = register_fake(client, loopback, target.name, fingerprint)
@@ -243,9 +244,9 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
         assert config_read < firmware_write
         update = next(i for i, row in enumerate(requests)
                       if row[1:3] == ("POST", "/cgi.lua/update"))
-        system_reads = [row[3] for row in requests[update + 1:]
-                        if row[1:3] == ("GET", "/cgi.lua/status?type=system")]
-        assert system_reads[:4] == [
+        post_update_reads = [(version, uptime) for index, version, uptime in system_reads
+                             if index > update]
+        assert post_update_reads[:4] == [
             (RUNNING, 2**30), (RUNNING, 2**30),
             ("1.15.1.55177", 2**29), ("1.15.1.55177", 2**29),
         ]
