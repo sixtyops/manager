@@ -458,6 +458,9 @@ message. Standing lab and dev-host approval is recorded in
 
 ### Dev host runs
 
+For [new device families](dev-hardware-validation.md#new-device-families-on-sixtyops-manager-dev),
+name one live run owner. Check the shared handoff before another login or deployment.
+
 The operator or the Manager owner under [AGENTS.md authority](../AGENTS.md#host-access)
 may run these procedures. A worker may run them only when the owner assigns the
 worker a named run.

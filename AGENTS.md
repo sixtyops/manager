@@ -39,6 +39,8 @@ Operational how-to documents do not grant approval to exceed these limits.
 
 ### Host access
 
+- Start [new device family work](docs/dev-hardware-validation.md#new-device-families-on-sixtyops-manager-dev)
+  with the shared handoff and Manager's last poll. Stop after a rejected login.
 - Touch the authorized dev host and known lab devices only for owner-assigned
   work, under [docs/dev-hardware-validation.md](docs/dev-hardware-validation.md).
   Production installs stay with the operator.

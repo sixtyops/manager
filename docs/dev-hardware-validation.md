@@ -20,6 +20,50 @@ which is being built.
 Set `SIXTYOPS_TEST_URL` to the authorized dev host URL for the authorized dev
 validation lane. Use this lane only with its authorized test devices.
 
+## New device families on sixtyops manager dev
+
+**Key points:** One peer owns the live run. Others use sanitized fixtures.
+Only the operator handles treehouse prod sixtyops manager.
+
+**Detail:** Follow the access rules above and the [driver checklist](../.claude/skills/vendor-driver/SKILL.md).
+
+1. **Check the issue** for owner, holds and last result. On hold, missing
+   approval or another owner, skip live work. Do step 3 and record
+   `BLOCKED` in step 5. Confirm scope in the [private record](#private-access-records).
+2. **Check Manager first.** Match the last poll to the reader log. Check
+   trust, identity, role, firmware and backup. Use Manager's reader with
+   that device's saved login. For new devices, approve the pin before
+   authentication. Never scan.
+3. **Reproduce offline.** Make a synthetic fixture fail before the fix.
+   Test the generation, unknown identities and excluded roles. Check
+   polling, backups, alerts, drift and jobs against the [registry](../rust/src/devices/registry.rs).
+4. **Verify twice** on the exact candidate commit. Check identity and each
+   claimed read capability. Disable peer enrollment, jobs and writes in the
+   probe. If diagnostics are missing, request a scoped run.
+5. **Update the issue** using the line below. Mark missing hardware proof
+   `agent:needs-human`. Retest changed heads. Keep unproven features disabled.
+
+| First failure | Next action |
+|---|---|
+| Unknown target, changed pin or conflicting identity | Stop before login. Verify the endpoint and trust. An address alone cannot identify a CPE. |
+| Trusted endpoint, expected vendor, unknown model | Read the public identity document without credentials. Reproduce the SKU or generation mismatch offline. Keep the model unverified. |
+| Login rejected, locked or rate limited | Stop retries. Check the last success and private record. Never borrow logins or extract secrets. Ask only for a missing reference. |
+| Poll succeeds but data is missing | Compare source and parsed counts. Distinguish absent tables, empty tables and rejected rows. Zero parsed peers cannot prove disconnection. |
+| Export differs by generation | Check required fields. Reject incomplete exports. Preserve the last good backup. |
+
+Log only fixed steps, status codes, counts, allowlisted keys and types.
+Exclude raw payloads, identifiers, addresses and private paths from Git and logs.
+
+`UTC | owner | family / role / firmware | deployed SHA | tested SHA | expected / observed | PASS, FAIL or BLOCKED | next action`
+
+**Shared dev changes**, including temporary tools, require approval and the
+[bench lock](#reserve-the-shared-bench). Follow the [run procedure](#dev-host-run-procedure).
+Dry-run first. Verify backups before deployment. Check commit and health after
+each change. Restore and verify the agreed baseline before releasing the lock.
+
+Prove config writes and firmware separately. Each requires approval, hardware
+arming, Global Stop checks, a verified snapshot and two read-backs.
+
 ## Dev host access
 
 The owner host reaches the authorized dev host through a recorded SSH alias and
@@ -283,9 +327,10 @@ normal `pytest -v` unit lane. There is no browser harness.
 
 ## Firmware engine and driver changes
 
-**Key points:** Unit tests do not prove device behavior. Every engine or
-driver change needs real Tachyon bench proof on the exact pull request head
-before merge. Only the operator names bench devices.
+**Key points:** Every engine or driver change needs bench proof on the exact
+pull request head before merge. Keep the Tachyon gate. For a new family,
+also [prove the affected device and role](#new-device-families-on-sixtyops-manager-dev).
+Only the operator names bench devices.
 
 **Detail:** Record the tested models, firmware, recovery evidence, and exact
 commit in the pull request. Re-run bench proof after any change to the pull

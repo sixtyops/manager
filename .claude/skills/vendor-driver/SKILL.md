@@ -11,6 +11,7 @@ description: How to add a Tachyon, Cambium ePMP, or Ubiquiti Wave model — or a
 
 ## Authority & Peer References
 
+- Start with [New device families on sixtyops manager dev](../../../docs/dev-hardware-validation.md#new-device-families-on-sixtyops-manager-dev). Check the shared handoff before any live work.
 - Single source of truth: [`rust/src/devices/registry.rs`](../../../rust/src/devices/registry.rs) (`SUPPORTED_VENDORS`, `SUPPORTED_MODELS`, `ModelSpec`)
 - Mechanical gate: [`scripts/lint_vendors.py`](../../../scripts/lint_vendors.py), run standalone and hooked into `scripts/lint_manager.py` (including under `--all`)
 - Reader contract: [`rust/src/devices/read_contract/mod.rs`](../../../rust/src/devices/read_contract/mod.rs) (`Target`, `ExpectedIdentity`, `ReadOutcome`, `TrustPending`)
@@ -20,8 +21,8 @@ description: How to add a Tachyon, Cambium ePMP, or Ubiquiti Wave model — or a
 
 ## The Registry Contract
 
-- `SUPPORTED_VENDORS` lists each vendor key once, lowercase: `tachyon`, `cambium`, `ubiquiti`.
-- `SUPPORTED_MODELS` lists each `(vendor, model)` pair once with its proven capabilities: `supports_ap`, `supports_cpe`, `supports_backup`, `supports_snmp_location`, `supports_config_write`, `supports_firmware`.
+- `SUPPORTED_VENDORS` lists each vendor key once in lowercase.
+- `SUPPORTED_MODELS` lists each `(vendor, model)` pair once. Check the role flags (`supports_ap`, `supports_cpe`, `supports_router`) and the capability flags together. Exclude unsupported roles from radio jobs, backups, alerts and drift checks.
 - Capability flags are claims of bench proof, not intentions. Set a flag only after the proof named below exists for that exact model. When in doubt, leave it `false` — the driver stays fail-closed (`Unknown` / held) and the operator sees a hold, never a silent write.
 - Model and vendor matching is case-insensitive (`eq_ignore_ascii_case`) everywhere. Keep the canonical casing from the device in the registry (for example `ePMP 4600`, `Wave-AP-Micro`).
 
@@ -47,7 +48,7 @@ Ship a new vendor in three stages. Do not combine stages in one PR, and do not s
 - **Config export and secret scrubber proof.** Add the config export path plus a scrubber in `rust/src/snapshots/scrub.rs` that redacts every secret field before storage. Prove it with a test on a fixture that contains live-looking secrets and asserts none survive scrubbing.
 - **SNMP `sysLocation` extractor.** Add the vendor's location paths to `extract_snmp_location` so site sync works from the first backup. Unknown shapes return `None`, never a guessed site.
 - **Auto-discovery hook.** Register the vendor in `rust/src/polling/vendors.rs`: the known-vendor match arm and the `unknown` discovery probe chain, with the same `TrustPending` and `CertificateChanged` behavior as the existing vendors.
-- **Registry and backup selection.** Add the vendor to `SUPPORTED_VENDORS`, its models to `SUPPORTED_MODELS` (backup and SNMP true; write and firmware false), the `vendor IN (...)` backup query in `rust/src/snapshots/backup.rs`, and the poll SQL in `rust/src/queue/poll.rs`.
+- **Registry and backup selection.** Add the vendor and models to the registry and poll SQL. Enable backup and SNMP location only for proven roles and capabilities. Keep config writes and firmware disabled.
 - **Fake loopback device.** Add a fake device under `acceptance/fakes/` so CI exercises discovery, pin capture, and backup against loopback without hardware.
 
 ### Stage 2 (Safe Baseline Config Writes)
