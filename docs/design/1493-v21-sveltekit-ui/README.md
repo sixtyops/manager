@@ -1,0 +1,30 @@
+# Manager 2.1 mockups ([#1493](https://github.com/sixtyops/manager/issues/1493))
+
+Design: [../v2.1-sveltekit-ui.md](../v2.1-sveltekit-ui.md). Open each HTML file in a browser. `mock.css` holds the tokens from `rust/src/ui/assets/v2.css`.
+
+| File | Screen | Scheme | Renders |
+|---|---|---|---|
+| `fleet.html` | Fleet and Quick setup | light | `shots/fleet-1440.png`, `shots/fleet-375-full.png` |
+| `firmware.html` | Firmware and Rollouts, window picker, arming drawer open, error toast | dark | `shots/firmware-1440-full.png`, `shots/firmware-375-full.png` |
+| `arming-compliance.html` | YubiKey Arming and Config Compliance, Global Stop on | dark | `shots/arming-compliance-1440.png`, `shots/arming-compliance-375-full.png` |
+
+Render: `PLAYWRIGHT_NODE_MODULES=~/repos/wifi/ui/node_modules/ node ~/.claude/skills/ui-review-checks/scripts/shoot.mjs <file> shots --label <name> --sizes phone,desktop`.
+Mockup-only: the bottom bar is static and the drawer is absolute so full-page captures show them in place. In the app both are sticky or fixed.
+
+## ux-heuristics audit, 2026-12-14
+
+Verdict: PASS after fixes
+User and task: WISP operator checks fleet state, sets the maintenance window, arms it with a YubiKey, and fixes config drift.
+
+Fixed before posting:
+1. misleads, fleet: Quick setup step 3 read "not done" while the fleet showed 44 radios. Status agreement. Fix: step 2 (YubiKey) is the open step and the KPI shows 0 ready keys.
+2. misleads, fleet: a CPE was queued for TNA 1.15.2 while the bottom bar showed a Firmware Hold on TNA 1.15.2. Fix: hold moved to ePMP 5.11.2.
+3. misleads, firmware: a canary rollout ran while a stopped rollout showed an unresolved failure and a hold blocked the same artifact. Fix: running rollout is manual; stopped rollout is resolved and re-queued; hold passed.
+4. misleads, arming: two tabs were selected. Fix: one tab selected.
+5. blocks, arming 375: the two panels overflowed the viewport. Layout. Fix: grid children get `min-width: 0`.
+6. polish, firmware: version chips stretched full width. Fix: `align-self: flex-start`.
+
+Passed: system status, recognition and zero manual entry (no input for model, version, checksum, window key, plan, or key ID), real-world terms, error prevention (confirm on Stop, Revoke, Disarm; error toast with Retry), consistency (one filled primary per panel), minimal text.
+Not checked: 320 px with keyboard, hover popovers, live data.
+
+DONE: verdict PASS, 6 findings fixed
