@@ -48,6 +48,16 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
     },
     ModelSpec {
         vendor: "tachyon",
+        model: TNS_100,
+        family: "tns-100",
+        roles: &[Role::Switch],
+        supports_backup: false,
+        supports_snmp_location: false,
+        supports_config_write: false,
+        supports_firmware: false,
+    },
+    ModelSpec {
+        vendor: "tachyon",
         model: "TNA-301",
         family: "tachyon",
         roles: &[Role::Ap, Role::Cpe],
@@ -174,7 +184,7 @@ mod tests {
 
     #[test]
     fn registry_has_no_duplicates_and_only_supported_vendors() {
-        assert_eq!(SUPPORTED_MODELS.len(), 9);
+        assert_eq!(SUPPORTED_MODELS.len(), 10);
         for (index, spec) in SUPPORTED_MODELS.iter().enumerate() {
             assert!(is_supported_vendor(spec.vendor), "{}", spec.vendor);
             assert!(
@@ -218,7 +228,7 @@ mod tests {
         let sql = poll_sql("", "").0;
         assert!(sql.contains("model COLLATE NOCASE IN ('CHR') AND role IN ('router'))"));
         assert!(sql.contains("AND role IN ('ap', 'cpe'))"));
-        assert!(sql.ends_with("AND role IN ('ap', 'cpe', 'router')"));
+        assert!(sql.ends_with("AND role IN ('ap', 'cpe', 'router', 'switch')"));
         assert!(sql.contains("vendor = 'unknown' COLLATE NOCASE AND model = 'unknown'"));
         assert!(Role::ALL.iter().all(|role| {
             SUPPORTED_MODELS
@@ -284,9 +294,10 @@ mod tests {
                 .find(|(case_vendor, _)| case_vendor == vendor)
                 .map(|(_, config)| config.clone());
             for spec in models_for_vendor(vendor) {
-                assert_eq!(
-                    spec.supports_snmp_location,
-                    config.is_some(),
+                // A model may claim SNMP location only if its vendor has an extractor.
+                // A model without proof (a switch) may stay `false` beside its vendor.
+                assert!(
+                    !spec.supports_snmp_location || config.is_some(),
                     "{vendor} {}",
                     spec.model
                 );
@@ -339,7 +350,7 @@ mod tests {
             find_model("CAMBium", "epmp ax").map(|spec| spec.model),
             Some("ePMP AX")
         );
-        assert_eq!(models_for_vendor("tachyon").count(), 3);
+        assert_eq!(models_for_vendor("tachyon").count(), 4);
         assert_eq!(models_for_vendor("cambium").count(), 2);
         assert_eq!(models_for_vendor("ubiquiti").count(), 3);
         assert_eq!(models_for_vendor("bogus").count(), 0);

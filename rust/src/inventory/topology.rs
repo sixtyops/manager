@@ -72,7 +72,8 @@ impl Topology {
         let mut cpes = BTreeMap::<_, Vec<_>>::new();
         let mut aps = BTreeMap::<_, Vec<_>>::new();
         let mut routers = BTreeMap::<_, Vec<_>>::new();
-        let mut totals = [0, 0, 0];
+        let mut switches = BTreeMap::<_, Vec<_>>::new();
+        let mut totals = [0, 0, 0, 0];
         let mut health = [0, 0, 0];
         for device in self.devices.values() {
             health[device.status.health_index()] += 1;
@@ -84,6 +85,9 @@ impl Topology {
             } else if device.role == Role::Router {
                 routers.entry(device.site_id).or_default().push(device);
                 totals[2] += 1;
+            } else if device.role == Role::Switch {
+                switches.entry(device.site_id).or_default().push(device);
+                totals[3] += 1;
             }
         }
         for ap in self
@@ -109,13 +113,13 @@ impl Topology {
                 node["aps"] = json!(aps.remove(&site.id).unwrap_or_default());
                 node["unlinked_cpes"] = json!(unlinked.remove(&site.id).unwrap_or_default());
                 node["routers"] = json!(routers.remove(&site.id).unwrap_or_default());
-                node["switches"] = json!([]);
+                node["switches"] = json!(switches.remove(&site.id).unwrap_or_default());
                 node
             })
             .collect();
         json!({
             "sites": sites, "total_aps": totals[0], "total_cpes": totals[1],
-            "total_routers": totals[2], "total_switches": 0,
+            "total_routers": totals[2], "total_switches": totals[3],
             "overall_health": {"green": health[0], "yellow": health[1], "red": health[2]},
             "last_updated": self.at, "climate": null,
         })

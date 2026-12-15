@@ -18,11 +18,12 @@ pub enum Role {
     Ap,
     Cpe,
     Router,
+    Switch,
 }
 
 impl Role {
     /// Every role, in storage order.
-    pub const ALL: [Self; 3] = [Self::Ap, Self::Cpe, Self::Router];
+    pub const ALL: [Self; 4] = [Self::Ap, Self::Cpe, Self::Router, Self::Switch];
 
     /// The lowercase value stored in `devices.role`.
     #[must_use]
@@ -31,6 +32,7 @@ impl Role {
             Self::Ap => "ap",
             Self::Cpe => "cpe",
             Self::Router => "router",
+            Self::Switch => "switch",
         }
     }
 }
