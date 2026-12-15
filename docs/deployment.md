@@ -54,7 +54,7 @@ docker run -d --name sixtyops --restart unless-stopped \
 ```
 
 Front it with your reverse proxy (TLS) pointing at `127.0.0.1:8000`. State lives
-in the three named volumes, so updates and rollbacks never touch your data. For
+in the three named volumes. An update can migrate the database. For
 OIDC/SSO, pass the `OIDC_*` env vars (see [Environment Variables](#environment-variables)).
 Update it yourself with [Updating an image-based install](#updating-an-image-based-install).
 
@@ -404,7 +404,9 @@ Enable or disable auto-update checking in the Settings UI (`autoupdate_enabled`)
 
 ### Updating an image-based install
 
-If you run the prebuilt image directly (the [Docker image](#docker-image-you-manage-updates-manually)
+For Manager 2.0, use [Compose upgrade and rollback](#manager-20-compose-upgrade-and-rollback).
+
+If you run the Python 1.x image directly (the [Docker image](#docker-image-you-manage-updates-manually)
 quick start), the in-app updater can't self-apply — it has no Docker socket or
 repo. The **Update** panel shows the pull command plus recreate guidance instead.
 
@@ -425,8 +427,8 @@ re-pass the *same* volumes, published port, and **all** the env you originally s
 (`OIDC_*`, plus any `ADMIN_*`, `PORT`, `GITHUB_REPO`, `AUTOUPDATE_*`, `SIXTYOPS_*`,
 `TZ`, …) — your original `docker run` command is the source of truth. To carry the
 env forward without hand-copying secrets, snapshot it from the running container
-(dropping the base-image vars the new image re-supplies), and keep the old
-container (rename, don't remove) so rollback is one command:
+(dropping the base-image vars the new image re-supplies), then rename the old
+container to free its name:
 
 ```bash
 docker pull ghcr.io/sixtyops/manager:<new-tag>
@@ -437,7 +439,7 @@ umask 077
 docker inspect sixtyops --format '{{range .Config.Env}}{{println .}}{{end}}' \
   | grep -vE '^(PATH|HOME|HOSTNAME|TERM|LANG|GPG_KEY|PYTHON_)' > app-env
 cut -d= -f1 app-env   # sanity-check, names only (no secrets printed): must list everything you set (OIDC_*, ADMIN_*, PORT, …)
-docker stop sixtyops && docker rename sixtyops sixtyops-rollback
+docker stop sixtyops && docker rename sixtyops sixtyops-previous
 docker run -d --name sixtyops --restart unless-stopped \
   -p 127.0.0.1:8000:8000 \
   -v sixtyops-data:/app/data -v sixtyops-firmware:/app/firmware -v sixtyops-backups:/app/backups \
@@ -448,8 +450,8 @@ Keep your original `-p` mapping exactly — **both sides**. The host side is wha
 your reverse proxy points at; the container side must equal your `PORT` (default
 `8000`), so if you set `PORT`, use `-p <host-port>:$PORT` (the `8000:8000` above is
 only the default). Mismatch the container side and the app comes up on a port nothing
-is published to — silently unreachable. State is in the named volumes, so the recreate
-is non-destructive and the schema migrates forward on start.
+is published to — silently unreachable. The app migrates the database in the
+named volume on startup.
 
 **3. Wait for health, then verify.** On a cold start the app needs a few seconds —
 poll `/healthz` until it's ready rather than checking immediately, or an empty /
@@ -464,13 +466,9 @@ curl -s http://127.0.0.1:8000/healthz                                   # {"stat
 docker exec sixtyops python -c "import updater; print(updater.__version__)"
 ```
 
-**Roll back** instantly with the container you kept — this works even if the new
-container failed to start (the `|| true` skips removing a container that was never
-created): `docker rm -f sixtyops 2>/dev/null || true; docker rename sixtyops-rollback sixtyops && docker start sixtyops`.
-(Compose: re-pin the previous tag and `docker compose up -d`.) The volumes are
-untouched either way.
-Once the new version is confirmed good, drop the rollback container and the temp
-env file: `docker rm sixtyops-rollback && rm app-env`.
+The previous container shares the migrated database. Before you run older
+code, follow the [1.x recovery checks](self-update-signing.md#if-a-bad-release-ships).
+After you verify the update, run `docker rm sixtyops-previous && rm app-env`.
 
 For a clean, reproducible production setup, manage the container with a small
 pinned-image `docker-compose.yml` that declares the existing named volumes as
@@ -483,6 +481,60 @@ and the pinned tag is committed alongside the rest of your config.
 > readable by the recreate and cleanup steps. When a step instead writes to a
 > root-owned path, keep the writing process under `sudo` (e.g. `... | sudo tee
 > file`), not the shell redirect.
+
+## Manager 2.0 Compose upgrade and rollback
+
+Restore the old image with its pre-upgrade `db` and `keys` directories.
+Manager 2.0 runs forward-only SQLx migrations at startup. The old image
+exits with code 1 if the database records a migration the image lacks.
+An image swap alone cannot undo a migration.
+
+**Get operator approval before a production rollback.** The restored
+database loses all writes since the backup. Those writes remain in the
+directories you move aside.
+
+### Before the upgrade
+
+Run Compose commands from the project directory. Set `service` to the
+Manager service name. Set `backup` to an absolute path for a new archive
+in a private directory outside both bind mounts.
+
+1. Keep the old image and record its immutable reference and image ID.
+   Read the running image ID with
+   `docker inspect --format '{{.Image}}' "$(docker compose ps -q "$service")"`.
+2. Run `docker compose stop "$service"`. Record the database migration level
+   with `SELECT max(version) FROM _sqlx_migrations;`. Record the device
+   count with `SELECT count(*) FROM devices;`.
+3. From the parent of the bind-mounted directories, run
+   `tar --numeric-owner -czpf "$backup" db keys`.
+4. Test-extract the archive into an empty private directory. Verify the
+   keys and confirm the extracted database has the recorded migration level.
+   Stop if the backup fails either check.
+
+### Upgrade
+
+1. Set the Compose service image to the new image. Run
+   `docker compose up -d --force-recreate "$service"`.
+2. Wait for the service to become healthy. Check that `/healthz` returns
+   `{"status":"ok","db":"ok"}`. It has no version field. Verify the
+   running image ID and migration level with the checks above.
+
+### Roll back
+
+1. Run `docker compose stop "$service"`. Move both `db` and `keys` to a
+   separate private directory. Keep them.
+2. From their original parent directory, run
+   `tar --numeric-owner -xzpf "$backup"`. Verify ownership and permissions.
+3. Set the Compose service image to the saved immutable reference. Run
+   `docker compose up -d --force-recreate "$service"`.
+4. Wait for the service to become healthy. Check `/healthz` as above.
+   Confirm the image ID, migration level and device count match the
+   pre-upgrade values.
+
+On 2026-12-15, the [#1515](https://github.com/sixtyops/manager/issues/1515#issuecomment-7742615140)
+rehearsal on sixtyops manager dev added migration 42. Rollback took 8 seconds.
+The service passed the health check. The image ID, migration level and
+device count matched the pre-upgrade values.
 
 ## Publishing a Release
 

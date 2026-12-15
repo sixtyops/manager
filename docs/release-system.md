@@ -232,7 +232,8 @@ remain unresolved. Passing CI does not prove a deployed version or rollback.
   A grant for one dev host does not by itself settle this wider scope.
 - Verify the dev host's runtime version, source ref or image digest, install
   mode, repo/socket mounts, prior artifact, and restorable complete backup.
-  These facts and a successful host rollback drill are not established here.
+  The rehearsed [Manager 2.0 Compose rollback](deployment.md#manager-20-compose-upgrade-and-rollback)
+  does not establish recovery for Python 1.4.1-dev5.
   A healthy `/healthz` response alone does not prove them. Use the
   [observed recovery paths](self-update-signing.md#if-a-bad-release-ships).
 - Establish bench proof on the final candidate for the older unreleased

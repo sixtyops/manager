@@ -430,7 +430,10 @@ channel scope, host recovery/backup evidence and known risks. Public dev tags
 can update other dev installs. Confirm scope when existing intent does not
 resolve it. Synthetic recovery tests do not prove a host recovery drill.
 Verify deployed version/health afterward; CI does not prove runtime state.
-There is no app rollback button. Stable releases and production host/device
+There is no app rollback button. Follow the rehearsed
+[Manager 2.0 Compose rollback](deployment.md#manager-20-compose-upgrade-and-rollback).
+Production rollback requires operator approval.
+Stable releases and production host/device
 writes are outside this grant. Never bypass denied workflows, pushes or signing via
 another credential, route, permission change or tag operation.
 

@@ -59,7 +59,10 @@ under the cutover floor. Sign them anyway — sign everything from 1.4.0 onward.
 ## If a bad release ships
 
 **Key points:** Manager has no app rollback button or app rollback API.
-Verify host recovery before deployment.
+Verify host recovery before deployment. For Rust, follow the rehearsed
+[Manager 2.0 Compose rollback](deployment.md#manager-20-compose-upgrade-and-rollback).
+
+### Python 1.x recovery
 
 **Detail:** Cut and sign a higher patch release with the fix; the fleet updates forward to
 it. To pull a release, delete its GitHub Release/tag so the checker stops
@@ -101,9 +104,8 @@ git-tag signing gate does not establish authenticity of a pulled image.
 
 Operator recovery must match the verified install shape. A source/Compose
 host needs the prior source ref, a retained working image, and the actual
-Compose files and host path. An image-only host can restore a retained
-container or re-pin its previous image as described in
-[deployment.md](deployment.md#updating-an-image-based-install).
+Compose files and host path. An image-only host needs the
+previous image and compatible data.
 Before deployment, verify a restorable complete data backup, including the
 database and its matching encryption key. The watchdog restores source and
 image state; it does not restore persistent data or establish compatibility
@@ -119,8 +121,7 @@ discard later writes. If the required backup or compatibility proof is
 missing, hold the downgrade and obtain a reviewed recovery or forward-fix
 plan. Verify runtime version and health after recovery.
 
-These are recovery paths in the code and documentation, not evidence of a
-successful host recovery drill. See the
+The Manager 2.0 rehearsal does not prove Python 1.x host recovery. See the
 [dev5 readiness limits](release-system.md#dev5-draft-notes-and-readiness).
 
 Related: [release-sop.md](release-sop.md) (how to cut a release),
