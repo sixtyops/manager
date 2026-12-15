@@ -245,10 +245,10 @@ async fn rejects_wrong_identity_before_export() {
             ),
             "{fault}"
         );
-        fake.assert_traffic(if fault == "model" {
-            &["sku"]
-        } else {
-            &["sku", "login", "get_param", "logout"]
+        fake.assert_traffic(match fault {
+            "model" => &["sku"],
+            "missing_serial" => &["sku", "login", "get_param", "get_param", "logout"],
+            _ => &["sku", "login", "get_param", "logout"],
         });
     }
 }
@@ -620,4 +620,27 @@ fn ac_exports_do_not_need_ax_only_settings() {
         validate_export(&export, &props, Role::Ap, Generation::Ax),
         Err(PollError::IncompleteExport)
     ));
+}
+
+#[tokio::test]
+async fn reads_the_serial_from_runtime_status_when_config_lacks_it() {
+    let fake = Fake::start("SM", "status_serial");
+    let expected = registered(Role::Cpe);
+    let pin = fake.discover(&expected).await;
+    let result = fake
+        .poll(&expected, Some(pin))
+        .await
+        .expect("poll verified device");
+    let ReadOutcome::Verified { identity, .. } = result.outcome else {
+        unreachable!("approved pin must allow poll");
+    };
+    assert_eq!(identity.serial, SERIAL);
+    fake.assert_traffic(&[
+        "sku",
+        "login",
+        "get_param",
+        "get_param",
+        "config_export",
+        "logout",
+    ]);
 }

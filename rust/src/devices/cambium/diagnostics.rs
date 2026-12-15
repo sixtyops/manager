@@ -90,8 +90,8 @@ pub(super) fn rejected(step: &'static str, status: Option<StatusCode>, json: Opt
 // Calibrate generation markers without logging values. Device keys can hold a
 // MAC or serial, so keep only camelCase names with a static hardware hint.
 fn hardware_keys(props: &Json) -> BTreeSet<String> {
-    const HINTS: [&str; 8] = [
-        "Model", "Product", "Sku", "SKU", "HW", "Hardware", "Platform", "Board",
+    const HINTS: [&str; 10] = [
+        "Model", "Product", "Sku", "SKU", "HW", "SW", "Hardware", "Platform", "Board", "Type",
     ];
     props
         .iter()
@@ -105,10 +105,28 @@ fn hardware_keys(props: &Json) -> BTreeSet<String> {
         .collect()
 }
 
-/// Log the public SKU, generation and firmware of a newly discovered radio.
-pub(super) fn discovered(sku: u32, model: &str, firmware: &str, props: &Json) {
-    let keys = hardware_keys(props);
-    tracing::info!(sku, model, firmware, ?keys, "cambium.discovered");
+/// Log the public SKU, generation and firmware of a newly discovered radio,
+/// with hardware hint names from the config and runtime status replies.
+pub(super) fn discovered(
+    sku: u32,
+    model: &str,
+    firmware: &str,
+    config: &Json,
+    runtime: Option<&Json>,
+) {
+    let config = config
+        .get("device_props")
+        .and_then(Value::as_object)
+        .map_or_default(hardware_keys);
+    let runtime = runtime.map_or_default(hardware_keys);
+    tracing::info!(
+        sku,
+        model,
+        firmware,
+        ?config,
+        ?runtime,
+        "cambium.discovered"
+    );
 }
 
 #[cfg(test)]

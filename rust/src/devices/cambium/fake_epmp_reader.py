@@ -80,11 +80,13 @@ class ReaderDevice(FakeEPMP):
     def params(self, endpoint, form):
         if endpoint == "get_param":
             peers = json.loads(Path(__file__).with_name("connected_sta.json").read_text())
-            if form == {"act": "status", "debug": "true"} and role == "AP":
-                if fault == "peers_missing":
+            if form == {"act": "status", "debug": "true"}:
+                if fault == "peers_missing" or role != "AP":
                     peers = {}
                 if fault == "peers_invalid":
                     peers["cambiumAPConnectedSTATable"].append({})
+                if fault == "status_serial":
+                    peers["cambiumESN"] = SERIAL
                 return {"success": "1", "device_props": peers}, 200
             if form != {"act": "config_regular", "debug": "true"}:
                 return {"success": 0}, 400
@@ -92,7 +94,7 @@ class ReaderDevice(FakeEPMP):
             props = payload["device_props"]
             if role == "AP" and not fault:
                 props.update(peers)
-            if fault != "missing_serial":
+            if fault not in {"missing_serial", "status_serial"}:
                 props["cambiumDeviceSerialNumber"] = SERIAL
             if fault == "firmware_mismatch":
                 props[RUNNING] = "5.11.1"
@@ -153,6 +155,8 @@ class Handler(device.handler()):
             fault == "expiry_twice" or (fault == "expiry_once" and device.session == 1)
         ):
             device.expires = None
+        if endpoint == "logout" and "Content-Length" not in self.headers:
+            return {"success": 0}, 411
         if endpoint == "logout" and fault == "logout_failed":
             return {"success": 0}, 200
         if endpoint not in {"get_param", "config_export", "logout"}:
