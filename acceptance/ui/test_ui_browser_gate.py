@@ -1181,7 +1181,11 @@ def test_overview_schedule_and_pace(manager, admin_client):
             first_finish = panel.locator("#overview-finish").inner_text()
             pace.press("End")
             expect(panel.locator("#overview-finish")).not_to_have_text(first_finish)
-            expect(panel.locator("#overview-nights strong")).to_have_text(["24", "24", "24"])
+            nights = panel.locator("#overview-nights")
+            expect(nights).to_contain_text("24 updates/night")
+            expect(nights).to_contain_text("Dec 15 · Dec 16 · Dec 17")
+            expect(panel.locator("#overview-cutoff")).to_have_text("Draft cutoff 04:00")
+            expect(panel.locator("#overview-finish")).to_have_text("Dec 18")
             pace.press("Home")
             panel.get_by_label("Last year").check()
             expect(panel.get_by_text(f"{sum(n // 2 for _, n, _, _ in history)} last year")).to_be_visible()
@@ -1198,6 +1202,9 @@ def test_overview_schedule_and_pace(manager, admin_client):
                 if output := os.environ.get("MANAGER_UI_SCREENSHOT_DIR"):
                     Path(output).mkdir(parents=True, exist_ok=True)
                     page.screenshot(path=str(Path(output) / f"overview-{width}.png"), full_page=True)
+            plan["groups"][0]["device_count"] = 14
+            tab.click()
+            expect(nights.locator("strong")).to_have_text(["6", "6", "2"])
             page.unroute("**/api/firmware/plan-preview")
             page.unroute("**/api/firmware/overview")
             panel.get_by_role("button", name="Review plan").tap()

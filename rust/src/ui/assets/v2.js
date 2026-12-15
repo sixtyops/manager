@@ -299,7 +299,10 @@ function renderProjection() {
   finishEl.classList.toggle('has-date', Boolean(finish && !paused));
   if (finish && !paused) {
     const year = new Intl.DateTimeFormat('en-US', { year: 'numeric', timeZone: preview.window.timezone });
-    finishEl.replaceChildren(node('span', day.format(finish)), node('small', year.format(finish)));
+    finishEl.textContent = day.format(finish);
+    if (year.format(finish) !== year.format(overview.now_ms)) {
+      finishEl.append(node('small', year.format(finish)));
+    }
   } else {
     finishEl.textContent = paused ? 'Paused' : eligible ? 'Beyond forecast'
       : blocked ? 'Blocked' : 'No eligible updates';
@@ -307,17 +310,29 @@ function renderProjection() {
   const win = preview.window;
   const starts = overview.windows.find(([start]) => start === win.start_utc_ms);
   const draftCutoff = Math.min(starts?.[1] ?? win.cutoff_utc_ms, win.start_utc_ms + pace * 60000);
-  const { cutoff } = formatWindow(win.start_utc_ms, win.window_end_utc_ms, draftCutoff, win.timezone);
+  const cutoff = new Intl.DateTimeFormat('en-US', {
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: win.timezone,
+  }).format(draftCutoff);
   const dirty = pace !== ramp[0];
-  $('#overview-cutoff').textContent = `${dirty ? 'Draft cutoff' : 'Start before'} ${cutoff}`;
+  $('#overview-cutoff').textContent = `${dirty ? 'Draft cutoff' : 'Cutoff'} ${cutoff}`;
   const strip = $('#overview-nights');
   strip.replaceChildren();
   $('#overview-night-card').hidden = !eligible || paused || !nights.length;
   if (!$('#overview-night-card').hidden) {
-    for (const night of nights) {
-      const slot = node('span');
-      slot.append(node('strong', night.count), node('span', day.format(night.start)));
-      strip.append(slot);
+    const dates = nights.map((night) => day.format(night.start));
+    const sameCount = nights.every((night) => night.count === nights[0].count);
+    if (sameCount) {
+      const label = node('span');
+      label.append(node('strong', nights[0].count), ' updates/night');
+      strip.append(label, node('span', dates.join(' · ')));
+    } else {
+      const counts = node('div');
+      nights.forEach((night, index) => {
+        const slot = node('span');
+        slot.append(node('strong', night.count), node('span', dates[index]));
+        counts.append(slot);
+      });
+      strip.append(node('span', 'Updates/night'), counts);
     }
   }
   $('#overview-limit').textContent = `${pace} min`;
@@ -325,8 +340,11 @@ function renderProjection() {
   $('#overview-save').hidden = pace === ramp[0] || slider.disabled;
   const source = overview.seconds_per_update ? 'Recent average' : 'Planning estimate';
   $('#overview-basis').textContent = `${eligible} eligible · ${blocked} blocked. ${source} of ${Math.ceil(duration / 6000) / 10} min per device. Assumes approval for each window and no failures. Each automatic plan uses the first time limit and updates one device at a time.`;
-  $('#overview-review strong').textContent = blocked ? `${blocked} blocked` : '';
-  $('#overview-review').classList.toggle('attention', blocked > 0);
+  const review = $('#overview-review');
+  const count = blocked ? `${blocked} blocked` : '';
+  review.querySelector('strong').textContent = count;
+  review.classList.toggle('attention', blocked > 0);
+  review.setAttribute('aria-label', `${count} Review plan`.trim());
 }
 
 function renderOverviewPlan() {
@@ -346,7 +364,7 @@ function renderOverviewPlan() {
   const [date, range] = time.range.split(' · ');
   $('#overview-window-label').textContent = win.start_utc_ms <= overview.now_ms ? 'Window open' : 'Next window';
   $('#overview-date').textContent = date;
-  $('#overview-time').textContent = range.replace('–', ' → ');
+  $('#overview-time').textContent = range;
   const slider = $('#overview-pace');
   slider.max = ramp[1] ?? 120;
   slider.value = ramp[0];
