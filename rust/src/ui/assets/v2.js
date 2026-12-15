@@ -285,6 +285,41 @@ function projectNights(data, pace) {
   return { eligible, blocked, nights, finish, duration };
 }
 
+function svgNode(tag, attrs) {
+  const item = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [name, attr] of Object.entries(attrs)) item.setAttribute(name, attr);
+  return item;
+}
+
+function renderWaveScale(win) {
+  const scale = $('.wave-scale');
+  scale.toggleAttribute('hidden', !win?.enabled);
+  if (!win?.enabled) return;
+  const hour = 3600000;
+  const duration = win.window_end_utc_ms - win.start_utc_ms;
+  const step = Math.ceil(duration / (5 * hour)) * hour;
+  const intervals = Math.ceil(duration / step) + 2;
+  const width = 94 / intervals;
+  const clock = new Intl.DateTimeFormat('en-US', {
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: win.timezone,
+  });
+  const band = $('#wave-window');
+  band.setAttribute('x', `${3 + width}%`);
+  band.setAttribute('width', `${width * duration / step}%`);
+  const ticks = $('#wave-ticks');
+  ticks.replaceChildren();
+  for (let i = 0; i <= intervals * 4; i += 1) {
+    const x = `${3 + width * i / 4}%`;
+    const major = i % 4 === 0;
+    ticks.append(svgNode('line', { x1: x, x2: x, y1: 20, y2: major ? 25 : 22 }));
+    if (major) {
+      const label = svgNode('text', { x, y: 38 });
+      label.textContent = clock.format(win.start_utc_ms + (i / 4 - 1) * step).replace(/:00$/, '');
+      ticks.append(label);
+    }
+  }
+}
+
 function renderProjection() {
   if (!overview?.preview?.window.enabled) return;
   const { preview, ramp_minutes: ramp } = overview;
@@ -309,11 +344,20 @@ function renderProjection() {
   }
   const win = preview.window;
   const starts = overview.windows.find(([start]) => start === win.start_utc_ms);
-  const draftCutoff = Math.min(starts?.[1] ?? win.cutoff_utc_ms, win.start_utc_ms + pace * 60000);
+  const dirty = pace !== ramp[0];
+  const draftCutoff = dirty
+    ? Math.min(starts?.[1] ?? win.cutoff_utc_ms, win.start_utc_ms + pace * 60000)
+    : win.cutoff_utc_ms;
+  const fraction = (draftCutoff - win.start_utc_ms) / (win.window_end_utc_ms - win.start_utc_ms);
+  const marker = `${100 * fraction}%`;
+  $('#wave-starts').setAttribute('width', marker);
+  $('#wave-cutoff').setAttribute('x1', marker);
+  $('#wave-cutoff').setAttribute('x2', marker);
+  $('#overview-window-label').textContent = win.start_utc_ms <= overview.now_ms
+    ? 'Window open' : eligible && !paused ? 'Next wave' : 'Next window';
   const cutoff = new Intl.DateTimeFormat('en-US', {
     hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: win.timezone,
   }).format(draftCutoff);
-  const dirty = pace !== ramp[0];
   $('#overview-cutoff').textContent = `${dirty ? 'Draft cutoff' : 'Cutoff'} ${cutoff}`;
   const strip = $('#overview-nights');
   strip.replaceChildren();
@@ -350,6 +394,7 @@ function renderProjection() {
 function renderOverviewPlan() {
   const { preview, ramp_minutes: ramp } = overview;
   const win = preview?.window;
+  renderWaveScale(win);
   $('#overview-projection').hidden = !win?.enabled;
   $('#overview-timing').hidden = false;
   $('#overview-date').textContent = '';
@@ -362,7 +407,6 @@ function renderOverviewPlan() {
   }
   const time = formatWindow(win.start_utc_ms, win.window_end_utc_ms, win.cutoff_utc_ms, win.timezone);
   const [date, range] = time.range.split(' · ');
-  $('#overview-window-label').textContent = win.start_utc_ms <= overview.now_ms ? 'Window open' : 'Next window';
   $('#overview-date').textContent = date;
   $('#overview-time').textContent = range;
   const slider = $('#overview-pace');
@@ -413,11 +457,6 @@ function renderHistory() {
     return;
   }
   const max = Math.max(...series.values, ...(prior?.values || []));
-  const svgNode = (tag, attrs) => {
-    const item = document.createElementNS('http://www.w3.org/2000/svg', tag);
-    for (const [name, attr] of Object.entries(attrs)) item.setAttribute(name, attr);
-    return item;
-  };
   const bars = svgNode('svg', {
     viewBox: '0 0 600 160', preserveAspectRatio: 'none', 'aria-hidden': 'true', class: 'overview-bars',
   });

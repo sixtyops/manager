@@ -1008,6 +1008,19 @@ button.tile:hover { background: var(--surface-subtle); }
 .tile-icon, .stat-tile span, #overview-finish-tile > span, #overview-night-card span { color: var(--muted); }
 .tile.attention .tile-icon, #overview-review.attention strong { color: var(--warning-text); }
 .window-card { flex-flow: row wrap; align-content: center; justify-content: space-between; gap: 8px; text-align: left; }
+.window-card:has(.wave-scale:not([hidden])) {
+  border-color: color-mix(in srgb, var(--primary) 36%, var(--border));
+  background: linear-gradient(110deg, var(--primary-subtle), var(--card-bg));
+}
+.window-card:hover { box-shadow: inset 0 0 0 1px var(--primary); }
+#overview-window-label { color: var(--action-text); font-size: 1.15em; font-weight: 700; }
+.wave-scale { width: 100%; height: 41px; flex: none; }
+.wave-track { fill: var(--border); }
+.wave-tail { fill: color-mix(in srgb, var(--primary) 42%, var(--card-bg)); }
+#wave-starts { fill: var(--action-text); }
+#wave-cutoff { stroke: var(--text); stroke-width: 3; stroke-linecap: round; }
+#wave-ticks line { stroke: var(--control-border); }
+#wave-ticks text { fill: var(--muted); text-anchor: middle; font: 500 11px var(--font-sans); }
 .window-day { width: 100%; }
 .window-link { margin-left: auto; }
 #overview-date { margin-left: auto; }
@@ -1015,7 +1028,7 @@ button.tile:hover { background: var(--surface-subtle); }
 .window-day .tile-icon { color: var(--action-text); width: 19px; height: 19px; }
 #overview-date, .window-link { color: var(--muted); }
 .window-link .tile-icon, #overview-finish-tile .tile-icon { width: 15px; height: 15px; }
-#overview-time { font-size: clamp(23px, 2.6vw, 40px); }
+#overview-time { font-size: clamp(23px, 2.9vw, 44px); font-weight: 720; }
 .stat-tile strong { font-size: clamp(24px, 2.6vw, 40px); overflow-wrap: anywhere; max-width: 100%; }
 #overview-finish-tile { gap: 10px; }
 #overview-finish { font-size: 18px; }
@@ -1105,7 +1118,6 @@ button.tile:hover { background: var(--surface-subtle); }
 }
 @media (max-width: 780px) {
   .overview-top, .overview-layout { grid-template-columns: minmax(0,1fr); }
-  .overview-health { grid-row: 1; }
   .overview-health, .overview-plan { padding: 4px; border-radius: 16px; }
   .tile { padding: 9px; gap: 3px; font-size: 12px; }
   .tile-icon { width: 22px; height: 22px; }
@@ -1150,7 +1162,7 @@ button.tile:hover { background: var(--surface-subtle); }
   #overview-speed { padding: 7px 12px 0; }
   #overview-nights, #overview-finish-tile { gap: 3px; }
   .overview-history { gap: 0; padding: 4px 10px; }
-  #overview-chart .overview-bars { height: 78px; }
+  #overview-chart .overview-bars { height: 68px; }
 }
 @media (max-width: 365px) {
   .stat-tile .tile-icon { width: 17px; height: 17px; }

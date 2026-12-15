@@ -124,6 +124,15 @@
           <span class="window-link"><span id="overview-cutoff"></span>
             <svg class="tile-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 16 12-12a3 3 0 0 1 4 4L8 20l-5 1Zm10-10 4 4"/></svg>
           </span>
+          <svg class="wave-scale" aria-hidden="true" hidden>
+            <rect class="wave-track" x="3%" y="5" width="94%" height="10" rx="5"/>
+            <svg id="wave-window" y="0" height="20" overflow="visible">
+              <rect class="wave-tail" y="5" width="100%" height="10" rx="5"/>
+              <rect id="wave-starts" y="5" height="10" rx="5"/>
+              <line id="wave-cutoff" y1="2" y2="18"/>
+            </svg>
+            <g id="wave-ticks"></g>
+          </svg>
         </button>
         <div class="overview-health">
           <button type="button" class="tile stat-tile" id="overview-health">
