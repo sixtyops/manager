@@ -1,0 +1,1706 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f3f5f9">
+<title>SixtyOps · Duo concept</title>
+<style>
+:root{
+ color-scheme:light;
+ --bg:#f3f5f9;--line:#e4e7ef;--ink:#121d33;--muted:#52617a;
+ --iris:#135add;--mint:#087854;--orange:#975200;--red:#bd2841;
+ --pad:clamp(14px,4.6vw,22px);--radius:18px;
+ font:15px/1.35 -apple-system,BlinkMacSystemFont,"Inter","Helvetica Neue",Arial,sans-serif;
+ font-variant-numeric:tabular-nums;
+ color:var(--ink);background:#dce2ec;
+}
+*{box-sizing:border-box}
+body,h1,h2,h3,p{margin:0}
+button,select{color:inherit;font:inherit;cursor:pointer;min-height:44px}
+button{background:none;padding:0;border:none;text-align:inherit;-webkit-tap-highlight-color:transparent}
+button:active{filter:brightness(1.25)}
+button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid var(--mint);outline-offset:-3px}
+svg{display:block;flex:none}
+.icon{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+#app{margin:auto;max-width:1000px;background:var(--bg);position:relative;min-height:100dvh}
+main{outline:none;min-width:0;position:relative;padding-bottom:calc(100px + env(safe-area-inset-bottom))}
+#home{background:var(--bg);scroll-margin-top:160px}
+#detail{padding:calc(16px + env(safe-area-inset-top)) var(--pad) calc(100px + env(safe-area-inset-bottom))}
+#app:not(.open) #detail,.open #home{display:none}
+header,.row,.between,.stack,.inline,nav,nav button,.day,.badge{display:flex;align-items:center;gap:9px}
+.between,header{justify-content:space-between}
+.stack{flex-direction:column;align-items:stretch;gap:14px}
+header{padding:calc(8px + env(safe-area-inset-top)) var(--pad) 4px}
+.brand{font-weight:700;letter-spacing:-.85px;font-size:21px;gap:7px}
+.demo{font-size:10px;font-weight:650;letter-spacing:.8px;color:var(--muted);background:#e4e8ef;padding:3px 6px;border-radius:5px}
+.bell{font-weight:550;color:var(--muted);font-size:13px;gap:5px}
+.bell:before{content:"";width:8px;height:8px;background:#0ab078;border-radius:50%;box-shadow:0 0 0 3px #d5f4e8;margin-right:3px}
+.content{padding:0 var(--pad);gap:12px}
+.surface{box-shadow:0 2px 4px #10295806,0 1px 1px #10295808;border-radius:var(--radius);background:white;overflow:hidden}
+#app:not(.open) .stats{display:none}
+.stats{display:flex;align-items:center;justify-content:space-between;margin:-6px 0 -8px}
+.stats button{font-size:13px;display:flex;align-items:center;gap:5px;font-weight:550}
+.stats .icon{width:16px;height:16px;stroke-width:2}
+small,.sub{font-size:13px;font-weight:400;color:var(--muted)}
+.red{color:var(--red)}.gold{color:var(--orange)}.mint{color:var(--mint)}.iris{color:var(--iris)}
+h2,.heading{font-weight:600;font-size:18px;letter-spacing:-.45px}
+.window{user-select:none;-webkit-user-select:none;width:100%;padding:15px 16px 14px;background:linear-gradient(120deg,#123cd0 0%,#1564ee 56%,#2784ff);color:white;box-shadow:inset 0 1px 1px #ffffff66,0 5px 12px #145de527}
+.window .sub,.window .chev,.time small{color:white}
+.window .row{gap:5px}
+.window .heading{font-size:15px;letter-spacing:-.1px}
+.chev{width:16px;height:16px;color:var(--muted)}
+.time{display:flex;gap:11px;align-items:center;font-size:clamp(32px,9.6vw,44px);font-weight:550;letter-spacing:-1.4px;margin:8px 0 4px;line-height:1.15}
+.time .icon{width:26px;height:26px;stroke-width:1.4}
+.time small{font-size:15px;letter-spacing:0;align-self:flex-end;padding-bottom:4px}
+.scale{touch-action:pan-y;cursor:ew-resize;display:block;width:100%;height:49px;margin:2px 0}
+.week{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:5px}
+.day{justify-content:center;border-radius:10px;color:var(--muted);font-weight:500;font-size:12px}
+.group-title{min-height:44px;width:100%;margin:-4px 0 0;padding:0 2px}
+.group-title small{display:flex;gap:2px;align-items:center}
+.item{width:100%;min-height:60px;display:flex;align-items:center;gap:11px;padding:8px 13px}
+.item+.item,.divide{border-top:1px solid var(--line)}
+.item b,.label{font-weight:550;font-size:15px;letter-spacing:-.15px}
+.item small,.label small{display:block;margin-top:3px}
+.grow{flex:1;min-width:0}
+.device{width:35px;height:37px;filter:drop-shadow(0 2px 2px #18345c25)}
+.versions{gap:7px;font-size:15px;font-weight:550}
+.versions .icon{width:16px;height:16px;color:#959fbe}
+.versions .sub{font-size:14px}
+.footer{display:flex;justify-content:center;align-items:center;gap:6px;color:var(--muted);font-size:12px;min-height:44px;margin-top:-11px}
+.footer .icon{width:15px;height:15px}
+.dock{position:fixed;z-index:3;bottom:0;left:50%;transform:translateX(-50%);width:min(100%,1000px)}
+nav{padding:7px 10px calc(8px + env(safe-area-inset-bottom));gap:3px;background:#ffffffec;backdrop-filter:blur(26px);-webkit-backdrop-filter:blur(26px);border-top:1px solid var(--line);justify-content:center}
+nav button{flex:1;max-width:160px;flex-direction:column;justify-content:center;gap:4px;height:57px;border-radius:17px;color:var(--muted);font-weight:500;font-size:12px}
+nav .icon{width:23px;height:23px}
+nav [aria-current]{color:var(--iris);background:#ebf2ff}
+.back{color:var(--iris);font-size:15px;gap:4px;padding-right:12px}
+.back .icon{transform:rotate(180deg);width:17px}
+h1{font-size:32px;letter-spacing:-1px;line-height:1.15;margin:7px 0}
+.lead,.note{color:var(--muted);font-size:14px;line-height:1.5}
+.lead{margin:0 0 21px}
+.box{padding:17px}
+.box h2{margin-bottom:13px}
+.box .week{gap:2px}
+button.day{border-radius:12px;font-size:14px;min-height:46px;border:1px solid #adb6cb}
+button.day.on{background:var(--iris);color:white;font-weight:650}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+label{color:var(--muted);font-size:14px}
+select{display:block;width:100%;background:#f8faff;color:var(--ink);border:1px solid #626e90;border-radius:12px;font-size:16px;padding:0 8px;margin-top:6px}
+.primary{display:flex;align-items:center;justify-content:center;gap:8px;background:var(--iris);color:white;font-weight:600;padding:14px 10px;border-radius:16px;width:100%}
+.primary:disabled{opacity:.6;cursor:default}
+.badge{border-radius:9px;background:#eaf1ff;color:var(--iris);font-size:12px;padding:5px 8px;gap:4px}
+.badge .icon{width:15px;height:15px}
+.indent{margin:0 16px 15px;border-left:2px solid #8275bb;padding-left:13px}
+.tree .item{position:relative;gap:12px;min-height:55px;padding:6px 14px}
+.tree .item:before{position:absolute;content:"";left:28px;top:0;bottom:0;width:1px;background:#ced6e5}
+.tree .item:first-child:before{top:50%}
+.tree .item:last-child:before{bottom:50%}
+.node{display:grid;place-items:center;width:28px;height:28px;background:#edf0f6;color:var(--muted);border-radius:50%;font-size:13px;z-index:1}
+.chosen .node{color:white;background:var(--iris)}
+.chosen{background:#eff5ff}
+.compare{align-items:start;flex-wrap:wrap}
+.compare span:last-child{text-align:right}
+@media(max-width:360px){
+ .item{gap:7px;padding:11px 10px}.device{width:32px}.versions{gap:4px;font-size:14px}.versions .sub{font-size:13px}
+ .window,.box{padding:13px}.heading,h2{font-size:16px}.day{font-size:11px}.hero p{font-size:13px}
+ .hero strong{font-size:43px}.stats small{font-size:12px}.time{gap:9px}
+}
+.vendor summary{display:flex;cursor:pointer;align-items:center;justify-content:space-between;padding:0 14px;min-height:45px;list-style:none;font-weight:600;letter-spacing:-.25px}
+.vendor summary::-webkit-details-marker{display:none}
+.vendor[open] summary{border-bottom:1px solid var(--line)}
+.vendor[open] summary .chev{transform:rotate(90deg)}
+.vendor summary small{letter-spacing:0}
+.drift-link{font-size:14px;font-weight:550;min-width:44px}
+.config-title{display:flex;align-items:center;justify-content:space-between}
+.config-title .gold{background:#fff0d9;padding:6px 10px;border-radius:12px}
+
+
+#detail .box h2{margin-bottom:0}
+#detail .surface .label{line-height:1.25}
+@media(max-height:790px) and (min-width:680px){
+ #detail{padding-top:9px}
+ #detail .lead{margin-bottom:10px}
+ #detail .stack{gap:9px}
+ #detail .box{padding:12px}
+ #detail h1{font-size:26px;margin:4px 0}
+ #detail .note{font-size:13px;line-height:1.35}
+}
+
+@media(max-height:770px){
+ .content{gap:9px}.window{padding-block:12px}.item{min-height:54px;padding-block:6px}
+ .time{font-size:32px;margin-block:4px}.scale{height:38px}
+}
+@media(max-width:679px){
+ .open header{display:none}
+}
+@media(min-width:680px){
+ #app{--pad:clamp(18px,3vw,32px);padding-inline:env(safe-area-inset-left) env(safe-area-inset-right)}
+ header{padding:calc(8px + env(safe-area-inset-top)) var(--pad) 8px;border-bottom:1px solid var(--line);background:white;margin-bottom:16px;gap:18px}
+ .stats{gap:18px;margin:0}
+ .bell{margin-left:auto}
+ .stats button,.bell{font-size:14px}
+ #detail{padding-top:0}
+ .content{gap:14px}
+ .window{display:grid;grid-template-columns:minmax(252px,41%) 1fr;gap:7px 22px;padding:17px 22px}
+ .window>.between:first-child{grid-column:1/-1}
+ .window .heading{font-size:17px}
+ .window .time{font-size:clamp(31px,4.8vw,42px);margin:0;gap:9px}
+ .window .scale{height:52px;margin:0}
+ .group-title small{color:var(--iris);font-size:14px}
+ .vendor summary{padding-inline:18px}
+ .family-grid{display:grid;grid-template-columns:1.6fr 1.85fr .88fr .9fr .8fr 1fr 16px;gap:8px;align-items:center;padding:9px 16px;width:100%;font-size:14px}
+ .family-grid+.family-grid{border-top:1px solid var(--line)}
+ .family-grid .row{gap:7px;font-weight:600}
+ .family-grid .device{width:30px}
+ .family-grid .iris{font-weight:600}
+ .column-head{background:#f9fbfe;font-size:12px;font-weight:550;color:var(--muted)}
+ .timing-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+ .timing-grid .primary{align-self:center}
+ .timing-grid .box{justify-content:flex-start}
+ #detail .primary{max-width:340px;align-self:flex-end}
+ #detail .timing-grid .primary{justify-self:end;align-self:center}
+ .footer{margin-top:-4px;font-size:14px}
+ nav{gap:16px;padding-block:6px calc(6px + env(safe-area-inset-bottom))}
+ nav button{flex-direction:row;font-size:15px;gap:8px;height:48px}
+ nav .icon{width:21px;height:21px}
+}
+@media(min-width:680px) and (max-width:740px){
+ .brand .demo{display:none}
+ .family-grid{grid-template-columns:1.4fr 1.55fr .82fr .85fr .74fr .9fr 14px;font-size:13px;gap:6px;padding-inline:12px}
+ .family-grid .device{width:24px}
+ .family-grid.column-head{font-size:12px}
+ .stats{gap:12px}
+}
+@media(min-width:1050px) and (min-height:820px){
+ #app{margin:3vh auto;border-radius:32px;min-height:94dvh;overflow:hidden}
+ .dock{bottom:3vh;border-radius:0 0 32px 32px;overflow:hidden}
+ body{background:radial-gradient(ellipse at 42% 35%,#f2f5fc,#c4cfe0);min-height:94vh}
+}
+#pacePanel{padding:12px 16px 6px}
+#pacePanel>div{min-width:0}
+.forecast summary{display:flex;align-items:center;justify-content:space-between;gap:8px;list-style:none;cursor:pointer;min-height:44px}
+.forecast summary::-webkit-details-marker{display:none}
+.forecast[open] .chev{transform:rotate(90deg)}
+.forecast .eta{font-size:21px;letter-spacing:-.6px;font-weight:650;display:block}
+.forecast .note{font-size:13px;padding:8px 0}
+#pacePanel label{display:flex;align-items:center;justify-content:space-between;border-top:1px solid var(--line);margin-top:9px;padding-top:9px;color:var(--ink);font-weight:550}
+#speed{color:var(--iris);font-size:13px}
+.slider{display:flex;align-items:center;margin-inline:-10px}
+.slider button{width:44px;height:44px;text-align:center;color:var(--iris);font-size:22px}
+.slider button:disabled{color:var(--muted);opacity:.5;cursor:default}
+.slider input{margin:0;flex:1;min-width:0;cursor:pointer;height:44px;accent-color:var(--iris)}
+.slider input:focus-visible{outline:2px solid var(--iris);border-radius:9px}
+@media(min-width:680px){
+ #pacePanel{display:grid;grid-template-columns:minmax(246px,41%) 1fr;align-items:center;gap:22px;padding:10px 20px}
+ #pacePanel label{border:0;margin:0;padding:5px 0 0}
+ #pacePanel .forecast{padding-right:16px;border-right:1px solid var(--line)}
+ #pacePanel:has(details[open]){align-items:start}
+ #pacePanel .eta{font-size:23px}
+ .content{gap:10px}
+ #home .footer{margin-top:-5px}
+}
+@media(max-width:679px){
+ #home .content{gap:8px}
+ #home .window{padding-block:11px}
+ #home .time{margin:3px 0}
+ #home .vendor summary{min-height:44px}
+ #home .footer{margin-top:-6px}
+ #pacePanel{padding:8px 14px 2px}
+ #pacePanel label{padding-top:6px;margin-top:5px}
+}
+ .cutoffs{grid-column:1/-1;padding:14px 18px;display:grid;gap:11px}
+ .cutoff-row meter{width:100%;height:12px;display:block;appearance:none;background:#e7edfa;border:0;border-radius:8px}
+ .cutoff-row meter::-webkit-meter-bar{height:12px;background:#e7edfa;border:none}
+ .cutoff-row meter::-webkit-meter-optimum-value{background:linear-gradient(90deg,#134cde,#3497ff);border-radius:8px}
+ .cutoff-row meter::-moz-meter-bar{background:var(--iris);border-radius:8px}
+
+
+@media(max-width:679px){
+ .cutoffs{padding:12px}
+ .cutoffs h2{font-size:16px}
+ .cutoffs .note{font-size:13px}
+ .cutoffs .between{flex-wrap:wrap}
+}
+@media(min-width:370px) and (max-width:679px) and (max-height:765px){
+ #app{--pad:16px}
+ header{padding-top:calc(2px + env(safe-area-inset-top));padding-bottom:0}
+ .brand{font-size:20px}
+ #home .content{gap:7px}
+ #home .window{display:grid;grid-template-columns:55% 45%;align-items:center;padding:10px 15px}
+ .window>.between:first-child,.window .nightly,.window .scale{grid-column:1/-1}
+ .window .time{font-size:33px;gap:7px;grid-column:1/-1}
+ .window .scale{grid-row:3;min-height:44px;margin:0}
+ #pacePanel{display:grid;grid-template-columns:43% 1fr;align-items:center;gap:12px;padding:8px 13px 3px}
+ #pacePanel .forecast{border-right:1px solid var(--line);padding-right:8px}
+ #pacePanel summary{display:block;position:relative}
+ #pacePanel .chev{position:absolute;right:0;top:22px}
+ #pacePanel label{padding:0;border:0;margin:0;font-size:13px}
+ #pacePanel .eta{font-size:19px}
+ #pacePanel label{gap:4px}
+ #pacePanel small,#speed{font-size:12px}
+ #pacePanel:has(details[open]){grid-template-columns:1fr}
+ #pacePanel:has(details[open]) .forecast{border:none}
+ #home .footer{margin-top:-6px}
+ nav{padding-block:4px calc(4px + env(safe-area-inset-bottom))}
+ nav button{height:46px;gap:2px}
+ nav .icon{width:21px;height:21px}
+ #detail{padding-top:calc(3px + env(safe-area-inset-top))}
+ #detail .lead{margin-bottom:9px}
+ #detail h1{font-size:25px;margin:2px 0}
+ #detail .stack{gap:9px}
+ #detail .box{padding:12px 14px}
+ #detail .note{font-size:13px;line-height:1.35}
+}
+@media(min-width:420px) and (max-width:679px) and (max-height:765px){
+ .tree .label{display:flex;align-items:baseline;gap:8px}
+}
+@media(min-width:370px) and (max-width:419px) and (max-height:765px){
+ #app{--pad:12px}
+ #home .window{padding:6px 12px;grid-template-columns:60% 40%}
+ #home .content{gap:5px}
+ #home .time{font-size:30px;gap:6px}
+ #home .time small{font-size:12px}
+ #pacePanel{padding:6px 10px 2px;grid-template-columns:42% 1fr;gap:8px}
+ #pacePanel .eta{font-size:17px}
+ #pacePanel label{font-size:12px}
+ #pacePanel .chev{right:-2px}
+ #home .trend-chart{min-height:0}
+ #home .trend-readout{min-height:32px}
+}
+@media(min-width:680px) and (max-height:700px){
+ header{padding-block:calc(4px + env(safe-area-inset-top)) 4px;margin-bottom:10px}
+ #home .window{padding:11px 18px;gap:3px 20px}
+ #home .time{font-size:36px}
+ #home .content{gap:8px}
+ #pacePanel{padding-block:5px}
+ .family-grid{padding-block:5px}
+ .family-grid.column-head{padding-block:7px}
+ .cutoffs{gap:8px}
+ nav{padding-block:4px calc(4px + env(safe-area-inset-bottom))}
+}
+@media(min-width:420px) and (max-width:679px) and (max-height:765px){
+ #detail[data-view=timing] .back{float:right}
+ #detail[data-view=timing] h1{padding-top:6px}
+ #detail[data-view=timing] .lead{font-size:13px}
+ #detail[data-view=timing] .stack{gap:6px}
+ #detail[data-view=timing] .box,#detail[data-view=timing] .cutoffs{gap:6px;padding:10px 14px}
+ #detail[data-view=timing] .note{line-height:1.25}
+ #detail[data-view=timing] .heading{font-size:16px}
+}
+@media(min-width:680px) and (max-height:640px){
+ #home .family-grid{padding-block:3px}
+ #home .content{gap:6px}
+ #home .window{padding-block:8px}
+}
+.nightly{display:grid;grid-column:1/-1;align-items:center;grid-template-columns:1.45fr repeat(3,1fr);border-top:1px solid #ffffff48;margin-top:5px;padding-top:7px}
+.nightly .caption{font-size:13px;line-height:1.25;font-weight:550}
+.night{display:flex;align-items:center;justify-content:center;gap:8px;border-left:1px solid #ffffff45}
+.night b{font-size:20px;line-height:1.1;font-weight:600}
+.night small{font-size:13px;color:white}
+.cutoff-row{display:grid;grid-template-columns:100px 62px 1fr 90px 90px;align-items:center;gap:10px;font-size:14px}
+.cutoff-row>*:not(:first-child){text-align:right}
+.cutoff-row b{color:var(--iris)}
+.cutoff-row.labels{font-size:12px;font-weight:550;color:var(--muted)}
+.cutoff-row meter{min-width:0}
+@media(max-width:679px){
+ .nightly{grid-template-columns:1.25fr repeat(3,1fr)}
+ .nightly .caption{max-width:100px}
+ .night{flex-direction:column;gap:2px}
+ .night small,.nightly .caption{font-size:12px}
+ .night b{font-size:18px}
+ .cutoff-row{grid-template-columns:79px 49px minmax(0,1fr) 75px 66px;gap:6px;font-size:13px}
+}
+@media(max-width:405px){
+ .cutoff-row{grid-template-columns:1fr 49px 74px 58px}
+ .cutoff-row>*:nth-child(3){display:none}
+}
+@media(min-width:680px){
+ .window>.between:first-child{display:contents}
+ .window>.between:first-child .sub{grid-area:1/1;justify-self:end}
+ .window .heading{grid-area:1/1}
+ .window .scale{grid-area:1/2/3/3;align-self:center}
+ .window .time{grid-area:2/1}
+ .nightly{margin-top:1px;padding-top:8px;grid-template-columns:1.4fr repeat(3,1fr)}
+ .nightly .caption{font-size:14px}
+ .night small:after{content:' →';opacity:.85}
+}
+.safeguards{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+.policy{padding:11px 16px}
+.policy label{font-size:0;flex:0 0 112px}
+.policy select{font-size:16px;margin:0;color:var(--iris);font-weight:550;border-color:#c9d6ed;background:#f2f6ff}
+.policy .label,.policy b{font-size:16px;font-weight:600}
+.policy .label small{font-size:13px;line-height:1.35}
+.policy .note{margin-top:2px}
+.release-link{width:100%;color:var(--iris);border-top:1px solid var(--line);margin:9px 0 -8px;font-size:13px;flex-wrap:wrap;gap:3px}
+.release-link .row{gap:5px}
+.release-link .icon{width:17px}
+.switch{justify-content:flex-end;min-width:82px;font-size:14px;font-weight:550;color:var(--muted)}
+.track{background:#747e90;width:48px;height:29px;border-radius:16px;display:flex;padding:3px}
+.track:after{content:"";width:23px;height:23px;background:white;border-radius:50%;box-shadow:0 1px 3px #14223438}
+.switch[aria-checked=true]{color:var(--iris)}
+.switch[aria-checked=true] .track{justify-content:flex-end;background:var(--iris)}
+.fixed-rules>.between:not(:first-child){font-size:14px;align-items:baseline;border-top:1px solid var(--line);padding-top:9px;margin-top:9px}
+.fixed-rules>.between:not(:first-child)>span:first-child{font-weight:550;flex-shrink:0}
+.fixed-rules>.between:not(:first-child)>span:last-child{color:var(--muted);text-align:right;max-width:65%}
+.rules-footer{padding:0 2px}
+.rules-footer .primary{width:46%}
+#detail[data-view=rules] .lead{display:none}
+#detail[data-view=rules] h1{margin-bottom:14px}
+@media(min-width:680px){
+ .safeguards{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+ .policy{padding:15px 18px}
+ .fixed-rules,.rules-footer{grid-column:1/-1}
+ .fixed-rules>.between:not(:first-child)>span:last-child{max-width:75%}
+ .policy .note{margin-top:9px}
+ #detail[data-view=rules] .back{float:right}
+ #detail[data-view=rules] h1{margin:0 0 16px;padding-top:5px}
+}
+@media(max-width:419px){
+ .policy{padding:10px 12px}
+ .policy label{flex-basis:101px}
+ .fixed-rules>.between:not(:first-child){font-size:13px;flex-wrap:wrap}
+ .fixed-rules>.between:not(:first-child)>span:last-child{max-width:100%;text-align:left}
+ .rules-footer .primary{font-size:14px;gap:3px}
+}
+#detail[data-view=versions]>.stack{gap:9px}
+#detail[data-view=versions] .vendor summary{color:#21344e;background:#f9fbff}
+@media(min-width:680px){
+ #detail[data-view=versions] .stack{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center}
+ #detail[data-view=versions] .vendor{grid-column:1/-1}
+ #detail[data-view=versions] .primary{min-width:175px}
+ #detail[data-view=versions] .vendor summary{min-height:44px}
+ #detail[data-view=versions] .vendor[open]~.vendor .column-head{display:none}
+ #detail[data-view=versions] .family-grid{padding-block:3px;min-height:45px}
+ #detail[data-view=versions] .column-head{min-height:30px}
+ #detail[data-view=versions] .vendor .family-grid:nth-child(3){border-top:0}
+}
+@media(max-width:679px){
+ #detail[data-view=versions] .item{min-height:49px;padding-block:5px}
+ #detail[data-view=versions] .item small{font-size:12px;margin:0}
+ #detail[data-view=versions] .item .label{font-size:14px}
+}
+@media(max-width:360px){
+ #detail[data-view=versions] .item .device{display:none}
+}
+@media(min-width:420px) and (max-width:679px) and (max-height:765px){
+ #detail[data-view=versions] .back{float:right}
+ #detail[data-view=versions] h1{padding-top:7px}
+ #detail[data-view=versions] .lead{font-size:13px}
+}
+.family-open{font-weight:600;gap:9px;min-width:0}
+.family-open .chev{width:14px;height:14px}
+.target-row+.target-row{border-top:1px solid var(--line)}
+.version-picker{display:flex;align-items:center;justify-content:flex-end;gap:9px;font-weight:600;color:var(--iris);font-size:16px;border-radius:12px;padding:0 5px}
+.version-picker .chev{transform:rotate(90deg);width:15px;height:15px;stroke-width:2.4;color:currentColor}
+.version-picker:hover,.version-picker[aria-expanded=true]{background:#eef4ff}
+.version-picker.preview{color:var(--ink)}
+.version-picker.preview .chev{color:var(--muted)}
+.version-picker small{margin-right:auto;font-size:13px;display:flex;align-items:center;gap:4px}
+.version-picker small svg{width:14px;height:14px}
+.picker-menu{position:fixed;inset:auto;margin:0;border:1px solid #dfe5efcc;background:#fffffffa;color:var(--ink);width:min(300px,calc(100vw - 24px));max-height:calc(100dvh - 24px);padding:6px;border-radius:20px;box-shadow:0 15px 46px #152d582b,0 2px 6px #152d5814;backdrop-filter:blur(22px)}
+.picker-menu .menu-heading{padding:10px 10px 12px;color:var(--muted);font-size:13px;font-weight:550}
+.picker-menu button{display:flex;width:100%;padding:10px 12px;gap:12px;align-items:center;border-radius:14px}
+.picker-menu button:hover{background:#f2f5fa}
+.picker-menu button[aria-pressed=true]{background:#eaf2ff;color:var(--iris)}
+.picker-menu button .icon{width:18px;height:18px}
+.picker-menu button small{font-size:12px}
+.picker-menu button .label{font-size:15px}
+@media(min-width:680px){
+ #detail[data-view=versions] .family-grid{grid-template-columns:1.25fr 1.6fr .7fr .78fr minmax(185px,1.5fr)}
+ #detail[data-view=versions] .vendor .target-row{padding-block:4px}
+ #detail[data-view=versions] .column-head span:last-child{display:flex;justify-content:space-between;padding:0 6px}
+ #detail[data-view=versions] .column-head span:last-child:before{content:'Policy'}
+}
+@media(min-width:680px) and (max-width:780px){
+ #detail[data-view=versions] .family-grid{grid-template-columns:1.2fr 1.35fr .62fr .68fr 162px}
+ .target-row .device{display:none}
+ .version-picker small{font-size:12px}
+}
+@media(max-width:679px){
+ .target-row{display:grid;grid-template-columns:minmax(0,1fr) auto 82px;gap:3px;padding:5px 12px;align-items:center}
+ .target-row>.row.sub{gap:11px;font-size:15px}
+ .target-row>.row.sub .icon{width:17px;color:#8493ac}
+ .target-row .device{width:31px;height:36px}
+ .target-row .label{font-size:15px}
+ .target-row .label small{font-size:12px}
+ .target-row .family-open .chev{display:none}
+ #detail[data-view=versions] .vendor summary{min-height:44px}
+}
+@media(max-width:390px){
+ .target-row .device{display:none}
+ .target-row{grid-template-columns:minmax(0,1fr) auto 76px;padding-inline:10px}
+ .target-row>.row.sub{font-size:14px;gap:6px}
+}
+@media(min-width:680px) and (max-height:700px){
+ #detail[data-view=versions] .lead{display:none}
+ #detail[data-view=versions] .stack{gap:6px}
+ #detail[data-view=versions] .vendor .target-row{padding-block:2px}
+ #detail[data-view=versions] .primary{min-height:44px;padding-block:10px}
+}
+.config-title h1{margin:0}
+.find-setting{justify-content:center;color:var(--iris);width:44px}
+.searchbar:not([hidden]){display:flex;gap:12px;margin:4px 0 10px}
+.searchbar button{min-width:44px}
+.searchbar input{min-width:0;flex:1;font:inherit;font-size:16px;border-radius:14px;padding:8px 14px;background:white;border:1px solid #8592a9;color:inherit}
+#detail[data-view=config] .lead{margin-bottom:10px}
+.catalog{display:grid;gap:8px}
+.setting-group{background:white;border-radius:17px;box-shadow:0 1px 3px #1831530c}
+.setting-group summary{list-style:none;min-height:44px;cursor:pointer;padding:0 14px;letter-spacing:-.2px;font-size:15px;font-weight:600}
+.setting-group summary::-webkit-details-marker{display:none}
+.setting-group[open] summary .chev{transform:rotate(90deg)}
+.setting-group .icon{width:18px;height:18px}
+.setting-line{display:grid;grid-template-columns:1.45fr 1fr 1.2fr .74fr .9fr 16px;gap:10px;align-items:center;width:100%;font-size:14px;line-height:1.2;padding:5px 15px;min-height:44px;border-top:1px solid var(--line)}
+.setting-name{font-weight:550}
+.setting-line.column-head{border:0;min-height:26px;background:transparent}
+.setting-line .expected{font-weight:500}
+.setting-line .gold{font-size:13px;font-weight:550}
+.setting-line .chev{width:14px}
+.setting-line:hover{background:#2678ff06}
+@media(min-width:680px){
+ .config-header+.lead{margin-top:-2px}
+ #detail[data-view=config]{padding-top:0}
+ #detail[data-view=config] .catalog{gap:6px}
+ #detail[data-view=config] .setting-group{display:grid;grid-template-columns:19% 1fr}
+ .setting-group summary{grid-column:1;grid-row:1/span var(--count);align-self:stretch;justify-content:flex-start;gap:4px;line-height:1.3;background:#eaf0fc;border-radius:17px 0 0 17px;padding:10px 12px;font-size:14px}
+ .setting-group summary .row{align-items:flex-start}
+ .setting-group summary small,.setting-group summary .chev{display:none}
+ .setting-group .setting-line{grid-column:2;min-height:47px}
+ .setting-group .setting-line:first-of-type{border-top:0}
+ .setting-group:not([open]) summary{grid-column:1/-1;border-radius:17px}
+ .setting-line.column-head{margin-left:19%;width:81%;font-size:12px}
+}
+@media(min-width:680px) and (max-width:850px){
+ .setting-group summary .iris{display:none}
+ .setting-group summary{font-size:12px;overflow-wrap:anywhere}
+ .setting-line{gap:5px;padding:6px 9px;font-size:13px}
+ .setting-line .sub{font-size:12px}
+}
+@media(max-width:679px){
+ .setting-line{grid-template-columns:minmax(0,1fr) auto 16px;grid-template-rows:auto auto;gap:1px 10px;padding:4px 14px;min-height:44px}
+ .setting-line .setting-name{grid-column:1;grid-row:1/3}
+ .setting-line>span:nth-child(2){grid-column:2;grid-row:2;text-align:right;font-size:12px}
+ .setting-line .expected{grid-column:2;grid-row:1;text-align:right;font-size:13px}
+ .setting-line>.chev{grid-column:3;grid-row:1/3}
+ .setting-line>:nth-child(4){grid-column:1;grid-row:2;font-size:12px}
+ .setting-line:has(.gold,.sub:nth-child(4)) .setting-name{grid-row:1}
+ .setting-line .mint{display:none}
+ .was{color:var(--muted);font-weight:400}
+ .setting-group summary{background:#f9fbff;border-radius:17px}
+}
+@media(max-width:370px){
+ .was{display:none}
+ .setting-group summary{font-size:14px;padding-inline:10px}
+ .setting-group summary .iris{display:none}
+ .setting-line{padding-inline:10px;gap:1px 5px;font-size:13px}
+ .tree .item{flex-wrap:wrap}
+}
+@media(max-height:765px){
+ #detail .tree .item{min-height:46px;padding-block:4px}
+}
+.dock{background:#fffffff5;backdrop-filter:blur(20px);box-shadow:0 -1px var(--line)}
+nav{background:transparent;border:none}
+nav button{min-width:0;position:relative}
+nav .draft:after{content:"";background:var(--iris);position:absolute;left:calc(50% + 12px);top:2px;width:7px;height:7px;border:2px solid white;border-radius:50%}
+#actions:not([hidden]){display:flex;align-items:center;gap:9px;padding:6px var(--pad);border-bottom:1px solid var(--line)}
+#app.with-actions main{padding-bottom:calc(155px + env(safe-area-inset-bottom))}
+#actions button{font-size:14px;font-weight:550;display:flex;align-items:center;justify-content:center;gap:6px;flex:1}
+.review-action,.danger{border-radius:14px;color:white;background:var(--iris);text-align:center}
+.danger{background:#b91c35;font-weight:600}
+#actions .icon{width:17px}
+.run-link{color:var(--muted)}
+dialog{border:none;border-radius:24px;background:white;color:var(--ink);padding:22px;width:min(380px,90vw)}
+dialog::backdrop{background:#101b385c;backdrop-filter:blur(3px)}
+dialog .note{margin:12px 0 20px}
+dialog button{text-align:center}
+.firmware-bar{display:grid;grid-template-columns:1fr .9fr 1.3fr 1fr;align-items:center;padding:3px;border-radius:17px;background:#e3e8f1;gap:2px;margin-bottom:12px}
+.firmware-bar button{color:var(--muted);font-size:14px;font-weight:550;text-align:center;border-radius:14px}
+.firmware-bar [aria-current]{color:var(--iris);background:white;box-shadow:0 2px 5px #182e5021}
+#detail[data-view=versions]>.stack>.note{grid-column:1/-1}
+#detail[data-view=versions]>.stack{grid-template-columns:minmax(0,1fr)}
+#detail .timing-grid>div:last-child{grid-column:1/-1}
+.fleet-tools{display:flex;align-items:center;gap:14px}
+.fleet-tools button{font-weight:550;font-size:14px}
+.fleet-search{font:inherit;font-size:16px;flex:1;min-width:0;min-height:44px;border:1px solid #b0bbcf;padding:0 13px;border-radius:13px;background:white;color:inherit}
+.sites{display:grid;align-content:start}
+.site-row{display:flex;gap:10px;align-items:center;padding:7px 14px;min-height:48px;font-size:14px}
+.site-row+.site-row{border-top:1px solid var(--line)}
+.site-row .grow{font-weight:550}
+.site-row .device{width:24px;height:30px}
+.site-row>span:last-of-type{font-size:13px;min-width:60px;text-align:right}
+.site-row:hover{background:#f6f9ff}
+#detail[data-view=more] .lead{display:none}
+#detail[data-view=more] h1{margin-bottom:18px}
+@media(min-width:680px){
+ #detail.firmware-page{padding-top:0}
+ .firmware-bar{max-width:640px;margin:0 auto 14px}
+ .firmware-bar button{font-size:15px}
+ .sites{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .site-row:nth-child(2){border-top:none}
+ .site-row:nth-child(even){border-left:1px solid var(--line)}
+ #detail[data-view=more] .stack{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:auto 1fr;grid-auto-flow:column;align-items:start}
+ #actions:not([hidden]){justify-content:flex-end}
+ #actions button{flex:0 1 220px}
+ nav .draft:after{left:auto;right:4px;top:9px}
+}
+@media(max-width:800px){
+ .site-row small{display:none}
+}
+@media(max-width:679px){
+ .site-row small{display:block}
+ #detail.firmware-page{padding-top:calc(8px + env(safe-area-inset-top))}
+ #detail[data-view=fleet] .site-row{min-height:44px}
+}
+@media(max-width:419px){
+ .site-row small,#actions svg{display:none}
+ .firmware-bar button{font-size:12px}
+ #actions button{font-size:12px}
+ #actions:not([hidden]){gap:4px;padding-inline:6px}
+ nav{padding-inline:4px;gap:1px}
+ nav button{font-size:11px}
+}
+.sr-only{position:absolute;clip-path:inset(50%);height:1px;width:1px;overflow:hidden}
+#trend{padding:0 15px 4px}
+.metrics{display:flex;justify-content:space-between;gap:3px}
+.metrics button{min-width:44px;font-size:13px;color:var(--muted);font-weight:550;text-align:center;border-bottom:2px solid transparent}
+.metrics button[aria-pressed=true]{color:var(--iris);border-color:var(--iris)}
+.trend-readout{min-height:36px;font-size:13px;flex-wrap:wrap;gap:3px 8px;padding:3px 0}
+.trend-readout b{font-size:20px;letter-spacing:-.5px;color:var(--ink)}
+.trend-readout .row{gap:7px}
+.trend-readout .prior{font-weight:550;color:#85489c}
+.trend-readout small{font-size:12px}
+.trend-chart{touch-action:pan-y;cursor:crosshair;outline-offset:2px;user-select:none;-webkit-user-select:none}
+.trend-chart:focus-visible{outline:2px solid var(--iris)}
+.trend-controls{border-top:1px solid var(--line);margin-top:3px;gap:3px}
+#compareYear{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted)}
+#compareYear:before{content:"";width:14px;height:14px;border-radius:5px;border:1px solid #74829a}
+#compareYear[aria-pressed=true]{color:#85489c;font-weight:550}
+#compareYear[aria-pressed=true]:before{content:"✓";background:#85489c;border-color:#85489c;color:white;text-align:center;line-height:14px;font-size:11px}
+.trend-values:empty{display:none}
+@media(min-width:680px){
+ .metrics{justify-content:flex-start;gap:26px}
+ .metrics button{font-size:15px}
+ .trend-readout b{font-size:23px}
+ .trend-readout small,.trend-readout{font-size:14px}
+ #trend .periods button{width:55px}
+}
+@media(max-width:420px){
+ .metrics button{font-size:12px}
+ .trend-controls{flex-wrap:wrap}
+ .trend-readout b{font-size:17px}
+}
+@media(max-width:369px){
+ .metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:0}
+ #compareYear{width:100%;justify-content:center}
+ .periods{width:100%;justify-content:space-around}
+}
+.periods{display:flex}
+.periods button{font-size:13px;color:var(--muted);text-align:center;width:46px;font-weight:550}
+.periods span{display:block;border-radius:10px;padding:6px 0}
+.periods [aria-pressed=true] span{color:var(--iris);background:#eaf1ff}
+.trend-chart{display:block;width:100%;min-height:78px}
+.trend-chart svg{width:100%;display:block}
+.trend-values{display:grid;grid-template-columns:repeat(3,1fr);margin-top:4px;border-top:1px solid var(--line)}
+.trend-values button{display:flex;align-items:center;justify-content:center;gap:6px;font-size:13px;white-space:nowrap}
+.trend-values b{font-size:18px;font-weight:600}
+.trend-values button:first-child{justify-content:flex-start}
+.trend-values button:last-child{justify-content:flex-end}
+.trend-values .chev{width:13px;height:13px}
+#drift-alert{padding:9px 14px;display:flex;align-items:center;gap:10px}
+#drift-alert .label{font-size:14px}
+#drift-alert small{font-size:13px}
+#drift-alert .gold{font-weight:550;font-size:13px}
+#drift-alert .issue-icon{display:grid;place-items:center;width:32px;height:32px;border-radius:10px;flex:none;background:#fff3de;color:var(--orange)}
+#drift-alert .issue-icon svg{width:18px}
+@media(min-width:680px){
+ #trend{padding-inline:20px}
+
+ .trend-values button{font-size:14px;gap:8px}
+ #drift-alert .label{display:flex;align-items:center;gap:20px}
+ #drift-alert small{margin:0}
+}
+@media(max-width:410px){
+ #trend{padding-inline:12px}
+ .trend-values button{font-size:12px;gap:4px}
+ .trend-values b{font-size:16px}
+ #drift-alert .issue-icon{display:none}
+}
+@media(max-width:360px){
+
+ .periods button{width:44px}
+ .trend-values .chev{display:none}
+}
+@media(min-width:370px) and (max-width:419px) and (max-height:600px){
+ #home .window{grid-template-columns:1fr auto}
+ #home .window>.between{grid-area:1/2;display:grid;gap:1px;justify-items:end}
+ #home .window .heading{font-size:13px}
+ #home .window .time{grid-area:1/1;font-size:28px}
+ #home .window .scale{grid-row:2}
+ #home .nightly{padding-top:4px;margin-top:2px}
+ #home #drift-alert{padding-block:5px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+<header>
+<div class="brand row"><svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><g fill="none" stroke-linecap="round" stroke-width="4.4"><path stroke="#0c3dc7" d="M3 18l5-10"/><path stroke="#1261f5" d="M9 23l9-18"/><path stroke="#5c97ff" d="M19 20l5-10"/></g></svg>SixtyOps <span class="demo">DEMO</span></div>
+<button class="bell row" data-go="alerts" aria-label="Fleet alerts"></button>
+</header>
+<main id="home" aria-label="Fleet overview">
+<div class="content stack">
+<div class="stats" id="stats"></div>
+<button class="window surface" data-go="timing" id="window"></button>
+<section class="surface" id="pacePanel" aria-label="Rollout forecast">
+<details class="forecast">
+<summary><span><small>Estimated finish</small><output id="eta" class="eta" for="pace"></output></span><span class="row"><svg aria-hidden="true" class="icon chev" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></span></summary>
+<p class="note" id="assumptions"></p>
+</details>
+<div>
+<label for="pace">Pace <span id="speed"></span></label>
+<div class="slider"><button id="slower" aria-label="Slow down">−</button><input id="pace" aria-label="Rollout pace" type="range" min="1" max="12" step="1" value="3" aria-describedby="assumptions"><button id="faster" aria-label="Speed up">+</button></div>
+</div>
+</section>
+<section id="trend" class="surface" aria-label="Fleet history">
+<div class="metrics" role="group" aria-label="Metric"></div>
+<div class="trend-readout between" aria-live="polite"></div>
+<div class="trend-chart" role="slider" tabindex="0" aria-valuemin="0"></div>
+<div class="trend-controls between">
+<div class="periods" role="group" aria-label="History range"></div>
+<button id="compareYear" aria-pressed="false" aria-label="Compare with last year">Last year</button>
+</div>
+<div class="trend-values"></div>
+</section>
+<button id="drift-alert" class="surface" data-go="drift"></button>
+
+</div>
+</main>
+<main id="detail" tabindex="-1" aria-label="Details"></main>
+<div class="dock"><div id="actions" hidden></div><nav aria-label="Main"></nav></div>
+<dialog id="confirmStop" aria-labelledby="stopTitle">
+<h2 id="stopTitle">Activate Global Stop?</h2>
+<p class="note">This stops new work in the simulated rollout. Devices already updating can finish recovery.</p>
+<form method="dialog" class="pair"><button value="cancel" autofocus>Cancel</button><button value="stop" class="danger">Global Stop</button></form>
+</dialog>
+</div>
+<script>
+const $ = s => document.querySelector(s)
+function el(tag,cls,...children){
+ const node=document.createElement(tag)
+ node.className=cls
+ node.append(...children)
+ return node
+}
+function svg(tag,attrs,parent){
+ const node=document.createElementNS('http://www.w3.org/2000/svg',tag)
+ for(const [key,value] of Object.entries(attrs)) node.setAttribute(key,value)
+ if(parent) parent.append(node)
+ return node
+}
+let drag=null
+const windowCard=$('#window')
+windowCard.addEventListener('pointerdown',event=>{
+ if(!event.isPrimary||event.button!==0||!event.target.closest('.scale'))return
+ const rect=windowCard.querySelector('.scale').getBoundingClientRect()
+ const {start,step}=scaleBounds()
+ const end=plan.start+((plan.end-plan.start+24)%24||24)
+ const hour=start+((event.clientX-rect.left)*320/rect.width-10)*step/50
+ const edge=hour<(plan.start+end)/2?'start':'end'
+ drag={start,step,edge,id:event.pointerId,x:event.clientX,unit:rect.width*50/(320*step),original:plan.start,end,moved:false}
+ windowCard.setPointerCapture(event.pointerId)
+})
+windowCard.addEventListener('pointermove',event=>{
+ if(!drag||drag.id!==event.pointerId)return
+ const delta=Math.round((event.clientX-drag.x)/drag.unit)
+ if(!delta&&!drag.moved)return
+ drag.moved=true
+ const {start,step,edge,original,end}=drag
+ const value=edge==='start'?Math.max(start,end-24,Math.min(end-1,original+delta)):
+  Math.min(start+6*step,original+24,Math.max(original+1,end+delta))
+ plan[edge]=(value+24)%24
+ refresh()
+})
+function finishDrag(event){
+ if(!drag||drag.id!==event.pointerId)return
+ if(event.type==='pointercancel'){
+  plan.start=drag.original
+  plan.end=drag.end%24
+ }else if(drag.moved){
+  const skip=event=>event.stopPropagation()
+  windowCard.addEventListener('click',skip,{once:true})
+  setTimeout(()=>windowCard.removeEventListener('click',skip),350)
+ }
+ drag=null
+ refresh()
+}
+windowCard.addEventListener('pointerup',finishDrag)
+windowCard.addEventListener('pointercancel',finishDrag)
+function scaleBounds(){
+ const duration=(plan.end-plan.start+24)%24||24
+ const step=Math.ceil((duration+2)/6)
+ return {step,start:plan.start-Math.floor((6*step-duration)/2)}
+}
+function scheduleScale(){
+ const node=svg('svg',{viewBox:'0 0 320 48',preserveAspectRatio:'none',class:'scale','aria-hidden':true})
+ const duration=(plan.end-plan.start+24)%24||24
+ const {start,step}=drag||scaleBounds()
+ const x=h=>10+300*(h-start)/(6*step)
+ const first=drag?(drag.edge==='start'?drag.end-duration:drag.original):plan.start
+ const left=x(first),right=x(first+duration)
+ svg('rect',{x:10,y:9,width:300,height:10,rx:5,fill:'#062cae',opacity:.48},node)
+ svg('rect',{x:left,y:9,width:right-left,height:10,rx:5,fill:'#8ff5ff'},node)
+ for(let i=0;i<=36;i++){
+  const px=10+300*i/36
+  svg('path',{d:'M'+px+' 22v'+(i%6?3:6),stroke:'white',opacity:i%6?.45:.9},node)
+  if(i%12===0)svg('text',{x:px,y:43,'font-size':12,fill:'white','text-anchor':'middle'},node).textContent=String((start+i/6*step+24)%24).padStart(2,'0')
+ }
+ for(const cx of [left,right]){
+  svg('circle',{cx,cy:14,r:9,fill:'#0c37be',opacity:.35},node)
+  svg('circle',{cx,cy:13,r:7.5,fill:'white'},node)
+ }
+ return node
+}
+const paths={
+ fleet:'M9 3h6v5H9zM2 16h7v5H2zm13 0h7v5h-7zM12 8v4m-7 4v-4h14v4',
+ firmware:'M12 3v12m-5-5 5 5 5-5M3 15v5h18v-5',
+ more:'M4 12a1 1 0 1 0 2 0 1 1 0 1 0-2 0m7 0a1 1 0 1 0 2 0 1 1 0 1 0-2 0m7 0a1 1 0 1 0 2 0 1 1 0 1 0-2 0',
+ backup:'M3 5h18v5H3zm2 5v11h14V10m-9 5h4',
+ site:'M12 22S4 14 4 9a8 8 0 1 1 16 0c0 5-8 13-8 13zM9 9a3 3 0 1 0 6 0 3 3 0 1 0-6 0',
+ progress:'M5 20V9m7 11V4m7 16v-7',
+ search:'M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0M16 16l6 6',
+ monitor:'M2 12h4l3-8 5 16 3-8h5',
+ radio:'M4 6a11 11 0 0 0 0 12M20 6a11 11 0 0 1 0 12M8 8a6 6 0 0 0 0 8M16 8a6 6 0 0 1 0 8M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+ bell:'M4 17h16l-2-3V9a6 6 0 0 0-12 0v5zM10 20q2 2 4 0',
+ home:'M3 5q0-2 2-2h5v7H3zM14 3h5q2 0 2 2v5h-7zM3 14h7v7H5q-2 0-2-2zM14 14h7v5q0 2-2 2h-5z',
+ timing:'M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M12 6.5V12l4 2.5',
+ versions:'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
+ config:'M3 6h3m4 0h11M3 18h11m4 0h3M3 12h7m4 0h7M10 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0M18 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+ drift:'M3 7h17l-4-4m5 14H4l4 4',
+ offline:'M2 2l20 20M2 8q1-1 3-2m4-2q7-1 13 4M5 12q2-2 5-2m5 0 4 2M8 16q4-3 8 0M12 20h.1',
+ hold:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M10 9v6m4-6v6',
+ chev:'M9 5l7 7-7 7',arrow:'M3 12h18m-7-7 7 7-7 7',
+ lock:'M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0v3M12 15v2',
+ check:'M4 12l5 5L20 6',pin:'M14 3l7 7-4 1-4 5v4l-9-9h4l5-4zM9 15l-6 6'
+}
+function icon(name,cls=''){
+ const node=svg('svg',{viewBox:'0 0 24 24',class:'icon '+cls,'aria-hidden':true})
+ svg('path',{d:paths[name]},node)
+ return node
+}
+const span=(cls,...children)=>el('span',cls,...children)
+const small=t=>el('small','',t)
+const title=t=>el('h2','',t)
+const note=t=>el('p','note',t)
+const box=(...children)=>el('section','box surface stack',...children)
+const list=(...children)=>el('div','surface',...children)
+const label=(a,b)=>span('label grow',a,small(b))
+const arrow=()=>icon('chev','chev')
+function btn(cls,action,...parts){
+ const node=el('button',cls,...parts)
+ if(typeof action==='string')node.dataset.go=action
+ else node.addEventListener('click',action)
+ return node
+}
+function link(name,sub,path,symbol){
+ return btn('item',path,icon(symbol,'iris'),label(name,sub),arrow())
+}
+let drawing=0
+function device(i){
+ const node=svg('svg',{viewBox:'0 0 52 52',class:'device','aria-hidden':true})
+ const id='finish'+i+'-'+(++drawing)
+ const grad=svg('linearGradient',{id,x2:'.9',y2:'.25'},svg('defs',{},node))
+ ;['#939eb5','#fafbff','#e0e6f1','#9aa6bf'].forEach((c,k)=>svg('stop',{offset:[0,.19,.72,1][k],'stop-color':c},grad))
+ const surface='url(#'+id+')'
+ const rect=(x,y,width,height,rx,fill)=>svg('rect',{x,y,width,height,rx,fill},node)
+ if(i===4){
+  rect(23,26,6,22,2,'#8a98ac')
+  svg('circle',{cx:26,cy:22,r:19,fill:'#8996a9'},node)
+  svg('circle',{cx:25,cy:21,r:18,fill:surface},node)
+  svg('circle',{cx:25,cy:21,r:14,stroke:'#b2bed0',fill:'none'},node)
+  rect(23,17,5,8,2,'#a3b3c4')
+ }else if(i===3){
+  rect(22,9,7,41,2,'#64708a')
+  rect(12,5,26,35,4,'#455371')
+  rect(10,3,25,35,4,'#899ab2')
+  rect(12,4,20,32,3,'#bccad4')
+  rect(16,8,11,2,1,'#3973b2')
+  rect(21,31,3,2,1,'#279971')
+ }else if(i===2){
+  svg('path',{d:'M1 23L8 15H44L51 23Z',fill:surface},node)
+  rect(1,23,50,14,2,'#8f9eb7');rect(2,23,48,12,1,'#d5ddea')
+  for(let p=0;p<6;p++){rect(5+p*7,27,5,5,.6,'#293248');rect(5+p*7,25,2,1,0,'#32a180')}
+ }else{
+  const w=i?19:28
+  rect(24,33,5,16,1,'#8e9bb1');rect(16,40,12,3,1,'#a4aec4')
+  rect(27-w/2,5,w,34,5,'#78849e');rect(24-w/2,4,w,34,5,surface)
+  rect(24-w/2,6,1,29,.5,'#e4eafb');rect(22,29,4,1,1,'#808fa5')
+  rect(23,32,2,1,1,'#329779')
+ }
+ return node
+}
+const families=[
+ ['TNA-30x',864,'1.4.2','1.5.0','1.4.3'],
+ ['TNA-303L',348,'1.3.5','1.4.0','1.3.6'],
+ ['TNS-100',36,'1.2.0','1.2.1','1.2.0'],
+ ['ePMP',156,'5.10.4','5.11.1'],
+ ['Wave',96,'2.3.4','2.4.0']
+]
+const vendors=[
+ {name:'Tachyon Networks',short:'Tachyon',ids:[0,1,2],preview:false},
+ {name:'Cambium Networks',short:'Cambium',ids:[3],preview:true},
+ {name:'Ubiquiti',short:'Ubiquiti',ids:[4],preview:true}
+]
+const vendorFor=i=>vendors.find(v=>v.ids.includes(i))
+const fleetSize=families.reduce((n,f)=>n+f[1],0)
+const days=['Mon','Tue','Wed','Thu','Fri','Sat','Sun']
+const initial={holdDays:6,reboot:false,pace:3,days:[1,2,3],start:2,end:5,ramp:[30,120],pins:[0,2,0]}
+let plan=structuredClone(initial)
+const changed=()=>JSON.stringify(plan)!==JSON.stringify(initial)
+const hh=h=>String(h%24).padStart(2,'0')+':00'
+const range=()=>hh(plan.start)+' → '+hh(plan.end)+(plan.end<=plan.start?' (+1 day)':'')
+function nextDay(){
+ if(plan.days.includes(0)&&plan.start*60>sampleMinute)return 'Mon, Dec 14'
+ const n=plan.days.find(d=>d>0)||7
+ return days[n%7]+', Dec '+(14+n)
+}
+function week(){
+ return el('div','week',...days.map((d,i)=>{
+  const on=plan.days.includes(i)
+  const day=btn('day'+(on?' on':''),()=>{
+   if(on&&plan.days.length===1){$('#message').textContent='Select another day before removing this one.';return}
+   plan.days=on?plan.days.filter(v=>v!==i):[...plan.days,i].sort()
+   refresh();document.querySelectorAll('#detail .day')[i].focus({preventScroll:true})
+  },d)
+  day.setAttribute('aria-pressed',on)
+  return day
+ }))
+}
+const previews=new Map()
+const target=i=>previews.get(i)??families[i][plan.pins[i]?plan.pins[i]+2:3]
+const pinOptions=i=>['Latest stable · '+families[i][3],'Pin '+families[i][3],'Pin '+families[i][4]]
+const menu=el('div','picker-menu')
+menu.popover='auto'
+menu.id='version-options'
+menu.setAttribute('role','group')
+document.body.append(menu)
+let trigger=null
+menu.addEventListener('beforetoggle',event=>{
+ if(event.newState==='closed'&&trigger)trigger.setAttribute('aria-expanded','false')
+})
+menu.addEventListener('keydown',event=>{
+ const options=[...menu.querySelectorAll('button')]
+ const index=options.indexOf(document.activeElement)
+ if(['ArrowDown','ArrowUp','Home','End'].includes(event.key)){
+  event.preventDefault()
+  const next=event.key==='Home'?0:event.key==='End'?options.length-1:index+(event.key==='ArrowDown'?1:-1)
+  options[(next+options.length)%options.length].focus()
+ }
+})
+function closeVersions(){
+ if(menu.matches(':popover-open'))menu.hidePopover()
+}
+window.addEventListener('resize',closeVersions)
+window.addEventListener('scroll',closeVersions,{passive:true})
+function showVersions(i,button){
+ const [name,,installed,latest,previous]=families[i]
+ const {short,preview}=vendorFor(i)
+ const choices=preview?[latest,installed]:[latest,latest,previous]
+ const selected=preview?choices.indexOf(target(i)):plan.pins[i]
+ trigger=button
+ button.setAttribute('aria-expanded','true')
+ const heading=short+' '+name
+ menu.setAttribute('aria-label',heading+' versions')
+ menu.replaceChildren(span('between menu-heading',heading,span('',preview?'Preview only':'Target version')),
+  ...choices.map((version,j)=>{
+   const title=preview?version:j?'Pin '+version:'Latest stable'
+   const description=preview?(j?'Currently installed':'Example target'):j?'Keep this version':'Follow new releases · '+latest
+   const option=btn('',()=>{
+    if(preview)previews.set(i,version)
+    else plan.pins[i]=j
+    menu.hidePopover()
+    const states=[...detail.querySelectorAll('details.vendor')].map(group=>group.open)
+    refresh()
+    detail.querySelectorAll('details.vendor').forEach((group,j)=>group.open=states[j])
+    detail.querySelectorAll('.version-picker')[i].focus({preventScroll:true})
+   },icon(preview||!j?'versions':'pin'),label(title,description),j===selected?icon('check'):'')
+   option.setAttribute('aria-pressed',selected===j)
+   return option
+  }))
+ menu.showPopover({source:button})
+ const bounds=button.getBoundingClientRect()
+ const x=Math.max(12,Math.min(bounds.right-menu.offsetWidth,innerWidth-menu.offsetWidth-12))
+ const y=bounds.bottom+menu.offsetHeight+18<=innerHeight?bounds.bottom+5:bounds.top-menu.offsetHeight-5
+ menu.style.left=x+'px'
+ menu.style.top=Math.max(12,y)+'px'
+ menu.querySelector('[aria-pressed=true]').focus({preventScroll:true})
+}
+function versionPicker(i){
+ const {short,preview}=vendorFor(i)
+ const mode=preview?'':plan.pins[i]?'Pinned':'Stable'
+ const button=btn('version-picker'+(preview?' preview':''),()=>showVersions(i,button),
+  wide.matches&&mode?el('small','',plan.pins[i]?icon('pin'):'',mode):'',target(i),arrow())
+ button.setAttribute('aria-label',short+' '+families[i][0]+(preview?' preview version ':' target version ')+target(i)+' '+mode)
+ button.setAttribute('aria-expanded','false')
+ button.setAttribute('aria-controls',menu.id)
+ return button
+}
+function family(i){
+ const [name,count,current]=families[i]
+ const {preview}=vendorFor(i)
+ const policy=preview?'Preview only':plan.pins[i]?'Pinned':'Latest stable'
+ const state=span(preview?'gold':'iris',target(i))
+ const info=span('versions row',span('sub',current),icon('arrow'),state)
+ if(route==='versions'){
+  const open=btn('family-open row','family'+i,device(i),wide.matches?span('grow',name):
+   label(name,count+' devices'+(preview?'':' · '+policy)),arrow())
+  if(wide.matches)return el('div','family-grid target-row',open,
+   small(models[i].join(', ').replaceAll('-','‑')),span('',count),span('',current),versionPicker(i))
+  return el('div','target-row',open,span('row sub',current,icon('arrow')),versionPicker(i))
+ }
+ if(wide.matches)return btn('family-grid','family'+i,
+  span('row',device(i),name),small(models[i].join(', ').replaceAll('-','‑')),span('',count),
+  span('',current),state,span(preview?'gold':'sub',policy),arrow())
+ return btn('item','family'+i,device(i),label(name,span(preview?'gold':'',count+' devices · '+policy)),info,arrow())
+}
+const issues=[
+ ['offline','Offline',2,'red'],['drift','Config drift',6,'gold'],['hold','On hold',0,'iris']
+]
+function updateStats(){
+ issues[2][2]=holdActive()?families[1][1]:0
+ const healthy=inventory.filter(devices=>!devices.some(d=>!d.parent&&d.offline)).length
+ const summary=route==='home'?healthy+'/'+siteNames.length+' sites':(fleetSize-2).toLocaleString('en-US')+' online'
+ $('.bell').replaceChildren(summary,icon('bell'))
+ $('.bell').setAttribute('aria-label','Fleet alerts, '+summary)
+ if(route!=='home')$('#stats').replaceChildren(...issues.map(([key,text,n,color])=>btn(color,key,icon(key),n+' '+text.toLowerCase())))
+}
+
+const models=[['TNA-301','TNA-302','TNA-303X'],['TNA-303L','TNA-303L-65'],['TNS-100'],['ePMP 4600','ePMP 4616'],['Wave-Nano','Wave-AP','Wave-AP-Micro']]
+function vendorGroup(vendor){
+ const group=el('details','surface vendor',
+  el('summary','',vendor.name,span('row',vendor.preview?span('gold sub','Preview only'):small(vendor.ids.length===1?'1 family':vendor.ids.length+' families'),arrow())),
+  ...(wide.matches?[el('div','family-grid column-head',...(route==='versions'?['Family','Models','Devices','Installed','Target version']:['Family','Models','Devices','Installed','Target','Policy']).map(t=>span('',t)))]:[]),
+  ...vendor.ids.map(i=>family(i)))
+ group.open=true
+ return group
+}
+function versions(){
+ return [...vendors.map(vendorGroup),note('ePMP and Wave selections are previews. They stay out of the rollout.')]
+}
+const sampleDate=Date.UTC(2026,11,14)
+const sampleMinute=18*60+42
+const releaseAge=4
+const holdActive=()=>target(1)==='1.3.6'
+const holdDaysLeft=()=>plan.holdDays-releaseAge
+const holdEnd=()=>holdDaysLeft()*1440+sampleMinute
+const holdDate=()=>formatDate.format(sampleDate+holdDaysLeft()*86400000)
+const siteCount=12
+const minutesPerDevice=5
+const formatDate=new Intl.DateTimeFormat('en-US',{month:'short',day:'numeric',year:'numeric',timeZone:'UTC'})
+const windowMinutes=()=>((plan.end-plan.start+24)%24||24)*60
+function startLimit(index){
+ const latest=windowMinutes()-15
+ return Math.min(latest,plan.ramp[index]??latest)
+}
+function cutoffTime(index){
+ const end=plan.start*60+startLimit(index)
+ return hh(Math.floor(end/60)).slice(0,3)+String(end%60).padStart(2,'0')+(end>=1440?' +1d':'')
+}
+const shortDate=new Intl.DateTimeFormat('en-US',{month:'short',day:'numeric',timeZone:'UTC'})
+function forecast(){
+ const nights=[]
+ const pending=families.map(([,count,current],i)=>vendorFor(i).preview||target(i)===current?0:count)
+ const devices=pending.reduce((sum,n)=>sum+n,0)
+ const used=families.map(()=>0)
+ let windows=0
+ let left=devices
+ let day=plan.start*60>sampleMinute?0:1
+ if(!left)return {date:'Up to date',days:0,windows,devices,nights}
+ for(;left>0;day++){
+  if(!plan.days.includes(day%7))continue
+  const held=holdActive()&&day*1440+plan.start*60<holdEnd()
+  const i=pending.findIndex((n,index)=>n>0&&!(held&&index===1))
+  if(i===-1)continue
+  const ordinal=used[i]++
+  const limit=startLimit(ordinal)
+  const parallel=ordinal===0?1:Math.min(plan.pace,siteCount)
+  const count=Math.min(pending[i],parallel*Math.ceil(limit/minutesPerDevice))
+  if(nights.length<3){
+   const date=shortDate.format(sampleDate+day*86400000)
+   nights.push({date,weekday:days[day%7],count,parallel,cutoff:cutoffTime(ordinal)})
+  }
+  windows++
+  pending[i]-=count
+  left-=count
+  if(!left){
+   const finish=plan.start*60+Math.ceil(count/parallel)*minutesPerDevice
+   const days=day+Math.floor(finish/1440)
+   return {days,date:formatDate.format(sampleDate+days*86400000),windows,devices,nights}
+  }
+ }
+}
+function showForecast(){
+ const {date,days,windows,devices,nights}=forecast()
+ const nightly=span('nightly',span('caption',span('sr-only','Estimated device '),'Updates/night'),
+  ...nights.map(({date,count})=>span('night',small(date),el('b','',count))))
+ $('#window .nightly').replaceWith(nightly)
+ const pace=plan.pace+(plan.pace===1?' site':' sites')
+ $('#pace').value=plan.pace
+ $('#pace').setAttribute('aria-valuetext',pace+' at once after the first window')
+ $('#speed').textContent=pace
+ $('#slower').disabled=plan.pace===Number($('#pace').min)
+ $('#faster').disabled=plan.pace===Number($('#pace').max)
+ $('#eta').textContent=date
+ const remaining=days===0?'Today':days===1?'Tomorrow':'In '+days+' days'
+ $('#assumptions').textContent=remaining+' · Demo from Dec 14, 2026 · '+devices.toLocaleString('en-US')+' updates in '+windows+' windows. Only devices in the current plan count. Assumes 5 minutes per device, even work across 12 sites and one family per window. Each family starts one device at a time. The slider applies from its second window. Each site updates one device at a time. The estimate assumes approval, both offline devices back and no failures. Holds still apply.'+(plan.reboot?' This forecast excludes proposed CPE reboots.':'')
+}
+for(const [id,step] of [['#slower',-1],['#faster',1]]){
+ $(id).addEventListener('click',()=>{
+  $('#pace').value=plan.pace+step
+  $('#pace').dispatchEvent(new Event('input'))
+ })
+}
+$('#pace').addEventListener('input',event=>{
+ plan.pace=Number(event.target.value)
+ showForecast()
+ updateDraftStatus()
+})
+function updateDraftStatus(){
+ $('#window .heading').textContent=changed()?'Draft window':'Next window'
+ renderActions()
+}
+function overview(){
+ updateStats()
+ $('#window').replaceChildren(
+ span('between',span('heading',changed()?'Draft window':'Next window'),span('sub row',nextDay(),arrow())),
+ span('time',hh(plan.start),icon('arrow'),hh(plan.end),small(plan.end<=plan.start?'CT +1d':'CT')),scheduleScale(),
+ span('nightly'))
+ showForecast()
+ updateDraftStatus()
+}
+const detail=$('#detail')
+function select(text,values,current,set,format=String){
+ const field=el('select','',...values.map(value=>new Option(format(value),value,false,value===current)))
+ field.setAttribute("aria-label",text)
+ field.addEventListener('change',()=>{
+  const i=[...detail.querySelectorAll('select')].indexOf(field)
+  set(Number(field.value));refresh();detail.querySelectorAll('select')[i].focus({preventScroll:true})
+ })
+ return el('label','',text,field)
+}
+
+function rampPreview(){
+ const {nights}=forecast()
+ const maximum=Math.max(...nights.map(n=>n.count))
+ const rows=nights.map(({weekday,date,count,parallel,cutoff})=>{
+  const bar=el('meter','')
+  bar.max=maximum
+  bar.value=count
+  bar.setAttribute('aria-label',date+', '+count+' expected updates')
+  return el('div','cutoff-row',span('',weekday+' '+date),el('b','',count),bar,span('',parallel),span('',cutoff))
+ })
+ return el('section','cutoffs surface',span('between',title('Estimated updates'),small('5 min per device')),
+  el('div','cutoff-row labels',...['Date','Devices','','Sites at once','Cutoff'].map(t=>span('',t))),...rows,
+  note('No updates start at or after the cutoff. The last 15 minutes are for recovery. Updates in progress can finish after the window closes.'))
+}
+function timing(){
+ const hours=Array.from({length:24},(_,i)=>i)
+ const limits=[30,45,60,75,90,105,120]
+ const mins=n=>n+' min'
+ const msg=note('Next start · '+nextDay()+' at '+hh(plan.start)+' CT')
+ if(plan.ramp[1]>windowMinutes()-15)msg.append('. The 15-minute buffer shortens the time available for new starts.')
+ msg.id='message';msg.setAttribute('role','status')
+ return [
+ box(span('heading','Maintenance window'),
+ el('div','pair',select('Start',hours,plan.start,h=>plan.start=h,hh),select('End'+(plan.end<=plan.start?' next day':''),hours,plan.end,h=>plan.end=h,hh)),
+ week(),msg),
+ box(span('heading','New firmware'),
+ el('div','pair',select('First window',limits.filter(n=>n<=plan.ramp[1]),plan.ramp[0],n=>plan.ramp[0]=n,mins),
+ select('Second window',limits.filter(n=>n>=plan.ramp[0]),plan.ramp[1],n=>plan.ramp[1]=n,mins)),
+ note('Each release starts one device at a time. From the second window, '+(plan.pace===1?'updates stay at one site at a time.':'up to '+plan.pace+' sites can update at once.'))),
+ rampPreview(),
+ list(link('Rollout safeguards',plan.holdDays+'-day hold · CPE reboot '+(plan.reboot?'on':'off'),'rules','lock'))]
+}
+function releases(i){
+ const [name,count,current]=families[i]
+ if(vendorFor(i).preview)return [
+  box(span('between',span('heading row',device(i),name),span('badge','Preview only')),
+   label('Installed · '+current,count+' devices'),label('Preview version',target(i)),
+   label('Models',models[i].join(' · '))),
+  note('Manager cannot schedule firmware updates for this family. The plan and estimated finish date exclude these devices.'),
+  btn('primary','versions','All firmware families')]
+ const options=pinOptions(i)
+ return [box(label('Installed · '+current,count+' devices · '+name),span('between','Target',span('iris',target(i))),label('Compatible models',models[i].join(' · '))),
+ title('Target version'),
+ list(...options.map((t,j)=>{
+  const selected=plan.pins[i]===j
+  const button=btn('item'+(selected?' chosen':''),()=>{
+   plan.pins[i]=j;refresh();detail.querySelectorAll('[aria-pressed]')[j].focus({preventScroll:true})
+  },icon(j?'pin':'versions','iris'),label(t,j?'Keep this version':'Follow downloaded stable builds'),selected?icon('check','mint'):'')
+  button.setAttribute('aria-pressed',selected)
+  return button
+ })),
+ note('A target change still needs release approval and a YubiKey touch for the exact plan and window.')]
+}
+const scopes=[
+ ['Fleet','All devices'],['Vendor','Tachyon'],['Model','TNA-303L'],
+ ['Site','Pine Ridge'],['AP group','North sector'],['AP','Ridge AP 03'],['CPE','Ridge CPE 07']
+]
+const categories=[
+ {name:'Monitoring and time',icon:'monitor'},
+ {name:'Access and authentication',icon:'lock'},
+ {name:'Wireless',icon:'radio'}
+]
+const fields=[
+ {id:'ntp',group:0,name:'NTP server',actual:'192.0.2.10',values:{0:'192.0.2.10',3:'192.0.2.21'}},
+ {id:'syslog',group:0,name:'Syslog',actual:'192.0.2.50',values:{0:'192.0.2.50'}},
+ {id:'snmp',group:0,name:'SNMP',values:{0:'Fleet credential',1:'Vendor credential'},hint:'SNMP credentials are hidden. The demo cannot verify the device credential.'},
+ {id:'accounts',group:1,name:'Local accounts',actual:'2 accounts',values:{0:'2 accounts'},hint:'The account count is visible. Passwords and account permissions are unverified.',unverified:true},
+ {id:'admin-radius',group:1,name:'Admin RADIUS',actual:'192.0.2.60',values:{0:'192.0.2.60'},hint:'For device administrator sign-in. The server address matches. The shared secret is unverified.',unverified:true},
+ {id:'subscriber-radius',group:1,name:'Subscriber RADIUS',values:{3:'192.0.2.72'},hint:'For subscriber authentication. The server address and shared secret are unverified.'},
+ {id:'channel',group:2,name:'Radio channel',actual:'Channel 2',values:{4:'Channel 2'},hint:'Changing the radio channel may interrupt the CPE link.'},
+ {id:'association',group:2,name:'AP association',actual:'Locked',values:{4:'Priority roaming',6:'Locked'},hint:'Locked to Ridge AP 03. Changing the AP can disconnect this CPE.'}
+]
+function sourceAt(field,index){
+ for(let level=index;level>=0;level--)if(field.values[level])return level
+ return -1
+}
+function fieldState(field){
+ const source=sourceAt(field,scopes.length-1)
+ const expected=field.values[source]
+ const unknown=!field.actual||field.unverified
+ const drift=!unknown&&field.actual!==expected
+ return {source,expected,status:unknown?'Unverified':drift?'Drift':'Compliant',tone:unknown?'sub':drift?'gold':'mint'}
+}
+let query=''
+const collapsed=new Set()
+function configRow(field){
+ const {source,expected,status,tone}=fieldState(field)
+ const name=span('setting-name',field.name)
+ const sourceName=scopes[source][0]
+ if(wide.matches)return btn('setting-line',field.id,name,span('sub',field.actual||'Unknown'),
+  span('expected',expected),span('sub',sourceName),span(tone,status),arrow())
+ return btn('setting-line',field.id,name,span('sub',sourceName),span('expected',status==='Drift'?span('was',field.actual+' → '):'',expected),
+  status==='Compliant'?icon('check','mint'):span(tone,status),arrow())
+}
+function catalogResults(){
+ const results=$('#catalog')
+ const term=query.trim().toLowerCase()
+ const groups=[]
+ categories.forEach(({name,icon:symbol},index)=>{
+  const matches=fields.filter(field=>{
+   if(field.group!==index)return false
+   const {source,expected,status}=fieldState(field)
+   return [name,field.name,field.hint,scopes[source][0],expected,field.actual,status].join(' ').toLowerCase().includes(term)
+  })
+  if(!matches.length)return
+  const group=el('details','setting-group',el('summary','between',span('row',icon(symbol,'iris'),name),span('row',small(matches.length),arrow())),
+   ...matches.map(configRow))
+  group.style.setProperty('--count',String(matches.length))
+  group.open=!!term||!collapsed.has(index)
+  group.addEventListener('toggle',()=>{
+   if(!group.isConnected||term)return
+   if(group.open)collapsed.delete(index)
+   else collapsed.add(index)
+  })
+  groups.push(group)
+ })
+ if(!groups.length){
+  results.replaceChildren(box(title('No matching settings'),btn('back',()=>{
+   query=''
+   $('#config-search').value=''
+   catalogResults()
+   $('#config-search').focus()
+  },'Clear search')))
+  return
+ }
+ const head=el('div','setting-line column-head',...['Setting','On device','Expected','Source','Status'].map(t=>span('',t)))
+ results.replaceChildren(...(wide.matches?[head]:[]),...groups)
+}
+function standards(){
+ const catalog=el('div','catalog')
+ catalog.id='catalog'
+ return [catalog]
+}
+function configHeading(heading){
+ const search=el('input','')
+ search.id='config-search'
+ search.type='search'
+ search.placeholder='Find a setting'
+ search.setAttribute('aria-label','Find a setting')
+ search.value=query
+ search.addEventListener('input',()=>{query=search.value;catalogResults()})
+ const find=btn('find-setting row',()=>{
+  toolbar.hidden=false
+  search.focus()
+ },icon('search'))
+ find.setAttribute('aria-label','Search settings')
+ const toolbar=el('div','searchbar',search,btn('iris',()=>{
+  query=''
+  search.value=''
+  toolbar.hidden=true
+  catalogResults()
+  find.focus()
+ },'Done'))
+ toolbar.hidden=!query
+ return el('div','config-header',el('div','config-title',heading,span('row',find,
+  btn('drift-link row','drift',span('gold','6 devices in drift'),arrow()))),toolbar)
+}
+function hierarchy(field){
+ const {source,expected,status,tone}=fieldState(field)
+ return [box(span('between',span('heading',scopes[source][0]+(source?' override':' default')),span(tone,status)),
+ span('between compare',label('On device',field.actual||'Unknown'),icon('arrow','iris'),label('Expected',expected))),
+ el('div','tree surface',...scopes.map(([level,name],i)=>btn('item'+(i===source?' chosen':''),field.id+'-scope'+i,
+ span('node',i+1),label(level,name),span(i===source?'iris':'sub',field.values[i]||(sourceAt(field,i)<0?'Not set':'Inherited')),arrow()))),
+ ...(field.hint?[note(field.hint)]:[])]
+}
+function scopeInfo(field,i){
+ const source=sourceAt(field,i)
+ const {source:final,expected,status}=fieldState(field)
+ const info=source!==final?scopes[final][0]+' sets the device standard to '+expected+'.':
+  status==='Drift'?'Ridge CPE 07 still uses '+field.actual+'. It should use '+expected+'.':
+  status==='Unverified'?'The demo cannot verify this setting on Ridge CPE 07.':'Ridge CPE 07 uses this value.'
+ return [box(span('heading',scopes[i][1]),label(field.name,field.values[i]||'No override at this level'),
+ label('Effective here',source<0?'Not set':field.values[source]+' · '+scopes[source][0]),note(info)),
+ list(link('Compare device settings','Ridge CPE 07 · '+field.name,field.id,'drift'))]
+}
+function holdDetails(){
+ const info=holdActive()?box(
+  label('TNA-303L · 1.3.6',families[1][1]+' devices on hold'),
+  label('Released','Dec 10, 2026'),
+  label('Hold ends',holdDate()+' · '+holdDaysLeft()+' days left'),
+  note('The release must still pass the other rollout checks.')):
+  box(label('No selected releases on hold','The selected targets have cleared Firmware Hold.'))
+ return [info,list(link('Change hold duration',plan.holdDays+' days after release','rules','timing'),
+ link('View draft target','TNA-303L · '+target(1),'family1','versions'))]
+}
+function safeguards(){
+ const hold=select('New firmware hold',Array.from({length:360},(_,i)=>i+6),plan.holdDays,n=>plan.holdDays=n,n=>n+' days')
+ const pace=select('Concurrent sites',Array.from({length:siteCount},(_,i)=>i+1),plan.pace,n=>plan.pace=n,n=>n+' '+(n===1?'site':'sites'))
+ const toggle=btn('switch row',()=>{
+  plan.reboot=!plan.reboot
+  refresh()
+  detail.querySelector('[role=switch]').focus({preventScroll:true})
+ },plan.reboot?'On':'Off',span('track'))
+ toggle.setAttribute('role','switch')
+ toggle.setAttribute('aria-checked',plan.reboot)
+ toggle.setAttribute('aria-label','Reboot CPEs after all APs at the site update and recover')
+ const holdRow=btn('release-link between','hold',
+  span('row',icon('hold'),holdActive()?'TNA-303L · '+holdDaysLeft()+' days left':'No releases on hold'),
+  span('row',holdActive()?'Until '+holdDate():'Details',arrow()))
+ const after=plan.reboot?'Reboots can interrupt service. The estimate excludes reboot time.':''
+ return [
+  el('section','surface policy',
+   el('div','between',label('New firmware hold','Wait after the vendor releases firmware.'),hold),
+   holdRow),
+  el('section','surface policy',
+   el('div','between',span('row',el('b','','Reboot CPEs'),span('badge','Proposed')),toggle),
+   note('Reboot all CPEs at a site only after every AP there has updated and recovered.'),
+   after?span('gold sub',after):''),
+  el('section','surface policy fixed-rules',
+   el('div','between',label('Concurrent sites','Applies from the second window. One device per site.'),pace),
+   el('div','between',span('','First window'),span('','One device across the fleet at a time')),
+   el('div','between',span('','Update order per site'),span('','CPEs → APs → switches')),
+   el('div','between',span('','First failure'),span('','Stop the entire queue. Check the failed device first in a later window.'))),
+  el('div','between rules-footer',label('Estimated plan finish',forecast().date))]
+}
+function summary(){
+ return [box(span('between',span('heading',changed()?'Draft plan':'Scheduled window'),span('badge',icon('lock'),'Not armed')),
+ label(nextDay()+' · '+range()+' CT',plan.days.map(d=>days[d]).join(', ')+' · America/Chicago'),
+ label('Cutoffs for new starts','First window '+cutoffTime(0)+' · Second '+cutoffTime(1)+' · Later '+cutoffTime(2)),
+ label('Rollout pace',plan.pace+(plan.pace===1?' site':' sites')+' at once after the first window'),
+ label('New firmware hold',plan.holdDays+' days after release'),
+ label('CPE reboot · Proposed',plan.reboot?'Reboot all CPEs at each site after all its APs update and recover.':'Off'),
+ label('Estimated plan finish',forecast().date+(plan.reboot?' · Excludes CPE reboots':''))),
+ title('Firmware targets'),vendorGroup(vendors[0]),
+ title('Excluded from rollout'),list(...vendors.filter(v=>v.preview).flatMap(v=>v.ids.map(i=>link(v.short+' '+families[i][0],families[i][1]+' devices · Preview only','family'+i,'lock')))),
+ note('This demo cannot arm work. Manager requires release approval and a physical YubiKey touch for this plan and window.'),
+ changed()?btn('primary',()=>{plan=structuredClone(initial);refresh()},'Reset demo draft'):btn('primary','timing','Edit timing')]
+}
+const alertRows=()=>list(...issues.map(([key,text,n])=>link(text,n+' devices',key,key)))
+const driftNames=['Ridge CPE 07','Ridge CPE 12','Ridge CPE 28','Ridge CPE 41','Ridge CPE 54','Ridge CPE 65']
+let runState='idle'
+const firmwareTabs={versions:'Versions',timing:'Timing',rules:'Safeguards',progress:'Progress'}
+const siteNames=['Lake View','Oak Grove','Pine Ridge','Cedar Point','Hillside','East Mill','North Fork','River Park','South Bend','Valley View','West Hill','Willow Creek']
+const sitePrefix=['Lake','Grove','Ridge','Cedar','Hill','Mill','Fork','River','Bend','Valley','West','Creek']
+const pad=n=>String(n).padStart(2,'0')
+let historyDays=30
+const dailyDrift=[39,39,42,42,38,38,35,35,35,35,36,36,36,39,39,33,33,31,31,31,28,28,34,34,34,34,32,32,30,30,27,27,27,29,29,29,29,29,34,34,34,30,30,27,27,27,25,25,25,28,28,28,26,26,26,26,22,22,22,24,
+ 24,24,20,20,20,22,22,22,17,17,17,15,15,18,18,18,14,14,11,11,11,13,13,9,9,9,7,7,4,0,6]
+const metrics=['Reliability','Customers','Signal','Compliance','Updates']
+const rangeNames={1:'24 hours',7:'7 days',30:'30 days',90:'90 days',365:'1 year'}
+let metric=metrics[0],compareYear=false,point=null
+const chart=$('.trend-chart')
+const steps=()=>historyDays===1?24:historyDays
+const dailySample=(day,prior,kind)=> {
+ const seed=day+(prior?365:0)
+ const season=(1+Math.cos(2*Math.PI*day/365))/2
+ const wave=Math.sin(seed*.76)+Math.sin(seed*.33)
+ switch(kind){
+  case 'Reliability':return Math.round(10000-(prior?4:2)-wave-(seed%11===5?13:0)-(seed%17===2?6:0))/100
+  case 'Customers':return Math.min(1344,Math.round(812+530*season+wave*8-(prior?65:0)))
+  case 'Signal':return Math.round((-58+wave*.7+season*2-(prior?1:0))*10)/10
+  case 'Compliance':return !prior&&day<dailyDrift.length?dailyDrift.at(-1-day):Math.max(0,Math.round(39+(day-90)*.05+wave*3+(prior?8:0)))
+  case 'Updates':return [4,5,6].includes(seed%7)?Math.round(60+18*wave+(prior?0:8)):0
+ }
+}
+function series(prior=false,kind=metric){
+ return Array.from({length:steps()+1},(_,i)=>{
+  const ago=steps()-i
+  if(historyDays!==1)return dailySample(ago,prior,kind)
+  const phase=i+(prior?9:0)
+  if(kind==='Compliance')return prior?(i<10?51:49):(i<24?0:6)
+  if(kind==='Customers')return Math.min(1344,Math.round(1342-8*Math.abs(Math.sin(ago*.4))-(prior?65:0)))
+  if(kind==='Signal')return Math.round((-56+Math.sin(phase*.65)*.9-(prior?1:0))*10)/10
+  if(kind==='Updates')return 0
+  return 100-(phase%8===3?.09:phase%5===2?.02:0)
+ })
+}
+function stamp(i,prior=false){
+ const ago=steps()-i
+ return new Date(sampleDate+sampleMinute*60000-ago*(historyDays===1?3600000:86400000)-(prior?365*86400000:0))
+}
+function dateLabel(i){
+ if(historyDays===1)return pad(stamp(i).getUTCHours())+':42'
+ return shortDate.format(stamp(i))
+}
+function formatMetric(n){
+ if(metric==='Reliability')return n.toFixed(2)+'%'
+ if(metric==='Signal')return n.toFixed(1)+' dBm'
+ return n.toLocaleString('en-US')
+}
+function driftHistory(){
+ const values=series(false,'Compliance')
+ const events=values.slice(1).map((n,i)=>({date:dateLabel(i+1),change:n-values[i],open:n})).filter(e=>e.change)
+ const resolved=events.reduce((n,e)=>n+Math.max(0,-e.change),0)
+ const open=values.at(-1)
+ return {values,events,resolved,open,added:open+resolved-values[0]}
+}
+const descriptions={
+ Reliability:'AP and switch uptime',Customers:'connected CPEs',Signal:'median link signal',
+ Compliance:'devices in drift',Updates:'completed updates'
+}
+function readout(values,previous){
+ const index=point??steps()
+ const summary=point===null
+ const total=metric==='Updates'
+ const valueOf=items=>{
+  if(!summary)return items[index]
+  if(total)return items.slice(1).reduce((a,b)=>a+b,0)
+  if(metric==='Reliability')return items.slice(1).reduce((a,b)=>a+b,0)/steps()
+  return items.at(-1)
+ }
+ const current=formatMetric(valueOf(values))
+ const prior=compareYear?formatMetric(valueOf(previous)):''
+ const label=summary?descriptions[metric]:dateLabel(index)
+ const compare=compareYear?span('prior',prior+' last year'):summary?'':small(descriptions[metric])
+ $('.trend-readout').replaceChildren(span('row',el('b','',current),small(label)),compare)
+ chart.setAttribute('aria-label',metric+' history, '+rangeNames[historyDays])
+ chart.setAttribute('aria-valuemax',steps())
+ chart.setAttribute('aria-valuenow',index)
+ chart.setAttribute('aria-valuetext',dateLabel(index)+' · '+formatMetric(values[index])+(compareYear?', last year '+formatMetric(previous[index]):''))
+}
+let chartLeft=0
+function drawChart(){
+ const values=series(),previous=compareYear?series(true):[]
+ readout(values,previous)
+ const w=chart.clientWidth
+ if(!w)return
+ const h=w>600?102:w<370?68:98
+ const all=values.concat(previous)
+ const counts=metric==='Compliance'||metric==='Updates'
+ const increment=metric==='Reliability'?.1:metric==='Signal'?2:metric==='Customers'?(historyDays===365?200:50):Math.max(...all)>60?40:10
+ const min=counts?0:Math.floor(Math.min(...all)/increment)*increment
+ const max=Math.max(min+increment,Math.ceil(Math.max(...all)/increment)*increment)
+ chartLeft=metric==='Reliability'?47:metric==='Customers'?40:30
+ const x=i=>chartLeft+(w-chartLeft-13)*i/steps()
+ const y=n=>9+(h-33)*(1-(n-min)/(max-min))
+ const plot=svg('svg',{viewBox:'0 0 '+w+' '+h,'aria-hidden':true})
+ const shade=svg('linearGradient',{id:'underCurve',x1:0,y1:0,x2:0,y2:1},svg('defs',{},plot))
+ svg('stop',{offset:0,'stop-color':'#286cff','stop-opacity':.22},shade)
+ svg('stop',{offset:1,'stop-color':'#286cff','stop-opacity':.025},shade)
+ const axis=(t,xx,yy,anchor)=>{svg('text',{x:xx,y:yy,'text-anchor':anchor,fill:'#52617a','font-size':11},plot).textContent=t}
+ for(const n of [min,(max+min)/2,max]){
+  svg('path',{d:'M'+chartLeft+' '+y(n)+'H'+(w-12),stroke:'#dce4f2','stroke-dasharray':n!==min?'3 4':'none'},plot)
+  axis(metric==='Reliability'?n.toFixed(2):Math.round(n),chartLeft-7,y(n)+4,'end')
+ }
+ const ticks=w>600?6:3
+ for(let k=0;k<=ticks;k++){
+  const i=Math.round(steps()*k/ticks)
+  axis(k===ticks?(historyDays===1?'Now':'Today'):dateLabel(i),x(i),h-5,k===0?'start':k===ticks?'end':'middle')
+ }
+ function pathFor(data){
+  return data.map((n,i)=>i===0?'M'+x(i)+' '+y(n):metric==='Compliance'?'H'+x(i)+'V'+y(n):'L'+x(i)+' '+y(n)).join('')
+ }
+ const line=pathFor(values)
+ svg('path',{d:line+'V'+y(min)+'H'+chartLeft+'Z',fill:'url(#underCurve)'},plot)
+ if(compareYear)svg('path',{d:pathFor(previous),stroke:'#924ca7','stroke-width':1.8,'stroke-dasharray':'5 4',fill:'none'},plot)
+ svg('path',{d:line,stroke:'#1760e8','stroke-width':2.1,'stroke-linejoin':'round',fill:'none'},plot)
+ const index=point??steps()
+ if(point!==null)svg('path',{d:'M'+x(index)+' 6V'+y(min),stroke:'#6c7793','stroke-dasharray':'3 3'},plot)
+ function dot(values,color){
+  svg('circle',{cx:x(index),cy:y(values[index]),r:4.5,fill:color,stroke:'white','stroke-width':1.5},plot)
+ }
+ if(compareYear)dot(previous,'#924ca7')
+ dot(values,'#1760e8')
+ chart.replaceChildren(plot)
+}
+function inspectPoint(event){
+ const rect=chart.getBoundingClientRect()
+ const index=Math.round((event.clientX-rect.left-chartLeft)/(rect.width-chartLeft-13)*steps())
+ point=Math.max(0,Math.min(steps(),index))
+ drawChart()
+}
+chart.addEventListener('pointerdown',event=>{
+ if(!event.isPrimary)return
+ chart.focus({preventScroll:true})
+ chart.setPointerCapture(event.pointerId)
+ inspectPoint(event)
+})
+chart.addEventListener('pointermove',event=>{
+ if(chart.hasPointerCapture(event.pointerId))inspectPoint(event)
+})
+for(const event of ['pointercancel','blur'])chart.addEventListener(event,()=>{point=null;drawChart()})
+chart.addEventListener('keydown',event=>{
+ const i=point??steps()
+ const next={ArrowLeft:i-1,ArrowDown:i-1,ArrowRight:i+1,ArrowUp:i+1,Home:0,End:steps(),Escape:null}
+ if(!Object.hasOwn(next,event.key))return
+ event.preventDefault()
+ point=event.key==='Escape'?null:Math.max(0,Math.min(steps(),next[event.key]))
+ drawChart()
+})
+function renderHistory(){
+ point=null
+ for(const button of $('.metrics').children)button.setAttribute('aria-pressed',button.textContent===metric)
+ for(const button of $('.periods').children)button.setAttribute('aria-pressed',Number(button.value)===historyDays)
+ $('#compareYear').setAttribute('aria-pressed',compareYear)
+ $('.trend-values').replaceChildren()
+ if(metric==='Compliance'){
+  const {resolved,added,open}=driftHistory()
+  $('.trend-values').replaceChildren(
+   btn('','resolved',el('b','mint',resolved),'resolved',arrow()),
+   btn('','added',el('b','',added),'new',arrow()),
+   btn('','drift',el('b','gold',open),'open',arrow()))
+ }
+ $('#drift-alert').replaceChildren(span('issue-icon',icon('drift')),span('label grow','Pine Ridge'),span('gold','NTP drift · '+driftNames.length+' devices'),arrow())
+ drawChart()
+}
+for(const name of metrics)$('.metrics').append(btn('',()=>{metric=name;renderHistory()},name))
+for(const [days,text] of [[1,'24H'],[7,'7D'],[30,'30D'],[90,'90D'],[365,'1Y']]){
+ const button=btn('',()=>{historyDays=days;renderHistory()},span('',text))
+ button.value=days
+ button.setAttribute('aria-label',rangeNames[days])
+ $('.periods').append(button)
+}
+$('#compareYear').addEventListener('click',()=>{compareYear=!compareYear;renderHistory()})
+new ResizeObserver(drawChart).observe(chart)
+renderHistory()
+function changeLog(type){
+ const {events,values}=driftHistory()
+ const rows=events.filter(e=>type==='changes'||(type==='resolved'?e.change<0:e.change>0)).reverse()
+ return [box(label('Last '+rangeNames[historyDays],dateLabel(0)+' · '+values[0]+' in drift → Now · '+values.at(-1)+' in drift'),
+ note('Sample changes. Resolved means the device matches its standard again.')),
+ rows.length?list(...rows.map(e=>el('div','item',icon(e.change<0?'check':'drift',e.change<0?'mint':'gold'),
+ label(e.date,Math.abs(e.change)+(e.change===1||e.change===-1?' device':' devices')+(e.change<0?' resolved':' new')),small(e.open+' open')))):note('No matching changes in this period.'),
+ list(link('Current drift','Pine Ridge · NTP server','drift','config'))]
+}
+function siteRow(i){
+ const status=i<2?'1 offline':i===2?'6 in drift':'Online'
+ return btn('site-row','site'+i,icon('site','iris'),span('grow',siteNames[i]),small('125 devices'),span(i<2?'red':i===2?'gold':'mint',status),arrow())
+}
+function fleet(){
+ const search=el('input','fleet-search')
+ search.type='search'
+ search.placeholder='Find a site or device'
+ search.setAttribute('aria-label',search.placeholder)
+ const results=el('div','sites surface')
+ function filter(){
+  const q=search.value.trim().toLowerCase()
+  const rows=siteNames.flatMap((name,i)=>name.toLowerCase().includes(q)?[siteRow(i)]:inventory[i].filter(d=>d.name.toLowerCase().includes(q)).map(deviceRow))
+  results.replaceChildren(...rows.length?rows:[el('div','box','No matches. Try a site name or a device number.')])
+ }
+ search.addEventListener('input',filter)
+ filter()
+ return [el('div','fleet-tools',search,btn('iris row','discover',icon('radio'),'Discovery')),results,
+  list(link('Configuration backups','Latest snapshots by site','backups','backup'))]
+}
+function deviceRow(d){
+ return btn('site-row',d.id,device(d.family),span('grow',d.name),small(d.children.length?d.children.length+' CPEs':d.model),
+  span(d.offline?'red':d.drift?'gold':'mint',d.offline?'Offline':d.drift?'Drift':'Online'),arrow())
+}
+function makeInventory(i){
+ const items=[]
+ function add(role,n,family,model,parent){
+  const name=sitePrefix[i]+' '+role+' '+pad(n)
+  const entry={name,id:'unit-'+i+'-'+role+'-'+n,family,model,parent,children:[],offline:name==='Lake CPE 04'||name==='Grove CPE 18',drift:driftNames.includes(name)}
+  items.push(entry)
+  if(parent)parent.children.push(entry)
+  return entry
+ }
+ const aps=Array.from({length:10},(_,k)=>add('AP',k+1,k<6?0:k<8?3:4,k<6?'TNA-303X':k<8?'ePMP 4600':k===8?'Wave-AP':'Wave-AP-Micro'))
+ for(let n=1;n<=112;n++){
+  const f=n<=29?1:n<=95?0:n<=106?3:4
+  const ap=f===4?8+n%2:f===3?6+n%2:(n+1)%6
+  add('CPE',n,f,['TNA-301','TNA-303L','','ePMP 4616','Wave-Nano'][f],aps[ap])
+ }
+ for(let n=1;n<=3;n++)add('Switch',n,2,'TNS-100')
+ return items
+}
+const inventory=siteNames.map((_,i)=>makeInventory(i))
+function unitView(d){
+ const rows=[box(span('between',span('heading row',device(d.family),d.model),span(d.offline?'red':'mint',d.offline?'Offline':'Online')),
+  label('Installed firmware',families[d.family][2]),label('Last configuration backup','Dec 14 · 01:10 CT')),
+  list(link('Firmware family',families[d.family][0],'family'+d.family,'firmware'),
+   ...(d.name==='Ridge CPE 07'?[link('Device standards','NTP server differs from the site standard','config','config')]:[]))]
+ if(d.children.length)rows.push(title('Connected CPEs'),el('div','surface sites',...d.children.map(deviceRow)))
+ return rows
+}
+function renderActions(){
+ const actions=$('#actions')
+ const contents=[]
+ if(runState!=='idle')contents.push(btn('run-link row','progress',icon('progress'),runState==='active'?'Demo active':'Demo stopped'))
+ if(changed()&&route!=='review')contents.push(btn('review-action','review','Review plan',icon('arrow')))
+ if(runState==='active')contents.push(btn('danger',()=>$('#confirmStop').showModal(),'Global Stop'))
+ actions.hidden=!contents.length
+ actions.replaceChildren(...contents)
+ $('#app').classList.toggle('with-actions',!!contents.length)
+ const fw=$('nav [data-go=versions]')
+ if(fw)fw.classList.toggle('draft',changed())
+}
+$('#confirmStop').addEventListener('close',event=>{
+ if(event.target.returnValue==='stop'){
+  runState='stopped'
+  refresh()
+ }
+})
+function progress(){
+ const active=runState==='active'
+ const state=runState==='idle'?'No active rollout':active?'Demo rollout running':'Global Stop active'
+ return [box(span('between',title(state),span('badge','Simulation')),
+  runState==='idle'?note('Preview a separate rollout to try Global Stop from any tab. Your draft stays unarmed.'):
+  label('Pine Ridge · TNA-30x',active?'18 of 72 updated · 1 recovering':'18 of 72 updated · New starts blocked'),
+  active?note('Use Global Stop below to block new starts.'):btn('primary',()=>{
+   runState=runState==='idle'?'active':'idle'
+   refresh()
+  },runState==='idle'?'Preview active rollout':'End simulation')),
+  list(link('Activity history','Recent fleet events','activity','monitor'))]
+}
+function more(){
+ return [title('Operations'),list(link('Activity history','Health checks, drift and backups','activity','monitor'),
+ link('Backups','Configuration snapshots by site','backups','backup')),
+ title('Administration'),list(link('Credentials','Device access profiles','credentials','lock'),
+ link('YubiKeys','Hardware keys and arming','keys','lock'),
+ link('Notifications','Email and alert preferences','notifications','bell'),
+ link('System settings','Time zone and integrations','system','config'))]
+}
+const pages={
+ changes:['Drift history','Config changes · Demo','home',()=>changeLog('changes')],
+ resolved:['Resolved drift','Config changes · Demo','home',()=>changeLog('resolved')],
+ added:['New drift','Config changes · Demo','home',()=>changeLog('added')],
+ fleet:['Fleet','1,500 devices · 12 sites · 2 offline','home',fleet],
+ more:['More','Demo workspace','home',more],
+ progress:['Progress','','versions',progress],
+ discover:['Discovery','Demo · No network access','fleet',()=>[box(title('Add a radio'),note('Manager discovers the vendor, model and site after you trust the certificate. This demo does not collect credentials.')),list(link('Discovered devices','Browse 12 sites','fleet','fleet'))]],
+ backups:['Backups','Latest configuration snapshots · Dec 14, 01:10 CT','more',()=>[list(...siteNames.map((name,i)=>link(name,'125 snapshots · View devices','site'+i,'backup')))]],
+ activity:['Activity history','Dec 14 · Chicago time','more',()=>[list(link('18:42 · Health check','Two devices offline','offline','offline'),link('18:35 · Config drift','Six devices at Pine Ridge','drift','drift'),link('01:10 · Backups complete','1,500 configuration snapshots','backups','backup'))]],
+ credentials:['Credentials','Device access · Demo','more',()=>[box(...vendors.map(v=>label(v.name,'Device credentials hidden')))]],
+ keys:['YubiKeys','Hardware authorization','more',()=>[box(title('Demo · Not armed'),note('Manager requires a physical YubiKey touch for the exact plan and window. This prototype cannot register keys or arm work.'))]],
+ notifications:['Notifications','Demo preferences','more',()=>[box(label('Email','Off'),label('Events','Rollout failure, offline devices and config drift'))]],
+ system:['System settings','Demo workspace','more',()=>[box(label('Time zone','America/Chicago'),label('Integrations','No external services connected'))]],
+ timing:['Timing','Maintenance hours use Chicago time (CT).','home',timing],
+ versions:['Versions','Installed → target by vendor and family.','home',versions],
+ config:['Config','Pine Ridge · Ridge CPE 07 · TNA-303L','home',standards],
+ review:['Plan review','Sample fleet · 12 sites','home',summary],
+ alerts:['Fleet alerts','Monday, Dec 14 · 18:42 CT · Demo','home',()=>[alertRows()]],
+ offline:['Offline','2 devices missed their last health check.','alerts',()=>[list(...['Lake CPE 04','Grove CPE 18'].map((n,i)=>el('div','item',icon('offline','red'),label(n,i?'Oak Grove · Last seen 18:36 CT':'Lake View · Last seen 18:29 CT'))))]],
+ drift:['Config drift','6 devices at Pine Ridge use the fleet NTP server instead of the site override.','config',()=>[box(label('On device','192.0.2.10'),label('Site standard','192.0.2.21')),list(link(driftNames[0],'Inspect setting hierarchy','ntp','config'),...driftNames.slice(1).map(n=>el('div','item',icon('drift','gold'),label(n,'NTP server'))))]],
+ hold:['Firmware Hold','Scheduled firmware updates','rules',holdDetails],
+ rules:['Rollout safeguards','Scheduled firmware updates','timing',safeguards]
+}
+families.forEach(([name],i)=>pages['family'+i]=[name,vendorFor(i).name+' · '+(vendorFor(i).preview?'Firmware preview':'Downloaded firmware'),'versions',()=>releases(i)])
+const configRoutes=new Set(['config','drift'])
+for(const field of fields){
+ configRoutes.add(field.id)
+ pages[field.id]=[field.name,'Pine Ridge · Ridge CPE 07 · TNA-303L','config',()=>hierarchy(field)]
+ scopes.forEach(([level],i)=>{
+  const id=field.id+'-scope'+i
+  configRoutes.add(id)
+  pages[id]=[level,field.name+' · Level '+(i+1)+' of 7',field.id,()=>scopeInfo(field,i)]
+ })
+}
+const wide=matchMedia('(min-width:680px)')
+let route='home'
+siteNames.forEach((name,i)=>{
+ const id='site'+i
+ pages[id]=[name,'10 APs · 112 CPEs · 3 switches','fleet',()=>[
+  el('div','surface sites',...inventory[i].filter(d=>!d.parent).map(deviceRow))]]
+ inventory[i].forEach(d=>{
+  pages[d.id]=[d.name,name+' · '+vendorFor(d.family).short,d.parent?.id||id,()=>unitView(d)]
+ })
+})
+const tabs={home:'Overview',fleet:'Fleet',versions:'Firmware',config:'Config',more:'More'}
+function navigation(){
+ if(wide.matches)$('header').append($('#stats'))
+ else $('.content').prepend($('#stats'))
+ $('nav').replaceChildren(...Object.entries(tabs).map(([id,name])=>btn('',id,icon(id==='versions'?'firmware':id),name)))
+}
+function sectionFor(active){
+ if(configRoutes.has(active))return 'config'
+ if(active==='review'||active==='hold'||active.startsWith('family')||Object.hasOwn(firmwareTabs,active))return 'versions'
+ if(active.startsWith('unit-')||active.startsWith('site')||['discover','offline','fleet'].includes(active))return 'fleet'
+ if(['home','alerts','changes','added','resolved'].includes(active))return 'home'
+ return 'more'
+}
+function firmwareBar(active){
+ return el('div','firmware-bar',...Object.entries(firmwareTabs).map(([id,text])=>{
+  const button=btn('',id,text)
+  if(active===id)button.setAttribute('aria-current','page')
+  return button
+ }))
+}
+navigation()
+function refresh(){
+ overview()
+ const active=route
+ $('#app').classList.toggle('open',route!=='home')
+ for(const b of $('nav').children){
+  const tab=sectionFor(active)
+  if(b.dataset.go===tab)b.setAttribute('aria-current','page')
+  else b.removeAttribute('aria-current')
+ }
+ if(active==='home')return
+ const [name,desc,parent,build]=pages[active]
+ const inFirmware=Object.hasOwn(firmwareTabs,active)
+ const top=inFirmware?firmwareBar(active):Object.hasOwn(tabs,active)?'':btn('back row',parent,icon('chev'),firmwareTabs[parent]||tabs[parent]||pages[parent][0])
+ const heading=el('h1','',name)
+ detail.dataset.view=active
+ if(inFirmware)heading.classList.add('sr-only')
+ const pageTitle=active==='config'?configHeading(heading):heading
+ detail.classList.toggle('firmware-page',inFirmware)
+ detail.replaceChildren(top,pageTitle,inFirmware?'':el('p','lead',desc),el('div',active==='rules'?'safeguards':active==='timing'&&wide.matches?'timing-grid':'stack',...build()))
+ if(active==='config')catalogResults()
+}
+function navigate(){
+ closeVersions()
+ route=location.hash.slice(1)
+ if(route==='standards')route='config'
+ if(route==='firmware')route='versions'
+ if(/^scope[0-6]$/.test(route))route='ntp-'+route
+ if(!Object.hasOwn(pages,route))route='home'
+ refresh()
+ window.scrollTo(0,0)
+ detail.scrollTop=0
+ if(route==='home')$('#home').scrollTop=0
+ else detail.focus({preventScroll:true})
+}
+document.addEventListener('click',event=>{
+ const button=event.target.closest('[data-go]')
+ if(!button)return
+ if(button.dataset.go===route)navigate()
+ else location.hash=button.dataset.go
+})
+window.addEventListener('hashchange',navigate)
+wide.addEventListener('change',()=>{navigation();refresh()})
+navigate()
+</script>
+</body>
+</html>
