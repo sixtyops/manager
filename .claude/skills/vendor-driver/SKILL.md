@@ -1,6 +1,6 @@
 ---
 name: vendor-driver
-description: How to add a Tachyon, Cambium ePMP, or Ubiquiti Wave model — or a brand-new vendor — to SixtyOps Manager 2.0. Use this skill whenever a PR touches rust/src/devices/, the vendor/model registry (rust/src/devices/registry.rs), polling/vendors.rs, snapshot scrubbing or backup selection, or vendor identity parsing. It is the one path for Track A (new model, one PR) and Track B (new vendor, three safe stages). Never invent a second model list outside the registry.
+description: How to add a model or brand-new vendor (Tachyon, Cambium ePMP, Ubiquiti Wave, MikroTik RouterOS, or future vendors) to SixtyOps Manager 2.0. Use this skill whenever a PR touches rust/src/devices/, the vendor/model registry (rust/src/devices/registry.rs), polling/vendors.rs, polling/cpe_onboarding.rs, snapshot scrubbing or backup selection, or vendor identity parsing. It is the one path for Track A (new model, one PR) and Track B (new vendor, three safe stages). Never invent a second model list or a per-vendor transport/error stack outside the shared contracts.
 ---
 
 # SixtyOps Manager Vendor Drivers
@@ -11,19 +11,22 @@ description: How to add a Tachyon, Cambium ePMP, or Ubiquiti Wave model — or a
 
 ## Authority & Peer References
 
+- Onboarding guide & touchpoint matrix: [`docs/vendor-onboarding.md`](../../../docs/vendor-onboarding.md)
+- Per-vendor protocol sheets & template: [`docs/vendors/_template.md`](../../../docs/vendors/_template.md) (`tachyon.md`, `cambium.md`, `ubiquiti.md`, `mikrotik.md`)
+- Live dev-host validation: [`docs/dev-hardware-validation.md`](../../../docs/dev-hardware-validation.md)
 - Single source of truth: [`rust/src/devices/registry.rs`](../../../rust/src/devices/registry.rs) (`SUPPORTED_VENDORS`, `SUPPORTED_MODELS`, `ModelSpec`)
 - Mechanical gate: [`scripts/lint_vendors.py`](../../../scripts/lint_vendors.py), run standalone and hooked into `scripts/lint_manager.py` (including under `--all`)
-- Reader contract: [`rust/src/devices/read_contract/mod.rs`](../../../rust/src/devices/read_contract/mod.rs) (`Target`, `ExpectedIdentity`, `ReadOutcome`, `TrustPending`)
-- Existing drivers: `rust/src/devices/tachyon/`, `rust/src/devices/cambium/`, `rust/src/devices/ubiquiti/` (Wave), `rust/src/devices/wave/`
+- Reader & transport contracts: [`rust/src/devices/read_contract/mod.rs`](../../../rust/src/devices/read_contract/mod.rs) (`Target`, `ExpectedIdentity`, `ReadOutcome`, `ReadError`), [`tls.rs`](../../../rust/src/devices/read_contract/tls.rs), [`ssh.rs`](../../../rust/src/devices/read_contract/ssh.rs)
+- Existing drivers: `rust/src/devices/tachyon/`, `rust/src/devices/cambium/`, `rust/src/devices/ubiquiti/` (+ legacy `wave/`), `rust/src/devices/mikrotik/`
 - Safety contract: [`docs/north-star.md`](../../../docs/north-star.md) — physical human arming, Global Stop, fail-closed holds
 - This skill: `.claude/skills/vendor-driver/SKILL.md`; operator-console rules live in `.claude/skills/manager-ui/SKILL.md`
 
 ## The Registry Contract
 
-- `SUPPORTED_VENDORS` lists each vendor key once, lowercase: `tachyon`, `cambium`, `ubiquiti`.
-- `SUPPORTED_MODELS` lists each `(vendor, model)` pair once with its proven capabilities: `supports_ap`, `supports_cpe`, `supports_backup`, `supports_snmp_location`, `supports_config_write`, `supports_firmware`.
-- Capability flags are claims of bench proof, not intentions. Set a flag only after the proof named below exists for that exact model. When in doubt, leave it `false` — the driver stays fail-closed (`Unknown` / held) and the operator sees a hold, never a silent write.
-- Model and vendor matching is case-insensitive (`eq_ignore_ascii_case`) everywhere. Keep the canonical casing from the device in the registry (for example `ePMP 4600`, `Wave-AP-Micro`).
+- `SUPPORTED_VENDORS` lists each vendor key once, lowercase: `tachyon`, `cambium`, `ubiquiti`, `mikrotik`.
+- `SUPPORTED_MODELS` lists each `(vendor, model)` pair once with its proven roles (`supports_ap`, `supports_cpe`, `supports_router` — migrating to `ModelSpec.roles` in `#1508`) and capabilities (`supports_backup`, `supports_snmp_location`, `supports_config_write`, `supports_firmware`).
+- Capability flags are claims of bench proof, not intentions. Set a flag only after the proof named below exists for that exact model. Partial-capability vendors (such as poll-only routers with `supports_backup: false` and `supports_snmp_location: false`) stay out of backup queries, scrubbers, and radio onboarding.
+- Model and vendor matching is case-insensitive (`eq_ignore_ascii_case`) everywhere. Keep the canonical casing from the device in the registry (for example `ePMP 4600`, `Wave-AP-Micro`, `CHR`).
 
 ## Track A — Adding a New Model to an Existing Vendor (1 PR)
 
@@ -88,16 +91,20 @@ Run all of these before requesting review. Deterministic gates own pass/fail —
 
 ### Do
 
-- Register first, then parse, then prove. Registry entry, poll SQL, scrubber paths, and backup query land in the same PR as the reader change.
+- Register first, then parse, then prove. Registry entry, poll SQL, scrubber paths, backup query, `cpe_onboarding.rs` (for radios), and `v2.js` `VENDOR_LABEL` land in the same PR as the reader change.
+- Fill out `docs/vendors/<vendor>.md` from `docs/vendors/_template.md` before coding Stage 1.
 - Keep capability flags honest: `false` until bench proof with two read-backs exists for that exact model.
-- Reuse the `read_contract` types (`Target`, `ExpectedIdentity`, `ReadOutcome::TrustPending` / `Verified`) and the single write executor for every vendor.
+- Reuse `read_contract` (`Target`, `ExpectedIdentity`, `ReadOutcome`, `ReadError`, `tls`, `ssh`) and the single write executor for every vendor.
 - Match vendor and model case-insensitively; store the device's canonical casing in the registry.
-- Add redacted fixtures and a fake loopback device in the same PR as the driver change.
+- Add redacted fixtures under `rust/src/devices/<vendor>/fixtures/` and a fake loopback device under `acceptance/fakes/` in the same PR as the driver change.
 
 ### Don't
 
-- Don't copy a model list into a second file. The only allowed duplicates are the poll SQL `IN (...)` lists (mechanically checked against the registry) and the standards capability profiles.
+- Don't copy a model list into a second file. The only allowed duplicates are the poll SQL `IN (...)` lists (removed in `#1508`) and the standards capability profiles.
+- Don't build a custom `reqwest::Client::builder`, `ServerCertVerifier`, or `danger_accept_invalid_*` inside `rust/src/devices/` — reuse `read_contract::tls` or `read_contract::ssh`.
+- Don't introduce new vendor-specific `*ReadOutcome`, `*ReadError`, or `*PollError` enums — return `Result<ReadOutcome, ReadError>` directly.
+- Don't put SQLite queries or arming checks inside `rust/src/devices/`, and don't split one vendor across two top-level directories under `rust/src/devices/`.
 - Don't add vendor-specific fields to the Add radio form. Ever.
-- Don't send credentials before TLS pin approval, and don't weaken `TrustPending` to make discovery easier.
+- Don't send credentials before TLS/SSH pin approval, and don't weaken `TrustPending` to make discovery easier.
 - Don't flip `supports_config_write` or `supports_firmware` on fixture evidence alone — fixtures prove parsing, only hardware proves writes.
 - Don't merge a later Track B stage into an earlier stage's PR to save a review round.
