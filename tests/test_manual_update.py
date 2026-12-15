@@ -7,6 +7,7 @@ the heuristic guessed no update was needed. Manual updates must push the chosen
 firmware unless the device is provably already on that exact build.
 """
 import asyncio
+import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -379,6 +380,36 @@ class TestUpdateDevice:
         assert resp.status_code == 400
         assert MODEL_303L in resp.json()["detail"]
         spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("route", ["/api/start-update", "/api/update-device"])
+def test_manual_update_refuses_second_job(authed_client, mock_db, fw_dir, route):
+    _seed_303l_ap("1.5.0.54970")
+    data = {
+        "ip": AP_IP, "ip_list": AP_IP, "device_type": "mixed",
+        "firmware_file": FW_30X, "firmware_file_303l": FW_303L_BETA2,
+    }
+    with patch("updater.app._spawn_update_job") as spawn:
+        first = authed_client.post("/api/update-device", data=data)
+        assert first.status_code == 200, first.text
+        assert first.json()["device_count"] == 1
+        response = authed_client.post(route, data=data)
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == (
+        "Another update job is already running. Wait for it to complete or cancel it first."
+    )
+    spawn.assert_called_once()
+    assert [row["job_id"] for row in db.get_active_jobs()] == [first.json()["job_id"]]
+    entries = db.get_audit_log(action="job.start")
+    if route == "/api/update-device":
+        entry, = entries
+        assert entry["username"] == "admin"
+        assert entry["target_type"] == "device"
+        assert entry["target_id"] == AP_IP
+        assert json.loads(entry["details"]) == {"result": "refused", "reason": "active_job"}
+    else:
+        assert entries == []
 
 
 @pytest.mark.parametrize("route", ["/api/start-update", "/api/update-device"])
