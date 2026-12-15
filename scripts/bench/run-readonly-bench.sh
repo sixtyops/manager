@@ -5,7 +5,7 @@ if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
       exec "$bash_path" "$0" "$@"
     fi
   done
-  echo "run-readonly-bench: REFUSED: lab-update requires Bash 4 or newer" >&2
+  echo "run-readonly-bench: REFUSED: the bench requires Bash 4 or newer" >&2
   exit 2
 fi
 # Run bench checks against the lab devices without printing
@@ -13,7 +13,7 @@ fi
 #
 # Usage, from the root of the checkout under test:
 #   /path/to/run-readonly-bench.sh <full-commit-sha> \
-#     [--mode integration|local-poll|rust-peer-poll|rust-scheduled-ntp|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--dry-run] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both] [--owner-reservation RUN]
+#     [--mode rust-peer-poll|rust-scheduled-ntp|hardware-acceptance] [--dry-run] [--owner-reservation RUN]
 #
 # Run this script from a trusted checkout of main. It tests the checkout in
 # the current directory, so the commit under test does not need to contain it.
@@ -29,9 +29,6 @@ fi
 set -euo pipefail
 set +x
 
-PYTEST_MARKER="integration and dev_blocking and not slow"
-
-# The integration mode runs only against the authorized dev host.
 ALLOWED_TEST_HOST="sixtyops-dev.infra.treehouse.mn"
 ALLOWED_DEV_HOSTNAME="manager-dev01"
 
@@ -41,7 +38,7 @@ WRITE_LANE_VARS="SIXTYOPS_TEST_FIRMWARE_AP_IP SIXTYOPS_TEST_OIDC_PROVIDER_URL SI
 
 # Changes to these paths in the commit under test stop the run. The operator
 # must review such a change and run the bench manually.
-PROTECTED_PATHS="tests/integration tests/conftest.py conftest.py pyproject.toml"
+PROTECTED_PATHS="acceptance tests/conftest.py conftest.py pyproject.toml"
 
 refuse() {
   echo "run-readonly-bench: REFUSED: $*" >&2
@@ -49,7 +46,7 @@ refuse() {
 }
 
 usage() {
-  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode integration|local-poll|rust-peer-poll|rust-scheduled-ntp|session-proof|local-switch|firmware-stop|lab-update|hardware-acceptance] [--dry-run] [--duration-min N] [--stop-id N] [--firmware-file NAME] [--bank-mode one] [--target ap|cpe|both] [--owner-reservation RUN]" >&2
+  echo "usage: run-readonly-bench.sh <full-commit-sha> [--mode rust-peer-poll|rust-scheduled-ntp|hardware-acceptance] [--dry-run] [--owner-reservation RUN]" >&2
   exit 2
 }
 
@@ -89,13 +86,7 @@ has_symlink_component() {
 [ $# -ge 1 ] || usage
 expected_sha=$1
 shift
-mode=integration
-duration_min=35
-duration_explicit=0
-stop_id=""
-firmware_file=""
-bank_mode=one
-target=ap
+mode=rust-peer-poll
 owner_reservation=""
 dry_run=0
 while [ $# -gt 0 ]; do
@@ -103,32 +94,6 @@ while [ $# -gt 0 ]; do
     --mode)
       [ $# -ge 2 ] || usage
       mode=$2
-      shift
-      ;;
-    --duration-min)
-      [ $# -ge 2 ] || usage
-      duration_min=$2
-      duration_explicit=1
-      shift
-      ;;
-    --stop-id)
-      [ $# -ge 2 ] || usage
-      stop_id=$2
-      shift
-      ;;
-    --firmware-file)
-      [ $# -ge 2 ] || usage
-      firmware_file=$2
-      shift
-      ;;
-    --bank-mode)
-      [ $# -ge 2 ] || usage
-      bank_mode=$2
-      shift
-      ;;
-    --target)
-      [ $# -ge 2 ] || usage
-      target=$2
       shift
       ;;
     --owner-reservation)
@@ -144,32 +109,15 @@ while [ $# -gt 0 ]; do
   shift
 done
 case $mode in
-  integration | local-poll | rust-peer-poll | rust-scheduled-ntp | session-proof | local-switch | firmware-stop | lab-update | hardware-acceptance) ;;
+  rust-peer-poll | rust-scheduled-ntp | hardware-acceptance) ;;
   *) refuse "unknown mode" ;;
 esac
 if [ "$mode" = hardware-acceptance ] && { [ "${CI+x}" ] || [ "${GITHUB_ACTIONS+x}" ]; }; then
   refuse "hardware acceptance must run outside CI"
 fi
-if [ "$mode" = lab-update ]; then
-  [ -n "$firmware_file" ] || refuse "lab-update requires --firmware-file"
-  [[ $firmware_file != */* && $firmware_file != *\\* && $firmware_file = *.bin ]] || refuse "lab-update requires a .bin filename without a path"
-  [ "$bank_mode" = one ] || refuse "--bank-mode must be one"
-  [ "$target" = ap ] || [ "$target" = cpe ] || [ "$target" = both ] || refuse "--target must be ap, cpe, or both"
-elif [ -n "$firmware_file" ] || [ "$bank_mode" != one ] || [ "$target" != ap ]; then
-  refuse "--firmware-file, --bank-mode, and --target are only valid with lab-update"
-fi
-if [ "$mode" = firmware-stop ]; then
-  [[ $stop_id =~ ^[1-9][0-9]*$ ]] || refuse "firmware-stop requires a positive --stop-id"
-elif [ -n "$stop_id" ]; then
-  refuse "--stop-id is only valid with firmware-stop"
-fi
-if [ "$mode" = session-proof ] && [ "$duration_explicit" = 0 ]; then
-  duration_min=3
-fi
 if [ "$dry_run" = 1 ] && [ "$mode" != rust-peer-poll ] && [ "$mode" != rust-scheduled-ntp ]; then
-  refuse "--dry-run is only valid with rust-peer-poll"
+  refuse "--dry-run requires a Rust bench mode"
 fi
-[[ $duration_min =~ ^[1-9][0-9]{0,2}$ ]] || refuse "--duration-min must be a whole number from 1 to 999"
 
 bench_dir=$(physical_dir "$(dirname "$0")")
 wrapper="$bench_dir/${0##*/}"
@@ -300,17 +248,6 @@ with open(lock_path, "a+") as lock_file:
   [ -x "$rust_binary" ] || refuse "Rust build did not produce a private executable"
 fi
 
-if [ "$mode" = integration ]; then
-  READONLY_TESTS=()
-  while IFS= read -r test_file; do
-    [ -n "$test_file" ] && READONLY_TESTS+=("$test_file")
-  done < "$bench_dir/readonly-tests.txt"
-  DESELECT=()
-  while IFS= read -r test_node; do
-    [ -n "$test_node" ] && DESELECT+=("$test_node")
-  done < "$bench_dir/readonly-deselect.txt"
-fi
-
 # 2. Validate every supplied source. Do not print paths or file contents.
 manager_access_file=${SIXTYOPS_BENCH_MANAGER_ACCESS_FILE:-}
 ap_access_file=${SIXTYOPS_BENCH_AP_ACCESS_FILE:-}
@@ -326,12 +263,12 @@ if [ "$mode" = rust-peer-poll ] && [ -z "$manager_access_file" ]; then
   refuse "rust-peer-poll requires the Manager access source"
 fi
 need_manager=0
-case $mode in integration | firmware-stop | lab-update | hardware-acceptance) need_manager=1 ;; esac
+[ "$mode" != hardware-acceptance ] || need_manager=1
 if [ "$need_manager" = 1 ] && { [ -z "$manager_access_file" ] || [ -z "$ap_access_file" ]; }; then
   refuse "Manager and AP access sources are required for this mode"
 fi
 case $mode in
-  local-poll | rust-peer-poll | session-proof | local-switch | lab-update | hardware-acceptance) [ -n "$ap_access_file" ] || refuse "the AP access source is required for this mode" ;;
+  rust-peer-poll | hardware-acceptance) [ -n "$ap_access_file" ] || refuse "the AP access source is required for this mode" ;;
 esac
 if [ "$mode" = rust-scheduled-ntp ] && [ -z "$ap_access_file" ] &&
     { [ "$dry_run" = 0 ] || [ -n "$manager_access_file" ]; }; then
@@ -354,11 +291,6 @@ done
 umask 077
 summary_dir=${SIXTYOPS_BENCH_SUMMARY_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/sixtyops-bench}
 mkdir -p "$summary_dir" 2>/dev/null || refuse "cannot create the summary directory"
-if [ "$mode" = local-switch ] || [ "$mode" = firmware-stop ]; then
-  [ ! -L "$summary_dir" ] && [ -O "$summary_dir" ] || refuse "the summary directory must belong to the current user and must not be a symlink"
-  summary_mode=$(stat -c %a "$summary_dir" 2>/dev/null || stat -f %Lp "$summary_dir")
-  [ "$summary_mode" = 700 ] || refuse "the summary directory mode must be 700"
-fi
 summary_dir=$(physical_dir "$summary_dir")
 case "$summary_dir/" in
   "$repo"/*) refuse "the summary directory must be outside the repository" ;;
@@ -366,15 +298,6 @@ esac
 run_id="$(date -u +%Y%m%dT%H%M%SZ)-${head_sha:0:12}-$mode"
 log_file="$summary_dir/$run_id.log"
 summary_file="$summary_dir/$run_id.summary.txt"
-
-# Reserve private output files before a local reader can log in.
-if [ "$mode" = local-switch ] || [ "$mode" = firmware-stop ]; then
-  for output_file in "$log_file" "$summary_file"; do
-    (set -o noclobber; : > "$output_file") 2>/dev/null || refuse "cannot reserve a private output file"
-    output_mode=$(stat -c %a "$output_file" 2>/dev/null || stat -f %Lp "$output_file")
-    [ -O "$output_file" ] && [ "$output_mode" = 600 ] || refuse "the output file must be owned by the current user with mode 600"
-  done
-fi
 
 if [ "$mode" = hardware-acceptance ]; then
   python=${SIXTYOPS_BENCH_PYTHON:-}
@@ -393,27 +316,15 @@ elif [ -x "$repo/.venv/bin/python" ]; then
 else
   python=$(command -v python3) || refuse "python3 is not available"
 fi
-if [ "$mode" = integration ]; then
-  "$python" -c "import pytest, pytest_timeout" 2>/dev/null || refuse "pytest and pytest-timeout are required (pip install -r requirements.txt)"
-fi
-# The local modes use a temporary archive. Live acceptance uses merged main.
-# updater.database creates data/sixtyops.db on import, so the copy gets a
-# fresh database and key, and the checkout stays unchanged. The script
-# deletes the copy at exit.
 code_dir=$repo
-if [ "$mode" != integration ] && [ "$mode" != rust-scheduled-ntp ]; then
+if [ "$mode" = hardware-acceptance ]; then
   work_dir=$(mktemp -d "${TMPDIR:-/tmp}/sixtyops-bench-XXXXXX")
   code_dir="$work_dir/src"
   archive_file="$work_dir/source.tar"
   mkdir "$code_dir"
   git archive "$source_sha" > "$archive_file"
   tar -x -f "$archive_file" -C "$code_dir"
-  if [ "$mode" = hardware-acceptance ]; then
-    bench_dir="$code_dir/scripts/bench"
-  fi
-  if [ "$mode" != local-switch ] && [ "$mode" != firmware-stop ] && [ "$mode" != hardware-acceptance ] && [ "$mode" != rust-peer-poll ]; then
-    (cd "$code_dir" && "$python" -c "from updater import database; database.init_db(); import updater.poller" >/dev/null 2>&1) || refuse "the commit dependencies are not installed for this Python (set SIXTYOPS_BENCH_PYTHON)"
-  fi
+  bench_dir="$code_dir/scripts/bench"
 fi
 
 dev_lock_pid=""
@@ -563,13 +474,8 @@ set +e
 
   case $mode in
     rust-scheduled-ntp) required="" ;;
-    local-switch) required="SIXTYOPS_TEST_SWITCH_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
-    firmware-stop) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
-    lab-update) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_DEV_HOST_ALIAS" ;;
     hardware-acceptance) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_CA_FILE SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_DEV_HOST_ALIAS SIXTYOPS_BENCH_AP_SERIAL SIXTYOPS_BENCH_AP_CERT_SHA256" ;;
     rust-peer-poll) required="SIXTYOPS_TEST_URL SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS SIXTYOPS_BENCH_AP_SERIAL SIXTYOPS_BENCH_AP_CERT_SHA256" ;;
-    integration) required="SIXTYOPS_TEST_URL SIXTYOPS_TEST_USER SIXTYOPS_TEST_PASS SIXTYOPS_TEST_AP_IP SIXTYOPS_TEST_SWITCH_IP" ;;
-    *) required="SIXTYOPS_BENCH_AP_IP SIXTYOPS_BENCH_AP_USER SIXTYOPS_BENCH_AP_PASS" ;;
   esac
   missing=""
   for name in $required; do
@@ -589,21 +495,10 @@ set +e
     export SIXTYOPS_BENCH_MANAGER_ACCESS_FILE="$manager_access_file"
     export SIXTYOPS_BENCH_AP_ACCESS_FILE="$ap_access_file"
   fi
-  if [ "$mode" = lab-update ] && [ -z "${SIXTYOPS_BENCH_SM_303L_IP:-}" ] && [ -z "${SIXTYOPS_BENCH_SM_303X_IP:-}" ]; then
-    echo "run-readonly-bench: REFUSED: lab-update requires at least one approved SM IP" >&2
-    exit 2
-  fi
 
   if [ "$need_manager" = 1 ] && { [ "${SIXTYOPS_TEST_URL%%://*}" != https ] || [ "$url_host" != "$ALLOWED_TEST_HOST" ]; }; then
     echo "run-readonly-bench: REFUSED: the Manager URL is not the authorized dev host" >&2
     exit 2
-  fi
-
-  if [ "$need_manager" = 1 ] && [ "$mode" != hardware-acceptance ]; then
-    if ! "$python" "$bench_dir/manager_login.py" "$mode"; then
-      echo "run-readonly-bench: REFUSED: stored bench login for Manager dev is rejected; the bench account must not change; see docs/dev-hardware-validation.md (Bench account)" >&2
-      exit 2
-    fi
   fi
 
   unset_args=()
@@ -612,29 +507,6 @@ set +e
   done
 
   case $mode in
-    integration)
-      deselect_args=()
-      for node in "${DESELECT[@]}"; do
-        deselect_args+=(--deselect "$node")
-      done
-      echo "== lane: integration (read-only allowlist)"
-      env "${unset_args[@]}" "$python" -m pytest \
-        -p no:cacheprovider -o addopts= \
-        -m "$PYTEST_MARKER" --timeout=900 \
-        -rfEs --tb=short --show-capture=no \
-        "${deselect_args[@]}" "${READONLY_TESTS[@]}" 2>&1 \
-        | "$python" "$bench_dir/redact.py"
-      redacted_status "${PIPESTATUS[@]}"
-      status=$?
-      ;;
-    local-switch)
-      env "${unset_args[@]}" "$python" "$bench_dir/readonly_switch.py" --repo "$code_dir" 2>/dev/null
-      status=$?
-      ;;
-    firmware-stop)
-      env "${unset_args[@]}" "$python" "$bench_dir/readonly_stop.py" --repo "$code_dir" --checkout "$repo" --stop-id "$stop_id" 2>/dev/null
-      status=$?
-      ;;
     hardware-acceptance)
       if ! validate_dev_hardware_host "$SIXTYOPS_BENCH_DEV_HOST_ALIAS" \
         || ! acquire_dev_hardware_lock "$SIXTYOPS_BENCH_DEV_HOST_ALIAS"; then
@@ -673,58 +545,6 @@ raise SystemExit(pytest.main(sys.argv[1:]))
         status=$?
       fi
       ;;
-    lab-update)
-      if ! validate_dev_hardware_host "$SIXTYOPS_BENCH_DEV_HOST_ALIAS"; then
-        echo "lab-update: FAIL: SSH alias does not reach the authorized dev host"
-        status=1
-      elif ! acquire_dev_hardware_lock "$SIXTYOPS_BENCH_DEV_HOST_ALIAS"; then
-        echo "lab-update: FAIL: shared dev hardware lock is held or unavailable"
-        status=1
-      else
-        lab_job_unresolved=1
-        job_unresolved_reported=0
-        trap 'if [ "$lab_job_unresolved" = 1 ]; then if [ "$job_unresolved_reported" = 0 ]; then echo "lab-update: FAIL: job still running; closing the SSH lock session"; fi; fi; release_dev_hardware_lock "${status:-75}" >/dev/null 2>&1 || true' EXIT
-        echo "== lane: lab-update (operator-approved lab AP write)"
-        env "${unset_args[@]}" "$python" "$bench_dir/lab_update.py" --repo "$code_dir" --firmware-file "$firmware_file" --bank-mode "$bank_mode" --target "$target" --lock-stdio \
-          2>&1 <&"$dev_lock_helper_read_fd" >&"$dev_lock_helper_write_fd" \
-          {dev_lock_helper_read_fd}<&- {dev_lock_helper_write_fd}>&- \
-          | "$python" "$bench_dir/redact.py" {dev_lock_helper_read_fd}<&- {dev_lock_helper_write_fd}>&-
-        update_statuses=("${PIPESTATUS[@]}")
-        status=${update_statuses[0]}
-        if [ "$status" = 75 ]; then
-          job_unresolved_reported=1
-        elif [ "$status" = 0 ] || [ "$status" = 1 ]; then
-          lab_job_unresolved=0
-        else
-          echo "lab-update: FAIL: job still running; closing the SSH lock session"
-          job_unresolved_reported=1
-          status=75
-        fi
-        if [ "$status" = 0 ]; then
-          env "${unset_args[@]}" "$python" "$bench_dir/readonly_poll.py" --repo "$code_dir" 2>&1 \
-            | "$python" "$bench_dir/redact.py"
-          redacted_status "${PIPESTATUS[@]}"
-          status=$?
-        fi
-        if [ "$lab_job_unresolved" = 0 ]; then
-          if release_dev_hardware_lock; then
-            trap - EXIT
-          else
-            echo "lab-update: FAIL: shared dev hardware lock did not release"
-            status=1
-          fi
-        fi
-        redacted_status "$status" "${update_statuses[1]}"
-        status=$?
-      fi
-      ;;
-    local-poll)
-      echo "== lane: local-poll (checked-out commit, read-only)"
-      env "${unset_args[@]}" "$python" "$bench_dir/readonly_poll.py" --repo "$code_dir" 2>&1 \
-        | "$python" "$bench_dir/redact.py"
-      redacted_status "${PIPESTATUS[@]}"
-      status=$?
-      ;;
     rust-peer-poll)
       command=("$rust_binary" __rust-peer-poll)
       [ "$dry_run" = 0 ] || command+=(--dry-run)
@@ -744,18 +564,8 @@ raise SystemExit(pytest.main(sys.argv[1:]))
       } | "$python" -IB "$bench_dir/scheduled_ntp.py" run "$rust_binary" "$head_sha" "$dry_run" "${ap_access_file:+supplied}"
       status=$?
       ;;
-    session-proof)
-      echo "== lane: session-proof (checked-out commit, $duration_min min)"
-      env "${unset_args[@]}" "$python" "$bench_dir/session_proof.py" \
-        --repo "$code_dir" --duration-min "$duration_min" 2>&1 \
-        | "$python" "$bench_dir/redact.py"
-      redacted_status "${PIPESTATUS[@]}"
-      status=$?
-      ;;
   esac
-  if [ "$mode" != local-switch ]; then
-    echo "== lane result: $mode exit=$status"
-  fi
+  echo "== lane result: $mode exit=$status"
   exit "$status"
 ) 2>&1 | tee "$log_file"
 run_statuses=("${PIPESTATUS[@]}")
@@ -768,33 +578,13 @@ if [ "${run_statuses[1]}" -ne 0 ]; then
 fi
 set -e
 
-# The switch reader emits only fixed fields. Keep its summary private.
-if [ "$mode" = local-switch ] || [ "$mode" = firmware-stop ]; then
-  {
-    echo "commit: $head_sha"
-    cat "$log_file"
-    if [ "$run_status" = 0 ]; then
-      echo "overall: PASS"
-    else
-      echo "overall: FAIL"
-    fi
-  } > "$summary_file"
-  exit "$run_status"
-fi
-
 # 5. Summary. The log is already redacted.
-pytest_line=$(grep -E '^=+ .*(passed|failed|error|skipped|no tests ran|deselected).* =+$' "$log_file" | tail -n 1 || true)
 {
   echo "run_id: $run_id"
   echo "utc_finished: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "commit: $head_sha"
   echo "working_tree: clean"
   echo "mode: $mode"
-  if [ "$mode" = integration ]; then
-    echo "integration_files: ${READONLY_TESTS[*]}"
-    echo "deselected: ${DESELECT[*]}"
-    echo "integration_result: ${pytest_line:-none}"
-  fi
   if [ "$dry_run" = 1 ]; then
     if [ "$run_status" = 0 ]; then
       echo "input_validation: PASS"
@@ -803,7 +593,7 @@ pytest_line=$(grep -E '^=+ .*(passed|failed|error|skipped|no tests ran|deselecte
     fi
   else
     grep -E '^== lane result: ' "$log_file" || true
-    grep -E '^(local-poll|rust-peer-poll|session-proof): ' "$log_file" || true
+    grep -E '^rust-peer-poll: ' "$log_file" || true
     if [ "$mode" = rust-scheduled-ntp ]; then
       grep -E '^(SHA |Target |Job |State |ap_pending -> held |Outbound config write requests |NTP before |NTP after )' "$log_file" || true
     fi

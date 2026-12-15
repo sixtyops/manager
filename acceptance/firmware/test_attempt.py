@@ -54,11 +54,6 @@ def assert_eligibility(client, facts, expected):
 
 
 def register_fake(client, loopback, target_name, fingerprint=None, recovery_key=None):
-    if target_name == "python":
-        client.post("/api/aps", data={
-            "ip": loopback, "username": "test-radio", "password": "test-radio-password",
-        }).raise_for_status()
-        return None
 
     if recovery_key is None:
         recovery = client.post("/api/recovery/setup", json={}).raise_for_status().json()
@@ -206,27 +201,26 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
         assert audit["total"] == 2
         assert {item["actor"] for item in audit["items"]} == {"admin"}
         attempt_body = {"device_id": device_id, "sha256": digest}
-        if target.name == "rust":
-            window_key = datetime.now(timezone.utc).date().isoformat()
-            unarmed = client.post("/api/firmware/attempts", json=attempt_body, timeout=300)
-            assert unarmed.status_code == 409
-            assert writes == []
-            with sqlite3.connect(manager.db_path) as database:
-                assert database.execute("SELECT count(*) FROM firmware_attempts").fetchone()[0] == 0
+        window_key = datetime.now(timezone.utc).date().isoformat()
+        unarmed = client.post("/api/firmware/attempts", json=attempt_body, timeout=300)
+        assert unarmed.status_code == 409
+        assert writes == []
+        with sqlite3.connect(manager.db_path) as database:
+            assert database.execute("SELECT count(*) FROM firmware_attempts").fetchone()[0] == 0
 
-            plan = f"firmware_attempt:v1:{device_id}:{digest}:TNA-301:{RUNNING}:1.15.1.55177"
-            plan_digest = sha256(plan.encode()).hexdigest()
-            arm_firmware_attempt(client, plan_digest, window_key)
-            fail_config_read[0] = True
-            failed_snapshot = client.post("/api/firmware/attempts", json=attempt_body, timeout=300)
-            assert failed_snapshot.status_code == 409
-            assert failed_snapshot.json() == {"detail": "Pre-update config snapshot failed."}
-            assert writes == []
-            with sqlite3.connect(manager.db_path) as database:
-                assert database.execute(
-                    "SELECT consumed_at FROM armed_grants WHERE plan_digest=?", (plan_digest,),
-                ).fetchone()[0] is None
-            fail_config_read[0] = False
+        plan = f"firmware_attempt:v1:{device_id}:{digest}:TNA-301:{RUNNING}:1.15.1.55177"
+        plan_digest = sha256(plan.encode()).hexdigest()
+        arm_firmware_attempt(client, plan_digest, window_key)
+        fail_config_read[0] = True
+        failed_snapshot = client.post("/api/firmware/attempts", json=attempt_body, timeout=300)
+        assert failed_snapshot.status_code == 409
+        assert failed_snapshot.json() == {"detail": "Pre-update config snapshot failed."}
+        assert writes == []
+        with sqlite3.connect(manager.db_path) as database:
+            assert database.execute(
+                "SELECT consumed_at FROM armed_grants WHERE plan_digest=?", (plan_digest,),
+            ).fetchone()[0] is None
+        fail_config_read[0] = False
 
         response = client.post("/api/firmware/attempts", json=attempt_body, timeout=300)
         assert response.status_code == 200, f"{response.status_code}: {response.text} {response.headers}"
@@ -243,21 +237,20 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
         ]
         assert any(request[1:3] == ("GET", "/cgi.lua/status?type=system") for request in requests)
         assert any(request[1:3] == ("PUT", "/cgi.lua/update") and request[3] == IMAGE for request in requests)
-        if target.name == "rust":
-            config_read = next(index for index, item in enumerate(requests)
-                               if item[1:3] == ("GET", "/cgi.lua/config"))
-            firmware_write = next(index for index, item in enumerate(requests)
-                                  if item[1:3] == ("PUT", "/cgi.lua/update"))
-            assert config_read < firmware_write
-            with sqlite3.connect(manager.db_path) as database:
-                assert database.execute(
-                    "SELECT count(*) FROM config_snapshots WHERE device_id=? AND ciphertext!=''",
-                    (device_id,),
-                ).fetchone()[0] >= 1
-            writes_before_replay = len(writes)
-            replay = client.post("/api/firmware/attempts", json=attempt_body, timeout=300)
-            assert replay.status_code == 409
-            assert len(writes) == writes_before_replay
+        config_read = next(index for index, item in enumerate(requests)
+                           if item[1:3] == ("GET", "/cgi.lua/config"))
+        firmware_write = next(index for index, item in enumerate(requests)
+                              if item[1:3] == ("PUT", "/cgi.lua/update"))
+        assert config_read < firmware_write
+        with sqlite3.connect(manager.db_path) as database:
+            assert database.execute(
+                "SELECT count(*) FROM config_snapshots WHERE device_id=? AND ciphertext!=''",
+                (device_id,),
+            ).fetchone()[0] >= 1
+        writes_before_replay = len(writes)
+        replay = client.post("/api/firmware/attempts", json=attempt_body, timeout=300)
+        assert replay.status_code == 409
+        assert len(writes) == writes_before_replay
         writes_before_stop = len(writes)
         assert client.post("/api/config/stop", json={"stopped": True, "reason": "acceptance"}).status_code == 200
         refused = client.post("/api/firmware/attempts", json={"device_id": device_id, "sha256": digest}, timeout=300)

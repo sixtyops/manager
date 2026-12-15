@@ -17,7 +17,7 @@ procedures do not extend Manager authority.
 - **Deterministic linter first:** Run `python3 scripts/lint_manager.py` and Cargo/pytest checks before opening a PR. Prefer tightening deterministic lint rules over extra agentic review rounds.
 - **Terse PRs and comments:** Keep PR descriptions, issue updates, and review comments terse—code is what matters. Start the PR body with `## Prompt` quoting the exact prompt.
 - **Documentation model rule:** Only **Neon** (preferred), **Astra**, or **Fable** may update documentation (`AGENTS.md`, `CLAUDE.md`, `docs/**`, SOPs, design notes, READMEs). Never use Luna or Haiku for docs; test other models before allowing them on docs.
-- **v1-aligned UI & YubiKey arming:** Keep Manager 2.0 UI close to Python v1 (`monitor.html` + `UI_STYLE_GUIDE.md`), and require physical hardware YubiKey (FIDO2/WebAuthn) arming at the activation boundary for fleet-mutating work.
+- **Operator console and YubiKey arming:** Use the SvelteKit console and require physical hardware YubiKey arming at the activation boundary for fleet writes.
 
 ## Feature owner model
 
@@ -98,9 +98,7 @@ new tool or design. The owner owns the goal, directs the work, and tracks it
 through completion or until every remaining step needs an operator. It
 delegates implementation, investigation, testing, and detailed PR reviews.
 Run as many Luna workers in parallel as have no file overlap. Run workers that
-change the same rollout core file one after another: the `updater/app.py` job
-runner, `updater/scheduler.py`, `updater/rollout_gate.py`, or
-`updater/database.py`. Keep at most three open PRs for each epic.
+change the same rollout core module one after another. Keep at most three open PRs for each epic.
 The owner does not perform these tasks, even for a small change. It must get
 independent review and cannot serve as the designated reviewer for work from
 its own team. If no worker capacity exists, leave the work queued.
@@ -423,7 +421,7 @@ readback. Keep maximum rounds/reopens and publication pacing intact.
 
 Every merge still requires all applicable review, CI, sign-off, thread,
 duplicate, acceptance, and bench gates above. Follow
-[release-sop.md](release-sop.md) and [self-update-signing.md](self-update-signing.md).
+the [release SOP](release-sop.md).
 Before a dev tag, verify the
 merged version/notes, exact candidate, signing/trust gates, intended public
 channel scope, host recovery/backup evidence and known risks. Public dev tags
@@ -468,9 +466,7 @@ before starting a dev host write run. Release the lock at the end of the run.
 Before any device write, save and verify the device config snapshot through
 Manager so a restore can be proved by comparison.
 
-Run integration tests with `pytest tests/integration -v --tb=no -rN` for the
-shared record. Keep full failure output only in a private mode-600 file; have
-the worker read it, summarize only sanitized details, and delete it.
+Use the [hardware acceptance procedure](dev-hardware-validation.md) for the shared record.
 
 Run these observations in the discovered adapter clone:
 

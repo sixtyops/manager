@@ -1,4 +1,3 @@
-import pytest
 
 from .test_inventory import verify_inventory_recovery
 
@@ -15,8 +14,6 @@ def test_topology_shape(admin_client):
 
 
 def test_rust_topology_links_cpes_to_their_site_ap(target, admin_client):
-    if target.name != "rust":
-        pytest.skip("This contract checks the Rust topology API.")
 
     verify_inventory_recovery(admin_client)
     site = admin_client.post("/api/sites", json={"name": "Topology site"})

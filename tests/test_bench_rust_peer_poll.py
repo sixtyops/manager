@@ -252,10 +252,10 @@ def test_rust_peer_poll_dry_run_uses_fake_binary_and_access_files(tmp_path):
 def test_rust_peer_poll_dry_run_refuses_protected_path_change(tmp_path):
     base_env, repo, head = _make_bench_repo(tmp_path)
     subprocess.run(["git", "update-ref", "refs/remotes/origin/main", head], cwd=repo, env=base_env, check=True)
-    protected = repo / "tests/integration/test_fixture.py"
+    protected = repo / "acceptance/test_fixture.py"
     protected.parent.mkdir(parents=True)
     protected.write_text("protected change\n")
-    subprocess.run(["git", "add", "tests/integration/test_fixture.py"], cwd=repo, env=base_env, check=True)
+    subprocess.run(["git", "add", "acceptance/test_fixture.py"], cwd=repo, env=base_env, check=True)
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
          "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture"],

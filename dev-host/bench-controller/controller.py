@@ -395,8 +395,8 @@ def wait_health(budget, container_id):
     while time.monotonic() < end:
         try:
             budget.docker(
-                "exec", container_id, "python", "-c",
-                "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)",
+                "exec", container_id, "curl", "-fsS", "--max-time", "3",
+                "http://127.0.0.1:8000/healthz",
                 timeout=min(8, end - time.monotonic()),
             )
             return
@@ -578,7 +578,7 @@ def suite_revision():
     installed = Path(__file__).resolve().parent
     suite = (Path(__file__), HOOK, STORAGE_VERIFIER, OBSERVER, ROUTE_CLIENT,
              installed / "candidate_route.py", installed / "lab_firmware.py",
-             HOOK.with_name("memory_probe.py"), HOOK.with_name("memory_probe_contract.py"),
+             HOOK.with_name("rust-memory-probe"), HOOK.with_name("memory_probe_contract.py"),
              ROUTE_CLIENT.with_name("manifest.json"))
     revisions = {}
     for path in suite:
@@ -910,6 +910,7 @@ def run_candidate(request, lock_fds=()):
     budget = Budget(RUN_LIMIT)
     network_settings = route_config()
     check_hook()
+    trusted_path(HOOK.with_name("rust-memory-probe"), stat.S_ISREG, 0o022)
     check_storage_verifier()
     check_user_namespace(budget)
     image = f"{IMAGE}@{request['digest']}"
@@ -967,8 +968,8 @@ def run_candidate(request, lock_fds=()):
             "--log-driver", "none",
             "--pids-limit", "256", "--memory", "2g", "--cpus", "2",
             "--tmpfs", f"/tmp:rw,nosuid,nodev,noexec,size={144 if route else 16}m",
-            "--user", "1500:1500",
-            "--entrypoint", "python"]
+            "--user", "10001:10001",
+            "--entrypoint", "/usr/local/bin/sixtyops-manager"]
     if route:
         args[:6] = ["create", "--name", route.route["name"], "--network", route.route["network_id"],
                     "--ip", route.route["address"], "--dns", "127.0.0.1"]
@@ -980,17 +981,17 @@ def run_candidate(request, lock_fds=()):
         if not labels or labels.get(RUN_LABEL) != run_id:
             raise BenchError("disposable volume name is occupied by a different run")
         args += ["--mount", f"type=volume,src={volume},dst={path},volume-nocopy"]
-    args += ["--env", "ADMIN_USERNAME=bench", "--env", "ADMIN_PASSWORD", image, "-m", "updater.app"]
+    args += [image]
     bootstrap = secrets.token_urlsafe(32)
-    options = {"timeout": 120, "env": {**os.environ, "ADMIN_PASSWORD": bootstrap}}
+    options = {"timeout": 120}
     candidate_id = (route.start(args, route.route["name"], **options) if route
                     else budget.docker(*args, **options))
     budget.docker(
-        "exec", candidate_id, "python", "-c",
-        "from pathlib import Path; from tempfile import TemporaryFile; "
-        "mapping = Path('/proc/self/uid_map').read_text().split(); "
-        "assert mapping[0] == '0' and int(mapping[1]) > 0; "
-        "[TemporaryFile(dir=path).close() for path in ('/app/data', '/app/firmware', '/app/backups')]",
+        "exec", candidate_id, "sh", "-ec",
+        'read -r inside outside count < /proc/self/uid_map; '
+        '[ "$inside" = 0 ] && [ "$outside" -gt 0 ]; '
+        'for dir in /app/data /app/firmware /app/backups; do '
+        'probe=$(mktemp "$dir/.write-test.XXXXXXXX"); rm -- "$probe"; done',
     )
     wait_health(budget, candidate_id)
     if route:

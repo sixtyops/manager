@@ -91,7 +91,7 @@ Run all of these before requesting review. Deterministic gates own pass/fail —
 
 ### Do
 
-- Register first, then parse, then prove. Registry entry, poll SQL, scrubber paths, backup query, `cpe_onboarding.rs` (for radios), and `v2.js` `VENDOR_LABEL` land in the same PR as the reader change.
+- Register first, then parse, then prove. Registry entry, poll SQL, scrubber paths, backup query, `cpe_onboarding.rs` (for radios), and `web/src/lib/api.js` `VENDOR_LABEL` land in the same PR as the reader change.
 - Fill out `docs/vendors/<vendor>.md` from `docs/vendors/_template.md` before coding Stage 1.
 - Keep capability flags honest: `false` until bench proof with two read-backs exists for that exact model.
 - Reuse `read_contract` (`Target`, `ExpectedIdentity`, `ReadOutcome`, `ReadError`, `tls`, `ssh`) and the single write executor for every vendor.

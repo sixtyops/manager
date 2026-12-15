@@ -1,13 +1,10 @@
 """Check public access to empty snapshot history."""
 
-import pytest
 
 from .auth import complete_setup, login
 
 
 def test_viewer_can_read_empty_snapshot_history(target, admin_password):
-    if target.name != "rust":
-        pytest.skip("This test uses the Rust inventory contract.")
 
     with target.start() as manager, manager.client() as admin, manager.client() as viewer:
         complete_setup(admin, admin_password)

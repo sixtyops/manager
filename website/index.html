@@ -635,7 +635,7 @@
       <div class="text-center mb-10">
         <p class="font-mono text-xs text-slate-400 tracking-wide mb-3">// install</p>
         <h2 class="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight mb-3">Install SixtyOps</h2>
-        <p class="text-slate-500">Recommended easy path: Debian 12 with the managed installer. Open the URL it prints, set an admin password, add your first AP, and the in-app app updater works out of the box.</p>
+        <p class="text-slate-500">Use the Debian installer to start Manager. Set up HTTPS on your reverse proxy before opening the console.</p>
       </div>
 
       <div class="bg-slate-900 rounded-lg p-5 sm:p-6 mb-6 overflow-x-auto" tabindex="0" role="region" aria-label="Debian installer command">
@@ -647,30 +647,16 @@
           <button type="button" data-copy="#install-cmd" class="copy-btn">Copy command</button>
         </div>
 <pre class="install-code font-mono text-sm leading-relaxed text-slate-100"><span class="text-slate-500"># Debian 12 recommended: installs Docker if needed, clones the repo,
-# starts the full stack, and enables one-click app updates in Settings</span>
+# and starts the Manager service.</span>
 <span id="install-cmd">curl -sSL https://raw.githubusercontent.com/sixtyops/manager/main/scripts/install.sh \
   | sudo bash</span>
 
-<span class="text-slate-500"># Then open https://&lt;your-server&gt; and create your admin password.
+<span class="text-slate-500"># Follow the deployment guide to set up HTTPS and create your admin account.
 # Need another distro or a manual setup? Use the deployment docs below.</span></pre>
       </div>
 
-      <div class="bg-slate-900 rounded-lg p-5 sm:p-6 mb-6 overflow-x-auto" tabindex="0" role="region" aria-label="Container image command">
-        <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 mb-2 text-xs font-mono text-slate-400">
-          <span>Container image: <span class="text-slate-100">ghcr.io/sixtyops/manager:v1.4.1-dev10</span></span>
-          <button type="button" data-copy="#docker-cmd" class="copy-btn">Copy command</button>
-        </div>
-<pre class="install-code font-mono text-sm leading-relaxed text-slate-100"><span class="text-slate-500"># Image-based install: you pull new tags and bring your own TLS proxy</span>
-<span id="docker-cmd">docker run -d --name sixtyops --restart unless-stopped \
-  -p 127.0.0.1:8000:8000 \
-  -v sixtyops-data:/app/data \
-  -v sixtyops-firmware:/app/firmware \
-  -v sixtyops-backups:/app/backups \
-  ghcr.io/sixtyops/manager:v1.4.1-dev10</span></pre>
-      </div>
       <p class="sr-only" role="status" aria-live="polite" id="copy-status"></p>
 
-      <p class="text-sm text-slate-500 text-center">Need Ubuntu or another Linux distro, or prefer image-based/manual updates?</p>
       <p class="text-sm text-center"><a href="https://github.com/sixtyops/manager/blob/main/docs/deployment.md" class="inline-flex items-center min-h-11 px-2 text-brand-700 hover:text-brand-800 font-medium">See deployment options</a></p>
 
       <p class="text-sm text-slate-500 text-center mt-3">Want help getting set up, or have a network bigger than a couple of sites? Alpha includes hands-on onboarding support.</p>
