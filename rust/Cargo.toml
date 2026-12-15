@@ -42,6 +42,7 @@ getrandom = "0.4"
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 reqwest = { version = "0.12", default-features = false, features = ["multipart", "rustls-tls-manual-roots-no-provider", "stream"] }
 russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "key-rsa"] }
+ring = { version = "0.17", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
