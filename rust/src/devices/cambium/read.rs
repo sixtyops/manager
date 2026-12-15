@@ -422,6 +422,10 @@ fn identity<'a>(
     target: &Target<'_>,
     firmware: &str,
 ) -> Result<(&'a Json, &'a str, Role), PollError> {
+    let mismatch = |reason: &'static str| {
+        tracing::warn!(reason, "cambium.identity_rejected");
+        PollError::from(ReadError::IdentityMismatch)
+    };
     if !flag(status.get("success"), 1) {
         return Err(ReadError::InvalidResponse.into());
     }
@@ -435,19 +439,35 @@ fn identity<'a>(
                 string(props, "cambiumDeviceSerialNumber").or_else(|| string(props, "cambiumESN"))
             })
         })
-        .ok_or(ReadError::IdentityMismatch)?;
-    let role = radio_role(props).ok_or(ReadError::IdentityMismatch)?;
-    if (!target.expected.model.eq_ignore_ascii_case("unknown") && role != target.expected.role)
-        || system_serial.is_some_and(|other| other != serial)
-        || target
-            .expected
-            .verified_serial
-            .as_deref()
-            .is_some_and(|verified| verified != serial)
-        || string(props, "cambiumCurrentuImageVersion").and_then(version_core)
-            != version_core(firmware)
+        .ok_or_else(|| {
+            mismatch(if runtime.is_some() {
+                "no_serial"
+            } else {
+                "no_serial_no_runtime"
+            })
+        })?;
+    let role = radio_role(props).ok_or_else(|| mismatch("role_unknown"))?;
+    if !target.expected.model.eq_ignore_ascii_case("unknown") && role != target.expected.role {
+        return Err(mismatch("role_changed"));
+    }
+    if system_serial.is_some_and(|other| other != serial) {
+        return Err(mismatch("serial_conflict"));
+    }
+    if target
+        .expected
+        .verified_serial
+        .as_deref()
+        .is_some_and(|verified| verified != serial)
     {
-        return Err(ReadError::IdentityMismatch.into());
+        return Err(mismatch("serial_changed"));
+    }
+    let running = string(props, "cambiumCurrentuImageVersion");
+    if running.and_then(version_core) != version_core(firmware) {
+        return Err(mismatch(match running {
+            None => "firmware_missing",
+            Some(value) if version_core(value).is_none() => "firmware_unparsed",
+            Some(_) => "firmware_differs",
+        }));
     }
 
     Ok((props, serial, role))
