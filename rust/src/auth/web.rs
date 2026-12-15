@@ -63,7 +63,13 @@ pub(crate) fn router(
         origin: public_origin.origin(),
         secure: public_origin.scheme() == "https",
     };
-    Router::new()
+    let router = Router::new();
+    #[cfg(manager_web)]
+    let router = router
+        .route("/next", get(next_console))
+        .route("/next/", get(next_console))
+        .route("/next/{asset}", get(next_asset));
+    router
         .route("/", get(home))
         .route("/static/v2.css", get(ui_css))
         .route("/static/v2.js", get(ui_js))
@@ -126,7 +132,8 @@ async fn require_session(
 }
 
 async fn protect(State(web): State<Web>, req: Request, next: Next) -> Response {
-    let dashboard = req.uri().path() == "/" && req.method() == axum::http::Method::GET;
+    let dashboard = matches!(req.uri().path(), "/" | "/next" | "/next/")
+        && req.method() == axum::http::Method::GET;
     let mut response = if !req.method().is_safe() && !matches_origin(req.headers(), &web.origin) {
         AuthError::Origin.into_response()
     } else {
@@ -250,11 +257,51 @@ async fn login_page(State(web): State<Web>) -> Result<Response, AuthError> {
 }
 
 async fn home(State(web): State<Web>, headers: HeaderMap) -> Result<Response, AuthError> {
-    match web.auth.me(session(&headers)).await {
-        Ok(_) => Ok(Html(include_str!("../ui/assets/index.html")).into_response()),
+    const HOME: &str = include_str!("../ui/assets/index.html");
+    #[cfg(manager_web)]
+    static DASHBOARD: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| HOME.replace(r#"href="/next" hidden"#, r#"href="/next""#));
+    #[cfg(not(manager_web))]
+    let dashboard = HOME;
+    #[cfg(manager_web)]
+    let dashboard = DASHBOARD.as_str();
+    console(&web, &headers, dashboard).await
+}
+
+#[cfg(manager_web)]
+async fn next_console(State(web): State<Web>, headers: HeaderMap) -> Result<Response, AuthError> {
+    console(
+        &web,
+        &headers,
+        include_str!("../../../web/build/index.html"),
+    )
+    .await
+}
+
+async fn console(
+    web: &Web,
+    headers: &HeaderMap,
+    html: &'static str,
+) -> Result<Response, AuthError> {
+    match web.auth.me(session(headers)).await {
+        Ok(_) => Ok(Html(html).into_response()),
         Err(AuthError::Unauthenticated) => Ok(found("/login")),
         Err(error) => Err(error),
     }
+}
+
+#[cfg(manager_web)]
+async fn next_asset(Path(asset): Path<String>) -> Response {
+    let (mime, content) = match asset.as_str() {
+        "start.js" => (
+            "text/javascript",
+            include_str!("../../../web/build/start.js"),
+        ),
+        "app.js" => ("text/javascript", include_str!("../../../web/build/app.js")),
+        "app.css" => ("text/css", include_str!("../../../web/build/app.css")),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    ([(header::CONTENT_TYPE, mime)], content).into_response()
 }
 
 async fn ui_css() -> impl IntoResponse {

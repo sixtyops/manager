@@ -1,0 +1,34 @@
+<script module>
+  const paths = {
+    fleet: 'M9 3h6v5H9zM2 16h7v5H2zm13 0h7v5h-7zM12 8v4m-7 4v-4h14v4',
+    firmware: 'M12 3v12m-5-5 5 5 5-5M3 15v5h18v-5',
+    more: 'M4 12a1 1 0 1 0 2 0 1 1 0 1 0-2 0m7 0a1 1 0 1 0 2 0 1 1 0 1 0-2 0m7 0a1 1 0 1 0 2 0 1 1 0 1 0-2 0',
+    backup: 'M3 5h18v5H3zm2 5v11h14V10m-9 5h4',
+    site: 'M12 22S4 14 4 9a8 8 0 1 1 16 0c0 5-8 13-8 13zM9 9a3 3 0 1 0 6 0 3 3 0 1 0-6 0',
+    progress: 'M5 20V9m7 11V4m7 16v-7',
+    search: 'M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0M16 16l6 6',
+    monitor: 'M2 12h4l3-8 5 16 3-8h5',
+    radio:
+      'M4 6a11 11 0 0 0 0 12M20 6a11 11 0 0 1 0 12M8 8a6 6 0 0 0 0 8M16 8a6 6 0 0 1 0 8M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+    bell: 'M4 17h16l-2-3V9a6 6 0 0 0-12 0v5zM10 20q2 2 4 0',
+    home: 'M3 5q0-2 2-2h5v7H3zM14 3h5q2 0 2 2v5h-7zM3 14h7v7H5q-2 0-2-2zM14 14h7v5q0 2-2 2h-5z',
+    timing: 'M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M12 6.5V12l4 2.5',
+    versions: 'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
+    config:
+      'M3 6h3m4 0h11M3 18h11m4 0h3M3 12h7m4 0h7M10 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0M18 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+    drift: 'M3 7h17l-4-4m5 14H4l4 4',
+    offline: 'M2 2l20 20M2 8q1-1 3-2m4-2q7-1 13 4M5 12q2-2 5-2m5 0 4 2M8 16q4-3 8 0M12 20h.1',
+    hold: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M10 9v6m4-6v6',
+    chev: 'M9 5l7 7-7 7',
+    arrow: 'M3 12h18m-7-7 7 7-7 7',
+    lock: 'M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0v3M12 15v2',
+    check: 'M4 12l5 5L20 6',
+    pin: 'M14 3l7 7-4 1-4 5v4l-9-9h4l5-4zM9 15l-6 6',
+  };
+</script>
+
+<script>
+  let { name, tone = name === 'chev' ? 'chev' : '' } = $props();
+</script>
+
+<svg class="icon {tone}" viewBox="0 0 24 24" aria-hidden="true"><path d={paths[name]} /></svg>

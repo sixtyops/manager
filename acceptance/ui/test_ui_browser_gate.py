@@ -1231,3 +1231,195 @@ def test_overview_schedule_and_pace(manager, admin_client):
             assert not errors
         finally:
             browser.close()
+
+
+@pytest.mark.known_bug(
+    reason="Python v1 does not serve the SvelteKit console.",
+    issue="https://github.com/sixtyops/manager/issues/1499",
+)
+@pytest.mark.parametrize("width,height", [(1440, 900), (1280, 800), (890, 626), (466, 678)])
+def test_next_console(manager, admin_client, width, height):
+    from playwright.sync_api import expect
+
+    from acceptance.test_inventory import verify_inventory_recovery
+
+    with manager.client() as guest:
+        assert guest.get("/next", follow_redirects=False).headers["location"] == "/login"
+    verify_inventory_recovery(admin_client)
+    site = admin_client.post("/api/sites", json={"name": "North ridge"})
+    assert site.status_code == 200
+    fields = {
+        "site_id": site.json()["id"], "vendor": "tachyon", "model": "TNA-301",
+        "username": "test", "password": "synthetic-device-password",
+    }
+    parent = admin_client.post("/api/devices", json={**fields, "ip": "192.0.2.31", "role": "ap"})
+    assert parent.status_code == 200
+    assert admin_client.post("/api/devices", json={
+        **fields, "ip": "192.0.2.32", "role": "cpe", "parent_device_id": parent.json()["id"],
+    }).status_code == 200
+    assert admin_client.post("/api/standards", json={
+        "scope": {"level": "global", "id": "all"}, "fields": {"ntp": "time.example"},
+    }).status_code == 201
+    shell = admin_client.get("/next")
+    assert shell.status_code == 200
+    assert shell.headers["content-security-policy"] == admin_client.get("/").headers["content-security-policy"]
+    assert '<script src="/next/start.js">' in shell.text
+    assert admin_client.get("/next/missing.js").status_code == 404
+    with sync_playwright() as playwright:
+        browser = _launch_browser(playwright)
+        try:
+            context = browser.new_context(viewport={"width": width, "height": height})
+            context.add_cookies([{
+                "name": "session_id",
+                "value": admin_client.cookies["session_id"],
+                "url": manager.url,
+            }])
+            page = context.new_page()
+            page.set_default_timeout(5000)
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+            page.on("response", lambda res: errors.append(res.url) if res.status >= 400 else None)
+            page.add_init_script("""
+                window.policyErrors = [];
+                document.addEventListener("securitypolicyviolation", e => policyErrors.push(e.violatedDirective));
+            """)
+            page.goto(f"{manager.url}/#overview", wait_until="networkidle")
+            page.get_by_role("link", name="Open new console").click()
+            expect(page).to_have_url(f"{manager.url}/next/")
+            page.wait_for_load_state("networkidle")
+            assert not errors, errors
+            main = page.get_by_role("main")
+            nav = page.get_by_role("navigation", name="Main")
+
+            def click(name, root=main):
+                root.get_by_role("button", name=name, exact=True).click()
+
+            def check(label):
+                title = {"Firmware": "Versions", "Backups": "Configuration backups", "Enabled schedule": "Overview"}.get(label, label)
+                expect(main.get_by_role("heading", level=1)).to_have_text(title)
+                expect(main.get_by_role("status")).to_have_count(0)
+                expect(main.get_by_role("alert")).to_have_count(0)
+                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), label
+                assert not page.evaluate("window.policyErrors"), label
+                assert not errors, errors
+                _assert_axe_clean(page, label)
+                if output := os.environ.get("MANAGER_UI_SCREENSHOT_DIR"):
+                    Path(output).mkdir(parents=True, exist_ok=True)
+                    name = label.lower().replace(" ", "-")
+                    page.screenshot(path=str(Path(output) / f"next-{width}-{name}.png"), full_page=True)
+
+            expect(main.get_by_text("Schedule off")).to_be_visible()
+            check("Overview")
+            click("Global Stop", page)
+            page.keyboard.press("Escape")
+            assert admin_client.get("/api/config/stop").json()["stopped"] is False
+            for toggle, confirm, stopped in (
+                ("Global Stop", "Activate Global Stop", True),
+                ("Resume operations", "Resume operations", False),
+            ):
+                click(toggle, page)
+                dialog = page.get_by_role("dialog")
+                dialog.get_by_label("Reason").fill("Browser test")
+                click(confirm, dialog)
+                expect(dialog).not_to_be_visible()
+                assert admin_client.get("/api/config/stop").json()["stopped"] is stopped
+            for name, label in (("offline", "Fleet alerts"), ("Config drift", "Config drift"), ("Review plan", "Plan review")):
+                main.get_by_role("button", name=name).click()
+                check(label)
+                click("Overview", nav)
+            for label in ("Fleet", "Config", "Firmware"):
+                click(label, nav)
+                check(label)
+                if label == "Fleet":
+                    main.get_by_role("button", name="North ridge").click()
+                    main.locator("summary").filter(has_text="192.0.2.31").click()
+                    main.locator("summary").filter(has_text="192.0.2.32").click()
+                    expect(main.get_by_role("link", name="192.0.2.32")).to_have_attribute("href", "https://192.0.2.32/")
+                    check(label)
+                if label == "Config":
+                    main.get_by_role("button", name="Unknown", exact=True).click()
+                    main.get_by_role("button", name="ntp 192.0.2.31").click()
+                    expect(main.get_by_text("Effective · all")).to_be_visible()
+                    check(label)
+            for label in ("Safeguards", "Progress", "Timing"):
+                click(label)
+                check(label)
+            main.get_by_role("combobox", name="Start", exact=True).select_option("2")
+            main.get_by_role("combobox", name="End", exact=True).select_option("5")
+            main.get_by_label("Time zone").fill("America/Chicago")
+            click("Tue")
+            main.get_by_label("Maintenance window").check()
+            click("Review changes")
+            click("Save changes", page.get_by_role("dialog"))
+            expect(page.get_by_role("dialog")).not_to_be_visible()
+            saved = admin_client.get("/api/settings").json()["settings"]
+            assert saved["schedule_days"] == "tue"
+            assert saved["schedule_start_hour"] == "2"
+            click("Overview", nav)
+            pace = main.get_by_role("slider", name="Pace", exact=False)
+            expect(pace).to_have_value("30")
+            pace.press("ArrowRight")
+            click("Save pace")
+            click("Save limit", page.get_by_role("dialog"))
+            expect(page.get_by_role("dialog")).not_to_be_visible()
+            assert admin_client.get("/api/settings").json()["settings"]["firmware_window_ramp_minutes"] == "[31,120]"
+            check("Enabled schedule")
+            click("More", nav)
+            check("More")
+            for label in ("Activity history", "Backups", "Arming keys", "System settings"):
+                main.get_by_role("button", name=label).click()
+                check(label)
+                click("More", nav)
+            click("Firmware", nav)
+            main.get_by_role("link", name="Upload, approve", exact=False).click()
+            expect(page.get_by_role("tabpanel", name="Firmware & Rollouts")).to_be_visible()
+            assert not errors, errors
+        finally:
+            browser.close()
+
+
+@pytest.mark.known_bug(
+    reason="Python v1 does not serve the SvelteKit console.",
+    issue="https://github.com/sixtyops/manager/issues/1499",
+)
+@pytest.mark.parametrize("role", ["viewer", "operator"])
+def test_next_console_non_admin(manager, admin_client, admin_password, role):
+    from playwright.sync_api import expect
+
+    from acceptance.auth import login
+
+    assert admin_client.post("/api/users", json={
+        "username": role, "password": admin_password, "role": role,
+    }).status_code == 200
+    with manager.client() as client, sync_playwright() as playwright:
+        login(client, role, admin_password)
+        browser = _launch_browser(playwright)
+        try:
+            context = browser.new_context()
+            context.add_cookies([{
+                "name": "session_id",
+                "value": client.cookies["session_id"],
+                "url": manager.url,
+            }])
+            page = context.new_page()
+            errors = []
+            page.on("response", lambda res: errors.append(res.url) if res.status >= 400 else None)
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.goto(f"{manager.url}/next/", wait_until="networkidle")
+            expect(page.get_by_text("Stop clear")).to_be_visible()
+            expect(page.get_by_role("button", name="Global Stop")).to_have_count(0)
+            nav = page.get_by_role("navigation", name="Main")
+            nav.get_by_role("button", name="Firmware").click()
+            expect(page.get_by_text("An administrator can review", exact=False)).to_be_visible()
+            page.get_by_role("button", name="Timing").click()
+            expect(page.get_by_label("Maintenance window")).to_be_disabled()
+            expect(page.get_by_role("button", name="Review changes")).to_have_count(0)
+            nav.get_by_role("button", name="More").click()
+            expect(page.get_by_role("button", name="System settings")).to_be_visible()
+            expect(page.get_by_role("button", name="Arming keys")).to_have_count(0)
+            page.get_by_role("button", name="Sign out").click()
+            expect(page).to_have_url(f"{manager.url}/login")
+            assert not errors, errors
+        finally:
+            browser.close()

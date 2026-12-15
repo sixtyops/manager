@@ -4,6 +4,7 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - 'web/**'
       - 'rust/**'
       - 'acceptance/**'
       - 'tests/**'
@@ -12,6 +13,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'web/**'
       - 'rust/**'
       - 'acceptance/**'
       - 'tests/**'
@@ -43,6 +45,16 @@ jobs:
           rustup target add x86_64-unknown-linux-musl
           sudo apt-get update
           sudo apt-get install -y musl-tools
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Build the embedded console
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          npm run check
+          npm test
+          npm run build
       - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
         with:
           workspaces: rust
