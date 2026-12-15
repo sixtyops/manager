@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SixtyOps Manager · YubiKey Arming and Config Compliance (2.1 mockup)</title>
+<title>SixtyOps Manager · Config Compliance (2.1 mockup)</title>
 <link rel="stylesheet" href="mock.css">
 </head>
 <body>
@@ -13,8 +13,8 @@
     <nav class="tabs" role="tablist" aria-label="Console sections">
       <button class="tab" role="tab" aria-selected="false">Fleet</button>
       <button class="tab" role="tab" aria-selected="false">Firmware &amp; Rollouts</button>
-      <button class="tab" role="tab" aria-selected="false">Config Compliance</button>
-      <button class="tab" role="tab" aria-selected="true">YubiKey Arming</button>
+      <button class="tab" role="tab" aria-selected="true">Config Compliance</button>
+      <button class="tab" role="tab" aria-selected="false">YubiKey Arming</button>
       <button class="tab" role="tab" aria-selected="false">Audit</button>
       <button class="tab" role="tab" aria-selected="false">Settings</button>
     </nav>
@@ -36,33 +36,10 @@
     <button class="kpi"><span class="l">Ready YubiKeys</span><span class="v">2</span></button>
   </section>
 
-  <div class="grid2">
-    <section class="panel" aria-labelledby="arm-h">
-      <div class="head">
-        <div><h2 id="arm-h">Hardware YubiKey arming</h2><p class="sub">A radio write runs only after a key touch bound to that plan and window.</p></div>
-        <button class="btn primary sm">Register a YubiKey</button>
-      </div>
-      <div class="tablewrap">
-        <table class="keys">
-          <thead><tr><th>Key</th><th>Holder</th><th>Added</th><th>Last touch</th><th></th></tr></thead>
-          <tbody>
-            <tr><td><span class="pill ok">✓ ready</span> Ops desk A <span class="sub">USB</span></td><td>ops@treehouse</td><td>2026-11-02</td><td>Today 09:12 CT</td><td><button class="btn ghost sm">Revoke…</button></td></tr>
-            <tr><td><span class="pill ok">✓ ready</span> Field laptop <span class="sub">NFC</span></td><td>tech2@treehouse</td><td>2026-11-20</td><td>Tue 9 Dec 03:01 CT</td><td><button class="btn ghost sm">Revoke…</button></td></tr>
-          </tbody>
-        </table>
-      </div>
-      <h3>Armed work</h3>
-      <div class="stack">
-        <div class="list-item"><span class="pill info">● armed</span><span class="grow"><strong>Tue 16 Dec 03:00 window</strong> · 12 CPEs, 3 APs · plan 7f3a…c912</span><span class="sub">Ops desk A · expires Tue 04:00 CT</span><button class="btn ghost sm">Disarm…</button></div>
-        <div class="list-item"><span class="pill">○ waiting</span><span class="grow"><strong>Set syslog on 3 radios</strong> · config job · plan 2c81…e04f</span><span class="sub">Blocked by Global Stop</span><button class="btn sm" disabled>Touch YubiKey</button></div>
-      </div>
-      <p class="sub">Global Stop is on. Resume writes from the top rail before you arm new work.</p>
-    </section>
-
-    <section class="panel" aria-labelledby="cc-h">
+  <div class="grid2 wide"><section class="panel" aria-labelledby="cc-h">
       <div class="head">
         <div><h2 id="cc-h">Config compliance</h2><p class="sub">Compared to standards 09:41 CT. 41 of 44 radios match.</p></div>
-        <button class="btn sm">Edit standards</button>
+        
       </div>
       <div class="filters" role="group" aria-label="Filter">
         <button aria-pressed="true">Out of sync 3</button>
@@ -86,12 +63,28 @@
         <span class="sub">Preview shows each write, then opens YubiKey arming. Manager reads each radio back after the write.</span>
       </div>
     </section>
+  
+    <section class="panel" aria-labelledby="st-h">
+      <div class="head"><div><h2 id="st-h">Standards</h2><p class="sub">Most specific scope wins.</p></div><button class="btn sm">Edit standards</button></div>
+      <div class="tablewrap">
+        <table class="scopes">
+          <thead><tr><th>Scope</th><th>Settings</th><th>Radios</th></tr></thead>
+          <tbody>
+            <tr><td>Global</td><td>NTP, SNMP community, syslog</td><td class="num">44</td></tr>
+            <tr><td>Tachyon</td><td>SNMP location format</td><td class="num">31</td></tr>
+            <tr><td>Site · Ridge North</td><td>syslog server</td><td class="num">22</td></tr>
+            <tr><td>Site · Mill Creek</td><td>syslog server</td><td class="num">18</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="sub">Drafts from new radios wait for your approval. None waiting.</p>
+    </section>
   </div>
 </main>
 
 <footer class="bottom" role="status">
   <span><span class="dot ok"></span>Live link up · polled 09:41:08 CT</span>
-  <span>No rollout running · next window Tue 16 Dec 03:00 to 04:00 CT · armed</span>
+  <span>No rollout running · next window Tue 16 Dec 03:00 to 04:00 CT · armed, held by Global Stop</span>
   <span class="right">Global Stop ON since 09:35 CT by ops@treehouse: “tower power work”</span>
 </footer>
 </body>

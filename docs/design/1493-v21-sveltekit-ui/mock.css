@@ -204,3 +204,7 @@ body { position: relative; }
 .scrim { position: absolute; }
 .drawer { position: absolute; bottom: auto; height: 100vh; }
 .tabs { mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
+.grid2.wide { grid-template-columns: 3fr 2fr; }
+@media (max-width: 1024px) { .grid2.wide { grid-template-columns: 1fr; } }
+table.scopes { min-width: 0; }
+table.keys { min-width: 560px; }
