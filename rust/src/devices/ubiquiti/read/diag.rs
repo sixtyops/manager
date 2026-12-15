@@ -28,6 +28,7 @@ const ALLOWED_KEYS: &[&str] = &[
     "channel",
     "cidr",
     "clients",
+    "common",
     "config",
     "connected",
     "cookie",
@@ -261,6 +262,13 @@ fn describe(value: &Value, depth: usize) -> String {
     }
 }
 
+pub(super) fn station_summary(row: Option<&Value>) -> String {
+    row.map_or_else(
+        || "empty_table".to_owned(),
+        |value| describe_first(value, 0),
+    )
+}
+
 fn describe_first(value: &Value, depth: usize) -> String {
     match value {
         Value::Object(map) => describe_object(map, true),
@@ -291,6 +299,17 @@ mod tests {
             !summary.contains("AA:BB"),
             "summary leaked a value: {summary}"
         );
+    }
+
+    #[test]
+    fn station_summary_distinguishes_empty_and_rejected_without_payload_data() {
+        assert_eq!(super::station_summary(None), "empty_table");
+        let row = serde_json::json!({
+            "mac": "AA:BB", "remote": {"ip": "192.0.2.1"}, (SECRET): "admin"
+        });
+        let summary = super::station_summary(Some(&row));
+        assert_eq!(summary, "mac:str,remote:obj+other:1");
+        assert_secret_free(&summary);
     }
 
     #[test]

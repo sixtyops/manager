@@ -40,6 +40,8 @@ def handler(mode, traffic):
         or mode in {"dual_radio", "all_disabled", "ap_conflict"}
     )
     model = "Wave-AP" if ap else "Wave-Nano"
+    if mode == "ap_peers_micro":
+        model = "Wave-AP-Micro"
     identity = {"family": "wave", "model": model}
     export = AP_EXPORT if ap else CPE_EXPORT
 
@@ -91,6 +93,15 @@ def handler(mode, traffic):
                     if active_token is None or self.headers.get("x-auth-token") != active_token:
                         return self.reply({"error": "unauthorized"}, 401)
                     if path == STATISTICS:
+                        if mode == "ap_peers_micro":
+                            return self.reply([{"wireless": {"peers": [{
+                                "common": {
+                                    "identification": {"mac": "ac:8b:a9:bf:c7:98"},
+                                    "mgmtIp": "192.0.2.52",
+                                },
+                                "local": [{}, {}],
+                                "remote": [{}, {}],
+                            }]}}])
                         if mode == "ap_peers_statistics":
                             return self.reply([
                                 {"wireless": {"stations": [
@@ -124,6 +135,7 @@ def handler(mode, traffic):
                 value["identification"].update(identity)
                 value["identification"]["serialNumber"] = "FIXTURE-SERIAL"
                 mac_modes = {
+                    "ap_peers_micro": "ac:8b:a9:bf:c7:95",
                     "mac_only": "ac:8b:a9:bf:c7:95",
                     "mac_malformed": "ac:8b:a9:bf:c7:9g",
                     "mac_zero": "00:00:00:00:00:00",
