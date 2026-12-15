@@ -227,6 +227,33 @@ mod tests {
         }));
     }
 
+    #[tokio::test]
+    async fn device_roles_table_matches_role_all_and_devices_reference_it() {
+        let database = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&database).await.unwrap();
+        let mut stored: Vec<String> = sqlx::query_scalar("SELECT role FROM device_roles")
+            .fetch_all(&database)
+            .await
+            .unwrap();
+        stored.sort();
+        let mut expected: Vec<String> =
+            Role::ALL.iter().map(|role| role.key().to_owned()).collect();
+        expected.sort();
+        assert_eq!(stored, expected);
+        let references: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pragma_foreign_key_list('devices')
+             WHERE \"table\" = 'device_roles' AND \"from\" = 'role' AND \"to\" = 'role'",
+        )
+        .fetch_one(&database)
+        .await
+        .unwrap();
+        assert_eq!(references, 1);
+    }
+
     #[test]
     fn chr_is_poll_only_and_cannot_be_a_radio() {
         assert!(find_model("MikroTik", "chr").is_some_and(|spec| {

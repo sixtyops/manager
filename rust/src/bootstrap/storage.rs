@@ -48,13 +48,20 @@ impl Database {
     }
 }
 
+/// Migrations that rebuild `devices`. Each runs alone with foreign keys off.
+const REBUILD_MIGRATIONS: [i64; 2] = [36, 42];
+
 pub(crate) async fn migrate(database: &SqlitePool) -> Result<(), sqlx::migrate::MigrateError> {
     // SQLite ignores changes to foreign_keys inside a transaction. Isolate the
     // device rebuild and discard its connection even if a migration fails.
     let mut connection = database.acquire().await?;
     connection.close_on_drop();
-    for target in [35, 36, i64::MAX] {
-        if target == 36 {
+    let targets = REBUILD_MIGRATIONS
+        .into_iter()
+        .flat_map(|version| [(version - 1, false), (version, true)])
+        .chain([(i64::MAX, false)]);
+    for (target, rebuild) in targets {
+        if rebuild {
             sqlx::query("PRAGMA foreign_keys = OFF")
                 .execute(&mut *connection)
                 .await?;
@@ -62,7 +69,7 @@ pub(crate) async fn migrate(database: &SqlitePool) -> Result<(), sqlx::migrate::
         let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
         MIGRATIONS.run_to(target, &mut *tx).await?;
         tx.commit().await?;
-        if target == 36 {
+        if rebuild {
             sqlx::query("PRAGMA foreign_keys = ON")
                 .execute(&mut *connection)
                 .await?;
