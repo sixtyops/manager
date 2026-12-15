@@ -15,13 +15,20 @@
       <span>SixtyOps Manager</span>
     </a>
     <nav class="tabs" role="tablist" aria-label="Console sections">
-      <button type="button" class="tab" role="tab" id="tab-overview" aria-selected="false" aria-controls="panel-overview" data-tab="overview">Overview</button>
-      <button type="button" class="tab" role="tab" id="tab-fleet" aria-selected="true" aria-controls="panel-fleet" data-tab="fleet">Fleet</button>
-      <button type="button" class="tab" role="tab" id="tab-firmware" aria-selected="false" aria-controls="panel-firmware" data-tab="firmware" aria-label="Firmware &amp; Rollouts">Firmware<span> &amp; Rollouts</span></button>
-      <button type="button" class="tab" role="tab" id="tab-compliance" aria-selected="false" aria-controls="panel-compliance" data-tab="compliance" aria-label="Config Compliance">Config<span> Compliance</span></button>
-      <button type="button" class="tab" role="tab" id="tab-arming" aria-selected="false" aria-controls="panel-arming" data-tab="arming" aria-label="Hardware YubiKey Arming"><span>Hardware </span>YubiKey<span> Arming</span></button>
-      <button type="button" class="tab" role="tab" id="tab-audit" aria-selected="false" aria-controls="panel-audit" data-tab="audit">Audit</button>
-      <button type="button" class="tab" role="tab" id="tab-settings" aria-selected="false" aria-controls="panel-settings" data-tab="settings">Settings</button>
+      <button type="button" class="tab" role="tab" id="tab-overview" aria-selected="false" aria-controls="panel-overview" data-tab="overview" aria-label="Overview" title="Overview">
+        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h10v10H3zM17 3h4v6h-4zM3 17h10v4H3zM17 13h4v8h-4z"/></svg>Overview</button>
+      <button type="button" class="tab" role="tab" id="tab-fleet" aria-selected="true" aria-controls="panel-fleet" data-tab="fleet" aria-label="Fleet" title="Fleet">
+        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6v5H9zM3 16h6v5H3zM15 16h6v5h-6zM12 8v4m-6 4v-4h12v4"/></svg>Fleet</button>
+      <button type="button" class="tab" role="tab" id="tab-firmware" aria-selected="false" aria-controls="panel-firmware" data-tab="firmware" aria-label="Firmware &amp; Rollouts" title="Firmware">
+        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m-5 5 5-5 5 5M4 15v5h16v-5"/></svg>Firmware<span> &amp; Rollouts</span></button>
+      <button type="button" class="tab" role="tab" id="tab-compliance" aria-selected="false" aria-controls="panel-compliance" data-tab="compliance" aria-label="Config Compliance" title="Config">
+        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m6 0h8M3 17h8m6 0h4M7 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0M11 17a3 3 0 1 0 6 0 3 3 0 1 0-6 0"/></svg>Config<span> Compliance</span></button>
+      <button type="button" class="tab" role="tab" id="tab-arming" aria-selected="false" aria-controls="panel-arming" data-tab="arming" aria-label="Hardware YubiKey Arming" title="YubiKey">
+        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 13a6 6 0 1 1 3 3l-5 5H3v-4l2-2h3v-2zM17 7h.1"/></svg><span>Hardware </span>YubiKey<span> Arming</span></button>
+      <button type="button" class="tab" role="tab" id="tab-audit" aria-selected="false" aria-controls="panel-audit" data-tab="audit" aria-label="Audit" title="Audit">
+        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10a9 9 0 1 1 2 8M3 5v5h5m4-3v6l3 2"/></svg>Audit</button>
+      <button type="button" class="tab" role="tab" id="tab-settings" aria-selected="false" aria-controls="panel-settings" data-tab="settings" aria-label="Settings" title="Settings">
+        <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4l1-2h4l1 2 2 1 3 .1 2 4-2 2v2l2 2-2 4-3-.1-2 1-1 2h-4l-1-2-2-1-3 .1-2-4 2-2v-2L2 9l2-4 3 .1zM8.5 12a3.5 3.5 0 1 0 7 0 3.5 3.5 0 1 0-7 0"/></svg>Settings</button>
     </nav>
     <div class="identity">
       <button type="button" id="stop-action" class="button danger small">Global Stop</button>
@@ -105,49 +112,89 @@
     </section>
 
     <section class="tab-panel" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" hidden>
-      <div class="overview-line">
-        <button type="button" class="button" id="overview-health">Checking sites…</button>
-        <button type="button" class="button" id="overview-pins" hidden></button>
-        <button type="button" class="button" id="overview-drift">Checking config…</button>
-      </div>
+      <button type="button" class="button" id="overview-pins" hidden></button>
       <div id="overview-error" class="inline-alert danger" role="alert" hidden></div>
       <p id="overview-status" role="status"></p>
-      <div class="overview-layout" id="overview-data" hidden>
-        <div class="overview-plan">
-          <button type="button" class="window-card" id="overview-timing">
-            <span class="overview-line"><span id="overview-window-label">Next window</span><span id="overview-date"></span></span>
-            <strong id="overview-time"></strong>
-            <span id="overview-cutoff"></span>
-            <span class="night-strip" id="overview-nights"></span>
+      <div class="overview-top">
+        <button type="button" class="tile window-card" id="overview-timing" hidden>
+          <svg class="night-sky" viewBox="0 0 180 150" aria-hidden="true" fill="currentColor">
+            <path class="crescent" d="M124 14a30 30 0 1 0 34 40 33 33 0 0 1-34-40Z"/>
+            <path d="m76 19 2 6 6 2-6 2-2 6-2-6-6-2 6-2Zm89 7 1 4 4 1-4 1-1 4-1-4-4-1 4-1ZM95 61l1 4 4 1-4 1-1 4-1-4-4-1 4-1Z"/>
+            <circle cx="52" cy="39" r="1.6"/><circle cx="153" cy="19" r="1.4"/><circle cx="99" cy="8" r="1.2"/>
+            <path class="far-hill" d="M0 150q51-78 118-44 28-25 62-19v63Z"/>
+            <path class="hill" d="M0 150q61-37 91-29 48-2 89-19v48Z"/>
+            <g transform="translate(122 90)" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+              <path d="M-8 31 0 0l8 31M-5 21h10M-10-9q-8 9 0 18M10-9q8 9 0 18M-16-15q-14 15 0 30M16-15q14 15 0 30"/>
+              <circle r="3" fill="currentColor"/>
+            </g>
+          </svg>
+          <span class="window-day"><span id="overview-window-label"></span> <span id="overview-date"></span></span>
+          <strong id="overview-time"></strong>
+          <span class="window-link"><span id="overview-cutoff"></span>
+            <svg class="tile-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 16 12-12a3 3 0 0 1 4 4L8 20l-5 1Zm10-10 4 4"/></svg>
+          </span>
+        </button>
+        <div class="overview-health">
+          <button type="button" class="tile stat-tile" id="overview-health">
+            <svg class="tile-icon" viewBox="0 0 32 32" aria-hidden="true"><path d="M11 28 16 12l5 16M12 23h8M10 6a9 9 0 0 0 0 12M22 6a9 9 0 0 1 0 12M6 3a14 14 0 0 0 0 18M26 3a14 14 0 0 1 0 18"/><circle cx="16" cy="12" r="2" fill="currentColor"/></svg>
+            <strong>—</strong><span>Sites online</span>
           </button>
-          <div class="overview-card" id="overview-projection">
+          <button type="button" class="tile stat-tile" id="overview-customers">
+            <svg class="tile-icon" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="16" width="28" height="12" rx="3"/><path d="M6 16 4 4m22 12 2-12M7 22h1m4 0h1m4 0h1m5 0h2"/></svg>
+            <strong>—</strong><span>CPEs online</span>
+          </button>
+          <button type="button" class="tile stat-tile" id="overview-drift">
+            <svg class="tile-icon" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 9h5m7 0h12M4 23h12m7 0h5"/><circle cx="12" cy="9" r="3.5"/><circle cx="20" cy="23" r="3.5"/></svg>
+            <strong>—</strong><span>Config drift</span>
+          </button>
+        </div>
+      </div>
+      <div class="overview-layout" id="overview-data" hidden>
+        <div class="overview-plan" id="overview-projection">
+          <button type="button" class="tile" id="overview-finish-tile" popovertarget="overview-explanation" title="Estimate details">
+            <span>Est. finish <svg class="tile-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.2"/></svg></span>
+            <strong id="overview-finish" aria-live="polite"></strong>
+          </button>
+          <div id="overview-explanation" popover>
+            <button type="button" popovertarget="overview-explanation" popovertargetaction="hide" class="button" aria-label="Close estimate details">×</button>
+            <strong>Estimate details</strong><p id="overview-basis"></p>
+          </div>
+          <div class="tile" id="overview-speed">
             <div class="overview-line">
-              <span>Estimated finish</span>
-              <strong id="overview-finish" aria-live="polite"></strong>
-            </div>
-            <div class="overview-line">
-              <label for="overview-pace">Pace · first window</label>
+              <label for="overview-pace">Pace<span> · first window</span></label>
               <output for="overview-pace" id="overview-limit"></output>
             </div>
+            <input type="range" min="30" max="120" step="1" id="overview-pace" aria-label="Pace · first window">
             <span id="overview-lock" class="subcopy"></span>
-            <input type="range" min="30" max="120" step="1" id="overview-pace">
-            <div class="overview-line">
-              <details><summary>Estimate details</summary><p id="overview-basis"></p></details>
-              <button type="button" class="button primary" id="overview-save" hidden>Save pace</button>
-            </div>
-            <div id="overview-save-error" role="alert" class="inline-alert danger" hidden></div>
+            <button type="button" class="button primary" id="overview-save" hidden>Save pace</button>
           </div>
-          <button type="button" class="button" id="overview-review">Review plan</button>
+          <div id="overview-save-error" role="alert" class="inline-alert danger" hidden></div>
+          <div class="tile" id="overview-night-card">
+            <span>Updates/night</span>
+            <div id="overview-nights"></div>
+          </div>
+          <button type="button" class="tile" id="overview-review">
+            <svg class="tile-icon" viewBox="0 0 32 32" aria-hidden="true"><path d="M10 6H6v23h20V6h-4M11 13h10M11 18h10M11 23h5"/><rect x="11" y="3" width="10" height="6" rx="2"/></svg>
+            <strong></strong><span>Review plan</span>
+          </button>
         </div>
-        <section class="overview-card overview-history" aria-label="Activity history">
-          <div class="overview-options" id="overview-metrics" role="group" aria-label="Activity">
-            <button type="button" aria-pressed="true">Updates</button>
-            <button type="button" aria-pressed="false">Config fixes</button>
-            <button type="button" aria-pressed="false">Failures</button>
-          </div>
-          <div class="overview-line" aria-live="polite">
-            <strong id="overview-total"></strong>
-            <span id="overview-prior"></span>
+        <section class="tile overview-history" aria-label="Activity history">
+          <div class="history-heading">
+            <div class="history-stat" aria-live="polite">
+              <strong id="overview-total"></strong>
+              <span id="overview-prior"></span>
+            </div>
+            <div class="overview-options" id="overview-metrics" role="group" aria-label="Activity">
+              <button type="button" aria-pressed="true" aria-label="Updates" title="Updates">
+                <svg class="tile-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m-5 5 5-5 5 5M4 15v5h16v-5"/></svg><span>Updates</span>
+              </button>
+              <button type="button" aria-pressed="false" aria-label="Config fixes" title="Config fixes">
+                <svg class="tile-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 6v6q1 6 9 10 8-4 9-10V6ZM8 12l3 3 5-6"/></svg><span>Config fixes</span>
+              </button>
+              <button type="button" aria-pressed="false" aria-label="Failures" title="Failures">
+                <svg class="tile-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 1 21h22ZM12 10v4m0 3v.3"/></svg><span>Failures</span>
+              </button>
+            </div>
           </div>
           <div id="overview-chart"></div>
           <div class="overview-line">

@@ -254,9 +254,9 @@ function refreshOverviewHealth() {
   const pending = state.devices.filter(isNeedsTrust).length;
   $('#overview-pins').hidden = pending === 0;
   $('#overview-pins').textContent = `${pending} to trust →`;
-  $('#overview-health').textContent = sites.length
-    ? `${healthy}/${sites.length} sites online · ${customers.toLocaleString()} CPEs online`
-    : 'View fleet';
+  $('#overview-health strong').textContent = sites.length ? `${healthy}/${sites.length}` : '—';
+  $('#overview-health').classList.toggle('attention', healthy < sites.length);
+  $('#overview-customers strong').textContent = customers.toLocaleString();
 }
 
 function projectNights(data, pace) {
@@ -295,24 +295,28 @@ function renderProjection() {
   });
   const { eligible, blocked, nights, finish, duration } = projectNights(overview, pace);
   const paused = state.stopStopped !== false || preview.rollout?.status === 'held';
-  const eta = !eligible ? (blocked ? 'Blocked' : 'No eligible updates')
-    : finish ? new Intl.DateTimeFormat('en-US', {
-      month: 'short', day: 'numeric', year: 'numeric', timeZone: preview.window.timezone,
-    }).format(finish) : 'Beyond forecast';
-  $('#overview-finish').textContent = paused ? 'Paused' : eta;
+  const finishEl = $('#overview-finish');
+  finishEl.classList.toggle('has-date', Boolean(finish && !paused));
+  if (finish && !paused) {
+    const year = new Intl.DateTimeFormat('en-US', { year: 'numeric', timeZone: preview.window.timezone });
+    finishEl.replaceChildren(node('span', day.format(finish)), node('small', year.format(finish)));
+  } else {
+    finishEl.textContent = paused ? 'Paused' : eligible ? 'Beyond forecast'
+      : blocked ? 'Blocked' : 'No eligible updates';
+  }
   const win = preview.window;
   const starts = overview.windows.find(([start]) => start === win.start_utc_ms);
   const draftCutoff = Math.min(starts?.[1] ?? win.cutoff_utc_ms, win.start_utc_ms + pace * 60000);
   const { cutoff } = formatWindow(win.start_utc_ms, win.window_end_utc_ms, draftCutoff, win.timezone);
   const dirty = pace !== ramp[0];
-  $('#overview-cutoff').textContent = `${dirty ? 'Draft cutoff' : 'Start before'} ${cutoff} · Edit timing →`;
+  $('#overview-cutoff').textContent = `${dirty ? 'Draft cutoff' : 'Start before'} ${cutoff}`;
   const strip = $('#overview-nights');
   strip.replaceChildren();
-  if (eligible && !paused) {
-    strip.append(node('span', 'Est. updates/night'));
+  $('#overview-night-card').hidden = !eligible || paused || !nights.length;
+  if (!$('#overview-night-card').hidden) {
     for (const night of nights) {
       const slot = node('span');
-      slot.append(node('span', day.format(night.start)), node('strong', night.count));
+      slot.append(node('strong', night.count), node('span', day.format(night.start)));
       strip.append(slot);
     }
   }
@@ -321,14 +325,15 @@ function renderProjection() {
   $('#overview-save').hidden = pace === ramp[0] || slider.disabled;
   const source = overview.seconds_per_update ? 'Recent average' : 'Planning estimate';
   $('#overview-basis').textContent = `${eligible} eligible · ${blocked} blocked. ${source} of ${Math.ceil(duration / 6000) / 10} min per device. Assumes approval for each window and no failures. Each automatic plan uses the first time limit and updates one device at a time.`;
-  $('#overview-review').textContent = blocked ? `Review plan · ${blocked} blocked` : 'Review plan';
+  $('#overview-review strong').textContent = blocked ? `${blocked} blocked` : '';
+  $('#overview-review').classList.toggle('attention', blocked > 0);
 }
 
 function renderOverviewPlan() {
   const { preview, ramp_minutes: ramp } = overview;
   const win = preview?.window;
   $('#overview-projection').hidden = !win?.enabled;
-  $('#overview-review').hidden = !win?.enabled;
+  $('#overview-timing').hidden = false;
   $('#overview-date').textContent = '';
   $('#overview-nights').replaceChildren();
   if (!win?.enabled) {
@@ -439,6 +444,7 @@ async function loadOverview() {
   const request = ++overviewRequest;
   overview = null;
   $('#overview-data').hidden = true;
+  $('#overview-timing').hidden = true;
   setInlineError('#overview-error', '');
   setInlineError('#overview-save-error', '');
   const status = $('#overview-status');
@@ -479,6 +485,7 @@ function bindOverview() {
     switchTab('fleet');
     setFleetStatus('all');
   });
+  $('#overview-customers').addEventListener('click', () => $('#overview-health').click());
   $('#overview-pins').addEventListener('click', () => $('#kpi-pins').closest('button').click());
   $('#overview-drift').addEventListener('click', () => $('#kpi-drift').closest('button').click());
   $('#overview-timing').addEventListener('click', () => {
@@ -1703,7 +1710,9 @@ async function loadFleet() {
     if (e.status === 401 || e.status === 403) stopFleetRefresh();
     setInlineError('#fleet-error', `Could not load fleet inventory: ${e.message}`, loadFleet);
     $('#overview-pins').hidden = true;
-    $('#overview-health').textContent = 'Check fleet inventory';
+    $('#overview-health strong').textContent = '—';
+    $('#overview-customers strong').textContent = '—';
+    $('#overview-health').classList.remove('attention');
     fillEmpty($('#fleet-rows'), 9, 'Inventory unavailable.');
   }
 }
@@ -2457,7 +2466,8 @@ async function loadDrift() {
     const result = await api(`/api/standards/drift?${query}`);
     const counts = result.summary || {};
     const driftCount = Number(counts.drift || 0);
-    $('#overview-drift').textContent = driftCount ? `${driftCount} settings out of sync →` : 'View compliance →';
+    $('#overview-drift strong').textContent = driftCount.toLocaleString();
+    $('#overview-drift').classList.toggle('attention', driftCount > 0);
     setKpi('#kpi-drift', String(driftCount), driftCount > 0 ? 'danger' : 'ok', driftCount === 0);
 
     summary.replaceChildren();
@@ -2500,7 +2510,8 @@ async function loadDrift() {
       body.append(tr);
     }
   } catch (e) {
-    $('#overview-drift').textContent = 'Check compliance →';
+    $('#overview-drift strong').textContent = '—';
+    $('#overview-drift').classList.remove('attention');
     summary.textContent = 'Compliance status unavailable';
     setInlineError('#drift-error', `Could not load fleet compliance: ${e.message}`, loadDrift);
     fillEmpty(body, 7, 'Compliance could not be loaded.');
