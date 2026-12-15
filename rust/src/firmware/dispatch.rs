@@ -1,6 +1,10 @@
 //! Production Tachyon dispatch and HTTP entry points for firmware attempts.
 
-use std::{net::SocketAddr, sync::atomic::AtomicBool, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Mutex, atomic::AtomicBool},
+    time::Duration,
+};
 
 use axum::{
     Extension, Json,
@@ -9,7 +13,6 @@ use axum::{
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use sqlx::SqlitePool;
 use tokio::time::Instant;
@@ -31,6 +34,7 @@ mod readback;
 pub(super) use readback::readback;
 mod reconnect;
 use super::leases::{Reservation, SiteLease, wait_for_read_lease};
+pub(crate) use driver::plan_digest;
 use driver::{Preflighted, WriteGate, preflight_device};
 
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -124,6 +128,7 @@ struct Dispatch {
     filename: String,
     gate: WriteGate,
     stage_started: AtomicBool,
+    pre_update_uptime: Mutex<Option<f64>>,
 }
 
 pub(super) type Admission =
@@ -498,6 +503,7 @@ async fn create_attempt_inner(
         filename,
         gate,
         stage_started: AtomicBool::new(false),
+        pre_update_uptime: Mutex::new(None),
     };
     let stage_result = stage::stage_attempt(
         &store.database,
@@ -537,31 +543,14 @@ async fn create_attempt_inner(
     let attempt = Attempt::load(&store.database, id)
         .await
         .map_err(|_| internal(sqlx::Error::RowNotFound))?;
-    if attempt.state == AttemptState::Held {
-        lease.hold().await.map_err(internal)?;
-    } else {
-        lease.release().await.map_err(internal)?;
+    match attempt.state {
+        AttemptState::Succeeded => lease.release(true).await.map_err(internal)?,
+        AttemptState::Held | AttemptState::Failed => {
+            lease.release(false).await.map_err(internal)?;
+        }
+        _ => return Err(internal(sqlx::Error::RowNotFound)),
     }
     Ok(attempt)
-}
-
-pub(crate) fn plan_digest(
-    device_id: i64,
-    sha256: &str,
-    model: &str,
-    running_version: &str,
-    target_version: &str,
-) -> String {
-    let canonical = format!(
-        "firmware_attempt:v1:{device_id}:{sha256}:{model}:{running_version}:{target_version}"
-    );
-    let digest = Sha256::digest(canonical.as_bytes());
-    let mut encoded = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
 }
 
 pub(super) async fn get_attempt(

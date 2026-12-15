@@ -1,4 +1,4 @@
-//! Two-phase firmware reconnect pacing for Tachyon upgrades.
+//! Reboot detection and reconnect pacing for Tachyon upgrades.
 //!
 //! Avoids hammering `/cgi.lua/login` immediately after reboot (which can hang
 //! legacy `<= 1.15.0` firmware) while keeping post-boot detection responsive:
@@ -8,9 +8,11 @@
 
 use std::{future::Future, net::SocketAddr, time::Duration};
 
+use crate::read_contract::ReadError;
+
 use tokio::{
     net::TcpStream,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 
 const MODERN_BOOT_FLOOR: Duration = Duration::from_secs(45);
@@ -98,59 +100,52 @@ fn parse_major_minor_patch(version: &str) -> Option<(u32, u32, u32)> {
 pub(super) async fn wait_for_reconnect<F, Fut>(
     address: SocketAddr,
     policy: ReconnectPolicy,
+    baseline: Option<f64>,
     mut connect: F,
 ) -> Result<(), ()>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = bool>,
+    Fut: Future<Output = Result<Option<f64>, ReadError>>,
 {
     let deadline = Instant::now() + policy.total_deadline;
 
-    // Phase 0: quiet boot floor so rebooting radios are never probed mid-shutdown.
-    if !policy.boot_floor.is_zero() {
-        let floor_until = (Instant::now() + policy.boot_floor).min(deadline);
-        if floor_until > Instant::now() {
-            sleep(floor_until.saturating_duration_since(Instant::now())).await;
-        }
-    }
+    sleep_until((Instant::now() + policy.boot_floor).min(deadline)).await;
 
-    // Phase 1: lightweight TCP readiness probe on :443 before any HTTPS login attempt.
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(());
-        }
+    let mut dropped = false;
+    let mut backoff = policy.login_backoff_initial;
+    while Instant::now() < deadline {
         let budget = policy
             .tcp_probe_timeout
-            .min(deadline.saturating_duration_since(now));
-        if matches!(
+            .min(deadline.saturating_duration_since(Instant::now()));
+        if !matches!(
             timeout(budget, TcpStream::connect(address)).await,
             Ok(Ok(_))
         ) {
-            break;
+            dropped = true;
+            sleep_until((Instant::now() + policy.tcp_probe_interval).min(deadline)).await;
+            continue;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(());
-        }
-        sleep(policy.tcp_probe_interval.min(remaining)).await;
-    }
 
-    // Phase 2: stepped HTTPS login/status verification once TCP is accepting connections.
-    let mut backoff = policy.login_backoff_initial;
-    loop {
-        if connect().await {
-            return Ok(());
+        match timeout_at(deadline, connect()).await {
+            Ok(Ok(uptime)) => {
+                if dropped
+                    || uptime
+                        .zip(baseline)
+                        .is_some_and(|(now, before)| now < before)
+                {
+                    return Ok(());
+                }
+            }
+            Ok(Err(ReadError::Transport)) => dropped = true,
+            Ok(Err(_)) => {}
+            Err(_) => return Err(()),
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(());
-        }
-        sleep(backoff.min(remaining)).await;
+        sleep_until((Instant::now() + backoff).min(deadline)).await;
         backoff = backoff
             .saturating_add(policy.login_backoff_step)
             .min(policy.login_backoff_cap);
     }
+    Err(())
 }
 
 #[cfg(test)]
@@ -210,22 +205,42 @@ mod tests {
         let calls_for_cb = Arc::clone(&login_calls);
 
         let rebind = tokio::spawn(async move {
-            sleep(Duration::from_millis(80)).await;
-            let listener = TcpListener::bind(address).await;
-            if let Ok(listener) = listener {
-                let _ = listener.accept().await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let listener = TcpListener::bind(address).await?;
+            for _ in 0..2 {
+                listener.accept().await?;
             }
+            Ok::<_, std::io::Error>(())
         });
 
-        let result = wait_for_reconnect(address, policy, move || {
+        let result = wait_for_reconnect(address, policy, None, move || {
             let calls = Arc::clone(&calls_for_cb);
-            async move { calls.fetch_add(1, Ordering::SeqCst) >= 1 }
+            async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(ReadError::Authentication)
+                } else {
+                    Ok(None)
+                }
+            }
         })
         .await;
 
-        rebind.await?;
+        rebind.await??;
         assert!(result.is_ok());
         assert_eq!(login_calls.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn waits_for_uptime_to_decrease_on_a_reachable_radio() -> std::io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let policy = ReconnectPolicy::for_firmware("1.15.2", true);
+        let mut readings = [None, Some(100.0), Some(101.0), Some(1.0)].into_iter();
+        let result = wait_for_reconnect(listener.local_addr()?, policy, Some(100.0), || {
+            std::future::ready(Ok(readings.next().expect("expected uptime probe")))
+        })
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(readings.len(), 0);
         Ok(())
     }
 }

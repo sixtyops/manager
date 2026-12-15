@@ -106,9 +106,9 @@ impl Attempt {
             .await?;
         Self::try_from(row)
     }
-    pub(super) async fn transition(
+    pub(super) async fn transition<'e>(
         &mut self,
-        db: &SqlitePool,
+        db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
         next: State,
         outcome: Option<&str>,
     ) -> Result<(), AttemptError> {

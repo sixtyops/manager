@@ -118,7 +118,7 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
     loopback = "127.0.0.1"
     fake = firmware_handler(
         loopback, requests, version=RUNNING, write_attempts=writes, strict_update=True,
-        fail_config_read=fail_config_read,
+        fail_config_read=fail_config_read, reboot_delay_reads=2,
     )
     with serve_fake_devices({loopback: fake}) as fingerprint:
         registration = register_fake(client, loopback, target.name, fingerprint)
@@ -233,7 +233,6 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
         assert [(method, path) for _ip, method, path in writes] == [
             ("PUT", "/cgi.lua/update"),
             ("POST", "/cgi.lua/update"),
-            ("POST", "/cgi.lua/reboot"),
         ]
         assert any(request[1:3] == ("GET", "/cgi.lua/status?type=system") for request in requests)
         assert any(request[1:3] == ("PUT", "/cgi.lua/update") and request[3] == IMAGE for request in requests)
@@ -242,6 +241,14 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
         firmware_write = next(index for index, item in enumerate(requests)
                               if item[1:3] == ("PUT", "/cgi.lua/update"))
         assert config_read < firmware_write
+        update = next(i for i, row in enumerate(requests)
+                      if row[1:3] == ("POST", "/cgi.lua/update"))
+        system_reads = [row[3] for row in requests[update + 1:]
+                        if row[1:3] == ("GET", "/cgi.lua/status?type=system")]
+        assert system_reads[:4] == [
+            (RUNNING, 2**30), (RUNNING, 2**30),
+            ("1.15.1.55177", 2**29), ("1.15.1.55177", 2**29),
+        ]
         with sqlite3.connect(manager.db_path) as database:
             assert database.execute(
                 "SELECT count(*) FROM config_snapshots WHERE device_id=? AND ciphertext!=''",

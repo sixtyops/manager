@@ -6,6 +6,7 @@ use std::{
 
 use axum::{Json, http::StatusCode};
 use jiff::Timestamp;
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use crate::read_contract::{ExpectedIdentity, Fingerprint, ReadOutcome, Role, Target};
@@ -41,6 +42,25 @@ pub(super) struct WriteGate {
 pub(super) enum WritePhase {
     Start,
     Continue,
+}
+
+pub(crate) fn plan_digest(
+    device_id: i64,
+    sha256: &str,
+    model: &str,
+    running_version: &str,
+    target_version: &str,
+) -> String {
+    let canonical = format!(
+        "firmware_attempt:v1:{device_id}:{sha256}:{model}:{running_version}:{target_version}"
+    );
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
 }
 
 /// Revalidate Global Stop, the scheduled window bounds, and the bound
@@ -370,7 +390,10 @@ impl StageDispatch for Dispatch {
 }
 
 impl ActivateDispatch for Dispatch {
-    async fn dispatch_activation(&self, attempt: &Attempt) -> Result<DispatchReply, ActivateError> {
+    async fn dispatch_activation(
+        &self,
+        _attempt: &Attempt,
+    ) -> Result<DispatchReply, ActivateError> {
         let (session, _) = self
             .context
             .connect()
@@ -389,35 +412,21 @@ impl ActivateDispatch for Dispatch {
         {
             return Err(ActivateError::Held);
         }
-        let _ = attempt;
+        *self
+            .pre_update_uptime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = session.uptime;
         match session.activate().await {
             Ok(()) => Ok(DispatchReply::Accepted),
             Err(_) => Ok(DispatchReply::LostReply),
         }
     }
-    async fn dispatch_reboot(&self, _attempt: &Attempt) -> Result<DispatchReply, ActivateError> {
-        let (session, _) = self
-            .context
-            .connect()
-            .await
-            .map_err(|_| ActivateError::Dispatch)?;
-        // Revalidate immediately before the mutating reboot write. If
-        // refused, the staged activation stays ambiguous and cleanly
-        // held; read-only reconciliation elsewhere stays ungated.
-        if !write_gate_allows(
-            &self.database,
-            &self.gate,
-            Timestamp::now().as_millisecond(),
-            WritePhase::Continue,
-        )
-        .await
-        {
-            return Err(ActivateError::Held);
-        }
-        match session.reboot().await {
-            Ok(()) => Ok(DispatchReply::Accepted),
-            Err(_) => Ok(DispatchReply::LostReply),
-        }
+    fn dispatch_reboot(
+        &self,
+        _attempt: &Attempt,
+    ) -> impl Future<Output = Result<DispatchReply, ActivateError>> {
+        // The Tachyon update request already triggers reboot.
+        std::future::ready(Ok(DispatchReply::Accepted))
     }
     async fn read_staging(&self, attempt: &Attempt) -> Result<StagingState, ActivateError> {
         let Ok((session, _)) = self.context.connect().await else {
@@ -441,8 +450,15 @@ impl ActivateDispatch for Dispatch {
             &attempt.starting_version,
             self.context.address.ip().is_loopback(),
         );
-        wait_for_reconnect(self.context.address, policy, || async {
-            self.context.connect().await.is_ok()
+        let baseline = *self
+            .pre_update_uptime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        wait_for_reconnect(self.context.address, policy, baseline, || async {
+            self.context
+                .connect()
+                .await
+                .map(|(session, _)| session.uptime)
         })
         .await
         .map_err(|()| ActivateError::Held)

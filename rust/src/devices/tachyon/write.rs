@@ -102,7 +102,7 @@ async fn read_document(
     }
     let (client, verifier) = tls::client(target.approved_pin)?;
     let base = format!("https://{}", target.address);
-    let (identity, config, cookie) =
+    let (identity, config, cookie, _) =
         read_session(&client, &base, credential, &verifier, target, true).await?;
     if identity.firmware != firmware
         || !crate::devices::registry::is_supported_tachyon_write_model(&identity.model)

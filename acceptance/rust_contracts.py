@@ -12,6 +12,7 @@ REQUIRED_TESTS = (
     "acceptance/firmware/test_attempt.py::test_tachyon_single_bank_requires_approved_image_and_running_version",
     "acceptance/firmware/test_rollout.py::test_rollout_arms_once_snapshots_and_updates_cpe_before_ap",
     "acceptance/firmware/test_rollout.py::test_rollout_halts_on_failure_and_resume_retries_head_first",
+    "acceptance/firmware/test_rollout.py::test_version_mismatch_releases_site_for_polling",
     "acceptance/firmware/test_rollout.py::test_global_stop_holds_rollout_without_writes_and_cancel_is_public",
     "acceptance/test_backup_config.py::test_tachyon_config_poll_creates_version_and_deduplicates",
     "acceptance/test_backup_config.py::test_rust_config_diff_is_scrubbed_and_device_scoped",

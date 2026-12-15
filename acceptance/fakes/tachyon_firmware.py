@@ -18,11 +18,13 @@ BOOTBANK = "/cgi.lua/bootbank"
 def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
                      peer=None, reject_upload=lambda: False, on_upload=lambda: None,
                      write_attempts=None, strict_update=False, fail_config_read=False,
-                     role="ap"):
+                     role="ap", reboot_delay_reads=0, installed_version=None):
     base = FakeTachyon(ip, version).handler()
     active, backup = [1, version], [2, version]
     uptime = 2**30
     uploaded = None
+    pending_version = None
+    pre_reboot_reads = 0
     number = int(ip_address(ip)) & 0xff
     mac = f"02:00:00:00:01:{number:02x}"
     radio = f"02:00:00:00:02:{number:02x}"
@@ -59,8 +61,22 @@ def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
                 write_attempts.append((ip, self.command, path))
             return True
 
+        def finish_update(self):
+            nonlocal uptime, active, backup, pending_version
+            active, backup = [backup[0], pending_version], active
+            uptime //= 2
+            pending_version = None
+
         def do_GET(self):
+            nonlocal pre_reboot_reads
             banks = (tuple(active), tuple(backup)) if self.path == BOOTBANK else None
+            if self.path == "/cgi.lua/status?type=system":
+                if pending_version is not None:
+                    if pre_reboot_reads == 0:
+                        self.finish_update()
+                    else:
+                        pre_reboot_reads -= 1
+                banks = (active[1], uptime)
             requests.append((ip, "GET", self.path, banks))
             fail_config = (fail_config_read.get("value", False) if isinstance(fail_config_read, dict)
                            else fail_config_read[0] if isinstance(fail_config_read, list)
@@ -108,7 +124,7 @@ def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
             self.reply(b'{"error":"fake upload rejected"}' if rejected else b"{}")
 
         def do_POST(self):
-            nonlocal uptime, active, backup
+            nonlocal uptime, pending_version, pre_reboot_reads
             if self.path not in (UPDATE, REBOOT):
                 super().do_POST()
                 return
@@ -127,8 +143,12 @@ def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
                     self.reply(b'{"error":"missing upload"}')
                     return
                 version, revision, *_ = Path(uploaded).stem.split("-")[2:]
-                active, backup = [backup[0], f"{version}.{revision.removeprefix('r')}"], active
-            uptime //= 2
+                pending_version = installed_version or f"{version}.{revision.removeprefix('r')}"
+                pre_reboot_reads = reboot_delay_reads
+                if pre_reboot_reads == 0:
+                    self.finish_update()
+            else:
+                uptime //= 2
             self.reply(b"{}")
 
     return FirmwareHandler
