@@ -5,7 +5,7 @@ B is A's source plus one throwaway migration, so every run crosses a
 migration. The run holds the shared bench lock through acceptance_lock.py and
 keeps a recovery record until the restore of A is verified.
 
-Usage: rollback_drill.py [--dry-run] [--host manager-dev01] [--notify CMD]
+Usage: rollback_drill.py [--dry-run] [--host manager-dev01] [--notify CMD] [--page CMD]
 
 Exit 0 PASS, 1 FAIL with A verified, 2 FAIL with A not verified (the
 recovery record stays and blocks later bench writes), 75 lock busy.
@@ -31,6 +31,7 @@ STATE = Path.home() / ".local/state/sixtyops-bench"
 BUSY_WAITS = (15, 30, 60)  # minutes between lock attempts
 FAIL_WAIT = 15  # minutes before the one retry after a verified restore
 MIN_FREE_GB = 6
+EPIC = "https://github.com/sixtyops/manager/issues/1515"
 
 
 class Fail(Exception):
@@ -155,6 +156,7 @@ def main():
     p.add_argument("--host", default="manager-dev01")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--notify", help="alert command; gets level and text")
+    p.add_argument("--page", help="page command for an unverified A; gets text and URL")
     args = p.parse_args()
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     summary = STATE / f"rollback-drill-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.log"
@@ -174,7 +176,10 @@ def main():
         try:
             result = drill(args.host, args.dry_run, log)
         except SystemExit:
-            alert("urgent", f"FAIL, A not verified or recovery record pending; no new drills; see {summary}")
+            text = f"FAIL, A not verified or recovery record pending; no new drills; see {summary}"
+            alert("urgent", text)
+            if args.page:
+                subprocess.run([args.page, f"#1515 dev rollback drill: {text}", EPIC], check=False)
             log("result", {"result": "FAIL-UNVERIFIED"})
             return 2
         except Exception as exc:
