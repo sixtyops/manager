@@ -1777,8 +1777,48 @@ async function fetchFirmware(ev) {
   }
 }
 
+function syncRolloutScheduleMode() {
+  const form = $('#rollout-create');
+  const manual = form.elements.schedule_mode.value === 'manual';
+  $('#rollout-manual-fields').hidden = !manual;
+  for (const name of ['window_key', 'cutoff_minutes']) {
+    form.elements[name].disabled = !manual;
+    form.elements[name].required = manual;
+  }
+}
+
+async function loadNextFirmwareWindow() {
+  if (state.meRole === null) await loadIdentity();
+  const summary = $('#rollout-next-window-summary');
+  const retry = $('#rollout-window-retry');
+  retry.hidden = true;
+  if (state.meRole !== 'admin') {
+    summary.textContent = 'Only admins can schedule firmware rollouts.';
+    return;
+  }
+  summary.textContent = 'Checking the maintenance schedule…';
+  try {
+    const win = await api('/api/firmware/next-window');
+    const mode = $('#rollout-schedule-mode');
+    if (!mode.dataset.touched) {
+      mode.value = win.enabled ? 'scheduled' : 'manual';
+      syncRolloutScheduleMode();
+    }
+    if (!win.enabled) {
+      summary.textContent = 'Enable the maintenance schedule in Settings, or choose Manual window.';
+      return;
+    }
+    const w = formatWindow(win.start_utc_ms, win.window_end_utc_ms, win.cutoff_utc_ms, win.timezone);
+    summary.textContent = `Next window: ${w.range} · no new updates after ${w.cutoff}`;
+  } catch (e) {
+    summary.textContent = `Could not load maintenance window: ${e.message}`;
+    retry.hidden = false;
+  }
+}
+
 function loadFirmwareTab() {
   loadPlanPreview();
+  loadNextFirmwareWindow();
   loadReleases();
   loadRollouts();
   loadFirmwareCatalog();
@@ -2553,7 +2593,7 @@ function bindEvents() {
       await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) });
       setStatus('#settings-message', 'Settings saved.');
       notice('Settings saved.');
-      await loadSettings();
+      await Promise.all([loadSettings(), loadPlanPreview(), loadNextFirmwareWindow()]);
     } catch (e) {
       if (errorEl) { errorEl.hidden = false; errorEl.textContent = e.message; }
       setStatus('#settings-message', '', true);
@@ -3115,6 +3155,11 @@ function bindEvents() {
     }
   });
 
+  $('#rollout-schedule-mode').addEventListener('change', (ev) => {
+    ev.currentTarget.dataset.touched = 'true';
+    syncRolloutScheduleMode();
+  });
+  $('#rollout-window-retry').addEventListener('click', loadNextFirmwareWindow);
   $('#rollout-create').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const formEl = ev.currentTarget;
@@ -3125,13 +3170,17 @@ function bindEvents() {
         .map((el) => Number(el.value))
         .filter((n) => Number.isInteger(n) && n > 0);
       if (!ids.length) throw Error('Select at least one radio to update.');
-      const cutoffMs = Date.now() + Number(f.cutoff_minutes || 120) * 60 * 1000;
+      const windowFields = f.schedule_mode === 'scheduled'
+        ? { scheduled: true }
+        : {
+          window_key: f.window_key.trim(),
+          cutoff_utc_ms: Date.now() + Number(f.cutoff_minutes || 120) * 60 * 1000,
+        };
       const result = await api('/api/firmware/rollouts', json({
         sha256: f.sha256.trim(),
         device_ids: ids,
-        window_key: f.window_key.trim(),
+        ...windowFields,
         ramp_ordinal: Number(f.ramp_ordinal || 1),
-        cutoff_utc_ms: cutoffMs,
       }));
       await loadRollouts();
       setStatus('#rollout-status', `Rollout #${value(result, 'id', 'rollout_id')} created.`);

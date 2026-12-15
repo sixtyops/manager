@@ -20,6 +20,7 @@ pub(crate) struct Config {
     pub(crate) arming_attestation_roots_pem: Option<String>,
     #[serde(rename = "config_worker_enabled")]
     pub(crate) worker_enabled: bool,
+    pub firmware_worker_enabled: bool,
 }
 
 impl Default for Config {
@@ -32,6 +33,7 @@ impl Default for Config {
             key_dir: PathBuf::from("keys"),
             arming_attestation_roots_pem: None,
             worker_enabled: false,
+            firmware_worker_enabled: false,
         }
     }
 }
@@ -44,7 +46,7 @@ pub enum ConfigError {
     Read(#[source] std::io::Error),
     /// The TOML settings did not match the supported fields and types.
     #[error(
-        "Invalid Manager TOML. Check the host, port, public_origin, db_path, key_dir, and config_worker_enabled settings."
+        "Invalid Manager TOML. Check the host, port, public_origin, db_path, key_dir, config_worker_enabled, and firmware_worker_enabled settings."
     )]
     Parse,
     /// The named environment variable contained an invalid value.
@@ -112,6 +114,15 @@ impl Config {
             config.worker_enabled = enabled
                 .parse()
                 .map_err(|_| ConfigError::Override("MANAGER_CONFIG_WORKER_ENABLED"))?;
+        }
+        if let Some(enabled) = env_value("MANAGER_FIRMWARE_WORKER_ENABLED")? {
+            config.firmware_worker_enabled = match enabled.as_str() {
+                "1" => true,
+                "0" => false,
+                _ => enabled
+                    .parse()
+                    .map_err(|_| ConfigError::Override("MANAGER_FIRMWARE_WORKER_ENABLED"))?,
+            };
         }
         if let Some(path) = env_value("MANAGER_ARMING_ATTESTATION_ROOTS_PEM")? {
             config.arming_attestation_roots_pem = Some(path);
@@ -205,5 +216,10 @@ mod tests {
     #[test]
     fn config_worker_is_disabled_by_default() {
         assert!(!Config::default().worker_enabled);
+    }
+
+    #[test]
+    fn firmware_worker_is_disabled_by_default() {
+        assert!(!Config::default().firmware_worker_enabled);
     }
 }

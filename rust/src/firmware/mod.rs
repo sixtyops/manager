@@ -49,6 +49,9 @@ mod sources;
 mod stage;
 mod targets;
 
+/// Spawn the background scheduled rollout worker when enabled.
+pub(crate) use rollout::spawn as spawn_rollout_worker;
+
 const MAX_IMAGE: usize = 500 * 1024 * 1024;
 const MAX_BODY: usize = MAX_IMAGE + 4096;
 const MAX_STORAGE: u64 = 4 * 1024 * 1024 * 1024;

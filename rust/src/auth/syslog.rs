@@ -29,6 +29,13 @@ impl SyslogTarget {
     }
 }
 
+pub(crate) fn syslog_severity(action: &str) -> u8 {
+    if action.starts_with("security.") || action == "firmware.worker.alert" {
+        2
+    } else {
+        6
+    }
+}
 const CURSOR: &str = "audit_syslog_last_sent_id";
 const TCP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -79,11 +86,7 @@ pub(crate) fn start_audit_syslog_forwarder(
                 let action: String = row.get("action");
                 let target_value: Option<String> = row.get("target");
                 let request_id: String = row.get("request_id");
-                let severity = if action.starts_with("security.") {
-                    2
-                } else {
-                    6
-                };
+                let severity = syslog_severity(&action);
                 let sd = format!(
                     "[manager@32473 event_id=\"{id}\" actor=\"{}\" action=\"{}\" target=\"{}\" request_id=\"{}\"]",
                     sd_escape(actor.as_deref().unwrap_or("-")),
@@ -250,6 +253,21 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn firmware_worker_alert_is_critical() {
+        assert_eq!(syslog_severity("firmware.worker.alert"), 2);
+    }
+
+    #[test]
+    fn security_events_are_critical() {
+        assert_eq!(syslog_severity("security.example"), 2);
+    }
+
+    #[test]
+    fn firmware_worker_rollout_completed_is_informational() {
+        assert_eq!(syslog_severity("firmware.worker.rollout_completed"), 6);
     }
 }
 #[test]

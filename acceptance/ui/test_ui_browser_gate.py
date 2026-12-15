@@ -852,6 +852,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
                     status=200, content_type="application/json", body=_fw_json.dumps(body)
                 )
 
+            page.route("**/api/firmware/next-window*", _fw_stub(hero_preview["window"]))
             page.route("**/api/firmware/plan-preview*", _fw_stub(hero_preview))
             page.route("**/api/firmware/releases*", _fw_stub(hero_releases))
             page.get_by_role("tab", name="Firmware & Rollouts").click()
@@ -864,6 +865,15 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             pw_expect(page.locator("#firmware-dropzone")).to_be_hidden()
             page.locator("#firmware-advanced > summary").click()
             pw_expect(page.locator("#rollout-site-filter")).to_be_visible()
+            window_mode = page.get_by_role("combobox", name="Window", exact=True)
+            manual_date = page.get_by_label("Maintenance window date")
+            pw_expect(page.get_by_text("Next window:", exact=False)).to_contain_text("03:00")
+            pw_expect(window_mode).to_have_value("scheduled")
+            pw_expect(manual_date).to_be_hidden()
+            window_mode.select_option("manual")
+            pw_expect(manual_date).to_be_enabled()
+            window_mode.select_option("scheduled")
+            pw_expect(manual_date).to_be_hidden()
             pw_expect(page.locator("#rollout-devices input[type=checkbox]").first).to_be_visible()
             pw_expect(page.locator("#rollout-list")).to_be_visible()
             pw_expect(page.locator("#firmware-dropzone")).to_be_visible()
@@ -951,6 +961,7 @@ def test_ui_v2_browser_gate_e2e_a11y_and_responsive(manager, admin_password):
             assert resume_bodies[0]["resume_key"].startswith("rollout-7-"), resume_bodies
             page.unroute("**/api/firmware/rollouts/7/resume")
             page.unroute("**/api/firmware/rollouts")
+            page.unroute("**/api/firmware/next-window*")
             page.unroute("**/api/firmware/plan-preview*")
             page.unroute("**/api/firmware/releases*")
 

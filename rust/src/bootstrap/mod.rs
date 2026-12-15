@@ -64,6 +64,22 @@ pub enum StartupError {
     /// Active HTTP or database work did not finish before the shutdown deadline.
     #[error("The Manager shutdown deadline expired.")]
     ShutdownDeadline,
+    /// The scheduled firmware worker was enabled without a valid external alert target.
+    #[error(
+        "The scheduled firmware worker requires a valid MANAGER_AUDIT_SYSLOG_ADDR external alert target."
+    )]
+    FirmwareWorkerAlertTargetRequired,
+}
+
+fn validate_firmware_worker_alert_target(
+    firmware_worker_enabled: bool,
+    has_valid_syslog_target: bool,
+) -> Result<(), StartupError> {
+    if firmware_worker_enabled && !has_valid_syslog_target {
+        Err(StartupError::FirmwareWorkerAlertTargetRequired)
+    } else {
+        Ok(())
+    }
 }
 
 /// Load configuration, migrate SQLite, and serve HTTP until shutdown.
@@ -124,6 +140,7 @@ pub async fn serve_with_backup_clock(
         }
         None => None,
     };
+    validate_firmware_worker_alert_target(config.firmware_worker_enabled, syslog.is_some())?;
     crate::firmware::leases::reconcile(database.pool())
         .await
         .map_err(StartupError::Connect)?;
@@ -151,6 +168,7 @@ pub async fn serve_with_backup_clock(
         backup_utc_ms,
     );
     let firmware = crate::firmware::Store::open(recovery.clone(), &config.db_path).await?;
+    let firmware_worker_store = firmware.clone();
     let cleanup = firmware.cleanup.clone();
     let listener = TcpListener::bind(bind_address)
         .await
@@ -223,7 +241,9 @@ pub async fn serve_with_backup_clock(
     let (stop_poll, poll_stop) = watch::channel(false);
     let firmware_stop = poll_stop.clone();
     let (stop_config_worker, config_worker_stop) = watch::channel(false);
+    let (stop_firmware_worker, firmware_worker_stop) = watch::channel(false);
     let (poll_done, poll_drained) = oneshot::channel();
+    let (firmware_done, firmware_drained) = oneshot::channel();
     let worker = async {
         polling::run(
             Arc::clone(&poll_queue),
@@ -249,6 +269,19 @@ pub async fn serve_with_backup_clock(
             tracing::error!(%error, "config_worker.task_failed");
         }
     };
+    let firmware_worker_task = crate::firmware::spawn_rollout_worker(
+        config.firmware_worker_enabled,
+        firmware_worker_store,
+        firmware_worker_stop,
+    );
+    let firmware_worker_join = async move {
+        if let Some(task) = firmware_worker_task
+            && let Err(error) = task.await
+        {
+            tracing::error!(%error, "firmware_rollout_worker.task_failed");
+        }
+        let _ = firmware_done.send(());
+    };
     let http = async {
         let result = serve_until_shutdown(
             listener,
@@ -259,9 +292,11 @@ pub async fn serve_with_backup_clock(
                 stop_syslog.send_replace(true);
                 stop_poll.send_replace(true);
                 stop_config_worker.send_replace(true);
+                stop_firmware_worker.send_replace(true);
             },
             async {
                 let _ = poll_drained.await;
+                let _ = firmware_drained.await;
                 let _ = syslog_drained.await;
                 cleanup.drain().await;
                 drain(database.pool(), &queue_pool, &inventory, &backups, &gate).await;
@@ -273,14 +308,16 @@ pub async fn serve_with_backup_clock(
         stop_syslog.send_replace(true);
         stop_poll.send_replace(true);
         stop_config_worker.send_replace(true);
+        stop_firmware_worker.send_replace(true);
         result
     };
     tokio::join!(
         http,
         worker,
         backups.run_schedule(gate.clone()),
-        firmware.sync_releases(gate.clone(), firmware_stop),
         config_worker_join,
+        firmware.sync_releases(gate.clone(), firmware_stop),
+        firmware_worker_join,
         syslog_join
     )
     .0
@@ -391,5 +428,24 @@ mod tests {
         .expect("HTTP server must stop after the drain deadline");
         assert!(matches!(result, Err(StartupError::ShutdownDeadline)));
         Ok(())
+    }
+
+    #[test]
+    fn firmware_worker_without_syslog_target_fails_closed() {
+        let result = validate_firmware_worker_alert_target(true, false);
+        assert!(matches!(
+            result,
+            Err(StartupError::FirmwareWorkerAlertTargetRequired)
+        ));
+    }
+
+    #[test]
+    fn firmware_worker_disabled_needs_no_syslog_target() {
+        assert!(validate_firmware_worker_alert_target(false, false).is_ok());
+    }
+
+    #[test]
+    fn firmware_worker_with_syslog_target_starts() {
+        assert!(validate_firmware_worker_alert_target(true, true).is_ok());
     }
 }
