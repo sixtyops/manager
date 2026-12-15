@@ -81,6 +81,8 @@ def test_console(manager, admin_client, width, height):
     with manager.client() as guest:
         assert guest.get("/", follow_redirects=False).headers["location"] == "/login"
     verify_inventory_recovery(admin_client)
+    if width == 466:
+        assert admin_client.put("/api/settings", json={"timezone": "auto"}).status_code == 200
     site = admin_client.post("/api/sites", json={"name": "North ridge"})
     assert site.status_code == 200
     fields = {
@@ -103,7 +105,9 @@ def test_console(manager, admin_client, width, height):
     with sync_playwright() as playwright:
         browser = _launch_browser(playwright)
         try:
-            context = browser.new_context(viewport={"width": width, "height": height})
+            context = browser.new_context(
+                viewport={"width": width, "height": height}, timezone_id="America/Chicago",
+            )
             context.add_cookies([{
                 "name": "session_id",
                 "value": admin_client.cookies["session_id"],
@@ -183,19 +187,33 @@ def test_console(manager, admin_client, width, height):
             for label in ("Safeguards", "Progress", "Timing"):
                 click(label)
                 check(label)
+            zone = main.get_by_role("combobox", name="Time zone", exact=True)
+            switch = main.get_by_role("switch", name="Scheduled firmware updates")
+            expect(zone).to_have_value("America/Chicago")
+            expect(switch).not_to_be_checked()
+            expect(main.get_by_role("button", name="Review changes")).to_be_disabled()
             start_hour = main.get_by_role("combobox", name="Start", exact=True)
             expect(start_hour.locator('option[value="0"]')).to_have_text("12:00 AM")
             expect(start_hour.locator('option[value="12"]')).to_have_text("12:00 PM")
             start_hour.select_option(label="2:00 AM")
             main.get_by_role("combobox", name="End", exact=True).select_option(label="5:00 PM")
-            main.get_by_label("Time zone").fill("America/Chicago")
             click("Tue")
-            main.get_by_label("Maintenance window").check()
+            switch.press("Space")
+            expect(switch).to_be_checked()
+            check("Timing")
+            click("Review changes")
+            expect(dialog.get_by_text("Time zone · America/Chicago")).to_be_visible()
+            click("Cancel", dialog)
+            before = admin_client.get("/api/settings").json()["settings"]
+            assert before.get("timezone") in (None, "", "auto")
+            assert before.get("schedule_enabled") != "true"
             click("Review changes")
             expect(page.get_by_role("dialog")).to_contain_text("5:00 PM")
             click("Save changes", page.get_by_role("dialog"))
             expect(page.get_by_role("dialog")).not_to_be_visible()
             saved = admin_client.get("/api/settings").json()["settings"]
+            assert saved["timezone"] == "America/Chicago"
+            assert saved["schedule_enabled"] == "true"
             assert saved["schedule_days"] == "tue"
             assert saved["schedule_start_hour"] == "2"
             assert saved["schedule_end_hour"] == "17"
@@ -211,6 +229,27 @@ def test_console(manager, admin_client, width, height):
             expect(page.get_by_role("dialog")).not_to_be_visible()
             assert admin_client.get("/api/settings").json()["settings"]["firmware_window_ramp_minutes"] == "[31,120]"
             check("Enabled schedule")
+            click("Firmware", nav)
+            click("Timing")
+            zone.select_option("Europe/Paris")
+            click("Review changes")
+            expect(dialog.get_by_text("Time zone · Europe/Paris")).to_be_visible()
+            click("Save changes", dialog)
+            expect(dialog).not_to_be_visible()
+            page.reload(wait_until="networkidle")
+            expect(zone).to_have_value("Europe/Paris")
+            expect(switch).to_be_checked()
+            expect(main.get_by_role("button", name="Review changes")).to_be_disabled()
+            assert admin_client.get("/api/settings").json()["settings"]["timezone"] == "Europe/Paris"
+            click("Wed")
+            click("Review changes")
+            assert admin_client.put("/api/settings", json={"timezone": "UTC"}).status_code == 200
+            click("Save changes", dialog)
+            expect(dialog.get_by_role("alert")).to_contain_text("Settings changed")
+            click("Cancel", dialog)
+            current = admin_client.get("/api/settings").json()["settings"]
+            assert current["timezone"] == "UTC"
+            assert current["schedule_days"] == "tue"
             click("More", nav)
             check("More")
             for label in ("Activity history", "Backups", "Arming keys", "Users", "System settings"):
@@ -256,7 +295,8 @@ def test_console_non_admin(manager, admin_client, admin_password, role):
             nav.get_by_role("button", name="Firmware").click()
             expect(page.get_by_text("An administrator can review", exact=False)).to_be_visible()
             page.get_by_role("button", name="Timing").click()
-            expect(page.get_by_label("Maintenance window")).to_be_disabled()
+            expect(page.get_by_role("switch", name="Scheduled firmware updates")).to_be_disabled()
+            expect(page.get_by_role("combobox", name="Time zone")).to_be_disabled()
             expect(page.get_by_role("button", name="Review changes")).to_have_count(0)
             nav.get_by_role("button", name="More").click()
             expect(page.get_by_role("button", name="System settings")).to_be_visible()

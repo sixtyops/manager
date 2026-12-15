@@ -147,3 +147,10 @@ textarea{font:inherit;font-size:16px;resize:vertical;border:1px solid var(--bord
 .coverage svg{display:block;margin-top:10px}
 .coverage text{font-size:16px;font-weight:650;fill:var(--ink)}
 .coverage text.axis{font-size:13px;font-weight:500;fill:var(--muted)}
+.schedule-switch{width:fit-content;max-width:100%;font-size:17px;font-weight:650;border-radius:8px}
+.schedule-switch:focus-visible{outline-offset:3px}
+.schedule-switch .toggle{display:flex;align-items:center;flex:none;width:36px;height:20px;background:var(--muted);border-radius:999px;padding:2px}
+.schedule-switch .toggle::before{content:"";width:16px;height:16px;border-radius:50%;background:var(--card-bg)}
+.schedule-switch[aria-checked=true] .toggle{justify-content:flex-end;background:var(--iris)}
+.schedule-switch[aria-checked=true] span:last-child{color:var(--iris)}
+@media(forced-colors:active){.schedule-switch .toggle{outline:1px solid ButtonText}.schedule-switch .toggle::before{background:ButtonText}}

@@ -25,6 +25,7 @@ jobs:
               { owner, repo, pull_number: pull.number, per_page: 100 }
             );
             const targetPath = (path) =>
+              /^rust\/src\/(devices|admission|executor|firmware|queue|windows)\//.test(path) ||
               path.startsWith("updater/vendors/") ||
               ["updater/app.py", "updater/scheduler.py", "updater/rollout_gate.py"].includes(path);
             const changed = paths.map((file) => file.filename).filter(targetPath);

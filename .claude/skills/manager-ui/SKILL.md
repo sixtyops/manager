@@ -1,24 +1,24 @@
 ---
 name: manager-ui
-description: Design system, operator-console standards, WCAG 2.2 AA floor, and automated verification rules for the SixtyOps Manager 2.0 web console (rust/src/ui/assets/). Use this skill whenever you add, change, or review anything an operator sees in Manager 2.0 — layout, tabs, tables, forms, cards, status pills, modals, colors, typography, YubiKey arming, mobile views, or loading/empty/error states. Replaces generic consumer frontend-design skills for Manager UI work.
+description: Design system, operator-console standards, WCAG 2.2 AA floor, and automated verification rules for the SixtyOps Manager 2.0 web console (web/). Use this skill whenever you add, change, or review anything an operator sees in Manager 2.0 — layout, tabs, tables, forms, cards, status pills, modals, colors, typography, YubiKey arming, mobile views, or loading/empty/error states. Replaces generic consumer frontend-design skills for Manager UI work.
 ---
 
 # SixtyOps Manager 2.0 UI (Operator Console)
 
-**BLUF:** Manager 2.0 is a dense, glance-driven, high-uptime WISP NOC operator console (PatternFly / Cloudscape / Elastic UI / Carbon / Grafana canon) — **not** a marketing site. Reuse Manager's `:root` design tokens (`UI_STYLE_GUIDE.md`), follow the 3-layer operator layout (`docs/ui-principles.md`), never leak raw developer internals (epochs, raw JSON, bare hashes), and never ship UI without passing deterministic mechanical linters and browser checks.
+**BLUF:** Manager 2.0 is a dense, glance-driven, high-uptime WISP NOC operator console (PatternFly / Cloudscape / Elastic UI / Carbon / Grafana canon) — **not** a marketing site. Reuse Manager's `:root` design tokens (`web/src/routes/console.css`), follow the 3-layer operator layout (`docs/ui-principles.md`), never leak raw developer internals (epochs, raw JSON, bare hashes), and never ship UI without passing deterministic mechanical linters and browser checks.
 
 **Do NOT use `.claude/skills/frontend-design/SKILL.md`** for Manager 2.0 — that skill targets consumer/marketing surfaces with decorative aesthetics and explicitly conflicts with operator-console density and token rules.
 
 ## Authority & Peer References
 
-- In-repo design tokens: [`UI_STYLE_GUIDE.md`](../../../UI_STYLE_GUIDE.md)
+- In-repo design tokens: [`console.css`](../../../web/src/routes/console.css)
 - In-repo layout & disclosure principles: [`docs/ui-principles.md`](../../../docs/ui-principles.md)
 - Product safety & hardware arming contract: [`docs/north-star.md`](../../../docs/north-star.md)
 - Peer operator-console systems (cite one when proposing any new pattern): **PatternFly** (OpenShift), **Cloudscape** (AWS Console), **Elastic UI** (Kibana), **Carbon** (IBM), **Grafana** dashboard best practices.
 
 ## Architecture & Page Structure (3 Fixed Layers)
 
-Keep the Manager 2.0 UI zero-build, strict-CSP (`default-src 'none'; script-src 'self'; style-src 'self'`), vanilla HTML/CSS/JS embedded in `rust/src/ui/assets/`.
+Build the SvelteKit console from `web/` and embed the compiled assets in the Rust binary.
 
 1. **Top bar + Compact Status Strip (always visible):**
    - Brand + signed-in identity/role + Sign out.
@@ -35,7 +35,7 @@ Keep the Manager 2.0 UI zero-build, strict-CSP (`default-src 'none'; script-src 
 
 ## Mechanical Token & Contrast Contract (Enforced in CI by `scripts/lint_ui.py`)
 
-Every color lives in `:root` in `rust/src/ui/assets/v2.css`. **Never write a raw `#hex` literal outside `:root`.**
+Every color lives in `:root` in `web/src/routes/console.css`. **Never write a raw `#hex` literal outside `:root`.**
 
 | Family | Purpose | Rule |
 |---|---|---|
@@ -87,7 +87,7 @@ Deterministic engines — **never** an agent eyeballing its own code — own pas
 
 ## Pre-Merge UI Checklist
 
-- [ ] Read `UI_STYLE_GUIDE.md`, `docs/ui-principles.md`, and this skill.
+- [ ] Read `web/src/routes/console.css`, `docs/ui-principles.md`, and this skill.
 - [ ] `python3 scripts/lint_manager.py --all --base-ref origin/main` passes with zero UI violations.
 - [ ] All fetches render explicit loading, empty, and inline error states (no silent failures, no 4xx on page load).
 - [ ] Zero raw Unix timestamps, zero raw `prompt()`/`alert()`/`confirm()`, zero `innerHTML`.

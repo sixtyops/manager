@@ -1,17 +1,6 @@
 # Repository Hardening
 
-**Bottom line:** `main` and the `v*` release tags are protected by GitHub
-repository rulesets. Nobody can force-push or delete `main`, changes land via
-pull request, and **only admins can create or move release tags** — which is
-what the fleet's self-update trusts. This closes the "unprotected trust root"
-critical from the architecture review.
-
-The manager self-updates by checking out a release tag, so whoever can push a
-`v*` tag can ship code to every customer host. Previously `main` had no
-protection and anyone with write access could create a release tag. These
-rulesets, paired with signed-tag verification (`docs/self-update-signing.md`),
-make the release path tamper-resistant: a tag must be both admin-created and
-GPG-signed before any instance will install it.
+GitHub rulesets protect `main` and `v*` tags. Changes land by pull request. Release workflows verify the signed tag before building or publishing.
 
 ## What is enforced
 
@@ -45,7 +34,7 @@ Defense-in-depth that mirrors the client check: the `release` job in
 `.github/workflows/release.yml` (the source of truth — no copy here) verifies
 the tag is signed by a trusted key and **fails the release** otherwise, so an
 unsigned release at/after the cutover is never published. Keep its `CUTOVER`
-in sync with `MIN_SIGNED_VERSION` in `updater/release_checker.py`.
+in sync with the signed-tag checks in the release workflows.
 
 Two self-hosted-runner constraints shaped the step — don't "simplify" them away:
 

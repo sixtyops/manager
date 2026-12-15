@@ -16,7 +16,7 @@ from time import monotonic
 from types import MappingProxyType
 
 from . import stage
-from scripts.bench import acceptance_lock, lab_update
+from scripts.bench import acceptance_lock
 from trusted_api.client import _read_limited
 
 
@@ -157,14 +157,14 @@ class DevBench:
             yield self.session
 
     def lock(self):
-        lab_update.require_lock_session(*self.fds, timeout=5)
+        acceptance_lock.require_lock_session(*self.fds, timeout=5)
 
     def has_lock(self, path):
         if path != stage.LOCK_PATH:
             return False
         try:
             self.lock()
-        except lab_update.LockSessionLost:
+        except acceptance_lock.LockSessionLost:
             return False
         return True
 

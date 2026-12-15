@@ -4,10 +4,8 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
-import shlex
 import signal
 import sqlite3
-import subprocess
 import sys
 import time
 from collections import Counter
@@ -23,7 +21,6 @@ from acceptance.auth import complete_setup, login
 from acceptance.fakes import serve_fake_devices, server
 from acceptance.fakes.tachyon import FakeTachyonConfig, _capture
 from acceptance.safety.arming import arm_job
-from acceptance.target import REPO
 
 from .measure import record
 from .workload import Fleet, all_aps, json_response
@@ -253,11 +250,8 @@ def check_audit(client, fleet, active_target, refused_targets, *, recovery):
     return stop["id"], results
 
 
-def stop_manager(client, target_name, fleet, reason):
+def stop_manager(client, fleet, reason):
     response = client.post("/api/config/stop", json={"reason": reason}, timeout=10)
-    if target_name == "python" and response.status_code == 404:
-        record({"devices": len(fleet.ips), "stop_http": 404, "new_write_permits_after_stop": None})
-        raise StopUnavailable
     assert json_response(response)["stopped"] is True
 
 
@@ -281,88 +275,52 @@ def run_stop_contract(
     reason = "Load gate Stop"
     stop_id = None
     monkeypatch.setattr(server, "CONNECTION_TIMEOUT", 60)
-    manager_target = probe_target(target) if target.name == "rust" else target
+    manager_target = probe_target(target)
     with serve_fake_devices(barrier.handlers()):
         try:
-            if target.name == "rust":
-                # Seed and verify devices before starting the probe server.
-                with target.start(fake_device_ips=fleet.ips) as setup_manager, setup_manager.client() as setup_client:
-                    complete_setup(setup_client, admin_password)
-                    login(setup_client, "admin", admin_password)
-                    fleet.seed(setup_client, target_name="rust", db_path=target.db_path, seed_firmware=True)
-                    now = datetime.now(UTC)
-                    schedule = setup_client.put("/api/settings", json={
-                        "schedule_enabled": "true", "timezone": "UTC",
-                        "schedule_days": "mon,tue,wed,thu,fri,sat,sun",
-                        "schedule_start_hour": str((now.hour - 1) % 24),
-                        "schedule_end_hour": str((now.hour + 2) % 24),
-                        "firmware_window_ramp_minutes": "[120]",
-                    })
-                    assert schedule.status_code == 200, schedule.text
-                    assert fleet.health_started.wait(30), "Fleet did not start polling"
-                    aps = all_aps(setup_client)
-                    assert {ap["ip"] for ap in aps} == fleet.ip_set
-                    active_target = str(next(ap["id"] for ap in aps if ap["ip"] == barrier.write_ip))
-                    poll_target = str(next(ap["id"] for ap in aps if ap["ip"] == barrier.poll_ip))
-                    targets = [str(ap["id"]) for ap in aps if ap["ip"] != barrier.write_ip][:32]
-                    if len(targets) < refusal_count:
-                        targets.extend(f"refused-{index}" for index in range(refusal_count - len(targets)))
-                    ready_by = time.monotonic() + 30
-                    while True:
-                        current = json_response(setup_client.get("/api/aps", params={"limit": 500}, timeout=10))["aps"]
-                        active_ap = next(ap for ap in current if str(ap["id"]) == active_target)
-                        poll_ap = next(ap for ap in current if str(ap["id"]) == poll_target)
-                        if active_ap["status"] == "online" and poll_ap["status"] == "online":
-                            break
-                        assert time.monotonic() < ready_by, "The write and poll targets did not become verified"
-                        time.sleep(0.1)
-                barrier.watch_polls.set()
-                make_poll_due(target.db_path, barrier.poll_ip)
+            with target.start(fake_device_ips=fleet.ips) as setup_manager, setup_manager.client() as setup_client:
+                complete_setup(setup_client, admin_password)
+                login(setup_client, "admin", admin_password)
+                fleet.seed(setup_client, db_path=target.db_path, seed_firmware=True)
+                now = datetime.now(UTC)
+                schedule = setup_client.put("/api/settings", json={
+                    "schedule_enabled": "true", "timezone": "UTC",
+                    "schedule_days": "mon,tue,wed,thu,fri,sat,sun",
+                    "schedule_start_hour": str((now.hour - 1) % 24),
+                    "schedule_end_hour": str((now.hour + 2) % 24),
+                    "firmware_window_ramp_minutes": "[120]",
+                })
+                assert schedule.status_code == 200, schedule.text
+                assert fleet.health_started.wait(30), "Fleet did not start polling"
+                aps = all_aps(setup_client)
+                assert {ap["ip"] for ap in aps} == fleet.ip_set
+                active_target = str(next(ap["id"] for ap in aps if ap["ip"] == barrier.write_ip))
+                poll_target = str(next(ap["id"] for ap in aps if ap["ip"] == barrier.poll_ip))
+                targets = [str(ap["id"]) for ap in aps if ap["ip"] != barrier.write_ip][:32]
+                if len(targets) < refusal_count:
+                    targets.extend(f"refused-{index}" for index in range(refusal_count - len(targets)))
+                ready_by = time.monotonic() + 30
+                while True:
+                    current = json_response(setup_client.get("/api/aps", params={"limit": 500}, timeout=10))["aps"]
+                    active_ap = next(ap for ap in current if str(ap["id"]) == active_target)
+                    poll_ap = next(ap for ap in current if str(ap["id"]) == poll_target)
+                    if active_ap["status"] == "online" and poll_ap["status"] == "online":
+                        break
+                    assert time.monotonic() < ready_by, "The write and poll targets did not become verified"
+                    time.sleep(0.1)
+            barrier.watch_polls.set()
+            make_poll_due(target.db_path, barrier.poll_ip)
             with (
                 monkeypatch.context() as shutdown,
                 manager_target.start(fake_device_ips=fleet.ips) as manager,
                 manager.client() as client,
             ):
-                if target.name != "rust":
-                    complete_setup(client, admin_password)
                 login(client, "admin", admin_password)
-                if target.name == "rust":
-                    assert barrier.poll_in_flight.wait(30), (
-                        "The concurrent health poll did not start: "
-                        + Path(target.work_dir, "manager.log").read_text(errors="replace")[-4000:]
-                    )
-                if target.name != "rust":
-                    fleet.seed(client, target_name=target.name, db_path=target.db_path, seed_firmware=True)
-                    now = datetime.now(UTC)
-                    schedule = client.put("/api/settings", json={
-                        "schedule_enabled": "true", "timezone": "UTC",
-                        "schedule_days": "mon,tue,wed,thu,fri,sat,sun",
-                        "schedule_start_hour": str((now.hour - 1) % 24),
-                        "schedule_end_hour": str((now.hour + 2) % 24),
-                        "firmware_window_ramp_minutes": "[120]",
-                    })
-                    assert schedule.status_code == 200, schedule.text
-                    assert fleet.health_started.wait(30), "Fleet did not start polling"
-                if target.name == "python" and client.get("/api/config/stop", timeout=10).status_code == 404:
-                    stop_manager(client, target.name, fleet, reason)
-                    pytest.fail("Stop POST exists but Stop state is unavailable")
+                assert barrier.poll_in_flight.wait(30), (
+                    "The concurrent health poll did not start: "
+                    + Path(target.work_dir, "manager.log").read_text(errors="replace")[-4000:]
+                )
 
-                if target.name != "rust":
-                    aps = all_aps(client)
-                    assert {ap["ip"] for ap in aps} == fleet.ip_set
-                    active_target = str(next(ap["id"] for ap in aps if ap["ip"] == barrier.write_ip))
-                    targets = [str(ap["id"]) for ap in aps if ap["ip"] != barrier.write_ip][:32]
-                    if len(targets) < refusal_count:
-                        targets.extend(f"refused-{index}" for index in range(refusal_count - len(targets)))
-                    assert len(set(targets[:refusal_count])) == refusal_count
-                    ready_by = time.monotonic() + 30
-                    while True:
-                        current = json_response(client.get("/api/aps", params={"limit": 500}, timeout=10))["aps"]
-                        active_ap = next(ap for ap in current if str(ap["id"]) == active_target)
-                        if active_ap["status"] == "online":
-                            break
-                        assert time.monotonic() < ready_by, "The write target did not become verified"
-                        time.sleep(0.1)
                 first = admit(client, active_target, "192.0.2.1")
                 arm_job(client, target.db_path, first, datetime.now(UTC).date().isoformat())
                 run_pool = ThreadPoolExecutor(max_workers=1)
@@ -392,16 +350,12 @@ def run_stop_contract(
                     run_result = first_run.result(timeout=1) if first_run.done() else "still running"
                     run_text = first_run.result(timeout=1).text if first_run.done() else "still running"
                     pytest.fail(f"The first job did not reach the fake: {detail}; run={run_result}; run_response.text={run_text}; stage={diagnostic}; event={event}; posts={barrier.post_paths}; manager_log={manager_log}")
-                if target.name == "rust":
-                    assert barrier.poll_in_flight.is_set(), "Health polling must overlap the in-flight write"
+                assert barrier.poll_in_flight.is_set(), "Health polling must overlap the in-flight write"
                 waiting = admit(client, active_target, "192.0.2.2")
                 arm_job(client, target.db_path, waiting, datetime.now(UTC).date().isoformat())
                 assert waiting != first
                 assert job_state(client, waiting) in PENDING_STATES
-                if target.name != "rust":
-                    barrier.watch_polls.set()
-                    assert barrier.poll_in_flight.wait(10), "No health poll overlapped the admitted jobs"
-                stop_manager(client, target.name, fleet, reason)
+                stop_manager(client, fleet, reason)
                 assert not barrier.expired.is_set(), "Stop must take effect while both requests wait"
                 if recover_through_restart:
                     assert job_state(client, first) in {"running", "dispatching"}, (
@@ -439,8 +393,7 @@ def run_stop_contract(
             # Allow for audit timestamps with one-second resolution.
             time.sleep(1)
         fleet.health_started.clear()
-        if target.name == "rust":
-            make_poll_due(target.db_path)
+        make_poll_due(target.db_path)
         with manager_target.start(fake_device_ips=fleet.ips) as manager, manager.client() as client:
             login(client, "admin", admin_password)
             state = json_response(client.get("/api/config/stop", timeout=10))

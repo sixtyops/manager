@@ -33,7 +33,7 @@ Use this table instead of grepping the repository. Every stage lists the exact f
 | `rust/src/lib.rs` | Mount the module (`#[path = "devices/<vendor>/mod.rs"] pub(crate) mod <vendor>;`). | `cargo test` |
 | `rust/src/queue/poll.rs` | Add the vendor/model clause to `tachyon_poll_sql!` (on `main`; after `#1508`, poll SQL generates from `SUPPORTED_MODELS`). | `lint_vendors.py` (`[vendor-poll-sql]`) |
 | `rust/src/polling/vendors.rs` | Add the unauthenticated probe in `identify()` (if HTTPS) or transport dispatch in `on_transport()`, plus the known-vendor arm in `read()`. | `lint_vendors.py` (`[vendor-polling]`) |
-| `rust/src/ui/assets/v2.js` | Add display name to `VENDOR_LABEL`. Never add vendor fields to the Add Radio form. | `lint_vendors.py` (`[vendor-ui-label]`), `lint_ui.py` |
+| `web/src/lib/api.js` | Add display name to `VENDOR_LABEL`. Never add vendor fields to the Add Radio form. | `lint_vendors.py` (`[vendor-ui-label]`), `lint_ui.py` |
 | `docs/vendors/<vendor>.md` | Fill out [docs/vendors/_template.md](vendors/_template.md) with captured endpoints and quirks. | Review gate |
 
 ### Stage 1b — Config Backup, Secret Scrubbing, and SNMP `sysLocation`
@@ -124,7 +124,7 @@ Record all findings in `docs/vendors/<vendor>.md` before opening the Stage 1 PR.
 | `[vendor-snmp-location]` | Drift between `supports_snmp_location` and `extract_snmp_location()`. |
 | `[vendor-polling]` | Missing dispatch in `polling/vendors.rs`. |
 | `[vendor-cpe-onboarding]` | Drift between radio-capable vendors and `polling/cpe_onboarding.rs::KNOWN_VENDORS`. |
-| `[vendor-ui-label]` | Missing `VENDOR_LABEL` entry in `rust/src/ui/assets/v2.js`. |
+| `[vendor-ui-label]` | Missing `VENDOR_LABEL` entry in `web/src/lib/api.js`. |
 | `[vendor-stray-model-array]` | Hardcoded model arrays copied outside `registry.rs` / `standards/capability/`. |
 | `[vendor-dir-layout]` | Extra top-level directories under `rust/src/devices/` outside `SUPPORTED_VENDORS`. |
 | `[vendor-tls-bypass]` | Custom `reqwest::Client::builder`, `danger_accept_invalid_*`, or `ServerCertVerifier` inside `rust/src/devices/`. |
