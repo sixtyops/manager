@@ -240,3 +240,4 @@ th { position: static; } /* mockup only: sticky in the app */
   .scrim { position: fixed; }
 }
 .kv.two { grid-template-columns: 1fr 1fr; }
+time[title] { text-decoration: underline dotted var(--control-border); text-underline-offset: 3px; cursor: help; }
