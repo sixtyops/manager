@@ -47,6 +47,7 @@ class Target:
     name: str
     work_dir: Path
     start_command: list[str] | None
+    public_host: str = HOST
 
     @property
     def data_dir(self) -> Path:
@@ -111,7 +112,7 @@ class Target:
                     break
             proxy.bind((HOST, 0))
             refused_proxy = f"http://{HOST}:{proxy.getsockname()[1]}"
-            manager = RunningManager(f"http://{HOST}:{port}", self.db_path)
+            manager = RunningManager(f"http://{self.public_host}:{port}", self.db_path)
             env = {
                 "PATH": os.environ.get("PATH", os.defpath),
                 "HOME": str(self.work_dir),
@@ -149,6 +150,7 @@ class Target:
                 env["ACCEPTANCE_ARMING_ROOT_KEY"] = str(root_key_path)
                 env.update(
                     MANAGER_HOST=HOST,
+                    MANAGER_PUBLIC_ORIGIN=manager.url,
                     MANAGER_PORT=str(port),
                     MANAGER_DB_PATH=str(self.db_path),
                 )

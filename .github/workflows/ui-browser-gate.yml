@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths:
       - 'web/**'
-      - 'rust/src/ui/**'
+      - 'rust/build.rs'
       - 'rust/src/auth/web.rs'
       - 'rust/src/arming/web.rs'
       - 'acceptance/ui/**'
@@ -15,7 +15,7 @@ on:
     branches: [main]
     paths:
       - 'web/**'
-      - 'rust/src/ui/**'
+      - 'rust/build.rs'
       - 'rust/src/auth/web.rs'
       - 'rust/src/arming/web.rs'
       - 'acceptance/ui/**'

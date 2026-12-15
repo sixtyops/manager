@@ -1,5 +1,6 @@
 <script>
-  import Load from './Load.svelte';
+  import Recovery from './Recovery.svelte';
+  import Live from './Live.svelte';
   import Window from './Window.svelte';
   import Trend from './Trend.svelte';
   import Row from './Row.svelte';
@@ -8,7 +9,8 @@
 </script>
 
 <div class="stack">
-  <Load load={() => api('topology')} label="fleet health">
+  {#if admin}<Recovery compact />{/if}
+  <Live load={() => api('topology')} label="fleet health">
     {#snippet children(topology)}
       {@const devices = topology.sites.flatMap(flatten)}
       {@const offline = devices.filter((d) => d.status === 'offline').length}
@@ -23,16 +25,16 @@
         <button class:red={offline > 0} onclick={() => go('alerts')}>{offline} offline ›</button>
       </div>
     {/snippet}
-  </Load>
+  </Live>
   {#if admin}
-    <Load load={() => Promise.all([api('firmware/overview'), preview()])} label="maintenance schedule">
+    <Live load={() => Promise.all([api('firmware/overview'), preview()])} label="maintenance schedule">
       {#snippet children([data, plan], refresh)}
         <Window {data} {plan} {stopped} {refresh} />
         <Trend {data} />
       {/snippet}
-    </Load>
+    </Live>
   {/if}
-  <Load load={() => api('standards/drift?limit=1')} label="config status">
+  <Live load={() => api('standards/drift?limit=1')} label="config status">
     {#snippet children(data)}
       <div class="surface">
         <Row
@@ -45,6 +47,6 @@
         />
       </div>
     {/snippet}
-  </Load>
+  </Live>
   {#if admin}<button class="action" onclick={() => go('review')}>Review plan →</button>{/if}
 </div>

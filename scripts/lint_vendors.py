@@ -36,7 +36,7 @@ BACKUP_REL = Path("rust") / "src" / "snapshots" / "backup.rs"
 SCRUB_REL = Path("rust") / "src" / "snapshots" / "scrub.rs"
 POLLING_VENDORS_REL = Path("rust") / "src" / "polling" / "vendors.rs"
 CPE_ONBOARDING_REL = Path("rust") / "src" / "polling" / "cpe_onboarding.rs"
-UI_V2_JS_REL = Path("rust") / "src" / "ui" / "assets" / "v2.js"
+UI_API_REL = Path("web") / "src" / "lib" / "api.js"
 SKILL_REL = Path(".claude") / "skills" / "vendor-driver" / "SKILL.md"
 ONBOARDING_DOC_REL = Path("docs") / "vendor-onboarding.md"
 VENDOR_TEMPLATE_REL = Path("docs") / "vendors" / "_template.md"
@@ -231,7 +231,7 @@ def _check_cpe_onboarding(
 
 
 def _check_ui_labels(root: Path, vendors: list[str]) -> list[str]:
-    text = _read(root, UI_V2_JS_REL)
+    text = _read(root, UI_API_REL)
     if text is None:
         return []
     match = UI_VENDOR_LABEL_RE.search(text)
@@ -245,7 +245,7 @@ def _check_ui_labels(root: Path, vendors: list[str]) -> list[str]:
     for vendor in vendors:
         if vendor.lower() not in labeled:
             errors.append(
-                f"[vendor-ui-label] {UI_V2_JS_REL.as_posix()}: vendor {vendor!r} "
+                f"[vendor-ui-label] {UI_API_REL.as_posix()}: vendor {vendor!r} "
                 "is missing from VENDOR_LABEL."
             )
     return errors

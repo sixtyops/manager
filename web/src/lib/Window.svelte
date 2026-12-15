@@ -34,7 +34,8 @@
         { firmware_window_ramp_minutes: [minutes, ...ramp.slice(1)] },
       );
       dialog.close();
-      refresh();
+      await refresh();
+      pace = null;
     } catch (e) {
       error = e.message;
     } finally {

@@ -102,6 +102,7 @@ pub(crate) fn admin_router(
         .route("/api/arming/keys/{id}", delete(revoke))
         .route("/api/arming/verify", post(verify))
         .route("/api/audit/verify", get(super::verify_audit::verify_audit))
+        .route("/api/arming/grants", get(active_grants))
         .route("/api/arming/grants/{id}", get(grant_status))
         .route("/api/arming/grants/consume", post(consume))
         .with_state(web)
@@ -395,6 +396,32 @@ async fn verify(
     Ok(Json(
         json!({"id":grant.get::<i64,_>("id"),"expires_at":grant.get::<i64,_>("expires_at")}),
     ))
+}
+
+#[derive(Serialize, FromRow)]
+struct ActiveGrant {
+    id: i64,
+    plan_digest: String,
+    window_key: String,
+    expires_at: i64,
+    job_kind: Option<String>,
+    job_id: Option<i64>,
+}
+
+async fn active_grants(State(web): State<Web>) -> Result<Json<Vec<ActiveGrant>>, AuthError> {
+    let rows = sqlx::query_as(
+        "SELECT g.id,g.plan_digest,g.window_key,g.expires_at,b.job_kind,b.job_id
+         FROM armed_grants g
+         JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL
+         JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin'
+         LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id
+         WHERE g.revoked_at IS NULL AND g.expires_at>unixepoch()
+           AND (g.consumed_at IS NULL OR b.grant_id IS NOT NULL)
+         ORDER BY g.armed_at DESC, g.id DESC",
+    )
+    .fetch_all(&web.pool)
+    .await?;
+    Ok(Json(rows))
 }
 
 async fn grant_status(

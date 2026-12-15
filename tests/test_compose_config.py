@@ -67,9 +67,11 @@ def test_docker_build_sources_exist_in_the_build_context():
     assert "COPY static/favicon.svg ./static/" in dockerfile
     assert "COPY rust/src ./rust/src" in dockerfile
     assert (ROOT / "static/favicon.svg").is_file()
-    assert (ROOT / "rust/src/ui/assets/v2.css").is_file()
-    assert (ROOT / "rust/src/ui/assets/v2.js").is_file()
+    assert (ROOT / "web/src/routes/console.css").is_file()
+    assert (ROOT / "web/src/routes/+page.svelte").is_file()
     assert "static/favicon.svg" not in ignored
-    assert "rust/src/ui/assets/v2.css" not in ignored
-    assert "rust/src/ui/assets/v2.js" not in ignored
+    assert "web/src/routes/console.css" not in ignored
+    assert "web/src/routes/+page.svelte" not in ignored
+    assert dockerfile.index("RUN npm run build") < dockerfile.index("cargo build")
+    assert "COPY --from=console /src/web/build ./web/build" in dockerfile
     assert "MANAGER_KEY_DIR" not in dockerfile

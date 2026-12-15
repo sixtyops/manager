@@ -1,8 +1,16 @@
-fn main() {
+use std::{path::Path, process::ExitCode};
+
+fn main() -> ExitCode {
     println!("cargo:rerun-if-changed=migrations");
-    println!("cargo:rustc-check-cfg=cfg(manager_web)");
     println!("cargo:rerun-if-changed=../web/build");
-    if std::path::Path::new("../web/build/start.js").is_file() {
-        println!("cargo:rustc-cfg=manager_web");
+    let build = Path::new("../web/build");
+    for asset in ["index.html", "start.js", "app.js", "app.css"] {
+        if !build.join(asset).is_file() {
+            eprintln!(
+                "Missing web/build/{asset}. From the repository root, run (cd web && npm ci --ignore-scripts && npm run build) before Cargo."
+            );
+            return ExitCode::FAILURE;
+        }
     }
+    ExitCode::SUCCESS
 }

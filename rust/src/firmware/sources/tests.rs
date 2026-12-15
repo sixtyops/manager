@@ -164,6 +164,10 @@ async fn confirmation_stop_and_rollback_protect_approvals() {
         .execute(&store.database)
         .await
         .unwrap();
+    let (_, releases) = call(app.clone(), "GET", "/api/firmware/releases", None).await;
+    let family = &releases["families"][0];
+    assert_eq!(family["releases"][1]["requires_downgrade"], true);
+    assert_eq!(family["target"]["downgrade_confirmed"], false);
     let mut pin = json!({"vendor":"tachyon","family":"tna-30x","version":"1.15.1.55177"});
     let (status, detail) = call(app.clone(), "POST", TARGETS, Some(pin.clone())).await;
     assert_eq!(status, StatusCode::CONFLICT);

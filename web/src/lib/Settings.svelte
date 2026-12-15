@@ -1,6 +1,8 @@
 <script>
+  import Policy from './Policy.svelte';
   import { untrack } from 'svelte';
-  import { saveSettings } from './api';
+  import Load from './Load.svelte';
+  import { api, saveSettings } from './api';
   let { initial, route, refresh, admin } = $props();
   const days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
   const labels = {
@@ -13,6 +15,17 @@
     firmware_canary_hold_days: 'Firmware Hold in days',
     firmware_update_cooldown_days: 'Cooldown in days',
     temperature_unit: 'Temperature unit',
+    poller_concurrency: 'Concurrent polls',
+    slack_webhook_url: 'Slack webhook',
+    zip_code: 'Weather ZIP code',
+    min_temperature_c: 'Minimum temperature (°C)',
+    weather_check_enabled: 'Weather checks',
+    firmware_beta_enabled: 'Beta firmware',
+    autoupdate_enabled: 'Automatic updates',
+    schedule_scope: 'Saved scope',
+    schedule_scope_data: 'Scope selection',
+    bank_mode: 'Bank preference',
+    allow_downgrade: 'Downgrade preference',
   };
   const start = untrack(() => initial);
   const limits = JSON.parse(start.firmware_window_ramp_minutes);
@@ -32,29 +45,51 @@
       start.firmware_update_cooldown_days == null
         ? undefined
         : Number(start.firmware_update_cooldown_days),
+    poller_concurrency: Number(start.poller_concurrency),
+    zip_code: start.zip_code || '',
+    min_temperature_c: start.min_temperature_c == null ? undefined : Number(start.min_temperature_c),
+    weather_check_enabled: start.weather_check_enabled === 'true',
+    firmware_beta_enabled: start.firmware_beta_enabled === 'true',
+    autoupdate_enabled: start.autoupdate_enabled === 'true',
+    schedule_scope: start.schedule_scope ?? 'all',
+    schedule_scope_data: (start.schedule_scope_data || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    bank_mode: start.bank_mode || 'one',
+    allow_downgrade: start.allow_downgrade === 'true',
     temperature_unit: start.temperature_unit ?? 'auto',
   };
   let draft = $state(structuredClone(baseline)),
     dialog,
     pending = $state(false),
     error = $state('');
+  let webhook = $state(''),
+    clearWebhook = $state(false);
   let changes = $derived.by(() => {
     const result = {};
     for (const [key, value] of Object.entries(draft)) {
       if (JSON.stringify(value) !== JSON.stringify(baseline[key]))
-        result[key] = Array.isArray(value) && key === 'schedule_days' ? value.join(',') : value;
+        result[key] =
+          Array.isArray(value) && ['schedule_days', 'schedule_scope_data'].includes(key)
+            ? value.join(',')
+            : value;
     }
+    if (clearWebhook) result.slack_webhook_url = '';
+    else if (webhook.trim()) result.slack_webhook_url = webhook.trim();
     return result;
   });
   let valid = $derived(
-    route !== 'timing' ||
-      !draft.schedule_enabled ||
-      (draft.schedule_days.length &&
-        draft.timezone.trim() &&
-        draft.timezone !== 'auto' &&
-        draft.schedule_start_hour !== draft.schedule_end_hour &&
-        draft.schedule_start_hour !== '' &&
-        draft.schedule_end_hour !== ''),
+    route === 'settings'
+      ? draft.schedule_scope === 'all' || draft.schedule_scope_data.length > 0
+      : route !== 'timing' ||
+          !draft.schedule_enabled ||
+          (draft.schedule_days.length &&
+            draft.timezone.trim() &&
+            draft.timezone !== 'auto' &&
+            draft.schedule_start_hour !== draft.schedule_end_hour &&
+            draft.schedule_start_hour !== '' &&
+            draft.schedule_end_hour !== ''),
   );
   async function save() {
     if (pending) return;
@@ -166,13 +201,7 @@
             bind:value={draft.firmware_update_cooldown_days}
           />
         </label>
-        <p>
-          Weather Guard · {initial.weather_check_enabled === 'true'
-            ? 'Enabled'
-            : initial.weather_check_enabled === 'false'
-              ? 'Disabled'
-              : 'Default'}
-        </p>
+        <p>Scheduled updates use one bank. Confirm each downgrade on Versions.</p>
         <p>
           One device at a time. Update CPEs before APs, then switches. The first failure stops the queue.
         </p>
@@ -186,15 +215,106 @@
             </option>
           </select>
         </label>
-        <p>Require hardware key · {initial['arming.require_hardware_key'] === 'false' ? 'Off' : 'On'}</p>
+        <label>
+          Concurrent polls<input
+            type="number"
+            required
+            min="4"
+            max="128"
+            bind:value={draft.poller_concurrency}
+          />
+        </label>
       </section>
+      {#if admin}
+        <section class="card stack">
+          <h2>Notifications</h2>
+          <p>Slack webhook · {initial.slack_webhook_url ? 'Configured' : 'Not configured'}</p>
+          <label>
+            New Slack webhook URL<input
+              type="password"
+              autocomplete="new-password"
+              disabled={clearWebhook}
+              bind:value={webhook}
+            />
+          </label>
+          {#if initial.slack_webhook_url}<label class="between">
+              Remove webhook<input type="checkbox" bind:checked={clearWebhook} />
+            </label>{/if}
+        </section>
+        <details class="card">
+          <summary>Saved preferences</summary>
+          <div class="stack">
+            <p>
+              Manager stores these preferences. They do not control the rollout engine. Review each plan
+              before arming.
+            </p>
+            <label>
+              Saved schedule scope<select
+                bind:value={draft.schedule_scope}
+                onchange={() => (draft.schedule_scope_data = [])}
+              >
+                <option value="all">All radios</option>
+                <option value="sites">Selected sites</option>
+                <option value="aps">Selected APs</option>
+              </select>
+            </label>
+            {#if draft.schedule_scope !== 'all'}
+              <Load load={() => api('topology')} label="scope choices">
+                {#snippet children(topology)}
+                  {@const choices =
+                    draft.schedule_scope === 'sites'
+                      ? topology.sites.map((s) => [String(s.id), s.name])
+                      : topology.sites.flatMap((s) => s.aps.map((d) => [d.ip, s.name + ' · ' + d.ip]))}
+                  {#each choices as [id, label]}
+                    <label class="between">
+                      {label}<input type="checkbox" value={id} bind:group={draft.schedule_scope_data} />
+                    </label>
+                  {:else}<p>No matching sites or APs yet.</p>{/each}
+                {/snippet}
+              </Load>
+            {/if}
+            <label>
+              Bank preference<select bind:value={draft.bank_mode}>
+                <option value="one">One bank</option><option value="both">Both banks</option>
+              </select>
+            </label>
+            <label class="between">
+              Allow downgrade preference<input type="checkbox" bind:checked={draft.allow_downgrade} />
+            </label>
+            <small>Scheduled updates use one bank. Confirm individual downgrades on Versions.</small>
+            <label class="between">
+              Weather checks<input type="checkbox" bind:checked={draft.weather_check_enabled} />
+            </label>
+            <label>Weather ZIP code<input bind:value={draft.zip_code} /></label>
+            <label>
+              Minimum temperature (°C)<input
+                type="number"
+                step="any"
+                min="-100"
+                max="100"
+                required={baseline.min_temperature_c !== undefined}
+                bind:value={draft.min_temperature_c}
+              />
+            </label>
+            <label class="between">
+              Beta firmware<input type="checkbox" bind:checked={draft.firmware_beta_enabled} />
+            </label>
+            <label class="between">
+              Automatic updates<input type="checkbox" bind:checked={draft.autoupdate_enabled} />
+            </label>
+          </div>
+        </details>
+      {/if}
     {/if}
   </fieldset>
   {#if admin}<button class="action" disabled={!Object.keys(changes).length || !valid || pending}>
       Review changes
     </button>{:else}<p>Only administrators can change these settings.</p>{/if}
-  <a href="/#settings">All settings and key policy in current console →</a>
 </form>
+{#if admin && route === 'settings'}<Policy
+    required={initial['arming.require_hardware_key'] !== 'false'}
+    {refresh}
+  />{/if}
 <dialog
   bind:this={dialog}
   aria-labelledby="changes-title"
@@ -205,7 +325,11 @@
   <div class="stack">
     <h2 id="changes-title">Save changes?</h2>
     {#each Object.entries(changes) as [key, value]}<p>
-        {labels[key]} · {String(value) || 'None'}
+        {labels[key]} · {key === 'slack_webhook_url'
+          ? clearWebhook
+            ? 'Remove'
+            : 'Replace'
+          : String(value) || 'None'}
       </p>{/each}
     {#if error}<p role="alert">{error}</p>{/if}
     <div class="pair">
