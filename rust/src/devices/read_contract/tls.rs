@@ -11,7 +11,7 @@ use rustls::server::ParsedCertificate;
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
 };
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use x509_cert::Certificate;
 use x509_cert::der::asn1::ObjectIdentifier;
 use x509_cert::der::oid::db::rfc5280::{
@@ -398,25 +398,32 @@ impl ServerCertVerifier for PinVerifier {
     ) -> Result<HandshakeSignatureValid, Error> {
         // Tachyon legacy firmware can sign the TLS 1.2 handshake with RSA-PSS.
         // Scope the weak key exception to the exact pin and validated legacy leaf.
-        if matches!(
-            signed.scheme,
-            SignatureScheme::RSA_PKCS1_SHA256 | SignatureScheme::RSA_PSS_SHA256
-        ) && self.pin == Some(Sha256::digest(cert.as_ref()).into())
+        if self.pin == Some(Sha256::digest(cert.as_ref()).into())
             && let Some(key) = legacy_v1_rsa1024_key(cert, UnixTime::now())
         {
-            let valid = if signed.scheme == SignatureScheme::RSA_PSS_SHA256 {
-                PublicKey::from_pkcs1_der(&key).is_ok_and(|key| {
-                    key.pss_verify::<Sha256>(message, signed.signature())
-                        .is_ok()
-                })
-            } else {
-                legacy_rsa1024_sha256_verify(&key, message, signed.signature())
+            let key =
+                PublicKey::from_pkcs1_der(&key).map_err(|_| CertificateError::BadSignature)?;
+            let signature = signed.signature();
+            let verified = match signed.scheme {
+                SignatureScheme::RSA_PSS_SHA256 => key.pss_verify::<Sha256>(message, signature),
+                SignatureScheme::RSA_PSS_SHA384 => key.pss_verify::<Sha384>(message, signature),
+                SignatureScheme::RSA_PKCS1_SHA256 => {
+                    key.pkcs1v15_verify::<Sha256>(message, signature)
+                }
+                SignatureScheme::RSA_PKCS1_SHA384 => {
+                    key.pkcs1v15_verify::<Sha384>(message, signature)
+                }
+                SignatureScheme::RSA_PKCS1_SHA512 => {
+                    key.pkcs1v15_verify::<Sha512>(message, signature)
+                }
+                _ => {
+                    tracing::debug!(scheme = ?signed.scheme, "unsupported pinned legacy TLS 1.2 signature scheme");
+                    return Err(CertificateError::BadSignature.into());
+                }
             };
-            return if valid {
-                Ok(HandshakeSignatureValid::assertion())
-            } else {
-                Err(CertificateError::BadSignature.into())
-            };
+            return verified
+                .map(|()| HandshakeSignatureValid::assertion())
+                .map_err(|_| CertificateError::BadSignature.into());
         }
         verify_tls12_signature(message, cert, signed, &self.algorithms)
     }
