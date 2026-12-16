@@ -10,8 +10,6 @@ use std::{collections::BTreeSet, future::Future, pin::Pin};
 
 use serde::Serialize;
 use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
 
 use crate::auth::standards::capability::ChangeClass;
 
@@ -226,43 +224,6 @@ pub(crate) fn plan(assessments: &[Assessment]) -> Vec<Plan> {
         }
     }
     best.into_values().collect()
-}
-
-/// Page compliance results (offset cursor).
-#[derive(Serialize)]
-#[cfg(test)]
-pub(crate) struct Page {
-    pub items: Vec<Assessment>,
-    pub next_offset: Option<usize>,
-    pub total: usize,
-}
-#[cfg(test)]
-pub(crate) fn page(all: &[Assessment], offset: usize, limit: usize) -> Page {
-    let limit = limit.clamp(1, 200);
-    let items: Vec<Assessment> = all.iter().skip(offset).take(limit).cloned().collect();
-    let next = (offset + items.len() < all.len()).then_some(offset + items.len());
-    Page {
-        items,
-        next_offset: next,
-        total: all.len(),
-    }
-}
-
-/// GET /api/standards/drift payload: expected values with status/source.
-/// Integrator mounts this; listing never writes.
-#[cfg(test)]
-pub(crate) fn drift_response(all: &[Assessment], offset: usize, limit: usize) -> Value {
-    let p = page(all, offset, limit);
-    let items: Vec<Value> = p
-        .items
-        .iter()
-        .map(|a| {
-            json!({"device_id":a.device_id,"field":a.field,"expected":a.expected,
-                   "status":a.status,"source":a.source,"source_level":a.source_level,
-                   "source_id":a.source_id,"revision":a.revision,"assignment_id":a.assignment_id})
-        })
-        .collect();
-    json!({"items":items,"next_offset":p.next_offset,"total":p.total})
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

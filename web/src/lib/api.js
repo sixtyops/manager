@@ -35,7 +35,7 @@ export const firmware = {
   rules: 'Safeguards',
   progress: 'Progress',
 };
-export const tools = {
+const tools = {
   users: 'Users',
   keys: 'Arming keys',
   audit: 'Activity history',
