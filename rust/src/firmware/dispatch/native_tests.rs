@@ -189,6 +189,13 @@ async fn wave_uploads_once_reboots_and_verifies_running_version() {
 }
 
 #[tokio::test]
+async fn wave_stages_after_reading_system_cfg() {
+    let (attempt, writes, _) = attempt(Vendor::Wave("4.1.0"), "system_cfg", false).await;
+    assert_eq!(attempt.state, AttemptState::Succeeded);
+    assert_eq!(writes.len(), 2);
+}
+
+#[tokio::test]
 async fn wave_4_x_accepts_an_rc_on_a_newer_release() {
     let (attempt, writes, _) = attempt(Vendor::Wave("4.1.0"), "rc_spelling", false).await;
     assert_eq!(attempt.state, AttemptState::Succeeded);

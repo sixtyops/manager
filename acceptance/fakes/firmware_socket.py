@@ -21,6 +21,11 @@ def main():
         }.get(fault, target)
         device = FakeWave("127.0.0.1", firmware=version, target_version=reported,
                           extra_config={"network": {}})
+        if fault == "system_cfg":
+            device.system_cfg = (
+                Path(__file__).resolve().parents[2]
+                / "rust/src/devices/ubiquiti/fixtures/system.cfg"
+            ).read_bytes()
     else:
         device = FakeEPMP("127.0.0.1", running=version, image_version=target,
                           fault=fault, production_read=True, firmware_bench=True)

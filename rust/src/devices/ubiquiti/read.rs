@@ -8,6 +8,8 @@ pub(crate) mod firmware;
 
 #[path = "read/diag.rs"]
 mod diag;
+#[path = "read/export.rs"]
+pub(crate) mod export;
 #[path = "read/identity.rs"]
 mod identity;
 #[path = "read/peers.rs"]
@@ -239,28 +241,7 @@ impl Reader<'_> {
             return Err(ReadError::IdentityMismatch.into());
         }
 
-        let (export, native_export) = self
-            .get::<Export>("/system/airos/configuration", Some(token))
-            .await?;
-        let enabled: Vec<&Interface> = export
-            .wireless
-            .interfaces
-            .iter()
-            .filter(|interface| interface.enabled)
-            .collect();
-        let Some(first) = enabled.first() else {
-            warn_export_rejected(&native_export, "invalid_response", 200);
-            return Err(ReadError::InvalidResponse.into());
-        };
-        if export.system.hostname.trim().is_empty()
-            || enabled
-                .iter()
-                .any(|interface| interface.ptp_mode || interface.ap_mode != first.ap_mode)
-        {
-            warn_export_rejected(&native_export, "invalid_response", 200);
-            return Err(ReadError::InvalidResponse.into());
-        }
-        let role = if first.ap_mode { Role::Ap } else { Role::Cpe };
+        let (role, native_export) = self.export(token).await?;
         if !expected.model.eq_ignore_ascii_case("unknown") && role != expected.role {
             warn_export_rejected(&native_export, "identity_mismatch", 200);
             return Err(ReadError::IdentityMismatch.into());

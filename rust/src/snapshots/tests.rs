@@ -91,6 +91,32 @@ async fn verified_store_with_schema(
 }
 
 #[tokio::test]
+async fn wave_system_cfg_survives_snapshot_storage_with_secrets_scrubbed() {
+    let root = tempfile::tempdir().unwrap();
+    let admin = Admin::for_test();
+    let (store, _) = verified_store(root.path(), &admin).await;
+    sqlx::query("UPDATE devices SET vendor='ubiquiti',model='Wave-AP-Micro' WHERE id=1")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    let bytes = include_bytes!("../devices/ubiquiti/fixtures/system.cfg");
+    let config = crate::snapshots::native_export("ubiquiti", bytes).unwrap();
+    assert!(
+        save(&store, 10, Value::Object(config))
+            .await
+            .unwrap()
+            .changed
+    );
+    let mut tx = store.database.begin().await.unwrap();
+    let configs = store.latest_configs_in_tx(&mut tx, &[1]).await.unwrap();
+    let (_, saved) = &configs[&1];
+    assert_eq!(saved["vendor"], "ubiquiti");
+    assert_eq!(saved["native"]["system.hostname"], "wave-bench-fixture");
+    assert_eq!(saved["native"]["wireless.1.security.key"], "[redacted]");
+    assert_eq!(saved["native"]["users.1.password"], "[redacted]");
+}
+
+#[tokio::test]
 async fn restore_recovers_snapshot_history_last_success_and_backup_alert_state() {
     let root = tempfile::tempdir().unwrap();
     let admin = Admin::for_test();

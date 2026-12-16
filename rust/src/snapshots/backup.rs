@@ -302,24 +302,7 @@ impl Backups {
             _ => return Err(BackupFailure::ReadFailed),
         }
         .ok_or(BackupFailure::ReadFailed)?;
-        let mut native: Value =
-            serde_json::from_slice(&result).map_err(|_| BackupFailure::InvalidExport)?;
-        if device.vendor.eq_ignore_ascii_case("cambium") {
-            native = native
-                .get("device_props")
-                .cloned()
-                .ok_or(BackupFailure::InvalidExport)?;
-        }
-        let Value::Object(native) = native else {
-            return Err(BackupFailure::InvalidExport);
-        };
-        Ok(Map::from_iter([
-            (
-                "_manager_vendor".to_owned(),
-                Value::String(device.vendor.to_ascii_lowercase()),
-            ),
-            ("native".to_owned(), Value::Object(native)),
-        ]))
+        super::native_export(&device.vendor, &result).map_err(|_| BackupFailure::InvalidExport)
     }
 
     async fn complete(

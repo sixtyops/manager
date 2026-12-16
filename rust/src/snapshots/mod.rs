@@ -96,6 +96,37 @@ fn config_hash(config: &Value) -> Result<String, StoreError> {
         .collect())
 }
 
+pub(crate) fn native_export(
+    vendor: &str,
+    bytes: &[u8],
+) -> Result<Map<String, Value>, SnapshotError> {
+    let vendor = vendor.to_ascii_lowercase();
+    let json = serde_json::from_slice::<Value>(bytes);
+    let native = match vendor.as_str() {
+        "ubiquiti" => match json {
+            Ok(Value::Object(native)) => native,
+            Ok(_) => return Err(SnapshotError::Unsupported),
+            Err(_) => {
+                crate::ubiquiti::export::system_cfg(bytes)
+                    .map_err(|_| SnapshotError::Unsupported)?
+                    .0
+            }
+        },
+        "cambium" => match json
+            .ok()
+            .and_then(|mut value| value.get_mut("device_props").map(Value::take))
+        {
+            Some(Value::Object(native)) => native,
+            _ => return Err(SnapshotError::Unsupported),
+        },
+        _ => return Err(SnapshotError::Unsupported),
+    };
+    Ok(Map::from_iter([
+        ("_manager_vendor".into(), Value::String(vendor)),
+        ("native".into(), Value::Object(native)),
+    ]))
+}
+
 impl SecretStore {
     pub(crate) async fn latest_configs_in_tx(
         &self,
@@ -127,6 +158,7 @@ impl SecretStore {
     }
 
     /// Save a scrubbed export or return the existing version if it matches the latest.
+    /// Normalize native vendor exports with `native_export` before saving.
     ///
     /// Hold the store write lock and use a `BEGIN IMMEDIATE` transaction. Check the
     /// device identity and fence the commit with the lease. Use Unix milliseconds

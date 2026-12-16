@@ -165,7 +165,7 @@ impl Context {
         let ReadOutcome::Verified { .. } = read else {
             return Err(ReadError::IdentityMismatch);
         };
-        serde_json::from_slice(&export.ok_or(ReadError::InvalidResponse)?)
+        crate::snapshots::native_export(&self.vendor, &export.ok_or(ReadError::InvalidResponse)?)
             .map_err(|_| ReadError::InvalidResponse)
     }
 

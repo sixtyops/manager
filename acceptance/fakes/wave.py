@@ -52,6 +52,7 @@ class FakeWave:
     ap_mode: bool = False
     serial_number: str = "fake-wave-serial"
     extra_config: dict | None = None
+    system_cfg: bytes | None = None
     verified: bool = False
     write_requests: list[str] = field(default_factory=list)
     requests: list[str] = field(default_factory=list)
@@ -132,6 +133,8 @@ class FakeWave:
                     return self.reply({"error": "unauthorized"}, 401)
 
                 if request == ("GET", CONFIG):
+                    if device.system_cfg is not None:
+                        return self.reply(device.system_cfg, content_type="text/plain")
                     if device.configuration_read == "empty":
                         return self.reply(b"")
                     if device.configuration_read == "malformed":
