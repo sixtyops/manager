@@ -26,6 +26,23 @@ export function hasHold(plan, rollouts) {
   );
 }
 
+export function missingTarget(groups, count) {
+  const missing = groups.filter((g) => !g.target_version);
+  const first = missing[0];
+  if (
+    !first?.vendor ||
+    !first.family ||
+    missing.some((g) => g.vendor !== first.vendor || g.family !== first.family) ||
+    missing.reduce((total, g) => total + g.device_count, 0) !== count
+  )
+    return { to: 'missing-targets', action: 'Review devices' };
+  const label =
+    first.model && missing.every((g) => g.model === first.model)
+      ? first.model
+      : first.family.toUpperCase();
+  return { to: 'versions/' + first.vendor + '/' + first.family, action: 'Set target for ' + label };
+}
+
 export function nextAction(health, plan, rollouts, stopped, now) {
   if (stopped !== false)
     return {
@@ -90,8 +107,7 @@ export function nextAction(health, plan, rollouts, stopped, now) {
   if (plan.groups.some((g) => !g.target_version))
     return {
       title: 'Firmware target missing',
-      action: 'Review firmware targets',
-      to: 'versions',
+      ...missingTarget(plan.groups, plan.fleet?.without_target),
     };
   if (plan.groups.length)
     return {

@@ -9,14 +9,15 @@
     const sample = !groups.length;
     const hours = first === '' || last === '' ? 0 : (Number(last) - Number(first) + 24) % 24;
     const span = hours ? (hours * 60 - 15) * 60000 : 0;
-    const windows = Array.from({ length: 7 }, (_, i) => [i * 86400000, i * 86400000 + span]);
+    const windowMs = sample && span ? 24 * 3600000 : span;
+    const windows = Array.from({ length: 7 }, (_, i) => [i * 86400000, i * 86400000 + windowMs]);
     return {
       sample,
       ...project(
         { ...data, windows, now_ms: 0 },
         {
           window: { start_utc_ms: 0 },
-          groups: sample ? [{ device_count: 100 }] : groups,
+          groups: sample ? [{ device_count: 200 }] : groups,
           curve: sample ? null : plan.curve,
         },
         choice,
@@ -49,7 +50,9 @@
         <div class="between wrap">
           <b>Radios per night</b>
           <small>
-            {projection.sample ? 'Example · 100 radios' : count(projection.eligible, 'eligible radio')}
+            {projection.sample
+              ? 'Example · ' + projection.eligible + ' radios'
+              : count(projection.eligible, 'eligible radio')}
           </small>
         </div>
         <ol class="night-bars" aria-label="Estimated radios per night">
@@ -65,8 +68,9 @@
           {/each}
         </ol>
         <small>
-          {projection.finish ? '' : 'First 7 nights · '}Estimate for full windows. Arm each window
-          separately.
+          {projection.finish ? '' : 'First 7 nights · '}{projection.sample
+            ? 'Example assumes enough time for each batch.'
+            : 'Estimate for full windows.'} Arm each window separately.
         </small>
       {:else}<small>Choose a start and end time for the preview.</small>{/if}
       {#if plan?.rollout}<small>Existing rollouts keep their approved limits.</small>{/if}

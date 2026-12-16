@@ -146,6 +146,8 @@ struct Device {
     #[sqlx(default)]
     firmware_version: Option<String>,
     #[sqlx(default)]
+    hostname: Option<String>,
+    #[sqlx(default)]
     observed_snmp_location: Option<String>,
     #[sqlx(default)]
     snmp_location_mismatch: bool,
@@ -204,7 +206,7 @@ impl Inventory {
             "SELECT s.*, s.last_seen_at AS last_seen, d.firmware_version, d.last_error,
                     CASE WHEN d.pending_fingerprint IS NULL THEN NULL ELSE lower(hex(d.pending_fingerprint)) END AS pending_fingerprint,
                     (d.pinned_fingerprint IS NOT NULL) AS pinned, d.pin_transport,
-                    d.observed_snmp_location,
+                    d.hostname, d.observed_snmp_location,
                     CASE WHEN d.observed_snmp_location IS NOT NULL
                               AND trim(d.observed_snmp_location) <> ''
                               AND lower(trim(st.name)) <> 'unassigned'

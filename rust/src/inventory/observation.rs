@@ -124,7 +124,7 @@ impl Inventory {
              UPDATE devices SET measured_status = NULL, observed_at = NULL, last_seen_at = NULL,
                  verified_serial = CASE WHEN ssh_move THEN verified_serial END,
                  pin_transport = CASE WHEN ssh_move THEN 'ssh' ELSE 'tls' END,
-                 firmware_version = NULL, last_error = NULL,
+                 firmware_version = NULL, hostname = NULL, last_error = NULL,
                  pinned_fingerprint = NULL, pending_fingerprint = NULL,
                  pin_approved_by = NULL, pin_approved_at = NULL, last_poll_operation_key = NULL
              FROM edited WHERE id = edited_id AND (ip != ?2 OR vendor != ?3 COLLATE NOCASE

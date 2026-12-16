@@ -328,46 +328,12 @@ pub(crate) async fn list_rollouts(
     State(store): State<Store>,
     Extension(_admin): Extension<Admin>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let rows = sqlx::query_as::<_, (i64, String, String, String, Option<String>, String, i64, Option<i64>, i64)>(
-        "SELECT id, status, plan_digest, window_key, held_reason, created_at, scheduled, start_utc_ms, cutoff_utc_ms \
-         FROM firmware_rollouts ORDER BY id DESC LIMIT 25",
-    )
-    .fetch_all(&store.database)
-    .await
-    .map_err(|_| {
+    let rollouts = super::present::recent(&store.database).await.map_err(|_| {
         api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Firmware rollout list failed.",
         )
     })?;
-    let rollouts: Vec<Value> = rows
-        .into_iter()
-        .map(
-            |(
-                id,
-                status,
-                plan_digest,
-                window_key,
-                held_reason,
-                created_at,
-                scheduled,
-                start_utc_ms,
-                cutoff_utc_ms,
-            )| {
-                json!({
-                    "id": id,
-                    "status": status,
-                    "plan_digest": plan_digest,
-                    "window_key": window_key,
-                    "held_reason": held_reason,
-                    "created_at": created_at,
-                    "scheduled": scheduled != 0,
-                    "start_utc_ms": start_utc_ms,
-                    "cutoff_utc_ms": cutoff_utc_ms,
-                })
-            },
-        )
-        .collect();
     let now = Timestamp::now().as_millisecond();
     let work = super::present::work(&store.database, now).await?;
     Ok(Json(
@@ -679,6 +645,12 @@ mod tests {
         assert_eq!(rollouts[0]["status"].as_str().unwrap(), "queued");
         assert_eq!(rollouts[0]["window_key"].as_str().unwrap(), "2099-01-01");
         assert_eq!(rollouts[0]["plan_digest"].as_str().unwrap().len(), 64);
+        assert_eq!(rollouts[0]["total"], 1);
+        assert_eq!(rollouts[0]["verified"], 0);
+        assert_eq!(rollouts[0]["failed"], 0);
+        assert_eq!(rollouts[0]["family"], "tna-30x");
+        assert_eq!(rollouts[0]["target_version"], "1.15.1.55177");
+        assert!(rollouts[0]["first_attempt_at"].is_null());
         assert!(rollouts[0]["held_reason"].is_null());
         assert_ne!(rollouts[0]["created_at"].as_str().unwrap(), "");
     }

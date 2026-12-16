@@ -7,7 +7,7 @@
   import Recovery from './Recovery.svelte';
   import Confirm from './Confirm.svelte';
   import ConfigJob from './ConfigJob.svelte';
-  import { api, time, radioUrl } from './api';
+  import { api, time, radioUrl, go } from './api';
   import { fleetRows, filterRows } from './fleet';
   let { route, admin, viewer, stopped } = $props();
   let editor = $state(),
@@ -20,7 +20,13 @@
   let term = $derived(query.trim().toLowerCase());
   const offlineCpes = $derived(route === 'offline-cpes');
   const active = $derived(
-    offlineCpes ? 'Offline CPEs' : route === 'alerts' ? 'Needs attention' : filter,
+    offlineCpes
+      ? 'Offline CPEs'
+      : route === 'alerts'
+        ? 'Needs attention'
+        : route === 'missing-targets'
+          ? 'No target'
+          : filter,
   );
   const filters = [
     ['All', '', 'All'],
@@ -28,6 +34,7 @@
     ['Offline', 'offline', 'Offline'],
     ['Needs trust', 'lock', 'Trust'],
     ['Out of date', 'firmware', 'Out of date'],
+    ['No target', '', 'No target'],
   ];
 
   async function load() {
@@ -48,28 +55,31 @@
 </script>
 
 {#snippet device(row, visibleIds)}
-  {@const { d, parent, target, state, health } = row}
+  {@const { d, parent, family, target, state, health } = row}
   {@const candidate = state === 'Out of date' ? target : null}
   {@const http = d.last_error === 'https_disabled'}
   {@const href = radioUrl(d.ip, http)}
   {@const canTrust = admin && d.pending_fingerprint && ['tls', 'ssh'].includes(d.pin_transport)}
   {@const linked = parent && visibleIds.has(parent.id)}
   <li class="radio" class:parent={d.role === 'ap'} class:child={linked}>
-    <div class="address">
-      <span class="health {health.icon}" role="img" title={health.label} aria-label={health.label}>
-        <Icon name={health.icon} />
-      </span>
-      {#if href}
-        <a {href} target="_blank" rel="noopener noreferrer">
-          {http ? 'HTTP · ' : ''}{d.ip} <span aria-hidden="true">↗</span>
-        </a>
-      {:else}{d.ip}{/if}
-      <span class="role">{d.role.toUpperCase()}</span>
-      {#if linked}<span class="sr-only">AP {parent.ip}</span>{/if}
+    <div class="identity">
+      <div class="address">
+        <span class="health {health.icon}" role="img" title={health.label} aria-label={health.label}>
+          <Icon name={health.icon} />
+        </span>
+        {#if href}
+          <a {href} target="_blank" rel="noopener noreferrer">
+            {http ? 'HTTP · ' : ''}{d.ip} <span aria-hidden="true">↗</span>
+          </a>
+        {:else}{d.ip}{/if}
+        <span class="role">{d.role.toUpperCase()}</span>
+        {#if linked}<span class="sr-only">AP {parent.ip}</span>{/if}
+      </div>
+      <span class="hostname" title={d.hostname}>{d.hostname || ''}</span>
     </div>
     <div class="info">
       <span class="model"><VendorMark vendor={d.vendor} />{d.model || '—'}</span>
-      <span class="firmware">
+      {#snippet version()}
         <span class="version">
           <Icon name="versions" /><span class="sr-only">Firmware</span>{d.firmware_version || '—'}
           {#if candidate}
@@ -90,9 +100,23 @@
         {#if target && !candidate && state !== 'On target'}
           <small class="gold" title={state}><span class="sr-only">{state} </span>→ {target}</small>
         {:else if !target}
-          <span class="sr-only">{state}</span>
+          {#if state === 'No target'}<small class="gold">
+              {family ? 'Set target' : 'No family'}
+            </small>{:else}<span class="sr-only">{state}</span>{/if}
         {/if}
-      </span>
+      {/snippet}
+      {#if family?.family}
+        <button
+          class="firmware"
+          title={'Change target for ' + family.label}
+          onclick={() => go('versions/' + family.vendor + '/' + family.family)}
+        >
+          {@render version()}
+          <span class="sr-only">Change target for {family.label}</span>
+        </button>
+      {:else}
+        <span class="firmware">{@render version()}</span>
+      {/if}
       <span class="signals">
         {#if parent && !linked && !offlineCpes}<small>
             AP {parent.ip}
@@ -235,7 +259,7 @@
               <button
                 aria-label={name}
                 aria-pressed={filter === name}
-                disabled={name === 'Out of date' && (!admin || data.targetError)}
+                disabled={['No target', 'Out of date'].includes(name) && (!admin || data.targetError)}
                 onclick={() => (filter = name)}
               >
                 {#if icon}<Icon name={icon} />{/if}{label}
@@ -434,13 +458,11 @@
     position: relative;
     isolation: isolate;
     display: grid;
-    grid-template-columns:
-      minmax(225px, 1.35fr) minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1fr)
-      66px 44px;
+    grid-template-columns: 208px minmax(0, 1fr) 134px 172px 44px 66px 44px;
     align-items: center;
     gap: 0 8px;
     border-top: 1px solid var(--line);
-    padding: 5px 6px 5px var(--indent);
+    padding: 0 6px 0 var(--indent);
   }
   .parent {
     background: color-mix(in srgb, var(--soft) 55%, var(--card-bg));
@@ -517,26 +539,33 @@
   .health.warning {
     color: var(--orange);
   }
+  .identity,
   .info {
     display: contents;
   }
-  .info button {
-    grid-column: 6;
+  .info .icon-button {
+    grid-column: 7;
   }
-  .info button::before {
+  .info .icon-button::before {
     content: '';
     position: absolute;
     inset: 0;
   }
-  .info button:hover:not(:disabled) {
+  .info .icon-button:hover:not(:disabled) {
     filter: none;
   }
-  .radio:has(.info button:hover) {
+  .radio:has(.info .icon-button:hover) {
     background: var(--soft);
   }
   .radio .action {
-    grid-column: 5;
+    grid-column: 6;
     grid-row: 1;
+  }
+  .hostname {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-weight: 600;
   }
   .model {
     font-size: 14px;
@@ -545,9 +574,34 @@
     width: 18px;
     height: 18px;
   }
+  button.firmware {
+    position: relative;
+    z-index: 1;
+    color: var(--iris);
+    font-weight: 550;
+  }
+  button.firmware:hover .version {
+    text-decoration: underline;
+  }
   .firmware {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    min-width: 0;
     color: var(--muted);
     font-size: 13px;
+  }
+  @media (min-width: 761px) {
+    .radio:not(:has(.action)) .signals {
+      grid-column: 5/7;
+    }
+    .radio:has(.action) .signals:not(:empty) {
+      grid-area: 2/2/3/7;
+    }
+    .info .icon-button {
+      grid-row: 1;
+    }
   }
   .signals {
     display: flex;
@@ -564,6 +618,21 @@
   }
   small.warning {
     grid-column: 1/-1;
+  }
+  @media (min-width: 761px) and (max-width: 859px) {
+    .radio {
+      grid-template-columns: 204px minmax(0, 1fr) 126px 160px 0 56px 44px;
+      column-gap: 4px;
+    }
+    .radio:not(:has(.action)) .signals:not(:empty) {
+      grid-area: 2/2/3/7;
+    }
+    .model {
+      font-size: 13px;
+    }
+    .radio .action {
+      padding-inline: 8px;
+    }
   }
   @media (max-width: 760px) {
     .fleet,
@@ -586,41 +655,55 @@
       padding-inline: 10px 4px;
     }
     .radio {
-      --indent: 10px;
-      grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) 50px 44px;
+      --indent: 8px;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto 44px;
       gap: 0 4px;
-      padding: 6px 2px 6px var(--indent);
+      padding: 0 2px 0 var(--indent);
+    }
+    .identity {
+      display: flex;
+      grid-area: 1/1/2/3;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0 8px;
     }
     .address {
-      grid-area: 1/1/3/2;
-      gap: 0 5px;
+      gap: 0 4px;
+      max-width: 100%;
+    }
+    .hostname {
+      flex: 1 1 68px;
+      font-size: 13px;
+    }
+    .hostname:empty {
+      display: none;
     }
     .model {
-      grid-area: 1/2;
+      grid-area: 2/1;
       font-size: 13px;
     }
     .firmware {
-      grid-area: 2/2;
+      grid-area: 2/2/3/5;
       font-size: 12px;
     }
-    .radio:not(:has(.action)) :is(.model, .firmware) {
-      grid-column-end: 4;
+    .firmware small {
+      font-size: 12px;
     }
     .signals {
-      grid-area: 3/1/4/3;
+      grid-area: 3/1/4/5;
       padding-left: 25px;
     }
     .child .signals {
       padding-left: 47px;
     }
     .child::before {
-      height: 28px;
+      height: 22px;
     }
-    .info .iris {
-      grid-area: 1/4/3/5;
+    .info .icon-button {
+      grid-area: 1/4;
     }
     .radio .action {
-      grid-area: 1/3/3/4;
+      grid-area: 1/3;
       font-size: 13px;
       padding-inline: 8px;
     }
@@ -648,9 +731,6 @@
     }
     .toolbar .action {
       padding-inline: 6px;
-    }
-    .address {
-      gap: 0 4px;
     }
   }
 </style>

@@ -201,6 +201,14 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
     if version >= 35 {
         copy_observed_snmp_location(conn).await?;
     }
+    if version >= 45 {
+        sqlx::query(
+            "UPDATE main.devices AS d SET hostname = b.hostname
+             FROM backup.devices AS b WHERE b.id = d.id",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
     crate::snapshots::restore_history(conn, version).await?;
     restore_backup_results(conn, now).await?;
     if version >= 13 {

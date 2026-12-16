@@ -2,7 +2,14 @@ import { weatherStatus, windowState, remaining } from '../src/lib/work.js';
 import { coverage, project, percent } from '../src/lib/forecast.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fleetHealth, inWindow, nextAction, hasActivity, firmwareSummary } from '../src/lib/overview.js';
+import {
+  missingTarget,
+  fleetHealth,
+  inWindow,
+  nextAction,
+  hasActivity,
+  firmwareSummary,
+} from '../src/lib/overview.js';
 import { clock, currentRoute, section, flatten, scheduleHour, time } from '../src/lib/api.js';
 
 const cpe = { role: 'cpe', status: 'offline' };
@@ -61,7 +68,10 @@ test('Global Stop, running work, holds and grants take precedence over a connect
 test('guide first use and distinguish missing targets, blocked groups and no work', () => {
   assert.equal(next(fleetHealth([]), off).to, 'add');
   const held = { ...update, blocked_reason: 'Firmware Hold' };
-  assert.equal(next(fleet, { window, groups: [{ ...held, target_version: null }] }).to, 'versions');
+  assert.equal(
+    next(fleet, { window, groups: [{ ...held, target_version: null }] }).to,
+    'missing-targets',
+  );
   assert.equal(next(fleet, { window, groups: [held] }).title, 'Updates on hold');
   assert.equal(next(fleet, { window, groups: [] }).action, undefined);
   assert.equal(firmwareSummary([update, held]), '3 eligible radios · 3 blocked');
@@ -140,4 +150,15 @@ test('update estimate counts simultaneous radios once and deducts elapsed time',
   assert.equal(remaining({ radios, counts, seconds_per_update: 180 }), 8);
   assert.equal(remaining({ radios, counts }), 14);
   assert.equal(currentRoute('#progress/42'), 'progress');
+});
+
+test('only open a single family when it covers all devices missing targets', () => {
+  const group = { vendor: 'tachyon', family: 'tna-30x', model: 'TNA-301', device_count: 1 };
+  assert.equal(missingTarget([group, update], 1).to, 'versions/tachyon/tna-30x');
+  assert.equal(missingTarget([group], 2).to, 'missing-targets');
+  assert.equal(missingTarget([group, { ...group, family: 'tna-303l' }], 2).to, 'missing-targets');
+  assert.equal(
+    missingTarget([group, { ...group, model: 'TNA-303X' }], 2).action,
+    'Set target for TNA-30X',
+  );
 });

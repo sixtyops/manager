@@ -52,6 +52,8 @@ test('site search includes all topology branches', () => {
 });
 test('use only known screens and hide secret references', () => {
   assert.equal(currentRoute('#constructor'), 'overview');
-  assert.equal(section('rules'), 'versions');
+  assert.equal(currentRoute('#rules'), 'timing');
+  assert.equal(currentRoute('#versions/cambium/epmp-ac'), 'versions');
+  assert.equal(currentRoute('#versions/cambium/'), 'overview');
   assert.equal(display({ secret: { version: 1 } }), 'Hidden');
 });

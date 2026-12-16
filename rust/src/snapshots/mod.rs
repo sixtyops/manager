@@ -183,7 +183,7 @@ impl SecretStore {
                 .fetch_optional(&mut **tx)
                 .await?
         {
-            apply_snmp_location(tx, device_id, &vendor, &payload.config).await?;
+            apply_radio_identity(tx, device_id, &vendor, &payload.config).await?;
         }
         let config_hash = config_hash(&payload.config)?;
         let latest: Option<Row> = sqlx::query_as(
@@ -246,17 +246,18 @@ impl SecretStore {
     }
 }
 
-/// Persist the observed SNMP location and sync an Unassigned device to the
+/// Save the hostname and SNMP location and sync an Unassigned device to the
 /// site the radio reports. An explicitly assigned site is never overwritten;
 /// a differing location surfaces as `snmp_location_mismatch` instead.
-pub(crate) async fn apply_snmp_location(
+pub(crate) async fn apply_radio_identity(
     tx: &mut Transaction<'_, Sqlite>,
     device_id: i64,
     vendor: &str,
     config: &Value,
 ) -> Result<(), SnapshotError> {
     let observed = scrub::extract_snmp_location(vendor, config);
-    sqlx::query("UPDATE devices SET observed_snmp_location = ? WHERE id = ?")
+    sqlx::query("UPDATE devices SET hostname = ?, observed_snmp_location = ? WHERE id = ?")
+        .bind(scrub::hostname(vendor, config))
         .bind(&observed)
         .bind(device_id)
         .execute(&mut **tx)

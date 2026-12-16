@@ -31,8 +31,7 @@ export const tabs = {
 };
 export const firmware = {
   versions: 'Versions',
-  timing: 'Timing',
-  rules: 'Safeguards',
+  timing: 'Schedule & safeguards',
   progress: 'Progress',
 };
 const tools = {
@@ -48,11 +47,14 @@ export const titles = {
   ...tools,
   review: 'Plan review',
   alerts: 'Fleet alerts',
+  'missing-targets': 'Devices without a firmware target',
   'offline-cpes': 'Offline CPEs',
   drift: 'Config drift',
 };
 export function currentRoute(hash) {
   if (/^#progress\/[1-9]\d*$/.test(hash)) return 'progress';
+  if (hash === '#rules') return 'timing';
+  if (/^#versions\/[\w-]+\/[\w-]+$/.test(hash)) return 'versions';
   const name = hash.slice(1);
   return Object.hasOwn(titles, name) ? name : 'overview';
 }
@@ -60,7 +62,7 @@ export function section(route) {
   if (Object.hasOwn(firmware, route) || route === 'review') return 'versions';
   if (Object.hasOwn(tools, route)) return 'more';
   if (route === 'drift') return 'config';
-  if (route === 'alerts' || route === 'offline-cpes') return 'fleet';
+  if (route === 'missing-targets' || route === 'alerts' || route === 'offline-cpes') return 'fleet';
   return route;
 }
 export const go = (route) => {
