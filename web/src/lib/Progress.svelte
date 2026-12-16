@@ -73,11 +73,16 @@
               <p>Window · {full.window_key}</p>
               {#each full.members as m}
                 <p>
-                  {m.position}. {m.kind} · {devices.find((d) => d.id === m.device_id)?.ip || m.device_id} ·
+                  {m.position + 1}. {m.kind} · {devices.find((d) => d.id === m.device_id)?.ip ||
+                    m.device_id} ·
                   {m.status}
                 </p>
               {/each}
-              {#if active && !grant && r.status !== 'held'}<Arm plan={full} {stopped} {refresh} />{/if}
+              {#if active && !grant && r.status !== 'held'}<Arm
+                  plan={{ ...full, now_ms: data.now_ms }}
+                  {stopped}
+                  {refresh}
+                />{/if}
             {/snippet}
           </Live>
         {/if}

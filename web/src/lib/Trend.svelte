@@ -1,4 +1,5 @@
 <script>
+  import { clock } from './api';
   import { series } from './forecast';
   let { data } = $props();
   const metrics = ['Updates', 'Config fixes', 'Failures'];
@@ -18,7 +19,7 @@
   function date(i) {
     const d = new Date(current.start + i * current.step);
     return days === 1
-      ? d.toISOString().slice(11, 16)
+      ? clock(d, 'UTC')
       : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
   }
   function inspect(e) {

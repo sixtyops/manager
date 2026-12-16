@@ -87,6 +87,9 @@ impl SettingsService {
             .entry("firmware_window_ramp_minutes".into())
             .or_insert_with(|| "[30,120]".into());
         settings
+            .entry("firmware_rollout_curve".into())
+            .or_insert_with(|| "exponential".into());
+        settings
             .entry("poller_concurrency".into())
             .or_insert_with(|| "48".into());
         let resolved_temperature_unit = match settings.get("temperature_unit").map(String::as_str) {
@@ -237,6 +240,7 @@ fn known_key(key: &str) -> bool {
             | "firmware_canary_hold_days"
             | "firmware_update_cooldown_days"
             | "firmware_window_ramp_minutes"
+            | "firmware_rollout_curve"
             | "poller_concurrency"
             | SLACK_WEBHOOK
             | "autoupdate_enabled"
@@ -259,6 +263,7 @@ fn normalize(key: &str, value: &Value) -> Result<String, AuthError> {
         | REQUIRE_HARDWARE_KEY
         | "autoupdate_enabled" => matches!(text.as_str(), "true" | "false"),
         "temperature_unit" => matches!(text.as_str(), "auto" | "c" | "f"),
+        "firmware_rollout_curve" => matches!(text.as_str(), "exponential" | "linear" | "all"),
         "bank_mode" => matches!(text.as_str(), "one" | "both"),
         SCOPE => matches!(text.as_str(), "all" | "sites" | "aps"),
         "schedule_start_hour" | "schedule_end_hour" => valid_integer(&text, 0, 23),

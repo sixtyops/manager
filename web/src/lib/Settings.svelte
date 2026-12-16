@@ -1,15 +1,17 @@
 <script>
+  import Curve from './Curve.svelte';
+  import { presets } from './forecast';
   import Policy from './Policy.svelte';
   import { untrack } from 'svelte';
   import Load from './Load.svelte';
-  import { api, saveSettings } from './api';
+  import { api, saveSettings, scheduleHour } from './api';
   import { scheduleZones } from './timezones';
   let { initial, route, refresh, admin } = $props();
   const days = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
   const windowFields = ['schedule_days', 'schedule_start_hour', 'schedule_end_hour'];
   const scheduleFields = ['schedule_enabled', 'timezone', ...windowFields];
   const labels = {
-    firmware_window_ramp_minutes: 'Window limits in minutes',
+    firmware_rollout_curve: 'Rollout curve',
     firmware_canary_hold_days: 'Firmware Hold in days',
     firmware_update_cooldown_days: 'Cooldown in days',
     temperature_unit: 'Temperature unit',
@@ -27,7 +29,6 @@
   };
   const start = untrack(() => initial);
   const zones = untrack(() => (route === 'timing' ? scheduleZones(start.timezone) : null));
-  const limits = JSON.parse(start.firmware_window_ramp_minutes);
   const baseline = {
     schedule_enabled: start.schedule_enabled === 'true',
     schedule_days:
@@ -38,7 +39,7 @@
     schedule_start_hour: start.schedule_start_hour ?? '',
     schedule_end_hour: start.schedule_end_hour ?? '',
     timezone: zones?.selected ?? start.timezone ?? '',
-    firmware_window_ramp_minutes: limits,
+    firmware_rollout_curve: start.firmware_rollout_curve,
     firmware_canary_hold_days: Number(start.firmware_canary_hold_days ?? 6),
     firmware_update_cooldown_days:
       start.firmware_update_cooldown_days == null
@@ -138,7 +139,7 @@
           <span aria-hidden="true">{draft.schedule_enabled ? 'On' : 'Off'}</span>
         </button>
         <small id="schedule-help">
-          Set the maintenance window here. Arm each rollout on Versions.
+          New starts stop 15 minutes before End. Active recovery can finish.
         </small>
         <div class="pair">
           {#each ['schedule_start_hour', 'schedule_end_hour'] as key}
@@ -147,7 +148,7 @@
               <select bind:value={draft[key]} required={draft.schedule_enabled}>
                 <option disabled value="">Select hour</option>
                 {#each Array(24) as _, hour}<option value={String(hour)}>
-                    {String(hour).padStart(2, '0')}:00
+                    {scheduleHour(hour)}
                   </option>{/each}
               </select>
             </label>
@@ -187,22 +188,13 @@
             {/if}
           </p>{/if}
       </section>
-      <section class="card stack">
-        <h2>New firmware</h2>
-        {#each draft.firmware_window_ramp_minutes as limit, i}
-          <label>
-            Window {i + 1} limit (minutes)
-            <input
-              type="number"
-              required
-              min={draft.firmware_window_ramp_minutes[i - 1] ?? 30}
-              max={draft.firmware_window_ramp_minutes[i + 1] ?? 120}
-              bind:value={draft.firmware_window_ramp_minutes[i]}
-            />
-          </label>
-        {/each}
-        <small>Cutoff stops new starts. Active recovery can finish.</small>
-      </section>
+      {#if admin}
+        <Curve
+          bind:preset={draft.firmware_rollout_curve}
+          start={draft.schedule_start_hour}
+          end={draft.schedule_end_hour}
+        />
+      {/if}
     {:else if route === 'rules'}
       <section class="card stack">
         <label>
@@ -354,17 +346,19 @@
         </p>{/if}
       {#if draft.schedule_start_hour && draft.schedule_end_hour}
         <p>
-          {draft.schedule_start_hour.padStart(2, '0')}:00 – {draft.schedule_end_hour.padStart(2, '0')}:00
+          {scheduleHour(draft.schedule_start_hour)} – {scheduleHour(draft.schedule_end_hour)}
         </p>
       {/if}
       {#if draft.timezone}<p>Time zone · {draft.timezone}</p>{/if}
     {/if}
     {#each Object.entries(changes).filter(([key]) => !scheduleFields.includes(key)) as [key, value]}<p>
-        {labels[key]} · {key === 'slack_webhook_url'
-          ? clearWebhook
-            ? 'Remove'
-            : 'Replace'
-          : String(value) || 'None'}
+        {labels[key]} · {key === 'firmware_rollout_curve'
+          ? presets[value]
+          : key === 'slack_webhook_url'
+            ? clearWebhook
+              ? 'Remove'
+              : 'Replace'
+            : String(value) || 'None'}
       </p>{/each}
     {#if error}<p role="alert">{error}</p>{/if}
     <div class="pair">
