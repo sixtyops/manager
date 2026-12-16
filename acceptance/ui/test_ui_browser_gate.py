@@ -961,6 +961,15 @@ def test_fleet(manager, admin_client, console_page, scheme):
     if output := os.environ.get("MANAGER_UI_SCREENSHOT_DIR"):
         Path(output).mkdir(parents=True, exist_ok=True)
         page.screenshot(path=str(Path(output) / f"fleet-{page.viewport_size['width']}-{scheme}.png"))
+    if page.viewport_size["width"] == 466:
+        bottom = page.get_by_role("navigation").bounding_box()["y"]
+        for row in main.get_by_role("listitem").all():
+            box = row.bounding_box()
+            assert box["y"] + box["height"] <= bottom
+            row.get_by_role("link").click(trial=True)
+        _button(main, "Details for " + child).click()
+        expect(page.get_by_role("dialog")).to_contain_text(child)
+        page.keyboard.press("Escape")
     for name, matches in [
         ("Needs attention", [ap, child]), ("Offline", [child]), ("Needs trust", [ap]),
         ("Out of date", [child]), ("All", [ap, child, other]), ("South ridge", [other]),

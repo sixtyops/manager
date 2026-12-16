@@ -67,7 +67,7 @@
     </div>
     <div class="info">
       <span class="model"><VendorMark vendor={d.vendor} />{d.model || 'Unknown model'}</span>
-      <span>
+      <span class="firmware">
         <span class="version">
           <Icon name="versions" /><span class="sr-only">Firmware</span>{d.firmware_version || 'Unknown'}
         </span>
@@ -451,63 +451,106 @@
   .warning {
     grid-column: 1/-1;
   }
-  @media (max-width: 430px) {
-    .toolbar .search {
-      flex-basis: 70%;
-    }
-  }
   @media (max-width: 760px) {
+    .fleet,
+    .toolbar {
+      gap: 4px;
+    }
+    .toolbar {
+      margin-top: 6px;
+      flex-wrap: wrap;
+    }
+    .toolbar .search {
+      min-width: 120px;
+    }
     .chips button {
       min-width: 44px;
       padding-inline: 6px;
       font-size: 13px;
     }
+    .site {
+      padding-inline: 10px 4px;
+    }
+    .radio {
+      position: relative;
+      isolation: isolate;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) 50px;
+      grid-template-rows: minmax(28px, auto) minmax(16px, auto) auto;
+      gap: 0 6px;
+      padding: 2px 5px 5px 10px;
+      font-size: 14px;
+    }
+    .address {
+      grid-area: 1/1/3/2;
+    }
+    .child .address,
+    .child .signals {
+      padding-left: 10px;
+      border-left: 2px solid var(--line);
+    }
+    .address,
     .signals {
       display: flex;
       align-items: center;
-      gap: 6px;
-      grid-column: 1/-1;
-      grid-row: 2;
-      padding-right: 44px;
+      gap: 2px 6px;
       flex-wrap: wrap;
     }
-    .toolbar {
-      flex-wrap: wrap;
+    .address a,
+    .radio .action {
+      position: relative;
+      z-index: 1;
+      font-size: 13px;
     }
-    .toolbar .search {
-      min-width: 130px;
+    .address a {
+      gap: 2px;
     }
-    .radio {
-      grid-template-columns: 1fr auto;
-      padding: 4px 12px;
-    }
-    .address {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .child {
-      margin-left: 12px;
-      border-left: 2px solid var(--line);
-    }
-    .child .address {
-      padding: 0;
-      border: none;
+    .address small,
+    .badge {
+      font-size: 12px;
     }
     .info {
-      padding-block: 0;
-      grid-column: 1/-1;
-      grid-template-columns: 1fr 1fr;
-      gap: 4px 10px;
+      display: contents;
+    }
+    .model {
+      grid-area: 1/2;
+    }
+    .signals {
+      grid-area: 3/1;
+      font-size: 13px;
+    }
+    .firmware {
+      grid-area: 2/2/4/3;
+      font-size: 13px;
+    }
+    .badge {
+      margin: 0;
+      padding: 1px 4px;
     }
     .info .iris {
-      grid-area: 2 / 2;
-      text-align: right;
-      justify-self: end;
+      grid-area: 1/3/4/4;
+      justify-self: center;
+    }
+    .radio:has(.action) .iris {
+      grid-row: 3;
     }
     .radio .action {
-      grid-area: 1/2;
+      grid-area: 1/3/3/4;
+      padding: 4px 8px;
+    }
+  }
+  @media (max-width: 430px) {
+    .chips.wrap button {
+      flex: 1;
+      padding-inline: 3px;
+    }
+    .chips.wrap :global(svg) {
+      display: none;
+    }
+    .toolbar .action {
+      padding-inline: 6px;
+    }
+    .address {
+      gap: 0 4px;
     }
   }
 </style>
