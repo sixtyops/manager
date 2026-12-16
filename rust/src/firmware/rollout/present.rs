@@ -66,6 +66,14 @@ pub(super) async fn view(
     db: &SqlitePool,
     rollout: &Rollout,
 ) -> Result<Value, (StatusCode, Json<Value>)> {
+    view_with_evidence(db, rollout, false).await
+}
+
+pub(super) async fn view_with_evidence(
+    db: &SqlitePool,
+    rollout: &Rollout,
+    evidence: bool,
+) -> Result<Value, (StatusCode, Json<Value>)> {
     Ok(json!({
         "id": rollout.id,
         "job_id": rollout.job_id,
@@ -77,7 +85,7 @@ pub(super) async fn view(
         "cutoff_utc_ms": rollout.cutoff_utc_ms,
         "held_device_id": rollout.held_device_id,
         "held_reason": rollout.held_reason,
-        "members": members(db, rollout.id).await.map_err(|error| rollout_error(&error))?,
+        "members": members(db, rollout.id, evidence).await.map_err(|error| rollout_error(&error))?,
     }))
 }
 

@@ -30,6 +30,49 @@ several roles; its write tests then run one at a time.
 
 The operator approved firmware changes on dedicated lab devices and the dev host environment on 2026-11-03. Use firmware already in the Manager store for the device model. Follow the reservation, recovery, and readback requirements below. The run brief must name the head, hardware, operation, and evidence to collect.
 
+### Run a scheduled firmware bench with the dev bench key
+
+1. Reserve the bench and record the run brief below. Use only the dedicated
+   radios on sixtyops manager dev. Build the exact clean candidate with
+   `MANAGER_DEV_BENCH_BUILD_COMMIT="$(git rev-parse HEAD)"` in the Cargo build
+   environment. Set `MANAGER_ALLOW_DEV_BENCH_KEY=true` only in that lab
+   instance's service environment. Enable the firmware worker and configure the
+   lab audit syslog receiver. Keep `arming.require_hardware_key` set to `true`.
+2. Create a local admin named `dev-bench` in Manager. Store the password in the
+   private lab access file. Create a dedicated ES256 private key outside the
+   checkout. Use a new file path.
+
+   ```sh
+   (umask 077; set -C; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 > "$bench_key")
+   ```
+
+3. Confirm the startup warning and the **Dev bench key active** badge. Run the
+   driver with Python 3.12 or newer and `cryptography` installed. Start with
+   `--register-only` to enroll the key. If another arming key is already
+   registered, obtain an enrollment challenge by posting
+   `{"operation":"enroll"}` to `/api/arming/keys/assertion-challenge` as
+   `dev-bench`. Sign that challenge with the existing arming key. Pass the
+   resulting assertion JSON with `--enrollment-proof-file` before it expires.
+4. Set the family, downloaded release, and exact lab device IDs. Use
+   `--window TIMEZONE DAYS START_HOUR END_HOUR` to set the schedule, or use
+   the existing window. Use `--allow-downgrade` only for an approved downgrade.
+   Use `--approve-pin DEVICE_ID SHA256` only after verifying that device's
+   certificate fingerprint independently.
+
+   ```sh
+   python3 scripts/dev_bench_driver.py --base-url "$dev_origin" \
+     --username dev-bench --password-file "$bench_password_file" \
+     --key-file "$bench_key" --head "$candidate_sha" \
+     --family "$lab_family" --version "$lab_version" --device-id "$lab_device_id"
+   ```
+
+5. Save the output with the run brief. A passing receipt requires a consumed
+   grant, successful attempts, and online device readbacks at the target
+   firmware. Keep the lab reservation until active recovery finishes. Turn off
+   the setting and restart Manager when the bench is done. Startup revokes
+   outstanding bench grants. For a database downgrade, restore a compatible
+   backup made before the migration.
+
 ### Reserve the shared bench
 
 Use the same dev host account as lab-update and hardware-acceptance. The

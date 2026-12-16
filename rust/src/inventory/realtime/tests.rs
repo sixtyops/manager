@@ -48,6 +48,7 @@ impl SocketServer {
         let app = auth::router(
             database.clone(),
             &origin,
+            false,
             crate::recovery::web::router(inventory.store.clone()),
             super::super::router(inventory.clone()),
         );

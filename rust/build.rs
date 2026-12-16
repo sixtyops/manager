@@ -1,6 +1,7 @@
 use std::{path::Path, process::ExitCode};
 
 fn main() -> ExitCode {
+    println!("cargo:rerun-if-env-changed=MANAGER_DEV_BENCH_BUILD_COMMIT");
     println!("cargo:rerun-if-changed=migrations");
     println!("cargo:rerun-if-changed=../web/build");
     let build = Path::new("../web/build");

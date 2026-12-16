@@ -17,6 +17,8 @@ pub(crate) struct Config {
     public_origin: Option<String>,
     pub(crate) db_path: PathBuf,
     pub(crate) key_dir: PathBuf,
+    #[serde(skip)]
+    pub(crate) allow_dev_bench_key: bool,
     pub(crate) arming_attestation_roots_pem: Option<String>,
     #[serde(rename = "config_worker_enabled")]
     pub(crate) worker_enabled: bool,
@@ -31,6 +33,7 @@ impl Default for Config {
             public_origin: None,
             db_path: PathBuf::from("data/manager.db"),
             key_dir: PathBuf::from("keys"),
+            allow_dev_bench_key: false,
             arming_attestation_roots_pem: None,
             worker_enabled: false,
             firmware_worker_enabled: false,
@@ -126,6 +129,11 @@ impl Config {
         }
         if let Some(path) = env_value("MANAGER_ARMING_ATTESTATION_ROOTS_PEM")? {
             config.arming_attestation_roots_pem = Some(path);
+        }
+        if let Some(enabled) = env_value("MANAGER_ALLOW_DEV_BENCH_KEY")? {
+            config.allow_dev_bench_key = enabled
+                .parse()
+                .map_err(|_| ConfigError::Override("MANAGER_ALLOW_DEV_BENCH_KEY"))?;
         }
         if config.port == 0 {
             return Err(ConfigError::Port);

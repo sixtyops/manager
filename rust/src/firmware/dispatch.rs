@@ -376,7 +376,7 @@ async fn create_attempt_inner(
             };
             if consumed {
                 admin
-                    .record(&mut tx, "arming.grant_consumed", grant_id)
+                    .record_consumed_grant(&mut tx, grant_id)
                     .await
                     .map_err(|_| internal(sqlx::Error::RowNotFound))?;
             }
@@ -404,7 +404,7 @@ async fn create_attempt_inner(
                 }
             };
             admin
-                .record(&mut tx, "arming.grant_consumed", grant_id)
+                .record_consumed_grant(&mut tx, grant_id)
                 .await
                 .map_err(|_| internal(sqlx::Error::RowNotFound))?;
             grant_id

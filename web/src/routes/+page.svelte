@@ -35,6 +35,9 @@
       <Stop {admin} bind:stopped />
     </header>
     <main tabindex="-1" bind:this={main}>
+      {#if user.dev_bench_key_enabled}
+        <span class="bench-warning" role="status">Dev bench key active</span>
+      {/if}
       {#key route}
         {#if Object.hasOwn(firmware, route)}
           <div class="firmware-bar">
@@ -70,3 +73,13 @@
     </nav>
   {/snippet}
 </Load>
+
+<style>
+  .bench-warning {
+    display: inline-block;
+    background: var(--warning-bg);
+    color: var(--warning-text);
+    border-radius: 4px;
+    padding: 0.25rem 0.5rem;
+  }
+</style>
