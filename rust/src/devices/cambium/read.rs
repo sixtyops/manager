@@ -27,7 +27,7 @@ use sku::{Generation, HwModel, fingerprint, version_core};
 use std::time::Duration;
 
 use jiff::Timestamp;
-use reqwest::header::{CONTENT_LENGTH, COOKIE, HeaderValue, LOCATION};
+use reqwest::header::{COOKIE, HeaderValue, LOCATION};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -307,10 +307,9 @@ impl Radio<'_> {
         let bytes = self
             .reply(
                 "logout",
-                // ePMP 4.x answers an empty POST without a length with 411.
-                self.post(session, "logout")
-                    .header(CONTENT_LENGTH, "0")
-                    .body(""),
+                // Match the device web UI: a form POST with debug=0.
+                // An empty POST gets 411 or success 0 on ePMP 4.x.
+                self.post(session, "logout").form(&[("debug", "0")]),
                 MAX_STATUS,
             )
             .await?;
