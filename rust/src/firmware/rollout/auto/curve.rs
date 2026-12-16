@@ -23,7 +23,11 @@ pub(super) async fn window(
     .fetch_one(&mut *conn)
     .await
     .map_err(|_| schedule::ScheduleError::Invalid)?;
-    if used {
+    if used
+        && !super::has_unresolved_failure(conn, &current.window_key)
+            .await
+            .map_err(|_| schedule::ScheduleError::Invalid)?
+    {
         return schedule::resolve_next(conn, current.window_end_utc_ms, None).await;
     }
     Ok(current)
