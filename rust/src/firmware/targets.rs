@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
+#[derive(sqlx::FromRow)]
+struct RunningVersion {
+    model: String,
+    version: String,
+    online: bool,
+}
+
 #[derive(sqlx::FromRow, Serialize)]
 pub(super) struct Image {
     pub version: String,
@@ -45,16 +52,30 @@ impl Catalog {
             .iter()
             .find(|r| r.downloaded && r.channel == "stable")
     }
-    fn downgrade_required(&self, version: &str, running: &[(String, String)]) -> bool {
+    fn downgrade_possible(&self, version: &str, running: &[RunningVersion]) -> bool {
         let older = |other: &str| self.family.version_key(version) < self.family.version_key(other);
         self.latest().is_some_and(|r| older(&r.version))
             || self.target().is_some_and(|r| older(&r.version))
             || running
                 .iter()
-                .any(|(model, v)| self.family.matches_model(model) && older(v))
+                .any(|radio| self.family.matches_model(&radio.model) && older(&radio.version))
     }
 
-    fn view(&self, running: &[(String, String)]) -> Value {
+    fn has_online_upgrade(&self, version: &str, running: &[RunningVersion]) -> bool {
+        let Some(target) = self.family.version_key(version) else {
+            return false;
+        };
+        running.iter().any(|radio| {
+            radio.online
+                && self.family.matches_model(&radio.model)
+                && self
+                    .family
+                    .version_key(&radio.version)
+                    .is_some_and(|current| current < target)
+        })
+    }
+
+    fn view(&self, running: &[RunningVersion]) -> Value {
         let mut value = json!(self);
         if self.family.vendor == "cambium" {
             let models = crate::devices::registry::models_for_vendor(self.family.vendor)
@@ -64,8 +85,10 @@ impl Catalog {
             value["models"] = json!(models);
         }
         for (index, image) in self.releases.iter().enumerate() {
-            value["releases"][index]["requires_downgrade"] =
-                json!(self.downgrade_required(&image.version, running));
+            value["releases"][index]["requires_downgrade"] = json!(
+                self.downgrade_possible(&image.version, running)
+                    && !self.has_online_upgrade(&image.version, running)
+            );
         }
         value["latest_stable"] = json!(self.latest());
         value["target"] = json!(self.target().map(|image| json!({
@@ -145,10 +168,12 @@ pub(super) async fn catalog(
 async fn running_versions(
     conn: &mut SqliteConnection,
     family: &SourceFamily,
-) -> Result<Vec<(String, String)>, Error> {
+) -> Result<Vec<RunningVersion>, Error> {
     Ok(sqlx::query_as(
-        "SELECT model,firmware_version FROM devices
-             WHERE vendor=? COLLATE NOCASE AND firmware_version IS NOT NULL",
+        "SELECT d.model,d.firmware_version AS version,
+                coalesce(state.status='online',0) AS online
+         FROM devices d JOIN inventory_device_state state ON state.id=d.id
+         WHERE d.vendor=? COLLATE NOCASE AND d.firmware_version IS NOT NULL",
     )
     .bind(family.vendor)
     .fetch_all(conn)
@@ -200,16 +225,16 @@ pub(super) async fn pin(
             .iter()
             .find(|r| r.downloaded && r.version == version)
             .ok_or(Error::Missing)?;
-        let downgrade =
-            current.downgrade_required(&version, &running_versions(&mut tx, family).await?);
-        if downgrade && !input.allow_downgrade {
+        let running = running_versions(&mut tx, family).await?;
+        let downgrade = current.downgrade_possible(&version, &running);
+        if downgrade && !input.allow_downgrade && !current.has_online_upgrade(&version, &running) {
             return Err(Error::Downgrade);
         }
         sqlx::query(
             "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         )
         .bind(key(family))
-        .bind(json!([image.sha256, downgrade]).to_string())
+        .bind(json!([image.sha256, downgrade && input.allow_downgrade]).to_string())
         .execute(&mut *tx)
         .await?;
     } else {
