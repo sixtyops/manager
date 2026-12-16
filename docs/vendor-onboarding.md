@@ -77,7 +77,7 @@ Skip this stage only when every model for the vendor sets `supports_backup: fals
 3. **Strict probe fallthrough:** Only HTTP `404` permits trying the next vendor in `identify()`. Return `ReadError::Authentication` on `401`/`403`, `ReadError::Redirect` on `3xx`, and `ReadError::InvalidResponse` on any other status. Place unambiguous public JSON/asset probes ahead of fallback probes.
 4. **Shared TLS and SSH verifiers:** Reuse `crate::read_contract::tls` (which handles pinned self-signed `CA:TRUE` embedded certs) and `crate::read_contract::ssh`. Never construct a custom `reqwest::ClientBuilder` or `ServerCertVerifier` in a vendor module.
 5. **Role and credential isolation:** Isolate non-radio roles (`Role::Router`, future `Role::Switch`) from radio discovery. Peer discovery uses parent AP credentials and must fail closed (`ReadError::IdentityMismatch`) before logging into a router.
-6. **IP change and certificate rotation:** A changed cert or SSH host key must return `ReadError::CertificateChanged` and clear approval. Never auto-repin.
+6. **IP change and certificate rotation:** A changed cert or SSH host key must return `ReadError::CertificateChanged` and clear approval. Never auto-repin during discovery, polling or config writes. See the [Tachyon firmware recovery checks](vendors/tachyon.md#tls-certificates-and-handshake-signatures).
 
 ## 4. Driver Interface and Error-Mapping Rules
 
@@ -110,6 +110,31 @@ Before writing Stage 1 code for a new vendor, follow [dev-hardware-validation.md
 5. Connected peers/stations endpoint (for APs) and native config export (mark every secret field and `sysLocation` path).
 
 Record all findings in `docs/vendors/<vendor>.md` before opening the Stage 1 PR. For Stage 2 and Stage 3, keep capability flags `false` until live bench proof with **two read-backs** confirms the exact state on real hardware.
+
+### TLS checks before driver development and deployment
+
+For every TLS vendor, inspect live hardware on **both current stable and target
+firmware** before you write or deploy a driver for a new vendor or firmware
+version. Follow the [hardware SOP](dev-hardware-validation.md).
+
+1. Set `endpoint` to the lab device's `host:port`. Run both commands for TLS 1.2.
+   Repeat with `-tls1_3` for TLS 1.3. Record any unsupported protocol.
+
+   ```sh
+   openssl s_client -connect "$endpoint" -tls1_2 </dev/null |
+     openssl x509 -noout -text -sha256 -fingerprint
+   openssl s_client -connect "$endpoint" -tls1_2 </dev/null 2>&1 |
+     grep -E 'Peer (signing digest|signature type)'
+   ```
+
+2. Record the leaf's X.509 version, key type and size, extensions and SHA-256
+   fingerprint. Compare fingerprints on the same device to detect rotation.
+3. Record the negotiated handshake scheme from `Peer signature type` and the
+   signing digest. The certificate's `Signature Algorithm` describes the
+   certificate signature only.
+4. Unit-test the observed certificates, handshake schemes and pin changes
+   before deployment to dev or production. For example, [Tachyon](vendors/tachyon.md#tls-certificates-and-handshake-signatures)
+   uses X.509 v1 RSA-1024 keys with both RSA-PSS and PKCS#1 v1.5 signatures.
 
 ## 7. Anti-Reinvention Checks (`scripts/lint_vendors.py`)
 
