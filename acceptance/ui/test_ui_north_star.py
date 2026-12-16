@@ -37,7 +37,10 @@ def test_visible_checkboxes_align_with_inline_labels(manager, admin_password):
             page.get_by_label("Password").fill(admin_password)
             with page.expect_navigation(timeout=15000):
                 page.get_by_role("button", name="Sign in").click()
-            page.wait_for_load_state("networkidle")
+            page.get_by_role("navigation", name="Main").get_by_role("button", name="More").click()
+            page.get_by_role("button", name="System settings").click()
+            page.get_by_text("Saved preferences", exact=True).click()
+            page.get_by_role("checkbox", name="Weather checks").wait_for()
 
             alignment = page.locator('input[type="checkbox"]:visible').evaluate_all(
                 """inputs => inputs.map(input => {
