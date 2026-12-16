@@ -725,3 +725,21 @@ fn hardware_model_names_map_to_generations() {
         assert_eq!(HwModel::from_name(name), expected, "{name:?}");
     }
 }
+
+#[test]
+fn logout_sends_the_web_ui_session_cookies() {
+    let mut session = Session {
+        stok: "abc123".to_owned(),
+        cookie: HeaderValue::from_static("sysauth_192.0.2.1_443=xyz"),
+        role: login::login_role(&serde_json::from_str(r#"{"userRole":"admin"}"#).unwrap()),
+    };
+    assert_eq!(
+        login::logout_cookies(&session, 443).unwrap(),
+        "sysauth_192.0.2.1_443=xyz; stok_443=abc123; usernameType_443=admin"
+    );
+    session.role = login::login_role(&serde_json::from_str(r#"{"userRole":"a;b"}"#).unwrap());
+    assert_eq!(
+        login::logout_cookies(&session, 8443).unwrap(),
+        "sysauth_192.0.2.1_443=xyz; stok_8443=abc123"
+    );
+}

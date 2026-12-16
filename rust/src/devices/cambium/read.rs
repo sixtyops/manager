@@ -25,7 +25,9 @@ mod sku;
 
 use diagnostics::{discovered, rejected};
 use export::{AX_EXPORT_SETTINGS, REQUIRED_EXPORT_SETTINGS, validate_export};
-use login::{login_body_token, login_refusal, redirect_token, session_cookie};
+use login::{
+    login_body_token, login_refusal, login_role, logout_cookies, redirect_token, session_cookie,
+};
 use sku::{Generation, HwModel, fingerprint, version_core};
 use std::time::Duration;
 
@@ -71,11 +73,14 @@ pub enum PollError {
 struct Session {
     stok: String,
     cookie: HeaderValue,
+    /// `userRole` from the login reply, for the logout cookies.
+    role: Option<String>,
 }
 
 struct Radio<'a> {
     client: Client,
     base: String,
+    port: u16,
     verifier: &'a PinVerifier,
 }
 
@@ -93,6 +98,7 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
         let radio = Radio {
             client,
             base: format!("https://{}", target.address),
+            port: target.address.port(),
             verifier: &verifier,
         };
         if target.approved_pin.is_none() {
@@ -202,7 +208,11 @@ impl Radio<'_> {
                             .and_then(|bytes| serde_json::from_slice::<Json>(&bytes).ok())
                             .and_then(|json| login_body_token(&json).map(str::to_owned)),
                     };
-                    *session = stok.map(|stok| Session { stok, cookie });
+                    *session = stok.map(|stok| Session {
+                        stok,
+                        cookie,
+                        role: None,
+                    });
                 }
                 rejected("login", Some(status), None);
                 return Err(ReadError::Redirect.into());
@@ -210,6 +220,7 @@ impl Radio<'_> {
             *session = cookie.map(|cookie| Session {
                 stok: stok.to_owned(),
                 cookie,
+                role: None,
             });
             None
         } else {
@@ -224,6 +235,7 @@ impl Radio<'_> {
             *session = stok.zip(cookie).map(|(stok, cookie)| Session {
                 stok: stok.to_owned(),
                 cookie,
+                role: json.as_ref().and_then(login_role),
             });
         }
         if let Some(error) = login_refusal(&bytes, json.as_ref()) {
@@ -271,9 +283,16 @@ impl Radio<'_> {
         let bytes = self
             .reply(
                 "logout",
-                // Match the device web UI: a form POST with debug=0.
-                // An empty POST gets 411 or success 0 on ePMP 4.x.
-                self.post(session, "logout").form(&[("debug", "0")]),
+                // Match the device web UI: a form POST with debug=0 and the
+                // UI's session cookies. ePMP 4.6.2 answers success 0 and keeps
+                // the session without them.
+                self.client
+                    .post(format!(
+                        "{}{SESSION_PATH}{}/admin/logout",
+                        self.base, session.stok
+                    ))
+                    .header(COOKIE, logout_cookies(session, self.port)?)
+                    .form(&[("debug", "0")]),
                 MAX_STATUS,
             )
             .await?;

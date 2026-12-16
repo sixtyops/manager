@@ -61,6 +61,7 @@ class ReaderDevice(FakeEPMP):
         payload, status, content_type, headers = result
         headers["Set-Cookie"] = headers["Set-Cookie"].replace("sysauth_fake", self.cookie_name)
         payload.update(password_changes.get(fault, {}))
+        payload["userRole"] = "admin"
         if fault == "forced_forbidden":
             status = 403
         if fault == "false_password_flags":
@@ -155,7 +156,15 @@ class Handler(device.handler()):
             return super().dispatch(form, image)
         endpoint = self.path.rpartition("/admin/")[2]
         cookie = self.headers.get("Cookie")
-        if cookie != f"{device.cookie_name}=session-{device.session}":
+        session_cookie = f"{device.cookie_name}=session-{device.session}"
+        if endpoint == "logout" and cookie and cookie.startswith(session_cookie):
+            # ePMP 4.6.2 keeps the session unless logout carries the web UI cookies.
+            port = device.cookie_name.rpartition("_")[2]
+            if f"; stok_{port}=stok-{device.session}" not in cookie:
+                traffic.append("logout")
+                return {"success": 0}, 200
+            cookie = session_cookie
+        if cookie != session_cookie:
             traffic.append("invalid-cookie")
             return {"success": 0}, 401
         self.headers.replace_header("Cookie", cookie.replace(device.cookie_name, "sysauth_fake"))
