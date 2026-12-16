@@ -1,17 +1,25 @@
 //! Read Ubiquiti Wave identity and native configuration over pinned HTTPS.
 
+#[path = "../wave/firmware.rs"]
+pub mod firmware_policy;
+
+#[path = "read/firmware.rs"]
+pub(crate) mod firmware;
+
 #[path = "read/diag.rs"]
 mod diag;
 #[path = "read/identity.rs"]
 mod identity;
 #[path = "read/peers.rs"]
 mod peers;
+#[path = "read/session.rs"]
+mod session;
 use crate::read_contract::tls;
 
 use std::time::Duration;
 
 use jiff::Timestamp;
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
+use reqwest::header::HeaderValue;
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -164,91 +172,29 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Wav
         };
     }
 
-    let (model, public_bytes) = reader.get::<Device<Model>>("/public/device", None).await?;
-    if let Err(error) = verify_model(&model.identification, target.expected) {
-        tracing::warn!(
-            step = "public_device",
-            reason = %error,
-            keys = %json_key_summary(&public_bytes),
-            detail_keys = %nested_key_summary(&public_bytes, &["identification"]),
-            "ubiquiti.read_rejected"
-        );
-        return Err(error);
-    }
-    match reader.session(credential, target.expected).await {
+    reader.verify_public(target.expected).await?;
+    match reader
+        .session(
+            credential,
+            target.expected,
+            None::<firmware::Work<'_, std::future::Ready<bool>>>,
+        )
+        .await
+    {
         Err(WaveReadError::Read(ReadError::SessionExpired)) => {
-            reader.session(credential, target.expected).await
+            reader
+                .session(
+                    credential,
+                    target.expected,
+                    None::<firmware::Work<'_, std::future::Ready<bool>>>,
+                )
+                .await
         }
         result => result,
     }
 }
 
 impl Reader<'_> {
-    async fn session(
-        &self,
-        credential: &Credential<'_>,
-        expected: &ExpectedIdentity,
-    ) -> Result<WaveReadOutcome> {
-        let payload = serde_json::to_vec(credential).map_err(|_| ReadError::Authentication)?;
-        let reply = self
-            .send(
-                self.client
-                    .post(self.url("/user/login"))
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(payload),
-            )
-            .await?;
-        let token = reply
-            .headers()
-            .get(TOKEN)
-            .filter(|value| !value.is_empty())
-            .cloned()
-            .map(|mut value| {
-                value.set_sensitive(true);
-                value
-            });
-        let status = reply.status().as_u16();
-        let result = async {
-            let bytes = match Self::json(reply, false, self.work_deadline).await {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    tracing::warn!(
-                        step = "login",
-                        reason = %error,
-                        status = status,
-                        has_token = token.is_some(),
-                        keys = "",
-                        "ubiquiti.read_rejected"
-                    );
-                    return Err(error);
-                }
-            };
-            let Some(token) = token.as_ref() else {
-                tracing::warn!(
-                    step = "login",
-                    reason = "missing_token",
-                    status = status,
-                    has_token = false,
-                    keys = %json_key_summary(&bytes),
-                    "ubiquiti.read_rejected"
-                );
-                return Err(ReadError::Authentication.into());
-            };
-            self.read(token, expected).await
-        }
-        .await;
-        let logout = if let Some(token) = token {
-            self.logout(token).await
-        } else {
-            Ok(())
-        };
-        match result {
-            Ok(outcome) => logout.map(|()| outcome),
-            Err(error @ WaveReadError::Read(ReadError::SessionExpired)) => logout.and(Err(error)),
-            Err(error) => Err(error),
-        }
-    }
-
     async fn read(
         &self,
         token: &HeaderValue,
@@ -565,15 +511,6 @@ fn parse_json_object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
         return None;
     }
     serde_json::from_slice(bytes).ok()
-}
-
-#[cfg(test)]
-/// Build a client pinned to a reader test certificate.
-///
-/// # Errors
-/// Returns an error if the test certificate cannot configure the TLS client.
-pub fn test_client(pin: Fingerprint) -> Result<Client> {
-    Ok(tls::client(Some(pin))?.0)
 }
 
 fn verify_model(observed: &Model, expected: &ExpectedIdentity) -> Result<()> {

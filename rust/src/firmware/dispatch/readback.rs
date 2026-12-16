@@ -5,7 +5,7 @@ use axum::{
 };
 
 use super::{Admin, Store, driver, internal, reconnect};
-use crate::firmware::leases::Recovery;
+use crate::firmware::{leases::Recovery, protocol::Versions};
 
 pub(in crate::firmware) async fn readback(
     State(store): State<Store>,
@@ -31,7 +31,8 @@ pub(in crate::firmware) async fn readback(
             )
         })?;
     let context = driver::device_context(&store, pending.device_id).await?;
-    let policy = reconnect::ReconnectPolicy::for_firmware(
+    let policy = reconnect::ReconnectPolicy::for_vendor(
+        &context.vendor,
         &pending.starting_version,
         context.address.ip().is_loopback(),
     );
@@ -44,15 +45,30 @@ pub(in crate::firmware) async fn readback(
             ),
         )
     };
-    let (session, identity) = context.connect().await.map_err(|_| unverified())?;
-    let banks = session.bootbank().await.map_err(|_| unverified())?;
+    let (identity, active_bank) = if context.vendor == "tachyon" {
+        let (session, identity) = context.connect().await.map_err(|_| unverified())?;
+        let banks = session.bootbank().await.map_err(|_| unverified())?;
+        (identity, banks.active.firmux)
+    } else {
+        let identity = context
+            .recover_vendor(Versions {
+                model: &pending.model,
+                starting: &pending.starting_version,
+                target: &pending.target_version,
+                digest: &pending.artifact_sha256,
+            })
+            .await
+            .map_err(|_| unverified())?;
+        let active = identity.firmware.clone();
+        (identity, active)
+    };
     if !pending
         .confirm(
             &store.database,
             &admin,
             &identity.model,
             &identity.firmware,
-            &banks.active.firmux,
+            &active_bank,
         )
         .await
         .map_err(internal)?

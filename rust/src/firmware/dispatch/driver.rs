@@ -1,20 +1,20 @@
 use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use axum::{Json, http::StatusCode};
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
-use tokio::time::Instant;
 
-use crate::read_contract::{ExpectedIdentity, Fingerprint, ReadOutcome, Role, Target};
+use crate::read_contract::{ExpectedIdentity, Fingerprint, ReadOutcome, Role};
 
 use super::super::{
     Store,
     attempt::Attempt,
-    eligibility::{Approval, Candidate, check_eligibility},
+    eligibility::{Approval, Candidate, check_eligibility, has_attempt_driver},
+    protocol::Step,
 };
 use super::{
     Context, DEVICE_TIMEOUT, Device, DeviceSecret, Dispatch, STAGE_TIMEOUT,
@@ -22,6 +22,7 @@ use super::{
     internal,
     reconnect::{ReconnectPolicy, wait_for_reconnect},
     stage::{DispatchReply, StageDispatch, StageError, StagingState},
+    vendor::Protocol,
 };
 
 /// Lower write-gate snapshot revalidated immediately before each mutating
@@ -173,6 +174,7 @@ pub(super) async fn write_gate_allows_on(
 
 pub(super) struct Preflighted {
     pub(super) context: Context,
+    pub(super) protocol: Protocol,
     pub(super) fresh: ReadOutcome,
     pub(super) model: String,
     pub(super) firmware: String,
@@ -186,9 +188,15 @@ pub(super) async fn device_context(
     store: &Store,
     device_id: i64,
 ) -> Result<Context, (StatusCode, Json<serde_json::Value>)> {
-    let device = sqlx::query_as::<_, Device>("SELECT ip, model, role, verified_serial, pinned_fingerprint, secret_id, secret_version FROM devices WHERE id=? AND vendor='tachyon' COLLATE NOCASE")
+    let device = sqlx::query_as::<_, Device>("SELECT ip, lower(vendor) AS vendor, model, role, verified_serial, pinned_fingerprint, secret_id, secret_version FROM devices WHERE id=?")
         .bind(device_id).fetch_optional(&store.database).await.map_err(internal)?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(serde_json::json!({"detail":"Tachyon device not found."}))))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(serde_json::json!({"detail":"Device not found."}))))?;
+    if !has_attempt_driver(&device.vendor) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"This vendor has no enabled firmware driver."})),
+        ));
+    }
     let pin: Fingerprint = device
         .pinned_fingerprint
         .as_deref()
@@ -240,6 +248,7 @@ pub(super) async fn device_context(
     };
     Ok(Context {
         address,
+        vendor: device.vendor,
         pin,
         expected,
         secret,
@@ -279,43 +288,39 @@ pub(in crate::firmware) async fn head_is_eligible(
     true
 }
 
+async fn exact_approval(
+    database: &sqlx::SqlitePool,
+    context: &Context,
+    identity: &crate::read_contract::Identity,
+    sha256: &str,
+) -> Result<(String, i64, String), (StatusCode, Json<serde_json::Value>)> {
+    sqlx::query_as::<_, (String, i64, String)>("SELECT a.filename, a.size, p.target_version FROM firmware_artifacts a JOIN firmware_approvals p USING(sha256) WHERE a.sha256=? AND p.vendor=? AND p.model=? AND p.running_version=?")
+        .bind(sha256).bind(&context.vendor).bind(&identity.model).bind(&identity.firmware).fetch_optional(database).await.map_err(internal)?
+        .ok_or_else(|| (StatusCode::CONFLICT, Json(serde_json::json!({"detail":"No exact firmware approval matches the fresh device identity."}))))
+}
+
 pub(super) async fn preflight_device(
     store: &Store,
     device_id: i64,
     sha256: &str,
     frozen_versions: Option<(&str, &str)>,
 ) -> Result<Preflighted, (StatusCode, Json<serde_json::Value>)> {
-    if sqlx::query_scalar::<_, bool>(
-        concat!(
-            "SELECT ", super::super::leases::pending_firmware_recovery!("?1"),
-            " OR EXISTS(SELECT 1 FROM devices d JOIN queue_site_leases l
-           ON l.site_id=CAST(d.site_id AS TEXT) OR EXISTS (
-             SELECT 1 FROM firmware_attempts a WHERE a.device_id=d.id
-               AND (l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*')))
-         WHERE d.id=?1 AND l.owner GLOB 'firmware-attempt-*')"
-        )
-    ).bind(device_id).fetch_one(&store.database).await.map_err(internal)? {
+    if super::super::leases::blocks_firmware_preflight(&store.database, device_id)
+        .await
+        .map_err(internal)?
+    {
         return Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({"detail":"Firmware work or recovery blocks this device."})),
         ));
     }
     let context = device_context(store, device_id).await?;
-    let credential = context.credential();
-    let read_target = Target {
-        address: context.address,
-        approved_pin: Some(context.pin),
-        expected: &context.expected,
-        deadline: Instant::now() + DEVICE_TIMEOUT,
-    };
-    let fresh = crate::tachyon::poll(read_target, &credential)
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({"detail":"Fresh authenticated device read failed."})),
-            )
-        })?;
+    let (fresh, _) = context.read_vendor(DEVICE_TIMEOUT).await.map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"Fresh authenticated device read failed."})),
+        )
+    })?;
     let ReadOutcome::Verified {
         identity,
         observed_at,
@@ -326,9 +331,8 @@ pub(super) async fn preflight_device(
             Json(serde_json::json!({"detail":"Device identity is not verified."})),
         ));
     };
-    let (filename, size, target_version) = sqlx::query_as::<_, (String, i64, String)>("SELECT a.filename, a.size, p.target_version FROM firmware_artifacts a JOIN firmware_approvals p USING(sha256) WHERE a.sha256=? AND p.vendor='tachyon' AND p.model=? AND p.running_version=?")
-        .bind(sha256).bind(&identity.model).bind(&identity.firmware).fetch_optional(&store.database).await.map_err(internal)?
-        .ok_or_else(|| (StatusCode::CONFLICT, Json(serde_json::json!({"detail":"No exact firmware approval matches the fresh device identity."}))))?;
+    let (filename, size, target_version) =
+        exact_approval(&store.database, &context, identity, sha256).await?;
     if frozen_versions
         .is_some_and(|(starting, target)| starting != identity.firmware || target != target_version)
     {
@@ -339,8 +343,9 @@ pub(super) async fn preflight_device(
             ),
         ));
     }
+    let protocol = Protocol::require_proof(&context.vendor, identity, &target_version, sha256)?;
     let approval = Approval {
-        vendor: "tachyon".into(),
+        vendor: context.vendor.clone(),
         model: identity.model.clone(),
         sha256: sha256.to_owned(),
         starting_version: identity.firmware.clone(),
@@ -370,11 +375,14 @@ pub(super) async fn preflight_device(
             Json(serde_json::json!({"detail":"Approved image is unavailable."})),
         ));
     }
-    let model = identity.model.clone();
-    let firmware = identity.firmware.clone();
-    let observed_at = *observed_at;
+    let (model, firmware, observed_at) = (
+        identity.model.clone(),
+        identity.firmware.clone(),
+        *observed_at,
+    );
     Ok(Preflighted {
         context,
+        protocol,
         fresh,
         model,
         firmware,
@@ -386,11 +394,34 @@ pub(super) async fn preflight_device(
 }
 
 impl StageDispatch for Dispatch {
+    fn vendor(&self) -> &str {
+        &self.context.vendor
+    }
+
     async fn dispatch_stage(
         &self,
-        _attempt: &Attempt,
+        attempt: &Attempt,
         artifact: &Path,
     ) -> Result<DispatchReply, StageError> {
+        if !matches!(self.protocol, Protocol::Tachyon) {
+            let sent = AtomicBool::new(false);
+            return match self
+                .native_step(
+                    attempt,
+                    Step::Upload {
+                        artifact,
+                        filename: &self.filename,
+                    },
+                    WritePhase::Start,
+                    &sent,
+                )
+                .await
+            {
+                Ok(_) => Ok(DispatchReply::Accepted),
+                Err(_) if sent.load(Ordering::Relaxed) => Ok(DispatchReply::LostReply),
+                Err(_) => Err(StageError::Dispatch),
+            };
+        }
         let (session, _) = self
             .context
             .connect_with_timeout(STAGE_TIMEOUT)
@@ -418,29 +449,23 @@ impl StageDispatch for Dispatch {
         }
     }
     async fn read_staging(&self, attempt: &Attempt) -> Result<StagingState, StageError> {
-        let Ok((session, _)) = self.context.connect().await else {
-            return Ok(StagingState::Unreadable);
-        };
-        let Ok(banks) = session.bootbank().await else {
-            return Ok(StagingState::Unreadable);
-        };
-        Ok(
-            if banks.active.firmux == attempt.target_version
-                || banks.backup.firmux == attempt.target_version
-            {
-                StagingState::Staged
-            } else {
-                StagingState::NotStaged
-            },
-        )
+        Ok(self.read_staging_state(&attempt.target_version).await)
     }
 }
 
 impl ActivateDispatch for Dispatch {
-    async fn dispatch_activation(
-        &self,
-        _attempt: &Attempt,
-    ) -> Result<DispatchReply, ActivateError> {
+    async fn dispatch_activation(&self, attempt: &Attempt) -> Result<DispatchReply, ActivateError> {
+        if !matches!(self.protocol, Protocol::Tachyon) {
+            let sent = AtomicBool::new(false);
+            return match self
+                .native_step(attempt, Step::Activate, WritePhase::Continue, &sent)
+                .await
+            {
+                Ok(_) => Ok(DispatchReply::Accepted),
+                Err(_) if sent.load(Ordering::Relaxed) => Ok(DispatchReply::LostReply),
+                Err(_) => Err(ActivateError::Held),
+            };
+        }
         let (session, _) = self
             .context
             .connect()
@@ -468,32 +493,27 @@ impl ActivateDispatch for Dispatch {
             Err(_) => Ok(DispatchReply::LostReply),
         }
     }
-    fn dispatch_reboot(
-        &self,
-        _attempt: &Attempt,
-    ) -> impl Future<Output = Result<DispatchReply, ActivateError>> {
-        // The Tachyon update request already triggers reboot.
-        std::future::ready(Ok(DispatchReply::Accepted))
+    async fn dispatch_reboot(&self, attempt: &Attempt) -> Result<DispatchReply, ActivateError> {
+        if matches!(self.protocol, Protocol::Tachyon) {
+            return Ok(DispatchReply::Accepted);
+        }
+        let sent = AtomicBool::new(false);
+        match self
+            .native_step(attempt, Step::Reboot, WritePhase::Continue, &sent)
+            .await
+        {
+            Ok(_) => Ok(DispatchReply::Accepted),
+            Err(_) if sent.load(Ordering::Relaxed) => Ok(DispatchReply::Accepted),
+            Err(_) => Err(ActivateError::Held),
+        }
     }
+
     async fn read_staging(&self, attempt: &Attempt) -> Result<StagingState, ActivateError> {
-        let Ok((session, _)) = self.context.connect().await else {
-            return Ok(StagingState::Unreadable);
-        };
-        let Ok(banks) = session.bootbank().await else {
-            return Ok(StagingState::Unreadable);
-        };
-        Ok(
-            if banks.active.firmux == attempt.target_version
-                || banks.backup.firmux == attempt.target_version
-            {
-                StagingState::Staged
-            } else {
-                StagingState::NotStaged
-            },
-        )
+        Ok(self.read_staging_state(&attempt.target_version).await)
     }
     async fn wait_reconnect(&self, attempt: &Attempt) -> Result<(), ActivateError> {
-        let policy = ReconnectPolicy::for_firmware(
+        let policy = ReconnectPolicy::for_vendor(
+            &self.context.vendor,
             &attempt.starting_version,
             self.context.address.ip().is_loopback(),
         );
@@ -502,9 +522,17 @@ impl ActivateDispatch for Dispatch {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         wait_for_reconnect(self.context.address, policy, baseline, || async {
-            self.connect_after_flash(attempt)
-                .await
-                .map(|(session, _, _)| session.uptime)
+            if matches!(self.protocol, Protocol::Tachyon) {
+                self.connect_after_flash(attempt)
+                    .await
+                    .map(|(session, _, _)| super::reconnect::Observation::Uptime(session.uptime))
+            } else {
+                self.context.read_vendor_identity().await.map(|identity| {
+                    super::reconnect::Observation::TargetRunning(
+                        identity.firmware == attempt.target_version,
+                    )
+                })
+            }
         })
         .await
         .map_err(|()| ActivateError::Held)?;
@@ -515,7 +543,19 @@ impl ActivateDispatch for Dispatch {
         &self,
         attempt: &Attempt,
     ) -> Result<RunningVersion, ActivateError> {
-        let identity = if attempt.state == super::super::attempt::State::Verifying {
+        let identity = if !matches!(self.protocol, Protocol::Tachyon) {
+            if attempt.state == super::super::attempt::State::Verifying {
+                self.native_step(
+                    attempt,
+                    Step::Verify,
+                    WritePhase::Continue,
+                    &AtomicBool::new(false),
+                )
+                .await
+            } else {
+                self.context.read_vendor_identity().await
+            }
+        } else if attempt.state == super::super::attempt::State::Verifying {
             self.verify_after_flash(attempt).await
         } else {
             self.context.connect().await.map(|(_, identity)| identity)
@@ -532,12 +572,12 @@ impl ActivateDispatch for Dispatch {
 }
 
 #[cfg(test)]
-mod gate_tests {
+pub(super) mod gate_tests {
     use super::WriteGate;
     use super::{WritePhase, write_gate_allows};
     use sqlx::SqlitePool;
 
-    async fn fixture() -> (SqlitePool, WriteGate, i64) {
+    pub(in crate::firmware::dispatch) async fn fixture() -> (SqlitePool, WriteGate, i64) {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::bootstrap::storage::MIGRATIONS
             .run(&pool)

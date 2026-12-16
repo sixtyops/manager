@@ -369,12 +369,29 @@ async fn recover(pool: &SqlitePool, owner: Option<&str>) -> sqlx::Result<()> {
     tx.commit().await
 }
 
+pub(super) async fn blocks_firmware_preflight(
+    database: &sqlx::SqlitePool,
+    device_id: i64,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar::<_, bool>(
+        concat!(
+            "SELECT ", pending_firmware_recovery!("?1"),
+            " OR EXISTS(SELECT 1 FROM devices d JOIN queue_site_leases l
+           ON l.site_id=CAST(d.site_id AS TEXT) OR EXISTS (
+             SELECT 1 FROM firmware_attempts a WHERE a.device_id=d.id
+               AND (l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*')))
+         WHERE d.id=?1 AND l.owner GLOB 'firmware-attempt-*')"
+        )
+    ).bind(device_id).fetch_one(database).await
+}
+
 #[derive(sqlx::FromRow)]
 pub(crate) struct Recovery {
     pub(crate) device_id: i64,
     pub(crate) starting_version: String,
-    target_version: String,
-    model: String,
+    pub(super) target_version: String,
+    pub(super) model: String,
+    pub(super) artifact_sha256: String,
     attempt_id: i64,
     owner: Option<String>,
     generation: Option<i64>,
@@ -383,7 +400,7 @@ pub(crate) struct Recovery {
 impl Recovery {
     pub(crate) async fn pending(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Self>> {
         sqlx::query_as(
-            "SELECT a.id AS attempt_id,a.device_id,a.starting_version,a.target_version,a.model,
+            "SELECT a.id AS attempt_id,a.device_id,a.starting_version,a.target_version,a.model,a.artifact_sha256,
                     l.owner,l.generation
              FROM firmware_attempts a LEFT JOIN queue_site_leases l
                ON (l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*'))

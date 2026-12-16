@@ -78,10 +78,19 @@ fn bench_proven(evidence: &[Evidence], target: &Target) -> bool {
 }
 
 fn family_proven(target: &Target) -> bool {
-    !target.family.eq_ignore_ascii_case("epmp")
-        && !target.family.eq_ignore_ascii_case("wave")
-        && !target.vendor.eq_ignore_ascii_case("cambium")
-        && !target.vendor.eq_ignore_ascii_case("ubiquiti")
+    if target.vendor == "tachyon" {
+        return !target.family.eq_ignore_ascii_case("epmp")
+            && !target.family.eq_ignore_ascii_case("wave");
+    }
+    super::dispatch::has_proof(
+        &target.vendor,
+        super::protocol::Versions {
+            model: &target.model,
+            starting: &target.starting_version,
+            target: &target.version,
+            digest: &target.sha256,
+        },
+    )
 }
 
 /// Per-site serial order: site, then CPE/AP/switch, then IP, then parent AP.

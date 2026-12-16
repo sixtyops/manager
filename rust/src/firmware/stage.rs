@@ -62,6 +62,8 @@ pub(super) enum StagingState {
 /// Implementations must not stage anything for an attempt they were not
 /// handed after the `Staging` transition committed.
 pub(super) trait StageDispatch {
+    fn vendor(&self) -> &str;
+
     async fn dispatch_stage(
         &self,
         attempt: &Attempt,
@@ -89,12 +91,14 @@ pub(super) async fn stage_attempt<D: StageDispatch>(
     if attempt.state != State::Eligible {
         return Err(StageError::NotEligible);
     }
+    let vendor = dispatch.vendor();
     let approved = sqlx::query_scalar::<_, String>(
         "SELECT a.filename FROM firmware_artifacts a JOIN firmware_approvals p USING (sha256)
-         WHERE a.sha256 = ? AND p.vendor = 'tachyon' AND p.model = ?
+         WHERE a.sha256 = ? AND p.vendor = ? AND p.model = ?
            AND p.running_version = ? AND p.target_version = ?",
     )
     .bind(&attempt.artifact_sha256)
+    .bind(vendor)
     .bind(&attempt.model)
     .bind(&attempt.starting_version)
     .bind(&attempt.target_version)
@@ -109,7 +113,7 @@ pub(super) async fn stage_attempt<D: StageDispatch>(
     let filename = approved;
     let candidate_match = Match {
         sha256: attempt.artifact_sha256.clone(),
-        vendor: "tachyon".into(),
+        vendor: vendor.into(),
         model: attempt.model.clone(),
         running_version: attempt.starting_version.clone(),
         target_version: attempt.target_version.clone(),
@@ -122,14 +126,14 @@ pub(super) async fn stage_attempt<D: StageDispatch>(
         ));
     }
     let approval = Approval {
-        vendor: "tachyon".into(),
+        vendor: vendor.into(),
         model: attempt.model.clone(),
         sha256: attempt.artifact_sha256.clone(),
         target_version: attempt.target_version.clone(),
         starting_version: attempt.starting_version.clone(),
     };
     let candidate = Candidate {
-        vendor: "tachyon".into(),
+        vendor: vendor.into(),
         model: attempt.model.clone(),
         sha256: attempt.artifact_sha256.clone(),
         target_version: attempt.target_version.clone(),
@@ -235,6 +239,10 @@ mod tests {
         }
     }
     impl StageDispatch for Fake {
+        fn vendor(&self) -> &'static str {
+            "tachyon"
+        }
+
         async fn dispatch_stage(
             &self,
             _a: &Attempt,
@@ -265,6 +273,10 @@ mod tests {
     }
 
     impl StageDispatch for Checking {
+        fn vendor(&self) -> &'static str {
+            "tachyon"
+        }
+
         async fn dispatch_stage(
             &self,
             attempt: &Attempt,

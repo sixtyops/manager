@@ -39,7 +39,7 @@ impl Device {
             sha256: image.sha256.clone(),
             vendor: self.vendor.clone(),
             model: self.model.clone(),
-            running_version: policy::canonical_version(&self.running)
+            running_version: policy::canonical_for(&self.vendor, &self.running)
                 .ok_or("Check the running version.")?,
             target_version: image.version.clone(),
             allow_downgrade: family.downgrade,
@@ -138,7 +138,7 @@ async fn resolve(conn: &mut SqliteConnection, start: i64) -> Result<Plan, Error>
         let version = catalog.target().map(|i| i.version.as_str());
         if version.is_none() {
             plan.fleet.without_target += 1;
-        } else if policy::canonical_version(&device.running).as_deref() == version {
+        } else if policy::canonical_for(&device.vendor, &device.running).as_deref() == version {
             plan.fleet.on_target += 1;
             continue;
         }

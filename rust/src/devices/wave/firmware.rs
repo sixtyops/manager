@@ -40,6 +40,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BenchEvidence {
     pub model: &'static str,
+    pub starting_version: &'static str,
     pub sha256: &'static str,
     pub target_version: &'static str,
 }
@@ -82,12 +83,15 @@ pub enum LinkError {
 
 /// Direct upgrade/status API, driven by the B7a engine over B5c writes.
 pub trait Link {
-    async fn discard(&mut self) -> Result<(), LinkError>;
-    async fn upload(&mut self, image: &[u8]) -> Result<UpgradeStatus, LinkError>;
-    async fn status(&mut self) -> Result<UpgradeStatus, LinkError>;
-    async fn reboot(&mut self) -> Result<(), LinkError>;
+    fn discard(&mut self) -> impl Future<Output = Result<(), LinkError>> + Send;
+    fn upload(
+        &mut self,
+        image: &[u8],
+    ) -> impl Future<Output = Result<UpgradeStatus, LinkError>> + Send;
+    fn status(&mut self) -> impl Future<Output = Result<UpgradeStatus, LinkError>> + Send;
+    fn reboot(&mut self) -> impl Future<Output = Result<(), LinkError>> + Send;
     /// Authenticated `GET /api/v1.0/device` read-back of the running build.
-    async fn running_version(&mut self) -> Result<String, LinkError>;
+    fn running_version(&mut self) -> impl Future<Output = Result<String, LinkError>> + Send;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +121,8 @@ struct MetaWire {
 }
 
 impl UpgradeStatus {
+    /// # Errors
+    /// Returns a hold reason when the status cannot be read.
     pub fn parse(body: &[u8]) -> Result<Self, HoldReason> {
         let wire: StatusWire = serde_json::from_slice(body)
             .map_err(|_| HoldReason::UnknownStatus("unparseable".into()))?;
@@ -149,6 +155,9 @@ impl UpgradeStatus {
 }
 
 /// Exact `identification.firmwareVersion` from a device read-back body.
+///
+/// # Errors
+/// Returns an error when the response does not report a running version.
 pub fn running_version_of(body: &[u8]) -> Result<String, LinkError> {
     let value: Value = serde_json::from_slice(body).map_err(|_| LinkError::UnreadableVersion)?;
     let version = value
@@ -183,6 +192,7 @@ pub enum NextState {
     Held,
 }
 impl NextState {
+    #[must_use]
     pub fn attempt_str(self) -> &'static str {
         match self {
             Self::Staged => "staged",
@@ -217,9 +227,14 @@ pub struct Target<'a> {
     pub starting_version: &'a str,
 }
 
+/// # Errors
+/// Returns a hold reason when the exact firmware combination lacks proof.
 pub fn check_evidence(evidence: &[BenchEvidence], t: &Target<'_>) -> Result<(), HoldReason> {
     let hit = evidence.iter().any(|e| {
-        e.model == t.model && e.sha256 == t.sha256 && e.target_version == t.target_version
+        e.model == t.model
+            && e.sha256 == t.sha256
+            && e.starting_version == t.starting_version
+            && e.target_version == t.target_version
     });
     if hit {
         Ok(())
@@ -239,6 +254,7 @@ fn hold_failed(status: &UpgradeStatus) -> Option<HoldReason> {
 }
 
 /// After a direct-upload reply: `finished` only means staged on-device.
+#[must_use]
 pub fn after_upload(status: &UpgradeStatus, t: &Target<'_>) -> Step {
     if let Some(reason) = hold_failed(status) {
         return Step::Held(reason);
@@ -260,6 +276,7 @@ pub fn after_upload(status: &UpgradeStatus, t: &Target<'_>) -> Step {
 }
 
 /// Poll status until finished, then reboot (never verify from status).
+#[must_use]
 pub fn after_status(status: &UpgradeStatus, t: &Target<'_>) -> Step {
     if let Some(reason) = hold_failed(status) {
         return Step::Held(reason);
@@ -280,6 +297,7 @@ pub fn after_status(status: &UpgradeStatus, t: &Target<'_>) -> Step {
 }
 
 /// Verify only on the exact approved build; stale stays pending in budget.
+#[must_use]
 pub fn after_reconnect_read(running: &str, t: &Target<'_>, within_deadline: bool) -> Step {
     if running == t.target_version {
         Step::Verified(NextState::Succeeded)
@@ -295,6 +313,7 @@ pub fn after_reconnect_read(running: &str, t: &Target<'_>, within_deadline: bool
 }
 
 /// Lost write reply: read status/version first, never retry blind.
+#[must_use]
 pub fn recover_after_lost_write(status: &UpgradeStatus, running: &str, t: &Target<'_>) -> Step {
     if running == t.target_version {
         return Step::Verified(NextState::Succeeded);
@@ -302,6 +321,7 @@ pub fn recover_after_lost_write(status: &UpgradeStatus, running: &str, t: &Targe
     after_status(status, t)
 }
 
+#[must_use]
 pub fn on_write_error(error: &LinkError) -> Step {
     match error {
         LinkError::LostReply | LinkError::Transport => Step::PollStatus(NextState::Activating),
@@ -603,12 +623,14 @@ mod tests {
         );
         let ev = [BenchEvidence {
             model: "Wave-Nano",
+            starting_version: "2.3.4",
             sha256: "aa",
             target_version: "2.4.0",
         }];
         assert_eq!(check_evidence(&ev, &target()), Ok(()));
         let wrong_model = [BenchEvidence {
             model: "Wave-Pro",
+            starting_version: "2.3.4",
             ..ev[0]
         }];
         assert_eq!(

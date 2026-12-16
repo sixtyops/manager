@@ -1,4 +1,4 @@
-//! Reboot detection and reconnect pacing for Tachyon upgrades.
+//! Reboot detection and reconnect pacing for firmware upgrades.
 //!
 //! Avoids hammering `/cgi.lua/login` immediately after reboot (which can hang
 //! legacy `<= 1.15.0` firmware) while keeping post-boot detection responsive:
@@ -44,6 +44,15 @@ pub(super) struct ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
+    pub(super) fn for_vendor(vendor: &str, starting_version: &str, is_loopback: bool) -> Self {
+        if is_loopback || vendor == "tachyon" {
+            return Self::for_firmware(starting_version, is_loopback);
+        }
+        let mut policy = Self::for_firmware("2.0.0", false);
+        policy.total_deadline = Duration::from_secs(600);
+        policy
+    }
+
     pub(super) fn for_firmware(starting_version: &str, is_loopback: bool) -> Self {
         if is_loopback {
             return Self {
@@ -97,6 +106,22 @@ fn parse_major_minor_patch(version: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
+pub(super) enum Observation {
+    Uptime(Option<f64>),
+    TargetRunning(bool),
+}
+
+impl Observation {
+    fn proves_reboot(&self, baseline: Option<f64>) -> bool {
+        match self {
+            Self::Uptime(uptime) => uptime
+                .zip(baseline)
+                .is_some_and(|(now, before)| now < before),
+            Self::TargetRunning(target_running) => *target_running,
+        }
+    }
+}
+
 pub(super) async fn wait_for_reconnect<F, Fut>(
     address: SocketAddr,
     policy: ReconnectPolicy,
@@ -105,7 +130,7 @@ pub(super) async fn wait_for_reconnect<F, Fut>(
 ) -> Result<(), ()>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<Option<f64>, ReadError>>,
+    Fut: Future<Output = Result<Observation, ReadError>>,
 {
     let deadline = Instant::now() + policy.total_deadline;
 
@@ -127,12 +152,8 @@ where
         }
 
         match timeout_at(deadline, connect()).await {
-            Ok(Ok(uptime)) => {
-                if dropped
-                    || uptime
-                        .zip(baseline)
-                        .is_some_and(|(now, before)| now < before)
-                {
+            Ok(Ok(observation)) => {
+                if dropped || observation.proves_reboot(baseline) {
                     return Ok(());
                 }
             }
@@ -219,7 +240,7 @@ mod tests {
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     Err(ReadError::Authentication)
                 } else {
-                    Ok(None)
+                    Ok(Observation::Uptime(None))
                 }
             }
         })
@@ -236,7 +257,9 @@ mod tests {
         let policy = ReconnectPolicy::for_firmware("1.15.2", true);
         let mut readings = [None, Some(100.0), Some(101.0), Some(1.0)].into_iter();
         let result = wait_for_reconnect(listener.local_addr()?, policy, Some(100.0), || {
-            std::future::ready(Ok(readings.next().expect("expected uptime probe")))
+            std::future::ready(Ok(Observation::Uptime(
+                readings.next().expect("expected uptime probe"),
+            )))
         })
         .await;
         assert_eq!(result, Ok(()));

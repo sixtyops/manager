@@ -1,12 +1,7 @@
 //! Read ePMP identity and native configuration over pinned HTTPS.
 
-#[expect(
-    dead_code,
-    reason = "B7b vendor decisions connect to the B7a engine in part 3."
-)]
-#[cfg(test)]
 #[path = "firmware.rs"]
-mod firmware;
+pub(crate) mod firmware;
 #[cfg(test)]
 #[path = "read_tests.rs"]
 mod tests;
@@ -112,12 +107,8 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
             };
         }
 
-        let sku = radio
-            .client
-            .get(format!("{}/js/cambium_sku.js", radio.base));
-        let sku = radio.reply("sku", sku, MAX_STATUS).await?;
-        let (sku, generation, firmware) =
-            fingerprint(&sku).inspect_err(|_| rejected("sku", Some(StatusCode::OK), None))?;
+        let sku = radio.sku().await?;
+        let (sku, generation, firmware) = sku.as_tuple();
         let discovery = target.expected.model.eq_ignore_ascii_case("unknown");
         if !discovery
             && !generation
@@ -162,7 +153,31 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
     .map_err(|_| ReadError::Deadline)?
 }
 
+struct Sku {
+    id: u32,
+    generation: Generation,
+    firmware: String,
+}
+
+impl Sku {
+    fn as_tuple(&self) -> (u32, Generation, &str) {
+        (self.id, self.generation, &self.firmware)
+    }
+}
+
 impl Radio<'_> {
+    async fn sku(&self) -> Result<Sku, ReadError> {
+        let request = self.client.get(format!("{}/js/cambium_sku.js", self.base));
+        let bytes = self.reply("sku", request, MAX_STATUS).await?;
+        let (id, generation, firmware) =
+            fingerprint(&bytes).inspect_err(|_| rejected("sku", Some(StatusCode::OK), None))?;
+        Ok(Sku {
+            id,
+            generation,
+            firmware: firmware.to_owned(),
+        })
+    }
+
     async fn send(&self, request: RequestBuilder) -> Result<Response, ReadError> {
         request
             .send()
