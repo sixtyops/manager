@@ -42,6 +42,10 @@ pub(super) struct Curve {
 }
 
 impl Curve {
+    pub(super) fn block_window(&mut self) {
+        self.planned = 0;
+    }
+
     fn prefix(&self) -> Result<usize, Error> {
         match self.preset.as_str() {
             "linear" => Ok(self.order.len().min(5)),

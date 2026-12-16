@@ -10,7 +10,7 @@ use crate::{
 
 use super::{
     Attempt, AttemptState, Context, DEVICE_TIMEOUT, Dispatch,
-    driver::{WritePhase, write_gate_allows_on},
+    gate::{WritePhase, write_gate_allows_on},
 };
 
 #[derive(Default)]
@@ -100,7 +100,7 @@ impl Dispatch {
             &mut conn,
             &self.gate,
             Timestamp::now().as_millisecond(),
-            WritePhase::Continue,
+            WritePhase::Recovery,
         )
         .await
         {
@@ -157,7 +157,7 @@ impl Dispatch {
             &mut tx,
             &self.gate,
             Timestamp::now().as_millisecond(),
-            WritePhase::Continue,
+            WritePhase::Recovery,
         )
         .await
         {

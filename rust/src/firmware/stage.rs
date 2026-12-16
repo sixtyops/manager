@@ -35,6 +35,8 @@ pub(super) enum StageError {
     NotEligible,
     #[error("dispatch failed")]
     Dispatch,
+    #[error("{0}")]
+    Weather(&'static str),
     #[error("staging state could not be confirmed after a lost reply")]
     Held,
     #[error(transparent)]
@@ -178,12 +180,7 @@ pub(super) async fn stage_attempt<D: StageDispatch>(
                             .await?;
                         return Err(StageError::Held);
                     }
-                    Err(_) => {
-                        attempt
-                            .transition(db, State::Failed, Some("stage_failed"))
-                            .await?;
-                        return Err(StageError::Dispatch);
-                    }
+                    Err(error) => return Err(record_dispatch_failure(db, attempt, error).await?),
                 }
             }
             _ => {
@@ -193,14 +190,22 @@ pub(super) async fn stage_attempt<D: StageDispatch>(
                 return Err(StageError::Held);
             }
         },
-        Err(_) => {
-            attempt
-                .transition(db, State::Failed, Some("stage_failed"))
-                .await?;
-            return Err(StageError::Dispatch);
-        }
+        Err(error) => return Err(record_dispatch_failure(db, attempt, error).await?),
     }
     Ok(())
+}
+
+async fn record_dispatch_failure(
+    db: &SqlitePool,
+    attempt: &mut Attempt,
+    error: StageError,
+) -> Result<StageError, AttemptError> {
+    let (reason, error) = match error {
+        StageError::Weather(reason) => (reason, error),
+        _ => ("stage_failed", StageError::Dispatch),
+    };
+    attempt.transition(db, State::Failed, Some(reason)).await?;
+    Ok(error)
 }
 
 #[cfg(test)]

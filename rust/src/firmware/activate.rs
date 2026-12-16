@@ -37,6 +37,8 @@ pub(super) enum ActivateError {
     NotStaged,
     #[error("activation or reboot dispatch failed")]
     Dispatch,
+    #[error("{0}")]
+    Weather(&'static str),
     #[error("firmware attempt is held for recovery")]
     Held,
     #[error(transparent)]
@@ -106,6 +108,13 @@ async fn hold(
     Ok(ActivateError::Held)
 }
 
+fn activation_failure_reason(error: &ActivateError) -> &'static str {
+    match error {
+        ActivateError::Weather(reason) => reason,
+        _ => "activate_failed",
+    }
+}
+
 async fn dispatch_activation<D: ActivateDispatch>(
     db: &SqlitePool,
     attempt: &mut Attempt,
@@ -134,10 +143,12 @@ async fn dispatch_activation<D: ActivateDispatch>(
                 Ok(DispatchReply::LostReply) => {
                     return Err(hold(db, attempt, "activate_reply_lost").await?);
                 }
-                Err(_) => return Err(hold(db, attempt, "activate_failed").await?),
+                Err(error) => {
+                    return Err(hold(db, attempt, activation_failure_reason(&error)).await?);
+                }
             }
         }
-        Err(_) => return Err(hold(db, attempt, "activate_failed").await?),
+        Err(error) => return Err(hold(db, attempt, activation_failure_reason(&error)).await?),
     }
     Ok(())
 }

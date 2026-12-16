@@ -44,7 +44,7 @@ mod policy;
 pub(crate) mod protocol;
 mod reclaim;
 mod rollout;
-mod sources;
+pub(crate) mod sources;
 mod stage;
 mod targets;
 
@@ -60,7 +60,7 @@ const UPLOAD_DEADLINE: Duration = Duration::from_secs(300);
 const DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
-enum Error {
+pub(crate) enum Error {
     #[error("The vendor release or download failed verification.")]
     Vendor,
     #[error("{0}")]
@@ -135,6 +135,7 @@ impl IntoResponse for Error {
 pub(crate) struct Store {
     database: SqlitePool,
     dev_firmware_bench: bool,
+    weather: crate::weather::Guard,
     recovery: SecretStore,
     directory: Arc<Path>,
     fetch_permit: Arc<Semaphore>,
@@ -154,6 +155,7 @@ impl Store {
         let store = Self {
             database: recovery.database.clone(),
             dev_firmware_bench: false,
+            weather: crate::weather::Guard::default(),
             recovery,
             directory: directory.into(),
             fetch_permit: Arc::new(Semaphore::new(1)),
@@ -273,6 +275,10 @@ pub(crate) fn router(store: Store) -> Router {
             post(rollout::cancel_rollout),
         )
         .with_state(store)
+}
+
+pub(crate) fn weather_router(store: &Store) -> Router {
+    crate::weather::router(store.database.clone(), store.weather.clone())
 }
 
 pub(crate) fn upload_router(store: Store) -> Router {

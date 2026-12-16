@@ -188,6 +188,31 @@ async fn auto_queues_once_without_grants_or_dispatch() {
 }
 
 #[tokio::test]
+async fn missing_weather_zip_blocks_scheduled_preview_and_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    seed(&store).await;
+    schedule(&store).await;
+    sqlx::query("INSERT INTO settings VALUES ('weather_check_enabled', 'true')")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let (status, preview) = call(app.clone(), "GET", PREVIEW, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["groups"][0]["planned_count"], 0);
+    assert_eq!(preview["curve"]["planned"], 0);
+    let (status, body) = call(app, "POST", AUTO, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["detail"], preview["blocked_reason"]);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM firmware_rollouts")
+        .fetch_one(&store.database)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
 async fn confirmation_stop_and_rollback_protect_approvals() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;

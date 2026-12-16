@@ -298,6 +298,7 @@ pub(crate) async fn preview(
     State(store): State<Store>,
     Extension(_): Extension<Admin>,
 ) -> Result<Json<Value>, Error> {
+    store.weather.refresh(&store.database).await?;
     let mut tx = store.database.begin().await?;
     let window = curve::window(&mut tx).await;
     let mut plan = resolve(
@@ -329,7 +330,14 @@ pub(crate) async fn preview(
         Err(error) => return Err(error),
     };
     let blocked_by_failure = has_unresolved_failure(&mut tx, &window.window_key).await?;
-    if let Some(reason) = drift_reason.or(blocked_by_failure.then_some(FAILURE_REASON)) {
+    let weather_hold = store.weather.cached(&mut tx).await?.hold_reason();
+    if weather_hold.is_some() {
+        plan.curve.block_window();
+    }
+    if let Some(reason) = drift_reason
+        .or(blocked_by_failure.then_some(FAILURE_REASON))
+        .or(weather_hold)
+    {
         for group in &mut plan.groups {
             if group["blocked_reason"].is_null() {
                 group["blocked_reason"] = json!(reason);
@@ -339,7 +347,7 @@ pub(crate) async fn preview(
         }
     }
     tx.commit().await?;
-    let rollout = if blocked_by_failure {
+    let rollout = if blocked_by_failure || weather_hold.is_some() {
         Value::Null
     } else if let Some(r) = current {
         let armed = present::grant_is_active(&store.database, &r)
@@ -352,7 +360,7 @@ pub(crate) async fn preview(
     Ok(Json(
         json!({"window":{"enabled":true,"window_key":window.window_key,"start_utc_ms":window.start_utc_ms,
         "window_end_utc_ms":window.window_end_utc_ms,"cutoff_utc_ms":window.cutoff_utc_ms,"timezone":window.timezone},
-        "selection":selection,"now_ms":Timestamp::now().as_millisecond(),"curve":plan.curve,"rollout":rollout,"fleet":plan.fleet,"groups":plan.groups}),
+        "blocked_reason":weather_hold,"selection":selection,"now_ms":Timestamp::now().as_millisecond(),"curve":plan.curve,"rollout":rollout,"fleet":plan.fleet,"groups":plan.groups}),
     ))
 }
 
@@ -379,6 +387,7 @@ pub(crate) async fn create(
             return Err(Error::Conflict("Check the downloaded image."));
         }
     }
+    store.weather.refresh(&store.database).await?;
     let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
     if sqlx::query_scalar::<_, bool>(
         "SELECT stopped_at IS NOT NULL FROM config_stop WHERE singleton=1",
@@ -387,6 +396,9 @@ pub(crate) async fn create(
     .await?
     {
         return Err(Error::Conflict("Global Stop is active."));
+    }
+    if let Some(reason) = store.weather.cached(&mut tx).await?.hold_reason() {
+        return Err(Error::Conflict(reason));
     }
     let window = curve::window(&mut tx)
         .await
