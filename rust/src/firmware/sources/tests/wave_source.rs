@@ -30,11 +30,12 @@ fn wave_separates_products_and_selects_latest_per_major_and_channel() {
     let nano = Wave.parse(&Wave.families()[1], PAGE).unwrap();
     assert_eq!(nano.len(), 1);
     assert!(nano[0].url.contains("/GMC/"));
-    assert_ne!(nano[0].family.family, rows[0].family.family);
-    assert_eq!(nano[0].family.models, &["Wave-Nano"]);
-    assert!(rows[0].family.models.contains(&"Wave-AP"));
-    assert!(rows[0].family.models.contains(&"Wave-AP-Micro"));
-    assert!(!rows[0].family.models.contains(&"Wave-Nano"));
+    assert_eq!(nano[0].family, Wave.families()[1].family);
+    assert_eq!(rows[0].family, Wave.families()[0].family);
+    assert_eq!(Wave.families()[1].models, &["Wave-Nano"]);
+    assert!(Wave.families()[0].models.contains(&"Wave-AP"));
+    assert!(Wave.families()[0].models.contains(&"Wave-AP-Micro"));
+    assert!(!Wave.families()[0].models.contains(&"Wave-Nano"));
 }
 
 #[test]

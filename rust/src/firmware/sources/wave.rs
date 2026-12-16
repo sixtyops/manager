@@ -100,7 +100,8 @@ impl FirmwareSource for Wave {
             releases.push((
                 key,
                 Release {
-                    family,
+                    vendor: family.vendor.into(),
+                    family: family.family.into(),
                     channel,
                     version: version.to_owned(),
                     url: url.to_owned(),

@@ -8,6 +8,7 @@ use tokio::{
     sync::{RwLock, RwLockReadGuard, watch},
 };
 use transport::binary_name;
+mod mirror;
 mod tachyon;
 mod transport;
 mod wave;
@@ -85,7 +86,8 @@ pub(super) fn families() -> impl Iterator<Item = &'static SourceFamily> {
 }
 
 pub(super) struct Release {
-    family: &'static SourceFamily,
+    vendor: String,
+    family: String,
     version: String,
     url: String,
     channel: &'static str,
@@ -99,8 +101,8 @@ impl Release {
             "INSERT INTO firmware_releases(vendor,family,version,channel,checksum)
                      VALUES(?,?,?,?,?) ON CONFLICT(vendor,family,version) DO NOTHING",
         )
-        .bind(self.family.vendor)
-        .bind(self.family.family)
+        .bind(&self.vendor)
+        .bind(&self.family)
         .bind(&self.version)
         .bind(self.channel)
         .bind(&self.checksum)
@@ -122,8 +124,8 @@ impl Release {
             channel=excluded.channel, sha256=excluded.sha256, checksum=excluded.checksum
             WHERE sha256 IS NULL OR (sha256=excluded.sha256 AND checksum=excluded.checksum)",
         )
-        .bind(self.family.vendor)
-        .bind(self.family.family)
+        .bind(&self.vendor)
+        .bind(&self.family)
         .bind(&self.version)
         .bind(self.channel)
         .bind(&self.checksum)
@@ -160,29 +162,7 @@ impl Release {
             self.discover(store).await?;
             return Ok(false);
         }
-        let (new, cached): (bool, bool) = {
-            let _permit = local_permit(scheduled, store).await?;
-            let existing: Option<(String, String, String, i64, String)> = sqlx::query_as(
-                "SELECT checksum, channel, sha256, size, filename
-                 FROM firmware_releases JOIN firmware_artifacts USING(sha256)
-                 WHERE vendor=? AND family=? AND version=?",
-            )
-            .bind(self.family.vendor)
-            .bind(self.family.family)
-            .bind(&self.version)
-            .fetch_optional(&store.database)
-            .await?;
-            let new = existing.is_none();
-            let cached = if let Some((checksum, channel, sha, size, name)) = existing {
-                if checksum != self.checksum || filename != name {
-                    return Err(Error::Vendor);
-                }
-                channel == self.channel && super::check_blob(store, &sha, size).await?
-            } else {
-                false
-            };
-            (new, cached)
-        };
+        let (new, cached) = self.cache_status(store, filename, scheduled).await?;
         if cached {
             return Ok(false);
         }
@@ -194,6 +174,35 @@ impl Release {
         self.install(store, admin, filename, response, scheduled)
             .await?;
         Ok(new)
+    }
+
+    async fn cache_status(
+        &self,
+        store: &Store,
+        filename: &str,
+        scheduled: Option<&ScheduledSync<'_>>,
+    ) -> Result<(bool, bool), Error> {
+        let _permit = local_permit(scheduled, store).await?;
+        let existing: Option<(String, String, String, i64, String)> = sqlx::query_as(
+            "SELECT checksum, channel, sha256, size, filename
+                 FROM firmware_releases JOIN firmware_artifacts USING(sha256)
+                 WHERE vendor=? AND family=? AND version=?",
+        )
+        .bind(&self.vendor)
+        .bind(&self.family)
+        .bind(&self.version)
+        .fetch_optional(&store.database)
+        .await?;
+        let new = existing.is_none();
+        let cached = if let Some((checksum, channel, sha, size, name)) = existing {
+            if checksum != self.checksum || filename != name {
+                return Err(Error::Vendor);
+            }
+            channel == self.channel && super::check_blob(store, &sha, size).await?
+        } else {
+            false
+        };
+        Ok((new, cached))
     }
 
     async fn install(
@@ -281,6 +290,13 @@ async fn sync(
                     }
                 }
             }
+        }
+    }
+    match mirror::sync(store, admin, scheduled).await {
+        Ok(new) => count += new,
+        Err(error) => {
+            tracing::warn!(%error, "firmware.mirror_sync_failed");
+            failed = true;
         }
     }
     if failed {
