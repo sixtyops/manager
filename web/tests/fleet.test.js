@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fleetRows, filterRows, firmwareState } from '../src/lib/fleet.js';
+import { deviceStatus, fleetRows, filterRows, firmwareState } from '../src/lib/fleet.js';
 
 test('compare firmware numerically and distinguish older targets from missing evidence', () => {
   const target = '1.10.0.42';
@@ -28,6 +28,9 @@ test('filter each radio once, keep the AP reference, and match targets by vendor
   ]);
   const ids = (filter, term = '') => filterRows(rows, filter, term).map(({ d }) => d.id);
   assert.deepEqual(ids('All', 'ridge'), [3, 5, 1, 2, 4]);
+  assert.deepEqual(ids('All', 'connected'), [3, 5]);
+  assert.deepEqual(ids('All', 'disconnected'), [4]);
+  assert.deepEqual(ids('All', 'untrusted'), [1]);
   assert.deepEqual(ids('Needs attention'), [1, 2, 4]);
   assert.deepEqual(ids('Needs attention', 'login failed'), [2]);
   assert.deepEqual(ids('Offline CPEs'), [4]);
@@ -35,4 +38,14 @@ test('filter each radio once, keep the AP reference, and match targets by vendor
   assert.deepEqual(ids('Out of date'), [1, 2]);
   assert.equal(rows[3].parent, ap);
   assert.equal(fleetRows(site, null)[0].state, 'Target unavailable');
+});
+
+test('pending trust takes priority over connectivity and errors', () => {
+  const offline = { status: 'offline', last_error: 'connection_failed' };
+  assert.equal(deviceStatus({ ...offline, pending_fingerprint: 'pending' }).icon, 'untrusted');
+  assert.equal(deviceStatus(offline).icon, 'offline');
+  assert.equal(deviceStatus({ status: 'online', snmp_location_mismatch: true }).icon, 'warning');
+  assert.equal(deviceStatus({ status: 'online', last_error: 'login_failed' }).icon, 'warning');
+  assert.equal(deviceStatus({ status: 'online' }).icon, 'connected');
+  assert.equal(deviceStatus({ status: 'unknown' }).icon, 'unknown');
 });

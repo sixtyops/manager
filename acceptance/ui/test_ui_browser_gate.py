@@ -951,9 +951,12 @@ def test_fleet(manager, admin_client, console_page, scheme):
     expect(links.nth(1)).to_have_attribute("target", "_blank")
     expect(_button(main, "Trust TLS pin for " + ap)).to_be_visible()
     expect(main.get_by_text("connection failed")).to_be_visible()
-    expect(main.get_by_title("Out of date")).to_contain_text("→ 1.15.1.55177")
-    expect(main.get_by_role("img", name="online", exact=True)).to_have_count(2)
-    expect(main.get_by_role("img", name="offline", exact=True)).to_be_visible()
+    expect(main.get_by_role("img", name="Firmware candidate 1.15.1.55177")).to_be_visible()
+    expect(main.get_by_text("1.15.1.55177", exact=False)).to_have_count(0)
+    for row, status in zip(main.get_by_role("listitem").all(), ["Untrusted", "Disconnected", "Connected"], strict=True):
+        icon = row.get_by_role("img", name=status, exact=True)
+        expect(icon).to_be_visible()
+        assert icon.bounding_box()["x"] < row.get_by_role("link").bounding_box()["x"]
     assert links.nth(1).bounding_box()["x"] > links.nth(0).bounding_box()["x"]
     assert links.nth(2).bounding_box()["x"] == links.nth(0).bounding_box()["x"]
     expect(main.get_by_role("img", name="On target")).to_have_count(2)
@@ -975,9 +978,10 @@ def test_fleet(manager, admin_client, console_page, scheme):
             box = row.bounding_box()
             assert box["y"] + box["height"] <= bottom
             row.get_by_role("link").click(trial=True)
-        _button(main, "Details for " + child).click()
-        expect(page.get_by_role("dialog")).to_contain_text(child)
-        page.keyboard.press("Escape")
+    _button(main, "Details for " + child).click()
+    expect(page.get_by_role("dialog")).to_contain_text(child)
+    expect(page.get_by_role("dialog")).to_contain_text("Firmware 1.9.0.11000 → 1.15.1.55177")
+    page.keyboard.press("Escape")
     toggle = main.get_by_role("button", name="Filters")
     expect(toggle).to_have_attribute("aria-expanded", "false")
     expect(_button(main, "Offline")).not_to_be_visible()

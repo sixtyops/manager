@@ -14,18 +14,21 @@ export function firmwareState(running, target) {
   return !delta ? 'On target' : delta < 0 ? 'Out of date' : 'Above target';
 }
 
+export function deviceStatus(d) {
+  if (d.pending_fingerprint) return { icon: 'untrusted', label: 'Untrusted' };
+  if (d.status === 'offline') return { icon: 'offline', label: 'Disconnected' };
+  if (d.last_error || d.snmp_location_mismatch) return { icon: 'warning', label: 'Needs attention' };
+  if (d.status === 'online') return { icon: 'connected', label: 'Connected' };
+  return { icon: 'unknown', label: 'Status unknown' };
+}
+
 export function fleetRows(site, families) {
   function row(d, parent) {
     const target = families?.find(
       (family) => family.vendor === d.vendor?.toLowerCase() && family.models.includes(d.model),
     )?.target?.version;
     const state = families ? firmwareState(d.firmware_version, target) : 'Target unavailable';
-    const attention = !!(
-      d.pending_fingerprint ||
-      d.status !== 'online' ||
-      d.last_error ||
-      d.snmp_location_mismatch
-    );
+    const health = deviceStatus(d);
     const search = [
       site.name,
       d.ip,
@@ -39,7 +42,7 @@ export function fleetRows(site, families) {
     ]
       .join(' ')
       .toLowerCase();
-    return { d, parent, target, state, attention, search };
+    return { d, parent, target, state, health, search };
   }
   return [
     ...site.routers.map((d) => row(d)),
@@ -50,11 +53,11 @@ export function fleetRows(site, families) {
 }
 
 export function filterRows(rows, filter, term) {
-  return rows.filter(({ d, attention, state, search }) => {
-    if (!search.includes(term)) return false;
+  return rows.filter(({ d, health, state, search }) => {
+    if (!search.includes(term) && !health.label.toLowerCase().startsWith(term)) return false;
     switch (filter) {
       case 'Needs attention':
-        return attention;
+        return health.icon !== 'connected';
       case 'Needs trust':
         return !!d.pending_fingerprint;
       case 'Offline':

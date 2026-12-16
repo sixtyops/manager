@@ -48,24 +48,16 @@
 </script>
 
 {#snippet device(row, visibleIds)}
-  {@const { d, parent, target, state } = row}
+  {@const { d, parent, target, state, health } = row}
+  {@const candidate = state === 'Out of date' ? target : null}
   {@const http = d.last_error === 'https_disabled'}
   {@const href = radioUrl(d.ip, http)}
   {@const canTrust = admin && d.pending_fingerprint && ['tls', 'ssh'].includes(d.pin_transport)}
   {@const linked = parent && visibleIds.has(parent.id)}
   <li class="radio" class:parent={d.role === 'ap'} class:child={linked}>
     <div class="address">
-      <span
-        class="health"
-        role="img"
-        title={d.status}
-        aria-label={d.status}
-        class:online={d.status === 'online'}
-        class:offline={d.status === 'offline'}
-      >
-        {#if d.status === 'online'}<Icon name="check" />{:else if d.status === 'offline'}<Icon
-            name="close"
-          />{:else}?{/if}
+      <span class="health {health.icon}" role="img" title={health.label} aria-label={health.label}>
+        <Icon name={health.icon} />
       </span>
       {#if href}
         <a {href} target="_blank" rel="noopener noreferrer">
@@ -80,13 +72,22 @@
       <span class="firmware">
         <span class="version">
           <Icon name="versions" /><span class="sr-only">Firmware</span>{d.firmware_version || '—'}
-          {#if state === 'On target'}
+          {#if candidate}
+            <span
+              class="candidate"
+              role="img"
+              aria-label={'Firmware candidate ' + candidate}
+              title={'Firmware candidate ' + candidate}
+            >
+              <Icon name="arrow" />
+            </span>
+          {:else if state === 'On target'}
             <span class="current" role="img" aria-label="On target" title="On target">
               <Icon name="check" />
             </span>
           {/if}
         </span>
-        {#if target && state !== 'On target'}
+        {#if target && !candidate && state !== 'On target'}
           <small class="gold" title={state}><span class="sr-only">{state} </span>→ {target}</small>
         {:else if !target}
           <span class="sr-only">{state}</span>
@@ -104,7 +105,7 @@
         class="iris icon-button"
         title="Radio details"
         aria-label={'Details for ' + d.ip}
-        onclick={() => editor.open('radio', d)}
+        onclick={() => editor.open('radio', { ...d, candidate })}
       >
         <Icon name="chev" tone="details" />
       </button>
@@ -358,6 +359,12 @@
   .site :global(h2 svg) {
     color: var(--muted);
   }
+  .version .candidate :global(svg) {
+    color: var(--orange);
+    display: block;
+    transform: rotate(-90deg);
+    stroke-width: 2.6;
+  }
   .current :global(svg) {
     color: var(--success-text);
   }
@@ -478,9 +485,9 @@
     content: '';
     position: absolute;
     top: -1px;
-    left: calc(var(--indent) + 7px);
+    left: calc(var(--indent) + 10px);
     height: 50%;
-    width: 10px;
+    width: 8px;
     border-left: 1px solid var(--border);
     border-bottom: 1px solid var(--border);
     border-bottom-left-radius: 6px;
@@ -491,28 +498,24 @@
     border-radius: 0;
   }
   .health {
-    display: grid;
-    place-items: center;
+    display: flex;
     flex: none;
-    width: 15px;
-    height: 15px;
-    font-size: 12px;
-    font-weight: 700;
-    line-height: 1;
-    border-radius: 50%;
-    background: var(--muted);
-    color: var(--card-bg);
+    color: var(--muted);
   }
   .health :global(svg) {
-    width: 12px;
-    height: 12px;
-    stroke-width: 3;
+    width: 20px;
+    height: 20px;
+    stroke-width: 2.2;
   }
-  .health.online {
-    background: var(--success-text);
+  .health.connected {
+    color: var(--success-text);
   }
   .health.offline {
-    background: var(--red);
+    color: var(--red);
+  }
+  .health.untrusted,
+  .health.warning {
+    color: var(--orange);
   }
   .info {
     display: contents;
@@ -559,7 +562,7 @@
     background: var(--warning-bg);
     color: var(--warning-text);
   }
-  .warning {
+  small.warning {
     grid-column: 1/-1;
   }
   @media (max-width: 760px) {
@@ -605,10 +608,10 @@
     }
     .signals {
       grid-area: 3/1/4/3;
-      padding-left: 20px;
+      padding-left: 25px;
     }
     .child .signals {
-      padding-left: 42px;
+      padding-left: 47px;
     }
     .child::before {
       height: 28px;
