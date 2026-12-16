@@ -109,6 +109,8 @@ def drill(host, dry_run, log):
         raise Fail("A is not healthy before the drill")
     if a["src_level"] != a["level"]:
         raise Fail(f"src migration {a['src_level']} != db migration {a['level']}")
+    if not a.get("keys"):
+        raise Fail("cannot read the key checksum")
     if int(a["free_gb"]) < MIN_FREE_GB:
         raise Fail(f"only {a['free_gb']}G free")
     if dry_run:
@@ -124,12 +126,11 @@ def drill(host, dry_run, log):
     safe = True  # A untouched, or restored and verified
 
     def step(name, *args):
-        # Confirm the lock holder answers before each write; a lost lock stops here.
+        # Every write runs under the recovery record, which blocks other bench
+        # writes even if the lock drops. The audit and the remote lock guard
+        # stop the next write when the holder is gone.
         nonlocal safe
-        if reserved:
-            holder.send("audit", {"step": name})
-        else:
-            holder.send("ready", None)
+        holder.send("audit", {"step": name})
         if name in ("backup", "upgrade", "restore", "start"):
             safe = False
         out = remote(host, name, *args)
@@ -137,11 +138,11 @@ def drill(host, dry_run, log):
         return out
 
     try:
+        holder.send("reserve", {"job": "rollback-drill", "a": a["image"], "backup": bk})
+        reserved = True
         b = step("build")
         if remote(host, "check")["image"] != a["image"]:
             raise Fail("A changed while B was building")
-        holder.send("reserve", {"job": "rollback-drill", "a": a["image"], "b": b["b_image"], "backup": bk})
-        reserved = True
         k = step("backup", bk)
         if (k["level"], k["backup_level"], k["keys"], k["backup_keys"]) != (a["level"],) * 2 + (a["keys"],) * 2:
             raise Fail("backup check failed")

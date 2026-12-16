@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Dev host steps for the Manager 2.0 rollback drill. rollback_drill.py pipes
-# this file over SSH. Each step prints key=value lines. Run only under the
-# shared bench lock, except for "check".
+# this file over SSH. Each step prints key=value lines. Every step except
+# "check" refuses to write unless the shared bench lock is held.
 set -euo pipefail
 D=/opt/docker/compose/sixtyops-manager-v2
 W=/opt/docker/compose/rollback-drill
@@ -9,6 +9,7 @@ SVC=sixtyops-manager-v2
 DRILL_A=sixtyops-manager-v2:rollback-drill-a
 DRILL_B=sixtyops-manager-v2:rollback-drill-b
 HEALTHZ=http://100.126.15.40:8000/healthz
+LOCK=/var/lock/sixtyops-dev-hardware.lock
 cd "$D"
 IMG=$(docker compose config --images | grep -v nginx)
 
@@ -28,13 +29,17 @@ wait_healthy() {
   return 1
 }
 src_level() { ls src/rust/migrations | sed -n 's/^0*\([0-9][0-9]*\)_.*\.sql$/\1/p' | sort -n | tail -1; }
-keys_sum() { sudo -n sh -c "cd '$1' && find keys -type f -exec sha256sum {} + | sort | sha256sum | cut -c1-16"; }
+# Fails on any read error; callers assign it first so set -e stops the step.
+keys_sum() { sudo -n bash -o pipefail -c "cd '$1' && test -d keys && find keys -type f -exec sha256sum {} + | sort | sha256sum | cut -c1-16"; }
+# The holder keeps the lock; a free lock means it is gone, so stop before the next write.
+guard() { rc=0; flock -n -E 75 "$LOCK" true || rc=$?; [ "$rc" = 75 ] || { echo "bench lock not held" >&2; exit 3; }; }
+[ "$1" = check ] || guard
 
 case $1 in
 check)
   state
   db_level db/manager.db
-  echo "keys=$(keys_sum "$D")"
+  k=$(keys_sum "$D"); echo "keys=$k"
   echo "src_level=$(src_level)"
   echo "free_gb=$(df -BG --output=avail "$D" | tail -1 | tr -dc 0-9)"
   ;;
@@ -53,12 +58,13 @@ backup)
   docker tag "$(docker inspect $SVC --format '{{.Image}}')" $DRILL_A
   docker compose stop $SVC >/dev/null
   db_level db/manager.db
-  echo "keys=$(keys_sum "$D")"
+  k=$(keys_sum "$D"); echo "keys=$k"
+  guard
   sudo -n tar -C "$D" --numeric-owner -czpf "$bk" db keys
   t=$(mktemp -d)
   sudo -n tar -C "$t" -xzpf "$bk"
-  echo "backup_$(db_level "$t/db/manager.db" | tr ' ' '\n' | head -1)"
-  echo "backup_keys=$(keys_sum "$t")"
+  l=$(db_level "$t/db/manager.db"); echo "backup_${l%% *}"
+  k=$(keys_sum "$t"); echo "backup_keys=$k"
   sudo -n rm -rf "$t"
   ;;
 upgrade)
@@ -75,13 +81,14 @@ restore)
   aside="$W/data-$(date -u +%Y%m%dT%H%M%SZ)"
   sudo -n mkdir -p "$aside"
   for d in db keys; do [ ! -e "$d" ] || sudo -n mv "$d" "$aside/"; done
+  guard
   sudo -n tar -C "$D" -xzpf "$bk"
   docker tag $DRILL_A "$IMG"
   docker compose up -d --no-build --force-recreate $SVC >/dev/null
   wait_healthy || true
   state
   db_level db/manager.db
-  echo "keys=$(keys_sum "$D")"
+  k=$(keys_sum "$D"); echo "keys=$k"
   ;;
 start)
   # The service stopped before B ran, so the live data is still A's.
@@ -90,7 +97,7 @@ start)
   wait_healthy || true
   state
   db_level db/manager.db
-  echo "keys=$(keys_sum "$D")"
+  k=$(keys_sum "$D"); echo "keys=$k"
   ;;
 cleanup)
   sudo -n rm -rf "$W" "$2"

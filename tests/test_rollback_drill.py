@@ -57,7 +57,7 @@ def test_pass_checks_holder_before_each_write(monkeypatch):
     result, calls = run(monkeypatch, h, GOOD)
     assert result.startswith("PASS")
     assert calls == ["check", "build", "check", "backup", "upgrade", "restore", "cleanup"]
-    assert h.sent == [("ready", None), ("reserve", None), ("audit", "backup"), ("audit", "upgrade"),
+    assert h.sent == [("reserve", None), ("audit", "build"), ("audit", "backup"), ("audit", "upgrade"),
                       ("audit", "restore"), ("audit", "cleanup"), ("verified", "restore")]
     assert h.kept is False
 
@@ -76,6 +76,12 @@ def test_lost_lock_stops_writes_and_keeps_record(monkeypatch):
     assert isinstance(result, SystemExit) and result.code == 2
     assert "upgrade" not in calls and "restore" not in calls
     assert h.kept is True
+
+
+def test_unreadable_keys_stop_before_lock(monkeypatch):
+    h = FakeHolder()
+    result, calls = run(monkeypatch, h, {**GOOD, "check": {**A, "keys": ""}})
+    assert isinstance(result, drill_mod.Fail) and calls == ["check"] and h.sent == []
 
 
 def test_recovery_uses_full_verifier(monkeypatch):
