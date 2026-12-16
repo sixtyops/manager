@@ -11,13 +11,14 @@
   import Firmware from '../lib/Firmware.svelte';
   import Config from '../lib/Config.svelte';
   import More from '../lib/More.svelte';
-  let route = $state(currentRoute(location.hash)),
+  let hash = $state(location.hash),
+    route = $derived(currentRoute(hash)),
     recent = $state.raw(null),
     stopped = $state(null),
     main;
   let tab = $derived(section(route));
   async function navigate() {
-    route = currentRoute(location.hash);
+    hash = location.hash;
     await tick();
     window.scrollTo(0, 0);
     main?.focus({ preventScroll: true });
@@ -41,12 +42,13 @@
       {#if user.dev_bench_key_enabled}
         <span class="bench-warning" role="status">Dev bench key active</span>
       {/if}
-      {#key route}
+      {#key hash}
         {#if Object.hasOwn(firmware, route)}
           <div class="firmware-bar">
             {#each Object.entries(firmware) as [id, label]}
               <button aria-current={id === route ? 'page' : undefined} onclick={() => go(id)}>
-                {label}
+                <Icon name={id === 'timing' ? 'config' : id} />
+                <span>{label}</span>
               </button>
             {/each}
           </div>

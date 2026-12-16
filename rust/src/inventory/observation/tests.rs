@@ -362,7 +362,7 @@ async fn assert_discovered_identity_saved(inventory: &Inventory, id: i64) {
     .unwrap();
     assert!(backup_eligible);
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    crate::snapshots::apply_snmp_location(
+    crate::snapshots::apply_radio_identity(
         &mut tx,
         id,
         "tachyon",

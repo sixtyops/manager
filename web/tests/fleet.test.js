@@ -14,7 +14,7 @@ test('compare firmware numerically and distinguish older targets from missing ev
 
 test('filter each radio once, keep the AP reference, and match targets by vendor and model', () => {
   const common = { vendor: 'Tachyon', model: 'TNA-301', firmware_version: '1.1.0.1', status: 'online' };
-  const child = { ...common, id: 2, role: 'cpe', last_error: 'login_failed' };
+  const child = { ...common, id: 2, hostname: 'Hill-East', role: 'cpe', last_error: 'login_failed' };
   const ap = { ...common, id: 1, role: 'ap', cpes: [child], pending_fingerprint: 'pending' };
   const site = {
     name: 'Ridge',
@@ -24,7 +24,7 @@ test('filter each radio once, keep the AP reference, and match targets by vendor
     unlinked_cpes: [{ ...common, id: 4, role: 'cpe', model: 'other', status: 'offline' }],
   };
   const rows = fleetRows(site, [
-    { vendor: 'tachyon', models: ['TNA-301'], target: { version: '1.2.0.1' } },
+    { vendor: 'tachyon', family: 'tna-30x', models: ['TNA-301'], target: { version: '1.2.0.1' } },
   ]);
   const ids = (filter, term = '') => filterRows(rows, filter, term).map(({ d }) => d.id);
   assert.deepEqual(ids('All', 'ridge'), [3, 5, 1, 2, 4]);
@@ -36,7 +36,11 @@ test('filter each radio once, keep the AP reference, and match targets by vendor
   assert.deepEqual(ids('Offline CPEs'), [4]);
   assert.deepEqual(ids('Needs trust'), [1]);
   assert.deepEqual(ids('Out of date'), [1, 2]);
+  assert.deepEqual(ids('No target'), [3, 5, 4]);
+  assert.deepEqual(filterRows(fleetRows(site, null), 'No target', ''), []);
   assert.equal(rows[3].parent, ap);
+  assert.equal(rows[3].family.family, 'tna-30x');
+  assert.deepEqual(ids('All', 'hill-east'), [2]);
   assert.equal(fleetRows(site, null)[0].state, 'Target unavailable');
 });
 

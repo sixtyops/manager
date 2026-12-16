@@ -195,27 +195,29 @@
           end={draft.schedule_end_hour}
         />
       {/if}
-    {:else if route === 'rules'}
       <section class="card stack">
-        <label>
-          Firmware Hold (days)<input
-            required
-            type="number"
-            min="6"
-            max="365"
-            bind:value={draft.firmware_canary_hold_days}
-          />
-        </label>
-        <label>
-          Update cooldown (days)<input
-            type="number"
-            min="0"
-            max="365"
-            placeholder="Not configured"
-            required={baseline.firmware_update_cooldown_days !== undefined}
-            bind:value={draft.firmware_update_cooldown_days}
-          />
-        </label>
+        <h2>Safeguards</h2>
+        <div class="pair">
+          <label>
+            Firmware Hold (days)<input
+              required
+              type="number"
+              min="6"
+              max="365"
+              bind:value={draft.firmware_canary_hold_days}
+            />
+          </label>
+          <label>
+            Update cooldown (days)<input
+              type="number"
+              min="0"
+              max="365"
+              placeholder="Not configured"
+              required={baseline.firmware_update_cooldown_days !== undefined}
+              bind:value={draft.firmware_update_cooldown_days}
+            />
+          </label>
+        </div>
         <p>Scheduled updates use one bank. Confirm each downgrade on Versions.</p>
         <p>
           One device at a time. Update CPEs before APs, then switches. The first failure stops the queue.

@@ -1,14 +1,17 @@
 <script>
-  import { api, time, flatten } from './api';
+  import { api, time, go, VENDOR_LABEL } from './api';
+  import { elapsed, historyRow, memberResult, holdReason, outcomes, targetGroups } from './history';
   import { grantFor } from './releases';
   import Live from './Live.svelte';
   import Confirm from './Confirm.svelte';
+  import Icon from './Icon.svelte';
   import Arm from './Arm.svelte';
   let { stopped } = $props();
   const selected = Number(location.hash.split('/')[1]);
   let inspect = $state(selected || null),
     dialog,
     notice = $state('');
+  let expanded = $state({});
   const resumeKeys = new Map();
   const load = () => Promise.all([api('firmware/rollouts'), api('arming/grants')]);
   function change(r, action, refresh) {
@@ -42,74 +45,518 @@
   {#snippet children([data, grants], refresh)}
     <div class="between">
       <h2>Recent rollouts</h2>
-      <button class="iris" onclick={refresh}>Refresh</button>
+      <button
+        class="iris refresh"
+        aria-label="Refresh rollouts"
+        title="Refresh rollouts"
+        onclick={refresh}
+      >
+        <Icon name="refresh" />
+      </button>
     </div>
-    {#each data.rollouts.toSorted((a, b) => Number(b.id === selected) - Number(a.id === selected)) as r (r.id)}
-      {@const active = ['held', 'running', 'queued'].includes(r.status)}
-      {@const grant = grantFor(grants, r)}
-      <section class="card stack">
-        <div class="between">
-          <b>Rollout {r.id} · {r.status}</b>
-          <button
-            class="iris"
-            aria-expanded={inspect === r.id}
-            onclick={() => (inspect = inspect === r.id ? null : r.id)}
-          >
-            Inspect
-          </button>
+    <div class="surface history">
+      {#if data.rollouts.length}
+        <div class="columns labels" aria-hidden="true">
+          <span>Rollout</span><span>Target version</span><span>Status</span><span>Verified</span><span>
+            Duration
+          </span>
         </div>
-        <small>{r.scheduled ? 'Scheduled' : 'Manual'} · {time(r.created_at)}</small>
-        {#if r.cutoff_utc_ms}<small>Cutoff {time(r.cutoff_utc_ms)}</small>{/if}
-        {#if r.held_reason}<p class="gold">{r.held_reason}</p>{/if}
-        {#if grant && active}<b>Armed · Grant expires {time(grant.expires_at)}</b>{/if}
-        {#if inspect === r.id}
-          <Live
-            load={() => Promise.all([api(`firmware/rollouts/${r.id}`), api('topology')])}
-            label="rollout details"
-            interval={6000}
+      {/if}
+      {#each data.rollouts.toSorted((a, b) => Number(b.id === selected) - Number(a.id === selected)) as r (r.id)}
+        {@const active = ['held', 'running', 'queued'].includes(r.status)}
+        {@const grant = grantFor(grants, r)}
+        {@const row = historyRow(r, data.now_ms)}
+        {@const open = inspect === r.id}
+        {@const when = (r.scheduled ? r.start_utc_ms : r.first_attempt_at) || r.created_at}
+        <section>
+          <button
+            class="columns summary"
+            aria-expanded={open}
+            onclick={() => {
+              expanded = {};
+              inspect = open ? null : r.id;
+            }}
           >
-            {#snippet children([full, topology], reload)}
-              {@const devices = topology.sites.flatMap(flatten)}
-              <small>Plan digest · {full.plan_digest}</small>
-              <p>Window · {full.window_key}</p>
-              {#each full.members as m}
-                <p>
-                  {m.position + 1}. {m.kind} · {devices.find((d) => d.id === m.device_id)?.ip ||
-                    m.device_id} ·
-                  {m.status}
+            <span>
+              <b>Rollout {r.id}{r.scheduled ? '' : ' · Manual'}</b>
+              <small>{time(when).replace(/, \d{4},/, ' ·')}</small>
+            </span>
+            <span class="target">
+              <b class="destination">
+                <Icon name="target" /><span class="sr-only">Target version </span>{row.target}
+              </b>
+              <small>{row.family}</small>
+            </span>
+            <span
+              class="state"
+              class:verified={r.status === 'complete'}
+              class:gold={!r.failed && (row.cutoff || r.status === 'held')}
+              class:red={r.failed > 0}
+            >
+              {#if r.status === 'cancelled'}<Icon name="close" />Cancelled
+              {:else if r.failed}<Icon name="warning" />{r.failed} failed
+              {:else if row.cutoff}<Icon name="timing" />Cutoff
+              {:else if grant && r.status === 'queued'}<Icon name="lock" />Armed
+              {:else if r.status === 'complete'}<Icon name="verified" /><span>{row.label}</span>
+              {:else}<Icon
+                  name={r.status === 'held' ? 'hold' : r.status === 'running' ? 'progress' : 'timing'}
+                /><span>{row.label}</span>{/if}
+            </span>
+            <span class="count">{r.verified} / {r.total}<span class="suffix">{' verified'}</span></span>
+            <span class="duration">
+              {#if row.duration}<Icon name="timing" />{/if}{row.duration || '—'}
+            </span>
+            <span class="arrow"><Icon name="chev" /></span>
+          </button>
+          {#if open}
+            <div class="detail">
+              {#if row.cutoff}
+                <p class="gold">
+                  The window closed at {time(r.cutoff_utc_ms)}. {r.total - r.verified} unverified.
                 </p>
-              {/each}
-              {#if active && !grant && r.status !== 'held'}<Arm
-                  plan={{ ...full, now_ms: data.now_ms }}
-                  {stopped}
-                  {refresh}
-                />{/if}
-            {/snippet}
-          </Live>
-        {/if}
-        {#if active}
-          <div class="between">
-            {#if r.status === 'held' && r.held_reason === 'cutoff'}
-              <p>The window closed. Review the next plan.</p>
-            {:else if r.status === 'held'}<button
-                class="iris"
-                disabled={stopped !== false}
-                onclick={() => change(r, 'Resume', refresh)}
+              {:else if r.status === 'held'}
+                <p class="gold">
+                  {holdReason(r.held_reason) || 'Rollout held'}. Check the affected device before
+                  resuming.
+                </p>
+              {/if}
+              {#if active && grant}<p>Armed · Grant expires {time(grant.expires_at)}</p>{/if}
+              <Live
+                load={() => api(`firmware/rollouts/${r.id}?include_evidence=true`)}
+                label="rollout details"
+                interval={6000}
               >
-                Resume
-              </button>
-            {:else if !r.scheduled}<button
-                class="iris"
-                disabled={stopped !== false || !grant}
-                onclick={() => change(r, 'Step', refresh)}
-              >
-                Step
-              </button>{/if}
-            <button class="red" onclick={() => change(r, 'Cancel', refresh)}>Cancel rollout</button>
-          </div>
-        {/if}
-      </section>
-    {:else}<p>No firmware rollouts yet.</p>{/each}
+                {#snippet children(full)}
+                  {#if r.total !== r.verified && full.members.length > 1}<p>{outcomes(full)}</p>{/if}
+                  {@const groups = targetGroups(full)}
+                  {#each groups as group (group.key)}
+                    {@const attention = group.failed > 0 || group.held > 0}
+                    {@const complete = group.verified === group.members.length}
+                    {@const key = group.key + ':' + attention}
+                    {@const show = groups.length === 1 || (expanded[key] ?? attention)}
+                    {#if groups.length > 1}
+                      <button class="group" aria-expanded={show} onclick={() => (expanded[key] = !show)}>
+                        <span>
+                          {VENDOR_LABEL[group.vendor] || group.vendor}
+                          {group.family.toUpperCase()}
+                        </span>
+                        <b class="destination">
+                          <Icon name="target" /><span class="sr-only">Target </span>{group.target}
+                        </b>
+                        <span
+                          class="tally"
+                          class:verified={complete}
+                          class:red={group.failed > 0}
+                          class:gold={group.held > 0 && !group.failed}
+                        >
+                          <Icon
+                            name={complete
+                              ? 'verified'
+                              : group.failed
+                                ? 'warning'
+                                : group.held
+                                  ? 'hold'
+                                  : 'timing'}
+                          />
+                          {group.verified} / {group.members.length}<span class="sr-only">{' verified'}</span>
+                        </span>
+                        <span class="arrow"><Icon name="chev" /></span>
+                      </button>
+                    {/if}
+                    {#if show}
+                      <table aria-label="Device results">
+                        <thead>
+                          <tr>
+                            <th>Device</th><th>IP address</th><th>From</th><th>
+                              <span class="destination"><Icon name="arrow" />Target</span>
+                            </th><th>Result</th><th>Time</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {#each group.members as m (m.device_id)}
+                            {@const result = memberResult(m, full)}
+                            <tr class:affected={m.device_id === full.held_device_id}>
+                              <th scope="row">
+                                {m.hostname || 'Device ' + m.device_id}<small>
+                                  {m.kind.toUpperCase()}{m.model ? ' · ' + m.model : ''}
+                                </small>
+                              </th>
+                              <td>{m.ip || '—'}</td>
+                              <td class="previous">{m.starting_version || 'Unknown'}</td>
+                              <td>
+                                <b class="destination">
+                                  <Icon name="arrow" /><span class="sr-only">
+                                    Target
+                                  </span>{m.target_version}
+                                </b>
+                              </td>
+                              <td
+                                class:verified={m.status === 'succeeded'}
+                                class:red={m.status === 'failed'}
+                              >
+                                {#if m.status === 'succeeded'}
+                                  <span class="success" role="img" aria-label={result} title={result}>
+                                    <Icon name="verified" />
+                                  </span>
+                                {:else}
+                                  <span class="exception">
+                                    <Icon
+                                      name={m.status === 'failed'
+                                        ? 'warning'
+                                        : m.status === 'in_flight'
+                                          ? 'progress'
+                                          : result === 'Held'
+                                            ? 'hold'
+                                            : 'timing'}
+                                    />{result}
+                                  </span>
+                                {/if}
+                                {#if m.outcome && m.status !== 'succeeded'}<small>
+                                    {holdReason(m.outcome)}
+                                  </small>{/if}
+                              </td>
+                              <td>{elapsed(m.attempt_started_at, m.attempt_ended_at) || '—'}</td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    {/if}
+                  {/each}
+                  {#if r.scheduled && r.status === 'complete'}
+                    <button class="iris review" onclick={() => go('review')}>Review next plan ›</button>
+                  {/if}
+                  <details>
+                    <summary class="iris"><Icon name="chev" />Timing and approval</summary>
+                    <dl>
+                      <dt>{r.scheduled ? 'Window opens' : 'Manual rollout created'}</dt>
+                      <dd>{time(r.scheduled ? r.start_utc_ms : r.created_at)}</dd>
+                      {#if r.scheduled}<dt>Cutoff</dt>
+                        <dd>{time(r.cutoff_utc_ms)}</dd>{/if}
+                      {#each full.arming as approval}
+                        <dt>Armed by {approval.username}</dt>
+                        <dd>{time(approval.armed_at)}</dd>
+                      {/each}
+                      {#if r.first_attempt_at}<dt>First attempt</dt>
+                        <dd>{time(r.first_attempt_at)}</dd>{/if}
+                      {#if !active || r.status === 'held'}
+                        <dt>
+                          {r.status === 'complete'
+                            ? 'Completed'
+                            : r.status === 'held'
+                              ? 'Held'
+                              : 'Cancelled'}
+                        </dt>
+                        <dd>{time(r.updated_at)}</dd>
+                      {/if}
+                      <dt>Window key</dt>
+                      <dd>{full.window_key}</dd>
+                      <dt>Plan digest</dt>
+                      <dd>{full.plan_digest}</dd>
+                    </dl>
+                  </details>
+                  {#if active && !grant && !row.cutoff && r.status !== 'held'}<Arm
+                      plan={{ ...full, now_ms: data.now_ms }}
+                      {stopped}
+                      {refresh}
+                    />{/if}
+                {/snippet}
+              </Live>
+              {#if active}
+                <div class="between wrap">
+                  {#if row.cutoff}
+                    <button class="iris" onclick={() => go('review')}>Review next plan ›</button>
+                  {:else if r.status === 'held'}
+                    <button
+                      class="iris"
+                      disabled={stopped !== false}
+                      onclick={() => change(r, 'Resume', refresh)}
+                    >
+                      Resume
+                    </button>
+                  {:else if !r.scheduled}
+                    <button
+                      class="iris"
+                      disabled={stopped !== false || !grant}
+                      onclick={() => change(r, 'Step', refresh)}
+                    >
+                      Step
+                    </button>
+                  {/if}
+                  {#if active}<button class="red" onclick={() => change(r, 'Cancel', refresh)}>
+                      Cancel rollout
+                    </button>{/if}
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </section>
+      {:else}<p class="inset">No firmware rollouts yet.</p>{/each}
+    </div>
   {/snippet}
 </Live>
 <Confirm bind:this={dialog} />
+
+<style>
+  .history {
+    font-size: 14px;
+  }
+  .columns {
+    display: grid;
+    grid-template-columns: 1.3fr 1.15fr 1.25fr 0.65fr 0.7fr 16px;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    width: 100%;
+  }
+  .labels,
+  thead {
+    color: var(--muted);
+    font-size: 13px;
+  }
+  section,
+  td,
+  th {
+    border-top: 1px solid var(--line);
+  }
+  .summary:hover,
+  .summary[aria-expanded='true'] {
+    background: var(--soft);
+  }
+  .refresh {
+    width: 44px;
+    text-align: center;
+  }
+  .history :global(.icon:not(.chev)) {
+    width: 17px;
+    height: 17px;
+  }
+  .destination,
+  .state,
+  .duration,
+  .exception,
+  .success {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .destination :global(svg) {
+    color: var(--iris);
+  }
+  .destination {
+    font-variant-numeric: tabular-nums;
+  }
+  .previous,
+  .duration {
+    color: var(--muted);
+    font-weight: 400;
+  }
+  .state span:first-letter {
+    text-transform: uppercase;
+  }
+  .verified {
+    color: var(--success-text);
+  }
+  .arrow,
+  summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  [aria-expanded='true'] .arrow,
+  details[open] summary :global(svg) {
+    transform: rotate(90deg);
+  }
+  .detail {
+    padding: 0 16px 6px;
+  }
+  .group {
+    display: grid;
+    grid-template-columns: 1.3fr 1fr 0.6fr 16px;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding-block: 8px;
+    border-top: 1px solid var(--line);
+  }
+  .group:hover {
+    background: var(--soft);
+  }
+  .tally {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    justify-content: flex-end;
+  }
+  .detail p {
+    margin: 10px 0;
+  }
+  table {
+    width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+    text-align: left;
+  }
+  th,
+  td {
+    padding: 8px 8px 8px 0;
+  }
+  thead th {
+    font-weight: 500;
+    border: none;
+    padding-block: 12px 6px;
+  }
+  th:first-child {
+    width: 22%;
+  }
+  th:last-child,
+  td:last-child {
+    text-align: right;
+    width: 10%;
+    padding-right: 0;
+  }
+  th:nth-child(4) {
+    width: 21%;
+  }
+  th:nth-child(5) {
+    width: 14%;
+  }
+  .affected {
+    background: var(--warning-bg);
+  }
+  details {
+    border-top: 1px solid var(--line);
+  }
+  .review {
+    float: right;
+    margin-left: 10px;
+  }
+  dl {
+    display: grid;
+    grid-template-columns: minmax(90px, 25%) 1fr;
+    gap: 6px 12px;
+    margin: 0 0 12px;
+  }
+  dt {
+    color: var(--muted);
+  }
+  dd {
+    margin: 0;
+  }
+  .suffix {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+
+  @media (max-width: 380px) {
+    .columns.summary {
+      grid-template-columns: 1fr 40% 16px;
+    }
+    .review {
+      float: none;
+      margin: 0;
+    }
+  }
+  @media (max-width: 760px) {
+    .columns {
+      grid-template-columns: 1fr auto 16px;
+      gap: 5px 8px;
+      padding: 10px;
+    }
+    .group {
+      grid-template-columns: 1fr auto 16px;
+      row-gap: 2px;
+    }
+    .group .destination {
+      grid-area: 2/1;
+    }
+    .group .tally {
+      grid-area: 1/2/3;
+    }
+    .group .arrow {
+      grid-area: 1/3/3;
+    }
+    .labels {
+      display: none;
+    }
+    .target {
+      grid-area: 2/1;
+    }
+    .state {
+      grid-area: 1/2;
+    }
+    .count {
+      grid-area: 2/2;
+    }
+    .duration {
+      grid-area: 3/2;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .arrow {
+      grid-area: 1/3/4;
+    }
+    .state,
+    .count,
+    .duration {
+      text-align: right;
+      justify-content: flex-end;
+    }
+    .suffix {
+      position: static;
+      clip-path: none;
+    }
+    .detail {
+      padding-inline: 10px;
+    }
+    table,
+    tbody {
+      display: block;
+    }
+    thead {
+      position: absolute;
+      clip-path: inset(50%);
+      width: 1px;
+      overflow: hidden;
+    }
+    tbody tr {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 47%);
+      align-items: center;
+      gap: 2px 6px;
+      padding-block: 8px;
+      border-top: 1px solid var(--line);
+    }
+    tbody th,
+    tbody td {
+      border: 0;
+      padding: 0;
+    }
+    tbody th:first-child,
+    td:last-child {
+      width: auto;
+    }
+    td:nth-child(2) {
+      grid-area: 2/1;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    td:nth-child(3) {
+      grid-area: 3/1;
+      font-size: 13px;
+    }
+    td:nth-child(4) {
+      grid-area: 3/2;
+    }
+    td:nth-child(5) {
+      grid-area: 1/2;
+      text-align: right;
+    }
+    .exception,
+    .success {
+      justify-content: flex-end;
+    }
+    td:last-child {
+      grid-area: 2/2;
+    }
+  }
+</style>

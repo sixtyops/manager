@@ -74,6 +74,7 @@
       {#if firmware.plan?.fleet?.total}
         <Coverage
           fleet={firmware.plan.fleet}
+          groups={firmware.plan.groups}
           timezone={firmware.plan.window.timezone}
           {nights}
           {draft}

@@ -7,11 +7,13 @@
   import Progress from './Progress.svelte';
   import { api, go } from './api';
   let { admin, route, stopped, viewer } = $props();
+  let vendor = $state(location.hash.split('/')[1]);
+  let family = $state(location.hash.split('/')[2]);
   let revision = $state(0);
 </script>
 
 <div class="stack">
-  {#if route === 'timing' || route === 'rules'}
+  {#if route === 'timing'}
     <Load load={() => api('settings')} label="settings">
       {#snippet children(data, refresh)}<Settings
           initial={data.settings}
@@ -31,6 +33,8 @@
         {#snippet children(catalog, reload)}
           <Targets
             {catalog}
+            bind:vendor
+            bind:family
             refresh={() => {
               revision++;
               reload();

@@ -62,6 +62,70 @@ pub(super) async fn grant_is_active(
     })
 }
 
+#[derive(sqlx::FromRow, serde::Serialize)]
+pub(super) struct Summary {
+    id: i64,
+    status: String,
+    plan_digest: String,
+    window_key: String,
+    held_reason: Option<String>,
+    created_at: String,
+    updated_at: String,
+    scheduled: bool,
+    start_utc_ms: Option<i64>,
+    cutoff_utc_ms: i64,
+    total: i64,
+    verified: i64,
+    failed: i64,
+    family: Option<String>,
+    target_version: Option<String>,
+    first_attempt_at: Option<String>,
+}
+
+pub(super) async fn recent(db: &SqlitePool) -> sqlx::Result<Vec<Summary>> {
+    sqlx::query_as(
+        "WITH recent AS (SELECT * FROM firmware_rollouts ORDER BY id DESC LIMIT 25)
+         SELECT r.*, count(d.device_id) AS total,
+                count(*) FILTER (WHERE d.status='succeeded') AS verified,
+                count(*) FILTER (WHERE d.status='failed') AS failed,
+                CASE WHEN count(DISTINCT d.family)=1 THEN min(d.family) END AS family,
+                CASE WHEN count(DISTINCT d.target_version)=1 THEN min(d.target_version) END AS target_version,
+                min(a.created_at) AS first_attempt_at
+         FROM recent r LEFT JOIN firmware_rollout_devices d ON d.rollout_id=r.id
+         LEFT JOIN firmware_attempts a ON a.id=d.attempt_id AND a.device_id=d.device_id
+         GROUP BY r.id ORDER BY r.id DESC",
+    )
+    .fetch_all(db)
+    .await
+}
+
+#[derive(sqlx::FromRow, serde::Serialize)]
+struct Arming {
+    username: String,
+    armed_at: i64,
+}
+
+async fn arming(db: &SqlitePool, rollout: &Rollout) -> sqlx::Result<Vec<Arming>> {
+    sqlx::query_as(
+        "SELECT u.username, g.armed_at FROM armed_grants g
+         JOIN users u ON u.id=g.user_id
+         JOIN hardware_keys k ON k.id=g.key_id
+         LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id
+         WHERE g.plan_digest=? AND g.window_key=? AND
+             ((b.job_kind='firmware_rollout' AND b.job_id=?) OR
+              (? AND b.grant_id IS NULL AND g.consumed_at IS NULL
+               AND u.enabled=1 AND u.role='admin' AND k.revoked_at IS NULL
+               AND g.revoked_at IS NULL AND g.expires_at>unixepoch()))
+         ORDER BY g.armed_at, g.id",
+    )
+    .bind(&rollout.plan_digest)
+    .bind(&rollout.window_key)
+    .bind(rollout.id)
+    .bind(rollout.status == Status::Queued)
+    .fetch_all(db)
+    .await
+}
+
 pub(super) async fn view(
     db: &SqlitePool,
     rollout: &Rollout,
@@ -74,7 +138,7 @@ pub(super) async fn view_with_evidence(
     rollout: &Rollout,
     evidence: bool,
 ) -> Result<Value, (StatusCode, Json<Value>)> {
-    Ok(json!({
+    let mut result = json!({
         "id": rollout.id,
         "job_id": rollout.job_id,
         "status": rollout.status.as_str(),
@@ -86,7 +150,15 @@ pub(super) async fn view_with_evidence(
         "held_device_id": rollout.held_device_id,
         "held_reason": rollout.held_reason,
         "members": members(db, rollout.id, evidence).await.map_err(|error| rollout_error(&error))?,
-    }))
+    });
+    if evidence {
+        result["arming"] = json!(
+            arming(db, rollout)
+                .await
+                .map_err(|e| rollout_error(&e.into()))?
+        );
+    }
+    Ok(result)
 }
 
 pub(super) async fn audit(

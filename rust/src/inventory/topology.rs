@@ -28,7 +28,7 @@ impl Inventory {
                     s.last_seen_at, s.expires_at, d.firmware_version, d.last_error,
                     CASE WHEN d.pending_fingerprint IS NULL THEN NULL ELSE lower(hex(d.pending_fingerprint)) END AS pending_fingerprint,
                     (d.pinned_fingerprint IS NOT NULL) AS pinned, d.pin_transport,
-                    d.observed_snmp_location,
+                    d.hostname, d.observed_snmp_location,
                     CASE WHEN d.observed_snmp_location IS NOT NULL
                               AND trim(d.observed_snmp_location) <> ''
                               AND lower(trim(st.name)) <> 'unassigned'

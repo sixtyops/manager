@@ -2,7 +2,7 @@
  --vendor-tachyon:#e3122c;--vendor-ubiquiti:#0058c8;--vendor-cambium:#003e77;
  --night-bg:#101827;--night-card:#1c283b;--night-text:#f1f5fc;--night-muted:#bccbe1;
  --night-line:#384960;--night-soft:#253f69;--night-link:#99c5ff;--night-red:#ff9ca9;
- --night-orange:#ffcf83;--night-green:#6de8b3;--night-warning:#49351b;
+ --night-orange:#ffcf83;--night-green:#6de8b3;--night-warning:#49351b;--night-prior:#e4aff5;
  --page-bg:var(--bg);--card-bg:#ffffff;--text:var(--ink);
  --primary-fill:var(--iris);--primary-fill-text:var(--card-bg);
  --danger:var(--red);--danger-fill-text:var(--card-bg);
@@ -40,7 +40,7 @@ a,.iris{color:var(--iris)}
 a{display:flex;align-items:center;min-height:44px;text-decoration:none}
 a:hover{text-decoration:underline}
 label{display:grid;gap:5px;font-weight:550;min-width:0}
-input,select{font-size:16px;min-width:0;width:100%;accent-color:var(--iris);border-radius:11px;padding:6px 10px;border:1px solid var(--border);background:white}
+input,select{font-size:16px;min-width:0;width:100%;accent-color:var(--iris);border-radius:11px;padding:6px 10px;border:1px solid var(--border);background:var(--card-bg)}
 input[type=range],input[type=checkbox]{margin:0;padding:0;cursor:pointer}
 input[type=checkbox]{width:20px}
 small,.sub{color:var(--muted);font-size:13px;font-weight:400;display:block}
@@ -61,12 +61,12 @@ header{position:sticky;top:0;z-index:2;flex-wrap:wrap;background:var(--bg);paddi
 .banner{width:100%;font-size:14px}
 main{padding:0 var(--pad) calc(92px + env(safe-area-inset-bottom));outline:none}
 main:focus-visible{outline:none}
-nav{position:fixed;bottom:0;left:50%;transform:translateX(-50%);width:min(100%,940px);padding:3px 0 calc(5px + env(safe-area-inset-bottom));background:white;border-top:1px solid var(--line);gap:0}
+nav{position:fixed;bottom:0;left:50%;transform:translateX(-50%);width:min(100%,940px);padding:3px 0 calc(5px + env(safe-area-inset-bottom));background:var(--card-bg);border-top:1px solid var(--line);gap:0}
 nav button{flex:1;display:grid;justify-items:center;align-content:center;gap:4px;font-size:12px;min-height:56px;color:var(--muted)}
 nav [aria-current]{color:var(--iris);font-weight:650}
 .icon{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
 .chev{width:16px;height:16px;color:var(--muted)}
-.surface,.card,.window,.firmware-bar{background:white;border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden}
+.surface,.card,.window,.firmware-bar{background:var(--card-bg);border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden}
 .card,.inset,.item{padding:13px 16px}
 .item{width:100%;min-height:55px}
 .item+.item,details+details,.item+details,details+.item,.card details+.between{border-top:1px solid var(--line)}
@@ -78,6 +78,12 @@ summary::-webkit-details-marker{display:none}
 header .danger,header .action{font-size:14px;padding-inline:12px}
 .firmware-bar{margin:6px 0 14px;padding:4px;gap:2px}
 .firmware-bar button,.choices button,.week button{flex:1;text-align:center;color:var(--muted);border-radius:12px;font-size:14px}
+.firmware-bar button{display:flex;align-items:center;justify-content:center;gap:7px}
+.firmware-bar .icon{width:19px;height:19px}
+@media(max-width:640px){
+ .firmware-bar{align-items:stretch}
+ .firmware-bar button{flex-direction:column;justify-content:flex-start;gap:3px;padding:5px 0;line-height:1.2}
+}
 .firmware-bar [aria-current],button[aria-pressed=true],.chosen{background:var(--soft);color:var(--iris)}
 .week{display:grid;grid-template-columns:repeat(7,1fr);gap:3px}
 .stats{font-size:14px;margin:-6px 0 -9px}
@@ -105,7 +111,7 @@ dialog::backdrop{background:var(--overlay)}
 dialog .pair button{text-align:center}
 .sr-only{position:absolute;clip-path:inset(50%);height:1px;width:1px;overflow:hidden}
 @media(min-width:680px){
- header{background:white;border-bottom:1px solid var(--line);margin-bottom:14px}
+ header{background:var(--card-bg);border-bottom:1px solid var(--line);margin-bottom:14px}
  nav button{display:flex;align-items:center;justify-content:center;gap:8px;font-size:15px}
  .window{display:grid;grid-template-columns:1fr 1fr;gap:8px 22px;padding:17px 22px}
  .window svg{grid-area:1/2/3/3;height:56px;align-self:center}
@@ -128,7 +134,7 @@ dialog .pair button{text-align:center}
 }
 .auth-page{padding:16px;display:grid;place-items:center;min-height:100dvh}
 .auth-shell{width:min(100%,420px);padding:0}
-.auth-card{padding:24px;background:white;border-radius:var(--radius);box-shadow:var(--shadow)}
+.auth-card{padding:24px;background:var(--card-bg);border-radius:var(--radius);box-shadow:var(--shadow)}
 .auth-card label{margin:12px 0 5px}
 .auth-card button{background:var(--iris);color:white;text-align:center;border-radius:12px;width:100%;margin-top:16px}
 .auth-card button:focus-visible{outline-color:white}
@@ -161,14 +167,17 @@ textarea{font:inherit;font-size:16px;resize:vertical;border:1px solid var(--bord
 @media(max-width:480px){.curve-options button,.night-bars small{font-size:13px}}
 
 @media(prefers-color-scheme:dark){
- :root:has(.fleet){
+ :root{
   color-scheme:dark;background:var(--night-bg);
   --bg:var(--night-bg);--card-bg:var(--night-card);--ink:var(--night-text);--muted:var(--night-muted);
   --line:var(--night-line);--soft:var(--night-soft);--iris:var(--night-link);--red:var(--night-red);
-  --orange:var(--night-orange);--success-text:var(--night-green);--warning-bg:var(--night-warning);
+  --prior:var(--night-prior);--orange:var(--night-orange);--success-text:var(--night-green);--warning-bg:var(--night-warning);
+  --success-bg:var(--night-card);--danger-bg:var(--night-card);
  }
- :root:has(.fleet) input::placeholder{color:var(--muted)}
- :root:has(.fleet) :is(header,nav,dialog,.card,.surface,input,select){background:var(--card-bg)}
- :root:has(.fleet) :is(.action,.danger){color:var(--bg)}
- :root:has(.fleet) :is(.action,.danger):focus-visible{outline-color:var(--bg)}
+}
+@media(prefers-color-scheme:dark){
+ :root :is(input,textarea)::placeholder{color:var(--muted)}
+ dialog,textarea{background:var(--card-bg);color:var(--ink)}
+ :root :is(.action,.danger,.auth-card button):enabled{color:var(--bg)}
+ :root :is(.action,.danger,.auth-card button):focus-visible{outline-color:var(--bg)}
 }

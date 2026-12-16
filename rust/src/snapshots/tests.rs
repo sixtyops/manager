@@ -110,6 +110,11 @@ async fn wave_system_cfg_survives_snapshot_storage_with_secrets_scrubbed() {
     let mut tx = store.database.begin().await.unwrap();
     let configs = store.latest_configs_in_tx(&mut tx, &[1]).await.unwrap();
     let (_, saved) = &configs[&1];
+    let hostname: String = sqlx::query_scalar("SELECT hostname FROM devices WHERE id = 1")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(hostname, "wave-bench-fixture");
     assert_eq!(saved["vendor"], "ubiquiti");
     assert_eq!(saved["native"]["system.hostname"], "wave-bench-fixture");
     assert_eq!(saved["native"]["wireless.1.security.key"], "[redacted]");

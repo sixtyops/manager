@@ -129,11 +129,11 @@ async fn apply_location(inventory: &Inventory, device_id: i64, location: &str) {
         .begin_with("BEGIN IMMEDIATE")
         .await
         .unwrap();
-    crate::snapshots::apply_snmp_location(
+    crate::snapshots::apply_radio_identity(
         &mut tx,
         device_id,
         "tachyon",
-        &serde_json::json!({"services": {"snmp": {"location": location}}}),
+        &serde_json::json!({"system":{"name":"ridge-ap"}, "services": {"snmp": {"location": location}}}),
     )
     .await
     .unwrap();
@@ -253,6 +253,10 @@ async fn snmp_location_syncs_unassigned_device_and_flags_explicit_site_mismatch(
     assert_eq!(
         topology.devices[&explicit].observed_snmp_location,
         Some("Radio Tower TX".into())
+    );
+    assert_eq!(
+        topology.devices[&explicit].hostname.as_deref(),
+        Some("ridge-ap")
     );
     assert!(topology.devices[&explicit].snmp_location_mismatch);
     assert!(!topology.devices[&unassigned].snmp_location_mismatch);

@@ -24,14 +24,16 @@ export function deviceStatus(d) {
 
 export function fleetRows(site, families) {
   function row(d, parent) {
-    const target = families?.find(
+    const family = families?.find(
       (family) => family.vendor === d.vendor?.toLowerCase() && family.models.includes(d.model),
-    )?.target?.version;
+    );
+    const target = family?.target?.version;
     const state = families ? firmwareState(d.firmware_version, target) : 'Target unavailable';
     const health = deviceStatus(d);
     const search = [
       site.name,
       d.ip,
+      d.hostname,
       d.vendor,
       d.model,
       d.role,
@@ -42,7 +44,7 @@ export function fleetRows(site, families) {
     ]
       .join(' ')
       .toLowerCase();
-    return { d, parent, target, state, health, search };
+    return { d, parent, family, target, state, health, search };
   }
   return [
     ...site.routers.map((d) => row(d)),
@@ -64,6 +66,7 @@ export function filterRows(rows, filter, term) {
         return d.status === 'offline';
       case 'Offline CPEs':
         return d.role === 'cpe' && d.status === 'offline';
+      case 'No target':
       case 'Out of date':
         return state === filter;
       default:

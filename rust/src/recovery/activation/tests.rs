@@ -545,6 +545,56 @@ async fn restore_exit_child() {
 }
 
 #[tokio::test]
+async fn restore_reads_hostnames_only_from_backups_that_have_them() {
+    for version in [43, 44, 45] {
+        let root = tempfile::tempdir().unwrap();
+        let store = open(root.path()).await;
+        let admin = Admin::for_test();
+        let key = restore_fixture(&store, &admin).await;
+        sqlx::query("UPDATE devices SET hostname = 'west-ridge' WHERE id = 1")
+            .execute(&store.database)
+            .await
+            .unwrap();
+        store.export(11, admin.clone()).await.unwrap();
+        if version < 45 {
+            let path = store.export_path(11).await.unwrap();
+            let mut backup = SqliteConnection::connect_with(
+                &sqlx::sqlite::SqliteConnectOptions::new().filename(path),
+            )
+            .await
+            .unwrap();
+            sqlx::query("ALTER TABLE devices DROP COLUMN hostname")
+                .execute(&mut backup)
+                .await
+                .unwrap();
+            if version == 43 {
+                sqlx::query("DELETE FROM device_roles WHERE role = 'switch'")
+                    .execute(&mut backup)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query("DELETE FROM _sqlx_migrations WHERE version > ?")
+                .bind(version)
+                .execute(&mut backup)
+                .await
+                .unwrap();
+            backup.close().await.unwrap();
+        }
+        sqlx::query("DELETE FROM devices")
+            .execute(&store.database)
+            .await
+            .unwrap();
+        store.activate(11, 12, Some(key), &admin).await.unwrap();
+        let hostname: Option<String> =
+            sqlx::query_scalar("SELECT hostname FROM devices WHERE id = 1")
+                .fetch_one(&store.database)
+                .await
+                .unwrap();
+        assert_eq!(hostname.as_deref(), (version == 45).then_some("west-ridge"));
+    }
+}
+
+#[tokio::test]
 async fn restore_keeps_router_identity_and_requires_fresh_pin_approval() {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path()).await;

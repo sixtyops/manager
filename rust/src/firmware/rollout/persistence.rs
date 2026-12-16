@@ -211,9 +211,15 @@ pub(crate) async fn members(
                 CASE WHEN ?1 THEN a.grant_id END AS grant_id,
                 CASE WHEN ?1 THEN d.vendor END AS vendor,
                 CASE WHEN ?1 THEN d.family END AS family,
-                CASE WHEN ?1 THEN d.target_version END AS target_version
+                CASE WHEN ?1 THEN d.model END AS model,
+                CASE WHEN ?1 THEN d.target_version END AS target_version,
+                CASE WHEN ?1 THEN d.starting_version END AS starting_version,
+                i.ip, i.hostname, a.created_at AS attempt_started_at,
+                CASE WHEN a.state IN ('succeeded','failed','held') THEN a.updated_at END AS attempt_ended_at,
+                a.outcome
          FROM firmware_rollout_devices d
-         LEFT JOIN firmware_attempts a ON ?1 AND a.id=d.attempt_id
+         LEFT JOIN firmware_attempts a ON ?1 AND a.id=d.attempt_id AND a.device_id=d.device_id
+         LEFT JOIN devices i ON ?1 AND i.id=d.device_id
          WHERE d.rollout_id=?2 ORDER BY d.position",
     )
     .bind(evidence)
@@ -238,5 +244,19 @@ pub(crate) struct MemberView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starting_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_ended_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
 }

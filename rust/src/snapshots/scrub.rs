@@ -49,6 +49,11 @@ pub(super) fn scrub(
 
     let mut tags = BTreeMap::new();
     config["system"] = scrub_system(&source["system"], device, key, &mut tags)?;
+    for (section, field) in [("system", "hostname"), ("general", "name")] {
+        if let Some(name) = source[section][field].as_str() {
+            config[section][field] = Value::String(name.into());
+        }
+    }
     config["services"]["snmp"] = scrub_snmp(&source["services"]["snmp"])?;
     if let Some(server) = source.pointer(crate::tachyon::NTP_SERVER).filter(|value| {
         crate::auth::standards::capability::schema::Draft::standard(
@@ -82,6 +87,20 @@ pub(super) fn scrub(
     }
     config.sort_all_objects();
     Ok(Payload { config, tags })
+}
+
+pub(super) fn hostname(vendor: &str, config: &Value) -> Option<String> {
+    let paths: &[&str] = match vendor.to_ascii_lowercase().as_str() {
+        "tachyon" => &["/system/name", "/system/hostname", "/general/name"],
+        "cambium" => &["/native/systemConfigDeviceName", "/native/snmpSystemName"],
+        "ubiquiti" => &["/native/system/hostname", "/native/system.hostname"],
+        _ => return None,
+    };
+    paths.iter().find_map(|path| {
+        let name = config.pointer(path)?.as_str()?.trim();
+        (!name.is_empty() && name != MARKER && !name.chars().any(char::is_control))
+            .then(|| name.chars().take(253).collect())
+    })
 }
 
 /// Read the radio-reported SNMP `sysLocation` from a scrubbed config.
@@ -439,9 +458,21 @@ fn bind_tag(key: &[u8; 32], device: i64, path: &str, bytes: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_snmp_location;
-    use super::scrub;
+    use super::{extract_snmp_location, hostname, scrub};
     use serde_json::{Map, Value, json};
+
+    #[test]
+    fn hostname_uses_only_the_radio_name_for_the_reported_vendor() {
+        let config = json!({"native": {
+            "systemConfigDeviceName": " East AP ",
+            "snmpSystemName": "tower",
+            "system": {"hostname": "wave-ap"}
+        }});
+        assert_eq!(hostname("Cambium", &config).as_deref(), Some("East AP"));
+        assert_eq!(hostname("ubiquiti", &config).as_deref(), Some("wave-ap"));
+        assert_eq!(hostname("unknown", &config), None);
+        assert_eq!(hostname("tachyon", &json!({"system":{"name":"  "}})), None);
+    }
 
     #[test]
     fn extracts_snmp_location_per_vendor_with_fallbacks() {

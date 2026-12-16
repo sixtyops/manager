@@ -105,7 +105,9 @@ def test_console(manager, admin_client, width, height):
     with sync_playwright() as playwright:
         browser = _launch_browser(playwright)
         try:
+            scheme = "dark" if width in (466, 1280) else "light"
             context = browser.new_context(
+                color_scheme=scheme,
                 viewport={"width": width, "height": height}, timezone_id="America/Chicago",
             )
             context.add_cookies([{
@@ -133,7 +135,8 @@ def test_console(manager, admin_client, width, height):
                 root.get_by_role("button", name=name, exact=True).click()
 
             def check(label):
-                title = {"Firmware": "Versions", "Backups": "Configuration backups", "Enabled schedule": "Overview", "Nightly rollout preview": "Timing"}.get(label, label)
+                assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == scheme
+                title = {"Firmware": "Versions", "Backups": "Configuration backups", "Enabled schedule": "Overview", "Nightly rollout preview": "Schedule & safeguards"}.get(label, label)
                 expect(main.get_by_role("heading", level=1)).to_have_text(title)
                 expect(main.get_by_role("status")).to_have_count(0)
                 expect(main.get_by_role("alert")).to_have_count(0)
@@ -184,9 +187,10 @@ def test_console(manager, admin_client, width, height):
                     main.get_by_role("button", name="ntp 192.0.2.31").click()
                     expect(main.get_by_text("Effective · all")).to_be_visible()
                     check(label)
-            for label in ("Safeguards", "Progress", "Timing"):
+            for label in ("Progress", "Schedule & safeguards"):
                 click(label)
                 check(label)
+            expect(main.get_by_label("Firmware Hold (days)")).to_be_visible()
             zone = main.get_by_role("combobox", name="Time zone", exact=True)
             switch = main.get_by_role("switch", name="Scheduled firmware updates")
             expect(zone).to_have_value("America/Chicago")
@@ -200,7 +204,7 @@ def test_console(manager, admin_client, width, height):
             click("Tue")
             switch.press("Space")
             expect(switch).to_be_checked()
-            check("Timing")
+            check("Schedule & safeguards")
             click("Review changes")
             expect(dialog.get_by_text("Time zone · America/Chicago")).to_be_visible()
             click("Cancel", dialog)
@@ -223,11 +227,11 @@ def test_console(manager, admin_client, width, height):
             expect(main.get_by_role("slider", name="Pace")).to_have_count(0)
             check("Enabled schedule")
             click("Firmware", nav)
-            click("Timing")
+            click("Schedule & safeguards")
             bars = main.get_by_role("list", name="Estimated radios per night").locator("b")
-            expect(bars).to_have_text(["1", "2", "5", "15", "50", "27"])
+            expect(bars).to_have_text(["1", "2", "5", "15", "50", "127"])
             click("All in window")
-            expect(bars).to_have_text(["100"])
+            expect(bars).to_have_text(["200"])
             click("Linear")
             expect(bars).to_have_text(["5"] * 7)
             check("Nightly rollout preview")
@@ -240,7 +244,7 @@ def test_console(manager, admin_client, width, height):
             click("Overview", nav)
             expect(main.get_by_text("Last start before 4:45 PM")).to_be_visible()
             click("Firmware", nav)
-            click("Timing")
+            click("Schedule & safeguards")
             zone.select_option("Europe/Paris")
             click("Review changes")
             expect(dialog.get_by_text("Time zone · Europe/Paris")).to_be_visible()
@@ -325,7 +329,7 @@ def test_console_non_admin(manager, admin_client, admin_password, role):
             expect(dialog).not_to_be_visible()
             nav.get_by_role("button", name="Firmware").click()
             expect(page.get_by_text("An administrator can review", exact=False)).to_be_visible()
-            page.get_by_role("button", name="Timing").click()
+            page.get_by_role("button", name="Schedule & safeguards").click()
             expect(page.get_by_role("switch", name="Scheduled firmware updates")).to_be_disabled()
             expect(page.get_by_role("combobox", name="Time zone")).to_be_disabled()
             expect(page.get_by_role("button", name="Review changes")).to_have_count(0)
@@ -428,6 +432,7 @@ def test_first_update(manager, admin_client, console_page):
         "schedule_start_hour": str(hour), "schedule_end_hour": str((hour + 3) % 24),
     }).status_code == 200
     page = console_page
+    page.emulate_media(color_scheme="dark" if page.viewport_size["width"] in (1280, 466) else "light")
     page.context.add_cookies([{
         "name": "session_id", "value": admin_client.cookies["session_id"], "url": manager.url,
     }])
@@ -519,7 +524,7 @@ def test_first_update(manager, admin_client, console_page):
         )
     page.reload()
     _button(page, "Firmware").click()
-    _button(page, "Downgrade to 1.15.1.55177 · Latest stable").click()
+    page.get_by_role("combobox", name="Target version for Tachyon TNA-30x").select_option("1.15.1.55177")
     _check(page, "Confirm downgrade")
     _button(dialog, "Confirm downgrade").click()
     expect(page.get_by_text("Downgrade confirmed")).to_be_visible()
@@ -552,14 +557,17 @@ def test_first_update(manager, admin_client, console_page):
     expect(work.get_by_text("1 radio")).to_be_visible()
     _button(work, "Close activity").click()
     chart = page.get_by_role("region", name="Fleet on desired version")
-    expect(chart.get_by_text("0 of 1 device", exact=True)).to_be_visible()
+    expect(chart.get_by_text("0 of 1 device on target", exact=True)).to_be_visible()
     expect(chart.locator("svg text").filter(has_text="100%")).to_be_visible()
     _check(page, "Armed firmware projection")
     activity.click()
     _button(work, "Open Firmware →").click()
     expect(page.get_by_role("heading", name="Progress")).to_be_visible()
-    _button(page, "Inspect").click()
-    expect(page.get_by_text("Window ·", exact=False)).to_be_visible()
+    page.get_by_role("button", name="Rollout", expanded=False).click()
+    page.get_by_text("Timing and approval").click()
+    expect(page.get_by_text("Armed by admin", exact=False)).to_be_visible()
+    expect(page.get_by_role("table", name="Device results")).to_contain_text("192.0.2.31")
+    expect(page.get_by_text("Window opens", exact=True)).to_be_visible()
     _check(page, "Inspect armed rollout")
     _button(page, "Cancel rollout").click()
     _button(dialog, "Cancel rollout").click()
@@ -577,8 +585,8 @@ def test_first_update(manager, admin_client, console_page):
     page.locator("summary").filter(has_text="sysupgrade.bin").click()
     _button(page, "Manual rollout · 192.0.2.31").click()
     _button(dialog, "Create manual rollout").click()
-    manual = page.locator("section").filter(has_text="Manual ·")
-    _button(manual, "Inspect").click()
+    manual = page.locator("section").filter(has_text="· Manual")
+    manual.get_by_role("button", name="Rollout", expanded=False).click()
     expect(_button(manual, "Step")).to_be_disabled()
     _button(manual, "Arm rollout").click()
     _button(dialog, "Verify and arm").click()
@@ -610,10 +618,11 @@ def test_first_update(manager, admin_client, console_page):
     }
     _check(page, "Held work")
     work.get_by_role("link", name="192.0.2.31 · Held").click()
-    expect(manual.get_by_text("Window ·", exact=False)).to_be_visible()
+    manual.get_by_text("Timing and approval").click()
+    expect(manual.get_by_text("Manual rollout created")).to_be_visible()
     _button(manual, "Resume").click()
     _button(dialog, "Resume rollout").click()
-    expect(manual.get_by_text("· running", exact=False)).to_be_visible()
+    expect(manual.get_by_text("running", exact=True)).to_be_visible()
     _button(page, "Overview").click()
     expect(activity).to_contain_text("1/1")
     activity.click()
@@ -649,6 +658,7 @@ def test_first_update(manager, admin_client, console_page):
         )
         db.execute("DELETE FROM firmware_attempts WHERE id=?", (attempt.lastrowid,))
     _button(work, "Open Firmware →").click()
+    manual.get_by_role("button", name="Rollout", expanded=False).click()
     _button(manual, "Cancel rollout").click()
     _button(dialog, "Cancel rollout").click()
     expect(_button(manual, "Step")).to_have_count(0)
@@ -805,12 +815,14 @@ def test_onboarding(manager, admin_password, console_page, scheme):
 )
 @pytest.mark.parametrize("console_page", BROWSER_SIZES, indirect=True)
 def test_overview_offline_cpes(manager, admin_client, console_page):
+    import re
     from playwright.sync_api import expect
 
     from acceptance.test_inventory import verify_inventory_recovery
 
     verify_inventory_recovery(admin_client)
     page = console_page
+    page.emulate_media(color_scheme="dark" if page.viewport_size["width"] in (466, 1280) else "light")
     page.context.add_cookies([{
         "name": "session_id", "value": admin_client.cookies["session_id"], "url": manager.url,
     }])
@@ -836,7 +848,7 @@ def test_overview_offline_cpes(manager, admin_client, console_page):
     _check(page, "Offline CPE list")
     _button(page, "Overview").click()
     timing.click()
-    expect(page.get_by_role("heading", name="Timing")).to_be_visible()
+    expect(page.get_by_role("heading", name="Schedule & safeguards")).to_be_visible()
 
     ap["status"] = "offline"
     _button(page, "Overview").click()
@@ -863,15 +875,17 @@ def test_overview_offline_cpes(manager, admin_client, console_page):
     expect(main.get_by_role("button", name="Config drift")).to_be_visible()
     expect(main.get_by_role("region", name="Activity")).to_have_count(0)
     chart = main.get_by_role("region", name="Fleet on desired version")
-    expect(chart.get_by_text("1 of 3 devices · 1 without a target")).to_be_visible()
+    expect(chart.get_by_text("1 of 3 devices on target")).to_be_visible()
     expect(chart.locator("svg text").filter(has_text="33%")).to_be_visible()
     expect(chart.locator("svg text").filter(has_text="67%")).to_be_visible()
     expect(chart.locator("svg text").filter(has_text="100%")).to_have_count(0)
     expect(chart.get_by_text("Forecast", exact=True)).to_be_visible()
     expect(chart.locator("svg rect")).to_have_count(0)
-    expect(chart.locator("svg path[stroke-dasharray]")).to_be_visible()
+    expect(chart.locator("svg path[stroke-dasharray]")).to_have_attribute("d", re.compile(r"M[^L]+L"))
+    expect(chart.get_by_role("button", name="1 without a target · Review devices")).to_be_visible()
     expect(chart.locator("svg circle").first).to_have_attribute("fill", "var(--iris)")
-    expect(chart.locator("svg circle").last).to_have_attribute("fill", "white")
+    card_color = chart.evaluate("e => getComputedStyle(e.closest('.surface')).backgroundColor")
+    expect(chart.locator("svg circle").last).to_have_css("fill", card_color)
     expect(chart.locator("li")).not_to_be_visible()
     chart.locator("summary").press("Enter")
     expect(chart.locator("li")).to_contain_text("2 / 3 · 67%")
@@ -929,7 +943,7 @@ def test_overview_offline_cpes(manager, admin_client, console_page):
     page.route("**/api/config/stop", lambda route: route.fulfill(json={"stopped": True}))
     page.reload()
     expect(step.get_by_role("heading", name="Updates paused")).to_be_visible()
-    expect(chart.get_by_text("1 of 3 devices · 1 without a target")).to_be_visible()
+    expect(chart.get_by_text("1 of 3 devices on target")).to_be_visible()
     expect(chart.get_by_text("Forecast", exact=True)).to_have_count(0)
     expect(chart.locator("svg text")).to_have_count(0)
 
@@ -947,6 +961,16 @@ def test_overview_offline_cpes(manager, admin_client, console_page):
     chart.get_by_role("button", name="Earlier").press("Enter")
     expect(chart.locator("li")).to_have_count(6)
     _check(page, "Expanded forecast")
+
+    chart.get_by_role("button", name="Review devices").click()
+    expect(main.get_by_role("heading", name="Devices without a firmware target")).to_be_visible()
+    expect(main.get_by_role("listitem")).to_have_count(3)
+    _button(page, "Overview").click()
+    plan["groups"][1].update(vendor="tachyon", family="tna-30x", model="TNA-301")
+    page.reload()
+    chart.get_by_role("button", name="Set target for TNA-301").click()
+    expect(main.get_by_role("tab", name="Tachyon")).to_have_attribute("aria-selected", "true")
+    expect(page).to_have_url(manager.url + "/#versions/tachyon/tna-30x")
 
 
 @pytest.mark.parametrize("console_page", BROWSER_SIZES, indirect=True)
@@ -981,19 +1005,29 @@ def test_fleet(manager, admin_client, console_page, scheme):
                    "firmware_version='1.15.1 rev 55177'")
         db.execute("UPDATE devices SET pending_fingerprint=zeroblob(32), pin_transport='tls' WHERE ip=?", (ap,))
         db.execute("UPDATE devices SET measured_status='offline', last_error='connection_failed', "
-                   "firmware_version='1.9.0.11000' WHERE ip=?", (child,))
+                   "hostname='ridge-cpe', firmware_version='1.9.0.11000' WHERE ip=?", (child,))
     page = console_page
     page.emulate_media(color_scheme=scheme)
     page.context.add_cookies([{
         "name": "session_id", "value": admin_client.cookies["session_id"], "url": manager.url,
     }])
     page.route("**/api/firmware/releases", lambda route: route.fulfill(json={"families": [{
-        "vendor": "tachyon", "models": ["TNA-301"], "target": {"version": "1.15.1.55177"},
+        "vendor": "cambium", "family": "epmp-ac", "label": "Cambium AC", "models": ["ePMP AC"],
+        "releases": [],
+    }, {
+        "vendor": "tachyon", "family": "tna-30x", "label": "Tachyon TNA-30x", "models": ["TNA-301"],
+        "target": {"version": "1.15.1.55177", "pinned": True},
+        "latest_stable": {"version": "1.16.0.1"},
+        "releases": [{"version": "1.16.0.1", "downloaded": True, "channel": "stable"}],
     }]}))
     page.goto(manager.url + "/#fleet")
     main = page.get_by_role("main")
     links = main.get_by_role("link")
     expect(links).to_have_count(3)
+    if page.viewport_size["width"] >= 890:
+        assert main.get_by_role("listitem").evaluate_all(
+            "(rows) => rows.every(row => row.getBoundingClientRect().height <= 46)"
+        )
     marks = main.get_by_role("img", name="Tachyon")
     expect(marks).to_have_count(3)
     assert marks.nth(0).bounding_box()["x"] == marks.nth(1).bounding_box()["x"]
@@ -1059,6 +1093,9 @@ def test_fleet(manager, admin_client, console_page, scheme):
     _button(main, "All sites").click()
     toggle.click()
     search = main.get_by_role("searchbox")
+    search.fill("RIDGE-CPE")
+    expect(main.get_by_text("ridge-cpe", exact=True)).to_be_visible()
+    expect(links).to_have_count(1)
     search.fill(child)
     expect(links).to_have_count(1)
     expect(main.get_by_text("AP " + ap, exact=False)).to_be_visible()
@@ -1078,6 +1115,20 @@ def test_fleet(manager, admin_client, console_page, scheme):
     assert page.evaluate("window.pinClicks") == 2
     with sqlite3.connect(manager.db_path) as db:
         assert db.execute("SELECT pending_fingerprint, pinned_fingerprint FROM devices WHERE ip=?", (ap,)).fetchone() == (None, bytes(32))
+
+    radio = main.get_by_role("listitem").filter(has_text="ridge-cpe")
+    radio.get_by_role("button", name="Change target for Tachyon", exact=False).click()
+    expect(main.get_by_role("tab", name="Tachyon")).to_have_attribute("aria-selected", "true")
+    expect(main.get_by_text("Pinned target")).to_be_visible()
+    picker = main.get_by_role("combobox", name="Target version for Tachyon TNA-30x")
+    expect(picker).to_be_focused()
+    picker.select_option("1.16.0.1")
+    expect(_button(page.get_by_role("dialog"), "Follow latest stable")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(picker).to_have_value("Choose version")
+    _check(page, "Linked firmware family")
+    main.get_by_role("tab", name="Tachyon").press("ArrowLeft")
+    expect(main.get_by_role("heading", name="Cambium AC")).to_be_visible()
 
 
 @pytest.mark.parametrize("console_page", BROWSER_SIZES, indirect=True)
@@ -1127,3 +1178,87 @@ def test_fleet_vendor_marks(manager, admin_client, console_page, scheme):
     expect(main.get_by_role("link")).to_have_count(1)
     _button(main, "Details for 192.0.2.3").click()
     expect(page.get_by_role("dialog")).to_contain_text("Ubiquiti Wave AP")
+
+
+@pytest.mark.parametrize("console_page,scheme", [((940, 760), "light"), ((390, 844), "dark")], indirect=["console_page"])
+def test_history(manager, admin_client, console_page, scheme):
+    import sqlite3
+
+    from playwright.sync_api import expect
+
+    from acceptance.test_inventory import verify_inventory_recovery
+
+    verify_inventory_recovery(admin_client)
+    digest = "a" * 64
+    with sqlite3.connect(manager.db_path) as db:
+        db.execute("INSERT INTO firmware_artifacts(sha256,filename,size) VALUES(?,'test.bin',1)", (digest,))
+        for rid, status, reason, affected in [(1, "complete", None, None), (2, "held", "failed", 2)]:
+            db.execute(
+                "INSERT INTO firmware_rollouts(id,status,window_key,cutoff_utc_ms,ramp_ordinal,job_id,"
+                "scheduled,start_utc_ms,held_reason,held_device_id,updated_at,plan_digest) "
+                "VALUES(?,?,?,1797354000000,1,?,1,1797351000000,?,?,'2026-12-15T16:35:00Z',?)",
+                (rid, status, str(rid), str(rid), reason, affected, digest),
+            )
+            result = "succeeded" if rid == 1 else "failed"
+            db.execute(
+                "INSERT INTO firmware_attempts(id,device_id,artifact_sha256,model,starting_version,"
+                "target_version,state,created_at,updated_at) VALUES(?,?,?,'TNA-301','1.15.1',"
+                "'1.15.2',?,'2026-12-15T16:30:00Z','2026-12-15T16:34:00Z')",
+                (rid, rid, digest, result),
+            )
+            db.execute(
+                "INSERT INTO firmware_rollout_devices(rollout_id,position,device_id,site_id,kind,family,"
+                "vendor,model,artifact_sha256,target_version,status,starting_version,attempt_id) "
+                "VALUES(?,0,?,1,'cpe','tna-30x','tachyon','TNA-301',?,'1.15.2',?,'1.15.1',?)",
+                (rid, rid, digest, result, rid),
+            )
+        db.executemany(
+            "INSERT INTO firmware_rollout_devices(rollout_id,position,device_id,site_id,kind,family,"
+            "vendor,model,artifact_sha256,target_version,status,starting_version) "
+            "VALUES(2,?,?,1,'cpe',?,?,?,?,?,'succeeded',?)",
+            [(1, 3, "tna-30x", "tachyon", "TNA-303X", digest, "1.15.2", "1.15.1"),
+             (2, 4, "wave", "ubiquiti", "Wave-Nano", digest, "4.1.2", "4.1.1")],
+        )
+    page = console_page
+    page.emulate_media(color_scheme=scheme)
+    page.context.add_cookies([{
+        "name": "session_id", "value": admin_client.cookies["session_id"], "url": manager.url,
+    }])
+    page.goto(manager.url + "/#progress")
+    for label in ("Versions", "Schedule & safeguards", "Progress"):
+        tab = page.get_by_role("button", name=label, exact=True)
+        expect(tab.locator("svg[aria-hidden=true] path[d]")).to_be_visible()
+    held = page.get_by_role("button", name="Rollout 2")
+    expect(held).to_contain_text("1 failed")
+    expect(page.get_by_role("button", name="Cancel rollout")).to_have_count(0)
+    held.press("Enter")
+    results = page.get_by_role("table", name="Device results")
+    expect(results).to_contain_text("Failed")
+    failed_group = page.get_by_role("button", name="Tachyon TNA-30X")
+    verified_group = page.get_by_role("button", name="Ubiquiti WAVE")
+    expect(failed_group).to_have_attribute("aria-expanded", "true")
+    expect(failed_group).to_contain_text("1 / 2")
+    expect(verified_group).to_have_attribute("aria-expanded", "false")
+    expect(results.get_by_role("cell", name="Target 1.15.2")).to_have_count(2)
+    expect(results).to_contain_text("TNA-301")
+    expect(results).to_contain_text("TNA-303X")
+    expect(results).to_contain_text("4 min")
+    _check(page, "Failed device")
+    failed_group.press("Enter")
+    verified_group.click()
+    expect(results).to_contain_text("Wave-Nano")
+    expect(results.get_by_role("cell", name="Target 4.1.2")).to_be_visible()
+    complete = page.get_by_role("button", name="Rollout 1")
+    expect(complete).to_contain_text("Window complete")
+    expect(complete).to_contain_text("1 / 1 verified")
+    expect(complete).to_contain_text("5 min")
+    complete.click()
+    expect(complete).to_contain_text("1.15.2")
+    expect(results.get_by_role("columnheader", name="From")).to_be_attached()
+    expect(results).to_contain_text("1.15.1")
+    expect(page.get_by_text("First attempt")).to_be_hidden()
+    expect(results.get_by_role("columnheader", name="Target")).to_be_attached()
+    expect(results.get_by_role("cell", name="Target 1.15.2")).to_be_visible()
+    expect(results.get_by_role("img", name="Verified")).to_be_visible()
+    expect(page.get_by_role("button", name="Review next plan")).to_be_visible()
+    _check(page, "Completed window")
