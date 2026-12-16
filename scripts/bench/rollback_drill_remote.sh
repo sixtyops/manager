@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Dev host steps for the Manager 2.0 rollback drill. rollback_drill.py pipes
-# this file over SSH. Each step prints key=value lines. Every step except
-# "check" refuses to write unless the shared bench lock is held.
+# this file over SSH. Each step prints key=value lines. Every step except the
+# first "check" runs inside the lock holder session (rollback_drill_mux.sh),
+# so it inherits the shared bench lock.
 set -euo pipefail
 D=/opt/docker/compose/sixtyops-manager-v2
 W=/opt/docker/compose/rollback-drill
@@ -9,7 +10,6 @@ SVC=sixtyops-manager-v2
 DRILL_A=sixtyops-manager-v2:rollback-drill-a
 DRILL_B=sixtyops-manager-v2:rollback-drill-b
 HEALTHZ=http://100.126.15.40:8000/healthz
-LOCK=/var/lock/sixtyops-dev-hardware.lock
 cd "$D"
 IMG=$(docker compose config --images | grep -v nginx)
 
@@ -31,9 +31,6 @@ wait_healthy() {
 src_level() { ls src/rust/migrations | sed -n 's/^0*\([0-9][0-9]*\)_.*\.sql$/\1/p' | sort -n | tail -1; }
 # Fails on any read error; callers assign it first so set -e stops the step.
 keys_sum() { sudo -n bash -o pipefail -c "cd '$1' && test -d keys && find keys -type f -exec sha256sum {} + | sort | sha256sum | cut -c1-16"; }
-# The holder keeps the lock; a free lock means it is gone, so stop before the next write.
-guard() { rc=0; flock -n -E 75 "$LOCK" true || rc=$?; [ "$rc" = 75 ] || { echo "bench lock not held" >&2; exit 3; }; }
-[ "$1" = check ] || guard
 
 case $1 in
 check)
@@ -59,7 +56,6 @@ backup)
   docker compose stop $SVC >/dev/null
   db_level db/manager.db
   k=$(keys_sum "$D"); echo "keys=$k"
-  guard
   sudo -n tar -C "$D" --numeric-owner -czpf "$bk" db keys
   t=$(mktemp -d)
   sudo -n tar -C "$t" -xzpf "$bk"
@@ -81,7 +77,6 @@ restore)
   aside="$W/data-$(date -u +%Y%m%dT%H%M%SZ)"
   sudo -n mkdir -p "$aside"
   for d in db keys; do [ ! -e "$d" ] || sudo -n mv "$d" "$aside/"; done
-  guard
   sudo -n tar -C "$D" -xzpf "$bk"
   docker tag $DRILL_A "$IMG"
   docker compose up -d --no-build --force-recreate $SVC >/dev/null

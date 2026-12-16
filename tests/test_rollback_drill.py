@@ -22,6 +22,9 @@ class FakeHolder:
         if (command, (data or {}).get("step")) in self.refuse or command in self.refuse:
             raise drill_mod.Fail(f"lock holder refused {command}")
 
+    def run(self, *args):
+        return drill_mod.remote("h", *args)
+
     def close(self, keep=False):
         self.kept = keep
 

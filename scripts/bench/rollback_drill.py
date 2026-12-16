@@ -2,8 +2,9 @@
 """Run the Manager 2.0 rollback drill on the dev host: A -> B -> A.
 
 B is A's source plus one throwaway migration, so every run crosses a
-migration. The run holds the shared bench lock through acceptance_lock.py and
-keeps a recovery record until the restore of A is verified.
+migration. One SSH session holds the shared bench lock; acceptance_lock.py and
+every write step run inside it (rollback_drill_mux.sh). The recovery record
+stays until the restore of A is verified.
 
 Usage: rollback_drill.py [--dry-run] [--host manager-dev01] [--notify CMD] [--page CMD]
 
@@ -46,30 +47,39 @@ class Fail(Exception):
     pass
 
 
+def parse(text, out):
+    for token in text.split():
+        key, sep, value = token.partition("=")
+        if sep:
+            out[key] = value
+    return out
+
+
 def remote(host, *args):
+    """Read-only preflight outside the lock. Writes go through Holder.run."""
     proc = subprocess.run(
         ["ssh", "-T", host, "bash", "-s", "--", *args],
         input=REMOTE, capture_output=True, timeout=3600,
     )
-    out = {}
-    for line in proc.stdout.decode(errors="replace").split():
-        key, sep, value = line.partition("=")
-        if sep:
-            out[key] = value
+    out = parse(proc.stdout.decode(errors="replace"), {})
     if proc.returncode:
         raise Fail(f"step {args[0]} exit {proc.returncode}")
     return out
 
 
 class Holder:
-    """Client side of acceptance_lock.py over one SSH session."""
+    """One SSH session under the bench lock: acceptance_lock.py plus the steps."""
 
     def __init__(self, host):
-        code = base64.b64encode((HERE / "acceptance_lock.py").read_bytes()).decode()
+        b64 = lambda data: base64.b64encode(data).decode()  # noqa: E731
+        mux = ((HERE / "rollback_drill_mux.sh").read_text()
+               .replace("@STEPS@", b64(REMOTE))
+               .replace("@LOCK@", b64((HERE / "acceptance_lock.py").read_bytes())))
+        # bufsize=0: select() must see every byte that readline has not consumed.
         self.proc = subprocess.Popen(
             ["ssh", "-T", host,
-             f"flock -n -E 75 {LOCK_FILE} python3 -c 'import base64;exec(base64.b64decode(\"{code}\"))'"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+             f"flock -n -E 75 {LOCK_FILE} bash -c \"$(echo {b64(mux.encode())} | base64 -d)\""],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
         )
         self.acquired = self._readline(15) == "ACQUIRED"
         # flock exits 75 when busy; any other early exit means a pending
@@ -83,10 +93,23 @@ class Holder:
 
     def send(self, command, data):
         nonce = secrets.token_hex(16)
-        self.proc.stdin.write(json.dumps([nonce, command, data]).encode() + b"\n")
-        self.proc.stdin.flush()
-        if self._readline(5) != nonce:
+        self.proc.stdin.write(b"H " + json.dumps([nonce, command, data]).encode() + b"\n")
+        if self._readline(10) != nonce:
             raise Fail(f"lock holder refused {command}")
+
+    def run(self, *args):
+        """Run one remote step inside the locked session."""
+        self.proc.stdin.write(("S " + " ".join(args) + "\n").encode())
+        out = {}
+        while True:
+            line = self._readline(3600)
+            if not line:
+                raise Fail(f"step {args[0]}: lock session lost")
+            if line.startswith("END "):
+                if line != "END 0":
+                    raise Fail(f"step {args[0]} exit {line[4:]}")
+                return out
+            parse(line, out)
 
     def close(self, keep=False):
         # keep=True leaves the holder (and lock) up because recovery is pending.
@@ -126,14 +149,13 @@ def drill(host, dry_run, log):
     safe = True  # A untouched, or restored and verified
 
     def step(name, *args):
-        # Every write runs under the recovery record, which blocks other bench
-        # writes even if the lock drops. The audit and the remote lock guard
-        # stop the next write when the holder is gone.
+        # Each write runs in the locked session under the recovery record.
+        # A failed audit stops the next write.
         nonlocal safe
         holder.send("audit", {"step": name})
         if name in ("backup", "upgrade", "restore", "start"):
             safe = False
-        out = remote(host, name, *args)
+        out = holder.run(name, *args)
         log(name, out)
         return out
 
@@ -141,7 +163,7 @@ def drill(host, dry_run, log):
         holder.send("reserve", {"job": "rollback-drill", "a": a["image"], "backup": bk})
         reserved = True
         b = step("build")
-        if remote(host, "check")["image"] != a["image"]:
+        if holder.run("check")["image"] != a["image"]:
             raise Fail("A changed while B was building")
         k = step("backup", bk)
         if (k["level"], k["backup_level"], k["keys"], k["backup_keys"]) != (a["level"],) * 2 + (a["keys"],) * 2:
