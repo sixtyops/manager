@@ -33,7 +33,7 @@ use crate::read_contract::{
     Credential, ExpectedIdentity, Fingerprint, Identity, ReadError, Role, Target,
 };
 use diag::{json_key_summary, nested_key_summary, warn_export_rejected};
-use identity::resolve_hardware_identity as resolve_identity;
+use identity::{Running, resolve_hardware_identity as resolve_identity};
 use tls::{PinVerifier, Refusal};
 
 const TOKEN: &str = "x-auth-token";
@@ -43,6 +43,8 @@ const LOGOUT_BUDGET: Duration = Duration::from_millis(250);
 pub enum WaveReadOutcome {
     TrustPending(Fingerprint),
     Verified {
+        /// The running build prefix. This does not authorize an update.
+        platform: Option<&'static str>,
         identity: Identity,
         observed_at: Timestamp,
         /// The original export bytes. Handle as secret data.
@@ -75,16 +77,6 @@ struct Device<T> {
 struct Model {
     family: String,
     model: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Running {
-    #[serde(flatten)]
-    model: Model,
-    serial_number: Option<String>,
-    mac: Option<String>,
-    firmware_version: String,
 }
 
 #[derive(Deserialize)]
@@ -175,7 +167,7 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Wav
     }
 
     reader.verify_public(target.expected).await?;
-    match reader
+    let outcome = match reader
         .session(
             credential,
             target.expected,
@@ -193,7 +185,12 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Wav
                 .await
         }
         result => result,
+    }?;
+    if let WaveReadOutcome::Verified { platform, .. } = &outcome {
+        let platform = platform.unwrap_or("unknown");
+        tracing::debug!(platform, "ubiquiti.running_platform");
     }
+    Ok(outcome)
 }
 
 impl Reader<'_> {
@@ -260,6 +257,7 @@ impl Reader<'_> {
             None
         };
         Ok(WaveReadOutcome::Verified {
+            platform: running.platform(),
             identity: Identity {
                 model: running.model.model,
                 serial,

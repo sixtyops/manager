@@ -134,6 +134,8 @@ def handler(mode, traffic):
             if status == 200 and self.path == DEVICE:
                 value["identification"].update(identity)
                 value["identification"]["serialNumber"] = "FIXTURE-SERIAL"
+                if mode == "ap":
+                    value["identification"]["firmware"] = "MGMP.ipq807x.v2.3.4.1234abcd.260101.1200"
                 mac_modes = {
                     "ap_peers_micro": "ac:8b:a9:bf:c7:95",
                     "mac_only": "ac:8b:a9:bf:c7:95",
