@@ -65,7 +65,7 @@ fn reject_ambiguous_missing_or_foreign_images() {
     }
 }
 
-async fn open(root: &std::path::Path) -> Store {
+pub(super) async fn open(root: &std::path::Path) -> Store {
     let path = root.join("data/manager.db");
     let database = Database::open(&path).await.unwrap();
     let recovery = SecretStore::open(
