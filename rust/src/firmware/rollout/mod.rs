@@ -264,7 +264,9 @@ pub(super) mod overview;
 mod persistence;
 pub(super) mod present;
 mod schedule;
-pub(crate) use persistence::{create_scheduled, members};
+#[cfg(test)]
+pub(crate) use persistence::create_scheduled;
+pub(crate) use persistence::members;
 pub(crate) use schedule::next_window;
 
 /// True when a scheduled rollout must stay queued until `start_utc_ms`.

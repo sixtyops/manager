@@ -17,8 +17,8 @@ use super::super::{
 };
 use super::present::{api_error, audit, grant_is_active, rollout_error, view};
 use super::{
-    Decision, Evidence, Kind, Status, Target, cancel, create_scheduled, load, next_dispatch,
-    not_yet_open, record_result, resume,
+    Decision, Evidence, Kind, Status, Target, cancel, load, next_dispatch, not_yet_open,
+    persistence, record_result, resume,
 };
 
 mod advance;
@@ -281,8 +281,17 @@ pub(crate) async fn create_rollout(
             version: target_versions[0].clone(),
         });
     }
-    let id = create_scheduled(
-        &store.database,
+    let mut tx = store
+        .database
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|error| rollout_error(&error.into()))?;
+    let bench = input.scheduled && store.dev_firmware_bench;
+    if bench {
+        super::auto::require_clear_failure(&mut tx, &window_key).await?;
+    }
+    let id = persistence::insert(
+        &mut tx,
         &window_key,
         cutoff_utc_ms,
         input.ramp_ordinal,
@@ -291,19 +300,10 @@ pub(crate) async fn create_rollout(
         &evidence,
         &HashSet::new(),
         targets,
+        bench,
     )
     .await
     .map_err(|error| rollout_error(&error))?;
-    let mut tx = store
-        .database
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|_| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Firmware rollout audit failed.",
-            )
-        })?;
     admin
         .record(&mut tx, "firmware.rollout.created", id)
         .await
@@ -683,3 +683,7 @@ mod tests {
         assert_ne!(rollouts[0]["created_at"].as_str().unwrap(), "");
     }
 }
+
+#[cfg(test)]
+#[path = "web/dev_bench_tests.rs"]
+mod dev_bench_tests;

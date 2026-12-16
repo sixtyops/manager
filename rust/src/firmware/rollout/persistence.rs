@@ -33,6 +33,7 @@ pub(crate) async fn create(
 
 /// Create a rollout with an explicit schedule binding. `start_utc_ms` must
 /// precede `cutoff_utc_ms` for scheduled rollouts.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "Keep the frozen rollout insert and digest in one transaction"

@@ -276,6 +276,24 @@ async fn has_unresolved_failure(
     .await?)
 }
 
+pub(super) async fn require_clear_failure(
+    conn: &mut SqliteConnection,
+    window_key: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if has_unresolved_failure(conn, window_key)
+        .await
+        .map_err(|_| {
+            present::api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Firmware failure lookup failed.",
+            )
+        })?
+    {
+        return Err(present::api_error(StatusCode::CONFLICT, FAILURE_REASON));
+    }
+    Ok(())
+}
+
 pub(crate) async fn preview(
     State(store): State<Store>,
     Extension(_): Extension<Admin>,
