@@ -168,6 +168,10 @@ class Handler(device.handler()):
             return {"success": 0}, 411
         if endpoint == "logout" and fault == "logout_failed":
             return {"success": 0}, 200
+        if endpoint == "logout" and fault == "logout_zero_released":
+            device.expires = None
+            release_reply.set()
+            return {"success": 0}, 200
         if endpoint not in {"get_param", "config_export", "logout"}:
             return {"success": 0}, 404
         result = super().dispatch(form, image)

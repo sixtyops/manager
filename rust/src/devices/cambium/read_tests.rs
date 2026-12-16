@@ -397,8 +397,23 @@ async fn discards_invalid_exports_and_releases_the_session() {
             .err()
             .expect("read fails");
         assert_eq!(actual.to_string(), error, "{fault}");
-        fake.assert_traffic(VERIFIED_TRAFFIC);
+        if fault == "logout_failed" {
+            fake.assert_traffic(&[VERIFIED_TRAFFIC, &["get_param"]].concat());
+        } else {
+            fake.assert_traffic(VERIFIED_TRAFFIC);
+        }
     }
+}
+
+#[tokio::test]
+async fn accepts_a_success_zero_logout_that_ends_the_session() {
+    let expected = registered(Role::Cpe);
+    let fake = Fake::start("SM", "logout_zero_released");
+    let pin = fake.discover(&expected).await;
+    fake.poll(&expected, Some(pin))
+        .await
+        .expect("read succeeds");
+    fake.assert_traffic(&[VERIFIED_TRAFFIC, &["get_param"]].concat());
 }
 
 #[tokio::test]

@@ -14,6 +14,8 @@ use crate::read_contract::tls;
 
 #[path = "diagnostics.rs"]
 mod diagnostics;
+#[path = "export.rs"]
+mod export;
 #[path = "login.rs"]
 mod login;
 #[path = "peers.rs"]
@@ -22,6 +24,7 @@ mod peers;
 mod sku;
 
 use diagnostics::{discovered, rejected};
+use export::{AX_EXPORT_SETTINGS, REQUIRED_EXPORT_SETTINGS, validate_export};
 use login::{login_body_token, login_refusal, redirect_token, session_cookie};
 use sku::{Generation, HwModel, fingerprint, version_core};
 use std::time::Duration;
@@ -43,45 +46,6 @@ const LUCI: &str = "/cgi-bin/luci";
 const SESSION_PATH: &str = "/cgi-bin/luci/;stok=";
 const MAX_STATUS: usize = 256 * 1024;
 const MAX_EXPORT: usize = 1024 * 1024;
-// Require the shared settings from the 4600 5.10.4, 4616 5.11.1 and Force 300-25 5.11.1
-// known-good values maps. AX exports also carry `AX_EXPORT_SETTINGS`.
-const REQUIRED_EXPORT_SETTINGS: &[&str] = &[
-    "cambiumDeviceAgentCNSURL",
-    "cambiumDeviceAgentEnable",
-    "cambiumDeviceAgentMGMTRoutingEnable",
-    "cambiumDeviceAgentZeroTouchEnable",
-    "cambiumGPSConfigResetTimeout",
-    "cambiumSSHServerEnable",
-    "cambiumTelnetServerEnable",
-    "mgmtIFEnable",
-    "mgmtIFIPAddressMode",
-    "mgmtIFNetmask",
-    "mgmtIFVLAN",
-    "mgmtVLANEnable",
-    "mgmtVLANVID",
-    "networkBridgeIPAddressMode",
-    "networkBridgeNetmask",
-    "networkLanNetmask",
-    "networkMode",
-    "networkWanNetmask",
-    "snmpProtocolVersion",
-    "snmpRemoteAccess",
-    "syslogServerIPFirst",
-    "syslogServerLogCLISH",
-    "syslogServerLogDA",
-    "syslogServerLogMask",
-    "syslogServerLogToWeb",
-    "syslogServerPortFirst",
-    "syslogServerTypeFirst",
-    "systemConfigMinAntGain",
-    "systemConfigPreheatStopTemp",
-    "systemConfigPreheatStopTimeout",
-    "systemNtpServerIPMode",
-    "wirelessDeviceCountryCode",
-    "wirelessInterfaceScanFrequencyBandwidth",
-    "wirelessInterfaceTDDAntennaGain",
-];
-const AX_EXPORT_SETTINGS: [&str; 1] = ["cambiumGPSConfigPrioritizeUSB"];
 type Json = Map<String, Value>;
 
 pub struct Poll {
@@ -314,13 +278,29 @@ impl Radio<'_> {
             )
             .await?;
         let reply = json_reply("logout", &bytes)?;
-        // ePMP 4.6.2 answers success 0 and keeps the session. Fail closed.
         if flag(reply.get("success"), 1) {
-            Ok(())
-        } else {
-            rejected("logout", Some(StatusCode::OK), Some(&reply));
-            Err(ReadError::InvalidResponse)
+            return Ok(());
         }
+        // ePMP 4.x can answer success 0. Reuse the old token once to check
+        // that the session ended. Fail closed if the radio still serves data.
+        let request = self
+            .post(session, "get_param")
+            .form(&[("act", "status"), ("debug", "true")]);
+        let response = self.send(request).await?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED || status.is_redirection() {
+            return Ok(());
+        }
+        let bytes = body(response, MAX_STATUS).await?;
+        let leaked = status == StatusCode::OK
+            && serde_json::from_slice::<Json>(&bytes).is_ok_and(|json| {
+                flag(json.get("success"), 1) || property_map(&json, "device_props").is_some()
+            });
+        if leaked || status != StatusCode::OK {
+            rejected("logout", Some(status), Some(&reply));
+            return Err(ReadError::InvalidResponse);
+        }
+        Ok(())
     }
 
     async fn read(
@@ -497,40 +477,6 @@ fn identity<'a>(
     }
 
     Ok((props, serial, role))
-}
-
-fn validate_export(
-    export: &Json,
-    props: &Json,
-    role: Role,
-    generation: Generation,
-) -> Result<(), PollError> {
-    let exported = property_map(export, "device_props").ok_or(PollError::IncompleteExport)?;
-    if export
-        .get("success")
-        .is_some_and(|value| !flag(Some(value), 1))
-        || property_map(export, "template_props").is_none()
-        || REQUIRED_EXPORT_SETTINGS
-            .iter()
-            .chain(
-                AX_EXPORT_SETTINGS
-                    .iter()
-                    .filter(|_| generation == Generation::Ax),
-            )
-            .any(|key| {
-                !matches!(
-                    exported.get(*key),
-                    Some(Value::String(_) | Value::Number(_))
-                )
-            })
-        || radio_role(exported) != Some(role)
-        || props
-            .get("systemConfigDeviceName")
-            .is_some_and(|name| exported.get("systemConfigDeviceName") != Some(name))
-    {
-        return Err(PollError::IncompleteExport);
-    }
-    Ok(())
 }
 
 async fn body(mut response: Response, limit: usize) -> Result<Zeroizing<Vec<u8>>, ReadError> {
