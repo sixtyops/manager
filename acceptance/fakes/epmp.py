@@ -26,7 +26,8 @@ class FakeEPMP:
     def __init__(self, ip, *, running="5.11.0", inactive="5.10.4", image_version="5.11.1",
                  role="SM", fault=None, clock=monotonic, reply_delay=0, production_read=False, firmware_bench=False):
         self.ip = ip
-        self.running = running
+        self.running = self.initial_running = running
+        self.reboot_login_refused = False
         self.inactive = inactive
         self.image_version = image_version
         self.fault = fault
@@ -54,6 +55,10 @@ class FakeEPMP:
         if self.fault == "html_login":
             return b"<!DOCTYPE html><html>Login</html>", 200, "text/html"
         now = self.clock()
+        if (self.fault == "reboot_session_limit" and self.running != self.initial_running
+                and not self.reboot_login_refused):
+            self.reboot_login_refused = True
+            return {"success": 0, "msg": "max_user_number_reached"}, 200
         if self.fault == "max_users":
             if self.hold_until is None:
                 self.hold_until = now + 60

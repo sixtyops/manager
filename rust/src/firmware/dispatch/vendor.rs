@@ -9,7 +9,7 @@ use tokio::time::Instant;
 
 use crate::{
     cambium,
-    firmware::protocol::{Step, Versions},
+    firmware::protocol::{Step, Versions, version},
     read_contract::{Identity, ReadError, ReadOutcome, Target},
     ubiquiti::{self, firmware_policy as wave_firmware},
 };
@@ -24,7 +24,7 @@ use super::{
 pub(super) enum Protocol {
     Tachyon,
     Wave,
-    Cambium(&'static cambium::firmware::BenchApproval),
+    Cambium(cambium::firmware::BenchApproval),
 }
 
 pub(in crate::firmware) fn family_for<'a>(vendor: &'a str, model: &str) -> &'a str {
@@ -75,7 +75,9 @@ impl Protocol {
             )
             .ok()
             .map(|()| Self::Wave),
-            "cambium" => cambium::firmware::proof(versions).map(Self::Cambium),
+            "cambium" => cambium::firmware::proof(versions)
+                .copied()
+                .map(Self::Cambium),
             _ => None,
         }
     }
@@ -159,26 +161,25 @@ impl Context {
     ) -> Result<Identity, ReadError> {
         let target = self.target(super::DEVICE_TIMEOUT);
         let credential = self.credential();
-        match Protocol::proven(&self.vendor, versions) {
-            Some(Protocol::Wave) => {
-                let identity = self.read_vendor_identity().await?;
-                if identity.firmware != versions.target {
-                    return Err(ReadError::InvalidResponse);
-                }
-                Ok(identity)
-            }
+        let mut identity = match Protocol::proven(&self.vendor, versions) {
+            Some(Protocol::Wave) => self.read_vendor_identity().await?,
             Some(Protocol::Cambium(proof)) => {
                 cambium::firmware::run(
                     target,
                     &credential,
-                    proof,
+                    &proof,
                     Step::Verify,
                     std::future::ready(false),
                 )
-                .await
+                .await?
             }
-            _ => Err(ReadError::IdentityMismatch),
+            _ => return Err(ReadError::IdentityMismatch),
+        };
+        if !version::matches(&self.vendor, versions.target, &identity.firmware) {
+            return Err(ReadError::InvalidResponse);
         }
+        versions.target.clone_into(&mut identity.firmware);
+        Ok(identity)
     }
 
     pub(super) async fn read_vendor_identity(&self) -> Result<Identity, ReadError> {
@@ -223,7 +224,7 @@ impl Dispatch {
                 ubiquiti::firmware::run(target, &credential, versions(attempt), step, gate).await
             }
             Protocol::Cambium(approval) => {
-                cambium::firmware::run(target, &credential, approval, step, gate).await
+                cambium::firmware::run(target, &credential, &approval, step, gate).await
             }
             Protocol::Tachyon => Err(ReadError::IdentityMismatch),
         }

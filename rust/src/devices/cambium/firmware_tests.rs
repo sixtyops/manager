@@ -2,7 +2,7 @@ use serde_json::{Map, json};
 
 use super::{
     APPROVED, BankSession, BankVerdict, Banks, BenchApproval, Capability, FreshBanks, HoldReason,
-    Path, Reply, StageVerdict, UncertainAction, Version, approved_path, bank_event, classify_stage,
+    Path, Reply, StageVerdict, UncertainAction, approved_path, bank_event, classify_stage,
     may_reboot, on_uncertain_activation, parse_banks, read_banks, select_path, trigger_decision,
     verify_banks,
 };
@@ -85,7 +85,10 @@ fn new_path_requires_verified_capability() {
         select_path("unknown", Capability::ExplicitTriggerVerified),
         Err(HoldReason::UnknownRunningVersion)
     );
-    assert_eq!(Version::parse("5.11"), None);
+    assert_eq!(
+        select_path("5.11", Capability::Unverified),
+        Err(HoldReason::UnknownRunningVersion)
+    );
 }
 
 #[test]

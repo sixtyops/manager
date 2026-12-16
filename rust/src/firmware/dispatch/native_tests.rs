@@ -24,9 +24,8 @@ impl Drop for Radio {
 
 #[derive(Clone, Copy)]
 enum Vendor {
-    Wave,
-    LegacyCambium,
-    ModernCambium,
+    Wave(&'static str),
+    Cambium(&'static str, &'static str),
 }
 
 impl Vendor {
@@ -41,29 +40,21 @@ impl Vendor {
         Protocol,
     ) {
         match self {
-            Self::Wave => (
+            Self::Wave(starting) => (
                 "ubiquiti",
                 "Wave-Nano",
-                "2.3.4",
-                "2.4.0",
+                starting,
+                "4.1.3-RC2",
                 "fake-wave-serial",
                 Protocol::Wave,
             ),
-            Self::LegacyCambium => (
+            Self::Cambium(start, target) => (
                 "cambium",
                 "ePMP AC",
-                "4.6.2STA",
-                "5.11.1",
+                start,
+                target,
                 "fake-epmp-serial",
-                Protocol::Cambium(crate::cambium::firmware::fixture_proof(true)),
-            ),
-            Self::ModernCambium => (
-                "cambium",
-                "ePMP AC",
-                "5.11.1",
-                "5.11.2",
-                "fake-epmp-serial",
-                Protocol::Cambium(crate::cambium::firmware::fixture_proof(false)),
+                Protocol::Cambium(crate::cambium::firmware::fixture_proof(start, target)),
             ),
         }
     }
@@ -186,7 +177,7 @@ async fn attempt(vendor: Vendor, fault: &str, stopped: bool) -> (Attempt, Vec<St
 
 #[tokio::test]
 async fn wave_uploads_once_reboots_and_verifies_running_version() {
-    let (attempt, writes, _) = attempt(Vendor::Wave, "none", false).await;
+    let (attempt, writes, _) = attempt(Vendor::Wave("3.4.4"), "rc_spelling", false).await;
     assert_eq!(attempt.state, AttemptState::Succeeded);
     assert_eq!(
         writes,
@@ -198,8 +189,20 @@ async fn wave_uploads_once_reboots_and_verifies_running_version() {
 }
 
 #[tokio::test]
+async fn wave_4_x_accepts_an_rc_on_a_newer_release() {
+    let (attempt, writes, _) = attempt(Vendor::Wave("4.1.0"), "rc_spelling", false).await;
+    assert_eq!(attempt.state, AttemptState::Succeeded);
+    assert_eq!(writes.len(), 2);
+}
+
+#[tokio::test]
 async fn cambium_uses_legacy_upload_with_sta_suffix_and_web_ui_logout() {
-    let (attempt, writes, logouts) = attempt(Vendor::LegacyCambium, "none", false).await;
+    let (attempt, writes, logouts) = attempt(
+        Vendor::Cambium("4.6.2STA", "4.8.0"),
+        "reboot_session_limit",
+        false,
+    )
+    .await;
     assert_eq!(attempt.state, AttemptState::Succeeded);
     assert_eq!(writes, ["local_upload_image", "reboot"]);
     assert!(logouts >= 5);
@@ -207,7 +210,12 @@ async fn cambium_uses_legacy_upload_with_sta_suffix_and_web_ui_logout() {
 
 #[tokio::test]
 async fn cambium_modern_upload_has_a_separate_trigger() {
-    let (attempt, writes, logouts) = attempt(Vendor::ModernCambium, "none", false).await;
+    let (attempt, writes, logouts) = attempt(
+        Vendor::Cambium("5.12.0-beta1", "5.12.0-beta2"),
+        "none",
+        false,
+    )
+    .await;
     assert_eq!(attempt.state, AttemptState::Succeeded);
     assert_eq!(
         writes,
@@ -218,14 +226,19 @@ async fn cambium_modern_upload_has_a_separate_trigger() {
 
 #[tokio::test]
 async fn wave_mismatched_staged_image_holds_before_reboot() {
-    let (attempt, writes, _) = attempt(Vendor::Wave, "wrong_target", false).await;
+    let (attempt, writes, _) = attempt(Vendor::Wave("3.4.4"), "wrong_target", false).await;
     assert_eq!(attempt.state, AttemptState::Held);
     assert_eq!(writes, ["POST /api/v1.0/system/upgrade/direct"]);
 }
 
 #[tokio::test]
 async fn cambium_bank_mismatch_holds_after_reboot() {
-    let (attempt, writes, _) = attempt(Vendor::ModernCambium, "wrong_inactive", false).await;
+    let (attempt, writes, _) = attempt(
+        Vendor::Cambium("5.11.1", "5.12.0-beta2"),
+        "wrong_inactive",
+        false,
+    )
+    .await;
     assert_eq!(attempt.state, AttemptState::Held);
     assert_eq!(attempt.outcome.as_deref(), Some("version_unreadable"));
     assert_eq!(
@@ -236,9 +249,36 @@ async fn cambium_bank_mismatch_holds_after_reboot() {
 
 #[tokio::test]
 async fn stop_refuses_both_native_firmware_uploads() {
-    for vendor in [Vendor::Wave, Vendor::LegacyCambium] {
+    for vendor in [Vendor::Wave("3.4.4"), Vendor::Cambium("4.6.2STA", "4.8.0")] {
         let (attempt, writes, _) = attempt(vendor, "none", true).await;
         assert_eq!(attempt.state, AttemptState::Failed);
         assert_eq!(writes, Vec::<String>::new());
     }
+}
+
+#[tokio::test]
+async fn cambium_stepping_stones_use_the_running_versions_protocol() {
+    for (starting, target) in [
+        ("4.8.0", "5.4.0"),
+        ("5.4.0", "5.10.4"),
+        ("5.10.4", "5.12.0-beta2"),
+    ] {
+        let (attempt, writes, _) = attempt(Vendor::Cambium(starting, target), "none", false).await;
+        assert_eq!(
+            attempt.state,
+            AttemptState::Succeeded,
+            "{starting} to {target}"
+        );
+        assert_eq!(writes, ["local_upload_image", "reboot"]);
+    }
+}
+
+#[tokio::test]
+async fn cambium_certificate_change_holds_after_flash() {
+    let (attempt, writes, logouts) =
+        attempt(Vendor::Cambium("4.8.0", "5.4.0"), "rotate_pin", false).await;
+    assert_eq!(attempt.state, AttemptState::Held);
+    assert_eq!(attempt.outcome.as_deref(), Some("reconnect_failed"));
+    assert_eq!(writes, ["local_upload_image", "reboot"]);
+    assert_eq!(logouts, 4);
 }

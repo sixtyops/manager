@@ -1,5 +1,7 @@
 use std::path::Path;
 
+pub(crate) mod version;
+
 use reqwest::multipart::{Form, Part};
 use tokio::fs::File;
 use tokio_util::io::ReaderStream;

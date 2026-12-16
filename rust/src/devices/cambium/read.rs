@@ -23,7 +23,7 @@ use export::{AX_EXPORT_SETTINGS, REQUIRED_EXPORT_SETTINGS, validate_export};
 use login::{
     login_body_token, login_refusal, login_role, logout_cookies, redirect_token, session_cookie,
 };
-use sku::{Generation, HwModel, fingerprint, version_core};
+use sku::{Generation, HwModel, fingerprint, same_reported_firmware, version_core};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -502,7 +502,7 @@ fn identity<'a>(
         return Err(mismatch("serial_changed"));
     }
     let running = string(props, "cambiumCurrentuImageVersion");
-    if running.and_then(version_core) != version_core(firmware) {
+    if !running.is_some_and(|running| same_reported_firmware(firmware, running)) {
         return Err(mismatch(match running {
             None => "firmware_missing",
             Some(value) if version_core(value).is_none() => "firmware_unparsed",

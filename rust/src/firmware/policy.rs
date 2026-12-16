@@ -1,4 +1,7 @@
-use super::Match;
+use super::{
+    Match,
+    protocol::version::{Channel, NativeVersion},
+};
 
 pub(super) fn filename(name: &str) -> bool {
     !name.is_empty()
@@ -117,28 +120,13 @@ pub(super) fn canonical_for(vendor: &str, value: &str) -> Option<String> {
     version(vendor, value).map(|_| value.to_owned())
 }
 
-pub(super) fn version(vendor: &str, value: &str) -> Option<[u32; 4]> {
+pub(super) fn version(vendor: &str, value: &str) -> Option<([u32; 3], Channel, Option<u32>)> {
     if vendor == "tachyon" {
-        return components(value);
+        let [major, minor, patch, build] = components(value)?;
+        return Some(([major, minor, patch], Channel::Stable, Some(build)));
     }
-    if vendor == "ubiquiti"
-        && let Some(version) = components(value)
-    {
-        return Some(version);
-    }
-    let value = if vendor == "cambium" {
-        value.strip_suffix("STA").unwrap_or(value)
-    } else {
-        value
-    };
-    let mut parts = value.split('.');
-    let result = [
-        component(parts.next()?)?,
-        component(parts.next()?)?,
-        component(parts.next()?)?,
-        0,
-    ];
-    parts.next().is_none().then_some(result)
+    let version = NativeVersion::parse(vendor, value)?;
+    Some((version.release, version.channel, version.build))
 }
 
 fn native_compatible(input: &Match, name: &str, allow_downgrade: bool) -> bool {
@@ -174,11 +162,7 @@ fn native_compatible(input: &Match, name: &str, allow_downgrade: bool) -> bool {
     else {
         return false;
     };
-    let image = image.strip_prefix('v').unwrap_or(image);
-    let Some(image) = image.strip_prefix(&input.target_version.to_ascii_lowercase()) else {
-        return false;
-    };
-    let Some(suffix) = image
+    let Some(stem) = image
         .strip_suffix(".bin")
         .or_else(|| image.strip_suffix(".img"))
         .or_else(|| {
@@ -189,7 +173,9 @@ fn native_compatible(input: &Match, name: &str, allow_downgrade: bool) -> bool {
     else {
         return false;
     };
-    suffix.is_empty() || suffix.starts_with('-')
+    NativeVersion::image(&input.vendor, stem).is_some_and(|image| {
+        NativeVersion::parse(&input.vendor, &input.target_version) == Some(image)
+    })
 }
 
 #[cfg(test)]
@@ -225,6 +211,26 @@ mod tests {
         epmp.vendor = "cambium".into();
         assert!(compatible(&epmp, "ePMP-AC-v5.11.1.img"));
         assert!(!compatible(&epmp, "ePMP-AX-v5.11.1.img"));
+    }
+
+    #[test]
+    fn release_order_and_filenames_distinguish_beta_rc_and_final() {
+        let mut wave = facts_for("Wave-Nano", "3.4.4", "4.1.3 RC2");
+        wave.vendor = "ubiquiti".into();
+        assert!(compatible(&wave, "02da-wave-4.1.3-rc2-build.bin"));
+        assert!(!compatible(&wave, "02da-wave-4.1.3-rc3-build.bin"));
+        wave.running_version = "4.1.3".into();
+        assert!(!compatible(&wave, "02da-wave-4.1.3-rc2-build.bin"));
+        wave.running_version = "4.1.3-RC2".into();
+        wave.target_version = "4.1.3".into();
+        assert!(compatible(&wave, "02da-wave-4.1.3-build.bin"));
+        assert!(!compatible(&wave, "02da-wave-4.1.3-rc2-build.bin"));
+
+        let mut epmp = facts_for("ePMP AC", "5.10.4", "5.12.0-beta2");
+        epmp.vendor = "cambium".into();
+        assert!(compatible(&epmp, "ePMP-AC-v5.12.0-BETA.2.img"));
+        epmp.running_version = "5.12.0-beta3".into();
+        assert!(!compatible(&epmp, "ePMP-AC-v5.12.0-BETA.2.img"));
     }
 
     #[test]

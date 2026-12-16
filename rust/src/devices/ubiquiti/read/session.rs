@@ -83,7 +83,12 @@ impl Reader<'_> {
                 let WaveReadOutcome::Verified { identity, .. } = &outcome else {
                     return Err(ReadError::IdentityMismatch.into());
                 };
-                if !matches!(work.step, Step::Verify) && identity.firmware != work.versions.starting
+                if !matches!(work.step, Step::Verify)
+                    && !crate::firmware::protocol::version::matches(
+                        "ubiquiti",
+                        work.versions.starting,
+                        &identity.firmware,
+                    )
                 {
                     return Err(ReadError::IdentityMismatch.into());
                 }

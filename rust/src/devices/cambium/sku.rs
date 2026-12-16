@@ -1,6 +1,9 @@
 //! Map the public ePMP SKU script to a hardware generation and firmware.
 
-use crate::read_contract::ReadError;
+use crate::{
+    firmware::protocol::version::{Channel, NativeVersion},
+    read_contract::ReadError,
+};
 
 /// ePMP hardware generation. SKUs differ by region and antenna, but each
 /// generation uses the same web API and the same firmware image.
@@ -110,16 +113,22 @@ pub(super) fn fingerprint(bytes: &[u8]) -> Result<(u32, Generation, &str), ReadE
     Ok((sku, Generation::from_sku(sku), firmware))
 }
 
-/// Return the numeric `x.y.z` part of a version such as `4.6.2STA`.
-/// The suffix may hold only ASCII letters and digits.
+/// Return the numeric part of the reported firmware version.
 pub(super) fn version_core(version: &str) -> Option<&str> {
-    let end = version
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(version.len());
-    let (core, suffix) = version.split_at(end);
-    let parts = core.split('.');
-    (parts.clone().count() >= 3
-        && parts.into_iter().all(|part| !part.is_empty())
-        && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-    .then_some(core)
+    NativeVersion::core("cambium", version)
+}
+
+pub(super) fn same_reported_firmware(public: &str, authenticated: &str) -> bool {
+    let (Some(public), Some(authenticated)) = (
+        NativeVersion::parse("cambium", public),
+        NativeVersion::parse("cambium", authenticated),
+    ) else {
+        return false;
+    };
+    public == authenticated
+        || (public.sta != authenticated.sta
+            && public.channel == Channel::Stable
+            && authenticated.channel == Channel::Stable
+            && public.release == authenticated.release
+            && public.build == authenticated.build)
 }

@@ -7,33 +7,12 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 
-use super::{sku::version_core, string};
+use super::string;
+use crate::firmware::protocol::version::{self, NativeVersion};
 
 const RUNNING_KEY: &str = "cambiumCurrentuImageVersion";
 const INACTIVE_KEY: &str = "cambiumCurrentuImageIVersion";
 const READY_STATUS: i64 = 7;
-
-/// ePMP versions are three numeric components, e.g. `5.11.1`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Version(u32, u32, u32);
-
-impl Version {
-    fn parse(value: &str) -> Option<Self> {
-        let mut parts = value.split('.');
-        let mut nums = [0u32; 3];
-        for slot in &mut nums {
-            let part = parts.next()?;
-            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            *slot = part.parse().ok()?;
-            if slot.to_string() != part {
-                return None;
-            }
-        }
-        (parts.next().is_none()).then_some(Self(nums[0], nums[1], nums[2]))
-    }
-}
 
 /// Verified device capability, established by bench evidence. Never guessed
 /// from the running version alone.
@@ -85,7 +64,7 @@ enum HoldReason {
 /// One bench-approved combination. Approval is exact: model, running version
 /// and target version must all match. `second_pass` records whether approved
 /// bank policy permits a second reboot pass when fresh state proves it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BenchApproval {
     model: &'static str,
     running_version: &'static str,
@@ -102,10 +81,9 @@ const APPROVED: &[BenchApproval] = &[];
 
 /// Select the path from the running version and verified capability.
 fn select_path(running: &str, capability: Capability) -> Result<Path, HoldReason> {
-    let version = version_core(running)
-        .and_then(Version::parse)
-        .ok_or(HoldReason::UnknownRunningVersion)?;
-    if version >= Version(5, 11, 0) {
+    let version =
+        NativeVersion::parse("cambium", running).ok_or(HoldReason::UnknownRunningVersion)?;
+    if version.release >= [5, 11, 0] {
         match capability {
             Capability::ExplicitTriggerVerified => Ok(Path::UploadThenTrigger),
             Capability::Unverified => Err(HoldReason::UnverifiedCapability),
@@ -149,9 +127,9 @@ struct Banks {
 
 fn parse_banks(props: &serde_json::Map<String, Value>) -> Option<Banks> {
     let running = string(props, RUNNING_KEY)?.to_owned();
-    Version::parse(version_core(&running)?)?;
+    NativeVersion::parse("cambium", &running)?;
     let inactive = string(props, INACTIVE_KEY)
-        .filter(|value| version_core(value).and_then(Version::parse).is_some())
+        .filter(|value| NativeVersion::parse("cambium", value).is_some())
         .map(str::to_owned);
     Some(Banks {
         running_version: running,
@@ -298,15 +276,20 @@ fn verify_banks(
     }) else {
         return BankVerdict::Held(HoldReason::NoBenchEvidence);
     };
-    if banks.running_version == target_version {
+    if version::matches("cambium", target_version, &banks.running_version) {
         return match banks.inactive_version.as_deref() {
-            Some(inactive) if inactive == starting_version => BankVerdict::Succeeded,
+            Some(inactive) if version::matches("cambium", starting_version, inactive) => {
+                BankVerdict::Succeeded
+            }
             Some(_) => BankVerdict::Held(HoldReason::BankMismatch),
             None => BankVerdict::Held(HoldReason::UnknownInactiveBank),
         };
     }
-    if banks.running_version == starting_version
-        && banks.inactive_version.as_deref() == Some(target_version)
+    if version::matches("cambium", starting_version, &banks.running_version)
+        && banks
+            .inactive_version
+            .as_deref()
+            .is_some_and(|inactive| version::matches("cambium", target_version, inactive))
     {
         return if approval.second_pass {
             BankVerdict::SecondPassApproved
@@ -347,8 +330,10 @@ fn on_uncertain_activation(
         Some(banks)
             if fresh_session
                 && fresh_stage_ready
-                && banks.running_version == starting_version
-                && banks.inactive_version.as_deref() == Some(target_version) =>
+                && version::matches("cambium", starting_version, &banks.running_version)
+                && banks.inactive_version.as_deref().is_some_and(|inactive| {
+                    version::matches("cambium", target_version, inactive)
+                }) =>
         {
             UncertainAction::ProceedFromFreshState
         }
@@ -434,12 +419,12 @@ pub(crate) async fn run(
                 approval.running_version,
                 approval.target_version,
             ) != BankVerdict::Succeeded
-                || identity.firmware != approval.target_version
+                || !version::matches("cambium", approval.target_version, &identity.firmware)
             {
                 return Err(ReadError::InvalidResponse);
             }
         } else {
-            if identity.firmware != approval.running_version {
+            if !version::matches("cambium", approval.running_version, &identity.firmware) {
                 return Err(ReadError::IdentityMismatch);
             }
             execute(&radio, session, approval.path, step, gate).await?;
@@ -559,20 +544,15 @@ async fn execute(
 }
 
 #[cfg(test)]
-pub(crate) fn fixture_proof(legacy: bool) -> &'static BenchApproval {
-    const LEGACY: BenchApproval = BenchApproval {
+pub(crate) fn fixture_proof(
+    running_version: &'static str,
+    target_version: &'static str,
+) -> BenchApproval {
+    BenchApproval {
         model: "ePMP AC",
-        running_version: "4.6.2STA",
-        target_version: "5.11.1",
-        path: Path::LegacyUpload,
+        running_version,
+        target_version,
+        path: select_path(running_version, Capability::ExplicitTriggerVerified).unwrap(),
         second_pass: false,
-    };
-    const MODERN: BenchApproval = BenchApproval {
-        model: "ePMP AC",
-        running_version: "5.11.1",
-        target_version: "5.11.2",
-        path: Path::UploadThenTrigger,
-        second_pass: false,
-    };
-    if legacy { &LEGACY } else { &MODERN }
+    }
 }

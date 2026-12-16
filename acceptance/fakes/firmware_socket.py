@@ -4,6 +4,7 @@ import json
 import sys
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from threading import Lock
 
 from .epmp import FakeEPMP
 from .server import _tls_context
@@ -14,14 +15,18 @@ def main():
     vendor, version, target, fault, directory = sys.argv[1:]
     directory = Path(directory)
     if vendor == "ubiquiti":
-        device = FakeWave("127.0.0.1", firmware=version,
-                          target_version="2.5.0" if fault == "wrong_target" else target,
+        reported = {
+            "wrong_target": "4.1.3-RC3",
+            "rc_spelling": "4.1.3rc.2",
+        }.get(fault, target)
+        device = FakeWave("127.0.0.1", firmware=version, target_version=reported,
                           extra_config={"network": {}})
     else:
         device = FakeEPMP("127.0.0.1", running=version, image_version=target,
                           fault=fault, production_read=True, firmware_bench=True)
         device.sku = 43
     context, fingerprint = _tls_context()
+    rotated = _tls_context()[0] if fault == "rotate_pin" else context
 
     class Handler(device.handler()):
         def finish(self):
@@ -32,11 +37,18 @@ def main():
                 temporary.write_text(json.dumps(state))
                 temporary.replace(directory / "state")
 
-    from threading import Lock
+    class Server(ThreadingHTTPServer):
+        def get_request(self):
+            sock, address = super().get_request()
+            tls = rotated if fault == "rotate_pin" and device.running != version else context
+            try:
+                return tls.wrap_socket(sock, server_side=True), address
+            except OSError:
+                sock.close()
+                raise
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    with Server(("127.0.0.1", 0), Handler) as server:
         server.state_lock = Lock()
-        server.socket = context.wrap_socket(server.socket, server_side=True)
         (directory / "ready").write_text(json.dumps([
             f"127.0.0.1:{server.server_port}", list(bytes.fromhex(fingerprint)),
         ]))

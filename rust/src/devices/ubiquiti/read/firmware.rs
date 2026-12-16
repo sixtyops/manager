@@ -2,7 +2,7 @@ use reqwest::header::HeaderValue;
 use tokio::time::{Instant, sleep};
 
 use crate::{
-    firmware::protocol::{Step, Versions, upload_form},
+    firmware::protocol::{Step, Versions, upload_form, version},
     read_contract::{Credential, Identity, ReadError, Target, tls},
 };
 
@@ -83,7 +83,14 @@ async fn ready(reader: &Reader<'_>, token: &HeaderValue, versions: Versions<'_>)
         starting_version: versions.starting,
     };
     loop {
-        let state = status(reader, token).await?;
+        let mut state = status(reader, token).await?;
+        if let UpgradeStatus::Finished {
+            version: Some(reported),
+        } = &mut state
+            && version::matches("ubiquiti", versions.target, reported)
+        {
+            versions.target.clone_into(reported);
+        }
         match wave_firmware::after_status(&state, &target) {
             wave_firmware::Step::Reboot(_) => return Ok(()),
             wave_firmware::Step::PollStatus(_) => {

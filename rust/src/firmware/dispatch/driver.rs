@@ -527,11 +527,24 @@ impl ActivateDispatch for Dispatch {
                     .await
                     .map(|(session, _, _)| super::reconnect::Observation::Uptime(session.uptime))
             } else {
-                self.context.read_vendor_identity().await.map(|identity| {
-                    super::reconnect::Observation::TargetRunning(
-                        identity.firmware == attempt.target_version,
-                    )
-                })
+                self.context
+                    .read_vendor_identity()
+                    .await
+                    .map(|identity| {
+                        super::reconnect::Observation::TargetRunning(
+                            super::super::protocol::version::matches(
+                                &self.context.vendor,
+                                &attempt.target_version,
+                                &identity.firmware,
+                            ),
+                        )
+                    })
+                    .map_err(|error| match error {
+                        crate::read_contract::ReadError::CertificateChanged => {
+                            crate::read_contract::ReadError::IdentityMismatch
+                        }
+                        error => error,
+                    })
             }
         })
         .await
@@ -561,11 +574,22 @@ impl ActivateDispatch for Dispatch {
             self.context.connect().await.map(|(_, identity)| identity)
         };
         match identity {
-            Ok(identity) => Ok(RunningVersion::Verified {
-                model: identity.model,
-                version: identity.firmware,
-                observed_at: Timestamp::now(),
-            }),
+            Ok(mut identity) => {
+                if !matches!(self.protocol, Protocol::Tachyon)
+                    && super::super::protocol::version::matches(
+                        &self.context.vendor,
+                        &attempt.target_version,
+                        &identity.firmware,
+                    )
+                {
+                    identity.firmware.clone_from(&attempt.target_version);
+                }
+                Ok(RunningVersion::Verified {
+                    model: identity.model,
+                    version: identity.firmware,
+                    observed_at: Timestamp::now(),
+                })
+            }
             Err(_) => Ok(RunningVersion::Unreadable),
         }
     }
