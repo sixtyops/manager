@@ -52,6 +52,7 @@ export const titles = {
   drift: 'Config drift',
 };
 export function currentRoute(hash) {
+  if (/^#progress\/[1-9]\d*$/.test(hash)) return 'progress';
   const name = hash.slice(1);
   return Object.hasOwn(titles, name) ? name : 'overview';
 }

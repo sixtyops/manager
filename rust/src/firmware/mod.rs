@@ -40,6 +40,7 @@ mod dispatch;
 mod eligibility;
 mod framing;
 pub(crate) mod leases;
+mod live;
 mod policy;
 pub(crate) mod protocol;
 mod reclaim;
@@ -246,6 +247,7 @@ pub(crate) fn router(store: Store) -> Router {
         .route("/api/firmware/releases", get(targets::releases))
         .route("/api/firmware/targets", post(targets::pin))
         .route("/api/firmware/overview", get(rollout::overview::read))
+        .route("/api/firmware/live", get(live::read))
         .route("/api/firmware/plan-preview", get(rollout::auto::preview))
         .route("/api/firmware/rollouts/auto", post(rollout::auto::create))
         .route("/api/firmware/approve", post(approve))

@@ -1,3 +1,4 @@
+import { weatherStatus, windowState, remaining } from '../src/lib/work.js';
 import { coverage, project, percent } from '../src/lib/forecast.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -114,4 +115,29 @@ test('use AM and PM for midnight, noon, local window cutoffs and timestamps', ()
   assert.equal(clock(cutoff, 'America/Chicago'), '12:30 PM');
   assert.equal(clock(cutoff, 'UTC'), '6:30 PM');
   assert.match(time(cutoff), /[AP]M$/);
+});
+
+test('activity hides missing Weather Guard and reports service failures', async () => {
+  const failure = (status) => () => Promise.reject({ status });
+  assert.equal(await weatherStatus(failure(404)), null);
+  assert.equal(await weatherStatus(failure(503)), 'unavailable');
+  assert.equal(await weatherStatus(async () => ({ status: 'cold' })), 'cold');
+});
+
+test('activity respects the armed cutoff and uses server time', () => {
+  assert.equal(windowState({ window, now_ms: 1500 }), 'open');
+  assert.equal(
+    windowState({ window, work: { ...window, cutoff_utc_ms: 1500 }, now_ms: 1500 }),
+    'closed',
+  );
+  assert.equal(windowState({ window: off.window }), 'off');
+  assert.equal(windowState({ window: null }), 'unknown');
+});
+
+test('update estimate counts simultaneous radios once and deducts elapsed time', () => {
+  const radios = [{ elapsed_seconds: 120 }, { elapsed_seconds: 60 }];
+  const counts = { queued: 2 };
+  assert.equal(remaining({ radios, counts, seconds_per_update: 180 }), 8);
+  assert.equal(remaining({ radios, counts }), 14);
+  assert.equal(currentRoute('#progress/42'), 'progress');
 });

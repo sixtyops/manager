@@ -25,3 +25,25 @@ export function startLabel(win, now) {
         : new Date(start).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone });
   return 'starts ' + date + ' ' + clock(start, timeZone);
 }
+
+export function windowState({ work, window, now_ms: now }) {
+  const schedule = work?.start_utc_ms != null ? work : window;
+  if (!schedule) return 'unknown';
+  if (schedule.enabled === false) return 'off';
+  return schedule.start_utc_ms <= now && now < schedule.cutoff_utc_ms ? 'open' : 'closed';
+}
+
+export function remaining({ counts, seconds_per_update, radios }) {
+  const seconds = seconds_per_update || 300;
+  const wave = Math.max(0, ...radios.map((r) => seconds - (r.elapsed_seconds ?? 0)));
+  return Math.max(1, Math.ceil((wave + counts.queued * seconds) / 60));
+}
+
+export async function weatherStatus(load) {
+  try {
+    const weather = await load('weather/status');
+    return weather.status || 'unknown';
+  } catch (error) {
+    return error.status === 404 ? null : 'unavailable';
+  }
+}

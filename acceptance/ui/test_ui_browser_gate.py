@@ -293,6 +293,7 @@ def test_console_non_admin(manager, admin_client, admin_password, role):
     }).status_code == 200
     with manager.client() as client, sync_playwright() as playwright:
         login(client, role, admin_password)
+        assert client.get("/api/firmware/live").status_code == 403
         browser = _launch_browser(playwright)
         try:
             context = browser.new_context()
@@ -308,6 +309,7 @@ def test_console_non_admin(manager, admin_client, admin_password, role):
             page.goto(f"{manager.url}/next/", wait_until="networkidle")
             expect(page.get_by_text("Stop clear")).to_be_visible()
             expect(page.get_by_role("button", name="Global Stop")).to_have_count(0)
+            expect(page.get_by_role("button", name="Firmware activity")).to_have_count(0)
             nav = page.get_by_role("navigation", name="Main")
             _button(nav, "Fleet").click()
             _button(page, "Filters").click()
@@ -433,8 +435,19 @@ def test_first_update(manager, admin_client, console_page):
         db.execute("UPDATE devices SET pending_fingerprint=zeroblob(32), pin_transport='tls' WHERE id=?", (device,))
     hardware = _register_key(admin_client, manager.url)
     cdp, authenticator = _virtual_authenticator(page, manager, hardware)
+    page.route("**/api/weather/status", lambda route: route.fulfill(json={"status": "ok"}))
     page.goto(manager.url)
     dialog = page.get_by_role("dialog")
+    activity = page.get_by_role("button", name="Firmware activity")
+    expect(activity).to_have_accessible_name("Firmware activity · idle")
+    assert min(activity.bounding_box()[key] for key in ("width", "height")) >= 44
+    activity.click()
+    expect(dialog.get_by_text("No active rollout.")).to_be_visible()
+    expect(dialog.get_by_text("Weather Guard ok")).to_be_visible()
+    expect(dialog.get_by_text("Global Stop off")).to_be_visible()
+    _check(page, "Idle activity")
+    page.keyboard.press("Escape")
+    expect(activity).to_be_focused()
     _button(page, "Fleet").click()
     page.evaluate("""() => {
       window.pinClicks = 0;
@@ -531,13 +544,18 @@ def test_first_update(manager, admin_client, console_page):
     expect(page.get_by_text("Grant expires", exact=False).first).to_be_visible()
     assert len(admin_client.get("/api/arming/grants").json()) == 1
     _button(page, "Overview").click()
-    work = page.get_by_role("region", name="Firmware work")
+    work = page.get_by_role("dialog", name="Firmware activity")
+    expect(activity).to_have_accessible_name("Firmware activity · queued")
+    expect(work).to_be_hidden()
+    activity.click()
     expect(work.get_by_role("heading", name="Armed — starts")).to_be_visible()
     expect(work.get_by_text("1 radio")).to_be_visible()
+    _button(work, "Close activity").click()
     chart = page.get_by_role("region", name="Fleet on desired version")
     expect(chart.get_by_text("0 of 1 device", exact=True)).to_be_visible()
     expect(chart.locator("svg text").filter(has_text="100%")).to_be_visible()
     _check(page, "Armed firmware projection")
+    activity.click()
     _button(work, "Open Firmware →").click()
     expect(page.get_by_role("heading", name="Progress")).to_be_visible()
     _button(page, "Inspect").click()
@@ -571,7 +589,10 @@ def test_first_update(manager, admin_client, console_page):
         with sqlite3.connect(manager.db_path) as db:
             row = db.execute("SELECT id FROM firmware_rollouts WHERE scheduled=0").fetchone()
             assert route.request.url.endswith(f"/rollouts/{row[0]}/step")
-            db.execute("UPDATE firmware_rollouts SET status='held', held_reason='fixture' WHERE id=?", row)
+            db.execute(
+                "UPDATE firmware_rollouts SET status='held', held_reason='fixture', held_device_id=? WHERE id=?",
+                (device, row[0]),
+            )
         route.fulfill(json={"status": "held"})
 
     page.route("**/api/firmware/rollouts/*/step", hold_step)
@@ -579,20 +600,28 @@ def test_first_update(manager, admin_client, console_page):
     _button(dialog, "Step rollout").click()
     expect(_button(manual, "Resume")).to_be_visible()
     _button(page, "Overview").click()
+    expect(activity).to_contain_text("Held")
+    activity.click()
     expect(work.get_by_role("heading", name="held")).to_be_visible()
     expect(work.get_by_text("fixture")).to_be_visible()
     expect(work.get_by_text("192.0.2.31 · TNA-301")).to_be_visible()
+    assert admin_client.get("/api/firmware/live").json()["counts"] == {
+        "completed": 0, "active": 0, "queued": 0, "held": 1,
+    }
     _check(page, "Held work")
-    _button(work, "Open Firmware →").click()
+    work.get_by_role("link", name="192.0.2.31 · Held").click()
+    expect(manual.get_by_text("Window ·", exact=False)).to_be_visible()
     _button(manual, "Resume").click()
     _button(dialog, "Resume rollout").click()
     expect(manual.get_by_text("· running", exact=False)).to_be_visible()
     _button(page, "Overview").click()
+    expect(activity).to_contain_text("1/1")
+    activity.click()
     expect(work.get_by_text("1 of 1")).to_be_visible()
     expect(work.get_by_text("1.16.0.1 → 1.15.1.55177")).to_be_visible()
     expect(work.get_by_text("192.0.2.31 · TNA-301")).to_be_visible()
     with sqlite3.connect(manager.db_path) as db:
-        db.execute(
+        attempt = db.execute(
             "INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state) "
             "SELECT device_id,artifact_sha256,model,starting_version,target_version,'reconnecting' "
             "FROM firmware_rollout_devices WHERE rollout_id=(SELECT id FROM firmware_rollouts WHERE scheduled=0)"
@@ -601,11 +630,24 @@ def test_first_update(manager, admin_client, console_page):
             "UPDATE firmware_rollout_devices SET status='in_flight', attempt_id=last_insert_rowid() "
             "WHERE rollout_id=(SELECT id FROM firmware_rollouts WHERE scheduled=0)"
         )
-    expect(work.get_by_role("heading", name="reconnecting")).to_be_visible(timeout=8500)
+    expect(work.get_by_role("heading", name="Reconnecting")).to_be_visible(timeout=8500)
+    expect(work.get_by_text("North ridge")).to_be_visible()
+    expect(work.get_by_text(re.compile(r"\d+ s elapsed"))).to_be_visible()
+    expect(work.get_by_text("About 5 min", exact=False)).to_be_visible()
+    assert admin_client.get("/api/firmware/live").json()["counts"] == {
+        "completed": 0, "active": 1, "queued": 0, "held": 0,
+    }
     _check(page, "Running work")
     with sqlite3.connect(manager.db_path) as db:
-        db.execute("UPDATE firmware_rollout_devices SET status='pending',attempt_id=NULL WHERE status='in_flight'")
-        db.execute("DELETE FROM firmware_attempts WHERE state='reconnecting'")
+        db.execute("UPDATE firmware_attempts SET state='succeeded' WHERE id=?", (attempt.lastrowid,))
+        db.execute("UPDATE firmware_rollout_devices SET status='succeeded' WHERE attempt_id=?", (attempt.lastrowid,))
+    expect(work.get_by_role("link", name="192.0.2.31 · Completed")).to_be_visible()
+    with sqlite3.connect(manager.db_path) as db:
+        db.execute(
+            "UPDATE firmware_rollout_devices SET status='pending', attempt_id=NULL WHERE attempt_id=?",
+            (attempt.lastrowid,),
+        )
+        db.execute("DELETE FROM firmware_attempts WHERE id=?", (attempt.lastrowid,))
     _button(work, "Open Firmware →").click()
     _button(manual, "Cancel rollout").click()
     _button(dialog, "Cancel rollout").click()

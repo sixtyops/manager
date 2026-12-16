@@ -158,9 +158,6 @@ textarea{font:inherit;font-size:16px;resize:vertical;border:1px solid var(--bord
 .night-bars{display:flex;align-items:stretch;gap:6px;list-style:none;margin:0;padding:0}
 .night-bars li{display:grid;flex:1;min-width:0;text-align:center;gap:4px;justify-items:center}
 .night-bars svg{width:100%;max-width:58px;height:74px}
-.work{border-left:5px solid var(--iris)}
-.work.held{border-color:var(--orange);background:var(--warning-bg)}
-.work progress{accent-color:var(--iris);width:100%}
 @media(max-width:480px){.curve-options button,.night-bars small{font-size:13px}}
 
 @media(prefers-color-scheme:dark){
