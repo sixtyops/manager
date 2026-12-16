@@ -48,6 +48,7 @@ export const titles = {
   ...tools,
   review: 'Plan review',
   alerts: 'Fleet alerts',
+  'offline-cpes': 'Offline CPEs',
   drift: 'Config drift',
 };
 export function currentRoute(hash) {
@@ -58,18 +59,31 @@ export function section(route) {
   if (Object.hasOwn(firmware, route) || route === 'review') return 'versions';
   if (Object.hasOwn(tools, route)) return 'more';
   if (route === 'drift') return 'config';
-  if (route === 'alerts') return 'fleet';
+  if (route === 'alerts' || route === 'offline-cpes') return 'fleet';
   return route;
 }
 export const go = (route) => {
   location.hash = route;
 };
+export function clock(value, timeZone) {
+  return new Date(value).toLocaleTimeString('en-US', {
+    timeZone,
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  });
+}
+
+export function scheduleHour(hour) {
+  return clock(Date.UTC(2000, 0, 1, Number(hour)), 'UTC');
+}
+
 export function time(value) {
   if (!value) return 'Unknown';
   const date = new Date(typeof value === 'number' && value < 1e12 ? value * 1000 : value);
   return Number.isNaN(date.getTime())
     ? 'Unknown'
-    : date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    : date.toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short', hour12: true });
 }
 export function display(value) {
   if (value == null) return 'Unknown';

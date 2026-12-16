@@ -205,9 +205,45 @@ pub(super) async fn activate_attempt<D: ActivateDispatch>(
                 .await?;
             Ok(())
         }
-        Some(_) => Err(hold(db, attempt, "version_mismatch").await?),
-        None => Err(hold(db, attempt, "version_unreadable").await?),
+        observed => Err(hold_version(db, attempt, observed).await?),
     }
+}
+
+async fn hold_version(
+    db: &SqlitePool,
+    attempt: &mut Attempt,
+    observed_version: Option<&str>,
+) -> Result<ActivateError, AttemptError> {
+    let outcome = if observed_version.is_some() {
+        "version_mismatch"
+    } else {
+        "version_unreadable"
+    };
+    tracing::warn!(
+        attempt_id = attempt.id,
+        device_id = attempt.device_id,
+        outcome,
+        observed_version = observed_version.unwrap_or("unreadable"),
+        target_version = %attempt.target_version,
+        "firmware verification failed"
+    );
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "INSERT INTO audit_events(actor,request_id,action,target,detail_json)
+         VALUES ('system','firmware-attempt-' || ?1,'firmware.attempt.' || ?2,?1,
+                 json_object('observed_version',?3,'target_version',?4))",
+    )
+    .bind(attempt.id)
+    .bind(outcome)
+    .bind(observed_version)
+    .bind(&attempt.target_version)
+    .execute(&mut *tx)
+    .await?;
+    attempt
+        .transition(&mut *tx, State::Held, Some(outcome))
+        .await?;
+    tx.commit().await?;
+    Ok(ActivateError::Held)
 }
 
 #[cfg(test)]
@@ -355,6 +391,10 @@ mod tests {
         let db = SqlitePool::connect("sqlite::memory:").await.expect("db");
         sqlx::query("CREATE TABLE firmware_attempts (id INTEGER PRIMARY KEY, device_id INTEGER NOT NULL, artifact_sha256 TEXT NOT NULL, model TEXT NOT NULL, starting_version TEXT NOT NULL, target_version TEXT NOT NULL, state TEXT NOT NULL, outcome TEXT, created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '')")
             .execute(&db).await.expect("attempts");
+        sqlx::raw_sql(include_str!("../../migrations/0002_auth.sql"))
+            .execute(&db)
+            .await
+            .expect("audit schema");
         sqlx::query("INSERT INTO firmware_attempts (device_id, artifact_sha256, model, starting_version, target_version, state) VALUES (1, 'abc', 'TNA-301', ?, ?, ?)")
             .bind(STARTING).bind(TARGET).bind(state).execute(&db).await.expect("attempt row");
         (db.clone(), Attempt::load(&db, 1).await.expect("load"))
@@ -411,6 +451,18 @@ mod tests {
             state_and_outcome(&db).await,
             (State::Held, Some("version_mismatch".into()))
         );
+        let observed: (Option<String>, String) = sqlx::query_as(
+            "SELECT json_extract(detail_json,'$.observed_version'),
+                    json_extract(detail_json,'$.target_version')
+             FROM audit_events WHERE action='firmware.attempt.version_mismatch' AND target='1'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            (observed.0.as_deref(), observed.1.as_str()),
+            (Some(STARTING), TARGET)
+        );
     }
 
     #[tokio::test]
@@ -423,6 +475,15 @@ mod tests {
             state_and_outcome(&db).await,
             (State::Held, Some("version_unreadable".into()))
         );
+        let observed: (Option<String>, String) = sqlx::query_as(
+            "SELECT json_extract(detail_json,'$.observed_version'),
+                    json_extract(detail_json,'$.target_version')
+             FROM audit_events WHERE action='firmware.attempt.version_unreadable' AND target='1'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!((observed.0.as_deref(), observed.1.as_str()), (None, TARGET));
     }
 
     #[tokio::test]

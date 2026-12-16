@@ -104,7 +104,7 @@ def _serve(selector, context, stopping, workers, connection_timeout, metrics, me
                 except (BlockingIOError, ConnectionAbortedError):
                     continue
                 with connection:
-                    client = context.wrap_socket(
+                    client = context().wrap_socket(
                         connection, server_side=True, do_handshake_on_connect=False,
                     )
                 try:
@@ -129,8 +129,13 @@ def _serve(selector, context, stopping, workers, connection_timeout, metrics, me
 
 @contextmanager
 def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandler]],
-                       *, connection_timeout=CONNECTION_TIMEOUT):
+                       *, connection_timeout=CONNECTION_TIMEOUT, tls_rotation=None):
     context, fingerprint = _tls_context()
+
+    def current_context():
+        if tls_rotation is not None and tls_rotation[1].is_set():
+            return tls_rotation[0]
+        return context
     stopping = threading.Event()
     errors = []
     measure = os.environ.get("MANAGER_LOAD_TIMINGS") == "1"
@@ -162,7 +167,7 @@ def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandl
 
         def run():
             try:
-                _serve(selector, context, stopping, workers, connection_timeout, metrics, measure)
+                _serve(selector, current_context, stopping, workers, connection_timeout, metrics, measure)
             except Exception as error:
                 errors.append(error)
 

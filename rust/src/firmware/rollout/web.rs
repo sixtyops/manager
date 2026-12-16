@@ -1,7 +1,7 @@
 use axum::{
     Extension, Json,
     extract::{Path as UrlPath, State},
-    http::StatusCode,
+    http::{StatusCode, Uri},
 };
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -367,18 +367,28 @@ pub(crate) async fn list_rollouts(
             },
         )
         .collect();
-    Ok(Json(json!({ "rollouts": rollouts })))
+    let now = Timestamp::now().as_millisecond();
+    let work = super::present::work(&store.database, now).await?;
+    Ok(Json(
+        json!({ "rollouts": rollouts, "work": work, "now_ms": now }),
+    ))
 }
 
 pub(crate) async fn get_rollout(
     State(store): State<Store>,
     Extension(_admin): Extension<Admin>,
     UrlPath(id): UrlPath<i64>,
+    uri: Uri,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let rollout = load(&store.database, id)
         .await
         .map_err(|error| rollout_error(&error))?;
-    Ok(Json(view(&store.database, &rollout).await?))
+    let evidence = uri
+        .query()
+        .is_some_and(|query| query.split('&').any(|pair| pair == "include_evidence=true"));
+    Ok(Json(
+        super::present::view_with_evidence(&store.database, &rollout, evidence).await?,
+    ))
 }
 
 pub(crate) async fn resume_rollout(
@@ -498,8 +508,15 @@ async fn step(
             )
         })?
     {
-        dispatch::head_is_eligible(store, head_id, &sha256, &starting_version, &target_version)
-            .await
+        dispatch::head_is_eligible(
+            store,
+            id,
+            head_id,
+            &sha256,
+            &starting_version,
+            &target_version,
+        )
+        .await
     } else {
         true
     };

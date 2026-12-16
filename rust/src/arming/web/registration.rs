@@ -12,8 +12,8 @@ use super::{
 };
 use crate::{
     arming::{
-        BACKUP_ELIGIBLE, ClientData, attestation, ensure_challenge_live, require_hardware_key,
-        valid_backup_flags,
+        BACKUP_ELIGIBLE, ClientData, DEV_BENCH_USERNAME, attestation, bench_audit,
+        ensure_challenge_live, require_hardware_key, valid_backup_flags,
     },
     auth::{Admin, AuthError},
 };
@@ -31,6 +31,8 @@ pub(super) struct Register {
     attestation_signature: String,
     attestation_format: Option<String>,
     label: String,
+    #[serde(default)]
+    dev_bench_key: bool,
     assertion: Option<Verify>,
 }
 
@@ -100,12 +102,23 @@ pub(super) async fn register(
         hardware_required,
     )
     .map_err(|()| AuthError::Input)?;
+    if input.dev_bench_key
+        && (!web.allow_dev_bench_key
+            || !admin.username().eq_ignore_ascii_case(DEV_BENCH_USERNAME)
+            || input.attestation_format.as_deref() != Some("none")
+            || !input.attestation_x5c.is_empty()
+            || !input.attestation_signature.is_empty()
+            || sign_count != 0
+            || auth_data[32] != 0x45)
+    {
+        return Err(AuthError::Input.into());
+    }
     let fingerprint = input.attestation(
         &web,
         &auth_data,
         &client_json,
         &public_key,
-        hardware_required,
+        hardware_required && !input.dev_bench_key,
     )?;
     let hardware_attested = fingerprint.is_some();
     if active_key_count(&mut tx).await? > 0 {
@@ -123,15 +136,15 @@ pub(super) async fn register(
     if used.rows_affected() != 1 {
         return Err(AuthError::Input.into());
     }
-    let key = sqlx::query("INSERT INTO hardware_keys (user_id,credential_id,public_key_sec1,label,sign_count,hardware_attested) VALUES (?,?,?,?,?,?) RETURNING id,registered_at")
-        .bind(id).bind(credential).bind(public_key).bind(&input.label).bind(sign_count).bind(hardware_attested).fetch_one(&mut *tx).await?;
+    let key = sqlx::query("INSERT INTO hardware_keys (user_id,credential_id,public_key_sec1,label,sign_count,hardware_attested,dev_bench_key) VALUES (?,?,?,?,?,?,?) RETURNING id,registered_at")
+        .bind(id).bind(credential).bind(public_key).bind(&input.label).bind(sign_count).bind(hardware_attested).bind(input.dev_bench_key).fetch_one(&mut *tx).await?;
     audit(
         &mut tx,
         admin.username(),
         admin.request_id(),
         "arming.key_registered",
         key.get("id"),
-        json!({"result":"accepted", "aaguid":auth_data.get(37..53).map(|v| URL_SAFE_NO_PAD.encode(v)), "attestation_format":input.attestation_format, "attestation_certificate_sha256":fingerprint}),
+        bench_audit(json!({"result":"accepted", "aaguid":auth_data.get(37..53).map(|v| URL_SAFE_NO_PAD.encode(v)), "attestation_format":input.attestation_format, "attestation_certificate_sha256":fingerprint}), input.dev_bench_key),
     )
     .await?;
     tx.commit().await?;
@@ -141,6 +154,7 @@ pub(super) async fn register(
         registered_at: key.get("registered_at"),
         revoked_at: None,
         hardware_attested,
+        dev_bench_credential_hex: None,
     }))
 }
 

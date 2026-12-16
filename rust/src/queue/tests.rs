@@ -1569,7 +1569,7 @@ async fn cancelled_firmware_keeps_moved_device_blocked_until_readback() -> Resul
             sqlx::query("UPDATE firmware_attempts SET state='succeeded' WHERE id=1")
                 .execute(&queue.pool)
                 .await?;
-            lease.release().await?;
+            lease.release(true).await?;
         } else {
             sqlx::raw_sql(
                 "INSERT INTO sites(id,name) VALUES(2,'Moved');

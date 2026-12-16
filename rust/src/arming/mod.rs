@@ -16,6 +16,32 @@ use url::Url;
 pub(crate) use web::{Verify, admin_router, authorize_passkey_policy, operator_router};
 
 pub(crate) const REQUIRE_HARDWARE_KEY: &str = "arming.require_hardware_key";
+const DEV_BENCH_USERNAME: &str = "dev-bench";
+
+pub(crate) async fn revoke_dev_bench_grants(pool: &sqlx::SqlitePool) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE armed_grants SET revoked_at=unixepoch() WHERE revoked_at IS NULL
+         AND expires_at>unixepoch() AND key_id IN (SELECT id FROM hardware_keys WHERE dev_bench_key)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+fn bench_audit(mut detail: serde_json::Value, dev_bench_key: bool) -> serde_json::Value {
+    if dev_bench_key {
+        detail["dev_bench_key"] = serde_json::Value::Bool(true);
+    }
+    detail
+}
+
+pub(crate) async fn dev_bench_grant(conn: &mut SqliteConnection, id: i64) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT k.dev_bench_key FROM armed_grants g JOIN hardware_keys k ON k.id=g.key_id WHERE g.id=?")
+        .bind(id)
+        .fetch_one(conn)
+        .await
+}
+
 const BACKUP_ELIGIBLE: u8 = 0x08;
 
 pub(crate) async fn require_hardware_key(conn: &mut SqliteConnection) -> sqlx::Result<bool> {

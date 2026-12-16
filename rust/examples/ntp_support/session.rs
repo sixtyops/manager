@@ -120,6 +120,7 @@ impl Session {
         let app = auth::router(
             pool.clone(),
             origin,
+            false,
             pin.merge(crate::config_preview::router(
                 crate::config_preview::approval::Service::new(store.clone())?,
                 admission.clone(),
@@ -128,12 +129,12 @@ impl Session {
             .merge(crate::stop::write_router(pool.clone()))
             .merge(crate::audit::router(pool.clone()))
             .merge(crate::recovery::web::router(store.clone()))
-            .merge(crate::arming::admin_router(pool.clone(), origin, roots)),
+            .merge(crate::arming::admin_router(pool.clone(), origin, roots, false)),
             bootstrap::example_inventory_router(inventory.clone())
                 .merge(crate::admission::router(admission))
                 .merge(crate::stop::read_router(pool.clone()))
                 .merge(crate::executor::router(pool.clone()))
-                .merge(crate::arming::operator_router(pool.clone())),
+                .merge(crate::arming::operator_router(pool.clone(), false)),
         );
         let app = bootstrap::example_write_gate(app, std::sync::Arc::clone(&gate));
         Ok(Self {

@@ -66,7 +66,7 @@ pub(crate) fn start_audit_syslog_forwarder(
         loop {
             let rows = tokio::select! {
                 () = shutdown_signal(&mut shutdown) => break,
-                rows = sqlx::query("SELECT id,actor,action,target,request_id FROM audit_events WHERE id > ? ORDER BY id ASC LIMIT 64")
+                rows = sqlx::query("SELECT id,actor,action,target,request_id,CASE WHEN json_valid(detail_json) THEN json_type(detail_json,'$.dev_bench_key')='true' ELSE 0 END AS dev_bench_key FROM audit_events WHERE id > ? ORDER BY id ASC LIMIT 64")
                     .bind(last_sent_id).fetch_all(&pool) => if let Ok(rows) = rows { rows } else {
                         tracing::warn!("audit syslog poll failed");
                         if wait_backoff(&mut backoff, &mut shutdown).await { break; }
@@ -86,9 +86,14 @@ pub(crate) fn start_audit_syslog_forwarder(
                 let action: String = row.get("action");
                 let target_value: Option<String> = row.get("target");
                 let request_id: String = row.get("request_id");
+                let bench = if row.get::<Option<bool>, _>("dev_bench_key") == Some(true) {
+                    " dev_bench_key=\"true\""
+                } else {
+                    ""
+                };
                 let severity = syslog_severity(&action);
                 let sd = format!(
-                    "[manager@32473 event_id=\"{id}\" actor=\"{}\" action=\"{}\" target=\"{}\" request_id=\"{}\"]",
+                    "[manager@32473 event_id=\"{id}\" actor=\"{}\" action=\"{}\" target=\"{}\" request_id=\"{}\"{bench}]",
                     sd_escape(actor.as_deref().unwrap_or("-")),
                     sd_escape(&action),
                     sd_escape(target_value.as_deref().unwrap_or("-")),

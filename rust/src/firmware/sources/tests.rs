@@ -123,6 +123,38 @@ async fn schedule(store: &Store) {
 }
 
 #[tokio::test]
+async fn preview_counts_versions_even_with_scheduling_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    seed(&store).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    sqlx::raw_sql(
+        "UPDATE devices SET firmware_version='1.15.1 rev 55177' WHERE id=1;
+         UPDATE devices SET firmware_version=NULL WHERE id=2;",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    let (_, preview) = call(app.clone(), "GET", PREVIEW, None).await;
+    assert_eq!(preview["window"]["enabled"], false);
+    assert_eq!(
+        preview["fleet"],
+        json!({"total":2,"on_target":1,"without_target":0})
+    );
+    schedule(&store).await;
+    sqlx::query("UPDATE devices SET model='unknown' WHERE id=2")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    let (_, preview) = call(app, "GET", PREVIEW, None).await;
+    assert_eq!(
+        preview["fleet"],
+        json!({"total":2,"on_target":1,"without_target":1})
+    );
+    assert_eq!(preview["groups"], json!([]));
+}
+
+#[tokio::test]
 async fn auto_queues_once_without_grants_or_dispatch() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;
@@ -150,7 +182,9 @@ async fn auto_queues_once_without_grants_or_dispatch() {
     let (_, preview) = call(app, "GET", PREVIEW, None).await;
     assert_eq!(preview["rollout"]["armed"], false);
     let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM firmware_approvals),(SELECT count(*) FROM armed_grants),(SELECT count(*) FROM firmware_attempts)").fetch_one(&store.database).await.unwrap();
-    assert_eq!(counts, (2, 0, 0));
+    assert_eq!(counts, (1, 0, 0));
+    assert_eq!(preview["curve"]["planned"], 1);
+    assert_eq!(view["members"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -344,6 +378,10 @@ async fn cutoff_freezes_scheduled_rollout_and_preview_uses_current_schedule() {
     let store = open(dir.path()).await;
     seed(&store).await;
     schedule(&store).await;
+    sqlx::query("INSERT INTO settings VALUES ('firmware_rollout_curve','all')")
+        .execute(&store.database)
+        .await
+        .unwrap();
     let app = router(store.clone()).layer(Extension(Admin::for_test()));
     let (status, rollout_json) = call(app.clone(), "POST", AUTO, Some(json!({}))).await;
     assert_eq!(status, StatusCode::CREATED, "{rollout_json}");
@@ -355,7 +393,7 @@ async fn cutoff_freezes_scheduled_rollout_and_preview_uses_current_schedule() {
     assert_eq!(rollout.ramp_ordinal, 1);
     assert_eq!(
         rollout.cutoff_utc_ms,
-        rollout.start_utc_ms.unwrap() + 30 * 60 * 1_000
+        rollout.start_utc_ms.unwrap() + 105 * 60 * 1_000
     );
     let decision = crate::firmware::rollout::next_dispatch(
         &store.database,
@@ -395,6 +433,10 @@ async fn corrupt_artifact_and_changed_membership_fail_closed() {
     let store = open(dir.path()).await;
     seed(&store).await;
     schedule(&store).await;
+    sqlx::query("INSERT INTO settings VALUES ('firmware_rollout_curve','all')")
+        .execute(&store.database)
+        .await
+        .unwrap();
     let app = router(store.clone()).layer(Extension(Admin::for_test()));
     let sha = hex_digest(Sha256::new_with_prefix(b"abc"));
     let path = store.directory.join(sha);
@@ -447,7 +489,7 @@ async fn overview_reads_completed_attempts_without_creating_a_plan() {
     let app = router(store.clone()).layer(Extension(Admin::for_test()));
     let (status, view) = call(app, "GET", "/api/firmware/overview", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(view["ramp_minutes"], json!([30, 120]));
+    assert!(view.get("ramp_minutes").is_none());
     assert_eq!(view["seconds_per_update"], 240.0);
     assert_eq!(view["hourly"][0][1], 1);
     assert_eq!(view["hourly"][0][3], 0);
@@ -457,4 +499,46 @@ async fn overview_reads_completed_attempts_without_creating_a_plan() {
         .await
         .unwrap();
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn automatic_windows_keep_the_reserve_and_use_verified_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    seed(&store).await;
+    schedule(&store).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let (_, preview) = call(app.clone(), "GET", PREVIEW, None).await;
+    let win = &preview["window"];
+    let start = win["start_utc_ms"].as_i64().unwrap();
+    assert_eq!(win["cutoff_utc_ms"], start + 105 * 60_000);
+    assert_eq!(preview["curve"]["planned"], 1);
+    assert_eq!(preview["groups"][0]["planned_count"], 1);
+    assert_eq!(preview["groups"][1]["planned_count"], 0);
+    let (_, created) = call(app.clone(), "POST", AUTO, Some(json!({}))).await;
+    assert_eq!(created["members"].as_array().unwrap().len(), 1);
+    sqlx::raw_sql(
+        "INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state,outcome)
+         SELECT device_id,artifact_sha256,model,starting_version,target_version,'succeeded','verified'
+         FROM firmware_rollout_devices;
+         UPDATE firmware_rollout_devices SET attempt_id=last_insert_rowid(),status='succeeded';
+         UPDATE firmware_rollouts SET status='cancelled';",
+    ).execute(&store.database).await.unwrap();
+    let (_, cancelled) = call(app.clone(), "GET", PREVIEW, None).await;
+    assert!(cancelled["window"]["start_utc_ms"].as_i64().unwrap() > start);
+    assert_eq!(cancelled["curve"]["planned"], 1);
+    sqlx::query("UPDATE firmware_rollouts SET status='complete'")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    let (_, completed) = call(app.clone(), "GET", PREVIEW, None).await;
+    assert_eq!(completed["curve"]["planned"], 2);
+    assert_eq!(completed["window"], cancelled["window"]);
+    sqlx::query("UPDATE firmware_rollout_devices SET artifact_sha256=?")
+        .bind("b".repeat(64))
+        .execute(&store.database)
+        .await
+        .unwrap();
+    let (_, changed) = call(app, "GET", PREVIEW, None).await;
+    assert_eq!(changed["curve"]["planned"], 1);
 }

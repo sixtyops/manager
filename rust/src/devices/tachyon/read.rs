@@ -33,6 +33,8 @@ struct System {
     model: String,
     serial: String,
     version: Version,
+    #[serde(default)]
+    uptime: Value,
 }
 
 #[derive(Deserialize)]
@@ -115,7 +117,12 @@ pub(crate) use write::{ntp_evidence, ntp_port_allowed};
 
 pub use backup::read_config;
 
-type SessionRead = (Identity, Option<Map<String, Value>>, HeaderValue);
+type SessionRead = (
+    Identity,
+    Option<Map<String, Value>>,
+    HeaderValue,
+    Option<f64>,
+);
 
 async fn read_session(
     client: &Client,
@@ -128,7 +135,7 @@ async fn read_session(
     for attempt in 0..2 {
         let cookie = login(client, base, credential, verifier).await?;
         let read = async {
-            let identity = read_identity(
+            let (identity, uptime) = read_identity(
                 client,
                 base,
                 &cookie,
@@ -176,7 +183,7 @@ async fn read_session(
             } else {
                 None
             };
-            Ok((identity, config, cookie))
+            Ok((identity, config, cookie, uptime))
         };
         match read.await {
             Err(ReadError::SessionExpired) if attempt == 0 => {}
@@ -232,7 +239,7 @@ async fn read_identity(
     deadline: Instant,
     expected_role: Role,
     pinned_serial: Option<&str>,
-) -> Result<Identity, ReadError> {
+) -> Result<(Identity, Option<f64>), ReadError> {
     #[cfg(not(feature = "bench"))]
     let _ = pinned_serial;
     let system: SystemStatus = status(client, base, "system", cookie, verifier, deadline).await?;
@@ -280,14 +287,18 @@ async fn read_identity(
     } else {
         Vec::new()
     };
-    Ok(Identity {
-        model: system.system.model,
-        serial: system.system.serial,
-        role,
-        firmware: normalize_firmux(&system.system.version.firmux),
-        interface_macs,
-        peers: parse_peers(&wireless_document),
-    })
+    let uptime = system.system.uptime.as_f64().filter(|value| *value >= 0.0);
+    Ok((
+        Identity {
+            model: system.system.model,
+            serial: system.system.serial,
+            role,
+            firmware: normalize_firmux(&system.system.version.firmux),
+            interface_macs,
+            peers: parse_peers(&wireless_document),
+        },
+        uptime,
+    ))
 }
 
 async fn status<T: serde::de::DeserializeOwned>(

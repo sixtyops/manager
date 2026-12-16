@@ -66,6 +66,14 @@ pub(super) async fn view(
     db: &SqlitePool,
     rollout: &Rollout,
 ) -> Result<Value, (StatusCode, Json<Value>)> {
+    view_with_evidence(db, rollout, false).await
+}
+
+pub(super) async fn view_with_evidence(
+    db: &SqlitePool,
+    rollout: &Rollout,
+    evidence: bool,
+) -> Result<Value, (StatusCode, Json<Value>)> {
     Ok(json!({
         "id": rollout.id,
         "job_id": rollout.job_id,
@@ -77,7 +85,7 @@ pub(super) async fn view(
         "cutoff_utc_ms": rollout.cutoff_utc_ms,
         "held_device_id": rollout.held_device_id,
         "held_reason": rollout.held_reason,
-        "members": members(db, rollout.id).await.map_err(|error| rollout_error(&error))?,
+        "members": members(db, rollout.id, evidence).await.map_err(|error| rollout_error(&error))?,
     }))
 }
 
@@ -106,4 +114,69 @@ pub(super) async fn audit(
         )
     })?;
     Ok(())
+}
+
+#[derive(sqlx::FromRow, serde::Serialize)]
+struct CurrentRadio {
+    position: i64,
+    id: i64,
+    ip: Option<String>,
+    model: String,
+    #[serde(rename = "from")]
+    starting_version: String,
+    #[serde(rename = "to")]
+    target_version: String,
+    phase: String,
+}
+
+pub(super) async fn work(db: &SqlitePool, now: i64) -> Result<Value, (StatusCode, Json<Value>)> {
+    let unavailable = || {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cannot read active firmware work.",
+        )
+    };
+    // Find live work even if it is older than the recent history list.
+    let rows = sqlx::query(
+        "SELECT * FROM firmware_rollouts r WHERE status='running'
+         OR (status='held' AND coalesce(held_reason,'')!='cutoff')
+         OR (status='queued' AND scheduled=1 AND cutoff_utc_ms>? AND EXISTS (
+             SELECT 1 FROM armed_grants g WHERE g.plan_digest=r.plan_digest AND g.window_key=r.window_key
+             AND g.consumed_at IS NULL AND g.revoked_at IS NULL AND g.expires_at>unixepoch()))
+         ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'held' THEN 1 ELSE 2 END,
+             CASE WHEN status='queued' THEN start_utc_ms END, id DESC",
+    ).bind(now).fetch_all(db).await.map_err(|_| unavailable())?;
+    for row in rows {
+        let r = super::rollout_from(&row).map_err(|e| rollout_error(&e))?;
+        if r.status == Status::Queued && !grant_is_active(db, &r).await? {
+            continue;
+        }
+        let (total, verified): (i64, i64) =
+            sqlx::query_as("SELECT count(*),count(*) FILTER (WHERE status='succeeded') FROM firmware_rollout_devices WHERE rollout_id=?")
+                .bind(r.id)
+                .fetch_one(db)
+                .await
+                .map_err(|_| unavailable())?;
+        let current: Option<CurrentRadio> =
+            sqlx::query_as(
+                "SELECT d.position+1 AS position,d.device_id AS id,i.ip,d.model,d.starting_version,d.target_version,
+             CASE WHEN d.status='in_flight' THEN coalesce(a.state,'starting') ELSE d.status END AS phase
+             FROM firmware_rollout_devices d LEFT JOIN devices i ON i.id=d.device_id
+             LEFT JOIN firmware_attempts a ON a.id=d.attempt_id AND a.device_id=d.device_id
+             WHERE d.rollout_id=? AND (d.status!='succeeded' OR d.device_id=?)
+             ORDER BY (d.device_id=?) DESC,(d.status='in_flight') DESC,d.position LIMIT 1",
+            )
+            .bind(r.id)
+            .bind(r.held_device_id)
+            .bind(r.held_device_id)
+            .fetch_optional(db)
+            .await
+            .map_err(|_| unavailable())?;
+        return Ok(
+            json!({"id":r.id,"status":r.status.as_str(),"total":total,"verified":verified,"current":current,
+            "reason":r.held_reason,"start_utc_ms":r.start_utc_ms,"window_key":r.window_key,
+            "cutoff_utc_ms":r.cutoff_utc_ms}),
+        );
+    }
+    Ok(Value::Null)
 }

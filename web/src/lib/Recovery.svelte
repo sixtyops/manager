@@ -2,7 +2,7 @@
   import { api } from './api';
   import Confirm from './Confirm.svelte';
   import Load from './Load.svelte';
-  let { compact = false } = $props();
+  let { compact = false, children: ready } = $props();
   let generated = $state(''),
     password = $state(''),
     error = $state(''),
@@ -104,6 +104,8 @@
         {/if}
         {#if error}<p role="alert">{error}</p>{/if}
       </section>
+    {:else}
+      {@render ready?.()}
     {/if}
   {/snippet}
 </Load>

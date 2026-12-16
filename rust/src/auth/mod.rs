@@ -411,9 +411,14 @@ impl InventoryActor {
 
     #[cfg(test)]
     pub(crate) fn admin_for_test() -> Self {
+        Self::named_admin_for_test("test-admin")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn named_admin_for_test(username: &str) -> Self {
         Self(User {
             id: 2,
-            username: "test-admin".into(),
+            username: username.into(),
             role: Role::Admin,
             enabled: true,
         })
@@ -465,6 +470,26 @@ impl Admin {
         })
     }
 
+    pub(crate) async fn record_consumed_grant(
+        &self,
+        conn: &mut SqliteConnection,
+        grant_id: i64,
+    ) -> Result<(), sqlx::Error> {
+        if !crate::arming::dev_bench_grant(conn, grant_id).await? {
+            return self.record(conn, "arming.grant_consumed", grant_id).await;
+        }
+        sqlx::query(
+            "INSERT INTO audit_events(actor,request_id,action,target,detail_json)
+            VALUES (?,?,'arming.grant_consumed',?,json_object('dev_bench_key',json('true')))",
+        )
+        .bind(self.username())
+        .bind(self.request_id())
+        .bind(grant_id.to_string())
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
     /// Resolve the admin who armed this rollout plan, for worker audit.
     ///
     /// Returns `None` when no live grant from an enabled admin with a
@@ -513,7 +538,12 @@ impl Admin {
 
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
-        Self::new("test-admin".into()).unwrap()
+        Self::named_for_test("test-admin")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn named_for_test(username: &str) -> Self {
+        Self::new(username.into()).unwrap()
     }
 }
 

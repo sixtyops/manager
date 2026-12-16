@@ -14,6 +14,7 @@ use std::{
     net::IpAddr,
 };
 
+mod curve;
 mod hold;
 
 #[derive(sqlx::FromRow)]
@@ -88,8 +89,17 @@ impl Device {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+struct FleetVersions {
+    total: usize,
+    on_target: usize,
+    without_target: usize,
+}
+
 #[derive(Default)]
 struct Plan {
+    fleet: FleetVersions,
+    curve: curve::Curve,
     groups: Vec<Value>,
     members: Vec<Target>,
     approvals: BTreeMap<(String, String, String), Match>,
@@ -97,7 +107,7 @@ struct Plan {
     held_families: HashSet<String>,
 }
 
-async fn resolve(conn: &mut SqliteConnection) -> Result<Plan, Error> {
+async fn resolve(conn: &mut SqliteConnection, start: i64) -> Result<Plan, Error> {
     let mut catalogs = Vec::new();
     for family in sources::families() {
         catalogs.push(targets::catalog(conn, family).await?);
@@ -110,21 +120,26 @@ async fn resolve(conn: &mut SqliteConnection) -> Result<Plan, Error> {
             coalesce(length(trim(d.verified_serial))>0 AND length(d.pinned_fingerprint)=32,0) AS verified
          FROM devices d LEFT JOIN devices p ON p.id=d.parent_device_id ORDER BY d.id",
     )
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
     .await?;
     let mut plan = Plan {
         held_families,
         ..Plan::default()
     };
     let mut groups = BTreeMap::new();
+    plan.fleet.total = devices.len();
     for device in &devices {
         let Some(catalog) = catalogs.iter().find(|c| {
             c.family.vendor == device.vendor && c.family.models.contains(&device.model.as_str())
         }) else {
+            plan.fleet.without_target += 1;
             continue;
         };
         let version = catalog.target().map(|i| i.version.as_str());
-        if version.is_some() && policy::canonical_version(&device.running).as_deref() == version {
+        if version.is_none() {
+            plan.fleet.without_target += 1;
+        } else if policy::canonical_version(&device.running).as_deref() == version {
+            plan.fleet.on_target += 1;
             continue;
         }
         let reason = if plan.held_families.contains(catalog.family.family) {
@@ -168,6 +183,7 @@ async fn resolve(conn: &mut SqliteConnection) -> Result<Plan, Error> {
         group.push(device.id);
     }
     serial_order(&mut plan.members);
+    let selected = curve::select(conn, &mut plan, start).await?;
     for ((_, kind, vendor, family, model, running_version, target_version, blocked_reason), ids) in
         groups
     {
@@ -176,7 +192,7 @@ async fn resolve(conn: &mut SqliteConnection) -> Result<Plan, Error> {
             .first()
             .is_some_and(|t| ids.contains(&t.device_id));
         plan.groups.push(json!({"kind":kind,"vendor":vendor,"family":family,"model":model,"running_version":running_version,
-        "target_version":target_version,"blocked_reason":blocked_reason,"device_count":ids.len(),"canary":canary}));
+        "target_version":target_version,"blocked_reason":blocked_reason,"device_count":ids.len(),"planned_count":ids.iter().filter(|id| selected.contains(id)).count(),"canary":canary}));
     }
     plan.groups.sort_by_key(|g| g["canary"] != true);
     Ok(plan)
@@ -226,27 +242,13 @@ async fn has_unresolved_failure(
             SELECT 1 FROM firmware_rollouts r
             WHERE r.scheduled=1
               AND r.status IN ('held','cancelled')
-              AND ((r.status='held' OR r.window_key=?)
-                   AND r.held_reason IS NOT NULL AND r.held_reason!='cutoff'
-                OR EXISTS (SELECT 1 FROM firmware_rollout_devices d
-                           WHERE d.rollout_id=r.id AND d.status='failed'
-                             AND (r.status='held' OR r.window_key=?
-                               OR NOT EXISTS (SELECT 1 FROM firmware_attempts a
-                                              WHERE a.device_id=d.device_id
-                                                AND a.artifact_sha256=d.artifact_sha256
-                                                AND a.model=d.model
-                                                AND a.target_version=d.target_version
-                                                AND a.state='succeeded' AND a.outcome='verified'
-                                                AND a.updated_at>coalesce((SELECT f.updated_at
-                                                                           FROM firmware_attempts f
-                                                                           WHERE f.id=d.attempt_id),r.updated_at)
-                                                AND a.id=(SELECT max(latest.id)
-                                                          FROM firmware_attempts latest
-                                                          WHERE latest.device_id=d.device_id))))
-              )
+              AND (r.status='held' OR r.window_key=?)
+              AND (r.held_reason!='cutoff' OR EXISTS (
+                  SELECT 1 FROM firmware_rollout_devices d
+                  WHERE d.rollout_id=r.id AND d.status='failed'
+              ))
         )",
     )
-    .bind(window_key)
     .bind(window_key)
     .fetch_one(&mut *conn)
     .await?)
@@ -257,17 +259,29 @@ pub(crate) async fn preview(
     Extension(_): Extension<Admin>,
 ) -> Result<Json<Value>, Error> {
     let mut tx = store.database.begin().await?;
-    let mut plan = resolve(&mut tx).await?;
-    let window =
-        match schedule::resolve_next(&mut *tx, Timestamp::now().as_millisecond(), Some(1)).await {
-            Ok(w) => w,
-            Err(schedule::ScheduleError::Disabled) => {
-                return Ok(Json(
-                    json!({"window":{"enabled":false},"groups":plan.groups,"rollout":null}),
-                ));
-            }
-            Err(e) => return Err(Error::Conflict(e.message())),
-        };
+    let window = curve::window(&mut tx).await;
+    let mut plan = resolve(
+        &mut tx,
+        window.as_ref().map_or(i64::MIN, |w| w.start_utc_ms),
+    )
+    .await?;
+    let window = match window {
+        Ok(w) => w,
+        Err(schedule::ScheduleError::Disabled) => {
+            return Ok(Json(
+                json!({"window":{"enabled":false},"fleet":plan.fleet,"groups":plan.groups,"rollout":null,"curve":plan.curve}),
+            ));
+        }
+        Err(e) => return Err(Error::Conflict(e.message())),
+    };
+    let selection = persistence::digest(
+        0,
+        &window.window_key,
+        Some(window.start_utc_ms),
+        window.cutoff_utc_ms,
+        true,
+        &plan.members,
+    );
     let (current, drift_reason) = match existing(&mut tx, &window, &plan).await {
         Ok(current) => (current, None),
         Err(Error::Conflict(reason)) => (None, Some(reason)),
@@ -280,6 +294,7 @@ pub(crate) async fn preview(
                 group["blocked_reason"] = json!(reason);
             }
             group["canary"] = json!(false);
+            group["planned_count"] = json!(0);
         }
     }
     tx.commit().await?;
@@ -296,7 +311,7 @@ pub(crate) async fn preview(
     Ok(Json(
         json!({"window":{"enabled":true,"window_key":window.window_key,"start_utc_ms":window.start_utc_ms,
         "window_end_utc_ms":window.window_end_utc_ms,"cutoff_utc_ms":window.cutoff_utc_ms,"timezone":window.timezone},
-        "rollout":rollout,"groups":plan.groups}),
+        "selection":selection,"now_ms":Timestamp::now().as_millisecond(),"curve":plan.curve,"rollout":rollout,"fleet":plan.fleet,"groups":plan.groups}),
     ))
 }
 
@@ -307,7 +322,12 @@ pub(crate) async fn create(
 ) -> Result<Response, Error> {
     let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
     let mut read = store.database.begin().await?;
-    let images = resolve(&mut read).await?.images;
+    let initial_window = curve::window(&mut read)
+        .await
+        .map_err(|e| Error::Conflict(e.message()))?;
+    let images = resolve(&mut read, initial_window.start_utc_ms)
+        .await?
+        .images;
     read.commit().await?;
     for (sha, size) in &images {
         if !super::super::check_blob(&store, sha, *size).await? {
@@ -323,10 +343,13 @@ pub(crate) async fn create(
     {
         return Err(Error::Conflict("Global Stop is active."));
     }
-    let window = schedule::resolve_next(&mut *tx, Timestamp::now().as_millisecond(), Some(1))
+    let window = curve::window(&mut tx)
         .await
         .map_err(|e| Error::Conflict(e.message()))?;
-    let plan = resolve(&mut tx).await?;
+    if initial_window != window {
+        return Err(Error::Conflict("The window changed. Refresh the plan."));
+    }
+    let plan = resolve(&mut tx, window.start_utc_ms).await?;
     if plan.members.is_empty() {
         return Err(Error::Conflict("No eligible radios."));
     }

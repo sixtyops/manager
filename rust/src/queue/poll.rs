@@ -249,10 +249,10 @@ impl<A: ClaimAudit> Queue<A> {
         device: i64,
         now: ClockReading,
     ) -> Result<bool, QueueError> {
-        // A device can move sites while the original site still owns its flash.
+        // Block reads during an active flash or interrupted write, even if the device moved sites.
         if sqlx::query_scalar::<_, bool>(
             concat!(
-                "SELECT ", crate::firmware::leases::pending_firmware_recovery!("?1"),
+                "SELECT ", crate::firmware::leases::pending_firmware_recovery!("?1", false),
                 " OR EXISTS (SELECT 1 FROM firmware_attempts a JOIN queue_site_leases l
                   ON l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*')
                   WHERE a.device_id=?1)"

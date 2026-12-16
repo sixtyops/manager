@@ -12,10 +12,34 @@ For detailed recovery signals, bridge tables, and dual-address behavior, see [do
 
 ## Discovery and Authentication
 
-- **TLS quirks:** Embedded self-signed certs (`CA:TRUE` supported by `read_contract::tls`). TNS-100 v1 uses RSA-1024 (`#1506`).
+- **TLS:** `read_contract::tls` supports pinned self-signed certificates, including those with `CA:TRUE`.
 - **Unauthenticated probe:** Fallback probe in `polling/vendors.rs::identify()` via `tachyon_reader::identify()` after Ubiquiti and Cambium return `404`.
 - **Auth mechanism:** Session cookie (`SET_COOKIE` / `COOKIE`) over pinned HTTPS.
 - **Return contract:** Canonical `Result<ReadOutcome, ReadError>`.
+
+### TLS certificates and handshake signatures
+
+| Hardware and firmware | Self-signed leaf observed on hardware | TLS 1.2 handshake signature |
+| --- | --- | --- |
+| Radio through `1.15.1` (stable `1.15.1.55177`) | Stock X.509 v1, RSA-1024, no extensions. `O=8DEVICES UAB`, `CN=8DEVICES Products Root CA` | `rustls` negotiates `rsa_pss_rsae_sha384` (`SignatureScheme::RSA_PSS_SHA384`). Default `openssl s_client` negotiates `rsa_pss_rsae_sha256` (`SignatureScheme::RSA_PSS_SHA256`). |
+| Radio from `1.15.2` (beta `1.15.2.55273`) | Per-device certificate. `O=Tachyon Networks Inc`, `CN=<serial>` | Not recorded |
+| `TNS-100` switch | X.509 v1, RSA-1024 | `RSA_PKCS1_SHA256` |
+
+On `1.15.1.55177`, the client's `signature_algorithms` order matters.
+`rustls` offers `RSA_PSS_SHA512`, `RSA_PSS_SHA384`, then `RSA_PSS_SHA256`.
+The 1024-bit key cannot fit a TLS RSA-PSS signature with SHA-512, so the
+radio selects SHA-384. [Test both client orders](../vendor-onboarding.md#tls-checks-before-driver-development-and-deployment).
+
+Every upgrade or downgrade between `1.15.1` and `1.15.2` changes the radio's
+TLS leaf certificate on reboot. Steady-state polls and config writes fail
+closed on `certificate_changed`.
+
+In [#1523](https://github.com/sixtyops/manager/pull/1523), Manager can rotate
+the pin only during an active firmware attempt that the operator armed.
+Manager must first prove reboot and authenticate the radio. The reported
+serial, model, vendor and running version must match `verified_serial`,
+`model`, `vendor` and `target_version` exactly. Manager logs
+`device.tls_pin.rotated_during_firmware` in the audit log when it rotates the pin.
 
 ## Identity and Role Parsing
 
@@ -40,7 +64,18 @@ For detailed recovery signals, bridge tables, and dual-address behavior, see [do
 ## Firmware Rollout (Stage 3)
 
 - **Image naming / family pattern:** `tna-30x-` for `TNA-301`, `TNA-302`, `TNA-303X`; `tna-303l-` for `TNA-303L`, `TNA-303L-65`.
-- **Dual-bank / reboot behavior:** Single-bank default, 300s stage timeout (`#1398`), verify active bank + running version after reboot.
+- **Bank and timeout:** Manager updates one bank by default. Staging times out after 300 seconds.
+
+### Update and reboot sequence
+
+**Never send `POST /cgi.lua/reboot` after `POST /cgi.lua/update`.** A second
+reboot interrupts the flash or bank switch. See
+[#1522](https://github.com/sixtyops/manager/issues/1522).
+
+1. Read `system.uptime` from `GET /cgi.lua/status?type=system` and save it as the baseline.
+2. Send `POST /cgi.lua/update` with `{"reset":false,"force":false}`. The radio flashes the inactive bank and reboots.
+3. Wait for a connection drop or `system.uptime < baseline` to prove reboot.
+4. Only then verify the active bank and running firmware version.
 
 ## Known Hardware Quirks
 
