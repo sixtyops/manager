@@ -66,11 +66,6 @@ async fn explicit_dev_bench_can_plan_two_ap_hops_in_one_window() {
             })
         };
         let admin = Extension(Admin::for_test());
-        assert!(
-            create_rollout(State(store.clone()), admin.clone(), request())
-                .await
-                .is_err()
-        );
         let (status, Json(rollout)) = create_rollout(
             State(store.clone().with_dev_firmware_bench(true)),
             admin,

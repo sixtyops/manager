@@ -41,8 +41,13 @@ pub(in crate::firmware) fn protocol_allowed(
 
 pub(super) fn model_proven(vendor: &str, model: &str) -> bool {
     vendor == "tachyon"
-        || crate::devices::registry::find_model(vendor, model)
-            .is_some_and(|spec| spec.supports_firmware)
+        || crate::devices::registry::find_model(vendor, model).is_some_and(|spec| {
+            spec.supports_firmware
+                || matches!(
+                    (spec.vendor, spec.model),
+                    ("ubiquiti", "Wave-AP-Micro") | ("cambium", "ePMP AC")
+                )
+        })
 }
 
 impl Protocol {
@@ -280,13 +285,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn production_model_proof_is_specific_to_the_vendor_and_model() {
+        assert!(model_proven("ubiquiti", "Wave-AP-Micro"));
+        assert!(model_proven("cambium", "ePMP AC"));
+        assert!(!model_proven("ubiquiti", "Wave-Nano"));
+        assert!(!model_proven("cambium", "ePMP AX"));
+        assert!(!model_proven("cambium", "Wave-AP-Micro"));
+        assert!(!model_proven("ubiquiti", "unknown"));
+    }
+
+    #[test]
     fn native_protocol_selection_uses_runtime_versions_and_known_models() {
-        for (vendor, model, running, target, accepted) in [
-            ("ubiquiti", "Wave-AP-Micro", "4.1.0", "4.1.2", true),
-            ("cambium", "ePMP AC", "4.8.0", "5.7.2", true),
-            ("cambium", "ePMP AX", "5.12.0", "5.13.0-RC28", true),
-            ("cambium", "unknown", "4.8.0", "5.7.2", false),
-            ("ubiquiti", "Wave-AP-Micro", "4.1.0", "invalid", false),
+        for (vendor, model, running, target, bench_allowed, prod_allowed) in [
+            ("ubiquiti", "Wave-AP-Micro", "4.1.0", "4.1.2", true, true),
+            ("cambium", "ePMP AC", "4.6.2STA", "4.8.0", true, true),
+            ("cambium", "ePMP AX", "5.12.0", "5.13.0-RC28", true, false),
+            ("cambium", "unknown", "4.8.0", "5.7.2", false, false),
+            (
+                "ubiquiti",
+                "Wave-AP-Micro",
+                "4.1.0",
+                "invalid",
+                false,
+                false,
+            ),
         ] {
             let versions = Versions {
                 model,
@@ -296,10 +318,14 @@ mod tests {
             };
             assert_eq!(
                 protocol_allowed(vendor, versions, true),
-                accepted,
+                bench_allowed,
                 "{model}"
             );
-            assert!(!protocol_allowed(vendor, versions, false), "{model}");
+            assert_eq!(
+                protocol_allowed(vendor, versions, false),
+                prod_allowed,
+                "{model}"
+            );
         }
     }
 }

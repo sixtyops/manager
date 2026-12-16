@@ -543,3 +543,82 @@ async fn automatic_windows_keep_the_reserve_and_use_verified_history() {
     assert_eq!(changed["curve"]["planned"], 1);
 }
 mod wave_source;
+
+async fn seed_cambium_stepping_stone(store: &Store) -> serde_json::Value {
+    seed(store).await;
+    schedule(store).await;
+    sqlx::raw_sql(
+        "UPDATE devices SET vendor='cambium', model='ePMP AC',
+             firmware_version=CASE id WHEN 1 THEN '4.6.2STA' ELSE '5.11.1' END,
+             measured_status='online', observed_at=unixepoch();
+         UPDATE firmware_artifacts SET filename='epmp-ac-4.8.0-r1-20000101-image.tar.gz'
+             WHERE sha256=(SELECT sha256 FROM firmware_releases WHERE channel='stable');
+         UPDATE firmware_artifacts SET filename='epmp-ac-5.12.0-r1-20000101-image.tar.gz'
+             WHERE sha256=(SELECT sha256 FROM firmware_releases WHERE channel='beta');
+         UPDATE firmware_releases SET vendor='cambium', family='epmp-ac',
+             version=CASE channel WHEN 'stable' THEN '4.8.0' ELSE '5.12.0' END,
+             channel='stable';",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    json!({"vendor":"cambium","family":"epmp-ac","version":"4.8.0","allow_downgrade":false})
+}
+
+#[tokio::test]
+async fn mixed_cambium_versions_pin_and_plan_only_the_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    let pin = seed_cambium_stepping_stone(&store).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+
+    let (status, family) = call(app.clone(), "POST", TARGETS, Some(pin)).await;
+    assert_eq!(status, StatusCode::OK, "{family}");
+    assert_eq!(family["latest_stable"]["version"], "5.12.0");
+    assert_eq!(family["target"]["version"], "4.8.0");
+    assert_eq!(family["target"]["pinned"], true);
+    assert_eq!(family["target"]["downgrade_confirmed"], false);
+    assert_eq!(family["releases"][1]["requires_downgrade"], false);
+
+    let (status, preview) = call(app.clone(), "GET", PREVIEW, None).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["groups"][0]["running_version"], "4.6.2STA");
+    assert_eq!(preview["groups"][0]["planned_count"], 1);
+    assert_eq!(preview["groups"][1]["running_version"], "5.11.1");
+    assert_eq!(preview["groups"][1]["planned_count"], 0);
+
+    let (status, rollout) = call(app, "POST", AUTO, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{rollout}");
+    let members = rollout["members"].as_array().unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0]["device_id"], 1);
+}
+
+#[tokio::test]
+async fn cambium_downgrade_requires_confirmation_without_an_online_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    let mut pin = seed_cambium_stepping_stone(&store).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+
+    for (running, status) in [
+        ("4.6.2STA", "offline"),
+        ("4.8", "online"),
+        ("5.10.3", "online"),
+    ] {
+        sqlx::query("UPDATE devices SET firmware_version=?, measured_status=? WHERE id=1")
+            .bind(running)
+            .bind(status)
+            .execute(&store.database)
+            .await
+            .unwrap();
+        let (status, error) = call(app.clone(), "POST", TARGETS, Some(pin.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "downgrade_requires_confirmation");
+    }
+
+    pin["allow_downgrade"] = json!(true);
+    let (status, family) = call(app, "POST", TARGETS, Some(pin)).await;
+    assert_eq!(status, StatusCode::OK, "{family}");
+    assert_eq!(family["target"]["downgrade_confirmed"], true);
+}

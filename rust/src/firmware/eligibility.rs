@@ -294,14 +294,21 @@ mod tests {
     }
 
     #[test]
-    fn release_approval_alone_cannot_admit_wave_or_epmp_firmware() {
+    fn release_approval_alone_cannot_admit_unproven_models() {
         let now = Timestamp::now();
-        for (vendor, model) in [("ubiquiti", "Wave-AP"), ("cambium", "ePMP AC")] {
+        for (vendor, model, starting, target) in [
+            ("ubiquiti", "Wave-AP", "4.1.0", "4.1.2"),
+            ("cambium", "ePMP AX", "5.12.0", "5.13.0-RC28"),
+        ] {
             let (mut approval, mut candidate) = tuple();
             approval.vendor = vendor.into();
             candidate.vendor = vendor.into();
             approval.model = model.into();
             candidate.model = model.into();
+            approval.starting_version = starting.into();
+            candidate.starting_version = starting.into();
+            approval.target_version = target.into();
+            candidate.target_version = target.into();
             let observed = read(model, &candidate.starting_version, now);
             assert_eq!(
                 check_eligibility(&approval, &candidate, Some(&observed), now),
