@@ -36,7 +36,24 @@
 
 ## Firmware Rollout (Stage 3)
 
-- **Status:** Unverified on dev bench; `supports_firmware: false` and excluded in `rust/src/firmware/rollout/mod.rs`.
+Manager keeps `supports_firmware: false`. These lab observations do not
+authorize rollout.
+
+### Wave AP Micro stepping stones
+
+| Running version | Next version tested | Manager backup |
+| --- | --- | --- |
+| 4.1.0 | 4.1.2 | [4.1.0](fixtures/ubiquiti/wave/ap-micro-4.1.0.json) |
+| 4.1.2 | 4.1.3-RC2 | [4.1.2](fixtures/ubiquiti/wave/ap-micro-4.1.2.json) |
+| 4.1.3-RC2 | End of run | [4.1.3-RC2](fixtures/ubiquiti/wave/ap-micro-4.1.3-RC2.json) |
+
+The TLS pin stayed the same on both upgrades. Flash and reboot took about
+148 seconds end to end. Recognize `idle` from `GET /api/v1.0/system/upgrade`.
+After upload, hold on `idle`. It does not confirm that the image staged.
+
+The radio exports `system.cfg` as plain text. Do not parse that file as JSON.
+The linked JSON fixtures contain the scrubbed `config_json.native` object
+from each Manager backup. All three had the same keys.
 
 ## Known Hardware Quirks
 

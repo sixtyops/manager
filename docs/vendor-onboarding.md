@@ -4,6 +4,25 @@
 
 Start with [.claude/skills/vendor-driver/SKILL.md](../.claude/skills/vendor-driver/SKILL.md) for Track A (new model, 1 PR) vs. Track B (new vendor, 3 stages). For live dev-host testing and hardware access, follow [dev-hardware-validation.md](dev-hardware-validation.md).
 
+## Vendor add requirements
+
+Apply these checks to every vendor and hardware family.
+
+1. Follow the [hardware SOP](dev-hardware-validation.md). Under an authorized
+   run brief, step the same lab radio through each major release and required
+   intermediate version. Repeat for each role with a different upgrade path.
+2. Record each source and target version in the vendor sheet. Check login,
+   logout, TLS negotiation, certificate and pin changes, upload and activation,
+   reboot time, running version and config export format. Compare backup keys
+   with the previous version on that radio.
+3. Commit one scrubbed config backup per family, role and tested version under
+   `docs/vendors/fixtures/<vendor>/<family>/`. Use JSON or the vendor's native
+   format. Link each fixture from the matrix. Keep raw captures outside Git.
+4. Remove capture metadata, credentials, hashes, keys and certificates. Replace
+   identifiers, names, locations and addresses with synthetic values. Use
+   TEST-NET addresses and documentation MACs. Check keys and values for private
+   data and compare the structure with the capture before staging.
+
 ## 1. Vendor Status Matrix
 
 Capabilities below reflect `main` (`rust/src/devices/registry.rs`). Do not flip a capability flag to `true` until live bench proof with two read-backs exists for that exact model.
@@ -11,13 +30,12 @@ Capabilities below reflect `main` (`rust/src/devices/registry.rs`). Do not flip 
 | Vendor | Family | Models on `main` | Roles | Transport | Stage 1 (Poll / Backup / SNMP) | Stage 2 (Config Write) | Stage 3 (Firmware) | Spec Sheet |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `tachyon` | `tachyon` | `TNA-301`, `TNA-303X`, `TNA-303L-65` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Proven (`TNA-301`, `TNA-303X`, `TNA-303L-65`) | Proven (`TNA-301`, `TNA-303X`) | [tachyon.md](vendors/tachyon.md) |
-| `cambium` | `epmp` | `ePMP 4600`, `ePMP 4616` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Held (`false`) | Held (`false`) | [cambium.md](vendors/cambium.md) |
+| `cambium` | `epmp-ac`, `epmp-ax` | `ePMP AC`, `ePMP AX` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Held (`false`) | Held (`false`) | [cambium.md](vendors/cambium.md) |
 | `ubiquiti` | `wave` | `Wave-Nano`, `Wave-AP`, `Wave-AP-Micro` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Held (`false`) | Held (`false`) | [ubiquiti.md](vendors/ubiquiti.md) |
 | `mikrotik` | `routeros` | `CHR` | Router | Pinned SSH (TLS REST retiring in `#1509`) | Poll only (`supports_backup: false`, `supports_snmp_location: false`) | Held (`false`) | Held (`false`) | [mikrotik.md](vendors/mikrotik.md) |
 
 In-flight structural refactors to coordinate with before adding a new vendor:
 - `#1508` / `#1510`: generate poll SQL from `ModelSpec.roles` and store roles in `device_roles` instead of a SQLite `CHECK` list.
-- `#1501`: Cambium generation-based identification so new ePMP SKUs onboard without per-SKU hardcoding.
 - `#1509`: MikroTik RouterOS pinned-SSH-only transport (removes `rest.rs`).
 
 ## 2. Integration Touchpoint Matrix
