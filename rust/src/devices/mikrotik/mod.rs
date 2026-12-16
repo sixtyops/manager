@@ -50,13 +50,8 @@ async fn read_ssh(target: &Target<'_>, credential: &Credential<'_>) -> Result<Id
     let [resource, routerboard, license, ethernet, neighbor] = ssh::READ_COMMANDS;
     let board =
         read::Resource::cli(&session.read(resource).await?)?.verify(target.expected, false)?;
-    let (command, key) = if board.chr() {
-        (license, "system-id")
-    } else {
-        (routerboard, "serial-number")
-    };
-    let output = session.read(command).await?;
-    let mut identity = board.identity(read::property(&output, key)?, target.expected)?;
+    let command = if board.chr() { license } else { routerboard };
+    let mut identity = board.ssh_identity(&session.read(command).await?, target.expected)?;
     let (macs, peers) = read::cli_links(
         &session.read(ethernet).await?,
         &session.read(neighbor).await?,
@@ -67,8 +62,11 @@ async fn read_ssh(target: &Target<'_>, credential: &Credential<'_>) -> Result<Id
 }
 
 #[cfg(test)]
-pub(crate) fn ssh_fixture(command: &str) -> Option<&'static str> {
+pub(crate) fn ssh_fixture(command: &str, hex_s: bool) -> Option<&'static str> {
     match command {
+        "/system resource print" if hex_s => Some(include_str!("fixtures/hex-resource.txt")),
+        "/system routerboard print" if hex_s => Some(include_str!("fixtures/hex-routerboard.txt")),
+        "/system license print" if hex_s => None,
         "/system resource print" => {
             Some("version: 6.49.18 (long-term)\r\nboard-name: CHR\r\nplatform: MikroTik\r\n")
         }

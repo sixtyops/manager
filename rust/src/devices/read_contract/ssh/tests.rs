@@ -21,6 +21,7 @@ pub(crate) struct Fake {
     pub(crate) logins: Arc<AtomicUsize>,
     commands: Arc<AtomicUsize>,
     reject: bool,
+    hex_s: bool,
     version: Option<&'static str>,
 }
 
@@ -80,6 +81,13 @@ impl Fake {
         }
     }
 
+    pub(crate) fn hex_s() -> Self {
+        Self {
+            hex_s: true,
+            ..Self::routeros_v7()
+        }
+    }
+
     fn respond(
         &self,
         channel: ChannelId,
@@ -89,7 +97,7 @@ impl Fake {
         if let Some(version) = self.version {
             let response = std::str::from_utf8(command)
                 .ok()
-                .and_then(crate::mikrotik::ssh_fixture);
+                .and_then(|cmd| crate::mikrotik::ssh_fixture(cmd, self.hex_s));
             if let Some(body) = response {
                 session.channel_success(channel)?;
                 session.data(

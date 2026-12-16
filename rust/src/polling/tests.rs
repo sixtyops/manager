@@ -1733,10 +1733,14 @@ async fn https_disabled_poll_saves_last_error_then_clears_when_https_returns() {
 
 #[tokio::test]
 async fn ssh_only_discovery_and_key_change_stay_on_the_approved_endpoint() {
-    use crate::{read_contract::Role, ssh::tests::Fake};
+    use crate::ssh::tests::Fake;
+    check_ssh_discovery(Fake::routeros(), "CHR").await;
+    check_ssh_discovery(Fake::hex_s(), "E60iUGS").await;
+}
 
+async fn check_ssh_discovery(fake: crate::ssh::tests::Fake, model: &str) {
+    use crate::read_contract::Role;
     let (_root, database, inventory, _) = onboarding_fixture().await;
-    let fake = Fake::routeros();
     let (ssh, pin) = fake.serve("SSH-2.0-ROSSSH").await;
     let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     http.set_nonblocking(true).unwrap();
@@ -1767,7 +1771,7 @@ async fn ssh_only_discovery_and_key_change_stay_on_the_approved_endpoint() {
     let (_, result) = observe(&inventory, &device, deadline).await;
     assert!(
         matches!(result, PollResult::Verified { discovered: Some(found), .. }
-        if found.role == Role::Router && found.vendor == "mikrotik" && found.model == "CHR")
+        if found.role == Role::Router && found.vendor == "mikrotik" && found.model == model)
     );
     assert_eq!(fake.logins.load(Ordering::Relaxed), 1);
 

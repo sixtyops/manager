@@ -68,3 +68,8 @@ x509-cert = { version = "0.2", features = ["pem"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util"] }
+
+[[example]]
+name = "mikrotik_read"
+test = true
+required-features = ["bench"]

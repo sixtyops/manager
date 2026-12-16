@@ -122,3 +122,32 @@ async fn ssh_only_chr_requires_host_key_then_reads_v6_and_v7() -> Result<(), Rea
     }
     Ok(())
 }
+
+#[test]
+fn hex_s_requires_matching_arm_board_and_serial_over_ssh() -> Result<(), ReadError> {
+    let resource = include_str!("fixtures/hex-resource.txt");
+    let hardware = include_str!("fixtures/hex-routerboard.txt");
+    let expected = ExpectedIdentity {
+        model: "E60iUGS".into(),
+        role: Role::Router,
+        verified_serial: Some("FixtureHex01".into()),
+    };
+    let parsed = Resource::cli(resource)?;
+    assert!(parsed.verify(&discovery(), true).is_err());
+    assert!(Resource::cli(&resource.replace("arm", "mmips")).is_err());
+    let board = parsed.verify(&expected, false)?;
+    let identity = board.ssh_identity(hardware, &expected)?;
+    assert_eq!(identity.model, "E60iUGS");
+    assert_eq!(identity.firmware, "7.20.8");
+    assert_eq!(identity.serial, "FixtureHex01");
+    for invalid in [
+        hardware.replace("E60iUGS", "RB760iGS"),
+        hardware.replace("yes", "no"),
+        hardware.replace("FixtureHex01", "Replaced"),
+        format!("{hardware}model: E60iUGS\n"),
+        hardware.replace("serial-number", "system-id"),
+    ] {
+        assert!(board.ssh_identity(&invalid, &expected).is_err());
+    }
+    Ok(())
+}

@@ -1,4 +1,4 @@
-//! Feature-gated, read-only hardware proof for the Rust CPE relocation poller.
+//! Feature-gated, read-only hardware checks for the Manager device readers.
 
 use std::{
     collections::HashMap,
@@ -440,6 +440,59 @@ async fn insert_device(pool: &SqlitePool, device: DeviceSeed<'_>) -> Result<i64,
     Ok(id)
 }
 
+/// Verify the hEX S in two independent SSH sessions and return its `RouterOS` version.
+///
+/// # Errors
+///
+/// Stop on the first failed read or a change in key, model, serial or version.
+pub async fn verify_hex(
+    ip: IpAddr,
+    pin: crate::read_contract::Fingerprint,
+    credential: &crate::read_contract::Credential<'_>,
+) -> Result<String, crate::read_contract::ReadError> {
+    verify_hex_at(
+        (ip, crate::transport::Transport::Ssh.port()).into(),
+        pin,
+        credential,
+    )
+    .await
+}
+
+async fn verify_hex_at(
+    address: std::net::SocketAddr,
+    pin: crate::read_contract::Fingerprint,
+    credential: &crate::read_contract::Credential<'_>,
+) -> Result<String, crate::read_contract::ReadError> {
+    use crate::read_contract::{ExpectedIdentity, ReadError, ReadOutcome, Role, Target};
+    use crate::transport::Transport;
+
+    let mut expected = ExpectedIdentity {
+        model: "E60iUGS".into(),
+        role: Role::Router,
+        verified_serial: None,
+    };
+    let mut version = String::new();
+    for _ in 0..2 {
+        let target = Target {
+            address,
+            approved_pin: Some(pin),
+            expected: &expected,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(15),
+        };
+        let ReadOutcome::Verified { identity, .. } =
+            crate::mikrotik::poll(Transport::Ssh, target, credential).await?
+        else {
+            return Err(ReadError::IdentityMismatch);
+        };
+        if expected.verified_serial.is_some() && identity.firmware != version {
+            return Err(ReadError::IdentityMismatch);
+        }
+        expected.verified_serial = Some(identity.serial);
+        version = identity.firmware;
+    }
+    Ok(version)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -450,6 +503,38 @@ mod tests {
         Inputs, expected_ap_model, move_readback_mismatches, read_access_file, read_inputs_from,
         seed_runtime,
     };
+
+    #[tokio::test]
+    async fn hex_requires_trust_and_two_fresh_logins() {
+        use crate::{read_contract::Credential, ssh::tests::Fake};
+        use std::sync::atomic::Ordering;
+        let fake = Fake::hex_s();
+        let (addr, pin) = fake.serve("SSH-2.0-ROSSSH").await;
+        let credential = Credential {
+            username: "fixture",
+            password: "fixture",
+        };
+        let mut wrong = pin;
+        wrong[0] ^= 1;
+        assert!(
+            super::verify_hex_at(addr, wrong, &credential)
+                .await
+                .is_err()
+        );
+        assert_eq!(fake.logins.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            super::verify_hex_at(addr, pin, &credential)
+                .await
+                .as_deref()
+                .ok(),
+            Some("7.20.8")
+        );
+        assert_eq!(fake.logins.load(Ordering::Relaxed), 2);
+        let chr = Fake::routeros_v7();
+        let (addr, pin) = chr.serve("SSH-2.0-ROSSSH").await;
+        assert!(super::verify_hex_at(addr, pin, &credential).await.is_err());
+        assert_eq!(chr.logins.load(Ordering::Relaxed), 1);
+    }
 
     #[tokio::test]
     async fn seeded_ap_is_due_for_the_single_bench_poll() {

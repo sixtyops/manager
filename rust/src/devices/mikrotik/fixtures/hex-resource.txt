@@ -1,0 +1,4 @@
+version: 7.20.8 (long-term)
+architecture-name: arm
+board-name: hEX S
+platform: MikroTik
