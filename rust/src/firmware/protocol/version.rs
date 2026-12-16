@@ -47,11 +47,13 @@ fn split<'a>(vendor: &str, value: &'a str) -> Option<(NativeVersion, &'a str, &'
         .unwrap_or(&value[..numeric]);
     let suffix = &value[core.len()..];
     let mut parts = core.split('.');
-    let release = [
-        number(parts.next()?)?,
-        number(parts.next()?)?,
-        number(parts.next()?)?,
-    ];
+    let major = number(parts.next()?)?;
+    let minor = number(parts.next()?)?;
+    let patch = match parts.next() {
+        Some(value) => number(value)?,
+        None if vendor == "cambium" => 0,
+        None => return None,
+    };
     let build = match parts.next() {
         Some(value) => Some(number(value)?),
         None => None,
@@ -62,7 +64,7 @@ fn split<'a>(vendor: &str, value: &'a str) -> Option<(NativeVersion, &'a str, &'
     let (channel, sta, tail) = qualifier(vendor, suffix)?;
     Some((
         NativeVersion {
-            release,
+            release: [major, minor, patch],
             build,
             channel,
             sta,
@@ -126,6 +128,19 @@ mod tests {
         assert!(!matches("ubiquiti", "4.1.3-RC2", "4.1.3"));
         assert!(!matches("cambium", "5.12.0-beta2", "5.12.0"));
         assert!(!matches("cambium", "4.6.2STA", "4.6.2"));
+    }
+
+    #[test]
+    fn cambium_two_part_versions_imply_a_zero_patch() {
+        assert!(matches("cambium", "4.8.0", "4.8"));
+        assert!(matches("cambium", "5.13.0-RC28", "5.13-RC28"));
+        assert!(!matches("cambium", "5.13.0-RC28", "5.13"));
+        assert!(!matches("cambium", "4.8.0", "4.8.1"));
+        assert!(!matches("cambium", "4.8.0", "4.8.0.1"));
+        for value in ["4", "4.8.", "4.08", "4..8", "4.8-extra"] {
+            assert!(NativeVersion::parse("cambium", value).is_none(), "{value}");
+        }
+        assert!(NativeVersion::parse("ubiquiti", "4.8").is_none());
     }
 
     #[test]

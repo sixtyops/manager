@@ -87,7 +87,11 @@ fn new_path_requires_verified_capability() {
     );
     assert_eq!(
         select_path("5.11", Capability::Unverified),
-        Err(HoldReason::UnknownRunningVersion)
+        Err(HoldReason::UnverifiedCapability)
+    );
+    assert_eq!(
+        select_path("5.11", Capability::ExplicitTriggerVerified),
+        Ok(Path::UploadThenTrigger)
     );
 }
 

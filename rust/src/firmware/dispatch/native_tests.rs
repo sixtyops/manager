@@ -288,9 +288,21 @@ async fn stop_refuses_both_native_firmware_uploads() {
 }
 
 #[tokio::test]
+async fn cambium_verifies_a_zero_patch_when_the_radio_omits_it() {
+    let (attempt, writes, _) = attempt(
+        Vendor::Cambium("4.7.1", "4.8.0"),
+        "short_running_version",
+        false,
+    )
+    .await;
+    assert_eq!(attempt.state, AttemptState::Succeeded);
+    assert_eq!(writes, ["local_upload_image", "reboot"]);
+}
+
+#[tokio::test]
 async fn cambium_stepping_stones_use_the_running_versions_protocol() {
     for (starting, target) in [
-        ("4.8.0", "5.4.0"),
+        ("4.8", "5.4.0"),
         ("5.4.0", "5.10.4"),
         ("5.10.4", "5.12.0-beta2"),
     ] {

@@ -157,6 +157,8 @@ class FakeEPMP:
         if endpoint == "reboot":
             if self.flash == "ready" and self.fault != "no_activation":
                 self.running, self.inactive = self.inactive, self.running
+                if self.fault == "short_running_version":
+                    self.running = self.running.removesuffix(".0")
             if self.fault == "wrong_inactive":
                 self.inactive = "5.9.9"
             self.flash = "idle"
