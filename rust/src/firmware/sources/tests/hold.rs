@@ -140,11 +140,18 @@ async fn cancelling_a_failed_rollout_opens_the_next_window_only() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(same_window["detail"], blocked["detail"]);
 
-    sqlx::query("UPDATE firmware_rollouts SET window_key='prior' WHERE id=?")
-        .bind(id)
-        .execute(&store.database)
-        .await
-        .unwrap();
+    let (_, preview) = call(app.clone(), "GET", PREVIEW, None).await;
+    assert_eq!(preview["window"]["window_key"], window);
+    assert_eq!(preview["groups"][0]["blocked_reason"], blocked["detail"]);
+
+    sqlx::query(
+        "UPDATE firmware_rollouts SET window_key='prior',
+         start_utc_ms=start_utc_ms-86400000, cutoff_utc_ms=cutoff_utc_ms-86400000 WHERE id=?",
+    )
+    .bind(id)
+    .execute(&store.database)
+    .await
+    .unwrap();
     let (status, next) = call(app.clone(), "POST", AUTO, Some(json!({}))).await;
     assert_eq!(status, StatusCode::CREATED, "{next}");
     assert_eq!(next["status"], "queued");
