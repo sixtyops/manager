@@ -1,5 +1,6 @@
 <script>
-  import { api, time, preview, count, go } from './api';
+  import { api, time, preview, count, go, clock } from './api';
+  import { startLabel } from './work';
   import { grantFor } from './releases';
   import Live from './Live.svelte';
   import Arm from './Arm.svelte';
@@ -10,7 +11,7 @@
 <Live {load} label="firmware plan" interval={10000}>
   {#snippet children([plan, grants, keys, settings], refresh)}
     {@const rollout = plan?.rollout}
-    {@const tooEarly = plan?.window.cutoff_utc_ms > Date.now() + 86400000}
+    {@const tooEarly = plan?.window.cutoff_utc_ms > plan?.now_ms + 86400000}
     {@const grant = rollout && grantFor(grants, rollout)}
     {@const required = settings.settings['arming.require_hardware_key'] !== 'false'}
     {@const usable = keys.some((k) => !k.revoked_at && (!required || k.hardware_attested))}
@@ -26,21 +27,37 @@
               ? 'Schedule off'
               : stopped !== false
                 ? 'Paused'
-                : rollout?.armed
-                  ? 'Armed'
-                  : rollout?.status === 'held'
-                    ? 'Held'
-                    : eligible
-                      ? tooEarly
-                        ? 'Upcoming window'
-                        : 'Ready to arm'
-                      : 'No eligible updates'}
+                : rollout?.status === 'held'
+                  ? 'Held'
+                  : rollout?.status === 'running'
+                    ? 'Rollout in progress'
+                    : rollout?.armed
+                      ? 'Armed — ' + startLabel(plan.window, plan.now_ms)
+                      : eligible
+                        ? tooEarly
+                          ? 'Upcoming window'
+                          : 'Ready to arm'
+                        : 'No eligible updates'}
         </h2>
         <button class="iris" onclick={refresh}>Refresh plan</button>
       </div>
       {#if plan?.window.enabled}
-        <p>{time(plan.window.start_utc_ms)} · Cutoff {time(plan.window.cutoff_utc_ms)}</p>
-        <small>Browser time · {count(eligible, 'eligible radio')}</small>
+        <p>
+          {new Date(plan.window.start_utc_ms).toLocaleDateString('en-US', {
+            timeZone: plan.window.timezone,
+            month: 'short',
+            day: 'numeric',
+          })}
+          · {clock(plan.window.start_utc_ms, plan.window.timezone)} → {clock(
+            plan.window.window_end_utc_ms,
+            plan.window.timezone,
+          )} · {plan.window.timezone}
+        </p>
+        <small>
+          Last start before {clock(plan.window.cutoff_utc_ms, plan.window.timezone)} · {eligible
+            ? plan.curve.planned
+            : 0} of {count(eligible, 'eligible radio')} this window
+        </small>
         {#if rollout}<p>Rollout {rollout.id} · {rollout.status}</p>
           {#if expanded}<small>Plan digest · {rollout.plan_digest}</small>{/if}
         {/if}
@@ -71,6 +88,9 @@
             </b>
             <small>{group.running_version || 'Unknown'} → {group.target_version || 'No target'}</small>
             {#if group.canary}<p>First group · One device at a time</p>{/if}
+            {#if !group.blocked_reason && plan.window.enabled}<small>
+                {group.planned_count} this window
+              </small>{/if}
             {#if group.blocked_reason}<p class="gold">{group.blocked_reason}</p>{/if}
           </div>
         {:else}<p class="inset">No devices need this update.</p>{/each}

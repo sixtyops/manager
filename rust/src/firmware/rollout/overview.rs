@@ -12,7 +12,6 @@ const DAY_MS: i64 = 86_400_000;
 fn windows(settings: &BTreeMap<String, String>, now: i64) -> Vec<[i64; 2]> {
     let mut cursor = now;
     let mut result = Vec::new();
-    // Automatic plans start at ordinal one. The UI applies the draft ramp to each full window.
     while cursor < now + 366 * DAY_MS {
         let Ok(window) = schedule::resolve_from_settings(settings, cursor, None) else {
             break;
@@ -35,7 +34,7 @@ pub(in crate::firmware) async fn read(
     let settings: BTreeMap<String, String> = sqlx::query_as(
         "SELECT key, value FROM settings WHERE key IN
          ('schedule_enabled','schedule_days','schedule_start_hour','schedule_end_hour',
-          'timezone','firmware_window_ramp_minutes')",
+          'timezone')",
     )
     .fetch_all(&mut *tx)
     .await?
@@ -67,13 +66,9 @@ pub(in crate::firmware) async fn read(
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    let ramp = settings
-        .get("firmware_window_ramp_minutes")
-        .map_or("[30,120]", String::as_str);
     Ok(Json(json!({
         "now_ms": now,
         "windows": windows(&settings, now),
-        "ramp_minutes": serde_json::from_str::<Vec<u8>>(ramp).ok(),
         "seconds_per_update": seconds,
         "hourly": history,
     })))

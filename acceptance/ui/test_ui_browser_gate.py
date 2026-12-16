@@ -133,7 +133,7 @@ def test_console(manager, admin_client, width, height):
                 root.get_by_role("button", name=name, exact=True).click()
 
             def check(label):
-                title = {"Firmware": "Versions", "Backups": "Configuration backups", "Enabled schedule": "Overview"}.get(label, label)
+                title = {"Firmware": "Versions", "Backups": "Configuration backups", "Enabled schedule": "Overview", "Nightly rollout preview": "Timing"}.get(label, label)
                 expect(main.get_by_role("heading", level=1)).to_have_text(title)
                 expect(main.get_by_role("status")).to_have_count(0)
                 expect(main.get_by_role("alert")).to_have_count(0)
@@ -219,16 +219,26 @@ def test_console(manager, admin_client, width, height):
             assert saved["schedule_end_hour"] == "17"
             click("Overview", nav)
             expect(main.get_by_text("2:00 AM → 5:00 PM")).to_be_visible()
-            expect(main.get_by_text("Cutoff 2:30 AM")).to_be_visible()
-            main.get_by_text("Update pace", exact=True).click()
-            pace = main.get_by_role("slider", name="Pace", exact=False)
-            expect(pace).to_have_value("30")
-            pace.press("ArrowRight")
-            click("Save pace")
-            click("Save limit", page.get_by_role("dialog"))
-            expect(page.get_by_role("dialog")).not_to_be_visible()
-            assert admin_client.get("/api/settings").json()["settings"]["firmware_window_ramp_minutes"] == "[31,120]"
+            expect(main.get_by_text("Last start before 4:45 PM")).to_be_visible()
+            expect(main.get_by_role("slider", name="Pace")).to_have_count(0)
             check("Enabled schedule")
+            click("Firmware", nav)
+            click("Timing")
+            bars = main.get_by_role("list", name="Estimated radios per night").locator("b")
+            expect(bars).to_have_text(["1", "2", "5", "15", "50", "27"])
+            click("All in window")
+            expect(bars).to_have_text(["100"])
+            click("Linear")
+            expect(bars).to_have_text(["5"] * 7)
+            check("Nightly rollout preview")
+            click("Review changes")
+            expect(dialog.get_by_text("Rollout curve · Linear")).to_be_visible()
+            click("Save changes", dialog)
+            expect(dialog).not_to_be_visible()
+            expect(main.get_by_role("button", name="Linear")).to_have_attribute("aria-pressed", "true")
+            assert admin_client.get("/api/settings").json()["settings"]["firmware_rollout_curve"] == "linear"
+            click("Overview", nav)
+            expect(main.get_by_text("Last start before 4:45 PM")).to_be_visible()
             click("Firmware", nav)
             click("Timing")
             zone.select_option("Europe/Paris")
@@ -376,6 +386,7 @@ def _virtual_authenticator(page, manager, key):
 def test_first_update(manager, admin_client, console_page):
     import base64
     import hashlib
+    import re
     import sqlite3
     from datetime import UTC, datetime
 
@@ -399,10 +410,28 @@ def test_first_update(manager, admin_client, console_page):
     page.context.add_cookies([{
         "name": "session_id", "value": admin_client.cookies["session_id"], "url": manager.url,
     }])
+    with sqlite3.connect(manager.db_path) as db:
+        db.execute("UPDATE devices SET pending_fingerprint=zeroblob(32), pin_transport='tls' WHERE id=?", (device,))
     hardware = _register_key(admin_client, manager.url)
     cdp, authenticator = _virtual_authenticator(page, manager, hardware)
     page.goto(manager.url)
     dialog = page.get_by_role("dialog")
+    _button(page, "Fleet").click()
+    page.evaluate("""() => {
+      window.pinClicks = 0;
+      document.addEventListener("click", () => window.pinClicks++, {capture:true});
+    }""")
+    pin = _button(page, "Review TLS pin for 192.0.2.31")
+    pin.click()
+    expect(dialog).to_contain_text("192.0.2.31 · TLS port 443")
+    expect(dialog).to_contain_text("00" * 32)
+    _check(page, "Review pending TLS pin")
+    _button(dialog, "Trust radio").click()
+    expect(dialog).not_to_be_visible()
+    expect(pin).to_have_count(0)
+    assert page.evaluate("window.pinClicks") == 2
+    with sqlite3.connect(manager.db_path) as db:
+        assert db.execute("SELECT pending_fingerprint, pinned_fingerprint FROM devices WHERE id=?", (device,)).fetchone() == (None, bytes(32))
     _button(page, "More").click()
     page.get_by_role("button", name="Arming keys").click()
     expect(page.get_by_text("Acceptance test key · Hardware key")).to_be_visible()
@@ -462,23 +491,36 @@ def test_first_update(manager, admin_client, console_page):
     _check(page, "Confirm downgrade")
     _button(dialog, "Confirm downgrade").click()
     expect(page.get_by_text("Downgrade confirmed")).to_be_visible()
-    _button(page, "Arm rollout").click()
+    arm = page.get_by_role("button", name=re.compile(r"^Arm — starts (today|tomorrow) [0-9]+:[0-9]+ [AP]M$"))
+    expect(arm).to_be_visible()
+    # A legacy 30-minute ramp must not push a late start into tomorrow.
+    current_hour = datetime.now(UTC).hour
+    def retime(start_hour):
+        assert admin_client.put("/api/settings", json={
+            "schedule_start_hour": str(start_hour % 24),
+            "schedule_end_hour": str((start_hour + 4) % 24),
+        }).status_code == 200
+        _button(page, "Refresh plan").click()
+    retime(current_hour - 1)
+    expect(_button(page, "Arm — starts now")).to_be_visible()
+    retime(hour)
+    arm.click()
     expect(dialog.get_by_text("Plan digest", exact=False)).to_be_visible()
     _check(page, "Review plan and window")
     _button(dialog, "Verify and arm").click()
-    expect(page.get_by_role("heading", name="Armed")).to_be_visible()
+    expect(page.get_by_role("heading", name="Armed — starts")).to_be_visible()
     expect(page.get_by_text("Grant expires", exact=False).first).to_be_visible()
     assert len(admin_client.get("/api/arming/grants").json()) == 1
     _button(page, "Overview").click()
-    expect(page.get_by_role("heading", name="Updates armed")).to_be_visible()
+    work = page.get_by_role("region", name="Firmware work")
+    expect(work.get_by_role("heading", name="Armed — starts")).to_be_visible()
+    expect(work.get_by_text("1 radio")).to_be_visible()
     chart = page.get_by_role("region", name="Fleet on desired version")
     expect(chart.get_by_text("0 of 1 device", exact=True)).to_be_visible()
     expect(chart.locator("svg text").filter(has_text="100%")).to_be_visible()
     _check(page, "Armed firmware projection")
-    _button(page, "View next window").click()
-    expect(page.get_by_role("heading", name="Plan review")).to_be_visible()
-    _button(page, "Firmware").click()
-    _button(page, "Progress").click()
+    _button(work, "Open Firmware →").click()
+    expect(page.get_by_role("heading", name="Progress")).to_be_visible()
     _button(page, "Inspect").click()
     expect(page.get_by_text("Window ·", exact=False)).to_be_visible()
     _check(page, "Inspect armed rollout")
@@ -516,9 +558,36 @@ def test_first_update(manager, admin_client, console_page):
     page.route("**/api/firmware/rollouts/*/step", hold_step)
     _button(manual, "Step").click()
     _button(dialog, "Step rollout").click()
+    expect(_button(manual, "Resume")).to_be_visible()
+    _button(page, "Overview").click()
+    expect(work.get_by_role("heading", name="held")).to_be_visible()
+    expect(work.get_by_text("fixture")).to_be_visible()
+    expect(work.get_by_text("192.0.2.31 · TNA-301")).to_be_visible()
+    _check(page, "Held work")
+    _button(work, "Open Firmware →").click()
     _button(manual, "Resume").click()
     _button(dialog, "Resume rollout").click()
     expect(manual.get_by_text("· running", exact=False)).to_be_visible()
+    _button(page, "Overview").click()
+    expect(work.get_by_text("1 of 1")).to_be_visible()
+    expect(work.get_by_text("1.16.0.1 → 1.15.1.55177")).to_be_visible()
+    expect(work.get_by_text("192.0.2.31 · TNA-301")).to_be_visible()
+    with sqlite3.connect(manager.db_path) as db:
+        db.execute(
+            "INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state) "
+            "SELECT device_id,artifact_sha256,model,starting_version,target_version,'reconnecting' "
+            "FROM firmware_rollout_devices WHERE rollout_id=(SELECT id FROM firmware_rollouts WHERE scheduled=0)"
+        )
+        db.execute(
+            "UPDATE firmware_rollout_devices SET status='in_flight', attempt_id=last_insert_rowid() "
+            "WHERE rollout_id=(SELECT id FROM firmware_rollouts WHERE scheduled=0)"
+        )
+    expect(work.get_by_role("heading", name="reconnecting")).to_be_visible(timeout=8500)
+    _check(page, "Running work")
+    with sqlite3.connect(manager.db_path) as db:
+        db.execute("UPDATE firmware_rollout_devices SET status='pending',attempt_id=NULL WHERE status='in_flight'")
+        db.execute("DELETE FROM firmware_attempts WHERE state='reconnecting'")
+    _button(work, "Open Firmware →").click()
     _button(manual, "Cancel rollout").click()
     _button(dialog, "Cancel rollout").click()
     expect(_button(manual, "Step")).to_have_count(0)
@@ -715,10 +784,10 @@ def test_overview_offline_cpes(manager, admin_client, console_page):
     start = 1_800_000_000_000
     window = {"enabled": True, "timezone": "UTC", "start_utc_ms": start,
               "cutoff_utc_ms": start + 1_800_000, "window_end_utc_ms": start + 3_600_000}
-    plan = {"window": window, "fleet": {"total": 3, "on_target": 1, "without_target": 1},
+    plan = {"window": window, "curve": {"preset": "all", "order": [0], "stages": [0]}, "fleet": {"total": 3, "on_target": 1, "without_target": 1},
             "groups": [{"device_count": 1, "target_version": "1.2.3.4"},
                        {"device_count": 1, "blocked_reason": "No verified target for this family."}]}
-    data = {"now_ms": start - 60_000, "ramp_minutes": [30, 120], "seconds_per_update": 300,
+    data = {"now_ms": start - 60_000, "seconds_per_update": 300,
             "windows": [[start, start + 3_600_000]], "hourly": []}
     page.route("**/api/firmware/plan-preview", lambda route: route.fulfill(json=plan))
     page.route("**/api/firmware/overview", lambda route: route.fulfill(json=data))
@@ -792,7 +861,7 @@ def test_overview_offline_cpes(manager, admin_client, console_page):
     page.unroute("**/api/config/stop")
     plan["fleet"] = {"total": 40, "on_target": 1, "without_target": 1}
     plan["groups"][0]["device_count"] = 38
-    data["windows"] = [[at, at + 3_600_000] for at in (start + i * 86_400_000 for i in range(7))]
+    data["windows"] = [[at, at + 1_800_000] for at in (start + i * 86_400_000 for i in range(7))]
     page.reload()
     chart.locator("summary").press("Enter")
     expect(chart.locator("li")).to_have_count(6)

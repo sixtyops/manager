@@ -93,7 +93,7 @@ test('project the whole fleet over more than three windows without counting bloc
     ],
   };
   const fleet = { total: 20, on_target: 10, without_target: 2 };
-  const forecast = project(data, preview, 30);
+  const forecast = project(data, preview, 'all');
   const points = coverage(fleet, forecast.nights);
   assert.deepEqual(
     points.map((p) => p.percent),

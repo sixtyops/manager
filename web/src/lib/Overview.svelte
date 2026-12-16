@@ -3,6 +3,7 @@
   import Recovery from './Recovery.svelte';
   import Inventory from './Inventory.svelte';
   import Live from './Live.svelte';
+  import Work from './Work.svelte';
   import Window from './Window.svelte';
   import Trend from './Trend.svelte';
   import Row from './Row.svelte';
@@ -11,9 +12,7 @@
   let { admin, stopped } = $props();
   let editor = $state();
   const loadFirmware = () =>
-    Promise.all([api('firmware/overview'), preview(), api('firmware/rollouts')]).then(
-      ([data, plan, recent]) => ({ data, plan, rollouts: recent.rollouts }),
-    );
+    Promise.all([api('firmware/overview'), preview()]).then(([data, plan]) => ({ data, plan }));
 </script>
 
 {#snippet drift()}
@@ -81,7 +80,7 @@
           {draft}
         />
       {/if}
-      {@render updates(firmware, health)}
+      {#if !firmware.work}{@render updates(firmware, health)}{/if}
     </div>
   {/if}
   {@render drift()}
@@ -107,18 +106,37 @@
   </Live>
 {/snippet}
 
+{#snippet dashboard(recent)}
+  {@const work = recent?.work}
+  {#if work}<Work {work} now={recent.now_ms} {stopped} />{/if}
+  <Live load={loadFirmware} label="firmware status" fallback={summary}>
+    {#snippet children(firmware, refresh)}
+      {@const { data, plan } = firmware}
+      {@const rollouts = recent?.rollouts ?? []}
+      <Window
+        {data}
+        {plan}
+        paused={!recent || stopped !== false || work?.status === 'held' || hasHold(plan, rollouts)}
+        {refresh}
+      >
+        {#snippet children(nights)}
+          {@render summary({ ...firmware, rollouts, work: work || !recent }, nights, false)}
+        {/snippet}
+      </Window>
+      {#if hasActivity(data.hourly)}<Trend {data} />{/if}
+    {/snippet}
+  </Live>
+{/snippet}
+
 <div class="stack">
   {#if admin}
-    <Live load={loadFirmware} label="firmware status" fallback={summary}>
-      {#snippet children(firmware, refresh)}
-        {@const { data, plan } = firmware}
-        <Window {data} {plan} paused={stopped !== false || hasHold(plan, firmware.rollouts)} {refresh}>
-          {#snippet children(nights, draft)}
-            {@render summary(firmware, nights, draft)}
-          {/snippet}
-        </Window>
-        {#if hasActivity(data.hourly)}<Trend {data} />{/if}
-      {/snippet}
+    <Live
+      load={() => api('firmware/rollouts')}
+      interval={5000}
+      label="rollout status"
+      fallback={dashboard}
+    >
+      {#snippet children(recent)}{@render dashboard(recent)}{/snippet}
     </Live>
   {:else}
     {@render summary(null, [], false)}

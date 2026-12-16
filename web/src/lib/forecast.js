@@ -1,18 +1,34 @@
-export function project(data, plan, pace) {
+export const presets = {
+  exponential: 'Exponential',
+  linear: 'Linear',
+  all: 'All in window',
+};
+
+export function project(data, plan, preset = plan.curve?.preset ?? 'exponential') {
   const duration = Math.ceil(data.seconds_per_update || 300) * 1000;
   const eligible = plan.groups.filter((g) => !g.blocked_reason).reduce((n, g) => n + g.device_count, 0);
-  let remaining = eligible;
+  const stages = [...(plan.curve?.stages ?? [0])];
   const nights = [];
+  let updated = 0;
   for (const [start, reserve] of data.windows) {
-    if (start < plan.window.start_utc_ms || !remaining) continue;
+    if (start < plan.window.start_utc_ms || updated === eligible) continue;
     const begin = Math.max(start, data.now_ms);
-    const cutoff = Math.min(reserve, start + pace * 60000);
-    const capacity = Math.ceil((cutoff - begin) / duration);
+    const capacity = Math.ceil((reserve - begin) / duration);
     if (capacity <= 0) continue;
-    const count = Math.min(remaining, capacity);
+    const used = new Map();
+    let count = 0;
+    while (updated < eligible && count < capacity) {
+      const release = plan.curve?.order[updated] ?? 0;
+      const taken = used.get(release) ?? 0;
+      if (preset === 'exponential' && taken >= ([1, 2, 5, 15, 50][stages[release]] ?? Infinity)) break;
+      if (preset === 'linear' && count >= 5) break;
+      used.set(release, taken + 1);
+      count++;
+      updated++;
+    }
+    for (const id of used.keys()) stages[id]++;
     nights.push({ start, count });
-    remaining -= count;
-    if (!remaining) return { nights, eligible, finish: begin + count * duration };
+    if (updated === eligible) return { nights, eligible, finish: begin + count * duration };
   }
   return { nights, eligible, finish: null };
 }

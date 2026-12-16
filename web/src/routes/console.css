@@ -89,8 +89,6 @@ header .danger,header .action{font-size:14px;padding-inline:12px}
 .forecast-key::before{content:"";width:22px;border-top:2px dashed var(--iris)}
 .coverage ol{padding:0;margin:0 0 12px}
 .coverage li{padding-block:4px;font-size:14px}
-.pace summary{padding:6px 16px}
-.pace summary span+span{color:var(--muted)}
 .next-step .action{flex:none}
 @media(max-width:390px){.next-step,.coverage{padding-inline:10px}.next-step{flex-wrap:wrap}.next-step .grow{min-width:110px}.next-step .action{max-width:100%}}
 .window{background:var(--window);color:white;padding:16px;gap:5px;width:100%}
@@ -154,3 +152,13 @@ textarea{font:inherit;font-size:16px;resize:vertical;border:1px solid var(--bord
 .schedule-switch[aria-checked=true] .toggle{justify-content:flex-end;background:var(--iris)}
 .schedule-switch[aria-checked=true] span:last-child{color:var(--iris)}
 @media(forced-colors:active){.schedule-switch .toggle{outline:1px solid ButtonText}.schedule-switch .toggle::before{background:ButtonText}}
+.curve-options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
+.curve-options button{text-align:center;border-radius:12px;padding:6px 2px}
+.curve-options [aria-pressed=true]{background:var(--soft);color:var(--iris);box-shadow:inset 0 0 0 2px var(--iris)}
+.night-bars{display:flex;align-items:stretch;gap:6px;list-style:none;margin:0;padding:0}
+.night-bars li{display:grid;flex:1;min-width:0;text-align:center;gap:4px;justify-items:center}
+.night-bars svg{width:100%;max-width:58px;height:74px}
+.work{border-left:5px solid var(--iris)}
+.work.held{border-color:var(--orange);background:var(--warning-bg)}
+.work progress{accent-color:var(--iris);width:100%}
+@media(max-width:480px){.curve-options button,.night-bars small{font-size:13px}}

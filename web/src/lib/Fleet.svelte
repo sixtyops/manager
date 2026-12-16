@@ -120,6 +120,27 @@
           <button class="iris" onclick={() => editor.open('site')}>Add site</button>
         </div>
       {/if}
+      {#if admin && !site && !term && !offlineCpes}
+        {@const pins = data.sites
+          .flatMap(flatten)
+          .filter((d) => d.pending_fingerprint && ['tls', 'ssh'].includes(d.pin_transport))}
+        {#if pins.length}
+          <section class="surface" aria-label="Pending trust">
+            {#each pins as d (d.id)}
+              <div class="item between wrap">
+                <span>{d.ip}<small>{d.model} · Trust pending</small></span>
+                <button
+                  class="action"
+                  aria-label={'Review ' + d.pin_transport.toUpperCase() + ' pin for ' + d.ip}
+                  onclick={() => editor.trust(d)}
+                >
+                  Review {d.pin_transport.toUpperCase()} pin
+                </button>
+              </div>
+            {/each}
+          </section>
+        {/if}
+      {/if}
       {#if job}
         <p>Set SNMP location to {job.target_location}</p>
         <ConfigJob {job} {stopped} />

@@ -16,7 +16,7 @@ test('projection excludes blocked radios and starts before the cutoff only', () 
     window: { start_utc_ms: 0 },
     groups: [{ device_count: 3 }, { device_count: 10, blocked_reason: 'Hold' }],
   };
-  assert.deepEqual(project(data, plan, 30), {
+  assert.deepEqual(project(data, plan), {
     eligible: 3,
     nights: [
       { start: 0, count: 1 },
@@ -24,7 +24,7 @@ test('projection excludes blocked radios and starts before the cutoff only', () 
     ],
     finish: 87000000,
   });
-  assert.equal(project({ ...data, windows: [[0, 300000]] }, plan, 30).finish, null);
+  assert.equal(project({ ...data, windows: [[0, 300000]] }, plan).finish, null);
 });
 test('the activity comparison uses UTC calendar years and only counts the chosen metric', () => {
   const data = {

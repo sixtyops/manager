@@ -367,7 +367,11 @@ pub(crate) async fn list_rollouts(
             },
         )
         .collect();
-    Ok(Json(json!({ "rollouts": rollouts })))
+    let now = Timestamp::now().as_millisecond();
+    let work = super::present::work(&store.database, now).await?;
+    Ok(Json(
+        json!({ "rollouts": rollouts, "work": work, "now_ms": now }),
+    ))
 }
 
 pub(crate) async fn get_rollout(
