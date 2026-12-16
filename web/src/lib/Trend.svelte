@@ -3,9 +3,9 @@
   import { series } from './forecast';
   let { data } = $props();
   const metrics = ['Updates', 'Config fixes', 'Failures'];
-  let days = $state(365),
+  let days = $state(30),
     column = $state(1),
-    compare = $state(true),
+    compare = $state(false),
     point = $state(null);
   let current = $derived(series(data, days, column)),
     prior = $derived(series(data, days, column, true));
