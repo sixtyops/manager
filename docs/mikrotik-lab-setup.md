@@ -60,10 +60,38 @@ cargo run --locked --manifest-path rust/Cargo.toml --features bench \
   --example mikrotik_read -- --read < "$APPROVED_ENDPOINT"
 ```
 
-The command makes two connections to TCP 22 and prints the model and
-RouterOS version only after both reads pass. It checks serial continuity
-within the run. It does not enroll a device or save a pin in Manager.
+The command makes two connections to TCP 22. It compares the serial, model,
+RouterOS version, running and bundled RouterBOOT versions, automatic upgrade
+setting, installed package count and count of running VLAN 12 interfaces.
+It also reports initial free space. The VLAN count does not verify bridge
+membership. Compare the tagged path separately. The reader does not enroll
+a device or save a pin in Manager.
 A passing read gives no evidence of write permission or reboot recovery.
+
+### Compare password and public-key login
+
+Keep the password account unchanged. Have the operator enroll only the public
+half of a dedicated Ed25519 key on a second read-only account. Restrict both
+accounts to the bench source. Never change the router's global password policy
+to make the test pass. Follow [MikroTik's SSH guidance](https://manual.mikrotik.com/docs/management-tools/ssh/).
+
+Set `SIXTYOPS_BENCH_MIKROTIK_KEY_USER` to the separate account and
+`SIXTYOPS_BENCH_MIKROTIK_KEY_FILE` to the absolute path of its private
+OpenSSH key. The unattended bench requires a dedicated unencrypted key
+with the same file and directory protections as the access record.
+The command does not consult an SSH agent. Remove the lab authorization
+when the test series ends.
+
+```sh
+cargo run --locked --manifest-path rust/Cargo.toml --features bench --example mikrotik_read -- --dry-run-both < "$APPROVED_ENDPOINT"
+```
+
+After enrollment and a successful dry run, repeat with `--read-both`.
+The command alternates password and key logins twice. Each session must
+verify the same host key and device identity. Stop at the first failure.
+A password-only pass cannot qualify a release. Compare the private serial
+record before and after every reboot. A new invocation cannot prove serial
+continuity across runs.
 
 ## Physical RouterOS 6.x case
 

@@ -6,7 +6,7 @@ before enabling them. It grants no authority to update a device.
 
 ## First target
 
-Start with one RouterOS 7 long-term package update on the ARM hEX S.
+Test one patch per minor series on the ARM hEX S.
 The observed baseline is 7.20.8. Select the target from verified artifacts
 in the Manager store once the package checks below pass. Keep RouterBOOT
 unchanged for this test.
@@ -24,6 +24,24 @@ restart. Keep RouterOS devices out of scheduled writes until the router role
 has an explicit rollout order. The lab bridge configuration does not assign
 a switch slot.
 
+## RouterOS 7 lab sequence
+
+Follow the [four-step hEX S matrix](mikrotik-7x-bench.csv).
+Start on 7.20.8 and test 7.21.5, 7.22.3, 7.23.8 and 7.24.8 in order.
+These are the highest patch versions in each series in the inventory.
+Keep the bench isolated. MikroTik published 7.22.3 before 7.21.5.
+Review the older build for missing fixes before authorizing that step.
+
+The 2026-12-16 inventory uses MikroTik's [stable](https://mikrotik.com/download/changelogs?channelFilter=stable)
+and [long-term](https://mikrotik.com/download/changelogs?channelFilter=longTerm)
+lists. The hashes describe downloaded ARM files. Verify the approved store
+artifact independently before use. No row grants write authority.
+
+1. Start from the measured 7.20.8 baseline. Verify one RouterOS package, automatic RouterBOOT upgrades off, local recovery and the tagged management path. Check for unexpected staged files and pending changes.
+2. Run the [two-account check](mikrotik-lab-setup.md#compare-password-and-public-key-login) before the first upgrade and after every reboot. Require two successful sessions per method with the approved key and original serial.
+3. Record elapsed recovery time, package and bootloader versions, free space, VLAN membership, login outcomes and unexpected changes. Keep vendor notes separate from reproduced defects.
+4. Stop on a failed check. Preserve the evidence and confirm recovery before planning a later window. Never skip a failed step or silently switch authentication methods.
+
 ## RouterBOOT boundary
 
 [RouterBOOT](https://help.mikrotik.com/docs/spaces/ROS/pages/40992878/RouterBOARD)
@@ -35,10 +53,15 @@ reboot require a separate approved plan and recovery proof.
 
 ## RouterOS 6.x migration
 
+Plan about 20 upgrades starting around 6.45.x on a separate v6 unit. Choose the exact releases
+after identifying its installed patch, model, architecture and supported
+upgrade path. Repeat both login methods at every step. Record the first
+release where key algorithms, CLI output, package layout or VLAN recovery
+change. Do not assume the v7 key type works on the older platform.
+
 Physical model and starting patch are TBD. Keep this work independent of
 the v7 bench. Use CHR to reproduce the 6.49.21 host-key mismatch and test
-intermediate releases. The 6.45.x family is a candidate starting point.
-No physical v6 release has passed.
+intermediate releases. No physical v6 release has passed.
 
 On dedicated hardware, first complete [read-only qualification](mikrotik-lab-setup.md#physical-routeros-6x-case).
 Check the exact model, package set and supported release sequence.

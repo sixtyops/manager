@@ -440,20 +440,22 @@ async fn insert_device(pool: &SqlitePool, device: DeviceSeed<'_>) -> Result<i64,
     Ok(id)
 }
 
-/// Verify the hEX S in two independent SSH sessions and return its `RouterOS` version.
+/// Verify the hEX S twice with each requested login and return its `RouterOS` version.
 ///
 /// # Errors
 ///
-/// Stop on the first failed read or a change in key, model, serial or version.
+/// Stop on the first failed login, read, or change in identity or version.
 pub async fn verify_hex(
     ip: IpAddr,
     pin: crate::read_contract::Fingerprint,
     credential: &crate::read_contract::Credential<'_>,
+    key: Option<(&str, russh::keys::PrivateKey)>,
 ) -> Result<String, crate::read_contract::ReadError> {
     verify_hex_at(
         (ip, crate::transport::Transport::Ssh.port()).into(),
         pin,
         credential,
+        key,
     )
     .await
 }
@@ -462,9 +464,10 @@ async fn verify_hex_at(
     address: std::net::SocketAddr,
     pin: crate::read_contract::Fingerprint,
     credential: &crate::read_contract::Credential<'_>,
+    key: Option<(&str, russh::keys::PrivateKey)>,
 ) -> Result<String, crate::read_contract::ReadError> {
-    use crate::read_contract::{ExpectedIdentity, ReadError, ReadOutcome, Role, Target};
-    use crate::transport::Transport;
+    use crate::read_contract::{ExpectedIdentity, ReadError, Role, Target};
+    use crate::ssh::{Login, connect_with};
 
     let mut expected = ExpectedIdentity {
         model: "E60iUGS".into(),
@@ -472,23 +475,39 @@ async fn verify_hex_at(
         verified_serial: None,
     };
     let mut version = String::new();
+    let mut baseline = None;
+    let key = key.map(|(user, key)| (user, Arc::new(key)));
     for _ in 0..2 {
-        let target = Target {
-            address,
-            approved_pin: Some(pin),
-            expected: &expected,
-            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(15),
-        };
-        let ReadOutcome::Verified { identity, .. } =
-            crate::mikrotik::poll(Transport::Ssh, target, credential).await?
-        else {
-            return Err(ReadError::IdentityMismatch);
-        };
-        if expected.verified_serial.is_some() && identity.firmware != version {
-            return Err(ReadError::IdentityMismatch);
+        let password = Login::Password(credential);
+        let public_key = key
+            .as_ref()
+            .map(|(user, key)| Login::Key(user, Arc::clone(key)));
+        for login in std::iter::once(password).chain(public_key) {
+            let target = Target {
+                address,
+                approved_pin: Some(pin),
+                expected: &expected,
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(15),
+            };
+            let mut session = connect_with(&target, login).await?;
+            let identity = crate::mikrotik::session_identity(&target, &mut session).await?;
+            if expected.verified_serial.is_some() && identity.firmware != version {
+                return Err(ReadError::IdentityMismatch);
+            }
+            let (facts, free) = crate::mikrotik::hex_baseline(&mut session).await?;
+            if baseline.as_ref().is_some_and(|previous| *previous != facts) {
+                return Err(ReadError::IdentityMismatch);
+            }
+            if baseline.is_none() {
+                println!(
+                    "RouterBOOT {} bundled {} auto-upgrade {} packages {} running VLAN 12 interfaces {} free {free}",
+                    facts.boot, facts.bundled, facts.auto_upgrade, facts.packages, facts.vlan12
+                );
+                baseline = Some(facts);
+            }
+            expected.verified_serial = Some(identity.serial);
+            version = identity.firmware;
         }
-        expected.verified_serial = Some(identity.serial);
-        version = identity.firmware;
     }
     Ok(version)
 }
@@ -505,6 +524,27 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn hex_verifies_both_credentials_without_password_fallback() {
+        use crate::{read_contract::Credential, ssh::tests::Fake};
+        use russh::keys::{PrivateKey, ssh_key::private::Ed25519Keypair};
+        use std::sync::atomic::Ordering;
+        let credential = Credential {
+            username: "fixture",
+            password: "fixture",
+        };
+        for (user, allowed) in [("fixture-key", true), ("unexpected", false)] {
+            let fake = Fake::hex_s();
+            let (addr, pin) = fake.serve("SSH-2.0-ROSSSH").await;
+            let key = PrivateKey::from(Ed25519Keypair::from_seed(&[9; 32]));
+            let result = super::verify_hex_at(addr, pin, &credential, Some((user, key))).await;
+            assert_eq!(result.is_ok(), allowed);
+            let attempts = if allowed { 2 } else { 1 };
+            assert_eq!(fake.logins.load(Ordering::Relaxed), attempts);
+            assert_eq!(fake.key_logins.load(Ordering::Relaxed), attempts);
+        }
+    }
+
+    #[tokio::test]
     async fn hex_requires_trust_and_two_fresh_logins() {
         use crate::{read_contract::Credential, ssh::tests::Fake};
         use std::sync::atomic::Ordering;
@@ -517,13 +557,13 @@ mod tests {
         let mut wrong = pin;
         wrong[0] ^= 1;
         assert!(
-            super::verify_hex_at(addr, wrong, &credential)
+            super::verify_hex_at(addr, wrong, &credential, None)
                 .await
                 .is_err()
         );
         assert_eq!(fake.logins.load(Ordering::Relaxed), 0);
         assert_eq!(
-            super::verify_hex_at(addr, pin, &credential)
+            super::verify_hex_at(addr, pin, &credential, None)
                 .await
                 .as_deref()
                 .ok(),
@@ -532,7 +572,11 @@ mod tests {
         assert_eq!(fake.logins.load(Ordering::Relaxed), 2);
         let chr = Fake::routeros_v7();
         let (addr, pin) = chr.serve("SSH-2.0-ROSSSH").await;
-        assert!(super::verify_hex_at(addr, pin, &credential).await.is_err());
+        assert!(
+            super::verify_hex_at(addr, pin, &credential, None)
+                .await
+                .is_err()
+        );
         assert_eq!(chr.logins.load(Ordering::Relaxed), 1);
     }
 

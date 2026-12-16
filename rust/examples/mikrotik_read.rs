@@ -88,10 +88,12 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), &'static str> {
     let mut args = env::args_os().skip(1);
     let mode = args.next();
-    let live = match mode.as_deref() {
-        Some(arg) if arg == "--dry-run" => false,
-        Some(arg) if arg == "--read" => true,
-        _ => return Err("specify --dry-run or --read"),
+    let (live, both) = match mode.as_deref() {
+        Some(arg) if arg == "--dry-run" => (false, false),
+        Some(arg) if arg == "--read" => (true, false),
+        Some(arg) if arg == "--dry-run-both" => (false, true),
+        Some(arg) if arg == "--read-both" => (true, true),
+        _ => return Err("specify --dry-run, --read, --dry-run-both or --read-both"),
     };
     if args.next().is_some() {
         return Err("unexpected arguments");
@@ -109,11 +111,34 @@ async fn run() -> Result<(), &'static str> {
     }
     let (ip, pin, credential) =
         inputs(&access, &approval).ok_or("invalid access record or approval")?;
+    let key_user = env::var("SIXTYOPS_BENCH_MIKROTIK_KEY_USER").unwrap_or_default();
+    let key = if both {
+        if key_user.is_empty()
+            || key_user.chars().any(char::is_whitespace)
+            || key_user.eq_ignore_ascii_case(credential.username)
+            || key_user.eq_ignore_ascii_case("admin")
+        {
+            return Err("separate read-only key account required");
+        }
+        let path = env::var_os("SIXTYOPS_BENCH_MIKROTIK_KEY_FILE").ok_or("key file required")?;
+        let pem = private_access(Path::new(&path)).ok_or("check key permissions")?;
+        let private =
+            russh::keys::PrivateKey::from_openssh(pem.as_bytes()).map_err(|_| "invalid key")?;
+        if private.is_encrypted() || private.algorithm() != russh::keys::Algorithm::Ed25519 {
+            return Err("dedicated Ed25519 key required");
+        }
+        Some((key_user.as_str(), private))
+    } else {
+        None
+    };
     if !live {
         println!("MikroTik dry run passed. No device contact.");
         return Ok(());
     }
-    match bench::verify_hex(ip, pin, &credential).await {
+    match bench::verify_hex(ip, pin, &credential, key).await {
+        Ok(version) if both => {
+            println!("E60iUGS RouterOS {version} passed two password and two key reads.");
+        }
         Ok(version) => println!("E60iUGS RouterOS {version} passed two pinned SSH reads."),
         Err(error) => {
             eprintln!("Reader returned {error}");

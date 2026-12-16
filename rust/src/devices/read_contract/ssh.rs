@@ -132,6 +132,19 @@ pub(crate) async fn connect(
     target: &Target<'_>,
     credential: &Credential<'_>,
 ) -> Result<Session, ReadError> {
+    connect_with(target, Login::Password(credential)).await
+}
+
+pub(crate) enum Login<'a> {
+    Password(&'a Credential<'a>),
+    #[cfg(feature = "bench")]
+    Key(&'a str, Arc<russh::keys::PrivateKey>),
+}
+
+pub(crate) async fn connect_with(
+    target: &Target<'_>,
+    login: Login<'_>,
+) -> Result<Session, ReadError> {
     let approved = target.approved_pin.ok_or(ReadError::IdentityMismatch)?;
     let deadline = target.deadline;
     timeout_at(deadline, async {
@@ -139,11 +152,23 @@ pub(crate) async fn connect(
         if Instant::now() >= deadline {
             return Err(ReadError::Deadline);
         }
-        if !handle
-            .authenticate_password(credential.username, credential.password)
-            .await?
-            .success()
-        {
+        let auth = match login {
+            Login::Password(credential) => {
+                handle
+                    .authenticate_password(credential.username, credential.password)
+                    .await?
+            }
+            #[cfg(feature = "bench")]
+            Login::Key(user, key) => {
+                handle
+                    .authenticate_publickey(
+                        user,
+                        russh::keys::PrivateKeyWithHashAlg::new(key, None),
+                    )
+                    .await?
+            }
+        };
+        if !auth.success() {
             return Err(ReadError::Authentication);
         }
         Ok(Session { handle, deadline })
@@ -157,6 +182,22 @@ impl Session {
         if !READ_COMMANDS.contains(&command) {
             return Err(ReadError::InvalidResponse);
         }
+        self.exec_read(command).await
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) async fn hex_baseline(&mut self) -> Result<[String; 4], ReadError> {
+        Ok([
+            self.exec_read("/system routerboard settings print").await?,
+            self.exec_read("/system package print count-only").await?,
+            self.exec_read("/system package print count-only where name=routeros")
+                .await?,
+            self.exec_read("/interface vlan print count-only where vlan-id=12 and running=yes")
+                .await?,
+        ])
+    }
+
+    async fn exec_read(&mut self, command: &'static str) -> Result<String, ReadError> {
         timeout_at(self.deadline, async {
             let mut channel = self.handle.channel_open_session().await?;
             channel.exec(true, command).await?;

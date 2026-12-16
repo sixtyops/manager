@@ -47,6 +47,13 @@ pub(crate) async fn poll(
 
 async fn read_ssh(target: &Target<'_>, credential: &Credential<'_>) -> Result<Identity, ReadError> {
     let mut session = ssh::connect(target, credential).await?;
+    session_identity(target, &mut session).await
+}
+
+pub(crate) async fn session_identity(
+    target: &Target<'_>,
+    session: &mut ssh::Session,
+) -> Result<Identity, ReadError> {
     let [resource, routerboard, license, ethernet, neighbor] = ssh::READ_COMMANDS;
     let board =
         read::Resource::cli(&session.read(resource).await?)?.verify(target.expected, false)?;
@@ -61,12 +68,81 @@ async fn read_ssh(target: &Target<'_>, credential: &Credential<'_>) -> Result<Id
     Ok(identity)
 }
 
+#[cfg(feature = "bench")]
+pub(crate) async fn hex_baseline(
+    session: &mut ssh::Session,
+) -> Result<(HexBaseline, String), ReadError> {
+    let resource = session.read(ssh::READ_COMMANDS[0]).await?;
+    let board = session.read(ssh::READ_COMMANDS[1]).await?;
+    let [settings, count, main, vlan] = session.hex_baseline().await?;
+    let version = |name| -> Result<String, ReadError> {
+        let value = read::property(&board, name)?;
+        if value.len() > 32
+            || !value.contains('.')
+            || !value.split('.').all(|part| part.parse::<u16>().is_ok())
+        {
+            return Err(ReadError::InvalidResponse);
+        }
+        Ok(value.to_owned())
+    };
+    let free = read::property(&resource, "free-hdd-space")?;
+    if free.len() > 24
+        || !free
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b".KiMGB".contains(&b))
+    {
+        return Err(ReadError::InvalidResponse);
+    }
+    let auto_upgrade = match read::property(&settings, "auto-upgrade")? {
+        "yes" => true,
+        "no" => false,
+        _ => return Err(ReadError::InvalidResponse),
+    };
+    if main.trim() != "1" {
+        return Err(ReadError::InvalidResponse);
+    }
+    Ok((
+        HexBaseline {
+            boot: version("current-firmware")?,
+            bundled: version("upgrade-firmware")?,
+            auto_upgrade,
+            packages: count
+                .trim()
+                .parse()
+                .map_err(|_| ReadError::InvalidResponse)?,
+            vlan12: vlan
+                .trim()
+                .parse()
+                .map_err(|_| ReadError::InvalidResponse)?,
+        },
+        free.to_owned(),
+    ))
+}
+
+#[cfg(feature = "bench")]
+#[derive(PartialEq, Eq)]
+pub(crate) struct HexBaseline {
+    pub(crate) boot: String,
+    pub(crate) bundled: String,
+    pub(crate) auto_upgrade: bool,
+    pub(crate) packages: std::num::NonZeroU16,
+    pub(crate) vlan12: u16,
+}
+
 #[cfg(test)]
 pub(crate) fn ssh_fixture(command: &str, hex_s: bool) -> Option<&'static str> {
     match command {
         "/system resource print" if hex_s => Some(include_str!("fixtures/hex-resource.txt")),
         "/system routerboard print" if hex_s => Some(include_str!("fixtures/hex-routerboard.txt")),
         "/system license print" if hex_s => None,
+        "/system routerboard settings print" if hex_s => Some("auto-upgrade: no\r\n"),
+        "/system package print count-only"
+        | "/system package print count-only where name=routeros"
+        | "/interface vlan print count-only where vlan-id=12 and running=yes"
+            if hex_s =>
+        {
+            Some("1\r\n")
+        }
         "/system resource print" => {
             Some("version: 6.49.18 (long-term)\r\nboard-name: CHR\r\nplatform: MikroTik\r\n")
         }
