@@ -343,7 +343,7 @@ pub(super) async fn preflight_device(
             ),
         ));
     }
-    let protocol = Protocol::require_proof(&context.vendor, identity, &target_version, sha256)?;
+    let protocol = context.protocol(identity, &target_version, sha256, store.dev_firmware_bench)?;
     let approval = Approval {
         vendor: context.vendor.clone(),
         model: identity.model.clone(),

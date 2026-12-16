@@ -134,6 +134,7 @@ impl IntoResponse for Error {
 #[derive(Clone)]
 pub(crate) struct Store {
     database: SqlitePool,
+    dev_firmware_bench: bool,
     recovery: SecretStore,
     directory: Arc<Path>,
     fetch_permit: Arc<Semaphore>,
@@ -152,6 +153,7 @@ impl Store {
         let directory = spawn_blocking(move || prepare(Path::new(&directory))).await??;
         let store = Self {
             database: recovery.database.clone(),
+            dev_firmware_bench: false,
             recovery,
             directory: directory.into(),
             fetch_permit: Arc::new(Semaphore::new(1)),
@@ -161,6 +163,11 @@ impl Store {
         };
         store.reclaim(None).await?;
         Ok(store)
+    }
+
+    pub(crate) fn with_dev_firmware_bench(mut self, enabled: bool) -> Self {
+        self.dev_firmware_bench = enabled;
+        self
     }
 
     async fn intact(&self, digest: &str, size: i64) -> io::Result<bool> {

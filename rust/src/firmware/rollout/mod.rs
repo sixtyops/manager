@@ -77,12 +77,12 @@ fn bench_proven(evidence: &[Evidence], target: &Target) -> bool {
     })
 }
 
-fn family_proven(target: &Target) -> bool {
+fn family_proven(target: &Target, bench: bool) -> bool {
     if target.vendor == "tachyon" {
         return !target.family.eq_ignore_ascii_case("epmp")
             && !target.family.eq_ignore_ascii_case("wave");
     }
-    super::dispatch::has_proof(
+    super::dispatch::protocol_allowed(
         &target.vendor,
         super::protocol::Versions {
             model: &target.model,
@@ -90,6 +90,7 @@ fn family_proven(target: &Target) -> bool {
             target: &target.version,
             digest: &target.sha256,
         },
+        bench,
     )
 }
 

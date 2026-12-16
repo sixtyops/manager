@@ -54,7 +54,7 @@ impl Vendor {
                 start,
                 target,
                 "fake-epmp-serial",
-                Protocol::Cambium(crate::cambium::firmware::fixture_proof(start, target)),
+                Protocol::Cambium(crate::cambium::firmware::protocol_path(start).unwrap()),
             ),
         }
     }

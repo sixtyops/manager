@@ -63,10 +63,49 @@ pub(super) struct SourceFamily {
     article: &'static str,
 }
 
+const CAMBIUM_TARGETS: &[SourceFamily] = &[
+    SourceFamily {
+        vendor: "cambium",
+        family: "epmp-ac",
+        label: "Cambium ePMP AC",
+        models: &[],
+        article: "",
+    },
+    SourceFamily {
+        vendor: "cambium",
+        family: "epmp-ax",
+        label: "Cambium ePMP AX",
+        models: &[],
+        article: "",
+    },
+];
+
+pub(super) fn target_families() -> impl Iterator<Item = &'static SourceFamily> {
+    families().chain(CAMBIUM_TARGETS)
+}
+
 impl SourceFamily {
+    pub(super) fn matches_model(&self, model: &str) -> bool {
+        self.models.contains(&model)
+            || (self.vendor == "cambium"
+                && crate::devices::registry::find_model(self.vendor, model)
+                    .is_some_and(|spec| spec.family == self.family))
+    }
+
     pub(super) fn version_key(&self, version: &str) -> Option<[u32; 5]> {
         if self.vendor == "ubiquiti" {
             return wave::version_key(version.strip_prefix('v').unwrap_or(version));
+        }
+        if self.vendor == "cambium" {
+            use super::protocol::version::Channel;
+            let ([major, minor, patch], channel, build) =
+                super::policy::version(self.vendor, version)?;
+            let (stage, revision) = match channel {
+                Channel::Beta(n) => (0, n.unwrap_or_default()),
+                Channel::Rc(n) => (1, n.unwrap_or_default()),
+                Channel::Stable => (2, build.unwrap_or_default()),
+            };
+            return Some([major, minor, patch, stage, revision]);
         }
         let [major, minor, patch, build] = super::policy::components(version)?;
         Some([major, minor, patch, build, 0])

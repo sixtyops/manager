@@ -11,7 +11,7 @@ use crate::{
     cambium,
     firmware::protocol::{Step, Versions, version},
     read_contract::{Identity, ReadError, ReadOutcome, Target},
-    ubiquiti::{self, firmware_policy as wave_firmware},
+    ubiquiti,
 };
 
 use super::{
@@ -24,26 +24,62 @@ use super::{
 pub(super) enum Protocol {
     Tachyon,
     Wave,
-    Cambium(cambium::firmware::BenchApproval),
+    Cambium(cambium::firmware::Path),
 }
 
 pub(in crate::firmware) fn family_for<'a>(vendor: &'a str, model: &str) -> &'a str {
     crate::devices::registry::find_model(vendor, model).map_or(vendor, |spec| spec.family)
 }
 
-pub(in crate::firmware) fn has_proof(vendor: &str, versions: Versions<'_>) -> bool {
-    Protocol::proven(vendor, versions).is_some()
+pub(in crate::firmware) fn protocol_allowed(
+    vendor: &str,
+    versions: Versions<'_>,
+    bench: bool,
+) -> bool {
+    Protocol::proven(vendor, versions).is_some() && (bench || model_proven(vendor, versions.model))
+}
+
+pub(super) fn model_proven(vendor: &str, model: &str) -> bool {
+    vendor == "tachyon"
+        || crate::devices::registry::find_model(vendor, model)
+            .is_some_and(|spec| spec.supports_firmware)
 }
 
 impl Protocol {
-    pub(super) fn require_proof(
-        vendor: &str,
+    pub(super) fn proven(vendor: &str, versions: Versions<'_>) -> Option<Self> {
+        if vendor == "tachyon" {
+            return Some(Self::Tachyon);
+        }
+        crate::devices::registry::find_model(vendor, versions.model)?;
+        let running = version::NativeVersion::parse(vendor, versions.starting)?;
+        let target = version::NativeVersion::parse(vendor, versions.target)?;
+        if running == target {
+            return None;
+        }
+        match vendor {
+            "ubiquiti"
+                if [running, target]
+                    .iter()
+                    .all(|v| matches!(v.release[0], 3 | 4)) =>
+            {
+                Some(Self::Wave)
+            }
+            "cambium" => cambium::firmware::protocol_path(versions.starting).map(Self::Cambium),
+            _ => None,
+        }
+    }
+}
+
+impl Context {
+    pub(super) fn protocol(
+        &self,
         identity: &Identity,
         target: &str,
         digest: &str,
-    ) -> Result<Self, (axum::http::StatusCode, axum::Json<Value>)> {
-        Self::proven(
-            vendor,
+        bench: bool,
+    ) -> Result<Protocol, (axum::http::StatusCode, axum::Json<Value>)> {
+        Protocol::proven(
+            &self.vendor,
             Versions {
                 model: &identity.model,
                 starting: &identity.firmware,
@@ -51,6 +87,7 @@ impl Protocol {
                 digest,
             },
         )
+        .filter(|_| bench || model_proven(&self.vendor, &identity.model))
         .ok_or_else(|| {
             (
                 axum::http::StatusCode::CONFLICT,
@@ -61,29 +98,6 @@ impl Protocol {
         })
     }
 
-    pub(super) fn proven(vendor: &str, versions: Versions<'_>) -> Option<Self> {
-        match vendor {
-            "tachyon" => Some(Self::Tachyon),
-            "ubiquiti" => wave_firmware::check_evidence(
-                wave_firmware::BENCH_EVIDENCE,
-                &wave_firmware::Target {
-                    model: versions.model,
-                    sha256: versions.digest,
-                    target_version: versions.target,
-                    starting_version: versions.starting,
-                },
-            )
-            .ok()
-            .map(|()| Self::Wave),
-            "cambium" => cambium::firmware::proof(versions)
-                .copied()
-                .map(Self::Cambium),
-            _ => None,
-        }
-    }
-}
-
-impl Context {
     pub(super) fn target(&self, timeout: Duration) -> Target<'_> {
         Target {
             address: self.address,
@@ -167,7 +181,8 @@ impl Context {
                 cambium::firmware::run(
                     target,
                     &credential,
-                    &proof,
+                    versions,
+                    proof,
                     Step::Verify,
                     std::future::ready(false),
                 )
@@ -224,7 +239,8 @@ impl Dispatch {
                 ubiquiti::firmware::run(target, &credential, versions(attempt), step, gate).await
             }
             Protocol::Cambium(approval) => {
-                cambium::firmware::run(target, &credential, &approval, step, gate).await
+                cambium::firmware::run(target, &credential, versions(attempt), approval, step, gate)
+                    .await
             }
             Protocol::Tachyon => Err(ReadError::IdentityMismatch),
         }
@@ -255,6 +271,35 @@ impl Dispatch {
             StagingState::Staged
         } else {
             StagingState::NotStaged
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_protocol_selection_uses_runtime_versions_and_known_models() {
+        for (vendor, model, running, target, accepted) in [
+            ("ubiquiti", "Wave-AP-Micro", "4.1.0", "4.1.2", true),
+            ("cambium", "ePMP AC", "4.8.0", "5.7.2", true),
+            ("cambium", "ePMP AX", "5.12.0", "5.13.0-RC28", true),
+            ("cambium", "unknown", "4.8.0", "5.7.2", false),
+            ("ubiquiti", "Wave-AP-Micro", "4.1.0", "invalid", false),
+        ] {
+            let versions = Versions {
+                model,
+                starting: running,
+                target,
+                digest: "",
+            };
+            assert_eq!(
+                protocol_allowed(vendor, versions, true),
+                accepted,
+                "{model}"
+            );
+            assert!(!protocol_allowed(vendor, versions, false), "{model}");
         }
     }
 }

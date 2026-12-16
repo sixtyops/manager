@@ -39,7 +39,7 @@ use super::leases::{Reservation, SiteLease, wait_for_read_lease};
 pub(super) use driver::head_is_eligible;
 pub(crate) use driver::plan_digest;
 use driver::{Preflighted, WriteGate, preflight_device};
-pub(super) use vendor::{family_for, has_proof};
+pub(super) use vendor::{family_for, protocol_allowed};
 
 #[cfg(test)]
 mod native_tests;
@@ -412,6 +412,19 @@ async fn create_attempt_inner(
                 .map_err(|_| internal(sqlx::Error::RowNotFound))?;
             grant_id
         };
+        if store.dev_firmware_bench
+            && matches!(context.vendor.as_str(), "ubiquiti" | "cambium")
+            && !crate::arming::dev_bench_grant(&mut tx, grant_id)
+                .await
+                .map_err(internal)?
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "detail":"This firmware protocol needs a dev bench grant."
+                })),
+            ));
+        }
         let id = sqlx::query_scalar::<_, i64>("INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state,grant_id) VALUES(?,?,?,?,?,'eligible',?)
         ON CONFLICT(device_id) WHERE state NOT IN ('succeeded','failed') DO NOTHING RETURNING id")
         .bind(input.device_id).bind(&input.sha256).bind(&model).bind(&firmware).bind(&target_version).bind(grant_id)

@@ -19,12 +19,13 @@ const READY_STATUS: i64 = 7;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Capability {
     ExplicitTriggerVerified,
+    #[cfg(test)]
     Unverified,
 }
 
 /// The two ePMP activation paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Path {
+pub(crate) enum Path {
     /// Pre-5.11: one upload flashes and becomes ready on its own.
     LegacyUpload,
     /// 5.11+: upload, then an explicit trigger, then ready.
@@ -34,18 +35,24 @@ enum Path {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HoldReason {
     /// No bench approval covers this exact model/running/target tuple.
+    #[cfg(test)]
     NoBenchEvidence,
     /// Running version is unparseable, so no path can be selected.
     UnknownRunningVersion,
     /// 5.11+ path needs a verified explicit-trigger capability.
+    #[cfg(test)]
     UnverifiedCapability,
     /// Approved path in the evidence does not match the running version.
+    #[cfg(test)]
     PathMismatch,
     /// Inactive bank version is absent or unparseable.
+    #[cfg(test)]
     UnknownInactiveBank,
     /// Running version is not the approved target (incl. ready-but-not-target).
+    #[cfg(test)]
     RunningNotTarget,
     /// Banks are known but do not prove the expected swap.
+    #[cfg(test)]
     BankMismatch,
     /// Proof is missing after an uncertain reply; hold for fresh reads.
     #[cfg(test)]
@@ -64,6 +71,7 @@ enum HoldReason {
 /// One bench-approved combination. Approval is exact: model, running version
 /// and target version must all match. `second_pass` records whether approved
 /// bank policy permits a second reboot pass when fresh state proves it.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BenchApproval {
     model: &'static str,
@@ -77,6 +85,7 @@ pub(crate) struct BenchApproval {
 /// (`bench-evidence/cambium/Force_300-25/5.11.1/upgrade-capture-summary.md`)
 /// is not in this repository, so every combination fails closed until a
 /// bench run adds an exact entry here.
+#[cfg(test)]
 const APPROVED: &[BenchApproval] = &[];
 
 /// Select the path from the running version and verified capability.
@@ -86,6 +95,7 @@ fn select_path(running: &str, capability: Capability) -> Result<Path, HoldReason
     if version.release >= [5, 11, 0] {
         match capability {
             Capability::ExplicitTriggerVerified => Ok(Path::UploadThenTrigger),
+            #[cfg(test)]
             Capability::Unverified => Err(HoldReason::UnverifiedCapability),
         }
     } else {
@@ -95,6 +105,7 @@ fn select_path(running: &str, capability: Capability) -> Result<Path, HoldReason
 
 /// Resolve the activation path for one device, failing closed when no bench
 /// approval covers the exact tuple or states a different path.
+#[cfg(test)]
 fn approved_path(
     approved: &[BenchApproval],
     model: &str,
@@ -249,6 +260,7 @@ fn classify_stage(reply: Reply) -> StageVerdict {
 }
 
 /// Decision after reconnect (fresh auth) and a fresh bank read.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BankVerdict {
     /// Running is the target and inactive is the starting version: swap proven.
@@ -261,6 +273,7 @@ enum BankVerdict {
     Held(HoldReason),
 }
 
+#[cfg(test)]
 fn verify_banks(
     banks: &FreshBanks,
     approved: &[BenchApproval],
@@ -345,23 +358,8 @@ fn on_uncertain_activation(
 #[path = "firmware_tests.rs"]
 mod tests;
 
-pub(crate) fn proof(versions: Versions<'_>) -> Option<&'static BenchApproval> {
-    APPROVED.iter().find(|row| {
-        row.model == versions.model
-            && row.running_version == versions.starting
-            && row.target_version == versions.target
-            && approved_path(
-                APPROVED,
-                versions.model,
-                versions.starting,
-                versions.target,
-                match row.path {
-                    Path::LegacyUpload => Capability::Unverified,
-                    Path::UploadThenTrigger => Capability::ExplicitTriggerVerified,
-                },
-            )
-            .is_ok()
-    })
+pub(crate) fn protocol_path(running: &str) -> Option<Path> {
+    select_path(running, Capability::ExplicitTriggerVerified).ok()
 }
 
 use std::time::Duration;
@@ -377,7 +375,8 @@ use super::{MAX_STATUS, PollError, Radio, Session, flag, json_reply, property_ma
 pub(crate) async fn run(
     target: Target<'_>,
     credential: &Credential<'_>,
-    approval: &BenchApproval,
+    versions: Versions<'_>,
+    path: Path,
     step: Step<'_>,
     gate: impl Future<Output = bool> + Send,
 ) -> Result<Identity, ReadError> {
@@ -412,22 +411,19 @@ pub(crate) async fn run(
         };
         if matches!(step, Step::Verify) {
             let banks = bank_versions(&radio, session).await?;
-            if verify_banks(
-                &banks,
-                std::slice::from_ref(approval),
-                &identity.model,
-                approval.running_version,
-                approval.target_version,
-            ) != BankVerdict::Succeeded
-                || !version::matches("cambium", approval.target_version, &identity.firmware)
+            if !version::matches("cambium", versions.target, &banks.0.running_version)
+                || !banks.0.inactive_version.as_deref().is_some_and(|inactive| {
+                    version::matches("cambium", versions.starting, inactive)
+                })
+                || !version::matches("cambium", versions.target, &identity.firmware)
             {
                 return Err(ReadError::InvalidResponse);
             }
         } else {
-            if !version::matches("cambium", approval.running_version, &identity.firmware) {
+            if !version::matches("cambium", versions.starting, &identity.firmware) {
                 return Err(ReadError::IdentityMismatch);
             }
-            execute(&radio, session, approval.path, step, gate).await?;
+            execute(&radio, session, path, step, gate).await?;
         }
         Ok(identity)
     })
@@ -541,18 +537,4 @@ async fn execute(
         wait_ready(radio, session, path).await?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn fixture_proof(
-    running_version: &'static str,
-    target_version: &'static str,
-) -> BenchApproval {
-    BenchApproval {
-        model: "ePMP AC",
-        running_version,
-        target_version,
-        path: select_path(running_version, Capability::ExplicitTriggerVerified).unwrap(),
-        second_pass: false,
-    }
 }

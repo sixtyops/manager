@@ -59,6 +59,7 @@ pub(crate) async fn create_scheduled(
         evidence,
         held_families,
         targets,
+        false,
     )
     .await?;
     tx.commit().await?;
@@ -79,6 +80,7 @@ pub(super) async fn insert(
     evidence: &[Evidence],
     held_families: &HashSet<String>,
     mut targets: Vec<Target>,
+    bench: bool,
 ) -> Result<i64, RolloutError> {
     if window_key.trim().is_empty() || ramp_ordinal <= 0 {
         return Err(RolloutError::Invalid);
@@ -90,7 +92,7 @@ pub(super) async fn insert(
         return Err(RolloutError::Invalid);
     }
     targets.retain(|target| {
-        family_proven(target)
+        family_proven(target, bench)
             && bench_proven(evidence, target)
             && !held_families.contains(&target.family)
     });

@@ -117,6 +117,12 @@ def test_cambium_and_wave_discovery_poll_and_config_backup(target, admin_passwor
                     "running_version": running, "target_version": target_version,
                 }
                 admin.post("/api/firmware/approve", json=release).raise_for_status()
+                if vendor == "cambium":
+                    pin = admin.post("/api/firmware/targets", json={
+                        "vendor": vendor, "family": "epmp-ax", "version": target_version,
+                    }).raise_for_status().json()
+                    assert pin["target"]["sha256"] == digest
+                    assert pin["target"]["pinned"] is True
                 eligibility = admin.get("/api/firmware/eligibility", params=release)
                 assert eligibility.raise_for_status().json() == {"eligible": False}
                 attempt = admin.post("/api/firmware/attempts", json={

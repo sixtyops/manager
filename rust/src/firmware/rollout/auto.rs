@@ -31,7 +31,11 @@ struct Device {
 }
 
 impl Device {
-    fn candidate(&self, family: &targets::Catalog) -> Result<(Target, Match), &'static str> {
+    fn candidate(
+        &self,
+        family: &targets::Catalog,
+        bench: bool,
+    ) -> Result<(Target, Match), &'static str> {
         let image = family
             .target()
             .ok_or("No verified target for this family.")?;
@@ -44,8 +48,18 @@ impl Device {
             target_version: image.version.clone(),
             allow_downgrade: family.downgrade,
         };
-        if crate::devices::registry::find_model(&self.vendor, &self.model)
-            .is_none_or(|model| !model.supports_firmware)
+        if !super::super::dispatch::protocol_allowed(
+            &self.vendor,
+            super::super::protocol::Versions {
+                model: &self.model,
+                starting: &input.running_version,
+                target: &input.target_version,
+                digest: &input.sha256,
+            },
+            bench,
+        ) || (self.vendor == "tachyon"
+            && crate::devices::registry::find_model(&self.vendor, &self.model)
+                .is_none_or(|model| !model.supports_firmware))
         {
             return Err("This model needs firmware bench proof.");
         }
@@ -107,13 +121,20 @@ struct Plan {
     held_families: HashSet<String>,
 }
 
-async fn resolve(conn: &mut SqliteConnection, start: i64) -> Result<Plan, Error> {
+async fn resolve(conn: &mut SqliteConnection, start: i64, bench: bool) -> Result<Plan, Error> {
     let mut catalogs = Vec::new();
-    for family in sources::families() {
+    for family in sources::target_families() {
         catalogs.push(targets::catalog(conn, family).await?);
     }
-    let held_families =
+    let mut held_families =
         hold::held_families(conn, &catalogs, Timestamp::now().as_millisecond()).await?;
+    if bench {
+        for catalog in &catalogs {
+            if matches!(catalog.family.vendor, "ubiquiti" | "cambium") {
+                held_families.remove(catalog.family.family);
+            }
+        }
+    }
     let devices = sqlx::query_as::<_, Device>(
         "SELECT d.id,d.site_id,d.ip,p.ip AS parent,d.role,d.model,lower(d.vendor) AS vendor,
             coalesce(d.firmware_version,'') AS running,
@@ -129,9 +150,10 @@ async fn resolve(conn: &mut SqliteConnection, start: i64) -> Result<Plan, Error>
     let mut groups = BTreeMap::new();
     plan.fleet.total = devices.len();
     for device in &devices {
-        let Some(catalog) = catalogs.iter().find(|c| {
-            c.family.vendor == device.vendor && c.family.models.contains(&device.model.as_str())
-        }) else {
+        let Some(catalog) = catalogs
+            .iter()
+            .find(|c| c.family.vendor == device.vendor && c.family.matches_model(&device.model))
+        else {
             plan.fleet.without_target += 1;
             continue;
         };
@@ -145,7 +167,7 @@ async fn resolve(conn: &mut SqliteConnection, start: i64) -> Result<Plan, Error>
         let reason = if plan.held_families.contains(catalog.family.family) {
             Some(hold::BLOCKED_REASON)
         } else {
-            match device.candidate(catalog) {
+            match device.candidate(catalog, bench) {
                 Ok((target, input)) => {
                     if let Some(image) = catalog.target() {
                         plan.images.insert(image.sha256.clone(), image.size);
@@ -263,6 +285,7 @@ pub(crate) async fn preview(
     let mut plan = resolve(
         &mut tx,
         window.as_ref().map_or(i64::MIN, |w| w.start_utc_ms),
+        store.dev_firmware_bench,
     )
     .await?;
     let window = match window {
@@ -325,9 +348,13 @@ pub(crate) async fn create(
     let initial_window = curve::window(&mut read)
         .await
         .map_err(|e| Error::Conflict(e.message()))?;
-    let images = resolve(&mut read, initial_window.start_utc_ms)
-        .await?
-        .images;
+    let images = resolve(
+        &mut read,
+        initial_window.start_utc_ms,
+        store.dev_firmware_bench,
+    )
+    .await?
+    .images;
     read.commit().await?;
     for (sha, size) in &images {
         if !super::super::check_blob(&store, sha, *size).await? {
@@ -349,7 +376,7 @@ pub(crate) async fn create(
     if initial_window != window {
         return Err(Error::Conflict("The window changed. Refresh the plan."));
     }
-    let plan = resolve(&mut tx, window.start_utc_ms).await?;
+    let plan = resolve(&mut tx, window.start_utc_ms, store.dev_firmware_bench).await?;
     if plan.members.is_empty() {
         return Err(Error::Conflict("No eligible radios."));
     }
@@ -390,6 +417,7 @@ pub(crate) async fn create(
             &evidence,
             &plan.held_families,
             plan.members,
+            store.dev_firmware_bench,
         )
         .await
         .map_err(|_| Error::Conflict("Cannot queue this rollout."))?;
@@ -409,4 +437,46 @@ pub(crate) async fn create(
         Ok(view) => (status, Json(view)).into_response(),
         Err(error) => error.into_response(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dev_bench_plans_use_pinned_cambium_upload_and_wave_release() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::bootstrap::storage::MIGRATIONS
+            .run(&pool)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO sites(id,name) VALUES(1,'lab');
+             INSERT INTO firmware_artifacts(sha256,filename,size) VALUES
+                (printf('%064x',1),'ePMP-AC-v4.8.0.img',3),(printf('%064x',2),'75ba-wave-4.1.2.bin',4);
+             INSERT INTO firmware_approvals(sha256,vendor,model,running_version,target_version)
+                VALUES(printf('%064x',1),'cambium','ePMP AC','4.7.1','4.8.0');
+             INSERT INTO firmware_releases(vendor,family,version,channel,checksum,sha256)
+                VALUES('ubiquiti','wave','4.1.2','stable',printf('%064x',2),printf('%064x',2));
+             INSERT INTO settings(key,value) VALUES('firmware.target.cambium.epmp-ac',json_array(printf('%064x',1),json('false')));
+             INSERT INTO secret_versions VALUES ('secret1',1,'verified',1,'fixture'),('secret2',1,'verified',1,'fixture');
+             INSERT INTO devices(id,site_id,ip,vendor,model,role,verified_serial,pinned_fingerprint,firmware_version,secret_id,secret_version) VALUES
+                (1,1,'127.0.0.1','cambium','ePMP AC','ap','serial1',zeroblob(32),'4.7.1','secret1',1),
+                (2,1,'::1','ubiquiti','Wave-AP-Micro','ap','serial2',zeroblob(32),'4.1.0','secret2',1);",
+        )
+        .execute(&mut *conn).await.unwrap();
+        assert_eq!(
+            resolve(&mut conn, 0, false).await.unwrap().members,
+            Vec::<Target>::new()
+        );
+        let plan = resolve(&mut conn, 0, true).await.unwrap();
+        assert_eq!(
+            plan.members
+                .iter()
+                .map(|member| member.vendor.as_str())
+                .collect::<Vec<_>>(),
+            ["cambium", "ubiquiti"]
+        );
+    }
 }

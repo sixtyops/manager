@@ -207,7 +207,11 @@ pub(super) async fn preview(
         // so an approved downgrade is eligible here.
         Some(image)
             if policy::compatible_with_downgrade(&input, &image.filename, true)
-                && dispatch::has_proof(&input.vendor, approved) =>
+                && dispatch::protocol_allowed(
+                    &input.vendor,
+                    approved,
+                    store.dev_firmware_bench,
+                ) =>
         {
             let _permit = store
                 .io_permit
@@ -303,14 +307,15 @@ mod tests {
                 check_eligibility(&approval, &candidate, Some(&observed), now),
                 Ok(())
             );
-            assert!(!crate::firmware::dispatch::has_proof(
+            assert!(!crate::firmware::dispatch::protocol_allowed(
                 vendor,
                 crate::firmware::protocol::Versions {
                     model,
                     starting: &candidate.starting_version,
                     target: &candidate.target_version,
                     digest: &candidate.sha256,
-                }
+                },
+                false,
             ));
         }
     }
