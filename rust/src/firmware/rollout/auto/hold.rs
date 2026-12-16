@@ -77,7 +77,7 @@ async fn proven_on_target(
     .await?;
     Ok(models
         .into_iter()
-        .any(|model| catalog.family.models.contains(&model.as_str())))
+        .any(|model| catalog.family.matches_model(&model)))
 }
 
 fn hold_elapsed(filename: &str, days: i64, now_ms: i64) -> bool {

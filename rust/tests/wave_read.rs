@@ -5,8 +5,7 @@
 #[path = "../src/devices/read_contract/mod.rs"]
 #[expect(dead_code, reason = "The Tachyon outcome belongs to its probe.")]
 mod read_contract;
-#[path = "../src/devices/ubiquiti/read.rs"]
-mod wave;
+use sixtyops_manager::ubiquiti as wave;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -14,8 +13,8 @@ use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use read_contract::{Credential, ExpectedIdentity, Fingerprint, Role, Target};
 use reqwest::StatusCode;
+use sixtyops_manager::read_contract::{Credential, ExpectedIdentity, Fingerprint, Role, Target};
 use tempfile::{TempDir, tempdir};
 use tokio::time::Instant;
 use wave::{WaveReadError, WaveReadOutcome, poll};
@@ -353,7 +352,7 @@ async fn wave_refuses_login_redirect_and_logs_out() {
 #[tokio::test]
 async fn wave_fake_rejects_a_revoked_token() {
     let fake = Fake::start("normal").await;
-    let client = wave::test_client(fake.pin).unwrap();
+    let client = read_contract::tls::client(Some(fake.pin)).unwrap().0;
     let base = format!("https://{}/api/v1.0", fake.address);
     let login = client
         .post(format!("{base}/user/login"))

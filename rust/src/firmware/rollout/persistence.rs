@@ -33,6 +33,7 @@ pub(crate) async fn create(
 
 /// Create a rollout with an explicit schedule binding. `start_utc_ms` must
 /// precede `cutoff_utc_ms` for scheduled rollouts.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "Keep the frozen rollout insert and digest in one transaction"
@@ -59,6 +60,7 @@ pub(crate) async fn create_scheduled(
         evidence,
         held_families,
         targets,
+        false,
     )
     .await?;
     tx.commit().await?;
@@ -79,6 +81,7 @@ pub(super) async fn insert(
     evidence: &[Evidence],
     held_families: &HashSet<String>,
     mut targets: Vec<Target>,
+    bench: bool,
 ) -> Result<i64, RolloutError> {
     if window_key.trim().is_empty() || ramp_ordinal <= 0 {
         return Err(RolloutError::Invalid);
@@ -90,7 +93,7 @@ pub(super) async fn insert(
         return Err(RolloutError::Invalid);
     }
     targets.retain(|target| {
-        family_proven(target)
+        family_proven(target, bench)
             && bench_proven(evidence, target)
             && !held_families.contains(&target.family)
     });

@@ -13,11 +13,12 @@ use super::super::{
     Store,
     attempt::State as AttemptState,
     dispatch::{self, CreateAttempt},
+    eligibility::has_attempt_driver,
 };
 use super::present::{api_error, audit, grant_is_active, rollout_error, view};
 use super::{
-    Decision, Evidence, Kind, Status, Target, cancel, create_scheduled, load, next_dispatch,
-    not_yet_open, record_result, resume,
+    Decision, Evidence, Kind, Status, Target, cancel, load, next_dispatch, not_yet_open,
+    persistence, record_result, resume,
 };
 
 mod advance;
@@ -121,7 +122,7 @@ pub(crate) async fn create_rollout(
     }
     let approvals = sqlx::query_as::<_, (String, String, String, String)>(
         "SELECT vendor, model, sha256, target_version FROM firmware_approvals \
-         WHERE vendor='tachyon' COLLATE NOCASE AND sha256=? ORDER BY model, target_version",
+         WHERE sha256=? ORDER BY model, target_version",
     )
     .bind(&input.sha256)
     .fetch_all(&store.database)
@@ -163,6 +164,7 @@ pub(crate) async fn create_rollout(
     }
     let evidence = approvals
         .into_iter()
+        .filter(|(vendor, _, _, _)| has_attempt_driver(vendor))
         .map(|(vendor, model, sha256, target_version)| Evidence {
             vendor,
             model,
@@ -179,28 +181,30 @@ pub(crate) async fn create_rollout(
                 String,
                 String,
                 String,
+                String,
                 Option<String>,
                 Option<String>,
                 Option<String>,
                 Option<Vec<u8>>,
             ),
         >(
-            "SELECT d.site_id, d.ip, d.role, d.model, d.firmware_version, d.verified_serial, \
+            "SELECT d.site_id, d.ip, d.role, d.model, lower(d.vendor), d.firmware_version, d.verified_serial, \
                     parent.ip, d.pinned_fingerprint \
              FROM devices d LEFT JOIN devices parent ON parent.id=d.parent_device_id \
-             WHERE d.id=? AND d.vendor='tachyon' COLLATE NOCASE",
+             WHERE d.id=?",
         )
         .bind(device_id)
         .fetch_optional(&store.database)
         .await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Device lookup failed."))?
-        .ok_or_else(|| {
-            api_error(
+        .ok_or_else(|| api_error(StatusCode::CONFLICT, "Rollout device not found."))?;
+        let (site_id, ip, role, model, vendor, running, serial, parent_ip, pin) = device;
+        if !has_attempt_driver(&vendor) {
+            return Err(api_error(
                 StatusCode::CONFLICT,
-                "A rollout device is not an approved Tachyon device.",
-            )
-        })?;
-        let (site_id, ip, role, model, running, serial, parent_ip, pin) = device;
+                "A rollout device vendor has no enabled firmware driver.",
+            ));
+        }
         if serial.as_deref().is_none_or(str::is_empty)
             || pin.as_deref().is_none_or(|bytes| bytes.len() != 32)
         {
@@ -219,8 +223,9 @@ pub(crate) async fn create_rollout(
             })?;
         let target_versions = sqlx::query_scalar::<_, String>(
             "SELECT target_version FROM firmware_approvals \
-             WHERE vendor='tachyon' COLLATE NOCASE AND model=? AND sha256=? AND running_version=?",
+             WHERE vendor=? COLLATE NOCASE AND model=? AND sha256=? AND running_version=?",
         )
+        .bind(&vendor)
         .bind(&model)
         .bind(&input.sha256)
         .bind(&running)
@@ -268,16 +273,25 @@ pub(crate) async fn create_rollout(
                         "A rollout parent has an invalid address.",
                     )
                 })?,
-            family: "tachyon".into(),
-            vendor: "tachyon".into(),
+            family: dispatch::family_for(&vendor, &model).into(),
+            vendor,
             model,
             sha256: input.sha256.clone(),
             starting_version: running,
             version: target_versions[0].clone(),
         });
     }
-    let id = create_scheduled(
-        &store.database,
+    let mut tx = store
+        .database
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|error| rollout_error(&error.into()))?;
+    let bench = input.scheduled && store.dev_firmware_bench;
+    if bench {
+        super::auto::require_clear_failure(&mut tx, &window_key).await?;
+    }
+    let id = persistence::insert(
+        &mut tx,
         &window_key,
         cutoff_utc_ms,
         input.ramp_ordinal,
@@ -286,19 +300,10 @@ pub(crate) async fn create_rollout(
         &evidence,
         &HashSet::new(),
         targets,
+        bench,
     )
     .await
     .map_err(|error| rollout_error(&error))?;
-    let mut tx = store
-        .database
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|_| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Firmware rollout audit failed.",
-            )
-        })?;
     admin
         .record(&mut tx, "firmware.rollout.created", id)
         .await
@@ -678,3 +683,7 @@ mod tests {
         assert_ne!(rollouts[0]["created_at"].as_str().unwrap(), "");
     }
 }
+
+#[cfg(test)]
+#[path = "web/dev_bench_tests.rs"]
+mod dev_bench_tests;

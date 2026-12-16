@@ -176,12 +176,18 @@ fn is_native_secret_field(path: &str, name: &str) -> bool {
     {
         return true;
     }
-    if normalized == "key" {
+    if normalized == "key"
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(_, leaf)| leaf.eq_ignore_ascii_case("key"))
+    {
         let lower_path = path.to_ascii_lowercase();
         return [
             "security",
             "wireless",
             "auth",
+            "aaa",
+            "users",
             "snmp",
             "ssh",
             "radius",

@@ -8,7 +8,7 @@ use std::{
 };
 
 use axum::{
-    Extension, Form, Json, Router,
+    Extension, Json, Router,
     extract::{Multipart, Request, State, multipart::MultipartError},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -41,6 +41,7 @@ mod eligibility;
 mod framing;
 pub(crate) mod leases;
 mod policy;
+pub(crate) mod protocol;
 mod reclaim;
 mod rollout;
 mod sources;
@@ -133,6 +134,7 @@ impl IntoResponse for Error {
 #[derive(Clone)]
 pub(crate) struct Store {
     database: SqlitePool,
+    dev_firmware_bench: bool,
     recovery: SecretStore,
     directory: Arc<Path>,
     fetch_permit: Arc<Semaphore>,
@@ -151,6 +153,7 @@ impl Store {
         let directory = spawn_blocking(move || prepare(Path::new(&directory))).await??;
         let store = Self {
             database: recovery.database.clone(),
+            dev_firmware_bench: false,
             recovery,
             directory: directory.into(),
             fetch_permit: Arc::new(Semaphore::new(1)),
@@ -160,6 +163,11 @@ impl Store {
         };
         store.reclaim(None).await?;
         Ok(store)
+    }
+
+    pub(crate) fn with_dev_firmware_bench(mut self, enabled: bool) -> Self {
+        self.dev_firmware_bench = enabled;
+        self
     }
 
     async fn intact(&self, digest: &str, size: i64) -> io::Result<bool> {
@@ -240,7 +248,7 @@ pub(crate) fn router(store: Store) -> Router {
         .route("/api/firmware/rollouts/auto", post(rollout::auto::create))
         .route("/api/firmware/approve", post(approve))
         .route("/api/firmware/next-window", get(rollout::next_window))
-        .route("/api/firmware/eligibility", get(eligibility))
+        .route("/api/firmware/eligibility", get(eligibility::preview))
         .route("/api/firmware/attempts", post(dispatch::create_attempt))
         .route("/api/firmware/attempts/{id}", get(dispatch::get_attempt))
         .route(
@@ -510,8 +518,8 @@ async fn approve(
         return Err(Error::Incompatible);
     }
     let (Some(running_version), Some(target_version)) = (
-        policy::canonical_version(&input.running_version),
-        policy::canonical_version(&input.target_version),
+        policy::canonical_for(&input.vendor, &input.running_version),
+        policy::canonical_for(&input.vendor, &input.target_version),
     ) else {
         return Err(Error::Incompatible);
     };
@@ -551,42 +559,6 @@ async fn record_approval(
         admin.record(conn, action, id).await?;
     }
     Ok(())
-}
-
-async fn eligibility(
-    State(store): State<Store>,
-    Form(input): Form<Match>,
-) -> Result<Json<Value>, Error> {
-    let image: Option<Artifact> = match (
-        policy::canonical_version(&input.running_version),
-        policy::canonical_version(&input.target_version),
-    ) {
-        (Some(running_version), Some(target_version)) => {
-            sqlx::query_as(
-                "SELECT a.filename, a.size FROM firmware_artifacts a JOIN firmware_approvals p USING (sha256)
-                 WHERE a.sha256 = ? AND p.vendor = ? AND p.model = ?
-                   AND p.running_version = ? AND p.target_version = ?",
-            )
-            .bind(&input.sha256)
-            .bind(&input.vendor)
-            .bind(&input.model)
-            .bind(running_version)
-            .bind(target_version)
-            .fetch_optional(&store.database)
-            .await?
-        }
-        _ => None,
-    };
-    let eligible = match image {
-        // The approval row only exists after an explicit admin approval,
-        // so an approved downgrade is eligible here.
-        Some(image) if policy::compatible_with_downgrade(&input, &image.filename, true) => {
-            let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
-            check_blob(&store, &input.sha256, image.size).await?
-        }
-        _ => false,
-    };
-    Ok(Json(json!({ "eligible": eligible })))
 }
 
 #[cfg(test)]

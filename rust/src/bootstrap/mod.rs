@@ -177,7 +177,9 @@ pub async fn serve_with_backup_clock(
         Arc::clone(admission.queue()),
         backup_utc_ms,
     );
-    let firmware = crate::firmware::Store::open(recovery.clone(), &config.db_path).await?;
+    let firmware = crate::firmware::Store::open(recovery.clone(), &config.db_path)
+        .await?
+        .with_dev_firmware_bench(config.allow_dev_bench_key);
     let firmware_worker_store = firmware.clone();
     let cleanup = firmware.cleanup.clone();
     let listener = TcpListener::bind(bind_address)

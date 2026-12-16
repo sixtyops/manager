@@ -24,15 +24,18 @@ class FakeEPMP:
     verified = False
 
     def __init__(self, ip, *, running="5.11.0", inactive="5.10.4", image_version="5.11.1",
-                 role="SM", fault=None, clock=monotonic, reply_delay=0, production_read=False):
+                 role="SM", fault=None, clock=monotonic, reply_delay=0, production_read=False, firmware_bench=False):
         self.ip = ip
-        self.running = running
+        self.running = self.initial_running = running
+        self.reboot_login_refused = False
         self.inactive = inactive
         self.image_version = image_version
         self.fault = fault
         self.clock = clock
         self.reply_delay = reply_delay
         self.production_read = production_read
+        self.firmware_bench = firmware_bench
+        self.logout_count = 0
         self.write_requests = []
         self.sku, mode, ptp = {"SM": (53560, "2", "1"), "AP": (53264, "1", "0")}[role]
         self.config = {
@@ -52,6 +55,10 @@ class FakeEPMP:
         if self.fault == "html_login":
             return b"<!DOCTYPE html><html>Login</html>", 200, "text/html"
         now = self.clock()
+        if (self.fault == "reboot_session_limit" and self.running != self.initial_running
+                and not self.reboot_login_refused):
+            self.reboot_login_refused = True
+            return {"success": 0, "msg": "max_user_number_reached"}, 200
         if self.fault == "max_users":
             if self.hold_until is None:
                 self.hold_until = now + 60
@@ -61,7 +68,7 @@ class FakeEPMP:
             return {"success": 0, "msg": "auth_failed"}, 200
         self.session += 1
         self.expires = now + 900
-        return {"stok": f"stok-{self.session}"}, 200, "application/json", {
+        return {"stok": f"stok-{self.session}", "userRole": "admin"}, 200, "application/json", {
             "Set-Cookie": f"sysauth_fake=session-{self.session}; Path=/; Secure; HttpOnly",
         }
 
@@ -150,6 +157,10 @@ class FakeEPMP:
         if endpoint == "reboot":
             if self.flash == "ready" and self.fault != "no_activation":
                 self.running, self.inactive = self.inactive, self.running
+                if self.fault == "short_running_version":
+                    self.running = self.running.removesuffix(".0")
+            if self.fault == "wrong_inactive":
+                self.inactive = "5.9.9"
             self.flash = "idle"
             self.expires = None
             return {"success": 1}, 200
@@ -203,7 +214,7 @@ class FakeEPMP:
                     return device.login(form)
                 prefix = f"{LUCI}/;stok="
                 token, _, endpoint = self.path.removeprefix(prefix).partition("/admin/")
-                if endpoint in {"set_param", "upload_sw_image_local", "local_upload_image", "reboot"}:
+                if endpoint in {"set_param", "upload_sw_image_local", "local_upload_image", "upgrade_sw_image_local", "reboot"}:
                     device.write_requests.append(endpoint)
                 if not self.path.startswith(prefix) or not endpoint:
                     return {"success": 0}, 404
@@ -213,6 +224,16 @@ class FakeEPMP:
                         or cookie is None or cookie.value != f"session-{device.session}"):
                     return {"success": 0}, 401
                 if endpoint == "logout":
+                    if device.firmware_bench:
+                        port = self.server.server_port
+                        cookies = SimpleCookie(self.headers.get("Cookie", ""))
+                        if (form.get("debug") != "0"
+                                or cookies.get(f"stok_{port}") is None
+                                or cookies[f"stok_{port}"].value != token
+                                or cookies.get(f"usernameType_{port}") is None
+                                or cookies[f"usernameType_{port}"].value != "admin"):
+                            return {"success": 0}, 200
+                    device.logout_count += 1
                     device.expires = None
                     return {"success": 1}, 200
                 if endpoint in {"get_param", "set_param", "config_export"}:

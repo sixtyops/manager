@@ -34,10 +34,15 @@ mod pin_rotation;
 mod readback;
 pub(super) use readback::readback;
 mod reconnect;
+mod vendor;
 use super::leases::{Reservation, SiteLease, wait_for_read_lease};
 pub(super) use driver::head_is_eligible;
 pub(crate) use driver::plan_digest;
 use driver::{Preflighted, WriteGate, preflight_device};
+pub(super) use vendor::{family_for, protocol_allowed};
+
+#[cfg(test)]
+mod native_tests;
 
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const STAGE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -62,6 +67,7 @@ pub(super) struct AttemptView {
 #[derive(FromRow)]
 struct Device {
     ip: String,
+    vendor: String,
     model: String,
     role: String,
     verified_serial: Option<String>,
@@ -78,6 +84,7 @@ struct DeviceSecret {
 
 struct Context {
     address: SocketAddr,
+    vendor: String,
     pin: Fingerprint,
     expected: ExpectedIdentity,
     secret: DeviceSecret,
@@ -120,6 +127,7 @@ impl Context {
 }
 
 struct Dispatch {
+    protocol: vendor::Protocol,
     database: SqlitePool,
     context: Context,
     filename: String,
@@ -212,6 +220,7 @@ async fn create_attempt_inner(
         .map(|arm| (arm.starting_version.as_str(), arm.target_version.as_str()));
     let Preflighted {
         context,
+        protocol,
         fresh,
         model,
         firmware,
@@ -227,13 +236,7 @@ async fn create_attempt_inner(
         &firmware,
         &target_version,
     );
-    let (snapshot_session, _) = context.connect().await.map_err(|_| {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Pre-update config snapshot failed."})),
-        )
-    })?;
-    let config_export = snapshot_session.read_config().await.map_err(|_| {
+    let config_export = context.snapshot().await.map_err(|_| {
         (
             StatusCode::CONFLICT,
             Json(serde_json::json!({"detail":"Pre-update config snapshot failed."})),
@@ -409,6 +412,19 @@ async fn create_attempt_inner(
                 .map_err(|_| internal(sqlx::Error::RowNotFound))?;
             grant_id
         };
+        if store.dev_firmware_bench
+            && matches!(context.vendor.as_str(), "ubiquiti" | "cambium")
+            && !crate::arming::dev_bench_grant(&mut tx, grant_id)
+                .await
+                .map_err(internal)?
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "detail":"This firmware protocol needs a dev bench grant."
+                })),
+            ));
+        }
         let id = sqlx::query_scalar::<_, i64>("INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state,grant_id) VALUES(?,?,?,?,?,'eligible',?)
         ON CONFLICT(device_id) WHERE state NOT IN ('succeeded','failed') DO NOTHING RETURNING id")
         .bind(input.device_id).bind(&input.sha256).bind(&model).bind(&firmware).bind(&target_version).bind(grant_id)
@@ -479,6 +495,7 @@ async fn create_attempt_inner(
         },
     };
     let dispatch = Dispatch {
+        protocol,
         database: store.database.clone(),
         context,
         filename,

@@ -571,6 +571,12 @@ fn any_sku_maps_to_its_generation() {
             "4.6.2STA",
         ),
         (
+            "window.sku = 43;window.cambiumFWVersion = 'Version 4.8';",
+            43,
+            Generation::Ac,
+            "4.8",
+        ),
+        (
             "window.sku = 35;window.cambiumFWVersion = 'Version 5.11.1';",
             35,
             Generation::Ac,
@@ -585,7 +591,7 @@ fn any_sku_maps_to_its_generation() {
     for script in [
         "window.sku = ;window.cambiumFWVersion = 'Version 5.11.1';",
         "window.sku = -1;window.cambiumFWVersion = 'Version 5.11.1';",
-        "window.sku = 43;window.cambiumFWVersion = 'Version 4.6';",
+        "window.sku = 43;window.cambiumFWVersion = 'Version 4';",
         "window.sku = 43;window.cambiumFWVersion = 'Version 4.6.2 STA';",
         "window.sku = 43;window.cambiumFWVersion = 'Version 4..2';",
         "window.sku = 43;",
@@ -605,12 +611,21 @@ fn any_sku_maps_to_its_generation() {
 }
 
 #[test]
+fn authenticated_firmware_keeps_the_beta_iteration() {
+    assert!(same_reported_firmware("5.12.0-beta2", "5.12.0BETA2"));
+    assert!(!same_reported_firmware("5.12.0-beta2", "5.12.0"));
+    assert!(!same_reported_firmware("5.12.0-beta2", "5.12.0-beta3"));
+    assert!(same_reported_firmware("4.6.2STA", "4.6.2"));
+    assert!(same_reported_firmware("4.8.0", "4.8"));
+}
+
+#[test]
 fn version_core_ignores_only_a_build_suffix() {
     assert_eq!(version_core("4.6.2STA"), Some("4.6.2"));
     assert_eq!(version_core("5.11.1"), Some("5.11.1"));
     assert_eq!(version_core("5.11.1.2"), Some("5.11.1.2"));
-    assert_eq!(version_core("5.11"), None);
-    assert_eq!(version_core("5.11.1-rc"), None);
+    assert_eq!(version_core("5.11"), Some("5.11"));
+    assert_eq!(version_core("5.11.1-rc"), Some("5.11.1"));
     assert_eq!(version_core("STA"), None);
 }
 

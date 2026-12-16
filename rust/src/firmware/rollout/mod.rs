@@ -77,11 +77,21 @@ fn bench_proven(evidence: &[Evidence], target: &Target) -> bool {
     })
 }
 
-fn family_proven(target: &Target) -> bool {
-    !target.family.eq_ignore_ascii_case("epmp")
-        && !target.family.eq_ignore_ascii_case("wave")
-        && !target.vendor.eq_ignore_ascii_case("cambium")
-        && !target.vendor.eq_ignore_ascii_case("ubiquiti")
+fn family_proven(target: &Target, bench: bool) -> bool {
+    if target.vendor == "tachyon" {
+        return !target.family.eq_ignore_ascii_case("epmp")
+            && !target.family.eq_ignore_ascii_case("wave");
+    }
+    super::dispatch::protocol_allowed(
+        &target.vendor,
+        super::protocol::Versions {
+            model: &target.model,
+            starting: &target.starting_version,
+            target: &target.version,
+            digest: &target.sha256,
+        },
+        bench,
+    )
 }
 
 /// Per-site serial order: site, then CPE/AP/switch, then IP, then parent AP.
@@ -254,7 +264,9 @@ pub(super) mod overview;
 mod persistence;
 pub(super) mod present;
 mod schedule;
-pub(crate) use persistence::{create_scheduled, members};
+#[cfg(test)]
+pub(crate) use persistence::create_scheduled;
+pub(crate) use persistence::members;
 pub(crate) use schedule::next_window;
 
 /// True when a scheduled rollout must stay queued until `start_utc_ms`.

@@ -2,7 +2,9 @@
 
 use std::{io, path::Path, time::Duration};
 
+use axum::{Form, Json, extract::State};
 use jiff::Timestamp;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::{Builder, TempPath};
 use thiserror::Error;
@@ -12,6 +14,10 @@ use tokio::{
 };
 
 use crate::read_contract::ReadOutcome;
+
+use super::{
+    Artifact, Error as FirmwareError, Match, Store, check_blob, dispatch, policy, protocol,
+};
 
 /// A B4a identity read is usable for eligibility for at most this long.
 const DEVICE_READ_MAX_AGE: Duration = Duration::from_mins(5);
@@ -44,6 +50,11 @@ pub(super) enum HoldReason {
     ModelMismatch,
     StartingVersionMismatch,
     VendorMismatch,
+    UnsupportedVendor,
+}
+
+pub(super) fn has_attempt_driver(vendor: &str) -> bool {
+    matches!(vendor, "tachyon" | "ubiquiti" | "cambium")
 }
 
 #[derive(Debug, Error)]
@@ -74,8 +85,11 @@ pub(super) fn check_eligibility(
     read: Option<&ReadOutcome>,
     now: Timestamp,
 ) -> Result<(), HoldReason> {
-    if approval.vendor != "tachyon" || candidate.vendor != "tachyon" {
+    if approval.vendor != candidate.vendor {
         return Err(HoldReason::VendorMismatch);
+    }
+    if !has_attempt_driver(&candidate.vendor) {
+        return Err(HoldReason::UnsupportedVendor);
     }
     let expected = Approval {
         vendor: candidate.vendor.clone(),
@@ -158,6 +172,58 @@ fn hex_digest(bytes: &[u8]) -> String {
         .collect()
 }
 
+pub(super) async fn preview(
+    State(store): State<Store>,
+    Form(input): Form<Match>,
+) -> Result<Json<Value>, FirmwareError> {
+    let image: Option<Artifact> = match (
+        policy::canonical_for(&input.vendor, &input.running_version),
+        policy::canonical_for(&input.vendor, &input.target_version),
+    ) {
+        (Some(running_version), Some(target_version)) => {
+            sqlx::query_as(
+                "SELECT a.filename, a.size FROM firmware_artifacts a JOIN firmware_approvals p USING (sha256)
+                 WHERE a.sha256 = ? AND p.vendor = ? AND p.model = ?
+                   AND p.running_version = ? AND p.target_version = ?",
+            )
+            .bind(&input.sha256)
+            .bind(&input.vendor)
+            .bind(&input.model)
+            .bind(running_version)
+            .bind(target_version)
+            .fetch_optional(&store.database)
+            .await?
+        }
+        _ => None,
+    };
+    let approved = protocol::Versions {
+        model: &input.model,
+        starting: &input.running_version,
+        target: &input.target_version,
+        digest: &input.sha256,
+    };
+    let eligible = match image {
+        // The approval row only exists after an explicit admin approval,
+        // so an approved downgrade is eligible here.
+        Some(image)
+            if policy::compatible_with_downgrade(&input, &image.filename, true)
+                && dispatch::protocol_allowed(
+                    &input.vendor,
+                    approved,
+                    store.dev_firmware_bench,
+                ) =>
+        {
+            let _permit = store
+                .io_permit
+                .try_acquire()
+                .map_err(|_| FirmwareError::Busy)?;
+            check_blob(&store, &input.sha256, image.size).await?
+        }
+        _ => false,
+    };
+    Ok(Json(json!({ "eligible": eligible })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +291,33 @@ mod tests {
             check_eligibility(&approval, &candidate, None, now),
             Err(HoldReason::VendorMismatch)
         );
+    }
+
+    #[test]
+    fn release_approval_alone_cannot_admit_wave_or_epmp_firmware() {
+        let now = Timestamp::now();
+        for (vendor, model) in [("ubiquiti", "Wave-AP"), ("cambium", "ePMP AC")] {
+            let (mut approval, mut candidate) = tuple();
+            approval.vendor = vendor.into();
+            candidate.vendor = vendor.into();
+            approval.model = model.into();
+            candidate.model = model.into();
+            let observed = read(model, &candidate.starting_version, now);
+            assert_eq!(
+                check_eligibility(&approval, &candidate, Some(&observed), now),
+                Ok(())
+            );
+            assert!(!crate::firmware::dispatch::protocol_allowed(
+                vendor,
+                crate::firmware::protocol::Versions {
+                    model,
+                    starting: &candidate.starting_version,
+                    target: &candidate.target_version,
+                    digest: &candidate.sha256,
+                },
+                false,
+            ));
+        }
     }
 
     #[test]

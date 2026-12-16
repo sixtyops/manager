@@ -1,4 +1,7 @@
-use super::Match;
+use super::{
+    Match,
+    protocol::version::{Channel, NativeVersion},
+};
 
 pub(super) fn filename(name: &str) -> bool {
     !name.is_empty()
@@ -18,8 +21,8 @@ pub(super) fn digest(value: &str) -> bool {
 
 pub(super) fn is_downgrade(input: &Match) -> bool {
     match (
-        version(&input.running_version),
-        version(&input.target_version),
+        version(&input.vendor, &input.running_version),
+        version(&input.vendor, &input.target_version),
     ) {
         (Some(running), Some(target)) => target < running,
         _ => false,
@@ -35,14 +38,17 @@ pub(super) fn compatible_with_downgrade(
     filename: &str,
     allow_downgrade: bool,
 ) -> bool {
+    if input.vendor != "tachyon" {
+        return native_compatible(input, filename, allow_downgrade);
+    }
     let expected_prefix = match (input.vendor.as_str(), input.model.as_str()) {
         ("tachyon", "TNA-301" | "TNA-302" | "TNA-303X") => "tna-30x-",
         ("tachyon", "TNA-303L" | "TNA-303L-65") => "tna-303l-",
         _ => return false,
     };
     let (Some(running), Some(target)) = (
-        version(&input.running_version),
-        version(&input.target_version),
+        version(&input.vendor, &input.running_version),
+        version(&input.vendor, &input.target_version),
     ) else {
         return false;
     };
@@ -107,8 +113,69 @@ pub(super) fn components(value: &str) -> Option<[u32; 4]> {
     parts.next().is_none().then_some(version)
 }
 
-fn version(value: &str) -> Option<[u32; 4]> {
-    components(value)
+pub(super) fn canonical_for(vendor: &str, value: &str) -> Option<String> {
+    if vendor == "tachyon" {
+        return canonical_version(value);
+    }
+    version(vendor, value).map(|_| value.to_owned())
+}
+
+pub(super) fn version(vendor: &str, value: &str) -> Option<([u32; 3], Channel, Option<u32>)> {
+    if vendor == "tachyon" {
+        let [major, minor, patch, build] = components(value)?;
+        return Some(([major, minor, patch], Channel::Stable, Some(build)));
+    }
+    let version = NativeVersion::parse(vendor, value)?;
+    Some((version.release, version.channel, version.build))
+}
+
+fn native_compatible(input: &Match, name: &str, allow_downgrade: bool) -> bool {
+    if !filename(name) {
+        return false;
+    }
+    let Some(spec) = crate::devices::registry::find_model(&input.vendor, &input.model) else {
+        return false;
+    };
+    let (Some(starting), Some(target)) = (
+        version(&input.vendor, &input.running_version),
+        version(&input.vendor, &input.target_version),
+    ) else {
+        return false;
+    };
+    if target == starting || (target < starting && !allow_downgrade) {
+        return false;
+    }
+    let name = name.to_ascii_lowercase();
+    let name = if input.vendor == "ubiquiti" {
+        name.split_once('-')
+            .and_then(|(platform, rest)| {
+                (platform.len() == 4 && platform.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    .then_some(rest)
+            })
+            .unwrap_or(&name)
+    } else {
+        &name
+    };
+    let Some(image) = name
+        .strip_prefix(spec.family)
+        .and_then(|name| name.strip_prefix(['-', '.']))
+    else {
+        return false;
+    };
+    let Some(stem) = image
+        .strip_suffix(".bin")
+        .or_else(|| image.strip_suffix(".img"))
+        .or_else(|| {
+            (input.vendor == "cambium")
+                .then(|| image.strip_suffix(".tar.gz"))
+                .flatten()
+        })
+    else {
+        return false;
+    };
+    NativeVersion::image(&input.vendor, stem).is_some_and(|image| {
+        NativeVersion::parse(&input.vendor, &input.target_version) == Some(image)
+    })
 }
 
 #[cfg(test)]
@@ -132,6 +199,38 @@ mod tests {
             target_version: target.into(),
             allow_downgrade: false,
         }
+    }
+
+    #[test]
+    fn native_images_match_model_family_and_exact_version() {
+        let mut wave = facts_for("Wave-Nano", "2.3.4", "2.4.0");
+        wave.vendor = "ubiquiti".into();
+        assert!(compatible(&wave, "02da-wave-2.4.0-fixture.bin"));
+        assert!(!compatible(&wave, "02da-wave-2.4.01-fixture.bin"));
+        let mut epmp = facts_for("ePMP AC", "4.6.2STA", "5.11.1");
+        epmp.vendor = "cambium".into();
+        assert!(compatible(&epmp, "ePMP-AC-v5.11.1.img"));
+        assert!(!compatible(&epmp, "ePMP-AX-v5.11.1.img"));
+    }
+
+    #[test]
+    fn release_order_and_filenames_distinguish_beta_rc_and_final() {
+        let mut wave = facts_for("Wave-Nano", "3.4.4", "4.1.3 RC2");
+        wave.vendor = "ubiquiti".into();
+        assert!(compatible(&wave, "02da-wave-4.1.3-rc2-build.bin"));
+        assert!(!compatible(&wave, "02da-wave-4.1.3-rc3-build.bin"));
+        wave.running_version = "4.1.3".into();
+        assert!(!compatible(&wave, "02da-wave-4.1.3-rc2-build.bin"));
+        wave.running_version = "4.1.3-RC2".into();
+        wave.target_version = "4.1.3".into();
+        assert!(compatible(&wave, "02da-wave-4.1.3-build.bin"));
+        assert!(!compatible(&wave, "02da-wave-4.1.3-rc2-build.bin"));
+
+        let mut epmp = facts_for("ePMP AC", "5.10.4", "5.12.0-beta2");
+        epmp.vendor = "cambium".into();
+        assert!(compatible(&epmp, "ePMP-AC-v5.12.0-BETA.2.img"));
+        epmp.running_version = "5.12.0-beta3".into();
+        assert!(!compatible(&epmp, "ePMP-AC-v5.12.0-BETA.2.img"));
     }
 
     #[test]

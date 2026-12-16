@@ -51,11 +51,18 @@ impl Catalog {
             || self.target().is_some_and(|r| older(&r.version))
             || running
                 .iter()
-                .any(|(model, v)| self.family.models.contains(&model.as_str()) && older(v))
+                .any(|(model, v)| self.family.matches_model(model) && older(v))
     }
 
     fn view(&self, running: &[(String, String)]) -> Value {
         let mut value = json!(self);
+        if self.family.vendor == "cambium" {
+            let models = crate::devices::registry::models_for_vendor(self.family.vendor)
+                .filter(|spec| spec.family == self.family.family)
+                .map(|spec| spec.model)
+                .collect::<Vec<_>>();
+            value["models"] = json!(models);
+        }
         for (index, image) in self.releases.iter().enumerate() {
             value["releases"][index]["requires_downgrade"] =
                 json!(self.downgrade_required(&image.version, running));
@@ -88,6 +95,32 @@ pub(super) async fn catalog(
     .bind(family.family)
     .fetch_all(&mut *conn)
     .await?;
+    if family.vendor == "cambium" {
+        let model = crate::devices::registry::models_for_vendor(family.vendor)
+            .find(|spec| spec.family == family.family)
+            .map(|spec| spec.model)
+            .ok_or(Error::Missing)?;
+        let uploaded = sqlx::query_as::<_, Image>(
+            "SELECT p.target_version AS version,p.sha256,'uploaded' AS channel,
+                1 AS downloaded,a.filename,a.size
+             FROM firmware_approvals p JOIN firmware_artifacts a USING(sha256)
+             WHERE p.vendor=? AND p.model=?
+             GROUP BY p.target_version
+             HAVING count(DISTINCT p.sha256)=1",
+        )
+        .bind(family.vendor)
+        .bind(model)
+        .fetch_all(&mut *conn)
+        .await?;
+        for image in uploaded {
+            if !releases
+                .iter()
+                .any(|release| release.version == image.version)
+            {
+                releases.push(image);
+            }
+        }
+    }
     releases.sort_by_key(|image| std::cmp::Reverse(family.version_key(&image.version)));
     let value: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key=?")
         .bind(key(family))
@@ -128,7 +161,7 @@ pub(super) async fn releases(
 ) -> Result<Json<Value>, Error> {
     let mut tx = store.database.begin().await?;
     let mut families = Vec::new();
-    for family in sources::families() {
+    for family in sources::target_families() {
         let running = running_versions(&mut tx, family).await?;
         families.push(catalog(&mut tx, family).await?.view(&running));
     }
@@ -156,7 +189,7 @@ pub(super) async fn pin(
     Extension(admin): Extension<Admin>,
     Json(input): Json<Pin>,
 ) -> Result<Json<Value>, Error> {
-    let family = sources::families()
+    let family = sources::target_families()
         .find(|f| f.vendor == input.vendor && f.family == input.family)
         .ok_or(Error::Missing)?;
     let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
