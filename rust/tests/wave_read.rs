@@ -567,6 +567,33 @@ async fn wave_ap_peers_from_statistics_populate_identity() {
 }
 
 #[tokio::test]
+async fn wave_ap_micro_reads_peer_identity_and_management_ip_from_statistics() {
+    let fake = Fake::start("ap_peers_micro").await;
+    let result = fake
+        .poll(
+            &expected(
+                "Wave-AP-Micro",
+                Role::Ap,
+                Some("wave-mac:AC:8B:A9:BF:C7:95"),
+            ),
+            Some(fake.pin),
+            2000,
+        )
+        .await
+        .unwrap();
+    let WaveReadOutcome::Verified { identity, .. } = result else {
+        unreachable!("AP poll must verify");
+    };
+    let peers = identity
+        .peers
+        .expect("statistics must contain a peer table");
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].mac, "AC:8B:A9:BF:C7:98");
+    assert_eq!(peers[0].ipv4.as_deref(), Some("192.0.2.52"));
+    fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, STATISTICS, LOGOUT]);
+}
+
+#[tokio::test]
 async fn wave_ap_peers_fall_back_to_interfaces() {
     let fake = Fake::start("ap_peers_interfaces").await;
     let result = fake
