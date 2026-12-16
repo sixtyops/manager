@@ -102,6 +102,11 @@ pub async fn serve_with_backup_clock(
     backup_utc_ms: impl Fn() -> i64 + Send + Sync + 'static,
 ) -> Result<(), StartupError> {
     let config = Config::load().await?;
+    if config.allow_dev_bench_key {
+        tracing::warn!(
+            "Dev bench key mode is enabled. Use this mode only on the dedicated dev lab."
+        );
+    }
     let public_origin = config.public_origin()?;
     let attestation_roots = config
         .arming_attestation_roots_pem
@@ -118,6 +123,11 @@ pub async fn serve_with_backup_clock(
 
     let database = storage::Database::open(&config.db_path).await?;
     config.validate_key_directory().await?;
+    if !config.allow_dev_bench_key {
+        arming::revoke_dev_bench_grants(database.pool())
+            .await
+            .map_err(StartupError::Connect)?;
+    }
     let mut backup_dir = config.db_path.as_os_str().to_owned();
     backup_dir.push(".backups");
     let recovery =
@@ -181,6 +191,7 @@ pub async fn serve_with_backup_clock(
         .merge(auth::router(
             database.pool().clone(),
             &public_origin,
+            config.allow_dev_bench_key,
             recovery::web::router(recovery.clone())
                 .merge(crate::config_preview::router(
                     config_preview,
@@ -195,6 +206,7 @@ pub async fn serve_with_backup_clock(
                     database.pool().clone(),
                     &public_origin,
                     attestation_roots,
+                    config.allow_dev_bench_key,
                 ))
                 .merge(snapshots::backup_api::pin_router(inventory.clone())),
             inventory::router(inventory.clone())
@@ -203,7 +215,10 @@ pub async fn serve_with_backup_clock(
                 .merge(crate::executor::router(queue_pool.clone()))
                 .merge(snapshots::backup_api::router(backups.clone()))
                 .merge(crate::admission::router(admission))
-                .merge(arming::operator_router(database.pool().clone()))
+                .merge(arming::operator_router(
+                    database.pool().clone(),
+                    config.allow_dev_bench_key,
+                ))
                 .merge(crate::firmware::upload_router(firmware.clone()))
                 .merge(snapshots::web::router(recovery)),
         ));

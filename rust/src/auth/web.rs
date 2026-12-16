@@ -49,11 +49,13 @@ struct Web {
     settings: SettingsService,
     origin: Origin,
     secure: bool,
+    allow_dev_bench_key: bool,
 }
 
 pub(crate) fn router(
     db: SqlitePool,
     public_origin: &Url,
+    allow_dev_bench_key: bool,
     admin_routes: Router,
     inventory_routes: Router,
 ) -> Router {
@@ -62,6 +64,7 @@ pub(crate) fn router(
         settings: SettingsService::new(db, public_origin.clone()),
         origin: public_origin.origin(),
         secure: public_origin.scheme() == "https",
+        allow_dev_bench_key,
     };
     Router::new()
         .route("/", get(home))
@@ -320,9 +323,12 @@ async fn logout(State(web): State<Web>, headers: HeaderMap) -> Result<Response, 
 
 async fn me(State(web): State<Web>, headers: HeaderMap) -> Result<impl IntoResponse, AuthError> {
     let user = web.auth.me(session(&headers)).await?;
-    Ok(Json(
-        json!({ "username": user.username, "role": user.role }),
-    ))
+    let mut response = json!({ "username": user.username, "role": user.role });
+    if web.allow_dev_bench_key {
+        response["dev_bench_key_enabled"] = json!(true);
+        response["dev_bench_build_commit"] = json!(option_env!("MANAGER_DEV_BENCH_BUILD_COMMIT"));
+    }
+    Ok(Json(response))
 }
 
 async fn list_users(
@@ -491,6 +497,7 @@ mod tests {
             settings: SettingsService::new(database.pool().clone(), origin.clone()),
             origin: origin.origin(),
             secure: false,
+            allow_dev_bench_key: false,
         };
         {
             let mut request = std::pin::pin!(login(

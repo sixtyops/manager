@@ -1,7 +1,7 @@
 use axum::{
     Extension, Json,
     extract::{Path as UrlPath, State},
-    http::StatusCode,
+    http::{StatusCode, Uri},
 };
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -374,11 +374,17 @@ pub(crate) async fn get_rollout(
     State(store): State<Store>,
     Extension(_admin): Extension<Admin>,
     UrlPath(id): UrlPath<i64>,
+    uri: Uri,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let rollout = load(&store.database, id)
         .await
         .map_err(|error| rollout_error(&error))?;
-    Ok(Json(view(&store.database, &rollout).await?))
+    let evidence = uri
+        .query()
+        .is_some_and(|query| query.split('&').any(|pair| pair == "include_evidence=true"));
+    Ok(Json(
+        super::present::view_with_evidence(&store.database, &rollout, evidence).await?,
+    ))
 }
 
 pub(crate) async fn resume_rollout(

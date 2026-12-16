@@ -853,7 +853,7 @@ async fn verify_binds_held_scheduled_rollout_and_rejects_terminal_states() {
         .await
         .unwrap();
         let origin = Url::parse("https://manager.example").unwrap();
-        let app = super::web::admin_router(pool.clone(), &origin, Vec::new())
+        let app = super::web::admin_router(pool.clone(), &origin, Vec::new(), false)
             .layer(Extension(crate::auth::Admin::for_test()));
         (app, pool, challenge_id, key, cred, now_s)
     }
@@ -940,7 +940,7 @@ async fn revoking_key_marks_consumed_bound_grants_revoked() {
         .await
         .unwrap();
     let origin = Url::parse("https://manager.example").unwrap();
-    let app = super::web::admin_router(pool.clone(), &origin, Vec::new())
+    let app = super::web::admin_router(pool.clone(), &origin, Vec::new(), false)
         .layer(Extension(crate::auth::Admin::for_test()));
     let path = format!("/api/arming/keys/{key_id}");
     let missing = arming_request(app.clone(), "DELETE", &path, None).await;
@@ -1023,7 +1023,7 @@ async fn verify_is_rejected_while_global_stop_is_engaged() {
     .await
     .unwrap();
     let origin = Url::parse("https://manager.example").unwrap();
-    let app = super::web::admin_router(pool.clone(), &origin, Vec::new())
+    let app = super::web::admin_router(pool.clone(), &origin, Vec::new(), false)
         .layer(Extension(crate::auth::Admin::for_test()));
     let (client, auth, sig) = signed_assertion(5, 1, "https://manager.example", &[42u8; 32], &key);
     let make_request = |app: axum::Router| {
@@ -1218,7 +1218,7 @@ async fn enrollment_bootstraps_then_requires_fresh_enrollment_proof() {
     )
     .unwrap();
     let origin = Url::parse("https://manager.example").unwrap();
-    let app = super::admin_router(pool.clone(), &origin, vec![fx.root.clone()])
+    let app = super::admin_router(pool.clone(), &origin, vec![fx.root.clone()], false)
         .layer(Extension(crate::auth::Admin::for_test()));
     let first_key = &fx.cred_key;
     let path = "/api/arming/keys";
@@ -1309,10 +1309,10 @@ async fn second_admin_stages_and_verifies_only_with_their_own_key() {
         .unwrap();
 
     let origin = Url::parse("https://manager.example").unwrap();
-    let app = super::admin_router(pool.clone(), &origin, vec![])
+    let app = super::admin_router(pool.clone(), &origin, vec![], false)
         .layer(Extension(crate::auth::Admin::for_test()))
         .merge(
-            super::operator_router(pool.clone())
+            super::operator_router(pool.clone(), false)
                 .layer(Extension(crate::auth::InventoryActor::admin_for_test())),
         );
     let stage = json!({"plan_digest":"ab".repeat(32), "window_key":"sched:w"});
@@ -1353,5 +1353,168 @@ async fn second_admin_stages_and_verifies_only_with_their_own_key() {
     assert_eq!(
         response_json(denied).await["detail"],
         "The scheduled cutoff must be within 24 hours. Arm closer to the cutoff."
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exercise the full credential and grant lifecycle"
+)]
+async fn bench_key_requires_opt_in_and_uses_single_use_scheduled_grant() {
+    use axum::{Extension, http::StatusCode};
+
+    let pool = arming_test_pool().await;
+    let origin = Url::parse("https://manager.example").unwrap();
+    let app = |username: &str, enabled| {
+        super::admin_router(pool.clone(), &origin, vec![], enabled)
+            .layer(Extension(crate::auth::Admin::named_for_test(username)))
+            .merge(
+                super::operator_router(pool.clone(), enabled).layer(Extension(
+                    crate::auth::InventoryActor::named_admin_for_test(username),
+                )),
+            )
+    };
+    let fixture = attestation_fixture().unwrap();
+    let mut registration = registration_body(
+        &app("test-admin", true),
+        &fixture,
+        &fixture.root,
+        29,
+        &fixture.cred_key,
+    )
+    .await;
+    registration["attestation_format"] = json!("none");
+    let fields = registration.as_object_mut().unwrap();
+    fields.remove("attestation_x5c");
+    fields.remove("attestation_signature");
+    let path = "/api/arming/keys";
+    assert_eq!(
+        arming_request(app("test-admin", false), "POST", path, Some(&registration))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    registration["dev_bench_key"] = json!(true);
+    assert_eq!(
+        arming_request(app("test-admin", true), "POST", path, Some(&registration))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    sqlx::query("UPDATE users SET username='dev-bench' WHERE id=2")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let off = app("dev-bench", false);
+    let on = app("dev-bench", true);
+    assert_eq!(
+        arming_request(off.clone(), "POST", path, Some(&registration))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        arming_request(on.clone(), "POST", path, Some(&registration))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let digest = "ab".repeat(32);
+    sqlx::query(
+        "INSERT INTO firmware_rollouts (status,window_key,cutoff_utc_ms,ramp_ordinal,job_id,plan_digest,scheduled,start_utc_ms)
+         VALUES ('queued','sched:bench',(unixepoch()+1800)*1000,1,'fw-1',?,1,unixepoch()*1000)",
+    ).bind(&digest).execute(&pool).await.unwrap();
+    let plan = json!({"plan_digest": digest, "window_key":"sched:bench"});
+    let staged = "/api/arming/challenges";
+    let verify = "/api/arming/verify";
+    let consume = "/api/arming/grants/consume";
+    let off_challenge =
+        response_json(arming_request(off.clone(), "POST", staged, Some(&plan)).await).await;
+    assert_eq!(off_challenge["allow_credentials"], json!([]));
+    let assertion = assertion_body(&off_challenge, &[29], &fixture.cred_key, 0);
+    assert_eq!(
+        arming_request(off, "POST", verify, Some(&assertion))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let challenge =
+        response_json(arming_request(on.clone(), "POST", staged, Some(&plan)).await).await;
+    assert_eq!(challenge["require_hardware_key"], true);
+    assert_eq!(
+        challenge["allow_credentials"],
+        json!([URL_SAFE_NO_PAD.encode([29])])
+    );
+    let bad_signature = assertion_body(&challenge, &[29], &fixture.att_key, 0);
+    assert_eq!(
+        arming_request(on.clone(), "POST", verify, Some(&bad_signature))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let assertion = assertion_body(&challenge, &[29], &fixture.cred_key, 0);
+    assert_eq!(
+        arming_request(on.clone(), "POST", verify, Some(&assertion))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        arming_request(on.clone(), "POST", verify, Some(&assertion))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let wrong_window = json!({"plan_digest": digest, "window_key":"sched:other"});
+    let wrong_digest = json!({"plan_digest": "cd".repeat(32), "window_key":"sched:bench"});
+    for wrong in [&wrong_window, &wrong_digest] {
+        assert_eq!(
+            arming_request(on.clone(), "POST", consume, Some(wrong))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        arming_request(on.clone(), "POST", consume, Some(&plan))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        arming_request(on.clone(), "POST", consume, Some(&plan))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_events WHERE json_type(detail_json,'$.dev_bench_key')='true' ORDER BY id",
+    ).fetch_all(&pool).await.unwrap();
+    assert_eq!(
+        events,
+        [
+            "arming.key_registered",
+            "arming.grant.issued",
+            "arming.grant_armed",
+            "arming.grant_consumed",
+        ]
+    );
+    let challenge =
+        response_json(arming_request(on.clone(), "POST", staged, Some(&plan)).await).await;
+    let assertion = assertion_body(&challenge, &[29], &fixture.cred_key, 0);
+    assert_eq!(
+        arming_request(on.clone(), "POST", verify, Some(&assertion))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    super::revoke_dev_bench_grants(&pool).await.unwrap();
+    assert_eq!(
+        arming_request(on, "POST", consume, Some(&plan))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
     );
 }
