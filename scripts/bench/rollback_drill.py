@@ -7,7 +7,9 @@ keeps a recovery record until the restore of A is verified.
 
 Usage: rollback_drill.py [--dry-run] [--host manager-dev01] [--notify CMD] [--page CMD]
 
-A real run refuses to start unless both alert commands are executable.
+A real run refuses to start unless both alert commands are executable and
+ROLLBACK_DRILL_PUSH_URL (env or ~/.config/agent-loop/tokens.env) holds the
+Uptime Kuma push URL. Each PASS pushes to it; a missed day alerts from Kuma.
 
 Exit 0 PASS, 1 FAIL with A verified, 2 FAIL with A not verified (the
 recovery record stays and blocks later bench writes), 75 lock busy.
@@ -36,6 +38,8 @@ FAIL_WAIT = 15  # minutes before the one retry after a verified restore
 MIN_FREE_GB = 6
 EPIC = "https://github.com/sixtyops/manager/issues/1515"
 HUB = Path.home() / "repos/agentic-processes/scripts"
+TOKENS = Path.home() / ".config/agent-loop/tokens.env"
+PUSH_VAR = "ROLLBACK_DRILL_PUSH_URL"  # Uptime Kuma push monitor, daily deadline
 
 
 class Fail(Exception):
@@ -91,6 +95,13 @@ class Holder:
             self.proc.wait(timeout=30)
 
 
+def verify(a, r):
+    """True when r shows A as it was before the drill: image, health, data, keys."""
+    got = (r.get("image"), r.get("health"), '"db":"ok"' in r.get("healthz", ""),
+           r.get("level"), r.get("devices"), r.get("keys"))
+    return got == (a["image"], "healthy", True, a["level"], a["devices"], a["keys"])
+
+
 def drill(host, dry_run, log):
     a = remote(host, "check")
     log("check", a)
@@ -102,8 +113,6 @@ def drill(host, dry_run, log):
         raise Fail(f"only {a['free_gb']}G free")
     if dry_run:
         return "dry-run"
-    b = remote(host, "build")
-    log("build", b)
     holder = Holder(host)
     if holder.pending:
         raise SystemExit(2)
@@ -111,48 +120,83 @@ def drill(host, dry_run, log):
         holder.close()
         return "busy"
     bk = f"{BACKUPS}/rollback-drill-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.tgz"
-    restored = backed_up = False
+    reserved = backed_up = False
+    safe = True  # A untouched, or restored and verified
+
+    def step(name, *args):
+        # Confirm the lock holder answers before each write; a lost lock stops here.
+        nonlocal safe
+        if reserved:
+            holder.send("audit", {"step": name})
+        else:
+            holder.send("ready", None)
+        if name in ("backup", "upgrade", "restore", "start"):
+            safe = False
+        out = remote(host, name, *args)
+        log(name, out)
+        return out
+
     try:
+        b = step("build")
         if remote(host, "check")["image"] != a["image"]:
             raise Fail("A changed while B was building")
         holder.send("reserve", {"job": "rollback-drill", "a": a["image"], "b": b["b_image"], "backup": bk})
-        k = remote(host, "backup", bk)
-        log("backup", k)
-        if (k["level"], k["backup_level"], k["keys"]) != (a["level"], a["level"], k["backup_keys"]):
+        reserved = True
+        k = step("backup", bk)
+        if (k["level"], k["backup_level"], k["keys"], k["backup_keys"]) != (a["level"],) * 2 + (a["keys"],) * 2:
             raise Fail("backup check failed")
         backed_up = True
-        u = remote(host, "upgrade")
-        log("upgrade", u)
-        holder.send("audit", {"step": "upgrade", "image": u["image"], "level": u["level"]})
+        u = step("upgrade")
         t0 = time.monotonic()
-        r = remote(host, "restore", bk)
+        r = step("restore", bk)
         seconds = round(time.monotonic() - t0)
-        log("restore", {**r, "seconds": seconds})
-        restored = (r["image"], r["health"], r["level"], r["devices"], r["keys"]) == (
-            a["image"], "healthy", a["level"], a["devices"], k["keys"])
-        if not restored:
+        log("restore-time", {"seconds": seconds})
+        safe = verify(a, r)
+        if not safe:
             raise Fail("restore of A not verified")
-        holder.send("verified", {"step": "restore", "seconds": seconds})
         if (u["image"], u["health"], int(u["level"])) != (b["b_image"], "healthy", int(a["level"]) + 1):
             raise Fail("B did not reach healthy at migration N+1")
-        remote(host, "cleanup", bk)
+        step("cleanup", bk)
+        holder.send("verified", {"step": "restore", "seconds": seconds})
+        reserved = False
         return f"PASS rollback {seconds}s"
     except Exception:
-        if not restored:
+        if not safe:
             try:
-                r = remote(host, "restore", bk) if backed_up else remote(host, "start")
-                log("recover", r)
-                restored = (r["image"], r["health"]) == (a["image"], "healthy") and (
-                    not backed_up or r["level"] == a["level"])
-                if restored:
-                    holder.send("verified", {"step": "recover"})
+                r = step("restore", bk) if backed_up else step("start")
+                safe = verify(a, r)
             except Exception as exc:  # keep the record pending
                 log("recover-error", {"error": str(exc)})
-        if not restored:
+        if safe and reserved:
+            try:
+                holder.send("verified", {"step": "recover"})
+                reserved = False
+            except Exception as exc:
+                log("verified-error", {"error": str(exc)})
+        if not safe or reserved:
             raise SystemExit(2)
         raise
     finally:
-        holder.close(keep=not restored)
+        holder.close(keep=reserved)
+
+
+def push_url():
+    """Kuma push URL from the environment or tokens.env. Never logged."""
+    url = os.environ.get(PUSH_VAR, "")
+    if not url and TOKENS.is_file():
+        for line in TOKENS.read_text().splitlines():
+            key, sep, value = line.strip().removeprefix("export ").partition("=")
+            if sep and key == PUSH_VAR:
+                url = value.strip().strip("'\"")
+    return url if url.startswith("https://") and not any(c.isspace() or c == '"' for c in url) else ""
+
+
+def push(url):
+    # The URL goes on stdin, not the command line.
+    return subprocess.run(
+        ["curl", "-q", "-fsS", "--max-time", "10", "--retry", "3", "--proto", "=https", "-o", "/dev/null", "-K", "-"],
+        input=f'url = "{url}"\n'.encode(), capture_output=True, check=False,
+    ).returncode == 0
 
 
 def main():
@@ -167,6 +211,9 @@ def main():
         for cmd in (args.notify, args.page):
             if not os.access(cmd, os.X_OK):
                 p.error(f"alert command not executable: {cmd}")
+        url = push_url()
+        if not url:
+            p.error(f"{PUSH_VAR} is not set to an https URL (env or {TOKENS})")
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     summary = STATE / f"rollback-drill-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.log"
 
@@ -206,6 +253,8 @@ def main():
             time.sleep(waits.pop(0) * 60)
             continue
         log("result", {"result": result})
+        if not args.dry_run and not push(url):
+            alert("normal", "PASS, but the Kuma push failed")
         print(summary)
         return 0
 

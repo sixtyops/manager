@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Dev host steps for the Manager 2.0 rollback drill. rollback_drill.py pipes
 # this file over SSH. Each step prints key=value lines. Run only under the
-# shared bench lock, except for "check" and "build".
+# shared bench lock, except for "check".
 set -euo pipefail
 D=/opt/docker/compose/sixtyops-manager-v2
 W=/opt/docker/compose/rollback-drill
@@ -34,6 +34,7 @@ case $1 in
 check)
   state
   db_level db/manager.db
+  echo "keys=$(keys_sum "$D")"
   echo "src_level=$(src_level)"
   echo "free_gb=$(df -BG --output=avail "$D" | tail -1 | tr -dc 0-9)"
   ;;
@@ -88,6 +89,8 @@ start)
   docker compose up -d --no-build --force-recreate $SVC >/dev/null
   wait_healthy || true
   state
+  db_level db/manager.db
+  echo "keys=$(keys_sum "$D")"
   ;;
 cleanup)
   sudo -n rm -rf "$W" "$2"
