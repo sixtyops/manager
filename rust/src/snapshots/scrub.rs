@@ -24,6 +24,13 @@ pub(super) fn scrub(
     key: &[u8; 32],
 ) -> Result<Payload, SnapshotError> {
     if let Some(vendor) = export.get("_manager_vendor").and_then(Value::as_str) {
+        #[cfg(any(test, feature = "bench"))]
+        if vendor.eq_ignore_ascii_case(super::chr::VENDOR) {
+            return Ok(Payload {
+                config: super::chr_proof(&export)?,
+                tags: BTreeMap::new(),
+            });
+        }
         if !matches!(vendor, "cambium" | "ubiquiti") {
             return Err(SnapshotError::Unsupported);
         }
@@ -102,6 +109,10 @@ pub(crate) fn extract_snmp_location(vendor: &str, config: &Value) -> Option<Stri
     ];
     const UBIQUITI: [&str; 2] = ["/services/snmpAgent/location", "/system/location"];
     let vendor = vendor.to_ascii_lowercase();
+    #[cfg(any(test, feature = "bench"))]
+    if vendor == super::chr::VENDOR {
+        return super::chr::location(config);
+    }
     let mut paths: Vec<&str> = Vec::new();
     let known_vendor = if vendor.contains("tachyon") {
         paths.extend(TACHYON);
@@ -116,6 +127,10 @@ pub(crate) fn extract_snmp_location(vendor: &str, config: &Value) -> Option<Stri
         false
     };
     if !known_vendor {
+        // A registered vendor without a location reader must not inherit a radio path.
+        if crate::devices::registry::is_supported_vendor(&vendor) {
+            return None;
+        }
         paths.extend(TACHYON);
         paths.extend(CAMBIUM);
         paths.extend(UBIQUITI);

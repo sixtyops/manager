@@ -27,6 +27,13 @@ pub(crate) const READ_COMMANDS: [&str; 5] = [
     "/ip neighbor print terse without-paging",
 ];
 
+#[cfg(any(test, feature = "bench"))]
+pub(crate) const CHR_SETTINGS: [&str; 3] = [
+    ":put [/snmp get enabled]",
+    ":put [/snmp get location]",
+    ":put [/ip settings get ip-forward]",
+];
+
 const MAX_OUTPUT: usize = 1024 * 1024;
 
 struct Verifier {
@@ -154,7 +161,10 @@ pub(crate) async fn connect(
 
 impl Session {
     pub(crate) async fn read(&mut self, command: &'static str) -> Result<String, ReadError> {
-        if !READ_COMMANDS.contains(&command) {
+        let allowed = READ_COMMANDS.contains(&command);
+        #[cfg(any(test, feature = "bench"))]
+        let allowed = allowed || CHR_SETTINGS.contains(&command);
+        if !allowed {
             return Err(ReadError::InvalidResponse);
         }
         timeout_at(self.deadline, async {
