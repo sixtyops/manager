@@ -208,7 +208,7 @@ async fn wave_never_uploads_over_an_active_or_ambiguous_upgrade() {
         let (attempt, writes, _) = attempt(Vendor::Wave("4.1.0"), fault, false).await;
         assert_eq!(attempt.state, AttemptState::Failed);
         assert_eq!(attempt.outcome.as_deref(), Some("stage_failed"));
-        assert!(writes.is_empty());
+        assert_eq!(writes, Vec::<String>::new());
     }
 }
 
