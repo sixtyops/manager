@@ -63,6 +63,8 @@ pub mod snapshots;
 mod stop;
 #[path = "../../src/system_backup/mod.rs"]
 mod system_backup;
+#[path = "../../src/weather/mod.rs"]
+mod weather;
 #[path = "../../src/devices/tachyon/read.rs"]
 pub mod tachyon_reader;
 pub use bootstrap::{StartupError, serve};

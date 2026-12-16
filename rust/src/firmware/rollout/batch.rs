@@ -170,6 +170,9 @@ pub(super) async fn execute_wave(
         .map_err(|error| err_response(&error))?;
         return Ok(());
     }
+    if rollout.scheduled {
+        super::present::check_dispatch_weather(store).await?;
+    }
     let mut eligible = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         if dispatch::head_is_eligible(

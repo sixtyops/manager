@@ -222,6 +222,7 @@ pub async fn serve_with_backup_clock(
                     config.allow_dev_bench_key,
                 ))
                 .merge(crate::firmware::upload_router(firmware.clone()))
+                .merge(crate::firmware::weather_router(&firmware))
                 .merge(snapshots::web::router(recovery)),
         ));
     let app = app.layer(axum::middleware::from_fn_with_state(

@@ -22,7 +22,7 @@ pub(super) fn binary_name<'a>(source: &dyn FirmwareSource, url: &'a str) -> Resu
     path.rsplit('/').next().ok_or(Error::Vendor)
 }
 
-pub(super) fn public(address: IpAddr) -> bool {
+pub(crate) fn public(address: IpAddr) -> bool {
     let IpAddr::V4(ip) = address else {
         return false;
     };
@@ -56,7 +56,7 @@ async fn get(raw: &str, limit: usize) -> Result<Response, Error> {
 }
 
 #[expect(deprecated, reason = "Use the ring provider for the static build.")]
-pub(super) async fn pinned_client(
+pub(crate) async fn pinned_client(
     host: &str,
     address: SocketAddr,
     https: bool,

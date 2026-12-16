@@ -10,7 +10,7 @@ use tokio::{
 use transport::binary_name;
 mod mirror;
 mod tachyon;
-mod transport;
+pub(crate) mod transport;
 mod wave;
 
 const SYNC_STALE_SECONDS: i64 = 36 * 60 * 60;

@@ -28,6 +28,7 @@ mod system_backup;
 pub mod tachyon;
 #[path = "devices/read_contract/transport.rs"]
 pub(crate) mod transport;
+mod weather;
 pub(crate) use tachyon as tachyon_reader;
 
 pub use bootstrap::{StartupError, serve};

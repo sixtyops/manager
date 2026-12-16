@@ -26,6 +26,7 @@ REQUIRED_TESTS = (
     "acceptance/test_vendor_reads.py::test_tachyon_poll_faults",
     "acceptance/test_inventory.py::test_settings_read_and_write",
     "acceptance/test_settings.py::test_settings_survive_restart",
+    "acceptance/test_settings.py::test_weather_status_requires_authentication_and_reports_missing_zip",
     "acceptance/test_settings.py::test_settings_can_return_to_auto_timezone",
     "acceptance/test_settings.py::test_invalid_scheduler_settings_reject_the_patch[unknown-time-zone]",
     "acceptance/test_settings.py::test_invalid_scheduler_settings_reject_the_patch[non-numeric-site-id]",

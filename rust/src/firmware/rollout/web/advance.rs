@@ -34,7 +34,9 @@ pub(crate) async fn advance_rollout(
         } else {
             step(&task_store, &task_admin, id, &admission).await
         };
-        if let Err((status, _)) = &result {
+        if let Err((status, body)) = &result
+            && body.0["weather_hold"].as_bool() != Some(true)
+        {
             tracing::warn!(rollout_id = id, %status, "firmware.step_failed");
         }
         let _ = admission.try_send(result.map(|()| StatusCode::OK));

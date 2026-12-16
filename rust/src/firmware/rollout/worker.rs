@@ -125,6 +125,9 @@ async fn handle_dispatch_result(
                 }
             }
         }
+        Err((_, body)) if body.0["weather_hold"].as_bool() == Some(true) => {
+            state.consecutive_failures = 0;
+        }
         Err(error) => {
             tracing::warn!(
                 rollout_id = id,

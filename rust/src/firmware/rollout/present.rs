@@ -180,3 +180,49 @@ pub(super) async fn work(db: &SqlitePool, now: i64) -> Result<Value, (StatusCode
     }
     Ok(Value::Null)
 }
+
+pub(super) async fn begin_admission(
+    store: &crate::firmware::Store,
+    scheduled: bool,
+) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, (StatusCode, Json<Value>)> {
+    let storage = |error: sqlx::Error| rollout_error(&error.into());
+    if scheduled {
+        store
+            .weather
+            .refresh(&store.database)
+            .await
+            .map_err(storage)?;
+    }
+    let mut tx = store
+        .database
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(storage)?;
+    if scheduled {
+        let status = store.weather.cached(&mut tx).await.map_err(storage)?;
+        if let Some(reason) = status.hold_reason() {
+            return Err(api_error(StatusCode::CONFLICT, reason));
+        }
+    }
+    Ok(tx)
+}
+
+pub(super) async fn check_dispatch_weather(
+    store: &crate::firmware::Store,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let storage = |error: sqlx::Error| rollout_error(&error.into());
+    store
+        .weather
+        .refresh(&store.database)
+        .await
+        .map_err(storage)?;
+    let mut conn = store.database.acquire().await.map_err(storage)?;
+    let status = store.weather.cached(&mut conn).await.map_err(storage)?;
+    if let Some(reason) = status.hold_reason() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"detail": reason, "weather_hold": true})),
+        ));
+    }
+    Ok(())
+}

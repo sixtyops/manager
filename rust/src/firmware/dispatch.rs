@@ -30,6 +30,7 @@ use super::{
 };
 
 mod driver;
+mod gate;
 mod pin_rotation;
 mod readback;
 pub(super) use readback::readback;
@@ -38,7 +39,8 @@ mod vendor;
 use super::leases::{Reservation, SiteLease, wait_for_read_lease};
 pub(super) use driver::head_is_eligible;
 pub(crate) use driver::plan_digest;
-use driver::{Preflighted, WriteGate, preflight_device};
+use driver::{Preflighted, preflight_device};
+use gate::{WriteGate, require_weather};
 pub(super) use vendor::{family_for, protocol_allowed};
 
 #[cfg(test)]
@@ -318,6 +320,9 @@ async fn create_attempt_inner(
                     ),
                 ));
             }
+            if scheduled != 0 {
+                require_weather(&store.weather, &mut tx).await?;
+            }
             rollout_bounds = Some((start_utc_ms, cutoff_utc_ms));
         } else {
             let in_active_rollout = sqlx::query_scalar::<_, bool>(
@@ -482,6 +487,8 @@ async fn create_attempt_inner(
             window_key: window_key.clone(),
             rollout_id: Some(arm.rollout_id),
             grant_id,
+            weather: store.weather.clone(),
+            weather_hold: std::sync::OnceLock::new(),
             start_utc_ms,
             cutoff_utc_ms: Some(cutoff_utc_ms),
         },
@@ -490,6 +497,8 @@ async fn create_attempt_inner(
             window_key: window_key.clone(),
             rollout_id: None,
             grant_id,
+            weather: store.weather.clone(),
+            weather_hold: std::sync::OnceLock::new(),
             start_utc_ms: None,
             cutoff_utc_ms: None,
         },

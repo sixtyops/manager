@@ -281,11 +281,7 @@ pub(crate) async fn create_rollout(
             version: target_versions[0].clone(),
         });
     }
-    let mut tx = store
-        .database
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|error| rollout_error(&error.into()))?;
+    let mut tx = super::present::begin_admission(&store, input.scheduled).await?;
     let bench = input.scheduled && store.dev_firmware_bench;
     if bench {
         super::auto::require_clear_failure(&mut tx, &window_key).await?;
@@ -495,6 +491,9 @@ async fn step(
             "A valid hardware YubiKey grant is required for this rollout and window.",
         ));
     }
+    if !stopped && rollout.scheduled {
+        super::present::check_dispatch_weather(store).await?;
+    }
     let eligible = if stopped {
         false
     } else if let Some((head_id, sha256, starting_version, target_version)) =
@@ -525,6 +524,7 @@ async fn step(
     } else {
         true
     };
+    let now_utc_ms = Timestamp::now().as_millisecond();
     let decision = next_dispatch(&store.database, id, now_utc_ms, stopped, eligible)
         .await
         .map_err(|error| rollout_error(&error))?;
