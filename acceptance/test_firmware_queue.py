@@ -141,8 +141,7 @@ def test_firmware_proxy_closes_stalled_tls_tunnel(target):
 def test_fw03_scheduled_uploads_are_serial_and_use_one_bank(target, admin_password):
     first_ap, second_ap = "192.0.2.9", "192.0.2.10"
     requests = []
-    clock = FirmwareClock(target, datetime(2026, 1, 12, 10, 5, tzinfo=timezone.utc),
-                          freeze_python=True)
+    clock = FirmwareClock(target, datetime(2026, 1, 12, 10, 5, tzinfo=timezone.utc))
     handlers = {
         second_ap: firmware_handler(second_ap, requests),
         SWITCH: firmware_handler(SWITCH, requests, model="TNS-100"),

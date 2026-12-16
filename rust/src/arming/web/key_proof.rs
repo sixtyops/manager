@@ -33,7 +33,7 @@ pub(super) async fn key_challenge(
 ) -> Result<Json<serde_json::Value>, AuthError> {
     let uid = user_id(&web.pool, admin.username()).await?;
     let credentials: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT credential_id FROM hardware_keys WHERE revoked_at IS NULL ORDER BY id",
+        "SELECT credential_id FROM hardware_keys WHERE revoked_at IS NULL AND dev_bench_key=0 ORDER BY id",
     )
     .fetch_all(&web.pool)
     .await?;
@@ -61,9 +61,11 @@ pub(super) async fn key_challenge(
 }
 
 pub(super) async fn active_key_count(tx: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT count(*) FROM hardware_keys WHERE revoked_at IS NULL")
-        .fetch_one(tx)
-        .await
+    sqlx::query_scalar(
+        "SELECT count(*) FROM hardware_keys WHERE revoked_at IS NULL AND dev_bench_key=0",
+    )
+    .fetch_one(tx)
+    .await
 }
 
 pub(super) async fn authorize_key_change(
@@ -85,7 +87,7 @@ pub(super) async fn authorize_key_change(
          FROM arming_challenges c JOIN hardware_keys k ON k.credential_id=? \
          WHERE c.id=? AND c.user_id=? AND c.purpose='register' AND c.window_key=? \
            AND c.used_at IS NULL AND c.expires_at>unixepoch() \
-           AND k.revoked_at IS NULL",
+           AND k.revoked_at IS NULL AND k.dev_bench_key=0",
     )
     .bind(credential)
     .bind(input.challenge_id)

@@ -2,8 +2,15 @@ use super::{Error, FirmwareSource};
 use crate::firmware::policy;
 use reqwest::{Client, Response, Url};
 use rustls::pki_types::pem::PemObject as _;
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::OnceCell;
+
+pub(super) const WAVE_API: &str = "https://fw-update.ui.com/api/firmware?filter=eq~~platform~~wave&limit=500&filter=eq~~product~~";
+pub(super) const WAVE_DOWNLOAD: &str = "https://fw-download.ubnt.com/data/";
 
 static SYSTEM_TLS: OnceCell<Arc<rustls::ClientConfig>> = OnceCell::const_new();
 
@@ -15,7 +22,7 @@ pub(super) fn binary_name<'a>(source: &dyn FirmwareSource, url: &'a str) -> Resu
     path.rsplit('/').next().ok_or(Error::Vendor)
 }
 
-fn public(address: IpAddr) -> bool {
+pub(super) fn public(address: IpAddr) -> bool {
     let IpAddr::V4(ip) = address else {
         return false;
     };
@@ -33,7 +40,6 @@ fn public(address: IpAddr) -> bool {
         )
 }
 
-#[expect(deprecated, reason = "Use the ring provider for the static build.")]
 async fn get(raw: &str, limit: usize) -> Result<Response, Error> {
     let url = Url::parse(raw).map_err(|_| Error::Vendor)?;
     let host = url.domain().ok_or(Error::Vendor)?;
@@ -45,6 +51,16 @@ async fn get(raw: &str, limit: usize) -> Result<Response, Error> {
             .map_err(|_| Error::Vendor)?
             .find(|addr| public(addr.ip()))
             .ok_or(Error::Vendor)?;
+    let client = pinned_client(host, address, true).await?;
+    request(&client, url, limit).await
+}
+
+#[expect(deprecated, reason = "Use the ring provider for the static build.")]
+pub(super) async fn pinned_client(
+    host: &str,
+    address: SocketAddr,
+    https: bool,
+) -> Result<Client, Error> {
     let tls = SYSTEM_TLS
         .get_or_try_init(|| async {
             tokio::task::spawn_blocking(|| {
@@ -73,20 +89,20 @@ async fn get(raw: &str, limit: usize) -> Result<Response, Error> {
             .map_err(|_| Error::Vendor)?
         })
         .await?;
-    let response = Client::builder()
+    Client::builder()
         .use_preconfigured_tls(tls.as_ref().clone())
-        .https_only(true)
+        .https_only(https)
         .no_proxy()
         .resolve(host, address)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(90))
         .build()
-        .map_err(|_| Error::Vendor)?
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| Error::Vendor)?;
+        .map_err(|_| Error::Vendor)
+}
+
+pub(super) async fn request(client: &Client, url: Url, limit: usize) -> Result<Response, Error> {
+    let response = client.get(url).send().await.map_err(|_| Error::Vendor)?;
     if response.status() != reqwest::StatusCode::OK
         || response
             .content_length()
@@ -106,9 +122,13 @@ pub(super) async fn page(
     source: &dyn FirmwareSource,
     family: &super::SourceFamily,
 ) -> Result<String, Error> {
-    const MAX_PAGE: usize = 2 * 1024 * 1024;
     let url = format!("{}{}", source.pages(), family.article);
-    let mut response = get(&url, MAX_PAGE).await?;
+    read_page(get(&url, MAX_PAGE).await?).await
+}
+
+pub(super) const MAX_PAGE: usize = 2 * 1024 * 1024;
+
+pub(super) async fn read_page(mut response: Response) -> Result<String, Error> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::Vendor)? {
         if chunk.len() > MAX_PAGE - bytes.len() {

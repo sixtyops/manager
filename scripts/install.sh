@@ -3,9 +3,7 @@
 # Usage: curl -sSL https://raw.githubusercontent.com/sixtyops/manager/main/scripts/install.sh | sudo bash
 #    or: wget -qO- https://raw.githubusercontent.com/sixtyops/manager/main/scripts/install.sh | sudo bash
 #
-# SIXTYOPS_GH_TOKEN is optional. The repo is public so anonymous clone
-# works. If you set the token, the self-update path uses it later for a
-# higher API rate limit — fine to leave unset.
+# SIXTYOPS_GH_TOKEN is optional for the installer fetch.
 
 set -e
 
@@ -24,11 +22,7 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-# Resolve the clone URL. Anonymous HTTPS works because sixtyops/manager
-# is public; SIXTYOPS_REPO_URL still lets CI smoke tests / mirrored forks
-# point elsewhere. If SIXTYOPS_GH_TOKEN is set, embed it so the self-update
-# git fetch (running as the container user, no SSH agent) gets a higher
-# rate limit — purely optional.
+# Resolve the repository URL for the installer fetch.
 if [ -n "${SIXTYOPS_REPO_URL:-}" ]; then
     REPO_URL="$SIXTYOPS_REPO_URL"
 elif [ -n "${SIXTYOPS_GH_TOKEN:-}" ]; then
@@ -79,12 +73,7 @@ mkdir -p data keys
 chown 10001:10001 data keys
 chmod 700 data keys
 
-# Strip the token from the persisted remote URL. sixtyops/manager is public,
-# so the self-update path (anonymous `git fetch`) works without it; the
-# GitHub-API rate-limit benefit travels via the SIXTYOPS_GH_TOKEN env var,
-# read directly by release_checker.py — not by git. Keeping the token out of
-# .git/config means a host-side leak of /opt/sixtyops doesn't hand over a
-# usable PAT.
+# Restore the configured remote URL after the installer fetch.
 CLEAN_REPO_URL="${SIXTYOPS_REPO_URL:-https://github.com/sixtyops/manager.git}"
 git -c safe.directory="$INSTALL_DIR" remote set-url origin "$CLEAN_REPO_URL"
 

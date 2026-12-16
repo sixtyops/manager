@@ -13,8 +13,8 @@ import pytest
 from ..fakes import serve_fake_devices
 from . import stage
 from .dev_bench import DevBench, Radio, encode, from_environment
-from .test_tachyon_selection import CONFIG, DEV_SERIAL, FAKE_IP, LocalManagerSession, recording_handler
-from scripts.bench import acceptance_lock, lab_update
+from .test_tachyon_selection import CONFIG, DEV_SERIAL, FAKE_IP, recording_handler
+from scripts.bench import acceptance_lock
 
 AP = stage.Device(FAKE_IP, "ap")
 RESERVATION = "offline-round-trip"
@@ -374,7 +374,7 @@ def test_pending_holder_keeps_record_and_replacement_refuses(tmp_path):
     with holder(journal) as process:
         assert process.stdout.readline() == b"ACQUIRED\n"
         fds = process.stdout.fileno(), process.stdin.fileno()
-        lab_update.require_lock_session(*fds)
+        acceptance_lock.require_lock_session(*fds)
         assert acceptance_lock.exchange(*fds, "reserve", {"snapshot": 1})
         process.stdin.close()
         with pytest.raises(subprocess.TimeoutExpired):
@@ -383,30 +383,3 @@ def test_pending_holder_keeps_record_and_replacement_refuses(tmp_path):
     with holder(journal) as replacement:
         assert replacement.stdout.readline() == b""
         assert replacement.wait(timeout=2) == 1
-
-
-def test_python_config_round_trip_uses_existing_api(target, admin_password, tmp_path):
-    from ..auth import complete_setup, login
-
-    handler, writes = radio_fixture()
-    journal = tmp_path / "recovery"
-    with (serve_fake_devices({FAKE_IP: handler}), target.start(fake_device_ips=(FAKE_IP,)) as manager,
-          manager.client() as client, holder(journal) as lock):
-        assert lock.stdout.readline() == b"ACQUIRED\n"
-        complete_setup(client, admin_password)
-        login(client, "admin", admin_password)
-        client.put("/api/settings", json={
-            "schedule_enabled": "false", "autoupdate_enabled": "false",
-            "config_auto_enforce": "false", "timezone": "UTC", "temperature_unit": "f",
-        }).raise_for_status()
-        client.post("/api/aps", data={"ip": FAKE_IP, "username": "admin",
-                                      "password": "fake-password"}).raise_for_status()
-        radio = Radio(FAKE_IP, DEV_SERIAL, certificate_fingerprint(), "fake-user", "fake-password")
-        access = ap_access_file(tmp_path, f"AP owner reservation: {FAKE_IP} {DEV_SERIAL} {RESERVATION}\n")
-        bench = DevBench(radio, lock.stdout.fileno(), lock.stdin.fileno(),
-                         owner_reservation=RESERVATION, ap_access_file=access)
-        bench.session = LocalManagerSession(client)
-        stage.run(bench, connection=lambda: nullcontext(bench.session), plans=(stage.config_plan,))
-        assert client.get("/api/active-jobs").json() == {"jobs": []}
-    assert writes == ["Manager dev acceptance", "Starting location"]
-    assert not journal.exists()

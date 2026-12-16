@@ -40,9 +40,12 @@ fernet = { version = "=0.2.2", default-features = false, features = ["rustcrypto
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 getrandom = "0.4"
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+memchr = "2"
+multer = "3"
 reqwest = { version = "0.12", default-features = false, features = ["multipart", "rustls-tls-manual-roots-no-provider", "stream"] }
 russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "key-rsa"] }
 ring = { version = "0.17", default-features = false }
+rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }

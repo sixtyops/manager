@@ -9,7 +9,7 @@ All work in this repository serves [Manager North Star v3](docs/north-star.md) a
 
 1. **Keep WISP firmware current and configs compliant safely** across a multi-vendor fleet (Tachyon Networks, Cambium ePMP, Ubiquiti Wave) requiring high uptime.
 2. **Physical human arming of work.** Agents may inspect, preview, prepare, stage, and oversee operations, but arming fleet-mutating writes requires physical human proof via hardware YubiKey (FIDO2/WebAuthn touch bound to the exact plan and window).
-3. **Stay close to the v1 UI.** Reuse the proven Python v1 layout (`updater/templates/monitor.html` and [UI_STYLE_GUIDE.md](UI_STYLE_GUIDE.md)) for Manager 2.0 rather than inventing a speculative greenfield UI.
+3. **Keep the operator console familiar.** Use the SvelteKit components and design tokens in `web/`.
 4. **Lean scale.** Target 2,000 devices on one server (≤2 average CPU cores, ≤2 GiB RAM, <90s p95 health poll) with a clear path to 10,000 devices.
 5. **Frictionless setup.** Never ask a human operator to enter information Manager can discover from a radio, browser, or OS. Adding a radio takes only IP, username, and password; Manager auto-discovers vendor, model, role, firmware, serial, connected CPEs, and Site from SNMP `sysLocation` after one-click TLS certificate pin. Non-default configs on new devices are hints for agent prompts to suggest the off-box syslog IP and draft baseline standards for human approval. Reserve human attention for YubiKey touch, TLS trust, and fleet policy intent.
 
@@ -32,10 +32,9 @@ Operational how-to documents do not grant approval to exceed these limits.
 - Add one `changelog.d/<issue-number>.<kind>.md` fragment for each user-facing
   change. Use `added`, `changed`, `fixed`, `removed`, or `security` as the kind.
   Keep commits focused and atomic. Use conventional commit messages.
-- Run `pytest -v` before committing. All tests must pass. Exclude
-  `tests/integration` as shown in Commands.
+- Run `python -m pytest -v` before committing.
 - Keep `main` stable. `scripts/install.sh` always pulls `main`.
-- Scheduled firmware work runs CPEs, then APs, then switches per site. Canary/soak (`ramp_ordinal == 1`) is strictly serial (one device at a time across the rollout); post-soak (`ramp_ordinal >= 2`) in Rust v2 permits explicit bounded cross-site waves (`max_concurrent` in `1..=16`, default `1`) with at most one active write per `site_id`. The first used windows for a new firmware family or artifact use `firmware_window_ramp_minutes` (30-120); later windows use the normal schedule. Cutoff stops new starts and lets active recovery finish. A failure stops the queue; after resume, check the failed device first. Scheduled updates default to one bank. Never bypass `updater/rollout_gate.py` or weaken `tests/test_rollout_invariants.py`.
+- Scheduled firmware work runs CPEs, then APs, then switches per site. Canary/soak (`ramp_ordinal == 1`) is strictly serial (one device at a time across the rollout); post-soak (`ramp_ordinal >= 2`) in Rust v2 permits explicit bounded cross-site waves (`max_concurrent` in `1..=16`, default `1`) with at most one active write per `site_id`. The first used windows for a new firmware family or artifact use `firmware_window_ramp_minutes` (30-120); later windows use the normal schedule. Cutoff stops new starts and lets active recovery finish. A failure stops the queue; after resume, check the failed device first. Scheduled updates default to one bank. Use the common Rust admission gates and preserve the acceptance contracts.
 
 ### Host access
 
@@ -51,11 +50,7 @@ Operational how-to documents do not grant approval to exceed these limits.
 
 ### Must not do
 
-- Keep integration tests in `tests/integration` out of ordinary agent runs.
-  An owner on a named dev host run under
-  [docs/dev-hardware-validation.md](docs/dev-hardware-validation.md#dev-host-run-procedure)
-  may run only the integration tests named in that run brief, against the
-  authorized dev host and dedicated lab devices.
+- Run live hardware acceptance only on the authorized dev host with dedicated devices and a named run brief.
 - Create, move, or push a release tag, bump the release version, or run the
   Release workflow. Release tags must be GPG-signed by the release key.
 - Only the epic owner merges, and only after every review, CI, sign-off, and bench
@@ -70,31 +65,20 @@ Operational how-to documents do not grant approval to exceed these limits.
 
 ## Commands
 
-Use Python 3.12 or newer. CI uses these commands in `.github/workflows/ci.yml`:
+Use Python 3.12 or newer for repository tooling and acceptance tests.
 
-```bash
-python3 -m venv .venv
-. .venv/bin/activate
-pip install -r requirements.txt
-pytest -v
-docker build -t firmware-updater:ci .
+```sh
+python -m pip install -r requirements.txt
+python -m pytest -v
 ```
 
-For an offline run, exclude the integration directory before `pytest -v`:
+See [local development](README.md#local-development) for the SvelteKit build and Rust launch.
 
-```bash
-export PYTEST_ADDOPTS="--ignore=tests/integration"
-pytest -v
-```
-
-## Rust 2.0.0
+## Rust
 
 Follow [Rust standards](docs/rust-standards.md) and load
 [rust-best-practices](.claude/skills/rust-best-practices/SKILL.md) for Rust work.
-Keep all Rust code and its Cargo workspace in `rust/` alongside Python on
-`main`. Before 2.0.0, keep Rust changes out of `scripts/install.sh`, the root
-`Dockerfile`, and the default service. Remove the Python implementation in
-one PR at the 2.0.0 cutover.
+Keep the Cargo workspace under `rust/`.
 
 On shared hosts, agents and local Rust builds use one Cargo target per toolchain and host. Before any Cargo command, run `export CARGO_TARGET_DIR=$HOME/.cache/manager/cargo-target/<toolchain>-<host triple>` (for example, `1.100.1-aarch64-apple-darwin`).
 Never build in `<worktree>/rust/target`; each copy uses many GiB and filled the build host disk on 2026-12-10. Cargo's target-dir lock serializes parallel builds. Wait for the lock; do not work around it.
@@ -122,9 +106,7 @@ Run `python scripts/collect_changelog.py --check` to validate fragment names.
 - Group release fragments by kind when collecting them into the versioned
   `CHANGELOG.md` section.
 
-The Release workflow uses `pytest -v --timeout=60`. There is no lint job in CI.
-Live test commands are in the hardware SOP for the operator or an approved owner.
-Run `./dev.sh` for local UI/API development without hardware. It creates the schema, runs `scripts/seed_dev_data.py`, then starts the real poller. Seeded devices use RFC 5737 documentation addresses; connection errors and backoff are expected. The seed script does not mark setup complete.
+See the [release SOP](docs/release-sop.md) and [hardware SOP](docs/dev-hardware-validation.md) for release and live test authority.
 
 Create branch work from fetched `origin/main` in a Paseo workspace, without
 checking out the live clone:
@@ -173,11 +155,7 @@ Other agents never merge.
 
 - Turn big goals into epics. List small slices in dependency order in the epic.
   Give each slice one issue and one PR. Never add `agent:ready` to an epic.
-- Size each engine or driver slice before work starts. Split a slice before
-  build if it touches more than one rollout core file: `updater/app.py` job
-  runner, `updater/scheduler.py`, `updater/rollout_gate.py`, or
-  `updater/database.py`. Also split a slice that plans more than about 300
-  changed lines of engine code.
+- Split engine changes before build when they touch more than one rollout core boundary or exceed about 300 lines of engine code.
 - For each engine slice, write a terse one-page design note (Neon preferred, or Astra/Fable; never Luna) listing every write boundary, state, and fail-closed rule. Use only Manager's data and direct device APIs. Send one narrow hard open question to the advisor (see Models) at medium reasoning. Ask the reviewer to check the code against the note.
 - Require the first review to list every finding at once and mark each one
   `BLOCKING` or `NON-BLOCKING`. Treat wording, link, and test-name findings as
@@ -234,15 +212,13 @@ Write each issue or PR reference as a Markdown link with `#NNN` as its text.
 Fable reviewers use the [UI review checks](https://github.com/isolson/agentic-processes/blob/master/docs/ui-review-checks.md) as a checklist for web UI mockups and pages.
 Reviewers and owners use the [safety and bench checks](https://github.com/isolson/agentic-processes/blob/master/docs/safety-and-bench-checks.md) for bench, safety-gate, deploy, and test work.
 
-Before UI changes, read [UI_STYLE_GUIDE.md](UI_STYLE_GUIDE.md),
-[UI principles](docs/ui-principles.md), and the existing v1 flow (`updater/templates/monitor.html`). Stay close to the v1 UI layout, tokens,
-components, and operator terms for Manager 2.0 rather than redesigning from scratch. Keep firmware updates, config compliance, and hardware YubiKey arming clear and direct.
+Before UI changes, read [UI principles](docs/ui-principles.md) and the existing console in `web/`.
 The design system and [North Star v3](docs/north-star.md) take precedence
 over generic design or marketing defaults. Distinguish shipped behavior from targets.
 
 For any PR touching `rust/src/devices/`, read `.claude/skills/vendor-driver/SKILL.md` and register models in `rust/src/devices/registry.rs`.
 Read `.claude/skills/manager-ui/SKILL.md` for all Manager 2.0 UI work
-(`rust/src/ui/assets/`, `static/`, and `updater/templates/`). Do not use
+(`web/`). Do not use
 `.claude/skills/frontend-design/SKILL.md` for the Manager operator console —
 it targets consumer/marketing surfaces and conflicts with operator-console
 density, token, and accessibility rules enforced by `scripts/lint_ui.py`.
@@ -271,12 +247,12 @@ Persist the first failure and stop the whole queue until the operator resolves
 it for a later window. Never reopen the failed window. Use single-bank scheduled
 updates. Keep one update engine and shared admission checks. Test cutoff,
 restart, Firmware Hold, recovery, and stop-on-first-failure in
-`tests/test_rollout_invariants.py`.
+the Rust acceptance suite.
 
 The serial queue shipped in [#715](https://github.com/sixtyops/manager/pull/715).
 Keep scheduled admission closed until required proof passes.
 Manual per-device updates intentionally bypass Firmware Hold. See
-[gradual-rollout.md](docs/gradual-rollout.md) for current behavior.
+[rollout-logic.md](docs/rollout-logic.md) for current behavior.
 
 ## Reference docs
 
@@ -287,13 +263,13 @@ Manual per-device updates intentionally bypass Firmware Hold. See
 - [Release SOP](docs/release-sop.md): operator or explicitly approved owner only.
 - [Hardware SOP](docs/dev-hardware-validation.md): deployment reality, integration
   test coverage and inputs; operator or explicitly approved owner only.
-- [Rollout model](docs/rollout-logic.md), [rearchitecture](docs/rearchitecture.md),
+- [Rollout model](docs/rollout-logic.md),
   and [repository hardening](docs/repo-hardening.md).
 
 Real-target lab:
 Target: authorized SixtyOps dev host and dedicated Tachyon lab devices
-Paths: updater/vendors/**, updater/app.py, updater/scheduler.py, updater/rollout_gate.py
-Test command: operator runs scripts/bench/run-readonly-bench.sh <full-commit-sha> --mode local-poll at the exact head SHA
+Paths: rust/src/devices/**, rust/src/admission/**, rust/src/executor/**, rust/src/firmware/**, rust/src/queue/**, rust/src/windows/**
+Test command: operator runs scripts/bench/run-readonly-bench.sh <full-commit-sha> --mode rust-peer-poll at the exact head SHA
 Evidence location: ~/.local/state/sixtyops-bench/*.summary.txt
 Link: https://github.com/isolson/personal-processes/blob/main/docs/real-target-labs.md
 PR line: Bench: <SHA> | <target> | <versions> | <path or scenario> | PASS | <log link>

@@ -5,13 +5,17 @@ import pytest
 
 REQUIRED_TESTS = (
     "acceptance/test_multi_vendor_read.py::test_cambium_and_wave_discovery_poll_and_config_backup",
-    "acceptance/test_ui_v2.py::test_rust_v2_dashboard_and_embedded_assets",
+    "acceptance/test_console.py::test_rust_console_and_embedded_assets",
     "acceptance/test_standards_drift.py::test_standards_drift_auth_readback_filters_paging_and_secret_redaction",
     "acceptance/test_fake_tachyon.py::test_polls_fake_tachyon_online_with_firmware[one-ap]",
     "acceptance/test_fake_tachyon.py::test_polls_fake_tachyon_online_with_firmware[two-aps]",
     "acceptance/firmware/test_attempt.py::test_tachyon_single_bank_requires_approved_image_and_running_version",
+    "acceptance/firmware/test_attempt.py::test_tachyon_rotates_pin_only_after_verified_firmware[verified]",
+    "acceptance/firmware/test_attempt.py::test_tachyon_rotates_pin_only_after_verified_firmware[wrong-serial]",
+    "acceptance/firmware/test_attempt.py::test_tachyon_rotates_pin_only_after_verified_firmware[wrong-version]",
     "acceptance/firmware/test_rollout.py::test_rollout_arms_once_snapshots_and_updates_cpe_before_ap",
     "acceptance/firmware/test_rollout.py::test_rollout_halts_on_failure_and_resume_retries_head_first",
+    "acceptance/firmware/test_rollout.py::test_version_mismatch_releases_site_for_polling",
     "acceptance/firmware/test_rollout.py::test_global_stop_holds_rollout_without_writes_and_cancel_is_public",
     "acceptance/test_backup_config.py::test_tachyon_config_poll_creates_version_and_deduplicates",
     "acceptance/test_backup_config.py::test_rust_config_diff_is_scrubbed_and_device_scoped",

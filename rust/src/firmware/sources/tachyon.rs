@@ -97,10 +97,12 @@ impl FirmwareSource for Tachyon {
                 return Err(Error::Vendor);
             }
             releases.push(Release {
-                family,
+                vendor: family.vendor.into(),
+                family: family.family.into(),
                 channel,
                 version: full,
                 checksum,
+                auto_download: true,
                 url,
             });
             Ok(())

@@ -10,16 +10,13 @@ use sqlx::{SqliteConnection, SqlitePool};
 use tokio::task::JoinSet;
 
 macro_rules! pending_firmware_recovery {
-    ($device:literal) => {
+    ($device:literal $(, $include_held:literal)?) => {
         concat!(
             "EXISTS (SELECT 1 FROM firmware_attempts recovery
                     WHERE recovery.device_id=", $device, "
                     AND ((recovery.state='failed'
                           AND recovery.outcome IN ('interrupted_by_restart','interrupted_by_cancellation'))
-                       OR (recovery.state='held' AND EXISTS (
-                           SELECT 1 FROM queue_site_leases l
-                           WHERE l.owner='firmware-attempt-' || recovery.id
-                              OR l.owner GLOB ('firmware-attempt-' || recovery.id || '-*')))))"
+                       OR (", $($include_held, " AND ",)? "recovery.state='held')))"
         )
     };
 }
@@ -187,25 +184,11 @@ impl SiteLease {
         }))
     }
 
-    pub(crate) async fn release(mut self) -> sqlx::Result<()> {
+    pub(crate) async fn release(mut self, succeeded: bool) -> sqlx::Result<()> {
         if let Some(owner) = &self.owner {
             let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-            release(&mut tx, owner, "done").await?;
+            release(&mut tx, owner, if succeeded { "done" } else { "failed" }).await?;
             tx.commit().await?;
-            self.owner = None;
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn hold(mut self) -> sqlx::Result<()> {
-        if let Some(owner) = &self.owner {
-            sqlx::query(
-                "UPDATE queue_jobs SET state='uncertain',updated_at=unixepoch()*1000
-                 WHERE id IN (SELECT job_id FROM queue_site_leases WHERE owner=?)",
-            )
-            .bind(owner)
-            .execute(&self.pool)
-            .await?;
             self.owner = None;
         }
         Ok(())
@@ -249,12 +232,46 @@ async fn release(conn: &mut SqliteConnection, owner: &str, state: &str) -> sqlx:
     Ok(())
 }
 
+pub(super) async fn clear_cancelled_holds(conn: &mut SqliteConnection) -> sqlx::Result<()> {
+    let cleared: Vec<i64> = sqlx::query_scalar(
+        "UPDATE firmware_attempts AS a
+         SET state='failed', outcome='held_cancelled', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE a.state='held' AND EXISTS (
+             SELECT 1 FROM firmware_rollout_devices d
+             JOIN firmware_rollouts r ON r.id=d.rollout_id
+             WHERE r.status='cancelled' AND d.device_id=a.device_id AND (
+                 d.attempt_id=a.id OR (
+                     d.attempt_id IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM firmware_rollout_devices WHERE attempt_id=a.id)
+                     AND EXISTS (SELECT 1 FROM armed_grant_dispatch_bindings b
+                         WHERE b.grant_id=a.grant_id AND b.job_kind='firmware_rollout' AND b.job_id=r.id)
+                 )
+             )
+         ) RETURNING id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for id in cleared {
+        let owners: Vec<String> = sqlx::query_scalar(
+            "SELECT owner FROM queue_site_leases WHERE owner=?1 OR owner GLOB (?1 || '-*')",
+        )
+        .bind(format!("firmware-attempt-{id}"))
+        .fetch_all(&mut *conn)
+        .await?;
+        for owner in owners {
+            release(conn, &owner, "failed").await?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn reconcile(pool: &SqlitePool) -> sqlx::Result<()> {
     recover(pool, None).await
 }
 
 async fn recover(pool: &SqlitePool, owner: Option<&str>) -> sqlx::Result<()> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    clear_cancelled_holds(&mut tx).await?;
     if owner.is_none() {
         // Earlier builds recorded confirmed readback and pre-dispatch recovery in the audit log.
         sqlx::query(
@@ -287,6 +304,9 @@ async fn recover(pool: &SqlitePool, owner: Option<&str>) -> sqlx::Result<()> {
     let attempts: Vec<(i64, String)> = sqlx::query_as(
         "SELECT id,state FROM firmware_attempts a
          WHERE (?1 IS NULL AND state IN ('staging','staged','activating','rebooting','reconnecting','verifying'))
+            OR (?1 IS NULL AND state='held' AND EXISTS (
+                SELECT 1 FROM firmware_rollout_devices d
+                WHERE d.attempt_id=a.id AND d.status='in_flight'))
             OR (state IN ('held','eligible','staging','staged','activating','rebooting','reconnecting','verifying')
                 AND EXISTS (SELECT 1 FROM queue_site_leases l
                     WHERE (l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*'))
@@ -294,7 +314,7 @@ async fn recover(pool: &SqlitePool, owner: Option<&str>) -> sqlx::Result<()> {
     ).bind(owner).fetch_all(&mut *tx).await?;
     for (id, phase) in attempts {
         let needs_readback = phase != "eligible";
-        if needs_readback {
+        if needs_readback && phase != "held" {
             sqlx::query(
                 "UPDATE queue_jobs SET state='uncertain',updated_at=unixepoch()*1000
                  WHERE id IN (SELECT job_id FROM queue_site_leases
@@ -304,13 +324,10 @@ async fn recover(pool: &SqlitePool, owner: Option<&str>) -> sqlx::Result<()> {
             .execute(&mut *tx)
             .await?;
         }
-        let outcome = if needs_readback {
-            reason
-        } else {
-            "interrupted_before_dispatch"
-        };
-        sqlx::query("UPDATE firmware_attempts SET state='failed',outcome=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?")
-            .bind(outcome).bind(id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE firmware_attempts SET state='failed',
+                    outcome=CASE WHEN state='eligible' THEN 'interrupted_before_dispatch' ELSE ? END,
+                    updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state!='held'")
+            .bind(reason).bind(id).execute(&mut *tx).await?;
         sqlx::query("UPDATE firmware_rollout_devices SET status='held' WHERE attempt_id=?")
             .bind(id)
             .execute(&mut *tx)
@@ -370,10 +387,11 @@ impl Recovery {
                     l.owner,l.generation
              FROM firmware_attempts a LEFT JOIN queue_site_leases l
                ON (l.owner='firmware-attempt-' || a.id OR l.owner GLOB ('firmware-attempt-' || a.id || '-*'))
-               AND EXISTS (SELECT 1 FROM queue_jobs j WHERE j.id=l.job_id AND j.state='uncertain')
              WHERE a.id=? AND ((a.state='failed'
                AND a.outcome IN ('interrupted_by_restart','interrupted_by_cancellation'))
-               OR (a.state='held' AND l.owner IS NOT NULL))",
+               OR a.state='held')
+               AND (l.owner IS NULL OR EXISTS (
+                   SELECT 1 FROM queue_jobs j WHERE j.id=l.job_id AND j.state='uncertain'))",
         ).bind(id).fetch_optional(pool).await
     }
 
@@ -396,7 +414,7 @@ impl Recovery {
         let current: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM firmware_attempts WHERE id=?1
                  AND ((state='failed' AND outcome IN ('interrupted_by_restart','interrupted_by_cancellation'))
-                      OR (state='held' AND ?2 IS NOT NULL)))
+                      OR state='held'))
              AND (?2 IS NULL OR EXISTS(SELECT 1 FROM queue_site_leases l JOIN queue_jobs j ON j.id=l.job_id
               WHERE l.owner=?2 AND l.generation=?3 AND j.state='uncertain'))",
         )
@@ -452,7 +470,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn held_attempt_blocks_until_startup_recovery_and_readback() -> sqlx::Result<()> {
+    async fn held_attempt_releases_site_and_requires_readback_for_writes() -> sqlx::Result<()> {
         let db = fixture().await?;
         sqlx::query(
             "INSERT INTO firmware_artifacts(sha256,filename,size) VALUES (?, 'test.bin', 1)",
@@ -461,7 +479,7 @@ mod tests {
         .execute(&db)
         .await?;
         sqlx::query("INSERT INTO firmware_attempts(id,device_id,artifact_sha256,model,starting_version,target_version,state)
-                     VALUES (10,1,?,'TNA-301','1','2','held')")
+                     VALUES (10,1,?,'TNA-301','1','2','activating')")
             .bind("a".repeat(64)).execute(&db).await?;
         let cleanup = Cleanup::default();
         let mut tx = db.begin().await?;
@@ -471,7 +489,10 @@ mod tests {
             return Err(sqlx::Error::RowNotFound);
         };
         tx.commit().await?;
-        lease.hold().await?;
+        sqlx::query("UPDATE firmware_attempts SET state='held' WHERE id=10")
+            .execute(&db)
+            .await?;
+        lease.release(false).await?;
         assert!(Recovery::pending(&db, 10).await?.is_some());
 
         let retained: bool = sqlx::query_scalar(
@@ -479,7 +500,7 @@ mod tests {
         )
         .fetch_one(&db)
         .await?;
-        assert!(retained, "held attempt must keep its site lease");
+        assert!(!retained, "held attempt must release its site lease");
         let mut tx = db.begin().await?;
         assert!(matches!(
             SiteLease::reserve(&mut tx, &db, &cleanup, 1, 11).await?,
@@ -503,7 +524,7 @@ mod tests {
             return Err(sqlx::Error::RowNotFound);
         };
         tx.commit().await?;
-        lease.release().await?;
+        lease.release(true).await?;
         cleanup.drain().await;
         Ok(())
     }
@@ -540,7 +561,7 @@ mod tests {
         assert!(matches!(conflict, Reservation::WriteOrRecoveryConflict));
         tx.commit().await?;
         assert!(!wait_for_read_lease(conflict, until).await);
-        lease.release().await?;
+        lease.release(true).await?;
         Ok(())
     }
 

@@ -33,7 +33,7 @@ Use this table instead of grepping the repository. Every stage lists the exact f
 | `rust/src/lib.rs` | Mount the module (`#[path = "devices/<vendor>/mod.rs"] pub(crate) mod <vendor>;`). | `cargo test` |
 | `rust/src/queue/poll.rs` | Add the vendor/model clause to `tachyon_poll_sql!` (on `main`; after `#1508`, poll SQL generates from `SUPPORTED_MODELS`). | `lint_vendors.py` (`[vendor-poll-sql]`) |
 | `rust/src/polling/vendors.rs` | Add the unauthenticated probe in `identify()` (if HTTPS) or transport dispatch in `on_transport()`, plus the known-vendor arm in `read()`. | `lint_vendors.py` (`[vendor-polling]`) |
-| `rust/src/ui/assets/v2.js` | Add display name to `VENDOR_LABEL`. Never add vendor fields to the Add Radio form. | `lint_vendors.py` (`[vendor-ui-label]`), `lint_ui.py` |
+| `web/src/lib/api.js` | Add display name to `VENDOR_LABEL`. Never add vendor fields to the Add Radio form. | `lint_vendors.py` (`[vendor-ui-label]`), `lint_ui.py` |
 | `docs/vendors/<vendor>.md` | Fill out [docs/vendors/_template.md](vendors/_template.md) with captured endpoints and quirks. | Review gate |
 
 ### Stage 1b — Config Backup, Secret Scrubbing, and SNMP `sysLocation`
@@ -77,7 +77,7 @@ Skip this stage only when every model for the vendor sets `supports_backup: fals
 3. **Strict probe fallthrough:** Only HTTP `404` permits trying the next vendor in `identify()`. Return `ReadError::Authentication` on `401`/`403`, `ReadError::Redirect` on `3xx`, and `ReadError::InvalidResponse` on any other status. Place unambiguous public JSON/asset probes ahead of fallback probes.
 4. **Shared TLS and SSH verifiers:** Reuse `crate::read_contract::tls` (which handles pinned self-signed `CA:TRUE` embedded certs) and `crate::read_contract::ssh`. Never construct a custom `reqwest::ClientBuilder` or `ServerCertVerifier` in a vendor module.
 5. **Role and credential isolation:** Isolate non-radio roles (`Role::Router`, future `Role::Switch`) from radio discovery. Peer discovery uses parent AP credentials and must fail closed (`ReadError::IdentityMismatch`) before logging into a router.
-6. **IP change and certificate rotation:** A changed cert or SSH host key must return `ReadError::CertificateChanged` and clear approval. Never auto-repin.
+6. **IP change and certificate rotation:** A changed cert or SSH host key must return `ReadError::CertificateChanged` and clear approval. Never auto-repin during discovery, polling or config writes. See the [Tachyon firmware recovery checks](vendors/tachyon.md#tls-certificates-and-handshake-signatures).
 
 ## 4. Driver Interface and Error-Mapping Rules
 
@@ -111,6 +111,37 @@ Before writing Stage 1 code for a new vendor, follow [dev-hardware-validation.md
 
 Record all findings in `docs/vendors/<vendor>.md` before opening the Stage 1 PR. For Stage 2 and Stage 3, keep capability flags `false` until live bench proof with **two read-backs** confirms the exact state on real hardware.
 
+### TLS checks before driver development and deployment
+
+For every TLS vendor, inspect live hardware on **both current stable and target
+firmware** before you write or deploy a driver for a new vendor or firmware
+version. Follow the [hardware SOP](dev-hardware-validation.md).
+
+1. Set `endpoint` to the lab device's `host:port`. Inspect the leaf, then compare
+   the OpenSSL default with the `rustls` RSA preference order. Run these commands
+   for TLS 1.2. Repeat with `-tls1_3` for TLS 1.3. Record any unsupported protocol.
+
+   ```sh
+   openssl s_client -connect "$endpoint" -tls1_2 </dev/null |
+     openssl x509 -noout -text -sha256 -fingerprint
+   openssl s_client -connect "$endpoint" -tls1_2 </dev/null 2>&1 |
+     grep -E 'Peer (signing digest|signature type)'
+   openssl s_client -connect "$endpoint" -tls1_2 \
+     -sigalgs rsa_pss_rsae_sha512:rsa_pss_rsae_sha384:rsa_pss_rsae_sha256:rsa_pkcs1_sha256 </dev/null 2>&1 |
+     grep -E 'Peer (signing digest|signature type)'
+   ```
+
+2. Record the leaf's X.509 version, key type and size, extensions and SHA-256
+   fingerprint. Compare fingerprints on the same device to detect rotation.
+3. For each client order, record the scheme from `Peer signature type` and the
+   signing digest. The certificate's `Signature Algorithm` describes the
+   certificate signature only.
+4. Unit-test the observed certificates, handshake schemes and pin changes
+   before deployment to dev or production. For example, [Tachyon](vendors/tachyon.md#tls-certificates-and-handshake-signatures)
+   radios on `1.15.1.55177` negotiate RSA-PSS SHA-256 with default OpenSSL
+   and RSA-PSS SHA-384 with `rustls`. The RSA-1024 key cannot fit TLS RSA-PSS
+   SHA-512. The `TNS-100` switch uses PKCS#1 v1.5 with SHA-256.
+
 ## 7. Anti-Reinvention Checks (`scripts/lint_vendors.py`)
 
 `python3 scripts/lint_vendors.py` (also run by `python3 scripts/lint_manager.py --all`) enforces:
@@ -124,7 +155,7 @@ Record all findings in `docs/vendors/<vendor>.md` before opening the Stage 1 PR.
 | `[vendor-snmp-location]` | Drift between `supports_snmp_location` and `extract_snmp_location()`. |
 | `[vendor-polling]` | Missing dispatch in `polling/vendors.rs`. |
 | `[vendor-cpe-onboarding]` | Drift between radio-capable vendors and `polling/cpe_onboarding.rs::KNOWN_VENDORS`. |
-| `[vendor-ui-label]` | Missing `VENDOR_LABEL` entry in `rust/src/ui/assets/v2.js`. |
+| `[vendor-ui-label]` | Missing `VENDOR_LABEL` entry in `web/src/lib/api.js`. |
 | `[vendor-stray-model-array]` | Hardcoded model arrays copied outside `registry.rs` / `standards/capability/`. |
 | `[vendor-dir-layout]` | Extra top-level directories under `rust/src/devices/` outside `SUPPORTED_VENDORS`. |
 | `[vendor-tls-bypass]` | Custom `reqwest::Client::builder`, `danger_accept_invalid_*`, or `ServerCertVerifier` inside `rust/src/devices/`. |

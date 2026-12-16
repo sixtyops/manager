@@ -20,7 +20,10 @@ use sqlx::{FromRow, Row, SqliteConnection, SqlitePool};
 use url::Url;
 
 use crate::{
-    arming::{BACKUP_ELIGIBLE, require_hardware_key, valid_digest, verify_assertion},
+    arming::{
+        BACKUP_ELIGIBLE, DEV_BENCH_USERNAME, bench_audit, require_hardware_key, valid_digest,
+        verify_assertion,
+    },
     auth::{Admin, AuthError, InventoryActor},
 };
 
@@ -29,6 +32,7 @@ pub(super) struct Web {
     pub(super) pool: SqlitePool,
     pub(super) origin: Url,
     roots: Vec<x509_cert::Certificate>,
+    allow_dev_bench_key: bool,
 }
 
 #[derive(Deserialize)]
@@ -83,17 +87,21 @@ struct Key {
     registered_at: i64,
     revoked_at: Option<i64>,
     hardware_attested: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dev_bench_credential_hex: Option<String>,
 }
 
 pub(crate) fn admin_router(
     pool: SqlitePool,
     origin: &Url,
     roots: Vec<x509_cert::Certificate>,
+    allow_dev_bench_key: bool,
 ) -> Router {
     let web = Web {
         pool,
         origin: origin.clone(),
         roots,
+        allow_dev_bench_key,
     };
     Router::new()
         .route("/api/arming/keys/challenge", post(register_challenge))
@@ -102,15 +110,16 @@ pub(crate) fn admin_router(
         .route("/api/arming/keys/{id}", delete(revoke))
         .route("/api/arming/verify", post(verify))
         .route("/api/audit/verify", get(super::verify_audit::verify_audit))
+        .route("/api/arming/grants", get(active_grants))
         .route("/api/arming/grants/{id}", get(grant_status))
         .route("/api/arming/grants/consume", post(consume))
         .with_state(web)
 }
 
-pub(crate) fn operator_router(pool: SqlitePool) -> Router {
+pub(crate) fn operator_router(pool: SqlitePool, allow_dev_bench_key: bool) -> Router {
     Router::new()
         .route("/api/arming/challenges", post(stage))
-        .with_state(pool)
+        .with_state((pool, allow_dev_bench_key))
 }
 
 async fn user_id(pool: &SqlitePool, username: &str) -> Result<i64, AuthError> {
@@ -150,8 +159,11 @@ fn random_challenge() -> Result<Vec<u8>, AuthError> {
 
 async fn list_keys(State(web): State<Web>) -> Result<Json<Vec<Key>>, AuthError> {
     let rows = sqlx::query_as::<_, Key>(
-        "SELECT id,label,registered_at,revoked_at,hardware_attested FROM hardware_keys ORDER BY id",
+        "SELECT id,label,registered_at,revoked_at,hardware_attested,
+                CASE WHEN ? AND dev_bench_key THEN lower(hex(credential_id)) END AS dev_bench_credential_hex
+         FROM hardware_keys ORDER BY id",
     )
+    .bind(web.allow_dev_bench_key)
     .fetch_all(&web.pool)
     .await?;
     Ok(Json(rows))
@@ -165,7 +177,14 @@ async fn revoke(
 ) -> Result<Json<serde_json::Value>, WebError> {
     let uid = user_id(&web.pool, admin.username()).await?;
     let mut tx = web.pool.begin_with("BEGIN IMMEDIATE").await?;
-    if active_key_count(&mut tx).await? <= 1 {
+    let dev_bench_key: bool = sqlx::query_scalar(
+        "SELECT dev_bench_key FROM hardware_keys WHERE id=? AND revoked_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or(false);
+    if !dev_bench_key && active_key_count(&mut tx).await? <= 1 {
         return Err(WebError::LastKey);
     }
     authorize_key_change(
@@ -197,7 +216,7 @@ async fn revoke(
         admin.request_id(),
         "arming.key_revoked",
         id,
-        json!({"result":"accepted"}),
+        bench_audit(json!({"result":"accepted"}), dev_bench_key),
     )
     .await?;
     tx.commit().await?;
@@ -205,7 +224,7 @@ async fn revoke(
 }
 
 async fn stage(
-    State(pool): State<SqlitePool>,
+    State((pool, allow_dev_bench_key)): State<(SqlitePool, bool)>,
     axum::Extension(actor): axum::Extension<InventoryActor>,
     Json(input): Json<Stage>,
 ) -> Result<Json<serde_json::Value>, AuthError> {
@@ -218,7 +237,7 @@ async fn stage(
     if !actor.is_admin() {
         return Err(AuthError::Forbidden);
     }
-    let (uid, _) = actor.identity();
+    let (uid, username) = actor.identity();
     let challenge = random_challenge()?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let hardware_required = require_hardware_key(&mut tx).await?;
@@ -228,10 +247,11 @@ async fn stage(
     let id:i64=sqlx::query_scalar("INSERT INTO arming_challenges (challenge,user_id,purpose,plan_digest,window_key,expires_at) VALUES (?,?,'arm',?,?,unixepoch()+120) RETURNING id")
         .bind(&challenge).bind(uid).bind(input.plan_digest).bind(input.window_key).fetch_one(&mut *tx).await?;
     let credentials: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT k.credential_id FROM hardware_keys k JOIN users u ON u.id=k.user_id AND u.enabled=1 AND u.role='admin' WHERE k.user_id=? AND k.revoked_at IS NULL AND (NOT ? OR k.hardware_attested) ORDER BY k.id",
+        "SELECT k.credential_id FROM hardware_keys k JOIN users u ON u.id=k.user_id AND u.enabled=1 AND u.role='admin' WHERE k.user_id=? AND k.revoked_at IS NULL AND ((k.dev_bench_key=0 AND (NOT ? OR k.hardware_attested)) OR (k.dev_bench_key=1 AND ?)) ORDER BY k.id",
     )
     .bind(uid)
     .bind(hardware_required)
+    .bind(allow_dev_bench_key && username.eq_ignore_ascii_case(DEV_BENCH_USERNAME))
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -254,13 +274,14 @@ async fn consume(
     let id = super::consume_fresh_grant(&mut tx, &input.plan_digest, &input.window_key)
         .await
         .map_err(|_| AuthError::Input)?;
+    let dev_bench_key = super::dev_bench_grant(&mut tx, id).await?;
     audit(
         &mut tx,
         admin.username(),
         admin.request_id(),
         "arming.grant_consumed",
         id,
-        json!({"result":"accepted"}),
+        bench_audit(json!({"result":"accepted"}), dev_bench_key),
     )
     .await?;
     tx.commit().await?;
@@ -291,7 +312,7 @@ async fn verify(
         let _ = tx.rollback().await;
         return Err(AuthError::Input.into());
     }
-    let row=sqlx::query("SELECT c.challenge,c.plan_digest,c.window_key,c.expires_at,c.used_at,unixepoch() AS now,k.id AS key_id,k.public_key_sec1,k.sign_count,k.revoked_at,k.hardware_attested FROM arming_challenges c JOIN hardware_keys k ON k.user_id=c.user_id WHERE c.user_id=? AND c.id=? AND c.purpose='arm' AND k.credential_id=?")
+    let row=sqlx::query("SELECT c.challenge,c.plan_digest,c.window_key,c.expires_at,c.used_at,unixepoch() AS now,k.id AS key_id,k.public_key_sec1,k.sign_count,k.revoked_at,k.hardware_attested,k.dev_bench_key FROM arming_challenges c JOIN hardware_keys k ON k.user_id=c.user_id WHERE c.user_id=? AND c.id=? AND c.purpose='arm' AND k.credential_id=?")
         .bind(uid).bind(input.challenge_id).bind(&credential).fetch_one(&mut *tx).await.map_err(|_|AuthError::Input)?;
     super::ensure_challenge_live(
         row.try_get("expires_at")?,
@@ -300,7 +321,15 @@ async fn verify(
     )
     .map_err(|_| AuthError::Input)?;
     super::ensure_key_active(row.try_get("revoked_at")?).map_err(|_| AuthError::Input)?;
-    if require_hardware_key(&mut tx).await?
+    let dev_bench_key: bool = row.try_get("dev_bench_key")?;
+    if dev_bench_key {
+        if !web.allow_dev_bench_key
+            || !admin.username().eq_ignore_ascii_case(DEV_BENCH_USERNAME)
+            || auth_data.get(32..) != Some(&[0x05, 0, 0, 0, 0])
+        {
+            return Err(AuthError::Input.into());
+        }
+    } else if require_hardware_key(&mut tx).await?
         && (!row.try_get::<bool, _>("hardware_attested")?
             || auth_data
                 .get(32)
@@ -362,6 +391,7 @@ async fn verify(
                 super::scheduled_grant_expiry(now_s, start_utc_ms, cutoff_utc_ms)?,
             )
         }
+        None if dev_bench_key => return Err(AuthError::Input.into()),
         None => (false, now_s + 3600),
     };
     let grant=sqlx::query("INSERT INTO armed_grants (plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at,assertion_client_data_json,assertion_authenticator_data,assertion_signature,assertion_credential_id,assertion_challenge) VALUES (?,?,?,?,?,unixepoch(),?,?,?,?,?,?) RETURNING id,expires_at")
@@ -381,20 +411,46 @@ async fn verify(
         proof_sha256.push(char::from(HEX[usize::from(byte >> 4)]));
         proof_sha256.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
-    audit(&mut tx, admin.username(), admin.request_id(), "arming.grant.issued", grant_id, json!({"plan_digest":digest,"window_key":window,"key_id":key_id,"proof_sha256":proof_sha256,"scheduled":scheduled,"expires_at":expires_at})).await?;
+    audit(&mut tx, admin.username(), admin.request_id(), "arming.grant.issued", grant_id, bench_audit(json!({"plan_digest":digest,"window_key":window,"key_id":key_id,"proof_sha256":proof_sha256,"scheduled":scheduled,"expires_at":expires_at}), dev_bench_key)).await?;
     audit(
         &mut tx,
         admin.username(),
         admin.request_id(),
         "arming.grant_armed",
         grant.get("id"),
-        json!({"result":"accepted"}),
+        bench_audit(json!({"result":"accepted"}), dev_bench_key),
     )
     .await?;
     tx.commit().await?;
     Ok(Json(
         json!({"id":grant.get::<i64,_>("id"),"expires_at":grant.get::<i64,_>("expires_at")}),
     ))
+}
+
+#[derive(Serialize, FromRow)]
+struct ActiveGrant {
+    id: i64,
+    plan_digest: String,
+    window_key: String,
+    expires_at: i64,
+    job_kind: Option<String>,
+    job_id: Option<i64>,
+}
+
+async fn active_grants(State(web): State<Web>) -> Result<Json<Vec<ActiveGrant>>, AuthError> {
+    let rows = sqlx::query_as(
+        "SELECT g.id,g.plan_digest,g.window_key,g.expires_at,b.job_kind,b.job_id
+         FROM armed_grants g
+         JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL
+         JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin'
+         LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id
+         WHERE g.revoked_at IS NULL AND g.expires_at>unixepoch()
+           AND (g.consumed_at IS NULL OR b.grant_id IS NOT NULL)
+         ORDER BY g.armed_at DESC, g.id DESC",
+    )
+    .fetch_all(&web.pool)
+    .await?;
+    Ok(Json(rows))
 }
 
 async fn grant_status(
@@ -419,7 +475,7 @@ async fn grant_status(
 }
 
 async fn audit(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut SqliteConnection,
     actor: &str,
     request: &str,
     action: &str,
@@ -434,7 +490,7 @@ async fn audit(
     .bind(action)
     .bind(id.to_string())
     .bind(detail.to_string())
-    .execute(&mut **tx)
+    .execute(tx)
     .await?;
     Ok(())
 }

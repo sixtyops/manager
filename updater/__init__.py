@@ -1,3 +1,0 @@
-"""Firmware Update Tool for production network devices."""
-
-__version__ = "1.5.0-dev1"

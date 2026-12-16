@@ -1,53 +1,19 @@
 # Manager acceptance tests
 
-From the repository root, use Python 3.12 or later with the repository
-dependencies installed.
+From the repository root, install the test dependencies with Python 3.12 or later:
 
 ```sh
 python -m pip install -r requirements.txt
-ACCEPTANCE_TARGET=python python -m pytest -v -rx acceptance
 ```
 
-The Python job in CI uses this command. Allow one minute for the tests after
-dependency installation. Plain `pytest` runs the repository tests in `tests/`.
-
-## Run the fake device tests
-
-The Tachyon fake uses HTTPS on port 443. Use a test host with
-`127.0.0.1:443` available. Linux CI permits the runner to bind port 443 and
-runs both the one-AP and two-AP tests. A bind failure fails the test.
-
-On macOS, use an administrator shell command to bind port 443. From the
-repository root, use the absolute path to your Python virtual environment.
+Build the Rust service using the [local development instructions](../README.md#local-development). Set `ACCEPTANCE_START_COMMAND` to the absolute path to that binary. Each test starts Manager in a temporary workspace.
 
 ```sh
-sudo env ACCEPTANCE_TARGET=python PYTHONDONTWRITEBYTECODE=1 \
-  /absolute/path/to/venv/bin/python -m pytest -p no:cacheprovider -v -rx acceptance
+ACCEPTANCE_TARGET=rust ACCEPTANCE_START_COMMAND=/absolute/path/to/sixtyops-manager \
+  python -m acceptance.rust_contracts
 ```
 
-The one-AP test uses `127.0.0.1:443`. The two-AP test skips on macOS because
-it needs a second loopback address.
-
-## Start a target
-
-The harness defaults to Python. It runs the Uvicorn command from `dev.sh` on a
-loopback socket. It stages the application and static files in a temporary
-workspace so file writes stay inside that workspace. Each test gets fresh
-files and a new port. The workspace is outside the checkout and pytest's
-base temp directory. Restarts can reuse the workspace within one test.
-The harness removes the workspace after it stops Manager.
-
-For Rust, build the binary from `rust/` with `cargo build --locked`. Set
-`ACCEPTANCE_TARGET=rust` and give `ACCEPTANCE_START_COMMAND` the absolute
-path to the binary. The Rust gate runs the required health and authentication tests.
-The harness sets `MANAGER_HOST`, `MANAGER_PORT`, and `MANAGER_DB_PATH`
-for the process.
-
-```sh
-ACCEPTANCE_TARGET=rust \
-ACCEPTANCE_START_COMMAND="$PWD/rust/target/debug/sixtyops-manager" \
-python -m acceptance.rust_contracts
-```
+The Tachyon fake needs port 443 on loopback. Linux CI runs both one-AP and two-AP contracts. The two-AP case needs a second loopback address and skips on macOS.
 
 The harness splits the command into arguments without a shell. It substitutes
 `{host}`, `{port}`, `{data_dir}`, and `{db_path}` after it splits the arguments.
@@ -118,15 +84,9 @@ that the binary omits the probe's clock input marker.
 - Seed state through the API when possible. For state that needs a SQLite
   seed, pass a checkpointed fixture file to `target.start(seed_db=path)`
   before the first start.
-- Python has no fixed-clock launch setting. These tests use a monotonic
-  deadline for readiness and database fault polling. They use explicit
-  settings for time zone and temperature. The health fault makes the
-  SQLite schema unreadable, including on connections that are already open.
-- For a known Python bug, assert the correct behavior and add
-  `@pytest.mark.known_bug(reason="...", issue="https://github.com/org/repo/issues/123")`.
-  Use `raises=` when you can name the exception for the known failure.
-  An unexpected pass fails the Python run. Rust runs the same assertion as a
-  regular test.
+- Use monotonic deadlines for readiness and database fault polling. Set the
+  time zone and temperature explicitly when the contract depends on them.
+- Keep required acceptance tests in `acceptance/rust_contracts.py`.
 
 ## Run the backup clock contract
 

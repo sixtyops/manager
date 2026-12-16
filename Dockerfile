@@ -1,3 +1,10 @@
+FROM node:24-bookworm-slim AS console
+WORKDIR /src/web
+COPY web/package*.json ./
+RUN npm ci --ignore-scripts
+COPY web/ ./
+RUN npm run build
+
 FROM rust:1.100.1-bookworm AS build
 
 RUN apt-get update && apt-get install -y --no-install-recommends lld musl-tools \
@@ -6,6 +13,7 @@ RUN rustup target add x86_64-unknown-linux-musl
 
 WORKDIR /src
 COPY rust/Cargo.toml rust/Cargo.lock rust/build.rs ./rust/
+COPY --from=console /src/web/build ./web/build
 COPY rust/src ./rust/src
 COPY rust/migrations ./rust/migrations
 COPY static/favicon.svg ./static/

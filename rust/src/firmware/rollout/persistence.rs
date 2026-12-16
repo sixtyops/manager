@@ -197,11 +197,23 @@ pub(super) fn digest(
     plan_digest
 }
 
-pub(crate) async fn members(db: &SqlitePool, id: i64) -> Result<Vec<MemberView>, RolloutError> {
+pub(crate) async fn members(
+    db: &SqlitePool,
+    id: i64,
+    evidence: bool,
+) -> Result<Vec<MemberView>, RolloutError> {
     let rows = sqlx::query_as::<_, MemberView>(
-        "SELECT position, device_id, kind, status FROM firmware_rollout_devices \
-         WHERE rollout_id=? ORDER BY position",
+        "SELECT d.position, d.device_id, d.kind, d.status,
+                CASE WHEN ?1 THEN d.attempt_id END AS attempt_id,
+                CASE WHEN ?1 THEN a.grant_id END AS grant_id,
+                CASE WHEN ?1 THEN d.vendor END AS vendor,
+                CASE WHEN ?1 THEN d.family END AS family,
+                CASE WHEN ?1 THEN d.target_version END AS target_version
+         FROM firmware_rollout_devices d
+         LEFT JOIN firmware_attempts a ON ?1 AND a.id=d.attempt_id
+         WHERE d.rollout_id=?2 ORDER BY d.position",
     )
+    .bind(evidence)
     .bind(id)
     .fetch_all(db)
     .await?;
@@ -214,4 +226,14 @@ pub(crate) struct MemberView {
     pub device_id: i64,
     pub kind: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
 }

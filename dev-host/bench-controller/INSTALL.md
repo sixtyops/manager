@@ -134,12 +134,12 @@ Expect: Root owns the hook directory. Group and other users lack write access.
 
 ```bash
 install -o root -g root -m 0750 /root/sixtyops-manager/scripts/bench/controller_hook.py /usr/local/libexec/sixtyops-bench-hook
-install -o root -g root -m 0640 /root/sixtyops-manager/scripts/bench/memory_probe.py /root/sixtyops-manager/scripts/bench/memory_probe_contract.py /usr/local/libexec/
+install -o root -g root -m 0640 /root/sixtyops-manager/scripts/bench/memory_probe_contract.py /usr/local/libexec/
+# Require the validated Rust probe at /usr/local/libexec/rust-memory-probe before enabling pickup.
 install -o root -g root -m 0644 /root/sixtyops-manager/scripts/bench/storage_verifier.py /usr/local/libexec/
 ```
 
-Expect: Root can execute the trusted hook. It runs offline with the Python
-entrypoint and UID and GID 1500. Its writable tmpfs paths belong to that user.
+Expect: Root can execute the trusted hook. The probe runs offline under UID and GID 1500. Its writable tmpfs paths belong to that user. The Rust probe and storage verification still need validation before request pickup.
 The controller records each probe container name before it starts that probe
 and passes the verified image digest to the hook. Recovery removes containers that
 match the recorded names, image, and run label. The controller rejects images

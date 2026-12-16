@@ -1,5 +1,5 @@
 use super::{
-    Admin, Error, Store, policy,
+    Admin, Error, Store,
     sources::{self, SourceFamily},
 };
 use axum::{Extension, Json, extract::State};
@@ -45,13 +45,26 @@ impl Catalog {
             .iter()
             .find(|r| r.downloaded && r.channel == "stable")
     }
-    fn view(&self) -> Value {
+    fn downgrade_required(&self, version: &str, running: &[(String, String)]) -> bool {
+        let older = |other: &str| self.family.version_key(version) < self.family.version_key(other);
+        self.latest().is_some_and(|r| older(&r.version))
+            || self.target().is_some_and(|r| older(&r.version))
+            || running
+                .iter()
+                .any(|(model, v)| self.family.models.contains(&model.as_str()) && older(v))
+    }
+
+    fn view(&self, running: &[(String, String)]) -> Value {
         let mut value = json!(self);
+        for (index, image) in self.releases.iter().enumerate() {
+            value["releases"][index]["requires_downgrade"] =
+                json!(self.downgrade_required(&image.version, running));
+        }
         value["latest_stable"] = json!(self.latest());
         value["target"] = json!(self.target().map(|image| json!({
             "version":image.version,
             "sha256":image.sha256,
-            "pinned":self.pin.is_some()
+            "pinned":self.pin.is_some(),"downgrade_confirmed":self.downgrade
         })));
         value
     }
@@ -75,7 +88,7 @@ pub(super) async fn catalog(
     .bind(family.family)
     .fetch_all(&mut *conn)
     .await?;
-    releases.sort_by_key(|image| std::cmp::Reverse(policy::components(&image.version)));
+    releases.sort_by_key(|image| std::cmp::Reverse(family.version_key(&image.version)));
     let value: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key=?")
         .bind(key(family))
         .fetch_optional(conn)
@@ -96,6 +109,19 @@ pub(super) async fn catalog(
     })
 }
 
+async fn running_versions(
+    conn: &mut SqliteConnection,
+    family: &SourceFamily,
+) -> Result<Vec<(String, String)>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT model,firmware_version FROM devices
+             WHERE vendor=? COLLATE NOCASE AND firmware_version IS NOT NULL",
+    )
+    .bind(family.vendor)
+    .fetch_all(conn)
+    .await?)
+}
+
 pub(super) async fn releases(
     State(store): State<Store>,
     Extension(_): Extension<Admin>,
@@ -103,7 +129,8 @@ pub(super) async fn releases(
     let mut tx = store.database.begin().await?;
     let mut families = Vec::new();
     for family in sources::families() {
-        families.push(catalog(&mut tx, family).await?.view());
+        let running = running_versions(&mut tx, family).await?;
+        families.push(catalog(&mut tx, family).await?.view(&running));
     }
     let checked: Option<i64> = sqlx::query_scalar(
         "SELECT CAST(value AS INTEGER) FROM settings WHERE key='firmware.last_checked_at'",
@@ -140,19 +167,8 @@ pub(super) async fn pin(
             .iter()
             .find(|r| r.downloaded && r.version == version)
             .ok_or(Error::Missing)?;
-        let running: Vec<(String, String)> = sqlx::query_as(
-            "SELECT model,firmware_version FROM devices
-             WHERE vendor=? COLLATE NOCASE AND firmware_version IS NOT NULL",
-        )
-        .bind(family.vendor)
-        .fetch_all(&mut *tx)
-        .await?;
-        let older = |other: &str| policy::components(&version) < policy::components(other);
-        let downgrade = current.latest().is_some_and(|r| older(&r.version))
-            || current.target().is_some_and(|r| older(&r.version))
-            || running
-                .iter()
-                .any(|(model, v)| family.models.contains(&model.as_str()) && older(v));
+        let downgrade =
+            current.downgrade_required(&version, &running_versions(&mut tx, family).await?);
         if downgrade && !input.allow_downgrade {
             return Err(Error::Downgrade);
         }
@@ -180,6 +196,7 @@ pub(super) async fn pin(
     .bind(json!({"pin":updated.pin,"allow_downgrade":updated.downgrade}).to_string())
     .execute(&mut *tx)
     .await?;
+    let running = running_versions(&mut tx, family).await?;
     tx.commit().await?;
-    Ok(Json(updated.view()))
+    Ok(Json(updated.view(&running)))
 }

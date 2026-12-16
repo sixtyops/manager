@@ -438,7 +438,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
 
     def test_ui_vendor_label_requires_every_vendor(self) -> None:
         extra = {
-            "rust/src/ui/assets/v2.js": (
+            "web/src/lib/api.js": (
                 "const VENDOR_LABEL = { tachyon: 'Tachyon', cambium: 'Cambium' };\n"
             )
         }

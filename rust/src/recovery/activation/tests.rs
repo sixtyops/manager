@@ -504,6 +504,7 @@ async fn restored_operator_can_reuse_a_retained_jobs_key() {
     let app = auth::router(
         store.database.clone(),
         &origin.parse().unwrap(),
+        false,
         crate::recovery::web::router(store.clone()),
         admission::router(service),
     );

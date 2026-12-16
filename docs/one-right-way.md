@@ -9,7 +9,7 @@ require an outside system.
 
 ## Built-in behavior
 
-**Shipped behavior:** Auto-Update controls scheduled admission. Scheduled work uses a serial queue, one device at a time, ordered CPEs, APs, then switches. Each device reboots before its firmware write and completes recovery before the next device starts. The first used windows for each new firmware family or artifact use the configured 30-120 minute ramp. A persisted cutoff stops new starts and lets active recovery finish. A failure stops the queue; after resume, Manager checks that device first. Update Mode defaults to one bank; the operator can select both banks. Wave selection, saved membership, and predictions have been removed. See [gradual-rollout.md](gradual-rollout.md).
+Use [scheduled rollout logic](rollout-logic.md) for the current queue, admission, and recovery behavior.
 
 **Target behavior:** The rules below describe the intended contract. They are not all shipped.
 

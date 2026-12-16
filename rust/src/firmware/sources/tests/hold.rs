@@ -101,7 +101,7 @@ async fn early_clearance_requires_current_verified_success_on_the_target() {
 }
 
 #[tokio::test]
-async fn cancelled_same_window_failure_blocks_auto_recreation() {
+async fn cancelling_a_failed_rollout_opens_the_next_window_only() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;
     seed(&store).await;
@@ -110,11 +110,9 @@ async fn cancelled_same_window_failure_blocks_auto_recreation() {
     let (status, rollout) = call(app.clone(), "POST", AUTO, Some(json!({}))).await;
     assert_eq!(status, StatusCode::CREATED, "{rollout}");
     let id = rollout["id"].as_i64().unwrap();
-    sqlx::query("UPDATE firmware_rollouts SET status='cancelled',held_reason='failed' WHERE id=?")
-        .bind(id)
-        .execute(&store.database)
-        .await
-        .unwrap();
+    let window = rollout["window_key"].as_str().unwrap();
+    sqlx::query("UPDATE firmware_rollouts SET status='held',held_reason='failed',window_key='prior' WHERE id=?")
+        .bind(id).execute(&store.database).await.unwrap();
     sqlx::query(
         "UPDATE firmware_rollout_devices SET status='failed' WHERE rollout_id=? AND position=0",
     )
@@ -123,67 +121,64 @@ async fn cancelled_same_window_failure_blocks_auto_recreation() {
     .await
     .unwrap();
 
-    let (status, body) = call(app.clone(), "POST", AUTO, Some(json!({}))).await;
+    let (status, blocked) = call(app.clone(), "POST", AUTO, Some(json!({}))).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(
-        body["detail"],
-        "A prior scheduled firmware failure needs resolution."
-    );
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM firmware_rollouts")
-        .fetch_one(&store.database)
-        .await
-        .unwrap();
-    assert_eq!(count, 1);
-    sqlx::query("UPDATE firmware_rollouts SET window_key='prior', status='held'")
-        .execute(&store.database)
-        .await
-        .unwrap();
     let (_, preview) = call(app.clone(), "GET", PREVIEW, None).await;
-    assert_eq!(preview["groups"][0]["canary"], false);
-    assert_eq!(preview["groups"][0]["blocked_reason"], body["detail"]);
-    assert_eq!(
-        call(app.clone(), "POST", AUTO, Some(json!({}))).await.0,
-        StatusCode::CONFLICT
-    );
-    sqlx::query(
-        "UPDATE firmware_rollouts SET status='cancelled', updated_at='2000-01-01T00:00:00.000Z'",
-    )
-    .execute(&store.database)
-    .await
-    .unwrap();
-    assert_eq!(
-        call(app.clone(), "POST", AUTO, Some(json!({}))).await.0,
-        StatusCode::CONFLICT
-    );
-    let proof = "INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state,outcome)
-         SELECT device_id,artifact_sha256,model,starting_version,target_version,?,?
-         FROM firmware_rollout_devices WHERE rollout_id=? AND status='failed'";
-    for (state, outcome) in [("succeeded", "verified"), ("failed", "failed")] {
-        sqlx::query(proof)
-            .bind(state)
-            .bind(outcome)
-            .bind(id)
-            .execute(&store.database)
-            .await
-            .unwrap();
-    }
-    assert_eq!(
-        call(app.clone(), "POST", AUTO, Some(json!({}))).await.0,
-        StatusCode::CONFLICT
-    );
-    sqlx::query(proof)
-        .bind("succeeded")
-        .bind("verified")
+    assert_eq!(preview["groups"][0]["blocked_reason"], blocked["detail"]);
+    sqlx::query("UPDATE firmware_rollouts SET window_key=? WHERE id=?")
+        .bind(window)
         .bind(id)
         .execute(&store.database)
         .await
         .unwrap();
-    sqlx::query("UPDATE devices SET firmware_version='1.15.1.55177' WHERE id=2")
-        .execute(&store.database)
-        .await
-        .unwrap();
+    let cancel = format!("/api/firmware/rollouts/{id}/cancel");
+    let (status, cancelled) = call(app.clone(), "POST", &cancel, None).await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["members"][0]["status"], "failed");
+    let (status, same_window) = call(app.clone(), "POST", AUTO, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(same_window["detail"], blocked["detail"]);
+
+    let (_, preview) = call(app.clone(), "GET", PREVIEW, None).await;
+    assert_eq!(preview["window"]["window_key"], window);
+    assert_eq!(preview["groups"][0]["blocked_reason"], blocked["detail"]);
+
+    sqlx::query(
+        "UPDATE firmware_rollouts SET window_key='prior',
+         start_utc_ms=start_utc_ms-86400000, cutoff_utc_ms=cutoff_utc_ms-86400000 WHERE id=?",
+    )
+    .bind(id)
+    .execute(&store.database)
+    .await
+    .unwrap();
+    let (status, next) = call(app.clone(), "POST", AUTO, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{next}");
+    assert_eq!(next["status"], "queued");
     assert_eq!(
-        call(app, "POST", AUTO, Some(json!({}))).await.0,
-        StatusCode::CREATED
+        next["members"][0]["device_id"],
+        cancelled["members"][0]["device_id"]
     );
+    assert_ne!(next["id"], rollout["id"]);
+
+    sqlx::raw_sql(
+        "INSERT INTO users(id,username,password_hash,role) VALUES (1,'operator','','admin');
+         INSERT INTO hardware_keys(id,user_id,credential_id,public_key_sec1,label)
+           VALUES (1,1,x'01',x'02','key');",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO armed_grants(plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at)
+         VALUES (?,?,1,1,1,unixepoch(),unixepoch()+600)",
+    )
+    .bind(next["plan_digest"].as_str().unwrap())
+    .bind(window)
+    .execute(&store.database)
+    .await
+    .unwrap();
+    let (_, preview) = call(app, "GET", PREVIEW, None).await;
+    assert_eq!(preview["rollout"]["id"], next["id"]);
+    assert_eq!(preview["rollout"]["armed"], true);
 }

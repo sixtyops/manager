@@ -49,11 +49,13 @@ struct Web {
     settings: SettingsService,
     origin: Origin,
     secure: bool,
+    allow_dev_bench_key: bool,
 }
 
 pub(crate) fn router(
     db: SqlitePool,
     public_origin: &Url,
+    allow_dev_bench_key: bool,
     admin_routes: Router,
     inventory_routes: Router,
 ) -> Router {
@@ -62,11 +64,13 @@ pub(crate) fn router(
         settings: SettingsService::new(db, public_origin.clone()),
         origin: public_origin.origin(),
         secure: public_origin.scheme() == "https",
+        allow_dev_bench_key,
     };
     Router::new()
         .route("/", get(home))
-        .route("/static/v2.css", get(ui_css))
-        .route("/static/v2.js", get(ui_js))
+        .route("/next", get(|| async { Redirect::permanent("/") }))
+        .route("/next/", get(|| async { Redirect::permanent("/") }))
+        .route("/static/{asset}", get(console_asset))
         .route("/static/favicon.svg", get(ui_favicon))
         .route("/setup", get(setup_page).post(setup))
         .route("/login", get(login_page).post(login))
@@ -251,27 +255,29 @@ async fn login_page(State(web): State<Web>) -> Result<Response, AuthError> {
 
 async fn home(State(web): State<Web>, headers: HeaderMap) -> Result<Response, AuthError> {
     match web.auth.me(session(&headers)).await {
-        Ok(_) => Ok(Html(include_str!("../ui/assets/index.html")).into_response()),
+        Ok(_) => Ok(Html(include_str!("../../../web/build/index.html")).into_response()),
         Err(AuthError::Unauthenticated) => Ok(found("/login")),
         Err(error) => Err(error),
     }
 }
 
-async fn ui_css() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        include_str!("../ui/assets/v2.css"),
-    )
-}
-
-async fn ui_js() -> impl IntoResponse {
-    (
-        [(
-            header::CONTENT_TYPE,
+async fn console_asset(Path(asset): Path<String>) -> Response {
+    let (mime, content) = match asset.as_str() {
+        "start.js" => (
             "application/javascript; charset=utf-8",
-        )],
-        include_str!("../ui/assets/v2.js"),
-    )
+            include_str!("../../../web/build/start.js"),
+        ),
+        "app.js" => (
+            "application/javascript; charset=utf-8",
+            include_str!("../../../web/build/app.js"),
+        ),
+        "app.css" => (
+            "text/css; charset=utf-8",
+            include_str!("../../../web/build/app.css"),
+        ),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    ([(header::CONTENT_TYPE, mime)], content).into_response()
 }
 
 async fn ui_favicon() -> impl IntoResponse {
@@ -317,9 +323,12 @@ async fn logout(State(web): State<Web>, headers: HeaderMap) -> Result<Response, 
 
 async fn me(State(web): State<Web>, headers: HeaderMap) -> Result<impl IntoResponse, AuthError> {
     let user = web.auth.me(session(&headers)).await?;
-    Ok(Json(
-        json!({ "username": user.username, "role": user.role }),
-    ))
+    let mut response = json!({ "username": user.username, "role": user.role });
+    if web.allow_dev_bench_key {
+        response["dev_bench_key_enabled"] = json!(true);
+        response["dev_bench_build_commit"] = json!(option_env!("MANAGER_DEV_BENCH_BUILD_COMMIT"));
+    }
+    Ok(Json(response))
 }
 
 async fn list_users(
@@ -389,7 +398,7 @@ fn page(title: &str, form: &str, error: Option<&AuthError>) -> Html<String> {
     Html(format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title>
-<link rel="stylesheet" href="/static/v2.css">
+<link rel="stylesheet" href="/static/app.css">
 </head><body class="auth-page"><main class="auth-shell"><section class="auth-card" aria-label="{title}">
 <h1>{title}</h1>{error}{form}</section></main></body></html>"#
     ))
@@ -488,6 +497,7 @@ mod tests {
             settings: SettingsService::new(database.pool().clone(), origin.clone()),
             origin: origin.origin(),
             secure: false,
+            allow_dev_bench_key: false,
         };
         {
             let mut request = std::pin::pin!(login(

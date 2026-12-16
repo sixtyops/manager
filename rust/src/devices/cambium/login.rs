@@ -109,6 +109,39 @@ pub(super) fn login_body_token(fields: &Json) -> Option<&str> {
         .filter(|token| safe_token(token))
 }
 
+/// Read `userRole` from the login reply. The web UI sends it back as a cookie.
+pub(super) fn login_role(fields: &Json) -> Option<String> {
+    let role = match fields.get("userRole")? {
+        Value::String(role) => role.clone(),
+        Value::Number(role) => role.to_string(),
+        _ => return None,
+    };
+    safe_token(&role).then_some(role)
+}
+
+/// Build the cookies the web UI sends on logout: the session cookie,
+/// `stok_<port>` and `usernameType_<port>`.
+pub(super) fn logout_cookies(
+    session: &super::Session,
+    port: u16,
+) -> Result<HeaderValue, ReadError> {
+    let role = session
+        .role
+        .as_ref()
+        .map_or_default(|role| format!("; usernameType_{port}={role}"));
+    let cookies = format!(
+        "{}; stok_{port}={}{role}",
+        session
+            .cookie
+            .to_str()
+            .map_err(|_| ReadError::InvalidResponse)?,
+        session.stok
+    );
+    let mut cookies = HeaderValue::from_str(&cookies).map_err(|_| ReadError::InvalidResponse)?;
+    cookies.set_sensitive(true);
+    Ok(cookies)
+}
+
 fn safe_token(token: &str) -> bool {
     !token.is_empty()
         && token.len() <= 128

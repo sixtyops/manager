@@ -32,7 +32,7 @@ class FirmwarePlanUnavailable(Refused):
     pass
 
 
-FIRMWARE_GAP = "The Python firmware API lacks an AP-only dry run and a verified two-bank restore plan"
+FIRMWARE_GAP = "Firmware dispatch requires an AP-only dry run and a verified two-bank restore plan"
 
 
 class WriteResult(Enum):
