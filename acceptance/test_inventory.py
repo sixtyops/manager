@@ -1,6 +1,4 @@
 import json
-import sqlite3
-from contextlib import closing
 
 import pytest
 
@@ -23,36 +21,20 @@ def test_inventory_lists_redact_credentials(target, manager, admin_client):
         "cpe_username": "synthetic-cpe-user-8e42",
         "cpe_password": "synthetic-cpe-password-8e42",
     }
-    if target.name == "rust":
-        verify_inventory_recovery(admin_client)
-        site = admin_client.post("/api/sites", json={"name": "Inventory site"})
-        assert site.status_code == 200
-        device = {"site_id": site.json()["id"], "vendor": "tachyon", "model": "test"}
-        ap = admin_client.post("/api/devices", json={
-            **device, "ip": "192.0.2.31", "role": "ap",
-            "username": credentials["ap_username"], "password": credentials["ap_password"],
-        })
-        assert ap.status_code == 200
-        cpe = admin_client.post("/api/devices", json={
-            **device, "ip": "192.0.2.32", "role": "cpe", "parent_device_id": ap.json()["id"],
-            "username": credentials["cpe_username"], "password": credentials["cpe_password"],
-        })
-        assert cpe.status_code == 200
-    else:
-        with closing(sqlite3.connect(manager.db_path)) as database, database:
-            database.execute(
-                "INSERT INTO devices (ip, vendor, role, username, password) VALUES (?, ?, ?, ?, ?)",
-                ("192.0.2.31", "tachyon", "ap", credentials["ap_username"], credentials["ap_password"]),
-            )
-            database.execute(
-                "INSERT INTO devices (ip, vendor, role, parent_device_id, username, password) "
-                "VALUES (?, ?, ?, (SELECT id FROM devices WHERE ip = ?), ?, ?)",
-                ("192.0.2.32", "tachyon", "cpe", "192.0.2.31", credentials["cpe_username"], credentials["cpe_password"]),
-            )
-            database.execute(
-                "INSERT INTO cpe_cache (ap_ip, ip, system_name) VALUES (?, ?, ?)",
-                ("192.0.2.31", "192.0.2.32", "synthetic-cpe-system"),
-            )
+    verify_inventory_recovery(admin_client)
+    site = admin_client.post("/api/sites", json={"name": "Inventory site"})
+    assert site.status_code == 200
+    device = {"site_id": site.json()["id"], "vendor": "tachyon", "model": "test"}
+    ap = admin_client.post("/api/devices", json={
+        **device, "ip": "192.0.2.31", "role": "ap",
+        "username": credentials["ap_username"], "password": credentials["ap_password"],
+    })
+    assert ap.status_code == 200
+    cpe = admin_client.post("/api/devices", json={
+        **device, "ip": "192.0.2.32", "role": "cpe", "parent_device_id": ap.json()["id"],
+        "username": credentials["cpe_username"], "password": credentials["cpe_password"],
+    })
+    assert cpe.status_code == 200
     aps = admin_client.get("/api/aps")
     assert aps.status_code == 200
     ap_payload = aps.json()
@@ -84,8 +66,6 @@ def verify_inventory_recovery(client):
 
 
 def test_rust_inventory_roles_paging_and_atomic_writes(target, manager, admin_client, admin_password):
-    if target.name != "rust":
-        pytest.skip("This contract checks the Rust inventory API.")
 
     for role in ("operator", "viewer"):
         assert admin_client.post("/api/users", json={

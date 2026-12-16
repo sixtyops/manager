@@ -8,8 +8,7 @@ Settings forms use the same PUT call.
 | `GET /api/settings` | Admin, operator, viewer | Returns `settings` as string values and `resolved_temperature_unit` as `c` or `f`. |
 | `PUT /api/settings` | Admin | Send a JSON object of changed settings. Returns `{"success": true}`. |
 
-Only keys listed for PUT in the [settings API contract](../../../../docs/api.md#put-apisettings)
-can be read or written. Manager masks a stored Slack webhook URL. Omit this
+Manager masks a stored Slack webhook URL. Omit this
 field to keep it, or send an empty string to clear it. Manager uses
 Fahrenheit when the temperature unit is unset or `auto`. Ramp minutes accept
 a JSON array or its encoded string. The response uses an encoded string.

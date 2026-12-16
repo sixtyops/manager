@@ -40,7 +40,7 @@ impl Resource {
             .strip_prefix("CHR ")
             .map_or(self.board_name.as_str(), |_| "CHR");
         let model = find_model("mikrotik", board)
-            .filter(|spec| spec.supports_router)
+            .filter(|spec| spec.roles.contains(&Role::Router))
             .ok_or(ReadError::IdentityMismatch)?
             .model;
         if !self.platform.eq_ignore_ascii_case("MikroTik")

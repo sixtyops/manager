@@ -1,44 +1,10 @@
-[build-system]
-requires = ["setuptools>=61.0", "wheel"]
-build-backend = "setuptools.build_meta"
-
-[project]
-name = "firmware-updater"
-version = "1.5.0.dev1"
-description = "Web-based firmware update tool for Tachyon devices"
-readme = "README.md"
-# Matches the Dockerfile (python:3.12-slim) and uses features only available
-# in 3.12+ — notably tarfile.extract(filter="data").
-requires-python = ">=3.12"
-license = {file = "LICENSE"}
-dependencies = [
-    "fastapi>=0.104.0",
-    "opentelemetry-api<1.46.0",
-    "uvicorn[standard]>=0.24.0",
-    "python-multipart>=0.0.6",
-    "aiofiles>=23.2.1",
-    "jinja2>=3.1.2",
-    "websockets>=12.0",
-    "pydantic>=2.5.0",
-]
-
-[project.scripts]
-firmware-updater = "updater.app:main"
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 timeout = 60
 timeout_method = "thread"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
-    "integration: tests that run against real hardware (requires SIXTYOPS_TEST_URL)",
-    "dev_blocking: merge-gating live dev validation against dedicated test devices",
-    "dev_sso: separate non-blocking live SSO/OIDC validation lane",
-    "dev_nonblocking: live dev tests that do not gate a merge",
-    "slow: tests that take a long time (e.g. firmware update with reboot)",
-    "loopback: tests that require loopback UDP socket access",
-    "known_bug(reason, issue, raises=None): strict expected failure on the Python acceptance target",
+    "slow: tests that take a long time",
+    "loopback: tests that require loopback socket access",
+    "known_bug(reason, issue, raises=None): records a tracked acceptance issue",
 ]
-
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["updater*"]

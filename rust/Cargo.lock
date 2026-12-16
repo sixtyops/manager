@@ -2357,6 +2357,7 @@ dependencies = [
  "p256",
  "regex",
  "reqwest",
+ "ring",
  "russh",
  "rustix",
  "rustls",

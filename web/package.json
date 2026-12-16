@@ -1,0 +1,22 @@
+{
+ "name": "manager-console",
+ "private": true,
+ "type": "module",
+ "scripts": {
+  "dev": "vite dev",
+  "build": "vite build && node embed.js",
+  "check": "svelte-kit sync && svelte-check",
+  "test": "node --test tests/*.test.js",
+  "format": "prettier --plugin prettier-plugin-svelte --single-quote --print-width 105 --write 'src/**/*.{js,svelte}' *.js tests/*.js"
+ },
+ "devDependencies": {
+  "@sveltejs/adapter-static": "^4.0.1",
+  "@sveltejs/kit": "^3.5.2",
+  "@sveltejs/vite-plugin-svelte": "^7.3.3",
+  "prettier": "^3.10.2",
+  "prettier-plugin-svelte": "^4.2.0",
+  "svelte": "^5.60.2",
+  "svelte-check": "^4.7.9",
+  "vite": "^8.4.2"
+ }
+}

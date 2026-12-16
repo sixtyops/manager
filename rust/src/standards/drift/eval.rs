@@ -100,7 +100,7 @@ impl SecretStore {
         let _slot = self.slot_readers.read().await;
         let mut tx = self.database.begin().await?;
         let mut device_query = sqlx::QueryBuilder::new(
-            "SELECT d.id, d.ip, d.vendor, d.model, d.site_id, d.parent_device_id, m.group_id FROM devices d LEFT JOIN ap_group_memberships m ON m.ap_id = coalesce(d.parent_device_id, d.id) WHERE 1=1",
+            "SELECT d.id, d.ip, d.vendor, d.model, d.site_id, d.parent_device_id, m.group_id FROM devices d LEFT JOIN ap_group_memberships m ON m.ap_id = coalesce(d.parent_device_id, d.id) WHERE d.role IN ('ap', 'cpe')",
         );
         if let Some(id) = filters.device_id {
             device_query.push(" AND d.id = ").push_bind(id);

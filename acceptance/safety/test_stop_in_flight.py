@@ -5,11 +5,9 @@ from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
-import shlex
 import signal
 import sqlite3
 import subprocess
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -22,7 +20,6 @@ from acceptance.fakes.server import serve_fake_devices
 from acceptance.fakes.tachyon import FakeTachyonConfig, _capture
 from acceptance.safety.arming import arm_job
 from acceptance.safety.queue_claim import create_site
-from acceptance.target import REPO
 from acceptance.test_inventory import verify_inventory_recovery
 
 
@@ -129,8 +126,6 @@ def _kill_process(process):
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize("recovery", ["release", "restart"], ids=["release", "restart"])
 def test_interrupted_config_write_recovers_while_stopped(target, admin_password, monkeypatch, recovery):
-    if target.name != "rust":
-        pytest.xfail("Python v1 does not implement armed config write recovery.")
 
     before = _capture("management_zone_dhcp") | {
         "system": {"users": [{"username": "fake-admin", "password_hash": "synthetic-marker"}]},
@@ -281,8 +276,6 @@ def test_interrupted_config_write_recovers_while_stopped(target, admin_password,
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize("recover_through_restart", [False, True], ids=["release", "restart"])
 def test_two_device_stop_smoke(target, admin_password, monkeypatch, recover_through_restart):
-    if target.name != "rust":
-        pytest.skip("The local Stop smoke test covers the Rust acceptance probe.")
     run_stop_contract(
         target,
         admin_password,

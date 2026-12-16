@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use crate::queue::poll::tachyon_poll_sql;
+use crate::queue::poll::poll_sql;
 
 use super::{Inventory, InventoryError, observation::PollFence, poll_targets::PollDevice};
 
@@ -91,7 +91,7 @@ impl Inventory {
         &self,
         ap_id: i64,
     ) -> Result<Option<PollDevice>, InventoryError> {
-        let sql = tachyon_poll_sql!(
+        let sql = poll_sql(
             "SELECT d.id, d.ip, d.parent_device_id, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
                     d.secret_id, d.secret_version, s.state = 'pending' AS pending_secret,
                     d.verified_serial, d.pinned_fingerprint, d.pin_transport

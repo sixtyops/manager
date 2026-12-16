@@ -169,6 +169,51 @@ impl PinVerifier {
     }
 }
 
+/// Self-signed X.509 v1 certificate with a 1024-bit RSA key and no
+/// extensions, as served by the Tachyon TNS-100. `WebPKI` and ring refuse
+/// this shape, so it is accepted only as an exact pin: capture stops
+/// before any HTTP request, and a pinned read must match the approved
+/// leaf digest. SHA-256 PKCS#1 v1.5 is the only signature allowed.
+fn legacy_v1_rsa1024_key(leaf: &CertificateDer<'_>, now: UnixTime) -> Option<Vec<u8>> {
+    let cert = Certificate::from_der(leaf.as_ref()).ok()?;
+    let tbs = &cert.tbs_certificate;
+    if tbs.version != x509_cert::Version::V1
+        || tbs.extensions.is_some()
+        || tbs.issuer != tbs.subject
+        || tbs.signature != cert.signature_algorithm
+        || cert.signature_algorithm.oid.to_string() != "1.2.840.113549.1.1.11"
+    {
+        return None;
+    }
+    let spki = &tbs.subject_public_key_info;
+    let key_bytes = spki.subject_public_key.as_bytes()?;
+    if spki.algorithm.oid != RSA_ENCRYPTION || rsa_modulus_bits(key_bytes) != Some(1024) {
+        return None;
+    }
+    let (Some(not_before), Some(not_after)) = (
+        time_secs(&tbs.validity.not_before),
+        time_secs(&tbs.validity.not_after),
+    ) else {
+        return None;
+    };
+    if !(not_before..=not_after).contains(&now.as_secs()) {
+        return None;
+    }
+    let (Ok(tbs_der), Some(sig_bytes)) = (tbs.to_der(), cert.signature.as_bytes()) else {
+        return None;
+    };
+    legacy_rsa1024_sha256_verify(key_bytes, &tbs_der, sig_bytes).then(|| key_bytes.to_vec())
+}
+
+fn legacy_rsa1024_sha256_verify(rsa_public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    ring::signature::UnparsedPublicKey::new(
+        &ring::signature::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
+        rsa_public_key,
+    )
+    .verify(message, signature)
+    .is_ok()
+}
+
 fn time_secs(time: &Time) -> Option<u64> {
     time.to_system_time()
         .duration_since(UNIX_EPOCH)
@@ -329,8 +374,9 @@ impl ServerCertVerifier for PinVerifier {
             // `self_signed_ca_leaf_ok`. Every other WebPKI failure,
             // and every chained presentation, stays refused.
             let fallback_ok = chain.is_empty()
-                && matches!(error, Error::InvalidCertificate(CertificateError::Other(_)))
-                && self.self_signed_ca_leaf_ok(leaf, now);
+                && ((matches!(error, Error::InvalidCertificate(CertificateError::Other(_)))
+                    && self.self_signed_ca_leaf_ok(leaf, now))
+                    || legacy_v1_rsa1024_key(leaf, now).is_some());
             if !fallback_ok {
                 let _ = self.refusal.set(Refusal::InvalidTls);
                 return Err(error);
@@ -349,6 +395,18 @@ impl ServerCertVerifier for PinVerifier {
         cert: &CertificateDer<'_>,
         signed: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
+        // ring refuses RSA keys under 2048 bits. Use its legacy verifier
+        // only for the exactly pinned legacy leaf and SHA-256 PKCS#1.
+        if signed.scheme == SignatureScheme::RSA_PKCS1_SHA256
+            && self.pin == Some(Sha256::digest(cert.as_ref()).into())
+            && let Some(key) = legacy_v1_rsa1024_key(cert, UnixTime::now())
+        {
+            return if legacy_rsa1024_sha256_verify(&key, message, signed.signature()) {
+                Ok(HandshakeSignatureValid::assertion())
+            } else {
+                Err(CertificateError::BadSignature.into())
+            };
+        }
         verify_tls12_signature(message, cert, signed, &self.algorithms)
     }
 

@@ -53,10 +53,8 @@ CPEs on the same AP and a fresh management read for each CPE. The restore
 read-back must also confirm the starting config hash, active bank, and both
 bank builds.
 
-The Python firmware case has a strict expected failure. Its update API lacks
-an AP-only dry run and a verified two-bank restore plan. The adapter refuses
-firmware dispatch. The named Rust run needs to prove an AP-only dry run, the
-exact build change, and restoration of both builds and the active bank.
+The adapter refuses firmware dispatch until it can prove an AP-only dry run,
+the exact build change, and restoration of both builds and the active bank.
 
 ## Deadlines and lock ownership
 
@@ -94,5 +92,5 @@ Both updated bench lanes refuse a replacement holder while the record exists.
 Use operator-led recovery to verify the writer and both firmware banks and
 restore the starting config before clearing the record and releasing the lock.
 
-Track the named Python and Rust live runs in
+Track the named live runs in
 [#1101](https://github.com/sixtyops/manager/issues/1101).

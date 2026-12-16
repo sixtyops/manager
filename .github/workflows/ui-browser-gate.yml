@@ -4,7 +4,8 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - 'rust/src/ui/**'
+      - 'web/**'
+      - 'rust/build.rs'
       - 'rust/src/auth/web.rs'
       - 'rust/src/arming/web.rs'
       - 'acceptance/ui/**'
@@ -13,7 +14,8 @@ on:
   push:
     branches: [main]
     paths:
-      - 'rust/src/ui/**'
+      - 'web/**'
+      - 'rust/build.rs'
       - 'rust/src/auth/web.rs'
       - 'rust/src/arming/web.rs'
       - 'acceptance/ui/**'
@@ -33,6 +35,16 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Build the embedded console
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          npm run check
+          npm test
+          npm run build
       - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
         with:
           workspaces: rust

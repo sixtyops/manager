@@ -20,6 +20,21 @@ pub enum Role {
     Router,
 }
 
+impl Role {
+    /// Every role, in storage order.
+    pub const ALL: [Self; 3] = [Self::Ap, Self::Cpe, Self::Router];
+
+    /// The lowercase value stored in `devices.role`.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Ap => "ap",
+            Self::Cpe => "cpe",
+            Self::Router => "router",
+        }
+    }
+}
+
 /// The identity checks for a poll. The first poll has no verified serial.
 #[derive(Deserialize)]
 pub struct ExpectedIdentity {

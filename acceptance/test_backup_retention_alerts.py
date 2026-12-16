@@ -3,18 +3,14 @@
 import json
 import secrets
 import sqlite3
-import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
 from threading import Thread
 
 import pytest
-from cryptography.fernet import Fernet
 
 from .auth import complete_setup, login
 from .backup_clock import with_backup_clock
@@ -39,7 +35,7 @@ class MissingBackupAlert(AssertionError):
 @pytest.fixture
 def radio_wire(target):
     fake = BackupTachyon()
-    handler = backup_handler(fake, "ap", lambda: None) if target.name == "rust" else fake.handler()
+    handler = backup_handler(fake, "ap", lambda: None)
     with serve_fake_devices({fake.ip: handler}) as fingerprint:
         yield fake, fingerprint
 
@@ -55,12 +51,11 @@ def registered(target, radio, password, *, fingerprint=None):
     with target.start(fake_device_ips=(radio.ip,)) as manager, manager.client() as client:
         complete_setup(client, password)
         login(client, "admin", password)
-        if target.name == "rust":
-            site = setup_site(client)
-            with backup_operator(client, manager, password) as operator:
-                register_and_verify(client, operator, radio.ip, fingerprint, site)
-            yield manager, client
-            return
+        site = setup_site(client)
+        with backup_operator(client, manager, password) as operator:
+            register_and_verify(client, operator, radio.ip, fingerprint, site)
+        yield manager, client
+        return
         settings = client.put("/api/settings", json={"timezone": "UTC"})
         assert settings.status_code == 200
         added = client.post("/api/aps", data={
@@ -95,34 +90,20 @@ def wait_for(read, matches, *, seconds=5):
 def test_backup_retention_prunes_oldest_versions(target, admin_password, radio_wire):
     limit = 50
     device, fingerprint = radio_wire
-    if target.name == "rust":
-        target, backup_clock = with_backup_clock(target)
-    else:
-        clock = target.work_dir / "maintenance-clock"
-        launcher = Path(__file__).with_name("maintenance_clock.py")
-        clock.write_text("0")
-        target = replace(target, start_command=[
-            sys.executable, str(launcher), "{host}", "{port}", str(clock),
-        ])
+    target, backup_clock = with_backup_clock(target)
 
     with registered(target, device, admin_password, fingerprint=fingerprint) as (_, client):
         endpoint = f"/api/configs/{device.ip}"
         versions = []
         for version in range(limit + 2):
             device.config.setdefault("system", {})["name"] = f"backup-version-{version}"
-            operation = f"version-{version}" if target.name == "rust" else None
+            operation = f"version-{version}"
             versions.append(backup(client, device.ip, operation=operation))
         assert len(set(versions)) == limit + 2
 
-        if target.name == "python":
-            advanced_clock = clock.with_suffix(".next")
-            advanced_clock.write_text("3601")
-            advanced_clock.replace(clock)
-
-        else:
-            assert client.get(f"{endpoint}/poll/version-0").json()["id"] == versions[0]
-            assert client.get(f"{endpoint}/snapshot/{versions[0]}").status_code == 200
-            backup_clock.advance(timedelta(days=1))
+        assert client.get(f"{endpoint}/poll/version-0").json()["id"] == versions[0]
+        assert client.get(f"{endpoint}/snapshot/{versions[0]}").status_code == 200
+        backup_clock.advance(timedelta(days=1))
 
         history = wait_for(lambda: client.get(endpoint, params={"limit": limit + 2}),
                            lambda response: len(response.json()["history"]) == limit)
@@ -130,8 +111,7 @@ def test_backup_retention_prunes_oldest_versions(target, admin_password, radio_w
         assert [entry["id"] for entry in history.json()["history"]] == list(reversed(versions[-limit:]))
         for snapshot_id in versions[:2]:
             assert client.get(f"{endpoint}/snapshot/{snapshot_id}").status_code == 404
-        if target.name == "rust":
-            assert client.get(f"{endpoint}/poll/version-0").status_code == 404
+        assert client.get(f"{endpoint}/poll/version-0").status_code == 404
 
 
 @pytest.mark.known_bug(
@@ -146,7 +126,7 @@ def test_backup_scrubs_stored_password_but_diff_reports_change(target, admin_pas
         ids = []
         for index, marker in enumerate(markers):
             device.config["system"] = {"users": [{"username": "test-user", "password": marker}]}
-            operation = f"scrub-{index}" if target.name == "rust" else None
+            operation = f"scrub-{index}"
             ids.append(backup(client, device.ip, operation=operation))
         assert ids[0] != ids[1]
         endpoint = f"/api/configs/{device.ip}"
@@ -156,20 +136,11 @@ def test_backup_scrubs_stored_password_but_diff_reports_change(target, admin_pas
         assert delta["identical"] is False
         assert any("password" in line for line in delta["diff_lines"])
 
-        if target.name == "python":
-            # Check storage because an API can redact a value that remains on disk.
-            key = (manager.db_path.parent / ".encryption_key").read_bytes().strip()
-            with closing(sqlite3.connect(f"{manager.db_path.as_uri()}?mode=ro", uri=True)) as db:
-                stored = [
-                    Fernet(key).decrypt(row[0].encode()).decode()
-                    for row in db.execute("SELECT config_json FROM device_configs WHERE id IN (?, ?)", ids)
-                ]
-        else:
-            stored = []
-            for snapshot_id in ids:
-                snapshot = client.get(f"{endpoint}/snapshot/{snapshot_id}")
-                assert snapshot.status_code == 200
-                stored.append(snapshot.text)
+        stored = []
+        for snapshot_id in ids:
+            snapshot = client.get(f"{endpoint}/snapshot/{snapshot_id}")
+            assert snapshot.status_code == 200
+            stored.append(snapshot.text)
         assert len(stored) == 2
         if any(marker in content for marker in markers for content in [*stored, diff.text]):
             raise UnscrubbedConfig("A snapshot or diff exposes a fixture password hash.")

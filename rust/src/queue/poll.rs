@@ -2,6 +2,9 @@ use std::{sync::Arc, time::Instant};
 
 use sqlx::SqliteConnection;
 
+use crate::devices::registry::SUPPORTED_MODELS;
+use crate::read_contract::Role;
+
 use super::{ClaimAudit, ClockReading, Lease, LeaseRequest, Queue, QueueError};
 
 const POLL_OPERATION_KEY_CYCLE_MS: i64 = 88_000;
@@ -10,21 +13,56 @@ fn poll_operation_cycle(now_utc_ms: i64) -> i64 {
     now_utc_ms.div_euclid(POLL_OPERATION_KEY_CYCLE_MS)
 }
 
-macro_rules! tachyon_poll_sql {
-    ($before:literal, $after:literal) => {
-        concat!(
-            $before,
-            "((vendor = 'tachyon' COLLATE NOCASE AND model COLLATE NOCASE IN ('TNA-301', 'TNA-303X', 'TNA-303L-65'))
-               OR (vendor = 'cambium' COLLATE NOCASE AND model COLLATE NOCASE IN ('ePMP AC', 'ePMP AX'))
-               OR (vendor = 'ubiquiti' COLLATE NOCASE AND model COLLATE NOCASE IN ('Wave-Nano', 'Wave-AP', 'Wave-AP-Micro'))
-               OR (vendor = 'mikrotik' COLLATE NOCASE AND model COLLATE NOCASE IN ('CHR') AND role = 'router')
-               OR (vendor = 'unknown' COLLATE NOCASE AND model = 'unknown' COLLATE NOCASE))
-             AND role IN ('ap', 'cpe', 'router')",
-            $after
-        )
-    };
+/// Poll eligibility, generated once from the model registry: one clause per
+/// vendor and role set, the `unknown` discovery placeholder, and every role
+/// the registry knows. Register a model or role there; do not edit this.
+fn poll_eligibility() -> &'static str {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SQL.get_or_init(|| {
+        let key_list = |keys: Vec<&str>| {
+            keys.iter()
+                .map(|key| format!("'{key}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut groups: Vec<(&str, &[Role], Vec<&str>)> = Vec::new();
+        for spec in SUPPORTED_MODELS {
+            match groups
+                .iter_mut()
+                .find(|(vendor, roles, _)| *vendor == spec.vendor && *roles == spec.roles)
+            {
+                Some((_, _, models)) => models.push(spec.model),
+                None => groups.push((spec.vendor, spec.roles, vec![spec.model])),
+            }
+        }
+        let mut clauses = groups
+            .iter()
+            .map(|(vendor, roles, models)| {
+                format!(
+                    "(vendor = '{vendor}' COLLATE NOCASE AND model COLLATE NOCASE IN ({}) AND role IN ({}))",
+                    key_list(models.clone()),
+                    key_list(roles.iter().map(|role| role.key()).collect()),
+                )
+            })
+            .collect::<Vec<_>>();
+        clauses.push(
+            "(vendor = 'unknown' COLLATE NOCASE AND model = 'unknown' COLLATE NOCASE)".to_owned(),
+        );
+        let all_roles = Role::ALL
+            .into_iter()
+            .filter(|role| SUPPORTED_MODELS.iter().any(|spec| spec.roles.contains(role)))
+            .map(Role::key)
+            .collect();
+        format!("({}) AND role IN ({})", clauses.join(" OR "), key_list(all_roles))
+    })
 }
-pub(crate) use tachyon_poll_sql;
+
+/// Wrap `before` and `after` around the generated poll eligibility filter.
+/// Callers pass literals and the filter comes from registry constants, so the
+/// string holds no external input.
+pub(crate) fn poll_sql(before: &str, after: &str) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(format!("{before}{}{after}", poll_eligibility()))
+}
 
 pub(crate) enum PollClaim {
     Skipped,
@@ -107,7 +145,7 @@ impl<A: ClaimAudit> Queue<A> {
             .fetch_one(&mut *tx)
             .await?;
         let key = format!("poll:{device}:{revision}:{cycle}:{epoch}");
-        let sql = tachyon_poll_sql!(
+        let sql = poll_sql(
             "INSERT INTO queue_jobs (operation_key, site_id, state, created_at, updated_at)
              SELECT ?1, ?2, 'claimed', ?3, ?3
              FROM devices WHERE id = ?4 AND CAST(site_id AS TEXT) = ?2 AND poll_revision = ?5
@@ -115,7 +153,7 @@ impl<A: ClaimAudit> Queue<A> {
             " AND next_poll_at <= ?3 / 1000 AND pending_fingerprint IS NULL
                AND NOT EXISTS (SELECT 1 FROM queue_jobs
                    WHERE site_id = ?2 AND state IN ('claimed', 'dispatching', 'uncertain'))
-             ON CONFLICT(operation_key) DO NOTHING RETURNING id"
+             ON CONFLICT(operation_key) DO NOTHING RETURNING id",
         );
         let job_id = sqlx::query_scalar(sql)
             .bind(&key)

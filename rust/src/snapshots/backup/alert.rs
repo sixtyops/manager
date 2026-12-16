@@ -117,7 +117,8 @@ impl Backups {
              LEFT JOIN config_backup_status b ON b.device_id = d.id
              LEFT JOIN config_backup_alerts a ON a.device_id = d.id
              LEFT JOIN secret_versions s ON s.secret_id = d.secret_id AND s.version = d.secret_version
-             WHERE d.id > ?1 AND d.vendor = 'tachyon' COLLATE NOCASE
+             WHERE d.id > ?1 AND d.role IN ('ap', 'cpe')
+               AND d.vendor = 'tachyon' COLLATE NOCASE
                AND coalesce(a.alerted, 0) = 0 AND (stale OR a.failures >= ?4)
              ORDER BY d.id LIMIT 1",
         )

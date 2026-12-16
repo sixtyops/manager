@@ -1,4 +1,4 @@
-//! Hardware-backed WebAuthn proof and durable work grants.
+//! WebAuthn proof and durable work grants.
 
 mod attestation;
 mod verify_audit;
@@ -13,7 +13,21 @@ use sqlx::{Row, SqliteConnection};
 use thiserror::Error;
 use url::Url;
 
-pub(crate) use web::{admin_router, operator_router};
+pub(crate) use web::{Verify, admin_router, authorize_passkey_policy, operator_router};
+
+pub(crate) const REQUIRE_HARDWARE_KEY: &str = "arming.require_hardware_key";
+const BACKUP_ELIGIBLE: u8 = 0x08;
+
+pub(crate) async fn require_hardware_key(conn: &mut SqliteConnection) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM settings WHERE key=? AND value='false')")
+        .bind(REQUIRE_HARDWARE_KEY)
+        .fetch_one(conn)
+        .await
+}
+
+fn valid_backup_flags(flags: u8) -> bool {
+    flags & 0x10 == 0 || flags & BACKUP_ELIGIBLE != 0
+}
 
 #[derive(Debug, Error)]
 pub(crate) enum ArmingError {
@@ -29,6 +43,8 @@ struct ClientData {
     kind: String,
     challenge: String,
     origin: String,
+    #[serde(default, rename = "crossOrigin")]
+    cross_origin: bool,
 }
 
 fn verify_assertion(
@@ -43,6 +59,7 @@ fn verify_assertion(
     let data: ClientData =
         serde_json::from_slice(client_json).map_err(|_| ArmingError::Rejected)?;
     if data.kind != "webauthn.get"
+        || data.cross_origin
         || data.origin != origin.origin().ascii_serialization()
         || URL_SAFE_NO_PAD
             .decode(data.challenge)
@@ -53,7 +70,10 @@ fn verify_assertion(
         return Err(ArmingError::Rejected);
     }
     let rp_hash = Sha256::digest(origin.host_str().ok_or(ArmingError::Rejected)?.as_bytes());
-    if authenticator_data[..32] != rp_hash[..] || authenticator_data[32] & 0x05 != 0x05 {
+    if authenticator_data[..32] != rp_hash[..]
+        || authenticator_data[32] & 0x05 != 0x05
+        || !valid_backup_flags(authenticator_data[32])
+    {
         return Err(ArmingError::Rejected);
     }
     let count = i64::from(u32::from_be_bytes(

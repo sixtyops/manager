@@ -21,7 +21,7 @@ from memory_probe_contract import parse_memory_result
 
 DOCKER = "/usr/bin/docker"
 IMAGE = "ghcr.io/sixtyops/manager"
-PROBE = Path(__file__).with_name("memory_probe.py")
+PROBE = Path(__file__).with_name("rust-memory-probe")
 VERIFIER = Path(__file__).with_name("storage_verifier.py")
 STORAGE_FILES = {"bench.db": 16 << 20, "bench.db-wal": 32 << 20, "bench.key": 128}
 STORAGE_SECONDS = 10
@@ -78,8 +78,8 @@ def _remaining(deadline):
 
 def _read_probe(command, deadline):
     _remaining(deadline)
-    with PROBE.open("rb") as source, subprocess.Popen(
-        command, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    with subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     ) as process:
         try:
             output = bytearray()
@@ -498,21 +498,21 @@ def _fixture_setup(image, deadline, run_id, count):
             path.chmod(0o666)
             gate.listen(128)
             gate.setblocking(False)
-            source = Path(directory) / "memory_probe.py"
+            source = Path(directory) / "rust-memory-probe"
             source.write_bytes(PROBE.read_bytes())
-            source.chmod(0o444)
+            source.chmod(0o555)
             fixtures = _fixture_records(count)
         except OSError as error:
             raise NoCreateError("fixture socket setup failed") from error
         mount = f"type=bind,src={path},dst={FIXTURE_SOCKET},readonly"
         options = [
-            "--mount", f"type=bind,src={source},dst=/bench-probe.py,readonly",
-            "-e", "PYTHONPATH=/app", "-e", f"SIXTYOPS_MEMORY_CONFIG_COUNT={count}",
+            "--mount", f"type=bind,src={source},dst=/bench-probe,readonly",
+            "-e", f"SIXTYOPS_MEMORY_CONFIG_COUNT={count}",
             "-e", f"SIXTYOPS_MEMORY_FIXTURE={FIXTURE_SOCKET}",
-            "-e", "SIXTYOPS_DB_PATH=/tmp/bench.db",
+            "-e", "MANAGER_DB_PATH=/tmp/bench.db",
         ]
-        with _isolated_setup(image, "sixtyops-bench-fixture-setup", mount, "python",
-                             ["/bench-probe.py"], deadline, run_id, options) as identity:
+        with _isolated_setup(image, "sixtyops-bench-fixture-setup", mount, "/bench-probe",
+                             [], deadline, run_id, options) as identity:
             try:
                 evidence = _measure(gate, identity, deadline - 10, fixtures, served := set())
             except (FileNotFoundError, KeyError) as error:
@@ -527,11 +527,12 @@ def _fixture_setup(image, deadline, run_id, count):
 
 def _run_probe(digest, run_id, name, count, deadline):
     command = [
-        DOCKER, "create", "-i", "--name", name, "--label", f"{RUN_LABEL}={run_id}",
+        DOCKER, "create", "--name", name, "--label", f"{RUN_LABEL}={run_id}",
         *_isolation(),
         "-e", f"SIXTYOPS_MEMORY_CONFIG_COUNT={count}",
-        "-e", "SIXTYOPS_DB_PATH=/tmp/bench.db", "--entrypoint", "python",
-        IMAGE + "@" + digest, "-",
+        "--mount", f"type=bind,src={PROBE},dst=/bench-probe,readonly",
+        "-e", "MANAGER_DB_PATH=/tmp/bench.db", "--entrypoint", "/bench-probe",
+        IMAGE + "@" + digest,
     ]
     try:
         _remaining(deadline)
@@ -555,7 +556,7 @@ def _run_probe(digest, run_id, name, count, deadline):
     container_id = output.strip()
     if not re.fullmatch(r"[0-9a-f]{64}", container_id):
         raise ValueError("Docker did not return a memory probe container ID")
-    output = _read_probe([DOCKER, "start", "-ai", container_id], deadline)
+    output = _read_probe([DOCKER, "start", "-a", container_id], deadline)
     result = parse_memory_result(output, count)
     _remaining(deadline)
     return result

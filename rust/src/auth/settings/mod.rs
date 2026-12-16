@@ -7,6 +7,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use super::{Audit, AuthError, authenticate};
+use crate::arming::{REQUIRE_HARDWARE_KEY, Verify, authorize_passkey_policy, require_hardware_key};
 
 #[cfg(test)]
 mod tests;
@@ -50,15 +51,18 @@ pub(super) struct Settings {
 }
 
 #[derive(Clone)]
-pub(super) struct SettingsService(SqlitePool);
+pub(super) struct SettingsService {
+    db: SqlitePool,
+    origin: Url,
+}
 
 impl SettingsService {
-    pub(super) fn new(db: SqlitePool) -> Self {
-        Self(db)
+    pub(super) fn new(db: SqlitePool, origin: Url) -> Self {
+        Self { db, origin }
     }
 
     pub(super) async fn read(&self, token: Option<&str>) -> Result<Settings, AuthError> {
-        let mut tx = self.0.begin().await?;
+        let mut tx = self.db.begin().await?;
         authenticate(&mut tx, token, false).await?;
         let mut settings: BTreeMap<String, String> =
             sqlx::query_as::<_, (String, String)>("SELECT key, value FROM settings")
@@ -67,6 +71,10 @@ impl SettingsService {
                 .into_iter()
                 .filter(|(key, _)| known_key(key))
                 .collect();
+        settings.insert(
+            REQUIRE_HARDWARE_KEY.into(),
+            require_hardware_key(&mut tx).await?.to_string(),
+        );
         tx.commit().await?;
 
         if let Some(url) = settings
@@ -96,10 +104,16 @@ impl SettingsService {
         token: Option<&str>,
         patch: Result<Patch, AuthError>,
     ) -> Result<(), AuthError> {
-        let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         let actor = authenticate(&mut tx, token, true).await?;
-        let patch = patch?;
-        if patch.is_empty() {
+        let mut patch = patch?;
+        let assertion = patch
+            .remove("assertion")
+            .map(serde_json::from_value::<Option<Verify>>)
+            .transpose()
+            .map_err(|_| AuthError::Input)?
+            .flatten();
+        if patch.is_empty() || (assertion.is_some() && !patch.contains_key(REQUIRE_HARDWARE_KEY)) {
             return Err(AuthError::Input);
         }
         let values = patch
@@ -109,6 +123,26 @@ impl SettingsService {
         if values.contains_key(SCOPE) || values.contains_key(SCOPE_DATA) {
             validate_scope(&mut tx, &values).await?;
         }
+        let policy_action = if let Some(policy) = values.get(REQUIRE_HARDWARE_KEY) {
+            let hardware_required = policy == "true";
+            if hardware_required == require_hardware_key(&mut tx).await? {
+                None
+            } else if hardware_required {
+                sqlx::query(
+                    "UPDATE armed_grants SET revoked_at=unixepoch()
+                     WHERE revoked_at IS NULL AND expires_at>unixepoch()
+                       AND key_id IN (SELECT id FROM hardware_keys WHERE NOT hardware_attested)",
+                )
+                .execute(&mut *tx)
+                .await?;
+                Some("arming.hardware_key_required")
+            } else {
+                authorize_passkey_policy(&mut tx, &self.origin, actor.id, assertion).await?;
+                Some("arming.passkeys_allowed")
+            }
+        } else {
+            None
+        };
 
         let mut changed = false;
         for (key, value) in values {
@@ -133,6 +167,16 @@ impl SettingsService {
                     Some("settings"),
                 )
                 .await?;
+            if let Some(action) = policy_action {
+                audit
+                    .record(
+                        &mut tx,
+                        Some(&actor.username),
+                        action,
+                        Some(REQUIRE_HARDWARE_KEY),
+                    )
+                    .await?;
+            }
             Some(audit)
         } else {
             None
@@ -196,6 +240,7 @@ fn known_key(key: &str) -> bool {
             | "poller_concurrency"
             | SLACK_WEBHOOK
             | "autoupdate_enabled"
+            | REQUIRE_HARDWARE_KEY
     )
 }
 
@@ -211,6 +256,7 @@ fn normalize(key: &str, value: &Value) -> Result<String, AuthError> {
         | "allow_downgrade"
         | "weather_check_enabled"
         | "firmware_beta_enabled"
+        | REQUIRE_HARDWARE_KEY
         | "autoupdate_enabled" => matches!(text.as_str(), "true" | "false"),
         "temperature_unit" => matches!(text.as_str(), "auto" | "c" | "f"),
         "bank_mode" => matches!(text.as_str(), "one" | "both"),

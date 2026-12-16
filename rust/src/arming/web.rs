@@ -1,4 +1,7 @@
 mod key_proof;
+mod registration;
+
+use registration::{register, register_challenge};
 
 use key_proof::{KeyOperation, active_key_count, authorize_key_change, key_challenge};
 
@@ -10,15 +13,14 @@ use axum::{
     routing::{delete, get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use p256::ecdsa::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Digest;
-use sqlx::{FromRow, Row, SqlitePool};
+use sqlx::{FromRow, Row, SqliteConnection, SqlitePool};
 use url::Url;
 
 use crate::{
-    arming::{valid_digest, verify_assertion},
+    arming::{BACKUP_ELIGIBLE, require_hardware_key, valid_digest, verify_assertion},
     auth::{Admin, AuthError, InventoryActor},
 };
 
@@ -35,20 +37,7 @@ struct Stage {
     window_key: String,
 }
 #[derive(Deserialize)]
-struct Register {
-    challenge_id: i64,
-    credential_id: String,
-    public_key_sec1: String,
-    client_data_json: String,
-    authenticator_data: String,
-    attestation_x5c: Vec<String>,
-    attestation_signature: String,
-    attestation_format: Option<String>,
-    label: String,
-    assertion: Option<Verify>,
-}
-#[derive(Deserialize)]
-struct Verify {
+pub(crate) struct Verify {
     challenge_id: i64,
     credential_id: String,
     client_data_json: String,
@@ -59,9 +48,7 @@ struct Verify {
 enum WebError {
     #[error(transparent)]
     Auth(#[from] AuthError),
-    #[error("Touch an existing YubiKey to authorize this key change.")]
-    KeyProofRequired,
-    #[error("You cannot revoke the last active YubiKey. Use out-of-band recovery.")]
+    #[error("You cannot revoke the last active arming key. Use out-of-band recovery.")]
     LastKey,
     #[error(transparent)]
     ScheduledWindow(#[from] super::ScheduledWindowError),
@@ -77,7 +64,6 @@ impl IntoResponse for WebError {
     fn into_response(self) -> Response {
         let status = match self {
             Self::Auth(error) => return error.into_response(),
-            Self::KeyProofRequired => StatusCode::FORBIDDEN,
             Self::LastKey => StatusCode::CONFLICT,
             Self::ScheduledWindow(_) => StatusCode::BAD_REQUEST,
         };
@@ -96,6 +82,7 @@ struct Key {
     label: String,
     registered_at: i64,
     revoked_at: Option<i64>,
+    hardware_attested: bool,
 }
 
 pub(crate) fn admin_router(
@@ -115,6 +102,7 @@ pub(crate) fn admin_router(
         .route("/api/arming/keys/{id}", delete(revoke))
         .route("/api/arming/verify", post(verify))
         .route("/api/audit/verify", get(super::verify_audit::verify_audit))
+        .route("/api/arming/grants", get(active_grants))
         .route("/api/arming/grants/{id}", get(grant_status))
         .route("/api/arming/grants/consume", post(consume))
         .with_state(web)
@@ -136,20 +124,23 @@ async fn user_id(pool: &SqlitePool, username: &str) -> Result<i64, AuthError> {
     .map_err(AuthError::from)
 }
 
-async fn register_challenge(
-    State(web): State<Web>,
-    admin: axum::Extension<Admin>,
-) -> Result<Json<serde_json::Value>, AuthError> {
-    let challenge = random_challenge()?;
-    let id = user_id(&web.pool, admin.username()).await?;
-    sqlx::query("DELETE FROM arming_challenges WHERE expires_at <= unixepoch()")
-        .execute(&web.pool)
+pub(crate) async fn authorize_passkey_policy(
+    conn: &mut SqliteConnection,
+    origin: &Url,
+    user_id: i64,
+    assertion: Option<Verify>,
+) -> Result<(), AuthError> {
+    if active_key_count(conn).await? > 0 {
+        authorize_key_change(
+            conn,
+            origin,
+            user_id,
+            KeyOperation::AllowPasskeys,
+            assertion,
+        )
         .await?;
-    let inserted = sqlx::query("INSERT INTO arming_challenges (challenge,user_id,purpose,expires_at) VALUES (?,?,'register',unixepoch()+60) RETURNING id")
-        .bind(&challenge).bind(id).fetch_one(&web.pool).await?;
-    Ok(Json(
-        json!({"id": inserted.get::<i64,_>("id"), "challenge": URL_SAFE_NO_PAD.encode(challenge), "expires_in":60}),
-    ))
+    }
+    Ok(())
 }
 
 fn random_challenge() -> Result<Vec<u8>, AuthError> {
@@ -158,113 +149,9 @@ fn random_challenge() -> Result<Vec<u8>, AuthError> {
     Ok(bytes)
 }
 
-async fn register(
-    State(web): State<Web>,
-    admin: axum::Extension<Admin>,
-    Json(input): Json<Register>,
-) -> Result<Json<Key>, WebError> {
-    let credential = URL_SAFE_NO_PAD
-        .decode(input.credential_id)
-        .map_err(|_| AuthError::Input)?;
-    let public_key = URL_SAFE_NO_PAD
-        .decode(input.public_key_sec1)
-        .map_err(|_| AuthError::Input)?;
-    if public_key.len() != 65 || public_key.first() != Some(&4) {
-        return Err(AuthError::Input.into());
-    }
-    VerifyingKey::from_sec1_bytes(&public_key).map_err(|_| AuthError::Input)?;
-    let client_json = URL_SAFE_NO_PAD
-        .decode(input.client_data_json)
-        .map_err(|_| AuthError::Input)?;
-    let auth_data = URL_SAFE_NO_PAD
-        .decode(input.authenticator_data)
-        .map_err(|_| AuthError::Input)?;
-    if input.label.trim().is_empty() || input.label.len() > 120 {
-        return Err(AuthError::Input.into());
-    }
-    if credential.is_empty() || credential.len() > 1024 {
-        return Err(AuthError::Input.into());
-    }
-    if input.attestation_format.as_deref() != Some("packed") {
-        tracing::warn!(
-            format = input.attestation_format.as_deref().unwrap_or("missing"),
-            "arming.key_register_rejected_format"
-        );
-        return Err(AuthError::Input.into());
-    }
-    let id = user_id(&web.pool, admin.username()).await?;
-    let mut tx = web.pool.begin_with("BEGIN IMMEDIATE").await?;
-    if active_key_count(&mut tx).await? > 0 {
-        authorize_key_change(
-            &mut tx,
-            &web.origin,
-            id,
-            KeyOperation::Enroll,
-            input.assertion,
-        )
-        .await?;
-    }
-    let row=sqlx::query("SELECT challenge,expires_at,used_at,unixepoch() AS now FROM arming_challenges WHERE id=? AND user_id=? AND purpose='register' AND window_key IS NULL")
-        .bind(input.challenge_id).bind(id).fetch_optional(&mut *tx).await?.ok_or(AuthError::Input)?;
-    let challenge: Vec<u8> = row.try_get("challenge")?;
-    super::ensure_challenge_live(
-        row.try_get("expires_at")?,
-        row.try_get("used_at")?,
-        row.try_get("now")?,
-    )
-    .map_err(|_| AuthError::Input)?;
-    let fingerprint = verify_registration(
-        &web.origin,
-        &challenge,
-        &client_json,
-        &auth_data,
-        &credential,
-        &public_key,
-        &input.attestation_x5c,
-        &input.attestation_signature,
-        &web.roots,
-    )
-    .map_err(|()| {
-        tracing::warn!(
-            roots = web.roots.len(),
-            x5c_len = input.attestation_x5c.len(),
-            flags = auth_data.get(32).copied().unwrap_or_default(),
-            "arming.key_register_rejected_attestation"
-        );
-        if web.roots.is_empty() {
-            AuthError::AttestationRootsUnconfigured
-        } else {
-            AuthError::Input
-        }
-    })?;
-    let used=sqlx::query("UPDATE arming_challenges SET used_at=unixepoch() WHERE id=? AND used_at IS NULL AND expires_at>unixepoch()")
-        .bind(input.challenge_id).execute(&mut *tx).await?;
-    if used.rows_affected() != 1 {
-        return Err(AuthError::Input.into());
-    }
-    let key = sqlx::query("INSERT INTO hardware_keys (user_id,credential_id,public_key_sec1,label) VALUES (?,?,?,?) RETURNING id,registered_at,revoked_at")
-        .bind(id).bind(credential).bind(public_key).bind(&input.label).fetch_one(&mut *tx).await?;
-    audit(
-        &mut tx,
-        admin.username(),
-        admin.request_id(),
-        "arming.key_registered",
-        key.get("id"),
-        json!({"result":"accepted", "aaguid":auth_data.get(37..53).map(|v| URL_SAFE_NO_PAD.encode(v)), "attestation_format":input.attestation_format, "attestation_certificate_sha256":fingerprint}),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(Json(Key {
-        id: key.get("id"),
-        label: input.label,
-        registered_at: key.get("registered_at"),
-        revoked_at: None,
-    }))
-}
-
 async fn list_keys(State(web): State<Web>) -> Result<Json<Vec<Key>>, AuthError> {
     let rows = sqlx::query_as::<_, Key>(
-        "SELECT id,label,registered_at,revoked_at FROM hardware_keys ORDER BY id",
+        "SELECT id,label,registered_at,revoked_at,hardware_attested FROM hardware_keys ORDER BY id",
     )
     .fetch_all(&web.pool)
     .await?;
@@ -334,23 +221,28 @@ async fn stage(
     }
     let (uid, _) = actor.identity();
     let challenge = random_challenge()?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let hardware_required = require_hardware_key(&mut tx).await?;
     sqlx::query("DELETE FROM arming_challenges WHERE expires_at <= unixepoch()")
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
     let id:i64=sqlx::query_scalar("INSERT INTO arming_challenges (challenge,user_id,purpose,plan_digest,window_key,expires_at) VALUES (?,?,'arm',?,?,unixepoch()+120) RETURNING id")
-        .bind(&challenge).bind(uid).bind(input.plan_digest).bind(input.window_key).fetch_one(&pool).await?;
+        .bind(&challenge).bind(uid).bind(input.plan_digest).bind(input.window_key).fetch_one(&mut *tx).await?;
     let credentials: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT k.credential_id FROM hardware_keys k JOIN users u ON u.id=k.user_id AND u.enabled=1 AND u.role='admin' WHERE k.user_id=? AND k.revoked_at IS NULL ORDER BY k.id",
+        "SELECT k.credential_id FROM hardware_keys k JOIN users u ON u.id=k.user_id AND u.enabled=1 AND u.role='admin' WHERE k.user_id=? AND k.revoked_at IS NULL AND (NOT ? OR k.hardware_attested) ORDER BY k.id",
     )
     .bind(uid)
-    .fetch_all(&pool)
+    .bind(hardware_required)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     let allow_credentials: Vec<String> = credentials
         .into_iter()
         .map(|cred| URL_SAFE_NO_PAD.encode(cred))
         .collect();
     Ok(Json(
-        json!({"id":id,"challenge":URL_SAFE_NO_PAD.encode(challenge),"expires_in":120,"allow_credentials":allow_credentials}),
+        json!({"id":id,"challenge":URL_SAFE_NO_PAD.encode(challenge),"expires_in":120,
+            "allow_credentials":allow_credentials,"require_hardware_key":hardware_required}),
     ))
 }
 
@@ -400,7 +292,7 @@ async fn verify(
         let _ = tx.rollback().await;
         return Err(AuthError::Input.into());
     }
-    let row=sqlx::query("SELECT c.challenge,c.plan_digest,c.window_key,c.expires_at,c.used_at,unixepoch() AS now,k.id AS key_id,k.public_key_sec1,k.sign_count,k.revoked_at FROM arming_challenges c JOIN hardware_keys k ON k.user_id=c.user_id WHERE c.user_id=? AND c.id=? AND c.purpose='arm' AND k.credential_id=?")
+    let row=sqlx::query("SELECT c.challenge,c.plan_digest,c.window_key,c.expires_at,c.used_at,unixepoch() AS now,k.id AS key_id,k.public_key_sec1,k.sign_count,k.revoked_at,k.hardware_attested FROM arming_challenges c JOIN hardware_keys k ON k.user_id=c.user_id WHERE c.user_id=? AND c.id=? AND c.purpose='arm' AND k.credential_id=?")
         .bind(uid).bind(input.challenge_id).bind(&credential).fetch_one(&mut *tx).await.map_err(|_|AuthError::Input)?;
     super::ensure_challenge_live(
         row.try_get("expires_at")?,
@@ -409,6 +301,14 @@ async fn verify(
     )
     .map_err(|_| AuthError::Input)?;
     super::ensure_key_active(row.try_get("revoked_at")?).map_err(|_| AuthError::Input)?;
+    if require_hardware_key(&mut tx).await?
+        && (!row.try_get::<bool, _>("hardware_attested")?
+            || auth_data
+                .get(32)
+                .is_some_and(|flags| flags & BACKUP_ELIGIBLE != 0))
+    {
+        return Err(AuthError::Input.into());
+    }
     let digest: String = row.try_get("plan_digest")?;
     let window: String = row.try_get("window_key")?;
     let challenge: Vec<u8> = row.try_get("challenge")?;
@@ -498,6 +398,32 @@ async fn verify(
     ))
 }
 
+#[derive(Serialize, FromRow)]
+struct ActiveGrant {
+    id: i64,
+    plan_digest: String,
+    window_key: String,
+    expires_at: i64,
+    job_kind: Option<String>,
+    job_id: Option<i64>,
+}
+
+async fn active_grants(State(web): State<Web>) -> Result<Json<Vec<ActiveGrant>>, AuthError> {
+    let rows = sqlx::query_as(
+        "SELECT g.id,g.plan_digest,g.window_key,g.expires_at,b.job_kind,b.job_id
+         FROM armed_grants g
+         JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL
+         JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin'
+         LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id
+         WHERE g.revoked_at IS NULL AND g.expires_at>unixepoch()
+           AND (g.consumed_at IS NULL OR b.grant_id IS NOT NULL)
+         ORDER BY g.armed_at DESC, g.id DESC",
+    )
+    .fetch_all(&web.pool)
+    .await?;
+    Ok(Json(rows))
+}
+
 async fn grant_status(
     State(web): State<Web>,
     Path(id): Path<i64>,
@@ -538,128 +464,4 @@ async fn audit(
     .execute(&mut **tx)
     .await?;
     Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep WebAuthn registration checks together"
-)]
-fn verify_registration(
-    origin: &Url,
-    challenge: &[u8],
-    client_json: &[u8],
-    authenticator_data: &[u8],
-    credential_id: &[u8],
-    public_key: &[u8],
-    x5c: &[String],
-    attestation_signature: &str,
-    roots: &[x509_cert::Certificate],
-) -> Result<String, ()> {
-    let data: super::ClientData = serde_json::from_slice(client_json).map_err(|_| ())?;
-    if data.kind != "webauthn.create"
-        || data.origin != origin.origin().ascii_serialization()
-        || URL_SAFE_NO_PAD.decode(data.challenge).map_err(|_| ())? != challenge
-        || authenticator_data.len() < 55
-    {
-        return Err(());
-    }
-    let rp = sha2::Sha256::digest(origin.host_str().ok_or(())?.as_bytes());
-    if authenticator_data[..32] != rp[..]
-        || authenticator_data[32] & 0x45 != 0x45
-        || authenticator_data[32] & 0x08 != 0
-    {
-        return Err(());
-    }
-    let credential_len = usize::from(u16::from_be_bytes(
-        authenticator_data[53..55].try_into().map_err(|_| ())?,
-    ));
-    let end = 55_usize.checked_add(credential_len).ok_or(())?;
-    if credential_len == 0
-        || end > authenticator_data.len()
-        || &authenticator_data[55..end] != credential_id
-    {
-        return Err(());
-    }
-    let attested_key = super::attestation::parse_cose_p256_key(
-        &authenticator_data[end..],
-        authenticator_data[32] & 0x80 != 0,
-    )?;
-    if attested_key.as_slice() != public_key {
-        return Err(());
-    }
-    super::attestation::verify(
-        roots,
-        x5c,
-        attestation_signature,
-        authenticator_data,
-        client_json,
-        &attested_key,
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::verify_registration;
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use serde_json::json;
-    use sha2::{Digest, Sha256};
-    use url::Url;
-
-    #[test]
-    fn registration_fails_closed_without_trusted_roots() {
-        let Ok(origin) = Url::parse("https://manager.example") else {
-            return;
-        };
-        let challenge = b"registration-challenge";
-        let client = json!({"type":"webauthn.create","challenge":URL_SAFE_NO_PAD.encode(challenge),"origin":"https://manager.example"}).to_string().into_bytes();
-        let mut auth = Sha256::digest(b"manager.example").to_vec();
-        auth.push(0x45);
-        auth.extend(0_u32.to_be_bytes());
-        auth.extend([0_u8; 16]);
-        auth.extend(1_u16.to_be_bytes());
-        auth.push(7);
-        assert!(
-            verify_registration(
-                &origin,
-                challenge,
-                &client,
-                &auth,
-                &[7],
-                &[4; 65],
-                &[],
-                "",
-                &[]
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn registration_rejects_backup_eligible_credentials() {
-        let Ok(origin) = Url::parse("https://manager.example") else {
-            return;
-        };
-        let challenge = b"backup-eligible-challenge";
-        let client = json!({"type":"webauthn.create","challenge":URL_SAFE_NO_PAD.encode(challenge),"origin":"https://manager.example"}).to_string().into_bytes();
-        let mut auth = Sha256::digest(b"manager.example").to_vec();
-        auth.push(0x45 | 0x08); // UP | UV | AT | BE (synced/cloud passkey)
-        auth.extend(0_u32.to_be_bytes());
-        auth.extend([0_u8; 16]);
-        auth.extend(1_u16.to_be_bytes());
-        auth.push(7);
-        assert!(
-            verify_registration(
-                &origin,
-                challenge,
-                &client,
-                &auth,
-                &[7],
-                &[4; 65],
-                &[],
-                "",
-                &[]
-            )
-            .is_err()
-        );
-    }
 }

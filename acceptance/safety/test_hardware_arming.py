@@ -14,6 +14,7 @@ from cryptography.x509.oid import NameOID
 from acceptance.auth import complete_setup
 
 from acceptance.auth import login
+from acceptance.safety.arming import _register_key
 
 
 def _b64(value):
@@ -56,11 +57,126 @@ def _registration_signature(key, client, auth_data):
     return _b64(key.sign(auth_data + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256())))
 
 
-def _assertion(key, origin, challenge, count):
+def _assertion(key, origin, challenge, count, flags=0x05):
     client = json.dumps({"type": "webauthn.get", "challenge": challenge, "origin": origin}, separators=(",", ":")).encode()
-    auth_data = _authenticator_data(origin, count)
+    auth_data = _authenticator_data(origin, count, flags)
     signature = key.sign(auth_data + hashlib.sha256(client).digest(), ec.ECDSA(hashes.SHA256()))
     return {"client_data_json": _b64(client), "authenticator_data": _b64(auth_data), "signature": _b64(signature)}
+
+
+_POLICY = "arming.require_hardware_key"
+_KEYS = "/api/arming/keys"
+
+
+def _passkey_registration(client, origin, key, credential):
+    challenge = client.post(f"{_KEYS}/challenge").json()
+    public_key = key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    return {
+        "challenge_id": challenge["id"],
+        "credential_id": _b64(credential),
+        "client_data_json": _client_data("webauthn.create", challenge["challenge"], origin),
+        "authenticator_data": _b64(_registration_data(origin, credential, public_key, 0x4D)),
+        "public_key_sec1": _b64(public_key),
+        "attestation_format": "none",
+        "label": "Test passkey",
+    }
+
+
+def _key_proof(challenge, key, credential, origin, count, flags=0x05):
+    return dict(
+        _assertion(key, origin, challenge["challenge"], count, flags),
+        challenge_id=challenge["id"],
+        credential_id=_b64(credential),
+    )
+
+
+@pytest.mark.known_bug(
+    reason="Python does not have the Rust WebAuthn arming API.",
+    issue="https://github.com/sixtyops/manager/issues/1497",
+)
+def test_allow_passkeys_on_a_new_install(manager, admin_password):
+    with manager.client() as client:
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
+        assert client.get("/api/settings").json()["settings"][_POLICY] == "true"
+        bootstrap = client.post(f"{_KEYS}/challenge").json()
+        assert bootstrap["require_hardware_key"] is True
+        assert bootstrap["active_key_count"] == 0
+        key = ec.generate_private_key(ec.SECP256R1())
+        registration = _passkey_registration(client, manager.url, key, b"new install")
+        assert client.post(_KEYS, json=registration).status_code == 400
+
+        assert client.put("/api/settings", json={_POLICY: "false"}).status_code == 200
+        assert client.get("/api/settings").json()["settings"][_POLICY] == "false"
+        bootstrap = client.post(f"{_KEYS}/challenge").json()
+        assert bootstrap["require_hardware_key"] is False
+        public_key = key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+        for flags in (0x4C, 0x49):
+            data = _registration_data(manager.url, b"new install", public_key, flags)
+            invalid = dict(registration, authenticator_data=_b64(data))
+            assert client.post(_KEYS, json=invalid).status_code == 400
+        response = client.post(_KEYS, json=registration)
+        assert response.status_code == 200, response.text
+        assert response.json()["hardware_attested"] is False
+
+
+@pytest.mark.known_bug(
+    reason="Python does not have the Rust WebAuthn arming API.",
+    issue="https://github.com/sixtyops/manager/issues/1497",
+)
+def test_policy_proof_and_passkey_grants(manager, admin_password):
+    with manager.client() as client:
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
+        origin = manager.url
+        hardware = _register_key(client, origin)
+        setting = {_POLICY: "false"}
+        assert client.put("/api/settings", json=setting).status_code == 403
+        assertion_path = f"{_KEYS}/assertion-challenge"
+        enrollment = client.post(assertion_path, json={"operation": "enroll"}).json()
+        proof = _key_proof(enrollment, hardware.private_key, hardware.credential_id, origin, 1)
+        assert client.put("/api/settings", json=dict(setting, assertion=proof)).status_code == 403
+        assert client.get("/api/settings").json()["settings"][_POLICY] == "true"
+
+        policy = client.post(assertion_path, json={"operation": "allow_passkeys"}).json()
+        proof = _key_proof(policy, hardware.private_key, hardware.credential_id, origin, 1)
+        assert client.put("/api/settings", json=dict(setting, assertion=proof)).status_code == 200
+        key = ec.generate_private_key(ec.SECP256R1())
+        credential = b"synced passkey"
+        registration = _passkey_registration(client, origin, key, credential)
+        assert client.post(_KEYS, json=registration).status_code == 403
+        assert client.post(_KEYS, json=dict(registration, assertion=proof)).status_code == 403
+        enrollment = client.post(assertion_path, json={"operation": "enroll"}).json()
+        enrollment_proof = _key_proof(enrollment, hardware.private_key, hardware.credential_id, origin, 2)
+        response = client.post(_KEYS, json=dict(registration, assertion=enrollment_proof))
+        assert response.status_code == 200, response.text
+        assert [key["hardware_attested"] for key in client.get(_KEYS).json()] == [True, False]
+
+        plan = {"plan_digest": "ab" * 32, "window_key": "passkey-window"}
+        arm_path = "/api/arming/verify"
+        grants = []
+        for _ in range(2):
+            staged = client.post("/api/arming/challenges", json=plan).json()
+            assert _b64(credential) in staged["allow_credentials"]
+            assertion = _key_proof(staged, key, credential, origin, 0, flags=0x1D)
+            armed = client.post(arm_path, json=assertion)
+            assert armed.status_code == 200, armed.text
+            grants.append(armed.json()["id"])
+            assert client.post(arm_path, json=assertion).status_code == 400
+
+        stale = client.post("/api/arming/challenges", json=plan).json()
+        assert client.put("/api/settings", json={_POLICY: "true"}).status_code == 200
+        for grant in grants:
+            assert client.get(f"/api/arming/grants/{grant}").json()["status"] == "revoked"
+        assert client.put("/api/settings", json=dict(setting, assertion=proof)).status_code == 403
+        staged = client.post("/api/arming/challenges", json=plan).json()
+        assert staged["allow_credentials"] == [_b64(hardware.credential_id)]
+        assert client.post(arm_path, json=_key_proof(stale, key, credential, origin, 0, flags=0x1D)).status_code == 400
+        hardware_proof = _key_proof(staged, hardware.private_key, hardware.credential_id, origin, 3)
+        assert client.post(arm_path, json=hardware_proof).status_code == 200
+        with sqlite3.connect(manager.db_path) as database:
+            actions = database.execute("SELECT action FROM audit_events WHERE target=? ORDER BY id", (_POLICY,))
+            assert list(actions) == [("arming.passkeys_allowed",), ("arming.hardware_key_required",)]
 
 
 @pytest.mark.known_bug(
@@ -193,7 +309,7 @@ def test_hardware_key_register_arm_replay_and_revoke(manager, admin_password):
         last_proof.update(challenge_id=last_key.json()["id"], credential_id=_b64(credential_id))
         denied = client.request("DELETE", key_path, json=last_proof)
         assert denied.status_code == 409, denied.text
-        assert "last active YubiKey" in denied.json()["detail"]
+        assert "last active arming key" in denied.json()["detail"]
         assert client.get(f"/api/arming/grants/{grant_id}").json()["status"] == "active"
 
         second_key = ec.generate_private_key(ec.SECP256R1())

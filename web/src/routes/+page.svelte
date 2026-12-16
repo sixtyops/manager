@@ -1,0 +1,72 @@
+<script>
+  import './console.css';
+  import { tick } from 'svelte';
+  import { api, tabs, firmware, section, currentRoute, titles, go } from '../lib/api';
+  import Icon from '../lib/Icon.svelte';
+  import Load from '../lib/Load.svelte';
+  import Stop from '../lib/Stop.svelte';
+  import Overview from '../lib/Overview.svelte';
+  import Fleet from '../lib/Fleet.svelte';
+  import Firmware from '../lib/Firmware.svelte';
+  import Config from '../lib/Config.svelte';
+  import More from '../lib/More.svelte';
+  let route = $state(currentRoute(location.hash)),
+    stopped = $state(null),
+    main;
+  let tab = $derived(section(route));
+  async function navigate() {
+    route = currentRoute(location.hash);
+    await tick();
+    window.scrollTo(0, 0);
+    main?.focus({ preventScroll: true });
+  }
+</script>
+
+<svelte:window onhashchange={navigate} />
+<Load load={() => api('users/me')} label="your account">
+  {#snippet children(user)}
+    {@const admin = user.role === 'admin'}
+    {@const viewer = user.role === 'viewer'}
+    <header>
+      <button class="brand row" onclick={() => go('overview')}>
+        <img src="/static/favicon.svg" alt="" width="26" height="26" />SixtyOps
+      </button>
+      <span class="account grow">{user.username}<small>{user.role}</small></span>
+      <Stop {admin} bind:stopped />
+    </header>
+    <main tabindex="-1" bind:this={main}>
+      {#key route}
+        {#if Object.hasOwn(firmware, route)}
+          <div class="firmware-bar">
+            {#each Object.entries(firmware) as [id, label]}
+              <button aria-current={id === route ? 'page' : undefined} onclick={() => go(id)}>
+                {label}
+              </button>
+            {/each}
+          </div>
+        {:else if route !== tab}
+          <button class="iris row" onclick={() => go(tab)}>‹ {tabs[tab]}</button>
+        {/if}
+        <h1 class:sr-only={route === 'overview' || Object.hasOwn(firmware, route)}>{titles[route]}</h1>
+        {#if tab === 'overview'}
+          <Overview {admin} {stopped} />
+        {:else if tab === 'fleet'}
+          <Fleet {route} {admin} {viewer} {stopped} />
+        {:else if tab === 'versions'}
+          <Firmware {route} {viewer} {admin} {stopped} />
+        {:else if tab === 'config'}
+          <Config {route} {stopped} {admin} />
+        {:else}
+          <More {route} {admin} {user} />
+        {/if}
+      {/key}
+    </main>
+    <nav aria-label="Main">
+      {#each Object.entries(tabs) as [id, name]}
+        <button aria-current={tab === id ? 'page' : undefined} onclick={() => go(id)}>
+          <Icon name={id === 'versions' ? 'firmware' : id === 'overview' ? 'home' : id} />{name}
+        </button>
+      {/each}
+    </nav>
+  {/snippet}
+</Load>

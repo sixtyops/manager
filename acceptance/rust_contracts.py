@@ -5,7 +5,7 @@ import pytest
 
 REQUIRED_TESTS = (
     "acceptance/test_multi_vendor_read.py::test_cambium_and_wave_discovery_poll_and_config_backup",
-    "acceptance/test_ui_v2.py::test_rust_v2_dashboard_and_embedded_assets",
+    "acceptance/test_console.py::test_rust_console_and_embedded_assets",
     "acceptance/test_standards_drift.py::test_standards_drift_auth_readback_filters_paging_and_secret_redaction",
     "acceptance/test_fake_tachyon.py::test_polls_fake_tachyon_online_with_firmware[one-ap]",
     "acceptance/test_fake_tachyon.py::test_polls_fake_tachyon_online_with_firmware[two-aps]",
@@ -60,6 +60,8 @@ REQUIRED_TESTS = (
     "acceptance/safety/test_recovery_key.py::test_restore_activates_backup_and_drains_writers",
     "acceptance/safety/test_recovery_key.py::test_stalled_restore_body_releases_write_gate",
     "acceptance/safety/test_hardware_arming.py::test_hardware_key_register_arm_replay_and_revoke",
+    "acceptance/safety/test_hardware_arming.py::test_allow_passkeys_on_a_new_install",
+    "acceptance/safety/test_hardware_arming.py::test_policy_proof_and_passkey_grants",
     "acceptance/safety/test_config_compliance.py::test_config_compliance_public_run_path",
     "acceptance/safety/test_standards_scope.py::test_scope_inheritance",
     "acceptance/safety/test_standards_scope.py::test_ap_group_writes_require_admin_and_current_revision",

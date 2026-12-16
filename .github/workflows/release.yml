@@ -124,7 +124,7 @@ jobs:
           GNUPGHOME="$RUNNER_TEMP/gnupg"
           mkdir -m 700 "$GNUPGHOME"
           export GNUPGHOME
-          gpg --batch --quiet --import ../updater/trusted_keys/*.asc
+          gpg --batch --quiet --import ../release/keys/*.asc
           git -c gpg.format=openpgp verify-tag "$RELEASE_TAG"
       - name: Install Rust target and musl linker
         run: |
@@ -132,6 +132,16 @@ jobs:
           rustup target add x86_64-unknown-linux-musl
           sudo apt-get update
           sudo apt-get install -y musl-tools
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Build the embedded console
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          npm run check
+          npm test
+          npm run build
       - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1
         with:
           workspaces: rust

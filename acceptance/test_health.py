@@ -65,21 +65,12 @@ def test_health_turns_degraded_when_database_is_unavailable(manager):
     issue="https://github.com/sixtyops/manager/issues/1104",
     raises=CachedHealthResponse,
 )
-def test_health_checks_database_on_each_request(target, manager, admin_client):
+def test_health_checks_database_on_each_request(manager, admin_client):
     with manager.client() as client:
-        for _ in range(3):
-            started = time.monotonic()
-            saved = admin_client.put("/api/settings", json={"temperature_unit": "c"})
-            assert saved.status_code == 200
-            assert client.get("/healthz").status_code == 200
-            with unavailable_database(manager.db_path):
-                response = client.get("/healthz")
-                sample_age = time.monotonic() - started
-            if response.status_code == 200 and response.json().get("db") == "ok":
-                raise CachedHealthResponse("Health reported OK after loss of the database.")
-            assert response.status_code == 503
-            assert response.json() == {"status": "degraded", "db": "unavailable"}
-            # A slow run can let Python's five-second cache expire before the request.
-            if target.name != "python" or sample_age < 4:
-                return
-    pytest.fail("Could not sample health within Python's cache lifetime.")
+        saved = admin_client.put("/api/settings", json={"temperature_unit": "c"})
+        assert saved.status_code == 200
+        assert client.get("/healthz").status_code == 200
+        with unavailable_database(manager.db_path):
+            response = client.get("/healthz")
+        assert response.status_code == 503
+        assert response.json() == {"status": "degraded", "db": "unavailable"}

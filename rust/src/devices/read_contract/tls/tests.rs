@@ -8,6 +8,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use x509_cert::der::Decode as _;
 
 use super::{PinVerifier, Refusal, capture, client, config};
 use crate::read_contract::Fingerprint;
@@ -20,6 +21,8 @@ const EE_CERT: &str = include_str!("testdata/ee_cert.pem");
 const EE_KEY: &str = include_str!("testdata/ee_key.pem");
 const KU_CERTSIGN_ONLY_CERT: &str = include_str!("testdata/ku_certsign_only_cert.pem");
 const UNKNOWN_CRITICAL_CERT: &str = include_str!("testdata/unknown_critical_cert.pem");
+const LEGACY_V1_CERT: &str = include_str!("testdata/legacy_v1_rsa1024_cert.pem");
+const LEGACY_V1_SIG: &str = include_str!("testdata/legacy_v1_rsa1024_sig.b64");
 const NOT_YET_VALID_CERT: &str = include_str!("testdata/not_yet_valid_cert.pem");
 
 fn pem_der(pem: &str) -> Vec<u8> {
@@ -261,4 +264,60 @@ fn valid_ca_true_passes_fallback_checks() {
     // goes through WebPKI instead.
     let ee_leaf = cert_der(EE_CERT);
     assert!(!pinned.self_signed_ca_leaf_ok(&ee_leaf, UnixTime::now()));
+}
+
+#[test]
+fn legacy_v1_rsa1024_captures_but_only_without_chain() {
+    let leaf = cert_der(LEGACY_V1_CERT);
+    let capture = verifier(None);
+    assert!(verify(&capture, &leaf, &[]).is_err());
+    assert!(matches!(
+        capture.refusal.get(),
+        Some(Refusal::Pending(pin)) if *pin == fingerprint(LEGACY_V1_CERT)
+    ));
+    let chained = verifier(None);
+    assert!(verify(&chained, &leaf, std::slice::from_ref(&leaf)).is_err());
+    assert!(matches!(chained.refusal.get(), Some(Refusal::InvalidTls)));
+}
+
+#[test]
+fn legacy_v1_rsa1024_pinned_passes_and_wrong_pin_is_refused() {
+    let leaf = cert_der(LEGACY_V1_CERT);
+    assert!(verify(&verifier(Some(fingerprint(LEGACY_V1_CERT))), &leaf, &[]).is_ok());
+    let wrong = verifier(Some([0; 32]));
+    assert!(verify(&wrong, &leaf, &[]).is_err());
+    assert!(matches!(wrong.refusal.get(), Some(Refusal::Changed)));
+}
+
+#[test]
+fn legacy_v1_shape_is_not_a_general_weak_key_bypass() {
+    // v3 weak 1024-bit CA:TRUE leaf stays refused (see weak_1024_bit test).
+    let weak = verifier(None);
+    assert!(verify(&weak, &cert_der(WEAK_CERT), &[]).is_err());
+    assert!(matches!(weak.refusal.get(), Some(Refusal::InvalidTls)));
+}
+
+#[test]
+fn legacy_rsa1024_signature_check_accepts_real_and_rejects_tampered() {
+    let cert = x509_cert::Certificate::from_der(&pem_der(LEGACY_V1_CERT)).unwrap();
+    let key = cert
+        .tbs_certificate
+        .subject_public_key_info
+        .subject_public_key
+        .as_bytes()
+        .unwrap()
+        .to_vec();
+    let sig = base64::engine::general_purpose::STANDARD
+        .decode(LEGACY_V1_SIG.trim())
+        .unwrap();
+    assert!(super::legacy_rsa1024_sha256_verify(
+        &key,
+        b"hello-handshake",
+        &sig
+    ));
+    assert!(!super::legacy_rsa1024_sha256_verify(
+        &key,
+        b"hello-handshakf",
+        &sig
+    ));
 }

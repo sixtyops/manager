@@ -64,8 +64,7 @@ def backup_radio(target):
         release.wait(timeout=18)
 
     handlers = {radio.ip: backup_handler(radio, "ap", hold_export)}
-    if target.name == "rust":
-        handlers[cpe.ip] = backup_handler(cpe, "cpe", lambda: None)
+    handlers[cpe.ip] = backup_handler(cpe, "cpe", lambda: None)
     with serve_fake_devices(handlers, connection_timeout=20) as fingerprint:
         try:
             yield radio, cpe, fingerprint, entered, release
@@ -240,13 +239,12 @@ class DuplicateBackupVersion(AssertionError):
 )
 def test_tachyon_config_poll_creates_version_and_deduplicates(target, admin_password, backup_radio):
     device, cpe, fingerprint, entered, release = backup_radio
-    if target.name == "rust":
-        with target.start(fake_device_ips=(device.ip, cpe.ip)) as manager, manager.client() as admin:
-            complete_setup(admin, admin_password)
-            login(admin, "admin", admin_password)
-            check_rust_backup(manager, admin, admin_password, device, cpe, fingerprint, entered, release)
-        check_shutdown_during_backup(target, admin_password, device, entered, release)
-        return
+    with target.start(fake_device_ips=(device.ip, cpe.ip)) as manager, manager.client() as admin:
+        complete_setup(admin, admin_password)
+        login(admin, "admin", admin_password)
+        check_rust_backup(manager, admin, admin_password, device, cpe, fingerprint, entered, release)
+    check_shutdown_during_backup(target, admin_password, device, entered, release)
+    return
 
     with target.start(fake_device_ips=(device.ip,)) as manager, manager.client() as client:
         complete_setup(client, admin_password)
@@ -301,8 +299,6 @@ def backup_operator(admin, manager, password):
 
 
 def test_rust_config_diff_is_scrubbed_and_device_scoped(target, admin_password, backup_radio):
-    if target.name != "rust":
-        pytest.skip("Uses the Rust backup queue and snapshot metadata.")
     radio, cpe, fingerprint, _, _ = backup_radio
     with target.start(fake_device_ips=(radio.ip, cpe.ip)) as manager, manager.client() as admin, manager.client() as guest:
         complete_setup(admin, admin_password)
@@ -344,8 +340,6 @@ def test_rust_config_diff_is_scrubbed_and_device_scoped(target, admin_password, 
 
 
 def test_rust_daily_config_backup(target, admin_password, monkeypatch):
-    if target.name != "rust":
-        pytest.skip("Uses the Rust backup queue and certificate approval.")
     target, clock = with_backup_clock(target)
     radio, other = BackupTachyon(), BackupTachyon()
     other.ip = "::1"
