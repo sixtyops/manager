@@ -1,3 +1,5 @@
+#[cfg(feature = "bench")]
+mod access;
 mod alert;
 mod schedule;
 
@@ -79,6 +81,8 @@ struct Login {
 
 #[derive(Clone)]
 pub(crate) struct Backups {
+    #[cfg(feature = "bench")]
+    access: Option<access::Scope>,
     store: SecretStore,
     queue: Arc<Queue<ClaimWriter>>,
     workers: Arc<Semaphore>,
@@ -96,6 +100,8 @@ impl Backups {
         utc_ms: impl Fn() -> i64 + Send + Sync + 'static,
     ) -> Self {
         Self {
+            #[cfg(feature = "bench")]
+            access: access::Scope::configured(),
             store,
             queue,
             workers: Arc::new(Semaphore::new(4)),
@@ -159,6 +165,32 @@ impl Backups {
         }
     }
 
+    async fn select_target(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        ip: IpAddr,
+        operation: &str,
+    ) -> sqlx::Result<Option<Device>> {
+        #[cfg(not(feature = "bench"))]
+        let _ = operation;
+        #[cfg(feature = "bench")]
+        if operation
+            .rsplit(':')
+            .next()
+            .is_some_and(|key| key.starts_with("hex-access-"))
+        {
+            if self
+                .access
+                .as_ref()
+                .is_none_or(|scope| scope.address.ip() != ip)
+            {
+                return Ok(None);
+            }
+            return access::target(conn, ip).await;
+        }
+        target(conn, ip).await
+    }
+
     pub(super) async fn start(
         self,
         ip: IpAddr,
@@ -172,7 +204,8 @@ impl Backups {
             BackupStatus::Pending => return Ok(None),
             BackupStatus::Missing | BackupStatus::Retryable => {}
         }
-        let device = target(&mut *self.store.database.acquire().await?, ip)
+        let device = self
+            .select_target(&mut *self.store.database.acquire().await?, ip, &key)
             .await?
             .filter(|device| device.id == id)
             .ok_or(Error::Unverified)?;
@@ -213,7 +246,7 @@ impl Backups {
                 let export = tokio::select! {
                     biased;
                     _ = stopping.wait_for(Option::is_some) => None,
-                    result = timeout_at(read_deadline, self.read(ip, &device, read_deadline)) =>
+                    result = timeout_at(read_deadline, self.read(ip, &device, read_deadline, &key)) =>
                         Some(result.unwrap_or(Err(BackupFailure::Deadline))),
                 };
                 let Some(export) = export else {
@@ -239,6 +272,7 @@ impl Backups {
         ip: IpAddr,
         device: &Device,
         deadline: Instant,
+        key: &str,
     ) -> Result<Map<String, Value>, BackupFailure> {
         let bytes = self
             .store
@@ -252,7 +286,8 @@ impl Backups {
             .acquire()
             .await
             .map_err(|_| BackupFailure::ReadFailed)?;
-        if target(&mut conn, ip)
+        if self
+            .select_target(&mut conn, ip, key)
             .await
             .map_err(|_| BackupFailure::ReadFailed)?
             .as_ref()
@@ -282,6 +317,15 @@ impl Backups {
             password: &login.password,
         };
         let result = match device.vendor.to_ascii_lowercase().as_str() {
+            #[cfg(feature = "bench")]
+            "mikrotik" => {
+                return self
+                    .access
+                    .as_ref()
+                    .ok_or(BackupFailure::DeviceChanged)?
+                    .read(target, &credential)
+                    .await;
+            }
             "tachyon" => {
                 return read_config(target, &credential)
                     .await
@@ -355,23 +399,31 @@ impl Backups {
     ) -> Result<(), Error> {
         let _write = self.store.writes.lock().await;
         let mut tx = self.store.database.begin_with("BEGIN IMMEDIATE").await?;
-        let export = if target(&mut tx, ip).await?.as_ref() == Some(device) {
+        let export = if self.select_target(&mut tx, ip, key).await?.as_ref() == Some(device) {
             export
         } else {
             Err(BackupFailure::DeviceChanged)
         };
         let outcome = match export {
-            Ok(export) => match self
-                .store
-                .save_config_snapshot(&mut tx, device.id, self.clock().utc_ms, export)
-                .await
-            {
-                Ok(decision) => BackupOutcome::Saved(decision),
-                Err(SnapshotError::Unsupported) => BackupOutcome::Failed {
-                    code: BackupFailure::InvalidExport,
-                },
-                Err(error) => return Err(error.into()),
-            },
+            Ok(export) => {
+                let at = self.clock().utc_ms;
+                let saved = match device.vendor.as_str() {
+                    #[cfg(feature = "bench")]
+                    "mikrotik" => access::save(&self.store, &mut tx, device.id, at, export).await,
+                    _ => {
+                        self.store
+                            .save_config_snapshot(&mut tx, device.id, at, export)
+                            .await
+                    }
+                };
+                match saved {
+                    Ok(decision) => BackupOutcome::Saved(decision),
+                    Err(SnapshotError::Unsupported) => BackupOutcome::Failed {
+                        code: BackupFailure::InvalidExport,
+                    },
+                    Err(error) => return Err(error.into()),
+                }
+            }
             Err(code) => BackupOutcome::Failed { code },
         };
         self.queue
@@ -380,7 +432,9 @@ impl Backups {
         let action = match &outcome {
             BackupOutcome::Saved(_) => "backup.saved",
             BackupOutcome::Failed { .. } => {
-                alert::record_failure(&mut tx, device.id).await?;
+                if device.role != Role::Router {
+                    alert::record_failure(&mut tx, device.id).await?;
+                }
                 "backup.failed"
             }
         };

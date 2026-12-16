@@ -1,5 +1,7 @@
 //! Read `RouterOS` identity and neighbor observations through one approved endpoint.
 
+#[cfg(feature = "bench")]
+pub(crate) mod access;
 mod read;
 mod rest;
 
@@ -135,6 +137,15 @@ pub(crate) fn ssh_fixture(command: &str, hex_s: bool) -> Option<&'static str> {
         "/system resource print" if hex_s => Some(include_str!("fixtures/hex-resource.txt")),
         "/system routerboard print" if hex_s => Some(include_str!("fixtures/hex-routerboard.txt")),
         "/system license print" if hex_s => None,
+        "/user print count-only" if hex_s => Some("2\r\n"),
+        r#"/user print count-only where name="fixture""# if hex_s => Some("1\r\n"),
+        "/user ssh-keys print count-only"
+        | r#"/user print count-only where name="fixture-key""#
+        | r#"/user ssh-keys print count-only where user="fixture-key""#
+            if hex_s =>
+        {
+            Some("0\r\n")
+        }
         "/system routerboard settings print" if hex_s => Some("auto-upgrade: no\r\n"),
         "/system package print count-only"
         | "/system package print count-only where name=routeros"

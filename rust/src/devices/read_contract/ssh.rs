@@ -177,6 +177,19 @@ pub(crate) async fn connect_with(
     .map_err(|_| ReadError::Deadline)?
 }
 
+#[cfg(feature = "bench")]
+pub(crate) fn distinct_users(reader: &str, candidate: &str) -> bool {
+    !candidate.eq_ignore_ascii_case(reader)
+        && [reader, candidate].iter().all(|name| {
+            !name.is_empty()
+                && name.len() <= 64
+                && !name.eq_ignore_ascii_case("admin")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+}
+
 impl Session {
     pub(crate) async fn read(&mut self, command: &'static str) -> Result<String, ReadError> {
         if !READ_COMMANDS.contains(&command) {
@@ -197,7 +210,32 @@ impl Session {
         ])
     }
 
-    async fn exec_read(&mut self, command: &'static str) -> Result<String, ReadError> {
+    #[cfg(feature = "bench")]
+    pub(crate) async fn account_counts(
+        &mut self,
+        reader: &str,
+        candidate: &str,
+    ) -> Result<[String; 5], ReadError> {
+        if !distinct_users(reader, candidate) {
+            return Err(ReadError::InvalidResponse);
+        }
+        Ok([
+            self.exec_read("/user print count-only").await?,
+            self.exec_read("/user ssh-keys print count-only").await?,
+            self.exec_read(&format!(r#"/user print count-only where name="{reader}""#))
+                .await?,
+            self.exec_read(&format!(
+                r#"/user print count-only where name="{candidate}""#
+            ))
+            .await?,
+            self.exec_read(&format!(
+                r#"/user ssh-keys print count-only where user="{candidate}""#
+            ))
+            .await?,
+        ])
+    }
+
+    async fn exec_read(&mut self, command: &str) -> Result<String, ReadError> {
         timeout_at(self.deadline, async {
             let mut channel = self.handle.channel_open_session().await?;
             channel.exec(true, command).await?;

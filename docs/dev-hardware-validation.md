@@ -224,8 +224,13 @@ not establish access that was not verified.
   hEX S changes completed two pinned SSH reads on E60iUGS, RouterOS 7.20.8
   long-term. The model, serial and version matched. A separate SSH read showed
   RouterBOOT 7.20.8. The temporary test harness was removed. Repeat on the
-  exact review commit for sign-off. Admin access, upgrades, recovery and
-  physical v6 access remain unverified.
+  exact review commit for sign-off.
+- On 2026-12-16, the hEX S accepted an administrator login for read-only
+  inspection. The operator verified local recovery with the uplink disconnected.
+  An isolated Manager instance verified the encrypted account record twice
+  across a restart. The proposed account and key were absent. The record cannot
+  restore device configuration. Physical key login, upgrades and v6 access
+  still need proof.
 - On 2026-10-06 at 12:59 UTC, the switch discovery and bridge-table reads
   returned HTTP 200 and listed an AP neighbor. This does not verify direct AP
   access or account binding.

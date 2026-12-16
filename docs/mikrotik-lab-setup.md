@@ -68,6 +68,25 @@ membership. Compare the tagged path separately. The reader does not enroll
 a device or save a pin in Manager.
 A passing read gives no evidence of write permission or reboot recovery.
 
+### Check the proposed account before enrollment
+
+Use an isolated Manager instance built with the `bench` feature. Leave both
+write workers off. Set `SIXTYOPS_BENCH_MIKROTIK_IP` and
+`SIXTYOPS_BENCH_MIKROTIK_KEY_USER` before startup. Verify recovery setup,
+the approved SSH pin and the E60iUGS serial in inventory first.
+
+1. As an authorized operator, send `POST /api/configs/{ip}/poll` with an
+   `Idempotency-Key` that starts with `hex-access-`. Use a new key for each observation.
+2. Follow `status_url` until the operation finishes. Require `success: true`.
+3. Read `GET /api/configs/{ip}/latest`. Check the snapshot ID and hash.
+   Require scope `ssh-account-before-enrollment` and zero candidate accounts and keys.
+
+Manager compares two SSH reads and verifies the encrypted record on readback.
+The record contains counts, a device and account binding, and the automatic
+RouterBOOT upgrade setting. It cannot restore configuration. It leaves the
+normal backup status unchanged. Keep the device write gate closed until a
+recoverable configuration snapshot passes verification.
+
 ### Compare password and public-key login
 
 Keep the password account unchanged. Have the operator enroll only the public
@@ -92,6 +111,16 @@ verify the same host key and device identity. Stop at the first failure.
 A password-only pass cannot qualify a release. Compare the private serial
 record before and after every reboot. A new invocation cannot prove serial
 continuity across runs.
+
+### RouterOS 7.20.8 guest observations
+
+On an isolated ARM64 CHR, the read-only Ed25519 login and a separate password
+login each returned the installed version twice. The SSH key count matched
+when filtered by username. Passing the result of `/user find` as the user
+filter returned zero for the same enrolled account. Use the username.
+Verify that the uploaded public file is complete before import. Require both a
+matching key count and a fresh key-only login before recording success.
+A guest login cannot verify a physical upgrade or an hEX S login.
 
 ## Physical RouterOS 6.x case
 
