@@ -22,6 +22,8 @@ fn schema(json: &Json) -> BTreeSet<String> {
                     | "template_props"
                     | "cambiumDeviceSerialNumber"
                     | "systemConfigSerialNumber"
+                    | "cambiumEPMPMSN"
+                    | "cambiumHWModel"
                     | "cambiumCurrentuImageVersion"
                     | "systemConfigDeviceName"
                     | "wirelessInterfaceProtocolMode"

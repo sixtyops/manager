@@ -11,7 +11,8 @@ pub(super) enum Generation {
 }
 
 impl Generation {
-    /// Cambium numbers every ePMP AX SKU in the 53000 range.
+    /// Pre-login hint: Cambium numbers every ePMP AX SKU in the 53000 range.
+    /// The post-login `cambiumHWModel` name overrides it.
     fn from_sku(sku: u32) -> Self {
         if (53_000..54_000).contains(&sku) {
             Self::Ax
@@ -24,6 +25,45 @@ impl Generation {
         match self {
             Self::Ac => "ePMP AC",
             Self::Ax => "ePMP AX",
+        }
+    }
+}
+
+/// What the post-login `cambiumHWModel` name says about the hardware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HwModel {
+    Generation(Generation),
+    /// ePMP 1000/2000 and Force 1xx/200 (802.11n). Not supported.
+    Legacy,
+    /// Name missing or not recognized. Keep the SKU hint.
+    Unknown,
+}
+
+impl HwModel {
+    /// Classify a name such as `5 GHz ePMP3000L (FCC)` or `ePMP 4616`.
+    pub(super) fn from_name(name: Option<&str>) -> Self {
+        let Some(name) = name else {
+            return Self::Unknown;
+        };
+        let name: String = name
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let has = |part: &str| name.contains(part);
+        if has("epmp4") || has("force4") {
+            Self::Generation(Generation::Ax)
+        } else if has("epmp3000") || has("force300") || has("f300") {
+            Self::Generation(Generation::Ac)
+        } else if has("epmp1000")
+            || has("epmp2000")
+            || ["force100", "force110", "force180", "force190", "force200"]
+                .iter()
+                .any(|part| has(part))
+        {
+            Self::Legacy
+        } else {
+            Self::Unknown
         }
     }
 }

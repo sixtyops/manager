@@ -644,3 +644,78 @@ async fn reads_the_serial_from_runtime_status_when_config_lacks_it() {
         "logout",
     ]);
 }
+
+#[tokio::test]
+async fn uses_the_epmp_msn_and_the_post_login_hardware_model() {
+    let fake = Fake::start("SM", "msn_serial");
+    let expected = registered(Role::Cpe);
+    let pin = fake.discover(&expected).await;
+    let result = fake.poll(&expected, Some(pin)).await.expect("verified");
+    let ReadOutcome::Verified { identity, .. } = result.outcome else {
+        unreachable!("approved pin must allow poll");
+    };
+    assert_eq!(
+        (identity.serial.as_str(), identity.model.as_str()),
+        (SERIAL, "ePMP AX")
+    );
+    fake.assert_traffic(VERIFIED_TRAFFIC);
+}
+
+#[tokio::test]
+async fn post_login_hardware_model_overrides_the_sku_hint() {
+    for (fault, traffic) in [
+        ("hw_model_ac", &["sku", "login", "get_param", "logout"][..]),
+        (
+            "hw_model_legacy",
+            &["sku", "login", "get_param", "logout"][..],
+        ),
+    ] {
+        let fake = Fake::start("SM", fault);
+        let expected = registered(Role::Cpe);
+        let pin = fake.discover(&expected).await;
+        assert!(
+            matches!(
+                fake.poll(&expected, Some(pin)).await,
+                Err(PollError::Read(ReadError::IdentityMismatch))
+            ),
+            "{fault}"
+        );
+        fake.assert_traffic(traffic);
+    }
+}
+
+#[tokio::test]
+async fn accepts_a_logout_with_http_ok_and_success_zero() {
+    let fake = Fake::start("SM", "logout_success_zero");
+    let expected = registered(Role::Cpe);
+    let pin = fake.discover(&expected).await;
+    assert!(fake.poll(&expected, Some(pin)).await.is_ok());
+    fake.assert_traffic(VERIFIED_TRAFFIC);
+}
+
+#[test]
+fn hardware_model_names_map_to_generations() {
+    for (name, expected) in [
+        (
+            Some("5 GHz ePMP3000L (FCC)"),
+            HwModel::Generation(Generation::Ac),
+        ),
+        (Some("ePMP 3000 MP"), HwModel::Generation(Generation::Ac)),
+        (Some("Force 300-25"), HwModel::Generation(Generation::Ac)),
+        (Some("F300-13L"), HwModel::Generation(Generation::Ac)),
+        (
+            Some("5 GHz ePMP 4616 (FCC)"),
+            HwModel::Generation(Generation::Ax),
+        ),
+        (Some("ePMP4500C"), HwModel::Generation(Generation::Ax)),
+        (Some("Force 425"), HwModel::Generation(Generation::Ax)),
+        (Some("5 GHz ePMP 1000 GPS (FCC)"), HwModel::Legacy),
+        (Some("Force 180"), HwModel::Legacy),
+        (Some("Force 200"), HwModel::Legacy),
+        (Some("Force 130"), HwModel::Unknown),
+        (Some(""), HwModel::Unknown),
+        (None, HwModel::Unknown),
+    ] {
+        assert_eq!(HwModel::from_name(name), expected, "{name:?}");
+    }
+}

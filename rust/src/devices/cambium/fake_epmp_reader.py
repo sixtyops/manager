@@ -27,6 +27,11 @@ lockouts = {
     "locked_zero": "Account is locked, 0 minutes left",
     "locked_no_timer": "Account is locked",
 }
+hw_models = {
+    "msn_serial": "5 GHz ePMP 4616 (FCC)",
+    "hw_model_ac": "5 GHz ePMP3000L (FCC)",
+    "hw_model_legacy": "5 GHz ePMP 1000 GPS (FCC)",
+}
 password_changes = {
     "forced_msg": {"msg": "password_change_required"},
     "forced_error": {"error": "must change password"},
@@ -94,8 +99,12 @@ class ReaderDevice(FakeEPMP):
             props = payload["device_props"]
             if role == "AP" and not fault:
                 props.update(peers)
-            if fault not in {"missing_serial", "status_serial"}:
+            if fault == "msn_serial":
+                props["cambiumEPMPMSN"] = SERIAL
+            elif fault not in {"missing_serial", "status_serial"}:
                 props["cambiumDeviceSerialNumber"] = SERIAL
+            if fault in hw_models:
+                props["cambiumHWModel"] = hw_models[fault]
             if fault == "firmware_mismatch":
                 props[RUNNING] = "5.11.1"
             return payload, status
@@ -158,6 +167,8 @@ class Handler(device.handler()):
         if endpoint == "logout" and "Content-Length" not in self.headers:
             return {"success": 0}, 411
         if endpoint == "logout" and fault == "logout_failed":
+            return {"success": 0}, 500
+        if endpoint == "logout" and fault == "logout_success_zero":
             return {"success": 0}, 200
         if endpoint not in {"get_param", "config_export", "logout"}:
             return {"success": 0}, 404

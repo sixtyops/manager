@@ -23,7 +23,7 @@ mod sku;
 
 use diagnostics::{discovered, rejected};
 use login::{login_body_token, login_refusal, redirect_token, session_cookie};
-use sku::{Generation, fingerprint, version_core};
+use sku::{Generation, HwModel, fingerprint, version_core};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -314,13 +314,8 @@ impl Radio<'_> {
                 MAX_STATUS,
             )
             .await?;
-        let reply = json_reply("logout", &bytes)?;
-        if flag(reply.get("success"), 1) {
-            Ok(())
-        } else {
-            rejected("logout", Some(StatusCode::OK), Some(&reply));
-            Err(ReadError::InvalidResponse)
-        }
+        // ePMP 4.x answers a completed logout with HTTP 200 and success 0.
+        json_reply("logout", &bytes).map(|_| ())
     }
 
     async fn read(
@@ -336,7 +331,7 @@ impl Radio<'_> {
         let bytes = self.reply("config_regular", request, MAX_STATUS).await?;
         let status = json_reply("config_regular", &bytes)?;
         let discovery = target.expected.model.eq_ignore_ascii_case("unknown");
-        // ePMP 4.x keeps the serial out of config_regular. Read act=status for it.
+        // Older firmware can keep the serial out of config_regular. Read act=status for it.
         let runtime = if discovery
             || property_map(&status, "device_props").is_none_or(|props| serial(props).is_none())
         {
@@ -352,8 +347,29 @@ impl Radio<'_> {
             .as_ref()
             .filter(|json| flag(json.get("success"), 1))
             .and_then(|json| property_map(json, "device_props"));
+        let generation = match HwModel::from_name(
+            property_map(&status, "device_props").and_then(|props| string(props, "cambiumHWModel")),
+        ) {
+            HwModel::Generation(found) => found,
+            HwModel::Unknown => generation,
+            HwModel::Legacy => {
+                tracing::warn!(
+                    reason = "unsupported_generation",
+                    "cambium.identity_rejected"
+                );
+                rejected("identity", Some(StatusCode::OK), Some(&status));
+                return Err(ReadError::IdentityMismatch.into());
+            }
+        };
         if discovery {
             discovered(sku, generation.model(), firmware, &status, runtime_props);
+        } else if !generation
+            .model()
+            .eq_ignore_ascii_case(&target.expected.model)
+        {
+            tracing::warn!(reason = "generation_changed", "cambium.identity_rejected");
+            rejected("identity", Some(StatusCode::OK), Some(&status));
+            return Err(ReadError::IdentityMismatch.into());
         }
         let (props, serial, role) = identity(&status, runtime_props, target, firmware)
             .inspect_err(|_| rejected("identity", Some(StatusCode::OK), Some(&status)))?;
@@ -413,7 +429,9 @@ impl Radio<'_> {
 }
 
 fn serial(props: &Json) -> Option<&str> {
-    string(props, "cambiumDeviceSerialNumber").or_else(|| string(props, "systemConfigSerialNumber"))
+    string(props, "cambiumDeviceSerialNumber")
+        .or_else(|| string(props, "systemConfigSerialNumber"))
+        .or_else(|| string(props, "cambiumEPMPMSN"))
 }
 
 fn identity<'a>(
@@ -434,9 +452,12 @@ fn identity<'a>(
     let system_serial = string(props, "systemConfigSerialNumber");
     let serial = serial
         .or(system_serial)
+        .or_else(|| string(props, "cambiumEPMPMSN"))
         .or_else(|| {
             runtime.and_then(|props| {
-                string(props, "cambiumDeviceSerialNumber").or_else(|| string(props, "cambiumESN"))
+                string(props, "cambiumDeviceSerialNumber")
+                    .or_else(|| string(props, "cambiumEPMPMSN"))
+                    .or_else(|| string(props, "cambiumESN"))
             })
         })
         .ok_or_else(|| {
