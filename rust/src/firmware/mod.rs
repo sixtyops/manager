@@ -292,13 +292,11 @@ async fn upload(
         return Err(Error::TooLarge);
     }
     let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
-    let (framing, multipart) = framing::Framing::multipart(request).await?;
-    let (staged, filename, digest, size) = timeout(
-        UPLOAD_DEADLINE,
-        receive(multipart, &framing, &store.directory),
-    )
-    .await
-    .map_err(|_| Error::Timeout)??;
+    let multipart = framing::multipart(request).await?;
+    let (staged, filename, digest, size) =
+        timeout(UPLOAD_DEADLINE, receive(multipart, &store.directory))
+            .await
+            .map_err(|_| Error::Timeout)??;
     // The HTTP write gate drains uploads before restore clears their markers.
     if let Err(error) = publish(
         &store,
@@ -419,17 +417,11 @@ async fn staging(dir: &Path) -> Result<(File, TempPath), Error> {
 
 async fn receive(
     mut body: Multipart,
-    framing: &framing::Framing,
     dir: &Path,
 ) -> Result<(TempPath, String, String, i64), Error> {
     let mut upload = None;
     let mut checksum = None;
-    loop {
-        framing.read_headers();
-        let Some(mut field) = body.next_field().await? else {
-            break;
-        };
-        framing.stream_field();
+    while let Some(mut field) = body.next_field().await? {
         match field.name() {
             Some("file") if upload.is_none() => {
                 let filename = field
