@@ -498,8 +498,15 @@ async fn step(
             )
         })?
     {
-        dispatch::head_is_eligible(store, head_id, &sha256, &starting_version, &target_version)
-            .await
+        dispatch::head_is_eligible(
+            store,
+            id,
+            head_id,
+            &sha256,
+            &starting_version,
+            &target_version,
+        )
+        .await
     } else {
         true
     };

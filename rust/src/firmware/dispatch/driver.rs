@@ -232,6 +232,37 @@ pub(super) async fn device_context(
     })
 }
 
+pub(in crate::firmware) async fn head_is_eligible(
+    store: &Store,
+    rollout_id: i64,
+    device_id: i64,
+    sha256: &str,
+    starting_version: &str,
+    target_version: &str,
+) -> bool {
+    if let Err((status, Json(body))) = preflight_device(
+        store,
+        device_id,
+        sha256,
+        Some((starting_version, target_version)),
+    )
+    .await
+    {
+        let reason = body["detail"]
+            .as_str()
+            .unwrap_or("Firmware preflight failed.");
+        tracing::warn!(
+            rollout_id,
+            device_id,
+            status = status.as_u16(),
+            reason,
+            "firmware preflight rejected"
+        );
+        return false;
+    }
+    true
+}
+
 pub(super) async fn preflight_device(
     store: &Store,
     device_id: i64,

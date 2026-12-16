@@ -34,6 +34,7 @@ mod readback;
 pub(super) use readback::readback;
 mod reconnect;
 use super::leases::{Reservation, SiteLease, wait_for_read_lease};
+pub(super) use driver::head_is_eligible;
 pub(crate) use driver::plan_digest;
 use driver::{Preflighted, WriteGate, preflight_device};
 
@@ -159,23 +160,6 @@ pub(super) async fn create_rollout_attempt(
     admission: &Admission,
 ) -> Result<Attempt, (StatusCode, Json<serde_json::Value>)> {
     create_attempt_inner(store, admin, input, Some(arm), Some(admission)).await
-}
-
-pub(super) async fn head_is_eligible(
-    store: &Store,
-    device_id: i64,
-    sha256: &str,
-    starting_version: &str,
-    target_version: &str,
-) -> bool {
-    preflight_device(
-        store,
-        device_id,
-        sha256,
-        Some((starting_version, target_version)),
-    )
-    .await
-    .is_ok()
 }
 
 #[expect(
@@ -535,6 +519,11 @@ async fn create_attempt_inner(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(internal)?;
+    if attempt.state == AttemptState::Held && rollout_arm.is_some() {
+        super::leases::clear_cancelled_holds(&mut tx)
+            .await
+            .map_err(internal)?;
+    }
     admin
         .record(&mut tx, "firmware.attempt.completed", id)
         .await

@@ -232,12 +232,46 @@ async fn release(conn: &mut SqliteConnection, owner: &str, state: &str) -> sqlx:
     Ok(())
 }
 
+pub(super) async fn clear_cancelled_holds(conn: &mut SqliteConnection) -> sqlx::Result<()> {
+    let cleared: Vec<i64> = sqlx::query_scalar(
+        "UPDATE firmware_attempts AS a
+         SET state='failed', outcome='held_cancelled', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE a.state='held' AND EXISTS (
+             SELECT 1 FROM firmware_rollout_devices d
+             JOIN firmware_rollouts r ON r.id=d.rollout_id
+             WHERE r.status='cancelled' AND d.device_id=a.device_id AND (
+                 d.attempt_id=a.id OR (
+                     d.attempt_id IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM firmware_rollout_devices WHERE attempt_id=a.id)
+                     AND EXISTS (SELECT 1 FROM armed_grant_dispatch_bindings b
+                         WHERE b.grant_id=a.grant_id AND b.job_kind='firmware_rollout' AND b.job_id=r.id)
+                 )
+             )
+         ) RETURNING id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for id in cleared {
+        let owners: Vec<String> = sqlx::query_scalar(
+            "SELECT owner FROM queue_site_leases WHERE owner=?1 OR owner GLOB (?1 || '-*')",
+        )
+        .bind(format!("firmware-attempt-{id}"))
+        .fetch_all(&mut *conn)
+        .await?;
+        for owner in owners {
+            release(conn, &owner, "failed").await?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn reconcile(pool: &SqlitePool) -> sqlx::Result<()> {
     recover(pool, None).await
 }
 
 async fn recover(pool: &SqlitePool, owner: Option<&str>) -> sqlx::Result<()> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    clear_cancelled_holds(&mut tx).await?;
     if owner.is_none() {
         // Earlier builds recorded confirmed readback and pre-dispatch recovery in the audit log.
         sqlx::query(
@@ -290,13 +324,10 @@ async fn recover(pool: &SqlitePool, owner: Option<&str>) -> sqlx::Result<()> {
             .execute(&mut *tx)
             .await?;
         }
-        let outcome = if needs_readback {
-            reason
-        } else {
-            "interrupted_before_dispatch"
-        };
-        sqlx::query("UPDATE firmware_attempts SET state='failed',outcome=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state!='held'")
-            .bind(outcome).bind(id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE firmware_attempts SET state='failed',
+                    outcome=CASE WHEN state='eligible' THEN 'interrupted_before_dispatch' ELSE ? END,
+                    updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state!='held'")
+            .bind(reason).bind(id).execute(&mut *tx).await?;
         sqlx::query("UPDATE firmware_rollout_devices SET status='held' WHERE attempt_id=?")
             .bind(id)
             .execute(&mut *tx)

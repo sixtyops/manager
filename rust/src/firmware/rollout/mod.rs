@@ -535,16 +535,19 @@ pub(super) async fn resume(
 }
 
 pub(super) async fn cancel(db: &SqlitePool, rollout_id: i64) -> Result<Rollout, RolloutError> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let updated = sqlx::query(
-        "UPDATE firmware_rollouts SET status='cancelled', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') \
-         WHERE id=? AND status IN ('queued','running','held')",
+        "UPDATE firmware_rollouts SET status='cancelled', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE id=? AND status IN ('queued','running','held','cancelled')",
     )
     .bind(rollout_id)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
     if updated.rows_affected() != 1 {
         return Err(RolloutError::Transition);
     }
+    super::leases::clear_cancelled_holds(&mut tx).await?;
+    tx.commit().await?;
     load(db, rollout_id).await
 }
 
@@ -646,6 +649,98 @@ mod tests {
             Decision::Dispatch { device_id: 4 }
         );
         id
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_version_mismatch_allows_the_next_attempt() {
+        for (linked, restart) in [(true, false), (false, false), (true, true), (false, true)] {
+            let db = pool().await;
+            let id = started_rollout(&db).await;
+            let held = attempt(&db, 4, "held").await;
+            let unrelated = attempt(&db, 1, "held").await;
+            let interrupted = attempt(&db, 2, "failed").await;
+            sqlx::query("UPDATE firmware_attempts SET outcome='interrupted_by_restart' WHERE id=?")
+                .bind(interrupted)
+                .execute(&db)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE firmware_attempts SET outcome='version_mismatch' WHERE id=?")
+                .bind(held)
+                .execute(&db)
+                .await
+                .unwrap();
+            record_result(
+                &db,
+                id,
+                4,
+                linked.then_some(held),
+                false,
+                Some("version_mismatch"),
+            )
+            .await
+            .unwrap();
+            if !linked {
+                sqlx::raw_sql(
+                    "INSERT INTO users(id,username,password_hash,role) VALUES (1,'operator','','admin');
+                     INSERT INTO hardware_keys(id,user_id,credential_id,public_key_sec1,label)
+                       VALUES (1,1,x'01',x'02','key');
+                     INSERT INTO armed_grants(id,plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at)
+                       VALUES (1,'digest','verify',1,1,1,1,10);",
+                ).execute(&db).await.unwrap();
+                sqlx::query("INSERT INTO armed_grant_dispatch_bindings(grant_id,job_kind,job_id) VALUES (1,'firmware_rollout',?)")
+                    .bind(id).execute(&db).await.unwrap();
+                sqlx::query("UPDATE firmware_attempts SET grant_id=1 WHERE id=?")
+                    .bind(held)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+            let pending = || {
+                sqlx::query_scalar::<_, bool>(concat!(
+                    "SELECT ",
+                    super::super::leases::pending_firmware_recovery!("?1")
+                ))
+            };
+            assert!(pending().bind(4).fetch_one(&db).await.unwrap());
+            if restart {
+                sqlx::query("UPDATE firmware_rollouts SET status='cancelled' WHERE id=?")
+                    .bind(id)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                super::super::leases::reconcile(&db).await.unwrap();
+            } else {
+                assert_eq!(cancel(&db, id).await.unwrap().status, Status::Cancelled);
+            }
+            let cleared = Attempt::load(&db, held).await.unwrap();
+            assert_eq!(cleared.state, AttemptState::Failed);
+            assert_eq!(cleared.outcome.as_deref(), Some("held_cancelled"));
+            assert_eq!(
+                Attempt::load(&db, unrelated).await.unwrap().state,
+                AttemptState::Held
+            );
+            assert!(pending().bind(2).fetch_one(&db).await.unwrap());
+            let eligible = !pending().bind(4).fetch_one(&db).await.unwrap();
+            let next = create(
+                &db,
+                "verify",
+                9_999,
+                1,
+                &evidence(),
+                &HashSet::new(),
+                fleet(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                next_dispatch(&db, next, 100, false, eligible)
+                    .await
+                    .unwrap(),
+                Decision::Dispatch { device_id: 4 }
+            );
+            let new_attempt = attempt(&db, 4, "eligible").await;
+            assert_ne!(new_attempt, held);
+        }
     }
 
     #[tokio::test]
