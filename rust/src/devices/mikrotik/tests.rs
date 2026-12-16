@@ -15,12 +15,10 @@ fn chr_cli_preserves_identity_across_versions() -> Result<(), ReadError> {
         let resource = format!(
             "version: {version}\r\n  board-name: CHR QEMU Standard PC\r\n platform: MikroTik\r\n"
         );
-        let identity = Resource::cli(&resource)?
-            .verify(&discovery(), false)?
-            .identity(
-                property(" system-id: Fixture01\r\n level: free", "system-id")?,
-                &discovery(),
-            )?;
+        let identity = Resource::cli(&resource)?.verify(&discovery())?.identity(
+            property(" system-id: Fixture01\r\n level: free", "system-id")?,
+            &discovery(),
+        )?;
         assert_eq!(identity.model, "CHR");
         assert_eq!(identity.role, Role::Router);
         assert_eq!(identity.serial, "chr:Fixture01");
@@ -35,24 +33,16 @@ fn wrong_platform_version_model_role_or_serial_stops_the_read() -> Result<(), Re
     for (old, replacement) in [("MikroTik", "SwOS"), ("7.20", "5.28"), ("CHR", "other")] {
         assert!(
             Resource::cli(&valid.replace(old, replacement))?
-                .verify(&discovery(), false)
+                .verify(&discovery())
                 .is_err()
         );
     }
     assert!(
-        Resource::cli(&valid.replace("7.20", "6.49"))?
-            .verify(&discovery(), true)
-            .is_err()
-    );
-    assert!(
         Resource::cli(valid)?
-            .verify(
-                &ExpectedIdentity {
-                    model: "CHR".into(),
-                    ..discovery()
-                },
-                false
-            )
+            .verify(&ExpectedIdentity {
+                model: "CHR".into(),
+                ..discovery()
+            })
             .is_err()
     );
     let expected = ExpectedIdentity {
@@ -62,7 +52,7 @@ fn wrong_platform_version_model_role_or_serial_stops_the_read() -> Result<(), Re
     };
     assert!(matches!(
         Resource::cli(valid)?
-            .verify(&expected, false)?
+            .verify(&expected)?
             .identity("second", &expected),
         Err(ReadError::IdentityMismatch)
     ));
@@ -121,4 +111,40 @@ async fn ssh_only_chr_requires_host_key_then_reads_v6_and_v7() -> Result<(), Rea
         assert_eq!(identity.peers.as_ref().map(Vec::len), Some(1));
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn tls_transport_is_rejected_before_connecting() {
+    use crate::read_contract::{Credential, Target};
+    use crate::transport::Transport;
+    use tokio::time::Instant;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let expected = ExpectedIdentity {
+        model: "CHR".into(),
+        role: Role::Router,
+        verified_serial: None,
+    };
+    let fixture = Credential {
+        username: "fixture",
+        password: "fixture",
+    };
+    for approved_pin in [None, Some([0xAB; 32])] {
+        let target = Target {
+            address,
+            approved_pin,
+            expected: &expected,
+            deadline: Instant::now() + std::time::Duration::from_secs(5),
+        };
+        assert!(matches!(
+            super::poll(Transport::Tls, target, &fixture).await,
+            Err(ReadError::IdentityMismatch)
+        ));
+    }
+    assert!(matches!(
+        listener.accept(),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
+    ));
 }

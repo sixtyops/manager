@@ -1,41 +1,33 @@
-//! Read `RouterOS` identity and neighbor observations through one approved endpoint.
+//! Read `RouterOS` identity and neighbor observations through one approved SSH endpoint.
 
 mod read;
-mod rest;
 
 use jiff::Timestamp;
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
-    read_contract::{Credential, Identity, ReadError, ReadOutcome, Role, Target, tls},
+    read_contract::{Credential, Identity, ReadError, ReadOutcome, Role, Target},
     ssh,
     transport::Transport,
 };
-pub(crate) use rest::identify;
 
 pub(crate) async fn poll(
     transport: Transport,
     target: Target<'_>,
     credential: &Credential<'_>,
 ) -> Result<ReadOutcome, ReadError> {
-    if target.expected.role == Role::Cpe {
+    if transport != Transport::Ssh || target.expected.role == Role::Cpe {
         return Err(ReadError::IdentityMismatch);
     }
     if target.deadline <= Instant::now() {
         return Err(ReadError::Deadline);
     }
     if target.approved_pin.is_none() {
-        let pin = match transport {
-            Transport::Tls => tls::capture(target.address, target.deadline).await?,
-            Transport::Ssh => ssh::capture(target.address, target.deadline).await?,
-        };
+        let pin = ssh::capture(target.address, target.deadline).await?;
         return Ok(ReadOutcome::TrustPending(pin));
     }
     timeout_at(target.deadline, async {
-        let identity = match transport {
-            Transport::Tls => rest::read(&target, credential).await?,
-            Transport::Ssh => read_ssh(&target, credential).await?,
-        };
+        let identity = read_ssh(&target, credential).await?;
         Ok(ReadOutcome::Verified {
             identity,
             observed_at: Timestamp::now(),
@@ -48,8 +40,7 @@ pub(crate) async fn poll(
 async fn read_ssh(target: &Target<'_>, credential: &Credential<'_>) -> Result<Identity, ReadError> {
     let mut session = ssh::connect(target, credential).await?;
     let [resource, routerboard, license, ethernet, neighbor] = ssh::READ_COMMANDS;
-    let board =
-        read::Resource::cli(&session.read(resource).await?)?.verify(target.expected, false)?;
+    let board = read::Resource::cli(&session.read(resource).await?)?.verify(target.expected)?;
     let (command, key) = if board.chr() {
         (license, "system-id")
     } else {
