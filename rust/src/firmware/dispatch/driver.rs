@@ -6,6 +6,7 @@ use std::{
 
 use axum::{Json, http::StatusCode};
 use jiff::Timestamp;
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use crate::read_contract::{ExpectedIdentity, Fingerprint, ReadOutcome, Role, Target};
@@ -21,7 +22,6 @@ use super::{
     internal,
     reconnect::{ReconnectPolicy, wait_for_reconnect},
     stage::{DispatchReply, StageDispatch, StageError, StagingState},
-    stopped,
 };
 
 /// Lower write-gate snapshot revalidated immediately before each mutating
@@ -43,6 +43,25 @@ pub(super) enum WritePhase {
     Continue,
 }
 
+pub(crate) fn plan_digest(
+    device_id: i64,
+    sha256: &str,
+    model: &str,
+    running_version: &str,
+    target_version: &str,
+) -> String {
+    let canonical = format!(
+        "firmware_attempt:v1:{device_id}:{sha256}:{model}:{running_version}:{target_version}"
+    );
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
+}
+
 /// Revalidate Global Stop, the scheduled window bounds, and the bound
 /// admin grant immediately before a mutating write is sent. Callers must
 /// not use this for read-only reconciliation after `activate` was sent.
@@ -52,8 +71,26 @@ pub(super) async fn write_gate_allows(
     now_utc_ms: i64,
     phase: WritePhase,
 ) -> bool {
+    let Ok(mut conn) = database.acquire().await else {
+        return false;
+    };
+    write_gate_allows_on(&mut conn, gate, now_utc_ms, phase).await
+}
+
+pub(super) async fn write_gate_allows_on(
+    conn: &mut sqlx::SqliteConnection,
+    gate: &WriteGate,
+    now_utc_ms: i64,
+    phase: WritePhase,
+) -> bool {
     let starting = matches!(phase, WritePhase::Start);
-    if stopped(database).await.unwrap_or(true) {
+    let stopped = sqlx::query_scalar::<_, bool>(
+        "SELECT stopped_at IS NOT NULL FROM config_stop WHERE singleton=1",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap_or(true);
+    if stopped {
         return false;
     }
     if starting && gate.start_utc_ms.is_some_and(|start| now_utc_ms < start) {
@@ -66,9 +103,6 @@ pub(super) async fn write_gate_allows(
     {
         return false;
     }
-    let Ok(mut conn) = database.acquire().await else {
-        return false;
-    };
     if let Some(rollout_id) = gate.rollout_id {
         let rollout_row: Option<(String, String, String, i64, Option<i64>, i64)> = sqlx::query_as(
             "SELECT status, plan_digest, window_key, scheduled, start_utc_ms, cutoff_utc_ms \
@@ -122,7 +156,7 @@ pub(super) async fn write_gate_allows(
             .unwrap_or(false);
         }
         crate::arming::rollout_grant_is_active(
-            &mut conn,
+            conn,
             &gate.plan_digest,
             &gate.window_key,
             crate::arming::DispatchJobKind::FirmwareRollout,
@@ -131,7 +165,7 @@ pub(super) async fn write_gate_allows(
         .await
         .unwrap_or(false)
     } else {
-        crate::arming::grant_is_active_by_id(&mut conn, gate.grant_id)
+        crate::arming::grant_is_active_by_id(conn, gate.grant_id)
             .await
             .unwrap_or(false)
     }
@@ -209,7 +243,40 @@ pub(super) async fn device_context(
         pin,
         expected,
         secret,
+        secret_id: device.secret_id,
+        secret_version: device.secret_version,
     })
+}
+
+pub(in crate::firmware) async fn head_is_eligible(
+    store: &Store,
+    rollout_id: i64,
+    device_id: i64,
+    sha256: &str,
+    starting_version: &str,
+    target_version: &str,
+) -> bool {
+    if let Err((status, Json(body))) = preflight_device(
+        store,
+        device_id,
+        sha256,
+        Some((starting_version, target_version)),
+    )
+    .await
+    {
+        let reason = body["detail"]
+            .as_str()
+            .unwrap_or("Firmware preflight failed.");
+        tracing::warn!(
+            rollout_id,
+            device_id,
+            status = status.as_u16(),
+            reason,
+            "firmware preflight rejected"
+        );
+        return false;
+    }
+    true
 }
 
 pub(super) async fn preflight_device(
@@ -370,7 +437,10 @@ impl StageDispatch for Dispatch {
 }
 
 impl ActivateDispatch for Dispatch {
-    async fn dispatch_activation(&self, attempt: &Attempt) -> Result<DispatchReply, ActivateError> {
+    async fn dispatch_activation(
+        &self,
+        _attempt: &Attempt,
+    ) -> Result<DispatchReply, ActivateError> {
         let (session, _) = self
             .context
             .connect()
@@ -389,35 +459,21 @@ impl ActivateDispatch for Dispatch {
         {
             return Err(ActivateError::Held);
         }
-        let _ = attempt;
+        *self
+            .pre_update_uptime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = session.uptime;
         match session.activate().await {
             Ok(()) => Ok(DispatchReply::Accepted),
             Err(_) => Ok(DispatchReply::LostReply),
         }
     }
-    async fn dispatch_reboot(&self, _attempt: &Attempt) -> Result<DispatchReply, ActivateError> {
-        let (session, _) = self
-            .context
-            .connect()
-            .await
-            .map_err(|_| ActivateError::Dispatch)?;
-        // Revalidate immediately before the mutating reboot write. If
-        // refused, the staged activation stays ambiguous and cleanly
-        // held; read-only reconciliation elsewhere stays ungated.
-        if !write_gate_allows(
-            &self.database,
-            &self.gate,
-            Timestamp::now().as_millisecond(),
-            WritePhase::Continue,
-        )
-        .await
-        {
-            return Err(ActivateError::Held);
-        }
-        match session.reboot().await {
-            Ok(()) => Ok(DispatchReply::Accepted),
-            Err(_) => Ok(DispatchReply::LostReply),
-        }
+    fn dispatch_reboot(
+        &self,
+        _attempt: &Attempt,
+    ) -> impl Future<Output = Result<DispatchReply, ActivateError>> {
+        // The Tachyon update request already triggers reboot.
+        std::future::ready(Ok(DispatchReply::Accepted))
     }
     async fn read_staging(&self, attempt: &Attempt) -> Result<StagingState, ActivateError> {
         let Ok((session, _)) = self.context.connect().await else {
@@ -441,18 +497,31 @@ impl ActivateDispatch for Dispatch {
             &attempt.starting_version,
             self.context.address.ip().is_loopback(),
         );
-        wait_for_reconnect(self.context.address, policy, || async {
-            self.context.connect().await.is_ok()
+        let baseline = *self
+            .pre_update_uptime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        wait_for_reconnect(self.context.address, policy, baseline, || async {
+            self.connect_after_flash(attempt)
+                .await
+                .map(|(session, _, _)| session.uptime)
         })
         .await
-        .map_err(|()| ActivateError::Held)
+        .map_err(|()| ActivateError::Held)?;
+        self.record_reboot_proof();
+        Ok(())
     }
     async fn read_running_version_fresh(
         &self,
-        _attempt: &Attempt,
+        attempt: &Attempt,
     ) -> Result<RunningVersion, ActivateError> {
-        match self.context.connect().await {
-            Ok((_, identity)) => Ok(RunningVersion::Verified {
+        let identity = if attempt.state == super::super::attempt::State::Verifying {
+            self.verify_after_flash(attempt).await
+        } else {
+            self.context.connect().await.map(|(_, identity)| identity)
+        };
+        match identity {
+            Ok(identity) => Ok(RunningVersion::Verified {
                 model: identity.model,
                 version: identity.firmware,
                 observed_at: Timestamp::now(),

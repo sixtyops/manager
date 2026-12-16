@@ -321,3 +321,70 @@ fn legacy_rsa1024_signature_check_accepts_real_and_rejects_tampered() {
         &sig
     ));
 }
+
+#[test]
+fn legacy_v1_rsa1024_tls12_sha2_requires_exact_pin_and_valid_signature() {
+    use rustls::{DigitallySignedStruct, SignatureScheme, internal::msgs::codec::Codec};
+
+    let pem = include_str!("testdata/legacy_v1_rsa1024_pss_cert.pem");
+    let leaf = cert_der(pem);
+    let pinned = verifier(Some(fingerprint(pem)));
+    let mut signatures = include_str!("testdata/legacy_v1_rsa1024_pss_sigs.b64").lines();
+    let mut decode_signature = |scheme: SignatureScheme| {
+        let signature = base64::engine::general_purpose::STANDARD
+            .decode(signatures.next().unwrap())
+            .unwrap();
+        let mut wire = Vec::new();
+        scheme.encode(&mut wire);
+        wire.extend(u16::try_from(signature.len()).unwrap().to_be_bytes());
+        wire.extend(signature);
+        DigitallySignedStruct::read_bytes(&wire).unwrap()
+    };
+    assert!(verify(&pinned, &leaf, &[]).is_ok());
+    for scheme in [
+        SignatureScheme::RSA_PSS_SHA256,
+        SignatureScheme::RSA_PSS_SHA384,
+        SignatureScheme::RSA_PKCS1_SHA256,
+        SignatureScheme::RSA_PKCS1_SHA384,
+        SignatureScheme::RSA_PKCS1_SHA512,
+    ] {
+        let valid = decode_signature(scheme);
+        assert!(
+            pinned
+                .verify_tls12_signature(b"hello-handshake", &leaf, &valid)
+                .is_ok(),
+            "{scheme:?}"
+        );
+        assert!(
+            pinned
+                .verify_tls12_signature(b"tampered", &leaf, &valid)
+                .is_err()
+        );
+        for pin in [None, Some([0; 32])] {
+            assert!(
+                verifier(pin)
+                    .verify_tls12_signature(b"hello-handshake", &leaf, &valid)
+                    .is_err()
+            );
+        }
+        assert!(
+            pinned
+                .verify_tls13_signature(b"hello-handshake", &leaf, &valid)
+                .is_err()
+        );
+    }
+    let wrong_salt = decode_signature(SignatureScheme::RSA_PSS_SHA256);
+    assert!(
+        pinned
+            .verify_tls12_signature(b"hello-handshake", &leaf, &wrong_salt)
+            .is_err()
+    );
+    let mut unsupported = wrong_salt;
+    unsupported.scheme = SignatureScheme::RSA_PSS_SHA512;
+    assert!(
+        pinned
+            .verify_tls12_signature(b"hello-handshake", &leaf, &unsupported)
+            .is_err()
+    );
+    assert!(signatures.next().is_none());
+}

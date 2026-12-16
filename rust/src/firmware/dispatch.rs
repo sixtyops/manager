@@ -1,6 +1,10 @@
 //! Production Tachyon dispatch and HTTP entry points for firmware attempts.
 
-use std::{net::SocketAddr, sync::atomic::AtomicBool, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Mutex, atomic::AtomicBool},
+    time::Duration,
+};
 
 use axum::{
     Extension, Json,
@@ -9,7 +13,6 @@ use axum::{
 };
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use sqlx::SqlitePool;
 use tokio::time::Instant;
@@ -27,10 +30,13 @@ use super::{
 };
 
 mod driver;
+mod pin_rotation;
 mod readback;
 pub(super) use readback::readback;
 mod reconnect;
 use super::leases::{Reservation, SiteLease, wait_for_read_lease};
+pub(super) use driver::head_is_eligible;
+pub(crate) use driver::plan_digest;
 use driver::{Preflighted, WriteGate, preflight_device};
 
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -75,6 +81,8 @@ struct Context {
     pin: Fingerprint,
     expected: ExpectedIdentity,
     secret: DeviceSecret,
+    secret_id: String,
+    secret_version: i64,
 }
 
 impl Context {
@@ -107,14 +115,7 @@ impl Context {
         ),
         crate::read_contract::ReadError,
     > {
-        crate::tachyon_reader::firmware::Session::connect(
-            self.address,
-            self.pin,
-            &self.expected,
-            &self.credential(),
-            Instant::now() + timeout,
-        )
-        .await
+        self.connect_pinned(self.pin, timeout).await
     }
 }
 
@@ -124,6 +125,8 @@ struct Dispatch {
     filename: String,
     gate: WriteGate,
     stage_started: AtomicBool,
+    pre_update_uptime: Mutex<Option<f64>>,
+    reconnect_trust: Mutex<pin_rotation::ReconnectTrust>,
 }
 
 pub(super) type Admission =
@@ -154,23 +157,6 @@ pub(super) async fn create_rollout_attempt(
     admission: &Admission,
 ) -> Result<Attempt, (StatusCode, Json<serde_json::Value>)> {
     create_attempt_inner(store, admin, input, Some(arm), Some(admission)).await
-}
-
-pub(super) async fn head_is_eligible(
-    store: &Store,
-    device_id: i64,
-    sha256: &str,
-    starting_version: &str,
-    target_version: &str,
-) -> bool {
-    preflight_device(
-        store,
-        device_id,
-        sha256,
-        Some((starting_version, target_version)),
-    )
-    .await
-    .is_ok()
 }
 
 #[expect(
@@ -498,6 +484,8 @@ async fn create_attempt_inner(
         filename,
         gate,
         stage_started: AtomicBool::new(false),
+        pre_update_uptime: Mutex::new(None),
+        reconnect_trust: Mutex::default(),
     };
     let stage_result = stage::stage_attempt(
         &store.database,
@@ -529,6 +517,11 @@ async fn create_attempt_inner(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(internal)?;
+    if attempt.state == AttemptState::Held && rollout_arm.is_some() {
+        super::leases::clear_cancelled_holds(&mut tx)
+            .await
+            .map_err(internal)?;
+    }
     admin
         .record(&mut tx, "firmware.attempt.completed", id)
         .await
@@ -537,31 +530,14 @@ async fn create_attempt_inner(
     let attempt = Attempt::load(&store.database, id)
         .await
         .map_err(|_| internal(sqlx::Error::RowNotFound))?;
-    if attempt.state == AttemptState::Held {
-        lease.hold().await.map_err(internal)?;
-    } else {
-        lease.release().await.map_err(internal)?;
+    match attempt.state {
+        AttemptState::Succeeded => lease.release(true).await.map_err(internal)?,
+        AttemptState::Held | AttemptState::Failed => {
+            lease.release(false).await.map_err(internal)?;
+        }
+        _ => return Err(internal(sqlx::Error::RowNotFound)),
     }
     Ok(attempt)
-}
-
-pub(crate) fn plan_digest(
-    device_id: i64,
-    sha256: &str,
-    model: &str,
-    running_version: &str,
-    target_version: &str,
-) -> String {
-    let canonical = format!(
-        "firmware_attempt:v1:{device_id}:{sha256}:{model}:{running_version}:{target_version}"
-    );
-    let digest = Sha256::digest(canonical.as_bytes());
-    let mut encoded = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
 }
 
 pub(super) async fn get_attempt(
@@ -590,12 +566,6 @@ fn internal(_: sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(serde_json::json!({"detail":"Firmware attempt storage failed."})),
     )
-}
-
-async fn stopped(database: &SqlitePool) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT stopped_at IS NOT NULL FROM config_stop WHERE singleton=1")
-        .fetch_one(database)
-        .await
 }
 
 #[cfg(test)]

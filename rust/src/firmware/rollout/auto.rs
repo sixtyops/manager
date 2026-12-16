@@ -226,27 +226,13 @@ async fn has_unresolved_failure(
             SELECT 1 FROM firmware_rollouts r
             WHERE r.scheduled=1
               AND r.status IN ('held','cancelled')
-              AND ((r.status='held' OR r.window_key=?)
-                   AND r.held_reason IS NOT NULL AND r.held_reason!='cutoff'
-                OR EXISTS (SELECT 1 FROM firmware_rollout_devices d
-                           WHERE d.rollout_id=r.id AND d.status='failed'
-                             AND (r.status='held' OR r.window_key=?
-                               OR NOT EXISTS (SELECT 1 FROM firmware_attempts a
-                                              WHERE a.device_id=d.device_id
-                                                AND a.artifact_sha256=d.artifact_sha256
-                                                AND a.model=d.model
-                                                AND a.target_version=d.target_version
-                                                AND a.state='succeeded' AND a.outcome='verified'
-                                                AND a.updated_at>coalesce((SELECT f.updated_at
-                                                                           FROM firmware_attempts f
-                                                                           WHERE f.id=d.attempt_id),r.updated_at)
-                                                AND a.id=(SELECT max(latest.id)
-                                                          FROM firmware_attempts latest
-                                                          WHERE latest.device_id=d.device_id))))
-              )
+              AND (r.status='held' OR r.window_key=?)
+              AND (r.held_reason!='cutoff' OR EXISTS (
+                  SELECT 1 FROM firmware_rollout_devices d
+                  WHERE d.rollout_id=r.id AND d.status='failed'
+              ))
         )",
     )
-    .bind(window_key)
     .bind(window_key)
     .fetch_one(&mut *conn)
     .await?)

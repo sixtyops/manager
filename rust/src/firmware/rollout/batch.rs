@@ -174,6 +174,7 @@ pub(super) async fn execute_wave(
     for candidate in candidates {
         if dispatch::head_is_eligible(
             store,
+            id,
             candidate.device_id,
             &candidate.sha256,
             &candidate.starting_version,

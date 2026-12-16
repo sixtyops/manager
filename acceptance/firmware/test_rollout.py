@@ -277,6 +277,66 @@ def test_rollout_halts_on_failure_and_resume_retries_head_first(target, admin_pa
         assert [entry[0] for entry in writes if entry[1] == "PUT"] == [CPE_IP, AP_IP]
 
 
+def test_version_mismatch_releases_site_for_polling(target, admin_password):
+    requests = []
+    writes = []
+    handlers = {
+        AP_IP: firmware_handler(AP_IP, requests, version=RUNNING, write_attempts=writes),
+        CPE_IP: firmware_handler(CPE_IP, requests, version=RUNNING, write_attempts=writes,
+                                 strict_update=True, role="cpe", installed_version=RUNNING),
+    }
+    with serve_fake_devices(handlers) as fingerprint, target.start(
+        fake_device_ips=(AP_IP, CPE_IP),
+    ) as manager, manager.client() as client:
+        complete_setup(client, admin_password)
+        login(client, "admin", admin_password)
+        window = datetime.now(timezone.utc).date().isoformat()
+        digest = sha256(b"rollout firmware image").hexdigest()
+        rollout, cpe_id, ap_id = prepare_rollout(client, manager, fingerprint, digest,
+                                                 window_key=window)
+        path = f"/api/firmware/rollouts/{rollout['id']}"
+        arm_firmware_attempt(client, rollout["plan_digest"], window)
+        assert client.post(f"{path}/step").status_code == 202
+        deadline = time.monotonic() + 30
+        while True:
+            held = client.get(path).raise_for_status().json()
+            if held["status"] == "held":
+                break
+            assert time.monotonic() < deadline, held
+            time.sleep(0.1)
+        assert held["held_reason"] == "version_mismatch"
+        assert held["held_device_id"] == cpe_id
+        assert writes == [(CPE_IP, "PUT", "/cgi.lua/update"), (CPE_IP, "POST", "/cgi.lua/update")]
+        with sqlite3.connect(manager.db_path) as database:
+            assert database.execute(
+                "SELECT count(*) FROM queue_site_leases WHERE owner GLOB 'firmware-attempt-*'",
+            ).fetchone()[0] == 0
+            assert database.execute(
+                "SELECT json_extract(detail_json,'$.observed_version'), "
+                "json_extract(detail_json,'$.target_version') FROM audit_events "
+                "WHERE action='firmware.attempt.version_mismatch'",
+            ).fetchone() == (RUNNING, TARGET)
+            database.execute(
+                "UPDATE devices SET next_poll_at=0, poll_revision=poll_revision+1 WHERE id IN (?, ?)",
+                (cpe_id, ap_id),
+            )
+        deadline = time.monotonic() + 15
+        while True:
+            with sqlite3.connect(manager.db_path) as database:
+                pending = database.execute(
+                    "SELECT count(*) FROM devices WHERE id IN (?, ?) AND next_poll_at=0",
+                    (cpe_id, ap_id),
+                ).fetchone()[0]
+            if pending == 0:
+                break
+            assert time.monotonic() < deadline, "Polls did not resume for the held site."
+            time.sleep(0.1)
+        assert client.post(f"{path}/resume", json={"resume_key": "without-readback"}).status_code == 409
+        assert client.post(f"{path}/step").status_code == 409
+        assert client.get(path).raise_for_status().json()["status"] == "held"
+        assert len(writes) == 2
+
+
 @pytest.mark.known_bug(
     reason="Python v1 does not implement the v2 Rust /api/firmware/rollouts API.",
     issue="https://github.com/sixtyops/manager/issues/1297",
