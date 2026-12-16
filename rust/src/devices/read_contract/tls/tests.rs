@@ -321,3 +321,53 @@ fn legacy_rsa1024_signature_check_accepts_real_and_rejects_tampered() {
         &sig
     ));
 }
+
+#[test]
+fn legacy_v1_rsa1024_tls12_pss_requires_exact_pin_and_digest_length_salt() {
+    use rustls::{DigitallySignedStruct, SignatureScheme, internal::msgs::codec::Codec};
+
+    let pem = include_str!("testdata/legacy_v1_rsa1024_pss_cert.pem");
+    let leaf = cert_der(pem);
+    let pinned = verifier(Some(fingerprint(pem)));
+    let mut signatures = include_str!("testdata/legacy_v1_rsa1024_pss_sigs.b64").lines();
+    let mut decode_signature = || {
+        let signature = base64::engine::general_purpose::STANDARD
+            .decode(signatures.next().unwrap())
+            .unwrap();
+        let mut wire = Vec::new();
+        SignatureScheme::RSA_PSS_SHA256.encode(&mut wire);
+        wire.extend(u16::try_from(signature.len()).unwrap().to_be_bytes());
+        wire.extend(signature);
+        DigitallySignedStruct::read_bytes(&wire).unwrap()
+    };
+    let valid = decode_signature();
+    let wrong_salt = decode_signature();
+    assert!(verify(&pinned, &leaf, &[]).is_ok());
+    assert!(
+        pinned
+            .verify_tls12_signature(b"hello-handshake", &leaf, &valid)
+            .is_ok()
+    );
+    assert!(
+        pinned
+            .verify_tls12_signature(b"tampered", &leaf, &valid)
+            .is_err()
+    );
+    assert!(
+        pinned
+            .verify_tls12_signature(b"hello-handshake", &leaf, &wrong_salt)
+            .is_err()
+    );
+    for pin in [None, Some([0; 32])] {
+        assert!(
+            verifier(pin)
+                .verify_tls12_signature(b"hello-handshake", &leaf, &valid)
+                .is_err()
+        );
+    }
+    assert!(
+        pinned
+            .verify_tls13_signature(b"hello-handshake", &leaf, &valid)
+            .is_err()
+    );
+}

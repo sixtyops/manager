@@ -2,6 +2,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use reqwest::Client;
+use rsa::{PublicKey, pkcs1::DecodeRsaPublicKey};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{Resumption, verify_server_cert_signed_by_trust_anchor};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
@@ -173,7 +174,7 @@ impl PinVerifier {
 /// extensions, as served by the Tachyon TNS-100. `WebPKI` and ring refuse
 /// this shape, so it is accepted only as an exact pin: capture stops
 /// before any HTTP request, and a pinned read must match the approved
-/// leaf digest. SHA-256 PKCS#1 v1.5 is the only signature allowed.
+/// leaf digest. Its self-signature must use SHA-256 PKCS#1 v1.5.
 fn legacy_v1_rsa1024_key(leaf: &CertificateDer<'_>, now: UnixTime) -> Option<Vec<u8>> {
     let cert = Certificate::from_der(leaf.as_ref()).ok()?;
     let tbs = &cert.tbs_certificate;
@@ -395,13 +396,23 @@ impl ServerCertVerifier for PinVerifier {
         cert: &CertificateDer<'_>,
         signed: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        // ring refuses RSA keys under 2048 bits. Use its legacy verifier
-        // only for the exactly pinned legacy leaf and SHA-256 PKCS#1.
-        if signed.scheme == SignatureScheme::RSA_PKCS1_SHA256
-            && self.pin == Some(Sha256::digest(cert.as_ref()).into())
+        // Tachyon legacy firmware can sign the TLS 1.2 handshake with RSA-PSS.
+        // Scope the weak key exception to the exact pin and validated legacy leaf.
+        if matches!(
+            signed.scheme,
+            SignatureScheme::RSA_PKCS1_SHA256 | SignatureScheme::RSA_PSS_SHA256
+        ) && self.pin == Some(Sha256::digest(cert.as_ref()).into())
             && let Some(key) = legacy_v1_rsa1024_key(cert, UnixTime::now())
         {
-            return if legacy_rsa1024_sha256_verify(&key, message, signed.signature()) {
+            let valid = if signed.scheme == SignatureScheme::RSA_PSS_SHA256 {
+                PublicKey::from_pkcs1_der(&key).is_ok_and(|key| {
+                    key.pss_verify::<Sha256>(message, signed.signature())
+                        .is_ok()
+                })
+            } else {
+                legacy_rsa1024_sha256_verify(&key, message, signed.signature())
+            };
+            return if valid {
                 Ok(HandshakeSignatureValid::assertion())
             } else {
                 Err(CertificateError::BadSignature.into())
