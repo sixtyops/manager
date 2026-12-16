@@ -684,15 +684,6 @@ async fn post_login_hardware_model_overrides_the_sku_hint() {
     }
 }
 
-#[tokio::test]
-async fn accepts_a_logout_with_http_ok_and_success_zero() {
-    let fake = Fake::start("SM", "logout_success_zero");
-    let expected = registered(Role::Cpe);
-    let pin = fake.discover(&expected).await;
-    assert!(fake.poll(&expected, Some(pin)).await.is_ok());
-    fake.assert_traffic(VERIFIED_TRAFFIC);
-}
-
 #[test]
 fn hardware_model_names_map_to_generations() {
     for (name, expected) in [

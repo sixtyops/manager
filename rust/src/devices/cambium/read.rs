@@ -314,8 +314,14 @@ impl Radio<'_> {
                 MAX_STATUS,
             )
             .await?;
-        // ePMP 4.x answers a completed logout with HTTP 200 and success 0.
-        json_reply("logout", &bytes).map(|_| ())
+        let reply = json_reply("logout", &bytes)?;
+        // ePMP 4.6.2 answers success 0 and keeps the session. Fail closed.
+        if flag(reply.get("success"), 1) {
+            Ok(())
+        } else {
+            rejected("logout", Some(StatusCode::OK), Some(&reply));
+            Err(ReadError::InvalidResponse)
+        }
     }
 
     async fn read(

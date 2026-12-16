@@ -167,8 +167,6 @@ class Handler(device.handler()):
         if endpoint == "logout" and "Content-Length" not in self.headers:
             return {"success": 0}, 411
         if endpoint == "logout" and fault == "logout_failed":
-            return {"success": 0}, 500
-        if endpoint == "logout" and fault == "logout_success_zero":
             return {"success": 0}, 200
         if endpoint not in {"get_param", "config_export", "logout"}:
             return {"success": 0}, 404
