@@ -21,6 +21,14 @@ def main():
         }.get(fault, target)
         device = FakeWave("127.0.0.1", firmware=version, target_version=reported,
                           extra_config={"network": {}})
+        if fault == "no_upgrade":
+            device.initial_upgrade = None
+        if fault == "active_upgrade":
+            device.initial_upgrade = {"status": "uploading", "progressPercent": 10}
+        if fault == "ambiguous_upgrade":
+            device.initial_upgrade = {"status": "ready"}
+        if fault == "upload_rejected":
+            device.reject_firmware_upload = True
         if fault == "system_cfg":
             device.system_cfg = (
                 Path(__file__).resolve().parents[2]

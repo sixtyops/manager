@@ -53,6 +53,8 @@ class FakeWave:
     serial_number: str = "fake-wave-serial"
     extra_config: dict | None = None
     system_cfg: bytes | None = None
+    initial_upgrade: dict | None = field(default_factory=lambda: {"status": "idle"})
+    reject_firmware_upload: bool = False
     verified: bool = False
     write_requests: list[str] = field(default_factory=list)
     requests: list[str] = field(default_factory=list)
@@ -71,7 +73,7 @@ class FakeWave:
         stale = None
         token = None
         expires_at = 0
-        upgrade = {"status": "idle"}
+        upgrade = self.initial_upgrade
         incomplete = False
 
         class Handler(BaseHTTPRequestHandler):
@@ -170,6 +172,8 @@ class FakeWave:
                     upgrade = {"status": "idle"}
                     return self.reply(SUCCESS)
                 if request == ("POST", f"{UPGRADE}/direct"):
+                    if device.reject_firmware_upload:
+                        return self.reply({"status": "failed"}, 413)
                     image = multipart_image(self.headers.get("Content-Type", ""), body)
                     if not image:
                         return self.reply({"error": "expected multipart file"}, 400)
@@ -180,12 +184,14 @@ class FakeWave:
                         upgrade = {"status": "failed", "failureReason": "FIRMWARE_INCOMPATIBLE"}
                     return self.reply(SUCCESS)
                 if request == ("GET", UPGRADE):
+                    if upgrade is None:
+                        return self.reply({}, 404)
                     return self.reply(upgrade)
                 if request == ("POST", REBOOT):
                     if json_object(body) != {"timeout": 0}:
                         return self.reply({"error": "expected timeout 0"}, 400)
                     token = None
-                    if upgrade["status"] == "finished":
+                    if upgrade is not None and upgrade.get("status") == "finished":
                         if not device.unconfirmed_activation:
                             stale, running = running, device.target_version
                         upgrade = {"status": "idle"}

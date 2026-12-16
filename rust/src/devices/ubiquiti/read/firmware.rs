@@ -1,4 +1,6 @@
 use reqwest::header::HeaderValue;
+use reqwest::{Response, StatusCode};
+use serde_json::Value;
 use tokio::time::{Instant, sleep};
 
 use crate::{
@@ -7,7 +9,7 @@ use crate::{
 };
 
 use super::{
-    Reader, Result, TOKEN, WaveReadError, WaveReadOutcome,
+    Reader, Result, TOKEN, WaveReadError, WaveReadOutcome, check_http_status, check_json_status,
     firmware_policy::{self as wave_firmware, UpgradeStatus},
 };
 
@@ -68,11 +70,75 @@ impl<G: Future<Output = bool> + Send> Work<'_, G> {
     }
 }
 
-async fn status(reader: &Reader<'_>, token: &HeaderValue) -> Result<UpgradeStatus> {
-    let (_, bytes) = reader
-        .get::<serde_json::Value>("/system/upgrade", Some(token))
-        .await?;
-    UpgradeStatus::parse(&bytes).map_err(|_| ReadError::InvalidResponse.into())
+fn warn_upgrade(step: &str, http_status: u16, upgrade_status: &str) {
+    tracing::warn!(
+        step,
+        http_status,
+        upgrade_status,
+        "ubiquiti.firmware_rejected"
+    );
+}
+
+fn diagnostic_token(bytes: &[u8]) -> &'static str {
+    let Ok(Value::Object(object)) = serde_json::from_slice(bytes) else {
+        return "invalid_json";
+    };
+    match object.get("status") {
+        None => "missing",
+        Some(Value::Null) => "null",
+        Some(Value::String(token)) => match token.as_str() {
+            "" => "empty",
+            "idle" => "idle",
+            "none" => "none",
+            "ready" => "ready",
+            "in_progress" => "in_progress",
+            "running" => "running",
+            "uploading" => "uploading",
+            "finished" => "finished",
+            "failed" => "failed",
+            "error" => "error",
+            _ => "unexpected",
+        },
+        Some(_) => "invalid_type",
+    }
+}
+
+async fn upgrade_json(reader: &Reader<'_>, response: Response, step: &str) -> Result<Vec<u8>> {
+    let http_status = response.status();
+    let code = http_status.as_u16();
+    check_http_status(http_status, true)
+        .inspect_err(|_| warn_upgrade(step, code, "unavailable"))?;
+    let bytes = Reader::body(response, reader.work_deadline)
+        .await
+        .inspect_err(|_| warn_upgrade(step, code, "unavailable"))?;
+    check_json_status(&bytes, true)
+        .inspect_err(|_| warn_upgrade(step, code, diagnostic_token(&bytes)))?;
+    Ok(bytes)
+}
+
+async fn status(
+    reader: &Reader<'_>,
+    token: &HeaderValue,
+) -> Result<(u16, &'static str, UpgradeStatus)> {
+    let request = reader
+        .client
+        .get(reader.url("/system/upgrade"))
+        .header(TOKEN, token.clone());
+    let response = reader
+        .send(request)
+        .await
+        .inspect_err(|_| warn_upgrade("status", 0, "unavailable"))?;
+    let http_status = response.status().as_u16();
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok((http_status, "not_found", UpgradeStatus::Idle));
+    }
+    let bytes = upgrade_json(reader, response, "status").await?;
+    let status_token = diagnostic_token(&bytes);
+    let state = UpgradeStatus::parse(&bytes).map_err(|_| {
+        warn_upgrade("status", http_status, status_token);
+        ReadError::InvalidResponse
+    })?;
+    Ok((http_status, status_token, state))
 }
 
 async fn ready(reader: &Reader<'_>, token: &HeaderValue, versions: Versions<'_>) -> Result<()> {
@@ -83,7 +149,7 @@ async fn ready(reader: &Reader<'_>, token: &HeaderValue, versions: Versions<'_>)
         starting_version: versions.starting,
     };
     loop {
-        let mut state = status(reader, token).await?;
+        let (http_status, status_token, mut state) = status(reader, token).await?;
         if let UpgradeStatus::Finished {
             version: Some(reported),
         } = &mut state
@@ -101,9 +167,15 @@ async fn ready(reader: &Reader<'_>, token: &HeaderValue, versions: Versions<'_>)
                 };
                 tokio::time::timeout_at(reader.work_deadline, sleep(interval))
                     .await
-                    .map_err(|_| ReadError::Deadline)?;
+                    .map_err(|_| {
+                        warn_upgrade("wait_for_image", http_status, status_token);
+                        ReadError::Deadline
+                    })?;
             }
-            _ => return Err(ReadError::InvalidResponse.into()),
+            _ => {
+                warn_upgrade("wait_for_image", http_status, status_token);
+                return Err(ReadError::InvalidResponse.into());
+            }
         }
     }
 }
@@ -117,13 +189,18 @@ async fn execute(
 ) -> Result<()> {
     let write = match step {
         Step::Upload { artifact, filename } => {
-            if status(reader, token).await? != UpgradeStatus::Idle {
+            let (http_status, status_token, state) = status(reader, token).await?;
+            if state != UpgradeStatus::Idle {
+                warn_upgrade("before_upload", http_status, status_token);
                 return Err(ReadError::InvalidResponse.into());
             }
+            let form = upload_form(artifact, filename, "file")
+                .await
+                .inspect_err(|_| warn_upgrade("upload", 0, "unavailable"))?;
             reader
                 .client
                 .post(reader.url("/system/upgrade/direct"))
-                .multipart(upload_form(artifact, filename, "file").await?)
+                .multipart(form)
         }
         Step::Activate => return ready(reader, token, versions).await,
         Step::Reboot => {
@@ -139,10 +216,38 @@ async fn execute(
     if !gate.await {
         return Err(ReadError::InvalidResponse.into());
     }
-    let response = reader.send(write.header(TOKEN, token.clone())).await?;
-    Reader::json(response, true, reader.work_deadline).await?;
+    let request = write.header(TOKEN, token.clone());
     if matches!(step, Step::Upload { .. }) {
-        ready(reader, token, versions).await?;
+        let response = reader
+            .send(request)
+            .await
+            .inspect_err(|_| warn_upgrade("upload", 0, "unavailable"))?;
+        upgrade_json(reader, response, "upload").await?;
+        return ready(reader, token, versions).await;
     }
+    let response = reader.send(request).await?;
+    Reader::json(response, true, reader.work_deadline).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::diagnostic_token;
+
+    #[test]
+    fn upgrade_diagnostics_only_return_allowlisted_tokens() {
+        assert_eq!(
+            diagnostic_token(br#"{"status":"ready","token":"secret-marker"}"#),
+            "ready"
+        );
+        assert_eq!(
+            diagnostic_token(br#"{"status":"secret-marker"}"#),
+            "unexpected"
+        );
+        assert_eq!(
+            diagnostic_token(br#"{"status":{"token":"secret-marker"}}"#),
+            "invalid_type"
+        );
+        assert_eq!(diagnostic_token(b"secret-marker"), "invalid_json");
+    }
 }

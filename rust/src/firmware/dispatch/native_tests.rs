@@ -196,6 +196,30 @@ async fn wave_stages_after_reading_system_cfg() {
 }
 
 #[tokio::test]
+async fn wave_stages_when_upgrade_status_returns_not_found() {
+    let (attempt, writes, _) = attempt(Vendor::Wave("4.1.0"), "no_upgrade", false).await;
+    assert_eq!(attempt.state, AttemptState::Succeeded);
+    assert_eq!(writes.len(), 2);
+}
+
+#[tokio::test]
+async fn wave_never_uploads_over_an_active_or_ambiguous_upgrade() {
+    for fault in ["active_upgrade", "ambiguous_upgrade"] {
+        let (attempt, writes, _) = attempt(Vendor::Wave("4.1.0"), fault, false).await;
+        assert_eq!(attempt.state, AttemptState::Failed);
+        assert_eq!(attempt.outcome.as_deref(), Some("stage_failed"));
+        assert!(writes.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn wave_upload_rejection_never_retries_or_reboots() {
+    let (attempt, writes, _) = attempt(Vendor::Wave("4.1.0"), "upload_rejected", false).await;
+    assert_eq!(attempt.state, AttemptState::Held);
+    assert_eq!(writes, ["POST /api/v1.0/system/upgrade/direct"]);
+}
+
+#[tokio::test]
 async fn wave_4_x_accepts_an_rc_on_a_newer_release() {
     let (attempt, writes, _) = attempt(Vendor::Wave("4.1.0"), "rc_spelling", false).await;
     assert_eq!(attempt.state, AttemptState::Succeeded);

@@ -105,7 +105,7 @@ pub enum UpgradeStatus {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StatusWire {
-    status: String,
+    status: Option<String>,
     #[serde(default)]
     progress_percent: Option<u8>,
     #[serde(default)]
@@ -124,10 +124,24 @@ impl UpgradeStatus {
     /// # Errors
     /// Returns a hold reason when the status cannot be read.
     pub fn parse(body: &[u8]) -> Result<Self, HoldReason> {
+        if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(HoldReason::UnknownStatus("unparseable".into()));
+        }
         let wire: StatusWire = serde_json::from_slice(body)
             .map_err(|_| HoldReason::UnknownStatus("unparseable".into()))?;
-        Ok(match wire.status.as_str() {
-            "idle" => Self::Idle,
+        Ok(match wire.status.as_deref().unwrap_or_default() {
+            "idle" | "none" | "" => {
+                if wire.progress_percent.is_some_and(|percent| percent > 0)
+                    || wire
+                        .metadata
+                        .and_then(|metadata| metadata.version)
+                        .is_some_and(|version| !version.is_empty())
+                    || wire.failure_reason.is_some_and(|reason| !reason.is_empty())
+                {
+                    return Err(HoldReason::UnknownStatus("inconsistent idle".into()));
+                }
+                Self::Idle
+            }
             "in_progress" | "running" | "uploading" => Self::InProgress {
                 percent: wire.progress_percent,
             },
@@ -137,7 +151,7 @@ impl UpgradeStatus {
             "failed" => Self::Failed {
                 reason: wire.failure_reason.unwrap_or_else(|| "unknown".into()),
             },
-            other => return Err(HoldReason::UnknownStatus(other.into())),
+            _ => return Err(HoldReason::UnknownStatus("unexpected".into())),
         })
     }
     fn failed_reason(&self) -> Option<&str> {
@@ -662,6 +676,44 @@ mod tests {
             on_write_error(&LinkError::SessionExpired),
             Step::RefreshAuthThenRead
         );
+    }
+
+    #[test]
+    fn idle_upgrade_status_accepts_an_empty_status_field() {
+        for body in [
+            r#"{"status":"idle"}"#,
+            r#"{"status":"none"}"#,
+            "{}",
+            r#"{"status":null}"#,
+            r#"{"status":""}"#,
+        ] {
+            assert_eq!(
+                UpgradeStatus::parse(body.as_bytes()),
+                Ok(UpgradeStatus::Idle)
+            );
+        }
+    }
+
+    #[test]
+    fn active_and_unexpected_upgrade_statuses_never_parse_as_idle() {
+        for token in ["in_progress", "running", "uploading"] {
+            let body = format!(r#"{{"status":"{token}","progressPercent":12}}"#);
+            assert_eq!(
+                UpgradeStatus::parse(body.as_bytes()),
+                Ok(UpgradeStatus::InProgress { percent: Some(12) })
+            );
+        }
+        for body in [
+            "[]",
+            "null",
+            "",
+            r#"{"status":false}"#,
+            r#"{"status":"ready"}"#,
+            r#"{"progressPercent":12}"#,
+            r#"{"metadata":{"version":"4.1.2"}}"#,
+        ] {
+            assert!(UpgradeStatus::parse(body.as_bytes()).is_err(), "{body}");
+        }
     }
 
     #[test]

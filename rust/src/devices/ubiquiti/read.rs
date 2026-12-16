@@ -350,24 +350,9 @@ impl Reader<'_> {
     }
 
     async fn json(response: Response, authenticated: bool, deadline: Instant) -> Result<Vec<u8>> {
-        if response.status().is_redirection() {
-            return Err(ReadError::Redirect.into());
-        }
-        check_status(response.status().as_u16(), authenticated)?;
-        let invalid = if authenticated {
-            ReadError::InvalidResponse
-        } else {
-            ReadError::Authentication
-        };
+        check_http_status(response.status(), authenticated)?;
         let bytes = Self::body(response, deadline).await?;
-        let status: ProtocolStatus = parse_json_object(&bytes).ok_or(invalid)?;
-        if !authenticated && (status.password_change_required || status.must_change_password) {
-            return Err(WaveReadError::PasswordChangeRequired);
-        }
-        check_status(status.status_code.unwrap_or(200), authenticated)?;
-        if status.error != 0 {
-            return Err(ReadError::Authentication.into());
-        }
+        check_json_status(&bytes, authenticated)?;
         Ok(bytes)
     }
 
@@ -501,6 +486,30 @@ fn verify_model(observed: &Model, expected: &ExpectedIdentity) -> Result<()> {
         || observed.model.trim().is_empty()
     {
         return Err(ReadError::IdentityMismatch.into());
+    }
+    Ok(())
+}
+
+fn check_http_status(status: StatusCode, authenticated: bool) -> Result<()> {
+    if status.is_redirection() {
+        return Err(ReadError::Redirect.into());
+    }
+    check_status(status.as_u16(), authenticated)
+}
+
+fn check_json_status(bytes: &[u8], authenticated: bool) -> Result<()> {
+    let invalid = if authenticated {
+        ReadError::InvalidResponse
+    } else {
+        ReadError::Authentication
+    };
+    let status: ProtocolStatus = parse_json_object(bytes).ok_or(invalid)?;
+    if !authenticated && (status.password_change_required || status.must_change_password) {
+        return Err(WaveReadError::PasswordChangeRequired);
+    }
+    check_status(status.status_code.unwrap_or(200), authenticated)?;
+    if status.error != 0 {
+        return Err(ReadError::Authentication.into());
     }
     Ok(())
 }
