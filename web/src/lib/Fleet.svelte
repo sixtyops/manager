@@ -7,7 +7,7 @@
   import Recovery from './Recovery.svelte';
   import Confirm from './Confirm.svelte';
   import ConfigJob from './ConfigJob.svelte';
-  import { api, time, count, radioUrl } from './api';
+  import { api, time, radioUrl } from './api';
   import { fleetRows, filterRows } from './fleet';
   let { route, admin, viewer, stopped } = $props();
   let editor = $state(),
@@ -53,41 +53,49 @@
   {@const href = radioUrl(d.ip, http)}
   {@const canTrust = admin && d.pending_fingerprint && ['tls', 'ssh'].includes(d.pin_transport)}
   {@const linked = parent && visibleIds.has(parent.id)}
-  <li class="radio" class:child={linked}>
+  <li class="radio" class:parent={d.role === 'ap'} class:child={linked}>
     <div class="address">
+      <span
+        class="health"
+        role="img"
+        title={d.status}
+        aria-label={d.status}
+        class:online={d.status === 'online'}
+        class:offline={d.status === 'offline'}
+      >
+        {#if d.status === 'online'}<Icon name="check" />{:else if d.status === 'offline'}<Icon
+            name="close"
+          />{:else}?{/if}
+      </span>
       {#if href}
         <a {href} target="_blank" rel="noopener noreferrer">
           {http ? 'HTTP · ' : ''}{d.ip} <span aria-hidden="true">↗</span>
         </a>
       {:else}{d.ip}{/if}
-      <small>
-        {d.role.toUpperCase()}{#if d.cpes?.length}
-          · {count(d.cpes.length, 'CPE')}{:else if parent && !linked && !offlineCpes}
-          · AP {parent.ip}{:else if d.role === 'cpe' && !parent}
-          · Unlinked{/if}
-      </small>
+      <span class="role">{d.role.toUpperCase()}</span>
+      {#if linked}<span class="sr-only">AP {parent.ip}</span>{/if}
     </div>
     <div class="info">
-      <span class="model"><VendorMark vendor={d.vendor} />{d.model || 'Unknown model'}</span>
+      <span class="model"><VendorMark vendor={d.vendor} />{d.model || '—'}</span>
       <span class="firmware">
         <span class="version">
-          <Icon name="versions" /><span class="sr-only">Firmware</span>{d.firmware_version || 'Unknown'}
+          <Icon name="versions" /><span class="sr-only">Firmware</span>{d.firmware_version || '—'}
           {#if state === 'On target'}
             <span class="current" role="img" aria-label="On target" title="On target">
               <Icon name="check" />
             </span>
           {/if}
         </span>
-        {#if state !== 'On target'}
-          <small class:gold={state === 'Out of date' || state === 'Above target'}>
-            {state}{target ? ' → ' + target : ''}
-          </small>
+        {#if target && state !== 'On target'}
+          <small class="gold" title={state}><span class="sr-only">{state} </span>→ {target}</small>
+        {:else if !target}
+          <span class="sr-only">{state}</span>
         {/if}
       </span>
       <span class="signals">
-        <span class="health" class:online={d.status === 'online'} class:offline={d.status === 'offline'}>
-          {d.status}
-        </span>
+        {#if parent && !linked && !offlineCpes}<small>
+            AP {parent.ip}
+          </small>{:else if d.role === 'cpe' && !parent}<small>Unlinked</small>{/if}
         {#if d.pending_fingerprint && !canTrust}<span class="badge">Trust pending</span>{/if}
         {#if d.last_error}<span class="badge">{d.last_error.replaceAll('_', ' ')}</span>{/if}
         {#if d.snmp_location_mismatch}<span class="badge">Site mismatch</span>{/if}
@@ -415,30 +423,102 @@
     padding: 0;
   }
   .radio {
+    --indent: 12px;
+    position: relative;
+    isolation: isolate;
     display: grid;
-    grid-template-columns: 174px 1fr 70px;
+    grid-template-columns:
+      minmax(225px, 1.35fr) minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1fr)
+      66px 44px;
     align-items: center;
     gap: 0 8px;
     border-top: 1px solid var(--line);
-    padding: 4px 14px;
+    padding: 5px 6px 5px var(--indent);
   }
-  .child .address {
-    padding-left: 14px;
-    border-left: 2px solid var(--line);
+  .parent {
+    background: color-mix(in srgb, var(--soft) 55%, var(--card-bg));
+  }
+  .address {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .address a,
+  .radio .action {
+    position: relative;
+    z-index: 1;
   }
   .address a {
-    font-family: ui-monospace, monospace;
+    gap: 2px;
+    font-size: 16px;
+    font-weight: 650;
+  }
+  .address a span {
+    font-size: 12px;
+  }
+  .role {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+  .parent .role {
+    color: var(--ink);
+  }
+  .child .address {
+    padding-left: 22px;
+  }
+  .child .address a {
     font-size: 14px;
-    gap: 4px;
+    font-weight: 550;
+  }
+  .child::before,
+  .child:has(+ .child)::after {
+    content: '';
+    position: absolute;
+    top: -1px;
+    left: calc(var(--indent) + 7px);
+    height: 50%;
+    width: 10px;
+    border-left: 1px solid var(--border);
+    border-bottom: 1px solid var(--border);
+    border-bottom-left-radius: 6px;
+  }
+  .child:has(+ .child)::after {
+    height: 100%;
+    border-bottom: 0;
+    border-radius: 0;
+  }
+  .health {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 15px;
+    height: 15px;
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1;
+    border-radius: 50%;
+    background: var(--muted);
+    color: var(--card-bg);
+  }
+  .health :global(svg) {
+    width: 12px;
+    height: 12px;
+    stroke-width: 3;
+  }
+  .health.online {
+    background: var(--success-text);
+  }
+  .health.offline {
+    background: var(--red);
   }
   .info {
-    position: relative;
-    display: grid;
-    grid-template-columns: 1fr 1.15fr 1fr auto;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 0;
-    min-width: 0;
+    display: contents;
+  }
+  .info button {
+    grid-column: 6;
   }
   .info button::before {
     content: '';
@@ -448,37 +528,36 @@
   .info button:hover:not(:disabled) {
     filter: none;
   }
-  .info:hover {
+  .radio:has(.info button:hover) {
     background: var(--soft);
   }
-  .health {
-    display: block;
-    text-transform: capitalize;
+  .radio .action {
+    grid-column: 5;
+    grid-row: 1;
   }
-  .health::before {
-    content: '';
-    display: inline-block;
-    border-radius: 50%;
-    width: 9px;
-    height: 9px;
-    margin-right: 5px;
-    background: var(--muted);
+  .model {
+    font-size: 14px;
   }
-  .online::before {
-    background: var(--success-text);
+  .model :global(svg) {
+    width: 18px;
+    height: 18px;
   }
-  .offline::before {
-    background: var(--red);
+  .firmware {
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .signals {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
   }
   .badge {
-    display: block;
-    width: fit-content;
-    font-size: 13px;
-    padding: 2px 6px;
+    font-size: 12px;
+    padding: 1px 5px;
     border-radius: 6px;
     background: var(--warning-bg);
     color: var(--warning-text);
-    margin-top: 2px;
   }
   .warning {
     grid-column: 1/-1;
@@ -504,70 +583,50 @@
       padding-inline: 10px 4px;
     }
     .radio {
-      position: relative;
-      isolation: isolate;
-      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) 50px;
-      grid-template-rows: minmax(28px, auto) minmax(16px, auto) auto;
-      gap: 0 6px;
-      padding: 2px 5px 5px 10px;
-      font-size: 14px;
+      --indent: 10px;
+      grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) 50px 44px;
+      gap: 0 4px;
+      padding: 6px 2px 6px var(--indent);
     }
     .address {
       grid-area: 1/1/3/2;
-    }
-    .child .address,
-    .child .signals {
-      padding-left: 10px;
-      border-left: 2px solid var(--line);
-    }
-    .address,
-    .signals {
-      display: flex;
-      align-items: center;
-      gap: 2px 6px;
-      flex-wrap: wrap;
-    }
-    .address a,
-    .radio .action {
-      position: relative;
-      z-index: 1;
-      font-size: 13px;
-    }
-    .address a {
-      gap: 2px;
-    }
-    .address small,
-    .badge {
-      font-size: 12px;
-    }
-    .info {
-      display: contents;
+      gap: 0 5px;
     }
     .model {
       grid-area: 1/2;
-    }
-    .signals {
-      grid-area: 3/1;
       font-size: 13px;
     }
     .firmware {
-      grid-area: 2/2/4/3;
-      font-size: 13px;
+      grid-area: 2/2;
+      font-size: 12px;
     }
-    .badge {
-      margin: 0;
-      padding: 1px 4px;
+    .radio:not(:has(.action)) :is(.model, .firmware) {
+      grid-column-end: 4;
+    }
+    .signals {
+      grid-area: 3/1/4/3;
+      padding-left: 20px;
+    }
+    .child .signals {
+      padding-left: 42px;
+    }
+    .child::before {
+      height: 28px;
     }
     .info .iris {
-      grid-area: 1/3/4/4;
-      justify-self: center;
-    }
-    .radio:has(.action) .iris {
-      grid-row: 3;
+      grid-area: 1/4/3/5;
     }
     .radio .action {
       grid-area: 1/3/3/4;
-      padding: 4px 8px;
+      font-size: 13px;
+      padding-inline: 8px;
+    }
+    .version {
+      gap: 2px;
+    }
+    .version :global(svg) {
+      width: 14px;
+      height: 14px;
     }
   }
   @media (max-width: 430px) {

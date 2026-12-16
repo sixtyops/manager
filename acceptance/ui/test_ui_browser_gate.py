@@ -942,14 +942,20 @@ def test_fleet(manager, admin_client, console_page, scheme):
     main = page.get_by_role("main")
     links = main.get_by_role("link")
     expect(links).to_have_count(3)
-    expect(main.get_by_role("img", name="Tachyon")).to_have_count(3)
+    marks = main.get_by_role("img", name="Tachyon")
+    expect(marks).to_have_count(3)
+    assert marks.nth(0).bounding_box()["x"] == marks.nth(1).bounding_box()["x"]
     expect(main.get_by_text("TNA-301", exact=False)).to_have_count(3)
     expect(links.nth(0)).to_have_attribute("href", "https://" + ap + "/")
     expect(links.nth(1)).to_have_attribute("href", "https://" + child + "/")
     expect(links.nth(1)).to_have_attribute("target", "_blank")
     expect(_button(main, "Trust TLS pin for " + ap)).to_be_visible()
     expect(main.get_by_text("connection failed")).to_be_visible()
-    expect(main.get_by_text("Out of date → 1.15.1.55177")).to_be_visible()
+    expect(main.get_by_title("Out of date")).to_contain_text("→ 1.15.1.55177")
+    expect(main.get_by_role("img", name="online", exact=True)).to_have_count(2)
+    expect(main.get_by_role("img", name="offline", exact=True)).to_be_visible()
+    assert links.nth(1).bounding_box()["x"] > links.nth(0).bounding_box()["x"]
+    assert links.nth(2).bounding_box()["x"] == links.nth(0).bounding_box()["x"]
     expect(main.get_by_role("img", name="On target")).to_have_count(2)
     assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == scheme
     assert main.locator("button:visible, a:visible, input:visible").evaluate_all(
