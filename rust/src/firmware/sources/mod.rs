@@ -10,6 +10,7 @@ use tokio::{
 use transport::binary_name;
 mod tachyon;
 mod transport;
+mod wave;
 
 const SYNC_STALE_SECONDS: i64 = 36 * 60 * 60;
 
@@ -61,13 +62,23 @@ pub(super) struct SourceFamily {
     article: &'static str,
 }
 
+impl SourceFamily {
+    pub(super) fn version_key(&self, version: &str) -> Option<[u32; 5]> {
+        if self.vendor == "ubiquiti" {
+            return wave::version_key(version.strip_prefix('v').unwrap_or(version));
+        }
+        let [major, minor, patch, build] = super::policy::components(version)?;
+        Some([major, minor, patch, build, 0])
+    }
+}
+
 trait FirmwareSource: Sync {
     fn families(&self) -> &'static [SourceFamily];
     fn pages(&self) -> &'static str;
     fn binaries(&self) -> &'static str;
     fn parse(&self, family: &'static SourceFamily, html: &str) -> Result<Vec<Release>, Error>;
 }
-static SOURCES: &[&dyn FirmwareSource] = &[&tachyon::Tachyon];
+static SOURCES: &[&dyn FirmwareSource] = &[&tachyon::Tachyon, &wave::Wave];
 
 pub(super) fn families() -> impl Iterator<Item = &'static SourceFamily> {
     SOURCES.iter().flat_map(|s| s.families())
@@ -79,6 +90,7 @@ pub(super) struct Release {
     url: String,
     channel: &'static str,
     checksum: String,
+    auto_download: bool,
 }
 
 impl Release {
@@ -143,6 +155,11 @@ impl Release {
         scheduled: Option<&ScheduledSync<'_>>,
     ) -> Result<bool, Error> {
         let filename = binary_name(source, &self.url)?;
+        if !self.auto_download {
+            let _permit = local_permit(scheduled, store).await?;
+            self.discover(store).await?;
+            return Ok(false);
+        }
         let (new, cached): (bool, bool) = {
             let _permit = local_permit(scheduled, store).await?;
             let existing: Option<(String, String, String, i64, String)> = sqlx::query_as(
