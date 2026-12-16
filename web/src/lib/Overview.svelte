@@ -3,13 +3,12 @@
   import Recovery from './Recovery.svelte';
   import Inventory from './Inventory.svelte';
   import Live from './Live.svelte';
-  import Work from './Work.svelte';
   import Window from './Window.svelte';
   import Trend from './Trend.svelte';
   import Row from './Row.svelte';
   import { api, preview, go, flatten, count } from './api';
   import { fleetHealth, hasHold, nextAction, hasActivity, inWindow, firmwareSummary } from './overview';
-  let { admin, stopped } = $props();
+  let { admin, stopped, recent } = $props();
   let editor = $state();
   const loadFirmware = () =>
     Promise.all([api('firmware/overview'), preview()]).then(([data, plan]) => ({ data, plan }));
@@ -106,9 +105,8 @@
   </Live>
 {/snippet}
 
-{#snippet dashboard(recent)}
+{#snippet dashboard()}
   {@const work = recent?.work}
-  {#if work}<Work {work} now={recent.now_ms} {stopped} />{/if}
   <Live load={loadFirmware} label="firmware status" fallback={summary}>
     {#snippet children(firmware, refresh)}
       {@const { data, plan } = firmware}
@@ -130,14 +128,7 @@
 
 <div class="stack">
   {#if admin}
-    <Live
-      load={() => api('firmware/rollouts')}
-      interval={5000}
-      label="rollout status"
-      fallback={dashboard}
-    >
-      {#snippet children(recent)}{@render dashboard(recent)}{/snippet}
-    </Live>
+    {@render dashboard()}
   {:else}
     {@render summary(null, [], false)}
   {/if}

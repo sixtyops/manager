@@ -5,7 +5,8 @@
   import Confirm from './Confirm.svelte';
   import Arm from './Arm.svelte';
   let { stopped } = $props();
-  let inspect = $state(null),
+  const selected = Number(location.hash.split('/')[1]);
+  let inspect = $state(selected || null),
     dialog,
     notice = $state('');
   const resumeKeys = new Map();
@@ -43,7 +44,7 @@
       <h2>Recent rollouts</h2>
       <button class="iris" onclick={refresh}>Refresh</button>
     </div>
-    {#each data.rollouts as r (r.id)}
+    {#each data.rollouts.toSorted((a, b) => Number(b.id === selected) - Number(a.id === selected)) as r (r.id)}
       {@const active = ['held', 'running', 'queued'].includes(r.status)}
       {@const grant = grantFor(grants, r)}
       <section class="card stack">

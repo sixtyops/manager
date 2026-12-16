@@ -5,12 +5,14 @@
   import Icon from '../lib/Icon.svelte';
   import Load from '../lib/Load.svelte';
   import Stop from '../lib/Stop.svelte';
+  import Work from '../lib/Work.svelte';
   import Overview from '../lib/Overview.svelte';
   import Fleet from '../lib/Fleet.svelte';
   import Firmware from '../lib/Firmware.svelte';
   import Config from '../lib/Config.svelte';
   import More from '../lib/More.svelte';
   let route = $state(currentRoute(location.hash)),
+    recent = $state.raw(null),
     stopped = $state(null),
     main;
   let tab = $derived(section(route));
@@ -32,6 +34,7 @@
         <img src="/static/favicon.svg" alt="" width="26" height="26" />SixtyOps
       </button>
       <span class="account grow">{user.username}<small>{user.role}</small></span>
+      {#if admin && route === 'overview'}<Work bind:recent />{/if}
       <Stop {admin} bind:stopped />
     </header>
     <main tabindex="-1" bind:this={main}>
@@ -57,7 +60,7 @@
           {titles[route]}
         </h1>
         {#if tab === 'overview'}
-          <Overview {admin} {stopped} />
+          <Overview {admin} {stopped} {recent} />
         {:else if tab === 'fleet'}
           <Fleet {route} {admin} {viewer} {stopped} />
         {:else if tab === 'versions'}
