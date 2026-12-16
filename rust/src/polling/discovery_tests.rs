@@ -113,13 +113,18 @@ async fn trust_pending_and_changed_pin_send_no_http() {
 }
 
 #[tokio::test]
-async fn discovery_stops_on_refusal_and_redirect() {
-    for status in [401, 302] {
-        assert!(matches!(
-            probe(Some(pin()), Reply::Status(status)).await,
-            (Err(_), 1)
-        ));
-    }
+async fn discovery_stops_on_refusal_and_refuses_a_total_redirect() {
+    assert!(matches!(
+        probe(Some(pin()), Reply::Status(401)).await,
+        (Err(_), 1)
+    ));
+    // A redirect on a vendor-only path means "not this vendor" (Tachyon
+    // switches redirect unknown paths). Discovery tries the four credential-free
+    // probes, and a device that redirects every path still fails with Redirect.
+    assert!(matches!(
+        probe(Some(pin()), Reply::Status(302)).await,
+        (Err(ReadError::Redirect), 4)
+    ));
 }
 
 #[tokio::test]
