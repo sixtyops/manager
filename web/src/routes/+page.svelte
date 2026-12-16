@@ -50,7 +50,12 @@
         {:else if route !== tab}
           <button class="iris row" onclick={() => go(tab)}>‹ {tabs[tab]}</button>
         {/if}
-        <h1 class:sr-only={route === 'overview' || Object.hasOwn(firmware, route)}>{titles[route]}</h1>
+        <h1
+          class:fleet-title={route === 'fleet'}
+          class:sr-only={route === 'overview' || Object.hasOwn(firmware, route)}
+        >
+          {titles[route]}
+        </h1>
         {#if tab === 'overview'}
           <Overview {admin} {stopped} />
         {:else if tab === 'fleet'}
@@ -75,6 +80,16 @@
 </Load>
 
 <style>
+  @media (max-width: 760px) {
+    .fleet-title {
+      position: absolute;
+      clip-path: inset(50%);
+      height: 1px;
+      width: 1px;
+      overflow: hidden;
+      margin: 0;
+    }
+  }
   .bench-warning {
     display: inline-block;
     background: var(--warning-bg);

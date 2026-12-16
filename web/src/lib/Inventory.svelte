@@ -1,9 +1,11 @@
 <script>
-  import { api } from './api';
+  import { api, VENDOR_LABEL } from './api';
+  import Icon from './Icon.svelte';
   import Confirm from './Confirm.svelte';
-  let { sites, refresh, admin } = $props();
+  let { sites, refresh, admin, viewer = false, details } = $props();
   let dialog,
     asker,
+    radio = $state.raw(null),
     kind = $state(''),
     draft = $state({}),
     pending = $state(false),
@@ -12,6 +14,7 @@
     pin = $state(null),
     failed = $state(false);
   export function open(mode, item = {}) {
+    radio = mode === 'radio' && item.id ? item : null;
     kind = mode;
     draft = {
       id: item.id,
@@ -32,7 +35,11 @@
     pin = null;
     failed = false;
   }
+  export function dismiss() {
+    dialog.close();
+  }
   function close() {
+    radio = null;
     draft.password = '';
     reset();
   }
@@ -63,6 +70,7 @@
     );
   }
   export function remove(item, site = false) {
+    dismiss();
     asker.ask(
       site ? 'Remove site?' : 'Remove radio?',
       site ? item.name : 'Remove ' + item.ip + ' from Manager?',
@@ -146,81 +154,113 @@
   }}
   onclose={close}
 >
-  <form
-    class="stack"
-    onsubmit={(e) => {
-      e.preventDefault();
-      if (!pin) save();
-    }}
-  >
-    <h2 id="inventory-title">{draft.id ? 'Edit' : 'Add'} {kind === 'site' ? 'site' : 'radio'}</h2>
-    <fieldset class="stack" disabled={pending || !!pin} oninput={reset}>
-      {#if kind === 'site'}<label>Site name<input required bind:value={draft.name} /></label>
-      {:else}
-        <label>IP address<input required autocomplete="off" bind:value={draft.ip} /></label>
-        {#if draft.id}
-          <label>
-            Site<select bind:value={draft.site_id} onchange={() => (draft.parent_device_id = null)}>
-              {#each sites as site}<option value={site.id}>{site.name}</option>{/each}
-            </select>
-          </label>
-          <label>
-            Radio role<select bind:value={draft.role}>
-              <option value="ap">AP</option><option value="cpe">CPE</option><option value="router">
-                Router
-              </option>
-            </select>
-          </label>
-          {#if draft.role === 'cpe'}
+  <div class="stack">
+    <div class="between">
+      <h2 id="inventory-title">
+        {viewer ? 'Radio details' : (draft.id ? 'Edit ' : 'Add ') + (kind === 'site' ? 'site' : 'radio')}
+      </h2>
+      <button class="iris close" aria-label="Close" title="Close" disabled={pending} onclick={dismiss}>
+        <Icon name="close" />
+      </button>
+    </div>
+    {#if radio}
+      <span>
+        {radio.ip} · {VENDOR_LABEL[radio.vendor?.toLowerCase()] || radio.vendor}
+        {radio.model} · {radio.status}
+        {#if radio.candidate}<small>Firmware {radio.firmware_version} → {radio.candidate}</small>{/if}
+      </span>
+    {/if}
+    {#if !viewer}
+      <form
+        class="stack"
+        onsubmit={(e) => {
+          e.preventDefault();
+          if (!pin) save();
+        }}
+      >
+        <fieldset class="stack" disabled={pending || !!pin} oninput={reset}>
+          {#if kind === 'site'}<label>Site name<input required bind:value={draft.name} /></label>
+          {:else}
+            <label>IP address<input required autocomplete="off" bind:value={draft.ip} /></label>
+            {#if draft.id}
+              <label>
+                Site<select bind:value={draft.site_id} onchange={() => (draft.parent_device_id = null)}>
+                  {#each sites as site}<option value={site.id}>{site.name}</option>{/each}
+                </select>
+              </label>
+              <label>
+                Radio role<select bind:value={draft.role}>
+                  <option value="ap">AP</option><option value="cpe">CPE</option><option value="router">
+                    Router
+                  </option>
+                </select>
+              </label>
+              {#if draft.role === 'cpe'}
+                <label>
+                  Parent AP<select bind:value={draft.parent_device_id}>
+                    <option value={null}>Unlinked</option>
+                    {#each sites.find((s) => s.id === draft.site_id)?.aps ?? [] as ap}
+                      {#if ap.id !== draft.id}<option value={ap.id}>{ap.ip}</option>{/if}
+                    {/each}
+                  </select>
+                </label>
+              {/if}
+              <small>Leave both fields blank to keep current credentials.</small>
+            {/if}
             <label>
-              Parent AP<select bind:value={draft.parent_device_id}>
-                <option value={null}>Unlinked</option>
-                {#each sites.find((s) => s.id === draft.site_id)?.aps ?? [] as ap}
-                  {#if ap.id !== draft.id}<option value={ap.id}>{ap.ip}</option>{/if}
-                {/each}
-              </select>
+              Radio username<input required={!draft.id} autocomplete="off" bind:value={draft.username} />
+            </label>
+            <label>
+              Radio password<input
+                required={!draft.id}
+                type="password"
+                autocomplete="new-password"
+                bind:value={draft.password}
+              />
             </label>
           {/if}
-          <small>Leave both fields blank to keep current credentials.</small>
+        </fieldset>
+        {#if error}<p role="alert">{error}</p>{/if}
+        {#if pin}
+          <p>
+            Check the {pin.approved_endpoint.pin_transport.toUpperCase()} fingerprint for {pin
+              .approved_endpoint.ip} on port {pin.approved_endpoint.port} against a trusted record.
+          </p>
+          <code>{pin.approved_fingerprint}</code>
+          <button type="button" disabled={pending} onclick={reset}>Edit details</button>
+          <button type="button" class="action" disabled={pending} onclick={() => save('trust')}>
+            Trust and connect
+          </button>
+        {:else}
+          <button class="action" disabled={pending}>
+            {kind === 'site'
+              ? 'Save site'
+              : draft.id
+                ? 'Save radio'
+                : admin
+                  ? 'Check fingerprint'
+                  : 'Add without trust'}
+          </button>
+          {#if failed}<button type="button" disabled={pending} onclick={() => save('untrusted')}>
+              Add without trust
+            </button>{/if}
         {/if}
-        <label>
-          Radio username<input required={!draft.id} autocomplete="off" bind:value={draft.username} />
-        </label>
-        <label>
-          Radio password<input
-            required={!draft.id}
-            type="password"
-            autocomplete="new-password"
-            bind:value={draft.password}
-          />
-        </label>
-      {/if}
-    </fieldset>
-    {#if error}<p role="alert">{error}</p>{/if}
-    {#if pin}
-      <p>
-        Check the {pin.approved_endpoint.pin_transport.toUpperCase()} fingerprint for {pin
-          .approved_endpoint.ip} on port {pin.approved_endpoint.port} against a trusted record.
-      </p>
-      <code>{pin.approved_fingerprint}</code>
-      <button type="button" disabled={pending} onclick={reset}>Edit details</button>
-      <button type="button" class="action" disabled={pending} onclick={() => save('trust')}>
-        Trust and connect
-      </button>
-    {:else}
-      <button class="action" disabled={pending}>
-        {kind === 'site'
-          ? 'Save site'
-          : draft.id
-            ? 'Save radio'
-            : admin
-              ? 'Check fingerprint'
-              : 'Add without trust'}
-      </button>
-      {#if failed}<button type="button" disabled={pending} onclick={() => save('untrusted')}>
-          Add without trust
+        <button type="button" disabled={pending} onclick={() => dialog.close()}>Cancel</button>
+      </form>
+    {/if}
+    {#if radio}
+      {@render details?.(radio)}
+      {#if !viewer}<button class="red row" disabled={pending} onclick={() => remove(radio)}>
+          <Icon name="trash" />Remove radio
         </button>{/if}
     {/if}
-    <button type="button" disabled={pending} onclick={() => dialog.close()}>Cancel</button>
-  </form>
+  </div>
 </dialog>
+
+<style>
+  .close {
+    display: grid;
+    place-items: center;
+    width: 44px;
+  }
+</style>

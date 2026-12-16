@@ -1,4 +1,8 @@
 :root {
+ --vendor-tachyon:#e3122c;--vendor-ubiquiti:#0058c8;--vendor-cambium:#003e77;
+ --night-bg:#101827;--night-card:#1c283b;--night-text:#f1f5fc;--night-muted:#bccbe1;
+ --night-line:#384960;--night-soft:#253f69;--night-link:#99c5ff;--night-red:#ff9ca9;
+ --night-orange:#ffcf83;--night-green:#6de8b3;--night-warning:#49351b;
  --page-bg:var(--bg);--card-bg:#ffffff;--text:var(--ink);
  --primary-fill:var(--iris);--primary-fill-text:var(--card-bg);
  --danger:var(--red);--danger-fill-text:var(--card-bg);
@@ -69,10 +73,6 @@ nav [aria-current]{color:var(--iris);font-weight:650}
 .item:hover,details[open]>summary.inset{background:var(--soft)}
 summary{min-height:44px;list-style:none}
 summary::-webkit-details-marker{display:none}
-.device>summary{padding:10px 14px}
-.device>summary:after{content:'›';font-size:20px;color:var(--muted)}
-.device[open]>summary:after{transform:rotate(90deg)}
-.device[open]>summary{background:var(--soft)}
 .action,.danger{background:var(--iris);color:white;padding:9px 14px;text-align:center;border-radius:12px;font-weight:600}
 .danger{background:var(--red)}
 header .danger,header .action{font-size:14px;padding-inline:12px}
@@ -162,3 +162,16 @@ textarea{font:inherit;font-size:16px;resize:vertical;border:1px solid var(--bord
 .work.held{border-color:var(--orange);background:var(--warning-bg)}
 .work progress{accent-color:var(--iris);width:100%}
 @media(max-width:480px){.curve-options button,.night-bars small{font-size:13px}}
+
+@media(prefers-color-scheme:dark){
+ :root:has(.fleet){
+  color-scheme:dark;background:var(--night-bg);
+  --bg:var(--night-bg);--card-bg:var(--night-card);--ink:var(--night-text);--muted:var(--night-muted);
+  --line:var(--night-line);--soft:var(--night-soft);--iris:var(--night-link);--red:var(--night-red);
+  --orange:var(--night-orange);--success-text:var(--night-green);--warning-bg:var(--night-warning);
+ }
+ :root:has(.fleet) input::placeholder{color:var(--muted)}
+ :root:has(.fleet) :is(header,nav,dialog,.card,.surface,input,select){background:var(--card-bg)}
+ :root:has(.fleet) :is(.action,.danger){color:var(--bg)}
+ :root:has(.fleet) :is(.action,.danger):focus-visible{outline-color:var(--bg)}
+}

@@ -174,9 +174,9 @@ def test_console(manager, admin_client, width, height):
                 click(label, nav)
                 check(label)
                 if label == "Fleet":
-                    main.get_by_role("button", name="North ridge").click()
-                    main.locator("summary").filter(has_text="192.0.2.31").click()
-                    main.locator("summary").filter(has_text="192.0.2.32").click()
+                    _button(main, "Filters").click()
+                    _button(main, "North ridge").click()
+                    expect(main.get_by_role("link", name="192.0.2.31")).to_be_visible()
                     expect(main.get_by_role("link", name="192.0.2.32")).to_have_attribute("href", "https://192.0.2.32/")
                     check(label)
                 if label == "Config":
@@ -280,7 +280,14 @@ def test_console_non_admin(manager, admin_client, admin_password, role):
     from playwright.sync_api import expect
 
     from acceptance.auth import login
+    from acceptance.test_inventory import verify_inventory_recovery
 
+    verify_inventory_recovery(admin_client)
+    site = admin_client.post("/api/sites", json={"name": "North ridge"}).json()["id"]
+    assert admin_client.post("/api/devices", json={
+        "site_id": site, "ip": "192.0.2.31", "model": "TNA-301", "vendor": "tachyon",
+        "role": "ap", "username": "test", "password": "synthetic-device-password",
+    }).status_code == 200
     assert admin_client.post("/api/users", json={
         "username": role, "password": admin_password, "role": role,
     }).status_code == 200
@@ -302,6 +309,18 @@ def test_console_non_admin(manager, admin_client, admin_password, role):
             expect(page.get_by_text("Stop clear")).to_be_visible()
             expect(page.get_by_role("button", name="Global Stop")).to_have_count(0)
             nav = page.get_by_role("navigation", name="Main")
+            _button(nav, "Fleet").click()
+            _button(page, "Filters").click()
+            expect(_button(page, "Out of date")).to_be_disabled()
+            expect(page.get_by_text("Target unavailable")).to_be_visible()
+            _button(page, "Details for 192.0.2.31").click()
+            dialog = page.get_by_role("dialog")
+            expect(dialog).to_be_visible()
+            expect(_button(dialog, "Remove radio")).to_have_count(int(role == "operator"))
+            expect(dialog.get_by_label("Radio password")).to_have_count(int(role == "operator"))
+            _check(page, role + " radio details")
+            page.keyboard.press("Escape")
+            expect(dialog).not_to_be_visible()
             nav.get_by_role("button", name="Firmware").click()
             expect(page.get_by_text("An administrator can review", exact=False)).to_be_visible()
             page.get_by_role("button", name="Timing").click()
@@ -421,7 +440,7 @@ def test_first_update(manager, admin_client, console_page):
       window.pinClicks = 0;
       document.addEventListener("click", () => window.pinClicks++, {capture:true});
     }""")
-    pin = _button(page, "Review TLS pin for 192.0.2.31")
+    pin = _button(page, "Trust TLS pin for 192.0.2.31")
     pin.click()
     expect(dialog).to_contain_text("192.0.2.31 · TLS port 443")
     expect(dialog).to_contain_text("00" * 32)
@@ -627,10 +646,12 @@ def test_first_update(manager, admin_client, console_page):
     issue="https://github.com/sixtyops/manager/issues/1499",
 )
 @pytest.mark.parametrize("console_page", BROWSER_SIZES, indirect=True)
-def test_onboarding(manager, admin_password, console_page):
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_onboarding(manager, admin_password, console_page, scheme):
     from playwright.sync_api import expect
 
     page = console_page
+    page.emulate_media(color_scheme=scheme)
     page.goto(manager.url + "/setup")
     _check(page, "Setup")
     page.get_by_label("Your username").fill("test.admin")
@@ -658,7 +679,7 @@ def test_onboarding(manager, admin_password, console_page):
     _button(page, "Add site").click()
     dialog.get_by_label("Site name").fill("North ridge")
     _button(dialog, "Save site").click()
-    expect(page.get_by_role("button", name="North ridge")).to_be_visible()
+    expect(page.get_by_role("heading", name="North ridge")).to_be_visible()
     for transport, port, ip in [("tls", 443, "192.0.2.31"), ("ssh", 22, "192.0.2.32")]:
         page.route("**/api/devices/probe-tls", lambda route: route.fulfill(json={
             "ip": ip, "pin_transport": transport, "port": port, "fingerprint": "ab" * 32,
@@ -673,18 +694,20 @@ def test_onboarding(manager, admin_password, console_page):
         _button(dialog, "Trust and connect").click()
         expect(dialog).not_to_be_visible()
         page.get_by_label("Find a site or device").fill(ip)
-        summary = page.locator("summary").filter(has_text=ip)
-        summary.click()
-        _button(page, "Edit radio").click()
+        details = _button(page, "Details for " + ip)
+        details.click()
+        expect(dialog.get_by_label("Radio password")).to_have_value("")
+        _check(page, "Edit radio")
         dialog.get_by_role("combobox", name="Site", exact=True).select_option(label="North ridge")
         _button(dialog, "Save radio").click()
         expect(dialog).not_to_be_visible()
         expect(page.get_by_role("heading", name="North ridge")).to_be_visible()
-        if not _button(page, "Remove radio").is_visible():
-            summary.click()
-        _button(page, "Remove radio").click()
+        details.click()
         _button(dialog, "Remove radio").click()
-        expect(summary).to_have_count(0)
+        expect(dialog).to_have_accessible_name("Remove radio?")
+        _check(page, "Remove radio")
+        _button(dialog, "Remove radio").click()
+        expect(details).to_have_count(0)
         page.get_by_label("Find a site or device").clear()
 
     _button(page, "Config").click()
@@ -766,7 +789,7 @@ def test_overview_offline_cpes(manager, admin_client, console_page):
     _check(page, "Offline CPEs with schedule off")
     cpes.click()
     expect(page.get_by_role("heading", name="Offline CPEs")).to_be_visible()
-    expect(page.locator("summary").filter(has_text="192.0.2.1")).to_have_count(2)
+    expect(page.get_by_role("link", name="192.0.2.1")).to_have_count(2)
     expect(page.get_by_text("192.0.2.11", exact=False)).to_have_count(0)
     _check(page, "Offline CPE list")
     _button(page, "Overview").click()
@@ -825,7 +848,7 @@ def test_overview_offline_cpes(manager, admin_client, console_page):
     _check(page, "AP and CPE outages")
     _button(step, "Resolve connectivity").click()
     expect(page.get_by_role("heading", name="Fleet alerts")).to_be_visible()
-    expect(page.locator("summary").filter(has_text="192.0.2.11")).to_be_visible()
+    expect(page.get_by_role("link", name="192.0.2.11")).to_be_visible()
     ap["status"] = "online"
     _button(page, "Overview").click()
     expect(_button(step, "Review updates")).to_be_visible()
@@ -872,3 +895,183 @@ def test_overview_offline_cpes(manager, admin_client, console_page):
     chart.get_by_role("button", name="Earlier").press("Enter")
     expect(chart.locator("li")).to_have_count(6)
     _check(page, "Expanded forecast")
+
+
+@pytest.mark.parametrize("console_page", BROWSER_SIZES, indirect=True)
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_fleet(manager, admin_client, console_page, scheme):
+    import sqlite3
+
+    from playwright.sync_api import expect
+
+    from acceptance.test_inventory import verify_inventory_recovery
+
+    verify_inventory_recovery(admin_client)
+    north, south = [
+        admin_client.post("/api/sites", json={"name": name}).json()["id"]
+        for name in ("North ridge", "South ridge")
+    ]
+    fields = {
+        "site_id": north, "model": "TNA-301", "vendor": "tachyon",
+        "username": "test", "password": "synthetic-device-password", "role": "ap",
+    }
+    ap, child, other = "192.0.2.31", "192.0.2.32", "192.0.2.33"
+    parent = admin_client.post("/api/devices", json={**fields, "ip": ap}).json()["id"]
+    assert admin_client.post("/api/devices", json={
+        **fields, "ip": child, "role": "cpe", "parent_device_id": parent,
+    }).status_code == 200
+    assert admin_client.post("/api/devices", json={
+        **fields, "ip": other, "site_id": south,
+    }).status_code == 200
+    with sqlite3.connect(manager.db_path) as db:
+        db.execute("UPDATE devices SET observed_at=unixepoch(), measured_status='online', "
+                   "poll_revision=poll_revision+1, next_poll_at=unixepoch()+3600, last_error=NULL, "
+                   "firmware_version='1.15.1 rev 55177'")
+        db.execute("UPDATE devices SET pending_fingerprint=zeroblob(32), pin_transport='tls' WHERE ip=?", (ap,))
+        db.execute("UPDATE devices SET measured_status='offline', last_error='connection_failed', "
+                   "firmware_version='1.9.0.11000' WHERE ip=?", (child,))
+    page = console_page
+    page.emulate_media(color_scheme=scheme)
+    page.context.add_cookies([{
+        "name": "session_id", "value": admin_client.cookies["session_id"], "url": manager.url,
+    }])
+    page.route("**/api/firmware/releases", lambda route: route.fulfill(json={"families": [{
+        "vendor": "tachyon", "models": ["TNA-301"], "target": {"version": "1.15.1.55177"},
+    }]}))
+    page.goto(manager.url + "/#fleet")
+    main = page.get_by_role("main")
+    links = main.get_by_role("link")
+    expect(links).to_have_count(3)
+    marks = main.get_by_role("img", name="Tachyon")
+    expect(marks).to_have_count(3)
+    assert marks.nth(0).bounding_box()["x"] == marks.nth(1).bounding_box()["x"]
+    expect(main.get_by_text("TNA-301", exact=False)).to_have_count(3)
+    expect(links.nth(0)).to_have_attribute("href", "https://" + ap + "/")
+    expect(links.nth(1)).to_have_attribute("href", "https://" + child + "/")
+    expect(links.nth(1)).to_have_attribute("target", "_blank")
+    expect(_button(main, "Trust TLS pin for " + ap)).to_be_visible()
+    expect(main.get_by_text("connection failed")).to_be_visible()
+    expect(main.get_by_role("img", name="Firmware candidate 1.15.1.55177")).to_be_visible()
+    expect(main.get_by_text("1.15.1.55177", exact=False)).to_have_count(0)
+    for row, status in zip(main.get_by_role("listitem").all(), ["Untrusted", "Disconnected", "Connected"], strict=True):
+        icon = row.get_by_role("img", name=status, exact=True)
+        expect(icon).to_be_visible()
+        assert icon.bounding_box()["x"] < row.get_by_role("link").bounding_box()["x"]
+    assert links.nth(1).bounding_box()["x"] > links.nth(0).bounding_box()["x"]
+    assert links.nth(2).bounding_box()["x"] == links.nth(0).bounding_box()["x"]
+    expect(main.get_by_role("img", name="On target")).to_have_count(2)
+    assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == scheme
+    assert main.locator("button:visible, a:visible, input:visible").evaluate_all(
+        "(nodes) => nodes.every(n => n.getBoundingClientRect().height >= 44)"
+    )
+    assert page.get_by_role("navigation").evaluate("""nav => {
+        const rect = nav.getBoundingClientRect();
+        return nav.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + 10));
+    }""")
+    _check(page, "Fleet " + scheme)
+    if output := os.environ.get("MANAGER_UI_SCREENSHOT_DIR"):
+        Path(output).mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(Path(output) / f"fleet-{page.viewport_size['width']}-{scheme}.png"))
+    if page.viewport_size["width"] == 466:
+        bottom = page.get_by_role("navigation").bounding_box()["y"]
+        for row in main.get_by_role("listitem").all():
+            box = row.bounding_box()
+            assert box["y"] + box["height"] <= bottom
+            row.get_by_role("link").click(trial=True)
+    _button(main, "Details for " + child).click()
+    expect(page.get_by_role("dialog")).to_contain_text(child)
+    expect(page.get_by_role("dialog")).to_contain_text("Firmware 1.9.0.11000 → 1.15.1.55177")
+    page.keyboard.press("Escape")
+    toggle = main.get_by_role("button", name="Filters")
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    expect(_button(main, "Offline")).not_to_be_visible()
+    toggle.click()
+    expect(toggle).to_have_attribute("aria-expanded", "true")
+    _check(page, "Fleet filters " + scheme)
+    for name, matches in [
+        ("Needs attention", [ap, child]), ("Offline", [child]), ("Needs trust", [ap]),
+        ("Out of date", [child]), ("All", [ap, child, other]), ("South ridge", [other]),
+        ("All sites", [ap, child, other]),
+    ]:
+        _button(main, name).click()
+        expect(links).to_have_count(len(matches))
+        for ip in matches:
+            expect(main.get_by_role("link", name=ip)).to_be_visible()
+    _button(main, "Offline").click()
+    _button(main, "North ridge").click()
+    toggle.click()
+    expect(toggle).to_contain_text("2")
+    expect(links).to_have_count(1)
+    toggle.click()
+    _button(main, "All").click()
+    _button(main, "All sites").click()
+    toggle.click()
+    search = main.get_by_role("searchbox")
+    search.fill(child)
+    expect(links).to_have_count(1)
+    expect(main.get_by_text("AP " + ap, exact=False)).to_be_visible()
+    search.clear()
+    page.evaluate("""() => {
+        window.pinClicks = 0;
+        document.addEventListener("click", () => window.pinClicks++, {capture:true});
+    }""")
+    pin = _button(main, "Trust TLS pin for " + ap)
+    pin.click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_contain_text("00" * 32)
+    _check(page, "Trust fingerprint " + scheme)
+    _button(dialog, "Trust radio").click()
+    expect(pin).to_have_count(0)
+    expect(dialog).not_to_be_visible()
+    assert page.evaluate("window.pinClicks") == 2
+    with sqlite3.connect(manager.db_path) as db:
+        assert db.execute("SELECT pending_fingerprint, pinned_fingerprint FROM devices WHERE ip=?", (ap,)).fetchone() == (None, bytes(32))
+
+
+@pytest.mark.parametrize("console_page", BROWSER_SIZES, indirect=True)
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_fleet_vendor_marks(manager, admin_client, console_page, scheme):
+    from playwright.sync_api import expect
+
+    from acceptance.test_inventory import verify_inventory_recovery
+
+    verify_inventory_recovery(admin_client)
+    page = console_page
+    page.emulate_media(color_scheme=scheme)
+    page.context.add_cookies([{
+        "name": "session_id", "value": admin_client.cookies["session_id"], "url": manager.url,
+    }])
+    models = {
+        "Tachyon": "TNA-301", "Cambium": "ePMP 3000", "Ubiquiti": "Wave AP",
+        "MikroTik": "L009", "Other vendor": "Bridge",
+    }
+    site = {
+        "id": 1, "name": "North ridge", "routers": [], "switches": [], "unlinked_cpes": [],
+        "aps": [{"id": i, "site_id": 1, "ip": f"192.0.2.{i}", "cpes": [], "role": "ap",
+                 "vendor": vendor.lower(), "model": model, "status": "online"}
+                for i, (vendor, model) in enumerate(models.items(), 1)],
+    }
+    router, switch = site["aps"][-2:]
+    del router["cpes"], switch["cpes"]
+    site["routers"] = [{**router, "role": "router"}]
+    site["switches"] = [{**switch, "role": "switch"}]
+    site["aps"] = site["aps"][:3]
+    page.route("**/api/topology", lambda route: route.fulfill(json={"sites": [site]}))
+    page.goto(manager.url + "/#fleet")
+    main = page.get_by_role("main")
+    for vendor in ("Tachyon", "Cambium", "Ubiquiti", "MikroTik"):
+        expect(main.get_by_role("img", name=vendor, exact=True)).to_be_visible()
+    expect(main.get_by_text("other vendor", exact=False)).to_be_visible()
+    expect(main.get_by_role("listitem")).to_have_count(5)
+    expect(main.get_by_role("listitem").filter(has_text="North ridge")).to_have_count(0)
+    assert main.get_by_role("link").evaluate_all("(links) => links.map(a => a.hostname)") == [
+        f"192.0.2.{i}" for i in (4, 5, 1, 2, 3)
+    ]
+    _check(page, "Vendor marks " + scheme)
+    if output := os.environ.get("MANAGER_UI_SCREENSHOT_DIR"):
+        Path(output).mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(Path(output) / f"vendors-{page.viewport_size['width']}-{scheme}.png"))
+    main.get_by_role("searchbox").fill("UBIQUITI")
+    expect(main.get_by_role("link")).to_have_count(1)
+    _button(main, "Details for 192.0.2.3").click()
+    expect(page.get_by_role("dialog")).to_contain_text("Ubiquiti Wave AP")
