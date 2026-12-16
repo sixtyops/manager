@@ -161,7 +161,10 @@ async fn logs_out_when_login_body_fails_after_session_headers() {
 }
 
 fn registered(role: Role) -> ExpectedIdentity {
-    assert!(role != Role::Router, "ePMP fixtures cover AP and CPE only");
+    assert!(
+        !matches!(role, Role::Router | Role::Switch),
+        "ePMP fixtures cover AP and CPE only"
+    );
     ExpectedIdentity {
         model: "ePMP AX".to_owned(),
         verified_serial: None,

@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
+use crate::devices::registry::find_model;
 use crate::read_contract::{Credential, Identity, ReadError, ReadOutcome, Role, Target};
 use tls::{PinVerifier, Refusal};
 
@@ -243,6 +244,9 @@ async fn read_identity(
     #[cfg(not(feature = "bench"))]
     let _ = pinned_serial;
     let system: SystemStatus = status(client, base, "system", cookie, verifier, deadline).await?;
+    if let Some(switch) = switch_identity(&system.system) {
+        return Ok(switch);
+    }
     let wireless_document: Value =
         status(client, base, "wireless,zones", cookie, verifier, deadline).await?;
     #[cfg(feature = "bench")]
@@ -298,6 +302,24 @@ async fn read_identity(
             peers: parse_peers(&wireless_document),
         },
         uptime,
+    ))
+}
+
+/// A registered switch model has no radios and reports no wireless VAP, so its
+/// identity comes from the system status alone. Other models return `None`.
+fn switch_identity(system: &System) -> Option<(Identity, Option<f64>)> {
+    find_model("tachyon", &system.model).filter(|spec| spec.roles == [Role::Switch])?;
+    let identity = Identity {
+        model: system.model.clone(),
+        serial: system.serial.clone(),
+        role: Role::Switch,
+        firmware: normalize_firmux(&system.version.firmux),
+        interface_macs: Vec::new(),
+        peers: None,
+    };
+    Some((
+        identity,
+        system.uptime.as_f64().filter(|value| *value >= 0.0),
     ))
 }
 
@@ -600,5 +622,38 @@ mod tests {
         macs.sort_unstable();
         macs.dedup();
         assert_eq!(macs, ["02:00:00:00:00:01", "02:00:00:00:00:02"]);
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    const SWITCH_SYSTEM: &str =
+        include_str!("../../../../tests/fixtures/tachyon/switch_system.json");
+
+    fn system(model: &str) -> System {
+        let mut document: Value = serde_json::from_str(SWITCH_SYSTEM).unwrap();
+        document["system"]["model"] = model.into();
+        document["system"]["version"] = serde_json::json!({"firmux": "1.2.3 rev 456"});
+        serde_json::from_value::<SystemStatus>(document)
+            .unwrap()
+            .system
+    }
+
+    #[test]
+    fn tns_100_is_a_switch_without_wireless() {
+        let (identity, uptime) = switch_identity(&system("TNS-100")).unwrap();
+        assert!(uptime.is_none());
+        assert_eq!(identity.role, Role::Switch);
+        assert_eq!(identity.model, "TNS-100");
+        assert_eq!(identity.firmware, normalize_firmux("1.2.3 rev 456"));
+        assert!(identity.peers.is_none() && identity.interface_macs.is_empty());
+    }
+
+    #[test]
+    fn radios_and_unknown_models_never_read_as_switches() {
+        assert!(switch_identity(&system("TNA-301")).is_none());
+        assert!(switch_identity(&system("TNS-999")).is_none());
     }
 }

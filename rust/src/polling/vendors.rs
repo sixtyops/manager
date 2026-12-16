@@ -140,16 +140,23 @@ async fn identify(
                 })?;
         match response.status() {
             reqwest::StatusCode::OK => return Ok(vendor),
+            // A redirect on a vendor-only path means "not this vendor": some
+            // embedded servers (Tachyon switches) redirect every unknown path.
+            // It never identifies a device. The Tachyon probe below still
+            // refuses a device that redirects everything, and every
+            // authenticated read refuses redirects.
             reqwest::StatusCode::NOT_FOUND => (),
+            status if status.is_redirection() => (),
             reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
                 return Err(ReadError::Authentication);
             }
-            status if status.is_redirection() => return Err(ReadError::Redirect),
             _ => return Err(ReadError::InvalidResponse),
         }
     }
-    if crate::mikrotik::identify(&client, &base, &verifier).await? {
-        return Ok("mikrotik");
+    match crate::mikrotik::identify(&client, &base, &verifier).await {
+        Ok(true) => return Ok("mikrotik"),
+        Ok(false) | Err(ReadError::Redirect) => (),
+        Err(error) => return Err(error),
     }
     crate::tachyon_reader::identify(&client, &base, &verifier).await?;
     Ok("tachyon")
@@ -290,5 +297,128 @@ mod tests {
             Ok((crate::read_contract::ReadOutcome::Verified { .. }, _))
         ));
         assert!(!matches!(result, Err(ReadError::IdentityMismatch)));
+    }
+
+    /// Serve one TLS endpoint that behaves like a Tachyon switch (Xavante):
+    /// `/cgi.lua/status` answers 401, every other path answers 302.
+    /// With `redirect_all`, every path answers 302.
+    #[expect(
+        deprecated,
+        reason = "The pinned reader uses ring for the static build."
+    )]
+    async fn xavante(redirect_all: bool) -> (SocketAddr, crate::read_contract::Fingerprint) {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn der(pem: &str) -> Vec<u8> {
+            let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+            base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .unwrap()
+        }
+        let cert = der(include_str!(
+            "../devices/read_contract/tls/testdata/ee_cert.pem"
+        ));
+        let key = der(include_str!(
+            "../devices/read_contract/tls/testdata/ee_key.pem"
+        ));
+        let pin: crate::read_contract::Fingerprint = Sha256::digest(&cert).into();
+        let tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(cert)],
+            rustls::pki_types::PrivateKeyDer::try_from(key).unwrap(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls));
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&request);
+                    let path = line.split_whitespace().nth(1).unwrap_or("");
+                    let reply = if !redirect_all && path.starts_with("/cgi.lua/status") {
+                        let body = r#"{"statusCode":401,"description":"Unauthorized"}"#;
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        "HTTP/1.1 302 Found\r\nLocation: index.html?h=1\r\nContent-Length: 8\r\nConnection: close\r\n\r\nredirect".to_owned()
+                    };
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (address, pin)
+    }
+
+    #[tokio::test]
+    async fn discovery_identifies_a_tachyon_switch_that_redirects_unknown_paths() {
+        let (address, pin) = xavante(false).await;
+        let vendor = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::identify(address, pin),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(vendor, Ok("tachyon")));
+    }
+
+    #[tokio::test]
+    async fn discovery_still_refuses_a_device_that_redirects_everything() {
+        let (address, pin) = xavante(true).await;
+        let vendor = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::identify(address, pin),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(vendor, Err(ReadError::Redirect)));
+    }
+
+    #[tokio::test]
+    async fn authenticated_tachyon_read_still_refuses_a_redirect() {
+        use crate::read_contract::{Credential, ExpectedIdentity, Role, Target};
+
+        let (address, pin) = xavante(true).await;
+        let expected = ExpectedIdentity {
+            model: "TNS-100".into(),
+            role: Role::Switch,
+            verified_serial: None,
+        };
+        let target = Target {
+            address,
+            approved_pin: Some(pin),
+            expected: &expected,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        };
+        let credential = Credential {
+            username: "u",
+            password: "p",
+        };
+        let result = super::poll("tachyon", target, &credential).await;
+        assert!(matches!(result, Err(ReadError::Redirect)));
     }
 }
