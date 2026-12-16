@@ -144,11 +144,20 @@ async fn wave_reads_ap_and_cpe_and_returns_raw_export() {
         let WaveReadOutcome::Verified {
             identity,
             observed_at,
+            platform,
             native_export,
         } = result
         else {
             unreachable!("approved fake certificate must allow the poll");
         };
+        assert_eq!(
+            platform,
+            if role == Role::Ap {
+                Some("MGMP.ipq807x")
+            } else {
+                None
+            }
+        );
         assert_eq!(identity.model, model);
         assert_eq!(identity.serial, "FIXTURE-SERIAL");
         assert_eq!(identity.role, role);

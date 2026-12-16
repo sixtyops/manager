@@ -55,8 +55,25 @@ The radio exports `system.cfg` as plain text. Do not parse that file as JSON.
 The linked JSON fixtures contain the scrubbed `config_json.native` object
 from each Manager backup. All three had the same keys.
 
+### Identify the running platform
+
+After a verified poll and logout, check the debug event
+`ubiquiti.running_platform`. The reader checks the build in authenticated
+`GET /api/v1.0/device` against the short `identification.firmwareVersion`.
+If `identification.firmware` is missing, malformed, unknown or inconsistent,
+the event reports `unknown`. Inventory keeps the short version.
+
+The [Wave catalog source](../../rust/src/firmware/sources/wave.rs) uses
+MGMP for the AP and AP Micro and GMC for the Nano. Check each radio directly.
+An AP Micro reported `MGMP.ipq807x` and listed MGMP in
+`capabilities.device.supportedFirmwares[]`. Its peer report showed
+`GMC.ipq5018`. A peer report alone cannot verify the CPE platform.
+
+The reader also recognizes `GMP.ipq806x` for diagnostics. The catalog
+excludes GMP. Check [the 4.1.2 withdrawal](https://uisp.community.ui.com/releases/Wave-PTMP-PTP-4-1-2/4889b22a-24f0-4e06-98a0-a7437e1def31)
+before selecting an image. A successful poll cannot prove traffic flow.
+
 ## Known Hardware Quirks
 
 - Real `Wave-AP-Micro` firmware omits `identification.serialNumber` and exposes only `identification.mac` (`#1379`).
 - Real Wave config exports can omit the `services` object and place location under `/system/location` (`#1381`).
-- Live Wave APs report platform identifiers such as `MGMP.ipq807x` on authenticated reads.

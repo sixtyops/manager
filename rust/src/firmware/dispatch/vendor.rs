@@ -133,6 +133,7 @@ impl Context {
                         identity,
                         observed_at,
                         native_export,
+                        ..
                     } => Ok((
                         ReadOutcome::Verified {
                             identity,

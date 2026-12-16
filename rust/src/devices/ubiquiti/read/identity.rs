@@ -19,6 +19,39 @@
 //! identity; the `wave-mac:` namespace cannot collide with raw
 //! serials or mutable MAC aliases.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Running {
+    #[serde(flatten)]
+    pub(super) model: super::Model,
+    pub(super) serial_number: Option<String>,
+    pub(super) mac: Option<String>,
+    pub(super) firmware_version: String,
+    #[serde(default)]
+    firmware: serde_json::Value,
+}
+
+impl Running {
+    pub(super) fn platform(&self) -> Option<&'static str> {
+        static BUILD: LazyLock<Option<Regex>> = LazyLock::new(|| {
+            Regex::new(r"\A([0-9]+\.[0-9]+\.[0-9]+(?:-(?:RC|BETA)[0-9]*)?)(?:\.[0-9a-f]{8}\.[0-9]{6}\.[0-9]{4})?\z").ok()
+        });
+        let (prefix, build) = self.firmware.as_str()?.split_once(".v")?;
+        let version = BUILD.as_ref()?.captures(build)?.get(1)?.as_str();
+        if !version.eq_ignore_ascii_case(&self.firmware_version) {
+            return None;
+        }
+        ["MGMP.ipq807x", "GMC.ipq5018", "GMP.ipq806x"]
+            .into_iter()
+            .find(|known| *known == prefix)
+    }
+}
+
 /// Resolve the verified serial from the device-reported fields.
 ///
 /// A non-empty trimmed `serial_number` wins and is returned trimmed.
@@ -93,7 +126,54 @@ pub(super) fn normalize_unicast_mac(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_hardware_identity;
+    use super::{Running, resolve_hardware_identity};
+    use serde_json::{Value, json};
+
+    fn platform(firmware: &Value, version: &str) -> Option<&'static str> {
+        serde_json::from_value::<Running>(json!({
+            "family": "wave", "model": "Wave-AP",
+            "firmware": firmware, "firmwareVersion": version,
+        }))
+        .unwrap()
+        .platform()
+    }
+
+    #[test]
+    fn known_builds_identify_platform_even_for_preview_or_withdrawn_versions() {
+        assert_eq!(
+            platform(&json!("GMC.ipq5018.v4.1.2.df6966da.261019.0949"), "4.1.2"),
+            Some("GMC.ipq5018")
+        );
+        assert_eq!(
+            platform(&json!("GMP.ipq806x.v4.1.2"), "4.1.2"),
+            Some("GMP.ipq806x")
+        );
+        assert_eq!(
+            platform(
+                &json!("MGMP.ipq807x.v4.1.3-RC2.e2f9ef36.261204.1502"),
+                "4.1.3-rc2"
+            ),
+            Some("MGMP.ipq807x")
+        );
+    }
+
+    #[test]
+    fn unknown_or_inconsistent_builds_leave_the_platform_unset() {
+        for value in [
+            Value::Null,
+            json!(true),
+            json!({"prefix": "MGMP.ipq807x"}),
+            json!("MGMP.ipq807x.v4.1.1"),
+            json!("MGMP.ipq807x.v4.1.2.bad"),
+            json!("MGMP.ipq5018.v4.1.2"),
+            json!("XGMP.ipq806x.v4.1.2"),
+            json!("MW.ipq53xx.v4.1.2"),
+            json!("GMC.ipq5018.v4.1.2 extra"),
+        ] {
+            assert_eq!(platform(&value, "4.1.2"), None);
+        }
+        assert_eq!(platform(&json!("MGMP.ipq807x.vbad"), "bad"), None);
+    }
 
     #[test]
     fn serial_takes_precedence() {
