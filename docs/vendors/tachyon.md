@@ -21,9 +21,14 @@ For detailed recovery signals, bridge tables, and dual-address behavior, see [do
 
 | Hardware and firmware | Self-signed leaf observed on hardware | TLS 1.2 handshake signature |
 | --- | --- | --- |
-| Radio through `1.15.1` (stable `1.15.1.55177`) | Stock X.509 v1, RSA-1024, no extensions. `O=8DEVICES UAB`, `CN=8DEVICES Products Root CA` | `rsa_pss_rsae_sha256` (`SignatureScheme::RSA_PSS_SHA256`) |
+| Radio through `1.15.1` (stable `1.15.1.55177`) | Stock X.509 v1, RSA-1024, no extensions. `O=8DEVICES UAB`, `CN=8DEVICES Products Root CA` | `rustls` negotiates `rsa_pss_rsae_sha384` (`SignatureScheme::RSA_PSS_SHA384`). Default `openssl s_client` negotiates `rsa_pss_rsae_sha256` (`SignatureScheme::RSA_PSS_SHA256`). |
 | Radio from `1.15.2` (beta `1.15.2.55273`) | Per-device certificate. `O=Tachyon Networks Inc`, `CN=<serial>` | Not recorded |
 | `TNS-100` switch | X.509 v1, RSA-1024 | `RSA_PKCS1_SHA256` |
+
+On `1.15.1.55177`, the client's `signature_algorithms` order matters.
+`rustls` offers `RSA_PSS_SHA512`, `RSA_PSS_SHA384`, then `RSA_PSS_SHA256`.
+The 1024-bit key cannot fit a TLS RSA-PSS signature with SHA-512, so the
+radio selects SHA-384. [Test both client orders](../vendor-onboarding.md#tls-checks-before-driver-development-and-deployment).
 
 Every upgrade or downgrade between `1.15.1` and `1.15.2` changes the radio's
 TLS leaf certificate on reboot. Steady-state polls and config writes fail

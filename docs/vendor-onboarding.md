@@ -117,24 +117,30 @@ For every TLS vendor, inspect live hardware on **both current stable and target
 firmware** before you write or deploy a driver for a new vendor or firmware
 version. Follow the [hardware SOP](dev-hardware-validation.md).
 
-1. Set `endpoint` to the lab device's `host:port`. Run both commands for TLS 1.2.
-   Repeat with `-tls1_3` for TLS 1.3. Record any unsupported protocol.
+1. Set `endpoint` to the lab device's `host:port`. Inspect the leaf, then compare
+   the OpenSSL default with the `rustls` RSA preference order. Run these commands
+   for TLS 1.2. Repeat with `-tls1_3` for TLS 1.3. Record any unsupported protocol.
 
    ```sh
    openssl s_client -connect "$endpoint" -tls1_2 </dev/null |
      openssl x509 -noout -text -sha256 -fingerprint
    openssl s_client -connect "$endpoint" -tls1_2 </dev/null 2>&1 |
      grep -E 'Peer (signing digest|signature type)'
+   openssl s_client -connect "$endpoint" -tls1_2 \
+     -sigalgs rsa_pss_rsae_sha512:rsa_pss_rsae_sha384:rsa_pss_rsae_sha256:rsa_pkcs1_sha256 </dev/null 2>&1 |
+     grep -E 'Peer (signing digest|signature type)'
    ```
 
 2. Record the leaf's X.509 version, key type and size, extensions and SHA-256
    fingerprint. Compare fingerprints on the same device to detect rotation.
-3. Record the negotiated handshake scheme from `Peer signature type` and the
+3. For each client order, record the scheme from `Peer signature type` and the
    signing digest. The certificate's `Signature Algorithm` describes the
    certificate signature only.
 4. Unit-test the observed certificates, handshake schemes and pin changes
    before deployment to dev or production. For example, [Tachyon](vendors/tachyon.md#tls-certificates-and-handshake-signatures)
-   uses X.509 v1 RSA-1024 keys with both RSA-PSS and PKCS#1 v1.5 signatures.
+   radios on `1.15.1.55177` negotiate RSA-PSS SHA-256 with default OpenSSL
+   and RSA-PSS SHA-384 with `rustls`. The RSA-1024 key cannot fit TLS RSA-PSS
+   SHA-512. The `TNS-100` switch uses PKCS#1 v1.5 with SHA-256.
 
 ## 7. Anti-Reinvention Checks (`scripts/lint_vendors.py`)
 
