@@ -174,7 +174,8 @@ def test_console(manager, admin_client, width, height):
                 click(label, nav)
                 check(label)
                 if label == "Fleet":
-                    main.get_by_role("button", name="North ridge", exact=True).click()
+                    _button(main, "Filters").click()
+                    _button(main, "North ridge").click()
                     expect(main.get_by_role("link", name="192.0.2.31")).to_be_visible()
                     expect(main.get_by_role("link", name="192.0.2.32")).to_have_attribute("href", "https://192.0.2.32/")
                     check(label)
@@ -309,6 +310,7 @@ def test_console_non_admin(manager, admin_client, admin_password, role):
             expect(page.get_by_role("button", name="Global Stop")).to_have_count(0)
             nav = page.get_by_role("navigation", name="Main")
             _button(nav, "Fleet").click()
+            _button(page, "Filters").click()
             expect(_button(page, "Out of date")).to_be_disabled()
             expect(page.get_by_text("Target unavailable")).to_be_visible()
             _button(page, "Details for 192.0.2.31").click()
@@ -677,7 +679,7 @@ def test_onboarding(manager, admin_password, console_page, scheme):
     _button(page, "Add site").click()
     dialog.get_by_label("Site name").fill("North ridge")
     _button(dialog, "Save site").click()
-    expect(page.get_by_role("button", name="North ridge", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="North ridge")).to_be_visible()
     for transport, port, ip in [("tls", 443, "192.0.2.31"), ("ssh", 22, "192.0.2.32")]:
         page.route("**/api/devices/probe-tls", lambda route: route.fulfill(json={
             "ip": ip, "pin_transport": transport, "port": port, "fingerprint": "ab" * 32,
@@ -945,10 +947,10 @@ def test_fleet(manager, admin_client, console_page, scheme):
     expect(links.nth(0)).to_have_attribute("href", "https://" + ap + "/")
     expect(links.nth(1)).to_have_attribute("href", "https://" + child + "/")
     expect(links.nth(1)).to_have_attribute("target", "_blank")
-    expect(main.get_by_text("Trust pending")).to_be_visible()
+    expect(_button(main, "Trust TLS pin for " + ap)).to_be_visible()
     expect(main.get_by_text("connection failed")).to_be_visible()
     expect(main.get_by_text("Out of date → 1.15.1.55177")).to_be_visible()
-    expect(main.get_by_text("On target")).to_have_count(2)
+    expect(main.get_by_role("img", name="On target")).to_have_count(2)
     assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == scheme
     assert main.locator("button:visible, a:visible, input:visible").evaluate_all(
         "(nodes) => nodes.every(n => n.getBoundingClientRect().height >= 44)"
@@ -970,6 +972,12 @@ def test_fleet(manager, admin_client, console_page, scheme):
         _button(main, "Details for " + child).click()
         expect(page.get_by_role("dialog")).to_contain_text(child)
         page.keyboard.press("Escape")
+    toggle = main.get_by_role("button", name="Filters")
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    expect(_button(main, "Offline")).not_to_be_visible()
+    toggle.click()
+    expect(toggle).to_have_attribute("aria-expanded", "true")
+    _check(page, "Fleet filters " + scheme)
     for name, matches in [
         ("Needs attention", [ap, child]), ("Offline", [child]), ("Needs trust", [ap]),
         ("Out of date", [child]), ("All", [ap, child, other]), ("South ridge", [other]),
@@ -979,6 +987,15 @@ def test_fleet(manager, admin_client, console_page, scheme):
         expect(links).to_have_count(len(matches))
         for ip in matches:
             expect(main.get_by_role("link", name=ip)).to_be_visible()
+    _button(main, "Offline").click()
+    _button(main, "North ridge").click()
+    toggle.click()
+    expect(toggle).to_contain_text("2")
+    expect(links).to_have_count(1)
+    toggle.click()
+    _button(main, "All").click()
+    _button(main, "All sites").click()
+    toggle.click()
     search = main.get_by_role("searchbox")
     search.fill(child)
     expect(links).to_have_count(1)

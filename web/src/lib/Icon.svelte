@@ -1,5 +1,6 @@
 <script module>
   const paths = {
+    filter: 'M3 4h18l-7 8v6l-4 2v-8z',
     refresh: 'M20 5v6h-6M4 19v-6h6M20 11a8 8 0 0 0-14-4M4 13a8 8 0 0 0 14 4',
     add: 'M5 12h14M12 5v14',
     addSite:

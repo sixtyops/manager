@@ -14,6 +14,7 @@
     dialog,
     job = $state(null);
   let query = $state(''),
+    filtersOpen = $state(false),
     selected = $state(null),
     filter = $state('All');
   let term = $derived(query.trim().toLowerCase());
@@ -50,6 +51,7 @@
   {@const { d, parent, target, state } = row}
   {@const http = d.last_error === 'https_disabled'}
   {@const href = radioUrl(d.ip, http)}
+  {@const canTrust = admin && d.pending_fingerprint && ['tls', 'ssh'].includes(d.pin_transport)}
   {@const linked = parent && visibleIds.has(parent.id)}
   <li class="radio" class:child={linked}>
     <div class="address">
@@ -59,7 +61,7 @@
         </a>
       {:else}{d.ip}{/if}
       <small>
-        {d.role.toUpperCase()}{#if d.cpes}
+        {d.role.toUpperCase()}{#if d.cpes?.length}
           · {count(d.cpes.length, 'CPE')}{:else if parent && !linked && !offlineCpes}
           · AP {parent.ip}{:else if d.role === 'cpe' && !parent}
           · Unlinked{/if}
@@ -70,20 +72,23 @@
       <span class="firmware">
         <span class="version">
           <Icon name="versions" /><span class="sr-only">Firmware</span>{d.firmware_version || 'Unknown'}
-        </span>
-        <small class:gold={state === 'Out of date' || state === 'Above target'}>
           {#if state === 'On target'}
-            <span class="current"><Icon name="check" />On target</span>
-          {:else}
-            {state}{target ? ' → ' + target : ''}
+            <span class="current" role="img" aria-label="On target" title="On target">
+              <Icon name="check" />
+            </span>
           {/if}
-        </small>
+        </span>
+        {#if state !== 'On target'}
+          <small class:gold={state === 'Out of date' || state === 'Above target'}>
+            {state}{target ? ' → ' + target : ''}
+          </small>
+        {/if}
       </span>
       <span class="signals">
         <span class="health" class:online={d.status === 'online'} class:offline={d.status === 'offline'}>
           {d.status}
         </span>
-        {#if d.pending_fingerprint}<span class="badge">Trust pending</span>{/if}
+        {#if d.pending_fingerprint && !canTrust}<span class="badge">Trust pending</span>{/if}
         {#if d.last_error}<span class="badge">{d.last_error.replaceAll('_', ' ')}</span>{/if}
         {#if d.snmp_location_mismatch}<span class="badge">Site mismatch</span>{/if}
       </span>
@@ -96,7 +101,7 @@
         <Icon name="chev" tone="details" />
       </button>
     </div>
-    {#if admin && d.pending_fingerprint && ['tls', 'ssh'].includes(d.pin_transport)}
+    {#if canTrust}
       <button
         class="action"
         aria-label={'Trust ' + d.pin_transport.toUpperCase() + ' pin for ' + d.ip}
@@ -114,6 +119,7 @@
 <Live {load} label="sites">
   {#snippet children(data, refresh)}
     {@const site = data.sites.find((s) => s.id === selected)}
+    {@const filterCount = Number(filter !== 'All') + Number(!!site)}
     {@const groups = data.groups
       .filter((g) => !site || g.site === site)
       .map((g) => ({ ...g, visible: filterRows(g.rows, active, term) }))
@@ -173,11 +179,24 @@
           <Icon name="search" />
           <input
             type="search"
-            placeholder="Site or device"
+            placeholder="Search"
             aria-label="Find a site or device"
             bind:value={query}
           />
         </div>
+        {#if route === 'fleet' || data.sites.length}
+          <button
+            class="filter-toggle row iris"
+            aria-expanded={filtersOpen}
+            aria-controls="fleet-filters"
+            onclick={() => (filtersOpen = !filtersOpen)}
+          >
+            <Icon name="filter" />Filters
+            {#if filterCount}<span class="total">
+                {filterCount}<span class="sr-only"> active</span>
+              </span>{/if}
+          </button>
+        {/if}
         <button class="iris icon-button" aria-label="Refresh" title="Refresh" onclick={refresh}>
           <Icon name="refresh" />
         </button>
@@ -190,8 +209,8 @@
           >
             <Icon name="addSite" />
           </button>
-          <button class="action row" onclick={() => editor.open('radio')}>
-            <Icon name="add" />Add radio
+          <button class="action row" aria-label="Add radio" onclick={() => editor.open('radio')}>
+            <Icon name="add" />Radio
           </button>
         {/if}
       </div>
@@ -200,30 +219,32 @@
           Firmware targets unavailable. <button class="iris" onclick={refresh}>Retry</button>
         </div>
       {/if}
-      {#if route === 'fleet'}
-        <div class="chips wrap" role="group" aria-label="Device status">
-          {#each filters as [name, icon, label]}
-            <button
-              aria-label={name}
-              aria-pressed={filter === name}
-              disabled={name === 'Out of date' && (!admin || data.targetError)}
-              onclick={() => (filter = name)}
-            >
-              {#if icon}<Icon name={icon} />{/if}{label}
-            </button>
-          {/each}
-        </div>
-      {/if}
-      {#if data.sites.length}
-        <div class="chips sites" role="group" aria-label="Sites">
-          <button aria-pressed={!site} onclick={() => (selected = null)}>All sites</button>
-          {#each data.sites as s (s.id)}
-            <button aria-pressed={site === s} onclick={() => (selected = site === s ? null : s.id)}>
-              {s.name}
-            </button>
-          {/each}
-        </div>
-      {/if}
+      <div id="fleet-filters" hidden={!filtersOpen}>
+        {#if route === 'fleet'}
+          <div class="chips wrap" role="group" aria-label="Device status">
+            {#each filters as [name, icon, label]}
+              <button
+                aria-label={name}
+                aria-pressed={filter === name}
+                disabled={name === 'Out of date' && (!admin || data.targetError)}
+                onclick={() => (filter = name)}
+              >
+                {#if icon}<Icon name={icon} />{/if}{label}
+              </button>
+            {/each}
+          </div>
+        {/if}
+        {#if data.sites.length}
+          <div class="chips sites" role="group" aria-label="Sites">
+            <button aria-pressed={!site} onclick={() => (selected = null)}>All sites</button>
+            {#each data.sites as s (s.id)}
+              <button aria-pressed={site === s} onclick={() => (selected = site === s ? null : s.id)}>
+                {s.name}
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
       {#each groups as group (group.site.id)}
         {@const visibleIds = new Set(group.visible.map((row) => row.d.id))}
         <section class="surface">
@@ -290,6 +311,17 @@
     justify-content: center;
     width: 44px;
     flex: none;
+  }
+  .filter-toggle {
+    gap: 4px;
+    padding-inline: 6px;
+    border-radius: 12px;
+  }
+  .filter-toggle[aria-expanded='true'] {
+    background: var(--soft);
+  }
+  .chips + .chips {
+    margin-top: 4px;
   }
   .toolbar .action {
     gap: 4px;
@@ -461,7 +493,7 @@
       flex-wrap: wrap;
     }
     .toolbar .search {
-      min-width: 120px;
+      min-width: 100px;
     }
     .chips button {
       min-width: 44px;
@@ -539,6 +571,12 @@
     }
   }
   @media (max-width: 430px) {
+    .filter-toggle {
+      padding-inline: 2px;
+    }
+    .filter-toggle :global(svg) {
+      display: none;
+    }
     .chips.wrap button {
       flex: 1;
       padding-inline: 3px;
