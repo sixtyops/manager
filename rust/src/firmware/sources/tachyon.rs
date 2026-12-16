@@ -101,6 +101,7 @@ impl FirmwareSource for Tachyon {
                 channel,
                 version: full,
                 checksum,
+                auto_download: true,
                 url,
             });
             Ok(())

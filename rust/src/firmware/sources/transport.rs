@@ -5,6 +5,9 @@ use rustls::pki_types::pem::PemObject as _;
 use std::{net::IpAddr, sync::Arc, time::Duration};
 use tokio::sync::OnceCell;
 
+pub(super) const WAVE_API: &str = "https://fw-update.ui.com/api/firmware?filter=eq~~platform~~wave&limit=500&filter=eq~~product~~";
+pub(super) const WAVE_DOWNLOAD: &str = "https://fw-download.ubnt.com/data/";
+
 static SYSTEM_TLS: OnceCell<Arc<rustls::ClientConfig>> = OnceCell::const_new();
 
 pub(super) fn binary_name<'a>(source: &dyn FirmwareSource, url: &'a str) -> Result<&'a str, Error> {

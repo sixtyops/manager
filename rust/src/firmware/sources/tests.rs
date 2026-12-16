@@ -542,3 +542,4 @@ async fn automatic_windows_keep_the_reserve_and_use_verified_history() {
     let (_, changed) = call(app, "GET", PREVIEW, None).await;
     assert_eq!(changed["curve"]["planned"], 1);
 }
+mod wave_source;

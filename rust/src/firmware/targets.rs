@@ -1,5 +1,5 @@
 use super::{
-    Admin, Error, Store, policy,
+    Admin, Error, Store,
     sources::{self, SourceFamily},
 };
 use axum::{Extension, Json, extract::State};
@@ -46,7 +46,7 @@ impl Catalog {
             .find(|r| r.downloaded && r.channel == "stable")
     }
     fn downgrade_required(&self, version: &str, running: &[(String, String)]) -> bool {
-        let older = |other: &str| policy::components(version) < policy::components(other);
+        let older = |other: &str| self.family.version_key(version) < self.family.version_key(other);
         self.latest().is_some_and(|r| older(&r.version))
             || self.target().is_some_and(|r| older(&r.version))
             || running
@@ -88,7 +88,7 @@ pub(super) async fn catalog(
     .bind(family.family)
     .fetch_all(&mut *conn)
     .await?;
-    releases.sort_by_key(|image| std::cmp::Reverse(policy::components(&image.version)));
+    releases.sort_by_key(|image| std::cmp::Reverse(family.version_key(&image.version)));
     let value: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key=?")
         .bind(key(family))
         .fetch_optional(conn)
