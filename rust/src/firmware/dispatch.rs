@@ -30,6 +30,7 @@ use super::{
 };
 
 mod driver;
+mod pin_rotation;
 mod readback;
 pub(super) use readback::readback;
 mod reconnect;
@@ -80,6 +81,8 @@ struct Context {
     pin: Fingerprint,
     expected: ExpectedIdentity,
     secret: DeviceSecret,
+    secret_id: String,
+    secret_version: i64,
 }
 
 impl Context {
@@ -112,14 +115,7 @@ impl Context {
         ),
         crate::read_contract::ReadError,
     > {
-        crate::tachyon_reader::firmware::Session::connect(
-            self.address,
-            self.pin,
-            &self.expected,
-            &self.credential(),
-            Instant::now() + timeout,
-        )
-        .await
+        self.connect_pinned(self.pin, timeout).await
     }
 }
 
@@ -130,6 +126,7 @@ struct Dispatch {
     gate: WriteGate,
     stage_started: AtomicBool,
     pre_update_uptime: Mutex<Option<f64>>,
+    reconnect_trust: Mutex<pin_rotation::ReconnectTrust>,
 }
 
 pub(super) type Admission =
@@ -488,6 +485,7 @@ async fn create_attempt_inner(
         gate,
         stage_started: AtomicBool::new(false),
         pre_update_uptime: Mutex::new(None),
+        reconnect_trust: Mutex::default(),
     };
     let stage_result = stage::stage_attempt(
         &store.database,
@@ -568,12 +566,6 @@ fn internal(_: sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(serde_json::json!({"detail":"Firmware attempt storage failed."})),
     )
-}
-
-async fn stopped(database: &SqlitePool) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT stopped_at IS NOT NULL FROM config_stop WHERE singleton=1")
-        .fetch_one(database)
-        .await
 }
 
 #[cfg(test)]

@@ -137,8 +137,8 @@ where
                 }
             }
             Ok(Err(ReadError::Transport)) => dropped = true,
+            Ok(Err(ReadError::IdentityMismatch)) | Err(_) => return Err(()),
             Ok(Err(_)) => {}
-            Err(_) => return Err(()),
         }
         sleep_until((Instant::now() + backoff).min(deadline)).await;
         backoff = backoff

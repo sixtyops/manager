@@ -18,7 +18,8 @@ BOOTBANK = "/cgi.lua/bootbank"
 def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
                      peer=None, reject_upload=lambda: False, on_upload=lambda: None,
                      write_attempts=None, strict_update=False, fail_config_read=False,
-                     role="ap", reboot_delay_reads=0, installed_version=None, system_reads=None):
+                     role="ap", reboot_delay_reads=0, installed_version=None, system_reads=None,
+                     on_reboot=lambda: None, rebooted_serial=None):
     base = FakeTachyon(ip, version).handler()
     active, backup = [1, version], [2, version]
     uptime = 2**30
@@ -66,6 +67,7 @@ def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
             active, backup = [backup[0], pending_version], active
             uptime //= 2
             pending_version = None
+            on_reboot()
 
         def do_GET(self):
             nonlocal pre_reboot_reads
@@ -92,7 +94,9 @@ def firmware_handler(ip, requests, *, model="TNA-301", version="1.0.0",
                     self.reply(json.dumps(config).encode())
             elif self.path == "/cgi.lua/status?type=system":
                 self.reply(json.dumps({"system": {
-                    "model": model, "serial": f"acceptance-{number}",
+                    "model": model,
+                    "serial": (rebooted_serial if rebooted_serial and uptime < 2**30
+                               else f"acceptance-{number}"),
                     "version": {"firmux": active[1]}, "uptime": uptime,
                 }}).encode())
             elif self.path == BOOTBANK:

@@ -3,12 +3,14 @@
 from hashlib import sha256
 from datetime import datetime, timezone
 import sqlite3
+from threading import Event
 import time
 
 import pytest
 
 from acceptance.auth import login
 from acceptance.fakes import serve_fake_devices
+from acceptance.fakes.server import _tls_context
 from acceptance.fakes.tachyon_firmware import firmware_handler
 from acceptance.safety.arming import arm_firmware_attempt
 
@@ -264,3 +266,66 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
         refused = client.post("/api/firmware/attempts", json={"device_id": device_id, "sha256": digest}, timeout=300)
         assert refused.status_code == 409
         assert len(writes) == writes_before_stop
+
+
+@pytest.mark.parametrize("result", ["verified", "wrong-serial", "wrong-version"])
+def test_tachyon_rotates_pin_only_after_verified_firmware(target, manager, admin_client, result):
+    client = admin_client
+    ip = "127.0.0.1"
+    target_version = "1.15.1.55177"
+    rotated = Event()
+    new_context, new_pin = _tls_context()
+    fake = firmware_handler(
+        ip, [], version=RUNNING, strict_update=True, on_reboot=rotated.set,
+        rebooted_serial="other-radio" if result == "wrong-serial" else None,
+        installed_version=RUNNING if result == "wrong-version" else None,
+    )
+    with serve_fake_devices({ip: fake}, tls_rotation=(new_context, rotated)) as old_pin:
+        device_id, _ = register_fake(client, ip, target.name, old_pin)
+        content = b"firmware with a replacement certificate"
+        digest = sha256(content).hexdigest()
+        assert upload(client, IMAGE, content).status_code == 200
+        client.post(APPROVE, json={
+            "sha256": digest, "vendor": "tachyon", "model": "TNA-301",
+            "running_version": RUNNING, "target_version": target_version,
+        }).raise_for_status()
+        window = datetime.now(timezone.utc).date().isoformat()
+        plan = f"firmware_attempt:v1:{device_id}:{digest}:TNA-301:{RUNNING}:{target_version}"
+        arm_firmware_attempt(client, sha256(plan.encode()).hexdigest(), window)
+        with sqlite3.connect(manager.db_path) as database:
+            database.execute("UPDATE devices SET next_poll_at=unixepoch()+300 WHERE id=?", (device_id,))
+        attempt = client.post("/api/firmware/attempts", json={"device_id": device_id, "sha256": digest},
+                              timeout=45).raise_for_status().json()
+        assert rotated.is_set()
+        with sqlite3.connect(manager.db_path) as database:
+            pin, = database.execute(
+                "SELECT lower(hex(pinned_fingerprint)) FROM devices WHERE id=?", (device_id,),
+            ).fetchone()
+            rotations = database.execute(
+                "SELECT json_extract(detail_json,'$.old_fingerprint'), "
+                "json_extract(detail_json,'$.new_fingerprint') FROM audit_events "
+                "WHERE action='device.tls_pin.rotated_during_firmware' AND target=?",
+                (str(device_id),),
+            ).fetchall()
+        if result != "verified":
+            assert attempt["state"] == "held"
+            assert attempt["outcome"] == {
+                "wrong-serial": "reconnect_failed", "wrong-version": "version_mismatch",
+            }[result]
+            assert pin == old_pin
+            assert rotations == []
+            return
+        assert (attempt["state"], attempt["outcome"]) == ("succeeded", "verified")
+        assert pin == new_pin
+        assert rotations == [(old_pin, new_pin)]
+        deadline = time.monotonic() + 15
+        while True:
+            with sqlite3.connect(manager.db_path) as database:
+                observation = database.execute(
+                    "SELECT firmware_version, measured_status, last_error, pending_fingerprint "
+                    "FROM devices WHERE id=?", (device_id,),
+                ).fetchone()
+            if observation == (target_version, "online", None, None):
+                break
+            assert time.monotonic() < deadline, observation
+            time.sleep(0.1)
