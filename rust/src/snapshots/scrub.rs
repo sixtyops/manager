@@ -115,10 +115,8 @@ pub(crate) fn extract_snmp_location(vendor: &str, config: &Value) -> Option<Stri
         "/system/location",
         "/general/location",
     ];
-    const CAMBIUM: [&str; 2] = [
-        "/device_props/snmpSystemLocation",
-        "/device_props/sysLocation",
-    ];
+    // `native_export` stores the ePMP `device_props` object as `native`.
+    const CAMBIUM: [&str; 2] = ["/snmpSystemLocation", "/sysLocation"];
     const UBIQUITI: [&str; 2] = ["/services/snmpAgent/location", "/system/location"];
     let vendor = vendor.to_ascii_lowercase();
     let mut paths: Vec<&str> = Vec::new();
@@ -497,14 +495,14 @@ mod tests {
         assert_eq!(
             extract_snmp_location(
                 "cambium",
-                &json!({"device_props": {"snmpSystemLocation": "Cambium Site"}})
+                &json!({"vendor": "cambium", "native": {"snmpSystemLocation": "Cambium Site"}})
             ),
             Some("Cambium Site".into())
         );
         assert_eq!(
             extract_snmp_location(
                 "Cambium ePMP",
-                &json!({"device_props": {"sysLocation": "EPMP Site"}})
+                &json!({"native": {"sysLocation": "EPMP Site"}})
             ),
             Some("EPMP Site".into())
         );
@@ -533,7 +531,7 @@ mod tests {
         assert_eq!(
             extract_snmp_location(
                 "tachyon",
-                &json!({"device_props": {"snmpSystemLocation": "Wrong Vendor Loc"}})
+                &json!({"native": {"snmpSystemLocation": "Wrong Vendor Loc"}})
             ),
             None
         );
@@ -541,7 +539,7 @@ mod tests {
         assert_eq!(
             extract_snmp_location(
                 "unknown",
-                &json!({"device_props": {"sysLocation": "Fallback Loc"}})
+                &json!({"native": {"sysLocation": "Fallback Loc"}})
             ),
             Some("Fallback Loc".into())
         );
@@ -647,16 +645,14 @@ mod tests {
 
     #[test]
     fn native_scrub_preserves_snmp_location_fields() {
-        let export = Map::from_iter([
-            ("_manager_vendor".into(), Value::String("cambium".into())),
-            (
-                "native".into(),
-                json!({"device_props": {"snmpSystemLocation": "Cambium Site", "password": "x"}}),
-            ),
-        ]);
+        let export = crate::snapshots::native_export(
+            "cambium",
+            br#"{"success":1,"device_props":{"snmpSystemLocation":"Cambium Site","password":"x"}}"#,
+        )
+        .unwrap();
         let payload = scrub(export, 1, &[7; 32]).unwrap();
         assert_eq!(
-            payload.config["native"]["device_props"]["snmpSystemLocation"],
+            payload.config["native"]["snmpSystemLocation"],
             "Cambium Site"
         );
         assert_eq!(

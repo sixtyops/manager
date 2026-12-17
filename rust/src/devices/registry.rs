@@ -281,7 +281,7 @@ mod tests {
             ("tachyon", json!({"general": {"location": "Site A"}})),
             (
                 "cambium",
-                json!({"device_props": {"snmpSystemLocation": "Site A"}}),
+                json!({"native": {"snmpSystemLocation": "Site A"}}),
             ),
             (
                 "ubiquiti",
