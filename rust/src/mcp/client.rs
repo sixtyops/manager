@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use thiserror::Error;
 
 pub(crate) const REDACTED: &str = "[redacted]";
@@ -194,6 +194,8 @@ pub(crate) fn is_sensitive_key(key: &str) -> bool {
         || normalized.contains("credential")
         || normalized.contains("community")
         || normalized.contains("psk")
+        || normalized.contains("webhook")
+        || normalized.contains("privatekey")
         || normalized.contains("passphrase")
         || matches!(
             normalized.as_str(),
@@ -379,20 +381,19 @@ impl ManagerClient {
         } else {
             (status, text)
         };
-        let mut parsed: Value = serde_json::from_str(&text)
-            .unwrap_or_else(|_| json!({ "detail": scrub_text(&text, &self.secrets()) }));
-        scrub_value(&mut parsed, &self.secrets());
-        if status.is_success() {
-            Ok(parsed)
-        } else {
-            let detail = parsed
-                .get("detail")
-                .and_then(Value::as_str)
-                .map_or_else(String::new, |value| format!(": {value}"));
-            Err(CallError(format!(
-                "Manager {path} failed with HTTP {}{detail}",
+        let degraded = path == "/healthz" && status == reqwest::StatusCode::SERVICE_UNAVAILABLE;
+        if !status.is_success() && !degraded {
+            return Err(CallError(format!(
+                "Manager {path} failed with HTTP {}",
                 status.as_u16()
-            )))
+            )));
         }
+        let mut parsed: Value = serde_json::from_str(&text)
+            .map_err(|_| CallError(format!("Manager {path} returned invalid JSON.")))?;
+        if degraded && parsed["status"] != "degraded" {
+            return Err(CallError("Manager /healthz failed with HTTP 503".into()));
+        }
+        scrub_value(&mut parsed, &self.secrets());
+        Ok(parsed)
     }
 }
