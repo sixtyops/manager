@@ -16,7 +16,12 @@ static SYSTEM_TLS: OnceCell<Arc<rustls::ClientConfig>> = OnceCell::const_new();
 
 pub(super) fn binary_name<'a>(source: &dyn FirmwareSource, url: &'a str) -> Result<&'a str, Error> {
     let path = url.strip_prefix(source.binaries()).ok_or(Error::Vendor)?;
-    if path.strip_suffix(".bin").is_none() || !path.split('/').all(policy::filename) {
+    let supported = if source.binaries() == super::cambium::IMAGES {
+        path.strip_suffix(".img").is_some() || path.strip_suffix(".tar.gz").is_some()
+    } else {
+        path.strip_suffix(".bin").is_some()
+    };
+    if !supported || !path.split('/').all(policy::filename) {
         return Err(Error::Vendor);
     }
     path.rsplit('/').next().ok_or(Error::Vendor)

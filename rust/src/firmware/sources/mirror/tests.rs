@@ -155,3 +155,21 @@ async fn wrong_digest_leaves_no_release_or_artifact() {
     let count:i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM firmware_releases) + (SELECT count(*) FROM firmware_artifacts)").fetch_one(&store.database).await.unwrap();
     assert_eq!(count, 0);
 }
+
+#[test]
+fn cambium_mirror_prereleases_cannot_become_automatic_stable_targets() {
+    let mut row = entry();
+    row["family"] = json!("epmp-ac");
+    for (version, channel) in [
+        ("5.13-RC1", "rc"),
+        ("5.13-beta2", "beta"),
+        ("5.13-RC2", "stable"),
+    ] {
+        row["version"] = json!(version);
+        row["channel"] = json!(channel);
+        let rows = parse(&json!({"releases":[row]}).to_string()).unwrap();
+        assert_eq!(rows[0].channel, "beta");
+    }
+    row["version"] = json!("5.12.0");
+    assert!(parse(&json!({"releases":[row]}).to_string()).is_err());
+}

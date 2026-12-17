@@ -118,11 +118,10 @@ pub(super) async fn catalog(
     .bind(family.family)
     .fetch_all(&mut *conn)
     .await?;
-    if family.vendor == "cambium" {
-        let model = crate::devices::registry::models_for_vendor(family.vendor)
+    if family.vendor == "cambium"
+        && let Some(spec) = crate::devices::registry::models_for_vendor(family.vendor)
             .find(|spec| spec.family == family.family)
-            .map(|spec| spec.model)
-            .ok_or(Error::Missing)?;
+    {
         let uploaded = sqlx::query_as::<_, Image>(
             "SELECT p.target_version AS version,p.sha256,'uploaded' AS channel,
                 1 AS downloaded,a.filename,a.size
@@ -132,15 +131,14 @@ pub(super) async fn catalog(
              HAVING count(DISTINCT p.sha256)=1",
         )
         .bind(family.vendor)
-        .bind(model)
+        .bind(spec.model)
         .fetch_all(&mut *conn)
         .await?;
         for image in uploaded {
-            if !releases
-                .iter()
-                .any(|release| release.version == image.version)
-            {
-                releases.push(image);
+            match releases.iter_mut().find(|r| r.version == image.version) {
+                Some(row) if !row.downloaded => *row = image,
+                None => releases.push(image),
+                Some(_) => {}
             }
         }
     }
