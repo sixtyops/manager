@@ -305,7 +305,7 @@ pub(crate) async fn apply_radio_identity(
         return Ok(());
     };
     let site: Option<(i64, String)> = sqlx::query_as(
-        "SELECT d.site_id, s.name FROM devices d JOIN sites s ON s.id = d.site_id WHERE d.id = ?",
+        "SELECT d.site_id, s.name FROM devices d JOIN sites s ON s.id = d.site_id WHERE d.id = ? AND d.parent_device_id IS NULL",
     )
     .bind(device_id)
     .fetch_optional(&mut **tx)
@@ -337,6 +337,7 @@ pub(crate) async fn apply_radio_identity(
         .bind(site_id)
         .execute(&mut **tx)
         .await?;
+    crate::bootstrap::inventory::sync_child_sites(tx, device_id, target).await?;
     Ok(())
 }
 

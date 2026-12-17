@@ -4,7 +4,7 @@
 pub(crate) mod firmware;
 #[cfg(test)]
 #[path = "read_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 use crate::read_contract::tls;
 
 #[path = "diagnostics.rs"]
@@ -350,9 +350,11 @@ impl Radio<'_> {
         let bytes = self.reply("config_regular", request, MAX_STATUS).await?;
         let status = json_reply("config_regular", &bytes)?;
         let discovery = target.expected.model.eq_ignore_ascii_case("unknown");
-        // Older firmware can keep the serial out of config_regular. Read act=status for it.
+        let config_props = property_map(&status, "device_props");
+        let config_mac = config_props.and_then(peers::wireless_mac);
         let runtime = if discovery
-            || property_map(&status, "device_props").is_none_or(|props| serial(props).is_none())
+            || config_mac.is_none()
+            || config_props.is_none_or(|props| serial(props).is_none())
         {
             let request = self
                 .post(session, "get_param")
@@ -400,7 +402,8 @@ impl Radio<'_> {
         validate_export(&export, props, role, generation)
             .inspect_err(|_| rejected("config_export", Some(StatusCode::OK), Some(&export)))?;
         let peers = if role == Role::Ap {
-            self.connected(session, &status, props).await?
+            self.connected(session, &status, props, runtime.as_ref())
+                .await?
         } else {
             None
         };
@@ -411,7 +414,10 @@ impl Radio<'_> {
                     serial: serial.to_owned(),
                     role,
                     firmware: firmware.to_owned(),
-                    interface_macs: Vec::new(),
+                    interface_macs: config_mac
+                        .or_else(|| runtime_props.and_then(peers::wireless_mac))
+                        .into_iter()
+                        .collect(),
                     peers,
                 },
                 observed_at: Timestamp::now(),
@@ -425,10 +431,13 @@ impl Radio<'_> {
         session: &Session,
         config: &Json,
         props: &Json,
+        runtime: Option<&Json>,
     ) -> Result<Option<Vec<AssociatedPeer>>, ReadError> {
         let status;
         let document = if peers::has_table(props) {
             config
+        } else if let Some(runtime) = runtime {
+            runtime
         } else {
             let request = self
                 .post(session, "get_param")

@@ -361,11 +361,6 @@ impl Inventory {
                 .fetch_one(&mut **tx)
                 .await?
         };
-        let site_id = match (input.site_id, &existing) {
-            (Some(site_id), _) => site_id,
-            (None, Some((_, site_id, _, _, _))) => *site_id,
-            (None, None) => find_or_create_site(tx, UNASSIGNED_SITE).await?,
-        };
         let vendor = input
             .vendor
             .as_deref()
@@ -387,6 +382,12 @@ impl Inventory {
         if role == Role::Router && input.parent_device_id.is_some() {
             return Err(InventoryError::Input);
         }
+        let site_id = device_site(
+            tx,
+            input.parent_device_id,
+            input.site_id.or_else(|| existing.as_ref().map(|row| row.1)),
+        )
+        .await?;
         let version = if let Some(value) = credentials {
             Some(self.store.stage_secret_in(tx, &secret_id, &value).await?)
         } else {
@@ -418,8 +419,47 @@ impl Inventory {
         } else {
             query.bind(secret_id)
         };
-        Ok(query.fetch_one(&mut **tx).await?)
+        let saved_id = query.fetch_one(&mut **tx).await?;
+        if role == Role::Ap && id.is_some() {
+            sync_child_sites(tx, saved_id, site_id).await?;
+        }
+        Ok(saved_id)
     }
+}
+
+async fn device_site(
+    tx: &mut Transaction<'_, Sqlite>,
+    parent: Option<i64>,
+    site: Option<i64>,
+) -> Result<i64, InventoryError> {
+    if let Some(parent) = parent {
+        return sqlx::query_scalar("SELECT site_id FROM devices WHERE id = ? AND role = 'ap'")
+            .bind(parent)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(InventoryError::Conflict);
+    }
+    match site {
+        Some(id) => Ok(id),
+        None => find_or_create_site(tx, UNASSIGNED_SITE).await,
+    }
+}
+
+pub(crate) async fn sync_child_sites(
+    tx: &mut Transaction<'_, Sqlite>,
+    ap_id: i64,
+    site_id: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE devices SET site_id = ?, poll_revision = poll_revision + 1
+         WHERE parent_device_id = ? AND role = 'cpe' AND site_id != ?",
+    )
+    .bind(site_id)
+    .bind(ap_id)
+    .bind(site_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Find a site by trimmed case-insensitive name, or create it. Runs inside

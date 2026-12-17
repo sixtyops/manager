@@ -126,7 +126,7 @@ impl Inventory {
                     d.verified_serial, d.pinned_fingerprint, d.pin_transport
              FROM device_radio_macs m JOIN devices d ON d.id = m.device_id
              JOIN secret_versions s ON s.secret_id = d.secret_id AND s.version = d.secret_version
-             WHERE m.mac = ? AND d.role = 'cpe' AND d.vendor = 'tachyon' COLLATE NOCASE
+             WHERE m.mac = ? AND d.role = 'cpe' AND d.vendor COLLATE NOCASE IN ('tachyon', 'cambium')
              ORDER BY d.id",
         )
         .bind(mac)

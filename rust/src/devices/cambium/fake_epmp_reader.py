@@ -91,6 +91,8 @@ class ReaderDevice(FakeEPMP):
                     peers = {}
                 if fault == "peers_invalid":
                     peers["cambiumAPConnectedSTATable"].append({})
+                if fault in {"status_serial", "status_mac"}:
+                    peers["cambiumWirelessMACAddress"] = "02:AA:00:00:00:01"
                 if fault == "status_serial":
                     peers["cambiumESN"] = SERIAL
                 return {"success": "1", "device_props": peers}, 200
@@ -98,7 +100,13 @@ class ReaderDevice(FakeEPMP):
                 return {"success": 0}, 400
             payload, status = super().params(endpoint, form)
             props = payload["device_props"]
-            if role == "AP" and not fault:
+            if fault not in {"status_mac", "status_serial"}:
+                props["cambiumWirelessMACAddress"] = (
+                    "02:AA:00:00:00:10" if role == "AP" else "02:AA:00:00:00:01"
+                )
+            if fault == "moving_peer" and device.session >= 3:
+                peers["cambiumAPConnectedSTATable"][0]["connectedSTAIP"] = "192.0.2.20"
+            if role == "AP" and fault in {"", "moving_peer"}:
                 props.update(peers)
             if fault == "msn_serial":
                 props["cambiumEPMPMSN"] = SERIAL

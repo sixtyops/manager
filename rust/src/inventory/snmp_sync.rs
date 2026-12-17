@@ -43,11 +43,16 @@ pub(super) async fn sync_site_from_snmp(
         .bind(site_id)
         .fetch_one(&mut *tx)
         .await?;
-    sqlx::query("UPDATE devices SET site_id = ? WHERE id = ?")
-        .bind(site_id)
-        .bind(device_id)
-        .execute(&mut *tx)
-        .await?;
+    let updated =
+        sqlx::query("UPDATE devices SET site_id = ? WHERE id = ? AND parent_device_id IS NULL")
+            .bind(site_id)
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await?;
+    if updated.rows_affected() == 0 {
+        return Err(InventoryError::Conflict);
+    }
+    super::sync_child_sites(&mut tx, device_id, site_id).await?;
     actor
         .record(&mut tx, "device.site_synced_from_snmp", device_id)
         .await?;
@@ -296,6 +301,37 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(audited, 1);
+    }
+
+    #[tokio::test]
+    async fn linked_cpe_follows_ap_site_and_cannot_sync_independently() {
+        let root = TempDir::new().unwrap();
+        let (inventory, admin, site_id, ap) = fixture(&root).await;
+        let mut child = device(site_id);
+        child.role = Some(crate::read_contract::Role::Cpe);
+        child.parent_device_id = Some(ap);
+        child.ip = "192.0.2.32".parse().unwrap();
+        let cpe = inventory
+            .change(&admin, Change::SaveDevice(None, child))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE devices SET observed_snmp_location = 'Other' WHERE id = ?")
+            .bind(cpe)
+            .execute(&inventory.store.database)
+            .await
+            .unwrap();
+        let result = sync_site_from_snmp(&inventory, &admin, ap).await.unwrap();
+        assert!(matches!(
+            sync_site_from_snmp(&inventory, &admin, cpe).await,
+            Err(InventoryError::Conflict)
+        ));
+        let linked: (i64, i64) =
+            sqlx::query_as("SELECT site_id, parent_device_id FROM devices WHERE id = ?")
+                .bind(cpe)
+                .fetch_one(&inventory.store.database)
+                .await
+                .unwrap();
+        assert_eq!(linked, (result["site_id"].as_i64().unwrap(), ap));
     }
 
     #[tokio::test]
