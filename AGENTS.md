@@ -17,9 +17,9 @@ Judge each change by one test: does it advance a wired vertical slice that remov
 
 ## Agent rules
 
-Follow this file. These rules match `AGENT_LOOP_REPO_RULES` in
-`dev-host/config/sixtyops-manager-loop.env`. They bind loop workers.
-Operational how-to documents do not grant approval to exceed these limits.
+The loop also enforces `AGENT_LOOP_REPO_RULES` in
+`dev-host/config/sixtyops-manager-loop.env`. Loop jobs cannot access live
+hardware, the dev host or production. A procedure cannot extend that authority.
 
 - Design Manager as a standalone multi-vendor product (Tachyon, Cambium ePMP, Ubiquiti Wave first). Use Manager's data and direct device APIs; never require an outside system (OpenBao, NetBox, Oxidized, Signal stay optional).
 - **Build thin vertical slices—no long tails.** Do not add new `#[allow(dead_code)]` / `#[expect(dead_code)]` production modules, orphaned files under `rust/src/`, `#[cfg(test)]`-gated production vendor drivers, or empty `&[]` proof/evidence tables without a wired production caller. Every PR must either wire real end-to-end capability or retire baseline debt.
@@ -38,9 +38,10 @@ Operational how-to documents do not grant approval to exceed these limits.
 
 ### Host access
 
-- Touch the authorized dev host and known lab devices only for owner-assigned
-  work, under [docs/dev-hardware-validation.md](docs/dev-hardware-validation.md).
-  Production installs stay with the operator.
+- Only the operator or a peer with operator approval and a named run brief may use
+  the authorized dev host and dedicated lab devices. Follow the
+  [hardware SOP](docs/dev-hardware-validation.md). Keep production installs
+  with the operator.
 - Secrets or credentials. Never print them, put them on a command line,
   store them in memory, or commit them.
 - Any agent that changes a lab or dev credential writes the new value to the
@@ -50,12 +51,11 @@ Operational how-to documents do not grant approval to exceed these limits.
 
 ### Must not do
 
-- Run live hardware acceptance only on the authorized dev host with dedicated devices and a named run brief.
-- Create, move, or push a release tag, bump the release version, or run the
+- Never create, move, or push a release tag, bump the release version, or run the
   Release workflow. Release tags must be GPG-signed by the release key.
-- Only the epic owner merges, and only after every review, CI, sign-off, and bench
-  gate passes. Other agents do not merge. Do not cancel a CI run, bypass a
-  denial, or weaken a review gate.
+- Never merge a PR. Only the operator merges after all
+  [merge gates](docs/peer-operations-sop.md#review-merge-and-development-release-gates)
+  pass. Never cancel CI, bypass a denial or weaken a review gate.
 
 ### Stop and label agent:needs-human if
 
@@ -120,43 +120,41 @@ paseo run --workspace "$ws"
 
 Use an assigned worktree when the task provides one.
 
-## Owner and peer roles
+## Octopus peers
 
-Read [the owner operations SOP](docs/owner-operations-sop.md) before owner work.
-It owns the fresh-start procedure, authority history, review routing, and sign-off gates.
+Follow the [octopus workflow](https://github.com/isolson/agentic-processes/blob/master/docs/octopus.md)
+and the [peer operations SOP](docs/peer-operations-sop.md). The pickup loop
+is the only scheduler. Do not create wake jobs or delegate work.
 
-Each epic has one long-lived feature owner under the
-[octopus model](https://github.com/isolson/agentic-processes/blob/master/docs/octopus.md).
-The owner does the work itself: design, code, tests, PR, review fixes, and delivery.
-No coordinator, Brain, or sub-worker. The epic body is its only state; do not use agent memory.
-A second peer joins only for a distinct outcome behind an agreed interface (inputs, outputs, file ownership, and one boundary test on the issue), with its own issue, worktree, and PR. Neither peer directs the other. If files overlap or ownership is unclear, one peer does the work.
-Obtain independent review; the owner cannot be the designated reviewer for its own work.
-Preserve locks, budgets, cooldowns, and round limits. If capacity is full, queue work.
-Run Paseo agents in `auto` permission mode with safety review on.
-Finish active fixes first. For human-triggered actions, send a Signal message.
-Prioritize system functionality under North Star and one-right-way; defer website work.
-Keep the epic body, task assignees, evidence, and the next action current.
+Claim one outcome. Do the investigation, design, implementation, tests, PR,
+review fixes and delivery checks yourself. Keep the issue or epic body current
+with scope, evidence, blockers and next action. Commit durable rules to the
+repository. Do not use agent memory.
+
+Before parallel edits, agree on inputs, outputs, file ownership and one
+boundary test. Record them on the issue. Each peer needs a distinct outcome,
+issue, worktree and PR. Neither directs the other. If files overlap or the
+boundary is unclear, one peer does the work.
+
+Finish active fixes first. Prioritize system functionality over website work.
+Preserve locks, budgets, cooldowns and round limits. Queue work at capacity.
+Use Paseo `auto` mode with safety review on. For human actions, send a Signal
+request through `ask-operator`.
 
 Read fresh `gh` state before reporting or acting on a PR. After a denied or
-failed command, read back state before retrying; the command may have changed it.
-Do not resolve another reviewer's thread. Engine and driver changes need bench
-proof on the exact head from the operator or an approved owner; a skip does not pass.
-Start completion messages with `DONE from <id> (<title>):`.
+failed command, read back state before retrying. Leave review threads to their
+reviewers. Start completion messages with `DONE from <id> (<title>):`.
 
-### Owner merge authority
-
-The epic owner merges a PR after every review, CI, sign-off, and bench gate passes
-(operator decision, 2026-11-01; the repo lead held it until 2026-11-10).
-Use an explicit subject and an empty body. A merge does not approve a release, a production install, or a fleet rollout. Read back each merge on `main`. Follow
-[the owner operations SOP](docs/owner-operations-sop.md#review-merge-and-development-release-gates).
-Other agents never merge.
-
-#### Slices and reviews
+### Slices and reviews
 
 - Turn big goals into epics. List small slices in dependency order in the epic.
   Give each slice one issue and one PR. Never add `agent:ready` to an epic.
 - Split engine changes before build when they touch more than one rollout core boundary or exceed about 300 lines of engine code.
-- For each engine slice, write a terse one-page design note (Neon preferred, or Astra/Fable; never Luna) listing every write boundary, state, and fail-closed rule. Use only Manager's data and direct device APIs. Send one narrow hard open question to the advisor (see Models) at medium reasoning. Ask the reviewer to check the code against the note.
+- For each engine slice, use the [documentation models](#models) for a one-page
+  design note. List every write boundary, state and fail-closed rule. Use only
+  Manager's data and direct device APIs. Send one narrow open design question
+  to the advisor at medium reasoning. Ask the reviewer to check the code
+  against the note.
 - Require the first review to list every finding at once and mark each one
   `BLOCKING` or `NON-BLOCKING`. Treat wording, link, and test-name findings as
   `NON-BLOCKING`.
@@ -164,24 +162,42 @@ Other agents never merge.
   items and defects the PR introduces. If a gap also exists on `main` and the PR
   does not make it worse, create a new slice issue in the epic and do not block
   the PR for that gap.
-- Assign one reviewer to each PR. Keep that reviewer for every review round and
-  ask them to check their earlier findings. The owner fixes findings on its own branch.
+- Use one designated independent reviewer per PR. Never approve your own work.
+  Keep that reviewer for every round and ask them to check earlier findings.
+  Fix findings on your own branch.
 - Hold the base during review. Merge `main` into a PR or rebuild it only to
   resolve a conflict.
 - Treat bench proof as its own gate. The designated reviewer approves the code.
-  The owner holds exact-head bench proof before the PR enters a merge batch.
+  For engine and driver changes, obtain real bench proof on the exact head
+  from the operator or an authorized peer before the PR enters a merge batch.
+  A skip does not pass.
 
 ## Models
 
-- **Documentation updates** (`AGENTS.md`, `CLAUDE.md`, `docs/**`, SOPs, design notes, READMEs): **Neon** (preferred), **Astra**, or **Fable** only. Lower models (**Luna**, **Haiku**) must never update documentation; test other models before allowing them on docs.
-- **Code:** Luna is the default for bounded code slices; use Sol or Opus for complex code, risky paths, or after Luna fails a named step.
-- **Advisor:** one per architecture decision from the other provider: a Claude owner asks Astra; a Codex owner asks Fable. Never ask both. Fable and Astra are never coding peers.
-- Ask the operator for major product and safety decisions with a recommendation, or when strongly disagreeing with the advisor design.
-- Verify installed provider, model, and reasoning IDs before launch.
+Choose by task using the [model guide](https://github.com/isolson/agentic-processes/blob/master/docs/worker-models.md).
+Verify installed provider, model and reasoning IDs before launch.
 
-For Manager review-round caps or disputed findings, ask Astra once and record the
-ruling on the PR. The operator decides disputes that involve major product or
-safety decisions.
+- Use Luna (high, or xhigh for harder tasks) or Sonnet for bounded, low-risk code,
+  tests, audits, reviews, scripts and configuration.
+- Start complex or risky code, fixes and reviews on Sol (high) or Opus.
+  This includes fleet writes, safety gates, secrets and deployment. Choose
+  by risk from the first attempt.
+- Only Neon (preferred), Astra or Fable may edit documentation, including
+  agent rules, SOPs, design notes and READMEs. Never use Luna or Haiku for docs.
+  Test other models before adding them to this list.
+- Ask one advisor per design decision. Claude asks Astra. Codex asks Fable.
+  Never ask both. Outside documentation, Astra and Fable only advise.
+  Never use either as a coding peer.
+  For visual UI/UX work, always ask Fable for design advice. Sonnet builds
+  and reviews the visuals. Do not use Sol or Astra for UI/UX.
+- Use Haiku for large read-only searches and log or file reads.
+
+For Manager review-round caps or disputed findings, ask Astra once and record
+the ruling on the PR. Bring major product or safety decisions and strong disagreements with
+design advice to the operator with a recommendation.
+
+The [automated review routes](docs/peer-operations-sop.md#automated-review)
+use the configured models and reasoning levels. Keep those routes intact.
 
 ## Writing and style
 
@@ -209,8 +225,8 @@ Write each issue or PR reference as a Markdown link with `#NNN` as its text.
 
 ## UI work and skills
 
-Fable reviewers use the [UI review checks](https://github.com/isolson/agentic-processes/blob/master/docs/ui-review-checks.md) as a checklist for web UI mockups and pages.
-Reviewers and owners use the [safety and bench checks](https://github.com/isolson/agentic-processes/blob/master/docs/safety-and-bench-checks.md) for bench, safety-gate, deploy, and test work.
+Visual reviewers use the [UI review checks](https://github.com/isolson/agentic-processes/blob/master/docs/ui-review-checks.md) as a checklist for web UI mockups and pages.
+Reviewers and peers use the [safety and bench checks](https://github.com/isolson/agentic-processes/blob/master/docs/safety-and-bench-checks.md) for bench, safety-gate, deploy, and test work.
 
 Before UI changes, read [UI principles](docs/ui-principles.md) and the existing console in `web/`.
 The design system and [North Star v3](docs/north-star.md) take precedence
@@ -260,9 +276,9 @@ Manual per-device updates intentionally bypass Firmware Hold. See
 - [North Star](docs/north-star.md), [target contract](docs/one-right-way.md),
   [#412](https://github.com/sixtyops/manager/pull/412), and delivery order
   [#413](https://github.com/sixtyops/manager/issues/413).
-- [Release SOP](docs/release-sop.md): operator or explicitly approved owner only.
+- [Release SOP](docs/release-sop.md): operator or explicitly authorized release owner only.
 - [Hardware SOP](docs/dev-hardware-validation.md): deployment reality, integration
-  test coverage and inputs; operator or explicitly approved owner only.
+  test coverage and inputs for the operator or a peer authorized for a named run.
 - [Rollout model](docs/rollout-logic.md),
   and [repository hardening](docs/repo-hardening.md).
 

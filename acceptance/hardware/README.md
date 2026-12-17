@@ -2,7 +2,7 @@
 
 Run the offline refusal tests with `python -m pytest -v acceptance/hardware`.
 The Tachyon fake needs loopback port 443. See the
-[acceptance suite setup](../README.md#run-the-fake-device-tests). The offline suite
+[acceptance suite setup](../README.md#manager-acceptance-tests). The offline suite
 uses a local Manager process and records requests at the fake. The named hardware
 cases skip by default and in CI.
 
@@ -14,7 +14,8 @@ the live controller from the merged main archive. Set
 test dependencies installed outside the checkout. Use the private access
 files from the [dev hardware SOP](../../docs/dev-hardware-validation.md).
 
-The owner must reserve the AP in the private AP access file for the named run.
+The operator or peer authorized for the named run must reserve the AP in the
+private AP access file.
 Set `AP owner reservation: <AP IP> <AP serial> <run-name>` with one space
 between values. Use the values from `AP IP` and `AP serial` in that file.
 Confirm that all manual pushes and rollbacks on the AP are complete.

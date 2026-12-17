@@ -1,16 +1,18 @@
 # Dev hardware validation
 
-Only the operator or an owner with a named run brief may use the authorized dev host and dedicated lab devices. Keep credentials in the private access files.
+Only the operator or a peer with operator approval and a named run brief may
+use the authorized dev host and dedicated lab devices. Keep credentials in
+the private access files.
 
 ## Dev host access
 
-The owner host reaches the authorized dev host through a recorded SSH alias and
+The local host reaches the authorized dev host through a recorded SSH alias and
 its approved network path. The alias, host details, and access record are on
-the owner host's local disk and in the private system record. Check those
+the local disk and in the private system record. Check those
 locations before reporting dev host access as missing. Keep the IP address,
-alias, usernames and host paths in the private record. An agent assigned dev
-host work has full authority on that host, including guest-local `sudo` and
-Docker, within these boundaries:
+alias, usernames and host paths in the private record. An authorized peer has full
+access to the dev host within the run brief, including guest-local `sudo`
+and Docker. Loop jobs have no host access. Apply these limits:
 
 - Read the repository instructions first.
 - Work in a separate git worktree.
@@ -153,7 +155,7 @@ Build the SvelteKit assets first with the [local development instructions](../RE
 
 Use `--dry-run` for input validation. The wrapper saves the run summary under `~/.local/state/sixtyops-bench/` by default. Only a successful hardware run supplies bench evidence.
 
-For the owner-reserved live lane, follow the [hardware acceptance contract](../acceptance/hardware/README.md). The hosted release bench requires compatible Rust candidate provisioning, a Rust memory probe, and storage verification before it can issue release evidence.
+For the live lane with an AP reservation, follow the [hardware acceptance contract](../acceptance/hardware/README.md). The hosted release bench requires compatible Rust candidate provisioning, a Rust memory probe, and storage verification before it can issue release evidence.
 
 ## Private access records
 
