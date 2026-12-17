@@ -1262,3 +1262,140 @@ def test_history(manager, admin_client, console_page, scheme):
     expect(results.get_by_role("img", name="Verified")).to_be_visible()
     expect(page.get_by_role("button", name="Review next plan")).to_be_visible()
     _check(page, "Completed window")
+
+
+def _concurrency_page(manager, admin_client, page, scheme, *, saved):
+    """Open Schedule & safeguards with a mocked engine contract (`saved` None means no contract)."""
+    import json
+    import re
+
+    from acceptance.test_inventory import verify_inventory_recovery
+
+    verify_inventory_recovery(admin_client)
+    assert admin_client.put("/api/settings", json={
+        "schedule_enabled": "true", "timezone": "UTC", "schedule_days": "mon,tue,wed,thu,fri,sat,sun",
+        "schedule_start_hour": "2", "schedule_end_hour": "5", "firmware_rollout_curve": "linear",
+    }).status_code == 200
+    page.emulate_media(color_scheme=scheme)
+    page.context.add_cookies([{
+        "name": "session_id", "value": admin_client.cookies["session_id"], "url": manager.url,
+    }])
+    state = {"limit": saved, "puts": []}
+
+    def settings(route):
+        if route.request.method == "PUT":
+            body = route.request.post_data_json
+            state["puts"].append(dict(body))
+            if "firmware_linear_concurrency" in body:
+                state["limit"] = body.pop("firmware_linear_concurrency")
+            if not body:
+                return route.fulfill(json={"status": "ok"})
+            return route.fulfill(response=route.fetch(post_data=json.dumps(body)))
+        response = route.fetch()
+        data = response.json()
+        if state["limit"] is not None:
+            data["settings"]["firmware_linear_concurrency"] = state["limit"]
+        return route.fulfill(response=response, json=data)
+
+    def plan(route):
+        engine = {} if state["limit"] is None else {
+            "concurrency": {"requested": int(state["limit"]), "effective": 1, "reason": "canary"},
+        }
+        route.fulfill(json={
+            "window": {"enabled": True, "start_utc_ms": 0, "timezone": "UTC"},
+            "groups": [{"device_count": 3, "blocked_reason": None}, {"device_count": 2, "blocked_reason": None}],
+            "curve": {"order": [0] * 5, "stages": [0], "planned": 1, "preset": "linear"},
+            **engine,
+        })
+
+    page.route("**/api/settings", settings)
+    page.route("**/api/firmware/plan-preview", plan)
+    page.route("**/api/weather/status", lambda route: route.fulfill(json={"status": "ok"}))
+    page.goto(manager.url)
+    page.get_by_role("navigation", name="Main").get_by_role("button", name="Firmware").click()
+    page.get_by_role("main").get_by_role("button", name=re.compile("^(Options|Schedule & safeguards)$")).click()
+    return state
+
+
+@pytest.mark.parametrize("console_page", BROWSER_SIZES, indirect=True)
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_linear_concurrency(manager, admin_client, console_page, scheme):
+    import re
+
+    from playwright.sync_api import expect
+
+    page = console_page
+    state = _concurrency_page(manager, admin_client, page, scheme, saved="7")
+    main = page.get_by_role("main")
+    dialog = page.get_by_role("dialog")
+    region = main.get_by_role("region", name="Rollout concurrency")
+    limit = main.get_by_role("spinbutton", name=re.compile("^Linear concurrency limit"))
+    review = main.get_by_role("button", name="Review changes", exact=True)
+    expect(limit).to_have_value("7")
+    expect(region).to_contain_text("Requested 7")
+    expect(region).to_contain_text("Nightly cap 5 radios")
+    expect(region).to_contain_text("Effective limit 1")
+    expect(region).to_contain_text("one radio at a time")
+    expect(region).to_contain_text("a limit above 5 cannot enlarge it")
+    expect(review).to_be_disabled()
+    _check(page, "Linear concurrency")
+    # Out-of-range and non-integer input blocks review; the engine report stays on the saved value.
+    for bad in ("17", "0", "2.5", ""):
+        limit.fill(bad)
+        expect(region.get_by_role("status").filter(has_text="whole number from 1 to 16")).to_be_visible()
+        expect(review).to_be_disabled()
+    # A draft is not saved until reviewed; Cancel keeps it and writes nothing.
+    limit.fill("4")
+    expect(region).to_contain_text("Not saved")
+    expect(region).to_contain_text("Requested 7")
+    review.click()
+    expect(dialog.get_by_text("Linear concurrency limit · 4")).to_be_visible()
+    dialog.get_by_role("button", name="Cancel", exact=True).click()
+    expect(dialog).not_to_be_visible()
+    expect(limit).to_have_value("4")
+    assert state["puts"] == []
+    # Switching curves hides the draft and never sends it.
+    main.get_by_role("button", name="Exponential", exact=True).click()
+    expect(limit).to_have_count(0)
+    expect(region).to_contain_text("Save the Exponential curve to see its limits")
+    main.get_by_role("button", name="Linear", exact=True).click()
+    expect(limit).to_have_value("4")
+    main.get_by_role("button", name="All in window", exact=True).click()
+    review.click()
+    expect(dialog).to_contain_text("Rollout curve · All in window")
+    expect(dialog).not_to_contain_text("Linear concurrency limit")
+    dialog.get_by_role("button", name="Cancel", exact=True).click()
+    main.get_by_role("button", name="Linear", exact=True).click()
+    # Keyboard: the number field steps with the arrow keys.
+    limit.focus()
+    page.keyboard.press("ArrowDown")
+    expect(limit).to_have_value("3")
+    review.click()
+    dialog.get_by_role("button", name="Save changes", exact=True).click()
+    expect(dialog).not_to_be_visible()
+    assert state["puts"] == [{"firmware_linear_concurrency": "3"}]
+    expect(region).to_contain_text("Requested 3")
+    expect(limit).to_have_value("3")
+    expect(region).not_to_contain_text("cannot enlarge")
+    _check(page, "Saved linear concurrency")
+
+
+@pytest.mark.parametrize("console_page", BROWSER_SIZES, indirect=True)
+def test_linear_concurrency_unavailable(manager, admin_client, console_page):
+    import re
+
+    from playwright.sync_api import expect
+
+    page = console_page
+    state = _concurrency_page(manager, admin_client, page, "light", saved=None)
+    main = page.get_by_role("main")
+    region = main.get_by_role("region", name="Rollout concurrency")
+    expect(region).to_contain_text("One device at a time.")
+    expect(region).to_contain_text("The engine reports no concurrency limit")
+    expect(main.get_by_role("spinbutton", name=re.compile("^Linear concurrency limit"))).to_have_count(0)
+    main.get_by_role("button", name="Exponential", exact=True).click()
+    main.get_by_role("button", name="Review changes", exact=True).click()
+    page.get_by_role("dialog").get_by_role("button", name="Save changes", exact=True).click()
+    expect(page.get_by_role("dialog")).not_to_be_visible()
+    assert state["puts"] == [{"firmware_rollout_curve": "exponential"}]
+    _check(page, "Serial concurrency")

@@ -1,5 +1,7 @@
 <script>
   import Curve from './Curve.svelte';
+  import Concurrency from './Concurrency.svelte';
+  import { savedLimit, validLimit } from './concurrency';
   import { presets } from './forecast';
   import Policy from './Policy.svelte';
   import { untrack } from 'svelte';
@@ -12,6 +14,7 @@
   const scheduleFields = ['schedule_enabled', 'timezone', ...windowFields];
   const labels = {
     firmware_rollout_curve: 'Rollout curve',
+    firmware_linear_concurrency: 'Linear concurrency limit',
     firmware_canary_hold_days: 'Firmware Hold in days',
     firmware_update_cooldown_days: 'Cooldown in days',
     temperature_unit: 'Temperature unit',
@@ -40,6 +43,7 @@
     schedule_end_hour: start.schedule_end_hour ?? '',
     timezone: zones?.selected ?? start.timezone ?? '',
     firmware_rollout_curve: start.firmware_rollout_curve,
+    firmware_linear_concurrency: savedLimit(start),
     firmware_canary_hold_days: Number(start.firmware_canary_hold_days ?? 6),
     firmware_update_cooldown_days:
       start.firmware_update_cooldown_days == null
@@ -66,14 +70,23 @@
     error = $state('');
   let webhook = $state(''),
     clearWebhook = $state(false);
+  let limitShown = $derived(
+    admin &&
+      route === 'timing' &&
+      baseline.firmware_linear_concurrency !== undefined &&
+      draft.firmware_rollout_curve === 'linear',
+  );
   let changes = $derived.by(() => {
     const result = {};
     for (const [key, value] of Object.entries(draft)) {
+      if (key === 'firmware_linear_concurrency' && !limitShown) continue;
       if (JSON.stringify(value) !== JSON.stringify(baseline[key]))
         result[key] =
           Array.isArray(value) && ['schedule_days', 'schedule_scope_data'].includes(key)
             ? value.join(',')
-            : value;
+            : key === 'firmware_linear_concurrency'
+              ? String(value)
+              : value;
     }
     if (
       zones &&
@@ -89,16 +102,17 @@
   });
   let reviewSchedule = $derived(zones && scheduleFields.some((key) => Object.hasOwn(changes, key)));
   let valid = $derived(
-    route === 'settings'
-      ? draft.schedule_scope === 'all' || draft.schedule_scope_data.length > 0
-      : route !== 'timing' ||
+    (!limitShown || validLimit(draft.firmware_linear_concurrency)) &&
+      (route === 'settings'
+        ? draft.schedule_scope === 'all' || draft.schedule_scope_data.length > 0
+        : route !== 'timing' ||
           !draft.schedule_enabled ||
           (draft.schedule_days.length &&
             draft.timezone.trim() &&
             draft.timezone !== 'auto' &&
             draft.schedule_start_hour !== draft.schedule_end_hour &&
             draft.schedule_start_hour !== '' &&
-            draft.schedule_end_hour !== ''),
+            draft.schedule_end_hour !== '')),
   );
   async function save() {
     if (pending) return;
@@ -193,6 +207,12 @@
           bind:preset={draft.firmware_rollout_curve}
           start={draft.schedule_start_hour}
           end={draft.schedule_end_hour}
+        />
+        <Concurrency
+          curve={draft.firmware_rollout_curve}
+          savedCurve={baseline.firmware_rollout_curve}
+          saved={baseline.firmware_linear_concurrency}
+          bind:value={draft.firmware_linear_concurrency}
         />
       {/if}
       <section class="card stack">
