@@ -1,4 +1,5 @@
 <script>
+  import GlassChoices from './GlassChoices.svelte';
   import Load from './Load.svelte';
   import { api, display, time } from './api';
   import Standards from './Standards.svelte';
@@ -80,20 +81,19 @@
       </Load>
     {:else}
       {#if route !== 'drift'}
-        <div class="choices between">
-          {#each ['all', 'drift', 'unknown', 'compliant'] as name}
-            <button
-              aria-pressed={status === name}
-              onclick={() => {
-                status = name;
-                offset = 0;
-                query = '';
-              }}
-            >
-              {name[0].toUpperCase() + name.slice(1)}
-            </button>
-          {/each}
-        </div>
+        <GlassChoices
+          label="Compliance status"
+          options={['all', 'drift', 'unknown', 'compliant'].map((name) => [
+            name,
+            name[0].toUpperCase() + name.slice(1),
+          ])}
+          value={status}
+          onchange={(name) => {
+            status = name;
+            offset = 0;
+            query = '';
+          }}
+        />
       {/if}
       <Load {load} label="managed settings">
         {#snippet children(data, refresh)}

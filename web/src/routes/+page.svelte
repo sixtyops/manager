@@ -1,5 +1,7 @@
 <script>
+  import GlassChoices from '../lib/GlassChoices.svelte';
   import './console.css';
+  import { glassTabs } from '../lib/liquid-glass/tabs';
   import { tick } from 'svelte';
   import { api, tabs, firmware, section, currentRoute, titles, go } from '../lib/api';
   import Icon from '../lib/Icon.svelte';
@@ -42,19 +44,18 @@
       {#if user.dev_bench_key_enabled}
         <span class="bench-warning" role="status">Dev bench key active</span>
       {/if}
+      {#if Object.hasOwn(firmware, route)}
+        <GlassChoices
+          label="Firmware"
+          options={Object.entries(firmware)}
+          value={route}
+          onchange={go}
+          pages
+        />
+      {:else if route !== tab}
+        <button class="iris row" onclick={() => go(tab)}>‹ {tabs[tab]}</button>
+      {/if}
       {#key hash}
-        {#if Object.hasOwn(firmware, route)}
-          <div class="firmware-bar">
-            {#each Object.entries(firmware) as [id, label]}
-              <button aria-current={id === route ? 'page' : undefined} onclick={() => go(id)}>
-                <Icon name={id === 'timing' ? 'config' : id} />
-                <span>{label}</span>
-              </button>
-            {/each}
-          </div>
-        {:else if route !== tab}
-          <button class="iris row" onclick={() => go(tab)}>‹ {tabs[tab]}</button>
-        {/if}
         <h1
           class:fleet-title={route === 'fleet'}
           class:sr-only={route === 'overview' || Object.hasOwn(firmware, route)}
@@ -74,12 +75,16 @@
         {/if}
       {/key}
     </main>
-    <nav aria-label="Main">
+    <nav class="glass-tabs" aria-label="Main">
       {#each Object.entries(tabs) as [id, name]}
         <button aria-current={tab === id ? 'page' : undefined} onclick={() => go(id)}>
-          <Icon name={id === 'versions' ? 'firmware' : id === 'overview' ? 'home' : id} />{name}
+          {#if tab === id}<span class="nav-lens" aria-hidden="true"></span>{/if}
+          <Icon name={id === 'versions' ? 'firmware' : id === 'overview' ? 'home' : id} /><span>
+            {name}
+          </span>
         </button>
       {/each}
+      <canvas aria-hidden="true" use:glassTabs={tab}></canvas>
     </nav>
   {/snippet}
 </Load>

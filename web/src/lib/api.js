@@ -31,7 +31,7 @@ export const tabs = {
 };
 export const firmware = {
   versions: 'Versions',
-  timing: 'Schedule & safeguards',
+  timing: 'Options',
   progress: 'Progress',
 };
 const tools = {
