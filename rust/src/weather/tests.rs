@@ -87,3 +87,35 @@ async fn cached_observation_cannot_authorize_a_different_zip() -> Result<(), sql
     assert!(status.temp_c.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_refresh_invalidates_a_warm_sample() -> Result<(), sqlx::Error> {
+    let db = SqlitePool::connect("sqlite::memory:").await?;
+    let mut conn = db.acquire().await?;
+    sqlx::raw_sql(
+        "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+         INSERT INTO settings VALUES ('weather_check_enabled','true'), ('zip_code','00501');",
+    )
+    .execute(&mut *conn)
+    .await?;
+    let guard = Guard::default();
+    guard
+        .refresh_zip("00501", async {
+            Ok(Sample {
+                temp_c: 20.0,
+                sampled_at: Timestamp::now(),
+            })
+        })
+        .await;
+    assert!(guard.cached(&mut conn).await?.hold_reason().is_none());
+    if let Some(entry) = guard.0.entry.write().await.as_mut() {
+        entry.checked -= FRESHNESS;
+    }
+    guard
+        .refresh_zip("00501", async { Err(provider::Error::Unavailable) })
+        .await;
+    let status = guard.cached(&mut conn).await?;
+    assert_eq!(status.hold_reason(), Some(UNAVAILABLE));
+    assert!(status.temp_c.is_none());
+    Ok(())
+}

@@ -289,12 +289,5 @@ pub(super) async fn check_dispatch_weather(
         .await
         .map_err(storage)?;
     let mut conn = store.database.acquire().await.map_err(storage)?;
-    let status = store.weather.cached(&mut conn).await.map_err(storage)?;
-    if let Some(reason) = status.hold_reason() {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({"detail": reason, "weather_hold": true})),
-        ));
-    }
-    Ok(())
+    super::super::dispatch::require_weather(&store.weather, &mut conn).await
 }

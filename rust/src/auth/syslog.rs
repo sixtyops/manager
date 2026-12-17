@@ -30,7 +30,12 @@ impl SyslogTarget {
 }
 
 pub(crate) fn syslog_severity(action: &str) -> u8 {
-    if action.starts_with("security.") || action == "firmware.worker.alert" {
+    if action.starts_with("security.")
+        || matches!(
+            action,
+            "firmware.worker.alert" | "firmware.worker.weather_unavailable"
+        )
+    {
         2
     } else {
         6
@@ -263,6 +268,7 @@ mod tests {
     #[test]
     fn firmware_worker_alert_is_critical() {
         assert_eq!(syslog_severity("firmware.worker.alert"), 2);
+        assert_eq!(syslog_severity("firmware.worker.weather_unavailable"), 2);
     }
 
     #[test]

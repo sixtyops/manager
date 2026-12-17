@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use tokio::task::JoinSet;
 
-use super::{Rollout, RolloutError, Status, hold, load, not_yet_open};
+use super::{
+    Rollout, RolloutError, Status, hold, load, not_yet_open, persistence::release_weather_claim,
+};
 use crate::{
     auth::Admin,
     firmware::{
@@ -256,7 +258,7 @@ async fn finish_wave(
     mut tasks: JoinSet<(i64, WaveResult)>,
     mut task_devices: HashMap<tokio::task::Id, i64>,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    let mut first_error = None;
+    let mut first_error: Option<(StatusCode, Json<Value>)> = None;
     while let Some(joined) = tasks.join_next_with_id().await {
         let result = async {
             match joined {
@@ -274,6 +276,12 @@ async fn finish_wave(
                 }
                 Ok((task_id, (device_id, Err((status, body))))) => {
                     task_devices.remove(&task_id);
+                    if body.0["weather_hold"].as_bool() == Some(true) {
+                        release_weather_claim(db, id, device_id, false)
+                            .await
+                            .map_err(|error| err_response(&error))?;
+                        return Err((status, body));
+                    }
                     let reason = body
                         .0
                         .get("detail")
@@ -301,7 +309,13 @@ async fn finish_wave(
             }
         }
         .await;
-        first_error = first_error.or_else(|| result.err());
+        if let Err(error) = result
+            && first_error
+                .as_ref()
+                .is_none_or(|(_, body)| body.0["weather_hold"].as_bool() == Some(true))
+        {
+            first_error = Some(error);
+        }
     }
     for device_id in task_devices.into_values() {
         record_wave_join_error(db, id, device_id)
@@ -450,6 +464,41 @@ mod tests {
         sqlx::query("UPDATE sites SET firmware_snooze_until=NULL WHERE id=10")
             .execute(&db)
             .await?;
+        assert_eq!(claim_wave(&db, id, 2, &wave).await?, wave);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finish_wave_releases_weather_held_claim() -> Result<(), Box<dyn std::error::Error>> {
+        let db = test_db().await?;
+        seed_device(&db, 2, "192.0.2.2", 10, "ap", None).await?;
+        let id = create(
+            &db,
+            "weather-hold",
+            9_999_999_999_999,
+            2,
+            &roam_evidence(),
+            &HashSet::new(),
+            vec![target(2, 10, Kind::Ap, "192.0.2.2")],
+        )
+        .await?;
+        let wave = select_wave_candidates(&db, id, 2).await?;
+        assert_eq!(claim_wave(&db, id, 2, &wave).await?.len(), 1);
+        let mut tasks = JoinSet::new();
+        let handle = tasks.spawn(async {
+            (
+                2,
+                Err(crate::weather::hold_response(crate::weather::UNAVAILABLE)),
+            )
+        });
+        let error = finish_wave(&db, id, tasks, HashMap::from([(handle.id(), 2)]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert_eq!(error.1.0["weather_hold"], true);
+        let rollout = load(&db, id).await?;
+        assert_eq!(rollout.status, Status::Running);
+        assert_eq!(rollout.held_reason, None);
         assert_eq!(claim_wave(&db, id, 2, &wave).await?, wave);
         Ok(())
     }

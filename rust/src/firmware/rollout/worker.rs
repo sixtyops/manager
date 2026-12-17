@@ -22,11 +22,13 @@ use super::Status;
 /// Number of consecutive dispatch errors that raises an operator alert
 /// through the off-box audit and syslog path.
 const FAILURE_ALERT_THRESHOLD: u32 = 3;
+const WEATHER_UNAVAILABLE_ALERT_THRESHOLD: u32 = 3;
 
 /// Persistent worker state carried across ticks.
 #[derive(Debug, Default)]
 struct WorkerState {
     consecutive_failures: u32,
+    consecutive_weather_unavailable: u32,
 }
 
 #[derive(sqlx::FromRow)]
@@ -106,6 +108,7 @@ async fn handle_dispatch_result(
     match result {
         Ok(()) => {
             state.consecutive_failures = 0;
+            state.consecutive_weather_unavailable = 0;
             match super::load(&store.database, id).await {
                 Ok(rollout) if rollout.status == Status::Complete => {
                     tracing::info!(rollout_id = id, "firmware_worker.rollout_completed");
@@ -127,8 +130,24 @@ async fn handle_dispatch_result(
         }
         Err((_, body)) if body.0["weather_hold"].as_bool() == Some(true) => {
             state.consecutive_failures = 0;
+            if body.0["weather_unavailable"].as_bool() == Some(true) {
+                state.consecutive_weather_unavailable =
+                    state.consecutive_weather_unavailable.saturating_add(1);
+                if state.consecutive_weather_unavailable == WEATHER_UNAVAILABLE_ALERT_THRESHOLD {
+                    record_audit(
+                        store,
+                        audit_admin,
+                        "firmware.worker.weather_unavailable",
+                        id,
+                    )
+                    .await;
+                }
+            } else {
+                state.consecutive_weather_unavailable = 0;
+            }
         }
         Err(error) => {
+            state.consecutive_weather_unavailable = 0;
             tracing::warn!(
                 rollout_id = id,
                 status = error.0.as_u16(),
@@ -604,6 +623,47 @@ mod tests {
         assert_eq!(
             audit_actions(&fx.store, fx.rollout_id).await,
             vec!["firmware.worker.alert".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn sustained_unavailable_weather_alerts_once_until_a_reading_returns() {
+        let fx = fixture(1, true).await;
+        let mut state = WorkerState::default();
+        let admin = Admin::for_test();
+        for reason in [
+            crate::weather::UNAVAILABLE,
+            "Weather Guard holds firmware updates below the minimum temperature.",
+            crate::weather::UNAVAILABLE,
+            crate::weather::UNAVAILABLE,
+        ] {
+            handle_dispatch_result(
+                &fx.store,
+                &mut state,
+                &admin,
+                fx.rollout_id,
+                Err(crate::weather::hold_response(reason)),
+            )
+            .await;
+        }
+        assert_eq!(
+            audit_actions(&fx.store, fx.rollout_id).await,
+            Vec::<String>::new()
+        );
+
+        for _ in 0..2 {
+            handle_dispatch_result(
+                &fx.store,
+                &mut state,
+                &admin,
+                fx.rollout_id,
+                Err(crate::weather::hold_response(crate::weather::UNAVAILABLE)),
+            )
+            .await;
+        }
+        assert_eq!(
+            audit_actions(&fx.store, fx.rollout_id).await,
+            ["firmware.worker.weather_unavailable"]
         );
     }
 

@@ -143,15 +143,12 @@ pub(super) async fn write_gate_allows_on(
     }
 }
 
-pub(super) async fn require_weather(
+pub(in crate::firmware) async fn require_weather(
     guard: &crate::weather::Guard,
     conn: &mut sqlx::SqliteConnection,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if let Some(reason) = guard.cached(conn).await.map_err(internal)?.hold_reason() {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail": reason})),
-        ));
+        return Err(crate::weather::hold_response(reason));
     }
     Ok(())
 }

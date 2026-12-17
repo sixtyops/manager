@@ -260,3 +260,32 @@ pub(crate) struct MemberView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
 }
+
+pub(super) async fn release_weather_claim(
+    db: &SqlitePool,
+    rollout_id: i64,
+    device_id: i64,
+    first_step: bool,
+) -> Result<(), RolloutError> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let released = sqlx::query(
+        "UPDATE firmware_rollout_devices SET status='pending'
+         WHERE rollout_id=? AND device_id=? AND status='in_flight'",
+    )
+    .bind(rollout_id)
+    .bind(device_id)
+    .execute(&mut *tx)
+    .await?;
+    if released.rows_affected() != 1 {
+        return Err(RolloutError::Stale);
+    }
+    if first_step {
+        // The weather check runs before the first grant is bound.
+        sqlx::query("UPDATE firmware_rollouts SET status='queued' WHERE id=? AND status='running'")
+            .bind(rollout_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
