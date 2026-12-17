@@ -1522,7 +1522,9 @@ def _concurrency_page(manager, admin_client, page, scheme, *, saved):
             return route.fulfill(response=route.fetch(post_data=json.dumps(body)))
         response = route.fetch()
         data = response.json()
-        if state["limit"] is not None:
+        if state["limit"] is None:
+            data["settings"].pop("firmware_linear_concurrency", None)
+        else:
             data["settings"]["firmware_linear_concurrency"] = state["limit"]
         return route.fulfill(response=response, json=data)
 
