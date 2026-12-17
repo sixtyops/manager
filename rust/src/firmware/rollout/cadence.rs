@@ -3,7 +3,7 @@ use crate::firmware::sources;
 use jiff::Timestamp;
 use sqlx::SqliteConnection;
 
-pub(super) fn reason(
+pub(crate) fn reason(
     last: Option<&str>,
     days: i64,
     security: bool,
@@ -35,7 +35,7 @@ pub(super) async fn explicit_plan(
         };
         let policy = sqlx::query_as::<_, (i64, bool, Option<String>)>(
             "SELECT min_days_between_updates,security_override=1 AND pin=?,
-                (SELECT max(updated_at) FROM firmware_attempts WHERE device_id=? AND state='succeeded')
+                (SELECT max(last_success_at) FROM firmware_success_times WHERE device_id=?)
              FROM firmware_family_targets WHERE vendor=? AND family=? AND min_days_between_updates>0",
         )
         .bind(&target.sha256)

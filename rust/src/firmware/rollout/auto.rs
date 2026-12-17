@@ -187,8 +187,8 @@ async fn resolve(conn: &mut SqliteConnection, start: i64, bench: bool) -> Result
     }
     let devices = sqlx::query_as::<_, Device>(
         "SELECT d.id,d.site_id,d.ip,p.ip AS parent,d.role,d.model,lower(d.vendor) AS vendor,
-            (SELECT max(updated_at) FROM firmware_attempts
-             WHERE device_id=d.id AND state='succeeded') AS last_success,
+            (SELECT max(last_success_at) FROM firmware_success_times
+             WHERE device_id=d.id) AS last_success,
             coalesce(d.firmware_version,'') AS running,
             coalesce(length(trim(d.verified_serial))>0 AND length(d.pinned_fingerprint)=32,0) AS verified,
             z.snooze_until, z.snooze_reason

@@ -46,6 +46,9 @@ mod policy;
 pub(crate) mod protocol;
 mod reclaim;
 mod rollout;
+
+#[cfg(test)]
+pub(crate) use rollout::cadence_reason;
 pub(crate) mod sources;
 mod stage;
 mod targets;

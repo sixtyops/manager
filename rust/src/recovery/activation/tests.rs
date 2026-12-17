@@ -557,13 +557,20 @@ async fn restore_reads_hostnames_and_snoozes_only_from_backups_that_have_them() 
             .await
             .unwrap();
         store.export(11, admin.clone()).await.unwrap();
+        let path = store.export_path(11).await.unwrap();
+        let mut backup = SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(path),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(
+            "DROP VIEW firmware_success_times;
+             DROP TABLE restored_firmware_successes;",
+        )
+        .execute(&mut backup)
+        .await
+        .unwrap();
         if version < 47 {
-            let path = store.export_path(11).await.unwrap();
-            let mut backup = SqliteConnection::connect_with(
-                &sqlx::sqlite::SqliteConnectOptions::new().filename(path),
-            )
-            .await
-            .unwrap();
             sqlx::raw_sql(
                 "DROP VIEW active_firmware_snoozes;
                 ALTER TABLE devices DROP COLUMN firmware_snooze_reason;
@@ -593,13 +600,13 @@ async fn restore_reads_hostnames_and_snoozes_only_from_backups_that_have_them() 
                     .await
                     .unwrap();
             }
-            sqlx::query("DELETE FROM _sqlx_migrations WHERE version > ?")
-                .bind(version)
-                .execute(&mut backup)
-                .await
-                .unwrap();
-            backup.close().await.unwrap();
         }
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version > ?")
+            .bind(version)
+            .execute(&mut backup)
+            .await
+            .unwrap();
+        backup.close().await.unwrap();
         sqlx::query("DELETE FROM devices")
             .execute(&store.database)
             .await
@@ -754,6 +761,55 @@ async fn abrupt_restore_exit_reopens_the_committed_slot() {
             .unwrap();
             assert!(approved);
         }
+    }
+}
+
+#[tokio::test]
+async fn clean_host_restore_preserves_firmware_cadence_until_the_interval_elapses() {
+    let root = tempfile::tempdir().unwrap();
+    let source = open(&root.path().join("source")).await;
+    let admin = Admin::for_test();
+    let key = restore_fixture(&source, &admin).await;
+    sqlx::raw_sql(
+        "INSERT INTO firmware_family_targets (vendor, family, min_days_between_updates)
+         VALUES ('tachyon', 'tna-30x', 7);
+         INSERT INTO firmware_artifacts (sha256, filename, size)
+         VALUES (printf('%064x',1), 'test.bin', 1);
+         INSERT INTO firmware_attempts
+             (device_id, artifact_sha256, model, starting_version, target_version, state, updated_at)
+         VALUES (1, printf('%064x',1), 'TNA-301', '1.0', '2.0', 'succeeded', '2026-01-01T12:00:00.500Z'),
+                (1, printf('%064x',1), 'TNA-301', '2.0', '3.0', 'failed', '2026-01-02T12:00:00.500Z');",
+    )
+    .execute(&source.database)
+    .await
+    .unwrap();
+
+    let mut source = source;
+    for destination in ["restored", "restored-again"] {
+        source.export(11, admin.clone()).await.unwrap();
+        let restored = open(&root.path().join(destination)).await;
+        let upload = tempfile::NamedTempFile::new_in(&restored.backup_dir).unwrap();
+        fs::copy(source.export_path(11).await.unwrap(), upload.path()).unwrap();
+        *restored.upload.lock().await = Some((11, std::sync::Arc::new(upload.into_temp_path())));
+        restored
+            .activate(11, 12, Some(key.clone()), &admin)
+            .await
+            .unwrap();
+
+        let (days, last): (i64, Option<String>) = sqlx::query_as(
+            "SELECT min_days_between_updates,
+                (SELECT max(last_success_at) FROM firmware_success_times WHERE device_id = 1)
+             FROM firmware_family_targets WHERE vendor = 'tachyon' AND family = 'tna-30x'",
+        )
+        .fetch_one(&restored.database)
+        .await
+        .unwrap();
+        let reason = |now: &str| {
+            crate::firmware::cadence_reason(last.as_deref(), days, false, now.parse().unwrap())
+        };
+        assert!(reason("2026-01-08T12:00:00.499Z").is_some());
+        assert!(reason("2026-01-08T12:00:00.500Z").is_none());
+        source = restored;
     }
 }
 

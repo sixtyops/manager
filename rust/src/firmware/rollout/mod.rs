@@ -589,6 +589,8 @@ pub(super) async fn cancel(db: &SqlitePool, rollout_id: i64) -> Result<Rollout, 
 pub(super) mod auto;
 mod batch;
 mod cadence;
+#[cfg(test)]
+pub(crate) use cadence::reason as cadence_reason;
 mod web;
 mod worker;
 pub(crate) use web::{
