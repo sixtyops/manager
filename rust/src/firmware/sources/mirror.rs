@@ -1,4 +1,4 @@
-use super::{Admin, Error, MAX_IMAGE, Release, ScheduledSync, Store, families, transport};
+use super::{Admin, Error, MAX_IMAGE, Release, ScheduledSync, Store, target_families, transport};
 use crate::firmware::policy;
 use reqwest::{Client, Url};
 use serde::Deserialize;
@@ -134,7 +134,16 @@ fn parse(body: &str) -> Result<Vec<Release>, Error> {
         return Err(Error::Vendor);
     }
     for row in &manifest.releases {
+        let reserved = target_families().any(|f| f.vendor == row.vendor && f.family == row.family);
         let channel = match row.channel.as_str() {
+            "stable" | "beta" | "rc" if reserved && row.vendor == "cambium" => {
+                use crate::firmware::protocol::version::Channel;
+                match policy::version(&row.vendor, &row.version) {
+                    Some((_, Channel::Beta(_) | Channel::Rc(_), _)) => "beta",
+                    _ => return Err(Error::Vendor),
+                }
+            }
+            _ if reserved => return Err(Error::Vendor),
             "stable" => "stable",
             "beta" => "beta",
             _ => return Err(Error::Vendor),
@@ -145,7 +154,6 @@ fn parse(body: &str) -> Result<Vec<Release>, Error> {
             .iter()
             .all(|v| policy::filename(v))
             || !policy::digest(&checksum)
-            || families().any(|f| f.vendor == row.vendor && f.family == row.family)
             || !versions.insert((&row.vendor, &row.family, &row.version))
             || !filenames.insert(&row.filename)
             || !checksums.insert(checksum.clone())

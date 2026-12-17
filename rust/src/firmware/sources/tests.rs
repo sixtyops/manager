@@ -622,6 +622,7 @@ async fn automatic_windows_keep_the_reserve_and_use_verified_history() {
     let (_, changed) = call(app, "GET", PREVIEW, None).await;
     assert_eq!(changed["curve"]["planned"], 1);
 }
+mod cambium_source;
 mod wave_source;
 
 async fn seed_cambium_stepping_stone(store: &Store) -> serde_json::Value {

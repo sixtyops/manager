@@ -8,6 +8,7 @@ use tokio::{
     sync::{RwLock, RwLockReadGuard, watch},
 };
 use transport::binary_name;
+mod cambium;
 mod mirror;
 mod tachyon;
 pub(crate) mod transport;
@@ -63,27 +64,6 @@ pub(super) struct SourceFamily {
     article: &'static str,
 }
 
-const CAMBIUM_TARGETS: &[SourceFamily] = &[
-    SourceFamily {
-        vendor: "cambium",
-        family: "epmp-ac",
-        label: "Cambium ePMP AC",
-        models: &[],
-        article: "",
-    },
-    SourceFamily {
-        vendor: "cambium",
-        family: "epmp-ax",
-        label: "Cambium ePMP AX",
-        models: &[],
-        article: "",
-    },
-];
-
-pub(super) fn target_families() -> impl Iterator<Item = &'static SourceFamily> {
-    families().chain(CAMBIUM_TARGETS)
-}
-
 impl SourceFamily {
     pub(super) fn matches_model(&self, model: &str) -> bool {
         self.models.contains(&model)
@@ -118,9 +98,9 @@ trait FirmwareSource: Sync {
     fn binaries(&self) -> &'static str;
     fn parse(&self, family: &'static SourceFamily, html: &str) -> Result<Vec<Release>, Error>;
 }
-static SOURCES: &[&dyn FirmwareSource] = &[&tachyon::Tachyon, &wave::Wave];
+static SOURCES: &[&dyn FirmwareSource] = &[&tachyon::Tachyon, &wave::Wave, &cambium::Cambium];
 
-pub(super) fn families() -> impl Iterator<Item = &'static SourceFamily> {
+pub(super) fn target_families() -> impl Iterator<Item = &'static SourceFamily> {
     SOURCES.iter().flat_map(|s| s.families())
 }
 
@@ -135,6 +115,15 @@ pub(super) struct Release {
 }
 
 impl Release {
+    // Cambium publishes no checksum. Pin the first download to its local SHA-256.
+    fn checksum_or_digest<'a>(&'a self, digest: &'a str) -> &'a str {
+        if self.vendor == "cambium" && self.checksum.is_empty() {
+            digest
+        } else {
+            &self.checksum
+        }
+    }
+
     async fn discover(&self, store: &Store) -> Result<(), Error> {
         sqlx::query(
             "INSERT INTO firmware_releases(vendor,family,version,channel,checksum)
@@ -167,7 +156,7 @@ impl Release {
         .bind(&self.family)
         .bind(&self.version)
         .bind(self.channel)
-        .bind(&self.checksum)
+        .bind(self.checksum_or_digest(digest))
         .bind(digest)
         .execute(&mut *conn)
         .await?;
@@ -234,7 +223,7 @@ impl Release {
         .await?;
         let new = existing.is_none();
         let cached = if let Some((checksum, channel, sha, size, name)) = existing {
-            if checksum != self.checksum || filename != name {
+            if checksum != self.checksum_or_digest(&sha) || filename != name {
                 return Err(Error::Vendor);
             }
             channel == self.channel && super::check_blob(store, &sha, size).await?
@@ -267,12 +256,13 @@ impl Release {
             file.write_all(&chunk).await?;
         }
         let digest = hex_digest(sha);
-        let expected = if self.checksum.len() == 64 {
+        let expected = self.checksum_or_digest(&digest);
+        let actual = if expected.len() == 64 {
             &digest
         } else {
             &hex_digest(md5)
         };
-        if size == 0 || advertised.is_some_and(|n| n != size as u64) || expected != &self.checksum {
+        if size == 0 || advertised.is_some_and(|n| n != size as u64) || actual != expected {
             return Err(Error::Vendor);
         }
         file.flush().await?;
@@ -308,7 +298,11 @@ async fn sync(
     let mut count = 0;
     let mut failed = false;
     for &source in SOURCES {
+        let mut articles = std::collections::HashSet::new();
         for family in source.families() {
+            if !articles.insert(family.article) {
+                continue;
+            }
             let releases = match transport::page(source, family).await {
                 Ok(html) => {
                     tokio::task::spawn_blocking(move || source.parse(family, &html)).await?
@@ -316,7 +310,7 @@ async fn sync(
                 Err(error) => Err(error),
             };
             let Ok(releases) = releases else {
-                tracing::warn!(family = family.family, "firmware.discovery_failed");
+                tracing::warn!(article = family.article, "firmware.discovery_failed");
                 failed = true;
                 continue;
             };
@@ -324,7 +318,7 @@ async fn sync(
                 match release.download(store, source, admin, scheduled).await {
                     Ok(new) => count += usize::from(new),
                     Err(error) => {
-                        tracing::warn!(family = family.family, %error, "firmware.download_failed");
+                        tracing::warn!(family = release.family, %error, "firmware.download_failed");
                         failed = true;
                     }
                 }
