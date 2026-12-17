@@ -8,6 +8,7 @@ use crate::ssh;
 #[serde(deny_unknown_fields)]
 pub(crate) struct AccessBaseline {
     binding: [u8; 32],
+    export_digest: [u8; 32],
     accounts: u16,
     authorized_keys: u16,
     candidate_accounts: u16,
@@ -42,7 +43,7 @@ async fn once(
     target: &Target<'_>,
     credential: &Credential<'_>,
     candidate: &str,
-) -> Result<AccessBaseline, ReadError> {
+) -> Result<(AccessBaseline, zeroize::Zeroizing<String>), ReadError> {
     let mut session = ssh::connect(target, credential).await?;
     let device = super::session_identity(target, &mut session).await?;
     let (baseline, _) = super::hex_baseline(&mut session).await?;
@@ -62,7 +63,9 @@ async fn once(
         binding.update(field.as_bytes());
         binding.update([0]);
     }
+    let export = super::export::capture(&mut session, &device.firmware).await?;
     let result = AccessBaseline {
+        export_digest: export.digest,
         binding: binding.finalize().into(),
         accounts: count(&users)?,
         authorized_keys: count(&keys)?,
@@ -75,14 +78,14 @@ async fn once(
     if !result.valid() {
         return Err(ReadError::IdentityMismatch);
     }
-    Ok(result)
+    Ok((result, export.original))
 }
 
 pub(crate) async fn capture(
     target: &Target<'_>,
     credential: &Credential<'_>,
     candidate: &str,
-) -> Result<AccessBaseline, ReadError> {
+) -> Result<(AccessBaseline, zeroize::Zeroizing<String>), ReadError> {
     if target.expected.role != Role::Router
         || target.expected.model != "E60iUGS"
         || target
@@ -96,7 +99,7 @@ pub(crate) async fn capture(
         return Err(ReadError::IdentityMismatch);
     }
     let first = once(target, credential, candidate).await?;
-    if once(target, credential, candidate).await? != first {
+    if once(target, credential, candidate).await?.0 != first.0 {
         return Err(ReadError::IdentityMismatch);
     }
     Ok(first)

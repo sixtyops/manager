@@ -235,6 +235,69 @@ impl Session {
         ])
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) async fn running_config(
+        &mut self,
+        marker: &str,
+        interfaces: bool,
+    ) -> Result<String, ReadError> {
+        if !marker
+            .strip_prefix("manager-end-")
+            .is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(ReadError::InvalidResponse);
+        }
+        let command = if interfaces {
+            "/interface export terse"
+        } else {
+            "/export terse"
+        };
+        self.exec_read(&format!(r#"{command}; :put "{marker}""#))
+            .await
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) async fn chr_checks(
+        &mut self,
+        version: &str,
+        staged: bool,
+    ) -> Result<(), ReadError> {
+        let read=self.exec_read(r#":put [/system resource get architecture-name]; :put [/system resource get free-hdd-space]; /system package print count-only; :put [/system package get [find name="routeros"] version]; /file print count-only where name~"npk"; /file print count-only where name="routeros-7.21.5-arm64.npk""#).await?;
+        let lines = read
+            .lines()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>();
+        let count = if staged { "1" } else { "0" };
+        if lines.len() != 6
+            || lines[0] != "arm64"
+            || !lines[1]
+                .parse::<u64>()
+                .is_ok_and(|free| free > if staged { 13_446_249 } else { 26_892_498 })
+            || lines[2] != "1"
+            || lines[3] != version
+            || lines[4] != count
+            || lines[5] != count
+        {
+            return Err(ReadError::IdentityMismatch);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) async fn chr_sftp(&self) -> Result<russh_sftp::client::SftpSession, ReadError> {
+        let channel = self.handle.channel_open_session().await?;
+        channel.request_subsystem(true, "sftp").await?;
+        russh_sftp::client::SftpSession::new(channel.into_stream())
+            .await
+            .map_err(|_| ReadError::Transport)
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) async fn chr_reboot(&mut self) -> Result<(), ReadError> {
+        self.exec_read("/system reboot").await.map(drop)
+    }
+
     async fn exec_read(&mut self, command: &str) -> Result<String, ReadError> {
         timeout_at(self.deadline, async {
             let mut channel = self.handle.channel_open_session().await?;

@@ -476,6 +476,7 @@ async fn verify_hex_at(
     };
     let mut version = String::new();
     let mut baseline = None;
+    let mut export_digest = None;
     let key = key.map(|(user, key)| (user, Arc::new(key)));
     for _ in 0..2 {
         let password = Login::Password(credential);
@@ -495,6 +496,13 @@ async fn verify_hex_at(
                 return Err(ReadError::IdentityMismatch);
             }
             let (facts, free) = crate::mikrotik::hex_baseline(&mut session).await?;
+            let export = crate::mikrotik::export::capture(&mut session, &identity.firmware).await?;
+            if export_digest
+                .replace(export.digest)
+                .is_some_and(|old| old != export.digest)
+            {
+                return Err(ReadError::IdentityMismatch);
+            }
             if baseline.as_ref().is_some_and(|previous| *previous != facts) {
                 return Err(ReadError::IdentityMismatch);
             }

@@ -109,6 +109,19 @@ impl Fake {
         session: &mut server::Session,
     ) -> Result<(), russh::Error> {
         if let Some(version) = self.version {
+            if self.hex_s
+                && let Some(marker) = std::str::from_utf8(command)
+                    .ok()
+                    .and_then(|s| s.strip_prefix("/export terse; :put \""))
+                    .and_then(|s| s.strip_suffix('"'))
+            {
+                session.channel_success(channel)?;
+                session.data(channel, format!("# 2026-12-17 by RouterOS 7.20.8\r\n/interface vlan add vlan-id=12 comment=private-marker\r\n{marker}\r\n").into_bytes())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
             let response = std::str::from_utf8(command)
                 .ok()
                 .and_then(|cmd| crate::mikrotik::ssh_fixture(cmd, self.hex_s));

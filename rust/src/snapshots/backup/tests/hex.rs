@@ -65,6 +65,17 @@ async fn access_snapshot_survives_two_reads_without_claiming_full_backup() {
         .unwrap();
     let config = &configs[&1].1;
     assert_eq!(config["restorable"], false);
+    assert!(!config.to_string().contains("private-marker"));
+    let (generation, keys) = backups.store.verified_keyring(&mut tx).await.unwrap();
+    let row: crate::snapshots::Row = sqlx::query_as(
+        "SELECT id, device_id, captured_at, schema_version, config_hash, generation, ciphertext FROM config_snapshots WHERE device_id=1"
+    ).fetch_one(&mut *tx).await.unwrap();
+    let payload = row.decrypt(generation, &keys).unwrap();
+    assert!(
+        payload
+            .private_export
+            .is_some_and(|raw| raw.contains("private-marker"))
+    );
     assert_eq!(config["access"]["candidate_keys"], 0);
     assert!(!config.to_string().contains("fixture"));
     let cipher: String =
@@ -79,6 +90,7 @@ async fn access_snapshot_survives_two_reads_without_claiming_full_backup() {
         .unwrap();
     assert_eq!(count, 0);
     let mut invalid = config["access"].as_object().unwrap().clone();
+    invalid.insert("_private".into(), json!("fixture"));
     invalid.insert("password".into(), json!("fixture-secret"));
     assert!(matches!(
         access::save(&backups.store, &mut tx, 1, 100, invalid).await,
@@ -86,6 +98,7 @@ async fn access_snapshot_survives_two_reads_without_claiming_full_backup() {
     ));
     for field in ["candidate_accounts", "candidate_keys"] {
         let mut occupied = config["access"].as_object().unwrap().clone();
+        occupied.insert("_private".into(), json!("fixture"));
         occupied.insert(field.into(), json!(1));
         assert!(matches!(
             access::save(&backups.store, &mut tx, 1, 100, occupied).await,

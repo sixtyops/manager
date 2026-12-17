@@ -67,7 +67,19 @@ pub(super) async fn device_context(
     let device = sqlx::query_as::<_, Device>("SELECT ip, lower(vendor) AS vendor, model, role, verified_serial, pinned_fingerprint, secret_id, secret_version FROM devices WHERE id=?")
         .bind(device_id).fetch_optional(&store.database).await.map_err(internal)?
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(serde_json::json!({"detail":"Device not found."}))))?;
-    if !has_attempt_driver(&device.vendor) {
+    #[cfg(feature = "bench")]
+    let guest = if device.vendor == "mikrotik" && !store.dev_firmware_bench
+        && device.model == "CHR" && device.role == "router" && device.ip == "127.0.0.1"
+        && sqlx::query_scalar::<_,bool>(
+            "SELECT pin_transport='ssh' AND pin_approved_at IS NOT NULL AND pending_fingerprint IS NULL
+             AND parent_device_id IS NULL FROM devices WHERE id=? AND pinned_fingerprint=?")
+            .bind(device_id)
+            .bind(device.pinned_fingerprint.as_deref())
+            .fetch_optional(&store.database).await.map_err(internal)? == Some(true)
+    {crate::mikrotik::firmware::endpoint()} else {None};
+    #[cfg(not(feature = "bench"))]
+    let guest: Option<SocketAddr> = None;
+    if !has_attempt_driver(&device.vendor) && guest.is_none() {
         return Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({"detail":"This vendor has no enabled firmware driver."})),
@@ -106,8 +118,9 @@ pub(super) async fn device_context(
             Json(serde_json::json!({"detail":"Device address is invalid."})),
         )
     })?;
-    let address = SocketAddr::new(address_ip, 443);
+    let address = guest.unwrap_or_else(|| SocketAddr::new(address_ip, 443));
     let role = match device.role.as_str() {
+        "router" if guest.is_some() => Role::Router,
         "ap" => Role::Ap,
         "cpe" => Role::Cpe,
         _ => {
@@ -191,6 +204,12 @@ pub(super) async fn preflight_device(
         ));
     }
     let context = device_context(store, device_id).await?;
+    if context.vendor == "mikrotik" && frozen_versions.is_some() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"RouterOS bench attempts are manual only."})),
+        ));
+    }
     let (fresh, _) = context.read_vendor(DEVICE_TIMEOUT).await.map_err(|_| {
         (
             StatusCode::CONFLICT,

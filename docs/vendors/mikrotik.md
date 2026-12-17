@@ -48,8 +48,10 @@ See the [lab procedure](../mikrotik-lab-setup.md) and
 ## Firmware Rollout (Stage 3)
 
 Manager records the RouterOS version from the resource output. It does not
-track RouterBOOT separately in inventory. Configuration writes and firmware
-updates remain disabled. See the [firmware acceptance plan](../mikrotik-firmware.md)
+track RouterBOOT separately in inventory. Physical updates and scheduled writes remain disabled.
+The [manual CHR bench](../mikrotik-update-bench.md) supports one ARM64 package
+on an isolated virtual router. The [first-add bench](../mikrotik-lab-setup.md)
+streams the hEX S configuration over SSH before enrollment. See the [firmware acceptance plan](../mikrotik-firmware.md)
 for the work required before enabling updates.
 
 ## Known hardware limits

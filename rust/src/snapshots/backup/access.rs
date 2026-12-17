@@ -5,7 +5,7 @@ use super::{
 use crate::{
     mikrotik::access::{AccessBaseline, capture},
     recovery::SecretStore,
-    snapshots::{Decision, scrub::Payload},
+    snapshots::Decision,
 };
 use sqlx::{Sqlite, SqliteConnection, Transaction};
 
@@ -37,14 +37,18 @@ impl Scope {
             return Err(BackupFailure::DeviceChanged);
         }
         target.address = self.address;
-        let baseline = capture(&target, credential, &self.candidate)
+        let (baseline, mut original) = capture(&target, credential, &self.candidate)
             .await
             .map_err(|e| map_read_error(&e))?;
-        let Value::Object(export) =
+        let Value::Object(mut export) =
             serde_json::to_value(baseline).map_err(|_| BackupFailure::InvalidExport)?
         else {
             return Err(BackupFailure::InvalidExport);
         };
+        export.insert(
+            "_private".into(),
+            Value::String(std::mem::take(&mut original)),
+        );
         Ok(export)
     }
 }
@@ -68,26 +72,19 @@ pub(super) async fn save(
     tx: &mut Transaction<'_, Sqlite>,
     id: i64,
     at: i64,
-    export: Map<String, Value>,
+    mut export: Map<String, Value>,
 ) -> Result<Decision, SnapshotError> {
+    let Some(Value::String(original)) = export.remove("_private") else {
+        return Err(SnapshotError::Unsupported);
+    };
+    let original = zeroize::Zeroizing::new(original);
     let state: AccessBaseline =
         serde_json::from_value(Value::Object(export)).map_err(|_| SnapshotError::Unsupported)?;
     if !state.valid() {
         return Err(SnapshotError::Unsupported);
     }
     let config = json!({"vendor":"mikrotik","scope":"ssh-account-before-enrollment","restorable":false,"access":state});
-    let (generation, keys) = store.verified_keyring(tx).await?;
-    let payload = Payload {
-        config,
-        tags: std::collections::BTreeMap::new(),
-    };
-    let decision = SecretStore::store_payload(tx, id, at, &payload, generation, &keys).await?;
-    let verified = store.latest_configs_in_tx(tx, &[id]).await?;
-    if !verified
-        .get(&id)
-        .is_some_and(|(_, value)| value == &payload.config)
-    {
-        return Err(crate::recovery::StoreError::Authentication.into());
-    }
-    Ok(decision)
+    store
+        .save_private_export(tx, id, at, config, original)
+        .await
 }

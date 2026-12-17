@@ -81,11 +81,14 @@ the approved SSH pin and the E60iUGS serial in inventory first.
 3. Read `GET /api/configs/{ip}/latest`. Check the snapshot ID and hash.
    Require scope `ssh-account-before-enrollment` and zero candidate accounts and keys.
 
-Manager compares two SSH reads and verifies the encrypted record on readback.
-The record contains counts, a device and account binding, and the automatic
-RouterBOOT upgrade setting. It cannot restore configuration. It leaves the
-normal backup status unchanged. Keep the device write gate closed until a
-recoverable configuration snapshot passes verification.
+Manager streams `/export terse` through SSH twice. It writes no router file.
+A missing end marker, an export error or inconsistent commands reject the capture.
+Manager stores the first export inside the encrypted snapshot and verifies the
+decrypted payload in the same transaction. The history view shows the command
+digest, account counts, device binding and automatic RouterBOOT setting.
+The raw script stays private. The export omits users and hidden secrets.
+It cannot prove full recovery and does not clear backup alerts.
+Keep writes disabled until the applicable recovery checks pass.
 
 ### Compare password and public-key login
 

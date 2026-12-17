@@ -202,6 +202,31 @@ impl SecretStore {
         Ok(decision)
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) async fn save_private_export(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        id: i64,
+        at: i64,
+        config: Value,
+        original: Zeroizing<String>,
+    ) -> Result<Decision, SnapshotError> {
+        let (generation, keys) = self.verified_keyring(tx).await?;
+        let payload = scrub::Payload {
+            config,
+            private_export: Some(original),
+            tags: std::collections::BTreeMap::new(),
+        };
+        let decision = SecretStore::store_payload(tx, id, at, &payload, generation, &keys).await?;
+        let row: crate::snapshots::Row = sqlx::query_as(
+        "SELECT id, device_id, captured_at, schema_version, config_hash, generation, ciphertext FROM config_snapshots WHERE id=? AND device_id=?"
+    ).bind(decision.id).bind(id).fetch_one(&mut **tx).await?;
+        if row.decrypt(generation, &keys)? != payload {
+            return Err(crate::recovery::StoreError::Authentication.into());
+        }
+        Ok(decision)
+    }
+
     async fn store_payload(
         tx: &mut Transaction<'_, Sqlite>,
         device_id: i64,

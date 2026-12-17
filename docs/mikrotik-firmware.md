@@ -1,7 +1,7 @@
 # MikroTik firmware acceptance plan
 
 Manager can read the running RouterOS version on the hEX S E60iUGS.
-Firmware writes remain disabled. This plan defines the evidence needed
+Physical and scheduled updates remain disabled. See the [isolated CHR bench](mikrotik-update-bench.md) for the manual virtual-router path. This plan defines the evidence needed
 before enabling them. It grants no authority to update a device.
 
 ## First target

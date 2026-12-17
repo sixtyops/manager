@@ -32,6 +32,7 @@ use super::{
 mod driver;
 mod gate;
 mod pin_rotation;
+mod preupdate;
 mod readback;
 pub(super) use readback::readback;
 mod reconnect;
@@ -238,12 +239,14 @@ async fn create_attempt_inner(
         &firmware,
         &target_version,
     );
-    let config_export = context.snapshot().await.map_err(|_| {
-        (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"Pre-update config snapshot failed."})),
-        )
-    })?;
+    let (protocol, config_export) = preupdate::Snapshot::capture(&context, protocol)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"detail":"Pre-update config snapshot failed."})),
+            )
+        })?;
     let retry_until = Instant::now() + Duration::from_secs(12);
     let (id, grant_id, rollout_bounds, lease) = loop {
         let mut tx = store
@@ -345,12 +348,10 @@ async fn create_attempt_inner(
                 ));
             }
         }
-        if store
-            .recovery
-            .save_config_snapshot(&mut tx, input.device_id, now_ms, config_export.clone())
-            .await
-            .is_err()
-        {
+        let saved = config_export
+            .save(&store, &mut tx, input.device_id, now_ms)
+            .await;
+        if saved.is_err() {
             let _ = tx.rollback().await;
             return Err((
                 StatusCode::CONFLICT,
@@ -417,19 +418,7 @@ async fn create_attempt_inner(
                 .map_err(|_| internal(sqlx::Error::RowNotFound))?;
             grant_id
         };
-        if store.dev_firmware_bench
-            && matches!(context.vendor.as_str(), "ubiquiti" | "cambium")
-            && !crate::arming::dev_bench_grant(&mut tx, grant_id)
-                .await
-                .map_err(internal)?
-        {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "detail":"This firmware protocol needs a dev bench grant."
-                })),
-            ));
-        }
+        preupdate::check_grant(&mut tx, &store, &context, grant_id).await?;
         let id = sqlx::query_scalar::<_, i64>("INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state,grant_id) VALUES(?,?,?,?,?,'eligible',?)
         ON CONFLICT(device_id) WHERE state NOT IN ('succeeded','failed') DO NOTHING RETURNING id")
         .bind(input.device_id).bind(&input.sha256).bind(&model).bind(&firmware).bind(&target_version).bind(grant_id)

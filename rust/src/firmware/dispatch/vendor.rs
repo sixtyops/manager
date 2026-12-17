@@ -22,6 +22,8 @@ use super::{
 
 #[derive(Clone, Copy)]
 pub(super) enum Protocol {
+    #[cfg(feature = "bench")]
+    Chr(Option<[u8; 32]>),
     Tachyon,
     Wave,
     Cambium(cambium::firmware::Path),
@@ -36,6 +38,9 @@ pub(in crate::firmware) fn protocol_allowed(
     versions: Versions<'_>,
     bench: bool,
 ) -> bool {
+    if vendor == "mikrotik" {
+        return false;
+    }
     Protocol::proven(vendor, versions).is_some() && (bench || model_proven(vendor, versions.model))
 }
 
@@ -52,6 +57,10 @@ pub(super) fn model_proven(vendor: &str, model: &str) -> bool {
 
 impl Protocol {
     pub(super) fn proven(vendor: &str, versions: Versions<'_>) -> Option<Self> {
+        #[cfg(feature = "bench")]
+        if vendor == "mikrotik" && crate::mikrotik::firmware::supports(versions) {
+            return Some(Self::Chr(None));
+        }
         if vendor == "tachyon" {
             return Some(Self::Tachyon);
         }
@@ -92,7 +101,13 @@ impl Context {
                 digest,
             },
         )
-        .filter(|_| bench || model_proven(&self.vendor, &identity.model))
+        .filter(|_| {
+            #[cfg(feature = "bench")]
+            if self.vendor == "mikrotik" {
+                return !bench && Some(self.address) == crate::mikrotik::firmware::endpoint();
+            }
+            bench || model_proven(&self.vendor, &identity.model)
+        })
         .ok_or_else(|| {
             (
                 axum::http::StatusCode::CONFLICT,
@@ -119,6 +134,12 @@ impl Context {
         let target = self.target(timeout);
         let credential = self.credential();
         match self.vendor.as_str() {
+            #[cfg(feature = "bench")]
+            "mikrotik" => {
+                crate::mikrotik::poll(crate::transport::Transport::Ssh, target, &credential)
+                    .await
+                    .map(|read| (read, None))
+            }
             "tachyon" => crate::tachyon::poll(target, &credential)
                 .await
                 .map(|read| (read, None)),
@@ -219,15 +240,19 @@ impl Dispatch {
         phase: WritePhase,
         sent: &AtomicBool,
     ) -> Result<Identity, ReadError> {
-        let target = self
-            .context
-            .target(if matches!(step, Step::Upload { .. } | Step::Activate) {
-                super::STAGE_TIMEOUT
-            } else {
-                super::DEVICE_TIMEOUT
-            });
+        let transfer = matches!(step, Step::Upload { .. } | Step::Activate)
+            || self.context.vendor == "mikrotik" && matches!(step, Step::Reboot);
+        let target = self.context.target(if transfer {
+            super::STAGE_TIMEOUT
+        } else {
+            super::DEVICE_TIMEOUT
+        });
         let credential = self.context.credential();
         let gate = async {
+            #[cfg(feature = "bench")]
+            if matches!(self.protocol, Protocol::Chr(_)) && !self.chr_binding_valid(attempt).await {
+                return false;
+            }
             let allowed = write_gate_allows(
                 &self.database,
                 &self.gate,
@@ -248,6 +273,20 @@ impl Dispatch {
                 cambium::firmware::run(target, &credential, versions(attempt), approval, step, gate)
                     .await
             }
+            #[cfg(feature = "bench")]
+            Protocol::Chr(Some(digest)) => {
+                crate::mikrotik::firmware::run(
+                    target,
+                    &credential,
+                    versions(attempt),
+                    step,
+                    digest,
+                    gate,
+                )
+                .await
+            }
+            #[cfg(feature = "bench")]
+            Protocol::Chr(None) => Err(ReadError::IdentityMismatch),
             Protocol::Tachyon => Err(ReadError::IdentityMismatch),
         }
     }
