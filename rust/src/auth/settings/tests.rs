@@ -1,4 +1,8 @@
-use std::fs::{self, File};
+use std::{
+    env,
+    fs::{self, File},
+    process::Command,
+};
 
 use tracing::instrument::WithSubscriber;
 
@@ -138,6 +142,26 @@ async fn settings_reads_require_a_session_and_writes_require_admin() -> TestResu
 
 #[tokio::test]
 async fn settings_patch_preserves_other_rows_and_audits_each_change_once() -> TestResult {
+    const TRACE_CHILD: &str = "MANAGER_TEST_SETTINGS_AUDIT_TRACE_CHILD";
+    if env::var_os(TRACE_CHILD).is_none() {
+        // Other settings tests can register the trace callsite without a subscriber.
+        let child = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "auth::settings::tests::settings_patch_preserves_other_rows_and_audits_each_change_once",
+            ])
+            .env(TRACE_CHILD, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return Ok(());
+    }
+
     let dir = tempfile::tempdir()?;
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
     let service = SettingsService::new(db.pool().clone(), Url::parse("https://manager.example")?);
