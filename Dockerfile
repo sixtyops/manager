@@ -15,6 +15,7 @@ WORKDIR /src
 COPY rust/Cargo.toml rust/Cargo.lock rust/build.rs ./rust/
 COPY --from=console /src/web/build ./web/build
 COPY rust/src ./rust/src
+COPY rust/examples ./rust/examples
 COPY rust/migrations ./rust/migrations
 COPY static/favicon.svg ./static/
 RUN CC_x86_64_unknown_linux_musl=musl-gcc \
