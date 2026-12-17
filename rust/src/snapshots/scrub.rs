@@ -463,8 +463,31 @@ fn bind_tag(key: &[u8; 32], device: i64, path: &str, bytes: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_snmp_location, hostname, scrub};
+    use super::{MARKER, extract_snmp_location, hostname, scrub};
     use serde_json::{Map, Value, json};
+
+    #[test]
+    fn wave_nano_native_fixtures_scrub_and_preserve_configuration() {
+        for bytes in [
+            include_bytes!("../devices/ubiquiti/fixtures/nano-4.1.1.json").as_slice(),
+            include_bytes!("../devices/ubiquiti/fixtures/nano-4.1.2.json").as_slice(),
+        ] {
+            let export = crate::snapshots::native_export("ubiquiti", bytes).unwrap();
+            let payload = scrub(export, 1, &[7; 32]).unwrap();
+            assert!(payload.private_export.is_none());
+            let mut expected: Value = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(expected["system"]["hostname"], "fixture-radio");
+            for index in 0..2 {
+                let interface = &mut expected["wireless"]["interfaces"][index];
+                assert_eq!(interface["apMode"], false);
+                assert_eq!(interface["ssid"], "fixture-network");
+                assert_eq!(interface["encryption"]["passphrase"], "REDACTED");
+                interface["encryption"]["passphrase"] = json!(MARKER);
+            }
+            assert_eq!(payload.config["native"], expected);
+            assert_eq!(payload.tags.len(), 2);
+        }
+    }
 
     #[test]
     fn hostname_uses_only_the_radio_name_for_the_reported_vendor() {
