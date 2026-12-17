@@ -18,13 +18,15 @@ impl Inventory {
         let ap_current: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ? AND poll_revision = ?
                  AND site_id = ? AND ip = ? AND secret_version = ? AND role = 'ap'
-                 AND vendor = 'tachyon' COLLATE NOCASE)",
+                 AND vendor COLLATE NOCASE IN ('tachyon', 'cambium')
+                 AND vendor = (SELECT vendor FROM devices WHERE id = ?) COLLATE NOCASE)",
         )
         .bind(ap.device_id)
         .bind(ap.revision)
         .bind(ap.site_id)
         .bind(ap.ip)
         .bind(ap.secret_version)
+        .bind(cpe.device_id)
         .fetch_one(&mut *tx)
         .await?;
         if !ap_current {
@@ -57,7 +59,10 @@ impl Inventory {
         }
 
         let updated = sqlx::query(
-            "UPDATE devices SET ip = ?, site_id = ?, parent_device_id = ?,
+            "UPDATE devices SET ip = ?, site_id = CASE
+                 WHEN site_id = (SELECT ap.site_id FROM devices ap WHERE ap.id = devices.parent_device_id)
+                   OR site_id IN (SELECT id FROM sites WHERE trim(name) = ? COLLATE NOCASE)
+                 THEN ? ELSE site_id END, parent_device_id = ?,
                  poll_revision = poll_revision + 1, observed_at = ?, last_seen_at = ?,
                  measured_status = 'online', last_error = NULL, next_poll_at = unixepoch() + 90
              WHERE id = ? AND poll_revision = ? AND site_id = ? AND ip = ?
@@ -65,6 +70,7 @@ impl Inventory {
                AND EXISTS (SELECT 1 FROM device_radio_macs WHERE device_id = ? AND mac = ?)",
         )
         .bind(address)
+        .bind(super::UNASSIGNED_SITE)
         .bind(ap.site_id)
         .bind(ap.device_id)
         .bind(observed_at)

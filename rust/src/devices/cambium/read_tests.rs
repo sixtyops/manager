@@ -10,7 +10,7 @@ use super::*;
 const SERIAL: &str = "fixture-serial";
 const VERIFIED_TRAFFIC: &[&str] = &["sku", "login", "get_param", "config_export", "logout"];
 
-struct Fake {
+pub(crate) struct Fake {
     process: FakeProcess,
     lines: Receiver<io::Result<String>>,
     address: std::net::SocketAddr,
@@ -27,7 +27,7 @@ impl Drop for FakeProcess {
 }
 
 impl Fake {
-    fn start(role: &str, fault: &str) -> Self {
+    pub(crate) fn start(role: &str, fault: &str) -> Self {
         let child = Command::new("python3")
             .args([
                 "-m",
@@ -64,7 +64,7 @@ impl Fake {
         }
     }
 
-    async fn poll(
+    pub(crate) async fn poll(
         &self,
         expected: &ExpectedIdentity,
         pin: Option<Fingerprint>,
@@ -92,7 +92,7 @@ impl Fake {
         poll(target, &credential).await
     }
 
-    async fn discover(&self, expected: &ExpectedIdentity) -> Fingerprint {
+    pub(crate) async fn discover(&self, expected: &ExpectedIdentity) -> Fingerprint {
         let discovered = self.poll(expected, None).await.expect("discover pin");
         assert!(discovered.native_export.is_none());
         let ReadOutcome::TrustPending(pin) = discovered.outcome else {
@@ -197,6 +197,7 @@ async fn reads_epmp_identity_and_returns_native_export() {
         assert_eq!(identity.model, expected.model);
         assert_eq!(identity.role, role);
         if role == Role::Ap {
+            assert_eq!(identity.interface_macs, ["02:aa:00:00:00:10"]);
             let peers = identity.peers.expect("connected SMs");
             assert_eq!(peers.len(), 2);
             assert_eq!(peers[0].mac, "02:aa:00:00:00:01");
@@ -204,6 +205,7 @@ async fn reads_epmp_identity_and_returns_native_export() {
             assert_eq!(peers[0].model.as_deref(), Some("ePMP 4616"));
             assert!(peers[1].ipv4.is_none() && peers[1].model.is_none());
         } else {
+            assert_eq!(identity.interface_macs, ["02:aa:00:00:00:01"]);
             assert!(identity.peers.is_none());
         }
         assert_eq!(identity.serial, SERIAL);
@@ -760,4 +762,24 @@ fn logout_sends_the_web_ui_session_cookies() {
         login::logout_cookies(&session, 8443).unwrap(),
         "sysauth_192.0.2.1_443=xyz; stok_8443=abc123"
     );
+}
+
+#[test]
+fn rejects_invalid_or_unrelated_radio_addresses() {
+    for value in [
+        "",
+        "02:00:00:00:00",
+        "01:00:00:00:00:01",
+        "00:00:00:00:00:00",
+        "ff:ff:ff:ff:ff:ff",
+        "02:aa:bb:cc:dd:gg",
+        "02:aa:bb:cc:dd:ee:ff",
+    ] {
+        let props = serde_json::json!({
+            "cambiumWirelessMACAddress": value,
+            "cambiumLANMACAddress": "02:11:22:33:44:55",
+            "connectedSTAMAC": "02:11:22:33:44:66"
+        });
+        assert_eq!(peers::wireless_mac(props.as_object().unwrap()), None);
+    }
 }

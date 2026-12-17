@@ -95,6 +95,7 @@ impl NewPeerOutcome {
 }
 
 enum RelocationOutcome {
+    Unchanged,
     Relocated,
     NoVerifiedSerial,
     DestinationUnavailable,
@@ -181,23 +182,22 @@ where
             outcome.record(&mut counts);
             continue;
         }
-        let [candidate] = candidates.as_slice() else {
+        let Some(candidate) = matching_cpe(&candidates, ap) else {
             counts.skipped_blocked += 1;
             #[cfg(feature = "bench")]
             {
-                record("candidate_count");
+                record("ambiguous_or_wrong_vendor");
                 details.push(format!("candidate_count={}", candidates.len()));
             }
             continue;
         };
         counts.already_known += 1;
-        let candidate = (*candidate).clone();
         #[cfg(feature = "bench")]
         let serial = candidate.verified_serial.as_deref().unwrap_or_default();
         let outcome = relocate_existing_peer(
             inventory,
             ap,
-            &candidate,
+            candidate,
             address,
             &mac,
             deadline,
@@ -205,6 +205,7 @@ where
         )
         .await?;
         match outcome {
+            RelocationOutcome::Unchanged => {}
             RelocationOutcome::Relocated => counts.relocated += 1,
             RelocationOutcome::NoVerifiedSerial => {
                 #[cfg(feature = "bench")]
@@ -241,6 +242,13 @@ where
     Ok(counts)
 }
 
+fn matching_cpe<'a>(candidates: &'a [PollDevice], ap: &PollDevice) -> Option<&'a PollDevice> {
+    match candidates {
+        [candidate] if candidate.vendor.eq_ignore_ascii_case(&ap.vendor) => Some(candidate),
+        _ => None,
+    }
+}
+
 async fn relocate_existing_peer<F, Fut>(
     inventory: &Inventory,
     ap: &PollDevice,
@@ -254,6 +262,12 @@ where
     F: FnMut(PollDevice, Instant) -> Fut,
     Fut: Future<Output = Result<ReadOutcome, ReadError>>,
 {
+    if candidate.ip == address.to_string()
+        && candidate.parent_device_id == Some(ap.id)
+        && (candidate.site_id == ap.site_id || !candidate.site_unassigned)
+    {
+        return Ok(RelocationOutcome::Unchanged);
+    }
     let Some(serial) = candidate.verified_serial.as_deref() else {
         return Ok(RelocationOutcome::NoVerifiedSerial);
     };
@@ -280,7 +294,7 @@ where
     if !identity_confirms_peer(&identity, serial, mac) {
         return Ok(RelocationOutcome::IdentityMismatch { identity });
     }
-    inventory
+    let moved = inventory
         .commit_cpe_move(
             &ap.fence(),
             &candidate.fence(),
@@ -290,7 +304,11 @@ where
             observed_at.as_second(),
         )
         .await?;
-    Ok(RelocationOutcome::Relocated)
+    Ok(if moved {
+        RelocationOutcome::Relocated
+    } else {
+        RelocationOutcome::DestinationUnavailable
+    })
 }
 
 fn log_peer_reconcile_summary(ap_id: i64, counts: &PeerReconcileCounts) {
@@ -321,11 +339,8 @@ pub(super) async fn reconcile_committed_ap_peers(
     peers: &[AssociatedPeer],
     deadline: Instant,
 ) -> Result<(), ObservationError> {
-    // Re-read the AP just committed (for example after first-contact
-    // discovery replaced the placeholder vendor/model/role) so peer
-    // reconciling and new-CPE probing fence against the freshly verified
-    // row. Fall back to the polled snapshot only when the re-read misses;
-    // the inventory fences then best-effort reject.
+    // Discovery can replace the placeholder identity. Use the committed AP
+    // for peer checks. The inventory fences reject stale fallback data.
     let fresh_ap = inventory
         .poll_device(id, revision)
         .await

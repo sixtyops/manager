@@ -1821,3 +1821,118 @@ async fn tls_refusal_and_pinned_transport_failure_never_probe_ssh_or_http() {
     }
     assert!(matches!(other.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock));
 }
+
+#[tokio::test]
+async fn cambium_ap_recognizes_and_relocates_its_cpe_after_site_sync() {
+    use crate::cambium::tests::Fake;
+    let (_root, database, inventory, _) = onboarding_fixture().await;
+    sqlx::raw_sql(
+        "UPDATE sites SET name = 'Unassigned';
+        UPDATE devices SET vendor = 'Cambium', model = 'ePMP AX';",
+    )
+    .execute(database.pool())
+    .await
+    .unwrap();
+    let ap_radio = Fake::start("AP", "moving_peer");
+    let cpe_radio = Fake::start("SM", "status_mac");
+    let ap = inventory.poll_device(1, 0).await.unwrap().unwrap();
+    let ap_pin = ap_radio.discover(&ap.expected()).await;
+    let mut expected = ap.expected();
+    expected.role = crate::read_contract::Role::Cpe;
+    let pin = cpe_radio.discover(&expected).await;
+    let mut saved_id = None;
+    for round in 1..=3 {
+        let ap = inventory.poll_device(1, 0).await.unwrap().unwrap();
+        let ReadOutcome::Verified { identity, .. } = ap_radio
+            .poll(&ap.expected(), Some(ap_pin))
+            .await
+            .unwrap()
+            .outcome
+        else {
+            unreachable!()
+        };
+        let peers = identity.peers.unwrap();
+        let counts = super::peers::reconcile_ap_peers_counted(
+            &inventory,
+            &ap,
+            &peers,
+            Instant::now() + Duration::from_secs(10),
+            |target, _| {
+                assert_eq!(round, 3);
+                assert_eq!(target.ip, "192.0.2.20");
+                assert_eq!(target.pinned_fingerprint.as_deref(), Some(pin.as_slice()));
+                let radio = &cpe_radio;
+                async move {
+                    Ok(radio
+                        .poll(&target.expected(), Some(pin))
+                        .await
+                        .unwrap()
+                        .outcome)
+                }
+            },
+            |_, _| async {
+                assert_eq!(round, 1);
+                let ReadOutcome::Verified {
+                    identity,
+                    observed_at,
+                } = cpe_radio.poll(&expected, Some(pin)).await.unwrap().outcome
+                else {
+                    unreachable!()
+                };
+                assert_eq!(identity.interface_macs, ["02:aa:00:00:00:01"]);
+                cpe_onboarding::NewPeerProbe::Verified {
+                    pin,
+                    identity,
+                    discovered: None,
+                    observed_at,
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(counts.onboarded, usize::from(round == 1));
+        assert_eq!(counts.already_known, usize::from(round > 1));
+        assert_eq!(counts.skipped_blocked, 0);
+        assert_eq!(counts.relocated, usize::from(round == 3));
+        if round == 1 {
+            saved_id = Some(sync_cambium_site(&database, ap.id).await);
+        }
+        let rows: Vec<(i64, String, i64, String)> = sqlx::query_as(
+            "SELECT d.id, d.ip, d.parent_device_id, s.name FROM devices d
+             JOIN sites s ON s.id = d.site_id WHERE d.role = 'cpe'",
+        )
+        .fetch_all(database.pool())
+        .await
+        .unwrap();
+        let ip = if round == 3 {
+            "192.0.2.20"
+        } else {
+            "192.0.2.10"
+        };
+        assert_eq!(
+            rows,
+            [(saved_id.unwrap(), ip.into(), ap.id, "tw-35".into())]
+        );
+    }
+}
+
+async fn sync_cambium_site(database: &Database, ap_id: i64) -> i64 {
+    let id: i64 = sqlx::query_scalar("SELECT id FROM devices WHERE role = 'cpe'")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+
+    let mut tx = database.pool().begin().await.unwrap();
+    for (device, location) in [(id, "other"), (ap_id, "tw-35")] {
+        crate::snapshots::apply_radio_identity(
+            &mut tx,
+            device,
+            "cambium",
+            &serde_json::json!({"snmpSystemLocation": location}),
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    id
+}
