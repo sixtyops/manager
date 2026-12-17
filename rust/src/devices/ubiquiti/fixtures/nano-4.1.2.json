@@ -1,0 +1,110 @@
+{
+  "network": {
+    "dnsServers": [],
+    "hasAdvancedConfiguration": false,
+    "interfaces": {
+      "data": {
+        "dhcpOption82": {
+          "enabled": false,
+          "remoteId": "REDACTED"
+        },
+        "ipv4": {
+          "cidr": "192.0.2.10/24",
+          "mode": "REDACTED"
+        },
+        "ipv6": {
+          "addressType": "REDACTED",
+          "cidr": null
+        },
+        "mgmtVLAN": 12,
+        "vlan": null
+      }
+    },
+    "mode": "REDACTED",
+    "mtu": 1500,
+    "physicalPorts": [
+      {
+        "enabled": null,
+        "flowControl": null,
+        "id": "interface0",
+        "name": null,
+        "speed": "REDACTED"
+      }
+    ]
+  },
+  "system": {
+    "analyticsEnabled": true,
+    "hostname": "fixture-radio",
+    "ledsOff": false,
+    "location": {},
+    "timezone": "REDACTED",
+    "uiLanguage": "REDACTED"
+  },
+  "wireless": {
+    "country": "REDACTED",
+    "interfaces": [
+      {
+        "antenna": {
+          "cableLoss": null,
+          "gain": null,
+          "id": 1
+        },
+        "apMode": false,
+        "channelWidth": {
+          "auto": true,
+          "tx": null
+        },
+        "clientIsolation": false,
+        "enabled": true,
+        "encryption": {
+          "passphrase": "REDACTED",
+          "type": "REDACTED"
+        },
+        "frequency": {
+          "auto": true,
+          "tx": null
+        },
+        "id": "interface0",
+        "mcastEnhance": false,
+        "obeyRegulatoryRules": true,
+        "outputPower": {
+          "auto": true,
+          "eirp": null
+        },
+        "ptpMode": false,
+        "ssid": "fixture-network"
+      },
+      {
+        "antenna": {
+          "cableLoss": null,
+          "gain": null,
+          "id": 1
+        },
+        "apMode": false,
+        "channelWidth": {
+          "auto": true,
+          "tx": null
+        },
+        "clientIsolation": false,
+        "enabled": true,
+        "encryption": {
+          "passphrase": "REDACTED",
+          "type": "REDACTED"
+        },
+        "frequency": {
+          "auto": true,
+          "tx": null
+        },
+        "id": "interface1",
+        "mcastEnhance": false,
+        "obeyRegulatoryRules": true,
+        "outputPower": {
+          "auto": false,
+          "eirp": 44
+        },
+        "ptpMode": false,
+        "ssid": "fixture-network"
+      }
+    ]
+  }
+}
