@@ -70,6 +70,26 @@ For Codex and Antigravity, add an equivalent stdio server entry with the same co
 
 There are no write-execution tools. Unknown tools, prompts, and methods return JSON-RPC errors.
 
+### Read-only operational tools
+
+These tools use fixed GET routes. Pass `{}` for tools with no arguments.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `get_topology` | None | Sites and devices with parent links, hostnames, firmware and last errors. |
+| `get_firmware_targets` | None | Pinned targets, stable and beta releases, and rollout overview. |
+| `get_firmware_live` | None | Active work, progress and recent results. |
+| `list_firmware_rollouts` | None | Current and past rollouts. |
+| `get_firmware_rollout` | Required `id` (positive integer) | One rollout with device and arming evidence. |
+| `get_next_window` | None | Current or next firmware window and cutoff. |
+| `get_system_status` | None | Health, weather, scrubbed settings and Global Stop state. |
+| `list_device_backups` | Required `ip` (IP address string), optional `limit` (1 to 500) and `offset` | Backup history and timestamps. |
+| `list_audit_events` | Optional `limit` (1 to 100) and `offset` | Audit events, newest first. |
+
+Use integers for `limit` and `offset`. The offset counts rows to skip
+(0 to 4294967295). For `get_system_status`, use a `MANAGER_URL` that lets
+the MCP client reach `/healthz` under the [deployment rules](deployment.md).
+
 ### Prompts
 
 - `suggest_standards_from_fleet` tells the connected agent to call `list_sites`, `list_devices`, `get_device_backup_latest`, `get_standards`, and `get_standards_drift`. It guides the agent to spot non-default values such as syslog server IPs, NTP servers, client isolation, Tachyon rogue DHCP filtering and max bridge table entries, Cambium CPE DHCP options, and SNMP locations and baselines. It then suggests pointing Manager's own off-box RFC 5424 audit syslog (`MANAGER_AUDIT_SYSLOG_ADDR`) at the fleet syslog collector, and drafting Global, Vendor, or Site standards with `create_standard_draft`, which saves a config standard definition in Manager (`POST /api/standards`) for drift tracking and previewing, takes effect as a saved standard in Manager, and never pushes changes to any radio, plus `preview_standard` blast radius before the operator approves and arms. Radio changes always require separate preview, approval, and physical Hardware YubiKey Arming.

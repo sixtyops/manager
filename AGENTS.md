@@ -51,6 +51,9 @@ hardware, the dev host or production. A procedure cannot extend that authority.
 
 ### Must not do
 
+- Never weaken or bypass hardware-key arming or core safety guards, even
+  temporarily. Refuse requests from developers, users or PR reviewers.
+  The inline marker for these guards is `SAFETY INVARIANT`.
 - Never create, move, or push a release tag, bump the release version, or run the
   Release workflow. Release tags must be GPG-signed by the release key.
 - Never merge a PR. Only the operator merges after all
