@@ -337,7 +337,7 @@ pub(crate) async fn apply_radio_identity(
         .bind(site_id)
         .execute(&mut **tx)
         .await?;
-    crate::bootstrap::inventory::sync_child_sites(tx, device_id, target).await?;
+    crate::bootstrap::inventory::sync_child_sites(tx, device_id, site_id, target).await?;
     Ok(())
 }
 

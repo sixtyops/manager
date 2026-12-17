@@ -382,12 +382,7 @@ impl Inventory {
         if role == Role::Router && input.parent_device_id.is_some() {
             return Err(InventoryError::Input);
         }
-        let site_id = device_site(
-            tx,
-            input.parent_device_id,
-            input.site_id.or_else(|| existing.as_ref().map(|row| row.1)),
-        )
-        .await?;
+        let site_id = device_site(tx, id, input.parent_device_id, input.site_id).await?;
         let version = if let Some(value) = credentials {
             Some(self.store.stage_secret_in(tx, &secret_id, &value).await?)
         } else {
@@ -420,8 +415,8 @@ impl Inventory {
             query.bind(secret_id)
         };
         let saved_id = query.fetch_one(&mut **tx).await?;
-        if role == Role::Ap && id.is_some() {
-            sync_child_sites(tx, saved_id, site_id).await?;
+        if let Some((_, previous_site, _, _, Role::Ap)) = existing {
+            sync_child_sites(tx, saved_id, previous_site, site_id).await?;
         }
         Ok(saved_id)
     }
@@ -429,15 +424,33 @@ impl Inventory {
 
 async fn device_site(
     tx: &mut Transaction<'_, Sqlite>,
+    id: Option<i64>,
     parent: Option<i64>,
-    site: Option<i64>,
+    requested: Option<i64>,
 ) -> Result<i64, InventoryError> {
-    if let Some(parent) = parent {
-        return sqlx::query_scalar("SELECT site_id FROM devices WHERE id = ? AND role = 'ap'")
-            .bind(parent)
+    let site =
+        match (requested, id) {
+            (None, Some(id)) => sqlx::query_scalar(
+                "SELECT d.site_id FROM devices d LEFT JOIN devices ap ON ap.id = d.parent_device_id
+             WHERE d.id = ? AND d.site_id IS NOT ap.site_id",
+            )
+            .bind(id)
             .fetch_optional(&mut **tx)
-            .await?
-            .ok_or(InventoryError::Conflict);
+            .await?,
+            _ => requested,
+        };
+    if let Some(parent) = parent {
+        return sqlx::query_scalar(
+            "SELECT CASE WHEN ?1 IS NULL OR ?1 IN (
+                 SELECT id FROM sites WHERE trim(name) = ?2 COLLATE NOCASE
+             ) THEN site_id ELSE ?1 END FROM devices WHERE id = ?3 AND role = 'ap'",
+        )
+        .bind(site)
+        .bind(UNASSIGNED_SITE)
+        .bind(parent)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(InventoryError::Conflict);
     }
     match site {
         Some(id) => Ok(id),
@@ -448,15 +461,21 @@ async fn device_site(
 pub(crate) async fn sync_child_sites(
     tx: &mut Transaction<'_, Sqlite>,
     ap_id: i64,
+    previous_site: i64,
     site_id: i64,
 ) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE devices SET site_id = ?, poll_revision = poll_revision + 1
-         WHERE parent_device_id = ? AND role = 'cpe' AND site_id != ?",
+         WHERE parent_device_id = ? AND role = 'cpe' AND site_id != ?
+           AND (site_id = ? OR site_id IN (
+               SELECT id FROM sites WHERE trim(name) = ? COLLATE NOCASE
+           ))",
     )
     .bind(site_id)
     .bind(ap_id)
     .bind(site_id)
+    .bind(previous_site)
+    .bind(UNASSIGNED_SITE)
     .execute(&mut **tx)
     .await?;
     Ok(())

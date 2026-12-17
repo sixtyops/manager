@@ -538,3 +538,43 @@ async fn missing_parent_ap_ignores_empty_verified_serial() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn relocation_keeps_an_explicit_cpe_site_when_the_parent_changes() {
+    let fixture = Fixture::new().await;
+    let pool = &fixture.inventory.store.database;
+    let separate: i64 =
+        sqlx::query_scalar("INSERT INTO sites (name) VALUES ('Separate') RETURNING id")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE devices SET site_id = ? WHERE id = ?")
+        .bind(separate)
+        .bind(fixture.cpe_one)
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut cpe = fixture.cpe_fence(fixture.cpe_one, "192.0.2.10");
+    cpe.site_id = separate;
+    assert!(
+        fixture
+            .inventory
+            .commit_cpe_move(
+                &fixture.ap_fence(),
+                &cpe,
+                "fixture-serial-one",
+                "02:00:00:00:00:01",
+                "192.0.2.41".parse().unwrap(),
+                1_800_000_000,
+            )
+            .await
+            .unwrap()
+    );
+    let saved: (i64, i64, String) =
+        sqlx::query_as("SELECT site_id, parent_device_id, ip FROM devices WHERE id = ?")
+            .bind(fixture.cpe_one)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(saved, (separate, fixture.ap_new, "192.0.2.41".into()));
+}

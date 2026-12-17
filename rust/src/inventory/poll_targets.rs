@@ -13,6 +13,8 @@ pub(crate) struct PollDevice {
     pub(crate) id: i64,
     pub(crate) revision: i64,
     pub(crate) site_id: i64,
+    #[sqlx(default)]
+    pub(crate) site_unassigned: bool,
     pub ip: String,
     pub(crate) parent_device_id: Option<i64>,
     pub(crate) vendor: String,
@@ -46,6 +48,7 @@ impl PollDevice {
             id: 0,
             revision: 0,
             site_id,
+            site_unassigned: false,
             ip,
             parent_device_id: None,
             vendor: vendor.to_string(),
@@ -123,12 +126,15 @@ impl Inventory {
         sqlx::query_as(
             "SELECT d.id, d.ip, d.parent_device_id, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
                     d.secret_id, d.secret_version, 0 AS pending_secret,
-                    d.verified_serial, d.pinned_fingerprint, d.pin_transport
+                    d.verified_serial, d.pinned_fingerprint, d.pin_transport,
+                    trim(st.name) = ? COLLATE NOCASE AS site_unassigned
              FROM device_radio_macs m JOIN devices d ON d.id = m.device_id
+             JOIN sites st ON st.id = d.site_id
              JOIN secret_versions s ON s.secret_id = d.secret_id AND s.version = d.secret_version
              WHERE m.mac = ? AND d.role = 'cpe' AND d.vendor COLLATE NOCASE IN ('tachyon', 'cambium')
              ORDER BY d.id",
         )
+        .bind(super::UNASSIGNED_SITE)
         .bind(mac)
         .fetch_all(&self.store.database)
         .await

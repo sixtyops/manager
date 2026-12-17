@@ -264,7 +264,7 @@ where
 {
     if candidate.ip == address.to_string()
         && candidate.parent_device_id == Some(ap.id)
-        && candidate.site_id == ap.site_id
+        && (candidate.site_id == ap.site_id || !candidate.site_unassigned)
     {
         return Ok(RelocationOutcome::Unchanged);
     }

@@ -538,3 +538,59 @@ async fn router_parent_is_an_input_error() {
         Err(InventoryError::Input)
     ));
 }
+
+#[tokio::test]
+async fn ap_site_edit_moves_inherited_and_unassigned_cpes_but_keeps_separate_sites() {
+    let root = tempfile::tempdir().unwrap();
+    let (inventory, actor, site) = inventory(&root).await;
+    let pool = &inventory.store.database;
+    let ap = inventory
+        .change(&actor, Change::SaveDevice(None, device(site)))
+        .await
+        .unwrap();
+    let mut sites = Vec::new();
+    for name in ["Separate", "Unassigned", "New AP site"] {
+        sites.push(
+            sqlx::query_scalar::<_, i64>("INSERT INTO sites (name) VALUES (?) RETURNING id")
+                .bind(name)
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+        );
+    }
+    let mut children = Vec::new();
+    for (octet, requested) in [(32, Some(sites[0])), (33, None), (34, Some(sites[1]))] {
+        let child = DeviceInput {
+            ip: IpAddr::from([192, 0, 2, octet]),
+            site_id: requested,
+            role: Some(Role::Cpe),
+            parent_device_id: Some(ap),
+            ..device(site)
+        };
+        children.push(
+            inventory
+                .change(&actor, Change::SaveDevice(None, child))
+                .await
+                .unwrap(),
+        );
+    }
+    let child_sites = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT site_id FROM devices WHERE parent_device_id = ? ORDER BY id",
+        )
+        .bind(ap)
+        .fetch_all(pool)
+    };
+    assert_eq!(child_sites().await.unwrap(), [sites[0], site, site]);
+    sqlx::query("UPDATE devices SET site_id = ? WHERE id = ?")
+        .bind(sites[1])
+        .bind(children[2])
+        .execute(pool)
+        .await
+        .unwrap();
+    inventory
+        .change(&actor, Change::SaveDevice(Some(ap), device(sites[2])))
+        .await
+        .unwrap();
+    assert_eq!(child_sites().await.unwrap(), [sites[0], sites[2], sites[2]]);
+}

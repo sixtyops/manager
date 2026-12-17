@@ -28,8 +28,8 @@ pub(super) async fn sync_site_from_snmp(
         .database
         .begin_with("BEGIN IMMEDIATE")
         .await?;
-    let observed: Option<String> =
-        sqlx::query_scalar("SELECT observed_snmp_location FROM devices WHERE id = ?")
+    let (observed, previous_site): (Option<String>, i64) =
+        sqlx::query_as("SELECT observed_snmp_location, site_id FROM devices WHERE id = ?")
             .bind(device_id)
             .fetch_optional(&mut *tx)
             .await?
@@ -52,7 +52,7 @@ pub(super) async fn sync_site_from_snmp(
     if updated.rows_affected() == 0 {
         return Err(InventoryError::Conflict);
     }
-    super::sync_child_sites(&mut tx, device_id, site_id).await?;
+    super::sync_child_sites(&mut tx, device_id, previous_site, site_id).await?;
     actor
         .record(&mut tx, "device.site_synced_from_snmp", device_id)
         .await?;
