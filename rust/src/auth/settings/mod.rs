@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 
 use super::{Audit, AuthError, authenticate};
 use crate::arming::{REQUIRE_HARDWARE_KEY, Verify, authorize_passkey_policy, require_hardware_key};
+use crate::firmware::concurrency::{LINEAR_CONCURRENCY_KEY, parse_linear_limit};
 
 #[cfg(test)]
 mod tests;
@@ -89,6 +90,12 @@ impl SettingsService {
         settings
             .entry("firmware_rollout_curve".into())
             .or_insert_with(|| "exponential".into());
+        let linear_limit = settings
+            .entry(LINEAR_CONCURRENCY_KEY.into())
+            .or_insert_with(|| "1".into());
+        if parse_linear_limit(linear_limit).is_none() {
+            "1".clone_into(linear_limit);
+        }
         settings
             .entry("poller_concurrency".into())
             .or_insert_with(|| "48".into());
@@ -241,6 +248,7 @@ fn known_key(key: &str) -> bool {
             | "firmware_update_cooldown_days"
             | "firmware_window_ramp_minutes"
             | "firmware_rollout_curve"
+            | LINEAR_CONCURRENCY_KEY
             | "poller_concurrency"
             | SLACK_WEBHOOK
             | "autoupdate_enabled"
@@ -264,6 +272,7 @@ fn normalize(key: &str, value: &Value) -> Result<String, AuthError> {
         | "autoupdate_enabled" => matches!(text.as_str(), "true" | "false"),
         "temperature_unit" => matches!(text.as_str(), "auto" | "c" | "f"),
         "firmware_rollout_curve" => matches!(text.as_str(), "exponential" | "linear" | "all"),
+        LINEAR_CONCURRENCY_KEY => value.is_string() && parse_linear_limit(&text).is_some(),
         "bank_mode" => matches!(text.as_str(), "one" | "both"),
         SCOPE => matches!(text.as_str(), "all" | "sites" | "aps"),
         "schedule_start_hour" | "schedule_end_hour" => valid_integer(&text, 0, 23),

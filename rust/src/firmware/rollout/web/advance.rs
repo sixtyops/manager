@@ -1,7 +1,10 @@
 use axum::{Json, http::StatusCode};
 use serde_json::Value;
 
-use crate::{auth::Admin, firmware::Store};
+use crate::{
+    auth::Admin,
+    firmware::{Store, concurrency::MAX_WAVE_CONCURRENCY},
+};
 
 use super::{api_error, step};
 
@@ -12,7 +15,7 @@ pub(crate) async fn advance_rollout(
     id: i64,
     max_concurrent: usize,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    if max_concurrent == 0 || max_concurrent > super::super::batch::MAX_WAVE_CONCURRENCY {
+    if !(1..=MAX_WAVE_CONCURRENCY).contains(&max_concurrent) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "Invalid max_concurrent.",

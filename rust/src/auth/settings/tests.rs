@@ -37,6 +37,47 @@ async fn session(db: &SqlitePool, role: &str) -> Result<String, AuthError> {
     Ok(token)
 }
 
+#[tokio::test]
+async fn linear_concurrency_settings_default_and_reject_malformed_updates() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(&dir.path().join("data/manager.db")).await?;
+    let admin = session(db.pool(), "admin").await?;
+    let token = Some(admin.as_str());
+    let service = SettingsService::new(db.pool().clone(), Url::parse("https://manager.example")?);
+    assert_eq!(
+        service.read(token).await?.settings[LINEAR_CONCURRENCY_KEY],
+        "1"
+    );
+    let patch = |value| Ok(BTreeMap::from([(LINEAR_CONCURRENCY_KEY.into(), value)]));
+    for value in 1..=16 {
+        service
+            .update(token, patch(value.to_string().into()))
+            .await?;
+    }
+    for invalid in [
+        "0".into(),
+        "17".into(),
+        "".into(),
+        " 4".into(),
+        "+4".into(),
+        "04".into(),
+        "4.0".into(),
+        "x".into(),
+        4.into(),
+        true.into(),
+        Value::Null,
+    ] {
+        assert!(matches!(
+            service.update(token, patch(invalid)).await,
+            Err(AuthError::Input)
+        ));
+    }
+    let settings = service.read(token).await?.settings;
+    assert_eq!(settings[LINEAR_CONCURRENCY_KEY], "16");
+    assert_eq!(settings["poller_concurrency"], "48");
+    Ok(())
+}
+
 fn temperature() -> Patch {
     BTreeMap::from([("temperature_unit".into(), "c".into())])
 }

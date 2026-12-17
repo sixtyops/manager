@@ -532,10 +532,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatches_post_soak_serially_at_window_start() {
+    async fn setting_increase_keeps_an_armed_legacy_rollout_serial() {
         let fx = fixture(2, true).await;
+        let before = run_recorded(&fx.store, at(START_UTC_MS)).await;
+        sqlx::raw_sql(
+            "INSERT INTO settings VALUES ('firmware_rollout_curve','linear'),
+                ('firmware_linear_concurrency','16')",
+        )
+        .execute(&fx.store.database)
+        .await
+        .unwrap();
         let calls = run_recorded(&fx.store, at(START_UTC_MS)).await;
         assert_eq!(calls, vec![("window-admin".to_string(), fx.rollout_id, 1)]);
+        assert_eq!(before, calls);
+
+        let admin = Admin::for_test();
+        let (code, body) = super::super::web::advance_rollout(&fx.store, &admin, fx.rollout_id, 2)
+            .await
+            .unwrap_err();
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(
+            body.0["detail"],
+            "Scheduled firmware rollouts run one device at a time."
+        );
     }
 
     #[test]

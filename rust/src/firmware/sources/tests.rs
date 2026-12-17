@@ -138,6 +138,10 @@ async fn preview_counts_versions_even_with_scheduling_off() {
     let (_, preview) = call(app.clone(), "GET", PREVIEW, None).await;
     assert_eq!(preview["window"]["enabled"], false);
     assert_eq!(
+        preview["concurrency"],
+        json!({"requested":1,"effective":0,"reason":"disabled"})
+    );
+    assert_eq!(
         preview["fleet"],
         json!({"total":2,"on_target":1,"without_target":0})
     );
@@ -152,6 +156,53 @@ async fn preview_counts_versions_even_with_scheduling_off() {
         json!({"total":2,"on_target":1,"without_target":1})
     );
     assert_eq!(preview["groups"], json!([]));
+}
+
+#[tokio::test]
+async fn linear_preview_reports_requested_ceiling_and_serial_canary() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    seed(&store).await;
+    schedule(&store).await;
+    sqlx::raw_sql(
+        "INSERT INTO settings VALUES ('firmware_rollout_curve','linear'),('firmware_linear_concurrency','4');
+         INSERT INTO sites(id,name) VALUES(2,'second site');
+         INSERT INTO secret_versions VALUES ('c',1,'verified',1,'fixture'),
+                ('d',1,'verified',1,'fixture'),('e',1,'verified',1,'fixture');
+         INSERT INTO devices(id,ip,site_id,vendor,model,role,secret_id,secret_version,pinned_fingerprint,verified_serial,firmware_version)
+         SELECT new_id, '192.0.2.' || new_id, 2, vendor, model, role, new_secret, secret_version,
+                pinned_fingerprint, 'radio' || new_id, firmware_version
+         FROM devices CROSS JOIN (
+             SELECT 3 AS new_id, 'c' AS new_secret UNION ALL SELECT 4, 'd' UNION ALL SELECT 5, 'e'
+         )
+         WHERE devices.id=1;",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let (status, preview) = call(app.clone(), "GET", PREVIEW, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["curve"]["planned"], 5);
+    assert_eq!(
+        preview["concurrency"],
+        json!({"requested":4,"effective":1,"reason":"canary"})
+    );
+
+    let (status, queued) = call(app.clone(), "POST", AUTO, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    sqlx::query("UPDATE settings SET value='16' WHERE key='firmware_linear_concurrency'")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    let (_, updated) = call(app, "GET", PREVIEW, None).await;
+    assert_eq!(updated["rollout"]["plan_digest"], queued["plan_digest"]);
+    assert_eq!(updated["selection"], preview["selection"]);
+    assert_eq!(updated["curve"]["planned"], 5);
+    assert_eq!(
+        updated["concurrency"],
+        json!({"requested":16,"effective":1,"reason":"canary"})
+    );
 }
 
 #[tokio::test]
@@ -202,6 +253,10 @@ async fn missing_weather_zip_blocks_scheduled_preview_and_creation() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(preview["groups"][0]["planned_count"], 0);
     assert_eq!(preview["curve"]["planned"], 0);
+    assert_eq!(
+        preview["concurrency"],
+        json!({"requested":1,"effective":0,"reason":"blocked"})
+    );
     let (status, body) = call(app, "POST", AUTO, Some(json!({}))).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["detail"], preview["blocked_reason"]);
