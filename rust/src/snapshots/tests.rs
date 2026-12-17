@@ -845,7 +845,8 @@ async fn config_download_and_fleet_export_return_readable_scrubbed_files() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = crate::snapshots::web::router(store.clone());
+    let router = crate::snapshots::web::router(store.clone())
+        .layer(axum::Extension(crate::auth::InventoryActor::for_test()));
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let client = test_http_client();
     let base = format!("http://{address}/api/configs");

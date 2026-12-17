@@ -20,6 +20,11 @@ def test_first_run_setup(manager, admin_password):
         })
         assert mismatch.status_code == 400
 
+        assert client.post("/setup", json={
+            "username": "Dev-Bench",
+            "new_password": admin_password,
+            "confirm_password": admin_password,
+        }).status_code == 400
         complete_setup(client, admin_password)
         assert client.get("/login").status_code == 200
 
@@ -34,6 +39,9 @@ def test_first_run_setup(manager, admin_password):
         response = client.get("/api/users/me")
         assert response.status_code == 200
         assert response.json()["role"] == "admin"
+        assert client.post("/api/users", json={
+            "username": "dev-bench", "password": admin_password, "role": "admin",
+        }).status_code == 400
 
 
 def test_concurrent_first_run_setup(manager):

@@ -112,7 +112,8 @@ def test_rust_topology_changes_reach_viewer_and_operator(
             for ws in (view, edit):
                 assert json.loads(ws.recv(timeout=3))["type"] == "topology_update"
 
-            added = operator.post("/api/devices", json=fields)
+            assert operator.post("/api/devices", json=fields).status_code == 403
+            added = admin_client.post("/api/devices", json=fields)
             assert added.status_code == 200
             device_id = added.json()["id"]
             for ws in (view, edit):

@@ -138,19 +138,17 @@ mod tests {
     #[tokio::test]
     async fn snooze_requires_admin_and_expires_or_resumes_on_delete() {
         let root = tempfile::tempdir().unwrap();
-        let (inventory, operator, site) = super::super::tests::inventory(&root).await;
+        let (inventory, admin, site) = super::super::tests::inventory(&root).await;
         let device = inventory
             .change(
-                &operator,
+                &admin,
                 super::super::Change::SaveDevice(None, super::super::tests::device(site)),
             )
             .await
             .unwrap();
         let app = super::super::router(inventory.clone());
-        let admin = app
-            .clone()
-            .layer(Extension(InventoryActor::admin_for_test()));
-        let denied = app.layer(Extension(operator));
+        let admin = app.clone().layer(Extension(admin));
+        let denied = app.layer(Extension(InventoryActor::for_test()));
         for (scope, id) in [("sites", site), ("devices", device)] {
             let path = format!("/api/{scope}/{id}/firmware-snooze");
             assert_eq!(

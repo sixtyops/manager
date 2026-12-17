@@ -1510,7 +1510,7 @@ async fn bench_key_requires_opt_in_and_uses_single_use_scheduled_grant() {
             .status(),
         StatusCode::OK
     );
-    super::revoke_dev_bench_grants(&pool).await.unwrap();
+    super::enforce_hardware_key_policy(&pool).await.unwrap();
     assert_eq!(
         arming_request(on, "POST", consume, Some(&plan))
             .await

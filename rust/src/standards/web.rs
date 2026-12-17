@@ -42,8 +42,12 @@ async fn create(
     headers: HeaderMap,
     body: Submission<Create>,
 ) -> Result<(StatusCode, Json<View>), Error> {
-    let (view, inserted) =
-        mutate(&web.auth.db, session(&headers), Change::Create(body.input)).await?;
+    let (view, inserted) = mutate(
+        &web.auth.db,
+        session(&headers, web.secure),
+        Change::Create(body.input),
+    )
+    .await?;
     let status = if inserted {
         StatusCode::CREATED
     } else {
@@ -60,7 +64,7 @@ async fn edit(
 ) -> Result<Json<View>, Error> {
     let (view, _) = mutate(
         &web.auth.db,
-        session(&headers),
+        session(&headers, web.secure),
         Change::Edit(id, body.input),
     )
     .await?;
@@ -75,7 +79,7 @@ async fn remove(
 ) -> Result<StatusCode, Error> {
     mutate(
         &web.auth.db,
-        session(&headers),
+        session(&headers, web.secure),
         Change::Remove(id, body.input),
     )
     .await?;

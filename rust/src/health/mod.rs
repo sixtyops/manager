@@ -15,6 +15,6 @@ pub(crate) async fn check(State(database): State<Database>) -> (StatusCode, Json
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "degraded", "unavailable")
     };
-    tracing::info!(name: "health.checked", outcome = status, db, "health.checked");
+    tracing::debug!(name: "health.checked", outcome = status, db, "health.checked");
     (code, Json(Health { status, db }))
 }
