@@ -81,7 +81,7 @@
               <b>Rollout {r.id}{r.scheduled ? '' : ' · Manual'}</b>
               <small>{time(when).replace(/, \d{4},/, ' ·')}</small>
             </span>
-            <span class="target">
+            <span class="target" title={'Rollout target: ' + row.target}>
               <b class="destination">
                 <Icon name="target" /><span class="sr-only">Target version </span>{row.target}
               </b>
@@ -89,6 +89,15 @@
             </span>
             <span
               class="state"
+              title={r.status === 'cancelled'
+                ? 'Rollout cancelled'
+                : r.failed
+                  ? r.failed + ' failed'
+                  : row.cutoff
+                    ? 'Window closed'
+                    : grant && r.status === 'queued'
+                      ? 'Armed for the maintenance window'
+                      : 'Rollout: ' + row.label}
               class:verified={r.status === 'complete'}
               class:gold={!r.failed && (row.cutoff || r.status === 'held')}
               class:red={r.failed > 0}
@@ -102,11 +111,18 @@
                   name={r.status === 'held' ? 'hold' : r.status === 'running' ? 'progress' : 'timing'}
                 /><span>{row.label}</span>{/if}
             </span>
-            <span class="count">{r.verified} / {r.total}<span class="suffix">{' verified'}</span></span>
-            <span class="duration">
+            <span class="count" title={r.verified + ' of ' + r.total + ' devices verified'}>
+              {r.verified} / {r.total}<span class="suffix">{' verified'}</span>
+            </span>
+            <span
+              class="duration"
+              title={row.duration ? 'Elapsed time: ' + row.duration : 'Duration unavailable'}
+            >
               {#if row.duration}<Icon name="timing" />{/if}{row.duration || '—'}
             </span>
-            <span class="arrow"><Icon name="chev" /></span>
+            <span class="arrow" title={open ? 'Hide rollout details' : 'Show rollout details'}>
+              <Icon name="chev" />
+            </span>
           </button>
           {#if open}
             <div class="detail">
@@ -140,11 +156,12 @@
                           {VENDOR_LABEL[group.vendor] || group.vendor}
                           {group.family.toUpperCase()}
                         </span>
-                        <b class="destination">
+                        <b class="destination" title={'Target version ' + group.target}>
                           <Icon name="target" /><span class="sr-only">Target </span>{group.target}
                         </b>
                         <span
                           class="tally"
+                          title={outcomes(group)}
                           class:verified={complete}
                           class:red={group.failed > 0}
                           class:gold={group.held > 0 && !group.failed}
@@ -158,9 +175,13 @@
                                   ? 'hold'
                                   : 'timing'}
                           />
-                          {group.verified} / {group.members.length}<span class="sr-only">{' verified'}</span>
+                          {group.verified} / {group.members.length}<span class="sr-only">
+                            {' verified'}
+                          </span>
                         </span>
-                        <span class="arrow"><Icon name="chev" /></span>
+                        <span class="arrow" title={show ? 'Hide devices' : 'Show devices'}>
+                          <Icon name="chev" />
+                        </span>
                       </button>
                     {/if}
                     {#if show}
@@ -168,7 +189,9 @@
                         <thead>
                           <tr>
                             <th>Device</th><th>IP address</th><th>From</th><th>
-                              <span class="destination"><Icon name="arrow" />Target</span>
+                              <span class="destination" title="Target firmware version">
+                                <Icon name="arrow" />Target
+                              </span>
                             </th><th>Result</th><th>Time</th>
                           </tr>
                         </thead>
@@ -182,9 +205,16 @@
                                 </small>
                               </th>
                               <td>{m.ip || '—'}</td>
-                              <td class="previous">{m.starting_version || 'Unknown'}</td>
+                              <td
+                                class="previous"
+                                title={m.starting_version
+                                  ? 'Starting version ' + m.starting_version
+                                  : 'Starting version unavailable'}
+                              >
+                                {m.starting_version || 'Unknown'}
+                              </td>
                               <td>
-                                <b class="destination">
+                                <b class="destination" title={'Target version ' + m.target_version}>
                                   <Icon name="arrow" /><span class="sr-only">
                                     Target
                                   </span>{m.target_version}
@@ -199,7 +229,7 @@
                                     <Icon name="verified" />
                                   </span>
                                 {:else}
-                                  <span class="exception">
+                                  <span class="exception" title={result}>
                                     <Icon
                                       name={m.status === 'failed'
                                         ? 'warning'
@@ -226,7 +256,9 @@
                     <button class="iris review" onclick={() => go('review')}>Review next plan ›</button>
                   {/if}
                   <details>
-                    <summary class="iris"><Icon name="chev" />Timing and approval</summary>
+                    <summary class="iris" title="Rollout timing and approval">
+                      <Icon name="chev" />Timing and approval
+                    </summary>
                     <dl>
                       <dt>{r.scheduled ? 'Window opens' : 'Manual rollout created'}</dt>
                       <dd>{time(r.scheduled ? r.start_utc_ms : r.created_at)}</dd>

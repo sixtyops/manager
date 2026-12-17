@@ -16,6 +16,7 @@
   const running = $derived(work?.status === 'running');
   const progress = $derived(running ? (work.current?.position ?? work.verified) + '/' + work.total : '');
   const label = $derived(error ? 'unavailable' : !recent ? 'loading' : work?.status || 'idle');
+  const activity = $derived(('Firmware activity · ' + label + ' ' + progress).trim());
   const phases = {
     preflight: 'Preflight / backup',
     eligible: 'Ready to upload',
@@ -65,7 +66,8 @@
   class:held
   class:running
   class:red={error}
-  aria-label={('Firmware activity · ' + label + ' ' + progress).trim()}
+  aria-label={activity}
+  title={activity}
   aria-haspopup="dialog"
   aria-expanded={expanded}
   onclick={() => {
@@ -90,7 +92,12 @@
   <div class="stack">
     <div class="between">
       <h2>Firmware activity</h2>
-      <button class="close" aria-label="Close activity" onclick={() => dialog.close()}>
+      <button
+        class="close"
+        aria-label="Close activity"
+        title="Close activity"
+        onclick={() => dialog.close()}
+      >
         <Icon name="close" />
       </button>
     </div>
@@ -126,13 +133,15 @@
             </div>
             <b>{active.site || 'Unknown site'}</b>
             <p>{active.ip || 'Unknown IP'} · {active.model}</p>
-            <p>{active.starting_version || 'Unknown'} → {active.target_version}</p>
+            <p title={'Target version ' + active.target_version}>
+              {active.starting_version || 'Unknown'} → {active.target_version}
+            </p>
           </div>
         {:else}
           {#if radio && work.status !== 'queued'}
             <div>
               <b>{radio.ip || 'Radio ' + radio.id} · {radio.model}</b>
-              <p>{radio.from || 'Unknown'} → {radio.to}</p>
+              <p title={'Target version ' + radio.to}>{radio.from || 'Unknown'} → {radio.to}</p>
             </div>
           {/if}
         {/each}

@@ -30,12 +30,12 @@
           : filter,
   );
   const filters = [
-    ['All', '', 'All'],
-    ['Needs attention', 'bell', 'Attention'],
-    ['Offline', 'offline', 'Offline'],
-    ['Needs trust', 'lock', 'Trust'],
-    ['Out of date', 'firmware', 'Out of date'],
-    ['No target', '', 'No target'],
+    ['All', '', 'All', 'All devices'],
+    ['Needs attention', 'bell', 'Attention', 'Devices with warnings or no current connection'],
+    ['Offline', 'offline', 'Offline', 'Offline devices'],
+    ['Needs trust', 'lock', 'Trust', 'Devices awaiting fingerprint approval'],
+    ['Out of date', 'firmware', 'Out of date', 'Devices below their firmware target'],
+    ['No target', '', 'No target', 'Devices without a firmware target'],
   ];
 
   async function load() {
@@ -56,52 +56,72 @@
 </script>
 
 {#snippet device(row, visibleIds)}
-  {@const { d, parent, family, target, state, health } = row}
+  {@const { d, parent, family, target, state, firmware, health } = row}
   {@const candidate = state === 'Out of date' ? target : null}
   {@const http = d.last_error === 'https_disabled'}
   {@const href = radioUrl(d.ip, http)}
   {@const canTrust = admin && d.pending_fingerprint && ['tls', 'ssh'].includes(d.pin_transport)}
   {@const linked = parent && visibleIds.has(parent.id)}
-  <li class="radio" class:parent={d.role === 'ap'} class:child={linked}>
+  {@const details = 'details-' + d.id}
+  {@const role =
+    d.role === 'cpe'
+      ? parent
+        ? 'CPE linked to parent AP ' + parent.ip
+        : 'CPE not linked to a parent AP'
+      : d.role === 'ap'
+        ? 'Access point'
+        : d.role}
+  <li
+    title={d.role === 'cpe' ? role : undefined}
+    class="radio"
+    class:parent={d.role === 'ap'}
+    class:child={linked}
+  >
     <div class="identity">
       <div class="address">
-        <span class="health {health.icon}" role="img" title={health.label} aria-label={health.label}>
-          <Icon name={health.icon} />
-        </span>
+        <label for={details}>
+          <span class="health {health.icon}" role="img" title={health.title} aria-label={health.title}>
+            <Icon name={health.icon} />
+          </span>
+        </label>
         {#if href}
-          <a {href} target="_blank" rel="noopener noreferrer">
+          <a
+            title={'Open ' + d.ip + (http ? ' over HTTP' : ' over HTTPS')}
+            {href}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
             {http ? 'HTTP · ' : ''}{d.ip} <span aria-hidden="true">↗</span>
           </a>
         {:else}{d.ip}{/if}
-        <span class="role">{d.role.toUpperCase()}</span>
-        {#if linked}<span class="sr-only">AP {parent.ip}</span>{/if}
+        <label for={details}><span class="role" title={role}>{d.role.toUpperCase()}</span></label>
+        {#if linked}<span class="sr-only">{role}</span>{/if}
       </div>
-      <span class="hostname" title={d.hostname}>{d.hostname || ''}</span>
+      <label for={details}><span class="hostname" title={d.hostname}>{d.hostname || ''}</span></label>
     </div>
     <div class="info">
-      <span class="model"><VendorMark vendor={d.vendor} />{d.model || '—'}</span>
+      <label for={details}>
+        <span class="model" title={d.model || 'Device model unavailable'}>
+          <VendorMark vendor={d.vendor} />{d.model || '—'}
+        </span>
+      </label>
       {#snippet version()}
-        <span class="version">
+        <span class="version" title={firmware}>
           <Icon name="versions" /><span class="sr-only">Firmware</span>{d.firmware_version || '—'}
           {#if candidate}
-            <span
-              class="candidate"
-              role="img"
-              aria-label={'Firmware candidate ' + candidate}
-              title={'Firmware candidate ' + candidate}
-            >
+            <span class="candidate" role="img" aria-label={firmware} title={firmware}>
               <Icon name="arrow" />
             </span>
           {:else if state === 'On target'}
-            <span class="current" role="img" aria-label="On target" title="On target">
+            <span class="current" role="img" aria-label={firmware} title={firmware}>
               <Icon name="check" />
             </span>
           {/if}
         </span>
         {#if target && !candidate && state !== 'On target'}
-          <small class="gold" title={state}><span class="sr-only">{state} </span>→ {target}</small>
+          <small title={firmware}>{state === 'Above target' ? 'Ahead' : 'Target'} {target}</small>
         {:else if !target}
-          {#if state === 'No target'}<small class="gold">
+          {#if state === 'No target'}<small class="gold" title={firmware}>
               {family ? 'Set target' : 'No family'}
             </small>{:else}<span class="sr-only">{state}</span>{/if}
         {/if}
@@ -109,28 +129,43 @@
       {#if family?.family}
         <button
           class="firmware"
-          title={'Change target for ' + family.label}
+          title={firmware}
           onclick={() => go('versions/' + family.vendor + '/' + family.family)}
         >
           {@render version()}
           <span class="sr-only">Change target for {family.label}</span>
         </button>
       {:else}
-        <span class="firmware">{@render version()}</span>
+        <label for={details}><span class="firmware" title={firmware}>{@render version()}</span></label>
       {/if}
-      <span class="signals">
-        {#if parent && !linked && !offlineCpes}<small>
-            AP {parent.ip}
-          </small>{:else if d.role === 'cpe' && !parent}<small>Unlinked</small>{/if}
-        {#if d.pending_fingerprint && !canTrust}<span class="badge">Trust pending</span>{/if}
-        {#if d.last_error}<span class="badge">{d.last_error.replaceAll('_', ' ')}</span>{/if}
-        {#if d.snmp_location_mismatch}<span class="badge">Site mismatch</span>{/if}
-      </span>
+      <label for={details}>
+        <span class="signals">
+          {#if parent && !linked && !offlineCpes}<small title={role}>
+              AP {parent.ip}
+            </small>{:else if d.role === 'cpe' && !parent}<small title={role}>Unlinked</small>{/if}
+          {#if d.pending_fingerprint && !canTrust}<span class="badge" title={health.title}>
+              Trust pending
+            </span>{/if}
+          {#if d.last_error}<span
+              class="badge"
+              title={'Device error: ' + d.last_error.replaceAll('_', ' ')}
+            >
+              {d.last_error.replaceAll('_', ' ')}
+            </span>{/if}
+          {#if d.snmp_location_mismatch}<span
+              class="badge"
+              title="SNMP location differs from assigned site"
+            >
+              Site mismatch
+            </span>{/if}
+        </span>
+      </label>
       <button
         class="iris icon-button"
-        title="Radio details"
+        id={details}
+        title={'Details for ' + d.ip}
         aria-label={'Details for ' + d.ip}
-        onclick={() => editor.open('radio', { ...d, candidate })}
+        onclick={() => editor.open('radio', { ...d, candidate, firmware, healthTitle: health.title })}
       >
         <Icon name="chev" tone="details" />
       </button>
@@ -138,15 +173,18 @@
     {#if canTrust}
       <button
         class="action"
+        title={'Verify ' + d.pin_transport.toUpperCase() + ' fingerprint for ' + d.ip}
         aria-label={'Trust ' + d.pin_transport.toUpperCase() + ' pin for ' + d.ip}
         onclick={() => editor.trust(d)}
       >
         Trust
       </button>
     {/if}
-    {#if http}<small class="gold warning">
-        HTTP does not encrypt credentials. Enable HTTPS on the radio.
-      </small>{/if}
+    {#if http}<label for={details}>
+        <small class="gold warning" title="HTTP sends credentials without encryption">
+          HTTP does not encrypt credentials. Enable HTTPS on the radio.
+        </small>
+      </label>{/if}
   </li>
 {/snippet}
 
@@ -209,7 +247,7 @@
         <ConfigJob {job} {stopped} />
       {/if}
       <div class="toolbar">
-        <div class="search grow">
+        <div class="search grow" title="Find a site or device">
           <Icon name="search" />
           <input
             type="search"
@@ -221,6 +259,7 @@
         {#if route === 'fleet' || data.sites.length}
           <button
             class="filter-toggle row iris"
+            title={filtersOpen ? 'Hide filters' : 'Show filters'}
             aria-expanded={filtersOpen}
             aria-controls="fleet-filters"
             onclick={() => (filtersOpen = !filtersOpen)}
@@ -255,7 +294,12 @@
           >
             <Icon name="addSite" />
           </button>
-          <button class="action row" aria-label="Add radio" onclick={() => editor.open('radio')}>
+          <button
+            class="action row"
+            title="Add radio"
+            aria-label="Add radio"
+            onclick={() => editor.open('radio')}
+          >
             <Icon name="add" />Radio
           </button>
         {/if}
@@ -268,9 +312,10 @@
       <div id="fleet-filters" hidden={!filtersOpen}>
         {#if route === 'fleet'}
           <div class="chips wrap" role="group" aria-label="Device status">
-            {#each filters as [name, icon, label]}
+            {#each filters as [name, icon, label, hint]}
               <button
                 aria-label={name}
+                title={hint}
                 aria-pressed={filter === name}
                 disabled={['No target', 'Out of date'].includes(name) && (!admin || data.targetError)}
                 onclick={() => (filter = name)}
@@ -295,8 +340,11 @@
         {@const visibleIds = new Set(group.visible.map((row) => row.d.id))}
         <section class="surface">
           <div class="between site">
-            <h2 class="row grow">
-              <Icon name="site" />{group.site.name}<span class="total">
+            <h2 class="row grow" title={'Site ' + group.site.name}>
+              <Icon name="site" />{group.site.name}<span
+                class="total"
+                title={'Devices shown: ' + group.visible.length}
+              >
                 {group.visible.length}<span class="sr-only">
                   {group.visible.length === 1 ? ' device' : ' devices'}
                 </span>
@@ -520,6 +568,7 @@
   .child:has(+ .child)::after {
     content: '';
     position: absolute;
+    z-index: 1;
     top: -1px;
     left: calc(var(--indent) + 10px);
     height: 50%;
@@ -553,9 +602,18 @@
   .health.warning {
     color: var(--orange);
   }
+  .radio label,
   .identity,
   .info {
     display: contents;
+  }
+  .radio label {
+    font-weight: inherit;
+    cursor: pointer;
+  }
+  .radio label > :global(*) {
+    position: relative;
+    z-index: 1;
   }
   .info .icon-button {
     grid-column: 7;
@@ -568,7 +626,7 @@
   .info .icon-button:hover:not(:disabled) {
     filter: none;
   }
-  .radio:has(.info .icon-button:hover) {
+  .radio:has(.info .icon-button:hover, label:hover) {
     background: var(--soft);
   }
   .radio .action {
