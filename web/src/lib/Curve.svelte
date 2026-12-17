@@ -1,4 +1,5 @@
 <script>
+  import GlassChoices from './GlassChoices.svelte';
   import { api, preview, count } from './api';
   import { presets, project } from './forecast';
   import Load from './Load.svelte';
@@ -28,13 +29,13 @@
 
 <section class="card stack" aria-label="Rollout curve">
   <h2>Rollout curve</h2>
-  <div class="curve-options">
-    {#each Object.entries(presets) as [value, label]}
-      <button type="button" aria-pressed={value === preset} onclick={() => (preset = value)}>
-        {label}
-      </button>
-    {/each}
-  </div>
+  <GlassChoices
+    label="Rollout pattern"
+    icons
+    options={Object.entries(presets)}
+    value={preset}
+    onchange={(id) => (preset = id)}
+  />
   <small>
     {preset === 'exponential'
       ? 'Per release · 1 → 2 → 5 → 15 → 50 → remaining radios'

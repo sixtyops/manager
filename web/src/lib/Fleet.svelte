@@ -418,6 +418,7 @@
     padding: 5px 12px;
     font-size: 14px;
     background: var(--card-bg);
+    box-shadow: var(--glaze);
   }
   .chips [aria-pressed='true'] {
     background: var(--soft);

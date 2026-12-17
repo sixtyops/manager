@@ -136,7 +136,7 @@ def test_console(manager, admin_client, width, height):
 
             def check(label):
                 assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == scheme
-                title = {"Firmware": "Versions", "Backups": "Configuration backups", "Enabled schedule": "Overview", "Nightly rollout preview": "Schedule & safeguards"}.get(label, label)
+                title = {"Firmware": "Versions", "Backups": "Configuration backups", "Enabled schedule": "Overview", "Nightly rollout preview": "Options"}.get(label, label)
                 expect(main.get_by_role("heading", level=1)).to_have_text(title)
                 expect(main.get_by_role("status")).to_have_count(0)
                 expect(main.get_by_role("alert")).to_have_count(0)
@@ -169,7 +169,13 @@ def test_console(manager, admin_client, width, height):
             expect(main.get_by_role("region", name="Activity")).to_have_count(0)
             main.get_by_role("button", name="Config drift").click()
             check("Config drift")
-            click("Firmware", nav)
+            expect(nav.get_by_role("button", name="Config")).to_have_attribute("aria-current", "page")
+            page.emulate_media(reduced_motion="reduce")
+            nav.get_by_role("button", name="Firmware").press("Enter")
+            expect(nav.get_by_role("button", name="Firmware")).to_have_attribute("aria-current", "page")
+            expect(nav.locator("canvas")).to_be_hidden()
+            assert nav.evaluate("element => element.getAnimations({subtree: true}).length") == 0
+            page.emulate_media(reduced_motion="no-preference")
             main.get_by_role("button", name="Review plan").click()
             check("Plan review")
             click("Overview", nav)
@@ -187,7 +193,7 @@ def test_console(manager, admin_client, width, height):
                     main.get_by_role("button", name="ntp 192.0.2.31").click()
                     expect(main.get_by_text("Effective · all")).to_be_visible()
                     check(label)
-            for label in ("Progress", "Schedule & safeguards"):
+            for label in ("Progress", "Options"):
                 click(label)
                 check(label)
             expect(main.get_by_label("Firmware Hold (days)")).to_be_visible()
@@ -196,15 +202,43 @@ def test_console(manager, admin_client, width, height):
             expect(zone).to_have_value("America/Chicago")
             expect(switch).not_to_be_checked()
             expect(main.get_by_role("button", name="Review changes")).to_be_disabled()
-            start_hour = main.get_by_role("combobox", name="Start", exact=True)
-            expect(start_hour.locator('option[value="0"]')).to_have_text("12:00 AM")
-            expect(start_hour.locator('option[value="12"]')).to_have_text("12:00 PM")
-            start_hour.select_option(label="2:00 AM")
-            main.get_by_role("combobox", name="End", exact=True).select_option(label="5:00 PM")
+            start_hour = _button(main, "Start Set hour")
+            start_hour.click()
+            picker = page.get_by_role("dialog", name="Start time")
+            wheel = picker.get_by_role("listbox", name="Hour")
+            expect(wheel).to_be_focused()
+            expect(picker.get_by_text("12:00 AM", exact=True)).to_be_visible()
+            click("PM", picker)
+            expect(picker.get_by_text("12:00 PM", exact=True)).to_be_visible()
+            _check(page, "Hour picker")
+            page.keyboard.press("Escape")
+            expect(start_hour).to_be_focused()
+            expect(main.get_by_role("button", name="Review changes")).to_be_disabled()
+            start_hour.click()
+            wheel.press("ArrowDown")
+            wheel.press("ArrowDown")
+            wheel.press("Enter")
+            expect(_button(main, "Start 2:00 AM")).to_be_visible()
+            click("End Set hour")
+            picker = page.get_by_role("dialog", name="End time")
+            picker.get_by_role("option", name="5:00", exact=True).click()
+            click("PM", picker)
+            click("Done", picker)
+            expect(_button(main, "End 5:00 PM")).to_be_visible()
+            expect(main.get_by_text("15 hours local time")).to_be_visible()
+            click("Start 2:00 AM")
+            click("PM", dialog)
+            dialog.get_by_role("listbox").press("End")
+            click("Done", dialog)
+            expect(main.get_by_text("18 hours local time · Ends next day")).to_be_visible()
+            click("Start 11:00 PM")
+            click("AM", dialog)
+            dialog.get_by_role("option", name="2:00", exact=True).click()
+            click("Done", dialog)
             click("Tue")
             switch.press("Space")
             expect(switch).to_be_checked()
-            check("Schedule & safeguards")
+            check("Options")
             click("Review changes")
             expect(dialog.get_by_text("Time zone · America/Chicago")).to_be_visible()
             click("Cancel", dialog)
@@ -227,9 +261,12 @@ def test_console(manager, admin_client, width, height):
             expect(main.get_by_role("slider", name="Pace")).to_have_count(0)
             check("Enabled schedule")
             click("Firmware", nav)
-            click("Schedule & safeguards")
+            click("Options")
             bars = main.get_by_role("list", name="Estimated radios per night").locator("b")
             expect(bars).to_have_text(["1", "2", "5", "15", "50", "127"])
+            patterns = main.get_by_role("group", name="Rollout pattern")
+            for label in ("Exponential", "Linear", "All in window"):
+                expect(_button(patterns, label).locator("svg[aria-hidden=true] path[d]")).to_be_visible()
             click("All in window")
             expect(bars).to_have_text(["200"])
             click("Linear")
@@ -244,7 +281,7 @@ def test_console(manager, admin_client, width, height):
             click("Overview", nav)
             expect(main.get_by_text("Last start before 4:45 PM")).to_be_visible()
             click("Firmware", nav)
-            click("Schedule & safeguards")
+            click("Options")
             zone.select_option("Europe/Paris")
             click("Review changes")
             expect(dialog.get_by_text("Time zone · Europe/Paris")).to_be_visible()
@@ -329,9 +366,12 @@ def test_console_non_admin(manager, admin_client, admin_password, role):
             expect(dialog).not_to_be_visible()
             nav.get_by_role("button", name="Firmware").click()
             expect(page.get_by_text("An administrator can review", exact=False)).to_be_visible()
-            page.get_by_role("button", name="Schedule & safeguards").click()
+            page.get_by_role("button", name="Options").click()
             expect(page.get_by_role("switch", name="Scheduled firmware updates")).to_be_disabled()
             expect(page.get_by_role("combobox", name="Time zone")).to_be_disabled()
+            expect(page.locator(".hour-field")).to_have_count(2)
+            for field in page.locator(".hour-field").all():
+                expect(field).to_be_disabled()
             expect(page.get_by_role("button", name="Review changes")).to_have_count(0)
             nav.get_by_role("button", name="More").click()
             expect(page.get_by_role("button", name="System settings")).to_be_visible()
@@ -372,6 +412,132 @@ def console_page(request, manager):
 
 def _button(page, name):
     return page.get_by_role("button", name=name, exact=True)
+
+
+@pytest.mark.parametrize("console_page", [(375, 812)], indirect=True)
+@pytest.mark.parametrize("renderer", ["webgl", "software", "unavailable"])
+def test_navigation_lens(manager, admin_client, console_page, renderer):
+    from playwright.sync_api import expect
+
+    page = console_page
+    page.context.add_cookies([{
+        "name": "session_id", "value": admin_client.cookies["session_id"], "url": manager.url,
+    }])
+    page.goto(manager.url + "/#more")
+    nav = page.get_by_role("navigation", name="Main")
+    expect(_button(nav, "More")).to_have_attribute("aria-current", "page")
+    page.evaluate("""renderer => {
+        const getContext = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function(kind, options) {
+            if (kind !== 'webgl2') return getContext.call(this, kind, options);
+            document.querySelector('nav').dataset.pressed = 'true';
+            window.gl = renderer === 'unavailable' ? null : getContext.call(this, kind, options);
+            if (window.gl) {
+                const extension = gl.getExtension.bind(gl);
+                const parameter = gl.getParameter.bind(gl);
+                gl.getExtension = name => {
+                    if (name !== 'WEBGL_debug_renderer_info') return extension(name);
+                    return renderer === 'software' ? { UNMASKED_RENDERER_WEBGL: -1 } : null;
+                };
+                gl.getParameter = key => key === -1 ? 'SwiftShader' : parameter(key);
+            }
+            return window.gl;
+        };
+        const nav = document.querySelector('nav');
+        new MutationObserver(() => {
+            nav.dataset.drewLens = 'true';
+        }).observe(nav, {attributes: true, attributeFilter: ['data-glass']});
+    }""", renderer)
+    fleet = _button(nav, "Fleet")
+    more = _button(nav, "More")
+    fleet.hover()
+    page.mouse.down()
+    expect(nav).to_have_attribute("data-pressed", "true")
+    shader = renderer == "webgl" and page.evaluate("!!window.gl")
+    if shader:
+        expect(nav.locator("canvas")).to_be_visible(timeout=10000)
+    expect(more).to_have_attribute("aria-current", "page")
+    page.keyboard.press("Escape")
+    page.mouse.up()
+    expect(nav.locator("canvas")).to_be_hidden()
+    expect(more).to_have_attribute("aria-current", "page")
+
+    more.hover()
+    page.mouse.down()
+    nav.evaluate("""nav => {
+        const canvas = nav.querySelector('canvas');
+        window.dragError = new Promise(resolve => {
+            window.addEventListener('pointermove', event => {
+                requestAnimationFrame(() => {
+                    if (!nav.hasAttribute('data-glass')) {
+                        const lens = nav.querySelector('.nav-lens').getBoundingClientRect();
+                        resolve(Math.abs(lens.left + lens.width / 2 - event.clientX));
+                        return;
+                    }
+                    const box = canvas.getBoundingClientRect();
+                    const y = nav.getBoundingClientRect().top + nav.offsetHeight / 2;
+                    const row = Math.round((y - box.top) * canvas.height / box.height);
+                    const pixels = canvas.getContext('2d').getImageData(0, row, canvas.width, 1).data;
+                    const solid = [];
+                    for (let x = 0; x < canvas.width; x++) {
+                        if (pixels[x * 4 + 3] > 200) solid.push(x);
+                    }
+                    const center = (solid[0] + solid.at(-1) + 1) / 2;
+                    const screenX = box.left + center * box.width / canvas.width;
+                    resolve(Math.abs(screenX - event.clientX));
+                });
+            }, {once: true});
+        });
+    }""")
+    middle = _button(nav, "Firmware").bounding_box()
+    page.mouse.move(middle["x"] + middle["width"] / 2, middle["y"] + middle["height"] / 2)
+    assert page.evaluate("window.dragError") < 2
+    box = fleet.bounding_box()
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, steps=4)
+    expect(more).to_have_attribute("aria-current", "page")
+    page.mouse.up()
+    expect(fleet).to_have_attribute("aria-current", "page")
+    _button(nav, "Firmware").click()
+    bar = page.get_by_role("group", name="Firmware", exact=True)
+    expect(bar.get_by_role("button")).to_have_text(["Versions", "Options", "Progress"])
+    versions = _button(bar, "Versions")
+    timing = _button(bar, "Options")
+    expect(versions).to_have_attribute("aria-current", "page")
+    versions.hover()
+    page.mouse.down()
+    if shader:
+        expect(bar.locator("canvas")).to_be_visible(timeout=10000)
+    target = timing.bounding_box()
+    page.mouse.move(target["x"] + target["width"] / 2, target["y"] + target["height"] / 2, steps=4)
+    expect(versions).to_have_attribute("aria-current", "page")
+    page.mouse.up()
+    expect(timing).to_have_attribute("aria-current", "page")
+    expect(_button(nav, "Firmware")).to_have_attribute("aria-current", "page")
+    assert page.evaluate("window.gl !== undefined")
+    if shader:
+        expect(nav).to_have_attribute("data-drew-lens", "true", timeout=10000)
+        assert page.evaluate("window.gl.getError()") == 0
+        page.evaluate("window.gl.getExtension('WEBGL_lose_context')?.loseContext()")
+    else:
+        assert nav.get_attribute("data-drew-lens") is None
+    expect(nav.locator("canvas")).to_be_hidden()
+    _button(nav, "More").click()
+    expect(_button(nav, "More")).to_have_attribute("aria-current", "page")
+    expect(nav.locator(".nav-lens")).to_be_visible()
+    _check(page, "Navigation")
+    page.emulate_media(reduced_motion="reduce", color_scheme="dark")
+    _button(nav, "Config").click()
+    filters = page.get_by_role("group", name="Compliance status")
+    _button(filters, "Unknown").press("Space")
+    expect(_button(filters, "Unknown")).to_have_attribute("aria-pressed", "true")
+    expect(filters.locator("canvas")).to_be_hidden()
+    for group, label in ((filters, "Unknown"), (nav, "Config")):
+        active = _button(group, label)
+        page.mouse.move(0, 0)
+        color = active.evaluate("button => getComputedStyle(button).color")
+        active.hover()
+        expect(active).to_have_css("color", color)
+    _check(page, "Compliance filters")
 
 
 def _check(page, label):
@@ -848,7 +1014,7 @@ def test_overview_offline_cpes(manager, admin_client, console_page):
     _check(page, "Offline CPE list")
     _button(page, "Overview").click()
     timing.click()
-    expect(page.get_by_role("heading", name="Schedule & safeguards")).to_be_visible()
+    expect(page.get_by_role("heading", name="Options")).to_be_visible()
 
     ap["status"] = "offline"
     _button(page, "Overview").click()
@@ -1225,7 +1391,7 @@ def test_history(manager, admin_client, console_page, scheme):
         "name": "session_id", "value": admin_client.cookies["session_id"], "url": manager.url,
     }])
     page.goto(manager.url + "/#progress")
-    for label in ("Versions", "Schedule & safeguards", "Progress"):
+    for label in ("Versions", "Options", "Progress"):
         tab = page.get_by_role("button", name=label, exact=True)
         expect(tab.locator("svg[aria-hidden=true] path[d]")).to_be_visible()
     held = page.get_by_role("button", name="Rollout 2")

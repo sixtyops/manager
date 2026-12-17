@@ -1,4 +1,5 @@
 <script>
+  import ScheduleHours from './ScheduleHours.svelte';
   import Curve from './Curve.svelte';
   import { presets } from './forecast';
   import Policy from './Policy.svelte';
@@ -141,19 +142,7 @@
         <small id="schedule-help">
           New starts stop 15 minutes before End. Active recovery can finish.
         </small>
-        <div class="pair">
-          {#each ['schedule_start_hour', 'schedule_end_hour'] as key}
-            <label>
-              {key === 'schedule_start_hour' ? 'Start' : 'End'}
-              <select bind:value={draft[key]} required={draft.schedule_enabled}>
-                <option disabled value="">Select hour</option>
-                {#each Array(24) as _, hour}<option value={String(hour)}>
-                    {scheduleHour(hour)}
-                  </option>{/each}
-              </select>
-            </label>
-          {/each}
-        </div>
+        <ScheduleHours bind:start={draft.schedule_start_hour} bind:end={draft.schedule_end_hour} />
         <div class="week">
           {#each days as day}
             <button

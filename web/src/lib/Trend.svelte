@@ -1,4 +1,5 @@
 <script>
+  import GlassChoices from './GlassChoices.svelte';
   import { clock } from './api';
   import { series } from './forecast';
   let { data } = $props();
@@ -56,17 +57,15 @@
 </script>
 
 <section class="card stack" aria-label="Activity">
-  <div class="between choices">
-    {#each metrics as label, i}<button
-        aria-pressed={column === i + 1}
-        onclick={() => {
-          column = i + 1;
-          point = null;
-        }}
-      >
-        {label}
-      </button>{/each}
-  </div>
+  <GlassChoices
+    label="Trend metric"
+    options={metrics.map((name, i) => [i + 1, name])}
+    value={column}
+    onchange={(id) => {
+      column = id;
+      point = null;
+    }}
+  />
   <div class="between">
     <b class="number">{value(current).toLocaleString()}</b>
     <small>{point === null ? 'Total' : date(point) + ' UTC'}</small>
@@ -125,16 +124,22 @@
       </svg>
     </div>
   {:else}<p>No recorded activity in this period.</p>{/if}
-  <div class="between choices wrap">
-    {#each [[1, '24H'], [7, '7D'], [30, '30D'], [90, '90D'], [365, '1Y']] as [n, name]}<button
-        aria-pressed={days === n}
-        onclick={() => {
-          days = n;
-          point = null;
-        }}
-      >
-        {name}
-      </button>{/each}
+  <div class="between wrap">
+    <GlassChoices
+      label="Trend period"
+      options={[
+        [1, '24H'],
+        [7, '7D'],
+        [30, '30D'],
+        [90, '90D'],
+        [365, '1Y'],
+      ]}
+      value={days}
+      onchange={(id) => {
+        days = id;
+        point = null;
+      }}
+    />
     <label class="row prior"><input type="checkbox" bind:checked={compare} />Last year</label>
   </div>
 </section>
