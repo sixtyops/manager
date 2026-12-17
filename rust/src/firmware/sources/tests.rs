@@ -703,3 +703,69 @@ async fn cambium_downgrade_requires_confirmation_without_an_online_upgrade() {
     assert_eq!(status, StatusCode::OK, "{family}");
     assert_eq!(family["target"]["downgrade_confirmed"], true);
 }
+
+#[tokio::test]
+async fn cadence_filters_only_recent_successes_and_override_stays_with_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    seed(&store).await;
+    schedule(&store).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    sqlx::raw_sql(
+        "INSERT INTO settings VALUES ('firmware_rollout_curve','linear');
+         INSERT INTO firmware_approvals(sha256,vendor,model,running_version,target_version)
+         SELECT sha256,vendor,'TNA-301','1.12.3.55002',version FROM firmware_releases WHERE channel='stable';
+         INSERT INTO firmware_attempts(device_id,artifact_sha256,model,starting_version,target_version,state,updated_at)
+         SELECT 1,sha256,'TNA-301','old','new',state,stamp FROM firmware_releases
+         CROSS JOIN (SELECT 'succeeded' state,'2000-01-01T00:00:00Z' stamp
+                     UNION ALL SELECT 'succeeded',strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     UNION ALL SELECT 'failed','2100-01-01T00:00:00Z') WHERE channel='stable'",
+    ).execute(&store.database).await.unwrap();
+    let mut pin = json!({"vendor":"tachyon","family":"tna-30x","version":"1.15.1.55177",
+        "min_days_between_updates":90,"allow_downgrade":true});
+    let (status, family) = call(app.clone(), "POST", TARGETS, Some(pin.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(family["min_days_between_updates"], 90);
+    let (_, preview) = call(app.clone(), "GET", PREVIEW, None).await;
+    assert_eq!(preview["curve"]["planned"], 1);
+    assert!(preview["groups"].as_array().unwrap().iter().any(|group| {
+        group["blocked_reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("90d cadence"))
+    }));
+    let request = json!({"sha256":family["target"]["sha256"], "device_ids":[1],
+        "scheduled":true, "ramp_ordinal":1});
+    let (status, error) = call(app.clone(), "POST", "/api/firmware/rollouts", Some(request)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        error["detail"].as_str().unwrap().contains("90d cadence"),
+        "{error}"
+    );
+    pin["security_override"] = json!(true);
+    pin.as_object_mut()
+        .unwrap()
+        .remove("min_days_between_updates");
+    let (_, family) = call(app.clone(), "POST", TARGETS, Some(pin.clone())).await;
+    assert_eq!(family["target"]["security_override"], true);
+    assert_eq!(family["min_days_between_updates"], 90);
+    assert_eq!(
+        call(app.clone(), "GET", PREVIEW, None).await.1["curve"]["planned"],
+        2
+    );
+    pin["version"] = Value::Null;
+    assert_eq!(
+        call(app.clone(), "POST", TARGETS, Some(pin.clone()))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    pin.as_object_mut().unwrap().remove("security_override");
+    let (_, family) = call(app.clone(), "POST", TARGETS, Some(pin.clone())).await;
+    assert_eq!(family["target"]["security_override"], false);
+    assert_eq!(family["min_days_between_updates"], 90);
+    pin["min_days_between_updates"] = json!(366);
+    assert_eq!(
+        call(app, "POST", TARGETS, Some(pin)).await.0,
+        StatusCode::CONFLICT
+    );
+}

@@ -31,7 +31,42 @@
   let dialog,
     busy = $state(false),
     error = $state('');
+  let pinning = $state(false),
+    security = $state(false);
+  async function save(f, change) {
+    busy = true;
+    try {
+      await api('firmware/targets', { vendor: f.vendor, family: f.family, ...change });
+      await refresh();
+    } finally {
+      busy = false;
+    }
+  }
+  function cadence(f, days) {
+    pinning = false;
+    dialog.ask(
+      'Change update cadence?',
+      f.label +
+        (days
+          ? ' devices must wait ' + days + ' days after a successful update.'
+          : ' devices can update without a minimum interval.'),
+      'Save cadence',
+      () => save(f, { min_days_between_updates: days }),
+    );
+  }
+  function override(f) {
+    pinning = false;
+    const bypass = !f.target.security_override;
+    dialog.ask(
+      bypass ? 'Bypass cadence?' : 'Apply cadence?',
+      f.label + ' · ' + f.target.version + '. Firmware Hold still applies.',
+      bypass ? 'Bypass cadence' : 'Apply cadence',
+      () => save(f, { expected_sha256: f.target.sha256, security_override: bypass }),
+    );
+  }
   function select(f, image) {
+    pinning = !image.follow;
+    security = false;
     const downgrade = !!image.requires_downgrade;
     const label = image.follow
       ? 'Follow latest stable'
@@ -51,20 +86,13 @@
       downgrade ? 'Downgrade to ' + image.version + '?' : 'Change firmware target?',
       detail,
       label,
-      async () => {
-        busy = true;
-        try {
-          await api('firmware/targets', {
-            vendor: f.vendor,
-            family: f.family,
-            version: image.follow ? null : image.version,
-            allow_downgrade: downgrade,
-          });
-          await refresh();
-        } finally {
-          busy = false;
-        }
-      },
+      () =>
+        save(f, {
+          version: image.follow ? null : image.version,
+          expected_sha256: image.follow ? undefined : image.sha256,
+          allow_downgrade: downgrade,
+          security_override: !image.follow && security,
+        }),
       downgrade,
     );
   }
@@ -120,6 +148,7 @@
   <div class="surface" role="tabpanel" id="vendor-panel" aria-labelledby={'vendor-' + active}>
     {#each catalog.families.filter((f) => f.vendor === active) as f (f.family)}
       {@const options = choices(f)}
+      {@const days = f.min_days_between_updates ?? 0}
       {@const linked = vendor === active && family === f.family}
       <div class="item" class:linked tabindex="-1" use:focusFamily={linked}>
         <div class="family">
@@ -173,13 +202,63 @@
             {/each}
           </select>
         </div>
+        <div class="cadence">
+          <label>
+            Cadence
+            <select
+              class="fit"
+              aria-label={'Cadence for ' + f.label}
+              disabled={busy}
+              onchange={(event) => {
+                const picker = event.currentTarget;
+                const next = Number(picker.value);
+                picker.value = String(days);
+                cadence(f, next);
+              }}
+            >
+              {#each [...new Set([0, 30, 60, 90, 180, days])].sort((a, b) => a - b) as value}
+                <option {value} selected={days === value}>{value ? value + 'd' : 'Always'}</option>
+              {/each}
+            </select>
+          </label>
+          {#if f.target?.pinned}
+            <label>
+              <input
+                type="checkbox"
+                disabled={busy}
+                checked={f.target.security_override}
+                onchange={(event) => {
+                  event.currentTarget.checked = f.target.security_override;
+                  override(f);
+                }}
+              />Security update (bypass cadence)
+            </label>
+          {/if}
+        </div>
       </div>
     {/each}
   </div>
 {:else}<p>No vendor families configured.</p>{/if}
-<Confirm bind:this={dialog} />
+<Confirm bind:this={dialog}>
+  {#if pinning}
+    <label>
+      <input type="checkbox" disabled={busy} bind:checked={security} />Security update (bypass cadence)
+    </label>
+  {/if}
+</Confirm>
 
 <style>
+  .cadence,
+  label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .cadence {
+    flex-wrap: wrap;
+    margin-top: 8px;
+    column-gap: 20px;
+  }
   .vendors {
     display: flex;
     gap: 4px;

@@ -163,6 +163,7 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
          DELETE FROM main.firmware_pending_uploads;
          DELETE FROM main.firmware_approvals;
          DELETE FROM main.firmware_releases;
+         DELETE FROM main.firmware_family_targets;
          DELETE FROM main.firmware_artifacts;
          DELETE FROM main.standard_assignments;
          DELETE FROM main.ap_group_memberships;
@@ -197,6 +198,7 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
                  FROM backup.devices;",
         ).execute(&mut *conn).await?;
     }
+    restore_targets(conn, version).await?;
     restore_pending_trust(conn, version).await?;
     if version >= 35 {
         copy_observed_snmp_location(conn).await?;
@@ -237,6 +239,27 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
         .execute(&mut *conn)
         .await?;
     }
+    Ok(())
+}
+
+async fn restore_targets(conn: &mut SqliteConnection, version: i64) -> Result<(), sqlx::Error> {
+    let sql = if version >= 46 {
+        "INSERT INTO main.firmware_family_targets
+            (vendor,family,pin,allow_downgrade,min_days_between_updates,security_override)
+         SELECT vendor,family,pin,allow_downgrade,min_days_between_updates,security_override
+         FROM backup.firmware_family_targets"
+    } else {
+        "WITH pins AS (
+             SELECT substr(key, length('firmware.target.') + 1) AS name, value
+             FROM main.settings WHERE key GLOB 'firmware.target.*.*'
+         )
+         INSERT INTO main.firmware_family_targets(vendor, family, pin, allow_downgrade)
+         SELECT substr(name, 1, instr(name, '.') - 1), substr(name, instr(name, '.') + 1),
+                json_extract(value, '$[0]'), json_extract(value, '$[1]')
+         FROM pins;
+         DELETE FROM main.settings WHERE key GLOB 'firmware.target.*.*';"
+    };
+    sqlx::raw_sql(sql).execute(conn).await?;
     Ok(())
 }
 
