@@ -20,6 +20,14 @@ fn verified_poll_is_due_88_seconds_after_observation() {
     assert_eq!(verified_poll_due_at(1_000), 1_088);
 }
 
+#[test]
+fn device_text_accepts_255_unicode_chars_and_rejects_ascii_controls() {
+    assert!(valid_device_text(&"é".repeat(255)));
+    assert!(!valid_device_text(&"é".repeat(256)));
+    assert!(!valid_device_text("radio\nserial"));
+    assert!(!valid_device_text("radio\u{7f}"));
+}
+
 fn device(site_id: i64) -> DeviceInput {
     DeviceInput {
         model: Some("tna-301".into()),

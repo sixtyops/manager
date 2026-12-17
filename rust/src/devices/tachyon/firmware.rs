@@ -56,7 +56,7 @@ impl Session {
         deadline: Instant,
     ) -> Result<(Self, crate::read_contract::Identity), ReadError> {
         timeout_at(deadline, async {
-            let (client, verifier) = tls::client(Some(pin))?;
+            let (client, verifier) = tls::firmware_client(Some(pin))?;
             let base = format!("https://{address}");
             let target = Target {
                 address,

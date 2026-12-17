@@ -33,10 +33,11 @@ pub(super) fn parse(props: &Json) -> Option<Vec<AssociatedPeer>> {
     }
     let mut macs = HashSet::new();
     let mut addresses = HashSet::new();
-    props
-        .get(name)?
-        .as_array()?
-        .iter()
+    let rows = props.get(name)?.as_array()?;
+    if rows.len() > crate::read_contract::MAX_PEERS {
+        return None;
+    }
+    rows.iter()
         .map(|row| {
             let row = row.as_object()?;
             let mac = unicast_mac(string(row, mac_key)?)?;

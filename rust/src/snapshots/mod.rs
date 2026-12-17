@@ -294,9 +294,12 @@ pub(crate) async fn apply_radio_identity(
     vendor: &str,
     config: &Value,
 ) -> Result<(), SnapshotError> {
-    let observed = scrub::extract_snmp_location(vendor, config);
+    use crate::bootstrap::inventory::observation::valid_device_text;
+
+    let observed =
+        scrub::extract_snmp_location(vendor, config).filter(|value| valid_device_text(value));
     sqlx::query("UPDATE devices SET hostname = ?, observed_snmp_location = ? WHERE id = ?")
-        .bind(scrub::hostname(vendor, config))
+        .bind(scrub::hostname(vendor, config).filter(|value| valid_device_text(value)))
         .bind(&observed)
         .bind(device_id)
         .execute(&mut **tx)

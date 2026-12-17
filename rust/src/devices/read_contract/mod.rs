@@ -1,6 +1,6 @@
 //! Inputs and outcomes for a single read-only device poll.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,16 @@ use tokio::time::Instant;
 pub(crate) mod tls;
 
 pub type Fingerprint = [u8; 32];
+
+pub(crate) const MAX_PEERS: usize = 512;
+
+pub(crate) fn management_address(address: IpAddr) -> bool {
+    let IpAddr::V4(ip) = address.to_canonical() else {
+        return false;
+    };
+    let [first, second, _, _] = ip.octets();
+    ip.is_private() || (first == 100 && (64..=127).contains(&second))
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, sqlx::Type)]
 #[serde(rename_all = "lowercase")]

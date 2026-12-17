@@ -926,6 +926,39 @@ fn verified_probe(pin: [u8; 32], serial: &str, mac: &str) -> cpe_onboarding::New
     }
 }
 
+#[test]
+fn cpe_network_probe_requires_private_or_cgnat_address_distinct_from_bind_ip() {
+    let bind_ip = Some("::ffff:10.0.0.9".parse().unwrap());
+    for ip in [
+        "198.51.100.10",
+        "169.254.169.254",
+        "127.0.0.1",
+        "::ffff:127.0.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "10.0.0.9",
+        "fd00::1",
+    ] {
+        assert!(
+            super::cpe_management_address(ip.parse().unwrap(), bind_ip).is_none(),
+            "{ip}"
+        );
+    }
+    for ip in [
+        "10.0.0.8",
+        "172.31.2.3",
+        "192.168.1.1",
+        "100.64.0.1",
+        "100.127.255.254",
+    ] {
+        assert!(
+            super::cpe_management_address(ip.parse().unwrap(), bind_ip).is_some(),
+            "{ip}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn trusted_ap_poll_onboards_new_cpe_with_captured_pin() {
     let (_root, database, inventory, ap) = onboarding_fixture().await;

@@ -198,7 +198,8 @@ pub async fn serve_with_backup_clock(
     let listener = TcpListener::bind(bind_address)
         .await
         .map_err(StartupError::Bind)?;
-    let inventory = inventory::Inventory::new(recovery.clone(), admission.job_revision.clone());
+    let mut inventory = inventory::Inventory::new(recovery.clone(), admission.job_revision.clone());
+    inventory.manager_bind_ip = Some(bind_address.ip());
     let gate = std::sync::Arc::new(RwLock::new(()));
     let app = Router::new()
         .route("/healthz", get(health::check))

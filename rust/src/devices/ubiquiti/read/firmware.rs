@@ -21,7 +21,7 @@ pub(crate) async fn run(
     gate: impl Future<Output = bool> + Send,
 ) -> std::result::Result<Identity, ReadError> {
     let remaining = target.deadline.saturating_duration_since(Instant::now());
-    let (client, verifier) = tls::client(target.approved_pin)?;
+    let (client, verifier) = tls::firmware_client(target.approved_pin)?;
     let reader = Reader {
         client,
         base: format!("https://{}/api/v1.0", target.address),

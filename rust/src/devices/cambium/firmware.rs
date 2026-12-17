@@ -380,7 +380,7 @@ pub(crate) async fn run(
     step: Step<'_>,
     gate: impl Future<Output = bool> + Send,
 ) -> Result<Identity, ReadError> {
-    let (client, verifier) = tls::client(target.approved_pin)?;
+    let (client, verifier) = tls::firmware_client(target.approved_pin)?;
     let radio = Radio {
         client,
         base: format!("https://{}", target.address),
