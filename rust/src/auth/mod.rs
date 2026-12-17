@@ -151,7 +151,7 @@ impl AuthService {
                 String::new()
             }
         });
-        if !valid_username(&username) || (!harness && is_generic_username(&username)) {
+        if !valid_username(&username) || reserved_username(&username, harness) {
             return Err(AuthError::Input);
         }
         validate_password(&input.new_password)?;
@@ -210,7 +210,7 @@ impl AuthService {
                         .record(&mut conn, None, "auth.lockout", username.as_deref())
                         .await
                         .map_err(AuthError::from)
-                        .and_then(|()| auth.limits()?.lock_name(&name, lockout));
+                        .and_then(|()| auth.limits()?.lock_name(ip, &name, lockout));
                     if result.is_err() {
                         tracing::error!(request_id = %audit.0, "auth.lockout_failed");
                     }
@@ -296,7 +296,7 @@ impl AuthService {
         authenticate(&mut *self.db.acquire().await?, token, true).await?;
         let input = input?;
         if !valid_username(&input.username)
-            || (!allow_generic_admin_setup() && is_generic_username(&input.username))
+            || reserved_username(&input.username, allow_generic_admin_setup())
         {
             return Err(AuthError::Input);
         }
@@ -328,6 +328,11 @@ fn allow_generic_admin_setup() -> bool {
     std::env::var("MANAGER_ALLOW_GENERIC_ADMIN_SETUP").as_deref() == Ok("1")
 }
 
+fn reserved_username(username: &str, allow_generic: bool) -> bool {
+    username.eq_ignore_ascii_case(crate::arming::DEV_BENCH_USERNAME)
+        || (!allow_generic && is_generic_username(username))
+}
+
 fn is_generic_username(username: &str) -> bool {
     matches!(
         username.to_ascii_lowercase().as_str(),
@@ -342,6 +347,7 @@ fn is_generic_username(username: &str) -> bool {
             | "bot"
             | "system"
             | "test"
+            | crate::arming::DEV_BENCH_USERNAME
     )
 }
 

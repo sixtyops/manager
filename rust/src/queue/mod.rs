@@ -26,6 +26,7 @@ pub mod windows;
 #[path = "../executor/permit.rs"]
 mod permit;
 pub use crate::admission::ClaimWriter;
+pub(crate) use permit::schedule::admission as config_window_admission;
 pub use permit::{AttemptOutcome, DispatchFence, DispatchPermit};
 
 pub(crate) const MAX_QUEUED_JOBS: i64 = 10_000;

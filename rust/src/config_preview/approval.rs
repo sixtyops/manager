@@ -374,6 +374,12 @@ fn stored_window_key(envelope: &ApprovalEnvelope) -> String {
     utc_date_of(Timestamp::now().as_millisecond())
 }
 
+pub(crate) fn approved_window_key(intent: &str) -> Option<String> {
+    ApprovalEnvelope::decode(intent)
+        .ok()
+        .map(|envelope| stored_window_key(&envelope))
+}
+
 async fn stored_window_key_of(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     job_id: i64,
@@ -383,13 +389,10 @@ async fn stored_window_key_of(
             .bind(job_id)
             .fetch_optional(&mut **tx)
             .await?;
-    if let Some(envelope) = intent
+    Ok(intent
         .as_deref()
-        .and_then(|intent| ApprovalEnvelope::decode(intent).ok())
-    {
-        return Ok(stored_window_key(&envelope));
-    }
-    Ok(utc_date_of(Timestamp::now().as_millisecond()))
+        .and_then(approved_window_key)
+        .unwrap_or_else(|| utc_date_of(Timestamp::now().as_millisecond())))
 }
 
 fn accepted(id: i64, intent_digest: &[u8; 32], window_key: &str) -> (StatusCode, Json<Value>) {

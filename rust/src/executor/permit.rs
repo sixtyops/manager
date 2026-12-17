@@ -11,7 +11,7 @@ mod reconcile;
 mod result;
 
 #[path = "schedule.rs"]
-mod schedule;
+pub(super) mod schedule;
 
 #[path = "tachyon.rs"]
 mod tachyon;
@@ -206,8 +206,8 @@ impl<A: ClaimAudit> Queue<A> {
             return Err(QueueError::TransitionRejected);
         };
         let window_date = window.start_date.to_string();
-        let (window_cutoff, reserved_ap_id): (i64, i64) = sqlx::query_as(
-            "SELECT min(a.claim_window_cutoff_at, ?8), ap.id
+        let (window_cutoff, reserved_ap_id, intent): (i64, i64, String) = sqlx::query_as(
+            "SELECT min(a.claim_window_cutoff_at, ?8), ap.id, a.intent_json
              FROM config_job_admission a
              JOIN queue_jobs j ON j.id = a.job_id
              JOIN devices d ON d.id = ?1 AND CAST(d.site_id AS TEXT) = j.site_id
@@ -251,10 +251,15 @@ impl<A: ClaimAudit> Queue<A> {
             use std::fmt::Write as _;
             write!(&mut digest_hex, "{byte:02x}").map_err(|_| QueueError::TransitionRejected)?;
         }
+        let approved_key = approval::approved_window_key(&intent);
+        let window_key = approved_key.as_deref().unwrap_or(&window_date);
+        if window_key != window_date {
+            return Err(QueueError::TransitionRejected);
+        }
         match crate::arming::bind_dispatch_grant(
             &mut tx,
             &digest_hex,
-            &window_date,
+            window_key,
             crate::arming::DispatchJobKind::ConfigJob,
             lease.job_id,
             false,

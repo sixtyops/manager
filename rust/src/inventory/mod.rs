@@ -254,6 +254,14 @@ impl Inventory {
                 },
             ),
             Change::SaveDevice(id, mut input) => {
+                if !actor.is_admin()
+                    && (id.is_none()
+                        || input.username.is_some()
+                        || input.password.is_some()
+                        || input.approved_fingerprint.is_some())
+                {
+                    return Err(InventoryError::Forbidden);
+                }
                 let approved_pin = match &input.approved_fingerprint {
                     Some(value) => {
                         Some(probe::parse_fingerprint(value).ok_or(InventoryError::Input)?)
@@ -264,9 +272,6 @@ impl Inventory {
                     // Inline trust is create-only and admin-only. Re-pinning
                     // an existing device must use pin-approval, which checks
                     // the recorded pending fingerprint.
-                    if !actor.is_admin() {
-                        return Err(InventoryError::Forbidden);
-                    }
                     if id.is_some() {
                         return Err(InventoryError::Input);
                     }
@@ -302,6 +307,9 @@ impl Inventory {
                 )
             }
             Change::DeleteSite(id) | Change::DeleteDevice(id) => {
+                if matches!(change, Change::DeleteDevice(_)) && !actor.is_admin() {
+                    return Err(InventoryError::Forbidden);
+                }
                 let (query, action) = if matches!(change, Change::DeleteSite(_)) {
                     ("DELETE FROM sites WHERE id = ?", "site.deleted")
                 } else {

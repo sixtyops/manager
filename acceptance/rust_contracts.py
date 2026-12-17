@@ -65,7 +65,7 @@ REQUIRED_TESTS = (
     "acceptance/safety/test_recovery_key.py::test_restore_activates_backup_and_drains_writers",
     "acceptance/safety/test_recovery_key.py::test_stalled_restore_body_releases_write_gate",
     "acceptance/safety/test_hardware_arming.py::test_hardware_key_register_arm_replay_and_revoke",
-    "acceptance/safety/test_hardware_arming.py::test_allow_passkeys_on_a_new_install",
+    "acceptance/safety/test_hardware_arming.py::test_hardware_key_required_on_a_new_install",
     "acceptance/safety/test_hardware_arming.py::test_policy_proof_and_passkey_grants",
     "acceptance/safety/test_config_compliance.py::test_config_compliance_public_run_path",
     "acceptance/safety/test_standards_scope.py::test_scope_inheritance",

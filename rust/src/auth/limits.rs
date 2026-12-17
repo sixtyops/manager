@@ -18,7 +18,7 @@ const MAX_BUCKETS: usize = 4096;
 pub(super) struct Limits {
     setup: HashMap<IpAddr, Window>,
     login: HashMap<IpAddr, Window>,
-    names: HashMap<String, NameBucket>,
+    names: HashMap<(IpAddr, String), NameBucket>,
 }
 
 impl Limits {
@@ -34,7 +34,7 @@ impl Limits {
         let now = Instant::now();
         let peer = bucket(&mut self.login, ip, |entry| entry.active(now, IP_WINDOW))?;
         peer.check(now, IP_WINDOW, IP_LIMIT)?;
-        let user = bucket(&mut self.names, name, |entry| {
+        let user = bucket(&mut self.names, (ip, name), |entry| {
             entry.window.active(now, NAME_WINDOW)
                 || entry.lock_until > Some(now)
                 || entry.auditing()
@@ -57,7 +57,7 @@ impl Limits {
         if let Some(peer) = self.login.get_mut(&ip) {
             peer.clear_before(attempt.started);
         }
-        if let Some(user) = self.names.get_mut(name) {
+        if let Some(user) = self.names.get_mut(&(ip, name.to_owned())) {
             user.window.clear_before(attempt.started);
         }
         drop(attempt);
@@ -70,7 +70,10 @@ impl Limits {
         attempt: Attempt,
     ) -> Result<Option<Lockout>, AuthError> {
         let peer = self.login.get_mut(&ip).ok_or(AuthError::Crypto)?;
-        let user = self.names.get_mut(name).ok_or(AuthError::Crypto)?;
+        let user = self
+            .names
+            .get_mut(&(ip, name.to_owned()))
+            .ok_or(AuthError::Crypto)?;
         let now = Instant::now();
         peer.failures.push_back(now);
         user.window.prune(now, NAME_WINDOW);
@@ -84,8 +87,16 @@ impl Limits {
         Ok(None)
     }
 
-    pub(super) fn lock_name(&mut self, name: &str, lockout: Lockout) -> Result<(), AuthError> {
-        let user = self.names.get_mut(name).ok_or(AuthError::Crypto)?;
+    pub(super) fn lock_name(
+        &mut self,
+        ip: IpAddr,
+        name: &str,
+        lockout: Lockout,
+    ) -> Result<(), AuthError> {
+        let user = self
+            .names
+            .get_mut(&(ip, name.to_owned()))
+            .ok_or(AuthError::Crypto)?;
         user.window.failures.clear();
         user.lock_until = Some(Instant::now() + NAME_WINDOW);
         drop(lockout);
@@ -176,7 +187,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn username_slots_include_in_flight_attempts_across_ips() -> Result<(), AuthError> {
+    fn username_slots_are_scoped_to_the_peer() -> Result<(), AuthError> {
         let mut limits = Limits::default();
         let first = IpAddr::from([127, 0, 0, 1]);
         let second = IpAddr::from([127, 0, 0, 2]);
@@ -184,11 +195,12 @@ mod tests {
             .map(|_| limits.reserve(first, "admin".into()))
             .collect::<Result<Vec<_>, _>>()?;
         assert!(matches!(
-            limits.reserve(second, "admin".into()),
+            limits.reserve(first, "admin".into()),
             Err(AuthError::Limited(_))
         ));
-        attempts.pop();
         assert!(limits.reserve(second, "admin".into()).is_ok());
+        attempts.pop();
+        assert!(limits.reserve(first, "admin".into()).is_ok());
         Ok(())
     }
 
@@ -226,7 +238,12 @@ mod tests {
             limits.reserve(ip, "admin".into()),
             Err(AuthError::Limited(_))
         ));
-        limits.lock_name("admin", lockout)?;
+        limits.lock_name(ip, "admin", lockout)?;
+        assert!(
+            limits
+                .reserve(IpAddr::from([127, 0, 0, 2]), "admin".into())
+                .is_ok()
+        );
         assert!(matches!(
             limits.reserve(ip, "admin".into()),
             Err(AuthError::Limited(_))

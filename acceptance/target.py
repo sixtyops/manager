@@ -47,6 +47,7 @@ class Target:
     work_dir: Path
     start_command: list[str]
     public_host: str = HOST
+    allow_dev_bench_key: bool = False
 
     @property
     def data_dir(self) -> Path:
@@ -121,6 +122,8 @@ class Target:
 
             command = self.start_command
             env["MANAGER_ALLOW_GENERIC_ADMIN_SETUP"] = "1"
+            if self.allow_dev_bench_key:
+                env["MANAGER_ALLOW_DEV_BENCH_KEY"] = "true"
             root_key = ec.generate_private_key(ec.SECP256R1())
             name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Acceptance FIDO Root")])
             root = (x509.CertificateBuilder().subject_name(name).issuer_name(name)

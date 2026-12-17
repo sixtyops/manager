@@ -384,11 +384,12 @@ def test_console_non_admin(manager, admin_client, admin_password, role):
 
 
 @pytest.fixture
-def manager(target):
+def manager(target, request):
     from dataclasses import replace
 
     # Chromium requires a domain name for WebAuthn. Keep the listener on loopback.
-    with replace(target, public_host="localhost").start() as running:
+    dev_bench = request.node.originalname == "test_first_update"
+    with replace(target, public_host="localhost", allow_dev_bench_key=dev_bench).start() as running:
         yield running
 
 

@@ -120,6 +120,9 @@ async fn create_ap(
     Extension(actor): Extension<InventoryActor>,
     body: Submission<DeviceInput>,
 ) -> Result<Json<Value>, InventoryError> {
+    if !actor.is_admin() {
+        return Err(InventoryError::Forbidden);
+    }
     if body.input.role.is_some_and(|role| role != super::Role::Ap)
         || body.input.inline_transport()? != super::Transport::Tls
     {

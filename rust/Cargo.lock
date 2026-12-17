@@ -2416,6 +2416,8 @@ dependencies = [
  "fernet",
  "futures-util",
  "getrandom 0.4.4",
+ "hyper",
+ "hyper-util",
  "jiff",
  "md-5",
  "memchr",

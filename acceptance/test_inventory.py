@@ -87,9 +87,9 @@ def test_rust_inventory_roles_paging_and_atomic_writes(target, manager, admin_cl
             "ip": "192.0.2.31", "site_id": site_id,
             "vendor": "tachyon", "model": "test", "role": "ap",
         }
-        added = operator.post("/api/devices", json={
-            **fields, "username": "test-user", "password": "test-password",
-        })
+        credentials = {"username": "test-user", "password": "test-password"}
+        assert operator.post("/api/devices", json={**fields, **credentials}).status_code == 403
+        added = admin_client.post("/api/devices", json={**fields, **credentials})
         assert added.status_code == 200
         device_id = added.json()["id"]
         path = f"/api/devices/{device_id}"
@@ -106,6 +106,8 @@ def test_rust_inventory_roles_paging_and_atomic_writes(target, manager, admin_cl
             assert "snooze_until" not in viewer.get(f"/api/{key}").json()[key][0]
         assert viewer.put(path, json=fields).status_code == 403
         assert viewer.delete(path).status_code == 403
+        assert operator.delete(path).status_code == 403
+        assert operator.put(path, json={**fields, **credentials}).status_code == 403
         assert viewer.get("/api/aps?limit=501").status_code == 400
         assert viewer.get("/api/aps?offset=-1").status_code == 400
         assert viewer.get("/api/aps?limit=500&offset=1").json()["aps"] == []
@@ -117,13 +119,13 @@ def test_rust_inventory_roles_paging_and_atomic_writes(target, manager, admin_cl
         assert [(row["id"], row["ip"]) for row in rows] == [(device_id, "192.0.2.32")]
         assert operator.delete(f"/api/sites/{site_id}").status_code == 409
 
-        assert operator.delete(path).status_code == 200
-        assert operator.delete(path).status_code == 200
+        assert admin_client.delete(path).status_code == 200
+        assert admin_client.delete(path).status_code == 200
         assert viewer.get("/api/aps").json()["aps"] == []
 
         ids = []
         for host in range(1, 102):
-            added = operator.post("/api/devices", json={
+            added = admin_client.post("/api/devices", json={
                 **fields, "ip": f"192.0.2.{host}",
                 "username": "test-user", "password": "test-password",
             })

@@ -47,7 +47,11 @@ async fn linear_concurrency_settings_default_and_reject_malformed_updates() -> T
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
     let admin = session(db.pool(), "admin").await?;
     let token = Some(admin.as_str());
-    let service = SettingsService::new(db.pool().clone(), Url::parse("https://manager.example")?);
+    let service = SettingsService::new(
+        db.pool().clone(),
+        Url::parse("https://manager.example")?,
+        false,
+    );
     assert_eq!(
         service.read(token).await?.settings[LINEAR_CONCURRENCY_KEY],
         "1"
@@ -113,7 +117,11 @@ fn settings_accept_both_slack_hosts_and_empty_values() {
 async fn settings_reads_require_a_session_and_writes_require_admin() -> TestResult {
     let dir = tempfile::tempdir()?;
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
-    let service = SettingsService::new(db.pool().clone(), Url::parse("https://manager.example")?);
+    let service = SettingsService::new(
+        db.pool().clone(),
+        Url::parse("https://manager.example")?,
+        false,
+    );
 
     assert!(matches!(
         service.read(None).await,
@@ -164,7 +172,11 @@ async fn settings_patch_preserves_other_rows_and_audits_each_change_once() -> Te
 
     let dir = tempfile::tempdir()?;
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
-    let service = SettingsService::new(db.pool().clone(), Url::parse("https://manager.example")?);
+    let service = SettingsService::new(
+        db.pool().clone(),
+        Url::parse("https://manager.example")?,
+        false,
+    );
     let admin = session(db.pool(), "admin").await?;
     let token = Some(admin.as_str());
     sqlx::query(
@@ -243,7 +255,11 @@ async fn invalid_patch_and_audit_failure_leave_settings_unchanged() -> TestResul
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
     let admin = session(db.pool(), "admin").await?;
     let token = Some(admin.as_str());
-    let service = SettingsService::new(db.pool().clone(), Url::parse("https://manager.example")?);
+    let service = SettingsService::new(
+        db.pool().clone(),
+        Url::parse("https://manager.example")?,
+        false,
+    );
     let mut patch = temperature();
     patch.insert("timezone".into(), "../invalid".into());
     assert!(matches!(

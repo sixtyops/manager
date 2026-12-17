@@ -118,7 +118,9 @@ pub(super) async fn device_context(
             Json(serde_json::json!({"detail":"Device address is invalid."})),
         )
     })?;
-    let address = guest.unwrap_or_else(|| SocketAddr::new(address_ip, 443));
+    let address = SocketAddr::new(address_ip, 443);
+    #[cfg(feature = "bench")]
+    let address = guest.unwrap_or(address);
     let role = match device.role.as_str() {
         "router" if guest.is_some() => Role::Router,
         "ap" => Role::Ap,

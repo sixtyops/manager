@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import base64
 import hashlib
 import json
@@ -94,38 +96,23 @@ def _key_proof(challenge, key, credential, origin, count, flags=0x05):
     reason="Python does not have the Rust WebAuthn arming API.",
     issue="https://github.com/sixtyops/manager/issues/1497",
 )
-def test_allow_passkeys_on_a_new_install(manager, admin_password):
+def test_hardware_key_required_on_a_new_install(manager, admin_password):
     with manager.client() as client:
         complete_setup(client, admin_password)
         login(client, "admin", admin_password)
-        assert client.get("/api/settings").json()["settings"][_POLICY] == "true"
         bootstrap = client.post(f"{_KEYS}/challenge").json()
         assert bootstrap["require_hardware_key"] is True
         assert bootstrap["active_key_count"] == 0
-        key = ec.generate_private_key(ec.SECP256R1())
-        registration = _passkey_registration(client, manager.url, key, b"new install")
-        assert client.post(_KEYS, json=registration).status_code == 400
-
-        assert client.put("/api/settings", json={_POLICY: "false"}).status_code == 200
-        assert client.get("/api/settings").json()["settings"][_POLICY] == "false"
-        bootstrap = client.post(f"{_KEYS}/challenge").json()
-        assert bootstrap["require_hardware_key"] is False
-        public_key = key.public_key().public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
-        for flags in (0x4C, 0x49):
-            data = _registration_data(manager.url, b"new install", public_key, flags)
-            invalid = dict(registration, authenticator_data=_b64(data))
-            assert client.post(_KEYS, json=invalid).status_code == 400
-        response = client.post(_KEYS, json=registration)
-        assert response.status_code == 200, response.text
-        assert response.json()["hardware_attested"] is False
+        assert client.put("/api/settings", json={_POLICY: "false"}).status_code == 403
+        assert client.get("/api/settings").json()["settings"][_POLICY] == "true"
 
 
 @pytest.mark.known_bug(
     reason="Python does not have the Rust WebAuthn arming API.",
     issue="https://github.com/sixtyops/manager/issues/1497",
 )
-def test_policy_proof_and_passkey_grants(manager, admin_password):
-    with manager.client() as client:
+def test_policy_proof_and_passkey_grants(target, admin_password):
+    with replace(target, allow_dev_bench_key=True).start() as manager, manager.client() as client:
         complete_setup(client, admin_password)
         login(client, "admin", admin_password)
         origin = manager.url

@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 
 use axum::{
-    Form, Json, Router,
+    Extension, Form, Json, Router,
     extract::{Path, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -42,9 +42,13 @@ struct DownloadQuery {
 
 async fn download_device(
     State(store): State<SecretStore>,
+    Extension(actor): Extension<crate::auth::InventoryActor>,
     Path(ip): Path<IpAddr>,
     Form(query): Form<DownloadQuery>,
 ) -> Result<Response, SnapshotError> {
+    if !actor.can_write() {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
     let ip = ip.to_canonical().to_string();
     let Some(exported) = store.export_device_config(&ip, query.snapshot_id).await? else {
         return Ok(reply(StatusCode::NOT_FOUND, "Config snapshot not found"));
@@ -57,7 +61,13 @@ async fn download_device(
     ))
 }
 
-async fn export_fleet(State(store): State<SecretStore>) -> Result<Response, SnapshotError> {
+async fn export_fleet(
+    State(store): State<SecretStore>,
+    Extension(actor): Extension<crate::auth::InventoryActor>,
+) -> Result<Response, SnapshotError> {
+    if !actor.can_write() {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
     let entries = store.export_fleet_configs().await?;
     if entries.is_empty() {
         return Ok(reply(

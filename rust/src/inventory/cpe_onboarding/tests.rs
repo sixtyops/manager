@@ -366,11 +366,11 @@ async fn auth_failed_auto_cpe_recovers_after_credential_rotation() {
         "auth failure must back off 24h, got next_poll_at {next_poll_at} vs now {now}"
     );
 
-    // The operator edits credentials; `SaveDevice` makes the CPE due now.
+    // An admin rotates credentials and makes the CPE due for a poll.
     fixture
         .inventory
         .change(
-            &InventoryActor::for_test(),
+            &InventoryActor::admin_for_test(),
             Change::SaveDevice(
                 Some(id),
                 credential_rotation_input(fixture.site, fixture.ap_id),

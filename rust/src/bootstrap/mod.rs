@@ -1,16 +1,26 @@
 use std::{
-    future::{Future, IntoFuture},
+    future::Future,
     io,
-    net::SocketAddr,
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 
-use axum::{Router, routing::get};
+use axum::{Extension, Router, extract::ConnectInfo, routing::get};
+use hyper::{
+    rt::{Read, ReadBufCursor, Write},
+    server::conn::http1,
+};
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
 use thiserror::Error;
 use tokio::{
-    net::TcpListener,
-    sync::{RwLock, oneshot, watch},
+    net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, RwLock, Semaphore, oneshot, watch},
+    task::JoinSet,
     time::{Instant, timeout_at},
 };
 
@@ -22,6 +32,9 @@ pub(crate) mod inventory;
 pub(crate) mod polling;
 pub(crate) mod storage;
 pub(crate) mod write_gate;
+
+const MAX_HTTP_CONNECTIONS: usize = 256;
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -124,7 +137,7 @@ pub async fn serve_with_backup_clock(
     let database = storage::Database::open(&config.db_path).await?;
     config.validate_key_directory().await?;
     if !config.allow_dev_bench_key {
-        arming::revoke_dev_bench_grants(database.pool())
+        arming::enforce_hardware_key_policy(database.pool())
             .await
             .map_err(StartupError::Connect)?;
     }
@@ -348,31 +361,99 @@ pub(crate) async fn serve_until_shutdown(
     drain_services: impl Future<Output = ()>,
     drain_timeout: Duration,
 ) -> Result<(), StartupError> {
-    let (start_drain, drain_requested) = oneshot::channel();
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async {
-        let _ = drain_requested.await;
-    })
-    .into_future();
-    tokio::pin!(server);
+    let (start_drain, _) = watch::channel(false);
+    let slots = Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS));
+    let mut connections = JoinSet::new();
+    tokio::pin!(shutdown);
 
-    tokio::select! {
-        result = &mut server => result.map_err(StartupError::Serve),
-        () = shutdown => {
-            let deadline = Instant::now() + drain_timeout;
-            let _ = start_drain.send(());
-            timeout_at(deadline, async {
-                server.await?;
-                drain_services.await;
-                Ok(())
-            })
-                .await
-                .map_err(|_| StartupError::ShutdownDeadline)?
-                .map_err(StartupError::Serve)
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => break,
+            result = connections.join_next(), if !connections.is_empty() => {
+                log_http_task(result);
+            }
+            accepted = listener.accept() => {
+                let (stream, peer) = accepted.map_err(StartupError::Serve)?;
+                if let Ok(permit) = Arc::clone(&slots).try_acquire_owned() {
+                    connections.spawn(serve_connection(
+                        HttpSocket { io: TokioIo::new(stream), _permit: permit },
+                        app.clone().layer(Extension(ConnectInfo(peer))),
+                        start_drain.subscribe(),
+                    ));
+                }
+            }
         }
+    }
+
+    drop(listener);
+    start_drain.send_replace(true);
+    timeout_at(Instant::now() + drain_timeout, async {
+        while let Some(result) = connections.join_next().await {
+            log_http_task(Some(result));
+        }
+        drain_services.await;
+    })
+    .await
+    .map_err(|_| StartupError::ShutdownDeadline)
+}
+
+fn log_http_task(result: Option<Result<(), tokio::task::JoinError>>) {
+    if let Some(Err(error)) = result {
+        tracing::error!(%error, "http.connection_task_failed");
+    }
+}
+
+async fn serve_connection(socket: HttpSocket, app: Router, mut drain: watch::Receiver<bool>) {
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
+    let connection = http
+        .serve_connection(socket, TowerToHyperService::new(app))
+        .with_upgrades();
+    tokio::pin!(connection);
+    let result = tokio::select! {
+        result = &mut connection => result,
+        _ = drain.changed() => {
+            connection.as_mut().graceful_shutdown();
+            connection.await
+        }
+    };
+    if let Err(error) = result {
+        tracing::debug!(%error, "http.connection_closed");
+    }
+}
+
+struct HttpSocket {
+    io: TokioIo<TcpStream>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Read for HttpSocket {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    }
+}
+
+impl Write for HttpSocket {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
     }
 }
 

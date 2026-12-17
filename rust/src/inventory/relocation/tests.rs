@@ -163,7 +163,7 @@ async fn confirmed_move_updates_the_same_cpe_address_and_ap() {
 #[tokio::test]
 async fn another_device_owning_the_destination_blocks_all_relocation_writes() {
     let fixture = Fixture::new().await;
-    let actor = InventoryActor::for_test();
+    let actor = InventoryActor::admin_for_test();
     let owner = save_device(
         &fixture.inventory,
         &actor,

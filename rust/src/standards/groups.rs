@@ -100,7 +100,12 @@ async fn create(
     headers: HeaderMap,
     body: Submission<Create>,
 ) -> Result<(StatusCode, Json<Group>), Error> {
-    let group = mutate(&web.auth.db, &headers, Change::Create(&body.input.name)).await?;
+    let group = mutate(
+        &web.auth.db,
+        session(&headers, web.secure),
+        Change::Create(&body.input.name),
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(group)))
 }
 
@@ -111,7 +116,12 @@ async fn rename(
     body: Submission<Rename>,
 ) -> Result<Json<Group>, Error> {
     Ok(Json(
-        mutate(&web.auth.db, &headers, Change::Rename(id, body.input)).await?,
+        mutate(
+            &web.auth.db,
+            session(&headers, web.secure),
+            Change::Rename(id, body.input),
+        )
+        .await?,
     ))
 }
 
@@ -123,7 +133,7 @@ async fn remove(
 ) -> Result<StatusCode, Error> {
     mutate(
         &web.auth.db,
-        &headers,
+        session(&headers, web.secure),
         Change::Remove(id, body.input.revision),
     )
     .await?;
@@ -143,7 +153,9 @@ async fn change_member(
         revision: body.input.revision,
         add: method == Method::PUT,
     };
-    Ok(Json(mutate(&web.auth.db, &headers, change).await?))
+    Ok(Json(
+        mutate(&web.auth.db, session(&headers, web.secure), change).await?,
+    ))
 }
 
 fn name(value: &str) -> Result<&str, Error> {
@@ -153,11 +165,9 @@ fn name(value: &str) -> Result<&str, Error> {
     Ok(value)
 }
 
-async fn mutate(db: &SqlitePool, headers: &HeaderMap, change: Change<'_>) -> Result<Group, Error> {
+async fn mutate(db: &SqlitePool, token: Option<&str>, change: Change<'_>) -> Result<Group, Error> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    let actor = authenticate(&mut tx, session(headers), true)
-        .await?
-        .username;
+    let actor = authenticate(&mut tx, token, true).await?.username;
     let (group, action, ap): (Group, _, _) = match change {
         Change::Create(value) => {
             let group = sqlx::query_as(
@@ -250,8 +260,6 @@ async fn update(
 
 #[cfg(test)]
 mod tests {
-    use axum::http::header;
-
     use super::{super::tests::admin_session, *};
     use crate::bootstrap::storage::Database;
 
@@ -262,8 +270,6 @@ mod tests {
         let database = Database::open(&dir.path().join("data/manager.db")).await?;
         let db = database.pool();
         let token = admin_session(db).await?;
-        let mut headers = HeaderMap::new();
-        headers.insert(header::COOKIE, format!("session_id={token}").parse()?);
 
         sqlx::raw_sql(
             "INSERT INTO sites (id, name) VALUES (1, 'Test site');
@@ -276,11 +282,11 @@ mod tests {
         .await?;
 
         let ap = 1;
-        let group = mutate(db, &headers, Change::Create("North")).await?;
+        let group = mutate(db, Some(&token), Change::Create("North")).await?;
         let id = group.id;
         let added = mutate(
             db,
-            &headers,
+            Some(&token),
             Change::Member {
                 group: id,
                 ap,
@@ -291,7 +297,7 @@ mod tests {
         .await?;
         let renamed = mutate(
             db,
-            &headers,
+            Some(&token),
             Change::Rename(
                 id,
                 Rename {
@@ -315,7 +321,7 @@ mod tests {
             revision: renamed.revision,
             add: false,
         };
-        let result = mutate(db, &headers, remove_member()).await;
+        let result = mutate(db, Some(&token), remove_member()).await;
         assert!(matches!(
             result,
             Err(Error::Database(sqlx::Error::Database(ref error)))
@@ -336,8 +342,8 @@ mod tests {
         sqlx::query("DROP TRIGGER reject_member_removal_audit")
             .execute(db)
             .await?;
-        let removed = mutate(db, &headers, remove_member()).await?;
-        mutate(db, &headers, Change::Remove(id, removed.revision)).await?;
+        let removed = mutate(db, Some(&token), remove_member()).await?;
+        mutate(db, Some(&token), Change::Remove(id, removed.revision)).await?;
 
         let events: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT actor, action, detail_json FROM audit_events WHERE target = ? ORDER BY id",
