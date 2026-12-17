@@ -47,6 +47,16 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_firmware: false,
     },
     ModelSpec {
+        vendor: "mikrotik",
+        model: "E60iUGS",
+        family: "routeros",
+        roles: &[Role::Router],
+        supports_backup: false,
+        supports_snmp_location: false,
+        supports_config_write: false,
+        supports_firmware: false,
+    },
+    ModelSpec {
         vendor: "tachyon",
         model: TNS_100,
         family: "tns-100",
@@ -184,7 +194,7 @@ mod tests {
 
     #[test]
     fn registry_has_no_duplicates_and_only_supported_vendors() {
-        assert_eq!(SUPPORTED_MODELS.len(), 10);
+        assert_eq!(SUPPORTED_MODELS.len(), 11);
         for (index, spec) in SUPPORTED_MODELS.iter().enumerate() {
             assert!(is_supported_vendor(spec.vendor), "{}", spec.vendor);
             assert!(
@@ -226,7 +236,7 @@ mod tests {
     #[test]
     fn poll_sql_restricts_roles_per_model_group_and_globally() {
         let sql = poll_sql("", "").0;
-        assert!(sql.contains("model COLLATE NOCASE IN ('CHR') AND role IN ('router'))"));
+        assert!(sql.contains("model COLLATE NOCASE IN ('CHR', 'E60iUGS') AND role IN ('router'))"));
         assert!(sql.contains("AND role IN ('ap', 'cpe'))"));
         assert!(sql.ends_with("AND role IN ('ap', 'cpe', 'router', 'switch')"));
         assert!(sql.contains("vendor = 'unknown' COLLATE NOCASE AND model = 'unknown'"));
@@ -265,14 +275,16 @@ mod tests {
     }
 
     #[test]
-    fn chr_is_poll_only_and_cannot_be_a_radio() {
-        assert!(find_model("MikroTik", "chr").is_some_and(|spec| {
-            spec.roles == [Role::Router]
-                && !spec.supports_config_write
-                && !spec.supports_firmware
-                && !spec.supports_backup
-                && !spec.supports_snmp_location
-        }));
+    fn mikrotik_models_are_poll_only_and_cannot_be_radios() {
+        for model in ["chr", "e60iugs"] {
+            assert!(find_model("MikroTik", model).is_some_and(|spec| {
+                spec.roles == [Role::Router]
+                    && !spec.supports_config_write
+                    && !spec.supports_firmware
+                    && !spec.supports_backup
+                    && !spec.supports_snmp_location
+            }));
+        }
     }
 
     #[test]

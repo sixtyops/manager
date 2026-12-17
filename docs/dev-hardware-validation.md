@@ -28,6 +28,15 @@ and Docker. Loop jobs have no host access. Apply these limits:
 When the lab has fewer devices than test roles, one dedicated lab AP can fill
 several roles; its write tests then run one at a time.
 
+### MikroTik read-only bench
+
+Use the [hEX S lab procedure](mikrotik-lab-setup.md) for pinned SSH.
+Name the reader revision, hardware, allowed reads and evidence in the run brief.
+Keep the router access record separate from AP and switch credentials.
+The radio bench wrapper does not accept the MikroTik record.
+Use the [dedicated read-only command](mikrotik-lab-setup.md#run-the-hex-s-reader).
+The [firmware plan](mikrotik-firmware.md) lists the outstanding write gates.
+
 ### Lab firmware authority
 
 The operator approved firmware changes on dedicated lab devices and the dev host environment on 2026-11-03. Use firmware already in the Manager store for the device model. Follow the reservation, recovery, and readback requirements below. The run brief must name the head, hardware, operation, and evidence to collect.
@@ -213,6 +222,17 @@ not establish access that was not verified.
 
 **Detail:**
 
+- On 2026-12-16, the local Rust reader based on `2ef59045` with uncommitted
+  hEX S changes completed two pinned SSH reads on E60iUGS, RouterOS 7.20.8
+  long-term. The model, serial and version matched. A separate SSH read showed
+  RouterBOOT 7.20.8. The temporary test harness was removed. Repeat on the
+  exact review commit for sign-off.
+- On 2026-12-16, the hEX S accepted an administrator login for read-only
+  inspection. The operator verified local recovery with the uplink disconnected.
+  An isolated Manager instance verified the encrypted account record twice
+  across a restart. The proposed account and key were absent. The record cannot
+  restore device configuration. Physical key login, upgrades and v6 access
+  still need proof.
 - On 2026-10-06 at 12:59 UTC, the switch discovery and bridge-table reads
   returned HTTP 200 and listed an AP neighbor. This does not verify direct AP
   access or account binding.

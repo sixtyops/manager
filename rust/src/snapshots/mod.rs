@@ -186,6 +186,56 @@ impl SecretStore {
         {
             apply_radio_identity(tx, device_id, &vendor, &payload.config).await?;
         }
+        let decision =
+            Self::store_payload(tx, device_id, captured_at, &payload, generation, &keys).await?;
+        sqlx::query(
+            "INSERT INTO config_backup_status (device_id, last_success_at) VALUES (?, ?)
+             ON CONFLICT(device_id) DO UPDATE SET last_success_at = max(last_success_at, excluded.last_success_at)",
+        )
+        .bind(device_id)
+        .bind(captured_at)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query("DELETE FROM config_backup_alerts WHERE device_id = ?")
+            .bind(device_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(decision)
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) async fn save_private_export(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        id: i64,
+        at: i64,
+        config: Value,
+        original: Zeroizing<String>,
+    ) -> Result<Decision, SnapshotError> {
+        let (generation, keys) = self.verified_keyring(tx).await?;
+        let payload = scrub::Payload {
+            config,
+            private_export: Some(original),
+            tags: std::collections::BTreeMap::new(),
+        };
+        let decision = SecretStore::store_payload(tx, id, at, &payload, generation, &keys).await?;
+        let row: crate::snapshots::Row = sqlx::query_as(
+        "SELECT id, device_id, captured_at, schema_version, config_hash, generation, ciphertext FROM config_snapshots WHERE id=? AND device_id=?"
+    ).bind(decision.id).bind(id).fetch_one(&mut **tx).await?;
+        if row.decrypt(generation, &keys)? != payload {
+            return Err(crate::recovery::StoreError::Authentication.into());
+        }
+        Ok(decision)
+    }
+
+    async fn store_payload(
+        tx: &mut Transaction<'_, Sqlite>,
+        device_id: i64,
+        captured_at: i64,
+        payload: &scrub::Payload,
+        generation: i64,
+        keys: &MultiFernet,
+    ) -> Result<Decision, SnapshotError> {
         let config_hash = config_hash(&payload.config)?;
         let latest: Option<Row> = sqlx::query_as(
             "SELECT id, device_id, captured_at, schema_version, config_hash, generation, ciphertext
@@ -196,7 +246,7 @@ impl SecretStore {
         .await?;
         let mut deduplicated = None;
         if let Some(latest) = latest
-            && latest.decrypt(generation, &keys)? == payload
+            && latest.decrypt(generation, keys)? == *payload
         {
             deduplicated = Some(latest.id);
         }
@@ -216,7 +266,7 @@ impl SecretStore {
             .fetch_one(&mut **tx)
             .await?;
             let mut plaintext = Zeroizing::new(row.context().into_bytes());
-            serde_json::to_writer(&mut *plaintext, &payload)
+            serde_json::to_writer(&mut *plaintext, payload)
                 .map_err(|_| StoreError::Authentication)?;
             row.ciphertext = keys.encrypt(&plaintext);
             sqlx::query("UPDATE config_snapshots SET ciphertext = ? WHERE id = ?")
@@ -226,18 +276,6 @@ impl SecretStore {
                 .await?;
             row.id
         };
-        sqlx::query(
-            "INSERT INTO config_backup_status (device_id, last_success_at) VALUES (?, ?)
-             ON CONFLICT(device_id) DO UPDATE SET last_success_at = max(last_success_at, excluded.last_success_at)",
-        )
-        .bind(device_id)
-        .bind(captured_at)
-        .execute(&mut **tx)
-        .await?;
-        sqlx::query("DELETE FROM config_backup_alerts WHERE device_id = ?")
-            .bind(device_id)
-            .execute(&mut **tx)
-            .await?;
         retention::prune(tx, device_id).await?;
         Ok(Decision {
             id,

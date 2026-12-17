@@ -38,6 +38,16 @@ pub(super) fn compatible_with_downgrade(
     filename: &str,
     allow_downgrade: bool,
 ) -> bool {
+    #[cfg(feature = "bench")]
+    if input.vendor == "mikrotik" {
+        return filename == crate::mikrotik::firmware::FILE
+            && crate::mikrotik::firmware::supports(super::protocol::Versions {
+                model: &input.model,
+                starting: &input.running_version,
+                target: &input.target_version,
+                digest: &input.sha256,
+            });
+    }
     if input.vendor != "tachyon" {
         return native_compatible(input, filename, allow_downgrade);
     }

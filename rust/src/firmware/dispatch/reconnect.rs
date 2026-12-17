@@ -45,6 +45,12 @@ pub(super) struct ReconnectPolicy {
 
 impl ReconnectPolicy {
     pub(super) fn for_vendor(vendor: &str, starting_version: &str, is_loopback: bool) -> Self {
+        #[cfg(feature = "bench")]
+        if vendor == "mikrotik" && is_loopback {
+            let mut policy = Self::for_firmware("2.0.0", false);
+            policy.boot_floor = Duration::from_secs(15);
+            return policy;
+        }
         if is_loopback || vendor == "tachyon" {
             return Self::for_firmware(starting_version, is_loopback);
         }

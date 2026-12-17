@@ -15,6 +15,20 @@ pub(crate) struct NativeVersion {
 
 impl NativeVersion {
     pub(crate) fn parse(vendor: &str, value: &str) -> Option<Self> {
+        #[cfg(feature = "bench")]
+        if vendor == "mikrotik" {
+            let release = match value {
+                "7.20.8" => [7, 20, 8],
+                "7.21.5" => [7, 21, 5],
+                _ => return None,
+            };
+            return Some(Self {
+                release,
+                channel: Channel::Stable,
+                sta: false,
+                build: None,
+            });
+        }
         let (version, _, tail) = split(vendor, value)?;
         tail.is_empty().then_some(version)
     }

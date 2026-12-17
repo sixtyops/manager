@@ -25,18 +25,18 @@ Apply these checks to every vendor and hardware family.
 
 ## 1. Vendor Status Matrix
 
-Capabilities below reflect `main` (`rust/src/devices/registry.rs`). Do not flip a capability flag to `true` until live bench proof with two read-backs exists for that exact model.
+Check [the registry](../rust/src/devices/registry.rs) in the build under test for model capabilities. Do not flip a capability flag to `true` until live bench proof with two read-backs exists for that exact model.
 
-| Vendor | Family | Models on `main` | Roles | Transport | Stage 1 (Poll / Backup / SNMP) | Stage 2 (Config Write) | Stage 3 (Firmware) | Spec Sheet |
+| Vendor | Family | Models in this revision | Roles | Transport | Stage 1 (Poll / Backup / SNMP) | Stage 2 (Config Write) | Stage 3 (Firmware) | Spec Sheet |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `tachyon` | `tachyon` | `TNA-301`, `TNA-303X`, `TNA-303L-65` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Proven (`TNA-301`, `TNA-303X`, `TNA-303L-65`) | Proven (`TNA-301`, `TNA-303X`) | [tachyon.md](vendors/tachyon.md) |
 | `cambium` | `epmp-ac`, `epmp-ax` | `ePMP AC`, `ePMP AX` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Held (`false`) | Held (`false`) | [cambium.md](vendors/cambium.md) |
 | `ubiquiti` | `wave` | `Wave-Nano`, `Wave-AP`, `Wave-AP-Micro` | AP, CPE | Pinned TLS | Poll, backup, SNMP, peers | Held (`false`) | Held (`false`) | [ubiquiti.md](vendors/ubiquiti.md) |
-| `mikrotik` | `routeros` | `CHR` | Router | Pinned SSH (TLS REST retiring in `#1509`) | Poll only (`supports_backup: false`, `supports_snmp_location: false`) | Held (`false`) | Held (`false`) | [mikrotik.md](vendors/mikrotik.md) |
+| `mikrotik` | `routeros` | `CHR`, `E60iUGS` (hEX S) | Router | Pinned SSH, legacy REST for CHR only | Poll only (`supports_backup: false`, `supports_snmp_location: false`) | Held (`false`) | Held (`false`) | [mikrotik.md](vendors/mikrotik.md) |
 
 In-flight structural refactors to coordinate with before adding a new vendor:
 - `#1508` / `#1510`: generate poll SQL from `ModelSpec.roles` and store roles in `device_roles` instead of a SQLite `CHECK` list.
-- `#1509`: MikroTik RouterOS pinned-SSH-only transport (removes `rest.rs`).
+- [#1509](https://github.com/sixtyops/manager/pull/1509) removes the remaining MikroTik REST path.
 
 ## 2. Integration Touchpoint Matrix
 
@@ -56,7 +56,7 @@ Use this table instead of grepping the repository. Every stage lists the exact f
 
 ### Stage 1b — Config Backup, Secret Scrubbing, and SNMP `sysLocation`
 
-Skip this stage only when every model for the vendor sets `supports_backup: false` and `supports_snmp_location: false` (like `mikrotik` `CHR`).
+Skip this stage only when every model for the vendor sets `supports_backup: false` and `supports_snmp_location: false` (as for MikroTik CHR and E60iUGS).
 
 | File | What to add | Enforced by |
 | --- | --- | --- |
@@ -128,6 +128,13 @@ Before writing Stage 1 code for a new vendor, follow [dev-hardware-validation.md
 5. Connected peers/stations endpoint (for APs) and native config export (mark every secret field and `sysLocation` path).
 
 Record all findings in `docs/vendors/<vendor>.md` before opening the Stage 1 PR. For Stage 2 and Stage 3, keep capability flags `false` until live bench proof with **two read-backs** confirms the exact state on real hardware.
+
+### SSH checks before driver development and deployment
+
+1. Capture the host key without credentials. Verify it independently and obtain operator approval for the exact address, port, transport and key.
+2. Test refusal with a changed key on loopback. Assert zero login attempts and no fallback to a different endpoint.
+3. Run two fresh pinned sessions. Compare the model, stable identity and running version. Record the platform, role, reader revision and result. Keep device identifiers private.
+4. Scope each result to the model and release tested. Keep virtual and physical evidence separate. See the [MikroTik lab procedure](mikrotik-lab-setup.md).
 
 ### TLS checks before driver development and deployment
 

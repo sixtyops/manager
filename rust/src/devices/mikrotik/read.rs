@@ -22,8 +22,14 @@ pub(super) struct Board {
 
 impl Resource {
     pub(super) fn cli(output: &str) -> Result<Self, ReadError> {
+        let board_name = property(output, "board-name")?;
+        if board_name.eq_ignore_ascii_case("hEX S")
+            && property(output, "architecture-name")? != "arm"
+        {
+            return Err(ReadError::IdentityMismatch);
+        }
         Ok(Self {
-            board_name: property(output, "board-name")?.to_owned(),
+            board_name: board_name.to_owned(),
             platform: property(output, "platform")?.to_owned(),
             version: property(output, "version")?.to_owned(),
         })
@@ -35,10 +41,14 @@ impl Resource {
         rest: bool,
     ) -> Result<Board, ReadError> {
         // CHR appends the hypervisor's board description on some releases.
-        let board = self
-            .board_name
-            .strip_prefix("CHR ")
-            .map_or(self.board_name.as_str(), |_| "CHR");
+        let board =
+            if self.board_name.eq_ignore_ascii_case("CHR") || self.board_name.starts_with("CHR ") {
+                "CHR"
+            } else if !rest && self.board_name.eq_ignore_ascii_case("hEX S") {
+                "E60iUGS"
+            } else {
+                return Err(ReadError::IdentityMismatch);
+            };
         let model = find_model("mikrotik", board)
             .filter(|spec| spec.roles.contains(&Role::Router))
             .ok_or(ReadError::IdentityMismatch)?
@@ -78,15 +88,36 @@ impl Board {
         self.model.eq_ignore_ascii_case("CHR")
     }
 
+    pub(super) fn ssh_identity(
+        &self,
+        output: &str,
+        expected: &ExpectedIdentity,
+    ) -> Result<Identity, ReadError> {
+        let key = if self.chr() {
+            "system-id"
+        } else {
+            if property(output, "routerboard")? != "yes"
+                || !property(output, "model")?.eq_ignore_ascii_case(self.model)
+            {
+                return Err(ReadError::IdentityMismatch);
+            }
+            "serial-number"
+        };
+        self.identity(property(output, key)?, expected)
+    }
+
     pub(super) fn identity(
         &self,
         id: &str,
         expected: &ExpectedIdentity,
     ) -> Result<Identity, ReadError> {
+        let chr_id = self.chr()
+            && id.len() == 11
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+');
         if id.is_empty()
             || id.len() > 64
-            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || id.bytes().all(|b| matches!(b, b'0' | b'-'))
+            || (!chr_id && !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            || id.bytes().all(|b| matches!(b, b'0' | b'-' | b'+'))
         {
             return Err(ReadError::IdentityMismatch);
         }

@@ -86,4 +86,6 @@ mod session;
 // The NTP examples include polling without bench.rs.
 const _: () = {
     let _ = bootstrap::polling::bench_poll_ap_once;
+    let _ = ssh::Login::Key;
+    let _ = mikrotik::hex_baseline;
 };

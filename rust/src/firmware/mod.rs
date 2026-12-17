@@ -197,7 +197,7 @@ impl Store {
     }
 }
 
-fn hex_digest(hash: impl Digest) -> String {
+pub(crate) fn hex_digest(hash: impl Digest) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     hash.finalize()
         .into_iter()

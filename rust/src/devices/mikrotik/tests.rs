@@ -122,3 +122,60 @@ async fn ssh_only_chr_requires_host_key_then_reads_v6_and_v7() -> Result<(), Rea
     }
     Ok(())
 }
+
+#[test]
+fn hex_s_requires_matching_arm_board_and_serial_over_ssh() -> Result<(), ReadError> {
+    let resource = include_str!("fixtures/hex-resource.txt");
+    let hardware = include_str!("fixtures/hex-routerboard.txt");
+    let expected = ExpectedIdentity {
+        model: "E60iUGS".into(),
+        role: Role::Router,
+        verified_serial: Some("FixtureHex01".into()),
+    };
+    let parsed = Resource::cli(resource)?;
+    assert!(parsed.verify(&discovery(), true).is_err());
+    assert!(Resource::cli(&resource.replace("arm", "mmips")).is_err());
+    let board = parsed.verify(&expected, false)?;
+    let identity = board.ssh_identity(hardware, &expected)?;
+    assert_eq!(identity.model, "E60iUGS");
+    assert_eq!(identity.firmware, "7.20.8");
+    assert_eq!(identity.serial, "FixtureHex01");
+    for invalid in [
+        hardware.replace("E60iUGS", "RB760iGS"),
+        hardware.replace("yes", "no"),
+        hardware.replace("FixtureHex01", "Replaced"),
+        format!("{hardware}model: E60iUGS\n"),
+        hardware.replace("serial-number", "system-id"),
+    ] {
+        assert!(board.ssh_identity(&invalid, &expected).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn chr_preserves_plus_in_eleven_character_system_ids() -> Result<(), ReadError> {
+    let resource = Resource::cli("version: 7.20.8\nplatform: MikroTik\nboard-name: CHR")?;
+    let board = resource.verify(&discovery(), false)?;
+    let expected = ExpectedIdentity {
+        model: "CHR".into(),
+        role: Role::Router,
+        verified_serial: Some("chr:Fixture+123".into()),
+    };
+    let identity = board.ssh_identity("system-id: Fixture+123", &expected)?;
+    assert_eq!(identity.serial, "chr:Fixture+123");
+    assert!(board.identity("Fixture+124", &expected).is_err());
+    for invalid in ["short+", "+++++++++++", "Fixture 123", "Fixture+12-"] {
+        assert!(board.identity(invalid, &discovery()).is_err());
+    }
+    let physical = Resource::cli(include_str!("fixtures/hex-resource.txt"))?;
+    let hex = physical.verify(
+        &ExpectedIdentity {
+            model: "E60iUGS".into(),
+            role: Role::Router,
+            verified_serial: None,
+        },
+        false,
+    )?;
+    assert!(hex.identity("Fixture+123", &discovery()).is_err());
+    Ok(())
+}

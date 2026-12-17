@@ -622,3 +622,6 @@ async fn result_expiring_between_claim_and_prune_survives_a_backward_clock_step(
             .is_some()
     );
 }
+
+#[cfg(feature = "bench")]
+mod hex;

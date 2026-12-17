@@ -11,6 +11,8 @@ const MARKER: &str = "[redacted]";
 
 #[derive(Deserialize, Serialize, PartialEq)]
 pub(super) struct Payload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) private_export: Option<Zeroizing<String>>,
     pub(super) config: Value,
     pub(super) tags: BTreeMap<String, [u8; 32]>,
 }
@@ -31,6 +33,7 @@ pub(super) fn scrub(
         let mut tags = BTreeMap::new();
         let config = scrub_native(native, device, key, "", &mut tags)?;
         return Ok(Payload {
+            private_export: None,
             config: serde_json::json!({"vendor": vendor, "native": config}),
             tags,
         });
@@ -86,7 +89,11 @@ pub(super) fn scrub(
         }
     }
     config.sort_all_objects();
-    Ok(Payload { config, tags })
+    Ok(Payload {
+        config,
+        tags,
+        private_export: None,
+    })
 }
 
 pub(super) fn hostname(vendor: &str, config: &Value) -> Option<String> {
