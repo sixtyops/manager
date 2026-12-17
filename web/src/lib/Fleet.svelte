@@ -95,7 +95,7 @@
           </a>
         {:else}{d.ip}{/if}
         <label for={details}><span class="role" title={role}>{d.role.toUpperCase()}</span></label>
-        {#if parent && (linked || offlineCpes)}<span class="sr-only">{role}</span>{/if}
+        {#if linked}<span class="sr-only">{role}</span>{/if}
       </div>
       <label for={details}><span class="hostname" title={d.hostname}>{d.hostname || ''}</span></label>
     </div>

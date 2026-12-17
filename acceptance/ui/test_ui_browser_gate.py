@@ -1011,6 +1011,8 @@ def test_overview_offline_cpes(manager, admin_client, console_page):
     expect(page.get_by_role("heading", name="Offline CPEs")).to_be_visible()
     expect(page.get_by_role("link", name="192.0.2.1")).to_have_count(2)
     expect(page.get_by_text("192.0.2.11", exact=False)).to_have_count(0)
+    linked = main.get_by_role("listitem").filter(has_text="192.0.2.12")
+    expect(linked.get_by_text("CPE", exact=True)).to_have_attribute("title", "CPE linked to parent AP 192.0.2.11")
     _check(page, "Offline CPE list")
     _button(page, "Overview").click()
     timing.click()
