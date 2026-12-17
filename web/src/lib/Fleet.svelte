@@ -9,6 +9,7 @@
   import ConfigJob from './ConfigJob.svelte';
   import { api, time, radioUrl, go } from './api';
   import { fleetRows, filterRows } from './fleet';
+  import { fleetExportUrl } from './snapshots';
   let { route, admin, viewer, stopped } = $props();
   let editor = $state(),
     dialog,
@@ -233,6 +234,18 @@
         <button class="iris icon-button" aria-label="Refresh" title="Refresh" onclick={refresh}>
           <Icon name="refresh" />
         </button>
+        {#if data.sites.length}
+          <a
+            class="iris icon-button"
+            href={fleetExportUrl()}
+            download
+            data-sveltekit-reload
+            aria-label="Download fleet configs"
+            title="Download fleet configs"
+          >
+            <Icon name="backup" />
+          </a>
+        {/if}
         {#if !viewer}
           <button
             class="iris icon-button"

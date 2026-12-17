@@ -1,6 +1,12 @@
 <script>
   import { api, time } from './api';
-  import { redactConfig, redactDiffLines } from './snapshots';
+  import {
+    defaultComparePair,
+    downloadUrl,
+    redactConfig,
+    redactDiffLines,
+    shortHash,
+  } from './snapshots';
   import Load from './Load.svelte';
   let { device, viewer } = $props();
   let ip = $derived(encodeURIComponent(device.ip)),
@@ -26,7 +32,7 @@
   }
 </script>
 
-<div class="between">
+<div class="between wrap">
   <button class="iris" aria-expanded={open} onclick={() => (open = !open)}>View config</button>
   {#if !viewer}<button disabled={busy} onclick={backup}>Back up config</button>{/if}
 </div>
@@ -35,8 +41,18 @@
 {#if open}
   <Load load={() => api(`configs/${ip}`)} label="backup history">
     {#snippet children(data, refresh)}
-      <button class="iris" onclick={refresh}>Refresh backups</button>
+      <div class="between wrap">
+        <button class="iris" onclick={refresh}>Refresh backups</button>
+        {#if data.history.length}
+          <a class="iris" href={downloadUrl(device.ip)} download data-sveltekit-reload>
+            Download latest config
+          </a>
+        {/if}
+      </div>
       {#if data.history.length}
+        {@const defaults = defaultComparePair(data.history)}
+        {@const selectedA = a || defaults.a}
+        {@const selectedB = b || defaults.b}
         <Load load={() => api(`configs/${ip}/latest`)} label="latest config">
           {#snippet children(latest)}
             <details>
@@ -45,19 +61,51 @@
             </details>
           {/snippet}
         </Load>
+        <details>
+          <summary>Backup history ({data.history.length})</summary>
+          <div class="surface">
+            {#each data.history as item (item.id)}
+              <div class="item between wrap">
+                <span>
+                  {time(item.captured_at)}<small>#{item.id} · {shortHash(item.config_hash)}</small>
+                </span>
+                <a class="iris" href={downloadUrl(device.ip, item.id)} download data-sveltekit-reload>
+                  Download
+                </a>
+              </div>
+            {/each}
+          </div>
+        </details>
         {#if data.history.length > 1}
           {#snippet options()}
-            <option value="">Choose backup</option>{#each data.history as item}<option value={item.id}>
+            <option value="">Choose backup</option>{#each data.history as item (item.id)}<option
+                value={String(item.id)}
+              >
                 {item.id} · {time(item.captured_at)}
               </option>{/each}
           {/snippet}
-          <label>Compare<select bind:value={a}>{@render options()}</select></label>
-          <label>With<select bind:value={b}>{@render options()}</select></label>
-          {#if a && b && a !== b}
-            <Load load={() => api(`configs/${ip}/diff?a=${a}&b=${b}`)} label="differences">
-              {#snippet children(diff)}<pre>{redactDiffLines(diff.diff_lines).join('\n') ||
-                    'No differences.'}</pre>{/snippet}
-            </Load>
+          <div class="pair">
+            <label>
+              Compare<select value={selectedA} onchange={(e) => (a = e.currentTarget.value)}>
+                {@render options()}
+              </select>
+            </label>
+            <label>
+              With<select value={selectedB} onchange={(e) => (b = e.currentTarget.value)}>
+                {@render options()}
+              </select>
+            </label>
+          </div>
+          {#if selectedA && selectedB && selectedA !== selectedB}
+            {#key selectedA + ':' + selectedB}
+              <Load
+                load={() => api(`configs/${ip}/diff?a=${selectedA}&b=${selectedB}`)}
+                label="differences"
+              >
+                {#snippet children(diff)}<pre>{redactDiffLines(diff.diff_lines).join('\n') ||
+                      'No differences.'}</pre>{/snippet}
+              </Load>
+            {/key}
           {/if}
         {/if}
       {:else}<p>No backups yet.</p>{/if}

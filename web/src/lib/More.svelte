@@ -8,6 +8,7 @@
   import Settings from './Settings.svelte';
   import Row from './Row.svelte';
   import { api, time } from './api';
+  import { fleetExportUrl } from './snapshots';
   let { admin, user, route } = $props();
   let action = $state(''),
     username = $state(''),
@@ -108,6 +109,16 @@
       </Live>
     {/key}
   {:else if route === 'backups'}
+    <section class="card stack">
+      <h2>Device config backups</h2>
+      <p>
+        Download the latest scrubbed config for every device in one ZIP archive, organized by site and
+        device.
+      </p>
+      <a class="action" href={fleetExportUrl()} download data-sveltekit-reload>
+        Download fleet configs
+      </a>
+    </section>
     <Recovery />
   {/if}
 </div>
