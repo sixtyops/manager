@@ -53,3 +53,46 @@ test('pending trust takes priority over connectivity and errors', () => {
   assert.equal(deviceStatus({ status: 'online' }).icon, 'connected');
   assert.equal(deviceStatus({ status: 'unknown' }).icon, 'unknown');
 });
+
+test('compare Wave and ePMP versions without dropping release channels or build numbers', () => {
+  assert.equal(firmwareState('4.1.3', '4.1.3', 'ubiquiti'), 'On target');
+  assert.equal(firmwareState('4.1.10', '4.1.9'), 'Above target');
+  assert.equal(firmwareState('4.1.2', '4.1.3'), 'Out of date');
+  assert.equal(firmwareState('5.13.0-RC28', '5.13.0-RC28', 'cambium'), 'On target');
+  assert.equal(firmwareState('5.13 rc.28', '5.13.0-RC28', 'cambium'), 'On target');
+  assert.equal(firmwareState('5.13.0-RC9', '5.13.0-RC28'), 'Out of date');
+  assert.equal(firmwareState('5.13.0-beta9', '5.13.0-RC1'), 'Out of date');
+  assert.equal(firmwareState('5.13.0', '5.13.0-RC28'), 'Above target');
+  assert.equal(firmwareState('4.8.0STA', '4.8.0', 'cambium'), 'Unknown');
+  assert.equal(firmwareState('4.8.0', '4.8.0.1'), 'Unknown');
+  assert.equal(firmwareState('unknown', 'unknown'), 'Unknown');
+});
+
+test('explain target, downgrade approval and missing evidence in Fleet', () => {
+  const device = { vendor: 'Ubiquiti', model: 'Wave-Nano', firmware_version: '4.1.3' };
+  const site = { routers: [], switches: [], aps: [], unlinked_cpes: [device] };
+  const family = { vendor: 'ubiquiti', models: [device.model] };
+  const title = (target) => fleetRows(site, [{ ...family, target }])[0].firmware;
+  assert.equal(title({ version: '4.1.3' }), 'Up to date (4.1.3)');
+  assert.equal(title({ version: '4.1.4' }), 'Update pending: 4.1.3 → 4.1.4');
+  assert.equal(
+    title({ version: '4.1.2' }),
+    'Ahead of target (running 4.1.3, target 4.1.2, downgrades off)',
+  );
+  assert.match(title({ version: '4.1.2', downgrade_confirmed: true }), /downgrade confirmed/);
+  assert.match(title(null), /No firmware target set/);
+  assert.match(fleetRows(site, [])[0].firmware, /No matching firmware family/);
+  assert.match(fleetRows(site, null)[0].firmware, /Firmware target unavailable/);
+  device.firmware_version = null;
+  assert.equal(title({ version: '4.1.3' }), 'Running version unavailable · Target 4.1.3');
+});
+
+test('health titles explain stale data, warnings and SSH trust', () => {
+  assert.equal(deviceStatus({}).title, 'No recent connection status');
+  assert.equal(deviceStatus({ last_error: 'login_failed' }).title, 'Device error: login failed');
+  assert.match(deviceStatus({ snmp_location_mismatch: true }).title, /SNMP location/);
+  assert.equal(
+    deviceStatus({ pending_fingerprint: 'pending', pin_transport: 'ssh' }).title,
+    'SSH host key awaiting approval',
+  );
+});

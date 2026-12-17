@@ -1206,15 +1206,22 @@ def test_fleet(manager, admin_client, console_page, scheme):
     expect(links.nth(1)).to_have_attribute("target", "_blank")
     expect(_button(main, "Trust TLS pin for " + ap)).to_be_visible()
     expect(main.get_by_text("connection failed")).to_be_visible()
-    expect(main.get_by_role("img", name="Firmware candidate 1.15.1.55177")).to_be_visible()
+    pending = "Update pending: 1.9.0.11000 → 1.15.1.55177"
+    arrow = main.get_by_role("img", name=pending)
+    arrow.hover()
+    expect(arrow).to_have_attribute("title", pending)
+    expect(main.get_by_text("connection failed")).to_have_attribute("title", "Device error: connection failed")
+    expect(main.get_by_text("CPE", exact=True)).to_have_attribute("title", "CPE linked to parent AP " + ap)
+    expect(_button(main, "Trust TLS pin for " + ap)).to_have_attribute("title", "Verify TLS fingerprint for " + ap)
     expect(main.get_by_text("1.15.1.55177", exact=False)).to_have_count(0)
-    for row, status in zip(main.get_by_role("listitem").all(), ["Untrusted", "Disconnected", "Connected"], strict=True):
+    for row, status in zip(main.get_by_role("listitem").all(), ["TLS certificate awaiting approval", "Offline", "Online"], strict=True):
         icon = row.get_by_role("img", name=status, exact=True)
-        expect(icon).to_be_visible()
+        expect(icon).to_have_attribute("title", status)
+        icon.hover()
         assert icon.bounding_box()["x"] < row.get_by_role("link").bounding_box()["x"]
     assert links.nth(1).bounding_box()["x"] > links.nth(0).bounding_box()["x"]
     assert links.nth(2).bounding_box()["x"] == links.nth(0).bounding_box()["x"]
-    expect(main.get_by_role("img", name="On target")).to_have_count(2)
+    expect(main.get_by_role("img", name="Up to date (1.15.1 rev 55177)")).to_have_count(2)
     assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == scheme
     assert main.locator("button:visible, a:visible, input:visible").evaluate_all(
         "(nodes) => nodes.every(n => n.getBoundingClientRect().height >= 44)"
@@ -1347,6 +1354,57 @@ def test_fleet_vendor_marks(manager, admin_client, console_page, scheme):
     expect(main.get_by_role("listitem").get_by_role("link")).to_have_count(1)
     _button(main, "Details for 192.0.2.3").click()
     expect(page.get_by_role("dialog")).to_contain_text("Ubiquiti Wave AP")
+
+
+@pytest.mark.parametrize("console_page", [(1440, 900), (375, 812), (320, 568)], indirect=True)
+def test_fleet_native_versions(manager, admin_client, console_page):
+    from playwright.sync_api import expect
+
+    from acceptance.test_inventory import verify_inventory_recovery
+
+    verify_inventory_recovery(admin_client)
+    page = console_page
+    page.context.add_cookies([{
+        "name": "session_id", "value": admin_client.cookies["session_id"], "url": manager.url,
+    }])
+    devices = [
+        ("ubiquiti", "Wave-Nano", "4.1.3"),
+        ("cambium", "ePMP AC", "5.13.0-RC28"),
+    ]
+    families = [
+        {"vendor": vendor, "family": vendor, "label": model, "models": [model],
+         "target": {"version": version}, "releases": []}
+        for vendor, model, version in devices
+    ]
+    cpes = [
+        {"id": i, "site_id": 1, "ip": f"192.0.2.{i}", "role": "cpe", "vendor": vendor,
+         "model": model, "status": "online", "firmware_version": version}
+        for i, (vendor, model, version) in enumerate(devices, 1)
+    ]
+    site = {"id": 1, "name": "Ridge", "aps": [], "routers": [], "switches": [], "unlinked_cpes": cpes}
+    page.route("**/api/topology", lambda route: route.fulfill(json={"sites": [site]}))
+    page.route("**/api/firmware/releases", lambda route: route.fulfill(json={"families": families}))
+    page.goto(manager.url + "/#fleet")
+    main = page.get_by_role("main")
+    for _, model, version in devices:
+        row = main.get_by_role("listitem").filter(has_text=model)
+        title = f"Up to date ({version})"
+        check = row.get_by_role("img", name=title)
+        expect(check).to_have_attribute("title", title)
+        check.hover()
+        glyph = check.locator("svg")
+        expect(glyph).to_be_visible()
+        assert glyph.evaluate("""svg => getComputedStyle(svg).color ===
+            getComputedStyle(svg.closest('li').querySelector('.health.connected')).color""")
+        expect(row).not_to_contain_text("→")
+        expect(row.locator(".candidate, .gold")).to_have_count(0)
+        expect(row.get_by_role("button", name="Change target")).to_have_attribute("title", title)
+        badge = row.get_by_text("Unlinked")
+        expect(badge).to_have_attribute("title", "CPE not linked to a parent AP")
+        badge.hover()
+    _check(page, "Fleet native versions")
+    main.get_by_text("Unlinked").first.click()
+    expect(page.get_by_role("dialog")).to_contain_text("Up to date (4.1.3)")
 
 
 @pytest.mark.parametrize("console_page,scheme", [((940, 760), "light"), ((390, 844), "dark")], indirect=["console_page"])

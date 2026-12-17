@@ -124,13 +124,29 @@
       <div class="item" class:linked tabindex="-1" use:focusFamily={linked}>
         <div class="family">
           <h2>{f.label}<small>{f.models.join(', ')}</small></h2>
-          <span>
+          <span
+            title={f.target
+              ? (f.target.pinned ? 'Pinned to ' : 'Following stable release ') + f.target.version
+              : 'No firmware target set'}
+          >
             <small>{f.target?.pinned ? 'Pinned target' : 'Target'}</small>
             <b>{f.target?.version || 'No target'}</b>
-            {#if f.target?.downgrade_confirmed}<small class="gold">Downgrade confirmed</small>{/if}
+            {#if f.target?.downgrade_confirmed}<small
+                class="gold"
+                title="Downgrade confirmed for this target"
+              >
+                Downgrade confirmed
+              </small>{/if}
           </span>
-          <span><small>Latest stable</small>{f.latest_stable?.version || 'Unavailable'}</span>
+          <span
+            title={f.latest_stable?.version
+              ? `Latest stable release ${f.latest_stable.version}`
+              : 'No stable release available'}
+          >
+            <small>Latest stable</small>{f.latest_stable?.version || 'Unavailable'}
+          </span>
           <select
+            title={'Change target for ' + f.label}
             aria-label={'Target version for ' + f.label}
             disabled={busy || !options.length}
             onchange={(event) => {

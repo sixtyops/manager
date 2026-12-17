@@ -86,7 +86,13 @@
               {group.vendor}
               {group.model || group.family} · {count(group.device_count, 'device')} · {group.kind.toUpperCase()}
             </b>
-            <small>{group.running_version || 'Unknown'} → {group.target_version || 'No target'}</small>
+            <small
+              title={group.target_version
+                ? 'Target version ' + group.target_version
+                : 'No firmware target set'}
+            >
+              {group.running_version || 'Unknown'} → {group.target_version || 'No target'}
+            </small>
             {#if group.canary}<p>First group · One device at a time</p>{/if}
             {#if !group.blocked_reason && plan.window.enabled}<small>
                 {group.planned_count} this window

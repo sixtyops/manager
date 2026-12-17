@@ -167,8 +167,10 @@
       <span>
         {#if radio.hostname}{radio.hostname} ·
         {/if}{radio.ip} · {VENDOR_LABEL[radio.vendor?.toLowerCase()] || radio.vendor}
-        {radio.model} · {radio.status}
-        {#if radio.candidate}<small>Firmware {radio.firmware_version} → {radio.candidate}</small>{/if}
+        {radio.model} · <span title={radio.healthTitle}>{radio.status}</span>
+        <small title={radio.firmware}>
+          {radio.candidate ? `Firmware ${radio.firmware_version} → ${radio.candidate}` : radio.firmware}
+        </small>
       </span>
     {/if}
     {#if !viewer}
@@ -251,7 +253,12 @@
     {/if}
     {#if radio}
       {@render details?.(radio)}
-      {#if !viewer}<button class="red row" disabled={pending} onclick={() => remove(radio)}>
+      {#if !viewer}<button
+          class="red row"
+          title="Remove radio from Fleet"
+          disabled={pending}
+          onclick={() => remove(radio)}
+        >
           <Icon name="trash" />Remove radio
         </button>{/if}
     {/if}
