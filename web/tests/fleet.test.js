@@ -68,6 +68,20 @@ test('compare Wave and ePMP versions without dropping release channels or build 
   assert.equal(firmwareState('unknown', 'unknown'), 'Unknown');
 });
 
+test('compare release channel before build so a stable-to-RC move shows as a downgrade', () => {
+  assert.equal(firmwareState('4.1.3.1', '4.1.3.2-RC1', 'ubiquiti'), 'Above target');
+  assert.equal(firmwareState('4.1.3.2-RC1', '4.1.3.1', 'ubiquiti'), 'Out of date');
+  assert.equal(firmwareState('4.1.3.1-RC1', '4.1.3.2-RC1', 'ubiquiti'), 'Out of date');
+  assert.equal(firmwareState('4.1.3.2-beta1', '4.1.3.1-RC1', 'ubiquiti'), 'Out of date');
+  assert.equal(firmwareState('1.12.3.4', '1.12.3.5', 'tachyon'), 'Out of date');
+  const device = { vendor: 'Ubiquiti', model: 'Wave-Nano', firmware_version: '4.1.3.1' };
+  const site = { routers: [], switches: [], aps: [], unlinked_cpes: [device] };
+  const family = { vendor: 'ubiquiti', models: [device.model], target: { version: '4.1.3.2-RC1' } };
+  const [row] = fleetRows(site, [family]);
+  assert.equal(row.state, 'Above target');
+  assert.equal(row.firmware, 'Ahead of target (running 4.1.3.1, target 4.1.3.2-RC1, downgrades off)');
+});
+
 test('explain target, downgrade approval and missing evidence in Fleet', () => {
   const device = { vendor: 'Ubiquiti', model: 'Wave-Nano', firmware_version: '4.1.3' };
   const site = { routers: [], switches: [], aps: [], unlinked_cpes: [device] };

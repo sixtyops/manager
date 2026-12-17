@@ -13,7 +13,12 @@ function versionParts(value, vendor) {
   )
     return null;
   const rank = channel ? (channel.toLowerCase() === 'beta' ? 0 : 1) : 2;
-  return { sta: !!sta, numbers: [...parts.map(Number), rank, Number(index ?? -1)] };
+  // Match Rust order: release, then channel, then build. 4.1.3.2-RC1 is below 4.1.3.1.
+  const numbers = parts.map(Number);
+  return {
+    sta: !!sta,
+    numbers: [...numbers.slice(0, 3), rank, Number(index ?? -1), ...numbers.slice(3)],
+  };
 }
 
 export function firmwareState(running, target, vendor) {
