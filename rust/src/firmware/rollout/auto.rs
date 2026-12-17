@@ -32,6 +32,8 @@ struct Device {
     running: String,
     verified: bool,
     last_success: Option<String>,
+    snooze_until: Option<i64>,
+    snooze_reason: Option<String>,
 }
 
 impl Device {
@@ -133,7 +135,9 @@ impl Plan {
         bench: bool,
         now: Timestamp,
     ) -> Option<String> {
-        if self.held_families.contains(catalog.family.family) {
+        if let Some(until) = device.snooze_until {
+            Some(super::snooze_label(until, device.snooze_reason.as_deref()))
+        } else if self.held_families.contains(catalog.family.family) {
             Some(hold::BLOCKED_REASON.to_owned())
         } else if catalog.target().is_some()
             && let Some(reason) = super::cadence::reason(
@@ -186,8 +190,10 @@ async fn resolve(conn: &mut SqliteConnection, start: i64, bench: bool) -> Result
             (SELECT max(updated_at) FROM firmware_attempts
              WHERE device_id=d.id AND state='succeeded') AS last_success,
             coalesce(d.firmware_version,'') AS running,
-            coalesce(length(trim(d.verified_serial))>0 AND length(d.pinned_fingerprint)=32,0) AS verified
-         FROM devices d LEFT JOIN devices p ON p.id=d.parent_device_id ORDER BY d.id",
+            coalesce(length(trim(d.verified_serial))>0 AND length(d.pinned_fingerprint)=32,0) AS verified,
+            z.snooze_until, z.snooze_reason
+         FROM devices d LEFT JOIN devices p ON p.id=d.parent_device_id
+         LEFT JOIN active_firmware_snoozes z ON z.device_id=d.id ORDER BY d.id",
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -516,8 +522,7 @@ pub(crate) async fn create(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn dev_bench_plans_use_pinned_cambium_upload_and_wave_release() {
+    async fn bench_pool() -> sqlx::SqlitePool {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::bootstrap::storage::MIGRATIONS
             .run(&pool)
@@ -539,6 +544,59 @@ mod tests {
                 (2,1,'::1','ubiquiti','Wave-AP-Micro','ap','serial2',zeroblob(32),'4.1.0','secret2',1);",
         )
         .execute(&mut *conn).await.unwrap();
+        drop(conn);
+        pool
+    }
+
+    #[tokio::test]
+    async fn snooze_skips_device_parent_and_site_until_expiry() {
+        let pool = bench_pool().await;
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::raw_sql("UPDATE devices SET role='cpe', parent_device_id=1 WHERE id=2;
+            UPDATE devices SET firmware_snooze_until=unixepoch()+604800, firmware_snooze_reason='Tower climb' WHERE id=2;")
+            .execute(&mut *conn).await.unwrap();
+        let plan = resolve(&mut conn, 0, true).await.unwrap();
+        assert_eq!(plan.members.len(), 1);
+        assert_eq!(plan.members[0].device_id, 1);
+        assert!(plan.groups.iter().any(|group| {
+            group["blocked_reason"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("Snoozed until ") && s.ends_with("Tower climb"))
+        }));
+        sqlx::raw_sql(
+            "UPDATE firmware_family_targets SET min_days_between_updates=30, security_override=1;
+            UPDATE devices SET firmware_snooze_until=unixepoch() WHERE id=2;
+            UPDATE devices SET firmware_snooze_until=unixepoch()+604800 WHERE id=1;",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            resolve(&mut conn, 0, true).await.unwrap().members,
+            Vec::<Target>::new()
+        );
+        sqlx::raw_sql(
+            "UPDATE devices SET firmware_snooze_until=NULL;
+            UPDATE sites SET firmware_snooze_until=unixepoch()+604800;",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            resolve(&mut conn, 0, true).await.unwrap().members,
+            Vec::<Target>::new()
+        );
+        sqlx::query("UPDATE sites SET firmware_snooze_until=unixepoch()")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(resolve(&mut conn, 0, true).await.unwrap().members.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn dev_bench_plans_use_pinned_cambium_upload_and_wave_release() {
+        let pool = bench_pool().await;
+        let mut conn = pool.acquire().await.unwrap();
         assert_eq!(
             resolve(&mut conn, 0, false).await.unwrap().members,
             Vec::<Target>::new()

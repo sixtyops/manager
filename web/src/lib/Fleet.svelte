@@ -8,7 +8,8 @@
   import Confirm from './Confirm.svelte';
   import ConfigJob from './ConfigJob.svelte';
   import { api, time, radioUrl, go } from './api';
-  import { fleetRows, filterRows } from './fleet';
+  import Snooze from './Snooze.svelte';
+  import { fleetRows, filterRows, snoozeLabel } from './fleet';
   import { fleetExportUrl } from './snapshots';
   let { route, admin, viewer, stopped } = $props();
   let editor = $state(),
@@ -143,6 +144,7 @@
           {#if parent && !linked && !offlineCpes}<small title={role}>
               AP {parent.ip}
             </small>{:else if d.role === 'cpe' && !parent}<small title={role}>Unlinked</small>{/if}
+          {#if d.snooze_until}<span class="badge" title={snoozeLabel(d)}>Snoozed</span>{/if}
           {#if d.pending_fingerprint && !canTrust}<span class="badge" title={health.title}>
               Trust pending
             </span>{/if}
@@ -238,6 +240,10 @@
               >
                 Fix SNMP location
               </button>{/if}
+          {/if}
+          {@const current = data.groups.flatMap((g) => g.rows).find((row) => row.d.id === d.id)}
+          {#if current}
+            <Snooze item={current.d} scope="devices" {admin} {refresh} />
           {/if}
           <Snapshots device={d} {viewer} />
         {/snippet}
@@ -350,6 +356,7 @@
                 </span>
               </span>
             </h2>
+            <Snooze item={group.site} scope="sites" {admin} {refresh} />
             {#if !viewer}
               <button
                 class="iris icon-button"
@@ -497,6 +504,7 @@
     overflow: clip;
   }
   .site {
+    flex-wrap: wrap;
     position: sticky;
     top: calc(57px + env(safe-area-inset-top));
     z-index: 1;

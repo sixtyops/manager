@@ -184,6 +184,7 @@ pub(super) enum Decision {
     Dispatch {
         device_id: i64,
     },
+    Snoozed,
     BlockedPendingAttempt {
         device_id: i64,
     },
@@ -260,6 +261,18 @@ async fn hold(
     Ok(())
 }
 
+fn snooze_label(until: i64, reason: Option<&str>) -> String {
+    let mut label = jiff::Timestamp::from_second(until).map_or_else(
+        |_| "Snoozed".to_owned(),
+        |time| time.strftime("Snoozed until %b %-d").to_string(),
+    );
+    if let Some(reason) = reason {
+        label.push_str(" — ");
+        label.push_str(reason);
+    }
+    label
+}
+
 pub(super) mod overview;
 mod persistence;
 pub(super) mod present;
@@ -333,6 +346,16 @@ pub(super) async fn next_dispatch(
         }
     }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM active_firmware_snoozes WHERE device_id=?)",
+    )
+    .bind(head.device_id)
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        tx.rollback().await?;
+        return Ok(Decision::Snoozed);
+    }
     let updated = sqlx::query(
         "UPDATE firmware_rollout_devices SET status='in_flight' WHERE rollout_id=? AND device_id=? AND status='pending'",
     )

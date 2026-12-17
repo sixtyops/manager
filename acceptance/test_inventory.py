@@ -93,6 +93,17 @@ def test_rust_inventory_roles_paging_and_atomic_writes(target, manager, admin_cl
         assert added.status_code == 200
         device_id = added.json()["id"]
         path = f"/api/devices/{device_id}"
+        for base, key in [(path, "aps"), (f"/api/sites/{site_id}", "sites")]:
+            snooze = base + "/firmware-snooze"
+            foreign = {"Origin": "https://other.example"}
+            assert admin_client.post(snooze, headers=foreign, json={"days": 7}).status_code == 403
+            assert operator.post(snooze, json={"days": 7}).status_code == 403
+            assert admin_client.post(snooze, json={"days": 30}).status_code == 204
+            assert admin_client.delete(snooze, headers=foreign).status_code == 403
+            assert viewer.delete(snooze).status_code == 403
+            assert viewer.get(f"/api/{key}").json()[key][0]["snooze_until"] > 0
+            assert admin_client.delete(snooze).status_code == 204
+            assert "snooze_until" not in viewer.get(f"/api/{key}").json()[key][0]
         assert viewer.put(path, json=fields).status_code == 403
         assert viewer.delete(path).status_code == 403
         assert viewer.get("/api/aps?limit=501").status_code == 400

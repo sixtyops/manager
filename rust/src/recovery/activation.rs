@@ -144,6 +144,37 @@ impl SecretStore {
     }
 }
 
+async fn restore_device_fields(
+    conn: &mut SqliteConnection,
+    version: i64,
+) -> Result<(), sqlx::Error> {
+    restore_pending_trust(conn, version).await?;
+    if version >= 35 {
+        copy_observed_snmp_location(conn).await?;
+    }
+    if version >= 45 {
+        sqlx::query(
+            "UPDATE main.devices AS d SET hostname = b.hostname
+             FROM backup.devices AS b WHERE b.id = d.id",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    if version >= 47 {
+        sqlx::raw_sql(
+            "UPDATE main.devices AS d SET firmware_snooze_until = b.firmware_snooze_until,
+                 firmware_snooze_reason = b.firmware_snooze_reason
+             FROM backup.devices AS b WHERE b.id = d.id;
+             UPDATE main.sites AS s SET firmware_snooze_until = b.firmware_snooze_until,
+                 firmware_snooze_reason = b.firmware_snooze_reason
+             FROM backup.sites AS b WHERE b.id = s.id;",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx::Error> {
     // Keep live Stop and failure holds. Keep the failed jobs that the holds reference.
     // Clear replay keys because restored users can reuse the same numeric IDs.
@@ -199,18 +230,7 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
         ).execute(&mut *conn).await?;
     }
     restore_targets(conn, version).await?;
-    restore_pending_trust(conn, version).await?;
-    if version >= 35 {
-        copy_observed_snmp_location(conn).await?;
-    }
-    if version >= 45 {
-        sqlx::query(
-            "UPDATE main.devices AS d SET hostname = b.hostname
-             FROM backup.devices AS b WHERE b.id = d.id",
-        )
-        .execute(&mut *conn)
-        .await?;
-    }
+    restore_device_fields(conn, version).await?;
     crate::snapshots::restore_history(conn, version).await?;
     restore_backup_results(conn, now).await?;
     if version >= 13 {

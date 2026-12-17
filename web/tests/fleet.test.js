@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { deviceStatus, fleetRows, filterRows, firmwareState } from '../src/lib/fleet.js';
+import { deviceStatus, fleetRows, filterRows, firmwareState, snoozeLabel } from '../src/lib/fleet.js';
 
 test('compare firmware numerically and distinguish older targets from missing evidence', () => {
   const target = '1.10.0.42';
@@ -94,5 +94,15 @@ test('health titles explain stale data, warnings and SSH trust', () => {
   assert.equal(
     deviceStatus({ pending_fingerprint: 'pending', pin_transport: 'ssh' }).title,
     'SSH host key awaiting approval',
+  );
+});
+
+test('snooze tooltip uses UTC epoch seconds and an optional reason', () => {
+  const snooze_until = Date.UTC(2026, 11, 24) / 1000;
+  assert.equal(snoozeLabel({}), '');
+  assert.equal(snoozeLabel({ snooze_until }), 'Snoozed until Dec 24');
+  assert.equal(
+    snoozeLabel({ snooze_until, snooze_reason: 'Tower climb' }),
+    'Snoozed until Dec 24 — Tower climb',
   );
 });
