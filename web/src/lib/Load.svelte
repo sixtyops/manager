@@ -16,7 +16,7 @@
   {/key}
 {:catch error}
   <div role="alert" class="card stack">
-    <span>Could not load {label}. {error.message}</span><button class="action" onclick={refresh}>
+    <span>Could not load {label}. {error.message}</span><button type="button" class="action" onclick={refresh}>
       Retry
     </button>
   </div>
