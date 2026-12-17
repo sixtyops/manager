@@ -9,8 +9,9 @@ GitHub rulesets protect `main` and `v*` tags. Changes land by pull request. Rele
 | Protect main | default branch (`main`) | block deletion, block force-push (non-fast-forward), require pull request (0 approvals) |
 | Protect release tags | `refs/tags/v*` | restrict creation, update, deletion, and force-moves to admins |
 
-- **Require pull request (0 approvals)** enforces "no direct pushes to `main`"
-  without blocking a solo maintainer — you can still open and merge your own PR.
+- GitHub requires a PR but sets the approval count to zero. Only the operator
+  merges after independent review and all [Manager gates](peer-operations-sop.md#review-merge-and-development-release-gates)
+  pass.
 - **Admin bypass** is enabled on both rulesets so a maintainer is never locked
   out in an emergency. Uptime over rigidity; the rules still catch accidents and
   block non-admins by default.
