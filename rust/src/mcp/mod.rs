@@ -11,6 +11,7 @@
 
 mod client;
 pub mod prompts;
+mod readouts;
 mod tools;
 
 #[cfg(test)]
@@ -99,6 +100,12 @@ async fn handle_request(client: &ManagerClient, request: &Value) -> Option<Value
                         "Unknown tool: {name}. Refused: write-execution tools do not exist on this server."
                     ),
                 ));
+            }
+            if params
+                .get("arguments")
+                .is_some_and(|args| !args.is_object())
+            {
+                return Some(failure(&id, -32602, "Tool arguments must be an object."));
             }
             let args = params
                 .get("arguments")

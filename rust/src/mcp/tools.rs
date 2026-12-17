@@ -1,8 +1,9 @@
-//! The eight read-only and planning MCP tools and their handlers.
+//! The read-only and planning MCP tools and their handlers.
 
 use serde_json::{Map, Value, json};
 
 use super::client::{ManagerClient, is_sensitive_key};
+use super::readouts::{self, READOUTS};
 
 pub(crate) const SAFETY: &str = "Read-only or planning only. This tool never writes to a radio, \
 never executes a config job, and never arms a grant. Radio writes always require \
@@ -21,7 +22,7 @@ fn arg_i64(args: &Map<String, Value>, key: &str) -> Option<i64> {
 }
 
 /// Build a query string from present arguments. Unknown argument types are dropped.
-fn query_string(params: &[(&str, Option<String>)]) -> String {
+pub(super) fn query_string(params: &[(&str, Option<String>)]) -> String {
     let mut pairs = Vec::new();
     for (key, value) in params {
         if let Some(value) = value {
@@ -84,7 +85,7 @@ fn scope_schema() -> Value {
     })
 }
 
-fn paging_schema() -> Map<String, Value> {
+pub(super) fn paging_schema() -> Map<String, Value> {
     Map::from_iter([
         (
             "limit".to_owned(),
@@ -97,14 +98,14 @@ fn paging_schema() -> Map<String, Value> {
     ])
 }
 
-/// The eight read-only and planning tools, in a stable order.
+/// The read-only and planning tools, in a stable order.
 pub(crate) fn tool_definitions() -> Vec<Value> {
     let mut devices_props = paging_schema();
     devices_props.insert(
         "site_id".to_owned(),
         json!({"type": "integer", "description": "Only return devices at this site."}),
     );
-    vec![
+    let mut tools = vec![
         json!({
             "name": "list_devices",
             "description": format!("List APs and CPEs registered in Manager. {SAFETY}"),
@@ -183,7 +184,9 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
-    ]
+    ];
+    tools.extend(readouts::definitions());
+    tools
 }
 
 async fn list_devices_tool(client: &ManagerClient, args: &Map<String, Value>) -> ToolResult<Value> {
@@ -265,6 +268,9 @@ pub(crate) async fn dispatch_tool(
     name: &str,
     args: &Map<String, Value>,
 ) -> ToolResult<Value> {
+    if let Some((_, _, readout)) = READOUTS.iter().find(|(key, _, _)| *key == name) {
+        return readout.run(client, args).await;
+    }
     match name {
         "list_devices" => list_devices_tool(client, args).await,
         "list_sites" => {
@@ -278,15 +284,7 @@ pub(crate) async fn dispatch_tool(
                 .map_err(|error| error.0)
         }
         "get_device_backup_latest" => {
-            let ip = arg_string(args, "ip")
-                .or_else(|| arg_string(args, "device_ip"))
-                .ok_or("ip is required.")?;
-            let ip: std::net::IpAddr = ip
-                .trim()
-                .parse()
-                .map_err(|_| "ip must be a valid IP address.".to_string())?;
-            let ip = ip.to_canonical();
-            let ip_segment = ip.to_string().replace(':', "%3A");
+            let ip_segment = readouts::ip_segment(args)?;
             client
                 .call(
                     reqwest::Method::GET,
@@ -343,7 +341,7 @@ pub(crate) async fn dispatch_tool(
 }
 
 pub(crate) fn tool_names() -> Vec<&'static str> {
-    vec![
+    let mut names = vec![
         "list_devices",
         "list_sites",
         "get_device_backup_latest",
@@ -352,7 +350,9 @@ pub(crate) fn tool_names() -> Vec<&'static str> {
         "get_audit_verify",
         "preview_standard",
         "create_standard_draft",
-    ]
+    ];
+    names.extend(READOUTS.iter().map(|(name, _, _)| name));
+    names
 }
 
 fn is_safe_secret_ref(value: &Value) -> bool {
