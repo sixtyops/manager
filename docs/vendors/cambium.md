@@ -32,8 +32,15 @@
 ## Config Export, Secrets, and SNMP `sysLocation`
 
 - **Export size cap & validation:** `MAX_EXPORT = 1 MiB`. Requires the shared `REQUIRED_EXPORT_SETTINGS` keys across 4600/4616 exports; incomplete exports fail closed (`IncompleteExport` -> `InvalidResponse`).
-- **Scrubber wrapper:** Wrapped as `{"_manager_vendor": "cambium", "native": <export>}` and redacted via `snapshots/scrub.rs::scrub_native()`.
-- **SNMP `sysLocation` JSON pointers:** `/device_props/snmpSystemLocation`, `/device_props/sysLocation`.
+- **Scrubber wrapper:** Wrapped as `{"_manager_vendor": "cambium", "native": <device_props>}` and redacted via `snapshots/scrub.rs::scrub_native()`.
+- **SNMP `sysLocation` JSON pointers:** `/native/snmpSystemLocation`, `/native/sysLocation`.
+
+## Firmware catalog
+
+Manager reads [Cambium's public ePMP manifest](https://device-image.cloud.cambiumnetworks.com/ePMP/device-software.manifest)
+without credentials. The built-in source lists stable releases for all 10
+ePMP variants. Use manual upload or an internal mirror for betas and release
+candidates (RCs). A catalog entry does not authorize a device update.
 
 ## Firmware Rollout (Stage 3)
 
