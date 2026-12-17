@@ -1188,7 +1188,10 @@ def test_fleet(manager, admin_client, console_page, scheme):
     }]}))
     page.goto(manager.url + "/#fleet")
     main = page.get_by_role("main")
-    links = main.get_by_role("link")
+    expect(main.get_by_role("link", name="Download fleet configs")).to_have_attribute(
+        "href", "/api/configs/export"
+    )
+    links = main.get_by_role("listitem").get_by_role("link")
     expect(links).to_have_count(3)
     if page.viewport_size["width"] >= 890:
         assert main.get_by_role("listitem").evaluate_all(
@@ -1333,15 +1336,15 @@ def test_fleet_vendor_marks(manager, admin_client, console_page, scheme):
     expect(main.get_by_text("other vendor", exact=False)).to_be_visible()
     expect(main.get_by_role("listitem")).to_have_count(5)
     expect(main.get_by_role("listitem").filter(has_text="North ridge")).to_have_count(0)
-    assert main.get_by_role("link").evaluate_all("(links) => links.map(a => a.hostname)") == [
-        f"192.0.2.{i}" for i in (4, 5, 1, 2, 3)
-    ]
+    assert main.get_by_role("listitem").get_by_role("link").evaluate_all(
+        "(links) => links.map(a => a.hostname)"
+    ) == [f"192.0.2.{i}" for i in (4, 5, 1, 2, 3)]
     _check(page, "Vendor marks " + scheme)
     if output := os.environ.get("MANAGER_UI_SCREENSHOT_DIR"):
         Path(output).mkdir(parents=True, exist_ok=True)
         page.screenshot(path=str(Path(output) / f"vendors-{page.viewport_size['width']}-{scheme}.png"))
     main.get_by_role("searchbox").fill("UBIQUITI")
-    expect(main.get_by_role("link")).to_have_count(1)
+    expect(main.get_by_role("listitem").get_by_role("link")).to_have_count(1)
     _button(main, "Details for 192.0.2.3").click()
     expect(page.get_by_role("dialog")).to_contain_text("Ubiquiti Wave AP")
 

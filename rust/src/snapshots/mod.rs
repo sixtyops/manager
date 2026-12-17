@@ -3,6 +3,7 @@
 mod backup;
 pub(crate) mod backup_api;
 mod diff;
+pub(crate) mod export;
 mod history;
 mod retention;
 pub(crate) mod scrub;

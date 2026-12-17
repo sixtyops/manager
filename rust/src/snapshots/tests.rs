@@ -707,3 +707,227 @@ async fn assert_invalid_backup_results(
         );
     }
 }
+
+#[test]
+fn export_slug_and_device_naming_are_safe_and_readable() {
+    use crate::snapshots::export::{device_slug, slug};
+
+    assert_eq!(slug("North Tower #1"), "north-tower-1");
+    assert_eq!(slug("../etc/passwd"), "etc-passwd");
+    assert_eq!(slug("   ---   "), "unnamed");
+    assert_eq!(
+        device_slug(Some("AP-Sector-1"), "192.0.2.10"),
+        "ap-sector-1-192-0-2-10"
+    );
+    assert_eq!(device_slug(None, "192.0.2.10"), "192-0-2-10");
+    assert_eq!(device_slug(Some("192.0.2.10"), "192.0.2.10"), "192-0-2-10");
+}
+
+fn parse_stored_zip(bytes: &[u8]) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut entries = std::collections::BTreeMap::new();
+    let mut pos = 0;
+    while pos + 4 <= bytes.len() && &bytes[pos..pos + 4] == b"PK\x03\x04" {
+        let method = u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]);
+        assert_eq!(method, 0, "expected STORE method");
+        let comp_size = u32::from_le_bytes([
+            bytes[pos + 18],
+            bytes[pos + 19],
+            bytes[pos + 20],
+            bytes[pos + 21],
+        ]) as usize;
+        let name_len = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
+        let name_start = pos + 30;
+        let data_start = name_start + name_len + extra_len;
+        let data_end = data_start + comp_size;
+        let name = String::from_utf8(bytes[name_start..name_start + name_len].to_vec()).unwrap();
+        let data = bytes[data_start..data_end].to_vec();
+        entries.insert(name, data);
+        pos = data_end;
+    }
+    assert!(bytes.len() >= 22);
+    assert_eq!(&bytes[bytes.len() - 22..bytes.len() - 18], b"PK\x05\x06");
+    entries
+}
+
+fn test_http_client() -> reqwest::Client {
+    #[expect(deprecated, reason = "The test uses the workspace ring provider.")]
+    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap()
+}
+
+async fn seed_two_site_devices(store: &SecretStore) {
+    sqlx::query("UPDATE sites SET name = 'North Tower' WHERE id = 1")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE devices SET hostname = 'ap-north-1' WHERE id = 1")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    let version = store
+        .stage_secret("inventory.fixture.south", b"{}")
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sites (id, name) VALUES (2, 'South Ridge')")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO devices (id, ip, site_id, vendor, model, role, hostname, secret_id, secret_version)
+         VALUES (2, '192.0.2.2', 2, 'tachyon', 'TNA-301', 'ap', NULL, 'inventory.fixture.south', ?)",
+    )
+    .bind(version)
+    .execute(&store.database)
+    .await
+    .unwrap();
+}
+
+async fn assert_fleet_zip_export(
+    client: &reqwest::Client,
+    base: &str,
+    expected_north_body: &str,
+    secret_pw: &str,
+) {
+    let fleet = client.get(format!("{base}/export")).send().await.unwrap();
+    assert_eq!(fleet.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        fleet
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .unwrap(),
+        "attachment; filename=\"fleet-configs.zip\""
+    );
+    let zip_bytes = fleet.bytes().await.unwrap();
+    let repeat_bytes = client
+        .get(format!("{base}/export"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(zip_bytes, repeat_bytes);
+
+    let archive = parse_stored_zip(&zip_bytes);
+    assert_eq!(
+        archive.keys().collect::<Vec<_>>(),
+        vec![
+            "north-tower/ap-north-1-v2-192-0-2-1.json",
+            "south-ridge/192-0-2-2.json",
+        ]
+    );
+    assert_eq!(
+        archive["north-tower/ap-north-1-v2-192-0-2-1.json"],
+        expected_north_body.as_bytes()
+    );
+    let south_text = String::from_utf8(archive["south-ridge/192-0-2-2.json"].clone()).unwrap();
+    assert!(!south_text.contains(secret_pw) && !south_text.contains("fixture-community"));
+}
+
+#[tokio::test]
+async fn config_download_and_fleet_export_return_readable_scrubbed_files() {
+    let root = tempfile::tempdir().unwrap();
+    let admin = Admin::for_test();
+    let (store, _) = verified_store(root.path(), &admin).await;
+    seed_two_site_devices(&store).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = crate::snapshots::web::router(store.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = test_http_client();
+    let base = format!("http://{address}/api/configs");
+
+    // Empty fleet export returns 404.
+    let empty_export = client.get(format!("{base}/export")).send().await.unwrap();
+    assert_eq!(empty_export.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let secret_pw = "super-secret-password-999";
+    let first = save(
+        &store,
+        1_735_689_600_000,
+        export(
+            EXPORT,
+            json!({"hostname": "ap-north-1", "users": [{"username": "admin", "password": secret_pw}]}),
+        ),
+    )
+    .await
+    .unwrap();
+    let latest = save(
+        &store,
+        1_735_776_000_000,
+        export(
+            EXPORT,
+            json!({"hostname": "ap-north-1-v2", "users": [{"username": "admin", "password": secret_pw}]}),
+        ),
+    )
+    .await
+    .unwrap();
+    let Value::Object(second_dev_export) = export(
+        EXPORT,
+        json!({"users": [{"username": "admin", "password": secret_pw}]}),
+    ) else {
+        unreachable!();
+    };
+    {
+        let _write = store.writes.lock().await;
+        let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        store
+            .save_config_snapshot(&mut tx, 2, 1_735_776_000_000, second_dev_export)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Single-device download (latest) is named by site and device, pretty-printed, and scrubbed.
+    let single = client
+        .get(format!("{base}/192.0.2.1/download"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(single.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        single
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .unwrap(),
+        "attachment; filename=\"north-tower--ap-north-1-v2-192-0-2-1.json\""
+    );
+    let single_body = single.text().await.unwrap();
+    assert!(single_body.ends_with('\n') && single_body.contains("\n  \""));
+    assert!(!single_body.contains(secret_pw) && !single_body.contains("fixture-community"));
+    let parsed: Value = serde_json::from_str(&single_body).unwrap();
+    assert_eq!(parsed["system"]["hostname"], "ap-north-1-v2");
+    assert_eq!(parsed["system"]["users"][0]["password"], "[redacted]");
+
+    // Single-device download for a specific older snapshot works.
+    let older = client
+        .get(format!(
+            "{base}/192.0.2.1/download?snapshot_id={}",
+            first.id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(older.status(), reqwest::StatusCode::OK);
+    let older_parsed: Value = serde_json::from_str(&older.text().await.unwrap()).unwrap();
+    assert_eq!(older_parsed["system"]["hostname"], "ap-north-1");
+    assert_ne!(first.id, latest.id);
+
+    assert_fleet_zip_export(&client, &base, &single_body, secret_pw).await;
+
+    server.abort();
+    let _ = server.await;
+}
