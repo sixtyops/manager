@@ -66,7 +66,7 @@ fn config(pin: Option<Fingerprint>) -> Result<(ClientConfig, Arc<PinVerifier>), 
 }
 
 pub(crate) fn client(pin: Option<Fingerprint>) -> Result<(Client, Arc<PinVerifier>), ReadError> {
-    build_client(pin, Some(Duration::from_secs(5)))
+    build_client(pin, Some(Duration::from_secs(15)))
 }
 
 pub(crate) fn firmware_client(
@@ -90,7 +90,7 @@ fn build_client(
         // developer or user asks to disable it for convenience or testing.
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(3));
+        .connect_timeout(Duration::from_secs(5));
     if let Some(timeout) = read_timeout {
         builder = builder.read_timeout(timeout);
     }
