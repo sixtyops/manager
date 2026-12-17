@@ -5,6 +5,7 @@ pub(crate) mod probe;
 mod realtime;
 mod relocation;
 pub(crate) mod snmp_sync;
+mod snooze;
 mod status;
 mod topology;
 mod web;
@@ -76,6 +77,10 @@ struct SiteFields {
 
 #[derive(PartialEq, Serialize, sqlx::FromRow)]
 struct Site {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snooze_until: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snooze_reason: Option<String>,
     id: i64,
     #[serde(flatten)]
     #[sqlx(flatten)]
@@ -129,6 +134,10 @@ const AUTO_DISCOVERED: &str = "unknown";
 
 #[derive(Serialize, sqlx::FromRow)]
 struct Device {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snooze_until: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snooze_reason: Option<String>,
     id: i64,
     ip: String,
     site_id: i64,
@@ -188,7 +197,10 @@ impl Inventory {
     }
 
     async fn sites(&self, limit: i64, offset: i64) -> Result<Vec<Site>, InventoryError> {
-        Ok(sqlx::query_as("SELECT id, name, location, latitude, longitude FROM sites ORDER BY id LIMIT ? OFFSET ?")
+        Ok(sqlx::query_as("SELECT id, name, location, latitude, longitude,
+                CASE WHEN firmware_snooze_until > unixepoch() THEN firmware_snooze_until END AS snooze_until,
+                CASE WHEN firmware_snooze_until > unixepoch() THEN firmware_snooze_reason END AS snooze_reason
+                FROM sites ORDER BY id LIMIT ? OFFSET ?")
             .bind(limit)
             .bind(offset)
             .fetch_all(&self.store.database)
@@ -207,6 +219,8 @@ impl Inventory {
                     CASE WHEN d.pending_fingerprint IS NULL THEN NULL ELSE lower(hex(d.pending_fingerprint)) END AS pending_fingerprint,
                     (d.pinned_fingerprint IS NOT NULL) AS pinned, d.pin_transport,
                     d.hostname, d.observed_snmp_location,
+                    CASE WHEN d.firmware_snooze_until > unixepoch() THEN d.firmware_snooze_until END AS snooze_until,
+                    CASE WHEN d.firmware_snooze_until > unixepoch() THEN d.firmware_snooze_reason END AS snooze_reason,
                     CASE WHEN d.observed_snmp_location IS NOT NULL
                               AND trim(d.observed_snmp_location) <> ''
                               AND lower(trim(st.name)) <> 'unassigned'

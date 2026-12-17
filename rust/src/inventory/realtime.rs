@@ -234,6 +234,8 @@ fn device_events(
                     || old.vendor != new.vendor
                     || old.model != new.model
                     || old.role != new.role
+                    || old.snooze_until != new.snooze_until
+                    || old.snooze_reason != new.snooze_reason
             }))
         .then(|| {
             json!({

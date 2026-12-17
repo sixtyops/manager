@@ -35,6 +35,7 @@ const SITE_HEADS: &str = "
     )
     SELECT * FROM ranked
     WHERE priority=1 AND blocked=0
+      AND device_id NOT IN (SELECT device_id FROM active_firmware_snoozes)
       AND (role!='ap' OR device_id NOT IN (
           SELECT parent_device_id FROM live WHERE role='cpe' AND parent_device_id IS NOT NULL
       ))

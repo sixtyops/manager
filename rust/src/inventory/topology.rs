@@ -19,9 +19,12 @@ impl Inventory {
 
     pub(super) async fn topology_at(&self, now: Timestamp) -> Result<Topology, InventoryError> {
         let mut tx = self.store.database.begin().await?;
-        let sites =
-            sqlx::query_as("SELECT id, name, location, latitude, longitude FROM sites ORDER BY id")
-                .fetch_all(&mut *tx)
+        let sites: Vec<Site> =
+            sqlx::query_as("SELECT id, name, location, latitude, longitude,
+                CASE WHEN firmware_snooze_until > ?1 THEN firmware_snooze_until END AS snooze_until,
+                CASE WHEN firmware_snooze_until > ?1 THEN firmware_snooze_reason END AS snooze_reason
+                FROM sites ORDER BY id")
+                .bind(now.as_second()).fetch_all(&mut *tx)
                 .await?;
         let rows: Vec<TopologyDevice> = sqlx::query_as(
             "SELECT s.id, s.ip, s.site_id, s.vendor, s.model, s.role, s.parent_device_id,
@@ -29,12 +32,14 @@ impl Inventory {
                     CASE WHEN d.pending_fingerprint IS NULL THEN NULL ELSE lower(hex(d.pending_fingerprint)) END AS pending_fingerprint,
                     (d.pinned_fingerprint IS NOT NULL) AS pinned, d.pin_transport,
                     d.hostname, d.observed_snmp_location,
+                    CASE WHEN d.firmware_snooze_until > ?1 THEN d.firmware_snooze_until END AS snooze_until,
+                    CASE WHEN d.firmware_snooze_until > ?1 THEN d.firmware_snooze_reason END AS snooze_reason,
                     CASE WHEN d.observed_snmp_location IS NOT NULL
                               AND trim(d.observed_snmp_location) <> ''
                               AND lower(trim(st.name)) <> 'unassigned'
                               AND lower(trim(d.observed_snmp_location)) <> lower(trim(st.name))
                          THEN 1 ELSE 0 END AS snmp_location_mismatch,
-                    CASE WHEN s.expires_at > ? THEN d.measured_status ELSE 'unknown' END AS status
+                    CASE WHEN s.expires_at > ?1 THEN d.measured_status ELSE 'unknown' END AS status
              FROM inventory_device_state s JOIN devices d ON d.id = s.id
              JOIN sites st ON st.id = d.site_id ORDER BY s.id",
         )
@@ -44,7 +49,9 @@ impl Inventory {
         tx.commit().await?;
         let expires_at = rows
             .iter()
-            .filter_map(|row| row.expires_at)
+            .flat_map(|row| [row.expires_at, row.device.snooze_until])
+            .chain(sites.iter().map(|site| site.snooze_until))
+            .flatten()
             .filter(|expiry| *expiry > now.as_second())
             .min();
         let devices = rows

@@ -186,19 +186,27 @@ pub(crate) async fn create_rollout(
                 Option<String>,
                 Option<String>,
                 Option<Vec<u8>>,
+                Option<i64>, Option<String>,
             ),
         >(
             "SELECT d.site_id, d.ip, d.role, d.model, lower(d.vendor), d.firmware_version, d.verified_serial, \
-                    parent.ip, d.pinned_fingerprint \
+                    parent.ip, d.pinned_fingerprint, z.snooze_until, z.snooze_reason \
              FROM devices d LEFT JOIN devices parent ON parent.id=d.parent_device_id \
-             WHERE d.id=?",
+             LEFT JOIN active_firmware_snoozes z ON z.device_id=d.id WHERE d.id=?",
         )
         .bind(device_id)
         .fetch_optional(&store.database)
         .await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Device lookup failed."))?
         .ok_or_else(|| api_error(StatusCode::CONFLICT, "Rollout device not found."))?;
-        let (site_id, ip, role, model, vendor, running, serial, parent_ip, pin) = device;
+        let (site_id, ip, role, model, vendor, running, serial, parent_ip, pin, until, reason) =
+            device;
+        if let Some(until) = until {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                &super::snooze_label(until, reason.as_deref()),
+            ));
+        }
         if !has_attempt_driver(&vendor) {
             return Err(api_error(
                 StatusCode::CONFLICT,

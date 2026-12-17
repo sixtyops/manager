@@ -126,3 +126,13 @@ export function filterRows(rows, filter, term) {
     }
   });
 }
+
+export function snoozeLabel(item) {
+  if (!item.snooze_until) return '';
+  const date = new Date(item.snooze_until * 1000).toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC',
+  });
+  return 'Snoozed until ' + date + (item.snooze_reason ? ' — ' + item.snooze_reason : '');
+}

@@ -17,6 +17,7 @@ use super::{Change, DeviceInput, Inventory, InventoryError, SiteFields};
 
 pub(crate) fn router(inventory: Inventory) -> Router {
     Router::new()
+        .merge(super::snooze::routes())
         .route("/api/topology", get(topology))
         .route("/ws", get(super::realtime::upgrade))
         .route("/api/sites", get(sites).post(create_site))

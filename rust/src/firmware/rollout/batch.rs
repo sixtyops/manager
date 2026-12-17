@@ -420,6 +420,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snooze_after_selection_blocks_wave_and_serial_claims_until_resume()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = test_db().await?;
+        seed_device(&db, 2, "10.0.1.1", 10, "ap", None).await?;
+        let id = create(
+            &db,
+            "snooze",
+            9_999_999_999_999,
+            2,
+            &roam_evidence(),
+            &HashSet::new(),
+            vec![target(2, 10, Kind::Ap, "10.0.1.1")],
+        )
+        .await?;
+        let wave = select_wave_candidates(&db, id, 2).await?;
+        assert_eq!(wave.len(), 1);
+        sqlx::query("UPDATE sites SET firmware_snooze_until=unixepoch()+604800 WHERE id=10")
+            .execute(&db)
+            .await?;
+        assert_eq!(
+            claim_wave(&db, id, 2, &wave).await?,
+            Vec::<WaveCandidate>::new()
+        );
+        assert_eq!(
+            super::super::next_dispatch(&db, id, 1, false, true).await?,
+            super::super::Decision::Snoozed
+        );
+        sqlx::query("UPDATE sites SET firmware_snooze_until=NULL WHERE id=10")
+            .execute(&db)
+            .await?;
+        assert_eq!(claim_wave(&db, id, 2, &wave).await?, wave);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn successful_wave_keeps_rollout_running_for_next_wave()
     -> Result<(), Box<dyn std::error::Error>> {
         let db = test_db().await?;

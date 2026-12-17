@@ -545,18 +545,19 @@ async fn restore_exit_child() {
 }
 
 #[tokio::test]
-async fn restore_reads_hostnames_only_from_backups_that_have_them() {
-    for version in [43, 44, 45, 46] {
+async fn restore_reads_hostnames_and_snoozes_only_from_backups_that_have_them() {
+    for version in [43, 44, 45, 46, 47] {
         let root = tempfile::tempdir().unwrap();
         let store = open(root.path()).await;
         let admin = Admin::for_test();
         let key = restore_fixture(&store, &admin).await;
-        sqlx::query("UPDATE devices SET hostname = 'west-ridge' WHERE id = 1")
+        sqlx::raw_sql("UPDATE devices SET hostname = 'west-ridge', firmware_snooze_until=1234, firmware_snooze_reason='AP' WHERE id=1;
+                UPDATE sites SET firmware_snooze_until=5678, firmware_snooze_reason='Site' WHERE id=1;")
             .execute(&store.database)
             .await
             .unwrap();
         store.export(11, admin.clone()).await.unwrap();
-        if version < 46 {
+        if version < 47 {
             let path = store.export_path(11).await.unwrap();
             let mut backup = SqliteConnection::connect_with(
                 &sqlx::sqlite::SqliteConnectOptions::new().filename(path),
@@ -564,10 +565,22 @@ async fn restore_reads_hostnames_only_from_backups_that_have_them() {
             .await
             .unwrap();
             sqlx::raw_sql(
+                "DROP VIEW active_firmware_snoozes;
+                ALTER TABLE devices DROP COLUMN firmware_snooze_reason;
+                ALTER TABLE devices DROP COLUMN firmware_snooze_until;
+                ALTER TABLE sites DROP COLUMN firmware_snooze_reason;
+                ALTER TABLE sites DROP COLUMN firmware_snooze_until;",
+            )
+            .execute(&mut backup)
+            .await
+            .unwrap();
+            if version < 46 {
+                sqlx::raw_sql(
                 "DROP TABLE firmware_family_targets;
                  DROP INDEX firmware_attempts_last_success;
                  INSERT INTO settings VALUES ('firmware.target.tachyon.tna-30x',json_array(printf('%064x',1),json('true')));"
             ).execute(&mut backup).await.unwrap();
+            }
             if version < 45 {
                 sqlx::query("ALTER TABLE devices DROP COLUMN hostname")
                     .execute(&mut backup)
@@ -607,6 +620,23 @@ async fn restore_reads_hostnames_only_from_backups_that_have_them() {
         .await
         .unwrap();
         assert_eq!(migrated, version < 46);
+        let snoozes: (Option<i64>,Option<String>,Option<i64>,Option<String>) = sqlx::query_as(
+            "SELECT d.firmware_snooze_until,d.firmware_snooze_reason,s.firmware_snooze_until,s.firmware_snooze_reason
+             FROM devices d JOIN sites s ON d.site_id=s.id WHERE d.id=1")
+            .fetch_one(&store.database).await.unwrap();
+        assert_eq!(
+            snoozes,
+            if version >= 47 {
+                (
+                    Some(1234),
+                    Some("AP".into()),
+                    Some(5678),
+                    Some("Site".into()),
+                )
+            } else {
+                (None, None, None, None)
+            }
+        );
     }
 }
 
