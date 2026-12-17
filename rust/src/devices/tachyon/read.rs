@@ -220,6 +220,23 @@ pub(crate) async fn identify(
     if status != StatusCode::OK {
         return Err(ReadError::Authentication);
     }
+    verify_public_system(body)
+}
+
+pub(crate) async fn identify_for_approved_discovery(
+    client: &Client,
+    base: &str,
+    verifier: &PinVerifier,
+) -> Result<(), ReadError> {
+    let request = client.get(format!("{base}/cgi.lua/status?type=system"));
+    match reply(request, verifier, false).await {
+        Ok((body, _)) => verify_public_system(body),
+        Err(ReadError::Authentication) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn verify_public_system(body: Map<String, Value>) -> Result<(), ReadError> {
     let status: SystemStatus =
         serde_json::from_value(Value::Object(body)).map_err(|_| ReadError::InvalidResponse)?;
     if status.system.model.trim().is_empty() || status.system.serial.trim().is_empty() {

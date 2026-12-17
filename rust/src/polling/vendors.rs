@@ -122,7 +122,12 @@ pub(super) async fn poll(
         return Ok((ReadOutcome::TrustPending(pending), None));
     };
     tokio::time::timeout_at(target.deadline, async {
-        let vendor = identify(target.address, pin).await?;
+        let challenge = if target.expected.role == Role::Cpe {
+            TachyonChallenge::VendorProtocol
+        } else {
+            TachyonChallenge::ApprovedDiscovery
+        };
+        let vendor = identify(target.address, pin, challenge).await?;
         // Peer discovery uses the parent AP's credentials. Stop before router login.
         if vendor == "mikrotik" && target.expected.role == Role::Cpe {
             return Err(ReadError::IdentityMismatch);
@@ -142,9 +147,16 @@ pub(super) async fn poll(
     .map_err(|_| ReadError::Deadline)?
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TachyonChallenge {
+    VendorProtocol,
+    ApprovedDiscovery,
+}
+
 pub(super) async fn identify(
-    address: std::net::SocketAddr,
+    address: SocketAddr,
     pin: Fingerprint,
+    challenge: TachyonChallenge,
 ) -> Result<&'static str, ReadError> {
     let (client, verifier) = tls::client(Some(pin))?;
     let base = format!("https://{address}");
@@ -184,7 +196,15 @@ pub(super) async fn identify(
         Ok(false) | Err(ReadError::Redirect) => (),
         Err(error) => return Err(error),
     }
-    crate::tachyon_reader::identify(&client, &base, &verifier).await?;
+    match challenge {
+        TachyonChallenge::VendorProtocol => {
+            crate::tachyon_reader::identify(&client, &base, &verifier).await?;
+        }
+        TachyonChallenge::ApprovedDiscovery => {
+            crate::tachyon_reader::identify_for_approved_discovery(&client, &base, &verifier)
+                .await?;
+        }
+    }
     Ok("tachyon")
 }
 
@@ -409,7 +429,7 @@ mod tests {
             xavante(Some(r#"{"statusCode":401,"description":"Unauthorized"}"#)).await;
         let vendor = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            super::identify(address, pin),
+            super::identify(address, pin, super::TachyonChallenge::VendorProtocol),
         )
         .await
         .unwrap();
@@ -421,7 +441,7 @@ mod tests {
         let (address, pin) = xavante(None).await;
         let vendor = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            super::identify(address, pin),
+            super::identify(address, pin, super::TachyonChallenge::VendorProtocol),
         )
         .await
         .unwrap();
@@ -432,7 +452,7 @@ mod tests {
     async fn generic_unauthorized_response_does_not_identify_tachyon() {
         let (address, pin) = xavante(Some(r#"{"error":"Unauthorized"}"#)).await;
         assert!(matches!(
-            super::identify(address, pin).await,
+            super::identify(address, pin, super::TachyonChallenge::VendorProtocol).await,
             Err(ReadError::Authentication)
         ));
     }
