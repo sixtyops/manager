@@ -546,7 +546,7 @@ async fn restore_exit_child() {
 
 #[tokio::test]
 async fn restore_reads_hostnames_only_from_backups_that_have_them() {
-    for version in [43, 44, 45] {
+    for version in [43, 44, 45, 46] {
         let root = tempfile::tempdir().unwrap();
         let store = open(root.path()).await;
         let admin = Admin::for_test();
@@ -556,17 +556,24 @@ async fn restore_reads_hostnames_only_from_backups_that_have_them() {
             .await
             .unwrap();
         store.export(11, admin.clone()).await.unwrap();
-        if version < 45 {
+        if version < 46 {
             let path = store.export_path(11).await.unwrap();
             let mut backup = SqliteConnection::connect_with(
                 &sqlx::sqlite::SqliteConnectOptions::new().filename(path),
             )
             .await
             .unwrap();
-            sqlx::query("ALTER TABLE devices DROP COLUMN hostname")
-                .execute(&mut backup)
-                .await
-                .unwrap();
+            sqlx::raw_sql(
+                "DROP TABLE firmware_family_targets;
+                 DROP INDEX firmware_attempts_last_success;
+                 INSERT INTO settings VALUES ('firmware.target.tachyon.tna-30x',json_array(printf('%064x',1),json('true')));"
+            ).execute(&mut backup).await.unwrap();
+            if version < 45 {
+                sqlx::query("ALTER TABLE devices DROP COLUMN hostname")
+                    .execute(&mut backup)
+                    .await
+                    .unwrap();
+            }
             if version == 43 {
                 sqlx::query("DELETE FROM device_roles WHERE role = 'switch'")
                     .execute(&mut backup)
@@ -590,7 +597,16 @@ async fn restore_reads_hostnames_only_from_backups_that_have_them() {
                 .fetch_one(&store.database)
                 .await
                 .unwrap();
-        assert_eq!(hostname.as_deref(), (version == 45).then_some("west-ridge"));
+        assert_eq!(hostname.as_deref(), (version >= 45).then_some("west-ridge"));
+        let migrated: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM firmware_family_targets WHERE vendor='tachyon'
+             AND family='tna-30x' AND pin=printf('%064x',1) AND allow_downgrade=1
+             AND min_days_between_updates=0 AND security_override=0)",
+        )
+        .fetch_one(&store.database)
+        .await
+        .unwrap();
+        assert_eq!(migrated, version < 46);
     }
 }
 
@@ -740,14 +756,22 @@ async fn restore_keeps_firmware_checksums_and_clears_approvals_and_upload_marker
         .execute(&store.database)
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO settings VALUES ('firmware.last_checked_at','100'),
+    sqlx::raw_sql(
+        "INSERT INTO firmware_family_targets(vendor,family,pin,min_days_between_updates,security_override)
+         VALUES ('tachyon','tna-30x',printf('%064x',1),90,1);
+         INSERT INTO settings VALUES ('firmware.last_checked_at','100'),
             ('firmware.sync_failure_started_at','200'), ('firmware.sync_stale_alerted_at','300')",
     )
     .execute(&store.database)
     .await
     .unwrap();
     store.export(1, admin.clone()).await.unwrap();
+    sqlx::query(
+        "UPDATE firmware_family_targets SET min_days_between_updates=0,security_override=0",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO firmware_pending_uploads (sha256) VALUES (?)")
         .bind("c".repeat(64))
         .execute(&store.database)
@@ -778,6 +802,10 @@ async fn restore_keeps_firmware_checksums_and_clears_approvals_and_upload_marker
     .await
     .unwrap();
     assert_eq!(sync_state, 0);
+    let policy: (i64,bool) = sqlx::query_as(
+        "SELECT min_days_between_updates,security_override FROM firmware_family_targets WHERE vendor='tachyon' AND family='tna-30x'"
+    ).fetch_one(&store.database).await.unwrap();
+    assert_eq!(policy, (90, true));
     assert_eq!(markers, 0);
 }
 

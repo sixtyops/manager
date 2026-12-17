@@ -35,6 +35,9 @@ pub(super) struct Catalog {
     pin: Option<String>,
     #[serde(skip)]
     pub downgrade: bool,
+    pub min_days_between_updates: i64,
+    #[serde(skip)]
+    pub security_override: bool,
 }
 
 impl Catalog {
@@ -94,6 +97,7 @@ impl Catalog {
         value["target"] = json!(self.target().map(|image| json!({
             "version":image.version,
             "sha256":image.sha256,
+            "security_override":self.security_override,
             "pinned":self.pin.is_some(),"downgrade_confirmed":self.downgrade
         })));
         value
@@ -143,23 +147,22 @@ pub(super) async fn catalog(
         }
     }
     releases.sort_by_key(|image| std::cmp::Reverse(family.version_key(&image.version)));
-    let value: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key=?")
-        .bind(key(family))
-        .fetch_optional(conn)
-        .await?;
-    let (pin, downgrade) = match value {
-        Some(raw) => {
-            let (sha, allow) =
-                serde_json::from_str::<(String, bool)>(&raw).map_err(|_| Error::Incompatible)?;
-            (Some(sha), allow)
-        }
-        None => (None, false),
-    };
+    let (pin, downgrade, min_days_between_updates, security_override) = sqlx::query_as(
+        "SELECT pin,allow_downgrade,min_days_between_updates,security_override
+         FROM firmware_family_targets WHERE vendor=? AND family=?",
+    )
+    .bind(family.vendor)
+    .bind(family.family)
+    .fetch_optional(conn)
+    .await?
+    .unwrap_or_default();
     Ok(Catalog {
         family,
         releases,
         pin,
         downgrade,
+        min_days_between_updates,
+        security_override,
     })
 }
 
@@ -201,10 +204,28 @@ pub(super) async fn releases(
 pub(crate) struct Pin {
     vendor: String,
     family: String,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    version: Option<String>,
+    #[serde(default)]
+    version: VersionChange,
+    min_days_between_updates: Option<u16>,
+    security_override: Option<bool>,
+    expected_sha256: Option<String>,
     #[serde(default)]
     allow_downgrade: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(from = "Option<String>")]
+enum VersionChange {
+    #[default]
+    Keep,
+    Follow,
+    Pin(String),
+}
+
+impl From<Option<String>> for VersionChange {
+    fn from(version: Option<String>) -> Self {
+        version.map_or(Self::Follow, Self::Pin)
+    }
 }
 
 pub(super) async fn pin(
@@ -217,30 +238,69 @@ pub(super) async fn pin(
         .ok_or(Error::Missing)?;
     let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
     let current = catalog(&mut tx, family).await?;
-    if let Some(version) = input.version {
-        let image = current
-            .releases
-            .iter()
-            .find(|r| r.downloaded && r.version == version)
-            .ok_or(Error::Missing)?;
-        let running = running_versions(&mut tx, family).await?;
-        let downgrade = current.downgrade_possible(&version, &running);
-        if downgrade && !input.allow_downgrade && !current.has_online_upgrade(&version, &running) {
-            return Err(Error::Downgrade);
-        }
-        sqlx::query(
-            "INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        )
-        .bind(key(family))
-        .bind(json!([image.sha256, downgrade && input.allow_downgrade]).to_string())
-        .execute(&mut *tx)
-        .await?;
-    } else {
-        sqlx::query("DELETE FROM settings WHERE key=?")
-            .bind(key(family))
-            .execute(&mut *tx)
-            .await?;
+    let days = input
+        .min_days_between_updates
+        .map_or(current.min_days_between_updates, i64::from);
+    if days > 365 {
+        return Err(Error::Conflict("Set cadence between 0 and 365 days."));
     }
+    let (pin, downgrade, security) = match input.version {
+        VersionChange::Keep if !input.allow_downgrade => {
+            if input.security_override.is_some() {
+                if current.pin.is_none() || current.pin != input.expected_sha256 {
+                    return Err(Error::Conflict("The pin changed. Refresh the targets."));
+                }
+            } else if input.min_days_between_updates.is_none() {
+                return Err(Error::Conflict("Choose a version or cadence."));
+            }
+            (
+                current.pin.as_deref(),
+                current.downgrade,
+                input.security_override.unwrap_or(current.security_override),
+            )
+        }
+        VersionChange::Follow if input.security_override != Some(true) => (None, false, false),
+        VersionChange::Pin(version) => {
+            let image = current
+                .releases
+                .iter()
+                .find(|r| r.downloaded && r.version == version)
+                .ok_or(Error::Missing)?;
+            let running = running_versions(&mut tx, family).await?;
+            let downgrade = current.downgrade_possible(&version, &running);
+            if downgrade
+                && !input.allow_downgrade
+                && !current.has_online_upgrade(&version, &running)
+            {
+                return Err(Error::Downgrade);
+            }
+            if input.expected_sha256.is_some_and(|sha| sha != image.sha256) {
+                return Err(Error::Conflict("The image changed. Refresh the targets."));
+            }
+            (
+                Some(image.sha256.as_str()),
+                downgrade && input.allow_downgrade,
+                input.security_override.unwrap_or_default(),
+            )
+        }
+        _ => return Err(Error::Conflict("Choose a version to pin.")),
+    };
+    sqlx::query(
+        "INSERT INTO firmware_family_targets
+         (vendor,family,pin,allow_downgrade,min_days_between_updates,security_override)
+         VALUES(?,?,?,?,?,?) ON CONFLICT(vendor,family) DO UPDATE SET
+         pin=excluded.pin,allow_downgrade=excluded.allow_downgrade,
+         min_days_between_updates=excluded.min_days_between_updates,
+         security_override=excluded.security_override",
+    )
+    .bind(family.vendor)
+    .bind(family.family)
+    .bind(pin)
+    .bind(downgrade)
+    .bind(days)
+    .bind(security)
+    .execute(&mut *tx)
+    .await?;
     let updated = catalog(&mut tx, family).await?;
     sqlx::query(
         "INSERT INTO audit_events(actor,request_id,action,target,detail_json)
@@ -249,7 +309,11 @@ pub(super) async fn pin(
     .bind(admin.username())
     .bind(admin.request_id())
     .bind(key(family))
-    .bind(json!({"pin":updated.pin,"allow_downgrade":updated.downgrade}).to_string())
+    .bind(
+        json!({"pin":updated.pin,"allow_downgrade":updated.downgrade,
+        "min_days_between_updates":days,"security_override":security})
+        .to_string(),
+    )
     .execute(&mut *tx)
     .await?;
     let running = running_versions(&mut tx, family).await?;

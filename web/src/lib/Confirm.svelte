@@ -1,4 +1,5 @@
 <script>
+  let { children } = $props();
   let dialog,
     action,
     title = $state(''),
@@ -42,6 +43,7 @@
   <div class="stack">
     <h2>{title}</h2>
     <p class="lines">{message}</p>
+    {@render children?.()}
     {#if error}<p role="alert">{error}</p>{/if}
     {#if busy}<p role="status">Waiting for confirmation…</p>{/if}
     <div class="pair">

@@ -282,6 +282,13 @@ pub(crate) async fn create_rollout(
         });
     }
     let mut tx = super::present::begin_admission(&store, input.scheduled).await?;
+    if input.scheduled
+        && let Some(reason) = super::cadence::explicit_plan(&mut tx, &targets)
+            .await
+            .map_err(|error| rollout_error(&error.into()))?
+    {
+        return Err(api_error(StatusCode::CONFLICT, &reason));
+    }
     let bench = input.scheduled && store.dev_firmware_bench;
     if bench {
         super::auto::require_clear_failure(&mut tx, &window_key).await?;
