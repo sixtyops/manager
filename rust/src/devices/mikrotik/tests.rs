@@ -151,3 +151,31 @@ fn hex_s_requires_matching_arm_board_and_serial_over_ssh() -> Result<(), ReadErr
     }
     Ok(())
 }
+
+#[test]
+fn chr_preserves_plus_in_eleven_character_system_ids() -> Result<(), ReadError> {
+    let resource = Resource::cli("version: 7.20.8\nplatform: MikroTik\nboard-name: CHR")?;
+    let board = resource.verify(&discovery(), false)?;
+    let expected = ExpectedIdentity {
+        model: "CHR".into(),
+        role: Role::Router,
+        verified_serial: Some("chr:Fixture+123".into()),
+    };
+    let identity = board.ssh_identity("system-id: Fixture+123", &expected)?;
+    assert_eq!(identity.serial, "chr:Fixture+123");
+    assert!(board.identity("Fixture+124", &expected).is_err());
+    for invalid in ["short+", "+++++++++++", "Fixture 123", "Fixture+12-"] {
+        assert!(board.identity(invalid, &discovery()).is_err());
+    }
+    let physical = Resource::cli(include_str!("fixtures/hex-resource.txt"))?;
+    let hex = physical.verify(
+        &ExpectedIdentity {
+            model: "E60iUGS".into(),
+            role: Role::Router,
+            verified_serial: None,
+        },
+        false,
+    )?;
+    assert!(hex.identity("Fixture+123", &discovery()).is_err());
+    Ok(())
+}

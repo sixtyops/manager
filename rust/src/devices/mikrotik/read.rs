@@ -111,10 +111,13 @@ impl Board {
         id: &str,
         expected: &ExpectedIdentity,
     ) -> Result<Identity, ReadError> {
+        let chr_id = self.chr()
+            && id.len() == 11
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+');
         if id.is_empty()
             || id.len() > 64
-            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || id.bytes().all(|b| matches!(b, b'0' | b'-'))
+            || (!chr_id && !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            || id.bytes().all(|b| matches!(b, b'0' | b'-' | b'+'))
         {
             return Err(ReadError::IdentityMismatch);
         }
