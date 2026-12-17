@@ -23,11 +23,10 @@ use crate::{
     firmware::{
         Store,
         attempt::State as AttemptState,
+        concurrency::MAX_WAVE_CONCURRENCY,
         dispatch::{self, CreateAttempt, RolloutArm},
     },
 };
-
-pub(super) const MAX_WAVE_CONCURRENCY: usize = 16;
 
 mod live;
 
@@ -118,6 +117,12 @@ pub(super) async fn execute_wave(
         return Err((
             StatusCode::CONFLICT,
             Json(json!({"detail": "Parallel waves require post-soak ramp_ordinal >= 2."})),
+        ));
+    }
+    if rollout.scheduled {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"detail": "Scheduled firmware rollouts run one device at a time."})),
         ));
     }
     if matches!(

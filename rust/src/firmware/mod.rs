@@ -36,6 +36,7 @@ use crate::{
 mod activate;
 mod attempt;
 mod catalog;
+pub(crate) mod concurrency;
 mod dispatch;
 mod eligibility;
 mod framing;

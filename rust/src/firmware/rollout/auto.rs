@@ -1,4 +1,5 @@
 use super::{Evidence, Kind, Rollout, Target, persistence, present, schedule, serial_order};
+use crate::firmware::concurrency::Estimate;
 use crate::firmware::{Admin, Error, Match, Store, policy, record_approval, sources, targets};
 use axum::{
     Extension, Json,
@@ -16,6 +17,8 @@ use std::{
 
 mod curve;
 mod hold;
+
+const AUTO_RAMP_ORDINAL: i64 = 1;
 
 #[derive(sqlx::FromRow)]
 struct Device {
@@ -235,7 +238,7 @@ async fn existing(
     let Some(row) = row else { return Ok(None) };
     let rollout = super::rollout_from(&row).map_err(|_| Error::Incompatible)?;
     if !rollout.scheduled
-        || rollout.ramp_ordinal != 1
+        || rollout.ramp_ordinal != AUTO_RAMP_ORDINAL
         || rollout.plan_digest
             != persistence::digest(
                 rollout.id,
@@ -307,11 +310,13 @@ pub(crate) async fn preview(
         store.dev_firmware_bench,
     )
     .await?;
+    let requested = plan.curve.requested_concurrency(&mut tx).await?;
     let window = match window {
         Ok(w) => w,
         Err(schedule::ScheduleError::Disabled) => {
             return Ok(Json(
-                json!({"window":{"enabled":false},"fleet":plan.fleet,"groups":plan.groups,"rollout":null,"curve":plan.curve}),
+                json!({"window":{"enabled":false},"fleet":plan.fleet,"groups":plan.groups,"rollout":null,"curve":plan.curve,
+                "concurrency":Estimate::unavailable(requested, "disabled")}),
             ));
         }
         Err(e) => return Err(Error::Conflict(e.message())),
@@ -334,10 +339,10 @@ pub(crate) async fn preview(
     if weather_hold.is_some() {
         plan.curve.block_window();
     }
-    if let Some(reason) = drift_reason
+    let blocked_reason = drift_reason
         .or(blocked_by_failure.then_some(FAILURE_REASON))
-        .or(weather_hold)
-    {
+        .or(weather_hold);
+    if let Some(reason) = blocked_reason {
         for group in &mut plan.groups {
             if group["blocked_reason"].is_null() {
                 group["blocked_reason"] = json!(reason);
@@ -346,6 +351,19 @@ pub(crate) async fn preview(
             group["planned_count"] = json!(0);
         }
     }
+    let concurrency = if blocked_reason.is_some() {
+        Estimate::unavailable(requested, "blocked")
+    } else {
+        let sites: HashSet<_> = plan.members.iter().map(|target| target.site_id).collect();
+        // The v2 plan digest has no approved concurrency limit.
+        Estimate::for_plan(
+            requested,
+            AUTO_RAMP_ORDINAL,
+            None,
+            plan.members.len(),
+            sites.len(),
+        )
+    };
     tx.commit().await?;
     let rollout = if blocked_by_failure || weather_hold.is_some() {
         Value::Null
@@ -360,7 +378,8 @@ pub(crate) async fn preview(
     Ok(Json(
         json!({"window":{"enabled":true,"window_key":window.window_key,"start_utc_ms":window.start_utc_ms,
         "window_end_utc_ms":window.window_end_utc_ms,"cutoff_utc_ms":window.cutoff_utc_ms,"timezone":window.timezone},
-        "blocked_reason":weather_hold,"selection":selection,"now_ms":Timestamp::now().as_millisecond(),"curve":plan.curve,"rollout":rollout,"fleet":plan.fleet,"groups":plan.groups}),
+        "blocked_reason":weather_hold,"selection":selection,"now_ms":Timestamp::now().as_millisecond(),"curve":plan.curve,"rollout":rollout,"fleet":plan.fleet,"groups":plan.groups,
+        "concurrency":concurrency}),
     ))
 }
 
@@ -441,7 +460,7 @@ pub(crate) async fn create(
             &mut tx,
             &window.window_key,
             window.cutoff_utc_ms,
-            1,
+            AUTO_RAMP_ORDINAL,
             true,
             Some(window.start_utc_ms),
             &evidence,

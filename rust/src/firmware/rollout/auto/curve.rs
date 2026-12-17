@@ -1,4 +1,7 @@
 use super::{Error, Plan, schedule};
+use crate::firmware::concurrency::{
+    LINEAR_CONCURRENCY_KEY, MAX_WAVE_CONCURRENCY, parse_linear_limit,
+};
 use jiff::Timestamp;
 use sqlx::SqliteConnection;
 use std::collections::{BTreeMap, HashSet};
@@ -44,6 +47,29 @@ pub(super) struct Curve {
 impl Curve {
     pub(super) fn block_window(&mut self) {
         self.planned = 0;
+    }
+
+    pub(super) async fn requested_concurrency(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<usize, Error> {
+        match self.preset.as_str() {
+            "linear" => {
+                let limit: Option<String> =
+                    sqlx::query_scalar("SELECT value FROM settings WHERE key=?")
+                        .bind(LINEAR_CONCURRENCY_KEY)
+                        .fetch_optional(conn)
+                        .await?;
+                Ok(limit.as_deref().and_then(parse_linear_limit).unwrap_or(1))
+            }
+            "exponential" => {
+                // The least-tested release limits the request. Batch size is a separate budget.
+                let stage = self.stages.iter().copied().min().unwrap_or(0);
+                Ok((1 << stage.min(4)).min(MAX_WAVE_CONCURRENCY))
+            }
+            "all" => Ok(MAX_WAVE_CONCURRENCY),
+            _ => Err(Error::Conflict("Check the rollout curve.")),
+        }
     }
 
     fn prefix(&self) -> Result<usize, Error> {
@@ -121,6 +147,42 @@ pub(super) async fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn automatic_concurrency_requests_do_not_use_linear_settings_or_batch_size() {
+        let mut conn = sqlx::SqlitePool::connect("sqlite::memory:")
+            .await
+            .unwrap()
+            .acquire()
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO settings VALUES('firmware_linear_concurrency','12')",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        let mut curve = Curve {
+            preset: "exponential".into(),
+            ..Curve::default()
+        };
+        for (stage, requested) in [1, 2, 4, 8, 16, 16].into_iter().enumerate() {
+            curve.stages = vec![stage + 1, stage];
+            assert_eq!(
+                curve.requested_concurrency(&mut conn).await.unwrap(),
+                requested
+            );
+        }
+        curve.preset = "all".into();
+        assert_eq!(curve.requested_concurrency(&mut conn).await.unwrap(), 16);
+        curve.preset = "linear".into();
+        sqlx::query("UPDATE settings SET value='17'")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(curve.requested_concurrency(&mut conn).await.unwrap(), 1);
+    }
 
     #[test]
     fn budgets_follow_the_artifact_and_never_skip_a_blocked_member() {
