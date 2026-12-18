@@ -2,9 +2,7 @@
 
 #[cfg(feature = "bench")]
 pub(crate) mod access;
-#[cfg(feature = "bench")]
 pub(crate) mod export;
-#[cfg(feature = "bench")]
 pub(crate) mod firmware;
 mod read;
 mod rest;

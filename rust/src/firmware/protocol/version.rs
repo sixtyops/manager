@@ -15,19 +15,8 @@ pub(crate) struct NativeVersion {
 
 impl NativeVersion {
     pub(crate) fn parse(vendor: &str, value: &str) -> Option<Self> {
-        #[cfg(feature = "bench")]
         if vendor == "mikrotik" {
-            let release = match value {
-                "7.20.8" => [7, 20, 8],
-                "7.21.5" => [7, 21, 5],
-                _ => return None,
-            };
-            return Some(Self {
-                release,
-                channel: Channel::Stable,
-                sta: false,
-                build: None,
-            });
+            return routeros(value);
         }
         let (version, _, tail) = split(vendor, value)?;
         tail.is_empty().then_some(version)
@@ -42,6 +31,20 @@ impl NativeVersion {
         let (version, _, tail) = split(vendor, stem.strip_prefix('v').unwrap_or(stem))?;
         (tail.is_empty() || tail.starts_with('-') && tail.len() > 1).then_some(version)
     }
+}
+
+/// Parse a stable `RouterOS` release. A missing patch means zero.
+fn routeros(value: &str) -> Option<NativeVersion> {
+    let mut parts = value.split('.');
+    let major = number(parts.next()?)?;
+    let minor = number(parts.next()?)?;
+    let patch = parts.next().map_or(Some(0), number)?;
+    (matches!(major, 6 | 7) && parts.next().is_none()).then_some(NativeVersion {
+        release: [major, minor, patch],
+        build: None,
+        channel: Channel::Stable,
+        sta: false,
+    })
 }
 
 fn number(value: &str) -> Option<u32> {
@@ -155,6 +158,23 @@ mod tests {
             assert!(NativeVersion::parse("cambium", value).is_none(), "{value}");
         }
         assert!(NativeVersion::parse("ubiquiti", "4.8").is_none());
+    }
+
+    #[test]
+    fn routeros_accepts_only_stable_numeric_releases() {
+        assert!(matches("mikrotik", "7.21.0", "7.21"));
+        assert!(!matches("mikrotik", "7.21.5", "7.21.4"));
+        for value in [
+            "7",
+            "7.21.5.1",
+            "7.22rc1",
+            "7.22beta3",
+            "8.1",
+            "7.021",
+            "7.21 (stable)",
+        ] {
+            assert!(NativeVersion::parse("mikrotik", value).is_none(), "{value}");
+        }
     }
 
     #[test]

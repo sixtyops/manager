@@ -3,22 +3,21 @@ use crate::{read_contract::ReadError, snapshots::SnapshotError};
 
 pub(super) enum Snapshot {
     Config(serde_json::Map<String, serde_json::Value>),
-    #[cfg(feature = "bench")]
-    Interfaces(crate::mikrotik::export::Export),
+    /// Full `RouterOS` export. Stored only encrypted.
+    RouterOs(crate::mikrotik::export::Export),
 }
 impl Snapshot {
     pub(super) async fn capture(
         context: &Context,
         protocol: Protocol,
     ) -> Result<(Protocol, Self), ReadError> {
-        #[cfg(feature = "bench")]
-        if matches!(protocol, Protocol::Chr(_)) {
-            let export = crate::mikrotik::firmware::baseline(
+        if matches!(protocol, Protocol::RouterOs(_)) {
+            let (export, interfaces) = crate::mikrotik::firmware::baseline(
                 &context.target(super::DEVICE_TIMEOUT),
                 &context.credential(),
             )
             .await?;
-            return Ok((Protocol::Chr(Some(export.digest)), Self::Interfaces(export)));
+            return Ok((Protocol::RouterOs(Some(interfaces)), Self::RouterOs(export)));
         }
         Ok((protocol, Self::Config(context.snapshot().await?)))
     }
@@ -36,9 +35,8 @@ impl Snapshot {
                     .save_config_snapshot(tx, id, at, export.clone())
                     .await?
             }
-            #[cfg(feature = "bench")]
-            Self::Interfaces(export) => {
-                let metadata = serde_json::json!({"vendor":"mikrotik","scope":"disposable-chr-interfaces","restorable":false,"digest":export.digest});
+            Self::RouterOs(export) => {
+                let metadata = serde_json::json!({"vendor":"mikrotik","scope":"routeros-export","restorable":false,"digest":export.digest});
                 store
                     .recovery
                     .save_private_export(tx, id, at, metadata, export.original.clone())
@@ -104,7 +102,7 @@ pub(super) async fn check_grant(
     use super::internal;
     use axum::{Json, http::StatusCode};
     #[cfg(feature = "bench")]
-    if context.vendor == "mikrotik" && !hardware_grant(tx, grant_id).await.map_err(internal)? {
+    if context.guest() && !hardware_grant(tx, grant_id).await.map_err(internal)? {
         return Err((
             StatusCode::CONFLICT,
             Json(
@@ -113,7 +111,7 @@ pub(super) async fn check_grant(
         ));
     }
     if store.dev_firmware_bench
-        && matches!(context.vendor.as_str(), "ubiquiti" | "cambium")
+        && matches!(context.vendor.as_str(), "ubiquiti" | "cambium" | "mikrotik")
         && !crate::arming::dev_bench_grant(tx, grant_id)
             .await
             .map_err(internal)?

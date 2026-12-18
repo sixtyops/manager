@@ -43,10 +43,12 @@ pub(crate) use driver::plan_digest;
 use driver::{Preflighted, preflight_device};
 use gate::WriteGate;
 pub(super) use gate::require_weather;
-pub(super) use vendor::{family_for, protocol_allowed};
+pub(super) use vendor::{family_for, manual_allowed, protocol_allowed};
 
 #[cfg(test)]
 mod native_tests;
+#[cfg(test)]
+mod routeros_tests;
 
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const STAGE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -74,6 +76,7 @@ struct Device {
     vendor: String,
     model: String,
     role: String,
+    pin_transport: String,
     verified_serial: Option<String>,
     pinned_fingerprint: Option<Vec<u8>>,
     secret_id: String,

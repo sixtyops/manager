@@ -38,9 +38,9 @@ pub(super) fn compatible_with_downgrade(
     filename: &str,
     allow_downgrade: bool,
 ) -> bool {
-    #[cfg(feature = "bench")]
     if input.vendor == "mikrotik" {
-        return filename == crate::mikrotik::firmware::FILE
+        return crate::mikrotik::firmware::package_architecture(filename, &input.target_version)
+            .is_some()
             && crate::mikrotik::firmware::supports(super::protocol::Versions {
                 model: &input.model,
                 starting: &input.running_version,

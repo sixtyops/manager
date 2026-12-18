@@ -64,7 +64,7 @@ pub(super) async fn device_context(
     store: &Store,
     device_id: i64,
 ) -> Result<Context, (StatusCode, Json<serde_json::Value>)> {
-    let device = sqlx::query_as::<_, Device>("SELECT ip, lower(vendor) AS vendor, model, role, verified_serial, pinned_fingerprint, secret_id, secret_version FROM devices WHERE id=?")
+    let device = sqlx::query_as::<_, Device>("SELECT ip, lower(vendor) AS vendor, model, role, pin_transport, verified_serial, pinned_fingerprint, secret_id, secret_version FROM devices WHERE id=?")
         .bind(device_id).fetch_optional(&store.database).await.map_err(internal)?
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(serde_json::json!({"detail":"Device not found."}))))?;
     #[cfg(feature = "bench")]
@@ -77,9 +77,7 @@ pub(super) async fn device_context(
             .bind(device.pinned_fingerprint.as_deref())
             .fetch_optional(&store.database).await.map_err(internal)? == Some(true)
     {crate::mikrotik::firmware::endpoint()} else {None};
-    #[cfg(not(feature = "bench"))]
-    let guest: Option<SocketAddr> = None;
-    if !has_attempt_driver(&device.vendor) && guest.is_none() {
+    if !has_attempt_driver(&device.vendor) {
         return Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({"detail":"This vendor has no enabled firmware driver."})),
@@ -118,11 +116,24 @@ pub(super) async fn device_context(
             Json(serde_json::json!({"detail":"Device address is invalid."})),
         )
     })?;
-    let address = SocketAddr::new(address_ip, 443);
+    // RouterOS firmware uses only the approved SSH host key on port 22.
+    let routeros = device.vendor == "mikrotik";
+    if routeros && device.pin_transport != "ssh" {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"Device has no approved SSH host key."})),
+        ));
+    }
+    let transport = if routeros {
+        crate::transport::Transport::Ssh
+    } else {
+        crate::transport::Transport::Tls
+    };
+    let address = SocketAddr::new(address_ip, transport.port());
     #[cfg(feature = "bench")]
     let address = guest.unwrap_or(address);
     let role = match device.role.as_str() {
-        "router" if guest.is_some() => Role::Router,
+        "router" if routeros => Role::Router,
         "ap" => Role::Ap,
         "cpe" => Role::Cpe,
         _ => {
@@ -188,6 +199,18 @@ async fn exact_approval(
     sqlx::query_as::<_, (String, i64, String)>("SELECT a.filename, a.size, p.target_version FROM firmware_artifacts a JOIN firmware_approvals p USING(sha256) WHERE a.sha256=? AND p.vendor=? AND p.model=? AND p.running_version=?")
         .bind(sha256).bind(&context.vendor).bind(&identity.model).bind(&identity.firmware).fetch_optional(database).await.map_err(internal)?
         .ok_or_else(|| (StatusCode::CONFLICT, Json(serde_json::json!({"detail":"No exact firmware approval matches the fresh device identity."}))))
+        .and_then(|approval| {
+            // Fail closed before any device contact when the package architecture is unknown.
+            if context.vendor == "mikrotik"
+                && crate::mikrotik::firmware::package_architecture(&approval.0, &approval.2).is_none()
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"detail":"The RouterOS package does not match the target release and a known architecture."})),
+                ));
+            }
+            Ok(approval)
+        })
 }
 
 pub(super) async fn preflight_device(
@@ -209,7 +232,7 @@ pub(super) async fn preflight_device(
     if context.vendor == "mikrotik" && frozen_versions.is_some() {
         return Err((
             StatusCode::CONFLICT,
-            Json(serde_json::json!({"detail":"RouterOS bench attempts are manual only."})),
+            Json(serde_json::json!({"detail":"RouterOS firmware attempts are manual only."})),
         ));
     }
     let (fresh, _) = context.read_vendor(DEVICE_TIMEOUT).await.map_err(|_| {

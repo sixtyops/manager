@@ -22,8 +22,8 @@ use super::{
 
 #[derive(Clone, Copy)]
 pub(super) enum Protocol {
-    #[cfg(feature = "bench")]
-    Chr(Option<[u8; 32]>),
+    /// Holds the pre-update interface export digest once captured.
+    RouterOs(Option<[u8; 32]>),
     Tachyon,
     Wave,
     Cambium(cambium::firmware::Path),
@@ -38,10 +38,29 @@ pub(in crate::firmware) fn protocol_allowed(
     versions: Versions<'_>,
     bench: bool,
 ) -> bool {
+    // RouterOS attempts are manual only. Rollouts never plan them.
     if vendor == "mikrotik" {
         return false;
     }
     Protocol::proven(vendor, versions).is_some() && (bench || model_proven(vendor, versions.model))
+}
+
+/// Allow one manual attempt. `RouterOS` needs dev bench mode or the disposable bench guest
+/// until its models are proven.
+pub(in crate::firmware) fn manual_allowed(
+    vendor: &str,
+    versions: Versions<'_>,
+    bench: bool,
+) -> bool {
+    if vendor != "mikrotik" {
+        return protocol_allowed(vendor, versions, bench);
+    }
+    #[cfg(feature = "bench")]
+    let guest = !bench && crate::mikrotik::firmware::endpoint().is_some();
+    #[cfg(not(feature = "bench"))]
+    let guest = false;
+    Protocol::proven(vendor, versions).is_some()
+        && (bench || guest || model_proven(vendor, versions.model))
 }
 
 /// The registry `supports_firmware` flag is the one production model allowlist.
@@ -51,9 +70,8 @@ pub(super) fn model_proven(vendor: &str, model: &str) -> bool {
 
 impl Protocol {
     pub(super) fn proven(vendor: &str, versions: Versions<'_>) -> Option<Self> {
-        #[cfg(feature = "bench")]
-        if vendor == "mikrotik" && crate::mikrotik::firmware::supports(versions) {
-            return Some(Self::Chr(None));
+        if vendor == "mikrotik" {
+            return crate::mikrotik::firmware::supports(versions).then_some(Self::RouterOs(None));
         }
         if vendor == "tachyon" {
             return Some(Self::Tachyon);
@@ -95,13 +113,7 @@ impl Context {
                 digest,
             },
         )
-        .filter(|_| {
-            #[cfg(feature = "bench")]
-            if self.vendor == "mikrotik" {
-                return !bench && Some(self.address) == crate::mikrotik::firmware::endpoint();
-            }
-            bench || model_proven(&self.vendor, &identity.model)
-        })
+        .filter(|_| bench || self.guest() || model_proven(&self.vendor, &identity.model))
         .ok_or_else(|| {
             (
                 axum::http::StatusCode::CONFLICT,
@@ -110,6 +122,15 @@ impl Context {
                 ),
             )
         })
+    }
+
+    /// True only for the disposable loopback CHR bench guest.
+    pub(super) fn guest(&self) -> bool {
+        #[cfg(feature = "bench")]
+        let endpoint = crate::mikrotik::firmware::endpoint();
+        #[cfg(not(feature = "bench"))]
+        let endpoint: Option<std::net::SocketAddr> = None;
+        self.vendor == "mikrotik" && endpoint == Some(self.address)
     }
 
     pub(super) fn target(&self, timeout: Duration) -> Target<'_> {
@@ -128,7 +149,6 @@ impl Context {
         let target = self.target(timeout);
         let credential = self.credential();
         match self.vendor.as_str() {
-            #[cfg(feature = "bench")]
             "mikrotik" => {
                 crate::mikrotik::poll(crate::transport::Transport::Ssh, target, &credential)
                     .await
@@ -197,7 +217,7 @@ impl Context {
         let target = self.target(super::DEVICE_TIMEOUT);
         let credential = self.credential();
         let mut identity = match Protocol::proven(&self.vendor, versions) {
-            Some(Protocol::Wave) => self.read_vendor_identity().await?,
+            Some(Protocol::Wave | Protocol::RouterOs(_)) => self.read_vendor_identity().await?,
             Some(Protocol::Cambium(proof)) => {
                 cambium::firmware::run(
                     target,
@@ -244,7 +264,7 @@ impl Dispatch {
         let credential = self.context.credential();
         let gate = async {
             #[cfg(feature = "bench")]
-            if matches!(self.protocol, Protocol::Chr(_)) && !self.chr_binding_valid(attempt).await {
+            if self.context.guest() && !self.chr_binding_valid(attempt).await {
                 return false;
             }
             let allowed = write_gate_allows(
@@ -267,21 +287,36 @@ impl Dispatch {
                 cambium::firmware::run(target, &credential, versions(attempt), approval, step, gate)
                     .await
             }
-            #[cfg(feature = "bench")]
-            Protocol::Chr(Some(digest)) => {
-                crate::mikrotik::firmware::run(
-                    target,
-                    &credential,
-                    versions(attempt),
-                    step,
-                    digest,
-                    gate,
-                )
-                .await
+            Protocol::RouterOs(Some(interfaces)) => {
+                let before = *self
+                    .pre_update_uptime
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "Activate stores a whole-second u64 reading"
+                )]
+                let plan = crate::mikrotik::firmware::Plan {
+                    versions: versions(attempt),
+                    file: &self.filename,
+                    interfaces,
+                    uptime: before.map(|seconds| seconds as u64),
+                };
+                let (identity, seconds) =
+                    crate::mikrotik::firmware::run(target, &credential, plan, step, gate).await?;
+                // Activate reads the last uptime before the reboot. Verify needs a lower one.
+                if matches!(step, Step::Activate) {
+                    #[expect(clippy::cast_precision_loss, reason = "Uptime stays below 2^53")]
+                    let seconds = seconds as f64;
+                    *self
+                        .pre_update_uptime
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(seconds);
+                }
+                Ok(identity)
             }
-            #[cfg(feature = "bench")]
-            Protocol::Chr(None) => Err(ReadError::IdentityMismatch),
-            Protocol::Tachyon => Err(ReadError::IdentityMismatch),
+            Protocol::RouterOs(None) | Protocol::Tachyon => Err(ReadError::IdentityMismatch),
         }
     }
 }
