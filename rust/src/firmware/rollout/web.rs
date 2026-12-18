@@ -11,7 +11,7 @@ use crate::auth::Admin;
 
 use super::super::{
     Store,
-    attempt::State as AttemptState,
+    attempt::{Attempt, State as AttemptState},
     dispatch::{self, CreateAttempt},
     eligibility::has_attempt_driver,
 };
@@ -538,40 +538,55 @@ async fn step(
             admission,
         )
         .await;
-        match attempt {
-            Ok(attempt) => {
-                let succeeded = attempt.state == AttemptState::Succeeded;
-                let reason = attempt
-                    .outcome
-                    .as_deref()
-                    .or_else(|| Some(attempt.state.as_str()));
-                record_result(
-                    &store.database,
-                    id,
-                    device_id,
-                    Some(attempt.id),
-                    succeeded,
-                    reason,
-                )
+        finish_step(
+            &store.database,
+            admin,
+            id,
+            device_id,
+            rollout.status == Status::Queued,
+            attempt,
+        )
+        .await
+    } else {
+        audit(&store.database, admin, "firmware.rollout.step", id).await
+    }
+}
+
+async fn finish_step(
+    db: &sqlx::SqlitePool,
+    admin: &Admin,
+    id: i64,
+    device_id: i64,
+    first_step: bool,
+    result: Result<Attempt, (StatusCode, Json<Value>)>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    match result {
+        Ok(attempt) => {
+            let succeeded = attempt.state == AttemptState::Succeeded;
+            let reason = attempt
+                .outcome
+                .as_deref()
+                .or_else(|| Some(attempt.state.as_str()));
+            record_result(db, id, device_id, Some(attempt.id), succeeded, reason)
                 .await
                 .map_err(|error| rollout_error(&error))?;
-            }
-            Err((status, body)) => {
-                let reason = body
-                    .0
-                    .get("detail")
-                    .and_then(Value::as_str)
-                    .unwrap_or("dispatch_failed");
-                record_result(&store.database, id, device_id, None, false, Some(reason))
+        }
+        Err((status, body)) => {
+            if body.0["weather_hold"].as_bool() == Some(true) {
+                persistence::release_weather_claim(db, id, device_id, first_step)
                     .await
                     .map_err(|error| rollout_error(&error))?;
-                audit(&store.database, admin, "firmware.rollout.step", id).await?;
-                return Err((status, body));
+            } else {
+                let reason = body.0["detail"].as_str().unwrap_or("dispatch_failed");
+                record_result(db, id, device_id, None, false, Some(reason))
+                    .await
+                    .map_err(|error| rollout_error(&error))?;
             }
+            audit(db, admin, "firmware.rollout.step", id).await?;
+            return Err((status, body));
         }
     }
-    audit(&store.database, admin, "firmware.rollout.step", id).await?;
-    Ok(())
+    audit(db, admin, "firmware.rollout.step", id).await
 }
 
 use std::collections::HashSet;
@@ -589,6 +604,75 @@ mod tests {
         request: Request,
     ) -> axum::response::Response {
         app.call(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn step_weather_hold_requeues_the_first_serial_claim() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::bootstrap::storage::MIGRATIONS
+            .run(&db)
+            .await
+            .unwrap();
+        let id = create(
+            &db,
+            "weather-hold",
+            9_999_999_999_999,
+            1,
+            &[Evidence {
+                vendor: "tachyon".into(),
+                model: "TNA-301".into(),
+                sha256: "a".repeat(64),
+                target_version: "1.15.1.55177".into(),
+            }],
+            &HashSet::new(),
+            vec![Target {
+                device_id: 1,
+                site_id: 1,
+                kind: Kind::Cpe,
+                ip: [192, 0, 2, 10].into(),
+                parent_ip: None,
+                family: "tna-30x".into(),
+                vendor: "tachyon".into(),
+                model: "TNA-301".into(),
+                sha256: "a".repeat(64),
+                starting_version: "1.15.0.55170".into(),
+                version: "1.15.1.55177".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        let dispatch = Decision::Dispatch { device_id: 1 };
+        assert_eq!(
+            next_dispatch(&db, id, 1, false, true).await.unwrap(),
+            dispatch
+        );
+        let weather = {
+            let mut conn = db.acquire().await.unwrap();
+            sqlx::query("INSERT INTO settings VALUES ('weather_check_enabled','true'), ('zip_code','00501')")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            dispatch::require_weather(&crate::weather::Guard::default(), &mut conn).await
+        };
+        let error = finish_step(
+            &db,
+            &Admin::for_test(),
+            id,
+            1,
+            true,
+            Err(weather.unwrap_err()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert_eq!(error.1.0["weather_hold"], true);
+        let rollout = load(&db, id).await.unwrap();
+        assert_eq!(rollout.status, Status::Queued);
+        assert_eq!(rollout.held_reason, None);
+        assert_eq!(
+            next_dispatch(&db, id, 2, false, true).await.unwrap(),
+            dispatch
+        );
     }
 
     #[tokio::test]

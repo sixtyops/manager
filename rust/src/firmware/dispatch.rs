@@ -41,7 +41,8 @@ use super::leases::{Reservation, SiteLease, wait_for_read_lease};
 pub(super) use driver::head_is_eligible;
 pub(crate) use driver::plan_digest;
 use driver::{Preflighted, preflight_device};
-use gate::{WriteGate, require_weather};
+use gate::WriteGate;
+pub(super) use gate::require_weather;
 pub(super) use vendor::{family_for, protocol_allowed};
 
 #[cfg(test)]

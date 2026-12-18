@@ -16,6 +16,7 @@ mod provider;
 const FRESHNESS: Duration = Duration::from_mins(15);
 const MAX_AGE_MS: i64 = 45 * 60 * 1_000;
 const DEFAULT_MIN_C: f64 = -4.0;
+const EXPIRED: &str = "Weather Guard observation has an expired or invalid timestamp.";
 pub(crate) const UNAVAILABLE: &str = "Weather Guard cannot verify current temperature.";
 
 #[derive(Clone, Default)]
@@ -108,10 +109,7 @@ impl Settings {
                     )
                 }
             }
-            (_, _, _, Some(_)) => (
-                StateName::Stale,
-                "Weather Guard observation has an expired or invalid timestamp.",
-            ),
+            (_, _, _, Some(_)) => (StateName::Stale, EXPIRED),
             _ => (StateName::Stale, UNAVAILABLE),
         };
         WeatherStatus {
@@ -160,6 +158,17 @@ impl WeatherStatus {
     }
 }
 
+pub(crate) fn hold_response(reason: &'static str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "detail": reason,
+            "weather_hold": true,
+            "weather_unavailable": matches!(reason, UNAVAILABLE | EXPIRED),
+        })),
+    )
+}
+
 impl Guard {
     pub(crate) async fn refresh(&self, db: &SqlitePool) -> Result<(), sqlx::Error> {
         let settings = Settings::load(&mut *db.acquire().await?).await?;
@@ -167,26 +176,32 @@ impl Guard {
             .zip()
             .filter(|_| settings.enabled && settings.min_c.is_some())
         {
-            self.refresh_zip(zip).await;
+            self.refresh_zip(zip, provider::fetch(zip)).await;
         }
         Ok(())
     }
 
-    async fn refresh_zip(&self, zip: &str) {
+    async fn refresh_zip(
+        &self,
+        zip: &str,
+        fetch: impl Future<Output = Result<Sample, provider::Error>>,
+    ) {
         let _refresh = self.0.refresh.lock().await;
-        let previous = {
-            let entry = self.0.entry.read().await;
-            let matching = entry.as_ref().filter(|entry| entry.zip == zip);
-            if matching.is_some_and(|entry| entry.checked.elapsed() < FRESHNESS) {
-                return;
-            }
-            matching.and_then(|entry| entry.sample)
-        };
-        let sample = match provider::fetch(zip).await {
+        if self
+            .0
+            .entry
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|entry| entry.zip == zip && entry.checked.elapsed() < FRESHNESS)
+        {
+            return;
+        }
+        let sample = match fetch.await {
             Ok(sample) => Some(sample),
             Err(error) => {
                 tracing::warn!(%error, "weather.refresh_failed");
-                previous
+                None
             }
         };
         *self.0.entry.write().await = Some(Entry {
