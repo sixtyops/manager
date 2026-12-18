@@ -53,7 +53,8 @@
   }
   // Nonmodal: no backdrop or focus trap, so the header Global Stop stays reachable.
   function dismiss(node, close) {
-    const toggle = node.parentElement.querySelector('.filter-toggle');
+    const host = node.parentElement;
+    const toggle = host.querySelector('.filter-toggle');
     const outside = (t) => !node.contains(t) && !toggle.contains(t);
     const down = (e) => outside(e.target) && close();
     const key = (e) => {
@@ -64,12 +65,12 @@
     const out = (e) => e.relatedTarget && outside(e.relatedTarget) && close();
     document.addEventListener('pointerdown', down);
     document.addEventListener('keydown', key);
-    node.parentElement.addEventListener('focusout', out);
+    host.addEventListener('focusout', out);
     return {
       destroy() {
         document.removeEventListener('pointerdown', down);
         document.removeEventListener('keydown', key);
-        node.parentElement.removeEventListener('focusout', out);
+        host.removeEventListener('focusout', out);
       },
     };
   }

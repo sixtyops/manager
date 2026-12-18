@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -1324,7 +1325,7 @@ def test_fleet(manager, admin_client, console_page, scheme):
     expect(page.get_by_role("dialog")).to_contain_text(child)
     expect(page.get_by_role("dialog")).to_contain_text("Firmware 1.9.0.11000 → 1.15.1.55177")
     page.keyboard.press("Escape")
-    toggle = main.get_by_role("button", name="Filters")
+    toggle = main.get_by_role("button", name=re.compile(r"^Filters"))
     expect(toggle).to_have_attribute("aria-expanded", "false")
     expect(_button(main, "Offline")).not_to_be_visible()
     toggle.click()
