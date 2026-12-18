@@ -943,9 +943,10 @@ def test_onboarding(manager, admin_password, console_page, scheme):
     expect(dialog.get_by_label("IP address")).to_be_visible()
     _button(dialog, "Cancel").click()
     _button(page, "Fleet").click()
-    _button(page, "Add site").click()
-    dialog.get_by_label("Site name").fill("North ridge")
-    _button(dialog, "Save site").click()
+    expect(_button(page, "Add site")).to_have_count(0)
+    assert page.request.post(manager.url + "/api/sites", data={"name": "North ridge"}).ok
+    page.reload()
+    _button(page, "Fleet").click()
     expect(page.get_by_role("heading", name="North ridge")).to_be_visible()
     for transport, port, ip in [("tls", 443, "192.0.2.31"), ("ssh", 22, "192.0.2.32")]:
         page.route("**/api/devices/probe-tls", lambda route: route.fulfill(json={

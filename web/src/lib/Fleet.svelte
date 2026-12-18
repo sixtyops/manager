@@ -292,14 +292,6 @@
         {/if}
         {#if !viewer}
           <button
-            class="iris icon-button"
-            aria-label="Add site"
-            title="Add site"
-            onclick={() => editor.open('site')}
-          >
-            <Icon name="addSite" />
-          </button>
-          <button
             class="action row"
             title="Add radio"
             aria-label="Add radio"
