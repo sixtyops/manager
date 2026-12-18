@@ -381,3 +381,262 @@ async fn evaluate_fleet_drift_matches_vendor_filter_case_insensitively() {
     let ids: Vec<i64> = mixed.items.iter().map(|item| item.device_id).collect();
     assert_eq!((mixed.summary.total, ids), (2, vec![1, 2]));
 }
+
+fn vendor_round_trip_fixture(
+    vendor: &str,
+) -> Option<(serde_json::Map<String, Value>, &'static str, &'static str)> {
+    match vendor {
+        "tachyon" => {
+            let mut config = tachyon_config();
+            config["system"] = json!({"users": [{
+                "username": "operator",
+                "password": "SYNTHETIC-SECRET-tachyon-password"
+            }]});
+            config["services"] = json!({
+                "ntp": {"servers": ["192.0.2.10"]},
+                "remote_syslog": {
+                    "enabled": true,
+                    "server": "192.0.2.20",
+                    "prefix": "SYNTHETIC-SECRET-tachyon-syslog-prefix"
+                },
+                "snmp": {
+                    "enabled": true,
+                    "v2": {"ro": {"enabled": true, "community": "SYNTHETIC-SECRET-tachyon-snmp"}}
+                },
+                "cloud": {"enabled": false, "key": "SYNTHETIC-SECRET-tachyon-cloud"}
+            });
+            let Value::Object(map) = config else {
+                unreachable!()
+            };
+            Some((map, "192.0.2.10", "192.0.2.20"))
+        }
+        "cambium" => {
+            let raw = serde_json::to_vec(&json!({
+                "success": 1,
+                "device_props": {
+                    "systemNtpServerPrimaryIP": "192.0.2.11",
+                    "syslogServerTypeFirst": "1",
+                    "syslogServerIPFirst": "192.0.2.21",
+                    "snmpReadOnlyCommunity": "SYNTHETIC-SECRET-cambium-snmp",
+                    "wirelessInterfaceEncryptionKey": "SYNTHETIC-SECRET-cambium-psk",
+                    "systemUserPassword": "SYNTHETIC-SECRET-cambium-password"
+                }
+            }))
+            .unwrap();
+            let map = crate::snapshots::native_export("cambium", &raw).unwrap();
+            Some((map, "192.0.2.11", "192.0.2.21"))
+        }
+        "ubiquiti" => {
+            let raw = serde_json::to_vec(&json!({
+                "system": {
+                    "hostname": "fixture-wave-ap",
+                    "password": "SYNTHETIC-SECRET-wave-password"
+                },
+                "wireless": {
+                    "interfaces": [{"security": {"key": "SYNTHETIC-SECRET-wave-key"}}]
+                },
+                "services": {
+                    "ntpClient": {"enabled": true, "server": "192.0.2.12"},
+                    "systemLog": {"enabled": true, "remoteIp": "192.0.2.22"},
+                    "snmpAgent": {"enabled": true, "community": "SYNTHETIC-SECRET-wave-snmp"}
+                }
+            }))
+            .unwrap();
+            let map = crate::snapshots::native_export("ubiquiti", &raw).unwrap();
+            Some((map, "192.0.2.12", "192.0.2.22"))
+        }
+        _ => None,
+    }
+}
+
+async fn open_drift_test_store() -> (tempfile::TempDir, SecretStore) {
+    let root = tempfile::tempdir().unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::migrate!().run(&pool).await.unwrap();
+    let store = SecretStore::open(pool, root.path().join("keys"), root.path().join("backups"))
+        .await
+        .unwrap();
+    let recovery_key = store.setup(false).await.unwrap();
+    store
+        .verify(&recovery_key, &crate::auth::Admin::for_test())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sites (id, name) VALUES (1, 'conformance')")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    (root, store)
+}
+
+#[tokio::test]
+async fn scrub_to_drift_round_trip_covers_every_backup_vendor_and_redacts_secrets() {
+    use crate::devices::registry::{SUPPORTED_VENDORS, models_for_vendor};
+
+    let (_root, store) = open_drift_test_store().await;
+    let backup_vendors: Vec<&str> = SUPPORTED_VENDORS
+        .iter()
+        .copied()
+        .filter(|vendor| models_for_vendor(vendor).any(|spec| spec.supports_backup))
+        .collect();
+    assert_ne!(backup_vendors, [] as [&str; 0]);
+
+    for (idx, vendor) in backup_vendors.into_iter().enumerate() {
+        let device_id = i64::try_from(idx + 1).unwrap();
+        let fixture = vendor_round_trip_fixture(vendor);
+        assert!(
+            fixture.is_some(),
+            "missing scrub-to-drift conformance fixture for {vendor}"
+        );
+        let (export, expected_ntp, expected_syslog) = fixture.unwrap();
+        let model = models_for_vendor(vendor)
+            .find(|spec| spec.supports_backup)
+            .unwrap()
+            .model;
+        let secret_id = format!("vendor-secret-{device_id}");
+        sqlx::query("INSERT INTO secret_versions VALUES (?, 1, 'verified', 1, '')")
+            .bind(&secret_id)
+            .execute(&store.database)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+             VALUES (?, ?, 1, ?, ?, 'ap', ?, 1)",
+        )
+        .bind(device_id)
+        .bind(format!("192.0.2.{}", idx + 10))
+        .bind(vendor)
+        .bind(model)
+        .bind(&secret_id)
+        .execute(&store.database)
+        .await
+        .unwrap();
+
+        let write = store.writes.lock().await;
+        let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        store
+            .save_config_snapshot(&mut tx, device_id, 10_000_000, export)
+            .await
+            .unwrap();
+        let configs = store
+            .latest_configs_in_tx(&mut tx, &[device_id])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        drop(write);
+
+        let (_, scrubbed) = &configs[&device_id];
+        let encoded = serde_json::to_string(scrubbed).unwrap();
+        assert!(
+            !encoded.contains("SYNTHETIC-SECRET"),
+            "secret survived scrub for {vendor}: {encoded}"
+        );
+        assert_eq!(
+            extract(vendor, "ntp", scrubbed),
+            Some(json!(expected_ntp)),
+            "{vendor} ntp"
+        );
+        assert_eq!(
+            extract(vendor, "syslog", scrubbed),
+            Some(json!(expected_syslog)),
+            "{vendor} syslog"
+        );
+        assert_eq!(
+            extract(vendor, "snmp", scrubbed),
+            Some(json!("[redacted]")),
+            "{vendor} snmp"
+        );
+    }
+}
+
+#[tokio::test]
+async fn evaluate_fleet_drift_tracks_tachyon_syslog_from_scrubbed_snapshots() {
+    let (_root, store) = open_drift_test_store().await;
+    sqlx::query(
+        "INSERT INTO standard_assignments (scope_level, scope_id, field, value_json, actor)
+         VALUES ('global', 'all', 'syslog', '\"192.0.2.20\"', 'test')",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+
+    let cases = [
+        (
+            1_i64,
+            true,
+            "192.0.2.20",
+            Status::Compliant,
+            Some(json!("192.0.2.20")),
+        ),
+        (
+            2_i64,
+            true,
+            "192.0.2.99",
+            Status::Drift,
+            Some(json!("192.0.2.99")),
+        ),
+        (3_i64, false, "192.0.2.20", Status::Unknown, None),
+    ];
+    for (id, enabled, server, _, _) in &cases {
+        let secret_id = format!("syslog-device-{id}");
+        sqlx::query("INSERT INTO secret_versions VALUES (?, 1, 'verified', 1, '')")
+            .bind(&secret_id)
+            .execute(&store.database)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version)
+             VALUES (?, ?, 1, 'tachyon', 'TNA-303L-65', 'ap', ?, 1)",
+        )
+        .bind(id)
+        .bind(format!("192.0.2.{id}"))
+        .bind(&secret_id)
+        .execute(&store.database)
+        .await
+        .unwrap();
+        let mut config = tachyon_config();
+        config["services"]["remote_syslog"] = json!({"enabled": enabled, "server": server});
+        let Value::Object(export) = config else {
+            unreachable!()
+        };
+        let _write = store.writes.lock().await;
+        let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        store
+            .save_config_snapshot(&mut tx, *id, 10_000_000, export)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let filters = Filters {
+        offset: None,
+        limit: None,
+        device_id: None,
+        vendor: Some("tachyon".into()),
+        status: None,
+        max_age_seconds: None,
+    };
+    let drift = store
+        .evaluate_fleet_drift(&filters, 10_030_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            drift.summary.compliant,
+            drift.summary.drift,
+            drift.summary.unknown
+        ),
+        (1, 1, 1)
+    );
+    for (item, (_, _, _, expected_status, expected_observed)) in drift.items.iter().zip(cases) {
+        assert_eq!(item.status, expected_status, "device {}", item.device_id);
+        assert_eq!(
+            item.observed, expected_observed,
+            "device {}",
+            item.device_id
+        );
+    }
+}
