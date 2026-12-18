@@ -10,7 +10,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 async fn harness() -> TestResult2 {
     let dir = tempfile::tempdir()?;
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
-    let auth = AuthService::new(db.pool().clone());
+    let auth = AuthService::new(db.pool().clone(), false);
     let ip = IpAddr::from([127, 0, 0, 1]);
     let password = password::random_id()?;
     auth.setup(

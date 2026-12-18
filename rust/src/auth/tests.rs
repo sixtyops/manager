@@ -14,7 +14,7 @@ async fn setup_rejects_generic_names_and_accepts_named_human()
     for name in ["admin", "root", "agent", "bot"] {
         let dir = private_temp_dir();
         let db = Database::open(&dir.path().join("manager.db")).await?;
-        let auth = AuthService::new(db.pool().clone());
+        let auth = AuthService::new(db.pool().clone(), false);
         let password = password::random_id()?;
         let result = auth
             .setup(
@@ -33,7 +33,7 @@ async fn setup_rejects_generic_names_and_accepts_named_human()
     }
     let dir = private_temp_dir();
     let db = Database::open(&dir.path().join("manager.db")).await?;
-    let auth = AuthService::new(db.pool().clone());
+    let auth = AuthService::new(db.pool().clone(), false);
     let password = password::random_id()?;
     auth.setup(
         Setup {
@@ -88,7 +88,7 @@ async fn concurrent_setup_creates_one_admin_and_one_audit_event()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = private_temp_dir();
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
-    let auth = AuthService::new(db.pool().clone());
+    let auth = AuthService::new(db.pool().clone(), false);
     let ip = IpAddr::from([127, 0, 0, 1]);
     let input = || -> Result<Setup, AuthError> {
         let password = password::random_id()?;
@@ -120,7 +120,7 @@ async fn concurrent_setup_creates_one_admin_and_one_audit_event()
 async fn expired_session_stops_authorizing_requests() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
-    let auth = AuthService::new(db.pool().clone());
+    let auth = AuthService::new(db.pool().clone(), false);
     let ip = IpAddr::from([127, 0, 0, 1]);
     let password = password::random_id()?;
     auth.setup(
@@ -186,7 +186,7 @@ async fn failed_lockout_audit_leaves_the_last_attempt_available()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
-    let auth = AuthService::new(db.pool().clone());
+    let auth = AuthService::new(db.pool().clone(), false);
     let ip = IpAddr::from([127, 0, 0, 1]);
     let invalid_login = || -> Result<Login, AuthError> {
         Ok(Login {
@@ -226,5 +226,80 @@ async fn failed_lockout_audit_leaves_the_last_attempt_available()
             .fetch_one(&auth.db)
             .await?;
     assert_eq!(lockouts, 1);
+    Ok(())
+}
+
+#[test]
+fn dev_bench_username_is_reserved_unless_dev_bench_key_is_allowed() {
+    for name in ["dev-bench", "DEV-Bench", "Dev-BENCH"] {
+        assert!(
+            reserved_username(name, false, false),
+            "{name} must be reserved"
+        );
+        assert!(
+            reserved_username(name, true, false),
+            "{name} must be reserved"
+        );
+        assert!(
+            !reserved_username(name, false, true),
+            "{name} must be allowed"
+        );
+    }
+    for name in [" dev-bench", "dev-bench ", " dev-bench "] {
+        assert!(!valid_username(name), "{name:?} must be rejected");
+    }
+    assert!(reserved_username("admin", false, true));
+}
+
+#[tokio::test]
+async fn create_user_accepts_dev_bench_only_when_dev_bench_key_is_allowed()
+-> Result<(), Box<dyn std::error::Error>> {
+    for allow_dev_bench_key in [false, true] {
+        let dir = private_temp_dir();
+        let db = Database::open(&dir.path().join("manager.db")).await?;
+        let auth = AuthService::new(db.pool().clone(), allow_dev_bench_key);
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let password = password::random_id()?;
+        auth.setup(
+            Setup {
+                username: Some("alex.smith".into()),
+                new_password: password.clone(),
+                confirm_password: password.clone(),
+            },
+            ip,
+        )
+        .await?;
+        let token = auth
+            .login(
+                Login {
+                    username: "alex.smith".into(),
+                    password,
+                },
+                ip,
+            )
+            .await?;
+        for name in [" dev-bench ", "dev-bench", "DEV-BENCH"] {
+            let result = auth
+                .create_user(
+                    Some(&token),
+                    Ok(NewUser {
+                        username: name.into(),
+                        password: password::random_id()?,
+                        role: Role::Admin,
+                    }),
+                )
+                .await;
+            if allow_dev_bench_key && name.trim() == name {
+                let user = result?;
+                assert_eq!(user.username, name);
+                assert!(user.role == Role::Admin);
+                break;
+            }
+            assert!(
+                matches!(result, Err(AuthError::Input)),
+                "{name:?} must be rejected when allow_dev_bench_key is {allow_dev_bench_key}"
+            );
+        }
+    }
     Ok(())
 }
