@@ -53,8 +53,8 @@ pub(super) fn compatible_with_downgrade(
     }
     let expected_prefix = match (input.vendor.as_str(), input.model.as_str()) {
         ("tachyon", "TNA-301" | "TNA-302" | "TNA-303X") => "tna-30x-",
-        ("tachyon", "TNA-303L" | "TNA-303L-65" | "TNA-303L-65-LIB") => "tna-303l-",
-        ("tachyon", "TNA-305A" | "TNA-305X") => "tna-305-",
+        // Preliminary models (TNA-303L-65-LIB, TNA-305A/X) stay unmapped until bench proof.
+        ("tachyon", "TNA-303L" | "TNA-303L-65") => "tna-303l-",
         _ => return false,
     };
     let (Some(running), Some(target)) = (
@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn tna_303l_models_use_303l_image_family() {
-        for model in ["TNA-303L", "TNA-303L-65", "TNA-303L-65-LIB"] {
+        for model in ["TNA-303L", "TNA-303L-65"] {
             assert!(
                 compatible(&facts_for(model, "1.15.1.8541", "1.15.2.8648"), IMAGE_303L,),
                 "model {model}"
@@ -355,13 +355,26 @@ mod tests {
     }
 
     #[test]
-    fn tna_305_models_use_305_image_family() {
-        let image = "tna-305-1.15.1-r8706-20261209-squashfs-sysupgrade.bin";
-        for model in ["TNA-305A", "TNA-305X"] {
-            let facts = facts_for(model, "1.15.0.8638", "1.15.1.8706");
-            assert!(compatible(&facts, image), "model {model}");
-            assert!(!compatible(&facts, IMAGE_303L), "model {model}");
-            assert!(!compatible(&facts, IMAGE_30X), "model {model}");
+    fn preliminary_models_have_no_compatible_firmware_image() {
+        const IMAGE_305: &str = "tna-305-1.15.1-r8706-20261209-squashfs-sysupgrade.bin";
+        for (model, running, target) in [
+            ("TNA-305A", "1.15.0.8638", "1.15.1.8706"),
+            ("TNA-305X", "1.15.0.8638", "1.15.1.8706"),
+            ("TNA-303L-65-LIB", "1.15.1.8541", "1.15.2.8648"),
+        ] {
+            let facts = facts_for(model, running, target);
+            for image in [IMAGE_305, IMAGE_303L, IMAGE_30X] {
+                // Manual and dispatch paths use `compatible`; auto and staging use the downgrade form.
+                assert!(!compatible(&facts, image), "{model} {image}");
+                assert!(
+                    !compatible_with_downgrade(&facts, image, true),
+                    "{model} {image}"
+                );
+                assert!(
+                    !compatible_with_downgrade(&facts, image, false),
+                    "{model} {image}"
+                );
+            }
         }
     }
 
