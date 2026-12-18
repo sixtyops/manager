@@ -431,7 +431,8 @@ def _button(page, name):
 
 @pytest.mark.parametrize("console_page", [(375, 812)], indirect=True)
 @pytest.mark.parametrize("renderer", ["webgl", "software", "unavailable"])
-def test_navigation_lens(manager, admin_client, console_page, renderer):
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_navigation_lens(manager, admin_client, console_page, renderer, scheme):
     from playwright.sync_api import expect
 
     page = console_page
@@ -465,6 +466,25 @@ def test_navigation_lens(manager, admin_client, console_page, renderer):
     }""", renderer)
     fleet = _button(nav, "Fleet")
     more = _button(nav, "More")
+    page.emulate_media(color_scheme=scheme)
+    if scheme == "dark":
+        assert more.evaluate(r"""button => {
+            const rgb = value => value.match(/\d+/g).slice(0, 3).map(Number);
+            const pill = getComputedStyle(button.querySelector('.nav-lens')).backgroundColor;
+            const ink = getComputedStyle(button).color;
+            return rgb(pill).every(c => c > 200) && rgb(ink).every(c => c < 40);
+        }""")
+    more.hover(position={"x": 12, "y": 20})
+    page.wait_for_function("""() => {
+        const active = document.querySelector('nav button[aria-current]');
+        return getComputedStyle(active, '::after').opacity === '1';
+    }""")
+    assert "radial-gradient" in more.evaluate("button => getComputedStyle(button, '::after').backgroundImage")
+    gloss = "button => getComputedStyle(button, '::after').backgroundPositionX"
+    left = more.evaluate(gloss)
+    more.hover(position={"x": 40, "y": 20})
+    assert more.evaluate(gloss) != left
+    expect(nav.locator("canvas")).to_be_hidden()
     fleet.hover()
     page.mouse.down()
     expect(nav).to_have_attribute("data-pressed", "true")

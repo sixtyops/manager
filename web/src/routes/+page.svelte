@@ -1,6 +1,7 @@
 <script>
   import GlassChoices from '../lib/GlassChoices.svelte';
   import './console.css';
+  import { followGloss } from '../lib/liquid-glass/gloss';
   import { glassTabs } from '../lib/liquid-glass/tabs';
   import { tick } from 'svelte';
   import { api, tabs, firmware, section, currentRoute, titles, go } from '../lib/api';
@@ -27,7 +28,7 @@
   }
 </script>
 
-<svelte:window onhashchange={navigate} />
+<svelte:window onhashchange={navigate} onpointermove={followGloss} />
 <Load load={() => api('users/me')} label="your account">
   {#snippet children(user)}
     {@const admin = user.role === 'admin'}

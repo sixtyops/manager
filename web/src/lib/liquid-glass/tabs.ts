@@ -5,8 +5,10 @@ import { SPRINGS, clamp, getGlassEngine, lerp, stepSpring, type GlassView, type 
 const OPTION_UNITS = 80;
 const OPTICS = (OPTION_UNITS * 1.35) / 120;
 
-function paintTabs(nav: HTMLElement, origin: DOMRect, selected: string) {
-  const trackColor = getComputedStyle(nav).getPropertyValue('--nav-track').trim();
+function paintTabs(nav: HTMLElement, origin: DOMRect, style: CSSStyleDeclaration) {
+  const selected = style.getPropertyValue('--nav-active').trim();
+  const through = style.getPropertyValue('--nav-through').trim() || selected;
+  const trackColor = style.getPropertyValue('--nav-track').trim();
   const items = Array.from(nav.querySelectorAll('button'), (button) => {
     const icon = button.querySelector('svg');
     const label = button.querySelector('span:last-child')!;
@@ -83,7 +85,7 @@ function paintTabs(nav: HTMLElement, origin: DOMRect, selected: string) {
     textureSize = size;
     back.fillStyle = trackColor;
     back.fillRect(0, 0, origin.width, origin.height);
-    paint(back, selected);
+    paint(back, through);
     paint(front, selected);
   }
   return { refract, reflect };
@@ -112,7 +114,6 @@ export function glassTabs(canvas: HTMLCanvasElement, tab: string) {
   let held = false;
   let separate = false;
   let leaving = false;
-  let traveling = false;
   const width = { x: 0, v: 0 };
   let options: DOMRect[] = [];
   let canvasLeft = 0;
@@ -126,11 +127,12 @@ export function glassTabs(canvas: HTMLCanvasElement, tab: string) {
   function stop() {
     animation?.cancel();
     animation = undefined;
-    held = separate = leaving = traveling = false;
+    held = separate = leaving = false;
     dragWidth = undefined;
     bud.x = 1;
     bud.v = 0;
     delete nav.dataset.glass;
+    delete nav.dataset.fallback;
     view.lens = () => null;
     view.visible = false;
     position.v = width.v = press.x = press.v = 0;
@@ -156,9 +158,7 @@ export function glassTabs(canvas: HTMLCanvasElement, tab: string) {
         dt,
       );
       const sliding = !held && !leaving && Math.abs(position.x - target) > targetWidth * 0.06;
-      if (traveling && !sliding && !held && !leaving) engine!.light(view, { brief: true });
-      traveling = sliding;
-      const swelling = stepSpring(press, held || sliding || leaving ? 1 : 0, SPRINGS.press, dt);
+      const swelling = stepSpring(press, held || leaving ? 1 : sliding ? 0.16 : 0, SPRINGS.press, dt);
       const growing = stepSpring(bud, leaving ? 0 : 1, SPRINGS.press, dt);
       const active = moving || resizing || swelling || growing;
       if ((leaving && bud.x < 0.02) || (!held && !active && !engine!.lit(view))) stop();
@@ -207,7 +207,7 @@ export function glassTabs(canvas: HTMLCanvasElement, tab: string) {
         scheme: style.colorScheme,
         color: rgb(getComputedStyle(lens).backgroundColor),
         surface: rgb(style.getPropertyValue('--bg').trim()),
-        paint: paintTabs(nav, box, style.getPropertyValue('--nav-active').trim()),
+        paint: paintTabs(nav, box, style),
       };
     }
     let theme = readTheme();
@@ -276,6 +276,14 @@ export function glassTabs(canvas: HTMLCanvasElement, tab: string) {
     engine!.wake();
   }
 
+  function slideFallback(distance: number) {
+    nav.dataset.fallback = 'slide';
+    animation = fallback(current.querySelector<HTMLElement>('.nav-lens')!, distance);
+    animation.onfinish = (event) => {
+      if (event.target === animation) delete nav.dataset.fallback;
+    };
+  }
+
   function open(x: number, other: boolean) {
     if (leaving) stop();
     const resting = !view.visible;
@@ -285,6 +293,7 @@ export function glassTabs(canvas: HTMLCanvasElement, tab: string) {
     held = true;
     if (!engine) {
       animation?.cancel();
+      nav.dataset.fallback = 'drag';
       const left = options[0].left;
       const span = nav.clientWidth;
       const offset = left - origin.left - origin.width / 2;
@@ -322,7 +331,7 @@ export function glassTabs(canvas: HTMLCanvasElement, tab: string) {
     held = false;
     if (!engine) {
       animation?.cancel();
-      animation = fallback(current.querySelector<HTMLElement>('.nav-lens')!, position.x - target);
+      slideFallback(position.x - target);
       dragWidth = undefined;
       return;
     }
@@ -352,11 +361,7 @@ export function glassTabs(canvas: HTMLCanvasElement, tab: string) {
     current = selected();
     if (reduce.matches || opaque.matches) return;
     start(previous);
-    if (!engine)
-      animation = fallback(
-        current.querySelector<HTMLElement>('.nav-lens')!,
-        from - (target + canvasLeft),
-      );
+    if (!engine) slideFallback(from - (target + canvasLeft));
   }
 
   function reset() {
