@@ -8,13 +8,13 @@ use std::{
 
 use super::AuthError;
 
-const IP_WINDOW: Duration = Duration::from_secs(300);
-const NAME_WINDOW: Duration = Duration::from_secs(60);
+const IP_WINDOW: Duration = Duration::from_mins(5);
+const NAME_WINDOW: Duration = Duration::from_mins(1);
 const IP_LIMIT: usize = 20;
 const NAME_LIMIT: usize = 10;
 const MAX_BUCKETS: usize = 4096;
 // Failures for one username across all peers before untrusted peers are locked out.
-const ACCOUNT_WINDOW: Duration = Duration::from_secs(900);
+const ACCOUNT_WINDOW: Duration = Duration::from_mins(15);
 const ACCOUNT_LIMIT: u32 = 30;
 
 #[derive(Default)]
