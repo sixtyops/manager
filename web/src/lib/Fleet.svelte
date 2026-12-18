@@ -56,7 +56,7 @@
   }
 </script>
 
-{#snippet device(row, visibleIds)}
+{#snippet device(row, visibleIds, refresh)}
   {@const { d, parent, family, target, state, firmware, health } = row}
   {@const candidate = state === 'Out of date' ? target : null}
   {@const http = d.last_error === 'https_disabled'}
@@ -374,7 +374,7 @@
           {/if}
           {#if group.visible.length}
             <ul>
-              {#each group.visible as row (row.d.id)}{@render device(row, visibleIds)}{/each}
+              {#each group.visible as row (row.d.id)}{@render device(row, visibleIds, refresh)}{/each}
             </ul>
           {/if}
         </section>
