@@ -13,9 +13,13 @@ const NAME_WINDOW: Duration = Duration::from_mins(1);
 const IP_LIMIT: usize = 20;
 const NAME_LIMIT: usize = 10;
 const MAX_BUCKETS: usize = 4096;
-// Failures for one username across all peers before untrusted peers are locked out.
+// Failures for one username across all peers before each login attempt is delayed.
+// The delay never locks the account, so an admin can always log in, even after a restart.
 const ACCOUNT_WINDOW: Duration = Duration::from_mins(15);
 const ACCOUNT_LIMIT: u32 = 30;
+const ACCOUNT_DELAY_MIN: Duration = Duration::from_secs(1);
+const ACCOUNT_DELAY_STEP: Duration = Duration::from_millis(100);
+const ACCOUNT_DELAY_MAX: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(super) struct Limits {
@@ -41,9 +45,6 @@ impl Limits {
         let peer = bucket(&mut self.login, ip, |entry| entry.active(now, IP_WINDOW))?;
         peer.check(now, IP_WINDOW, IP_LIMIT)?;
         let peer = Arc::clone(&peer.pending);
-        if let Some(account) = self.accounts.get(&name) {
-            account.check(ip, now)?;
-        }
         let user = bucket(&mut self.names, (ip, name), |entry| {
             entry.window.active(now, NAME_WINDOW)
                 || entry.lock_until > Some(now)
@@ -65,13 +66,6 @@ impl Limits {
 
     pub(super) fn succeed(&mut self, ip: IpAddr, name: &str, attempt: Attempt) {
         let ip = peer_key(ip);
-        let now = Instant::now();
-        // A full table of active accounts skips the exemption; the account lock still applies.
-        if let Ok(account) = bucket(&mut self.accounts, name.to_owned(), |entry| {
-            entry.active(now)
-        }) {
-            account.trusted = Some(ip);
-        }
         if let Some(peer) = self.login.get_mut(&ip) {
             peer.clear_before(attempt.started);
         }
@@ -89,18 +83,7 @@ impl Limits {
     ) -> Result<Option<Lockout>, AuthError> {
         let ip = peer_key(ip);
         let now = Instant::now();
-        // A full table of active accounts skips account tracking; peer limits still apply.
-        if let Ok(account) = bucket(&mut self.accounts, name.to_owned(), |entry| {
-            entry.active(now)
-        }) && account.fail(now)
-        {
-            tracing::warn!(
-                name: "auth.account_locked",
-                username = name,
-                window_secs = ACCOUNT_WINDOW.as_secs(),
-                "auth.account_locked"
-            );
-        }
+        self.fail_account(name, now);
         let peer = self.login.get_mut(&ip).ok_or(AuthError::Crypto)?;
         let user = self
             .names
@@ -116,6 +99,57 @@ impl Limits {
         }
         user.window.failures.push_back(now);
         Ok(None)
+    }
+
+    // Delay to sleep before a login for this username. Sleep after the mutex guard drops.
+    pub(super) fn account_delay(&self, name: &str) -> Duration {
+        self.account_delay_at(name, Instant::now())
+    }
+
+    fn account_delay_at(&self, name: &str, now: Instant) -> Duration {
+        self.accounts
+            .get(name)
+            .filter(|account| account.active(now))
+            .and_then(|account| account.failures.checked_sub(ACCOUNT_LIMIT))
+            .map_or(Duration::ZERO, |extra| {
+                ACCOUNT_DELAY_MIN
+                    .saturating_add(ACCOUNT_DELAY_STEP.saturating_mul(extra))
+                    .min(ACCOUNT_DELAY_MAX)
+            })
+    }
+
+    fn fail_account(&mut self, name: &str, now: Instant) {
+        if self.accounts.len() >= MAX_BUCKETS && !self.accounts.contains_key(name) {
+            self.accounts.retain(|_, account| account.active(now));
+            // Evict the least-attacked name so one-shot names cannot push out an attacked account.
+            if self.accounts.len() >= MAX_BUCKETS
+                && let Some(victim) = self
+                    .accounts
+                    .iter()
+                    .min_by_key(|(_, account)| (account.failures, account.window_start))
+                    .map(|(key, _)| key.clone())
+            {
+                self.accounts.remove(&victim);
+            }
+        }
+        let account = self.accounts.entry(name.to_owned()).or_insert(Account {
+            window_start: now,
+            failures: 0,
+        });
+        if !account.active(now) {
+            account.window_start = now;
+            account.failures = 0;
+        }
+        account.failures = account.failures.saturating_add(1);
+        if account.failures == ACCOUNT_LIMIT {
+            tracing::warn!(
+                name: "auth.account_brute_force",
+                username = name,
+                failures = ACCOUNT_LIMIT,
+                window_secs = ACCOUNT_WINDOW.as_secs(),
+                "auth.account_brute_force"
+            );
+        }
     }
 
     pub(super) fn lock_name(
@@ -148,51 +182,15 @@ pub(super) struct Lockout {
     _pending: Arc<()>,
 }
 
-// Global per-username failures. A lock rejects every peer except the last successful one,
-// so an attacker cannot lock an admin out of the address they last signed in from.
-#[derive(Default)]
+// Global per-username failures across all peers in a fixed window.
 struct Account {
-    window_start: Option<Instant>,
+    window_start: Instant,
     failures: u32,
-    lock_until: Option<Instant>,
-    trusted: Option<IpAddr>,
 }
 
 impl Account {
     fn active(&self, now: Instant) -> bool {
-        self.trusted.is_some()
-            || self.lock_until > Some(now)
-            || self
-                .window_start
-                .is_some_and(|start| start + ACCOUNT_WINDOW > now)
-    }
-
-    fn check(&self, peer: IpAddr, now: Instant) -> Result<(), AuthError> {
-        match self.lock_until {
-            Some(until) if until > now && self.trusted != Some(peer) => {
-                Err(AuthError::Limited(retry_after(until, now)))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    // Returns true when this failure starts a new lock.
-    fn fail(&mut self, now: Instant) -> bool {
-        if self
-            .window_start
-            .is_none_or(|start| start + ACCOUNT_WINDOW <= now)
-        {
-            self.window_start = Some(now);
-            self.failures = 0;
-        }
-        self.failures += 1;
-        if self.failures < ACCOUNT_LIMIT {
-            return false;
-        }
-        self.window_start = None;
-        self.failures = 0;
-        self.lock_until = Some(now + ACCOUNT_WINDOW);
-        true
+        self.window_start + ACCOUNT_WINDOW > now
     }
 }
 
@@ -429,59 +427,68 @@ mod tests {
     }
 
     #[test]
-    fn account_lock_spans_rotating_peers_and_spares_last_success_peer() -> Result<(), AuthError> {
+    fn account_delay_spans_rotating_peers_without_blocking_login() -> Result<(), AuthError> {
+        // A fresh table models a restart: no last-success peer is known.
         let mut limits = Limits::default();
-        let home = IpAddr::from([198, 51, 100, 7]);
-        let home_v6 = v6(0x77, 1);
-        let attempt = limits.reserve(home, "admin".into())?;
-        limits.succeed(home, "admin", attempt);
         for index in 0..ACCOUNT_LIMIT {
             let prefix = u16::try_from(index + 1).unwrap_or(u16::MAX);
-            assert!(limits.reserve(v6(prefix, 1), "admin".into()).is_ok());
-            fail(&mut limits, v6(prefix, 2), "admin")?;
+            assert_eq!(limits.account_delay("admin"), Duration::ZERO);
+            fail(&mut limits, v6(prefix, 1), "admin")?;
         }
-        assert!(matches!(
-            limits.reserve(v6(0x1000, 1), "admin".into()),
-            Err(AuthError::Limited(seconds)) if seconds > 1
-        ));
-        assert!(matches!(
-            limits.reserve(IpAddr::from([203, 0, 113, 1]), "admin".into()),
-            Err(AuthError::Limited(_))
-        ));
-        assert!(matches!(
-            limits.reserve(home_v6, "admin".into()),
-            Err(AuthError::Limited(_))
-        ));
-        assert!(limits.reserve(v6(0x1000, 1), "operator".into()).is_ok());
+        assert_eq!(limits.account_delay("admin"), ACCOUNT_DELAY_MIN);
+        assert_eq!(limits.account_delay("operator"), Duration::ZERO);
+        for index in 0..20 {
+            fail(&mut limits, IpAddr::from([203, 0, 113, index]), "admin")?;
+        }
+        assert_eq!(limits.account_delay("admin"), ACCOUNT_DELAY_MAX);
+        // The admin still logs in from any new peer after the delay.
+        let home = IpAddr::from([198, 51, 100, 7]);
         let attempt = limits.reserve(home, "admin".into())?;
         limits.succeed(home, "admin", attempt);
-        let attempt = limits.reserve(home, "admin".into())?;
-        assert!(limits.reject(home, "admin", attempt)?.is_none());
-        assert!(limits.reserve(home, "admin".into()).is_ok());
+        assert!(limits.reserve(v6(0x1000, 1), "admin".into()).is_ok());
         Ok(())
     }
 
     #[test]
-    fn account_failures_expire_after_window() {
-        let mut account = Account::default();
+    fn account_delay_grows_then_expires_with_window() {
+        let mut limits = Limits::default();
         let start = Instant::now();
-        for _ in 1..ACCOUNT_LIMIT {
-            assert!(!account.fail(start));
+        for _ in 0..ACCOUNT_LIMIT {
+            limits.fail_account("admin", start);
         }
-        assert!(!account.fail(start + ACCOUNT_WINDOW));
-        assert!(account.check(IpAddr::from([192, 0, 2, 1]), start).is_ok());
-        let later = start + ACCOUNT_WINDOW;
-        for _ in 2..ACCOUNT_LIMIT {
-            assert!(!account.fail(later));
-        }
-        assert!(account.fail(later));
-        assert!(account.check(IpAddr::from([192, 0, 2, 1]), later).is_err());
-        assert!(
-            account
-                .check(IpAddr::from([192, 0, 2, 1]), later + ACCOUNT_WINDOW)
-                .is_ok()
+        assert_eq!(limits.account_delay_at("admin", start), ACCOUNT_DELAY_MIN);
+        limits.fail_account("admin", start);
+        assert_eq!(
+            limits.account_delay_at("admin", start),
+            ACCOUNT_DELAY_MIN + ACCOUNT_DELAY_STEP
         );
-        assert!(!account.active(later + ACCOUNT_WINDOW));
+        let later = start + ACCOUNT_WINDOW;
+        assert_eq!(limits.account_delay_at("admin", later), Duration::ZERO);
+        limits.fail_account("admin", later);
+        assert_eq!(limits.account_delay_at("admin", later), Duration::ZERO);
+    }
+
+    #[test]
+    fn saturated_account_table_keeps_the_attacked_name() {
+        let mut limits = Limits::default();
+        let now = Instant::now();
+        for _ in 0..ACCOUNT_LIMIT {
+            limits.fail_account("admin", now);
+        }
+        for index in 0..MAX_BUCKETS + 64 {
+            limits.fail_account(&format!("junk{index}"), now);
+        }
+        assert_eq!(limits.accounts.len(), MAX_BUCKETS);
+        assert_eq!(limits.account_delay_at("admin", now), ACCOUNT_DELAY_MIN);
+        limits.fail_account("admin", now);
+        assert_eq!(
+            limits.account_delay_at("admin", now),
+            ACCOUNT_DELAY_MIN + ACCOUNT_DELAY_STEP
+        );
+        // Expired entries leave before live ones are evicted.
+        let later = now + ACCOUNT_WINDOW;
+        limits.fail_account("fresh", later);
+        assert_eq!(limits.accounts.len(), 1);
     }
 
     #[test]

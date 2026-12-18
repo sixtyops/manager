@@ -183,6 +183,11 @@ impl AuthService {
             return Err(AuthError::BadCredentials);
         }
         let name = input.username.to_ascii_lowercase();
+        // Sleep without the limits mutex or a hash slot, so the delay never blocks other logins.
+        let delay = self.limits()?.account_delay(&name);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let permit = self.hash_slot()?;
         let attempt = self.limits()?.reserve(ip, name.clone())?;
         let account = sqlx::query_as::<_, (i64, String, String)>(
