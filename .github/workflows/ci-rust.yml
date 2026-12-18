@@ -3,22 +3,9 @@ name: Rust CI
 on:
   pull_request:
     branches: [main]
-    paths:
-      - 'web/**'
-      - 'rust/**'
-      - 'acceptance/**'
-      - 'tests/**'
-      - 'requirements.txt'
-      - '.github/workflows/ci-rust.yml'
   push:
     branches: [main]
-    paths:
-      - 'web/**'
-      - 'rust/**'
-      - 'acceptance/**'
-      - 'tests/**'
-      - 'requirements.txt'
-      - '.github/workflows/ci-rust.yml'
+  merge_group:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
@@ -28,26 +15,93 @@ permissions:
   contents: read
 
 jobs:
-  rust:
+  changes:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: rust
+    timeout-minutes: 20
+    outputs:
+      python: ${{ steps.paths.outputs.python }}
+      web: ${{ steps.paths.outputs.web }}
+      rust: ${{ steps.paths.outputs.rust }}
+      acceptance: ${{ steps.paths.outputs.acceptance }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Run opinionated Manager linter
-        working-directory: .
         run: python3 scripts/lint_manager.py
-      - name: Install the pinned Rust toolchain and musl compiler
+      - name: Detect changed paths
+        id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT: ${{ github.event_name }}
         run: |
-          rustup show active-toolchain
-          rustup target add x86_64-unknown-linux-musl
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
+          set -euo pipefail
+          if [[ "$EVENT" == pull_request ]]; then
+            BASE=$(git merge-base "$BASE" "$HEAD")
+          fi
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "$BASE^{commit}"; then
+            for job in python web rust acceptance; do
+              echo "$job=true" >> "$GITHUB_OUTPUT"
+            done
+            exit 0
+          fi
+          git diff --name-only --no-renames -z "$BASE" "$HEAD" > "$RUNNER_TEMP/changed-paths"
+          python3 - <<'PYTHON'
+          import os
+          from pathlib import Path
+
+          paths = Path(os.environ["RUNNER_TEMP"], "changed-paths").read_bytes().split(b"\0")
+
+          def matches(*prefixes):
+              return any(path.startswith(prefixes) for path in paths)
+
+          workflow = b".github/workflows/ci-rust.yml" in paths
+          requirements = b"requirements.txt" in paths
+          rust = matches(b"rust/", b"static/")
+          web = matches(b"web/")
+          acceptance = matches(b"acceptance/")
+          checks = {
+              "python": rust or web or requirements or matches(
+                  b"tests/", b"scripts/", b"Dockerfile", b"docker-compose",
+                  b".dockerignore", b".github/workflows/", b"pyproject.toml",
+                  b"dev-host/", b"release/", b"website/", b"acceptance/",
+              ),
+              "web": web or rust or acceptance or workflow,
+              "rust": rust or requirements or workflow,
+              "acceptance": rust or acceptance or web or requirements or workflow,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              for job, enabled in checks.items():
+                  print(f"{job}={str(enabled).lower()}", file=output)
+          PYTHON
+
+  python-tests:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: python -m pytest -n auto -v
+
+  web-checks:
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - name: Build the embedded console
         working-directory: web
         run: |
@@ -55,7 +109,35 @@ jobs:
           npm run check
           npm test
           npm run build
-      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
+
+  rust-test:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: rust
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install lld and verify the pinned toolchain
+        run: |
+          rustup show active-toolchain
+          sudo apt-get update
+          sudo apt-get install -y lld
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the embedded console
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
       - run: cargo fmt --all -- --check
@@ -73,6 +155,51 @@ jobs:
           "$RUNNER_TEMP/${deny_archive%.tar.gz}/cargo-deny" --all-features --locked check
           "$RUNNER_TEMP/${deny_archive%.tar.gz}/cargo-deny" --all-features --locked --target x86_64-unknown-linux-musl check
       - run: cargo test --workspace --all-features --locked
+
+  rust-acceptance:
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+    needs: changes
+    if: needs.changes.outputs.acceptance == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Rust toolchain and musl compiler
+        run: |
+          rustup show active-toolchain
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y musl-tools lld
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the embedded console
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Build acceptance probes
+        run: |
+          cargo build --locked --all-features \
+            --example backup_clock_probe --example executor_recovery_probe \
+            --example queue_claim_probe --example tachyon_ntp_probe \
+            --example tachyon_read_probe --example tachyon_ntp_bench
+          {
+            echo "ACCEPTANCE_BACKUP_CLOCK_COMMAND=$PWD/target/debug/examples/backup_clock_probe"
+            echo "ACCEPTANCE_EXECUTOR_RECOVERY_COMMAND=$PWD/target/debug/examples/executor_recovery_probe"
+            echo "ACCEPTANCE_QUEUE_CLAIM_COMMAND=$PWD/target/debug/examples/queue_claim_probe"
+            echo "ACCEPTANCE_TACHYON_NTP_COMMAND=$PWD/target/debug/examples/tachyon_ntp_probe"
+            echo "ACCEPTANCE_READER_COMMAND=$PWD/target/debug/examples/tachyon_read_probe"
+          } >> "$GITHUB_ENV"
       - name: Build and verify the static binary
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
@@ -88,9 +215,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
       - run: python -m pip install -r requirements.txt
-        working-directory: .
-      - run: python -m pytest -v
         working-directory: .
       - run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
       - name: Run the Rust acceptance contracts
@@ -104,3 +230,24 @@ jobs:
             exit 1
           fi
           python -m acceptance.rust_contracts
+
+  rust:
+    needs: [changes, python-tests, web-checks, rust-test, rust-acceptance]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Verify required job results
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          PYTHON_TESTS: ${{ needs.python-tests.result }}
+          WEB_CHECKS: ${{ needs.web-checks.result }}
+          RUST_TEST: ${{ needs.rust-test.result }}
+          RUST_ACCEPTANCE: ${{ needs.rust-acceptance.result }}
+        run: |
+          for result in "$CHANGES" "$PYTHON_TESTS" "$WEB_CHECKS" "$RUST_TEST" "$RUST_ACCEPTANCE"; do
+            case "$result" in
+              success|skipped) ;;
+              *) echo "::error::Required job result: $result"; exit 1 ;;
+            esac
+          done

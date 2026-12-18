@@ -12,7 +12,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends lld musl-tools 
 RUN rustup target add x86_64-unknown-linux-musl
 
 WORKDIR /src
-COPY rust/Cargo.toml rust/Cargo.lock rust/build.rs ./rust/
+COPY rust/Cargo.toml rust/Cargo.lock ./rust/
+RUN mkdir -p rust/src rust/examples \
+    && printf 'fn main() {}\n' > rust/src/main.rs \
+    && printf 'fn main() {}\n' > rust/examples/mikrotik_read.rs \
+    && CC_x86_64_unknown_linux_musl=musl-gcc \
+       CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld" \
+       cargo build --manifest-path rust/Cargo.toml --release --locked \
+       --bin sixtyops-manager --target x86_64-unknown-linux-musl \
+    && rm -rf rust/src rust/examples \
+       rust/target/x86_64-unknown-linux-musl/release/.fingerprint/sixtyops-manager-* \
+       rust/target/x86_64-unknown-linux-musl/release/sixtyops-manager
+COPY rust/build.rs ./rust/
 COPY --from=console /src/web/build ./web/build
 COPY rust/src ./rust/src
 COPY rust/examples ./rust/examples
