@@ -570,6 +570,13 @@ async fn restore_reads_hostnames_and_snoozes_only_from_backups_that_have_them() 
         .execute(&mut backup)
         .await
         .unwrap();
+        if version < 49 {
+            let legacy = include_str!("../../../migrations/0046_firmware_family_cadence.sql");
+            let create = &legacy[..legacy.find(") STRICT;").unwrap() + ") STRICT;".len()];
+            for sql in ["DROP TABLE firmware_family_targets", create] {
+                sqlx::raw_sql(sql).execute(&mut backup).await.unwrap();
+            }
+        }
         if version < 47 {
             sqlx::raw_sql(
                 "DROP VIEW active_firmware_snoozes;
@@ -845,6 +852,9 @@ async fn restore_keeps_firmware_checksums_and_clears_approvals_and_upload_marker
     sqlx::raw_sql(
         "INSERT INTO firmware_family_targets(vendor,family,pin,min_days_between_updates,security_override)
          VALUES ('tachyon','tna-30x',printf('%064x',1),90,1);
+         INSERT INTO firmware_family_targets(vendor,family,pending_version,pending_checksum,
+             pending_state,pending_error,pending_generation)
+         VALUES ('tachyon','tns-100','1.2.3.4','abc','verify_failed','The vendor checksum changed.',3);
          INSERT INTO settings VALUES ('firmware.last_checked_at','100'),
             ('firmware.sync_failure_started_at','200'), ('firmware.sync_stale_alerted_at','300')",
     )
@@ -893,6 +903,18 @@ async fn restore_keeps_firmware_checksums_and_clears_approvals_and_upload_marker
     ).fetch_one(&store.database).await.unwrap();
     assert_eq!(policy, (90, true));
     assert_eq!(markers, 0);
+    // A restored pending pin downloads and verifies again under a new generation.
+    let pending: (Option<String>, String, String, Option<String>, i64) = sqlx::query_as(
+        "SELECT pin,pending_version,pending_state,pending_error,pending_generation
+         FROM firmware_family_targets WHERE family='tns-100'",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(
+        pending,
+        (None, "1.2.3.4".into(), "downloading".into(), None, 4)
+    );
 }
 
 #[tokio::test]

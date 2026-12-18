@@ -36,6 +36,27 @@ pub(super) async fn window(
     Ok(current)
 }
 
+/// Apply the minute ramp for the least-tested selected artifact.
+/// Only completed verified windows count. Downloads, pins and failed windows do not.
+pub(super) async fn ramp(
+    conn: &mut SqliteConnection,
+    plan: &Plan,
+    window: &mut schedule::ScheduledWindow,
+) -> Result<(), Error> {
+    let curve = &plan.curve;
+    let Some(windows) = curve.order[..curve.planned]
+        .iter()
+        .map(|&release| curve.stages[release])
+        .min()
+    else {
+        return Ok(());
+    };
+    let ordinal = i64::try_from(windows).map_err(|_| Error::Incompatible)? + 1;
+    schedule::apply_ramp(conn, window, ordinal)
+        .await
+        .map_err(|e| Error::Conflict(e.message()))
+}
+
 #[derive(Default, serde::Serialize)]
 pub(super) struct Curve {
     preset: String,

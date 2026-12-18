@@ -141,7 +141,11 @@ async fn wave_catalog_defaults_to_latest_stable_and_checks_image_bytes() {
     let store = open(dir.path()).await;
     for mut row in parse(PAGE).unwrap() {
         if !row.auto_download {
-            assert!(!row.download(&store, &Wave, None, None).await.unwrap());
+            assert!(
+                !row.download(&store, &Wave, None, None, false)
+                    .await
+                    .unwrap()
+            );
             continue;
         }
         let bytes = match row.version.as_str() {
@@ -160,7 +164,11 @@ async fn wave_catalog_defaults_to_latest_stable_and_checks_image_bytes() {
         row.install(&store, None, name, response(bytes), None)
             .await
             .unwrap();
-        assert!(!row.download(&store, &Wave, None, None).await.unwrap());
+        assert!(
+            !row.download(&store, &Wave, None, None, false)
+                .await
+                .unwrap()
+        );
     }
     let app = router(store).layer(Extension(Admin::for_test()));
     let (_, catalog) = call(app, "GET", "/api/firmware/releases", None).await;

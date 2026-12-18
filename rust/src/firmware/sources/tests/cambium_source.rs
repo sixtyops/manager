@@ -141,7 +141,11 @@ async fn catalog_records_local_digest_and_reuses_each_latest_image() {
                     .is_err()
             );
         }
-        assert!(!row.download(&store, &Cambium, None, None).await.unwrap());
+        assert!(
+            !row.download(&store, &Cambium, None, None, false)
+                .await
+                .unwrap()
+        );
     }
     let app = router(store).layer(Extension(Admin::for_test()));
     let (status, catalog) = call(app, "GET", "/api/firmware/releases", None).await;

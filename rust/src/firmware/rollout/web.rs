@@ -22,7 +22,9 @@ use super::{
 };
 
 mod advance;
+mod artifacts;
 pub(crate) use advance::advance_rollout;
+pub(in crate::firmware) use artifacts::plan_artifacts_ready;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -475,7 +477,9 @@ async fn step(
     if !stopped && rollout.scheduled {
         super::present::check_dispatch_weather(store).await?;
     }
-    let eligible = if stopped {
+    let eligible = if stopped
+        || (rollout.status == Status::Queued && !plan_artifacts_ready(store, &rollout).await)
+    {
         false
     } else if let Some((head_id, sha256, starting_version, target_version)) =
         sqlx::query_as::<_, (i64, String, String, String)>(

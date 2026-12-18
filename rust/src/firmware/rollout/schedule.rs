@@ -155,6 +155,29 @@ pub(crate) fn resolve_from_settings(
     Err(ScheduleError::Invalid)
 }
 
+/// Limit the cutoff of a resolved window with the configured minute ramp.
+pub(crate) async fn apply_ramp(
+    db: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
+    window: &mut ScheduledWindow,
+    ramp_ordinal: i64,
+) -> Result<(), ScheduleError> {
+    let value: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key='firmware_window_ramp_minutes'")
+            .fetch_optional(db)
+            .await
+            .map_err(|_| ScheduleError::Invalid)?;
+    let minutes = parse_ramp(value.as_ref())?;
+    if let Some(minutes) = usize::try_from(ramp_ordinal - 1)
+        .ok()
+        .and_then(|index| minutes.get(index))
+    {
+        window.cutoff_utc_ms = window
+            .cutoff_utc_ms
+            .min(window.start_utc_ms + i64::from(*minutes) * MINUTE_MS);
+    }
+    Ok(())
+}
+
 fn parse_hour(value: Option<&String>) -> Result<i8, ScheduleError> {
     let hour: i8 = value
         .ok_or(ScheduleError::Invalid)?

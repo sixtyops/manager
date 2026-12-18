@@ -146,6 +146,7 @@ pub(crate) struct Store {
     fetch_permit: Arc<Semaphore>,
     io_permit: Arc<Semaphore>,
     readback_permit: Arc<Semaphore>,
+    pending_wake: Arc<tokio::sync::Notify>,
     pub(crate) cleanup: leases::Cleanup,
 }
 
@@ -167,6 +168,7 @@ impl Store {
             cleanup: leases::Cleanup::default(),
             io_permit: Arc::new(Semaphore::new(1)),
             readback_permit: Arc::new(Semaphore::new(1)),
+            pending_wake: Arc::new(tokio::sync::Notify::new()),
         };
         store.reclaim(None).await?;
         Ok(store)
