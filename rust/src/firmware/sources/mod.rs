@@ -10,6 +10,7 @@ use tokio::{
 use transport::binary_name;
 mod cambium;
 mod mirror;
+mod pending;
 mod tachyon;
 pub(crate) mod transport;
 mod wave;
@@ -177,15 +178,17 @@ impl Release {
         Ok(())
     }
 
+    /// `requested` downloads an operator-pinned release that the catalog only lists.
     async fn download(
         &self,
         store: &Store,
         source: &dyn FirmwareSource,
         admin: Option<&Admin>,
         scheduled: Option<&ScheduledSync<'_>>,
+        requested: bool,
     ) -> Result<bool, Error> {
         let filename = binary_name(source, &self.url)?;
-        if !self.auto_download {
+        if !self.auto_download && !requested {
             let _permit = local_permit(scheduled, store).await?;
             self.discover(store).await?;
             return Ok(false);
@@ -315,7 +318,10 @@ async fn sync(
                 continue;
             };
             for release in releases {
-                match release.download(store, source, admin, scheduled).await {
+                match release
+                    .download(store, source, admin, scheduled, false)
+                    .await
+                {
                     Ok(new) => count += usize::from(new),
                     Err(error) => {
                         tracing::warn!(family = release.family, %error, "firmware.download_failed");
@@ -454,25 +460,43 @@ impl Store {
             Duration::from_hours(24),
         );
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Durable pending pins resume after a restart. Busy work retries on this tick.
+        let mut pending = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(60),
+        );
+        pending.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while !*stop.borrow() {
+            let full = tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                _ = interval.tick() => true,
+                _ = pending.tick() => false,
+                () = self.pending_wake.notified() => false,
+            };
+            let work = async {
+                let scheduled = match ScheduledSync::capture(&gate, self).await {
+                    Ok(scheduled) => scheduled,
+                    Err(error) => {
+                        tracing::error!(%error, "firmware.sync_failure_audit_failed");
+                        return;
+                    }
+                };
+                if !full {
+                    if let Err(error) = pending::run(self, &scheduled).await {
+                        tracing::warn!(%error, "firmware.pending_deferred");
+                    }
+                } else if let Err(error) = sync(self, None, Some(&scheduled)).await
+                    && let Err(audit_error) =
+                        scheduled_sync_failed(self, &error, Some(&scheduled)).await
+                {
+                    tracing::error!(%audit_error, "firmware.sync_failure_audit_failed");
+                }
+            };
             tokio::select! {
                 biased;
                 _ = stop.changed() => break,
-                () = async {
-                    interval.tick().await;
-                    let scheduled = match ScheduledSync::capture(&gate, self).await {
-                        Ok(scheduled) => scheduled,
-                        Err(error) => {
-                            tracing::error!(%error, "firmware.sync_failure_audit_failed");
-                            return;
-                        }
-                    };
-                    if let Err(error) = sync(self, None, Some(&scheduled)).await
-                        && let Err(audit_error) = scheduled_sync_failed(self, &error, Some(&scheduled)).await
-                    {
-                        tracing::error!(%audit_error, "firmware.sync_failure_audit_failed");
-                    }
-                } => {}
+                () = work => {}
             }
         }
     }

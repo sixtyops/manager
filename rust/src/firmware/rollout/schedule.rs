@@ -155,6 +155,44 @@ pub(crate) fn resolve_from_settings(
     Err(ScheduleError::Invalid)
 }
 
+/// Limit the cutoff of a resolved window with the configured minute ramp.
+pub(crate) async fn apply_ramp(
+    db: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
+    window: &mut ScheduledWindow,
+    ramp_ordinal: i64,
+    now_utc_ms: i64,
+) -> Result<(), ScheduleError> {
+    let value: Option<String> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key='firmware_window_ramp_minutes'")
+            .fetch_optional(db)
+            .await
+            .map_err(|_| ScheduleError::Invalid)?;
+    let minutes = parse_ramp(value.as_ref())?;
+    window.cutoff_utc_ms = ramp_cutoff(window, &minutes, ramp_ordinal, now_utc_ms);
+    Ok(())
+}
+
+/// The ramp counts minutes of work. A late start in an open window ramps from now, on the minute.
+fn ramp_cutoff(
+    window: &ScheduledWindow,
+    minutes: &[u8],
+    ramp_ordinal: i64,
+    now_utc_ms: i64,
+) -> i64 {
+    let Some(ramp) = usize::try_from(ramp_ordinal - 1)
+        .ok()
+        .and_then(|index| minutes.get(index))
+    else {
+        return window.cutoff_utc_ms;
+    };
+    let anchor = window
+        .start_utc_ms
+        .max(now_utc_ms - now_utc_ms.rem_euclid(MINUTE_MS));
+    window
+        .cutoff_utc_ms
+        .min(anchor + i64::from(*ramp) * MINUTE_MS)
+}
+
 fn parse_hour(value: Option<&String>) -> Result<i8, ScheduleError> {
     let hour: i8 = value
         .ok_or(ScheduleError::Invalid)?
@@ -214,6 +252,33 @@ pub(crate) async fn next_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_start_ramps_from_now_and_never_moves_the_window() {
+        let window = ScheduledWindow {
+            window_key: "w".into(),
+            start_utc_ms: 0,
+            window_end_utc_ms: 240 * MINUTE_MS,
+            cutoff_utc_ms: 225 * MINUTE_MS,
+            timezone: "UTC".into(),
+        };
+        let ramp = [30, 120];
+        // Before the window opens, the ramp counts from the start.
+        assert_eq!(
+            ramp_cutoff(&window, &ramp, 1, -5 * MINUTE_MS),
+            30 * MINUTE_MS
+        );
+        // An hour in, the first ramp step still leaves 30 minutes from now.
+        let late = 61 * MINUTE_MS + 1_234;
+        assert_eq!(ramp_cutoff(&window, &ramp, 1, late), 91 * MINUTE_MS);
+        // The configured cutoff still wins near the window end.
+        assert_eq!(
+            ramp_cutoff(&window, &ramp, 2, 200 * MINUTE_MS),
+            225 * MINUTE_MS
+        );
+        // Verified history past the ramp list uses the full window.
+        assert_eq!(ramp_cutoff(&window, &ramp, 3, late), 225 * MINUTE_MS);
+    }
 
     fn settings(start: &str, end: &str) -> BTreeMap<String, String> {
         BTreeMap::from([

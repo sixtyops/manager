@@ -42,9 +42,11 @@ impl Device {
         family: &targets::Catalog,
         bench: bool,
     ) -> Result<(Target, Match), &'static str> {
-        let image = family
-            .target()
-            .ok_or("No verified target for this family.")?;
+        let image = family.target().ok_or(
+            family
+                .unverified_reason()
+                .unwrap_or("No verified target for this family."),
+        )?;
         let input = Match {
             sha256: image.sha256.clone(),
             vendor: self.vendor.clone(),
@@ -253,6 +255,26 @@ async fn resolve(conn: &mut SqliteConnection, start: i64, bench: bool) -> Result
     Ok(plan)
 }
 
+/// Resolve the window and plan together. The least-tested selected artifact sets the minute ramp.
+async fn plan_window(
+    conn: &mut SqliteConnection,
+    bench: bool,
+) -> Result<
+    (
+        Result<schedule::ScheduledWindow, schedule::ScheduleError>,
+        Plan,
+    ),
+    Error,
+> {
+    let mut window = curve::window(conn).await;
+    let start = window.as_ref().map_or(i64::MIN, |w| w.start_utc_ms);
+    let plan = resolve(conn, start, bench).await?;
+    if let Ok(current) = &mut window {
+        curve::ramp(conn, &plan, current).await?;
+    }
+    Ok((window, plan))
+}
+
 async fn existing(
     conn: &mut SqliteConnection,
     window: &schedule::ScheduledWindow,
@@ -333,13 +355,7 @@ pub(crate) async fn preview(
 ) -> Result<Json<Value>, Error> {
     store.weather.refresh(&store.database).await?;
     let mut tx = store.database.begin().await?;
-    let window = curve::window(&mut tx).await;
-    let mut plan = resolve(
-        &mut tx,
-        window.as_ref().map_or(i64::MIN, |w| w.start_utc_ms),
-        store.dev_firmware_bench,
-    )
-    .await?;
+    let (window, mut plan) = plan_window(&mut tx, store.dev_firmware_bench).await?;
     let requested = plan.curve.requested_concurrency(&mut tx).await?;
     let window = match window {
         Ok(w) => w,
@@ -420,16 +436,9 @@ pub(crate) async fn create(
 ) -> Result<Response, Error> {
     let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
     let mut read = store.database.begin().await?;
-    let initial_window = curve::window(&mut read)
-        .await
-        .map_err(|e| Error::Conflict(e.message()))?;
-    let images = resolve(
-        &mut read,
-        initial_window.start_utc_ms,
-        store.dev_firmware_bench,
-    )
-    .await?
-    .images;
+    let (initial_window, initial) = plan_window(&mut read, store.dev_firmware_bench).await?;
+    let initial_window = initial_window.map_err(|e| Error::Conflict(e.message()))?;
+    let images = initial.images;
     read.commit().await?;
     for (sha, size) in &images {
         if !super::super::check_blob(&store, sha, *size).await? {
@@ -449,13 +458,11 @@ pub(crate) async fn create(
     if let Some(reason) = store.weather.cached(&mut tx).await?.hold_reason() {
         return Err(Error::Conflict(reason));
     }
-    let window = curve::window(&mut tx)
-        .await
-        .map_err(|e| Error::Conflict(e.message()))?;
+    let (window, plan) = plan_window(&mut tx, store.dev_firmware_bench).await?;
+    let window = window.map_err(|e| Error::Conflict(e.message()))?;
     if initial_window != window {
         return Err(Error::Conflict("The window changed. Refresh the plan."));
     }
-    let plan = resolve(&mut tx, window.start_utc_ms, store.dev_firmware_bench).await?;
     if plan.members.is_empty() {
         return Err(Error::Conflict("No eligible radios."));
     }

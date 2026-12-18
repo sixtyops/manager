@@ -36,6 +36,39 @@ pub(super) async fn window(
     Ok(current)
 }
 
+/// Apply the minute ramp for the least-tested selected artifact.
+/// Only completed verified windows count. Downloads, pins and failed windows do not.
+pub(super) async fn ramp(
+    conn: &mut SqliteConnection,
+    plan: &Plan,
+    window: &mut schedule::ScheduledWindow,
+) -> Result<(), Error> {
+    let curve = &plan.curve;
+    if let Some(windows) = curve.order[..curve.planned]
+        .iter()
+        .map(|&release| curve.stages[release])
+        .min()
+    {
+        let ordinal = i64::try_from(windows).map_err(|_| Error::Incompatible)? + 1;
+        let now = Timestamp::now().as_millisecond();
+        schedule::apply_ramp(&mut *conn, window, ordinal, now)
+            .await
+            .map_err(|e| Error::Conflict(e.message()))?;
+    }
+    // A queued rollout keeps the cutoff it was created with, across refresh and restart.
+    let persisted: Option<i64> = sqlx::query_scalar(
+        "SELECT cutoff_utc_ms FROM firmware_rollouts WHERE window_key=? AND scheduled=1
+         AND status IN ('queued','running','held')",
+    )
+    .bind(&window.window_key)
+    .fetch_optional(conn)
+    .await?;
+    if let Some(cutoff) = persisted {
+        window.cutoff_utc_ms = cutoff;
+    }
+    Ok(())
+}
+
 #[derive(Default, serde::Serialize)]
 pub(super) struct Curve {
     preset: String,

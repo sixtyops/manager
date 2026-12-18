@@ -7,6 +7,7 @@ use crate::{
 use axum::http::StatusCode;
 
 mod hold;
+mod pending_pin;
 mod restore;
 
 const TNA: &str =
@@ -82,7 +83,8 @@ fn response(bytes: &'static str) -> reqwest::Response {
     axum::http::Response::new(bytes).into()
 }
 
-async fn seed(store: &Store) {
+/// Stable 1.15.1 (image `abc`) and beta 1.15.2 (image `beta`) as the vendor lists them.
+fn seed_rows() -> Vec<Release> {
     let source = SOURCES[0];
     let fixture = TNA
         .replace("20260728", "20000101")
@@ -90,6 +92,12 @@ async fn seed(store: &Store) {
     let mut rows = source.parse(&source.families()[0], &fixture).unwrap();
     rows[0].checksum = "900150983cd24fb0d6963f7d28e17f72".into();
     rows[1].checksum = hex_digest(Sha256::new_with_prefix(b"beta"));
+    rows
+}
+
+async fn seed(store: &Store) {
+    let source = SOURCES[0];
+    let rows = seed_rows();
     for (row, bytes) in rows.iter().zip(["abc", "beta"]) {
         row.discover(store).await.unwrap();
         let name = binary_name(source, &row.url).unwrap();
@@ -101,7 +109,11 @@ async fn seed(store: &Store) {
         row.install(store, None, name, response(bytes), None)
             .await
             .unwrap();
-        assert!(!row.download(store, source, None, None).await.unwrap());
+        assert!(
+            !row.download(store, source, None, None, false)
+                .await
+                .unwrap()
+        );
     }
     let count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action='firmware.fetched'")
@@ -115,6 +127,18 @@ async fn seed(store: &Store) {
         VALUES (1,'192.0.2.1',1,'tachyon','TNA-301','ap',NULL,'a',1,zeroblob(32),'a','1.12.3.55002'),
         (2,'192.0.2.2',1,'tachyon','TNA-303X','cpe',1,'b',1,zeroblob(32),'b','1.12.3.55002');")
         .execute(&store.database).await.unwrap();
+}
+
+/// The first ramp step gives 30 minutes from the window start, or from now in an open window.
+fn assert_first_ramp(cutoff: i64, start: i64) {
+    let now = jiff::Timestamp::now().as_millisecond();
+    let minute = now - now.rem_euclid(60_000);
+    assert!(
+        [minute, minute - 60_000]
+            .iter()
+            .any(|anchor| start.max(*anchor) + 30 * 60_000 == cutoff),
+        "cutoff {cutoff} start {start} now {now}"
+    );
 }
 
 async fn schedule(store: &Store) {
@@ -324,40 +348,6 @@ async fn confirmation_stop_and_rollback_protect_approvals() {
 }
 
 #[tokio::test]
-async fn discovery_cannot_approve_an_incomplete_download() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = open(dir.path()).await;
-    let source = SOURCES[0];
-    let rows = source.parse(&source.families()[0], TNA).unwrap();
-    let row = &rows[0];
-    row.discover(&store).await.unwrap();
-    let name = binary_name(source, &row.url).unwrap();
-    assert!(
-        row.install(&store, None, name, response("truncated"), None)
-            .await
-            .is_err()
-    );
-    let app = router(store.clone()).layer(Extension(Admin::for_test()));
-    let (_, catalog) = call(app.clone(), "GET", "/api/firmware/releases", None).await;
-    let family = &catalog["families"][0];
-    assert_eq!(family["releases"][0]["downloaded"], false);
-    assert!(family["target"].is_null());
-    let pin = json!({"vendor":"tachyon","family":"tna-30x","version":row.version});
-    assert_eq!(
-        call(app.clone(), "POST", TARGETS, Some(pin)).await.0,
-        StatusCode::NOT_FOUND
-    );
-    let _busy = store.fetch_permit.acquire().await.unwrap();
-    assert_eq!(
-        call(app, "POST", "/api/firmware/fetch", Some(json!({})))
-            .await
-            .0,
-        StatusCode::TOO_MANY_REQUESTS
-    );
-    assert_eq!(std::fs::read_dir(&store.directory).unwrap().count(), 0);
-}
-
-#[tokio::test]
 async fn shutdown_interrupts_the_initial_wait() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;
@@ -471,10 +461,16 @@ async fn cutoff_freezes_scheduled_rollout_and_preview_uses_current_schedule() {
         .await
         .unwrap();
     assert_eq!(rollout.ramp_ordinal, 1);
-    assert_eq!(
-        rollout.cutoff_utc_ms,
-        rollout.start_utc_ms.unwrap() + 105 * 60 * 1_000
-    );
+    // A new artifact has no verified window. The first ramp step limits the cutoff.
+    assert_first_ramp(rollout.cutoff_utc_ms, rollout.start_utc_ms.unwrap());
+    store.database.close().await;
+    drop(store);
+    let store = open(dir.path()).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let restarted = crate::firmware::rollout::load(&store.database, id)
+        .await
+        .unwrap();
+    assert_eq!(restarted.cutoff_utc_ms, rollout.cutoff_utc_ms);
     let decision = crate::firmware::rollout::next_dispatch(
         &store.database,
         id,
@@ -526,10 +522,26 @@ async fn corrupt_artifact_and_changed_membership_fail_closed() {
         StatusCode::CONFLICT
     );
     std::fs::write(&path, b"abc").unwrap();
-    assert_eq!(
-        call(app.clone(), "POST", AUTO, Some(json!({}))).await.0,
-        StatusCode::CREATED
-    );
+    let (status, created) = call(app.clone(), "POST", AUTO, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = created["id"].as_i64().unwrap();
+    let rollout = crate::firmware::rollout::load(&store.database, id)
+        .await
+        .unwrap();
+    let ready = || crate::firmware::rollout::web::plan_artifacts_ready(&store, &rollout);
+    assert!(ready().await);
+    // A queued digest that is lost or replaced before the window starts blocks the first claim.
+    std::fs::remove_file(&path).unwrap();
+    assert!(!ready().await);
+    std::fs::write(&path, b"bad").unwrap();
+    assert!(!ready().await);
+    std::fs::write(&path, b"abc").unwrap();
+    let beta = json!({"vendor":"tachyon","family":"tna-30x","version":"1.15.2.55273"});
+    call(app.clone(), "POST", TARGETS, Some(beta)).await;
+    assert!(!ready().await);
+    let follow = json!({"vendor":"tachyon","family":"tna-30x","version":null});
+    call(app.clone(), "POST", TARGETS, Some(follow)).await;
+    assert!(ready().await);
     sqlx::query("UPDATE devices SET verified_serial=NULL WHERE id=1")
         .execute(&store.database)
         .await
@@ -591,7 +603,7 @@ async fn automatic_windows_keep_the_reserve_and_use_verified_history() {
     let (_, preview) = call(app.clone(), "GET", PREVIEW, None).await;
     let win = &preview["window"];
     let start = win["start_utc_ms"].as_i64().unwrap();
-    assert_eq!(win["cutoff_utc_ms"], start + 105 * 60_000);
+    assert_first_ramp(win["cutoff_utc_ms"].as_i64().unwrap(), start);
     assert_eq!(preview["curve"]["planned"], 1);
     assert_eq!(preview["groups"][0]["planned_count"], 1);
     assert_eq!(preview["groups"][1]["planned_count"], 0);
@@ -605,15 +617,23 @@ async fn automatic_windows_keep_the_reserve_and_use_verified_history() {
          UPDATE firmware_rollouts SET status='cancelled';",
     ).execute(&store.database).await.unwrap();
     let (_, cancelled) = call(app.clone(), "GET", PREVIEW, None).await;
-    assert!(cancelled["window"]["start_utc_ms"].as_i64().unwrap() > start);
+    let next = cancelled["window"]["start_utc_ms"].as_i64().unwrap();
+    assert!(next > start);
     assert_eq!(cancelled["curve"]["planned"], 1);
+    // A cancelled window is not verified history. The first ramp step still applies.
+    assert_eq!(cancelled["window"]["cutoff_utc_ms"], next + 30 * 60_000);
     sqlx::query("UPDATE firmware_rollouts SET status='complete'")
         .execute(&store.database)
         .await
         .unwrap();
     let (_, completed) = call(app.clone(), "GET", PREVIEW, None).await;
     assert_eq!(completed["curve"]["planned"], 2);
-    assert_eq!(completed["window"], cancelled["window"]);
+    assert_eq!(
+        completed["window"]["window_key"],
+        cancelled["window"]["window_key"]
+    );
+    // One completed verified window moves the artifact to the second ramp step.
+    assert_eq!(completed["window"]["cutoff_utc_ms"], next + 105 * 60_000);
     sqlx::query("UPDATE firmware_rollout_devices SET artifact_sha256=?")
         .bind("b".repeat(64))
         .execute(&store.database)
@@ -621,6 +641,7 @@ async fn automatic_windows_keep_the_reserve_and_use_verified_history() {
         .unwrap();
     let (_, changed) = call(app, "GET", PREVIEW, None).await;
     assert_eq!(changed["curve"]["planned"], 1);
+    assert_eq!(changed["window"]["cutoff_utc_ms"], next + 30 * 60_000);
 }
 mod cambium_source;
 mod wave_source;

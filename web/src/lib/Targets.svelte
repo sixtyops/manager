@@ -1,6 +1,6 @@
 <script>
   import { api, time, VENDOR_LABEL } from './api';
-  import { choices } from './releases';
+  import { choices, verifying } from './releases';
   import Confirm from './Confirm.svelte';
   let { catalog, refresh, vendor = $bindable(), family = $bindable() } = $props();
   let showBetas = $state(false);
@@ -9,7 +9,7 @@
   const vendors = $derived([...new Set(visible.map((f) => f.vendor))]);
   const stored = (f) => (f.target?.pinned ? f.target.version : 'follow');
   const listed = (image) =>
-    showBetas || image.current || (image.downloaded && image.channel !== 'beta');
+    showBetas || image.current || image.pending || (image.downloaded && image.channel !== 'beta');
   const active = $derived(vendors.includes(vendor) ? vendor : vendors[0]);
   function focusFamily(node, matched) {
     if (matched) {
@@ -39,6 +39,12 @@
     error = $state('');
   let pinning = $state(false),
     security = $state(false);
+  // Refresh while a pinned image downloads. The server binds the SHA-256 after verification.
+  $effect(() => {
+    if (!verifying(catalog)) return;
+    const timer = setInterval(refresh, 5000);
+    return () => clearInterval(timer);
+  });
   async function save(f, change) {
     busy = true;
     try {
@@ -71,14 +77,16 @@
     );
   }
   function select(f, image) {
-    pinning = !image.follow && (f.min_days_between_updates ?? 0) > 0;
+    pinning = !image.follow && image.downloaded && (f.min_days_between_updates ?? 0) > 0;
     security = false;
     const downgrade = !!image.requires_downgrade;
     const label = image.follow
       ? 'Follow latest stable'
       : downgrade
         ? 'Confirm downgrade'
-        : 'Pin version';
+        : image.downloaded
+          ? 'Pin version'
+          : 'Download and pin';
     const detail =
       f.label +
       ' · ' +
@@ -87,6 +95,9 @@
       (downgrade
         ? 'Pin this exact version. It is older than a running radio or the current release. Downgrading may reset settings. '
         : '') +
+      (image.downloaded || image.follow
+        ? ''
+        : 'Manager downloads and verifies the image first. Rollouts wait until it passes. ') +
       'This does not arm the rollout.';
     dialog.ask(
       downgrade ? 'Downgrade to ' + image.version + '?' : 'Change firmware target?',
@@ -95,9 +106,9 @@
       () =>
         save(f, {
           version: image.follow ? null : image.version,
-          expected_sha256: image.follow ? undefined : image.sha256,
+          expected_sha256: image.follow || !image.downloaded ? undefined : image.sha256,
           allow_downgrade: downgrade,
-          security_override: !image.follow && security,
+          security_override: pinning && security,
         }),
       downgrade,
     );
@@ -169,7 +180,7 @@
                 const picker = event.currentTarget;
                 const image = shown.find((o) => (o.follow ? 'follow' : o.version) === picker.value);
                 picker.value = current;
-                if (!image || !image.downloaded || image.current) return;
+                if (!image || image.current || image.pending === 'downloading') return;
                 if (image.follow)
                   select(f, { follow: true, version: latest.version, sha256: latest.sha256 });
                 else select(f, image);
@@ -188,12 +199,14 @@
               {#each shown.filter((o) => !o.follow) as image}
                 <option
                   value={image.version}
-                  disabled={!image.downloaded}
+                  disabled={image.pending === 'downloading'}
                   selected={f.target?.pinned && f.target.version === image.version}
                 >
-                  {image.downloaded
-                    ? 'Pinned: ' + image.version + (image.requires_downgrade ? ' (downgrade)' : '')
-                    : image.version + ' · not downloaded'}
+                  {image.pending
+                    ? 'Pinned: ' + image.version
+                    : image.downloaded
+                      ? 'Pinned: ' + image.version + (image.requires_downgrade ? ' (downgrade)' : '')
+                      : image.version + ' · download and pin'}
                 </option>
               {/each}
               {#if f.target?.pinned && !shown.some((o) => !o.follow && o.version === f.target.version)}
@@ -202,6 +215,19 @@
             </select>
             {#if f.target?.pinned && latest && latest.version !== f.target.version}
               <small>Latest: {latest.version}</small>
+            {/if}
+            {#if f.target?.verification_state === 'downloading'}
+              <small role="status">Downloading</small>
+            {:else if f.target?.verification_state === 'verify_failed'}
+              <small class="gold" role="alert" title={f.target.verification_error}>Verify failed</small>
+              <button
+                disabled={busy}
+                title={f.target.verification_error}
+                onclick={() =>
+                  save(f, { version: f.target.version, allow_downgrade: f.target.downgrade_confirmed })}
+              >
+                Retry download
+              </button>
             {/if}
             {#if f.target?.downgrade_confirmed}<small
                 class="gold"
@@ -229,7 +255,7 @@
                 {/each}
               </select>
             </label>
-            {#if f.target?.pinned && days > 0}
+            {#if f.target?.pinned && days > 0 && f.target.verification_state === 'verified'}
               <label>
                 <input
                   type="checkbox"

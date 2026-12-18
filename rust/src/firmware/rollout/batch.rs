@@ -180,6 +180,18 @@ pub(super) async fn execute_wave(
     if rollout.scheduled {
         super::present::check_dispatch_weather(store).await?;
     }
+    if rollout.status == Status::Queued && !super::web::plan_artifacts_ready(store, &rollout).await
+    {
+        hold(
+            &store.database,
+            id,
+            Some(first_candidate.device_id),
+            "ineligible",
+        )
+        .await
+        .map_err(|error| err_response(&error))?;
+        return Ok(());
+    }
     let mut eligible = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         if dispatch::head_is_eligible(

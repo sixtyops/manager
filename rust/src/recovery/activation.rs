@@ -264,11 +264,23 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
 
 async fn restore_targets(conn: &mut SqliteConnection, version: i64) -> Result<(), sqlx::Error> {
     let sql = if version >= 46 {
-        "INSERT INTO main.firmware_family_targets
-            (vendor,family,pin,allow_downgrade,min_days_between_updates,security_override)
-         SELECT vendor,family,pin,allow_downgrade,min_days_between_updates,security_override
-         FROM backup.firmware_family_targets;
-         INSERT INTO main.restored_firmware_successes (device_id, last_success_at)
+        let targets = if version >= 49 {
+            // Restored releases are not trusted. Fetch and verify each pending image again.
+            "INSERT INTO main.firmware_family_targets
+                (vendor,family,pin,allow_downgrade,min_days_between_updates,security_override,
+                 pending_version,pending_checksum,pending_state,pending_generation)
+             SELECT vendor,family,pin,allow_downgrade,min_days_between_updates,security_override,
+                 pending_version,pending_checksum,
+                 CASE WHEN pending_version IS NOT NULL THEN 'downloading' END,pending_generation+1
+             FROM backup.firmware_family_targets;"
+        } else {
+            "INSERT INTO main.firmware_family_targets
+                (vendor,family,pin,allow_downgrade,min_days_between_updates,security_override)
+             SELECT vendor,family,pin,allow_downgrade,min_days_between_updates,security_override
+             FROM backup.firmware_family_targets;"
+        };
+        sqlx::raw_sql(targets).execute(&mut *conn).await?;
+        "INSERT INTO main.restored_firmware_successes (device_id, last_success_at)
          SELECT a.device_id, max(a.updated_at)
          FROM backup.firmware_attempts a JOIN main.devices d ON d.id = a.device_id
          WHERE a.state = 'succeeded'

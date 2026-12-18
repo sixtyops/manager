@@ -591,7 +591,7 @@ mod batch;
 mod cadence;
 #[cfg(test)]
 pub(crate) use cadence::reason as cadence_reason;
-mod web;
+pub(super) mod web;
 mod worker;
 pub(crate) use web::{
     cancel_rollout, create_rollout, get_rollout, list_rollouts, resume_rollout, step_rollout,
