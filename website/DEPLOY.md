@@ -6,16 +6,18 @@ Static site served from S3 via CloudFront. No build step.
 
 ```
 website/
-├── index.html          # Single-page site (features, pricing, download)
-├── billing.html        # Stripe Customer Portal page
+├── index.html          # Single-page site
+├── terms.html
+├── privacy.html
 ├── 404.html            # Error page
 ├── infra.yml           # CloudFormation (S3 + CloudFront + clean URLs)
 └── assets/
-    ├── css/custom.css
-    └── js/main.js
+    ├── favicon.svg
+    ├── css/site.css
+    └── js/main.js      # Copy buttons only
 ```
 
-CDN dependencies (no npm/bundler): Tailwind CSS, Alpine.js, Google Fonts.
+No build step, no CDN dependencies. The site makes no third-party requests.
 
 ## Initial Setup
 
@@ -48,7 +50,7 @@ aws cloudformation deploy \
 This creates:
 - S3 bucket (private, CloudFront-only access via OAC)
 - CloudFront distribution with HTTP/2+3, TLS 1.2+
-- CloudFront Function for clean URLs (`/billing` → `/billing.html`) and www redirect
+- CloudFront Function for clean URLs (`/terms` → `/terms.html`) and www redirect
 - Custom error pages (403/404 → `/404.html`)
 
 ### 3. DNS
@@ -98,8 +100,3 @@ aws s3 sync website/ s3://sixtyops.net/ \
 Automatic on push to `main` when `website/` files change. See `.github/workflows/deploy-website.yml`.
 
 Manual deploy: Actions → Deploy Website → Run workflow.
-
-## Still Needs Hooking Up
-
-- **Email**: `hello@sixtyops.net` needs a mailbox or forward
-- **Billing portal**: Lambda for Stripe Customer Portal session creation
