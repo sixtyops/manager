@@ -189,7 +189,7 @@ jobs:
           workspaces: rust
       - name: Build acceptance probes
         run: |
-          cargo build --locked --all-features \
+          cargo build --locked \
             --example backup_clock_probe --example executor_recovery_probe \
             --example queue_claim_probe --example tachyon_ntp_probe \
             --example tachyon_read_probe --example tachyon_ntp_bench
