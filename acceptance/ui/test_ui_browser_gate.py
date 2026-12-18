@@ -56,6 +56,16 @@ def _launch_browser(p):
         raise
 
 
+@pytest.fixture(scope="session")
+def chromium_browser():
+    with sync_playwright() as playwright:
+        browser = _launch_browser(playwright)
+        try:
+            yield browser
+        finally:
+            browser.close()
+
+
 def _assert_axe_clean(page, label: str) -> None:
     results = Axe().run(page, options=WCAG_AA_OPTIONS)
     violations = results.response.get("violations", [])
@@ -73,7 +83,7 @@ def _assert_axe_clean(page, label: str) -> None:
     issue="https://github.com/sixtyops/manager/issues/1499",
 )
 @pytest.mark.parametrize("width,height", VIEWPORTS)
-def test_console(manager, admin_client, width, height):
+def test_console(manager, admin_client, width, height, chromium_browser):
     from playwright.sync_api import expect
 
     from acceptance.test_inventory import verify_inventory_recovery
@@ -102,222 +112,220 @@ def test_console(manager, admin_client, width, height):
     assert "unsafe-inline" not in shell.headers["content-security-policy"]
     assert '<script src="/static/start.js">' in shell.text
     assert admin_client.get("/static/missing.js").status_code == 404
-    with sync_playwright() as playwright:
-        browser = _launch_browser(playwright)
-        try:
-            scheme = "dark" if width in (466, 1280) else "light"
-            context = browser.new_context(
-                color_scheme=scheme,
-                viewport={"width": width, "height": height}, timezone_id="America/Chicago",
-            )
-            context.add_cookies([{
-                "name": "session_id",
-                "value": admin_client.cookies["session_id"],
-                "url": manager.url,
-            }])
-            page = context.new_page()
-            page.set_default_timeout(5000)
-            errors = []
-            page.on("pageerror", lambda error: errors.append(str(error)))
-            page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
-            page.on("response", lambda res: errors.append(res.url) if res.status >= 400 else None)
-            page.add_init_script("""
-                window.policyErrors = [];
-                document.addEventListener("securitypolicyviolation", e => policyErrors.push(e.violatedDirective));
-            """)
-            page.goto(f"{manager.url}/next", wait_until="networkidle")
-            expect(page).to_have_url(f"{manager.url}/")
+    scheme = "dark" if width in (466, 1280) else "light"
+    context = chromium_browser.new_context(
+        color_scheme=scheme,
+        viewport={"width": width, "height": height}, timezone_id="America/Chicago",
+    )
+    try:
+        context.add_cookies([{
+            "name": "session_id",
+            "value": admin_client.cookies["session_id"],
+            "url": manager.url,
+        }])
+        page = context.new_page()
+        page.set_default_timeout(5000)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+        page.on("response", lambda res: errors.append(res.url) if res.status >= 400 else None)
+        page.add_init_script("""
+            window.policyErrors = [];
+            document.addEventListener("securitypolicyviolation", e => policyErrors.push(e.violatedDirective));
+        """)
+        page.goto(f"{manager.url}/next", wait_until="networkidle")
+        expect(page).to_have_url(f"{manager.url}/")
+        assert not errors, errors
+        main = page.get_by_role("main")
+        nav = page.get_by_role("navigation", name="Main")
+
+        def click(name, root=main):
+            root.get_by_role("button", name=name, exact=True).click()
+
+        def check(label):
+            assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == scheme
+            title = {"Firmware": "Versions", "Backups": "Configuration backups", "Enabled schedule": "Overview", "Nightly rollout preview": "Options"}.get(label, label)
+            expect(main.get_by_role("heading", level=1)).to_have_text(title)
+            expect(main.get_by_role("status")).to_have_count(0)
+            expect(main.get_by_role("alert")).to_have_count(0)
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), label
+            assert not page.evaluate("window.policyErrors"), label
             assert not errors, errors
-            main = page.get_by_role("main")
-            nav = page.get_by_role("navigation", name="Main")
+            assert not page.locator('a[href^="/#"],a[href^="/next"]').count()
+            _assert_axe_clean(page, label)
+            if output := os.environ.get("MANAGER_UI_SCREENSHOT_DIR"):
+                Path(output).mkdir(parents=True, exist_ok=True)
+                name = label.lower().replace(" ", "-")
+                page.screenshot(path=str(Path(output) / f"console-{width}-{name}.png"), full_page=True)
 
-            def click(name, root=main):
-                root.get_by_role("button", name=name, exact=True).click()
-
-            def check(label):
-                assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == scheme
-                title = {"Firmware": "Versions", "Backups": "Configuration backups", "Enabled schedule": "Overview", "Nightly rollout preview": "Options"}.get(label, label)
-                expect(main.get_by_role("heading", level=1)).to_have_text(title)
-                expect(main.get_by_role("status")).to_have_count(0)
-                expect(main.get_by_role("alert")).to_have_count(0)
-                assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), label
-                assert not page.evaluate("window.policyErrors"), label
-                assert not errors, errors
-                assert not page.locator('a[href^="/#"],a[href^="/next"]').count()
-                _assert_axe_clean(page, label)
-                if output := os.environ.get("MANAGER_UI_SCREENSHOT_DIR"):
-                    Path(output).mkdir(parents=True, exist_ok=True)
-                    name = label.lower().replace(" ", "-")
-                    page.screenshot(path=str(Path(output) / f"console-{width}-{name}.png"), full_page=True)
-
-            expect(main.get_by_text("Schedule off")).to_be_visible()
-            check("Overview")
-            click("Global Stop", page)
-            page.keyboard.press("Escape")
-            assert admin_client.get("/api/config/stop").json()["stopped"] is False
-            for toggle, confirm, stopped in (
-                ("Global Stop", "Activate Global Stop", True),
-                ("Resume operations", "Resume operations", False),
-            ):
-                click(toggle, page)
-                dialog = page.get_by_role("dialog")
-                dialog.get_by_label("Reason").fill("Browser test")
-                click(confirm, dialog)
-                expect(dialog).not_to_be_visible()
-                assert admin_client.get("/api/config/stop").json()["stopped"] is stopped
-            expect(main.get_by_role("button", name="Review plan")).to_have_count(0)
-            expect(main.get_by_role("region", name="Activity")).to_have_count(0)
-            main.get_by_role("button", name="Config drift").click()
-            check("Config drift")
-            expect(nav.get_by_role("button", name="Config")).to_have_attribute("aria-current", "page")
-            page.emulate_media(reduced_motion="reduce")
-            nav.get_by_role("button", name="Firmware").press("Enter")
-            expect(nav.get_by_role("button", name="Firmware")).to_have_attribute("aria-current", "page")
-            expect(nav.locator("canvas")).to_be_hidden()
-            assert nav.evaluate("element => element.getAnimations({subtree: true}).length") == 0
-            page.emulate_media(reduced_motion="no-preference")
-            main.get_by_role("button", name="Review plan").click()
-            check("Plan review")
-            click("Overview", nav)
-            for label in ("Fleet", "Config", "Firmware"):
-                click(label, nav)
-                check(label)
-                if label == "Fleet":
-                    _button(main, "Filters").click()
-                    _button(main, "North ridge").click()
-                    expect(main.get_by_role("link", name="192.0.2.31")).to_be_visible()
-                    expect(main.get_by_role("link", name="192.0.2.32")).to_have_attribute("href", "https://192.0.2.32/")
-                    check(label)
-                if label == "Config":
-                    main.get_by_role("button", name="Unknown", exact=True).click()
-                    main.get_by_role("button", name="ntp 192.0.2.31").click()
-                    expect(main.get_by_text("Effective · all")).to_be_visible()
-                    check(label)
-            for label in ("Progress", "Options"):
-                click(label)
-                check(label)
-            expect(main.get_by_label("Firmware Hold (days)")).to_be_visible()
-            zone = main.get_by_role("combobox", name="Time zone", exact=True)
-            switch = main.get_by_role("switch", name="Scheduled firmware updates")
-            expect(zone).to_have_value("America/Chicago")
-            expect(switch).not_to_be_checked()
-            expect(main.get_by_role("button", name="Review changes")).to_be_disabled()
-            start_hour = _button(main, "Start Set hour")
-            start_hour.click()
-            picker = page.get_by_role("dialog", name="Start time")
-            wheel = picker.get_by_role("listbox", name="Hour")
-            expect(wheel).to_be_focused()
-            expect(picker.get_by_text("12:00 AM", exact=True)).to_be_visible()
-            click("PM", picker)
-            expect(picker.get_by_text("12:00 PM", exact=True)).to_be_visible()
-            _check(page, "Hour picker")
-            # Global Stop stays interactive while the hour picker is open.
-            page.get_by_role("button", name="Global Stop", exact=True).click()
-            stop = page.get_by_role("dialog", name="Activate Global Stop?")
-            expect(stop).to_be_visible()
-            click("Cancel", stop)
-            expect(stop).not_to_be_visible()
-            expect(picker).to_be_visible()
-            wheel.focus()
-            page.keyboard.press("Escape")
-            expect(start_hour).to_be_focused()
-            expect(main.get_by_role("button", name="Review changes")).to_be_disabled()
-            start_hour.click()
-            wheel.press("ArrowDown")
-            wheel.press("ArrowDown")
-            wheel.press("Enter")
-            expect(_button(main, "Start 2:00 AM")).to_be_visible()
-            click("End Set hour")
-            picker = page.get_by_role("dialog", name="End time")
-            picker.get_by_role("option", name="5:00", exact=True).click()
-            click("PM", picker)
-            click("Done", picker)
-            expect(_button(main, "End 5:00 PM")).to_be_visible()
-            expect(main.get_by_text("15 hours local time")).to_be_visible()
-            click("Start 2:00 AM")
-            click("PM", dialog)
-            dialog.get_by_role("listbox").press("End")
-            click("Done", dialog)
-            expect(main.get_by_text("18 hours local time · Ends next day")).to_be_visible()
-            click("Start 11:00 PM")
-            click("AM", dialog)
-            dialog.get_by_role("option", name="2:00", exact=True).click()
-            click("Done", dialog)
-            click("Tue")
-            switch.press("Space")
-            expect(switch).to_be_checked()
-            check("Options")
-            click("Review changes")
-            expect(dialog.get_by_text("Time zone · America/Chicago")).to_be_visible()
-            click("Cancel", dialog)
-            before = admin_client.get("/api/settings").json()["settings"]
-            assert before.get("timezone") in (None, "", "auto")
-            assert before.get("schedule_enabled") != "true"
-            click("Review changes")
-            expect(page.get_by_role("dialog")).to_contain_text("5:00 PM")
-            click("Save changes", page.get_by_role("dialog"))
-            expect(page.get_by_role("dialog")).not_to_be_visible()
-            saved = admin_client.get("/api/settings").json()["settings"]
-            assert saved["timezone"] == "America/Chicago"
-            assert saved["schedule_enabled"] == "true"
-            assert saved["schedule_days"] == "tue"
-            assert saved["schedule_start_hour"] == "2"
-            assert saved["schedule_end_hour"] == "17"
-            click("Overview", nav)
-            expect(main.get_by_text("2:00 AM → 5:00 PM")).to_be_visible()
-            expect(main.get_by_text("Last start before 4:45 PM")).to_be_visible()
-            expect(main.get_by_role("slider", name="Pace")).to_have_count(0)
-            check("Enabled schedule")
-            click("Firmware", nav)
-            click("Options")
-            bars = main.get_by_role("list", name="Estimated radios per night").locator("b")
-            expect(bars).to_have_text(["1", "2", "5", "15", "50", "127"])
-            patterns = main.get_by_role("group", name="Rollout pattern")
-            for label in ("Exponential", "Linear", "All in window"):
-                expect(_button(patterns, label).locator("svg[aria-hidden=true] path[d]")).to_be_visible()
-            click("All in window")
-            expect(bars).to_have_text(["200"])
-            click("Linear")
-            expect(bars).to_have_text(["5"] * 7)
-            check("Nightly rollout preview")
-            click("Review changes")
-            expect(dialog.get_by_text("Rollout curve · Linear")).to_be_visible()
-            click("Save changes", dialog)
+        expect(main.get_by_text("Schedule off")).to_be_visible()
+        check("Overview")
+        click("Global Stop", page)
+        page.keyboard.press("Escape")
+        assert admin_client.get("/api/config/stop").json()["stopped"] is False
+        for toggle, confirm, stopped in (
+            ("Global Stop", "Activate Global Stop", True),
+            ("Resume operations", "Resume operations", False),
+        ):
+            click(toggle, page)
+            dialog = page.get_by_role("dialog")
+            dialog.get_by_label("Reason").fill("Browser test")
+            click(confirm, dialog)
             expect(dialog).not_to_be_visible()
-            expect(main.get_by_role("button", name="Linear")).to_have_attribute("aria-pressed", "true")
-            assert admin_client.get("/api/settings").json()["settings"]["firmware_rollout_curve"] == "linear"
-            click("Overview", nav)
-            expect(main.get_by_text("Last start before 4:45 PM")).to_be_visible()
-            click("Firmware", nav)
-            click("Options")
-            zone.select_option("Europe/Paris")
-            click("Review changes")
-            expect(dialog.get_by_text("Time zone · Europe/Paris")).to_be_visible()
-            click("Save changes", dialog)
-            expect(dialog).not_to_be_visible()
-            page.reload(wait_until="networkidle")
-            expect(zone).to_have_value("Europe/Paris")
-            expect(switch).to_be_checked()
-            expect(main.get_by_role("button", name="Review changes")).to_be_disabled()
-            assert admin_client.get("/api/settings").json()["settings"]["timezone"] == "Europe/Paris"
-            click("Wed")
-            click("Review changes")
-            assert admin_client.put("/api/settings", json={"timezone": "UTC"}).status_code == 200
-            click("Save changes", dialog)
-            expect(dialog.get_by_role("alert")).to_contain_text("Settings changed")
-            click("Cancel", dialog)
-            current = admin_client.get("/api/settings").json()["settings"]
-            assert current["timezone"] == "UTC"
-            assert current["schedule_days"] == "tue"
+            assert admin_client.get("/api/config/stop").json()["stopped"] is stopped
+        expect(main.get_by_role("button", name="Review plan")).to_have_count(0)
+        expect(main.get_by_role("region", name="Activity")).to_have_count(0)
+        main.get_by_role("button", name="Config drift").click()
+        check("Config drift")
+        expect(nav.get_by_role("button", name="Config")).to_have_attribute("aria-current", "page")
+        page.emulate_media(reduced_motion="reduce")
+        nav.get_by_role("button", name="Firmware").press("Enter")
+        expect(nav.get_by_role("button", name="Firmware")).to_have_attribute("aria-current", "page")
+        expect(nav.locator("canvas")).to_be_hidden()
+        assert nav.evaluate("element => element.getAnimations({subtree: true}).length") == 0
+        page.emulate_media(reduced_motion="no-preference")
+        main.get_by_role("button", name="Review plan").click()
+        check("Plan review")
+        click("Overview", nav)
+        for label in ("Fleet", "Config", "Firmware"):
+            click(label, nav)
+            check(label)
+            if label == "Fleet":
+                _button(main, "Filters").click()
+                _button(main, "North ridge").click()
+                expect(main.get_by_role("link", name="192.0.2.31")).to_be_visible()
+                expect(main.get_by_role("link", name="192.0.2.32")).to_have_attribute("href", "https://192.0.2.32/")
+                check(label)
+            if label == "Config":
+                main.get_by_role("button", name="Unknown", exact=True).click()
+                main.get_by_role("button", name="ntp 192.0.2.31").click()
+                expect(main.get_by_text("Effective · all")).to_be_visible()
+                check(label)
+        for label in ("Progress", "Options"):
+            click(label)
+            check(label)
+        expect(main.get_by_label("Firmware Hold (days)")).to_be_visible()
+        zone = main.get_by_role("combobox", name="Time zone", exact=True)
+        switch = main.get_by_role("switch", name="Scheduled firmware updates")
+        expect(zone).to_have_value("America/Chicago")
+        expect(switch).not_to_be_checked()
+        expect(main.get_by_role("button", name="Review changes")).to_be_disabled()
+        start_hour = _button(main, "Start Set hour")
+        start_hour.click()
+        picker = page.get_by_role("dialog", name="Start time")
+        wheel = picker.get_by_role("listbox", name="Hour")
+        expect(wheel).to_be_focused()
+        expect(picker.get_by_text("12:00 AM", exact=True)).to_be_visible()
+        click("PM", picker)
+        expect(picker.get_by_text("12:00 PM", exact=True)).to_be_visible()
+        _check(page, "Hour picker")
+        # Global Stop stays interactive while the hour picker is open.
+        page.get_by_role("button", name="Global Stop", exact=True).click()
+        stop = page.get_by_role("dialog", name="Activate Global Stop?")
+        expect(stop).to_be_visible()
+        click("Cancel", stop)
+        expect(stop).not_to_be_visible()
+        expect(picker).to_be_visible()
+        wheel.focus()
+        page.keyboard.press("Escape")
+        expect(start_hour).to_be_focused()
+        expect(main.get_by_role("button", name="Review changes")).to_be_disabled()
+        start_hour.click()
+        wheel.press("ArrowDown")
+        wheel.press("ArrowDown")
+        wheel.press("Enter")
+        expect(_button(main, "Start 2:00 AM")).to_be_visible()
+        click("End Set hour")
+        picker = page.get_by_role("dialog", name="End time")
+        picker.get_by_role("option", name="5:00", exact=True).click()
+        click("PM", picker)
+        click("Done", picker)
+        expect(_button(main, "End 5:00 PM")).to_be_visible()
+        expect(main.get_by_text("15 hours local time")).to_be_visible()
+        click("Start 2:00 AM")
+        click("PM", dialog)
+        dialog.get_by_role("listbox").press("End")
+        click("Done", dialog)
+        expect(main.get_by_text("18 hours local time · Ends next day")).to_be_visible()
+        click("Start 11:00 PM")
+        click("AM", dialog)
+        dialog.get_by_role("option", name="2:00", exact=True).click()
+        click("Done", dialog)
+        click("Tue")
+        switch.press("Space")
+        expect(switch).to_be_checked()
+        check("Options")
+        click("Review changes")
+        expect(dialog.get_by_text("Time zone · America/Chicago")).to_be_visible()
+        click("Cancel", dialog)
+        before = admin_client.get("/api/settings").json()["settings"]
+        assert before.get("timezone") in (None, "", "auto")
+        assert before.get("schedule_enabled") != "true"
+        click("Review changes")
+        expect(page.get_by_role("dialog")).to_contain_text("5:00 PM")
+        click("Save changes", page.get_by_role("dialog"))
+        expect(page.get_by_role("dialog")).not_to_be_visible()
+        saved = admin_client.get("/api/settings").json()["settings"]
+        assert saved["timezone"] == "America/Chicago"
+        assert saved["schedule_enabled"] == "true"
+        assert saved["schedule_days"] == "tue"
+        assert saved["schedule_start_hour"] == "2"
+        assert saved["schedule_end_hour"] == "17"
+        click("Overview", nav)
+        expect(main.get_by_text("2:00 AM → 5:00 PM")).to_be_visible()
+        expect(main.get_by_text("Last start before 4:45 PM")).to_be_visible()
+        expect(main.get_by_role("slider", name="Pace")).to_have_count(0)
+        check("Enabled schedule")
+        click("Firmware", nav)
+        click("Options")
+        bars = main.get_by_role("list", name="Estimated radios per night").locator("b")
+        expect(bars).to_have_text(["1", "2", "5", "15", "50", "127"])
+        patterns = main.get_by_role("group", name="Rollout pattern")
+        for label in ("Exponential", "Linear", "All in window"):
+            expect(_button(patterns, label).locator("svg[aria-hidden=true] path[d]")).to_be_visible()
+        click("All in window")
+        expect(bars).to_have_text(["200"])
+        click("Linear")
+        expect(bars).to_have_text(["5"] * 7)
+        check("Nightly rollout preview")
+        click("Review changes")
+        expect(dialog.get_by_text("Rollout curve · Linear")).to_be_visible()
+        click("Save changes", dialog)
+        expect(dialog).not_to_be_visible()
+        expect(main.get_by_role("button", name="Linear")).to_have_attribute("aria-pressed", "true")
+        assert admin_client.get("/api/settings").json()["settings"]["firmware_rollout_curve"] == "linear"
+        click("Overview", nav)
+        expect(main.get_by_text("Last start before 4:45 PM")).to_be_visible()
+        click("Firmware", nav)
+        click("Options")
+        zone.select_option("Europe/Paris")
+        click("Review changes")
+        expect(dialog.get_by_text("Time zone · Europe/Paris")).to_be_visible()
+        click("Save changes", dialog)
+        expect(dialog).not_to_be_visible()
+        page.reload(wait_until="networkidle")
+        expect(zone).to_have_value("Europe/Paris")
+        expect(switch).to_be_checked()
+        expect(main.get_by_role("button", name="Review changes")).to_be_disabled()
+        assert admin_client.get("/api/settings").json()["settings"]["timezone"] == "Europe/Paris"
+        click("Wed")
+        click("Review changes")
+        assert admin_client.put("/api/settings", json={"timezone": "UTC"}).status_code == 200
+        click("Save changes", dialog)
+        expect(dialog.get_by_role("alert")).to_contain_text("Settings changed")
+        click("Cancel", dialog)
+        current = admin_client.get("/api/settings").json()["settings"]
+        assert current["timezone"] == "UTC"
+        assert current["schedule_days"] == "tue"
+        click("More", nav)
+        check("More")
+        for label in ("Activity history", "Backups", "Arming keys", "Users", "System settings"):
+            main.get_by_role("button", name=label).click()
+            check(label)
             click("More", nav)
-            check("More")
-            for label in ("Activity history", "Backups", "Arming keys", "Users", "System settings"):
-                main.get_by_role("button", name=label).click()
-                check(label)
-                click("More", nav)
-            assert not errors, errors
-        finally:
-            browser.close()
+        assert not errors, errors
+    finally:
+        context.close()
 
 
 @pytest.mark.known_bug(
@@ -325,7 +333,7 @@ def test_console(manager, admin_client, width, height):
     issue="https://github.com/sixtyops/manager/issues/1499",
 )
 @pytest.mark.parametrize("role", ["viewer", "operator"])
-def test_console_non_admin(manager, admin_client, admin_password, role):
+def test_console_non_admin(manager, admin_client, admin_password, role, chromium_browser):
     from playwright.sync_api import expect
 
     from acceptance.auth import login
@@ -340,12 +348,11 @@ def test_console_non_admin(manager, admin_client, admin_password, role):
     assert admin_client.post("/api/users", json={
         "username": role, "password": admin_password, "role": role,
     }).status_code == 200
-    with manager.client() as client, sync_playwright() as playwright:
+    with manager.client() as client:
         login(client, role, admin_password)
         assert client.get("/api/firmware/live").status_code == 403
-        browser = _launch_browser(playwright)
+        context = chromium_browser.new_context()
         try:
-            context = browser.new_context()
             context.add_cookies([{
                 "name": "session_id",
                 "value": client.cookies["session_id"],
@@ -388,7 +395,7 @@ def test_console_non_admin(manager, admin_client, admin_password, role):
             expect(page).to_have_url(f"{manager.url}/login")
             assert not errors, errors
         finally:
-            browser.close()
+            context.close()
 
 
 @pytest.fixture
@@ -402,21 +409,20 @@ def manager(target, request):
 
 
 @pytest.fixture
-def console_page(request, manager):
+def console_page(request, manager, chromium_browser):
     width, height = request.param
-    with sync_playwright() as playwright:
-        browser = _launch_browser(playwright)
-        try:
-            page = browser.new_page(viewport={"width": width, "height": height})
-            page.set_default_timeout(6500)
-            errors = []
-            page.on("pageerror", lambda error: errors.append(str(error)))
-            page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
-            page.on("response", lambda res: errors.append(res.url) if res.status >= 400 else None)
-            yield page
-            assert not errors, errors
-        finally:
-            browser.close()
+    context = chromium_browser.new_context(viewport={"width": width, "height": height})
+    try:
+        page = context.new_page()
+        page.set_default_timeout(6500)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+        page.on("response", lambda res: errors.append(res.url) if res.status >= 400 else None)
+        yield page
+        assert not errors, errors
+    finally:
+        context.close()
 
 
 def _button(page, name):
