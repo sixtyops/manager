@@ -1,8 +1,10 @@
 <script>
+  import { dismissOutside } from './dismiss';
   import { api } from './api';
   import { snoozeLabel } from './fleet';
+  import Icon from './Icon.svelte';
 
-  let { item, scope, admin, refresh } = $props();
+  let { item, scope, admin, refresh, icon = false, badge = true } = $props();
   let dialog = $state(),
     reason = $state(''),
     busy = $state(false),
@@ -29,33 +31,40 @@
 </script>
 
 {#if label}
-  <span class="snooze" title={label} aria-label={label} role="status">Snoozed</span>
+  {#if badge}<span class="snooze" title={label} aria-label={label} role="status">Snoozed</span>{/if}
   {#if admin}
     <button
       type="button"
-      class="iris"
+      class={icon ? 'iris icon-button snooze-button active' : 'iris'}
       disabled={busy}
+      title={icon ? label + ' — resume now' : undefined}
       aria-label={'Resume now for ' + name}
-      onclick={() => save()}
+      onclick={(e) => {
+        e.stopPropagation();
+        save();
+      }}
     >
-      Resume now
+      {#if icon}<Icon name="resume" />{:else}Resume now{/if}
     </button>
     {#if error}<span role="alert">{error}</span>{/if}
   {/if}
 {:else if admin}
   <button
     type="button"
-    class="iris"
+    class={icon ? 'iris icon-button snooze-button' : 'iris'}
+    title={icon ? 'Snooze updates' : undefined}
     aria-label={'Snooze updates for ' + name}
-    onclick={() => {
+    onclick={(e) => {
+      e.stopPropagation();
       reason = '';
       error = '';
       dialog.showModal();
     }}
   >
-    Snooze updates
+    {#if icon}<Icon name="snooze" />{:else}Snooze updates{/if}
   </button>
   <dialog
+  use:dismissOutside
     bind:this={dialog}
     aria-label={'Snooze updates for ' + name}
     oncancel={(e) => {
@@ -66,10 +75,10 @@
       <h2>Snooze updates for {name}</h2>
       <p>
         Pause scheduled firmware updates {scope === 'sites'
-          ? 'at this site'
+          ? 'for every device at this site'
           : item.role === 'ap'
             ? 'for this AP and its CPEs'
-            : 'for this device'}.
+            : 'for this device only'}.
       </p>
       <label>Reason (optional)<input maxlength="120" bind:value={reason} disabled={busy} /></label>
       {#if error}<p role="alert">{error}</p>{/if}
@@ -86,6 +95,14 @@
 {/if}
 
 <style>
+  .snooze-button {
+    justify-content: center;
+    width: 44px;
+    flex: none;
+  }
+  .snooze-button.active {
+    color: var(--warning-text);
+  }
   .snooze {
     font-size: 12px;
     padding: 1px 5px;

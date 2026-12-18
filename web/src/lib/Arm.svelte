@@ -1,4 +1,5 @@
 <script>
+  import { dismissOutside } from './dismiss';
   import { startLabel } from './work';
   import { armPlan } from './arming';
   import { api, time } from './api';
@@ -74,6 +75,7 @@
 {#if notice && stopped === false}<small aria-live="polite">{notice}</small>{/if}
 {#if error && !dialog?.open}<p role="alert">{error}</p>{/if}
 <dialog
+  use:dismissOutside
   bind:this={dialog}
   aria-label="Confirm arming"
   oncancel={(e) => {

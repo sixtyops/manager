@@ -1,4 +1,5 @@
 <script>
+  import { dismissOutside } from './dismiss';
   import { tick } from 'svelte';
   import { scheduleHour } from './api';
   import Icon from './Icon.svelte';
@@ -75,6 +76,7 @@
 {/if}
 
 <dialog
+  use:dismissOutside
   class="hour-picker"
   bind:this={dialog}
   onclose={() => opener.focus({ preventScroll: true })}
