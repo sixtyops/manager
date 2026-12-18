@@ -108,7 +108,7 @@ pub(crate) fn start_audit_syslog_forwarder(
                     "<{}>1 - manager audit - - {} {}\n",
                     128 + severity,
                     sd,
-                    action
+                    escape_controls(&action)
                 );
                 if *shutdown.borrow() {
                     return;
@@ -167,10 +167,24 @@ async fn wait_backoff(backoff: &mut Backoff, shutdown: &mut watch::Receiver<bool
 }
 
 fn sd_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
+    escape_controls(s)
+        .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace(']', "\\]")
 }
+
+fn escape_controls(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() {
+            escaped.extend(ch.escape_default());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
 async fn send(
     target: &SyslogTarget,
     udp: &mut Option<UdpSocket>,
@@ -202,6 +216,14 @@ async fn send(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn structured_data_escapes_controls_and_reserved_characters() {
+        assert_eq!(
+            sd_escape("line\n\u{1b}\u{85}\"]"),
+            r#"line\\n\\u{1b}\\u{85}\"\]"#
+        );
+    }
 
     #[tokio::test]
     async fn first_boot_skips_history_and_restart_sends_only_pending_rfc5424_events() {

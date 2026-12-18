@@ -200,12 +200,43 @@ pub(crate) async fn identify(
     verifier: &PinVerifier,
 ) -> Result<(), ReadError> {
     let request = client.get(format!("{base}/cgi.lua/status?type=system"));
-    // Only this credential-free status probe can receive a login challenge.
-    // The pinned reader handles the login and verifies the actual identity.
-    let (body, _) = match reply(request, verifier, false).await {
-        Err(ReadError::Authentication) => return Ok(()),
-        result => result?,
-    };
+    let response = request
+        .send()
+        .await
+        .map_err(|err| network_error(&err, verifier))?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(ReadError::Redirect);
+    }
+    if !matches!(status, StatusCode::OK | StatusCode::UNAUTHORIZED) {
+        return Err(ReadError::InvalidResponse);
+    }
+    let body = json_body(response, verifier).await?;
+    if body.get("statusCode").and_then(Value::as_u64) == Some(401)
+        && body.get("description").and_then(Value::as_str) == Some("Unauthorized")
+    {
+        return Ok(());
+    }
+    if status != StatusCode::OK {
+        return Err(ReadError::Authentication);
+    }
+    verify_public_system(body)
+}
+
+pub(crate) async fn identify_for_approved_discovery(
+    client: &Client,
+    base: &str,
+    verifier: &PinVerifier,
+) -> Result<(), ReadError> {
+    let request = client.get(format!("{base}/cgi.lua/status?type=system"));
+    match reply(request, verifier, false).await {
+        Ok((body, _)) => verify_public_system(body),
+        Err(ReadError::Authentication) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn verify_public_system(body: Map<String, Value>) -> Result<(), ReadError> {
     let status: SystemStatus =
         serde_json::from_value(Value::Object(body)).map_err(|_| ReadError::InvalidResponse)?;
     if status.system.model.trim().is_empty() || status.system.serial.trim().is_empty() {
@@ -369,7 +400,7 @@ async fn reply(
     verifier: &PinVerifier,
     authenticated: bool,
 ) -> Result<(Map<String, Value>, Option<HeaderValue>), ReadError> {
-    let mut response = request
+    let response = request
         .send()
         .await
         .map_err(|err| network_error(&err, verifier))?;
@@ -388,6 +419,17 @@ async fn reply(
     } else {
         token_cookie(response.headers())
     };
+    let body = json_body(response, verifier).await?;
+    if body.get("statusCode").and_then(Value::as_u64) == Some(401) {
+        return Err(auth_error(authenticated));
+    }
+    Ok((body, cookie))
+}
+
+async fn json_body(
+    mut response: reqwest::Response,
+    verifier: &PinVerifier,
+) -> Result<Map<String, Value>, ReadError> {
     if response
         .content_length()
         .is_some_and(|len| len > MAX_BODY as u64)
@@ -405,12 +447,7 @@ async fn reply(
         }
         body.extend_from_slice(&chunk);
     }
-    let body: Map<String, Value> =
-        serde_json::from_slice(&body).map_err(|_| ReadError::InvalidResponse)?;
-    if body.get("statusCode").and_then(Value::as_u64) == Some(401) {
-        return Err(auth_error(authenticated));
-    }
-    Ok((body, cookie))
+    serde_json::from_slice(&body).map_err(|_| ReadError::InvalidResponse)
 }
 
 fn token_cookie(headers: &HeaderMap) -> Option<HeaderValue> {

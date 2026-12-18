@@ -2,10 +2,12 @@ use std::net::SocketAddr;
 
 use tokio::time::Instant;
 
-use super::{PollDevice, PollResult};
+use super::{DeviceCredential, PollDevice, PollResult};
 use crate::{
     bootstrap::inventory::probe::{HTTP_PROBE_PORT, classify_https_failure},
-    read_contract::{Credential, DiscoveredIdentity, ReadError, ReadOutcome, Role, Target, tls},
+    read_contract::{
+        Credential, DiscoveredIdentity, Fingerprint, ReadError, ReadOutcome, Role, Target, tls,
+    },
     transport::Transport,
 };
 
@@ -38,7 +40,31 @@ pub(super) async fn classify_failure(
     PollResult::Failed(classify_https_failure(ip, port, error).await)
 }
 
-pub(super) async fn on_transport(
+pub(super) async fn read_target(
+    device: &PollDevice,
+    deadline: Instant,
+    approved_pin: Option<Fingerprint>,
+    secret: Option<&DeviceCredential>,
+) -> Result<(ReadOutcome, Option<DiscoveredIdentity>), ReadError> {
+    let ip = device.ip.parse().map_err(|_| ReadError::InvalidResponse)?;
+    let port = device
+        .target_port
+        .unwrap_or_else(|| device.pin_transport.port());
+    let credential = Credential {
+        username: secret.map_or("", |secret| secret.username.as_str()),
+        password: secret.map_or("", |secret| secret.password.as_str()),
+    };
+    let target = Target {
+        address: SocketAddr::new(ip, port),
+        approved_pin,
+        expected: &device.expected(),
+        deadline,
+    };
+    let poll = on_transport(device, target, &credential);
+    super::timeout_at_read(deadline, Box::pin(poll)).await?
+}
+
+async fn on_transport(
     device: &PollDevice,
     mut target: Target<'_>,
     credential: &Credential<'_>,
@@ -96,7 +122,12 @@ pub(super) async fn poll(
         return Ok((ReadOutcome::TrustPending(pending), None));
     };
     tokio::time::timeout_at(target.deadline, async {
-        let vendor = identify(target.address, pin).await?;
+        let challenge = if target.expected.role == Role::Cpe {
+            TachyonChallenge::VendorProtocol
+        } else {
+            TachyonChallenge::ApprovedDiscovery
+        };
+        let vendor = identify(target.address, pin, challenge).await?;
         // Peer discovery uses the parent AP's credentials. Stop before router login.
         if vendor == "mikrotik" && target.expected.role == Role::Cpe {
             return Err(ReadError::IdentityMismatch);
@@ -116,9 +147,16 @@ pub(super) async fn poll(
     .map_err(|_| ReadError::Deadline)?
 }
 
-async fn identify(
-    address: std::net::SocketAddr,
-    pin: crate::read_contract::Fingerprint,
+#[derive(Clone, Copy)]
+pub(super) enum TachyonChallenge {
+    VendorProtocol,
+    ApprovedDiscovery,
+}
+
+pub(super) async fn identify(
+    address: SocketAddr,
+    pin: Fingerprint,
+    challenge: TachyonChallenge,
 ) -> Result<&'static str, ReadError> {
     let (client, verifier) = tls::client(Some(pin))?;
     let base = format!("https://{address}");
@@ -158,7 +196,15 @@ async fn identify(
         Ok(false) | Err(ReadError::Redirect) => (),
         Err(error) => return Err(error),
     }
-    crate::tachyon_reader::identify(&client, &base, &verifier).await?;
+    match challenge {
+        TachyonChallenge::VendorProtocol => {
+            crate::tachyon_reader::identify(&client, &base, &verifier).await?;
+        }
+        TachyonChallenge::ApprovedDiscovery => {
+            crate::tachyon_reader::identify_for_approved_discovery(&client, &base, &verifier)
+                .await?;
+        }
+    }
     Ok("tachyon")
 }
 
@@ -306,7 +352,9 @@ mod tests {
         deprecated,
         reason = "The pinned reader uses ring for the static build."
     )]
-    async fn xavante(redirect_all: bool) -> (SocketAddr, crate::read_contract::Fingerprint) {
+    async fn xavante(
+        status_body: Option<&'static str>,
+    ) -> (SocketAddr, crate::read_contract::Fingerprint) {
         use base64::Engine as _;
         use sha2::{Digest, Sha256};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -357,8 +405,9 @@ mod tests {
                     }
                     let line = String::from_utf8_lossy(&request);
                     let path = line.split_whitespace().nth(1).unwrap_or("");
-                    let reply = if !redirect_all && path.starts_with("/cgi.lua/status") {
-                        let body = r#"{"statusCode":401,"description":"Unauthorized"}"#;
+                    let reply = if let Some(body) = status_body
+                        && path.starts_with("/cgi.lua/status")
+                    {
                         format!(
                             "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -376,10 +425,11 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_identifies_a_tachyon_switch_that_redirects_unknown_paths() {
-        let (address, pin) = xavante(false).await;
+        let (address, pin) =
+            xavante(Some(r#"{"statusCode":401,"description":"Unauthorized"}"#)).await;
         let vendor = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            super::identify(address, pin),
+            super::identify(address, pin, super::TachyonChallenge::VendorProtocol),
         )
         .await
         .unwrap();
@@ -388,10 +438,10 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_still_refuses_a_device_that_redirects_everything() {
-        let (address, pin) = xavante(true).await;
+        let (address, pin) = xavante(None).await;
         let vendor = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            super::identify(address, pin),
+            super::identify(address, pin, super::TachyonChallenge::VendorProtocol),
         )
         .await
         .unwrap();
@@ -399,10 +449,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generic_unauthorized_response_does_not_identify_tachyon() {
+        let (address, pin) = xavante(Some(r#"{"error":"Unauthorized"}"#)).await;
+        assert!(matches!(
+            super::identify(address, pin, super::TachyonChallenge::VendorProtocol).await,
+            Err(ReadError::Authentication)
+        ));
+    }
+
+    #[tokio::test]
     async fn authenticated_tachyon_read_still_refuses_a_redirect() {
         use crate::read_contract::{Credential, ExpectedIdentity, Role, Target};
 
-        let (address, pin) = xavante(true).await;
+        let (address, pin) = xavante(None).await;
         let expected = ExpectedIdentity {
             model: "TNS-100".into(),
             role: Role::Switch,

@@ -177,6 +177,7 @@ pub(super) fn parse_peers(document: &Value) -> Option<Vec<AssociatedPeer>> {
     Some(
         peers
             .iter()
+            .take(crate::read_contract::MAX_PEERS)
             .map(|peer| AssociatedPeer {
                 mac: peer
                     .get("mac")

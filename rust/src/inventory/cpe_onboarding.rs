@@ -57,6 +57,15 @@ impl Inventory {
         &self,
         input: AutoOnboardCpe<'_>,
     ) -> Result<Option<i64>, InventoryError> {
+        use super::observation::valid_device_text;
+
+        if !valid_device_text(input.model)
+            || input.verified.as_ref().is_some_and(|proof| {
+                !valid_device_text(&proof.serial) || !valid_device_text(&proof.firmware)
+            })
+        {
+            return Ok(None);
+        }
         let credential = Zeroizing::new(input.credential.to_vec());
         let mut tx = self.store.database.begin_with("BEGIN IMMEDIATE").await?;
         if !ap_current(&mut tx, &input).await? || onboard_blocked(&mut tx, &input).await? {

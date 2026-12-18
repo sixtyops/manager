@@ -18,7 +18,7 @@ use super::diag::json_key_summary;
 use super::identity::normalize_unicast_mac;
 use super::{Result, TOKEN};
 
-const MAX_PEERS: usize = 512;
+use crate::read_contract::MAX_PEERS;
 
 /// Parse a recognized wireless stations table from a Wave payload.
 ///
