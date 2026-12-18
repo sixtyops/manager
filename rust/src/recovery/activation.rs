@@ -267,7 +267,12 @@ async fn restore_targets(conn: &mut SqliteConnection, version: i64) -> Result<()
         "INSERT INTO main.firmware_family_targets
             (vendor,family,pin,allow_downgrade,min_days_between_updates,security_override)
          SELECT vendor,family,pin,allow_downgrade,min_days_between_updates,security_override
-         FROM backup.firmware_family_targets"
+         FROM backup.firmware_family_targets;
+         INSERT INTO main.restored_firmware_successes (device_id, last_success_at)
+         SELECT a.device_id, max(a.updated_at)
+         FROM backup.firmware_attempts a JOIN main.devices d ON d.id = a.device_id
+         WHERE a.state = 'succeeded'
+         GROUP BY a.device_id;"
     } else {
         "WITH pins AS (
              SELECT substr(key, length('firmware.target.') + 1) AS name, value
@@ -279,7 +284,19 @@ async fn restore_targets(conn: &mut SqliteConnection, version: i64) -> Result<()
          FROM pins;
          DELETE FROM main.settings WHERE key GLOB 'firmware.target.*.*';"
     };
-    sqlx::raw_sql(sql).execute(conn).await?;
+    sqlx::raw_sql(sql).execute(&mut *conn).await?;
+    if version >= 48 {
+        sqlx::query(
+            "INSERT INTO main.restored_firmware_successes (device_id, last_success_at)
+             SELECT s.device_id, s.last_success_at
+             FROM backup.restored_firmware_successes s JOIN main.devices d ON d.id = s.device_id
+             WHERE true
+             ON CONFLICT(device_id) DO UPDATE
+             SET last_success_at = max(last_success_at, excluded.last_success_at)",
+        )
+        .execute(conn)
+        .await?;
+    }
     Ok(())
 }
 
