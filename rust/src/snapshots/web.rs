@@ -101,9 +101,13 @@ fn attachment(content_type: &'static str, filename: &str, body: Vec<u8>) -> Resp
 
 async fn diff(
     State(store): State<SecretStore>,
+    Extension(actor): Extension<crate::auth::InventoryActor>,
     Path(ip): Path<IpAddr>,
     Form(versions): Form<Versions>,
 ) -> Result<Response, SnapshotError> {
+    if !actor.can_write() {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
     let ip = ip.to_canonical().to_string();
     let Some(diff) = store.config_diff(&ip, versions.a, versions.b).await? else {
         return Ok(reply(StatusCode::NOT_FOUND, "Config snapshot not found"));
@@ -126,23 +130,31 @@ async fn history(
 
 async fn latest(
     State(store): State<SecretStore>,
+    Extension(actor): Extension<crate::auth::InventoryActor>,
     Path(ip): Path<IpAddr>,
 ) -> Result<Response, SnapshotError> {
-    detail(&store, ip, None).await
+    detail(&store, &actor, ip, None).await
 }
 
 async fn snapshot(
     State(store): State<SecretStore>,
+    Extension(actor): Extension<crate::auth::InventoryActor>,
     Path((ip, id)): Path<(IpAddr, i64)>,
 ) -> Result<Response, SnapshotError> {
-    detail(&store, ip, Some(id)).await
+    detail(&store, &actor, ip, Some(id)).await
 }
 
+/// Config content (detail, diff, download, export) is writer-only.
+/// Viewers keep metadata-only `history`.
 async fn detail(
     store: &SecretStore,
+    actor: &crate::auth::InventoryActor,
     ip: IpAddr,
     id: Option<i64>,
 ) -> Result<Response, SnapshotError> {
+    if !actor.can_write() {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
     let ip = ip.to_canonical().to_string();
     let Some(snapshot) = store.config_snapshot(&ip, id).await? else {
         return Ok(reply(StatusCode::NOT_FOUND, "Config snapshot not found"));

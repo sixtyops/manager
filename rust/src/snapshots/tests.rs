@@ -394,7 +394,9 @@ async fn history_reads_paged_metadata_and_scrubbed_device_snapshots() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let router = crate::snapshots::web::router(store);
+    let router = crate::snapshots::web::router(store).layer(axum::Extension(
+        crate::auth::InventoryActor::admin_for_test(),
+    ));
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
 
     #[expect(deprecated, reason = "The test uses the workspace ring provider.")]
@@ -449,6 +451,58 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Value {
     let response = client.get(url).send().await.unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     serde_json::from_str(&response.text().await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn config_content_reads_require_writer_and_history_stays_viewer_readable() {
+    use crate::auth::InventoryActor;
+
+    let root = tempfile::tempdir().unwrap();
+    let (store, _) = verified_store(root.path(), &Admin::for_test()).await;
+    let first = save(
+        &store,
+        10,
+        export(EXPORT, json!({"users": [{"username": "a"}]})),
+    )
+    .await
+    .unwrap();
+    let second = save(
+        &store,
+        20,
+        export(EXPORT, json!({"users": [{"username": "b"}]})),
+    )
+    .await
+    .unwrap();
+    let client = test_http_client();
+    let cases = [
+        (
+            InventoryActor::viewer_for_test(),
+            reqwest::StatusCode::FORBIDDEN,
+        ),
+        (InventoryActor::for_test(), reqwest::StatusCode::OK),
+        (InventoryActor::admin_for_test(), reqwest::StatusCode::OK),
+    ];
+    for (actor, expected) in cases {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = crate::snapshots::web::router(store.clone()).layer(axum::Extension(actor));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let device = format!("http://{address}/api/configs/192.0.2.1");
+
+        let history = client.get(&device).send().await.unwrap();
+        assert_eq!(history.status(), reqwest::StatusCode::OK);
+        for path in [
+            "/latest".to_owned(),
+            format!("/snapshot/{}", first.id),
+            format!("/diff?a={}&b={}", first.id, second.id),
+        ] {
+            let response = client.get(format!("{device}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+        }
+
+        server.abort();
+        let _ = server.await;
+    }
 }
 
 #[tokio::test]

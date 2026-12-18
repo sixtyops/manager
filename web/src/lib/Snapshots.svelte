@@ -32,13 +32,15 @@
   }
 </script>
 
-<div class="between wrap">
-  <button class="iris" aria-expanded={open} onclick={() => (open = !open)}>View config</button>
-  {#if !viewer}<button disabled={busy} onclick={backup}>Back up config</button>{/if}
-</div>
+{#if !viewer}
+  <div class="between wrap">
+    <button class="iris" aria-expanded={open} onclick={() => (open = !open)}>View config</button>
+    <button disabled={busy} onclick={backup}>Back up config</button>
+  </div>
+{/if}
 {#if error}<p role="alert">{error}</p>{/if}
 {#if notice}<p>{notice}</p>{/if}
-{#if open}
+{#if open && !viewer}
   <Load load={() => api(`configs/${ip}`)} label="backup history">
     {#snippet children(data, refresh)}
       <div class="between wrap">
