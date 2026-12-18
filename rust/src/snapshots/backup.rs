@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 use crate::{
     auth::{self, AuthError},
     bootstrap::write_gate::SharedWritePermit,
+    devices::registry::SUPPORTED_MODELS,
     queue::{
         ClaimWriter, ClockReading, Lease, LeaseRequest, Queue, QueueError,
         backup::{BackupFailure, BackupOutcome, BackupStatus},
@@ -480,16 +481,51 @@ fn report_task(result: &Result<(), tokio::task::JoinError>) {
     }
 }
 
+/// Backup eligibility generated from the model registry: one clause per
+/// `supports_backup` model and its roles. `column` prefixes each device
+/// column, for example `"d."`. Register a model there; do not edit this.
+fn backup_eligibility(column: &str) -> String {
+    let clauses: Vec<String> = SUPPORTED_MODELS
+        .iter()
+        .filter(|spec| spec.supports_backup)
+        .map(|spec| {
+            let roles: Vec<String> = spec
+                .roles
+                .iter()
+                .map(|role| format!("'{}'", role.key()))
+                .collect();
+            format!(
+                "({column}vendor = '{}' COLLATE NOCASE AND {column}model = '{}' COLLATE NOCASE AND {column}role IN ({}))",
+                spec.vendor,
+                spec.model,
+                roles.join(", "),
+            )
+        })
+        .collect();
+    if clauses.is_empty() {
+        return "0".to_owned();
+    }
+    format!("({})", clauses.join(" OR "))
+}
+
+/// Wrap `before` and `after` around the generated backup eligibility filter.
+/// Callers pass literals and the filter comes from registry constants, so the
+/// string holds no external input.
+fn backup_sql(before: &str, column: &str, after: &str) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(format!("{before}{}{after}", backup_eligibility(column)))
+}
+
 async fn target(conn: &mut sqlx::SqliteConnection, ip: IpAddr) -> sqlx::Result<Option<Device>> {
-    sqlx::query_as(
+    sqlx::query_as(backup_sql(
         "SELECT id, vendor, site_id, model, role, poll_revision, secret_id, secret_version,
                 verified_serial, pinned_fingerprint
          FROM devices JOIN secret_versions USING (secret_id)
-         WHERE ip = ? AND role IN ('ap', 'cpe')
-           AND vendor IN ('tachyon', 'cambium', 'ubiquiti') COLLATE NOCASE AND pending_fingerprint IS NULL
+         WHERE ip = ? AND ",
+        "",
+        " AND pending_fingerprint IS NULL
            AND pinned_fingerprint IS NOT NULL AND length(verified_serial) > 0
            AND version = secret_version AND state = 'verified'",
-    )
+    ))
     .bind(ip.to_string())
     .fetch_optional(conn)
     .await
