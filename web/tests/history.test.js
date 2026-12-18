@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { shortTime } from '../src/lib/api.js';
 import { elapsed, historyRow, outcomes, targetGroups } from '../src/lib/history.js';
 
 const start = '2026-12-16T11:25:00Z';
@@ -17,7 +18,7 @@ test('limit completion to the scheduled window and time actual attempts', () => 
   const row = historyRow(rollout);
   assert.equal(row.label, 'Window complete');
   assert.equal(row.duration, '7 min');
-  assert.equal(row.family, 'TNA-30X');
+  assert.equal(row.family, 'tna-30x');
   assert.equal(row.target, '1.15.2');
   assert.equal(elapsed(null, end), '');
   assert.equal(elapsed(end, start), '');
@@ -75,4 +76,13 @@ test('group by vendor, family and target across models and put problems first', 
   assert.equal(groups[1].held, 1);
   assert.equal(groups[1].target, '1.15.3');
   assert.equal(members[0].device_id, 0);
+});
+
+test('short time shows month, day and time, and the year only when it differs', () => {
+  const now = new Date();
+  const same = new Date(now.getFullYear(), 11, 17, 12, 50);
+  assert.match(shortTime(same.getTime()), /^Dec 17, 12:50\sPM$/);
+  const old = new Date(now.getFullYear() - 1, 11, 17, 12, 50);
+  assert.match(shortTime(old.getTime()), /^Dec 17, \d{4}, 12:50/);
+  assert.equal(shortTime(null), 'Unknown');
 });

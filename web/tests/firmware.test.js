@@ -25,10 +25,17 @@ test('a beta radio can downgrade to the current latest stable once', () => {
   assert.equal(choices(catalog).length, 1);
 });
 
-test('a pinned release has just one action for the latest stable version', () => {
+test('a pinned latest stable offers follow and marks the pin current', () => {
   assert.deepEqual(choices({ ...family, target: { ...stable, pinned: true } }), [
-    { ...stable, follow: true },
+    { ...stable, follow: true, current: false },
+    { ...stable, current: true },
   ]);
+});
+
+test('an unpinned family lists follow first and marks it current', () => {
+  const [first, ...rest] = choices({ ...family, target: stable });
+  assert.deepEqual(first, { ...stable, follow: true, current: true });
+  assert.deepEqual(rest, [{ ...stable, current: false }]);
 });
 
 test('derive approval facts only for matching radios and original filenames', () => {

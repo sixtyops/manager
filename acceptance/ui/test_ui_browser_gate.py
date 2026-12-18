@@ -778,7 +778,7 @@ def test_first_update(manager, admin_client, console_page):
     activity.click()
     _button(work, "Open Firmware →").click()
     expect(page.get_by_role("heading", name="Progress")).to_be_visible()
-    page.get_by_role("button", name="Rollout", expanded=False).click()
+    page.locator("button.summary[aria-expanded=false]").click()
     page.get_by_text("Timing and approval").click()
     expect(page.get_by_text("Armed by admin", exact=False)).to_be_visible()
     expect(page.get_by_role("table", name="Device results")).to_contain_text("192.0.2.31")
@@ -800,8 +800,8 @@ def test_first_update(manager, admin_client, console_page):
     page.locator("summary").filter(has_text="sysupgrade.bin").click()
     _button(page, "Manual rollout · 192.0.2.31").click()
     _button(dialog, "Create manual rollout").click()
-    manual = page.locator("section").filter(has_text="· Manual")
-    manual.get_by_role("button", name="Rollout", expanded=False).click()
+    manual = page.locator("section").filter(has_text="Manual")
+    manual.locator("button.summary[aria-expanded=false]").click()
     expect(_button(manual, "Step")).to_be_disabled()
     _button(manual, "Arm rollout").click()
     _button(dialog, "Verify and arm").click()
@@ -873,7 +873,7 @@ def test_first_update(manager, admin_client, console_page):
         )
         db.execute("DELETE FROM firmware_attempts WHERE id=?", (attempt.lastrowid,))
     _button(work, "Open Firmware →").click()
-    manual.get_by_role("button", name="Rollout", expanded=False).click()
+    manual.locator("button.summary[aria-expanded=false]").click()
     _button(manual, "Cancel rollout").click()
     _button(dialog, "Cancel rollout").click()
     expect(_button(manual, "Step")).to_have_count(0)
@@ -1051,6 +1051,10 @@ def test_overview_offline_cpes(manager, admin_client, console_page):
     site = {"id": 1, "name": "North ridge", "aps": [ap], "routers": [], "switches": [],
             "unlinked_cpes": [{"id": 3, "role": "cpe", "ip": "192.0.2.13", "status": "offline"}]}
     page.route("**/api/topology", lambda route: route.fulfill(json={"sites": [site]}))
+    page.route("**/api/firmware/releases", lambda route: route.fulfill(json={"families": [{
+        "vendor": "tachyon", "family": "tna-30x", "label": "Tachyon TNA-30x", "models": ["TNA-301"],
+        "device_count": 1, "releases": [],
+    }]}))
     page.goto(manager.url)
     main = page.get_by_role("main")
     step = page.get_by_role("region", name="Next step")
@@ -1234,10 +1238,10 @@ def test_fleet(manager, admin_client, console_page, scheme):
     }])
     page.route("**/api/firmware/releases", lambda route: route.fulfill(json={"families": [{
         "vendor": "cambium", "family": "epmp-ac", "label": "Cambium AC", "models": ["ePMP AC"],
-        "releases": [],
+        "device_count": 0, "releases": [],
     }, {
         "vendor": "tachyon", "family": "tna-30x", "label": "Tachyon TNA-30x", "models": ["TNA-301"],
-        "target": {"version": "1.15.1.55177", "pinned": True},
+        "device_count": 3, "target": {"version": "1.15.1.55177", "pinned": True},
         "latest_stable": {"version": "1.16.0.1"},
         "releases": [{"version": "1.16.0.1", "downloaded": True, "channel": "stable"}],
     }]}))
@@ -1367,16 +1371,17 @@ def test_fleet(manager, admin_client, console_page, scheme):
     radio = main.get_by_role("listitem").filter(has_text="ridge-cpe")
     radio.get_by_role("button", name="Change target for Tachyon", exact=False).click()
     expect(main.get_by_role("tab", name="Tachyon")).to_have_attribute("aria-selected", "true")
-    expect(main.get_by_text("Pinned target")).to_be_visible()
     picker = main.get_by_role("combobox", name="Target version for Tachyon TNA-30x")
     expect(picker).to_be_focused()
-    picker.select_option("1.16.0.1")
+    stored = picker.input_value()
+    picker.select_option("follow")
     expect(_button(page.get_by_role("dialog"), "Follow latest stable")).to_be_visible()
     page.keyboard.press("Escape")
-    expect(picker).to_have_value("Choose version")
+    expect(picker).to_have_value(stored)
     _check(page, "Linked firmware family")
-    main.get_by_role("tab", name="Tachyon").press("ArrowLeft")
-    expect(main.get_by_role("heading", name="Cambium AC")).to_be_visible()
+    expect(main.get_by_role("tab", name="Tachyon")).to_contain_text("· 3")
+    expect(main.get_by_role("tab", name="Cambium")).to_have_count(0)
+    expect(main.get_by_role("heading", name="Cambium AC")).to_have_count(0)
 
 
 @pytest.mark.parametrize("console_page", BROWSER_SIZES, indirect=True)
@@ -1527,14 +1532,14 @@ def test_history(manager, admin_client, console_page, scheme):
     for label in ("Versions", "Options", "Progress"):
         tab = page.get_by_role("button", name=label, exact=True)
         expect(tab.locator("svg[aria-hidden=true] path[d]")).to_be_visible()
-    held = page.get_by_role("button", name="Rollout 2")
+    held = page.locator("button.summary").filter(has_text="1 failed")
     expect(held).to_contain_text("1 failed")
     expect(page.get_by_role("button", name="Cancel rollout")).to_have_count(0)
     held.press("Enter")
     results = page.get_by_role("table", name="Device results")
     expect(results).to_contain_text("Failed")
-    failed_group = page.get_by_role("button", name="Tachyon TNA-30X")
-    verified_group = page.get_by_role("button", name="Ubiquiti WAVE")
+    failed_group = page.get_by_role("button", name="Tachyon tna-30x")
+    verified_group = page.get_by_role("button", name="Ubiquiti wave")
     expect(failed_group).to_have_attribute("aria-expanded", "true")
     expect(failed_group).to_contain_text("1 / 2")
     expect(verified_group).to_have_attribute("aria-expanded", "false")
@@ -1547,7 +1552,7 @@ def test_history(manager, admin_client, console_page, scheme):
     verified_group.click()
     expect(results).to_contain_text("Wave-Nano")
     expect(results.get_by_role("cell", name="Target 4.1.2")).to_be_visible()
-    complete = page.get_by_role("button", name="Rollout 1")
+    complete = page.locator("button.summary").filter(has_text="Window complete")
     expect(complete).to_contain_text("Window complete")
     expect(complete).to_contain_text("1 / 1 verified")
     expect(complete).to_contain_text("5 min")

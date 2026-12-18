@@ -21,7 +21,7 @@ export function historyRow(r, now) {
     cutoff,
     label,
     duration: elapsed(r.first_attempt_at, end),
-    family: r.family?.toUpperCase() || 'Multiple families',
+    family: r.family || 'Multiple families',
     target: r.target_version || 'Mixed versions',
   };
 }

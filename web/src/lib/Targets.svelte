@@ -3,7 +3,13 @@
   import { choices } from './releases';
   import Confirm from './Confirm.svelte';
   let { catalog, refresh, vendor = $bindable(), family = $bindable() } = $props();
-  const vendors = $derived([...new Set(catalog.families.map((f) => f.vendor))]);
+  let showBetas = $state(false);
+  const defaultPolicy = (f) => !f.target?.pinned && (f.min_days_between_updates ?? 0) === 0;
+  const visible = $derived(catalog.families.filter((f) => f.device_count > 0 || !defaultPolicy(f)));
+  const vendors = $derived([...new Set(visible.map((f) => f.vendor))]);
+  const stored = (f) => (f.target?.pinned ? f.target.version : 'follow');
+  const listed = (image) =>
+    showBetas || image.current || (image.downloaded && image.channel !== 'beta');
   const active = $derived(vendors.includes(vendor) ? vendor : vendors[0]);
   function focusFamily(node, matched) {
     if (matched) {
@@ -65,7 +71,7 @@
     );
   }
   function select(f, image) {
-    pinning = !image.follow;
+    pinning = !image.follow && (f.min_days_between_updates ?? 0) > 0;
     security = false;
     const downgrade = !!image.requires_downgrade;
     const label = image.follow
@@ -118,11 +124,14 @@
 </div>
 {#if error}<p role="alert">{error}</p>{/if}
 {#if vendors.length}
+  <label class="row">
+    <input type="checkbox" bind:checked={showBetas} />Show betas and undownloaded
+  </label>
   <div class="vendors" role="tablist" aria-label="Firmware vendors">
     {#each vendors as name, index}
-      {@const families = catalog.families.filter((f) => f.vendor === name)}
-      {@const pinned = families.filter((f) => f.target?.pinned).length}
-      {@const stable = families.filter((f) => f.target && !f.target.pinned).length}
+      {@const total = visible
+        .filter((f) => f.vendor === name)
+        .reduce((sum, f) => sum + f.device_count, 0)}
       <button
         role="tab"
         aria-selected={active === name}
@@ -133,112 +142,112 @@
         onkeydown={(event) => moveTab(event, index)}
       >
         {VENDOR_LABEL[name] || name}
-        <small>
-          {[
-            pinned && pinned + ' pinned',
-            stable && stable + ' on stable',
-            families.length - pinned - stable > 0 && families.length - pinned - stable + ' unset',
-          ]
-            .filter(Boolean)
-            .join(' · ')}
-        </small>
+        <span class="count">· {total}</span>
       </button>
     {/each}
   </div>
   <div class="surface" role="tabpanel" id="vendor-panel" aria-labelledby={'vendor-' + active}>
-    {#each catalog.families.filter((f) => f.vendor === active) as f (f.family)}
+    {#each visible.filter((f) => f.vendor === active) as f (f.family)}
       {@const options = choices(f)}
+      {@const shown = options.filter(listed)}
       {@const days = f.min_days_between_updates ?? 0}
       {@const linked = vendor === active && family === f.family}
+      {@const current = stored(f)}
+      {@const latest = f.latest_stable}
       <div class="item" class:linked tabindex="-1" use:focusFamily={linked}>
         <div class="family">
-          <h2>{f.label}<small>{f.models.join(', ')}</small></h2>
-          <span
-            title={f.target
-              ? (f.target.pinned ? 'Pinned to ' : 'Following stable release ') + f.target.version
-              : 'No firmware target set'}
-          >
-            <small>{f.target?.pinned ? 'Pinned target' : 'Target'}</small>
-            <b>{f.target?.version || 'No target'}</b>
+          <div>
+            <h2 title={f.models.join(', ')}>{f.label}</h2>
+            <small>{f.device_count} {f.device_count === 1 ? 'radio' : 'radios'}</small>
+          </div>
+          <div>
+            <select
+              title={'Change target for ' + f.label}
+              aria-label={'Target version for ' + f.label}
+              disabled={busy}
+              onchange={(event) => {
+                const picker = event.currentTarget;
+                const image = shown.find((o) => (o.follow ? 'follow' : o.version) === picker.value);
+                picker.value = current;
+                if (!image || !image.downloaded || image.current) return;
+                if (image.follow)
+                  select(f, { follow: true, version: latest.version, sha256: latest.sha256 });
+                else select(f, image);
+              }}
+            >
+              {#if shown.some((o) => o.follow)}
+                {@const follow = shown.find((o) => o.follow)}
+                <option value="follow" selected={!f.target?.pinned}>
+                  Follow latest stable (now {follow.version})
+                </option>
+              {:else}
+                <option value="follow" selected={!f.target?.pinned} disabled>
+                  Follow latest stable (none available)
+                </option>
+              {/if}
+              {#each shown.filter((o) => !o.follow) as image}
+                <option
+                  value={image.version}
+                  disabled={!image.downloaded}
+                  selected={f.target?.pinned && f.target.version === image.version}
+                >
+                  {image.downloaded
+                    ? 'Pinned: ' + image.version + (image.requires_downgrade ? ' (downgrade)' : '')
+                    : image.version + ' · not downloaded'}
+                </option>
+              {/each}
+              {#if f.target?.pinned && !shown.some((o) => !o.follow && o.version === f.target.version)}
+                <option value={f.target.version} selected>Pinned: {f.target.version}</option>
+              {/if}
+            </select>
+            {#if f.target?.pinned && latest && latest.version !== f.target.version}
+              <small>Latest: {latest.version}</small>
+            {/if}
             {#if f.target?.downgrade_confirmed}<small
                 class="gold"
                 title="Downgrade confirmed for this target"
               >
                 Downgrade confirmed
               </small>{/if}
-          </span>
-          <span
-            title={f.latest_stable?.version
-              ? `Latest stable release ${f.latest_stable.version}`
-              : 'No stable release available'}
-          >
-            <small>Latest stable</small>{f.latest_stable?.version || 'Unavailable'}
-          </span>
-          <select
-            title={'Change target for ' + f.label}
-            aria-label={'Target version for ' + f.label}
-            disabled={busy || !options.length}
-            onchange={(event) => {
-              const picker = event.currentTarget;
-              const image = options[picker.selectedIndex - 1];
-              picker.selectedIndex = 0;
-              if (image && image.downloaded && !image.current) select(f, image);
-            }}
-          >
-            <option disabled selected>{options.length ? 'Choose version' : 'No releases'}</option>
-            {#each options as image}
-              <option value={image.version} disabled={!image.downloaded || image.current}>
-                {image.version} · {image.stable ? 'Latest stable' : image.channel} ·
-                {!image.downloaded
-                  ? 'Not downloaded'
-                  : image.current
-                    ? 'Pinned'
-                    : image.follow
-                      ? 'Follow latest stable'
-                      : image.requires_downgrade
-                        ? 'Downgrade'
-                        : 'Pin version'}
-              </option>
-            {/each}
-          </select>
-        </div>
-        <div class="cadence">
-          <label>
-            Cadence
-            <select
-              class="fit"
-              aria-label={'Cadence for ' + f.label}
-              disabled={busy}
-              onchange={(event) => {
-                const picker = event.currentTarget;
-                const next = Number(picker.value);
-                picker.value = String(days);
-                cadence(f, next);
-              }}
-            >
-              {#each [...new Set([0, 30, 60, 90, 180, days])].sort((a, b) => a - b) as value}
-                <option {value} selected={days === value}>{value ? value + 'd' : 'Always'}</option>
-              {/each}
-            </select>
-          </label>
-          {#if f.target?.pinned}
-            <label>
-              <input
-                type="checkbox"
+          </div>
+          <div class="cadence">
+            <label class="cadence-pick">
+              Cadence
+              <select
+                class="fit"
+                aria-label={'Cadence for ' + f.label}
                 disabled={busy}
-                checked={f.target.security_override}
                 onchange={(event) => {
-                  event.currentTarget.checked = f.target.security_override;
-                  override(f);
+                  const picker = event.currentTarget;
+                  const next = Number(picker.value);
+                  picker.value = String(days);
+                  cadence(f, next);
                 }}
-              />Security update (bypass cadence)
+              >
+                {#each [...new Set([0, 30, 60, 90, 180, days])].sort((a, b) => a - b) as value}
+                  <option {value} selected={days === value}>{value ? value + 'd' : 'Always'}</option>
+                {/each}
+              </select>
             </label>
-          {/if}
+            {#if f.target?.pinned && days > 0}
+              <label>
+                <input
+                  type="checkbox"
+                  disabled={busy}
+                  checked={f.target.security_override}
+                  onchange={(event) => {
+                    event.currentTarget.checked = f.target.security_override;
+                    override(f);
+                  }}
+                />Security update (bypass cadence)
+              </label>
+            {/if}
+          </div>
         </div>
       </div>
     {/each}
   </div>
-{:else}<p>No vendor families configured.</p>{/if}
+{:else}<p class="card">No radios yet. Firmware families appear when a radio joins the fleet.</p>{/if}
 <Confirm bind:this={dialog}>
   {#if pinning}
     <label>
@@ -248,16 +257,22 @@
 </Confirm>
 
 <style>
-  .cadence,
   label {
     display: flex;
     align-items: center;
     gap: 8px;
   }
+  .row {
+    margin: 8px 0;
+  }
   .cadence {
-    flex-wrap: wrap;
-    margin-top: 8px;
-    column-gap: 20px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .count {
+    color: var(--muted);
   }
   .vendors {
     display: flex;
@@ -280,8 +295,8 @@
   }
   .family {
     display: grid;
-    grid-template-columns: 1.6fr 1fr 1fr minmax(160px, 1.2fr);
-    gap: 8px;
+    grid-template-columns: minmax(0, 1.3fr) minmax(220px, 1.2fr) auto;
+    gap: 8px 12px;
     align-items: center;
   }
   .family h2 {
@@ -290,19 +305,13 @@
   .linked {
     box-shadow: inset 4px 0 var(--iris);
   }
-  .family select {
+  .family select:not(.fit) {
+    width: 100%;
     color: var(--iris);
   }
   @media (max-width: 600px) {
     .family {
-      grid-template-columns: 1fr 1fr;
-    }
-    .family h2,
-    .family select {
-      grid-column: 1/-1;
-    }
-    .vendors small {
-      font-size: 12px;
+      grid-template-columns: 1fr;
     }
   }
 </style>
