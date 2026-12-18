@@ -44,6 +44,30 @@ test('filter each radio once, keep the AP reference, and match targets by vendor
   assert.equal(fleetRows(site, null)[0].state, 'Target unavailable');
 });
 
+test('filter by vendor, role, snooze state, and their combination', () => {
+  const base = { status: 'online', firmware_version: '1.0.0.1' };
+  const site = {
+    name: 'Ridge',
+    snooze_until: null,
+    aps: [
+      { ...base, id: 1, role: 'ap', vendor: 'Tachyon', cpes: [{ ...base, id: 2, role: 'cpe', vendor: 'tachyon' }] },
+      { ...base, id: 3, role: 'ap', vendor: 'cambium', snooze_until: 99, cpes: [] },
+    ],
+    routers: [],
+    switches: [],
+    unlinked_cpes: [],
+  };
+  const rows = fleetRows(site, null);
+  const ids = (filter, extra) => filterRows(rows, filter, '', extra).map(({ d }) => d.id);
+  assert.deepEqual(ids('All', { vendor: 'tachyon' }), [1, 2]);
+  assert.deepEqual(ids('All', { role: 'ap' }), [1, 3]);
+  assert.deepEqual(ids('Snoozed'), [3]);
+  assert.deepEqual(ids('All', { vendor: 'tachyon', role: 'cpe' }), [2]);
+  assert.deepEqual(ids('Snoozed', { vendor: 'tachyon' }), []);
+  const sitewide = fleetRows({ ...site, snooze_until: 5 }, null);
+  assert.equal(filterRows(sitewide, 'Snoozed', '').length, 3);
+});
+
 test('pending trust takes priority over connectivity and errors', () => {
   const offline = { status: 'offline', last_error: 'connection_failed' };
   assert.equal(deviceStatus({ ...offline, pending_fingerprint: 'pending' }).icon, 'untrusted');
