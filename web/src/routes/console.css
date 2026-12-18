@@ -257,7 +257,7 @@ select:disabled,.hour-field:disabled .hour-value{color:var(--muted);box-shadow:n
 .hour-value.empty{color:var(--muted);font-size:16px}
 .hour-field:focus-visible{outline-offset:3px}
 .window-duration,.hour-preview{text-align:center}
-.hour-picker{width:min(368px,94vw);padding:14px 18px 20px;border:1px solid var(--line);border-radius:26px}
+.hour-picker{position:fixed;inset:0;z-index:1;margin:auto;width:min(368px,94vw);padding:14px 18px 20px;border:1px solid var(--line);border-radius:26px}
 .hour-picker .action{border-radius:22px}
 .hour-dial{display:grid;grid-template-columns:1fr 1fr;align-items:center;gap:14px}
 .hour-track{position:relative;isolation:isolate}

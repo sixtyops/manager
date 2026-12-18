@@ -26,7 +26,8 @@
     field = name;
     period = Number(value) >= 12 ? 12 : 0;
     await tick();
-    dialog.showModal();
+    // Nonmodal: keep the header Global Stop interactive while the picker is open.
+    dialog.show();
     choose(Number(value) % 12);
     wheel.focus({ preventScroll: true });
   }
@@ -77,6 +78,12 @@
   class="hour-picker"
   bind:this={dialog}
   onclose={() => opener.focus({ preventScroll: true })}
+  onkeydown={(event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      dialog.close();
+    }
+  }}
   aria-label="{field} time"
 >
   <div class="stack">
