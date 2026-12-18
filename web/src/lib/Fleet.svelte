@@ -369,6 +369,9 @@
                 </button>{/if}
             {/if}
           </div>
+          {#if group.site.name.trim().toLowerCase() === 'unassigned'}
+            <p class="hint">Set SNMP sysLocation on a radio to assign it to a site.</p>
+          {/if}
           {#if group.visible.length}
             <ul>
               {#each group.visible as row (row.d.id)}{@render device(row, visibleIds)}{/each}
@@ -510,6 +513,12 @@
   }
   .site button {
     flex: none;
+  }
+  .hint {
+    margin: 0;
+    padding: 4px 14px 8px;
+    font-size: 13px;
+    color: var(--muted);
   }
   ul {
     list-style: none;

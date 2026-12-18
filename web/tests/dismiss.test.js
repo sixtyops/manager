@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { dismissOutside, outside } from '../src/lib/dismiss.js';
 
-function fake({ busy = false } = {}) {
+function fake({ busy = false, blocked } = {}) {
   const handlers = {};
   const dialog = {
     open: true,
@@ -20,7 +20,7 @@ function fake({ busy = false } = {}) {
     press(target, x, y, 'pointerdown');
     press(target, x, y, 'pointerup');
   };
-  dismissOutside(dialog);
+  dismissOutside(dialog, blocked);
   return { dialog, click, press };
 }
 
@@ -75,4 +75,21 @@ test('Fleet shows the snooze icon at site and device rows, visible on hover, foc
   assert.match(source, /\.radio:hover \.row-snooze/);
   assert.match(source, /focus-within/);
   assert.match(source, /@media \(hover: none\)/);
+});
+
+test('a blocked press (unsaved input) keeps the dialog open', () => {
+  let dirty = true;
+  const { dialog, click } = fake({ blocked: () => dirty });
+  click(dialog, 2, 2);
+  assert.equal(dialog.closed, 0);
+  dirty = false;
+  click(dialog, 2, 2);
+  assert.equal(dialog.closed, 1);
+});
+
+test('Inventory blocks backdrop dismiss while typed input is unsaved; Fleet hints at SNMP sysLocation', () => {
+  const inv = readFileSync(new URL('../src/lib/Inventory.svelte', import.meta.url), 'utf8');
+  assert.match(inv, /use:dismissOutside=\{\(\) => unsaved\}/);
+  const fleet = readFileSync(new URL('../src/lib/Fleet.svelte', import.meta.url), 'utf8');
+  assert.match(fleet, /Set SNMP sysLocation on a radio/);
 });

@@ -14,6 +14,9 @@
     notice = $state(''),
     pin = $state(null),
     failed = $state(false);
+  const unsaved = $derived(
+    kind === 'radio' && !viewer && !!(draft.username || draft.password || draft.ip !== (radio?.ip ?? '')),
+  );
   export function open(mode, item = {}) {
     radio = mode === 'radio' && item.id ? item : null;
     kind = mode;
@@ -148,7 +151,7 @@
 {#if notice}<p aria-live="polite">{notice}</p>{/if}
 <Confirm bind:this={asker} />
 <dialog
-  use:dismissOutside
+  use:dismissOutside={() => unsaved}
   bind:this={dialog}
   aria-labelledby="inventory-title"
   oncancel={(e) => {

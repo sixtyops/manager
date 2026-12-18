@@ -5,7 +5,8 @@ export function outside(rect, x, y) {
   return x < rect.left || x > rect.right || y < rect.top || y > rect.bottom;
 }
 
-export function dismissOutside(dialog) {
+// `blocked()` returning true ignores the press (e.g. unsaved typed input).
+export function dismissOutside(dialog, blocked) {
   let armed = false;
   const hit = (event) =>
     event.target === dialog && outside(dialog.getBoundingClientRect(), event.clientX, event.clientY);
@@ -15,13 +16,16 @@ export function dismissOutside(dialog) {
   const up = (event) => {
     const dismiss = armed && hit(event);
     armed = false;
-    if (!dismiss || !dialog.open) return;
+    if (!dismiss || !dialog.open || blocked?.()) return;
     if (dialog.requestClose) dialog.requestClose();
     else if (dialog.dispatchEvent(new Event('cancel', { cancelable: true }))) dialog.close();
   };
   dialog.addEventListener('pointerdown', down);
   dialog.addEventListener('pointerup', up);
   return {
+    update(next) {
+      blocked = next;
+    },
     destroy() {
       dialog.removeEventListener('pointerdown', down);
       dialog.removeEventListener('pointerup', up);
