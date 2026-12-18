@@ -138,7 +138,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: false,
+        supports_firmware: true,
     },
     ModelSpec {
         vendor: "cambium",
@@ -178,7 +178,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: false,
+        supports_firmware: true,
     },
 ];
 
@@ -405,10 +405,22 @@ mod tests {
     }
 
     #[test]
-    fn unmounted_drivers_do_not_advertise_firmware() {
-        for vendor in ["cambium", "ubiquiti"] {
-            assert!(models_for_vendor(vendor).all(|model| !model.supports_firmware));
-        }
+    fn firmware_support_is_limited_to_lab_proven_models() {
+        let mut proven: Vec<_> = SUPPORTED_MODELS
+            .iter()
+            .filter(|spec| spec.supports_firmware)
+            .map(|spec| (spec.vendor, spec.model))
+            .collect();
+        proven.sort_unstable();
+        assert_eq!(
+            proven,
+            [
+                ("cambium", "ePMP AC"),
+                ("tachyon", "TNA-301"),
+                ("tachyon", "TNA-303X"),
+                ("ubiquiti", "Wave-AP-Micro"),
+            ]
+        );
     }
 
     #[test]

@@ -79,10 +79,23 @@ def test_vendor_table_matches_registry():
         return re.search(rf'<th scope="row">{name}</th>.*?<td[^>]*>([^<]*)</td></tr>', html).group(1)
     assert last_cell('Tachyon TNA-303L-65') == 'No'
     assert last_cell('Ubiquiti Wave-AP') == 'No'
-    for model in ('Cambium ePMP AC', 'Cambium ePMP AX', 'Ubiquiti Wave-AP-Micro', 'Ubiquiti Wave-Nano'):
+    for row, model in (
+        ('Tachyon TNA-301, TNA-303X', 'TNA-301'),
+        ('Tachyon TNA-301, TNA-303X', 'TNA-303X'),
+        ('Tachyon TNA-303L-65', 'TNA-303L-65'),
+        ('Tachyon TNS-100 switch', 'TNS_100'),
+        ('Cambium ePMP AC', 'ePMP AC'),
+        ('Cambium ePMP AX', 'ePMP AX'),
+        ('Ubiquiti Wave-AP-Micro', 'Wave-AP-Micro'),
+        ('Ubiquiti Wave-Nano', 'Wave-Nano'),
+        ('Ubiquiti Wave-AP', 'Wave-AP'),
+        ('MikroTik CHR, hEX S \\(E60iUGS\\)', 'CHR'),
+        ('MikroTik CHR, hEX S \\(E60iUGS\\)', 'E60iUGS'),
+    ):
+        proven = flags[model]['firmware'] == 'true'
+        assert (last_cell(row) == 'Yes (lab-verified)') == proven, model
+    for model in ('Cambium ePMP AX', 'Ubiquiti Wave-Nano'):
         assert last_cell(model) == 'Lab only'
-    for model in ('ePMP AC', 'ePMP AX', 'Wave-AP-Micro', 'Wave-Nano', 'Wave-AP'):
-        assert flags[model]['firmware'] == 'false'
 
 
 @pytest.mark.parametrize('width,height', [(390, 844), (1440, 900)])

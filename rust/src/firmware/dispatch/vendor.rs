@@ -44,15 +44,9 @@ pub(in crate::firmware) fn protocol_allowed(
     Protocol::proven(vendor, versions).is_some() && (bench || model_proven(vendor, versions.model))
 }
 
+/// The registry `supports_firmware` flag is the one production model allowlist.
 pub(super) fn model_proven(vendor: &str, model: &str) -> bool {
-    vendor == "tachyon"
-        || crate::devices::registry::find_model(vendor, model).is_some_and(|spec| {
-            spec.supports_firmware
-                || matches!(
-                    (spec.vendor, spec.model),
-                    ("ubiquiti", "Wave-AP-Micro") | ("cambium", "ePMP AC")
-                )
-        })
+    crate::devices::registry::find_model(vendor, model).is_some_and(|spec| spec.supports_firmware)
 }
 
 impl Protocol {
@@ -332,6 +326,20 @@ mod tests {
         assert!(!model_proven("cambium", "ePMP AX"));
         assert!(!model_proven("cambium", "Wave-AP-Micro"));
         assert!(!model_proven("ubiquiti", "unknown"));
+        assert!(!model_proven("tachyon", "TNA-999"));
+    }
+
+    #[test]
+    fn model_proof_matches_the_registry_for_every_model() {
+        for spec in crate::devices::registry::SUPPORTED_MODELS {
+            assert_eq!(
+                model_proven(spec.vendor, spec.model),
+                spec.supports_firmware,
+                "{} {}",
+                spec.vendor,
+                spec.model
+            );
+        }
     }
 
     #[test]
