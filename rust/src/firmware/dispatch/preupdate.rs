@@ -3,9 +3,6 @@ use crate::{read_contract::ReadError, snapshots::SnapshotError};
 
 pub(super) enum Snapshot {
     Config(serde_json::Map<String, serde_json::Value>),
-    /// The TNS-100 switch has no supported config export (registry
-    /// `supports_backup = false`). Flash keeps config with `reset=false`.
-    NoConfig,
     #[cfg(feature = "bench")]
     Interfaces(crate::mikrotik::export::Export),
 }
@@ -23,9 +20,6 @@ impl Snapshot {
             .await?;
             return Ok((Protocol::Chr(Some(export.digest)), Self::Interfaces(export)));
         }
-        if context.expected.role == crate::read_contract::Role::Switch {
-            return Ok((protocol, Self::NoConfig));
-        }
         Ok((protocol, Self::Config(context.snapshot().await?)))
     }
     pub(super) async fn save(
@@ -42,7 +36,6 @@ impl Snapshot {
                     .save_config_snapshot(tx, id, at, export.clone())
                     .await?;
             }
-            Self::NoConfig => {}
             #[cfg(feature = "bench")]
             Self::Interfaces(export) => {
                 let metadata = serde_json::json!({"vendor":"mikrotik","scope":"disposable-chr-interfaces","restorable":false,"digest":export.digest});

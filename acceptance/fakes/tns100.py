@@ -1,14 +1,15 @@
 """Serve a fake Tachyon TNS-100 switch for the Rust firmware engine tests.
 
-The switch serves login, system status without uptime, bootbank, update and
-the ethernet and interfaces status reads for port health.
-Wireless and config endpoints return 404 and count as violations.
+The switch serves login, system status without uptime, bootbank, update,
+the live-shaped config export and the ethernet and interfaces status reads
+for port health. Wireless endpoints return 404 and count as violations.
 """
 
 import json
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qs, urlsplit
 
@@ -17,6 +18,8 @@ SERIAL = "fake-tns-serial"
 UPDATE = "/cgi.lua/update"
 BOOTBANK = "/cgi.lua/bootbank"
 STATUS = "/cgi.lua/status"
+CONFIG = "/cgi.lua/config"
+CONFIG_FIXTURE = Path(__file__).resolve().parents[2] / "tests/fixtures/tachyon/switch_config.json"
 REBOOT_DROPS = 2
 PORTS = ("eth0", "eth1", "eth2", "eth3", "eth4", "eth5")
 LINKED = ("eth0", "eth1", "eth2", "eth3")
@@ -25,10 +28,10 @@ STEP = 1000
 
 class FakeSwitch:
     """Faults: none, quiet, stage_lost_reply, lost_reply, stuck, wrong_serial, flap,
-    no_ports, port_down, idle, rx_only.
+    no_config, no_ports, port_down, idle, rx_only.
 
     `quiet` reboots between reconnect probes, so no outage is seen.
-    `no_ports` has no port status. After reboot, `port_down` loses eth1 link,
+    `no_config` has no config export. `no_ports` has no port status. After reboot, `port_down` loses eth1 link,
     `idle` stops all counters and `rx_only` stops TX counters.
     """
 
@@ -146,6 +149,9 @@ class FakeSwitch:
                             body = device.ethernet()
                         else:
                             body = device.interfaces()
+                    elif url.path == CONFIG and not url.query and device.fault != "no_config":
+                        device.reads.append("config")
+                        body = json.loads(CONFIG_FIXTURE.read_text())
                     elif url.path == BOOTBANK and not url.query:
                         device.reads.append("bootbank")
                         body = {
