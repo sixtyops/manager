@@ -35,10 +35,30 @@
     {/if}
   </svg>
 {:else}
-  <span>{vendor || 'Unknown vendor'}</span>
+  {@const label = vendor || 'Unknown vendor'}
+  <span class="vendor-name">{label}</span>
+  <span class="initial" role="img" aria-label={label} title={label}>{[...label][0].toUpperCase()}</span>
 {/if}
 
 <style>
+  .initial {
+    display: none;
+  }
+  @media (max-width: 760px) {
+    .vendor-name {
+      display: none;
+    }
+    .initial {
+      display: grid;
+      place-items: center;
+      flex: none;
+      width: 20px;
+      height: 20px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 12px;
+    }
+  }
   svg {
     flex: none;
   }

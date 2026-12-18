@@ -17,6 +17,9 @@
  --bg:#f3f5f9;--line:#dfe4ef;--ink:#121d33;--muted:#52617a;
  --iris:#135add;--orange:#975200;--red:#b91c35;--prior:#85489c;
  --soft:#eaf1ff;--rail:#113d91;--track:#8ff5ff;--border:#798499;
+ --device-inset:12px;--device-icon:28px;--device-action:44px;
+ --device-value:clamp(122px,35vw,174px);--device-gap:4px;
+ --device-title:15px;--device-meta:13px;
  --pad:clamp(12px,4vw,26px);--radius:18px;
  --rim:#ffffffa6;--sheen:#ffffff30;
  --shadow:inset 0 1px var(--rim),0 1px 3px var(--glass-shade),0 6px 18px #10295805;
@@ -311,4 +314,16 @@ select:disabled,.hour-field:disabled .hour-value{color:var(--muted);box-shadow:n
 @media(forced-colors:active){
  select{appearance:auto;background-image:none;padding-right:10px}
  .hour-wheel [aria-selected=true]{outline:2px solid Highlight;outline-offset:-3px}
+}
+
+@media(max-width:760px){
+ main .device-grid {
+  display:grid;
+  grid-template-columns:var(--device-icon) minmax(0,1fr) var(--device-value) var(--device-action);
+  grid-template-rows:repeat(2,minmax(var(--device-action),auto));
+  align-items:center;
+  gap:0;
+  padding-inline:var(--device-inset) 0;
+  line-height:20px;
+ }
 }
