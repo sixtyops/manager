@@ -546,7 +546,7 @@
     flex-wrap: wrap;
   }
   .address a,
-  .radio .action {
+  .radio > .action {
     position: relative;
     z-index: 1;
   }
@@ -646,7 +646,7 @@
   .radio:has(.info .icon-button:hover, label:hover) {
     background: var(--soft);
   }
-  .radio .action {
+  .radio > .action {
     grid-column: 6;
     grid-row: 1;
   }
@@ -682,10 +682,10 @@
     font-size: 13px;
   }
   @media (min-width: 761px) {
-    .radio:not(:has(.action)) .signals {
+    .radio:not(:has(> .action)) .signals {
       grid-column: 5/7;
     }
-    .radio:has(.action) .signals:not(:empty) {
+    .radio:has(> .action) .signals:not(:empty) {
       grid-area: 2/2/3/7;
     }
     .info .icon-button {
@@ -733,13 +733,13 @@
       grid-template-columns: 204px minmax(0, 1fr) 126px 160px 0 56px 44px 44px;
       column-gap: 4px;
     }
-    .radio:not(:has(.action)) .signals:not(:empty) {
+    .radio:not(:has(> .action)) .signals:not(:empty) {
       grid-area: 2/2/3/7;
     }
     .model {
       font-size: 13px;
     }
-    .radio .action {
+    .radio > .action {
       padding-inline: 8px;
     }
   }
@@ -814,7 +814,7 @@
     .info .icon-button {
       grid-area: 1/5;
     }
-    .radio .action {
+    .radio > .action {
       grid-area: 1/3;
       font-size: 13px;
       padding-inline: 8px;

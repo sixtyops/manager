@@ -944,7 +944,10 @@ def test_onboarding(manager, admin_password, console_page, scheme):
     _button(dialog, "Cancel").click()
     _button(page, "Fleet").click()
     expect(_button(page, "Add site")).to_have_count(0)
-    assert page.request.post(manager.url + "/api/sites", data={"name": "North ridge"}).ok
+    assert page.evaluate(
+        "fetch('/api/sites', {method: 'POST', headers: {'Content-Type': 'application/json'},"
+        " body: JSON.stringify({name: 'North ridge'})}).then(r => r.ok)"
+    )
     page.reload()
     _button(page, "Fleet").click()
     expect(page.get_by_role("heading", name="North ridge")).to_be_visible()
