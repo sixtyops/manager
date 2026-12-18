@@ -398,41 +398,37 @@ class LintVendorsFixtureTests(unittest.TestCase):
                 errors,
             )
 
-    def test_cpe_onboarding_matches_radio_vendors_for_bools_and_roles(self) -> None:
+    def test_cpe_onboarding_rejects_complete_hardcoded_known_vendors_list(self) -> None:
         registry = """\
 pub const SUPPORTED_VENDORS: &[&str] = &["tachyon", "cambium", "ubiquiti", "mikrotik"];
 pub const SUPPORTED_MODELS: &[ModelSpec] = &[
     ModelSpec { vendor: "tachyon", model: "TNA-301", family: "tachyon", roles: &[Role::Ap, Role::Cpe] },
-    ModelSpec { vendor: "cambium", model: "ePMP 4600", family: "epmp", supports_ap: true, supports_cpe: false },
+    ModelSpec { vendor: "cambium", model: "ePMP 4600", family: "epmp", roles: &[Role::Ap, Role::Cpe] },
     ModelSpec { vendor: "ubiquiti", model: "Wave-Nano", family: "wave", roles: &[Role::Cpe] },
     ModelSpec { vendor: "mikrotik", model: "CHR", family: "routeros", roles: &[Role::Router], supports_backup: false, supports_snmp_location: false },
 ];
 """
-        poll = GOOD_POLL.replace(
-            "OR (vendor = 'unknown'",
-            "OR (vendor = 'mikrotik' COLLATE NOCASE AND model COLLATE NOCASE IN ('CHR'))\n"
-            "               OR (vendor = 'unknown'",
-        ).replace(", 'TNA-303X'", "")
         polling = GOOD_POLLING_VENDORS.replace(
             '        "ubiquiti" => {}\n',
             '        "ubiquiti" => {}\n        "mikrotik" => {}\n',
         )
+        # Even a complete KNOWN_VENDORS list matching every radio vendor must fail.
         extra = {
             "rust/src/polling/cpe_onboarding.rs": (
-                'const KNOWN_VENDORS: [&str; 3] = ["tachyon", "cambium", "mikrotik"];\n'
+                'const KNOWN_VENDORS: [&str; 3] = ["tachyon", "cambium", "ubiquiti"];\n'
             )
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_fixture(
-                Path(tmp), registry=registry, poll=poll, polling=polling, extra=extra
+                Path(tmp), registry=registry, polling=polling, extra=extra
             )
             errors = lint_vendors.check_vendors(root)
             self.assertTrue(
-                any("[vendor-cpe-onboarding]" in e and "ubiquiti" in e for e in errors),
+                any("[vendor-cpe-onboarding]" in e and "missing" in e for e in errors),
                 errors,
             )
             self.assertTrue(
-                any("[vendor-cpe-onboarding]" in e and "mikrotik" in e for e in errors),
+                any("[vendor-cpe-onboarding]" in e and "hardcoded" in e for e in errors),
                 errors,
             )
 

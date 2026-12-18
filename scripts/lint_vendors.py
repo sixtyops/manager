@@ -183,23 +183,6 @@ def _is_test_only_file(rel_posix: str) -> bool:
     return "tests" in parts
 
 
-def _radio_vendors(text: str) -> set[str]:
-    """Return lowercased vendors that support at least one radio role (AP or CPE).
-
-    Supports both legacy boolean flags (`supports_ap` / `supports_cpe`) and
-    `roles: &[Role::Ap, ...]` (#1508).
-    """
-    radio: set[str] = set()
-    has_bool = re.compile(r"(?:^|,)\s*supports_(?:ap|cpe)\s*:\s*true\s*(?:,|$)")
-    has_role = re.compile(r"\bRole::(?:Ap|Cpe)\b")
-    for block in MODEL_BLOCK_RE.findall(text):
-        vendor = VENDOR_FIELD_RE.search(block)
-        if vendor and MODEL_FIELD_RE.search(block):
-            if has_bool.search(block) or has_role.search(block):
-                radio.add(vendor.group(1).lower())
-    return radio
-
-
 def _check_scrub_native(
     scrub_text: str, vendors: list[str], registry_text: str
 ) -> list[str]:
@@ -263,46 +246,28 @@ def _check_backup_query(rel: Path, text: str, expected: set[str]) -> list[str]:
     return errors
 
 
-def _check_cpe_onboarding(
-    root: Path, vendors: list[str], registry_text: str
-) -> list[str]:
+def _check_cpe_onboarding(root: Path, vendors: list[str]) -> list[str]:
     text = _read(root, CPE_ONBOARDING_REL)
     if text is None:
         return []
     prod = _production_prefix(text)
     known_match = CPE_KNOWN_VENDORS_RE.search(prod)
-    if REGISTRY_LOOKUP_RE.search(prod):
-        known_lower = {v.lower() for v in vendors}
-        quoted_vendors = sorted(
-            {hit.lower() for hit in QUOTED_RE.findall(prod) if hit.lower() in known_lower}
-        )
-        if known_match or len(quoted_vendors) >= 2:
-            return [
-                f"[vendor-cpe-onboarding] {CPE_ONBOARDING_REL.as_posix()}: hardcoded "
-                f"vendor list {quoted_vendors} alongside registry lookup; rely on "
-                "devices::registry instead."
-            ]
-        return []
-    if not known_match:
-        return [
+    known_lower = {v.lower() for v in vendors}
+    quoted_vendors = sorted(
+        {hit.lower() for hit in QUOTED_RE.findall(prod) if hit.lower() in known_lower}
+    )
+    errors: list[str] = []
+    if not REGISTRY_LOOKUP_RE.search(prod):
+        errors.append(
             f"[vendor-cpe-onboarding] {CPE_ONBOARDING_REL.as_posix()}: missing "
             "devices::registry lookup for CPE-capable vendors; do not hardcode "
-            "vendor match lists."
-        ]
-    listed = {v.lower() for v in QUOTED_RE.findall(known_match.group(1))}
-    expected = _radio_vendors(registry_text) & {v.lower() for v in vendors}
-    if not expected:
-        return []
-    errors: list[str] = []
-    for vendor in sorted(expected - listed):
-        errors.append(
-            f"[vendor-cpe-onboarding] {CPE_ONBOARDING_REL.as_posix()}: radio vendor "
-            f"{vendor!r} is missing from KNOWN_VENDORS."
+            "vendor allowlists."
         )
-    for vendor in sorted(listed - expected):
+    if known_match or quoted_vendors:
         errors.append(
-            f"[vendor-cpe-onboarding] {CPE_ONBOARDING_REL.as_posix()}: non-radio or "
-            f"unregistered vendor {vendor!r} must not be in KNOWN_VENDORS."
+            f"[vendor-cpe-onboarding] {CPE_ONBOARDING_REL.as_posix()}: hardcoded "
+            f"vendor allowlist {quoted_vendors}; derive CPE-capable vendors from "
+            "devices::registry instead."
         )
     return errors
 
@@ -567,7 +532,7 @@ def check_vendors(root: Path) -> list[str]:
     errors.extend(_check_stray_model_arrays(root, models))
 
     # 3b. Anti-reinvention & cross-module consistency checks.
-    errors.extend(_check_cpe_onboarding(root, vendors, registry_text))
+    errors.extend(_check_cpe_onboarding(root, vendors))
     errors.extend(_check_ui_labels(root, vendors))
     errors.extend(_check_device_dir_layout(root, vendors))
     errors.extend(_check_device_driver_hygiene(root))
