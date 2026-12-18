@@ -464,6 +464,142 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
                 errors,
             )
 
+    def test_cpe_onboarding_registry_lookup_passes_and_inline_match_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_fixture(
+                Path(tmp),
+                extra={
+                    "rust/src/polling/cpe_onboarding.rs": (
+                        "fn is_cpe_onboarding_vendor(vendor: &str) -> bool {\n"
+                        "    crate::devices::registry::models_for_vendor(vendor).any(|s| s.roles.contains(&Role::Cpe))\n"
+                        "}\n"
+                    )
+                },
+            )
+            self.assertEqual(lint_vendors.check_vendors(root), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_fixture(
+                Path(tmp),
+                extra={
+                    "rust/src/polling/cpe_onboarding.rs": (
+                        'fn probe() { let Ok(vendor @ ("tachyon" | "cambium" | "ubiquiti")) = identify(); }\n'
+                    )
+                },
+            )
+            errors = lint_vendors.check_vendors(root)
+            self.assertTrue(
+                any("[vendor-cpe-onboarding]" in e and "registry" in e for e in errors),
+                errors,
+            )
+
+    def test_cpe_onboarding_rejects_hardcoded_list_alongside_registry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_fixture(
+                Path(tmp),
+                extra={
+                    "rust/src/polling/cpe_onboarding.rs": (
+                        "fn check(v: &str) -> bool {\n"
+                        '    let _ = crate::devices::registry::models_for_vendor(v);\n'
+                        '    matches!(v, "tachyon" | "cambium")\n'
+                        "}\n"
+                    )
+                },
+            )
+            errors = lint_vendors.check_vendors(root)
+            self.assertTrue(
+                any("[vendor-cpe-onboarding]" in e and "hardcoded" in e for e in errors),
+                errors,
+            )
+
+    def test_scrub_native_missing_allowlist_in_scrub_fn_fails_closed(self) -> None:
+        scrub = (
+            "pub(super) fn scrub(export: Map<String, Value>) {\n"
+            '    let _ = export.get("_manager_vendor");\n'
+            "}\n"
+            + GOOD_SCRUB
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_fixture(Path(tmp), scrub=scrub)
+            errors = lint_vendors.check_vendors(root)
+            self.assertTrue(
+                any("[vendor-scrub-native]" in e and "missing" in e for e in errors),
+                errors,
+            )
+
+    def test_backup_schedule_checks_literal_and_registry_sql(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_fixture(
+                Path(tmp),
+                extra={
+                    "rust/src/snapshots/backup/schedule.rs": (
+                        'const Q: &str = "SELECT id FROM devices WHERE d.vendor IN (\'tachyon\', \'cambium\')";\n'
+                    )
+                },
+            )
+            errors = lint_vendors.check_vendors(root)
+            self.assertTrue(
+                any(
+                    "[vendor-backup]" in e and "schedule.rs" in e and "ubiquiti" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_fixture(
+                Path(tmp),
+                backup="fn backup_sql() { let _ = SUPPORTED_MODELS; }\n",
+                extra={
+                    "rust/src/snapshots/backup/schedule.rs": (
+                        "fn due_backups() { let _ = super::backup_sql(); }\n"
+                    )
+                },
+            )
+            self.assertEqual(lint_vendors.check_vendors(root), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_fixture(
+                Path(tmp),
+                backup=(
+                    "fn backup_sql() { let _ = SUPPORTED_MODELS; }\n"
+                    'const OLD: &str = "WHERE vendor IN (\'tachyon\')";\n'
+                ),
+            )
+            errors = lint_vendors.check_vendors(root)
+            self.assertTrue(
+                any("[vendor-backup]" in e and "literal" in e for e in errors),
+                errors,
+            )
+
+    def test_ui_vendor_label_missing_map_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_fixture(
+                Path(tmp),
+                extra={"web/src/lib/api.js": "export const OTHER = {};\n"},
+            )
+            errors = lint_vendors.check_vendors(root)
+            self.assertTrue(
+                any("[vendor-ui-label]" in e and "missing" in e for e in errors),
+                errors,
+            )
+
+    def test_inline_cfg_test_field_does_not_hide_production_code(self) -> None:
+        backup = (
+            "struct Backups {\n"
+            "    #[cfg(test)]\n"
+            "    interval: u64,\n"
+            "}\n"
+            'const QUERY: &str = "SELECT id FROM devices WHERE vendor IN (\'tachyon\', \'cambium\')";\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_fixture(Path(tmp), backup=backup)
+            errors = lint_vendors.check_vendors(root)
+            self.assertTrue(
+                any("[vendor-backup]" in e and "ubiquiti" in e for e in errors),
+                errors,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,14 +6,10 @@
     "rust/src/config_jobs/management_vlan/mod.rs": 1,
     "rust/src/config_jobs/scheduler.rs": 1,
     "rust/src/config_jobs/supervised/mod.rs": 1,
-    "rust/src/devices/cambium/read.rs": 1,
     "rust/src/standards/capability/mod.rs": 1,
     "rust/src/standards/presets/mod.rs": 1
   },
-  "unmounted_production_files": [
-    "rust/src/devices/cambium/firmware.rs",
-    "rust/src/devices/wave/firmware.rs"
-  ],
+  "unmounted_production_files": [],
   "empty_proof_tables": {
     "rust/src/config_jobs/client_isolation/mod.rs": [
       "PROVEN"
@@ -26,7 +22,7 @@
     ]
   },
   "oversized_files": {
-    "rust/src/executor/permit.rs": 689,
-    "rust/src/queue/mod.rs": 721
+    "rust/src/executor/permit.rs": 686,
+    "rust/src/queue/mod.rs": 699
   }
 }

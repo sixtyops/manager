@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent
 REGISTRY_REL = Path("rust") / "src" / "devices" / "registry.rs"
 POLL_REL = Path("rust") / "src" / "queue" / "poll.rs"
 BACKUP_REL = Path("rust") / "src" / "snapshots" / "backup.rs"
+BACKUP_SCHEDULE_REL = Path("rust") / "src" / "snapshots" / "backup" / "schedule.rs"
 SCRUB_REL = Path("rust") / "src" / "snapshots" / "scrub.rs"
 POLLING_VENDORS_REL = Path("rust") / "src" / "polling" / "vendors.rs"
 CPE_ONBOARDING_REL = Path("rust") / "src" / "polling" / "cpe_onboarding.rs"
@@ -81,6 +82,13 @@ CFG_TEST_RE = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 SCRUB_NATIVE_MATCH_RE = re.compile(
     r'export\.get\("_manager_vendor"\).*?matches!\(\s*vendor\s*,\s*([^)]*)\)',
     re.DOTALL,
+)
+SCRUB_FN_RE = re.compile(r"\bfn\s+scrub\s*\(")
+REGISTRY_LOOKUP_RE = re.compile(
+    r"\b(?:devices::registry::|SUPPORTED_MODELS|SUPPORTED_VENDORS)\b"
+)
+BACKUP_REGISTRY_REF_RE = re.compile(
+    r"\b(?:SUPPORTED_MODELS|supports_backup|backup_eligibility|backup_sql)\b"
 )
 CPE_KNOWN_VENDORS_RE = re.compile(
     r"KNOWN_VENDORS\s*:\s*\[&str\s*;\s*\d+\]\s*=\s*\[([^\]]*)\]",
@@ -147,11 +155,23 @@ def _normalize(vendor: str, model: str) -> tuple[str, str]:
 
 
 def _production_prefix(text: str) -> str:
-    """Return file content before the first #[cfg(test)] block."""
+    """Return file content before a trailing `#[cfg(test)] mod ...` block."""
     lines = text.splitlines(keepends=True)
     for idx, line in enumerate(lines):
         if CFG_TEST_RE.match(line):
-            return "".join(lines[:idx])
+            j = idx + 1
+            while j < len(lines) and (
+                lines[j].strip() == ""
+                or lines[j].lstrip().startswith("#[")
+                or lines[j].lstrip().startswith("//")
+            ):
+                j += 1
+            if j < len(lines) and re.match(
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w*test\w*\s*[;{]",
+                lines[j],
+                re.IGNORECASE,
+            ):
+                return "".join(lines[:idx])
     return text
 
 
@@ -183,12 +203,20 @@ def _radio_vendors(text: str) -> set[str]:
 def _check_scrub_native(
     scrub_text: str, vendors: list[str], registry_text: str
 ) -> list[str]:
-    match = SCRUB_NATIVE_MATCH_RE.search(scrub_text)
-    if not match:
-        return []
-    allowed = {v.lower() for v in QUOTED_RE.findall(match.group(1))}
+    prod = _production_prefix(scrub_text)
     disabled = _disabled_vendors(registry_text, "supports_backup")
     expected = {v.lower() for v in vendors if v.lower() != "tachyon"} - disabled
+    match = SCRUB_NATIVE_MATCH_RE.search(prod)
+    if not match:
+        if expected and (SCRUB_FN_RE.search(prod) or '"_manager_vendor"' in prod):
+            if REGISTRY_LOOKUP_RE.search(prod):
+                return []
+            return [
+                f"[vendor-scrub-native] {SCRUB_REL.as_posix()}: missing "
+                "_manager_vendor scrub allowlist or registry lookup in scrub()."
+            ]
+        return []
+    allowed = {v.lower() for v in QUOTED_RE.findall(match.group(1))}
     errors: list[str] = []
     for vendor in sorted(expected - allowed):
         errors.append(
@@ -203,16 +231,65 @@ def _check_scrub_native(
     return errors
 
 
+def _check_backup_query(rel: Path, text: str, expected: set[str]) -> list[str]:
+    prod = _production_prefix(text)
+    literal_matches = BACKUP_VENDOR_IN_RE.findall(prod)
+    if BACKUP_REGISTRY_REF_RE.search(prod):
+        if literal_matches:
+            return [
+                f"[vendor-backup] {rel.as_posix()}: literal vendor IN (...) list "
+                "alongside registry-driven backup eligibility; remove the literal list."
+            ]
+        return []
+    if not literal_matches:
+        return [
+            f"[vendor-backup] {rel.as_posix()}: missing backup vendor filter or "
+            "registry-driven eligibility."
+        ]
+    backup_vendors: set[str] = set()
+    for vendor_list in literal_matches:
+        backup_vendors.update(v.lower() for v in SQL_QUOTED_RE.findall(vendor_list))
+    errors: list[str] = []
+    for vendor in sorted(expected - backup_vendors):
+        errors.append(
+            f"[vendor-backup] {rel.as_posix()}: vendor {vendor!r} "
+            "is missing from the backup query."
+        )
+    for vendor in sorted(backup_vendors - expected):
+        errors.append(
+            f"[vendor-backup] {rel.as_posix()}: vendor {vendor!r} "
+            "is in the backup query without registered backup support."
+        )
+    return errors
+
+
 def _check_cpe_onboarding(
     root: Path, vendors: list[str], registry_text: str
 ) -> list[str]:
     text = _read(root, CPE_ONBOARDING_REL)
     if text is None:
         return []
-    match = CPE_KNOWN_VENDORS_RE.search(text)
-    if not match:
+    prod = _production_prefix(text)
+    known_match = CPE_KNOWN_VENDORS_RE.search(prod)
+    if REGISTRY_LOOKUP_RE.search(prod):
+        known_lower = {v.lower() for v in vendors}
+        quoted_vendors = sorted(
+            {hit.lower() for hit in QUOTED_RE.findall(prod) if hit.lower() in known_lower}
+        )
+        if known_match or len(quoted_vendors) >= 2:
+            return [
+                f"[vendor-cpe-onboarding] {CPE_ONBOARDING_REL.as_posix()}: hardcoded "
+                f"vendor list {quoted_vendors} alongside registry lookup; rely on "
+                "devices::registry instead."
+            ]
         return []
-    listed = {v.lower() for v in QUOTED_RE.findall(match.group(1))}
+    if not known_match:
+        return [
+            f"[vendor-cpe-onboarding] {CPE_ONBOARDING_REL.as_posix()}: missing "
+            "devices::registry lookup for CPE-capable vendors; do not hardcode "
+            "vendor match lists."
+        ]
+    listed = {v.lower() for v in QUOTED_RE.findall(known_match.group(1))}
     expected = _radio_vendors(registry_text) & {v.lower() for v in vendors}
     if not expected:
         return []
@@ -236,7 +313,9 @@ def _check_ui_labels(root: Path, vendors: list[str]) -> list[str]:
         return []
     match = UI_VENDOR_LABEL_RE.search(text)
     if not match:
-        return []
+        return [
+            f"[vendor-ui-label] {UI_API_REL.as_posix()}: missing VENDOR_LABEL map."
+        ]
     labeled = {
         (m.group(1) or m.group(2)).lower()
         for m in UI_VENDOR_KEY_RE.finditer(match.group(1))
@@ -422,7 +501,10 @@ def check_vendors(root: Path) -> list[str]:
                 "in poll SQL; register models in rust/src/devices/registry.rs."
             )
 
-    # 2a. The backup query must select exactly the enabled vendors.
+    # 2a. The backup queries must select exactly the enabled vendors (or derive from SUPPORTED_MODELS).
+    expected_backup_vendors = {vendor.lower() for vendor in vendors} - _disabled_vendors(
+        registry_text, "supports_backup"
+    )
     backup_text = _read(root, BACKUP_REL)
     if backup_text is None:
         errors.append(
@@ -430,22 +512,12 @@ def check_vendors(root: Path) -> list[str]:
             "verify the backup vendor query."
         )
     else:
-        backup_vendors: set[str] = set()
-        for vendor_list in BACKUP_VENDOR_IN_RE.findall(backup_text):
-            backup_vendors.update(v.lower() for v in SQL_QUOTED_RE.findall(vendor_list))
-        expected = {vendor.lower() for vendor in vendors} - _disabled_vendors(
-            registry_text, "supports_backup"
+        errors.extend(_check_backup_query(BACKUP_REL, backup_text, expected_backup_vendors))
+    schedule_text = _read(root, BACKUP_SCHEDULE_REL)
+    if schedule_text is not None:
+        errors.extend(
+            _check_backup_query(BACKUP_SCHEDULE_REL, schedule_text, expected_backup_vendors)
         )
-        for vendor in sorted(expected - backup_vendors):
-            errors.append(
-                f"[vendor-backup] {BACKUP_REL.as_posix()}: vendor {vendor!r} "
-                "is missing from the backup query."
-            )
-        for vendor in sorted(backup_vendors - expected):
-            errors.append(
-                f"[vendor-backup] {BACKUP_REL.as_posix()}: vendor {vendor!r} "
-                "is in the backup query without registered backup support."
-            )
 
     # 2b. Explicit extractor paths must agree with each vendor's capability.
     scrub_text = _read(root, SCRUB_REL)
