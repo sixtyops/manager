@@ -53,6 +53,7 @@ pub(super) fn compatible_with_downgrade(
     }
     let expected_prefix = match (input.vendor.as_str(), input.model.as_str()) {
         ("tachyon", "TNA-301" | "TNA-302" | "TNA-303X") => "tna-30x-",
+        // Preliminary models (TNA-303L-65-LIB, TNA-305A/X) stay unmapped until bench proof.
         ("tachyon", "TNA-303L" | "TNA-303L-65") => "tna-303l-",
         _ => return false,
     };
@@ -350,6 +351,30 @@ mod tests {
                 ),
                 "model {model}"
             );
+        }
+    }
+
+    #[test]
+    fn preliminary_models_have_no_compatible_firmware_image() {
+        const IMAGE_305: &str = "tna-305-1.15.1-r8706-20261209-squashfs-sysupgrade.bin";
+        for (model, running, target) in [
+            ("TNA-305A", "1.15.0.8638", "1.15.1.8706"),
+            ("TNA-305X", "1.15.0.8638", "1.15.1.8706"),
+            ("TNA-303L-65-LIB", "1.15.1.8541", "1.15.2.8648"),
+        ] {
+            let facts = facts_for(model, running, target);
+            for image in [IMAGE_305, IMAGE_303L, IMAGE_30X] {
+                // Manual and dispatch paths use `compatible`; auto and staging use the downgrade form.
+                assert!(!compatible(&facts, image), "{model} {image}");
+                assert!(
+                    !compatible_with_downgrade(&facts, image, true),
+                    "{model} {image}"
+                );
+                assert!(
+                    !compatible_with_downgrade(&facts, image, false),
+                    "{model} {image}"
+                );
+            }
         }
     }
 

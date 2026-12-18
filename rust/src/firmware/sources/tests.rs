@@ -43,6 +43,32 @@ fn vendor_rows_bind_channel_family_build_and_checksum() {
 }
 
 #[test]
+fn tna_305_family_parses_live_page_and_maps_models() {
+    let source = SOURCES[0];
+    let family = &source.families()[3];
+    assert_eq!(family.family, "tna-305");
+    assert_eq!(family.article, "67000753063-tna-305-firmware-releases");
+    assert!(family.matches_model("TNA-305A") && family.matches_model("TNA-305X"));
+    assert!(source.families()[1].matches_model("TNA-303L-65-LIB"));
+    let rows = source
+        .parse(
+            family,
+            include_str!("../../../../tests/fixtures/tachyon_firmware/tna_305_live.html"),
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].channel, rows[0].version.as_str()),
+        ("stable", "1.15.0.8638")
+    );
+    assert_eq!(
+        (rows[1].channel, rows[1].version.as_str()),
+        ("beta", "1.15.1.8706")
+    );
+    assert_eq!(rows[0].family, "tna-305");
+}
+
+#[test]
 fn reject_ambiguous_missing_or_foreign_images() {
     let source = SOURCES[0];
     for page in [

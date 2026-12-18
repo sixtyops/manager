@@ -27,6 +27,13 @@ const FAMILIES: &[SourceFamily] = &[
         models: &[crate::devices::registry::TNS_100],
         article: "67000719270-tns-100-firmware-releases",
     },
+    SourceFamily {
+        vendor: "tachyon",
+        family: "tna-305",
+        label: "Tachyon TNA-305",
+        models: crate::devices::registry::TNA_305,
+        article: "67000753063-tna-305-firmware-releases",
+    },
 ];
 
 impl FirmwareSource for Tachyon {
