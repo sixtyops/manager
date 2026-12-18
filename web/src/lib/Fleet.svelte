@@ -55,13 +55,13 @@
   function dismiss(node, close) {
     const toggle = node.parentElement.querySelector('.filter-toggle');
     const outside = (t) => !node.contains(t) && !toggle.contains(t);
-    const down = (e) => !node.hidden && outside(e.target) && close();
+    const down = (e) => outside(e.target) && close();
     const key = (e) => {
-      if (e.key !== 'Escape' || node.hidden) return;
+      if (e.key !== 'Escape') return;
       close();
       toggle.focus();
     };
-    const out = (e) => !node.hidden && e.relatedTarget && outside(e.relatedTarget) && close();
+    const out = (e) => e.relatedTarget && outside(e.relatedTarget) && close();
     document.addEventListener('pointerdown', down);
     document.addEventListener('keydown', key);
     node.parentElement.addEventListener('focusout', out);
@@ -315,7 +315,7 @@
               class="filter-toggle row iris"
               title={filtersOpen ? 'Hide filters' : 'Show filters'}
               aria-expanded={filtersOpen}
-              aria-controls="fleet-filters"
+              aria-controls={filtersOpen ? 'fleet-filters' : undefined}
               onclick={() => (filtersOpen = !filtersOpen)}
             >
               <Icon name="filter" />Filters
@@ -323,12 +323,12 @@
                   {filterCount}<span class="sr-only"> active</span>
                 </span>{/if}
             </button>
+            {#if filtersOpen}
             <div
               id="fleet-filters"
               class="popover surface"
               role="dialog"
               aria-label="Filters"
-              hidden={!filtersOpen}
               use:dismiss={() => (filtersOpen = false)}
             >
               {#if route === 'fleet'}
@@ -391,6 +391,7 @@
                 <button class="iris" disabled={!filterCount} onclick={clear}>Clear filters</button>
               </div>
             </div>
+            {/if}
           </div>
         {/if}
         {#if data.sites.length}
@@ -535,9 +536,6 @@
     border: 1px solid var(--line);
     border-radius: var(--radius);
     box-shadow: var(--shadow);
-  }
-  .popover[hidden] {
-    display: none;
   }
   .popover select {
     font-size: 16px;

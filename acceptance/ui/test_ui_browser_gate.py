@@ -192,7 +192,7 @@ def test_console(manager, admin_client, width, height, chromium_browser):
             check(label)
             if label == "Fleet":
                 _button(main, "Filters").click()
-                main.get_by_role("combobox", name="Site").select_option("North ridge")
+                main.get_by_role("combobox", name="Site").select_option(label=_site_label(main, "North ridge"))
                 expect(main.get_by_role("link", name="192.0.2.31")).to_be_visible()
                 expect(main.get_by_role("link", name="192.0.2.32")).to_have_attribute("href", "https://192.0.2.32/")
                 check(label)
@@ -423,6 +423,10 @@ def console_page(request, manager, chromium_browser):
         assert not errors, errors
     finally:
         context.close()
+
+
+def _site_label(page, name):
+    return page.get_by_role("combobox", name="Site").locator("option", has_text=name).inner_text()
 
 
 def _button(page, name):
@@ -1337,13 +1341,13 @@ def test_fleet(manager, admin_client, console_page, scheme):
         _button(main, name).click()
         expect(links).to_have_count(3)
     site_select = main.get_by_role("combobox", name="Site")
-    site_select.select_option("South ridge")
+    site_select.select_option(label=_site_label(main, "South ridge"))
     expect(links).to_have_count(1)
     expect(main.get_by_role("link", name=other)).to_be_visible()
     _button(main, "Clear filters").click()
     expect(links).to_have_count(3)
     _button(main, "Offline").click()
-    site_select.select_option("North ridge")
+    site_select.select_option(label=_site_label(main, "North ridge"))
     expect(toggle).to_contain_text("2")
     expect(links).to_have_count(1)
     expect(_button(main, "Remove filter Offline")).to_be_visible()
