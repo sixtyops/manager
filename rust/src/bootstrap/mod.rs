@@ -1,31 +1,24 @@
 use std::{
+    collections::HashMap,
     future::Future,
     io,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Weak},
     time::Duration,
 };
 
-use axum::{Extension, Router, extract::ConnectInfo, routing::get};
-use hyper::{
-    rt::{Read, ReadBufCursor, Write},
-    server::conn::http1,
-};
-use hyper_util::{
-    rt::{TokioIo, TokioTimer},
-    service::TowerToHyperService,
-};
+use axum::{Router, routing::get};
 use thiserror::Error;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, RwLock, Semaphore, oneshot, watch},
     task::JoinSet,
-    time::{Instant, timeout_at},
+    time::{Instant, sleep, timeout_at},
 };
 
 use crate::{ConfigError, arming, auth, config::Config, health, recovery, snapshots};
 
+mod http;
 #[path = "../inventory/mod.rs"]
 pub(crate) mod inventory;
 #[path = "../polling/mod.rs"]
@@ -34,8 +27,8 @@ pub(crate) mod storage;
 pub(crate) mod write_gate;
 
 const MAX_HTTP_CONNECTIONS: usize = 256;
-const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
-
+const MAX_HTTP_CONNECTIONS_PER_IP: usize = MAX_HTTP_CONNECTIONS / 4;
+const MAX_HTTP_CONNECTIONS_LOOPBACK: usize = MAX_HTTP_CONNECTIONS / 2;
 pub(crate) const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The stage at which Manager stopped during startup or service.
@@ -364,27 +357,39 @@ pub(crate) async fn serve_until_shutdown(
 ) -> Result<(), StartupError> {
     let (start_drain, _) = watch::channel(false);
     let slots = Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS));
+    let mut peers = HashMap::new();
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
 
-    loop {
-        tokio::select! {
-            biased;
-            () = &mut shutdown => break,
-            result = connections.join_next(), if !connections.is_empty() => {
-                log_http_task(result);
-            }
-            accepted = listener.accept() => {
-                let (stream, peer) = accepted.map_err(StartupError::Serve)?;
-                if let Ok(permit) = Arc::clone(&slots).try_acquire_owned() {
-                    connections.spawn(serve_connection(
-                        HttpSocket { io: TokioIo::new(stream), _permit: permit },
-                        app.clone().layer(Extension(ConnectInfo(peer))),
-                        start_drain.subscribe(),
-                    ));
+    'server: loop {
+        let accept = accept_connection(|| listener.accept());
+        tokio::pin!(accept);
+        let (stream, peer) = loop {
+            tokio::select! {
+                biased;
+                () = &mut shutdown => break 'server,
+                result = connections.join_next(), if !connections.is_empty() => {
+                    log_http_task(result);
                 }
+                connection = &mut accept => break connection,
             }
-        }
+        };
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            tracing::warn!(%peer, limit = MAX_HTTP_CONNECTIONS, "http.global_connection_limit");
+            continue;
+        };
+        let Some(peer_permit) = peer_slot(&mut peers, peer.ip().to_canonical()) else {
+            tracing::warn!(%peer, "http.peer_connection_limit");
+            continue;
+        };
+        connections.spawn(http::serve_connection(
+            stream,
+            permit,
+            peer_permit,
+            app.clone(),
+            peer,
+            start_drain.subscribe(),
+        ));
     }
 
     drop(listener);
@@ -399,62 +404,49 @@ pub(crate) async fn serve_until_shutdown(
     .map_err(|_| StartupError::ShutdownDeadline)
 }
 
+async fn accept_connection<F: Future<Output = io::Result<(TcpStream, SocketAddr)>>>(
+    mut accept: impl FnMut() -> F,
+) -> (TcpStream, SocketAddr) {
+    loop {
+        match accept().await {
+            Ok(connection) => return connection,
+            Err(error) => {
+                tracing::warn!(%error, "http.accept_failed");
+                // Connection-level errors can be retried immediately. Other errors may persist.
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::Interrupted
+                ) {
+                    sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+}
+
+fn peer_slot(
+    peers: &mut HashMap<IpAddr, Weak<Semaphore>>,
+    ip: IpAddr,
+) -> Option<OwnedSemaphorePermit> {
+    peers.retain(|_, slots| slots.strong_count() > 0);
+    let slots = peers.get(&ip).and_then(Weak::upgrade).unwrap_or_else(|| {
+        let limit = if ip.is_loopback() {
+            MAX_HTTP_CONNECTIONS_LOOPBACK
+        } else {
+            MAX_HTTP_CONNECTIONS_PER_IP
+        };
+        let slots = Arc::new(Semaphore::new(limit));
+        peers.insert(ip, Arc::downgrade(&slots));
+        slots
+    });
+    slots.try_acquire_owned().ok()
+}
+
 fn log_http_task(result: Option<Result<(), tokio::task::JoinError>>) {
     if let Some(Err(error)) = result {
         tracing::error!(%error, "http.connection_task_failed");
-    }
-}
-
-async fn serve_connection(socket: HttpSocket, app: Router, mut drain: watch::Receiver<bool>) {
-    let mut http = http1::Builder::new();
-    http.timer(TokioTimer::new())
-        .header_read_timeout(HTTP_HEADER_READ_TIMEOUT);
-    let connection = http
-        .serve_connection(socket, TowerToHyperService::new(app))
-        .with_upgrades();
-    tokio::pin!(connection);
-    let result = tokio::select! {
-        result = &mut connection => result,
-        _ = drain.changed() => {
-            connection.as_mut().graceful_shutdown();
-            connection.await
-        }
-    };
-    if let Err(error) = result {
-        tracing::debug!(%error, "http.connection_closed");
-    }
-}
-
-struct HttpSocket {
-    io: TokioIo<TcpStream>,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl Read for HttpSocket {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: ReadBufCursor<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
-    }
-}
-
-impl Write for HttpSocket {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
     }
 }
 
@@ -486,6 +478,53 @@ mod tests {
     use tokio::{io::AsyncWriteExt, net::TcpStream, sync::Notify, time::timeout};
 
     use super::*;
+
+    #[tokio::test]
+    async fn accept_retries_connection_errors_and_resource_exhaustion() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let client = TcpStream::connect(listener.local_addr()?).await?;
+        let mut errors = [
+            io::ErrorKind::ConnectionAborted.into(),
+            io::Error::from_raw_os_error(rustix::io::Errno::MFILE.raw_os_error()),
+            io::Error::from_raw_os_error(rustix::io::Errno::NFILE.raw_os_error()),
+        ]
+        .into_iter();
+        let start = Instant::now();
+        let (_, peer) = timeout(
+            Duration::from_secs(5),
+            accept_connection(|| {
+                let error = errors.next();
+                let listener = &listener;
+                async move {
+                    if let Some(error) = error {
+                        Err(error)
+                    } else {
+                        listener.accept().await
+                    }
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(peer, client.local_addr()?);
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[test]
+    fn peer_slots_are_bounded_and_released() {
+        let mut peers = HashMap::new();
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let mut permits = (0..MAX_HTTP_CONNECTIONS_PER_IP)
+            .map(|_| peer_slot(&mut peers, ip).unwrap())
+            .collect::<Vec<_>>();
+        assert!(peer_slot(&mut peers, ip).is_none());
+        assert!(peer_slot(&mut peers, IpAddr::from([192, 0, 2, 2])).is_some());
+        permits.pop();
+        assert!(peer_slot(&mut peers, ip).is_some());
+        drop(permits);
+        assert!(peer_slot(&mut peers, ip).is_some());
+        assert_eq!(peers.len(), 1);
+    }
 
     #[tokio::test]
     async fn shutdown_deadline_bounds_a_stalled_http_request() -> io::Result<()> {
