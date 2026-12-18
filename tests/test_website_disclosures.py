@@ -79,7 +79,10 @@ def test_vendor_table_matches_registry():
         return re.search(rf'<th scope="row">{name}</th>.*?<td[^>]*>([^<]*)</td></tr>', html).group(1)
     assert last_cell('Tachyon TNA-303L-65') == 'No'
     assert last_cell('Ubiquiti Wave-AP') == 'No'
-    assert last_cell('Cambium ePMP AX') == last_cell('Ubiquiti Wave-Nano') == 'Lab only'
+    for model in ('Cambium ePMP AC', 'Cambium ePMP AX', 'Ubiquiti Wave-AP-Micro', 'Ubiquiti Wave-Nano'):
+        assert last_cell(model) == 'Lab only'
+    for model in ('ePMP AC', 'ePMP AX', 'Wave-AP-Micro', 'Wave-Nano', 'Wave-AP'):
+        assert flags[model]['firmware'] == 'false'
 
 
 @pytest.mark.parametrize('width,height', [(390, 844), (1440, 900)])
