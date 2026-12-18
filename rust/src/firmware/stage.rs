@@ -303,7 +303,14 @@ mod tests {
         }
     }
 
-    async fn setup(bytes: &[u8], model: &str) -> (SqlitePool, Attempt, PathBuf) {
+    struct Fixture {
+        db: SqlitePool,
+        attempt: Attempt,
+        path: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn setup(bytes: &[u8], model: &str) -> Fixture {
         let db = SqlitePool::connect("sqlite::memory:").await.expect("db");
         sqlx::query("CREATE TABLE firmware_artifacts (id INTEGER PRIMARY KEY, sha256 TEXT NOT NULL UNIQUE, filename TEXT NOT NULL, size INTEGER NOT NULL)")
             .execute(&db).await.expect("artifacts");
@@ -322,9 +329,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("image.bin");
         std::fs::write(&path, bytes).expect("write");
-        // Leak the tempdir handle intentionally: the path must outlive setup.
-        std::mem::forget(dir);
-        (db, attempt, path)
+        Fixture {
+            db,
+            attempt,
+            path,
+            _dir: dir,
+        }
     }
 
     fn fresh_read(model: &str) -> ReadOutcome {
@@ -343,7 +353,12 @@ mod tests {
 
     #[tokio::test]
     async fn checksum_mismatch_rejected_before_dispatch() {
-        let (db, mut attempt, path) = setup(b"image-bytes", "TNA-301").await;
+        let Fixture {
+            db,
+            mut attempt,
+            path,
+            _dir,
+        } = setup(b"image-bytes", "TNA-301").await;
         let fake = Fake::new(DispatchReply::Accepted, StagingState::Staged);
         // Corrupt the on-disk bytes after setup: stored digest no longer matches.
         std::fs::write(&path, b"tampered-bytes").expect("tamper");
@@ -367,7 +382,12 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_model_blocked_before_dispatch() {
-        let (db, mut attempt, path) = setup(b"image-bytes", "TNA-301").await;
+        let Fixture {
+            db,
+            mut attempt,
+            path,
+            _dir,
+        } = setup(b"image-bytes", "TNA-301").await;
         let fake = Fake::new(DispatchReply::Accepted, StagingState::Staged);
         let err = stage_attempt(
             &db,
@@ -389,7 +409,12 @@ mod tests {
 
     #[tokio::test]
     async fn intent_recorded_before_dispatch() {
-        let (db, mut attempt, path) = setup(b"image-bytes", "TNA-301").await;
+        let Fixture {
+            db,
+            mut attempt,
+            path,
+            _dir,
+        } = setup(b"image-bytes", "TNA-301").await;
         stage_attempt(
             &db,
             &mut attempt,
@@ -406,7 +431,12 @@ mod tests {
 
     #[tokio::test]
     async fn lost_reply_reads_staging_before_any_retry() {
-        let (db, mut attempt, path) = setup(b"image-bytes", "TNA-301").await;
+        let Fixture {
+            db,
+            mut attempt,
+            path,
+            _dir,
+        } = setup(b"image-bytes", "TNA-301").await;
         let fake = Fake::new(DispatchReply::LostReply, StagingState::Staged);
         stage_attempt(
             &db,
