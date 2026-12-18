@@ -42,13 +42,22 @@ def main():
     rotated = _tls_context()[0] if fault == "rotate_pin" else context
 
     class Handler(device.handler()):
-        def finish(self):
-            super().finish()
-            state = [device.write_requests, getattr(device, "logout_count", 0)]
+        def persist_state(self):
             temporary = directory / "state.tmp"
-            with self.server.state_lock:
+            with device.lock, self.server.state_lock:
+                state = [device.write_requests, getattr(device, "logout_count", 0)]
                 temporary.write_text(json.dumps(state))
                 temporary.replace(directory / "state")
+
+        def reply(self, *args, **kwargs):
+            self.persist_state()
+            super().reply(*args, **kwargs)
+
+        def finish(self):
+            try:
+                super().finish()
+            finally:
+                self.persist_state()
 
     class Server(ThreadingHTTPServer):
         def get_request(self):

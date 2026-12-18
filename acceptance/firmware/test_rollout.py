@@ -14,7 +14,7 @@ from acceptance.safety.arming import arm_firmware_attempt
 
 AP_IP = "127.0.0.1"
 CPE_IP = "::1"
-AP2_IP = "127.0.0.2"
+AP2_IP = "127.1.0.2"
 CPE2_IP = "::2"
 IMAGE = "tna-30x-1.15.1-r55177.bin"
 RUNNING = "1.12.3.55002"

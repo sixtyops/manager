@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler
-from threading import Lock
+from threading import RLock
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -59,9 +59,10 @@ class FakeWave:
     write_requests: list[str] = field(default_factory=list)
     requests: list[str] = field(default_factory=list)
 
+    lock: RLock = field(default_factory=RLock, init=False, repr=False, compare=False)
+
     def handler(self):
         device = self
-        lock = Lock()
         identity = {"family": "wave", "model": "Wave-Nano"}
         configuration = {
             "system": {"hostname": "fake-wave"},
@@ -103,7 +104,7 @@ class FakeWave:
                     return self.reply({"error": "incomplete body"}, 400)
                 if self.command == "POST" and self.path == LOGIN and device.slow_login:
                     sleep(0.4)
-                with lock:
+                with device.lock:
                     self.route(body)
 
             do_GET = do_POST = do_PUT = dispatch
