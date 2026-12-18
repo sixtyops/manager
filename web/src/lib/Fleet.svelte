@@ -7,7 +7,7 @@
   import Recovery from './Recovery.svelte';
   import Confirm from './Confirm.svelte';
   import ConfigJob from './ConfigJob.svelte';
-  import { api, time, radioUrl, go } from './api';
+  import { api, time, radioUrl, go, VENDOR_LABEL } from './api';
   import Snooze from './Snooze.svelte';
   import { fleetRows, filterRows, snoozeLabel } from './fleet';
   import { fleetExportUrl } from './snapshots';
@@ -18,7 +18,9 @@
   let query = $state(''),
     filtersOpen = $state(false),
     selected = $state(null),
-    filter = $state('All');
+    filter = $state('All'),
+    vendor = $state(null),
+    role = $state(null);
   let term = $derived(query.trim().toLowerCase());
   const offlineCpes = $derived(route === 'offline-cpes');
   const active = $derived(
@@ -31,13 +33,46 @@
           : filter,
   );
   const filters = [
-    ['All', '', 'All', 'All devices'],
     ['Needs attention', 'bell', 'Attention', 'Devices with warnings or no current connection'],
     ['Offline', 'offline', 'Offline', 'Offline devices'],
     ['Needs trust', 'lock', 'Trust', 'Devices awaiting fingerprint approval'],
     ['Out of date', 'firmware', 'Out of date', 'Devices below their firmware target'],
     ['No target', '', 'No target', 'Devices without a firmware target'],
+    ['Snoozed', '', 'Snoozed', 'Devices or sites with updates snoozed'],
   ];
+  const roles = [
+    ['ap', 'AP'],
+    ['cpe', 'CPE'],
+    ['switch', 'Switch'],
+    ['router', 'Router'],
+  ];
+  const vendorLabel = (v) => VENDOR_LABEL[v] || v;
+  function clear() {
+    filter = 'All';
+    vendor = role = selected = null;
+  }
+  // Nonmodal: no backdrop or focus trap, so the header Global Stop stays reachable.
+  function dismiss(node, close) {
+    const toggle = node.parentElement.querySelector('.filter-toggle');
+    const outside = (t) => !node.contains(t) && !toggle.contains(t);
+    const down = (e) => !node.hidden && outside(e.target) && close();
+    const key = (e) => {
+      if (e.key !== 'Escape' || node.hidden) return;
+      close();
+      toggle.focus();
+    };
+    const out = (e) => !node.hidden && e.relatedTarget && outside(e.relatedTarget) && close();
+    document.addEventListener('pointerdown', down);
+    document.addEventListener('keydown', key);
+    node.parentElement.addEventListener('focusout', out);
+    return {
+      destroy() {
+        document.removeEventListener('pointerdown', down);
+        document.removeEventListener('keydown', key);
+        node.parentElement.removeEventListener('focusout', out);
+      },
+    };
+  }
 
   async function load() {
     const [data, catalog] = await Promise.all([
@@ -196,14 +231,27 @@
 <Live {load} label="sites">
   {#snippet children(data, refresh)}
     {@const site = data.sites.find((s) => s.id === selected)}
-    {@const filterCount = Number(filter !== 'All') + Number(!!site)}
+    {@const filterCount = Number(filter !== 'All') + Number(!!vendor) + Number(!!role) + Number(!!site)}
+    {@const allRows = data.groups.flatMap((g) => g.rows)}
+    {@const vendors = [...new Set(allRows.map((r) => r.d.vendor?.toLowerCase()).filter(Boolean))]}
+    {@const presentRoles = roles.filter(([value]) => allRows.some((r) => r.d.role === value))}
+    {@const chosen = [
+      filter !== 'All' && [filter, () => (filter = 'All')],
+      vendor && [vendorLabel(vendor), () => (vendor = null)],
+      role && [roles.find(([value]) => value === role)?.[1] ?? role, () => (role = null)],
+      site && [site.name, () => (selected = null)],
+    ].filter(Boolean)}
     {@const groups = data.groups
       .filter((g) => !site || g.site === site)
-      .map((g) => ({ ...g, visible: filterRows(g.rows, active, term) }))
+      .map((g) => ({ ...g, visible: filterRows(g.rows, active, term, { vendor, role }) }))
       .filter(
         (g) =>
           g.visible.length ||
-          (!g.rows.length && active === 'All' && g.site.name.toLowerCase().includes(term)),
+          (!g.rows.length &&
+            active === 'All' &&
+            !vendor &&
+            !role &&
+            g.site.name.toLowerCase().includes(term)),
       )}
     <div class="stack fleet">
       {#if admin}<Recovery compact />{/if}
@@ -262,22 +310,89 @@
           />
         </div>
         {#if route === 'fleet' || data.sites.length}
-          <button
-            class="filter-toggle row iris"
-            title={filtersOpen ? 'Hide filters' : 'Show filters'}
-            aria-expanded={filtersOpen}
-            aria-controls="fleet-filters"
-            onclick={() => (filtersOpen = !filtersOpen)}
-          >
-            <Icon name="filter" />Filters
-            {#if filterCount}<span class="total">
-                {filterCount}<span class="sr-only"> active</span>
-              </span>{/if}
-          </button>
+          <div class="filters">
+            <button
+              class="filter-toggle row iris"
+              title={filtersOpen ? 'Hide filters' : 'Show filters'}
+              aria-expanded={filtersOpen}
+              aria-controls="fleet-filters"
+              onclick={() => (filtersOpen = !filtersOpen)}
+            >
+              <Icon name="filter" />Filters
+              {#if filterCount}<span class="total">
+                  {filterCount}<span class="sr-only"> active</span>
+                </span>{/if}
+            </button>
+            <div
+              id="fleet-filters"
+              class="popover surface"
+              role="dialog"
+              aria-label="Filters"
+              hidden={!filtersOpen}
+              use:dismiss={() => (filtersOpen = false)}
+            >
+              {#if route === 'fleet'}
+                <fieldset>
+                  <legend class="sub">Status</legend>
+                  <div class="chips wrap">
+                    {#each filters as [name, icon, label, hint]}
+                      <button
+                        aria-label={name}
+                        title={hint}
+                        aria-pressed={filter === name}
+                        disabled={['No target', 'Out of date'].includes(name) &&
+                          (!admin || data.targetError)}
+                        onclick={() => (filter = filter === name ? 'All' : name)}
+                      >
+                        {#if icon}<Icon name={icon} />{/if}{label}
+                      </button>
+                    {/each}
+                  </div>
+                </fieldset>
+              {/if}
+              {#if vendors.length >= 2}
+                <fieldset>
+                  <legend class="sub">Vendor</legend>
+                  <div class="chips wrap">
+                    {#each vendors as v}
+                      <button aria-pressed={vendor === v} onclick={() => (vendor = vendor === v ? null : v)}>
+                        <VendorMark vendor={v} />{vendorLabel(v)}
+                      </button>
+                    {/each}
+                  </div>
+                </fieldset>
+              {/if}
+              {#if presentRoles.length >= 2}
+                <fieldset>
+                  <legend class="sub">Role</legend>
+                  <div class="chips wrap">
+                    {#each presentRoles as [value, label]}
+                      <button aria-pressed={role === value} onclick={() => (role = role === value ? null : value)}>
+                        {label}
+                      </button>
+                    {/each}
+                  </div>
+                </fieldset>
+              {/if}
+              {#if data.sites.length}
+                <fieldset>
+                  <label>
+                    <span class="sub">Site</span>
+                    <select aria-label="Site" bind:value={selected}>
+                      <option value={null}>All sites</option>
+                      {#each data.groups as g (g.site.id)}
+                        <option value={g.site.id}>{g.site.name} · {g.rows.length}</option>
+                      {/each}
+                    </select>
+                  </label>
+                </fieldset>
+              {/if}
+              <div class="between">
+                <button class="iris" disabled={!filterCount} onclick={clear}>Clear filters</button>
+              </div>
+            </div>
+          </div>
         {/if}
-        <button class="iris icon-button" aria-label="Refresh" title="Refresh" onclick={refresh}>
-          <Icon name="refresh" />
-        </button>
         {#if data.sites.length}
           <a
             class="iris icon-button"
@@ -306,33 +421,18 @@
           Firmware targets unavailable. <button class="iris" onclick={refresh}>Retry</button>
         </div>
       {/if}
-      <div id="fleet-filters" hidden={!filtersOpen}>
-        {#if route === 'fleet'}
-          <div class="chips wrap" role="group" aria-label="Device status">
-            {#each filters as [name, icon, label, hint]}
-              <button
-                aria-label={name}
-                title={hint}
-                aria-pressed={filter === name}
-                disabled={['No target', 'Out of date'].includes(name) && (!admin || data.targetError)}
-                onclick={() => (filter = name)}
-              >
-                {#if icon}<Icon name={icon} />{/if}{label}
+      {#if filterCount}
+        <ul class="active chips" aria-label="Active filters">
+          {#each chosen as [label, remove] (label)}
+            <li>
+              <button aria-label={'Remove filter ' + label} onclick={remove}>
+                {label}<Icon name="close" />
               </button>
-            {/each}
-          </div>
-        {/if}
-        {#if data.sites.length}
-          <div class="chips sites" role="group" aria-label="Sites">
-            <button aria-pressed={!site} onclick={() => (selected = null)}>All sites</button>
-            {#each data.sites as s (s.id)}
-              <button aria-pressed={site === s} onclick={() => (selected = site === s ? null : s.id)}>
-                {s.name}
-              </button>
-            {/each}
-          </div>
-        {/if}
-      </div>
+            </li>
+          {/each}
+          <li><button class="iris" onclick={clear}>Clear</button></li>
+        </ul>
+      {/if}
       {#each groups as group (group.site.id)}
         {@const visibleIds = new Set(group.visible.map((row) => row.d.id))}
         <section class="surface">
@@ -417,8 +517,34 @@
   .filter-toggle[aria-expanded='true'] {
     background: var(--soft);
   }
-  .chips + .chips {
-    margin-top: 4px;
+  .filters {
+    position: relative;
+  }
+  .popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 2;
+    width: min(360px, calc(100vw - 2 * var(--pad)));
+    max-height: 70dvh;
+    overflow: auto;
+    padding: 12px 14px;
+    display: grid;
+    gap: 12px;
+    background: var(--card-bg);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+  }
+  .popover[hidden] {
+    display: none;
+  }
+  .popover select {
+    font-size: 16px;
+    width: 100%;
+  }
+  .active {
+    flex-wrap: wrap;
   }
   .toolbar .action {
     gap: 4px;
@@ -488,13 +614,6 @@
     background: var(--soft);
     color: var(--iris);
     box-shadow: inset 0 0 0 2px var(--iris);
-  }
-  .sites {
-    overflow-x: auto;
-  }
-  .sites button {
-    flex: none;
-    max-width: 80%;
   }
   .surface {
     overflow: clip;
@@ -754,6 +873,17 @@
     }
     .toolbar .search {
       min-width: 100px;
+    }
+    .toolbar {
+      position: relative;
+    }
+    .filters {
+      position: static;
+    }
+    .popover {
+      left: 0;
+      right: 0;
+      width: auto;
     }
     .chips button {
       min-width: 44px;

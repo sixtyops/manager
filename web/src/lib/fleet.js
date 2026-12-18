@@ -101,7 +101,8 @@ export function fleetRows(site, families) {
     ]
       .join(' ')
       .toLowerCase();
-    return { d, parent, family, target, state, firmware, health, search };
+    const snoozed = !!(d.snooze_until || site.snooze_until);
+    return { d, parent, family, target, state, firmware, health, search, snoozed };
   }
   return [
     ...site.routers.map((d) => row(d)),
@@ -111,10 +112,14 @@ export function fleetRows(site, families) {
   ];
 }
 
-export function filterRows(rows, filter, term) {
-  return rows.filter(({ d, health, state, search }) => {
+export function filterRows(rows, filter, term, extra = {}) {
+  return rows.filter(({ d, health, state, search, snoozed }) => {
     if (!search.includes(term) && !health.label.toLowerCase().startsWith(term)) return false;
+    if (extra.vendor && d.vendor?.toLowerCase() !== extra.vendor) return false;
+    if (extra.role && d.role !== extra.role) return false;
     switch (filter) {
+      case 'Snoozed':
+        return snoozed;
       case 'Needs attention':
         return health.icon !== 'connected';
       case 'Needs trust':

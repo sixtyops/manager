@@ -192,7 +192,7 @@ def test_console(manager, admin_client, width, height, chromium_browser):
             check(label)
             if label == "Fleet":
                 _button(main, "Filters").click()
-                _button(main, "North ridge").click()
+                main.get_by_role("combobox", name="Site").select_option("North ridge")
                 expect(main.get_by_role("link", name="192.0.2.31")).to_be_visible()
                 expect(main.get_by_role("link", name="192.0.2.32")).to_have_attribute("href", "https://192.0.2.32/")
                 check(label)
@@ -1328,22 +1328,34 @@ def test_fleet(manager, admin_client, console_page, scheme):
     _check(page, "Fleet filters " + scheme)
     for name, matches in [
         ("Needs attention", [ap, child]), ("Offline", [child]), ("Needs trust", [ap]),
-        ("Out of date", [child]), ("All", [ap, child, other]), ("South ridge", [other]),
-        ("All sites", [ap, child, other]),
+        ("Out of date", [child]),
     ]:
         _button(main, name).click()
         expect(links).to_have_count(len(matches))
         for ip in matches:
             expect(main.get_by_role("link", name=ip)).to_be_visible()
+        _button(main, name).click()
+        expect(links).to_have_count(3)
+    site_select = main.get_by_role("combobox", name="Site")
+    site_select.select_option("South ridge")
+    expect(links).to_have_count(1)
+    expect(main.get_by_role("link", name=other)).to_be_visible()
+    _button(main, "Clear filters").click()
+    expect(links).to_have_count(3)
     _button(main, "Offline").click()
-    _button(main, "North ridge").click()
-    toggle.click()
+    site_select.select_option("North ridge")
     expect(toggle).to_contain_text("2")
     expect(links).to_have_count(1)
-    toggle.click()
-    _button(main, "All").click()
-    _button(main, "All sites").click()
-    toggle.click()
+    expect(_button(main, "Remove filter Offline")).to_be_visible()
+    expect(_button(main, "Remove filter North ridge")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    expect(toggle).to_be_focused()
+    _button(main, "Remove filter Offline").click()
+    _button(main, "Clear").click()
+    expect(main.get_by_role("list", name="Active filters")).to_have_count(0)
+    expect(links).to_have_count(3)
+    expect(main.get_by_role("button", name="Refresh", exact=True)).to_have_count(0)
     search = main.get_by_role("searchbox")
     search.fill("RIDGE-CPE")
     expect(main.get_by_text("ridge-cpe", exact=True)).to_be_visible()
