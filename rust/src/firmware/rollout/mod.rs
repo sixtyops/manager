@@ -77,11 +77,9 @@ fn bench_proven(evidence: &[Evidence], target: &Target) -> bool {
     })
 }
 
+/// SAFETY INVARIANT: use the dispatch proof for every vendor. Membership must
+/// match dispatch, or an unproven model stops the queue at dispatch.
 fn family_proven(target: &Target, bench: bool) -> bool {
-    if target.vendor == "tachyon" {
-        return !target.family.eq_ignore_ascii_case("epmp")
-            && !target.family.eq_ignore_ascii_case("wave");
-    }
     super::dispatch::protocol_allowed(
         &target.vendor,
         super::protocol::Versions {
@@ -946,6 +944,73 @@ mod tests {
         )
         .await;
         assert!(matches!(err, Err(RolloutError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn unproven_tachyon_models_are_not_members_and_do_not_stop_the_queue() {
+        let pool = pool().await;
+        let unproven = [
+            "TNA-303L-65",
+            "TNA-303L-65-LIB",
+            "TNA-305A",
+            "TNA-305X",
+            "TNS-100",
+        ];
+        let mut targets = vec![target(1, 1, Kind::Cpe, "192.0.2.10")];
+        let mut proof = evidence();
+        for (id, model) in (10..).zip(unproven) {
+            let mut gated = target(id, 1, Kind::Cpe, &format!("192.0.2.{id}"));
+            gated.model = model.into();
+            assert!(!family_proven(&gated, false), "{model}");
+            assert!(family_proven(&gated, true), "{model} in bench mode");
+            proof.push(Evidence {
+                model: model.into(),
+                ..evidence().remove(0)
+            });
+            targets.push(gated);
+        }
+        let id = create(&pool, "w", 9_999, 1, &proof, &HashSet::new(), targets)
+            .await
+            .unwrap();
+        let members: Vec<i64> = sqlx::query_scalar(
+            "SELECT device_id FROM firmware_rollout_devices WHERE rollout_id=? ORDER BY position",
+        )
+        .bind(id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(members, vec![1]);
+        assert_eq!(
+            next_dispatch(&pool, id, 100, false, true).await.unwrap(),
+            Decision::Dispatch { device_id: 1 }
+        );
+        let attempt_id = attempt(&pool, 1, "succeeded").await;
+        record_result(&pool, id, 1, Some(attempt_id), true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            next_dispatch(&pool, id, 100, false, true).await.unwrap(),
+            Decision::Complete
+        );
+
+        let only_unproven = {
+            let mut gated = target(20, 1, Kind::Cpe, "192.0.2.20");
+            gated.model = "TNA-303L-65".into();
+            vec![gated]
+        };
+        assert!(matches!(
+            create(
+                &pool,
+                "w2",
+                9_999,
+                1,
+                &proof,
+                &HashSet::new(),
+                only_unproven
+            )
+            .await,
+            Err(RolloutError::Empty)
+        ));
     }
 
     #[tokio::test]
