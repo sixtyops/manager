@@ -47,6 +47,8 @@ pub(super) use vendor::{family_for, protocol_allowed};
 
 #[cfg(test)]
 mod native_tests;
+#[cfg(test)]
+mod switch_tests;
 
 const DEVICE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const STAGE_TIMEOUT: Duration = Duration::from_secs(300);
