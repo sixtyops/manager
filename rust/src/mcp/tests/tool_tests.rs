@@ -338,3 +338,34 @@ async fn ipv6_backup_ip_is_percent_encoded() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].uri, "/api/configs/2001%3Adb8%3A%3A1/latest");
 }
+
+#[tokio::test]
+async fn login_accepts_host_prefixed_session_cookie() {
+    use axum::{Router, http::HeaderValue, response::IntoResponse, routing::any};
+    let app = Router::new().fallback(any(|req: axum::extract::Request| async move {
+        if req.uri().path() == "/login" {
+            let cookie = HeaderValue::from_str(&format!(
+                "__Host-session_id={SESSION_SECRET}; Path=/; HttpOnly; Secure"
+            ))
+            .unwrap();
+            return (
+                axum::http::StatusCode::SEE_OTHER,
+                [(axum::http::header::SET_COOKIE, cookie)],
+            )
+                .into_response();
+        }
+        let sent = req
+            .headers()
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        axum::Json(json!({ "sites": [], "cookie": sent })).into_response()
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = login_client(&base);
+    let sites = call_tool(&client, "list_sites", json!({})).await;
+    assert_eq!(sites["result"]["isError"], false, "{sites}");
+}

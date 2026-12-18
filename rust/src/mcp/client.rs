@@ -30,7 +30,11 @@ impl Auth {
             secrets.push(cookie.clone());
             secrets.push(cookie_pair(&cookie));
             // Also scrub the bare session value after `session_id=`.
-            if let Some(value) = cookie_pair(&cookie).strip_prefix("session_id=") {
+            let pair = cookie_pair(&cookie);
+            if let Some(value) = pair
+                .strip_prefix(SECURE_SESSION_COOKIE_PREFIX)
+                .or_else(|| pair.strip_prefix(SESSION_COOKIE_PREFIX))
+            {
                 secrets.push(value.to_owned());
             }
         }
@@ -43,6 +47,25 @@ impl Auth {
             Self::Cookie(value) => Some(value.clone()),
             Self::Login { session, .. } => session.lock().ok().and_then(|guard| guard.clone()),
         }
+    }
+}
+
+const SESSION_COOKIE_PREFIX: &str = "session_id=";
+const SECURE_SESSION_COOKIE_PREFIX: &str = "__Host-session_id=";
+
+/// True for the Manager session cookie pair, plain or `__Host-` prefixed.
+fn is_session_pair(pair: &str) -> bool {
+    pair.starts_with(SESSION_COOKIE_PREFIX) || pair.starts_with(SECURE_SESSION_COOKIE_PREFIX)
+}
+
+/// Name a bare session value with the cookie name Manager uses for the scheme.
+fn session_cookie_header(value: String, https: bool) -> String {
+    if value.contains(SESSION_COOKIE_PREFIX) {
+        value
+    } else if https {
+        format!("{SECURE_SESSION_COOKIE_PREFIX}{value}")
+    } else {
+        format!("{SESSION_COOKIE_PREFIX}{value}")
     }
 }
 
@@ -103,12 +126,7 @@ impl ManagerClient {
         let auth = if let Ok(cookie) = std::env::var("MANAGER_SESSION_COOKIE")
             && !cookie.trim().is_empty()
         {
-            let cookie = if cookie.contains("session_id=") {
-                cookie
-            } else {
-                format!("session_id={cookie}")
-            };
-            Auth::Cookie(cookie)
+            Auth::Cookie(session_cookie_header(cookie, parsed.scheme() == "https"))
         } else if let (Ok(username), Ok(password)) = (
             std::env::var("MANAGER_USERNAME"),
             std::env::var("MANAGER_PASSWORD"),
@@ -292,7 +310,7 @@ impl ManagerClient {
             .get(reqwest::header::SET_COOKIE)
             .and_then(|value| value.to_str().ok())
             .map(cookie_pair)
-            .filter(|pair| pair.starts_with("session_id="));
+            .filter(|pair| is_session_pair(pair));
         match (status.is_success() || status.is_redirection(), cookie) {
             (true, Some(pair)) => {
                 if let Ok(mut guard) = session.lock() {
@@ -395,5 +413,40 @@ impl ManagerClient {
         }
         scrub_value(&mut parsed, &self.secrets());
         Ok(parsed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_session_pair, session_cookie_header};
+
+    #[test]
+    fn bare_cookie_uses_scheme_cookie_name() {
+        assert_eq!(
+            session_cookie_header("abc".into(), true),
+            "__Host-session_id=abc"
+        );
+        assert_eq!(session_cookie_header("abc".into(), false), "session_id=abc");
+    }
+
+    #[test]
+    fn named_cookie_is_kept_as_given() {
+        for https in [true, false] {
+            assert_eq!(
+                session_cookie_header("__Host-session_id=abc".into(), https),
+                "__Host-session_id=abc"
+            );
+            assert_eq!(
+                session_cookie_header("session_id=abc".into(), https),
+                "session_id=abc"
+            );
+        }
+    }
+
+    #[test]
+    fn login_filter_accepts_both_session_cookie_names() {
+        assert!(is_session_pair("session_id=abc"));
+        assert!(is_session_pair("__Host-session_id=abc"));
+        assert!(!is_session_pair("other=abc"));
     }
 }
