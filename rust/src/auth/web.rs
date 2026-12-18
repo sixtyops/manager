@@ -60,7 +60,7 @@ pub(crate) fn router(
     inventory_routes: Router,
 ) -> Router {
     let web = Web {
-        auth: AuthService::new(db.clone()),
+        auth: AuthService::new(db.clone(), allow_dev_bench_key),
         settings: SettingsService::new(db, public_origin.clone(), allow_dev_bench_key),
         origin: public_origin.origin(),
         secure: public_origin.scheme() == "https",
@@ -506,7 +506,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("data/manager.db");
         let database = Database::open(&path).await?;
-        let auth = AuthService::new(database.pool().clone());
+        let auth = AuthService::new(database.pool().clone(), false);
         let ip = IpAddr::from([127, 0, 0, 1]);
         let other_ip = IpAddr::from([127, 0, 0, 2]);
         let name = "alex.smith";
@@ -585,7 +585,7 @@ mod tests {
         let database = Database::open(&directory.path().join("data/manager.db")).await?;
         let origin = Url::parse("https://manager.example")?;
         let web = Web {
-            auth: AuthService::new(database.pool().clone()),
+            auth: AuthService::new(database.pool().clone(), true),
             settings: SettingsService::new(database.pool().clone(), origin.clone(), true),
             origin: origin.origin(),
             secure: true,

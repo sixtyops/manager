@@ -116,12 +116,14 @@ struct AuthService {
     limits: Arc<Mutex<Limits>>,
     hash_slots: Arc<Semaphore>,
     revocations: broadcast::Sender<[u8; 32]>,
+    allow_dev_bench_key: bool,
 }
 
 impl AuthService {
-    fn new(db: SqlitePool) -> Self {
+    fn new(db: SqlitePool, allow_dev_bench_key: bool) -> Self {
         Self {
             db,
+            allow_dev_bench_key,
             limits: Arc::default(),
             hash_slots: Arc::new(Semaphore::new(2)),
             revocations: broadcast::channel(32).0,
@@ -151,7 +153,9 @@ impl AuthService {
                 String::new()
             }
         });
-        if !valid_username(&username) || reserved_username(&username, harness) {
+        if !valid_username(&username)
+            || reserved_username(&username, harness, self.allow_dev_bench_key)
+        {
             return Err(AuthError::Input);
         }
         validate_password(&input.new_password)?;
@@ -296,7 +300,11 @@ impl AuthService {
         authenticate(&mut *self.db.acquire().await?, token, true).await?;
         let input = input?;
         if !valid_username(&input.username)
-            || reserved_username(&input.username, allow_generic_admin_setup())
+            || reserved_username(
+                &input.username,
+                allow_generic_admin_setup(),
+                self.allow_dev_bench_key,
+            )
         {
             return Err(AuthError::Input);
         }
@@ -328,9 +336,12 @@ fn allow_generic_admin_setup() -> bool {
     std::env::var("MANAGER_ALLOW_GENERIC_ADMIN_SETUP").as_deref() == Ok("1")
 }
 
-fn reserved_username(username: &str, allow_generic: bool) -> bool {
-    username.eq_ignore_ascii_case(crate::arming::DEV_BENCH_USERNAME)
-        || (!allow_generic && is_generic_username(username))
+/// `dev-bench` is reserved unless the lab instance sets `MANAGER_ALLOW_DEV_BENCH_KEY`.
+fn reserved_username(username: &str, allow_generic: bool, allow_dev_bench_key: bool) -> bool {
+    if username.eq_ignore_ascii_case(crate::arming::DEV_BENCH_USERNAME) {
+        return !allow_dev_bench_key;
+    }
+    !allow_generic && is_generic_username(username)
 }
 
 fn is_generic_username(username: &str) -> bool {
@@ -347,7 +358,6 @@ fn is_generic_username(username: &str) -> bool {
             | "bot"
             | "system"
             | "test"
-            | crate::arming::DEV_BENCH_USERNAME
     )
 }
 
