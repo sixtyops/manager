@@ -158,7 +158,10 @@ def serve_fake_devices(handlers: dict[str, type[http.server.BaseHTTPRequestHandl
             if not address.is_loopback:
                 raise ValueError(f"Fake devices require a loopback address: {ip}")
             listener = _IPv6Listener if address.version == 6 else _Listener
-            server = stack.enter_context(listener((ip, PORT), handler))
+            try:
+                server = stack.enter_context(listener((ip, PORT), handler))
+            except OSError as error:
+                raise OSError(error.errno, f"Cannot bind {(ip, PORT)}: {error}") from error
             server.socket.setblocking(False)
             selector.register(server, selectors.EVENT_READ, server)
 

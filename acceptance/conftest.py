@@ -92,7 +92,7 @@ def admin_client(manager, admin_password):
 
 @pytest.fixture(params=[
     pytest.param(("127.0.0.1",), id="one-ap"),
-    pytest.param(("127.0.0.2", "127.0.0.3"), id="two-aps", marks=pytest.mark.skipif(
+    pytest.param(("127.1.0.2", "127.1.0.3"), id="two-aps", marks=pytest.mark.skipif(
         sys.platform == "darwin", reason="Additional loopback addresses need macOS routing setup.",
     )),
 ])

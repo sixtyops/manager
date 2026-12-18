@@ -18,7 +18,7 @@ from scripts.bench import acceptance_lock
 
 AP = stage.Device(FAKE_IP, "ap")
 RESERVATION = "offline-round-trip"
-CPE_IP = "127.0.0.2"
+CPE_IP = "127.1.0.2"
 CPE_MAC = "02:00:00:00:02:02"
 WIRELESS = "/cgi.lua/status", "wireless,zones"
 
