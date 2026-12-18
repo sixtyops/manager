@@ -482,6 +482,16 @@ class WorkerGateTests(unittest.TestCase):
                 self.assertEqual(cmd, [str(shared / "debug" / "examples" / "tachyon_ntp_probe")])
                 self.assertEqual(run.call_args_list[1].kwargs["env"]["CARGO_TARGET_DIR"], str(shared))
 
+                with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(shared)}):
+                    self.assertEqual(cargo_target.example_command("tachyon_ntp_probe", repo_root=root), cmd)
+                    self.assertEqual(run.call_count, 2)
+                    with patch.dict(os.environ, {"ACCEPTANCE_TACHYON_NTP_COMMAND": '"/tmp/prebuilt probe" --flag'}):
+                        self.assertEqual(
+                            cargo_target.example_command("tachyon_ntp_probe", "ACCEPTANCE_TACHYON_NTP_COMMAND", repo_root=root),
+                            ["/tmp/prebuilt probe", "--flag"],
+                        )
+                    self.assertEqual(run.call_count, 2)
+
 
 class BaselineTests(unittest.TestCase):
     def setUp(self) -> None:

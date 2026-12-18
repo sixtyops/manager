@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import secrets
-import shlex
 import ssl
 import subprocess
 import threading
@@ -37,9 +36,10 @@ class Traffic:
 
 
 def _reader_command():
-    return example_command(
-        "tachyon_read_probe", "ACCEPTANCE_READER_COMMAND", capture_output=True
-    )
+    env_var = "ACCEPTANCE_TACHYON_READ_PROBE_COMMAND"
+    if not os.environ.get(env_var, "").strip() and os.environ.get("ACCEPTANCE_READER_COMMAND", "").strip():
+        env_var = "ACCEPTANCE_READER_COMMAND"
+    return example_command("tachyon_read_probe", env_var, capture_output=True)
 
 
 @pytest.fixture

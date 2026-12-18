@@ -580,7 +580,7 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
     if scenario == "verified":
         from acceptance.cargo_target import example_command
 
-        command = example_command("tachyon_ntp_bench")
+        command = example_command("tachyon_ntp_bench", "ACCEPTANCE_TACHYON_NTP_BENCH_COMMAND")
         for interruption in (
             "lost-readback", "restore-claim", "recover-to",
             "refused-dry-run", "refused-dry-run-lost-readback",
