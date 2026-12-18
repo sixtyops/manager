@@ -66,6 +66,9 @@ pub(super) fn scrub(
     }) {
         config["services"]["ntp"] = serde_json::json!({"servers": [server]});
     }
+    if let Some(syslog) = scrub_remote_syslog(&source["services"]["remote_syslog"]) {
+        config["services"]["remote_syslog"] = syslog;
+    }
     for path in [
         "/services/snmp/community",
         "/services/snmp/v2_ro_community",
@@ -307,6 +310,23 @@ fn scrub_system(
     let mut config = serde_json::json!({"users": clean});
     copy_fields(system, &mut config, &["name", "location"], Value::is_string)?;
     Ok(config)
+}
+
+fn scrub_remote_syslog(remote: &Value) -> Option<Value> {
+    let remote = remote.as_object()?;
+    let mut clean = Map::new();
+    if let Some(enabled) = remote.get("enabled").and_then(Value::as_bool) {
+        clean.insert("enabled".into(), Value::Bool(enabled));
+    }
+    if let Some(server) = remote.get("server").filter(|value| {
+        crate::auth::standards::capability::schema::Draft::standard(
+            &serde_json::json!({"syslog": value}),
+        )
+        .is_ok()
+    }) {
+        clean.insert("server".into(), server.clone());
+    }
+    (!clean.is_empty()).then_some(Value::Object(clean))
 }
 
 fn scrub_snmp(snmp: &Value) -> Result<Value, SnapshotError> {
@@ -804,6 +824,10 @@ mod tests {
         );
         assert_eq!(config["services"]["ntp"]["servers"], json!(["192.0.2.123"]));
         assert_eq!(
+            config["services"]["remote_syslog"],
+            json!({"enabled": true, "server": "192.0.2.28"})
+        );
+        assert_eq!(
             extract_snmp_location("tachyon", config).as_deref(),
             Some("Fixture Tower")
         );
@@ -836,5 +860,54 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn tachyon_remote_syslog_keeps_only_validated_enabled_and_server() {
+        let mut export = Value::Object(switch_export());
+        export["services"]["remote_syslog"] = json!({
+            "enabled": true,
+            "server": "log.example",
+            "prefix": "SYNTHETIC-SECRET-syslog-prefix",
+            "port": 514,
+            "proto": "udp",
+            "mode": "remote"
+        });
+        let Value::Object(map) = export else {
+            unreachable!()
+        };
+        let payload = scrub(map, 1, &[7; 32]).unwrap();
+        assert_eq!(
+            payload.config["services"]["remote_syslog"],
+            json!({"enabled": true, "server": "log.example"})
+        );
+        assert!(
+            !serde_json::to_string(&payload.config)
+                .unwrap()
+                .contains("SYNTHETIC-SECRET")
+        );
+
+        let mut blank = Value::Object(switch_export());
+        blank["services"]["remote_syslog"] = json!({"enabled": false, "server": ""});
+        let Value::Object(map) = blank else {
+            unreachable!()
+        };
+        let payload = scrub(map, 1, &[7; 32]).unwrap();
+        assert_eq!(
+            payload.config["services"]["remote_syslog"],
+            json!({"enabled": false})
+        );
+
+        let mut invalid = Value::Object(switch_export());
+        invalid["services"]["remote_syslog"] =
+            json!({"enabled": true, "server": "bad host! secret"});
+        let Value::Object(map) = invalid else {
+            unreachable!()
+        };
+        let payload = scrub(map, 1, &[7; 32]).unwrap();
+        assert_eq!(
+            payload.config["services"]["remote_syslog"],
+            json!({"enabled": true})
+        );
     }
 }
