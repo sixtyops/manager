@@ -1259,6 +1259,8 @@ def test_fleet(manager, admin_client, console_page, scheme):
     expect(links.nth(0)).to_have_attribute("href", "https://" + ap + "/")
     expect(links.nth(1)).to_have_attribute("href", "https://" + child + "/")
     expect(links.nth(1)).to_have_attribute("target", "_blank")
+    expect(links.nth(1)).to_contain_text("↗")
+    expect(links.nth(1)).to_have_css("text-decoration-line", "none")
     expect(_button(main, "Trust TLS pin for " + ap)).to_be_visible()
     expect(main.get_by_text("connection failed")).to_be_visible()
     pending = "Update pending: 1.9.0.11000 → 1.15.1.55177"
@@ -1274,8 +1276,21 @@ def test_fleet(manager, admin_client, console_page, scheme):
         expect(icon).to_have_attribute("title", status)
         icon.hover()
         assert icon.bounding_box()["x"] < row.get_by_role("link").bounding_box()["x"]
-    assert links.nth(1).bounding_box()["x"] > links.nth(0).bounding_box()["x"]
-    assert links.nth(2).bounding_box()["x"] == links.nth(0).bounding_box()["x"]
+    hostname = main.get_by_text("ridge-cpe", exact=True)
+    expect(hostname).to_be_visible()
+    name_box = hostname.bounding_box()
+    ip_box = links.nth(1).bounding_box()
+    assert name_box["x"] + name_box["width"] <= ip_box["x"]
+    assert int(links.nth(1).evaluate("a => getComputedStyle(a).fontWeight")) < int(
+        hostname.evaluate("node => getComputedStyle(node).fontWeight")
+    )
+    if page.viewport_size["width"] > 760:
+        left_edges = links.evaluate_all("links => links.map(a => a.getBoundingClientRect().left)")
+        assert max(left_edges) - min(left_edges) <= 1
+    else:
+        assert abs(name_box["x"] - marks.nth(1).bounding_box()["x"] - 28) <= 1
+        right_edges = links.evaluate_all("links => links.map(a => a.getBoundingClientRect().right)")
+        assert max(right_edges) - min(right_edges) <= 1
     expect(main.get_by_role("img", name="Up to date (1.15.1 rev 55177)")).to_have_count(2)
     assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == scheme
     assert main.locator("button:visible, a:visible, input:visible").evaluate_all(
@@ -1379,7 +1394,7 @@ def test_fleet(manager, admin_client, console_page, scheme):
     expect(main.get_by_role("heading", name="Cambium AC")).to_be_visible()
 
 
-@pytest.mark.parametrize("console_page", BROWSER_SIZES, indirect=True)
+@pytest.mark.parametrize("console_page", [*BROWSER_SIZES, (320, 568), (375, 812), (430, 932)], indirect=True)
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 def test_fleet_vendor_marks(manager, admin_client, console_page, scheme):
     from playwright.sync_api import expect
@@ -1394,7 +1409,7 @@ def test_fleet_vendor_marks(manager, admin_client, console_page, scheme):
     }])
     models = {
         "Tachyon": "TNA-301", "Cambium": "ePMP 3000", "Ubiquiti": "Wave AP",
-        "MikroTik": "L009", "Other vendor": "Bridge",
+        "MikroTik": "L009", "Netgear": "GS108",
     }
     site = {
         "id": 1, "name": "North ridge", "routers": [], "switches": [], "unlinked_cpes": [],
@@ -1407,13 +1422,47 @@ def test_fleet_vendor_marks(manager, admin_client, console_page, scheme):
     site["routers"] = [{**router, "role": "router"}]
     site["switches"] = [{**switch, "role": "switch"}]
     site["aps"] = site["aps"][:3]
+    site["aps"][1]["hostname"] = "north-ridge-cambium-sector-03"
     page.route("**/api/topology", lambda route: route.fulfill(json={"sites": [site]}))
     page.goto(manager.url + "/#fleet")
     main = page.get_by_role("main")
     for vendor in ("Tachyon", "Cambium", "Ubiquiti", "MikroTik"):
         expect(main.get_by_role("img", name=vendor, exact=True)).to_be_visible()
-    expect(main.get_by_text("other vendor", exact=False)).to_be_visible()
+    switch_row = main.get_by_role("listitem").filter(has_text="GS108")
+    if page.viewport_size["width"] > 760:
+        expect(switch_row.get_by_text("netgear", exact=True)).to_be_visible()
+    else:
+        expect(switch_row.get_by_role("img", name="netgear")).to_be_visible()
+        for row in main.get_by_role("listitem").all():
+            assert row.evaluate("""row => {
+                const rect = selector => row.querySelector(selector).getBoundingClientRect();
+                const outer = row.getBoundingClientRect();
+                const name = rect('.hostname, .role'), model = rect('.model-text');
+                const ip = rect('a'), firmware = rect('.firmware'), arrow = rect(':scope > .icon-button');
+                const center = box => (box.top + box.bottom) / 2;
+                return Math.abs(rect('.health').left - outer.left - 12) <= 1 &&
+                    Math.abs(name.left - model.left) <= 1 &&
+                    Math.abs(ip.right - firmware.right) <= 1 &&
+                    Math.abs(ip.right - arrow.left) <= 1 &&
+                    Math.abs(center(arrow) - center(ip)) <= 1 &&
+                    name.right + 12 <= ip.left && model.right + 12 <= firmware.left &&
+                    model.top - name.bottom >= 2 && model.top - name.bottom <= 6 &&
+                    outer.bottom - model.bottom >= 12 && outer.height <= 89;
+            }""")
     expect(main.get_by_role("listitem")).to_have_count(5)
+    long_row = main.get_by_role("listitem").filter(has_text="north-ridge-cambium-sector-03")
+    hostname = long_row.get_by_text("north-ridge-cambium-sector-03", exact=True)
+    expect(hostname).to_have_attribute("title", "north-ridge-cambium-sector-03")
+    if page.viewport_size["width"] <= 760:
+        assert long_row.evaluate("""row => {
+            const box = selector => row.querySelector(selector).getBoundingClientRect();
+            const name = box('.hostname'), ip = box('a'), model = box('.model');
+            return name.width > 0 && name.right <= ip.left && name.top >= ip.top &&
+                name.bottom <= ip.bottom && model.top >= ip.bottom && row.offsetHeight <= 90;
+        }""")
+    assert long_row.get_by_text("AP", exact=True).evaluate(
+        "role => role.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(role).lineHeight))"
+    )
     expect(main.get_by_role("listitem").filter(has_text="North ridge")).to_have_count(0)
     assert main.get_by_role("listitem").get_by_role("link").evaluate_all(
         "(links) => links.map(a => a.hostname)"
@@ -1422,6 +1471,25 @@ def test_fleet_vendor_marks(manager, admin_client, console_page, scheme):
     if output := os.environ.get("MANAGER_UI_SCREENSHOT_DIR"):
         Path(output).mkdir(parents=True, exist_ok=True)
         page.screenshot(path=str(Path(output) / f"vendors-{page.viewport_size['width']}-{scheme}.png"))
+    if page.viewport_size["width"] == 320:
+        hostname.click()
+        dialog = page.get_by_role("dialog")
+        expect(dialog).to_contain_text("north-ridge-cambium-sector-03")
+        dialog.get_by_role("button", name="Close", exact=True).click()
+        site["aps"][1].update(ip="192.168.188.188", last_error="https_disabled")
+        page.reload()
+        http = main.locator('a[href="http://192.168.188.188/"]')
+        expect(http).to_be_visible()
+        for width in (320, 375, 430, 761, 860, 1024):
+            page.set_viewport_size({"width": width, "height": 812})
+            assert http.evaluate("""link => {
+                const text = link.querySelector('.ip-text');
+                const range = document.createRange();
+                range.selectNodeContents(text);
+                return range.getClientRects().length === 1 && text.scrollWidth <= text.clientWidth &&
+                    link.getBoundingClientRect().right <= link.closest('li').getBoundingClientRect().right;
+            }"""), width
+        page.set_viewport_size({"width": 320, "height": 568})
     main.get_by_role("searchbox").fill("UBIQUITI")
     expect(main.get_by_role("listitem").get_by_role("link")).to_have_count(1)
     _button(main, "Details for 192.0.2.3").click()
@@ -1479,7 +1547,9 @@ def test_fleet_native_versions(manager, admin_client, console_page):
     expect(page.get_by_role("dialog")).to_contain_text("Up to date (4.1.3)")
 
 
-@pytest.mark.parametrize("console_page,scheme", [((940, 760), "light"), ((390, 844), "dark")], indirect=["console_page"])
+@pytest.mark.parametrize("console_page,scheme", [
+    ((940, 760), "light"), ((390, 844), "dark"), ((320, 568), "light"), ((466, 678), "dark"),
+], indirect=["console_page"])
 def test_history(manager, admin_client, console_page, scheme):
     import sqlite3
 
@@ -1542,6 +1612,27 @@ def test_history(manager, admin_client, console_page, scheme):
     expect(results).to_contain_text("TNA-301")
     expect(results).to_contain_text("TNA-303X")
     expect(results).to_contain_text("4 min")
+    if page.viewport_size["width"] <= 760:
+        inspect = results.get_by_role("button", name="Update details for Device 2")
+        expect(inspect).to_have_attribute("aria-expanded", "false")
+        assert results.locator("tbody tr").evaluate_all("""rows => rows.every(row => {
+            const rect = selector => row.querySelector(selector).getBoundingClientRect();
+            const name = rect('.device-name'), model = rect('th small');
+            return Math.abs(name.left - model.left) <= 1 && row.offsetHeight <= 90 &&
+                Math.abs(rect('.result').right - rect('.to').right) <= 1 &&
+                Math.abs(model.top - name.bottom - 4) <= 1;
+        })""")
+        inspect.press("Enter")
+        expect(inspect).to_have_attribute("aria-expanded", "true")
+        expect(results.get_by_text("4 min", exact=False).first).to_be_visible()
+        expect(results.locator(".visible .ip")).to_be_visible()
+        assert inspect.evaluate("""button => {
+            const row = button.closest('tr').getBoundingClientRect();
+            return row.bottom <= document.querySelector('nav').getBoundingClientRect().top;
+        }""")
+        _check(page, "Expanded result")
+        inspect.click()
+        expect(inspect).to_have_attribute("aria-expanded", "false")
     _check(page, "Failed device")
     failed_group.press("Enter")
     verified_group.click()

@@ -2,18 +2,32 @@
   import { api, time, go, VENDOR_LABEL } from './api';
   import { elapsed, historyRow, memberResult, holdReason, outcomes, targetGroups } from './history';
   import { grantFor } from './releases';
+  import { tick } from 'svelte';
   import Live from './Live.svelte';
   import Confirm from './Confirm.svelte';
   import Icon from './Icon.svelte';
+  import VendorMark from './VendorMark.svelte';
   import Arm from './Arm.svelte';
   let { stopped } = $props();
   const selected = Number(location.hash.split('/')[1]);
   let inspect = $state(selected || null),
     dialog,
     notice = $state('');
+  let selectedDevice = $state(null);
   let expanded = $state({});
   const resumeKeys = new Map();
   const load = () => Promise.all([api('firmware/rollouts'), api('arming/grants')]);
+  async function toggleDevice(event, id) {
+    const row = event.currentTarget.closest('tr');
+    selectedDevice = selectedDevice === id ? null : id;
+    if (selectedDevice !== null) {
+      await tick();
+      if (row.getBoundingClientRect().bottom > (document.querySelector('nav')?.getBoundingClientRect().top ?? innerHeight)) {
+        row.scrollIntoView({ block: 'start' });
+      }
+    }
+  }
+
   function change(r, action, refresh) {
     const detail = {
       Step: 'Start the next eligible device. The first failure stops the queue.',
@@ -73,6 +87,7 @@
             class="columns summary"
             aria-expanded={open}
             onclick={() => {
+              selectedDevice = null;
               expanded = {};
               inspect = open ? null : r.id;
             }}
@@ -198,22 +213,35 @@
                         <tbody>
                           {#each group.members as m (m.device_id)}
                             {@const result = memberResult(m, full)}
-                            <tr class:affected={m.device_id === full.held_device_id}>
+                            {@const name = m.hostname || m.ip || 'Device ' + m.device_id}
+                            {@const visible = selectedDevice === m.device_id}
+                            <tr class="device-grid" class:visible class:affected={m.device_id === full.held_device_id}>
                               <th scope="row">
-                                {m.hostname || 'Device ' + m.device_id}<small>
-                                  {m.kind.toUpperCase()}{m.model ? ' · ' + m.model : ''}
+                                <span class="mark"><VendorMark vendor={group.vendor} /></span>
+                                <span class="device-name" title={name}>{name}</span>
+                                <small title={m.model}>
+                                  {#if m.model}<span class="kind">{m.kind.toUpperCase()}</span>{m.model}
+                                  {:else}{m.kind.toUpperCase()}{/if}
                                 </small>
+                                <button
+                                  class="inspect"
+                                  aria-label={'Update details for ' + name}
+                                  aria-expanded={visible}
+                                  onclick={(event) => toggleDevice(event, m.device_id)}
+                                >
+                                  <span class="arrow"><Icon name="chev" /></span>
+                                </button>
                               </th>
-                              <td>{m.ip || '—'}</td>
+                              <td class="ip"><span class="field">IP address</span>{m.ip || '—'}</td>
                               <td
                                 class="previous"
                                 title={m.starting_version
                                   ? 'Starting version ' + m.starting_version
                                   : 'Starting version unavailable'}
                               >
-                                {m.starting_version || 'Unknown'}
+                                <span class="field">From</span>{m.starting_version || 'Unknown'}
                               </td>
-                              <td>
+                              <td class="to">
                                 <b class="destination" title={'Target version ' + m.target_version}>
                                   <Icon name="arrow" /><span class="sr-only">
                                     Target
@@ -221,12 +249,13 @@
                                 </b>
                               </td>
                               <td
+                                class="result"
                                 class:verified={m.status === 'succeeded'}
                                 class:red={m.status === 'failed'}
                               >
                                 {#if m.status === 'succeeded'}
                                   <span class="success" role="img" aria-label={result} title={result}>
-                                    <Icon name="verified" />
+                                    <Icon name="verified" /><span class="field">{result}</span>
                                   </span>
                                 {:else}
                                   <span class="exception" title={result}>
@@ -245,7 +274,9 @@
                                     {holdReason(m.outcome)}
                                   </small>{/if}
                               </td>
-                              <td>{elapsed(m.attempt_started_at, m.attempt_ended_at) || '—'}</td>
+                              <td class="elapsed">
+                                <span class="field">Time</span>{elapsed(m.attempt_started_at, m.attempt_ended_at) || '—'}
+                              </td>
                             </tr>
                           {/each}
                         </tbody>
@@ -329,6 +360,14 @@
 <Confirm bind:this={dialog} />
 
 <style>
+  .kind::after {
+    content: ' · ';
+  }
+  .inspect,
+  .mark,
+  .field {
+    display: none;
+  }
   .history {
     font-size: 14px;
   }
@@ -479,39 +518,42 @@
     clip-path: inset(50%);
   }
 
-  @media (max-width: 380px) {
-    .columns.summary {
-      grid-template-columns: 1fr 40% 16px;
-    }
-    .review {
-      float: none;
-      margin: 0;
-    }
-  }
   @media (max-width: 760px) {
-    .columns {
-      grid-template-columns: 1fr auto 16px;
-      gap: 5px 8px;
-      padding: 10px;
-    }
+    .columns,
     .group {
-      grid-template-columns: 1fr auto 16px;
-      row-gap: 2px;
+      grid-template-columns: minmax(0, 1fr) auto var(--device-action);
+      gap: var(--device-gap) 0;
+      padding: var(--device-inset) 0 var(--device-inset) var(--device-inset);
+      font-size: var(--device-title);
+      font-weight: 500;
+      line-height: 20px;
     }
-    .group .destination {
-      grid-area: 2/1;
-    }
-    .group .tally {
-      grid-area: 1/2/3;
-    }
-    .group .arrow {
-      grid-area: 1/3/3;
+    .columns b,
+    .group b,
+    .destination {
+      font-weight: 500;
     }
     .labels {
       display: none;
     }
+    .detail {
+      padding-inline: 0;
+    }
+    .detail > :is(p, details, .between, .review) {
+      margin-inline: var(--device-inset);
+    }
+    .group .destination,
     .target {
       grid-area: 2/1;
+      color: var(--muted);
+    }
+    .group .destination,
+    .target,
+    .count,
+    .duration,
+    .state,
+    .tally {
+      font-size: var(--device-meta);
     }
     .state {
       grid-area: 1/2;
@@ -521,11 +563,30 @@
     }
     .duration {
       grid-area: 3/2;
-      color: var(--muted);
-      font-size: 13px;
+    }
+    .target small {
+      display: none;
+    }
+    .summary[aria-expanded='true'] .target small {
+      display: block;
+    }
+    .arrow {
+      justify-content: center;
+    }
+    .summary > span:first-child {
+      display: contents;
+    }
+    .summary > span:first-child small {
+      grid-area: 3/1;
+    }
+    .group .tally {
+      grid-area: 1/2/3;
     }
     .arrow {
       grid-area: 1/3/4;
+    }
+    .group .arrow {
+      grid-row: 1/3;
     }
     .state,
     .count,
@@ -536,9 +597,6 @@
     .suffix {
       position: static;
       clip-path: none;
-    }
-    .detail {
-      padding-inline: 10px;
     }
     table,
     tbody {
@@ -551,44 +609,102 @@
       overflow: hidden;
     }
     tbody tr {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 47%);
-      align-items: center;
-      gap: 2px 6px;
-      padding-block: 8px;
+      position: relative;
       border-top: 1px solid var(--line);
     }
     tbody th,
     tbody td {
+      min-width: 0;
       border: 0;
       padding: 0;
+      font-size: var(--device-meta);
+      font-weight: 400;
     }
-    tbody th:first-child,
-    td:last-child {
+    tbody th:first-child {
+      display: grid;
+      grid-area: 1/1/3/3;
+      grid-template-columns: subgrid;
+      row-gap: var(--device-gap);
+      padding-right: var(--device-inset);
       width: auto;
     }
-    td:nth-child(2) {
-      grid-area: 2/1;
-      color: var(--muted);
-      font-size: 13px;
+    .mark {
+      display: flex;
+      grid-area: 1/1/3;
+      align-items: center;
     }
-    td:nth-child(3) {
-      grid-area: 3/1;
-      font-size: 13px;
-    }
-    td:nth-child(4) {
-      grid-area: 3/2;
-    }
-    td:nth-child(5) {
+    .device-name {
       grid-area: 1/2;
+      font-size: var(--device-title);
+      font-weight: 500;
+    }
+    tbody th small {
+      grid-area: 2/2;
+    }
+    tr:not(.visible) :is(.device-name, th small) {
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      overflow: hidden;
+    }
+    .inspect {
+      display: flex;
+      position: absolute;
+      inset: 0;
+      justify-content: flex-end;
+      align-items: center;
+      width: 100%;
+      height: calc(2 * var(--device-action));
+    }
+    .inspect .arrow {
+      width: var(--device-action);
+    }
+    .result {
+      grid-area: 1/3;
+      padding-top: 20px;
       text-align: right;
     }
+    .to {
+      grid-area: 2/3;
+      padding-bottom: 20px;
+    }
     .exception,
-    .success {
+    .success,
+    .to .destination {
       justify-content: flex-end;
     }
-    td:last-child {
-      grid-area: 2/2;
+    .field {
+      display: inline;
+    }
+    .ip,
+    .previous,
+    td.elapsed {
+      display: none;
+      width: auto;
+    }
+    .visible :is(.ip, .previous, .elapsed) {
+      display: flex;
+      grid-column: 1/-1;
+      justify-content: space-between;
+      padding: 0 var(--device-inset) 8px 0;
+      color: var(--ink);
+      gap: var(--device-inset);
+    }
+    .visible td > .field {
+      color: var(--muted);
+    }
+  }
+  @media (max-width: 380px) {
+    tr:not(.visible) .kind {
+      display: none;
+    }
+    .kind::after {
+      content: none;
+    }
+    .visible .kind {
+      display: block;
+    }
+    .review {
+      float: none;
     }
   }
 </style>

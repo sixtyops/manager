@@ -62,6 +62,7 @@
   {@const http = d.last_error === 'https_disabled'}
   {@const href = radioUrl(d.ip, http)}
   {@const canTrust = admin && d.pending_fingerprint && ['tls', 'ssh'].includes(d.pin_transport)}
+  {@const named = d.hostname && d.hostname !== d.ip}
   {@const linked = parent && visibleIds.has(parent.id)}
   {@const details = 'details-' + d.id}
   {@const role =
@@ -74,41 +75,74 @@
         : d.role}
   <li
     title={d.role === 'cpe' ? role : undefined}
-    class="radio"
+    class="radio device-grid"
     class:parent={d.role === 'ap'}
     class:child={linked}
   >
     <div class="identity">
-      <div class="address">
+      <div class="name">
         <label for={details}>
           <span class="health {health.icon}" role="img" title={health.title} aria-label={health.title}>
             <Icon name={health.icon} />
           </span>
         </label>
+        <div class="primary">
+          {#if named}
+            <label for={details}><span class="hostname" title={d.hostname}>{d.hostname}</span></label>
+          {/if}
+          <label for={details}><span class="role" title={role}>{d.role.toUpperCase()}</span></label>
+        </div>
+        {#if linked}<span class="sr-only">{role}</span>{/if}
+      </div>
+      <div class="address">
         {#if href}
           <a
             title={'Open ' + d.ip + (http ? ' over HTTP' : ' over HTTPS')}
+            class:http
             {href}
             target="_blank"
             rel="noopener noreferrer"
           >
-            {http ? 'HTTP · ' : ''}{d.ip} <span aria-hidden="true">↗</span>
+            <span class="ip-text">{http ? 'HTTP ' : ''}{d.ip}</span> <span aria-hidden="true">↗</span>
           </a>
-        {:else}{d.ip}{/if}
-        <label for={details}><span class="role" title={role}>{d.role.toUpperCase()}</span></label>
-        {#if linked}<span class="sr-only">{role}</span>{/if}
+        {:else}<span class="plain-ip">{d.ip}</span>{/if}
       </div>
-      <label for={details}><span class="hostname" title={d.hostname}>{d.hostname || ''}</span></label>
     </div>
     <div class="info">
-      <label for={details}>
-        <span class="model" title={d.model || 'Device model unavailable'}>
-          <VendorMark vendor={d.vendor} />{d.model || '—'}
-        </span>
-      </label>
+      <div class="secondary">
+        <label for={details}>
+          <span class="model" title={d.model || 'Device model unavailable'}>
+            <VendorMark vendor={d.vendor} /><span class="model-text">{d.model || '—'}</span>
+          </span>
+        </label>
+        <label for={details}>
+          <span class="signals">
+            {#if parent && !linked && !offlineCpes}<small title={role}>
+                AP {parent.ip}
+              </small>{:else if d.role === 'cpe' && !parent}<small title={role}>Unlinked</small>{/if}
+            {#if d.snooze_until}<span class="badge" title={snoozeLabel(d)}>Snoozed</span>{/if}
+            {#if d.pending_fingerprint && !canTrust}<span class="badge" title={health.title}>
+                Trust pending
+              </span>{/if}
+            {#if d.last_error}<span
+                class="badge"
+                title={'Device error: ' + d.last_error.replaceAll('_', ' ')}
+              >
+                {d.last_error.replaceAll('_', ' ')}
+              </span>{/if}
+            {#if d.snmp_location_mismatch}<span
+                class="badge"
+                title="SNMP location differs from assigned site"
+              >
+                Site mismatch
+              </span>{/if}
+          </span>
+        </label>
+      </div>
       {#snippet version()}
         <span class="version" title={firmware}>
-          <Icon name="versions" /><span class="sr-only">Firmware</span>{d.firmware_version || '—'}
+          <Icon name="versions" /><span class="sr-only">Firmware</span>
+          <span class="running">{d.firmware_version || '—'}</span>
           {#if candidate}
             <span class="candidate" role="img" aria-label={firmware} title={firmware}>
               <Icon name="arrow" />
@@ -119,6 +153,11 @@
             </span>
           {/if}
         </span>
+        {#if d.firmware_version && ((target && !candidate && state !== 'On target') || state === 'No target')}
+          <span class="compact-status gold" role="img" aria-label={firmware} title={firmware}>
+            <Icon name="warning" />
+          </span>
+        {/if}
         {#if target && !candidate && state !== 'On target'}
           <small title={firmware}>{state === 'Above target' ? 'Ahead' : 'Target'} {target}</small>
         {:else if !target}
@@ -139,42 +178,19 @@
       {:else}
         <label for={details}><span class="firmware" title={firmware}>{@render version()}</span></label>
       {/if}
-      <label for={details}>
-        <span class="signals">
-          {#if parent && !linked && !offlineCpes}<small title={role}>
-              AP {parent.ip}
-            </small>{:else if d.role === 'cpe' && !parent}<small title={role}>Unlinked</small>{/if}
-          {#if d.snooze_until}<span class="badge" title={snoozeLabel(d)}>Snoozed</span>{/if}
-          {#if d.pending_fingerprint && !canTrust}<span class="badge" title={health.title}>
-              Trust pending
-            </span>{/if}
-          {#if d.last_error}<span
-              class="badge"
-              title={'Device error: ' + d.last_error.replaceAll('_', ' ')}
-            >
-              {d.last_error.replaceAll('_', ' ')}
-            </span>{/if}
-          {#if d.snmp_location_mismatch}<span
-              class="badge"
-              title="SNMP location differs from assigned site"
-            >
-              Site mismatch
-            </span>{/if}
-        </span>
-      </label>
-      <button
-        class="iris icon-button"
-        id={details}
-        title={'Details for ' + d.ip}
-        aria-label={'Details for ' + d.ip}
-        onclick={() => editor.open('radio', { ...d, candidate, firmware, healthTitle: health.title })}
-      >
-        <Icon name="chev" tone="details" />
-      </button>
     </div>
     <span class="row-snooze" class:snoozed={!!d.snooze_until}>
       <Snooze item={d} scope="devices" {admin} {refresh} icon badge={false} />
     </span>
+    <button
+      class="iris icon-button"
+      id={details}
+      title={'Details for ' + d.ip}
+      aria-label={'Details for ' + d.ip}
+      onclick={() => editor.open('radio', { ...d, candidate, firmware, healthTitle: health.title })}
+    >
+      <Icon name="chev" tone="details" />
+    </button>
     {#if canTrust}
       <button
         class="action"
@@ -529,50 +545,67 @@
     --indent: 12px;
     position: relative;
     isolation: isolate;
-    display: grid;
-    grid-template-columns: 208px minmax(0, 1fr) 134px 172px 44px 66px 44px 44px;
-    align-items: center;
-    gap: 0 8px;
     border-top: 1px solid var(--line);
-    padding: 0 6px 0 var(--indent);
+  }
+  @media (min-width: 761px) {
+    .radio {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 134px var(--ip-width, 134px) 160px 44px 66px 44px 44px;
+      align-items: center;
+      gap: 0 8px;
+      padding: 0 6px 0 var(--indent);
+    }
   }
   .parent {
     background: color-mix(in srgb, var(--soft) 55%, var(--card-bg));
   }
-  .address {
+  .name {
     display: flex;
     align-items: center;
     gap: 6px;
-    flex-wrap: wrap;
+    min-width: 0;
   }
-  .address a,
+  .address {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+  }
+  .identity a,
   .radio > .action {
     position: relative;
     z-index: 1;
   }
-  .address a {
+  .identity a {
+    text-decoration: none;
     gap: 2px;
-    font-size: 16px;
-    font-weight: 650;
+    font-size: 14px;
+    font-weight: 400;
+    overflow-wrap: anywhere;
   }
-  .address a span {
+  ul:has(a.http) {
+    --ip-width: 156px;
+  }
+  .identity a.http {
+    max-width: var(--ip-width);
+    font-size: 12px;
+  }
+  .ip-text {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .identity a [aria-hidden] {
     font-size: 12px;
   }
   .role {
+    white-space: nowrap;
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 500;
     letter-spacing: 0.04em;
     color: var(--muted);
   }
-  .parent .role {
-    color: var(--ink);
-  }
-  .child .address {
+  .child .name {
     padding-left: 22px;
-  }
-  .child .address a {
-    font-size: 14px;
-    font-weight: 550;
   }
   .child::before,
   .child:has(+ .child)::after {
@@ -612,6 +645,8 @@
   .health.warning {
     color: var(--orange);
   }
+  .primary,
+  .secondary,
   .radio label,
   .identity,
   .info {
@@ -625,7 +660,7 @@
     position: relative;
     z-index: 1;
   }
-  .info .icon-button {
+  .radio > .icon-button {
     grid-column: 8;
   }
   .row-snooze {
@@ -635,15 +670,15 @@
     z-index: 1;
     display: flex;
   }
-  .info .icon-button::before {
+  .radio > .icon-button::before {
     content: '';
     position: absolute;
     inset: 0;
   }
-  .info .icon-button:hover:not(:disabled) {
+  .radio > .icon-button:hover:not(:disabled) {
     filter: none;
   }
-  .radio:has(.info .icon-button:hover, label:hover) {
+  .radio:has(> .icon-button:hover, label:hover) {
     background: var(--soft);
   }
   .radio > .action {
@@ -651,13 +686,17 @@
     grid-row: 1;
   }
   .hostname {
+    min-width: 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    font-weight: 600;
+    font-weight: 500;
   }
   .model {
     font-size: 14px;
+  }
+  .compact-status {
+    display: none;
   }
   .model :global(svg) {
     width: 18px;
@@ -667,7 +706,7 @@
     position: relative;
     z-index: 1;
     color: var(--iris);
-    font-weight: 550;
+    font-weight: 400;
   }
   button.firmware:hover .version {
     text-decoration: underline;
@@ -682,13 +721,23 @@
     font-size: 13px;
   }
   @media (min-width: 761px) {
+    .model:not(:has(:global(svg))) {
+      flex-wrap: wrap;
+      gap: 0 10px;
+    }
+    .address {
+      grid-area: 1/3;
+    }
+    .signals {
+      grid-area: 1/5;
+    }
     .radio:not(:has(> .action)) .signals {
       grid-column: 5/7;
     }
-    .radio:has(> .action) .signals:not(:empty) {
+    .radio:has(> .action) .signals:has(> *) {
       grid-area: 2/2/3/7;
     }
-    .info .icon-button {
+    .radio > .icon-button {
       grid-row: 1;
     }
   }
@@ -730,10 +779,10 @@
   }
   @media (min-width: 761px) and (max-width: 859px) {
     .radio {
-      grid-template-columns: 204px minmax(0, 1fr) 126px 160px 0 56px 44px 44px;
+      grid-template-columns: minmax(0, 1fr) 126px var(--ip-width, 134px) 146px 0 56px 44px 44px;
       column-gap: 4px;
     }
-    .radio:not(:has(> .action)) .signals:not(:empty) {
+    .radio:not(:has(> .action)) .signals:has(> *) {
       grid-area: 2/2/3/7;
     }
     .model {
@@ -763,71 +812,174 @@
     .site {
       padding-inline: 10px 4px;
     }
-    .radio {
-      --indent: 8px;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto 44px 44px;
-      gap: 0 4px;
-      padding: 0 2px 0 var(--indent);
-    }
     .identity {
-      display: flex;
-      grid-area: 1/1/2/3;
+      display: grid;
+      grid-area: 1/1/2/4;
+      grid-template-columns: var(--device-icon) minmax(0, 1fr) auto;
       align-items: center;
-      flex-wrap: wrap;
-      gap: 0 8px;
     }
+    .name,
     .address {
-      gap: 0 4px;
-      max-width: 100%;
+      display: contents;
     }
-    .hostname {
-      flex: 1 1 68px;
-      font-size: 13px;
+    .health {
+      grid-area: 1/1;
     }
-    .hostname:empty {
-      display: none;
+    .primary,
+    .secondary {
+      display: flex;
+      align-items: center;
+      min-width: 0;
+      gap: 6px;
+      padding-right: var(--device-inset);
     }
-    .model {
-      grid-area: 2/1;
-      font-size: 13px;
+    .primary {
+      grid-area: 1/2;
+    }
+    .hostname,
+    .primary:not(:has(.hostname)) .role {
+      font-size: var(--device-title);
+      font-weight: 500;
+      color: var(--ink);
+    }
+    .identity a,
+    .plain-ip {
+      grid-area: 1/3;
+      justify-self: end;
+      max-width: var(--device-value);
+    }
+    .identity a,
+    .plain-ip,
+    .firmware {
+      justify-content: flex-end;
+      min-width: 0;
+      font-size: var(--device-meta);
+      text-align: right;
+    }
+    .health,
+    .primary,
+    .identity a,
+    .plain-ip {
+      padding-top: 20px;
+    }
+    .secondary {
+      grid-area: 2/1/3/3;
+      color: var(--muted);
+    }
+    .secondary,
+    .firmware {
+      padding-bottom: 20px;
+    }
+    .secondary .model {
+      gap: 8px;
+      min-width: 0;
+      flex-wrap: nowrap;
+      font-size: var(--device-meta);
+    }
+    .model :global(svg) {
+      width: 20px;
+      height: 20px;
     }
     .firmware {
-      grid-area: 2/2/3/6;
-      font-size: 12px;
-    }
-    .firmware small {
-      font-size: 12px;
-    }
-    .signals {
-      grid-area: 3/1/4/6;
-      padding-left: 25px;
-    }
-    .child .signals {
-      padding-left: 47px;
-    }
-    .child::before {
-      height: 22px;
-    }
-    .row-snooze {
-      grid-area: 1/4;
-    }
-    .info .icon-button {
-      grid-area: 1/5;
-    }
-    .radio > .action {
-      grid-area: 1/3;
-      font-size: 13px;
-      padding-inline: 8px;
+      grid-area: 2/3;
+      flex-wrap: nowrap;
     }
     .version {
+      min-width: 0;
       gap: 2px;
     }
-    .version :global(svg) {
-      width: 14px;
-      height: 14px;
+    .version > :global(svg) {
+      display: none;
+    }
+    .signals {
+      min-width: 0;
+      max-width: 60%;
+      flex-wrap: nowrap;
+    }
+    .signals:not(:has(> *)) {
+      display: none;
+    }
+    .plain-ip,
+    .model-text,
+    .running,
+    .firmware small,
+    .signals > * {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .child::before,
+    .child:has(+ .child)::after {
+      left: 4px;
+      width: 5px;
+    }
+    .child::before {
+      height: 32px;
+    }
+    .radio > .icon-button {
+      grid-area: 1/4/3/5;
+      padding-left: 4px;
+    }
+    .radio:has(.row-snooze > :global(button)) > .icon-button {
+      grid-row: 1;
+      padding-top: 16px;
+    }
+    .row-snooze {
+      grid-area: 2/4;
+    }
+    .radio > .action {
+      grid-area: 1/2/3/3;
+      justify-self: end;
+      margin-right: 12px;
+      font-size: var(--device-meta);
+      padding-inline: 8px;
+    }
+    .radio:has(> .action) .identity {
+      grid-template-columns: subgrid;
+    }
+    .radio:has(> .action) :is(.primary, .secondary) {
+      padding-right: 72px;
     }
   }
   @media (max-width: 430px) {
+    .radio > .action {
+      grid-area: 3/1/4/5;
+      margin-bottom: 12px;
+    }
+    .radio:has(> .action) :is(.primary, .secondary) {
+      padding-right: 12px;
+    }
+    .compact-status {
+      order: -1;
+      display: flex;
+      flex: none;
+    }
+    .compact-status :global(svg) {
+      width: 16px;
+      height: 16px;
+    }
+    .compact-status + small {
+      display: none;
+    }
+    .primary:has(.hostname) label > .role {
+      position: absolute;
+      clip-path: inset(50%);
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+    }
+    .site {
+      gap: 2px;
+      padding-inline: 8px 0;
+    }
+    .site h2 {
+      min-width: min(100%, 134px);
+      font-size: 15px;
+      gap: 6px;
+    }
+    .site > :global(button) {
+      font-size: 13px;
+    }
     .filter-toggle {
       padding-inline: 2px;
     }
