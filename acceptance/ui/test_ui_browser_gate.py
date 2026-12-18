@@ -1292,10 +1292,14 @@ def test_fleet(manager, admin_client, console_page, scheme):
             assert box["y"] + box["height"] <= bottom
             row.get_by_role("link").click(trial=True)
     for name, preset in [("North ridge", "14d"), (ap, "7d")]:
-        if name == ap:
-            _button(main, "Details for " + ap).click()
-        _button(main, "Snooze updates for " + name).click()
+        snooze = _button(main, "Snooze updates for " + name)
+        expect(snooze).to_have_attribute("title", "Snooze updates")
+        snooze.click()
         dialog = page.get_by_role("dialog", name="Snooze updates for " + name)
+        if name == ap:
+            page.mouse.click(2, 2)
+            expect(dialog).to_be_hidden()
+            snooze.click()
         expect(dialog.get_by_role("button")).to_have_text(["7d", "14d", "30d", "Cancel"])
         dialog.get_by_label("Reason (optional)").fill("Tower climb")
         _button(dialog, preset).click()
@@ -1304,8 +1308,6 @@ def test_fleet(manager, admin_client, console_page, scheme):
         expect(main.get_by_title("Tower climb").first).to_be_visible()
         resume.click()
         expect(_button(main, "Snooze updates for " + name)).to_be_visible()
-        if name == ap:
-            page.keyboard.press("Escape")
     _button(main, "Details for " + child).click()
     expect(page.get_by_role("dialog")).to_contain_text(child)
     expect(page.get_by_role("dialog")).to_contain_text("Firmware 1.9.0.11000 → 1.15.1.55177")

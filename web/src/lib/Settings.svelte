@@ -1,4 +1,5 @@
 <script>
+  import { dismissOutside } from './dismiss';
   import ScheduleHours from './ScheduleHours.svelte';
   import Curve from './Curve.svelte';
   import Concurrency from './Concurrency.svelte';
@@ -342,6 +343,7 @@
     {refresh}
   />{/if}
 <dialog
+  use:dismissOutside
   bind:this={dialog}
   aria-labelledby="changes-title"
   oncancel={(e) => {

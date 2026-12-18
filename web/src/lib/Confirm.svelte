@@ -1,4 +1,5 @@
 <script>
+  import { dismissOutside } from './dismiss';
   let { children } = $props();
   let dialog,
     action,
@@ -34,6 +35,7 @@
 </script>
 
 <dialog
+  use:dismissOutside
   bind:this={dialog}
   aria-label={title}
   oncancel={(e) => {

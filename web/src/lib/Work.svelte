@@ -1,4 +1,5 @@
 <script>
+  import { dismissOutside } from './dismiss';
   import { onMount } from 'svelte';
   import { api, go, count, clock } from './api';
   import { startLabel, windowState, remaining, weatherStatus } from './work';
@@ -81,6 +82,7 @@
 </button>
 
 <dialog
+  use:dismissOutside
   bind:this={dialog}
   aria-label="Firmware activity"
   onclose={() => {

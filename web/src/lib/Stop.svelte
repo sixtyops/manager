@@ -1,4 +1,5 @@
 <script>
+  import { dismissOutside } from './dismiss';
   import { onMount } from 'svelte';
   import { api } from './api';
   let { admin, stopped = $bindable() } = $props();
@@ -69,6 +70,7 @@
     Global Stop active · {detail || 'New work is blocked.'}
   </div>{/if}
 <dialog
+  use:dismissOutside
   bind:this={dialog}
   aria-labelledby="stop-title"
   oncancel={(e) => {

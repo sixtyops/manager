@@ -1,4 +1,5 @@
 <script>
+  import { dismissOutside } from './dismiss';
   import { api, VENDOR_LABEL } from './api';
   import Icon from './Icon.svelte';
   import Confirm from './Confirm.svelte';
@@ -147,6 +148,7 @@
 {#if notice}<p aria-live="polite">{notice}</p>{/if}
 <Confirm bind:this={asker} />
 <dialog
+  use:dismissOutside
   bind:this={dialog}
   aria-labelledby="inventory-title"
   oncancel={(e) => {

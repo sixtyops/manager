@@ -172,6 +172,9 @@
         <Icon name="chev" tone="details" />
       </button>
     </div>
+    <span class="row-snooze" class:snoozed={!!d.snooze_until}>
+      <Snooze item={d} scope="devices" {admin} {refresh} icon badge={false} />
+    </span>
     {#if canTrust}
       <button
         class="action"
@@ -241,10 +244,6 @@
                 Fix SNMP location
               </button>{/if}
           {/if}
-          {@const current = data.groups.flatMap((g) => g.rows).find((row) => row.d.id === d.id)}
-          {#if current}
-            <Snooze item={current.d} scope="devices" {admin} {refresh} />
-          {/if}
           <Snapshots device={d} {viewer} />
         {/snippet}
       </Inventory>
@@ -288,7 +287,7 @@
             aria-label="Download fleet configs"
             title="Download fleet configs"
           >
-            <Icon name="backup" />
+            <Icon name="download" />
           </a>
         {/if}
         {#if !viewer}
@@ -356,7 +355,9 @@
                 </span>
               </span>
             </h2>
-            <Snooze item={group.site} scope="sites" {admin} {refresh} />
+            <span class="site-snooze" class:snoozed={!!group.site.snooze_until}>
+              <Snooze item={group.site} scope="sites" {admin} {refresh} icon />
+            </span>
             {#if !viewer}
               <button
                 class="iris icon-button"
@@ -528,7 +529,7 @@
     position: relative;
     isolation: isolate;
     display: grid;
-    grid-template-columns: 208px minmax(0, 1fr) 134px 172px 44px 66px 44px;
+    grid-template-columns: 208px minmax(0, 1fr) 134px 172px 44px 66px 44px 44px;
     align-items: center;
     gap: 0 8px;
     border-top: 1px solid var(--line);
@@ -624,7 +625,14 @@
     z-index: 1;
   }
   .info .icon-button {
+    grid-column: 8;
+  }
+  .row-snooze {
     grid-column: 7;
+    grid-row: 1;
+    position: relative;
+    z-index: 1;
+    display: flex;
   }
   .info .icon-button::before {
     content: '';
@@ -683,6 +691,26 @@
       grid-row: 1;
     }
   }
+  /* Snooze icons show on row hover, keyboard focus and touch; an active snooze stays visible. */
+  .row-snooze:not(.snoozed),
+  .site-snooze:not(.snoozed) {
+    opacity: 0;
+  }
+  .radio:hover .row-snooze,
+  .site:hover .site-snooze,
+  .row-snooze:focus-within,
+  .site-snooze:focus-within {
+    opacity: 1;
+  }
+  @media (hover: none) {
+    .row-snooze,
+    .site-snooze {
+      opacity: 1 !important;
+    }
+  }
+  .site-snooze {
+    display: flex;
+  }
   .signals {
     display: flex;
     align-items: center;
@@ -701,7 +729,7 @@
   }
   @media (min-width: 761px) and (max-width: 859px) {
     .radio {
-      grid-template-columns: 204px minmax(0, 1fr) 126px 160px 0 56px 44px;
+      grid-template-columns: 204px minmax(0, 1fr) 126px 160px 0 56px 44px 44px;
       column-gap: 4px;
     }
     .radio:not(:has(.action)) .signals:not(:empty) {
@@ -736,7 +764,7 @@
     }
     .radio {
       --indent: 8px;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto 44px;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto 44px 44px;
       gap: 0 4px;
       padding: 0 2px 0 var(--indent);
     }
@@ -763,14 +791,14 @@
       font-size: 13px;
     }
     .firmware {
-      grid-area: 2/2/3/5;
+      grid-area: 2/2/3/6;
       font-size: 12px;
     }
     .firmware small {
       font-size: 12px;
     }
     .signals {
-      grid-area: 3/1/4/5;
+      grid-area: 3/1/4/6;
       padding-left: 25px;
     }
     .child .signals {
@@ -779,8 +807,11 @@
     .child::before {
       height: 22px;
     }
-    .info .icon-button {
+    .row-snooze {
       grid-area: 1/4;
+    }
+    .info .icon-button {
+      grid-area: 1/5;
     }
     .radio .action {
       grid-area: 1/3;
