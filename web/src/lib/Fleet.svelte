@@ -237,10 +237,10 @@
     {@const vendors = [...new Set(allRows.map((r) => r.d.vendor?.toLowerCase()).filter(Boolean))]}
     {@const presentRoles = roles.filter(([value]) => allRows.some((r) => r.d.role === value))}
     {@const chosen = [
-      filter !== 'All' && [filter, () => (filter = 'All')],
-      vendor && [vendorLabel(vendor), () => (vendor = null)],
-      role && [roles.find(([value]) => value === role)?.[1] ?? role, () => (role = null)],
-      site && [site.name, () => (selected = null)],
+      filter !== 'All' && ['status', filter, () => (filter = 'All')],
+      vendor && ['vendor', vendorLabel(vendor), () => (vendor = null)],
+      role && ['role', roles.find(([value]) => value === role)?.[1] ?? role, () => (role = null)],
+      site && ['site', site.name, () => (selected = null)],
     ].filter(Boolean)}
     {@const groups = data.groups
       .filter((g) => !site || g.site === site)
@@ -425,7 +425,7 @@
       {/if}
       {#if filterCount}
         <ul class="active chips" aria-label="Active filters">
-          {#each chosen as [label, remove] (label)}
+          {#each chosen as [kind, label, remove] (kind)}
             <li>
               <button aria-label={'Remove filter ' + label} onclick={remove}>
                 {label}<Icon name="close" />
