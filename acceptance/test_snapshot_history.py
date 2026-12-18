@@ -34,7 +34,8 @@ def test_viewer_can_read_empty_snapshot_history(target, admin_password):
         history = viewer.get(path, params={"limit": 1, "offset": 1})
         assert history.status_code == 200
         assert history.json() == {"history": []}
-        assert viewer.get(f"{path}/latest").status_code == 404
-        assert viewer.get(f"{path}/snapshot/1").status_code == 404
+        assert viewer.get(f"{path}/latest").status_code == 403
+        assert viewer.get(f"{path}/snapshot/1").status_code == 403
+        assert viewer.get(f"{path}/diff", params={"a": 1, "b": 2}).status_code == 403
         assert viewer.get(f"{path}/download").status_code == 403
         assert viewer.get("/api/configs/export").status_code == 403
