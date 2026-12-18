@@ -121,6 +121,39 @@ async fn wave_system_cfg_survives_snapshot_storage_with_secrets_scrubbed() {
     assert_eq!(saved["native"]["users.1.password"], "[redacted]");
 }
 
+/// Pre-update capture and scheduled backup both save through
+/// `save_config_snapshot`. A TNS-100 export stores scrubbed and syncs identity.
+#[tokio::test]
+async fn tns100_switch_config_survives_snapshot_storage_with_secrets_scrubbed() {
+    let root = tempfile::tempdir().unwrap();
+    let admin = Admin::for_test();
+    let (store, _) = verified_store(root.path(), &admin).await;
+    sqlx::query("UPDATE devices SET model = 'TNS-100', role = 'switch' WHERE id = 1")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    let export: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/tachyon/switch_config.json"
+    ))
+    .unwrap();
+    assert!(save(&store, 10, export.clone()).await.unwrap().changed);
+    assert!(!save(&store, 11, export).await.unwrap().changed);
+    let mut tx = store.database.begin().await.unwrap();
+    let configs = store.latest_configs_in_tx(&mut tx, &[1]).await.unwrap();
+    let (_, saved) = &configs[&1];
+    assert!(!saved.to_string().contains("SYNTHETIC-SECRET"));
+    assert_eq!(saved["system"]["users"][0]["password"], "[redacted]");
+    let (hostname, location): (String, String) =
+        sqlx::query_as("SELECT hostname, observed_snmp_location FROM devices WHERE id = 1")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(
+        (hostname.as_str(), location.as_str()),
+        ("fixture-switch-name", "Fixture Tower")
+    );
+}
+
 #[tokio::test]
 async fn restore_recovers_snapshot_history_last_success_and_backup_alert_state() {
     let root = tempfile::tempdir().unwrap();

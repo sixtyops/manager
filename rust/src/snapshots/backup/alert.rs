@@ -108,7 +108,7 @@ impl Backups {
     ) -> sqlx::Result<Option<ClaimedIncident>> {
         let cutoff = now.saturating_sub(STALE_BACKUP_AFTER_MS);
         let mut tx = self.store.database.begin_with("BEGIN IMMEDIATE").await?;
-        let incident = sqlx::query_as::<_, Incident>(
+        let incident = sqlx::query_as::<_, Incident>(super::backup_sql(
             "SELECT d.id AS device_id, b.last_success_at,
                     coalesce(b.last_success_at < ?2, s.state = 'verified'
                         AND d.pending_fingerprint IS NULL AND d.pinned_fingerprint IS NOT NULL
@@ -117,11 +117,11 @@ impl Backups {
              LEFT JOIN config_backup_status b ON b.device_id = d.id
              LEFT JOIN config_backup_alerts a ON a.device_id = d.id
              LEFT JOIN secret_versions s ON s.secret_id = d.secret_id AND s.version = d.secret_version
-             WHERE d.id > ?1 AND d.role IN ('ap', 'cpe')
-               AND d.vendor = 'tachyon' COLLATE NOCASE
-               AND coalesce(a.alerted, 0) = 0 AND (stale OR a.failures >= ?4)
+             WHERE d.id > ?1 AND d.vendor = 'tachyon' COLLATE NOCASE AND ",
+            "d.",
+            " AND coalesce(a.alerted, 0) = 0 AND (stale OR a.failures >= ?4)
              ORDER BY d.id LIMIT 1",
-        )
+        ))
         .bind(cursor)
         .bind(cutoff)
         .bind(cutoff.saturating_sub(1).div_euclid(1_000))
