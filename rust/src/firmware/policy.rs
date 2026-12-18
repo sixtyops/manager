@@ -53,7 +53,8 @@ pub(super) fn compatible_with_downgrade(
     }
     let expected_prefix = match (input.vendor.as_str(), input.model.as_str()) {
         ("tachyon", "TNA-301" | "TNA-302" | "TNA-303X") => "tna-30x-",
-        ("tachyon", "TNA-303L" | "TNA-303L-65") => "tna-303l-",
+        ("tachyon", "TNA-303L" | "TNA-303L-65" | "TNA-303L-65-LIB") => "tna-303l-",
+        ("tachyon", "TNA-305A" | "TNA-305X") => "tna-305-",
         _ => return false,
     };
     let (Some(running), Some(target)) = (
@@ -338,7 +339,7 @@ mod tests {
 
     #[test]
     fn tna_303l_models_use_303l_image_family() {
-        for model in ["TNA-303L", "TNA-303L-65"] {
+        for model in ["TNA-303L", "TNA-303L-65", "TNA-303L-65-LIB"] {
             assert!(
                 compatible(&facts_for(model, "1.15.1.8541", "1.15.2.8648"), IMAGE_303L,),
                 "model {model}"
@@ -350,6 +351,17 @@ mod tests {
                 ),
                 "model {model}"
             );
+        }
+    }
+
+    #[test]
+    fn tna_305_models_use_305_image_family() {
+        let image = "tna-305-1.15.1-r8706-20261209-squashfs-sysupgrade.bin";
+        for model in ["TNA-305A", "TNA-305X"] {
+            let facts = facts_for(model, "1.15.0.8638", "1.15.1.8706");
+            assert!(compatible(&facts, image), "model {model}");
+            assert!(!compatible(&facts, IMAGE_303L), "model {model}");
+            assert!(!compatible(&facts, IMAGE_30X), "model {model}");
         }
     }
 

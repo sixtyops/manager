@@ -31,7 +31,8 @@ pub const SUPPORTED_VENDORS: &[&str] = &["tachyon", "cambium", "ubiquiti", "mikr
 
 // Download families include models that still need device write proof.
 pub(crate) const TNA_30X: &[&str] = &["TNA-301", "TNA-302", "TNA-303X"];
-pub(crate) const TNA_303L: &[&str] = &["TNA-303L", "TNA-303L-65"];
+pub(crate) const TNA_303L: &[&str] = &["TNA-303L", "TNA-303L-65", "TNA-303L-65-LIB"];
+pub(crate) const TNA_305: &[&str] = &["TNA-305A", "TNA-305X"];
 pub(crate) const TNS_100: &str = "TNS-100";
 
 /// Every supported `(vendor, model)` pair. Add new models here first.
@@ -94,6 +95,39 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: true,
+        supports_firmware: false,
+    },
+    // Preliminary: read-only until lab proof on this exact model.
+    ModelSpec {
+        vendor: "tachyon",
+        model: "TNA-303L-65-LIB",
+        family: "tachyon",
+        roles: &[Role::Ap, Role::Cpe],
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: false,
+        supports_firmware: false,
+    },
+    // Preliminary: read-only until lab proof on this exact model.
+    ModelSpec {
+        vendor: "tachyon",
+        model: "TNA-305A",
+        family: "tna-305",
+        roles: &[Role::Ap, Role::Cpe],
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: false,
+        supports_firmware: false,
+    },
+    // Preliminary: read-only until lab proof on this exact model.
+    ModelSpec {
+        vendor: "tachyon",
+        model: "TNA-305X",
+        family: "tna-305",
+        roles: &[Role::Ap, Role::Cpe],
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: false,
         supports_firmware: false,
     },
     ModelSpec {
@@ -194,7 +228,7 @@ mod tests {
 
     #[test]
     fn registry_has_no_duplicates_and_only_supported_vendors() {
-        assert_eq!(SUPPORTED_MODELS.len(), 11);
+        assert_eq!(SUPPORTED_MODELS.len(), 14);
         for (index, spec) in SUPPORTED_MODELS.iter().enumerate() {
             assert!(is_supported_vendor(spec.vendor), "{}", spec.vendor);
             assert!(
@@ -343,8 +377,31 @@ mod tests {
         assert!(is_supported_tachyon_write_model("tna-303x"));
         assert!(is_supported_tachyon_write_model("TNA-303L-65"));
         assert!(!is_supported_tachyon_write_model("ePMP AX"));
+        assert!(!is_supported_tachyon_write_model("TNA-303L-65-LIB"));
+        assert!(!is_supported_tachyon_write_model("tna-305a"));
         assert!(!is_supported_tachyon_write_model("TNA-999"));
         assert!(!is_supported_tachyon_write_model(""));
+    }
+
+    #[test]
+    fn preliminary_tachyon_models_are_read_only_radios() {
+        for (model, family) in [
+            ("TNA-303L-65-LIB", "tachyon"),
+            ("TNA-305A", "tna-305"),
+            ("tna-305x", "tna-305"),
+        ] {
+            let spec = find_model("Tachyon", model).unwrap();
+            assert_eq!(spec.family, family, "{model}");
+            assert_eq!(spec.roles, [Role::Ap, Role::Cpe], "{model}");
+            assert!(
+                spec.supports_backup && spec.supports_snmp_location,
+                "{model}"
+            );
+            assert!(!spec.supports_config_write, "{model}");
+            assert!(!spec.supports_firmware, "{model}");
+        }
+        assert!(super::TNA_303L.contains(&"TNA-303L-65-LIB"));
+        assert_eq!(super::TNA_305, ["TNA-305A", "TNA-305X"]);
     }
 
     #[test]
@@ -362,7 +419,7 @@ mod tests {
             find_model("CAMBium", "epmp ax").map(|spec| spec.model),
             Some("ePMP AX")
         );
-        assert_eq!(models_for_vendor("tachyon").count(), 4);
+        assert_eq!(models_for_vendor("tachyon").count(), 7);
         assert_eq!(models_for_vendor("cambium").count(), 2);
         assert_eq!(models_for_vendor("ubiquiti").count(), 3);
         assert_eq!(models_for_vendor("bogus").count(), 0);
