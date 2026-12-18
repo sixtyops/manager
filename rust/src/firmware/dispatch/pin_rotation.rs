@@ -4,7 +4,7 @@ use jiff::Timestamp;
 use tokio::time::Instant;
 
 use crate::{
-    read_contract::{Fingerprint, Identity, ReadError, tls},
+    read_contract::{Fingerprint, Identity, ReadError, Role, tls},
     tachyon_reader::firmware::Session,
 };
 
@@ -41,6 +41,12 @@ impl Dispatch {
         self.reconnect_trust
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Exact model, role and serial check for a switch read after flash.
+    pub(super) fn switch_identity_matches(&self, attempt: &Attempt, identity: &Identity) -> bool {
+        identity.role == Role::Switch
+            && matched_identity(&self.context.expected, &attempt.model, identity)
     }
 
     pub(super) fn record_reboot_proof(&self) {
@@ -149,6 +155,13 @@ impl Dispatch {
             return Err(ReadError::CertificateChanged);
         }
         let (_, identity, candidate) = self.connect_after_flash(attempt).await?;
+        // Second independent read for a switch: a new login must again show
+        // the exact model, role and serial before the version can pass.
+        if self.context.expected.role == Role::Switch
+            && !self.switch_identity_matches(attempt, &identity)
+        {
+            return Err(ReadError::IdentityMismatch);
+        }
         if let Some(pin) = candidate
             && identity.firmware == attempt.target_version
         {
@@ -273,6 +286,33 @@ mod tests {
         identity.serial = "radio-1".into();
         identity.model = "tna-303x".into();
         assert!(!matched_identity(&expected, &expected.model, &identity));
+    }
+
+    #[test]
+    fn switch_identity_requires_exact_model_role_and_serial() {
+        let expected = ExpectedIdentity {
+            model: "TNS-100".into(),
+            role: Role::Switch,
+            verified_serial: Some("switch-1".into()),
+        };
+        let identity = || Identity {
+            model: "TNS-100".into(),
+            serial: "switch-1".into(),
+            role: Role::Switch,
+            firmware: "1.12.9.54736".into(),
+            interface_macs: Vec::new(),
+            peers: None,
+        };
+        assert!(matched_identity(&expected, "TNS-100", &identity()));
+        assert!(!matched_identity(&expected, "TNA-301", &identity()));
+        let mut wrong = [identity(), identity(), identity(), identity()];
+        wrong[0].role = Role::Ap;
+        wrong[1].serial = "switch-2".into();
+        wrong[2].model = "tns-100".into();
+        wrong[3].model = "TNA-301".into();
+        for identity in &wrong {
+            assert!(!matched_identity(&expected, "TNS-100", identity));
+        }
     }
 
     #[test]

@@ -121,17 +121,12 @@ pub(super) async fn device_context(
     let address = SocketAddr::new(address_ip, 443);
     #[cfg(feature = "bench")]
     let address = guest.unwrap_or(address);
-    let role = match device.role.as_str() {
-        "router" if guest.is_some() => Role::Router,
-        "ap" => Role::Ap,
-        "cpe" => Role::Cpe,
-        _ => {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({"detail":"Device role is invalid."})),
-            ));
-        }
-    };
+    let role = dispatch_role(&device.vendor, &device.role, guest.is_some()).ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"Device role is invalid."})),
+        )
+    })?;
     let expected = ExpectedIdentity {
         model: device.model.clone(),
         role,
@@ -146,6 +141,16 @@ pub(super) async fn device_context(
         secret_id: device.secret_id,
         secret_version: device.secret_version,
     })
+}
+
+fn dispatch_role(vendor: &str, role: &str, guest: bool) -> Option<Role> {
+    match role {
+        "router" if guest => Some(Role::Router),
+        "ap" => Some(Role::Ap),
+        "cpe" => Some(Role::Cpe),
+        "switch" if vendor == "tachyon" => Some(Role::Switch),
+        _ => None,
+    }
 }
 
 pub(in crate::firmware) async fn head_is_eligible(
@@ -436,9 +441,19 @@ impl ActivateDispatch for Dispatch {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         wait_for_reconnect(self.context.address, policy, baseline, || async {
             if matches!(self.protocol, Protocol::Tachyon) {
-                self.connect_after_flash(attempt)
-                    .await
-                    .map(|(session, _, _)| super::reconnect::Observation::Uptime(session.uptime))
+                let (session, identity, _) = self.connect_after_flash(attempt).await?;
+                if self.context.expected.role != Role::Switch {
+                    return Ok(super::reconnect::Observation::Uptime(session.uptime));
+                }
+                // A switch reports no uptime. The reconnect policy waits the
+                // boot floor first; then only the exact target on the same
+                // switch proves the reboot.
+                if !self.switch_identity_matches(attempt, &identity) {
+                    return Err(crate::read_contract::ReadError::IdentityMismatch);
+                }
+                Ok(super::reconnect::Observation::TargetRunning(
+                    identity.firmware == attempt.target_version,
+                ))
             } else {
                 self.context
                     .read_vendor_identity()
@@ -505,6 +520,25 @@ impl ActivateDispatch for Dispatch {
             }
             Err(_) => Ok(RunningVersion::Unreadable),
         }
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::{Role, dispatch_role};
+
+    #[test]
+    fn only_a_tachyon_switch_gets_the_switch_dispatch_role() {
+        assert_eq!(
+            dispatch_role("tachyon", "switch", false),
+            Some(Role::Switch)
+        );
+        assert_eq!(dispatch_role("tachyon", "ap", false), Some(Role::Ap));
+        assert_eq!(dispatch_role("tachyon", "cpe", false), Some(Role::Cpe));
+        assert_eq!(dispatch_role("ubiquiti", "switch", false), None);
+        assert_eq!(dispatch_role("cambium", "switch", false), None);
+        assert_eq!(dispatch_role("tachyon", "router", false), None);
+        assert_eq!(dispatch_role("tachyon", "Switch", false), None);
     }
 }
 

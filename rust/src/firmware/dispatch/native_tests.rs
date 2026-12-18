@@ -13,7 +13,7 @@ use super::{
     vendor::Protocol, *,
 };
 
-struct Radio(Child);
+pub(super) struct Radio(Child);
 
 impl Drop for Radio {
     fn drop(&mut self) {
@@ -60,7 +60,7 @@ impl Vendor {
     }
 }
 
-async fn start_radio(
+pub(super) async fn start_radio(
     directory: &std::path::Path,
     args: [&str; 4],
 ) -> (Radio, SocketAddr, Fingerprint) {
@@ -171,7 +171,8 @@ async fn attempt(vendor: Vendor, fault: &str, stopped: bool) -> (Attempt, Vec<St
         let _ = activate_attempt(&database, &mut attempt, Timestamp::now(), &dispatch).await;
     }
     let state = tokio::fs::read(data.path().join("state")).await.unwrap();
-    let (writes, logouts) = serde_json::from_slice(&state).unwrap();
+    let (writes, logouts, _): (Vec<String>, usize, Vec<String>) =
+        serde_json::from_slice(&state).unwrap();
     (Attempt::load(&database, 1).await.unwrap(), writes, logouts)
 }
 
