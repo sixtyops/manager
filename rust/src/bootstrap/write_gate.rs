@@ -28,7 +28,7 @@ pub(crate) type SharedWritePermit = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
 
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn has_upload_deadline(request: &Request) -> bool {
+pub(super) fn has_upload_deadline(request: &Request) -> bool {
     crate::recovery::web::is_backup_upload(request)
         || (request.method() == Method::POST && request.uri().path() == "/api/upload-firmware")
 }
