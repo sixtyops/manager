@@ -187,9 +187,20 @@ pub(super) async fn releases(
 ) -> Result<Json<Value>, Error> {
     let mut tx = store.database.begin().await?;
     let mut families = Vec::new();
+    let radios: Vec<(String, String)> = sqlx::query_as("SELECT vendor,model FROM devices")
+        .fetch_all(&mut *tx)
+        .await?;
     for family in sources::target_families() {
         let running = running_versions(&mut tx, family).await?;
-        families.push(catalog(&mut tx, family).await?.view(&running));
+        let mut view = catalog(&mut tx, family).await?.view(&running);
+        view["device_count"] = json!(
+            radios
+                .iter()
+                .filter(|(vendor, model)| vendor.eq_ignore_ascii_case(family.vendor)
+                    && family.matches_model(model))
+                .count()
+        );
+        families.push(view);
     }
     let checked: Option<i64> = sqlx::query_scalar(
         "SELECT CAST(value AS INTEGER) FROM settings WHERE key='firmware.last_checked_at'",

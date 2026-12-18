@@ -13,10 +13,10 @@ export function choices(family) {
   const actions = [];
   if (latest?.requires_downgrade) {
     if (!confirmed(latest)) actions.push({ ...latest, stable: true });
-  } else if (latest && target?.pinned) actions.push({ ...latest, follow: true });
+  } else if (latest?.downloaded) actions.push({ ...latest, follow: true, current: !target?.pinned });
   for (const image of byVersion.values()) {
-    if (image === latest && (latest.requires_downgrade || target?.pinned)) continue;
-    actions.push({ ...image, current: confirmed(image) });
+    if (image === latest && latest.requires_downgrade) continue;
+    actions.push({ ...image, current: !!confirmed(image) });
   }
   return actions;
 }

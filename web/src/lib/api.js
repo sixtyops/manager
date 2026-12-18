@@ -88,6 +88,14 @@ export function time(value) {
     ? 'Unknown'
     : date.toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short', hour12: true });
 }
+export function shortTime(value) {
+  if (!value) return 'Unknown';
+  const date = new Date(typeof value === 'number' && value < 1e12 ? value * 1000 : value);
+  if (Number.isNaN(date.getTime())) return 'Unknown';
+  const options = { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' };
+  if (date.getFullYear() !== new Date().getFullYear()) options.year = 'numeric';
+  return date.toLocaleString('en-US', options);
+}
 export function display(value) {
   if (value == null) return 'Unknown';
   if (typeof value !== 'object') return String(value);

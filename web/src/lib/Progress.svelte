@@ -1,5 +1,5 @@
 <script>
-  import { api, time, go, VENDOR_LABEL } from './api';
+  import { api, time, shortTime, go, VENDOR_LABEL } from './api';
   import { elapsed, historyRow, memberResult, holdReason, outcomes, targetGroups } from './history';
   import { grantFor } from './releases';
   import Live from './Live.svelte';
@@ -57,7 +57,7 @@
     <div class="surface history">
       {#if data.rollouts.length}
         <div class="columns labels" aria-hidden="true">
-          <span>Rollout</span><span>Target version</span><span>Status</span><span>Verified</span><span>
+          <span>Start</span><span>Target version</span><span>Status</span><span>Verified</span><span>
             Duration
           </span>
         </div>
@@ -77,9 +77,9 @@
               inspect = open ? null : r.id;
             }}
           >
-            <span>
-              <b>Rollout {r.id}{r.scheduled ? '' : ' · Manual'}</b>
-              <small>{time(when).replace(/, \d{4},/, ' ·')}</small>
+            <span title={'Rollout #' + r.id}>
+              <b>{shortTime(when)}</b>
+              <small>{r.scheduled ? 'Scheduled' : 'Manual'}</small>
             </span>
             <span class="target" title={'Rollout target: ' + row.target}>
               <b class="destination">
@@ -154,7 +154,7 @@
                       <button class="group" aria-expanded={show} onclick={() => (expanded[key] = !show)}>
                         <span>
                           {VENDOR_LABEL[group.vendor] || group.vendor}
-                          {group.family.toUpperCase()}
+                          {group.family}
                         </span>
                         <b class="destination" title={'Target version ' + group.target}>
                           <Icon name="target" /><span class="sr-only">Target </span>{group.target}
@@ -260,6 +260,8 @@
                       <Icon name="chev" />Timing and approval
                     </summary>
                     <dl>
+                      <dt>Rollout</dt>
+                      <dd>#{r.id}</dd>
                       <dt>{r.scheduled ? 'Window opens' : 'Manual rollout created'}</dt>
                       <dd>{time(r.scheduled ? r.start_utc_ms : r.created_at)}</dd>
                       {#if r.scheduled}<dt>Cutoff</dt>
