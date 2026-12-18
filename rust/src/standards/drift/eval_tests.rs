@@ -38,6 +38,15 @@ fn extracts_vendor_fields_and_honors_disabled_services() {
         Some(json!("192.0.2.30"))
     );
     assert_eq!(extract("ubiquiti", "snmp", &wave), None);
+    assert_eq!(
+        extract("Tachyon", "ntp", &tachyon),
+        Some(json!("time.example"))
+    );
+    assert_eq!(extract("CAMBIUM", "ntp", &epmp), Some(json!("192.0.2.10")));
+    assert_eq!(
+        extract("Ubiquiti", "syslog", &wave),
+        Some(json!("192.0.2.30"))
+    );
 }
 
 #[test]
@@ -352,4 +361,23 @@ async fn evaluate_fleet_drift_excludes_routers_from_items_counts_filters_and_pag
         (page2.total, page2.next_offset, ids(&page2)),
         (2, None, vec![2])
     );
+}
+
+#[tokio::test]
+async fn evaluate_fleet_drift_matches_vendor_filter_case_insensitively() {
+    let (_root, store) = seed_mixed_drift_fixture().await;
+    let filters = Filters {
+        offset: None,
+        limit: None,
+        device_id: None,
+        vendor: Some("Tachyon".into()),
+        status: None,
+        max_age_seconds: None,
+    };
+    let mixed = store
+        .evaluate_fleet_drift(&filters, 10_030_000)
+        .await
+        .unwrap();
+    let ids: Vec<i64> = mixed.items.iter().map(|item| item.device_id).collect();
+    assert_eq!((mixed.summary.total, ids), (2, vec![1, 2]));
 }

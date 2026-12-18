@@ -106,7 +106,10 @@ impl SecretStore {
             device_query.push(" AND d.id = ").push_bind(id);
         }
         if let Some(vendor) = filters.vendor.as_deref() {
-            device_query.push(" AND d.vendor = ").push_bind(vendor);
+            device_query
+                .push(" AND d.vendor = ")
+                .push_bind(vendor)
+                .push(" COLLATE NOCASE");
         }
         let devices: Vec<Device> = device_query.build_query_as().fetch_all(&mut *tx).await?;
         let assignments: Vec<Assignment> = sqlx::query_as(
@@ -297,7 +300,8 @@ fn extract(vendor: &str, field: &str, config: &Value) -> Option<Value> {
     } else {
         (config, config)
     };
-    let path = match (vendor, field) {
+    let vendor = vendor.to_ascii_lowercase();
+    let path = match (vendor.as_str(), field) {
         ("tachyon", "ntp") => "/services/ntp/servers/0",
         ("tachyon", "syslog")
             if value.pointer("/services/remote_syslog/enabled") != Some(&Value::Bool(false)) =>
