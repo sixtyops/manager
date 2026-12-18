@@ -51,10 +51,12 @@ pub(super) fn compatible_with_downgrade(
     if input.vendor != "tachyon" {
         return native_compatible(input, filename, allow_downgrade);
     }
-    let expected_prefix = match (input.vendor.as_str(), input.model.as_str()) {
-        ("tachyon", "TNA-301" | "TNA-302" | "TNA-303X") => "tna-30x-",
+    let (expected_prefix, switch) = match (input.vendor.as_str(), input.model.as_str()) {
+        ("tachyon", "TNA-301" | "TNA-302" | "TNA-303X") => ("tna-30x-", false),
         // Preliminary models (TNA-303L-65-LIB, TNA-305A/X) stay unmapped until bench proof.
-        ("tachyon", "TNA-303L" | "TNA-303L-65") => "tna-303l-",
+        ("tachyon", "TNA-303L" | "TNA-303L-65") => ("tna-303l-", false),
+        // Vendor form: tns-<release>-r<build>-<date>-tns-100-squashfs-sysupgrade.bin
+        ("tachyon", crate::devices::registry::TNS_100) => ("tns-", true),
         _ => return false,
     };
     let (Some(running), Some(target)) = (
@@ -79,9 +81,26 @@ pub(super) fn compatible_with_downgrade(
         return false;
     };
     let image = image.strip_prefix('v').unwrap_or(image);
-    image
-        .strip_prefix(&format!("{release}-r{build}"))
-        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('-'))
+    let Some(suffix) = image.strip_prefix(&format!("{release}-r{build}")) else {
+        return false;
+    };
+    if switch {
+        return tns_100_marker(suffix);
+    }
+    suffix.is_empty() || suffix.starts_with('-')
+}
+
+/// Accept `-tns-100-...` or `-<date>-tns-100-...` after the exact build.
+fn tns_100_marker(suffix: &str) -> bool {
+    let Some(rest) = suffix.strip_prefix('-') else {
+        return false;
+    };
+    let rest = match rest.split_once('-') {
+        Some((date, rest)) if !date.is_empty() && date.bytes().all(|b| b.is_ascii_digit()) => rest,
+        _ => rest,
+    };
+    rest.strip_prefix("tns-100-")
+        .is_some_and(|tail| !tail.is_empty())
 }
 
 /// Canonicalize `"A.B.C.D"` or `"A.B.C rev D"` to `"A.B.C.D"`.
@@ -457,6 +476,87 @@ mod tests {
             image,
             true,
         ));
+    }
+
+    const IMAGE_TNS: &str = "tns-1.12.9-r54736-20260626-tns-100-squashfs-sysupgrade.bin";
+    const RADIO_MODELS: [&str; 8] = [
+        "TNA-301",
+        "TNA-302",
+        "TNA-303X",
+        "TNA-303L",
+        "TNA-303L-65",
+        "TNA-303L-65-LIB",
+        "TNA-305A",
+        "TNA-305X",
+    ];
+
+    #[test]
+    fn tns_100_accepts_only_its_exact_vendor_image() {
+        let switch = facts_for("TNS-100", "1.12.8.54729", "1.12.9.54736");
+        assert!(compatible(&switch, IMAGE_TNS));
+        assert!(compatible(
+            &facts_for("TNS-100", "1.12.8 rev 54729", "1.12.9 rev 54736"),
+            IMAGE_TNS,
+        ));
+        for image in [
+            "tns-1.12.9-r54737-20260626-tns-100-squashfs-sysupgrade.bin",
+            "tns-1.12.9-r547360-20260626-tns-100-squashfs-sysupgrade.bin",
+            "tns-1.12.8-r54736-20260626-tns-100-squashfs-sysupgrade.bin",
+            "tns-1.12.9-r54736-20260626-tns-1000-squashfs-sysupgrade.bin",
+            "tns-1.12.9-r54736-20260626-tns-200-squashfs-sysupgrade.bin",
+            "tns-1.12.9-r54736-20260626-squashfs-sysupgrade.bin",
+            "tns-1.12.9-r54736.bin",
+            "tns-100-1.12.9-r54736.bin",
+            "tns-1.12.9-r54736-20260626-tns-100-squashfs-sysupgrade.img",
+        ] {
+            assert!(!compatible(&switch, image), "{image}");
+        }
+    }
+
+    #[test]
+    fn tns_100_rejects_every_radio_image() {
+        let switch = facts_for("TNS-100", "1.12.8.54729", "1.12.9.54736");
+        for image in [
+            "tna-30x-1.12.9-r54736-20260626-sysupgrade.bin",
+            "tna-303l-1.12.9-r54736-20260626-sysupgrade.bin",
+            "tna-305-1.12.9-r54736-20260626-squashfs-sysupgrade.bin",
+            IMAGE_30X,
+            IMAGE_303L,
+        ] {
+            assert!(!compatible(&switch, image), "{image}");
+            assert!(!compatible_with_downgrade(&switch, image, true), "{image}");
+        }
+    }
+
+    #[test]
+    fn every_radio_rejects_the_tns_100_image() {
+        for model in RADIO_MODELS {
+            for (running, target) in [
+                ("1.12.8.54729", "1.12.9.54736"),
+                ("1.15.1.55177", "1.12.9.54736"),
+            ] {
+                let radio = facts_for(model, running, target);
+                assert!(!compatible(&radio, IMAGE_TNS), "{model}");
+                assert!(
+                    !compatible_with_downgrade(&radio, IMAGE_TNS, true),
+                    "{model}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tns_100_rejects_equal_and_unapproved_downgrade() {
+        let back = "tns-1.12.8-r54729-20251121-tns-100-squashfs-sysupgrade.bin";
+        let equal = facts_for("TNS-100", "1.12.9.54736", "1.12.9.54736");
+        assert!(!compatible(&equal, IMAGE_TNS));
+        assert!(!compatible_with_downgrade(&equal, IMAGE_TNS, true));
+        let downgrade = facts_for("TNS-100", "1.12.9.54736", "1.12.8.54729");
+        assert!(!compatible(&downgrade, back));
+        assert!(!compatible_with_downgrade(&downgrade, back, false));
+        // Bench two-hop return path needs the explicit downgrade allowance.
+        assert!(compatible_with_downgrade(&downgrade, back, true));
+        assert!(!compatible_with_downgrade(&downgrade, IMAGE_TNS, true));
     }
 
     #[test]
