@@ -65,10 +65,7 @@ impl Device {
                 digest: &input.sha256,
             },
             bench,
-        ) || (self.vendor == "tachyon"
-            && crate::devices::registry::find_model(&self.vendor, &self.model)
-                .is_none_or(|model| !model.supports_firmware))
-        {
+        ) {
             return Err("This model needs firmware bench proof.");
         }
         if !self.verified {
