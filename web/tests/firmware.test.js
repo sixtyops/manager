@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { choices, metadata, grantFor } from '../src/lib/releases.js';
+import { choices, metadata, grantFor, verifying } from '../src/lib/releases.js';
 import { radioUrl } from '../src/lib/api.js';
 import { redactConfig, redactDiffLines } from '../src/lib/snapshots.js';
 
@@ -36,6 +36,23 @@ test('an unpinned family lists follow first and marks it current', () => {
   const [first, ...rest] = choices({ ...family, target: stable });
   assert.deepEqual(first, { ...stable, follow: true, current: true });
   assert.deepEqual(rest, [{ ...stable, current: false }]);
+});
+
+test('a discovered release can be pinned and shows its download state', () => {
+  const beta = { version: '1.15.2.55273', channel: 'beta', sha256: '', downloaded: false };
+  const catalog = { ...family, releases: [beta, stable], target: stable };
+  const discovered = choices(catalog).find((o) => o.version === beta.version);
+  assert.equal(discovered.current, false);
+  assert.equal(discovered.pending, undefined);
+  assert.equal(verifying({ families: [catalog] }), false);
+  for (const state of ['downloading', 'verify_failed']) {
+    catalog.target = { version: beta.version, sha256: null, pinned: true, verification_state: state };
+    const [follow, ...pinned] = choices(catalog);
+    assert.equal(follow.follow, true);
+    assert.equal(follow.current, false);
+    assert.deepEqual(pinned[0], { ...beta, current: false, pending: state });
+    assert.equal(verifying({ families: [catalog] }), state === 'downloading');
+  }
 });
 
 test('derive approval facts only for matching radios and original filenames', () => {

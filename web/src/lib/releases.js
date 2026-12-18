@@ -14,11 +14,18 @@ export function choices(family) {
   if (latest?.requires_downgrade) {
     if (!confirmed(latest)) actions.push({ ...latest, stable: true });
   } else if (latest?.downloaded) actions.push({ ...latest, follow: true, current: !target?.pinned });
+  // A pinned image that is not verified yet shows its download state.
+  const pending = ['downloading', 'verify_failed'].includes(target?.verification_state) ? target : null;
   for (const image of byVersion.values()) {
     if (image === latest && latest.requires_downgrade) continue;
-    actions.push({ ...image, current: !!confirmed(image) });
+    const state = image.version === pending?.version && { pending: pending.verification_state };
+    actions.push({ ...image, current: !!confirmed(image), ...state });
   }
   return actions;
+}
+
+export function verifying(catalog) {
+  return catalog.families.some((f) => f.target?.verification_state === 'downloading');
 }
 
 export function metadata(filename, families, devices) {
