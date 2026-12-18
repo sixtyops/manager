@@ -18,7 +18,7 @@ use super::super::{
 };
 use super::{
     Context, DEVICE_TIMEOUT, Device, DeviceSecret, Dispatch, STAGE_TIMEOUT,
-    activate::{ActivateDispatch, ActivateError, RunningVersion},
+    activate::{ActivateDispatch, ActivateError, HealthHold, RunningVersion},
     internal,
     reconnect::{ReconnectPolicy, wait_for_reconnect},
     stage::{DispatchReply, StageDispatch, StageError, StagingState},
@@ -479,6 +479,9 @@ impl ActivateDispatch for Dispatch {
         .map_err(|()| ActivateError::Held)?;
         self.record_reboot_proof();
         Ok(())
+    }
+    async fn verify_health(&self, attempt: &Attempt) -> Result<(), HealthHold> {
+        self.verify_post_update_health(attempt).await
     }
     async fn read_running_version_fresh(
         &self,

@@ -1,5 +1,7 @@
 //! TNS-100 switch firmware dispatch against a fake HTTPS switch.
 
+use std::time::Duration;
+
 use sha2::{Digest, Sha256};
 
 use crate::read_contract::{ReadOutcome, Role};
@@ -13,9 +15,15 @@ const STARTING: &str = "1.12.8.54729";
 const TARGET: &str = "1.12.9.54736";
 const IMAGE: &str = "tns-1.12.9-r54736-20260626-tns-100-squashfs-sysupgrade.bin";
 const MODEL: &str = "TNS-100";
+const FAST: health::Timing = health::Timing {
+    window: Duration::from_secs(3),
+    traffic: Duration::from_millis(50),
+    retry: Duration::from_millis(50),
+};
 
 struct Run {
     attempt: Attempt,
+    database: sqlx::SqlitePool,
     writes: Vec<String>,
     reads: Vec<String>,
 }
@@ -50,7 +58,7 @@ async fn run(fault: &str) -> Run {
     sqlx::query("INSERT INTO firmware_attempts(id,device_id,artifact_sha256,model,starting_version,target_version,state,grant_id)
         VALUES (1,1,?,?,?,?,'eligible',?)")
         .bind(&digest).bind(MODEL).bind(STARTING).bind(TARGET).bind(gate.grant_id).execute(&database).await.unwrap();
-    let dispatch = Dispatch {
+    let mut dispatch = Dispatch {
         protocol: Protocol::Tachyon,
         database: database.clone(),
         filename: IMAGE.into(),
@@ -74,6 +82,8 @@ async fn run(fault: &str) -> Run {
         stage_started: AtomicBool::new(false),
         pre_update_uptime: Mutex::new(None),
         reconnect_trust: Mutex::default(),
+        health: None,
+        health_timing: FAST,
     };
     let (fresh, _) = dispatch.context.read_vendor(DEVICE_TIMEOUT).await.unwrap();
     let ReadOutcome::Verified { identity, .. } = &fresh else {
@@ -89,6 +99,12 @@ async fn run(fault: &str) -> Run {
         .unwrap();
     assert!(matches!(snapshot, Snapshot::NoConfig));
     let mut attempt = Attempt::load(&database, 1).await.unwrap();
+    // The production order: baseline first, then staging. Staging runs even
+    // after a baseline hold to prove the held attempt sends no write.
+    let _ = dispatch
+        .capture_health_baseline(&mut attempt, Ok(Vec::new()))
+        .await
+        .unwrap();
     if stage_attempt(
         &database,
         &mut attempt,
@@ -108,6 +124,7 @@ async fn run(fault: &str) -> Run {
         serde_json::from_slice(&state).unwrap();
     Run {
         attempt: Attempt::load(&database, 1).await.unwrap(),
+        database,
         writes,
         reads,
     }
@@ -192,4 +209,64 @@ async fn switch_that_never_runs_the_target_holds_at_timeout() {
             .iter()
             .any(|read| *read == format!("system {TARGET}"))
     );
+}
+
+async fn audit_detail(database: &sqlx::SqlitePool, action: &str) -> serde_json::Value {
+    let detail: String = sqlx::query_scalar(
+        "SELECT detail_json FROM audit_events WHERE action=? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(action)
+    .fetch_one(database)
+    .await
+    .unwrap();
+    serde_json::from_str(&detail).unwrap()
+}
+
+#[tokio::test]
+async fn switch_without_port_baseline_holds_with_zero_writes() {
+    let run = run("no_ports").await;
+    assert_eq!(run.attempt.state, AttemptState::Held);
+    assert_eq!(
+        run.attempt.outcome.as_deref(),
+        Some("switch_baseline_unavailable")
+    );
+    assert!(run.writes.is_empty(), "{:?}", run.writes);
+}
+
+#[tokio::test]
+async fn switch_baseline_records_linked_ports() {
+    let run = run("none").await;
+    assert_eq!(run.attempt.state, AttemptState::Succeeded);
+    let detail = audit_detail(&run.database, "firmware.attempt.health_baseline").await;
+    assert_eq!(
+        detail["ports_up"],
+        serde_json::json!(["eth0", "eth1", "eth2", "eth3"])
+    );
+}
+
+#[tokio::test]
+async fn switch_port_without_link_after_reboot_holds() {
+    let run = run("port_down").await;
+    assert_eq!(run.attempt.state, AttemptState::Held);
+    assert_eq!(
+        run.attempt.outcome.as_deref(),
+        Some("switch_port_link_failed")
+    );
+    assert_eq!(run.writes, one_flash());
+    let detail = audit_detail(&run.database, "firmware.attempt.switch_port_link_failed").await;
+    assert_eq!(detail["down_ports"], serde_json::json!(["eth1"]));
+}
+
+#[tokio::test]
+async fn switch_without_bidirectional_traffic_holds() {
+    for fault in ["idle", "rx_only"] {
+        let run = run(fault).await;
+        assert_eq!(run.attempt.state, AttemptState::Held, "{fault}");
+        assert_eq!(
+            run.attempt.outcome.as_deref(),
+            Some("switch_traffic_failed"),
+            "{fault}"
+        );
+        assert_eq!(run.writes, one_flash(), "{fault}");
+    }
 }

@@ -145,6 +145,8 @@ async fn attempt(vendor: Vendor, fault: &str, stopped: bool) -> (Attempt, Vec<St
         stage_started: AtomicBool::new(false),
         pre_update_uptime: Mutex::new(None),
         reconnect_trust: Mutex::default(),
+        health: None,
+        health_timing: health::Timing::PRODUCTION,
     };
     let (fresh, _) = dispatch.context.read_vendor(DEVICE_TIMEOUT).await.unwrap();
     let snapshot = dispatch.context.snapshot().await.unwrap();

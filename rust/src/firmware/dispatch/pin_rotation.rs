@@ -4,7 +4,7 @@ use jiff::Timestamp;
 use tokio::time::Instant;
 
 use crate::{
-    read_contract::{Fingerprint, Identity, ReadError, Role, tls},
+    read_contract::{Credential, Fingerprint, Identity, ReadError, Role, tls},
     tachyon_reader::firmware::Session,
 };
 
@@ -20,6 +20,24 @@ pub(super) struct ReconnectTrust {
 }
 
 impl Context {
+    pub(super) fn credential(&self) -> Credential<'_> {
+        Credential {
+            username: &self.secret.username,
+            password: &self.secret.password,
+        }
+    }
+
+    pub(super) async fn connect(&self) -> Result<(Session, Identity), ReadError> {
+        self.connect_with_timeout(DEVICE_TIMEOUT).await
+    }
+
+    pub(super) async fn connect_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<(Session, Identity), ReadError> {
+        self.connect_pinned(self.pin, timeout).await
+    }
+
     pub(super) async fn connect_pinned(
         &self,
         pin: Fingerprint,

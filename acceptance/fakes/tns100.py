@@ -1,6 +1,7 @@
 """Serve a fake Tachyon TNS-100 switch for the Rust firmware engine tests.
 
-The switch serves login, system status without uptime, bootbank and update.
+The switch serves login, system status without uptime, bootbank, update and
+the ethernet and interfaces status reads for port health.
 Wireless and config endpoints return 404 and count as violations.
 """
 
@@ -17,12 +18,18 @@ UPDATE = "/cgi.lua/update"
 BOOTBANK = "/cgi.lua/bootbank"
 STATUS = "/cgi.lua/status"
 REBOOT_DROPS = 2
+PORTS = ("eth0", "eth1", "eth2", "eth3", "eth4", "eth5")
+LINKED = ("eth0", "eth1", "eth2", "eth3")
+STEP = 1000
 
 
 class FakeSwitch:
-    """Faults: none, quiet, stage_lost_reply, lost_reply, stuck, wrong_serial, flap.
+    """Faults: none, quiet, stage_lost_reply, lost_reply, stuck, wrong_serial, flap,
+    no_ports, port_down, idle, rx_only.
 
     `quiet` reboots between reconnect probes, so no outage is seen.
+    `no_ports` has no port status. After reboot, `port_down` loses eth1 link,
+    `idle` stops all counters and `rx_only` stops TX counters.
     """
 
     def __init__(self, running, target, fault):
@@ -36,12 +43,39 @@ class FakeSwitch:
         self.serial = SERIAL
         self.flap_reads = None
         self.lock = Lock()
+        self.rebooted = False
+        self.counters = {name: [10 * STEP, 20 * STEP] for name in PORTS}
         # Writes and every request outside the switch allowlist.
         self.write_requests = []
         # Logins, system reads with the reported version, and bootbank reads.
         self.reads = []
 
+    def link(self, name):
+        if self.rebooted and self.fault == "port_down" and name == "eth1":
+            return False
+        return name in LINKED
+
+    def ethernet(self):
+        return {"ethernet": {"ports": {
+            name: {"name": name, "link": self.link(name), "mac": "<MAC_REDACTED>"}
+            for name in PORTS
+        }}}
+
+    def interfaces(self):
+        after = self.rebooted
+        for name in PORTS:
+            if not self.link(name) or (after and self.fault == "idle"):
+                continue
+            self.counters[name][0] += STEP
+            if not (after and self.fault == "rx_only"):
+                self.counters[name][1] += STEP
+        body = {name: {"type": "wired", "rx_bytes": rx, "tx_bytes": tx}
+                for name, (rx, tx) in self.counters.items()}
+        body["br-wan"] = {"rx_bytes": 1, "tx_bytes": 1}
+        return {"interfaces": body}
+
     def reboot(self):
+        self.rebooted = True
         if self.fault != "stuck":
             self.active, self.backup = [self.backup[0], self.target], self.active
             self.running = self.target
@@ -105,6 +139,13 @@ class FakeSwitch:
                 with device.lock:
                     if url.path == STATUS and kind == "system":
                         body = device.system()
+                    elif url.path == STATUS and kind in ("ethernet", "interfaces"):
+                        if device.fault == "no_ports":
+                            body = {"error": "not found"}
+                        elif kind == "ethernet":
+                            body = device.ethernet()
+                        else:
+                            body = device.interfaces()
                     elif url.path == BOOTBANK and not url.query:
                         device.reads.append("bootbank")
                         body = {

@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     auth::Admin,
-    read_contract::{Credential, ExpectedIdentity, Fingerprint},
+    read_contract::{ExpectedIdentity, Fingerprint},
 };
 
 use super::{
@@ -31,6 +31,7 @@ use super::{
 
 mod driver;
 mod gate;
+mod health;
 mod pin_rotation;
 mod preupdate;
 mod readback;
@@ -98,40 +99,6 @@ struct Context {
     secret_version: i64,
 }
 
-impl Context {
-    fn credential(&self) -> Credential<'_> {
-        Credential {
-            username: &self.secret.username,
-            password: &self.secret.password,
-        }
-    }
-
-    async fn connect(
-        &self,
-    ) -> Result<
-        (
-            crate::tachyon_reader::firmware::Session,
-            crate::read_contract::Identity,
-        ),
-        crate::read_contract::ReadError,
-    > {
-        self.connect_with_timeout(DEVICE_TIMEOUT).await
-    }
-
-    async fn connect_with_timeout(
-        &self,
-        timeout: Duration,
-    ) -> Result<
-        (
-            crate::tachyon_reader::firmware::Session,
-            crate::read_contract::Identity,
-        ),
-        crate::read_contract::ReadError,
-    > {
-        self.connect_pinned(self.pin, timeout).await
-    }
-}
-
 struct Dispatch {
     protocol: vendor::Protocol,
     database: SqlitePool,
@@ -141,6 +108,8 @@ struct Dispatch {
     stage_started: AtomicBool,
     pre_update_uptime: Mutex<Option<f64>>,
     reconnect_trust: Mutex<pin_rotation::ReconnectTrust>,
+    health: Option<health::Baseline>,
+    health_timing: health::Timing,
 }
 
 pub(super) type Admission =
@@ -495,7 +464,11 @@ async fn create_attempt_inner(
             cutoff_utc_ms: None,
         },
     };
-    let dispatch = Dispatch {
+    // SAFETY INVARIANT: capture the switch health baseline after the site
+    // lease and before any write. A missing baseline holds the attempt in
+    // `eligible`, so staging refuses it and no write is sent.
+    let downstream = health::freeze_downstream(&store, input.device_id, &context).await;
+    let mut dispatch = Dispatch {
         protocol,
         database: store.database.clone(),
         context,
@@ -504,7 +477,13 @@ async fn create_attempt_inner(
         stage_started: AtomicBool::new(false),
         pre_update_uptime: Mutex::new(None),
         reconnect_trust: Mutex::default(),
+        health: None,
+        health_timing: health::Timing::PRODUCTION,
     };
+    dispatch
+        .capture_health_baseline(&mut attempt, downstream)
+        .await
+        .map_err(|_| internal(sqlx::Error::RowNotFound))?;
     let stage_result = stage::stage_attempt(
         &store.database,
         &mut attempt,
