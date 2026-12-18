@@ -27,7 +27,7 @@ async fn discovered(store: &Store) -> axum::Router {
     router(store.clone()).layer(Extension(Admin::for_test()))
 }
 
-fn pin(version: Value) -> Value {
+fn pin(version: &Value) -> Value {
     json!({"vendor":"tachyon","family":"tna-30x","version":version})
 }
 
@@ -56,12 +56,12 @@ async fn pending_pin_blocks_admission_until_the_digest_is_verified() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;
     let app = discovered(&store).await;
-    let mut security = pin(json!(BETA));
+    let mut security = pin(&json!(BETA));
     security["security_override"] = json!(true);
     let (status, body) = call(app.clone(), "POST", TARGETS, Some(security)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
-    let (status, family) = call(app.clone(), "POST", TARGETS, Some(pin(json!(BETA)))).await;
+    let (status, family) = call(app.clone(), "POST", TARGETS, Some(pin(&json!(BETA)))).await;
     assert_eq!(status, StatusCode::OK, "{family}");
     let pending = &family["target"];
     assert_eq!(pending["version"], BETA);
@@ -78,7 +78,7 @@ async fn pending_pin_blocks_admission_until_the_digest_is_verified() {
             .unwrap()
     };
     let first = generation().await;
-    call(app.clone(), "POST", TARGETS, Some(pin(json!(BETA)))).await;
+    call(app.clone(), "POST", TARGETS, Some(pin(&json!(BETA)))).await;
     let cadence = json!({"vendor":"tachyon","family":"tna-30x","min_days_between_updates":30});
     let (_, family) = call(app.clone(), "POST", TARGETS, Some(cadence)).await;
     assert_eq!(family["target"]["verification_state"], "downloading");
@@ -143,7 +143,7 @@ async fn failed_download_alerts_and_retry_requeues_the_same_version() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;
     let app = discovered(&store).await;
-    call(app.clone(), "POST", TARGETS, Some(pin(json!(BETA)))).await;
+    call(app.clone(), "POST", TARGETS, Some(pin(&json!(BETA)))).await;
     let intent = load(&store).await.unwrap().remove(0);
 
     let error = download(&store, &intent, "truncated").await.unwrap_err();
@@ -189,7 +189,7 @@ async fn failed_download_alerts_and_retry_requeues_the_same_version() {
     assert_eq!(audits(&store, "firmware.sync_failed").await, 1);
     assert!(load(&store).await.unwrap().is_empty());
 
-    let (_, retried) = call(app.clone(), "POST", TARGETS, Some(pin(json!(BETA)))).await;
+    let (_, retried) = call(app.clone(), "POST", TARGETS, Some(pin(&json!(BETA)))).await;
     assert_eq!(retried["target"]["verification_state"], "downloading");
     assert!(retried["target"]["verification_error"].is_null());
     let retry = load(&store).await.unwrap().remove(0);
@@ -208,9 +208,9 @@ async fn follow_or_repin_while_fetching_discards_the_download() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;
     let app = discovered(&store).await;
-    call(app.clone(), "POST", TARGETS, Some(pin(json!(BETA)))).await;
+    call(app.clone(), "POST", TARGETS, Some(pin(&json!(BETA)))).await;
     let intent = load(&store).await.unwrap().remove(0);
-    let (_, followed) = call(app.clone(), "POST", TARGETS, Some(pin(Value::Null))).await;
+    let (_, followed) = call(app.clone(), "POST", TARGETS, Some(pin(&Value::Null))).await;
     assert_eq!(followed["target"]["pinned"], false);
     download(&store, &intent, "beta").await.unwrap();
     settle(&store, None, &intent, Ok(())).await.unwrap();
@@ -220,7 +220,7 @@ async fn follow_or_repin_while_fetching_discards_the_download() {
     assert_eq!(audits(&store, "firmware.target.verified").await, 0);
 
     // The image is now cached. A new pin binds it at once, as before.
-    let (_, cached) = call(app, "POST", TARGETS, Some(pin(json!(BETA)))).await;
+    let (_, cached) = call(app, "POST", TARGETS, Some(pin(&json!(BETA)))).await;
     assert_eq!(cached["target"]["sha256"], beta_sha());
     assert_eq!(cached["target"]["verification_state"], "verified");
     assert!(load(&store).await.unwrap().is_empty());
@@ -231,7 +231,7 @@ async fn corrupt_blob_or_changed_metadata_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;
     let app = discovered(&store).await;
-    call(app.clone(), "POST", TARGETS, Some(pin(json!(BETA)))).await;
+    call(app.clone(), "POST", TARGETS, Some(pin(&json!(BETA)))).await;
     let intent = load(&store).await.unwrap().remove(0);
     download(&store, &intent, "beta").await.unwrap();
     std::fs::write(store.directory.join(beta_sha()), b"bad!").unwrap();

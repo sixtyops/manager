@@ -308,7 +308,7 @@ impl From<Option<String>> for VersionChange {
 pub(super) async fn pin(
     State(store): State<Store>,
     Extension(admin): Extension<Admin>,
-    Json(input): Json<Pin>,
+    Json(mut input): Json<Pin>,
 ) -> Result<Json<Value>, Error> {
     let family = sources::target_families()
         .find(|f| f.vendor == input.vendor && f.family == input.family)
@@ -321,9 +321,7 @@ pub(super) async fn pin(
     if days > 365 {
         return Err(Error::Conflict("Set cadence between 0 and 365 days."));
     }
-    let mut pending = current.pending.clone();
-    let mut generation = current.generation;
-    let (pin, downgrade, security) = match input.version {
+    let row = match std::mem::take(&mut input.version) {
         VersionChange::Keep if !input.allow_downgrade => {
             if input.security_override.is_some() {
                 if current.pending.is_some() {
@@ -335,100 +333,26 @@ pub(super) async fn pin(
             } else if input.min_days_between_updates.is_none() {
                 return Err(Error::Conflict("Choose a version or cadence."));
             }
-            (
-                current.pin.clone(),
-                current.downgrade,
-                input.security_override.unwrap_or(current.security_override),
-            )
-        }
-        VersionChange::Follow if input.security_override != Some(true) => {
-            pending = None;
-            generation += 1;
-            (None, false, false)
-        }
-        VersionChange::Pin(version) => {
-            let image = current
-                .releases
-                .iter()
-                .find(|r| r.version == version)
-                .ok_or(Error::Missing)?;
-            let running = running_versions(&mut tx, family).await?;
-            let downgrade = current.downgrade_possible(&version, &running);
-            if downgrade
-                && !input.allow_downgrade
-                && !current.has_online_upgrade(&version, &running)
-            {
-                return Err(Error::Downgrade);
-            }
-            if input.expected_sha256.is_some_and(|sha| sha != image.sha256) {
-                return Err(Error::Conflict("The image changed. Refresh the targets."));
-            }
-            let downgrade = downgrade && input.allow_downgrade;
-            if image.downloaded {
-                pending = None;
-                generation += 1;
-                (
-                    Some(image.sha256.clone()),
-                    downgrade,
-                    input.security_override.unwrap_or_default(),
-                )
-            } else {
-                if input.security_override == Some(true) {
-                    return Err(Error::Conflict(UNVERIFIED_OVERRIDE));
-                }
-                // A repeated pin keeps the active download. A retry or a new version starts over.
-                let active = current
-                    .pending
-                    .as_ref()
-                    .is_some_and(|p| p.version == version && p.state == DOWNLOADING);
-                if !active {
-                    let checksum: String = sqlx::query_scalar(
-                        "SELECT checksum FROM firmware_releases
-                         WHERE vendor=? AND family=? AND version=?",
-                    )
-                    .bind(family.vendor)
-                    .bind(family.family)
-                    .bind(&version)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .ok_or(Error::Missing)?;
-                    pending = Some(Pending {
-                        version,
-                        checksum,
-                        state: DOWNLOADING,
-                        error: None,
-                    });
-                    generation += 1;
-                }
-                (None, downgrade, false)
+            TargetWrite {
+                pin: current.pin.clone(),
+                downgrade: current.downgrade,
+                security: input.security_override.unwrap_or(current.security_override),
+                pending: current.pending.clone(),
+                generation: current.generation,
             }
         }
+        VersionChange::Follow if input.security_override != Some(true) => TargetWrite {
+            pin: None,
+            downgrade: false,
+            security: false,
+            pending: None,
+            generation: current.generation + 1,
+        },
+        VersionChange::Pin(version) => pin_version(&mut tx, &current, &input, version).await?,
         _ => return Err(Error::Conflict("Choose a version to pin.")),
     };
-    sqlx::query(
-        "INSERT INTO firmware_family_targets
-         (vendor,family,pin,allow_downgrade,min_days_between_updates,security_override,
-          pending_version,pending_checksum,pending_state,pending_error,pending_generation)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(vendor,family) DO UPDATE SET
-         pin=excluded.pin,allow_downgrade=excluded.allow_downgrade,
-         min_days_between_updates=excluded.min_days_between_updates,
-         security_override=excluded.security_override,pending_version=excluded.pending_version,
-         pending_checksum=excluded.pending_checksum,pending_state=excluded.pending_state,
-         pending_error=excluded.pending_error,pending_generation=excluded.pending_generation",
-    )
-    .bind(family.vendor)
-    .bind(family.family)
-    .bind(pin)
-    .bind(downgrade)
-    .bind(days)
-    .bind(security)
-    .bind(pending.as_ref().map(|p| &p.version))
-    .bind(pending.as_ref().map(|p| &p.checksum))
-    .bind(pending.as_ref().map(|p| p.state))
-    .bind(pending.as_ref().and_then(|p| p.error.as_ref()))
-    .bind(generation)
-    .execute(&mut *tx)
-    .await?;
+    write(&mut tx, family, days, &row).await?;
+    let security = row.security;
     let updated = catalog(&mut tx, family).await?;
     sqlx::query(
         "INSERT INTO audit_events(actor,request_id,action,target,detail_json)
@@ -455,4 +379,121 @@ pub(super) async fn pin(
         store.pending_wake.notify_one();
     }
     Ok(Json(updated.view(&running)))
+}
+
+struct TargetWrite {
+    pin: Option<String>,
+    downgrade: bool,
+    security: bool,
+    pending: Option<Pending>,
+    generation: i64,
+}
+
+/// Pin one release. A stored image binds at once. A discovered release waits for verification.
+async fn pin_version(
+    tx: &mut SqliteConnection,
+    current: &Catalog,
+    input: &Pin,
+    version: String,
+) -> Result<TargetWrite, Error> {
+    let family = current.family;
+    let image = current
+        .releases
+        .iter()
+        .find(|r| r.version == version)
+        .ok_or(Error::Missing)?;
+    let running = running_versions(&mut *tx, family).await?;
+    let downgrade = current.downgrade_possible(&version, &running);
+    if downgrade && !input.allow_downgrade && !current.has_online_upgrade(&version, &running) {
+        return Err(Error::Downgrade);
+    }
+    if input
+        .expected_sha256
+        .as_ref()
+        .is_some_and(|sha| *sha != image.sha256)
+    {
+        return Err(Error::Conflict("The image changed. Refresh the targets."));
+    }
+    let downgrade = downgrade && input.allow_downgrade;
+    if image.downloaded {
+        return Ok(TargetWrite {
+            pin: Some(image.sha256.clone()),
+            downgrade,
+            security: input.security_override.unwrap_or_default(),
+            pending: None,
+            generation: current.generation + 1,
+        });
+    }
+    if input.security_override == Some(true) {
+        return Err(Error::Conflict(UNVERIFIED_OVERRIDE));
+    }
+    // A repeated pin keeps the active download. A retry or a new version starts over.
+    if let Some(active) = current
+        .pending
+        .as_ref()
+        .filter(|p| p.version == version && p.state == DOWNLOADING)
+    {
+        return Ok(TargetWrite {
+            pin: None,
+            downgrade,
+            security: false,
+            pending: Some(active.clone()),
+            generation: current.generation,
+        });
+    }
+    let checksum: String = sqlx::query_scalar(
+        "SELECT checksum FROM firmware_releases WHERE vendor=? AND family=? AND version=?",
+    )
+    .bind(family.vendor)
+    .bind(family.family)
+    .bind(&version)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::Missing)?;
+    Ok(TargetWrite {
+        pin: None,
+        downgrade,
+        security: false,
+        pending: Some(Pending {
+            version,
+            checksum,
+            state: DOWNLOADING,
+            error: None,
+        }),
+        generation: current.generation + 1,
+    })
+}
+
+async fn write(
+    tx: &mut SqliteConnection,
+    family: &SourceFamily,
+    days: i64,
+    row: &TargetWrite,
+) -> Result<(), Error> {
+    let pending = row.pending.as_ref();
+    sqlx::query(
+        "INSERT INTO firmware_family_targets
+         (vendor,family,pin,allow_downgrade,min_days_between_updates,security_override,
+          pending_version,pending_checksum,pending_state,pending_error,pending_generation)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(vendor,family) DO UPDATE SET
+         pin=excluded.pin,allow_downgrade=excluded.allow_downgrade,
+         min_days_between_updates=excluded.min_days_between_updates,
+         security_override=excluded.security_override,pending_version=excluded.pending_version,
+         pending_checksum=excluded.pending_checksum,pending_state=excluded.pending_state,
+         pending_error=excluded.pending_error,pending_generation=excluded.pending_generation",
+    )
+    .bind(family.vendor)
+    .bind(family.family)
+    .bind(&row.pin)
+    .bind(row.downgrade)
+    .bind(days)
+    .bind(row.security)
+    .bind(pending.map(|p| &p.version))
+    .bind(pending.map(|p| &p.checksum))
+    .bind(pending.map(|p| p.state))
+    .bind(pending.and_then(|p| p.error.as_ref()))
+    .bind(row.generation)
+    .execute(tx)
+    .await?;
+    Ok(())
 }

@@ -267,20 +267,12 @@ async fn plan_window(
     Error,
 > {
     let mut window = curve::window(conn).await;
-    for skipped in [false, true] {
-        let start = window.as_ref().map_or(i64::MIN, |w| w.start_utc_ms);
-        let plan = resolve(conn, start, bench).await?;
-        let Ok(current) = &mut window else {
-            return Ok((window, plan));
-        };
+    let start = window.as_ref().map_or(i64::MIN, |w| w.start_utc_ms);
+    let plan = resolve(conn, start, bench).await?;
+    if let Ok(current) = &mut window {
         curve::ramp(conn, &plan, current).await?;
-        if skipped || current.cutoff_utc_ms > Timestamp::now().as_millisecond() {
-            return Ok((window, plan));
-        }
-        // The first-window ramp already closed this window. Plan the next one.
-        window = schedule::resolve_next(&mut *conn, current.window_end_utc_ms, None).await;
     }
-    Err(Error::Conflict("The maintenance window expired."))
+    Ok((window, plan))
 }
 
 async fn existing(

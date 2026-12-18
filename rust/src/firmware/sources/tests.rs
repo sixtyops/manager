@@ -129,6 +129,18 @@ async fn seed(store: &Store) {
         .execute(&store.database).await.unwrap();
 }
 
+/// The first ramp step gives 30 minutes from the window start, or from now in an open window.
+fn assert_first_ramp(cutoff: i64, start: i64) {
+    let now = jiff::Timestamp::now().as_millisecond();
+    let minute = now - now.rem_euclid(60_000);
+    assert!(
+        [minute, minute - 60_000]
+            .iter()
+            .any(|anchor| start.max(*anchor) + 30 * 60_000 == cutoff),
+        "cutoff {cutoff} start {start} now {now}"
+    );
+}
+
 async fn schedule(store: &Store) {
     sqlx::raw_sql("INSERT INTO settings VALUES ('schedule_enabled','true'),('schedule_days','mon,tue,wed,thu,fri,sat,sun'),
     ('timezone','UTC'),('schedule_start_hour','3'),('schedule_end_hour','5');").execute(&store.database).await.unwrap();
@@ -450,10 +462,7 @@ async fn cutoff_freezes_scheduled_rollout_and_preview_uses_current_schedule() {
         .unwrap();
     assert_eq!(rollout.ramp_ordinal, 1);
     // A new artifact has no verified window. The first ramp step limits the cutoff.
-    assert_eq!(
-        rollout.cutoff_utc_ms,
-        rollout.start_utc_ms.unwrap() + 30 * 60 * 1_000
-    );
+    assert_first_ramp(rollout.cutoff_utc_ms, rollout.start_utc_ms.unwrap());
     store.database.close().await;
     drop(store);
     let store = open(dir.path()).await;
@@ -594,7 +603,7 @@ async fn automatic_windows_keep_the_reserve_and_use_verified_history() {
     let (_, preview) = call(app.clone(), "GET", PREVIEW, None).await;
     let win = &preview["window"];
     let start = win["start_utc_ms"].as_i64().unwrap();
-    assert_eq!(win["cutoff_utc_ms"], start + 30 * 60_000);
+    assert_first_ramp(win["cutoff_utc_ms"].as_i64().unwrap(), start);
     assert_eq!(preview["curve"]["planned"], 1);
     assert_eq!(preview["groups"][0]["planned_count"], 1);
     assert_eq!(preview["groups"][1]["planned_count"], 0);

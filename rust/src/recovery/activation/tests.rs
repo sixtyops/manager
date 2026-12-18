@@ -544,6 +544,15 @@ async fn restore_exit_child() {
         .unwrap();
 }
 
+/// Give a simulated pre-0049 backup the 0046 target table.
+async fn legacy_family_targets(backup: &mut SqliteConnection) {
+    let legacy = include_str!("../../../migrations/0046_firmware_family_cadence.sql");
+    let create = &legacy[..legacy.find(") STRICT;").unwrap() + ") STRICT;".len()];
+    for sql in ["DROP TABLE firmware_family_targets", create] {
+        sqlx::raw_sql(sql).execute(&mut *backup).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn restore_reads_hostnames_and_snoozes_only_from_backups_that_have_them() {
     for version in [43, 44, 45, 46, 47] {
@@ -570,13 +579,7 @@ async fn restore_reads_hostnames_and_snoozes_only_from_backups_that_have_them() 
         .execute(&mut backup)
         .await
         .unwrap();
-        if version < 49 {
-            let legacy = include_str!("../../../migrations/0046_firmware_family_cadence.sql");
-            let create = &legacy[..legacy.find(") STRICT;").unwrap() + ") STRICT;".len()];
-            for sql in ["DROP TABLE firmware_family_targets", create] {
-                sqlx::raw_sql(sql).execute(&mut backup).await.unwrap();
-            }
-        }
+        legacy_family_targets(&mut backup).await;
         if version < 47 {
             sqlx::raw_sql(
                 "DROP VIEW active_firmware_snoozes;
