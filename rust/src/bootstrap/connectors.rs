@@ -17,19 +17,34 @@ use crate::{
     },
 };
 
-pub(crate) async fn stage_password_rotation(
-    store: &SecretStore,
-    request: &RotationRequest<'_>,
-    profile_for: ProfileFor,
-) -> Result<RotationFence, RotationError> {
-    stage_selected_password_source(store, request, profile_for, |name| {
-        match std::env::var(name) {
-            Ok(value) => Ok(Some(value)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(_) => Err(PasswordError::InvalidInput),
-        }
-    })
-    .await
+impl SecretStore {
+    /// Stage NEW before any device write. Keep the device on verified OLD.
+    ///
+    /// First commit the next KDF version, then derive, then stage NEW and the
+    /// rotation row in one transaction. A failure after the first commit burns
+    /// the version and stages nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the model has no proven password profile, recovery is
+    /// unverified, the device is unverified or already rotating, the restore epoch
+    /// moved, or SQLite cannot commit.
+    pub async fn stage_password_rotation(
+        &self,
+        request: &RotationRequest<'_>,
+    ) -> Result<RotationFence, RotationError> {
+        stage_selected_password_source(
+            self,
+            request,
+            crate::devices::registry::password_profile,
+            |name| match std::env::var(name) {
+                Ok(value) => Ok(Some(value)),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(_) => Err(PasswordError::InvalidInput),
+            },
+        )
+        .await
+    }
 }
 
 async fn stage_selected_password_source(
@@ -38,7 +53,14 @@ async fn stage_selected_password_source(
     profile_for: ProfileFor,
     setting: impl Fn(&str) -> Result<Option<String>, PasswordError>,
 ) -> Result<RotationFence, RotationError> {
+    let selection = setting("MANAGER_PASSWORD_SOURCE")?;
+    match selection.as_deref() {
+        Some("local") => return store.stage_explicit_local(request, profile_for).await,
+        Some("openbao_transit") | None => {}
+        Some(_) => return Err(PasswordError::InvalidInput.into()),
+    }
     match password_source(store, setting)? {
+        None if selection.is_some() => Err(PasswordError::InvalidInput.into()),
         Some(source) => store.stage_with_source(request, profile_for, &source).await,
         None => store.stage_with_profile(request, profile_for).await,
     }
@@ -153,7 +175,7 @@ mod tests {
     use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
     use super::*;
-    use crate::bootstrap::storage::Database;
+    use crate::{bootstrap::storage::Database, secrets::rotation::tests as rotation};
 
     async fn database() -> (tempfile::TempDir, Database) {
         let dir = tempfile::tempdir().unwrap();
@@ -166,7 +188,6 @@ mod tests {
 
     #[tokio::test]
     async fn unconfigured_password_source_uses_standalone_local() {
-        use crate::secrets::rotation::tests as rotation;
         let (_root, store) = rotation::fixture().await;
         assert!(password_source(&store, |_| Ok(None)).unwrap().is_none());
         stage_selected_password_source(&store, &rotation::request(2), rotation::PROVEN, |_| {
@@ -183,10 +204,7 @@ mod tests {
 
     #[tokio::test]
     async fn configured_password_source_selects_transit_and_rejects_partial_config() {
-        use crate::secrets::{
-            password::{PasswordSource, SourceKind},
-            rotation::tests as rotation,
-        };
+        use crate::secrets::password::{PasswordSource, SourceKind};
         let (_root, store) = rotation::fixture().await;
         let pin = "ab".repeat(32);
         let settings = |name: &str| {
@@ -196,6 +214,7 @@ mod tests {
                     "MANAGER_OPENBAO_KEY_NAME" => "kdf-admin",
                     "MANAGER_OPENBAO_KEY_VERSION" => "3",
                     "MANAGER_OPENBAO_TLS_SHA256" => &pin,
+                    "MANAGER_PASSWORD_SOURCE" => return Ok(None),
                     _ => unreachable!(),
                 }
                 .to_owned(),
@@ -228,6 +247,94 @@ mod tests {
             )),
             Err(PasswordError::InvalidInput)
         ));
+    }
+
+    async fn transit_history(store: &SecretStore, allocation_only: bool) {
+        let source = rotation::TestTransit {
+            store,
+            key_version: 3,
+            fail: allocation_only,
+            during_derive: None,
+        };
+        let result = store
+            .stage_with_source(&rotation::request(2), rotation::PROVEN, &source)
+            .await;
+        if allocation_only {
+            assert!(matches!(
+                result,
+                Err(RotationError::Password(PasswordError::Unavailable))
+            ));
+        } else {
+            let fence = result.unwrap();
+            store
+                .mark_password_dispatched(&fence, "system")
+                .await
+                .unwrap();
+            store
+                .commit_password_cutover(&fence, "system")
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM password_kdf_versions")
+                .execute(&store.database)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn stage_without_transit(
+        store: &SecretStore,
+        selector: Option<&str>,
+    ) -> Result<RotationFence, RotationError> {
+        stage_selected_password_source(store, &rotation::request(2), rotation::PROVEN, |name| {
+            Ok(selector
+                .filter(|_| name == "MANAGER_PASSWORD_SOURCE")
+                .map(str::to_owned))
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn missing_transit_settings_block_local_after_allocation_or_rotation() {
+        for allocation_only in [true, false] {
+            let (_root, store) = rotation::fixture().await;
+            transit_history(&store, allocation_only).await;
+            assert!(matches!(
+                stage_without_transit(&store, None).await,
+                Err(RotationError::TransitConfigurationMissing)
+            ));
+            let seeds: i64 = sqlx::query_scalar("SELECT count(*) FROM password_kdf_seeds")
+                .fetch_one(&store.database)
+                .await
+                .unwrap();
+            assert_eq!(seeds, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_local_allows_staging_after_transit() {
+        for allocation_only in [true, false] {
+            let (_root, store) = rotation::fixture().await;
+            transit_history(&store, allocation_only).await;
+            let fence = stage_without_transit(&store, Some("local")).await.unwrap();
+            let source: String =
+                sqlx::query_scalar("SELECT source FROM password_rotations WHERE id = ?")
+                    .bind(fence.id)
+                    .fetch_one(&store.database)
+                    .await
+                    .unwrap();
+            assert_eq!(source, "local");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_or_unconfigured_password_source_is_rejected() {
+        let (_root, store) = rotation::fixture().await;
+        for selector in ["", "locla", "openbao_transit"] {
+            assert!(matches!(
+                stage_without_transit(&store, Some(selector)).await,
+                Err(RotationError::Password(PasswordError::InvalidInput))
+            ));
+        }
     }
 
     #[tokio::test]

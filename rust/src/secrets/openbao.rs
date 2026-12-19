@@ -1,6 +1,6 @@
 //! Optional Transit password source. Derivation is used only during staging.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, StatusCode, header::HeaderValue};
@@ -20,6 +20,7 @@ const MAX_RESPONSE: usize = 16 * 1024;
 pub(crate) struct OpenBaoTransitSource<'a> {
     store: &'a SecretStore,
     client: Client,
+    verifier: Arc<tls::PinVerifier>,
     endpoint: Url,
     key_name: String,
     key_version: i64,
@@ -71,15 +72,28 @@ impl<'a> OpenBaoTransitSource<'a> {
         }
         endpoint.set_path(&format!("/v1/transit/hmac/{key_name}/sha2-256"));
         // The pinned client refuses redirects, proxies and automatic retries.
-        let (client, _) = tls::client(Some(pin)).map_err(|_| PasswordError::Unavailable)?;
+        let (client, verifier) =
+            tls::client(Some(pin)).map_err(|_| transit_failure("transport"))?;
         Ok(Self {
             store,
             client,
+            verifier,
             endpoint,
             key_name: key_name.to_owned(),
             key_version,
             timeout: TIMEOUT,
         })
+    }
+
+    fn request_failure(&self, error: &reqwest::Error) -> PasswordError {
+        let reason = if error.is_timeout() {
+            "timeout"
+        } else if matches!(self.verifier.refusal.get(), Some(tls::Refusal::Changed)) {
+            "pin_mismatch"
+        } else {
+            "transport"
+        };
+        transit_failure(reason)
     }
 
     async fn token(&self) -> Result<HeaderValue, PasswordError> {
@@ -131,23 +145,32 @@ impl PasswordSource for OpenBaoTransitSource<'_> {
             .client
             .post(self.endpoint.clone())
             .timeout(self.timeout)
-            .header("X-Vault-Token", self.token().await?)
+            .header(
+                "X-Vault-Token",
+                self.token()
+                    .await
+                    .map_err(|_| transit_failure("token_unavailable"))?,
+            )
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
             .send()
             .await
-            .map_err(|_| PasswordError::Unavailable)?;
+            .map_err(|error| self.request_failure(&error))?;
         if response.status() != StatusCode::OK {
-            return Err(PasswordError::Unavailable);
+            return Err(transit_failure(if response.status().is_redirection() {
+                "redirect"
+            } else {
+                "http_status"
+            }));
         }
         let mut bytes = Zeroizing::new(Vec::new());
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| PasswordError::Unavailable)?
+            .map_err(|error| self.request_failure(&error))?
         {
             if chunk.len() > MAX_RESPONSE - bytes.len() {
-                return Err(PasswordError::Unavailable);
+                return Err(transit_failure("malformed"));
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -155,24 +178,29 @@ impl PasswordSource for OpenBaoTransitSource<'_> {
     }
 }
 
+fn transit_failure(reason: &'static str) -> PasswordError {
+    tracing::warn!(reason = reason, "OpenBao Transit derivation failed");
+    PasswordError::Unavailable
+}
+
 fn password_from_response(bytes: &[u8], key_version: i64) -> Result<DevicePassword, PasswordError> {
     let response: HmacResponse =
-        serde_json::from_slice(bytes).map_err(|_| PasswordError::Unavailable)?;
+        serde_json::from_slice(bytes).map_err(|_| transit_failure("malformed"))?;
     let (version, digest) = response
         .data
         .hmac
         .strip_prefix("vault:v")
         .and_then(|value| value.split_once(':'))
-        .ok_or(PasswordError::Unavailable)?;
+        .ok_or_else(|| transit_failure("malformed"))?;
     if version != key_version.to_string() {
-        return Err(PasswordError::Unavailable);
+        return Err(transit_failure("version_mismatch"));
     }
     let digest = Zeroizing::new(
         STANDARD
             .decode(digest)
-            .map_err(|_| PasswordError::Unavailable)?,
+            .map_err(|_| transit_failure("malformed"))?,
     );
-    DevicePassword::from_digest(&digest).map_err(|_| PasswordError::Unavailable)
+    DevicePassword::from_digest(&digest).map_err(|_| transit_failure("malformed"))
 }
 
 #[cfg(test)]
@@ -511,6 +539,13 @@ mod tests {
         if matches!(reply, Reply::Stall) {
             source.timeout = Duration::from_secs(1);
         }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
         let error = store
             .stage_with_source(&rotation::request(2), rotation::PROVEN, &source)
             .await
@@ -519,6 +554,22 @@ mod tests {
             error,
             RotationError::Password(PasswordError::Unavailable)
         ));
+        drop(guard);
+        let reason = match reply {
+            Reply::Success => "pin_mismatch",
+            Reply::Status(_) => "http_status",
+            Reply::Stall => "timeout",
+            Reply::WrongVersion => "version_mismatch",
+            Reply::Malformed => "malformed",
+            Reply::Redirect => "redirect",
+        };
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(
+            output.matches("OpenBao Transit derivation failed").count(),
+            1
+        );
+        assert!(output.contains(&format!("reason=\"{reason}\"")));
+        assert!(!output.contains(TOKEN) && !output.contains("vault:v") && !output.contains(GOLDEN));
         assert!(!format!("{error:?} {error}").contains(TOKEN));
         let counter: (String, String, i64, i64) = sqlx::query_as(
             "SELECT source, seed_id, key_version, last_version FROM password_kdf_versions",
