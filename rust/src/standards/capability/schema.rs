@@ -20,14 +20,7 @@ pub enum Field {
     SubscriberRadius,
     Accounts,
     Association,
-    Timezone,
-    Dns,
-    ClientIsolation,
-    HttpsOnly,
 }
-
-/// Most DNS servers a standard can require.
-const MAX_DNS_SERVERS: usize = 4;
 
 /// Schema failures contain only fixed field names and rule categories.
 #[derive(Debug, Eq, Error, PartialEq)]
@@ -144,12 +137,6 @@ fn checks(field: Field, value: &Value) -> Option<Checks> {
             .as_str()
             .filter(|value| host(value))
             .map(|_| Checks::None),
-        Field::Timezone => value
-            .as_str()
-            .filter(|value| timezone(value))
-            .map(|_| Checks::None),
-        Field::Dns => dns_servers(value).then_some(Checks::None),
-        Field::ClientIsolation | Field::HttpsOnly => value.is_boolean().then_some(Checks::None),
         Field::Channel => u16::deserialize(value)
             .ok()
             .filter(|channel| *channel > 0)
@@ -200,30 +187,6 @@ fn token(value: &str) -> bool {
         && !value
             .chars()
             .any(|character| character.is_whitespace() || character.is_control())
-}
-
-/// An IANA name (`America/Chicago`) or a POSIX TZ string (`CST6CDT,M3.2.0,M11.1.0`).
-fn timezone(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"/_+-,.:<>".contains(&byte))
-}
-
-/// One to four unique IP addresses.
-fn dns_servers(value: &Value) -> bool {
-    let Some(servers) = value.as_array() else {
-        return false;
-    };
-    let mut seen = BTreeSet::new();
-    (1..=MAX_DNS_SERVERS).contains(&servers.len())
-        && servers.iter().all(|server| {
-            server
-                .as_str()
-                .and_then(|server| server.parse::<IpAddr>().ok())
-                .is_some_and(|address| seen.insert(address))
-        })
 }
 
 fn valid_reference(reference: &SecretRef) -> bool {

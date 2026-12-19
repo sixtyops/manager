@@ -58,27 +58,16 @@ pub(super) fn scrub(
         }
     }
     config["services"]["snmp"] = scrub_snmp(&source["services"]["snmp"])?;
-    if let Some(server) = source
-        .pointer(crate::tachyon::NTP_SERVER)
-        .filter(|value| standard_value("ntp", value))
-    {
+    if let Some(server) = source.pointer(crate::tachyon::NTP_SERVER).filter(|value| {
+        crate::auth::standards::capability::schema::Draft::standard(
+            &serde_json::json!({"ntp": value}),
+        )
+        .is_ok()
+    }) {
         config["services"]["ntp"] = serde_json::json!({"servers": [server]});
     }
     if let Some(syslog) = scrub_remote_syslog(&source["services"]["remote_syslog"]) {
         config["services"]["remote_syslog"] = syslog;
-    }
-    if let Some(time) = scrub_time(&source["system"]["time"]) {
-        config["system"]["time"] = time;
-    }
-    let wan = &source["network"]["zones"]["wan"];
-    if let Some(dns) = wan.get("dns").filter(|value| standard_value("dns", value)) {
-        config["network"]["zones"]["wan"]["dns"] = dns.clone();
-    }
-    if let Some(custom) = wan
-        .pointer("/dhcp/custom_dns")
-        .filter(|value| value.is_boolean())
-    {
-        config["network"]["zones"]["wan"]["dhcp"] = serde_json::json!({"custom_dns": custom});
     }
     for path in [
         "/services/snmp/community",
@@ -323,42 +312,19 @@ fn scrub_system(
     Ok(config)
 }
 
-/// Keep a value only when it passes the standards schema for `field`.
-fn standard_value(field: &str, value: &Value) -> bool {
-    let mut fields = Map::new();
-    fields.insert(field.into(), value.clone());
-    crate::auth::standards::capability::schema::Draft::standard(&Value::Object(fields)).is_ok()
-}
-
 fn scrub_remote_syslog(remote: &Value) -> Option<Value> {
     let remote = remote.as_object()?;
     let mut clean = Map::new();
     if let Some(enabled) = remote.get("enabled").and_then(Value::as_bool) {
         clean.insert("enabled".into(), Value::Bool(enabled));
     }
-    if let Some(server) = remote
-        .get("server")
-        .filter(|value| standard_value("syslog", value))
-    {
+    if let Some(server) = remote.get("server").filter(|value| {
+        crate::auth::standards::capability::schema::Draft::standard(
+            &serde_json::json!({"syslog": value}),
+        )
+        .is_ok()
+    }) {
         clean.insert("server".into(), server.clone());
-    }
-    (!clean.is_empty()).then_some(Value::Object(clean))
-}
-
-/// Keep the timezone selection. Drop the clock reading and invalid zones.
-fn scrub_time(time: &Value) -> Option<Value> {
-    let time = time.as_object()?;
-    let mut clean = Map::new();
-    if let Some(advanced) = time.get("use_adv_tz").and_then(Value::as_bool) {
-        clean.insert("use_adv_tz".into(), Value::Bool(advanced));
-    }
-    for field in ["timezonename", "adv_tz"] {
-        if let Some(zone) = time
-            .get(field)
-            .filter(|value| standard_value("timezone", value))
-        {
-            clean.insert(field.into(), zone.clone());
-        }
     }
     (!clean.is_empty()).then_some(Value::Object(clean))
 }
@@ -843,14 +809,9 @@ mod tests {
         assert_eq!(snmp["v3"]["ro"]["password"], "[redacted]");
         assert_eq!(snmp["v3"]["rw"]["password"], "[redacted]");
         assert_eq!(payload.tags.len(), 9);
-        for dropped in ["auth", "description"] {
+        for dropped in ["auth", "time", "description"] {
             assert!(config["system"].get(dropped).is_none(), "{dropped}");
         }
-        assert_eq!(
-            config["system"]["time"],
-            json!({"adv_tz": "PST8PDT,M3.2.0,M11.1.0", "timezonename": "America/Los_Angeles",
-                   "use_adv_tz": false})
-        );
         for dropped in ["cloud", "snmp_traps", "ssh", "http", "prometheus"] {
             assert!(config["services"].get(dropped).is_none(), "{dropped}");
         }
@@ -859,9 +820,7 @@ mod tests {
             config["network"]["zones"]["wan"],
             json!({"mode": "static",
                    "ip": {"enabled": true, "ipaddr": "192.0.2.3", "prefix": 24},
-                   "management": {"enabled": true, "use_zone_ip": true, "vlan": 12},
-                   "dns": ["192.0.2.53", "198.51.100.53"],
-                   "dhcp": {"custom_dns": false}})
+                   "management": {"enabled": true, "use_zone_ip": true, "vlan": 12}})
         );
         assert_eq!(config["services"]["ntp"]["servers"], json!(["192.0.2.123"]));
         assert_eq!(
@@ -949,36 +908,6 @@ mod tests {
         assert_eq!(
             payload.config["services"]["remote_syslog"],
             json!({"enabled": true})
-        );
-    }
-
-    #[test]
-    fn tachyon_time_and_dns_keep_only_validated_values() {
-        let mut export = Value::Object(switch_export());
-        export["system"]["time"] = json!({
-            "adv_tz": "bad zone; SYNTHETIC-SECRET",
-            "time": "2025-01-01 00:00:00",
-            "timezonename": "America/Chicago",
-            "use_adv_tz": "yes"
-        });
-        export["network"]["zones"]["wan"]["dns"] = json!(["192.0.2.53", "not-an-ip"]);
-        export["network"]["zones"]["wan"]["dhcp"]["custom_dns"] = json!("true");
-        let Value::Object(map) = export else {
-            unreachable!()
-        };
-        let payload = scrub(map, 1, &[7; 32]).unwrap();
-        let config = &payload.config;
-        assert_eq!(
-            config["system"]["time"],
-            json!({"timezonename": "America/Chicago"})
-        );
-        let wan = &config["network"]["zones"]["wan"];
-        assert!(wan.get("dns").is_none());
-        assert!(wan.get("dhcp").is_none());
-        assert!(
-            !serde_json::to_string(config)
-                .unwrap()
-                .contains("SYNTHETIC-SECRET")
         );
     }
 }

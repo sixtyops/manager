@@ -114,22 +114,14 @@ fn tachyon_ntp_profile(key: Key<'_>, firmware: Option<&'static str>) -> Option<P
         _ => return None,
     };
     let firmware = firmware?;
-    // Tachyon config has no client isolation or HTTPS-only key. Timezone and
-    // DNS stay unclassified until bench proof covers their apply.
     let fields = if model == "TNA-303L-65" {
         &[
             (Field::Ntp, Support::Classified(ChangeClass::Safe)),
             (Field::Syslog, Support::Classified(ChangeClass::Safe)),
             (Field::Snmp, Support::Classified(ChangeClass::Safe)),
-            (Field::ClientIsolation, Support::Unsupported),
-            (Field::HttpsOnly, Support::Unsupported),
         ][..]
     } else {
-        &[
-            (Field::Ntp, Support::Classified(ChangeClass::Safe)),
-            (Field::ClientIsolation, Support::Unsupported),
-            (Field::HttpsOnly, Support::Unsupported),
-        ][..]
+        &[(Field::Ntp, Support::Classified(ChangeClass::Safe))][..]
     };
     let profile = Profile {
         key: Key {

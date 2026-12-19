@@ -101,24 +101,13 @@ pub(crate) struct Assessment {
     pub expected: Value,
 }
 
-/// Normalize hosts (trim, trailing dot, case), DNS addresses, and other JSON scalars.
+/// Normalize hosts (trim, trailing dot, case) and other JSON scalars.
 fn normalize(field: &str, value: &Value) -> Value {
     match value {
         Value::String(s) if matches!(field, "ntp" | "syslog") => {
             Value::String(s.trim().trim_end_matches('.').to_ascii_lowercase())
         }
         Value::String(s) => Value::String(s.trim().to_string()),
-        Value::Array(servers) if field == "dns" => Value::Array(
-            servers
-                .iter()
-                .map(|server| {
-                    server
-                        .as_str()
-                        .and_then(|server| server.trim().parse::<std::net::IpAddr>().ok())
-                        .map_or_else(|| server.clone(), |ip| Value::String(ip.to_string()))
-                })
-                .collect(),
-        ),
         Value::Object(_) | Value::Array(_) => value.clone(),
         other => other.clone(),
     }
