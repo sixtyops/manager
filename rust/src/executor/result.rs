@@ -1,6 +1,6 @@
 use super::{
     AttemptOutcome, ClaimAudit, ClockReading, Lease, Queue, QueueError, ResultEvidence, audit,
-    stop, tachyon,
+    driver, stop,
 };
 
 impl<A: ClaimAudit> Queue<A> {
@@ -42,7 +42,7 @@ impl<A: ClaimAudit> Queue<A> {
         read_clock: impl Fn() -> ClockReading,
     ) -> Result<bool, QueueError> {
         let _slot = match &evidence {
-            ResultEvidence::Tachyon(post) => Some(post.store.slot_readers.read().await),
+            ResultEvidence::Readback(post) => Some(post.store.slot_readers.read().await),
             ResultEvidence::Known(_) => None,
         };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -64,9 +64,9 @@ impl<A: ClaimAudit> Queue<A> {
                 .await?
                 .ok_or(QueueError::TransitionRejected)?;
         let (outcome, post_push, no_write) = match (evidence, encrypted) {
-            (ResultEvidence::Tachyon(post), Some(encrypted)) => {
+            (ResultEvidence::Readback(post), Some(encrypted)) => {
                 let Some((snapshot, no_write)) =
-                    tachyon::verify_readback(&mut tx, target_id, now.utc_ms, &encrypted, post)
+                    driver::verify_readback(&mut tx, target_id, now.utc_ms, &encrypted, post)
                         .await?
                 else {
                     return Ok(false);
