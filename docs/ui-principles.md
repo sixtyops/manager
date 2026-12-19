@@ -189,16 +189,21 @@ by proximity, so records need no extra borders.
   Scroll an expanded record above the bottom navigation. Hover shows the
   same values through `title`. Never make hover the only path
   (WCAG 1.4.13).
-- Rows carry no buttons. A row action such as Trust is one gesture per
-  record. On phones a full leading swipe commits it; a partial swipe shows
-  the label on an `--iris` pane and snaps back. On desktop one click on a
-  13px `--iris` text action in the line 2 value slot commits it. No
-  confirmation dialog. Dialogs are for arming, Global Stop and destructive
-  changes. The row shows the state as text before (`Needs trust`) and the
-  result after (`Trusted`), and the details panel holds the same action
-  for keyboard and assistive technology (WCAG 2.5.1). The record stays two
-  lines. Never add a third line, never place a control between two text
-  columns, and never add a glyph for the state the action resolves.
+- Rows carry no buttons. On phones a partial leading swipe shows the Trust
+  label on an `--iris` pane and snaps back. A full swipe opens the Trust
+  dialog. On desktop a click on the 13px `--iris` text action in the line 2
+  value slot opens the same dialog. Provide the same action in the details
+  panel for keyboard and assistive technology users (WCAG 2.5.1).
+- Reserve confirmation dialogs for Trust, arming, Global Stop and
+  destructive changes.
+- Never approve Trust with a swipe or row click. Show the IP address,
+  transport, port and full fingerprint in the dialog. Ask the operator to
+  verify the fingerprint against a trusted record. After verification,
+  allow one click or keyboard activation of `Trust radio` to approve the
+  displayed endpoint and fingerprint.
+- Show `Needs trust` until approval succeeds, then show `Trusted`. Keep the
+  record on two lines. Never place a control between two text columns or
+  add a glyph for the state the action resolves.
 - Targets are 44 × 44px (WCAG 2.5.5). Normal text contrast is 4.5:1;
   boundaries and icons 3:1. Text at 200% keeps every function. The focus
   ring is 3px `--iris`, inset.
