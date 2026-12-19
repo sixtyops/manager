@@ -82,7 +82,10 @@ async fn status(State(store): State<SecretStore>) -> Result<impl IntoResponse, A
         RecoveryStatus::Unverified => "unverified",
         RecoveryStatus::Verified => "verified",
     };
-    let mut result = json!({ "status": status });
+    let mut result = json!({
+        "status": status,
+        "rotated_since_last_backup": store.rotated_since_last_backup().await?,
+    });
     if let Some(id) = store.current_rotation_id().await? {
         result["rotation_operation_id"] = json!(id);
     }

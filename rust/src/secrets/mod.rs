@@ -4,6 +4,9 @@ use zeroize::Zeroizing;
 
 use crate::recovery::{SecretStore, StoreError};
 
+pub(crate) mod password;
+pub(crate) mod rotation;
+
 impl SecretStore {
     /// Stage a secret and return its version. Verify the version after device proof.
     ///
@@ -105,16 +108,19 @@ impl SecretStore {
         id: &str,
         pending_version: Option<i64>,
     ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
-        self.read_device_secret(id, pending_version, None).await
+        self.read_device_secret(id, pending_version, None, false)
+            .await
     }
 
+    /// Read the credential for ordinary device work: polls, backups, firmware
+    /// dispatch and config pushes. Refuse it while a password rotation is unresolved.
     pub(crate) async fn secret_for_poll(
         &self,
         id: &str,
         version: i64,
         pending: bool,
     ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
-        self.read_device_secret(id, pending.then_some(version), Some(version))
+        self.read_device_secret(id, pending.then_some(version), Some(version), true)
             .await
     }
 
@@ -123,6 +129,7 @@ impl SecretStore {
         id: &str,
         pending_version: Option<i64>,
         exact_version: Option<i64>,
+        quarantine: bool,
     ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
         let read_slot = self.slot_readers.read().await;
         let mut tx = self.database.begin().await?;
@@ -132,7 +139,9 @@ impl SecretStore {
             "SELECT version, generation, ciphertext FROM secret_versions WHERE secret_id = ?
              AND ((? IS NULL AND state = 'verified') OR (version = ? AND state = 'pending'
                   AND version = (SELECT MAX(version) FROM secret_versions WHERE secret_id = ?)))
-             AND (? IS NULL OR version = ?)",
+             AND (? IS NULL OR version = ?)
+             AND NOT (? AND EXISTS (SELECT 1 FROM password_rotations r WHERE r.secret_id = ?
+                  AND r.state IN ('staged', 'dispatched', 'recovery_pending')))",
         )
         .bind(id)
         .bind(pending_version)
@@ -140,6 +149,8 @@ impl SecretStore {
         .bind(id)
         .bind(exact_version)
         .bind(exact_version)
+        .bind(quarantine)
+        .bind(id)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::Unavailable)?;

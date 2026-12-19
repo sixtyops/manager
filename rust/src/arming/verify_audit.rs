@@ -6,6 +6,7 @@ use url::Url;
 use super::web::Web;
 use crate::{
     arming::verify_assertion,
+    audit::AuditSinkStatus,
     auth::{Admin, AuthError},
 };
 
@@ -13,7 +14,7 @@ pub(super) async fn verify_audit(
     State(web): State<Web>,
     admin: axum::Extension<Admin>,
 ) -> Result<Json<Value>, AuthError> {
-    let result = inspect(&web.pool, &web.origin).await?;
+    let result = inspect(&web.pool, &web.origin, web.audit_sink_status).await?;
     if result["verified"] == false {
         let mut tx = web.pool.begin_with("BEGIN IMMEDIATE").await?;
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_events WHERE action='security.unsigned_write_detected' AND target='manager-writes' AND detail_json=?)").bind(result.to_string()).fetch_one(&mut *tx).await?;
@@ -26,7 +27,11 @@ pub(super) async fn verify_audit(
     Ok(Json(result))
 }
 
-async fn inspect(pool: &SqlitePool, origin: &Url) -> Result<Value, AuthError> {
+async fn inspect(
+    pool: &SqlitePool,
+    origin: &Url,
+    audit_sink_status: AuditSinkStatus,
+) -> Result<Value, AuthError> {
     let rows = sqlx::query("SELECT g.id,g.sign_count,g.assertion_client_data_json,g.assertion_authenticator_data,g.assertion_signature,g.assertion_credential_id,g.assertion_challenge,g.plan_digest,g.window_key,k.public_key_sec1 FROM armed_grants g JOIN hardware_keys k ON k.id=g.key_id ORDER BY g.id").fetch_all(pool).await?;
     let mut checked = 0;
     let mut legacy = 0;
@@ -116,7 +121,7 @@ async fn inspect(pool: &SqlitePool, origin: &Url) -> Result<Value, AuthError> {
             unsigned.push(json!({"kind":"firmware_attempts","id":id}));
         }
     }
-    let configured = std::env::var("MANAGER_AUDIT_SYSLOG_ADDR").is_ok();
+    let configured = audit_sink_status.is_configured();
     let verified = invalid.is_empty() && unsigned.is_empty() && legacy == 0;
     Ok(
         json!({"verified":verified,"checked_grants":checked,"legacy_unproven_grants":legacy,"invalid_grants":invalid,"unsigned_manager_writes":unsigned,"syslog_configured":configured}),
@@ -133,7 +138,7 @@ mod tests {
     use sha2::{Digest, Sha256};
     use url::Url;
 
-    use super::inspect;
+    use super::{AuditSinkStatus, inspect};
     use crate::bootstrap::storage::Database;
 
     async fn db() -> (tempfile::TempDir, Database) {
@@ -191,6 +196,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reports_injected_audit_sink_status() {
+        let (_dir, database) = db().await;
+        let origin = Url::parse("https://manager.example").unwrap();
+        for (status, configured) in [
+            (AuditSinkStatus::Disabled, false),
+            (AuditSinkStatus::Configured, true),
+        ] {
+            let result = inspect(database.pool(), &origin, status).await.unwrap();
+            assert_eq!(result["syslog_configured"], configured);
+            assert_eq!(result["verified"], true);
+        }
+    }
+
+    #[tokio::test]
     async fn valid_signed_grant_bound_rollout_verifies() {
         let (_dir, database) = db().await;
         let (grant_id, _, _, _, _, _) = signed_grant(&database).await;
@@ -204,6 +223,7 @@ mod tests {
         let result = inspect(
             database.pool(),
             &Url::parse("https://manager.example").unwrap(),
+            AuditSinkStatus::Disabled,
         )
         .await
         .unwrap();
@@ -250,7 +270,12 @@ mod tests {
         sqlx::query("INSERT INTO config_job_admission(job_id,actor_id,actor,request_id,intent_digest,intent_json,target_ids) VALUES(1,1,'admin','request',zeroblob(32),'{}','[]')").execute(&mut *conn).await?;
         sqlx::query("INSERT INTO config_job_stages(job_id,state,stage_targets_json,updated_at) VALUES(1,'complete','[]',unixepoch())").execute(&mut *conn).await?;
         drop(conn);
-        let result = inspect(database.pool(), &Url::parse("https://manager.example")?).await?;
+        let result = inspect(
+            database.pool(),
+            &Url::parse("https://manager.example")?,
+            AuditSinkStatus::Disabled,
+        )
+        .await?;
         assert_eq!(
             result["unsigned_manager_writes"],
             json!([{"kind":"config_job_stages","id":1}])
@@ -273,6 +298,7 @@ mod tests {
         let result = inspect(
             database.pool(),
             &Url::parse("https://manager.example").unwrap(),
+            AuditSinkStatus::Disabled,
         )
         .await
         .unwrap();
@@ -295,7 +321,9 @@ mod tests {
             .await
             .unwrap();
         let origin = Url::parse("https://manager.example").unwrap();
-        let first = inspect(database.pool(), &origin).await.unwrap();
+        let first = inspect(database.pool(), &origin, AuditSinkStatus::Disabled)
+            .await
+            .unwrap();
         assert_eq!(first["verified"], false);
         let writes = first["unsigned_manager_writes"].as_array().unwrap();
         assert!(

@@ -58,8 +58,10 @@ LEGACY_CUSTOM_CONTRACT_FILES = {
 }
 
 VENDOR_CONST_RE = re.compile(r"SUPPORTED_VENDORS\s*:\s*&\[&str\]\s*=\s*&\[([^\]]*)\]", re.DOTALL)
+DESCRIPTOR_BLOCK_RE = re.compile(r"VendorDescriptor\s*\{([^{}]*)\}")
+ID_FIELD_RE = re.compile(r'\bid\s*:\s*"([^"]+)"')
 MODEL_BLOCK_RE = re.compile(r"ModelSpec\s*\{([^{}]*)\}", re.DOTALL)
-VENDOR_FIELD_RE = re.compile(r'\bvendor\s*:\s*"([^"]+)"')
+VENDOR_FIELD_RE = re.compile(r'\bvendor\s*:\s*(?:"|Vendor::)([\w-]+)(?:"|(?=\s*(?:,|$)))')
 MODEL_FIELD_RE = re.compile(r'\bmodel\s*:\s*"([^"]+)"')
 # End of extract_snmp_location: the next fn at any visibility, or #[cfg(test)].
 NEXT_FN_RE = re.compile(
@@ -119,12 +121,17 @@ def parse_registry(text: str) -> tuple[list[str], list[tuple[str, str]]]:
     match = VENDOR_CONST_RE.search(text)
     if match:
         vendors = QUOTED_RE.findall(match.group(1))
+    else:
+        vendors = [
+            field[1] for block in DESCRIPTOR_BLOCK_RE.findall(text)
+            if (field := ID_FIELD_RE.search(block))
+        ]
     models: list[tuple[str, str]] = []
     for block in MODEL_BLOCK_RE.findall(text):
         vendor_match = VENDOR_FIELD_RE.search(block)
         model_match = MODEL_FIELD_RE.search(block)
         if vendor_match and model_match:
-            models.append((vendor_match.group(1), model_match.group(1)))
+            models.append((vendor_match.group(1).lower(), model_match.group(1)))
     return vendors, models
 
 

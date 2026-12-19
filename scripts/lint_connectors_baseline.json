@@ -1,0 +1,186 @@
+{
+  "rust/examples/mikrotik_read.rs": {
+    "literals": 9,
+    "paths": 0
+  },
+  "rust/examples/ntp_support/modules.rs": {
+    "literals": 4,
+    "paths": 4
+  },
+  "rust/examples/ntp_support/session.rs": {
+    "literals": 2,
+    "paths": 3
+  },
+  "rust/examples/tachyon_ntp_bench.rs": {
+    "literals": 5,
+    "paths": 3
+  },
+  "rust/examples/tachyon_ntp_probe.rs": {
+    "literals": 4,
+    "paths": 1
+  },
+  "rust/examples/tachyon_read_probe.rs": {
+    "literals": 0,
+    "paths": 3
+  },
+  "rust/src/bench.rs": {
+    "literals": 4,
+    "paths": 3
+  },
+  "rust/src/config_jobs/tachyon_executor.rs": {
+    "literals": 3,
+    "paths": 3
+  },
+  "rust/src/devices/read_contract/ssh.rs": {
+    "literals": 3,
+    "paths": 0
+  },
+  "rust/src/executor/permit.rs": {
+    "literals": 1,
+    "paths": 7
+  },
+  "rust/src/executor/result.rs": {
+    "literals": 0,
+    "paths": 4
+  },
+  "rust/src/executor/tachyon.rs": {
+    "literals": 1,
+    "paths": 8
+  },
+  "rust/src/firmware/dispatch/driver.rs": {
+    "literals": 4,
+    "paths": 7
+  },
+  "rust/src/firmware/dispatch/pin_rotation.rs": {
+    "literals": 2,
+    "paths": 0
+  },
+  "rust/src/firmware/dispatch/preupdate.rs": {
+    "literals": 8,
+    "paths": 4
+  },
+  "rust/src/firmware/dispatch/readback.rs": {
+    "literals": 1,
+    "paths": 0
+  },
+  "rust/src/firmware/dispatch/reconnect.rs": {
+    "literals": 2,
+    "paths": 0
+  },
+  "rust/src/firmware/dispatch/vendor.rs": {
+    "literals": 12,
+    "paths": 32
+  },
+  "rust/src/firmware/eligibility.rs": {
+    "literals": 5,
+    "paths": 3
+  },
+  "rust/src/firmware/policy.rs": {
+    "literals": 15,
+    "paths": 2
+  },
+  "rust/src/firmware/protocol/version.rs": {
+    "literals": 5,
+    "paths": 0
+  },
+  "rust/src/firmware/rollout/auto.rs": {
+    "literals": 2,
+    "paths": 0
+  },
+  "rust/src/firmware/rollout/batch.rs": {
+    "literals": 4,
+    "paths": 0
+  },
+  "rust/src/firmware/sources/cambium.rs": {
+    "literals": 40,
+    "paths": 0
+  },
+  "rust/src/firmware/sources/mirror.rs": {
+    "literals": 1,
+    "paths": 0
+  },
+  "rust/src/firmware/sources/mod.rs": {
+    "literals": 4,
+    "paths": 7
+  },
+  "rust/src/firmware/sources/pending.rs": {
+    "literals": 1,
+    "paths": 0
+  },
+  "rust/src/firmware/sources/tachyon.rs": {
+    "literals": 26,
+    "paths": 0
+  },
+  "rust/src/firmware/sources/transport.rs": {
+    "literals": 1,
+    "paths": 1
+  },
+  "rust/src/firmware/sources/wave.rs": {
+    "literals": 15,
+    "paths": 0
+  },
+  "rust/src/firmware/targets.rs": {
+    "literals": 2,
+    "paths": 0
+  },
+  "rust/src/inventory/mod.rs": {
+    "literals": 1,
+    "paths": 0
+  },
+  "rust/src/inventory/observation.rs": {
+    "literals": 1,
+    "paths": 0
+  },
+  "rust/src/inventory/poll_targets.rs": {
+    "literals": 2,
+    "paths": 0
+  },
+  "rust/src/inventory/relocation.rs": {
+    "literals": 2,
+    "paths": 0
+  },
+  "rust/src/lib.rs": {
+    "literals": 4,
+    "paths": 5
+  },
+  "rust/src/mcp/prompts.rs": {
+    "literals": 4,
+    "paths": 0
+  },
+  "rust/src/polling/vendors.rs": {
+    "literals": 15,
+    "paths": 14
+  },
+  "rust/src/snapshots/backup/access.rs": {
+    "literals": 5,
+    "paths": 2
+  },
+  "rust/src/snapshots/backup/alert.rs": {
+    "literals": 2,
+    "paths": 0
+  },
+  "rust/src/snapshots/backup.rs": {
+    "literals": 6,
+    "paths": 5
+  },
+  "rust/src/snapshots/mod.rs": {
+    "literals": 3,
+    "paths": 1
+  },
+  "rust/src/snapshots/scrub.rs": {
+    "literals": 10,
+    "paths": 1
+  },
+  "rust/src/standards/capability/mod.rs": {
+    "literals": 11,
+    "paths": 1
+  },
+  "rust/src/standards/drift/eval.rs": {
+    "literals": 9,
+    "paths": 0
+  },
+  "rust/src/standards/presets/mod.rs": {
+    "literals": 3,
+    "paths": 0
+  }
+}

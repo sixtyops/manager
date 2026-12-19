@@ -1,5 +1,6 @@
 use super::{Admin, Error, MAX_IMAGE, Release, ScheduledSync, Store, target_families, transport};
 use crate::firmware::policy;
+use crate::outbound_http::public;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use std::{collections::HashSet, env, net::IpAddr, time::Duration};
@@ -28,7 +29,7 @@ fn base_url(raw: &str) -> Result<Url, Error> {
 }
 
 fn permitted(ip: IpAddr, https: bool) -> bool {
-    matches!(ip, IpAddr::V4(v4) if v4.is_private()) || (https && transport::public(ip))
+    matches!(ip, IpAddr::V4(v4) if v4.is_private()) || (https && public(ip))
 }
 
 impl Mirror {

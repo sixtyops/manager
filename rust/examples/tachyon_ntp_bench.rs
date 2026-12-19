@@ -341,7 +341,7 @@ async fn run_command(step: &Progress) -> Result<(), Error> {
     let mut path = String::new();
     io::stdin().read_line(&mut path)?;
     let path = std::path::absolute(path.trim_end())?;
-    let input = input(&path)?;
+    let mut input = input(&path)?;
     step.set(Step::InputRead);
     step.start("parse command arguments");
     let command = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
@@ -354,7 +354,7 @@ async fn run_command(step: &Progress) -> Result<(), Error> {
     step.start("check owner reservation");
     reservation::check(&input)?;
     step.set(Step::ReservationVerified);
-    let result = run(&input, command, step).await;
+    let result = run(&mut input, command, step).await;
     if result.is_err()
         && step.resume_available.get()
         && !matches!(command, Command::ReleaseNoEffect)
@@ -919,7 +919,8 @@ impl Bench<'_> {
     }
 }
 
-async fn run(input: &Input, command: Command, step: &Progress) -> Result<(), Error> {
+async fn run(input: &mut Input, command: Command, step: &Progress) -> Result<(), Error> {
+    input.firmware = tachyon_reader::normalize_firmux(&input.firmware);
     let resume = matches!(command, Command::Resume | Command::ReleaseNoEffect);
     let recover_only = matches!(command, Command::RecoverTo);
     let binding = digest(

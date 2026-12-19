@@ -2,7 +2,6 @@ mod limits;
 mod password;
 mod settings;
 mod socket;
-pub(crate) mod syslog;
 pub(crate) mod users;
 mod web;
 

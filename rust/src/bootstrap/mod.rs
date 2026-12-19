@@ -18,6 +18,7 @@ use tokio::{
 
 use crate::{ConfigError, arming, auth, config::Config, health, recovery, snapshots};
 
+mod connectors;
 mod http;
 #[path = "../inventory/mod.rs"]
 pub(crate) mod inventory;
@@ -77,17 +78,6 @@ pub enum StartupError {
     FirmwareWorkerAlertTargetRequired,
 }
 
-fn validate_firmware_worker_alert_target(
-    firmware_worker_enabled: bool,
-    has_valid_syslog_target: bool,
-) -> Result<(), StartupError> {
-    if firmware_worker_enabled && !has_valid_syslog_target {
-        Err(StartupError::FirmwareWorkerAlertTargetRequired)
-    } else {
-        Ok(())
-    }
-}
-
 /// Load configuration, migrate SQLite, and serve HTTP until shutdown.
 ///
 /// Startup can create storage directories and write migrations to SQLite.
@@ -140,23 +130,8 @@ pub async fn serve_with_backup_clock(
         recovery::SecretStore::open(database.pool().clone(), config.key_dir, backup_dir.into())
             .await?;
     let admission = crate::admission::Service::open(database.pool()).await?;
-    let syslog = match std::env::var("MANAGER_AUDIT_SYSLOG_ADDR")
-        .ok()
-        .map(|addr| auth::syslog::SyslogTarget::parse(&addr))
-    {
-        Some(Ok(target)) => Some((
-            target,
-            auth::syslog::cursor(database.pool())
-                .await
-                .map_err(StartupError::Connect)?,
-        )),
-        Some(Err(_)) => {
-            tracing::warn!("invalid MANAGER_AUDIT_SYSLOG_ADDR; audit forwarding disabled");
-            None
-        }
-        None => None,
-    };
-    validate_firmware_worker_alert_target(config.firmware_worker_enabled, syslog.is_some())?;
+    let audit_sink = connectors::AuditSink::load(database.pool()).await?;
+    audit_sink.validate_firmware_worker_alert_target(config.firmware_worker_enabled)?;
     crate::firmware::leases::reconcile(database.pool())
         .await
         .map_err(StartupError::Connect)?;
@@ -216,6 +191,7 @@ pub async fn serve_with_backup_clock(
                     &public_origin,
                     attestation_roots,
                     config.allow_dev_bench_key,
+                    audit_sink.status(),
                 ))
                 .merge(snapshots::backup_api::pin_router(inventory.clone())),
             inventory::router(inventory.clone())
@@ -245,24 +221,8 @@ pub async fn serve_with_backup_clock(
         #[cfg(not(unix))]
         log_signal_error(tokio::signal::ctrl_c().await);
     };
-    let (stop_syslog, syslog_stop) = watch::channel(false);
-    let (syslog_done, syslog_drained) = oneshot::channel();
-    let syslog_task = syslog.map(|(target, cursor)| {
-        auth::syslog::start_audit_syslog_forwarder(
-            database.pool().clone(),
-            target,
-            syslog_stop,
-            cursor,
-        )
-    });
-    let syslog_join = async {
-        if let Some(task) = syslog_task
-            && let Err(error) = task.await
-        {
-            tracing::error!(%error, "audit_syslog.task_failed");
-        }
-        let _ = syslog_done.send(());
-    };
+    let (stop_audit_sink, audit_sink_drained, audit_sink_join) =
+        audit_sink.start(database.pool().clone());
     let (stop_poll, poll_stop) = watch::channel(false);
     let firmware_stop = poll_stop.clone();
     let (stop_config_worker, config_worker_stop) = watch::channel(false);
@@ -314,7 +274,7 @@ pub async fn serve_with_backup_clock(
             async {
                 shutdown.await;
                 backups.stop_admission(Instant::now());
-                stop_syslog.send_replace(true);
+                stop_audit_sink.send_replace(true);
                 stop_poll.send_replace(true);
                 stop_config_worker.send_replace(true);
                 stop_firmware_worker.send_replace(true);
@@ -322,7 +282,7 @@ pub async fn serve_with_backup_clock(
             async {
                 let _ = poll_drained.await;
                 let _ = firmware_drained.await;
-                let _ = syslog_drained.await;
+                let _ = audit_sink_drained.await;
                 cleanup.drain().await;
                 drain(database.pool(), &queue_pool, &inventory, &backups, &gate).await;
             },
@@ -330,7 +290,7 @@ pub async fn serve_with_backup_clock(
         )
         .await;
         backups.stop_admission(Instant::now());
-        stop_syslog.send_replace(true);
+        stop_audit_sink.send_replace(true);
         stop_poll.send_replace(true);
         stop_config_worker.send_replace(true);
         stop_firmware_worker.send_replace(true);
@@ -343,7 +303,7 @@ pub async fn serve_with_backup_clock(
         config_worker_join,
         firmware.sync_releases(gate.clone(), firmware_stop),
         firmware_worker_join,
-        syslog_join
+        audit_sink_join
     )
     .0
 }
@@ -567,24 +527,5 @@ mod tests {
         .expect("HTTP server must stop after the drain deadline");
         assert!(matches!(result, Err(StartupError::ShutdownDeadline)));
         Ok(())
-    }
-
-    #[test]
-    fn firmware_worker_without_syslog_target_fails_closed() {
-        let result = validate_firmware_worker_alert_target(true, false);
-        assert!(matches!(
-            result,
-            Err(StartupError::FirmwareWorkerAlertTargetRequired)
-        ));
-    }
-
-    #[test]
-    fn firmware_worker_disabled_needs_no_syslog_target() {
-        assert!(validate_firmware_worker_alert_target(false, false).is_ok());
-    }
-
-    #[test]
-    fn firmware_worker_with_syslog_target_starts() {
-        assert!(validate_firmware_worker_alert_target(true, true).is_ok());
     }
 }

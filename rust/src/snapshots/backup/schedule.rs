@@ -92,7 +92,10 @@ impl Backups {
              LEFT JOIN config_backup_status b ON b.device_id = d.id
              WHERE d.id > ? AND ",
             "d.",
-            " AND s.state = 'verified'
+            concat!(
+                " AND s.state = 'verified' AND NOT ",
+                crate::secrets::rotation::password_rotation_unresolved!("d.id"),
+                "
                AND d.pending_fingerprint IS NULL AND d.pinned_fingerprint IS NOT NULL
                AND length(d.verified_serial) > 0
                AND (d.pin_approved_at <= ?
@@ -107,6 +110,7 @@ impl Backups {
                      AND q.updated_at > ? AND b2.result IS NOT NULL
                )
              ORDER BY d.id LIMIT 32",
+            ),
         ))
         .bind(cursor)
         .bind(now.div_euclid(1_000) - FIRST_BACKUP_DELAY_SECS)

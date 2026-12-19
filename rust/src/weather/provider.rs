@@ -5,7 +5,7 @@ use reqwest::Url;
 use serde::{Deserialize, de::DeserializeOwned};
 use thiserror::Error;
 
-use crate::firmware::sources::transport::{pinned_client, public};
+use crate::outbound_http::{pinned_client, public};
 
 use super::Sample;
 

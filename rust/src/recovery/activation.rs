@@ -112,7 +112,9 @@ impl SecretStore {
         now: i64,
     ) -> Result<(), RestoreError> {
         let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
-        if !crate::executor::prepare_restore(&mut tx).await? {
+        if password_rotation_blocks_restore(&mut tx).await?
+            || !crate::executor::prepare_restore(&mut tx).await?
+        {
             return Err(RestoreError::ActiveAttempt);
         }
         replace_rows(&mut tx, now).await?;
@@ -142,6 +144,74 @@ impl SecretStore {
         tests::checkpoint("commit");
         Ok(())
     }
+}
+
+/// Refuse a restore that would drop a password candidate: an unresolved rotation
+/// in the live database or the backup, or a live cutover whose NEW the backup lacks.
+async fn password_rotation_blocks_restore(
+    conn: &mut SqliteConnection,
+) -> Result<bool, sqlx::Error> {
+    if sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM main.password_rotations
+         WHERE state IN ('staged', 'dispatched', 'recovery_pending'))",
+    )
+    .fetch_one(&mut *conn)
+    .await?
+    {
+        return Ok(true);
+    }
+    let in_backup: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM backup.sqlite_schema
+         WHERE type = 'table' AND name = 'password_rotations')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if in_backup
+        && sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM backup.password_rotations
+             WHERE state IN ('staged', 'dispatched', 'recovery_pending'))",
+        )
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        return Ok(true);
+    }
+    // Devices hold NEW after a cutover. A backup without NEW would lock Manager out.
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM main.password_rotations r WHERE r.state = 'succeeded'
+             AND NOT EXISTS (SELECT 1 FROM backup.secret_versions b
+                             WHERE b.secret_id = r.secret_id AND b.version = r.new_secret_version))",
+    )
+    .fetch_one(conn)
+    .await
+}
+
+/// Keep rotation tuples and the seed that derived them. Keep the larger KDF
+/// counter so a restore never reuses a version. Restore refuses unresolved rows.
+async fn restore_password_rotations(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(
+        "INSERT INTO main.password_kdf_seeds (purpose, seed_id)
+             SELECT purpose, seed_id FROM backup.password_kdf_seeds;
+         INSERT INTO main.password_kdf_versions (seed_id, slot, purpose, last_version)
+             SELECT seed_id, slot, purpose, last_version FROM backup.password_kdf_versions
+             WHERE true
+             ON CONFLICT DO UPDATE SET last_version = max(last_version, excluded.last_version);
+         INSERT INTO main.password_rotations
+             (id, device_id, secret_id, old_secret_version, new_secret_version, source, seed_id,
+              slot, purpose, old_version, new_version, state, pinned_fingerprint, expected_model,
+              expected_role, expected_serial, expected_firmware, restore_epoch,
+              probe_attempts_used, probe_budget, next_probe_at, created_by, created_at,
+              updated_at, resolved_at)
+             SELECT id, device_id, secret_id, old_secret_version, new_secret_version, source,
+                 seed_id, slot, purpose, old_version, new_version, state, pinned_fingerprint,
+                 expected_model, expected_role, expected_serial, expected_firmware,
+                 restore_epoch, probe_attempts_used, probe_budget, next_probe_at, created_by,
+                 created_at, updated_at, resolved_at
+             FROM backup.password_rotations;",
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 async fn restore_device_fields(
@@ -199,6 +269,8 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
          DELETE FROM main.standard_assignments;
          DELETE FROM main.ap_group_memberships;
          DELETE FROM main.ap_groups;
+         DELETE FROM main.password_rotations;
+         DELETE FROM main.password_kdf_seeds;
          DELETE FROM main.devices;
          DELETE FROM main.sites;
          DELETE FROM main.users;
@@ -231,6 +303,9 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
     }
     restore_targets(conn, version).await?;
     restore_device_fields(conn, version).await?;
+    if version >= 50 {
+        restore_password_rotations(conn).await?;
+    }
     crate::snapshots::restore_history(conn, version).await?;
     restore_backup_results(conn, now).await?;
     if version >= 13 {

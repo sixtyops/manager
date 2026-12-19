@@ -35,6 +35,7 @@ use crate::{
 };
 
 use super::*;
+use crate::secrets::rotation::tests as rotation;
 
 pub(super) fn checkpoint(phase: &str) {
     if env::var("MANAGER_TEST_RESTORE_EXIT").is_ok_and(|exit| exit == phase) {
@@ -546,6 +547,17 @@ async fn restore_exit_child() {
 
 /// Give a simulated pre-0049 backup the 0046 target table.
 async fn legacy_family_targets(backup: &mut SqliteConnection) {
+    sqlx::raw_sql(
+        "DROP TRIGGER password_rotation_locks_device_update;
+         DROP TRIGGER password_rotation_locks_device_delete;
+         DROP TRIGGER password_rotation_locks_secret_versions;
+         DROP TABLE password_rotations;
+         DROP TABLE password_kdf_versions;
+         DROP TABLE password_kdf_seeds;",
+    )
+    .execute(&mut *backup)
+    .await
+    .unwrap();
     let legacy = include_str!("../../../migrations/0046_firmware_family_cadence.sql");
     let create = &legacy[..legacy.find(") STRICT;").unwrap() + ") STRICT;".len()];
     for sql in ["DROP TABLE firmware_family_targets", create] {
@@ -994,4 +1006,111 @@ async fn old_poll_cannot_complete_restored_claim_with_reused_ids() {
             .unwrap()
             .applied
     );
+}
+
+#[tokio::test]
+async fn key_rotation_keeps_staged_new_and_retired_old() {
+    let (_root, store) = rotation::fixture().await;
+    let fence = store
+        .stage_with_profile(&rotation::request(2), rotation::PROVEN)
+        .await
+        .unwrap();
+    let password = rotation::staged_password(&store, 2).await;
+    store.rotate_recovery(1, &Admin::for_test()).await.unwrap();
+    assert_eq!(rotation::staged_password(&store, 2).await, password);
+    assert_eq!(rotation::expected_password(&store, 1).await, password);
+    store
+        .mark_password_dispatched(&fence, "system")
+        .await
+        .unwrap();
+    store
+        .commit_password_cutover(&fence, "system")
+        .await
+        .unwrap();
+    store.rotate_recovery(2, &Admin::for_test()).await.unwrap();
+
+    let mut tx = store.database.begin().await.unwrap();
+    let (active, keyring) = store.verified_keyring(&mut tx).await.unwrap();
+    let (generation, token): (i64, String) = sqlx::query_as(
+        "SELECT generation, ciphertext FROM secret_versions
+         WHERE secret_id = 'radio' AND version = 1 AND state = 'retired'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(generation, active);
+    let old = crate::secrets::decrypt_secret(&keyring, "radio", 1, generation, &token).unwrap();
+    assert!(String::from_utf8_lossy(&old).contains(rotation::OLD_MARKER));
+}
+
+#[tokio::test]
+async fn restore_refuses_password_rotations_that_would_lose_a_candidate() {
+    let (_root, store, key) = rotation::fixture_with_key().await;
+    let admin = Admin::for_test();
+    seed_admin(&store).await;
+    store.export(11, admin.clone()).await.unwrap();
+    let fence = store
+        .stage_with_profile(&rotation::request(2), rotation::PROVEN)
+        .await
+        .unwrap();
+    store.export(12, admin.clone()).await.unwrap();
+    assert!(matches!(
+        store.activate(11, 21, Some(key.clone()), &admin).await,
+        Err(RestoreError::ActiveAttempt)
+    ));
+    store
+        .mark_password_dispatched(&fence, "system")
+        .await
+        .unwrap();
+    store
+        .commit_password_cutover(&fence, "system")
+        .await
+        .unwrap();
+    store.export(13, admin.clone()).await.unwrap();
+    for (backup, operation) in [(12, 22), (11, 23)] {
+        assert!(matches!(
+            store
+                .activate(backup, operation, Some(key.clone()), &admin)
+                .await,
+            Err(RestoreError::ActiveAttempt)
+        ));
+    }
+    assert!(store.last_restore().await.unwrap().is_none());
+
+    store.activate(13, 24, Some(key), &admin).await.unwrap();
+    let kept: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM password_rotations WHERE state = 'succeeded'),
+                (SELECT count(*) FROM password_kdf_seeds),
+                (SELECT last_version FROM password_kdf_versions),
+                (SELECT secret_version FROM devices WHERE id = 1)",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(kept, (1, 1, 1, 2));
+    // Restore requires fresh pin approval and a fresh poll before a new rotation.
+    sqlx::query(
+        "UPDATE devices SET pinned_fingerprint = pending_fingerprint, pending_fingerprint = NULL,
+             firmware_version = '1.12.3' WHERE id = 1",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
+    let next = store
+        .stage_with_profile(
+            &crate::secrets::rotation::RotationRequest {
+                restore_epoch: 1,
+                ..rotation::request(2)
+            },
+            rotation::PROVEN,
+        )
+        .await
+        .unwrap();
+    let versions: (Option<i64>, i64) =
+        sqlx::query_as("SELECT old_version, new_version FROM password_rotations WHERE id = ?")
+            .bind(next.id)
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    assert_eq!(versions, (Some(1), 2));
 }
