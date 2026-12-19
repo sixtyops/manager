@@ -1,7 +1,10 @@
 use regex::Regex;
 
-use super::{Error, FirmwareSource, Release, SourceFamily};
-use crate::firmware::policy;
+use super::{Error, FirmwareSource};
+use crate::firmware::{
+    catalog_types::{Release, SourceFamily},
+    policy,
+};
 
 pub(super) struct Tachyon;
 

@@ -1,4 +1,5 @@
-use super::{Error, FirmwareSource, Release, SourceFamily, binary_name};
+use super::{Error, FirmwareSource, binary_name};
+use crate::firmware::catalog_types::{Release, SourceFamily};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::LazyLock};
 

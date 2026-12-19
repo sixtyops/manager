@@ -36,6 +36,7 @@ use crate::{
 mod activate;
 mod attempt;
 mod catalog;
+mod catalog_types;
 pub(crate) mod concurrency;
 mod dispatch;
 mod eligibility;
@@ -342,7 +343,7 @@ async fn upload(
 
 enum Publication<'a> {
     Upload(&'a InventoryActor),
-    Fetch(&'a sources::Release, Option<&'a Admin>),
+    Fetch(&'a catalog_types::Release, Option<&'a Admin>),
 }
 
 async fn publish(

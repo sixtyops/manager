@@ -1,3 +1,4 @@
+use super::catalog_types::{Empty, Release, SourceFamily};
 use super::{Admin, Error, MAX_IMAGE, Publication, Store, hex_digest, publish, staging};
 use axum::{Extension, Json, extract::State};
 use serde_json::{Value, json};
@@ -55,16 +56,6 @@ async fn local_permit<'a>(
     }
 }
 
-#[derive(serde::Serialize)]
-pub(super) struct SourceFamily {
-    pub vendor: &'static str,
-    pub family: &'static str,
-    label: &'static str,
-    pub models: &'static [&'static str],
-    #[serde(skip)]
-    article: &'static str,
-}
-
 impl SourceFamily {
     pub(super) fn matches_model(&self, model: &str) -> bool {
         self.models.contains(&model)
@@ -103,16 +94,6 @@ static SOURCES: &[&dyn FirmwareSource] = &[&tachyon::Tachyon, &wave::Wave, &camb
 
 pub(super) fn target_families() -> impl Iterator<Item = &'static SourceFamily> {
     SOURCES.iter().flat_map(|s| s.families())
-}
-
-pub(super) struct Release {
-    vendor: String,
-    family: String,
-    version: String,
-    url: String,
-    channel: &'static str,
-    checksum: String,
-    auto_download: bool,
 }
 
 impl Release {
@@ -436,10 +417,6 @@ async fn scheduled_sync_failed(
     tx.commit().await?;
     Ok(())
 }
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Empty {}
 
 pub(super) async fn fetch(
     State(store): State<Store>,
