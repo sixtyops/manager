@@ -22,11 +22,15 @@ pub(crate) fn ntp_port_allowed(address: std::net::SocketAddr) -> bool {
 pub const NTP_SERVER: &str = "/services/ntp/servers/0";
 pub const SNMP_COMMUNITY: &str = "/services/snmp/v2/ro/community";
 
-/// A prepared set of baseline changes. Missing fields remain untouched.
-#[derive(Clone, Debug, Default, PartialEq)]
+const SYSLOG: &str = "/services/remote_syslog/server";
+const LOG_ENABLED: &str = "/services/remote_syslog/enabled";
+const TIMEZONE: &str = "/system/time/timezonename";
+const DNS: &str = "/network/zones/wan/dns";
+
+#[derive(Default)]
 pub(crate) struct SafeFields {
-    pub(crate) ntp: Option<String>,
-    pub(crate) syslog: Option<String>,
+    /// Keep the approved secret reference in the patch. Resolve its value separately.
+    pub(crate) changes: Value,
     pub(crate) snmp_community: Option<String>,
 }
 
@@ -62,26 +66,6 @@ pub(crate) async fn prepare_config(
         before,
         desired,
     })
-}
-
-pub(crate) async fn prepare_ntp(
-    target_id: i64,
-    target: &Target<'_>,
-    credential: &Credential<'_>,
-    firmware: &str,
-    server: &str,
-) -> Result<PreparedNtp, ReadError> {
-    prepare_config(
-        target_id,
-        target,
-        credential,
-        firmware,
-        &SafeFields {
-            ntp: Some(server.into()),
-            ..SafeFields::default()
-        },
-    )
-    .await
 }
 
 pub(crate) async fn read_ntp_document(
@@ -121,57 +105,96 @@ async fn read_document(
     ))
 }
 
-/// Prepare baseline fields on a full Tachyon document without changing any
-/// unrelated keys. The SNMP value must be a complete `services.snmp` object.
+fn valid_dns(value: &Value) -> bool {
+    value.as_array().is_some_and(|servers| {
+        (1..=2).contains(&servers.len())
+            && servers.iter().all(|ip| {
+                ip.as_str()
+                    .is_some_and(|s| s.parse::<std::net::Ipv4Addr>().is_ok())
+            })
+    })
+}
+
+fn replace(document: &mut Value, path: &str, value: &Value) -> Result<(), ReadError> {
+    let current = document
+        .pointer_mut(path)
+        .ok_or(ReadError::InvalidResponse)?;
+    if std::mem::discriminant(current) != std::mem::discriminant(value) {
+        return Err(ReadError::InvalidResponse);
+    }
+    current.clone_from(value);
+    Ok(())
+}
+
 pub(crate) fn prepare_fields(before: &Value, fields: &SafeFields) -> Result<Value, ReadError> {
-    if before.get("statusCode").is_some() || before.get("error").is_some() {
+    let changes = fields
+        .changes
+        .as_object()
+        .ok_or(ReadError::InvalidResponse)?;
+    if changes.is_empty()
+        || before.get("statusCode").is_some()
+        || before.get("error").is_some()
+        || changes.contains_key("snmp") != fields.snmp_community.is_some()
+    {
         return Err(ReadError::InvalidResponse);
     }
     let mut desired = before.clone();
-    if let Some(value) = fields.ntp.as_ref() {
-        let field = desired
-            .pointer_mut(NTP_SERVER)
-            .filter(|field| field.is_string())
-            .ok_or(ReadError::InvalidResponse)?;
-        *field = Value::String(value.clone());
-    }
-    if let Some(server) = fields.syslog.as_ref() {
-        let services = desired
-            .pointer_mut("/services")
-            .and_then(Value::as_object_mut)
-            .ok_or(ReadError::InvalidResponse)?;
-        let remote = services
-            .entry("remote_syslog")
-            .or_insert_with(|| serde_json::json!({"port": 514, "proto": "udp", "mode": "remote"}));
-        let remote = remote.as_object_mut().ok_or(ReadError::InvalidResponse)?;
-        remote.entry("port").or_insert(Value::from(514));
-        remote.entry("proto").or_insert(Value::String("udp".into()));
-        remote
-            .entry("mode")
-            .or_insert(Value::String("remote".into()));
-        if remote
-            .get("server")
-            .is_some_and(|target| !target.is_string())
-            || server.is_empty()
-        {
-            return Err(ReadError::InvalidResponse);
-        }
-        remote.insert("server".into(), Value::String(server.clone()));
-        remote.insert("enabled".into(), Value::Bool(true));
-    }
-    if let Some(community) = &fields.snmp_community {
-        if community.is_empty() {
-            return Err(ReadError::InvalidResponse);
-        }
-        for (path, value) in [
-            ("/services/snmp/enabled", Value::Bool(true)),
-            ("/services/snmp/v2/ro/enabled", Value::Bool(true)),
-            (SNMP_COMMUNITY, Value::String(community.clone())),
-        ] {
-            let destination = desired
-                .pointer_mut(path)
-                .ok_or(ReadError::InvalidResponse)?;
-            *destination = value;
+    for (field, value) in changes {
+        let text = value.as_str().filter(|s| !s.trim().is_empty());
+        match field.as_str() {
+            "ntp"
+                if text.is_some()
+                    && before
+                        .pointer("/services/ntp/servers")
+                        .is_some_and(Value::is_array) =>
+            {
+                replace(&mut desired, NTP_SERVER, value)?;
+            }
+            "syslog" if text.is_some() => {
+                replace(&mut desired, SYSLOG, value)?;
+                replace(&mut desired, LOG_ENABLED, &Value::Bool(true))?;
+            }
+            "timezone"
+                if before.pointer("/system/time/use_adv_tz") == Some(&Value::Bool(false))
+                    && text.is_some_and(|name| {
+                        name.contains('/') && jiff::tz::TimeZone::get(name).is_ok()
+                    }) =>
+            {
+                replace(&mut desired, TIMEZONE, value)?;
+            }
+            "dns"
+                if before
+                    .pointer("/network/zones/wan/mode")
+                    .and_then(Value::as_str)
+                    == Some("static")
+                    && valid_dns(value) =>
+            {
+                replace(&mut desired, DNS, value)?;
+            }
+            // Keep the legacy compliance bundle within its existing scope.
+            "snmp"
+                if changes.contains_key("ntp")
+                    && !changes.contains_key("dns")
+                    && !changes.contains_key("timezone") =>
+            {
+                let community = fields
+                    .snmp_community
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or(ReadError::InvalidResponse)?;
+                replace(&mut desired, "/services/snmp/enabled", &Value::Bool(true))?;
+                replace(
+                    &mut desired,
+                    "/services/snmp/v2/ro/enabled",
+                    &Value::Bool(true),
+                )?;
+                replace(
+                    &mut desired,
+                    SNMP_COMMUNITY,
+                    &Value::String(community.clone()),
+                )?;
+            }
+            _ => return Err(ReadError::InvalidResponse),
         }
     }
     Ok(desired)
@@ -181,6 +204,10 @@ pub(crate) fn preserves_unrelated(before: &Value, desired: &Value) -> bool {
     let mut restored = desired.clone();
     for path in [
         NTP_SERVER,
+        SYSLOG,
+        LOG_ENABLED,
+        TIMEZONE,
+        DNS,
         "/services/snmp/enabled",
         "/services/snmp/v2/ro/enabled",
         SNMP_COMMUNITY,
@@ -189,20 +216,6 @@ pub(crate) fn preserves_unrelated(before: &Value, desired: &Value) -> bool {
             continue;
         };
         *new = old.clone();
-    }
-    let old_syslog = before.pointer("/services/remote_syslog");
-    if let Some(services) = restored
-        .pointer_mut("/services")
-        .and_then(Value::as_object_mut)
-    {
-        match old_syslog {
-            Some(old) => {
-                services.insert("remote_syslog".into(), old.clone());
-            }
-            None => {
-                services.remove("remote_syslog");
-            }
-        }
     }
     restored == *before
 }
@@ -256,7 +269,7 @@ mod tests {
         let desired = prepare_fields(
             &before,
             &SafeFields {
-                ntp: Some("new.example".into()),
+                changes: json!({"ntp":"new.example"}),
                 ..SafeFields::default()
             },
         );
@@ -267,7 +280,7 @@ mod tests {
             prepare_fields(
                 &json!({"services":{"ntp":{"servers":[]}}}),
                 &SafeFields {
-                    ntp: Some("new.example".into()),
+                    changes: json!({"ntp":"new.example"}),
                     ..SafeFields::default()
                 }
             )
@@ -285,8 +298,7 @@ mod tests {
         let desired = prepare_fields(
             &before,
             &SafeFields {
-                ntp: Some("time.example".into()),
-                syslog: Some("log.example".into()),
+                changes: json!({"ntp":"time.example", "syslog":"log.example", "snmp":{"secret":{"id":"fixture","version":1}}}),
                 snmp_community: Some("public-secret".into()),
             },
         );
@@ -322,7 +334,7 @@ mod tests {
         let desired = prepare_fields(
             &before,
             &SafeFields {
-                ntp: Some("same".into()),
+                changes: json!({"ntp":"same"}),
                 ..SafeFields::default()
             },
         );
@@ -341,42 +353,48 @@ mod tests {
     }
 
     #[test]
-    fn syslog_defaults_are_added_without_replacing_existing_services() {
-        let before = json!({
-            "services": {"ntp": {"servers": ["time.example"]}, "snmp": {
-                "enabled": false, "v2": {"ro": {"enabled": false, "community": "private"}}
-            }},
-            "system": {"hostname": "radio-1"}
-        });
-        let desired = prepare_fields(
-            &before,
-            &SafeFields {
-                syslog: Some("log.example".into()),
-                ..SafeFields::default()
-            },
-        );
-        assert!(desired.is_ok());
-        let desired = desired.unwrap_or_default();
-        assert_eq!(
-            desired.pointer("/services/remote_syslog/server"),
-            Some(&json!("log.example"))
-        );
-        assert_eq!(
-            desired.pointer("/services/remote_syslog/enabled"),
-            Some(&json!(true))
-        );
-        assert_eq!(
-            desired.pointer("/services/remote_syslog/port"),
-            Some(&json!(514))
-        );
-        assert_eq!(
-            desired.pointer("/services/remote_syslog/proto"),
-            Some(&json!("udp"))
-        );
-        assert_eq!(
-            desired.pointer("/services/remote_syslog/mode"),
-            Some(&json!("remote"))
-        );
-        assert_eq!(desired.pointer("/system/hostname"), Some(&json!("radio-1")));
+    fn rejects_unsupported_empty_and_invalid_patches() {
+        let before: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/tachyon/switch_config.json"
+        ))
+        .unwrap_or_default();
+        let patch = |doc: &Value, changes| {
+            prepare_fields(
+                doc,
+                &SafeFields {
+                    changes,
+                    ..SafeFields::default()
+                },
+            )
+        };
+        for changes in [
+            json!({}),
+            json!({"client_isolation": true}),
+            json!({"https_only": true}),
+            json!({"ntp":"time.example","unknown":true}),
+            json!({"timezone":"UTC"}),
+            json!({"timezone":"Invalid/Zone"}),
+            json!({"dns":[]}),
+            json!({"dns":["::1"]}),
+            json!({"dns":["192.0.2.1","192.0.2.2","192.0.2.3"]}),
+            json!({"syslog":null}),
+        ] {
+            assert!(patch(&before, changes.clone()).is_err(), "{changes}");
+        }
+        assert!(patch(&before, json!({"syslog":"log.example"})).is_ok());
+        assert!(patch(&before, json!({"timezone":"Europe/Paris"})).is_ok());
+        assert!(patch(&before, json!({"dns":["192.0.2.1"]})).is_ok());
+        for key in ["server", "enabled"] {
+            let mut doc = before.clone();
+            if let Some(log) = doc["services"]["remote_syslog"].as_object_mut() {
+                log.remove(key);
+            }
+            assert!(patch(&doc, json!({"syslog":"log.example"})).is_err());
+        }
+        let mut doc = before;
+        doc["system"]["time"]["use_adv_tz"] = json!(true);
+        doc["network"]["zones"]["wan"]["mode"] = json!("dhcp");
+        assert!(patch(&doc, json!({"timezone":"Europe/Paris"})).is_err());
+        assert!(patch(&doc, json!({"dns":["192.0.2.1"]})).is_err());
     }
 }

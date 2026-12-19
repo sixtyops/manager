@@ -41,7 +41,7 @@
   },
   "rust/src/executor/tachyon.rs": {
     "literals": 1,
-    "paths": 5
+    "paths": 4
   },
   "rust/src/firmware/dispatch/driver.rs": {
     "literals": 4,

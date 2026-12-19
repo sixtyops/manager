@@ -283,7 +283,7 @@ impl<A: ClaimAudit> Queue<A> {
             lease.job_id,
             target_id,
             observed_at,
-            capture.map(|pre| (pre.firmware, pre.server)),
+            capture.map(|pre| (pre.firmware, pre.patch_digest)),
         )
         .await
         {
@@ -415,7 +415,7 @@ impl<A: ClaimAudit> Queue<A> {
             lease.job_id,
             permit.target,
             observed_at,
-            Some((pre.firmware, pre.server)),
+            Some((pre.firmware, pre.patch_digest)),
         )
         .await?;
         let ready = read_clock();
@@ -583,7 +583,7 @@ mod tests {
             inventory: tachyon::TACHYON,
             target: &target,
             firmware,
-            server: "desired.example",
+            patch_digest: approval::digest(&json!({"ntp":"desired.example"})),
             before: &baseline,
             desired: &desired,
         };

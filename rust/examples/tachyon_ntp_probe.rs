@@ -6,7 +6,7 @@ pub mod tachyon {
     pub use super::tachyon_reader::{NTP_SERVER, poll, read_config};
     pub(crate) mod write {
         pub(crate) use super::super::tachyon_reader::write::{
-            SafeFields, prepare_config, prepare_ntp, read_ntp_document,
+            SafeFields, prepare_config, read_ntp_document,
         };
     }
 

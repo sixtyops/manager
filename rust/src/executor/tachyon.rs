@@ -9,7 +9,7 @@ use sqlx::{Sqlite, Transaction};
 use crate::{
     read_contract::{Credential, ReadError, Target},
     recovery::SecretStore,
-    tachyon::write::{SafeFields, prepare_config, prepare_ntp, read_ntp_document},
+    tachyon::write::{SafeFields, prepare_config, read_ntp_document},
     tachyon_reader::write::PreparedNtp,
 };
 
@@ -26,14 +26,13 @@ pub(super) const TACHYON: Inventory = Inventory {
     address_allowed: crate::tachyon::ntp_port_allowed,
 };
 
-/// Approved Tachyon fields. A driver without an NTP server only reads.
+/// Approved Tachyon fields. An empty patch cannot prepare a write.
 struct TachyonDriver<'a> {
     fields: &'a SafeFields,
 }
 
 const READ_ONLY: SafeFields = SafeFields {
-    ntp: None,
-    syslog: None,
+    changes: Value::Null,
     snmp_community: None,
 };
 
@@ -44,8 +43,8 @@ impl ConfigApplyDriver for TachyonDriver<'_> {
 
     const INVENTORY: Inventory = TACHYON;
 
-    fn approval_key(&self) -> &str {
-        self.fields.ntp.as_deref().unwrap_or_default()
+    fn approval_key(&self) -> [u8; 32] {
+        super::approval::digest(&self.fields.changes)
     }
 
     fn read(
@@ -64,13 +63,7 @@ impl ConfigApplyDriver for TachyonDriver<'_> {
         credential: &Credential<'_>,
         firmware: &str,
     ) -> Result<PreparedNtp, ReadError> {
-        let fields = self.fields;
-        let server = fields.ntp.as_deref().ok_or(ReadError::InvalidResponse)?;
-        if fields.syslog.is_none() && fields.snmp_community.is_none() {
-            prepare_ntp(target_id, target, credential, firmware, server).await
-        } else {
-            prepare_config(target_id, target, credential, firmware, fields).await
-        }
+        prepare_config(target_id, target, credential, firmware, self.fields).await
     }
 }
 
@@ -163,7 +156,7 @@ impl<A: ClaimAudit> Queue<A> {
             credential,
             firmware,
             &SafeFields {
-                ntp: Some(server.into()),
+                changes: serde_json::json!({"ntp":server}),
                 ..SafeFields::default()
             },
             clock,
@@ -173,7 +166,7 @@ impl<A: ClaimAudit> Queue<A> {
         .await
     }
 
-    /// Apply legacy config job fields, including the SNMP secret.
+    /// Apply the approved patch through the shared permit and readback path.
     #[expect(
         clippy::too_many_arguments,
         reason = "Keep the lease, approved fields and pinned device inputs explicit"
@@ -192,9 +185,6 @@ impl<A: ClaimAudit> Queue<A> {
         on_operation: impl Fn(&'static str, Option<ReadError>),
         check: impl Fn(&Value, &Value) -> bool,
     ) -> Result<bool, QueueError> {
-        if fields.ntp.is_none() {
-            return Err(QueueError::TransitionRejected);
-        }
         self.execute_config(
             &TachyonDriver { fields },
             store,
@@ -209,6 +199,26 @@ impl<A: ClaimAudit> Queue<A> {
             check,
         )
         .await
+    }
+
+    /// Stage recovery must verify the same encrypted full document as dispatch.
+    pub(crate) async fn verify_tachyon_readback(
+        tx: &mut Transaction<'_, Sqlite>,
+        store: &SecretStore,
+        (target_id, now): (i64, i64),
+        target: &Target<'_>,
+        firmware: &str,
+        proof: &str,
+        document: Value,
+    ) -> Result<Option<(i64, bool)>, QueueError> {
+        let post = driver::PostPush {
+            inventory: TACHYON,
+            store,
+            target,
+            firmware,
+            document,
+        };
+        driver::verify_readback(tx, target_id, now, proof, post).await
     }
 
     /// Resolve an outstanding Tachyon attempt by reading the full document.

@@ -43,8 +43,8 @@ pub(super) trait ConfigApplyDriver: Sync {
 
     const INVENTORY: Inventory;
 
-    /// The approved value that the permit binds to the plan.
-    fn approval_key(&self) -> &str;
+    /// Canonical digest of the exact patch used to prepare the document.
+    fn approval_key(&self) -> [u8; 32];
 
     /// Read the full config document over the pinned session.
     fn read(
@@ -78,7 +78,7 @@ pub(super) struct PrePush<'a> {
     pub(super) inventory: Inventory,
     pub(super) target: &'a Target<'a>,
     pub(super) firmware: &'a str,
-    pub(super) server: &'a str,
+    pub(super) patch_digest: [u8; 32],
     pub(super) before: &'a Value,
     pub(super) desired: &'a Value,
 }
@@ -154,7 +154,7 @@ impl<A: ClaimAudit> Queue<A> {
             inventory: D::INVENTORY,
             target,
             firmware,
-            server: driver.approval_key(),
+            patch_digest: driver.approval_key(),
             before: prepared.before(),
             desired: prepared.desired(),
         };
@@ -222,8 +222,37 @@ impl<A: ClaimAudit> Queue<A> {
             }
             let _ = timeout_at(deadline, prepared.send(permit)).await;
         }
-        // The full readback is also the reachability check: a lost session
-        // after apply leaves the attempt pending.
+        self.verify_dispatch(
+            driver,
+            store,
+            lease,
+            attempt,
+            target,
+            credential,
+            firmware,
+            clock,
+            on_operation,
+        )
+        .await
+    }
+
+    /// The full readback also checks reachability. A lost session leaves the attempt pending.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Verify the exact dispatched attempt with the original pinned inputs"
+    )]
+    pub(super) async fn verify_dispatch<D: ConfigApplyDriver>(
+        &self,
+        driver: &D,
+        store: &SecretStore,
+        lease: &Lease,
+        attempt: (i64, i64),
+        target: &Target<'_>,
+        credential: &Credential<'_>,
+        firmware: &str,
+        clock: impl Fn() -> ClockReading,
+        on_operation: impl Fn(&'static str, Option<ReadError>),
+    ) -> Result<bool, QueueError> {
         on_operation("verify write readback", None);
         let document =
             match read_after_write(driver, target, lease, &clock, credential, firmware).await {

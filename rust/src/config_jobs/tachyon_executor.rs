@@ -14,7 +14,7 @@ use crate::{
     queue::{DispatchFence, Lease, Queue},
     read_contract::{Credential, ExpectedIdentity, ReadOutcome, Role, Target},
     recovery::SecretStore,
-    tachyon::{read_config, write::SafeFields},
+    tachyon::write::{SafeFields, read_ntp_document},
 };
 
 pub(crate) struct TachyonExecutor {
@@ -48,12 +48,13 @@ impl TachyonExecutor {
                 String,
                 i64,
                 String,
+                String,
             ),
         >(concat!(
             "SELECT w.target_id, d.ip, d.model, d.verified_serial, d.pinned_fingerprint,
-                    d.secret_id, d.secret_version, a.intent_json
+                    d.secret_id, d.secret_version, d.firmware_version, w.config_proof
              FROM config_write_attempts w
-             JOIN config_job_admission a ON a.job_id = w.job_id
+             JOIN config_job_admission a ON a.job_id = w.job_id AND a.dispatch_audit_id = w.id
              JOIN devices d ON d.id = w.target_id
              WHERE w.id = ? AND w.job_id = ? AND w.outcome IS NULL
                AND d.vendor = 'tachyon' COLLATE NOCASE AND d.role = 'ap'
@@ -64,12 +65,22 @@ impl TachyonExecutor {
         .bind(job_id)
         .fetch_optional(&self.pool)
         .await;
-        let Ok(Some((target_id, ip, model, serial, pin, secret_id, secret_version, intent))) = row
+        let Ok(Some((
+            target_id,
+            ip,
+            model,
+            serial,
+            pin,
+            secret_id,
+            secret_version,
+            firmware,
+            proof,
+        ))) = row
         else {
             return self.stored_outcome(attempt_id).await;
         };
         let (Some(serial), Some(pin), Ok(ip)) = (
-            serial,
+            serial.filter(|s| !s.is_empty()),
             pin.and_then(|bytes| <[u8; 32]>::try_from(bytes).ok()),
             ip.parse::<IpAddr>(),
         ) else {
@@ -91,15 +102,6 @@ impl TachyonExecutor {
         ) else {
             return ReconcileOutcome::StillUnknown { attempt_id };
         };
-        let Ok(envelope) = serde_json::from_str::<Value>(&intent) else {
-            return ReconcileOutcome::StillUnknown { attempt_id };
-        };
-        let desired = envelope
-            .pointer("/draft/standard")
-            .or_else(|| envelope.pointer("/draft/template/fields"));
-        let Some(desired) = desired else {
-            return ReconcileOutcome::StillUnknown { attempt_id };
-        };
         let expected = ExpectedIdentity {
             model,
             role: Role::Ap,
@@ -111,68 +113,46 @@ impl TachyonExecutor {
             expected: &expected,
             deadline: Instant::now() + std::time::Duration::from_secs(30),
         };
-        let Ok(export) = read_config(target, &Credential { username, password }).await else {
+        let Ok(Ok(document)) = tokio::time::timeout_at(
+            target.deadline,
+            read_ntp_document(&target, &Credential { username, password }, &firmware),
+        )
+        .await
+        else {
             return ReconcileOutcome::StillUnknown { attempt_id };
         };
-        let export = Value::Object(export);
-        let mut matched = true;
-        for field in ["ntp", "syslog", "snmp"] {
-            let Some(value) = desired.get(field) else {
-                continue;
-            };
-            let actual = match field {
-                "ntp" => export.pointer("/services/ntp/servers/0"),
-                "syslog" => export.pointer("/services/remote_syslog/server"),
-                "snmp" => export.pointer("/services/snmp/v2/ro/community"),
-                _ => None,
-            };
-            let field_matches = if field == "snmp" {
-                let Some(secret) = value.get("secret") else {
-                    matched = false;
-                    continue;
-                };
-                let (Some(id), Some(version)) = (
-                    secret.get("id").and_then(Value::as_str),
-                    secret.get("version").and_then(Value::as_i64),
-                ) else {
-                    matched = false;
-                    continue;
-                };
-                let Ok(bytes) = self.store.secret_for_poll(id, version, false).await else {
-                    matched = false;
-                    continue;
-                };
-                let expected = serde_json::from_slice::<Value>(&bytes)
-                    .ok()
-                    .and_then(|secret| {
-                        secret
-                            .get("password")
-                            .and_then(Value::as_str)
-                            .or_else(|| secret.as_str())
-                            .map(str::to_owned)
-                    });
-                expected
-                    .is_some_and(|secret| actual.and_then(Value::as_str) == Some(secret.as_str()))
-            } else {
-                actual == Some(value)
-            };
-            matched &= field_matches;
-        }
-        let result = if matched { "succeeded" } else { "failed" };
+        let _slot = self.store.slot_readers.read().await;
         let Ok(mut tx) = self.pool.begin_with("BEGIN IMMEDIATE").await else {
             return ReconcileOutcome::StillUnknown { attempt_id };
         };
-        let updated = sqlx::query(
-            "UPDATE config_write_attempts SET finished_at = ?, outcome = ?
-             WHERE id = ? AND job_id = ? AND outcome IS NULL",
+        let now = clock().utc_ms;
+        let Ok(Some((snapshot, no_write))) = Queue::<ClaimWriter>::verify_tachyon_readback(
+            &mut tx,
+            &self.store,
+            (target_id, now),
+            &target,
+            &firmware,
+            &proof,
+            document,
         )
-        .bind(crate::admission::clock().utc_ms)
-        .bind(result)
+        .await
+        else {
+            return ReconcileOutcome::StillUnknown { attempt_id };
+        };
+        let updated = sqlx::query(
+            "UPDATE config_write_attempts SET finished_at = ?1, outcome = 'succeeded',
+             post_push_id = ?2, post_push_at = ?1
+             WHERE id = ?3 AND job_id = ?4 AND outcome IS NULL AND config_proof = ?5",
+        )
+        .bind(now)
+        .bind(snapshot)
         .bind(attempt_id)
         .bind(job_id)
+        .bind(proof)
         .execute(&mut *tx)
         .await;
         if !matches!(updated, Ok(result) if result.rows_affected() == 1) {
+            drop(tx);
             return self.stored_outcome(attempt_id).await;
         }
         if sqlx::query(
@@ -184,7 +164,7 @@ impl TachyonExecutor {
         .await
         .is_err()
             || sqlx::query("UPDATE queue_jobs SET state = ?, updated_at = ? WHERE id = ?")
-                .bind(if matched { "done" } else { "failed" })
+                .bind("done")
                 .bind(crate::admission::clock().utc_ms)
                 .bind(job_id)
                 .execute(&mut *tx)
@@ -194,7 +174,7 @@ impl TachyonExecutor {
                 &mut tx,
                 job_id,
                 target_id,
-                Some((attempt_id, result, false)),
+                Some((attempt_id, "succeeded", no_write)),
             )
             .await
             .is_err()
@@ -204,11 +184,7 @@ impl TachyonExecutor {
         if tx.commit().await.is_err() {
             return self.stored_outcome(attempt_id).await;
         }
-        if matched {
-            ReconcileOutcome::Verified { attempt_id }
-        } else {
-            ReconcileOutcome::Failed { attempt_id }
-        }
+        ReconcileOutcome::Verified { attempt_id }
     }
 
     async fn stored_outcome(&self, attempt_id: i64) -> ReconcileOutcome {
@@ -418,11 +394,6 @@ impl TachyonExecutor {
         else {
             return false;
         };
-        let ntp = values.get("ntp").and_then(Value::as_str).map(String::from);
-        let syslog = values
-            .get("syslog")
-            .and_then(Value::as_str)
-            .map(String::from);
         let snmp = values
             .get("snmp")
             .and_then(|field| field.get("secret"))
@@ -452,12 +423,8 @@ impl TachyonExecutor {
             };
             community = Some(value);
         }
-        if ntp.is_none() {
-            return false;
-        }
         let fields = SafeFields {
-            ntp,
-            syslog,
+            changes: Value::Object(values.clone()),
             snmp_community: community,
         };
         let expected = ExpectedIdentity {

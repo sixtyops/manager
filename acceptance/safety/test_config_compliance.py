@@ -27,7 +27,7 @@ def test_config_compliance_public_run_path(target, admin_password):
         "system": {"users": [{"username": "fake-admin", "password_hash": "synthetic-marker"}]},
         "services": {
             "ntp": {"enabled": True, "servers": ["time.old.example"]},
-            "remote_syslog": {"enabled": False, "port": 5514, "proto": "tcp", "mode": "local"},
+            "remote_syslog": {"server": "log.old.example", "enabled": False, "port": 5514, "proto": "tcp", "mode": "local"},
             "snmp": {"enabled": False, "v2": {"ro": {"enabled": False, "community": "old"}}},
         },
         "unknown": {"unchanged": 7},

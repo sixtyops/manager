@@ -140,6 +140,7 @@ fn revision(draft: &Request, plan: &Plan, window: &Window, epoch: i64) -> Result
             target,
             &target.scopes,
             &target.revisions,
+            target.patch_digest,
         ))?);
     }
     hash.update(serde_json::to_vec(&(
@@ -159,7 +160,7 @@ fn revision(draft: &Request, plan: &Plan, window: &Window, epoch: i64) -> Result
     })
 }
 
-pub(super) fn digest(value: &Value) -> [u8; 32] {
+pub(crate) fn digest(value: &Value) -> [u8; 32] {
     let mut normalized = value.clone();
     normalized.sort_all_objects();
     Sha256::digest(normalized.to_string()).into()
@@ -443,18 +444,19 @@ pub(crate) async fn check_permit(
     job_id: i64,
     target_id: i64,
     now: Timestamp,
-    tachyon_ntp: Option<(&str, &str)>,
+    capture: Option<(&str, [u8; 32])>,
 ) -> Result<i64, QueueError> {
-    let intent: String =
-        sqlx::query_scalar("SELECT intent_json FROM config_job_admission WHERE job_id = ?")
-            .bind(job_id)
-            .fetch_one(&mut *conn)
-            .await?;
-    let ApprovalEnvelope {
-        draft,
-        approved_revision,
-        ..
-    } = ApprovalEnvelope::decode(&intent)?;
+    let (intent, armed_digest): (String, Vec<u8>) = sqlx::query_as(
+        "SELECT intent_json, intent_digest FROM config_job_admission WHERE job_id = ?",
+    )
+    .bind(job_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let approved = ApprovalEnvelope::decode(&intent)?;
+    if capture.is_some() && armed_digest != approved.approved_revision.draft {
+        return Err(QueueError::TransitionRejected);
+    }
+    let draft = &approved.draft;
     let fields = draft.fields().map_err(|_| QueueError::TransitionRejected)?;
     let plan = super::plan::read(store, conn, &draft.scope, &draft.apply_method, fields, now)
         .await
@@ -463,31 +465,52 @@ pub(crate) async fn check_permit(
             _ => QueueError::TransitionRejected,
         })?;
     let window = super::window::read(conn, now).await?;
-    let target = plan
-        .targets
-        .iter()
-        .find(|target| target.device_id == target_id)
-        .ok_or(QueueError::TransitionRejected)?;
-    let requires_capture =
-        draft.apply_method == crate::auth::standards::capability::TACHYON_NTP_METHOD;
-    if requires_capture != tachyon_ntp.is_some()
-        || tachyon_ntp.is_some_and(|(firmware, server)| {
-            target.firmware.as_deref() != Some(firmware) || target.ntp.as_deref() != Some(server)
-        })
-    {
-        return Err(QueueError::TransitionRejected);
-    }
-    revalidate(
-        Some(&approved_revision),
-        &draft,
+    approved.check_permit(
         &plan,
         &window,
         restore_epoch(conn).await?,
         now,
+        target_id,
+        capture,
     )
-    .map_err(|_| QueueError::TransitionRejected)?;
-    plan.firmware_fresh_until_ms
-        .ok_or(QueueError::TransitionRejected)
+}
+
+impl ApprovalEnvelope {
+    fn check_permit(
+        &self,
+        plan: &Plan,
+        window: &Window,
+        epoch: i64,
+        now: Timestamp,
+        target_id: i64,
+        capture: Option<(&str, [u8; 32])>,
+    ) -> Result<i64, QueueError> {
+        let target = plan
+            .targets
+            .iter()
+            .find(|target| target.device_id == target_id)
+            .ok_or(QueueError::TransitionRejected)?;
+        let requires_capture =
+            self.draft.apply_method == crate::auth::standards::capability::TACHYON_NTP_METHOD;
+        if requires_capture != capture.is_some()
+            || capture.is_some_and(|(firmware, patch_digest)| {
+                target.firmware.as_deref() != Some(firmware) || target.patch_digest != patch_digest
+            })
+        {
+            return Err(QueueError::TransitionRejected);
+        }
+        revalidate(
+            Some(&self.approved_revision),
+            &self.draft,
+            plan,
+            window,
+            epoch,
+            now,
+        )
+        .map_err(|_| QueueError::TransitionRejected)?;
+        plan.firmware_fresh_until_ms
+            .ok_or(QueueError::TransitionRejected)
+    }
 }
 
 #[cfg(test)]

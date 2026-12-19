@@ -44,7 +44,7 @@ impl ConfigApplyDriver for Loopback<'_> {
 
     const INVENTORY: Inventory = LOOPBACK;
 
-    fn approval_key(&self) -> &str {
+    fn approval_key(&self) -> [u8; 32] {
         self.0.approval_key()
     }
 
@@ -208,23 +208,29 @@ const CREDENTIAL: Credential<'static> = Credential {
     password: "fixture-device-password",
 };
 
-/// The NTP bench path and the config job path with syslog.
-fn field_cases() -> [SafeFields; 2] {
+fn field_cases() -> [SafeFields; 5] {
     [
-        SafeFields {
-            ntp: Some("192.0.2.9".into()),
-            ..SafeFields::default()
-        },
-        SafeFields {
-            ntp: Some("192.0.2.9".into()),
-            syslog: Some("192.0.2.50".into()),
-            ..SafeFields::default()
-        },
-    ]
+        json!({"ntp":"192.0.2.9"}),
+        json!({"syslog":"192.0.2.50"}),
+        json!({"timezone":"Europe/Paris"}),
+        json!({"dns":["192.0.2.1"]}),
+        json!({"ntp":"192.0.2.9","syslog":"192.0.2.50","timezone":"Europe/Paris","dns":["192.0.2.1","192.0.2.2"]}),
+    ].map(|changes| SafeFields {changes,..SafeFields::default()})
 }
 
 fn desired(fields: &SafeFields) -> Value {
-    crate::tachyon_reader::write::prepare_fields(&fixture(), fields).unwrap()
+    let mut expected = fixture();
+    for (field, path) in [
+        ("ntp", "/services/ntp/servers/0"),
+        ("syslog", "/services/remote_syslog/server"),
+        ("timezone", "/system/time/timezonename"),
+        ("dns", "/network/zones/wan/dns"),
+    ] {
+        if let Some(value) = fields.changes.get(field) {
+            expected.pointer_mut(path).unwrap().clone_from(value);
+        }
+    }
+    expected
 }
 
 #[tokio::test]
@@ -244,12 +250,12 @@ async fn driver_prepares_dry_runs_sends_and_reads_back_each_field() {
             .await
             .unwrap();
         let desired = desired(&fields);
-        assert_eq!(prepared.before(), &fixture(), "{fields:?}");
-        assert_eq!(prepared.desired(), &desired, "{fields:?}");
-        assert_ne!(prepared.before(), prepared.desired(), "{fields:?}");
+        assert_eq!(prepared.before(), &fixture(), "{}", fields.changes);
+        assert_eq!(prepared.desired(), &desired, "{}", fields.changes);
+        assert_ne!(prepared.before(), prepared.desired(), "{}", fields.changes);
 
         PreparedApply::validate(&prepared).await.unwrap();
-        assert_eq!(ap.lock().unwrap().document, fixture(), "{fields:?}");
+        assert_eq!(ap.lock().unwrap().document, fixture(), "{}", fields.changes);
         let permit = DispatchPermit {
             job: 1,
             target: 1,
@@ -261,7 +267,7 @@ async fn driver_prepares_dry_runs_sends_and_reads_back_each_field() {
             ["/cgi.lua/config?dry_run=true", "/cgi.lua/config"]
         );
         let readback = driver.read(&target, &CREDENTIAL, FIRMWARE).await.unwrap();
-        assert_eq!(readback, desired, "{fields:?}");
+        assert_eq!(readback, desired, "{}", fields.changes);
         server.abort();
     }
 }
@@ -276,7 +282,7 @@ async fn driver_fails_closed_before_any_post() {
         ..FakeAp::default()
     }));
     let (address, server) = serve(Arc::clone(&ap)).await;
-    let [fields, _] = field_cases();
+    let [fields, ..] = field_cases();
     let driver = TachyonDriver { fields: &fields };
     assert!(
         driver
@@ -321,7 +327,7 @@ enum Device {
     clippy::too_many_lines,
     reason = "Keep the committed attempt fixture next to its recovery"
 )]
-async fn recover(fields: &SafeFields, device: Device) -> (bool, Value) {
+async fn apply_and_verify(fields: &SafeFields, device: Device) -> (bool, Value) {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(&directory.path().join("data/manager.db"))
         .await
@@ -343,17 +349,12 @@ async fn recover(fields: &SafeFields, device: Device) -> (bool, Value) {
     let desired = desired(fields);
     let ap = Arc::new(Mutex::new(FakeAp {
         model: "TNA-301",
-        lost: device == Device::Lost,
-        document: if device == Device::Desired {
-            desired.clone()
-        } else {
-            before.clone()
-        },
+        document: before.clone(),
         ..FakeAp::default()
     }));
     let (address, server) = serve(Arc::clone(&ap)).await;
     let expected = identity();
-    let target = target(address, &expected);
+    let mut target = target(address, &expected);
 
     let now = ClockReading {
         utc_ms: 1_000,
@@ -384,7 +385,7 @@ async fn recover(fields: &SafeFields, device: Device) -> (bool, Value) {
     sqlx::raw_sql(
         "INSERT INTO audit_events (id, actor, request_id, action)
          VALUES (100, 'operator', 'test', 'write');
-         INSERT INTO queue_jobs VALUES (1, 'config:test', '1', 'uncertain', 0, 0);
+         INSERT INTO queue_jobs VALUES (1, 'config:test', '1', 'dispatching', 0, 0);
          INSERT INTO queue_site_leases VALUES ('1', 1, 'recovery', 11000, 2);
          INSERT INTO config_job_admission
             (job_id, actor_id, actor, request_id, intent_digest, intent_json, target_ids,
@@ -399,7 +400,7 @@ async fn recover(fields: &SafeFields, device: Device) -> (bool, Value) {
         inventory: LOOPBACK,
         target: &target,
         firmware: FIRMWARE,
-        server: fields.ntp.as_deref().unwrap(),
+        patch_digest: TachyonDriver { fields }.approval_key(),
         before: &before,
         desired: &desired,
     };
@@ -418,24 +419,66 @@ async fn recover(fields: &SafeFields, device: Device) -> (bool, Value) {
     let queue = Queue::new(database.pool().clone(), ClaimWriter, || now)
         .await
         .unwrap();
-    let resolved = queue
-        .recover_config(
-            &Loopback(READER),
-            &store,
-            &lease,
-            &target,
-            &CREDENTIAL,
-            FIRMWARE,
-            || now,
-        )
-        .await
-        .unwrap();
+    if device != Device::Baseline {
+        let prepared = TachyonDriver { fields }
+            .prepare(1, &target, &CREDENTIAL, FIRMWARE)
+            .await
+            .unwrap();
+        prepared.validate().await.unwrap();
+        prepared
+            .send(DispatchPermit {
+                job: 1,
+                target: 1,
+                attempt: 100,
+            })
+            .await
+            .unwrap();
+        let mut applied = ap.lock().unwrap();
+        assert_eq!(applied.document, desired);
+        applied.lost = device == Device::Lost;
+        if applied.lost {
+            // Keep the first failed read inside the budget but exclude a delayed retry.
+            target.deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        }
+    }
+    let posts = ap.lock().unwrap().posts.clone();
+    let resolved = if device == Device::Baseline {
+        queue
+            .recover_config(
+                &Loopback(READER),
+                &store,
+                &lease,
+                &target,
+                &CREDENTIAL,
+                FIRMWARE,
+                || now,
+            )
+            .await
+    } else {
+        queue
+            .verify_dispatch(
+                &Loopback(READER),
+                &store,
+                &lease,
+                (1, 100),
+                &target,
+                &CREDENTIAL,
+                FIRMWARE,
+                || now,
+                |_, _| {},
+            )
+            .await
+    }
+    .unwrap();
     let status = crate::executor::status(database.pool(), 1)
         .await
         .unwrap()
         .unwrap()
         .0;
-    assert_eq!(ap.lock().unwrap().posts, Vec::<String>::new());
+    if device == Device::Lost {
+        assert_eq!(status["state"], "uncertain");
+    }
+    assert_eq!(ap.lock().unwrap().posts, posts);
     server.abort();
     (resolved, status["attempt"].clone())
 }
@@ -443,29 +486,30 @@ async fn recover(fields: &SafeFields, device: Device) -> (bool, Value) {
 #[tokio::test]
 async fn full_readback_of_the_desired_document_records_success_with_post_push() {
     for fields in field_cases() {
-        let (resolved, attempt) = recover(&fields, Device::Desired).await;
-        assert!(resolved, "{fields:?}");
-        assert_eq!(attempt["state"], "succeeded", "{fields:?}");
-        assert!(attempt["post_push"]["id"].is_i64(), "{fields:?}");
+        let (resolved, attempt) = apply_and_verify(&fields, Device::Desired).await;
+        assert!(resolved, "{}", fields.changes);
+        assert_eq!(attempt["state"], "succeeded", "{}", fields.changes);
+        assert!(attempt["post_push"]["id"].is_i64(), "{}", fields.changes);
     }
 }
 
 #[tokio::test]
 async fn baseline_readback_keeps_the_attempt_pending() {
     for fields in field_cases() {
-        let (resolved, attempt) = recover(&fields, Device::Baseline).await;
-        assert!(!resolved, "{fields:?}");
-        assert_eq!(attempt["state"], "recovery_pending", "{fields:?}");
-        assert!(attempt.get("post_push").is_none(), "{fields:?}");
+        let (resolved, attempt) = apply_and_verify(&fields, Device::Baseline).await;
+        assert!(!resolved, "{}", fields.changes);
+        assert_eq!(attempt["state"], "recovery_pending", "{}", fields.changes);
+        assert!(attempt.get("post_push").is_none(), "{}", fields.changes);
     }
 }
 
 #[tokio::test]
 async fn lost_session_after_apply_keeps_each_field_pending() {
     for fields in field_cases() {
-        let (resolved, attempt) = recover(&fields, Device::Lost).await;
-        assert!(!resolved, "{fields:?}");
-        assert_eq!(attempt["state"], "recovery_pending", "{fields:?}");
+        let (resolved, attempt) = apply_and_verify(&fields, Device::Lost).await;
+        assert!(attempt.get("post_push").is_none());
+        assert!(!resolved, "{}", fields.changes);
+        assert_eq!(attempt["state"], "recovery_pending", "{}", fields.changes);
     }
 }
 
@@ -493,7 +537,7 @@ async fn production_inventory_rejects_loopback_switch_and_unproven_models() {
         ("192.0.2.7:443", "TNA-305A", Role::Ap, TACHYON, false),
         ("192.0.2.8:443", "TNA-305X", Role::Ap, TACHYON, false),
     ];
-    let [ntp, _] = field_cases();
+    let [ntp, ..] = field_cases();
     let (before, desired) = (fixture(), desired(&ntp));
     for (id, (address, model, role, inventory, allowed)) in (1_i64..).zip(cases) {
         let address: SocketAddr = address.parse().unwrap();
@@ -536,7 +580,7 @@ async fn production_inventory_rejects_loopback_switch_and_unproven_models() {
             inventory,
             target: &target,
             firmware: FIRMWARE,
-            server: ntp.ntp.as_deref().unwrap(),
+            patch_digest: TachyonDriver { fields: &ntp }.approval_key(),
             before: &before,
             desired: &desired,
         };

@@ -25,7 +25,7 @@ fn approved_revision_holds_on_changed_scope_class_or_inputs() {
             Some("12".into()),
             None,
         ],
-        ntp: None,
+        patch_digest: digest(&json!({"channel":11})),
         revisions: vec![(42, 1)],
     };
     let mut plan = Plan {
@@ -57,6 +57,12 @@ fn approved_revision_holds_on_changed_scope_class_or_inputs() {
         Err(Error::Stale)
     ));
 
+    plan.targets[0].patch_digest[0] ^= 1;
+    assert!(matches!(
+        check(&plan, Timestamp::UNIX_EPOCH),
+        Err(Error::Stale)
+    ));
+    plan.targets[0].patch_digest[0] ^= 1;
     plan.targets[0].firmware = Some("2.0".into());
     assert!(matches!(
         check(&plan, Timestamp::UNIX_EPOCH),
@@ -430,4 +436,71 @@ pub(crate) async fn approve_fixture_job(store: &SecretStore, job: i64, now_ms: i
         .await
         .unwrap();
     tx.commit().await.unwrap();
+}
+
+#[test]
+fn permit_binds_every_target_field_and_value() {
+    let changes = json!({
+        "ntp":"time.example", "syslog":"log.example",
+        "timezone":"Europe/Paris", "dns":["192.0.2.1","192.0.2.2"]
+    });
+    let window = (
+        json!({"start_date":"1970-01-01","cutoff_utc_ms":1000}),
+        BTreeMap::new(),
+    );
+    let fixture = |patch: &Value| {
+        let draft: Request = serde_json::from_value(json!({
+            "scope":{"level":"ap","id":"1"}, "apply_method":"read-modify-write", "standard":patch,
+        }))
+        .unwrap();
+        let plan = Plan {
+            targets: vec![Target {
+                device_id: 1,
+                vendor: "fixture".into(),
+                model: "ap".into(),
+                firmware: Some("1".into()),
+                apply_method: draft.apply_method.clone(),
+                class: ChangeClass::Safe,
+                held: false,
+                scopes: [None, None, None, None, None, Some("1".into()), None],
+                revisions: vec![],
+                patch_digest: digest(patch),
+            }],
+            gaps: vec![],
+            impact: Impact::default(),
+            firmware_fresh_until_ms: Some(1000),
+        };
+        let approved = ApprovalEnvelope {
+            v: APPROVAL_VERSION,
+            approved_revision: revision(&draft, &plan, &window, 0).unwrap(),
+            draft,
+            window_key: window_key_of(&window),
+        };
+        (approved, plan)
+    };
+    let (approved, plan) = fixture(&changes);
+    let now = Timestamp::UNIX_EPOCH;
+    let check = |id, capture| approved.check_permit(&plan, &window, 0, now, id, capture);
+    let capture = |patch: &Value| Some(("1", digest(patch)));
+    assert!(check(1, None).is_err());
+    assert!(check(2, capture(&changes)).is_err());
+    assert!(check(1, Some(("2", digest(&changes)))).is_err());
+    assert_eq!(check(1, capture(&changes)).unwrap(), 1000);
+    for (field, other) in [
+        ("ntp", json!("other.example")),
+        ("syslog", json!("other.example")),
+        ("timezone", json!("Europe/London")),
+        ("dns", json!(["192.0.2.1", "192.0.2.3"])),
+    ] {
+        let mut tampered = changes.clone();
+        tampered[field] = other;
+        assert!(check(1, capture(&tampered)).is_err(), "{field}");
+        tampered.as_object_mut().unwrap().remove(field);
+        assert!(check(1, capture(&tampered)).is_err(), "{field}");
+        let single = json!({field:changes[field]});
+        let (approved, plan) = fixture(&single);
+        let check_single = |patch| approved.check_permit(&plan, &window, 0, now, 1, capture(patch));
+        assert!(check_single(&single).is_ok());
+        assert!(check_single(&changes).is_err());
+    }
 }
