@@ -46,15 +46,18 @@ parent update.
 Stop the entire window on the first failed safety gate or device check.
 Do not resume an impacting or uncertain failure (Class A) in that window.
 A gate block before a write is a hold, not an outage. Never start another
-device write until the prior device passes every recovery check. This limits
-a window to one update-induced device failure, plus at most one verified
-Class B late return. Under Target Slice W4c
-([#1652](https://github.com/sixtyops/manager/issues/1652), recorded in
-[#1646](https://github.com/sixtyops/manager/issues/1646)), only a verified
-non-impacting tooling fault (Class B) may resume the existing held rollout
-inside the original cutoff—at most once per rollout per window, with any
-later hold closing the window until operator resolution before a later
-window can derive a new automatic plan—when every precondition passes
+device write until the prior device passes every recovery check. Canary/soak
+(`ramp_ordinal == 1`) is strictly serial, limiting a halted serial step to one
+device; post-soak waves (`ramp_ordinal >= 2`) bound concurrent exposure to at
+most one active write per site (`max_concurrent` in `1..=16`). Under Target
+Slice W4c ([#1652](https://github.com/sixtyops/manager/issues/1652), recorded
+in [#1646](https://github.com/sixtyops/manager/issues/1646)), same-window
+resume is capped at one resume per rollout per window—distinct from the count
+of affected devices in a held wave—and is permitted only when every failed
+member in the held wave independently qualifies as a verified Class B tooling
+fault and every precondition passes; any Class A or unresolved member blocks
+resume, and any second hold closes the window until operator resolution before
+a later window can derive a new automatic plan
 ([bounded same-window resume contract](design/manager-agent-wrapper.md#bounded-same-window-resume-contract)).
 "How fast" changes pacing within these limits, not concurrent exposure.
 Manual proof uses the same gates and records an explicit Hold exception.
