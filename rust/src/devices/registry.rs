@@ -62,56 +62,35 @@ pub enum Vendor {
 pub(crate) struct VendorDescriptor {
     pub vendor: Vendor,
     pub id: &'static str,
-    pub aliases: &'static [&'static str],
-    pub label: &'static str,
 }
 
 pub(crate) static VENDORS: &[VendorDescriptor] = &[
     VendorDescriptor {
         vendor: Vendor::Tachyon,
         id: "tachyon",
-        aliases: &["tachyon networks"],
-        label: "Tachyon",
     },
     VendorDescriptor {
         vendor: Vendor::Cambium,
         id: "cambium",
-        aliases: &[],
-        label: "Cambium",
     },
     VendorDescriptor {
         vendor: Vendor::Ubiquiti,
         id: "ubiquiti",
-        aliases: &[],
-        label: "Ubiquiti",
     },
     VendorDescriptor {
         vendor: Vendor::Mikrotik,
         id: "mikrotik",
-        aliases: &[],
-        label: "MikroTik",
     },
 ];
 
 impl Vendor {
-    /// Match a canonical ID or alias without changing stored vendor IDs.
+    /// Match a canonical ID without regard to ASCII case.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         VENDORS
             .iter()
-            .find(|entry| {
-                entry.id.eq_ignore_ascii_case(value)
-                    || entry
-                        .aliases
-                        .iter()
-                        .any(|alias| alias.eq_ignore_ascii_case(value))
-            })
+            .find(|entry| entry.id.eq_ignore_ascii_case(value))
             .map(|entry| entry.vendor)
-    }
-
-    /// Only canonical IDs qualify for model capabilities.
-    fn canonical(value: &str) -> Option<Self> {
-        Self::parse(value).filter(|vendor| vendor.as_str().eq_ignore_ascii_case(value))
     }
 
     #[must_use]
@@ -122,7 +101,7 @@ impl Vendor {
 
 impl std::fmt::Display for Vendor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(VENDORS[*self as usize].label)
+        f.write_str(self.as_str())
     }
 }
 
@@ -308,13 +287,13 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
 /// Return true when `vendor` is a supported vendor. Matching ignores case.
 #[must_use]
 pub fn is_supported_vendor(vendor: &str) -> bool {
-    Vendor::canonical(vendor).is_some()
+    Vendor::parse(vendor).is_some()
 }
 
 /// Find the spec for one `(vendor, model)` pair. Matching ignores case.
 #[must_use]
 pub fn find_model(vendor: &str, model: &str) -> Option<&'static ModelSpec> {
-    let vendor = Vendor::canonical(vendor)?;
+    let vendor = Vendor::parse(vendor)?;
     SUPPORTED_MODELS
         .iter()
         .find(|spec| spec.vendor == vendor && spec.model.eq_ignore_ascii_case(model))
@@ -322,7 +301,7 @@ pub fn find_model(vendor: &str, model: &str) -> Option<&'static ModelSpec> {
 
 /// Iterate every registered model for one vendor. Matching ignores case.
 pub fn models_for_vendor(vendor: &str) -> impl Iterator<Item = &'static ModelSpec> {
-    let vendor = Vendor::canonical(vendor);
+    let vendor = Vendor::parse(vendor);
     SUPPORTED_MODELS
         .iter()
         .filter(move |spec| Some(spec.vendor) == vendor)
@@ -359,10 +338,10 @@ mod tests {
     use crate::read_contract::Role;
 
     #[test]
-    fn vendor_parse_matches_ids_and_aliases_case_insensitively() {
+    fn vendor_parse_matches_only_canonical_ids_case_insensitively() {
         assert_eq!(Vendor::parse("tachyon"), Some(Vendor::Tachyon));
         assert_eq!(Vendor::parse("CaMbIuM"), Some(Vendor::Cambium));
-        assert_eq!(Vendor::parse("Tachyon Networks"), Some(Vendor::Tachyon));
+        assert_eq!(Vendor::parse("Tachyon Networks"), None);
         assert_eq!(find_model("tachyon networks", "TNA-301"), None);
         for value in ["", "  ", "unknown", " tachyon"] {
             assert_eq!(Vendor::parse(value), None);
@@ -377,9 +356,7 @@ mod tests {
             assert_eq!(entry.id, entry.id.to_ascii_lowercase());
             assert_eq!(entry.vendor.as_str(), entry.id);
             assert_eq!(Vendor::parse(entry.vendor.as_str()), Some(entry.vendor));
-            for alias in entry.aliases {
-                assert_eq!(Vendor::parse(alias), Some(entry.vendor));
-            }
+            assert_eq!(entry.vendor.to_string(), entry.id);
         }
     }
 
