@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
+use sqlx::{SqlitePool, migrate::Migrator, sqlite::SqliteConnectOptions};
 use tempfile::TempDir;
 use tokio::sync::watch;
 
@@ -9,7 +9,10 @@ use crate::{
     auth::Admin,
     bootstrap::{inventory::Inventory, storage::MIGRATIONS},
 };
-use crate::{devices::registry, secrets::password::PasswordSource};
+use crate::{
+    devices::registry,
+    secrets::password::{DevicePassword, LocalSeed, PasswordSource, SourceKey},
+};
 
 pub(crate) const ROTATION_TEST_MODEL: &str = "rotation-fixture";
 /// Treat every model as proven. Production uses the registry.
@@ -17,7 +20,7 @@ pub(crate) const PROVEN: ProfileFor = |_, _| Some(registry::DERIVED_PASSWORD_PRO
 pub(crate) const OLD_MARKER: &str = "old-password-marker";
 const SERIAL: &str = "SN-FIXTURE-0001";
 
-async fn pool(path: &Path) -> SqlitePool {
+async fn pool(path: &Path, migrations: &Migrator) -> SqlitePool {
     let pool = SqlitePool::connect_with(
         SqliteConnectOptions::new()
             .filename(path.join("manager.db"))
@@ -25,13 +28,17 @@ async fn pool(path: &Path) -> SqlitePool {
     )
     .await
     .unwrap();
-    MIGRATIONS.run(&pool).await.unwrap();
+    migrations.run(&pool).await.unwrap();
     pool
 }
 
 async fn open(root: &TempDir) -> SecretStore {
+    open_with_migrations(root, &MIGRATIONS).await
+}
+
+async fn open_with_migrations(root: &TempDir, migrations: &Migrator) -> SecretStore {
     SecretStore::open(
-        pool(root.path()).await,
+        pool(root.path(), migrations).await,
         root.path().join("keys"),
         root.path().join("backups"),
     )
@@ -45,8 +52,14 @@ pub(crate) async fn fixture() -> (TempDir, SecretStore) {
 }
 
 pub(crate) async fn fixture_with_key() -> (TempDir, SecretStore, zeroize::Zeroizing<String>) {
+    fixture_with_migrations(&MIGRATIONS).await
+}
+
+async fn fixture_with_migrations(
+    migrations: &Migrator,
+) -> (TempDir, SecretStore, zeroize::Zeroizing<String>) {
     let root = tempfile::tempdir().unwrap();
-    let store = open(&root).await;
+    let store = open_with_migrations(&root, migrations).await;
     let key = store.setup(false).await.unwrap();
     store.verify(&key, &Admin::for_test()).await.unwrap();
     let login = format!(r#"{{"username":"admin","password":"{OLD_MARKER}"}}"#);
@@ -64,6 +77,51 @@ pub(crate) async fn fixture_with_key() -> (TempDir, SecretStore, zeroize::Zeroiz
     .await
     .unwrap();
     (root, store, key)
+}
+
+/// Create real 0050 state, including a committed local allocation and staged NEW.
+pub(crate) async fn legacy_rotation_fixture() -> (
+    TempDir,
+    SecretStore,
+    zeroize::Zeroizing<String>,
+    RotationFence,
+) {
+    let legacy = Migrator::with_migrations(
+        MIGRATIONS
+            .iter()
+            .take_while(|m| m.version <= 50)
+            .cloned()
+            .collect(),
+    );
+    let (root, store, key) = fixture_with_migrations(&legacy).await;
+    let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let seed_id = store.seed_id_in(&mut tx).await.unwrap();
+    sqlx::query("INSERT INTO password_kdf_versions VALUES (?, ?, 'admin', 1)")
+        .bind(&seed_id)
+        .bind(SERIAL)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let password = expected_password(&store, 1).await;
+    let login = format!(r#"{{"username":"admin","password":"{password}"}}"#);
+    store.stage_secret("radio", login.as_bytes()).await.unwrap();
+    let fence = sqlx::query_as(
+        "INSERT INTO password_rotations
+            (device_id, secret_id, old_secret_version, new_secret_version, source, seed_id,
+             slot, purpose, new_version, state, pinned_fingerprint, expected_model,
+             expected_role, expected_serial, expected_firmware, restore_epoch, probe_budget, created_by)
+         VALUES (1, 'radio', 1, 2, 'local', ?1, ?2, 'admin', 1, 'staged',
+             zeroblob(32), ?3, 'ap', ?2, '1.12.3', 0, 2, 'test-admin')
+         RETURNING id, device_id, secret_id, old_secret_version, new_secret_version, restore_epoch",
+    )
+    .bind(seed_id)
+    .bind(SERIAL)
+    .bind(ROTATION_TEST_MODEL)
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    (root, store, key, fence)
 }
 
 pub(crate) fn request(budget: i64) -> RotationRequest<'static> {
@@ -87,8 +145,8 @@ pub(crate) async fn expected_password(store: &SecretStore, version: i64) -> Stri
         .fetch_one(&store.database)
         .await
         .unwrap();
-    let seed = store.local_seed(&seed_id).await.unwrap();
-    seed.derive(SERIAL, ADMIN_PURPOSE, version)
+    LocalSeed { store }
+        .derive(&seed_id, 1, SERIAL, ADMIN_PURPOSE, version)
         .await
         .unwrap()
         .expose()
@@ -112,6 +170,291 @@ async fn audit_text(store: &SecretStore) -> String {
             .await
             .unwrap();
     format!("{rows:?}")
+}
+
+pub(crate) struct TestTransit<'a> {
+    pub(crate) store: &'a SecretStore,
+    pub(crate) key_version: i64,
+    pub(crate) fail: bool,
+    pub(crate) during_derive: Option<&'static str>,
+}
+
+impl PasswordSource for TestTransit<'_> {
+    fn key(&self) -> SourceKey<'_> {
+        SourceKey {
+            kind: "openbao_transit",
+            seed_id: Some("kdf-admin"),
+            key_version: self.key_version,
+        }
+    }
+
+    async fn derive(
+        &self,
+        seed_id: &str,
+        key_version: i64,
+        slot: &str,
+        purpose: &str,
+        version: i64,
+    ) -> Result<DevicePassword, PasswordError> {
+        assert_eq!(
+            (seed_id, key_version, slot, purpose),
+            ("kdf-admin", self.key_version, SERIAL, "admin")
+        );
+        let allocated: i64 = sqlx::query_scalar(
+            "SELECT last_version FROM password_kdf_versions
+             WHERE source = 'openbao_transit' AND seed_id = ? AND key_version = ? AND slot = ? AND purpose = ?",
+        )
+        .bind(seed_id)
+        .bind(key_version)
+        .bind(slot)
+        .bind(purpose)
+        .fetch_one(&self.store.database)
+        .await
+        .unwrap();
+        assert_eq!(allocated, version);
+        assert!(self.store.writes.try_lock().is_ok());
+        if let Some(sql) = self.during_derive {
+            sqlx::query(sql)
+                .execute(&self.store.database)
+                .await
+                .unwrap();
+        }
+        if self.fail {
+            return Err(PasswordError::Unavailable);
+        }
+        DevicePassword::from_digest(&[7; 32])
+    }
+}
+
+#[tokio::test]
+async fn external_source_stages_its_pinned_key_and_keeps_old_active() {
+    let (_root, store) = fixture().await;
+    let source = TestTransit {
+        store: &store,
+        key_version: 3,
+        fail: false,
+        during_derive: None,
+    };
+    let fence = store
+        .stage_with_source(&request(2), PROVEN, &source)
+        .await
+        .unwrap();
+    let tuple: (String, String, i64, String, String, i64) = sqlx::query_as(
+        "SELECT source, seed_id, key_version, slot, purpose, new_version FROM password_rotations",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(
+        tuple,
+        (
+            "openbao_transit".into(),
+            "kdf-admin".into(),
+            3,
+            SERIAL.into(),
+            "admin".into(),
+            1
+        )
+    );
+    assert_eq!(
+        scalar(&store, "SELECT count(*) FROM password_kdf_seeds").await,
+        0
+    );
+    assert_eq!(
+        scalar(&store, "SELECT secret_version FROM devices").await,
+        1
+    );
+    let old: serde_json::Value =
+        serde_json::from_slice(&store.secret_for_device("radio", None).await.unwrap()).unwrap();
+    assert_eq!(old["password"], OLD_MARKER);
+    assert_eq!(
+        staged_password(&store, fence.new_secret_version).await,
+        DevicePassword::from_digest(&[7; 32]).unwrap().expose()
+    );
+    for sql in [
+        "UPDATE password_rotations SET source = 'local'",
+        "UPDATE password_rotations SET key_version = 4",
+        "UPDATE password_kdf_versions SET seed_id = 'other'",
+    ] {
+        assert!(sqlx::query(sql).execute(&store.database).await.is_err());
+    }
+    store
+        .mark_password_dispatched(&fence, "system")
+        .await
+        .unwrap();
+    store
+        .commit_password_cutover(&fence, "system")
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(&store, "SELECT secret_version FROM devices").await,
+        2
+    );
+
+    let changed_key = TestTransit {
+        key_version: 4,
+        ..source
+    };
+    store
+        .stage_with_source(&request(2), PROVEN, &changed_key)
+        .await
+        .unwrap();
+    let versions: (Option<i64>, i64) = sqlx::query_as(
+        "SELECT old_version, new_version FROM password_rotations WHERE state = 'staged'",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(versions, (None, 2));
+}
+
+#[tokio::test]
+async fn external_source_failure_burns_version_without_fallback() {
+    let (_root, store) = fixture().await;
+    let source = TestTransit {
+        store: &store,
+        key_version: 1,
+        fail: true,
+        during_derive: None,
+    };
+    assert!(matches!(
+        store.stage_with_source(&request(2), PROVEN, &source).await,
+        Err(RotationError::Password(PasswordError::Unavailable))
+    ));
+    for sql in [
+        "SELECT count(*) FROM password_rotations",
+        "SELECT count(*) FROM password_kdf_seeds",
+        "SELECT count(*) FROM secret_versions WHERE state = 'pending'",
+    ] {
+        assert_eq!(scalar(&store, sql).await, 0);
+    }
+    assert_eq!(
+        scalar(&store, "SELECT secret_version FROM devices").await,
+        1
+    );
+    assert_eq!(
+        scalar(&store, "SELECT last_version FROM password_kdf_versions").await,
+        1
+    );
+
+    let healthy = TestTransit {
+        fail: false,
+        ..source
+    };
+    store
+        .stage_with_source(&request(2), PROVEN, &healthy)
+        .await
+        .unwrap();
+    assert_eq!(
+        scalar(&store, "SELECT new_version FROM password_rotations").await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn external_source_rechecks_identity_and_restore_epoch_after_derivation() {
+    for change in [
+        "UPDATE devices SET ip = '127.0.0.2'",
+        "INSERT INTO recovery_restores (operation_id, backup_id, generation) VALUES (1, 1, 1)",
+    ] {
+        let (_root, store) = fixture().await;
+        let source = TestTransit {
+            store: &store,
+            key_version: 1,
+            fail: false,
+            during_derive: Some(change),
+        };
+        assert!(matches!(
+            store.stage_with_source(&request(2), PROVEN, &source).await,
+            Err(RotationError::Stale)
+        ));
+        assert_eq!(
+            scalar(&store, "SELECT last_version FROM password_kdf_versions").await,
+            1
+        );
+        assert_eq!(
+            scalar(&store, "SELECT count(*) FROM password_rotations").await,
+            0
+        );
+        assert_eq!(
+            scalar(
+                &store,
+                "SELECT count(*) FROM secret_versions WHERE state = 'pending'"
+            )
+            .await,
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_source_refuses_a_seed_replaced_under_the_same_id() {
+    let (_root, store) = fixture().await;
+    let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let seed_id = store.seed_id_in(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let secret_id = format!("kdf-seed:{seed_id}");
+    let version = store
+        .stage_secret(&secret_id, b"synthetic-replacement")
+        .await
+        .unwrap();
+    store.verify_secret(&secret_id, version).await.unwrap();
+    assert!(matches!(
+        store.stage_with_profile(&request(2), PROVEN).await,
+        Err(RotationError::Password(PasswordError::Unavailable))
+    ));
+    assert_eq!(
+        scalar(&store, "SELECT last_version FROM password_kdf_versions").await,
+        1
+    );
+    assert_eq!(
+        scalar(&store, "SELECT count(*) FROM password_rotations").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn migration_0051_preserves_unresolved_local_rotation_and_locks() {
+    let (_root, store, _key, fence) = legacy_rotation_fixture().await;
+    MIGRATIONS.run(&store.database).await.unwrap();
+    let tuple: (String, i64, i64, String) = sqlx::query_as(
+        "SELECT source, key_version, new_version, state FROM password_rotations WHERE id = ?",
+    )
+    .bind(fence.id)
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(tuple, ("local".into(), 1, 1, "staged".into()));
+    assert_eq!(
+        scalar(&store, "SELECT last_version FROM password_kdf_versions").await,
+        1
+    );
+    assert_eq!(
+        staged_password(&store, 2).await,
+        expected_password(&store, 1).await
+    );
+    assert!(store.stage_secret("radio", b"{}").await.is_err());
+    for sql in [
+        "UPDATE devices SET ip = '127.0.0.2'",
+        "UPDATE devices SET secret_id = 'other'",
+        "UPDATE devices SET secret_version = 2",
+        "DELETE FROM devices",
+    ] {
+        assert!(sqlx::query(sql).execute(&store.database).await.is_err());
+    }
+    store
+        .mark_password_dispatched(&fence, "system")
+        .await
+        .unwrap();
+    store
+        .commit_password_cutover(&fence, "system")
+        .await
+        .unwrap();
+    store.stage_with_profile(&request(2), PROVEN).await.unwrap();
+    assert_eq!(
+        scalar(&store, "SELECT max(new_version) FROM password_rotations").await,
+        2
+    );
 }
 
 #[tokio::test]

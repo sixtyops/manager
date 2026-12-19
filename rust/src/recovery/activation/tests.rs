@@ -1114,3 +1114,115 @@ async fn restore_refuses_password_rotations_that_would_lose_a_candidate() {
             .unwrap();
     assert_eq!(versions, (Some(1), 2));
 }
+
+#[tokio::test]
+async fn restore_0050_backup_keeps_local_tuple_and_larger_counter() {
+    let (_root, store, key, fence) = rotation::legacy_rotation_fixture().await;
+    let admin = Admin::for_test();
+    seed_admin(&store).await;
+    store
+        .mark_password_dispatched(&fence, "system")
+        .await
+        .unwrap();
+    store
+        .commit_password_cutover(&fence, "system")
+        .await
+        .unwrap();
+    store.export(11, admin.clone()).await.unwrap();
+
+    crate::bootstrap::storage::MIGRATIONS
+        .run(&store.database)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE password_kdf_versions SET last_version = 5")
+        .execute(&store.database)
+        .await
+        .unwrap();
+    store.activate(11, 21, Some(key), &admin).await.unwrap();
+    let rotation: (String, i64, i64, String) =
+        sqlx::query_as("SELECT source, key_version, new_version, state FROM password_rotations")
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    assert_eq!(rotation, ("local".into(), 1, 1, "succeeded".into()));
+    let allocation: (String, i64, i64) =
+        sqlx::query_as("SELECT source, key_version, last_version FROM password_kdf_versions")
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+    assert_eq!(allocation, ("local".into(), 1, 5));
+    let current: serde_json::Value =
+        serde_json::from_slice(&store.secret_for_device("radio", None).await.unwrap()).unwrap();
+    assert_eq!(
+        current["password"],
+        rotation::expected_password(&store, 1).await
+    );
+}
+
+#[tokio::test]
+async fn restore_external_source_preserves_key_identity_and_burned_version() {
+    let (_root, store, key) = rotation::fixture_with_key().await;
+    let admin = Admin::for_test();
+    seed_admin(&store).await;
+    let source = rotation::TestTransit {
+        store: &store,
+        key_version: 3,
+        fail: false,
+        during_derive: None,
+    };
+    store.export(11, admin.clone()).await.unwrap();
+    let fence = store
+        .stage_with_source(&rotation::request(2), rotation::PROVEN, &source)
+        .await
+        .unwrap();
+    store.export(12, admin.clone()).await.unwrap();
+    assert!(matches!(
+        store.activate(11, 21, Some(key.clone()), &admin).await,
+        Err(RestoreError::ActiveAttempt)
+    ));
+    store
+        .mark_password_dispatched(&fence, "system")
+        .await
+        .unwrap();
+    store
+        .commit_password_cutover(&fence, "system")
+        .await
+        .unwrap();
+    let current = store.secret_for_device("radio", None).await.unwrap();
+    store.export(13, admin.clone()).await.unwrap();
+    let failing = rotation::TestTransit {
+        fail: true,
+        ..source
+    };
+    assert!(
+        store
+            .stage_with_source(&rotation::request(2), rotation::PROVEN, &failing)
+            .await
+            .is_err()
+    );
+    for (backup, operation) in [(12, 22), (11, 23)] {
+        assert!(matches!(
+            store
+                .activate(backup, operation, Some(key.clone()), &admin)
+                .await,
+            Err(RestoreError::ActiveAttempt)
+        ));
+    }
+    store.activate(13, 24, Some(key), &admin).await.unwrap();
+    let tuple: (String, String, i64, i64, i64) = sqlx::query_as(
+        "SELECT r.source, r.seed_id, r.key_version, r.new_version, a.last_version
+         FROM password_rotations r JOIN password_kdf_versions a
+           USING (source, seed_id, key_version, slot, purpose)",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(
+        tuple,
+        ("openbao_transit".into(), "kdf-admin".into(), 3, 1, 2)
+    );
+    assert_eq!(
+        *store.secret_for_device("radio", None).await.unwrap(),
+        *current
+    );
+}
