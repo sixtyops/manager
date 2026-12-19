@@ -14,6 +14,15 @@ use sqlx::FromRow;
 use crate::{recovery::SecretStore, snapshots::SnapshotError};
 
 use super::{Action, MAX_EVIDENCE_AGE_MS, Managed, Observed, ObservedSource, Status, classify};
+use crate::auth::Vendor;
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::enum_glob_use,
+        reason = "Connector lint counts explicit vendor variants as driver paths"
+    )
+)]
+use crate::auth::Vendor::*;
 use crate::auth::standards::capability::ChangeClass;
 
 #[derive(FromRow)]
@@ -300,27 +309,27 @@ fn extract(vendor: &str, field: &str, config: &Value) -> Option<Value> {
     } else {
         (config, config)
     };
-    let vendor = vendor.to_ascii_lowercase();
-    let path = match (vendor.as_str(), field) {
-        ("tachyon", "ntp") => "/services/ntp/servers/0",
-        ("tachyon", "syslog")
+    let vendor = Vendor::parse(vendor)?;
+    let path = match (vendor, field) {
+        (Tachyon, "ntp") => "/services/ntp/servers/0",
+        (Tachyon, "syslog")
             if value.pointer("/services/remote_syslog/enabled") != Some(&Value::Bool(false)) =>
         {
             "/services/remote_syslog/server"
         }
-        ("tachyon", "snmp")
+        (Tachyon, "snmp")
             if value.pointer("/services/snmp/enabled") != Some(&Value::Bool(false))
                 && value.pointer("/services/snmp/v2/ro/enabled") != Some(&Value::Bool(false)) =>
         {
             "/services/snmp/v2/ro/community"
         }
-        ("cambium", "ntp") => {
+        (Cambium, "ntp") => {
             return nonempty(
                 root.get("systemNtpServerPrimaryIP")
                     .or_else(|| root.pointer("/device_props/systemNtpServerPrimaryIP")),
             );
         }
-        ("cambium", "syslog")
+        (Cambium, "syslog")
             if root
                 .get("syslogServerTypeFirst")
                 .or_else(|| root.pointer("/device_props/syslogServerTypeFirst"))
@@ -332,37 +341,37 @@ fn extract(vendor: &str, field: &str, config: &Value) -> Option<Value> {
                     .or_else(|| root.pointer("/device_props/syslogServerIPFirst")),
             );
         }
-        ("cambium", "snmp") => {
+        (Cambium, "snmp") => {
             return nonempty(
                 root.get("snmpReadOnlyCommunity")
                     .or_else(|| root.pointer("/device_props/snmpReadOnlyCommunity")),
             );
         }
-        ("ubiquiti", "ntp")
+        (Ubiquiti, "ntp")
             if root.pointer("/services/ntpClient/enabled") != Some(&Value::Bool(false)) =>
         {
             "/services/ntpClient/server"
         }
-        ("ubiquiti", "syslog")
+        (Ubiquiti, "syslog")
             if root.pointer("/services/systemLog/enabled") != Some(&Value::Bool(false)) =>
         {
             "/services/systemLog/remoteIp"
         }
-        ("ubiquiti", "snmp")
+        (Ubiquiti, "snmp")
             if root.pointer("/services/snmpAgent/enabled") != Some(&Value::Bool(false)) =>
         {
             "/services/snmpAgent/community"
         }
-        _ => return extract_core(&vendor, field, root),
+        _ => return extract_core(vendor, field, root),
     };
     nonempty(value.pointer(path))
 }
 
 /// Read timezone, DNS, client isolation, and HTTPS-only. Fields without a
 /// proven export shape stay unknown.
-fn extract_core(vendor: &str, field: &str, root: &Value) -> Option<Value> {
+fn extract_core(vendor: Vendor, field: &str, root: &Value) -> Option<Value> {
     match (vendor, field) {
-        ("cambium", "dns") => {
+        (Cambium, "dns") => {
             // Firmware 5.10.3+ exports bridge-mode DNS. Other ePMP timezone,
             // isolation, and web-service keys have unproven value shapes.
             ip_list(
@@ -378,7 +387,7 @@ fn extract_core(vendor: &str, field: &str, root: &Value) -> Option<Value> {
                 .filter(|server| server.as_str() != Some("")),
             )
         }
-        ("tachyon", "timezone") => {
+        (Tachyon, "timezone") => {
             let time = root.pointer("/system/time")?;
             let path = if time.get("use_adv_tz")?.as_bool()? {
                 "/adv_tz"
@@ -387,7 +396,7 @@ fn extract_core(vendor: &str, field: &str, root: &Value) -> Option<Value> {
             };
             nonempty(time.pointer(path))
         }
-        ("tachyon", "dns") => {
+        (Tachyon, "dns") => {
             let wan = root.pointer("/network/zones/wan")?;
             match wan.get("mode")?.as_str()? {
                 "static" => {}
@@ -396,8 +405,8 @@ fn extract_core(vendor: &str, field: &str, root: &Value) -> Option<Value> {
             }
             ip_list(wan.get("dns")?.as_array()?.iter())
         }
-        ("ubiquiti", "dns") => ip_list(root.pointer("/network/dnsServers")?.as_array()?.iter()),
-        ("ubiquiti", "client_isolation") => {
+        (Ubiquiti, "dns") => ip_list(root.pointer("/network/dnsServers")?.as_array()?.iter()),
+        (Ubiquiti, "client_isolation") => {
             // Wave stores isolation per AP-mode interface; a mixed device never matches.
             let flags = root
                 .pointer("/wireless/interfaces")?

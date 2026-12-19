@@ -18,6 +18,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use thiserror::Error;
 use tokio::sync::{Semaphore, broadcast};
 
+use crate::devices::registry::Vendor;
 use limits::Limits;
 pub(crate) use settings::{parse_slack_webhook, slack_webhook};
 pub(crate) use socket::SocketSession;
