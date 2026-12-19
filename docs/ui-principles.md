@@ -99,3 +99,129 @@ After resume, Manager checks that device first.
 Keep Global Stop and held work visible. Stop blocks new writes. Cutoff stops
 new starts. Both let active recovery finish. Never offer an action that
 bypasses a failed gate or reopens a failed window.
+
+## Visual guidelines
+
+These rules shipped in Fleet and Firmware Progress in
+[#1626](https://github.com/sixtyops/manager/pull/1626). Apply them to every
+list of comparable records. Tokens live in `:root` of
+[console.css](../web/src/routes/console.css). The shared phone grid is
+`.device-grid`. Sources: Apple HIG typography and layout, Material lists,
+IBM Carbon data tables, NN/g proximity, WCAG 2.2.
+
+### Type scale
+
+Use four levels. Rank by size, weight and color. Do not add a fifth level
+to a record.
+
+| Level | Content | Size | Weight | Color | Token |
+| --- | --- | ---: | ---: | --- | --- |
+| Primary | Hostname, or the role when the hostname is empty | 15px | 500 | `--ink` | `--device-title` |
+| Secondary | IP link | 13px (14px on desktop) | 400 | `--iris` | `--device-meta` |
+| Supporting | Model, firmware, result | 13px | 400 | `--muted` | `--device-meta` |
+| Metadata | Role (AP, CPE, SWITCH) | 11px | 500, 0.04em tracking | `--muted` | — |
+
+- Reserve bold (600 and up) for site headings, counts and critical states
+  such as failed, held and Global Stop.
+- IP links have no underline at rest, a trailing ↗ (12px, `aria-hidden`)
+  and an underline on hover only. Keep every IP in one column. Widen the
+  column to 156px (`--ip-width`) when any address carries an HTTP prefix.
+- Keep inputs at 16px to prevent zoom on phones.
+
+### Alignment grid
+
+Use fixed keylines. Variable device content never moves a neighbor.
+
+Phone (760px and narrower), `.device-grid`:
+`28px | minmax(0, 1fr) | clamp(122px, 35vw, 174px) | 44px`, two rows of at
+least 44px, line height 20px.
+
+| Column | Token | Holds |
+| --- | --- | --- |
+| Leading icon, 28px | `--device-icon` | Health or vendor mark on one centerline |
+| Primary, flexible | — | Line 1 hostname, line 2 model; one left edge |
+| Value | `--device-value` | Line 1 IP, line 2 firmware; right-aligned, one right edge |
+| Trailing, 44px | `--device-action` | Chevron centered across both lines; Snooze on line 2 |
+
+Desktop (761px and wider), Fleet:
+`minmax(0, 1fr) 134px var(--ip-width, 134px) 160px 44px 66px 44px 44px` for
+name, model, IP, firmware, signals, Trust, Snooze and chevron. Column gap 8px.
+
+- Hostname and model share a left edge. IP and firmware share a right edge.
+- Leading icons share a centerline. The chevron stays vertically centered.
+- Roles, warnings, Trust buttons, missing values and nested CPE indents
+  never shift other columns. Put a long warning on a third line that spans
+  the grid.
+- Right-align numbers and versions. Tabular figures are on by default.
+
+### Edge buffers and proximity
+
+Keep space inside a record tighter than space between records. Readers group
+by proximity, so records need no extra borders.
+
+| Measure | Value | Token |
+| --- | ---: | --- |
+| Inset from container wall to icon or text | 12px | `--device-inset` |
+| Icon to text | 8px | — |
+| Between text columns | 12px minimum | — |
+| Between the two lines | 4px | `--device-gap` |
+| Above line 1 and below line 2 | 20px | — |
+| Divider | 1px `--line` | — |
+| Record height | 88px (2 × 44px) | — |
+
+- Inter-record separation (padding plus divider) is at least 3× the
+  intra-record gap.
+- Badges and alerts sit in the signals area on line 2, single line with
+  ellipsis, at most 60% of the line width.
+
+### Narrow screens (320 to 466px)
+
+- Support 320 CSS px with no horizontal scroll. An ordinary record takes
+  exactly two lines at default text size.
+- Reduce in this order: drop decorative icons and repeated labels; at
+  430px and narrower hide the role visually when a hostname exists (keep
+  it for screen readers) and replace status words with the status icon;
+  truncate hostname and model with an ellipsis; keep the complete IP and
+  running version.
+- Tap or keyboard-activate a record to reveal hidden fields (IP address,
+  starting version, elapsed time) as label and value pairs under the row.
+  Scroll an expanded record above the bottom navigation. Hover shows the
+  same values through `title`. Never make hover the only path
+  (WCAG 1.4.13).
+- Move a primary action such as Trust to its own full-width third line at
+  430px and narrower.
+- Targets are 44 × 44px (WCAG 2.5.5). Normal text contrast is 4.5:1;
+  boundaries and icons 3:1. Text at 200% keeps every function. The focus
+  ring is 3px `--iris`, inset.
+
+### Icons and secondary actions
+
+- Sizes: leading health 20px (stroke 2.2), vendor mark 21px, model icon
+  18px on desktop and 20px on phones, inline version and status icons 16px,
+  chevron 16px.
+- One meaning per icon on every screen: `verified` success, `warning`
+  failed, `hold` held, `timing` waiting or cutoff, `lock` armed, `target`
+  target version, `chev` details.
+- Hide secondary row actions such as Snooze until row hover or
+  focus-within. Show them on touch devices (`hover: none`) and while
+  active. Give them a fixed 44px column so they never shift content.
+- Popovers such as Filters are nonmodal. Anchor them under the trigger.
+  Close on pointer down outside, Escape and focus leaving. Set
+  `aria-expanded` on the trigger. Keep confirmations in a named modal
+  `dialog` that closes on Escape or a backdrop press (`dismissOutside`)
+  except while busy.
+
+### Visual acceptance
+
+Check at 320, 375, 430, 466, 890 and 1440px in light and dark.
+
+- Corresponding text edges align within 1px across records.
+- Ordinary records are two lines. Hidden fields open by tap and keyboard.
+- The gap inside a record is visibly smaller than the gap between records.
+  All rows share one inset.
+- Long names, missing hostnames, warnings, Trust and nested CPEs keep the
+  grid. No IP is clipped, including HTTP addresses.
+
+The compiled browser tests in
+[test_ui_browser_gate.py](../acceptance/ui/test_ui_browser_gate.py) measure
+these for Fleet and Progress. Extend them for each new screen.
