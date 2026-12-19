@@ -926,6 +926,39 @@ fn verified_probe(pin: [u8; 32], serial: &str, mac: &str) -> cpe_onboarding::New
     }
 }
 
+#[test]
+fn cpe_network_probe_requires_private_or_cgnat_address_distinct_from_bind_ip() {
+    let bind_ip = Some("::ffff:10.0.0.9".parse().unwrap());
+    for ip in [
+        "198.51.100.10",
+        "169.254.169.254",
+        "127.0.0.1",
+        "::ffff:127.0.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "10.0.0.9",
+        "fd00::1",
+    ] {
+        assert!(
+            super::cpe_management_address(ip.parse().unwrap(), bind_ip).is_none(),
+            "{ip}"
+        );
+    }
+    for ip in [
+        "10.0.0.8",
+        "172.31.2.3",
+        "192.168.1.1",
+        "100.64.0.1",
+        "100.127.255.254",
+    ] {
+        assert!(
+            super::cpe_management_address(ip.parse().unwrap(), bind_ip).is_some(),
+            "{ip}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn trusted_ap_poll_onboards_new_cpe_with_captured_pin() {
     let (_root, database, inventory, ap) = onboarding_fixture().await;
@@ -1733,10 +1766,14 @@ async fn https_disabled_poll_saves_last_error_then_clears_when_https_returns() {
 
 #[tokio::test]
 async fn ssh_only_discovery_and_key_change_stay_on_the_approved_endpoint() {
-    use crate::{read_contract::Role, ssh::tests::Fake};
+    use crate::ssh::tests::Fake;
+    check_ssh_discovery(Fake::routeros(), "CHR").await;
+    check_ssh_discovery(Fake::hex_s(), "E60iUGS").await;
+}
 
+async fn check_ssh_discovery(fake: crate::ssh::tests::Fake, model: &str) {
+    use crate::read_contract::Role;
     let (_root, database, inventory, _) = onboarding_fixture().await;
-    let fake = Fake::routeros();
     let (ssh, pin) = fake.serve("SSH-2.0-ROSSSH").await;
     let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     http.set_nonblocking(true).unwrap();
@@ -1767,7 +1804,7 @@ async fn ssh_only_discovery_and_key_change_stay_on_the_approved_endpoint() {
     let (_, result) = observe(&inventory, &device, deadline).await;
     assert!(
         matches!(result, PollResult::Verified { discovered: Some(found), .. }
-        if found.role == Role::Router && found.vendor == "mikrotik" && found.model == "CHR")
+        if found.role == Role::Router && found.vendor == "mikrotik" && found.model == model)
     );
     assert_eq!(fake.logins.load(Ordering::Relaxed), 1);
 
@@ -1816,4 +1853,119 @@ async fn tls_refusal_and_pinned_transport_failure_never_probe_ssh_or_http() {
         assert!(matches!(result, PollResult::Failed(ReadError::Transport)));
     }
     assert!(matches!(other.accept(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+#[tokio::test]
+async fn cambium_ap_recognizes_and_relocates_its_cpe_after_site_sync() {
+    use crate::cambium::tests::Fake;
+    let (_root, database, inventory, _) = onboarding_fixture().await;
+    sqlx::raw_sql(
+        "UPDATE sites SET name = 'Unassigned';
+        UPDATE devices SET vendor = 'Cambium', model = 'ePMP AX';",
+    )
+    .execute(database.pool())
+    .await
+    .unwrap();
+    let ap_radio = Fake::start("AP", "moving_peer");
+    let cpe_radio = Fake::start("SM", "status_mac");
+    let ap = inventory.poll_device(1, 0).await.unwrap().unwrap();
+    let ap_pin = ap_radio.discover(&ap.expected()).await;
+    let mut expected = ap.expected();
+    expected.role = crate::read_contract::Role::Cpe;
+    let pin = cpe_radio.discover(&expected).await;
+    let mut saved_id = None;
+    for round in 1..=3 {
+        let ap = inventory.poll_device(1, 0).await.unwrap().unwrap();
+        let ReadOutcome::Verified { identity, .. } = ap_radio
+            .poll(&ap.expected(), Some(ap_pin))
+            .await
+            .unwrap()
+            .outcome
+        else {
+            unreachable!()
+        };
+        let peers = identity.peers.unwrap();
+        let counts = super::peers::reconcile_ap_peers_counted(
+            &inventory,
+            &ap,
+            &peers,
+            Instant::now() + Duration::from_secs(10),
+            |target, _| {
+                assert_eq!(round, 3);
+                assert_eq!(target.ip, "192.0.2.20");
+                assert_eq!(target.pinned_fingerprint.as_deref(), Some(pin.as_slice()));
+                let radio = &cpe_radio;
+                async move {
+                    Ok(radio
+                        .poll(&target.expected(), Some(pin))
+                        .await
+                        .unwrap()
+                        .outcome)
+                }
+            },
+            |_, _| async {
+                assert_eq!(round, 1);
+                let ReadOutcome::Verified {
+                    identity,
+                    observed_at,
+                } = cpe_radio.poll(&expected, Some(pin)).await.unwrap().outcome
+                else {
+                    unreachable!()
+                };
+                assert_eq!(identity.interface_macs, ["02:aa:00:00:00:01"]);
+                cpe_onboarding::NewPeerProbe::Verified {
+                    pin,
+                    identity,
+                    discovered: None,
+                    observed_at,
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(counts.onboarded, usize::from(round == 1));
+        assert_eq!(counts.already_known, usize::from(round > 1));
+        assert_eq!(counts.skipped_blocked, 0);
+        assert_eq!(counts.relocated, usize::from(round == 3));
+        if round == 1 {
+            saved_id = Some(sync_cambium_site(&database, ap.id).await);
+        }
+        let rows: Vec<(i64, String, i64, String)> = sqlx::query_as(
+            "SELECT d.id, d.ip, d.parent_device_id, s.name FROM devices d
+             JOIN sites s ON s.id = d.site_id WHERE d.role = 'cpe'",
+        )
+        .fetch_all(database.pool())
+        .await
+        .unwrap();
+        let ip = if round == 3 {
+            "192.0.2.20"
+        } else {
+            "192.0.2.10"
+        };
+        assert_eq!(
+            rows,
+            [(saved_id.unwrap(), ip.into(), ap.id, "tw-35".into())]
+        );
+    }
+}
+
+async fn sync_cambium_site(database: &Database, ap_id: i64) -> i64 {
+    let id: i64 = sqlx::query_scalar("SELECT id FROM devices WHERE role = 'cpe'")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+
+    let mut tx = database.pool().begin().await.unwrap();
+    for (device, location) in [(id, "other"), (ap_id, "tw-35")] {
+        crate::snapshots::apply_radio_identity(
+            &mut tx,
+            device,
+            "cambium",
+            &serde_json::json!({"snmpSystemLocation": location}),
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    id
 }

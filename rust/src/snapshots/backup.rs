@@ -1,3 +1,5 @@
+#[cfg(feature = "bench")]
+mod access;
 mod alert;
 mod schedule;
 
@@ -19,6 +21,7 @@ use zeroize::Zeroizing;
 use crate::{
     auth::{self, AuthError},
     bootstrap::write_gate::SharedWritePermit,
+    devices::registry::SUPPORTED_MODELS,
     queue::{
         ClaimWriter, ClockReading, Lease, LeaseRequest, Queue, QueueError,
         backup::{BackupFailure, BackupOutcome, BackupStatus},
@@ -79,6 +82,8 @@ struct Login {
 
 #[derive(Clone)]
 pub(crate) struct Backups {
+    #[cfg(feature = "bench")]
+    access: Option<access::Scope>,
     store: SecretStore,
     queue: Arc<Queue<ClaimWriter>>,
     workers: Arc<Semaphore>,
@@ -96,6 +101,8 @@ impl Backups {
         utc_ms: impl Fn() -> i64 + Send + Sync + 'static,
     ) -> Self {
         Self {
+            #[cfg(feature = "bench")]
+            access: access::Scope::configured(),
             store,
             queue,
             workers: Arc::new(Semaphore::new(4)),
@@ -159,6 +166,32 @@ impl Backups {
         }
     }
 
+    async fn select_target(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        ip: IpAddr,
+        operation: &str,
+    ) -> sqlx::Result<Option<Device>> {
+        #[cfg(not(feature = "bench"))]
+        let _ = operation;
+        #[cfg(feature = "bench")]
+        if operation
+            .rsplit(':')
+            .next()
+            .is_some_and(|key| key.starts_with("hex-access-"))
+        {
+            if self
+                .access
+                .as_ref()
+                .is_none_or(|scope| scope.address.ip() != ip)
+            {
+                return Ok(None);
+            }
+            return access::target(conn, ip).await;
+        }
+        target(conn, ip).await
+    }
+
     pub(super) async fn start(
         self,
         ip: IpAddr,
@@ -172,7 +205,8 @@ impl Backups {
             BackupStatus::Pending => return Ok(None),
             BackupStatus::Missing | BackupStatus::Retryable => {}
         }
-        let device = target(&mut *self.store.database.acquire().await?, ip)
+        let device = self
+            .select_target(&mut *self.store.database.acquire().await?, ip, &key)
             .await?
             .filter(|device| device.id == id)
             .ok_or(Error::Unverified)?;
@@ -213,7 +247,7 @@ impl Backups {
                 let export = tokio::select! {
                     biased;
                     _ = stopping.wait_for(Option::is_some) => None,
-                    result = timeout_at(read_deadline, self.read(ip, &device, read_deadline)) =>
+                    result = timeout_at(read_deadline, self.read(ip, &device, read_deadline, &key)) =>
                         Some(result.unwrap_or(Err(BackupFailure::Deadline))),
                 };
                 let Some(export) = export else {
@@ -239,6 +273,7 @@ impl Backups {
         ip: IpAddr,
         device: &Device,
         deadline: Instant,
+        key: &str,
     ) -> Result<Map<String, Value>, BackupFailure> {
         let bytes = self
             .store
@@ -252,7 +287,8 @@ impl Backups {
             .acquire()
             .await
             .map_err(|_| BackupFailure::ReadFailed)?;
-        if target(&mut conn, ip)
+        if self
+            .select_target(&mut conn, ip, key)
             .await
             .map_err(|_| BackupFailure::ReadFailed)?
             .as_ref()
@@ -282,6 +318,15 @@ impl Backups {
             password: &login.password,
         };
         let result = match device.vendor.to_ascii_lowercase().as_str() {
+            #[cfg(feature = "bench")]
+            "mikrotik" => {
+                return self
+                    .access
+                    .as_ref()
+                    .ok_or(BackupFailure::DeviceChanged)?
+                    .read(target, &credential)
+                    .await;
+            }
             "tachyon" => {
                 return read_config(target, &credential)
                     .await
@@ -302,24 +347,7 @@ impl Backups {
             _ => return Err(BackupFailure::ReadFailed),
         }
         .ok_or(BackupFailure::ReadFailed)?;
-        let mut native: Value =
-            serde_json::from_slice(&result).map_err(|_| BackupFailure::InvalidExport)?;
-        if device.vendor.eq_ignore_ascii_case("cambium") {
-            native = native
-                .get("device_props")
-                .cloned()
-                .ok_or(BackupFailure::InvalidExport)?;
-        }
-        let Value::Object(native) = native else {
-            return Err(BackupFailure::InvalidExport);
-        };
-        Ok(Map::from_iter([
-            (
-                "_manager_vendor".to_owned(),
-                Value::String(device.vendor.to_ascii_lowercase()),
-            ),
-            ("native".to_owned(), Value::Object(native)),
-        ]))
+        super::native_export(&device.vendor, &result).map_err(|_| BackupFailure::InvalidExport)
     }
 
     async fn complete(
@@ -372,23 +400,31 @@ impl Backups {
     ) -> Result<(), Error> {
         let _write = self.store.writes.lock().await;
         let mut tx = self.store.database.begin_with("BEGIN IMMEDIATE").await?;
-        let export = if target(&mut tx, ip).await?.as_ref() == Some(device) {
+        let export = if self.select_target(&mut tx, ip, key).await?.as_ref() == Some(device) {
             export
         } else {
             Err(BackupFailure::DeviceChanged)
         };
         let outcome = match export {
-            Ok(export) => match self
-                .store
-                .save_config_snapshot(&mut tx, device.id, self.clock().utc_ms, export)
-                .await
-            {
-                Ok(decision) => BackupOutcome::Saved(decision),
-                Err(SnapshotError::Unsupported) => BackupOutcome::Failed {
-                    code: BackupFailure::InvalidExport,
-                },
-                Err(error) => return Err(error.into()),
-            },
+            Ok(export) => {
+                let at = self.clock().utc_ms;
+                let saved = match device.vendor.as_str() {
+                    #[cfg(feature = "bench")]
+                    "mikrotik" => access::save(&self.store, &mut tx, device.id, at, export).await,
+                    _ => {
+                        self.store
+                            .save_config_snapshot(&mut tx, device.id, at, export)
+                            .await
+                    }
+                };
+                match saved {
+                    Ok(decision) => BackupOutcome::Saved(decision),
+                    Err(SnapshotError::Unsupported) => BackupOutcome::Failed {
+                        code: BackupFailure::InvalidExport,
+                    },
+                    Err(error) => return Err(error.into()),
+                }
+            }
             Err(code) => BackupOutcome::Failed { code },
         };
         self.queue
@@ -397,7 +433,9 @@ impl Backups {
         let action = match &outcome {
             BackupOutcome::Saved(_) => "backup.saved",
             BackupOutcome::Failed { .. } => {
-                alert::record_failure(&mut tx, device.id).await?;
+                if device.role != Role::Router {
+                    alert::record_failure(&mut tx, device.id).await?;
+                }
                 "backup.failed"
             }
         };
@@ -443,16 +481,51 @@ fn report_task(result: &Result<(), tokio::task::JoinError>) {
     }
 }
 
+/// Backup eligibility generated from the model registry: one clause per
+/// `supports_backup` model and its roles. `column` prefixes each device
+/// column, for example `"d."`. Register a model there; do not edit this.
+fn backup_eligibility(column: &str) -> String {
+    let clauses: Vec<String> = SUPPORTED_MODELS
+        .iter()
+        .filter(|spec| spec.supports_backup)
+        .map(|spec| {
+            let roles: Vec<String> = spec
+                .roles
+                .iter()
+                .map(|role| format!("'{}'", role.key()))
+                .collect();
+            format!(
+                "({column}vendor = '{}' COLLATE NOCASE AND {column}model = '{}' COLLATE NOCASE AND {column}role IN ({}))",
+                spec.vendor,
+                spec.model,
+                roles.join(", "),
+            )
+        })
+        .collect();
+    if clauses.is_empty() {
+        return "0".to_owned();
+    }
+    format!("({})", clauses.join(" OR "))
+}
+
+/// Wrap `before` and `after` around the generated backup eligibility filter.
+/// Callers pass literals and the filter comes from registry constants, so the
+/// string holds no external input.
+fn backup_sql(before: &str, column: &str, after: &str) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(format!("{before}{}{after}", backup_eligibility(column)))
+}
+
 async fn target(conn: &mut sqlx::SqliteConnection, ip: IpAddr) -> sqlx::Result<Option<Device>> {
-    sqlx::query_as(
+    sqlx::query_as(backup_sql(
         "SELECT id, vendor, site_id, model, role, poll_revision, secret_id, secret_version,
                 verified_serial, pinned_fingerprint
          FROM devices JOIN secret_versions USING (secret_id)
-         WHERE ip = ? AND role IN ('ap', 'cpe')
-           AND vendor IN ('tachyon', 'cambium', 'ubiquiti') COLLATE NOCASE AND pending_fingerprint IS NULL
+         WHERE ip = ? AND ",
+        "",
+        " AND pending_fingerprint IS NULL
            AND pinned_fingerprint IS NOT NULL AND length(verified_serial) > 0
            AND version = secret_version AND state = 'verified'",
-    )
+    ))
     .bind(ip.to_string())
     .fetch_optional(conn)
     .await

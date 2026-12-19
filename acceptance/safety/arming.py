@@ -5,7 +5,8 @@ import hashlib
 import json
 import os
 import sqlite3
-from datetime import date, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives import hashes
@@ -13,8 +14,17 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography import x509
 from cryptography.x509.oid import NameOID
-from datetime import datetime, timedelta, timezone
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+
+@dataclass
+class _TestKey:
+    private_key: ec.EllipticCurvePrivateKey
+    credential_id: bytes
+    sign_count: int = 0
+
+
+_keys: dict[str, _TestKey] = {}
 
 
 def _b64(value):
@@ -49,21 +59,20 @@ def _authenticator_data(origin, flags, credential_id=None, count=0, public_key_s
 
 
 def arm_job(client, database_path, job_id, window_key):
-    """Register a generated test key and arm the job's durable intent digest."""
+    """Arm the job's durable intent digest with the target's test key."""
     requested = date.fromisoformat(window_key)
     for offset in (-1, 0, 1):
         _arm_window(client, database_path, job_id, (requested + timedelta(days=offset)).isoformat())
 
 
 def arm_firmware_attempt(client, plan_digest, window_key):
-    """Register a test key and arm one exact firmware attempt and window."""
+    """Arm one firmware attempt and window with the target's test key."""
     _arm_window(client, None, None, window_key, plan_digest_override=plan_digest)
 
 
-def _arm_window(client, database_path, job_id, window_key, *, plan_digest_override=None):
-    origin = str(client.base_url).rstrip("/")
+def _register_key(client, origin):
     key = ec.generate_private_key(ec.SECP256R1())
-    credential_id = hashlib.sha256(f"acceptance-key-{job_id}-{window_key}".encode()).digest()
+    credential_id = os.urandom(32)
     challenge = client.post("/api/arming/keys/challenge")
     assert challenge.status_code == 200, (challenge.status_code, challenge.text)
     client_json = _client_data("webauthn.create", challenge.json()["challenge"], origin)
@@ -94,6 +103,17 @@ def _arm_window(client, database_path, job_id, window_key, *, plan_digest_overri
         "label": "Acceptance test key",
     })
     assert registered.status_code == 200, registered.text
+    return _TestKey(key, credential_id)
+
+
+def _arm_window(client, database_path, job_id, window_key, *, plan_digest_override=None):
+    origin = str(client.base_url).rstrip("/")
+    # The target keeps its database and fixture paths when it restarts.
+    target_key_path = os.environ["ACCEPTANCE_ARMING_ROOT_KEY"]
+    key = _keys.get(target_key_path)
+    if key is None:
+        key = _register_key(client, origin)
+        _keys[target_key_path] = key
 
     if plan_digest_override is None:
         with sqlite3.connect(database_path) as database:
@@ -109,13 +129,15 @@ def _arm_window(client, database_path, job_id, window_key, *, plan_digest_overri
     })
     assert staged.status_code == 200, staged.text
     client_json = _client_data("webauthn.get", staged.json()["challenge"], origin)
-    auth_data = _authenticator_data(origin, 0x05, count=1)
-    signature = key.sign(auth_data + hashlib.sha256(client_json).digest(), ec.ECDSA(hashes.SHA256()))
+    count = key.sign_count + 1
+    auth_data = _authenticator_data(origin, 0x05, count=count)
+    signature = key.private_key.sign(auth_data + hashlib.sha256(client_json).digest(), ec.ECDSA(hashes.SHA256()))
     armed = client.post("/api/arming/verify", json={
         "challenge_id": staged.json()["id"],
-        "credential_id": _b64(credential_id),
+        "credential_id": _b64(key.credential_id),
         "client_data_json": _b64(client_json),
         "authenticator_data": _b64(auth_data),
         "signature": _b64(signature),
     })
     assert armed.status_code == 200, armed.text
+    key.sign_count = count

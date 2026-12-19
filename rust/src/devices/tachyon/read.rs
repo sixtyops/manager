@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
+use crate::devices::registry::find_model;
 use crate::read_contract::{Credential, Identity, ReadError, ReadOutcome, Role, Target};
 use tls::{PinVerifier, Refusal};
 
@@ -33,6 +34,8 @@ struct System {
     model: String,
     serial: String,
     version: Version,
+    #[serde(default)]
+    uptime: Value,
 }
 
 #[derive(Deserialize)]
@@ -115,7 +118,12 @@ pub(crate) use write::{ntp_evidence, ntp_port_allowed};
 
 pub use backup::read_config;
 
-type SessionRead = (Identity, Option<Map<String, Value>>, HeaderValue);
+type SessionRead = (
+    Identity,
+    Option<Map<String, Value>>,
+    HeaderValue,
+    Option<f64>,
+);
 
 async fn read_session(
     client: &Client,
@@ -128,7 +136,7 @@ async fn read_session(
     for attempt in 0..2 {
         let cookie = login(client, base, credential, verifier).await?;
         let read = async {
-            let identity = read_identity(
+            let (identity, uptime) = read_identity(
                 client,
                 base,
                 &cookie,
@@ -176,7 +184,7 @@ async fn read_session(
             } else {
                 None
             };
-            Ok((identity, config, cookie))
+            Ok((identity, config, cookie, uptime))
         };
         match read.await {
             Err(ReadError::SessionExpired) if attempt == 0 => {}
@@ -192,12 +200,43 @@ pub(crate) async fn identify(
     verifier: &PinVerifier,
 ) -> Result<(), ReadError> {
     let request = client.get(format!("{base}/cgi.lua/status?type=system"));
-    // Only this credential-free status probe can receive a login challenge.
-    // The pinned reader handles the login and verifies the actual identity.
-    let (body, _) = match reply(request, verifier, false).await {
-        Err(ReadError::Authentication) => return Ok(()),
-        result => result?,
-    };
+    let response = request
+        .send()
+        .await
+        .map_err(|err| network_error(&err, verifier))?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(ReadError::Redirect);
+    }
+    if !matches!(status, StatusCode::OK | StatusCode::UNAUTHORIZED) {
+        return Err(ReadError::InvalidResponse);
+    }
+    let body = json_body(response, verifier).await?;
+    if body.get("statusCode").and_then(Value::as_u64) == Some(401)
+        && body.get("description").and_then(Value::as_str) == Some("Unauthorized")
+    {
+        return Ok(());
+    }
+    if status != StatusCode::OK {
+        return Err(ReadError::Authentication);
+    }
+    verify_public_system(body)
+}
+
+pub(crate) async fn identify_for_approved_discovery(
+    client: &Client,
+    base: &str,
+    verifier: &PinVerifier,
+) -> Result<(), ReadError> {
+    let request = client.get(format!("{base}/cgi.lua/status?type=system"));
+    match reply(request, verifier, false).await {
+        Ok((body, _)) => verify_public_system(body),
+        Err(ReadError::Authentication) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn verify_public_system(body: Map<String, Value>) -> Result<(), ReadError> {
     let status: SystemStatus =
         serde_json::from_value(Value::Object(body)).map_err(|_| ReadError::InvalidResponse)?;
     if status.system.model.trim().is_empty() || status.system.serial.trim().is_empty() {
@@ -232,10 +271,13 @@ async fn read_identity(
     deadline: Instant,
     expected_role: Role,
     pinned_serial: Option<&str>,
-) -> Result<Identity, ReadError> {
+) -> Result<(Identity, Option<f64>), ReadError> {
     #[cfg(not(feature = "bench"))]
     let _ = pinned_serial;
     let system: SystemStatus = status(client, base, "system", cookie, verifier, deadline).await?;
+    if let Some(switch) = switch_identity(&system.system) {
+        return Ok(switch);
+    }
     let wireless_document: Value =
         status(client, base, "wireless,zones", cookie, verifier, deadline).await?;
     #[cfg(feature = "bench")]
@@ -280,14 +322,36 @@ async fn read_identity(
     } else {
         Vec::new()
     };
-    Ok(Identity {
-        model: system.system.model,
-        serial: system.system.serial,
-        role,
-        firmware: normalize_firmux(&system.system.version.firmux),
-        interface_macs,
-        peers: parse_peers(&wireless_document),
-    })
+    let uptime = system.system.uptime.as_f64().filter(|value| *value >= 0.0);
+    Ok((
+        Identity {
+            model: system.system.model,
+            serial: system.system.serial,
+            role,
+            firmware: normalize_firmux(&system.system.version.firmux),
+            interface_macs,
+            peers: parse_peers(&wireless_document),
+        },
+        uptime,
+    ))
+}
+
+/// A registered switch model has no radios and reports no wireless VAP, so its
+/// identity comes from the system status alone. Other models return `None`.
+fn switch_identity(system: &System) -> Option<(Identity, Option<f64>)> {
+    find_model("tachyon", &system.model).filter(|spec| spec.roles == [Role::Switch])?;
+    let identity = Identity {
+        model: system.model.clone(),
+        serial: system.serial.clone(),
+        role: Role::Switch,
+        firmware: normalize_firmux(&system.version.firmux),
+        interface_macs: Vec::new(),
+        peers: None,
+    };
+    Some((
+        identity,
+        system.uptime.as_f64().filter(|value| *value >= 0.0),
+    ))
 }
 
 async fn status<T: serde::de::DeserializeOwned>(
@@ -336,7 +400,7 @@ async fn reply(
     verifier: &PinVerifier,
     authenticated: bool,
 ) -> Result<(Map<String, Value>, Option<HeaderValue>), ReadError> {
-    let mut response = request
+    let response = request
         .send()
         .await
         .map_err(|err| network_error(&err, verifier))?;
@@ -355,6 +419,17 @@ async fn reply(
     } else {
         token_cookie(response.headers())
     };
+    let body = json_body(response, verifier).await?;
+    if body.get("statusCode").and_then(Value::as_u64) == Some(401) {
+        return Err(auth_error(authenticated));
+    }
+    Ok((body, cookie))
+}
+
+async fn json_body(
+    mut response: reqwest::Response,
+    verifier: &PinVerifier,
+) -> Result<Map<String, Value>, ReadError> {
     if response
         .content_length()
         .is_some_and(|len| len > MAX_BODY as u64)
@@ -372,12 +447,7 @@ async fn reply(
         }
         body.extend_from_slice(&chunk);
     }
-    let body: Map<String, Value> =
-        serde_json::from_slice(&body).map_err(|_| ReadError::InvalidResponse)?;
-    if body.get("statusCode").and_then(Value::as_u64) == Some(401) {
-        return Err(auth_error(authenticated));
-    }
-    Ok((body, cookie))
+    serde_json::from_slice(&body).map_err(|_| ReadError::InvalidResponse)
 }
 
 fn token_cookie(headers: &HeaderMap) -> Option<HeaderValue> {
@@ -589,5 +659,38 @@ mod tests {
         macs.sort_unstable();
         macs.dedup();
         assert_eq!(macs, ["02:00:00:00:00:01", "02:00:00:00:00:02"]);
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    const SWITCH_SYSTEM: &str =
+        include_str!("../../../../tests/fixtures/tachyon/switch_system.json");
+
+    fn system(model: &str) -> System {
+        let mut document: Value = serde_json::from_str(SWITCH_SYSTEM).unwrap();
+        document["system"]["model"] = model.into();
+        document["system"]["version"] = serde_json::json!({"firmux": "1.2.3 rev 456"});
+        serde_json::from_value::<SystemStatus>(document)
+            .unwrap()
+            .system
+    }
+
+    #[test]
+    fn tns_100_is_a_switch_without_wireless() {
+        let (identity, uptime) = switch_identity(&system("TNS-100")).unwrap();
+        assert!(uptime.is_none());
+        assert_eq!(identity.role, Role::Switch);
+        assert_eq!(identity.model, "TNS-100");
+        assert_eq!(identity.firmware, normalize_firmux("1.2.3 rev 456"));
+        assert!(identity.peers.is_none() && identity.interface_macs.is_empty());
+    }
+
+    #[test]
+    fn radios_and_unknown_models_never_read_as_switches() {
+        assert!(switch_identity(&system("TNA-301")).is_none());
+        assert!(switch_identity(&system("TNS-999")).is_none());
     }
 }

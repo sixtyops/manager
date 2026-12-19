@@ -1,0 +1,5 @@
+version: 7.20.8 (long-term)
+architecture-name: arm
+board-name: hEX S
+platform: MikroTik
+free-hdd-space: 103.3MiB

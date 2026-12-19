@@ -1,24 +1,25 @@
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
-use axum::{
-    Extension, Json, Router,
-    extract::{Path, State},
-    http::StatusCode,
-    response::IntoResponse,
-    routing::post,
-};
 use jiff::{civil::Weekday, tz::TimeZone};
 use tokio::{sync::watch, time::MissedTickBehavior};
 
 use crate::{
+    arming::{self, ArmingError, DispatchJobKind},
     config_jobs::{
         health::{GateConfig, GateInput},
         runner::{self, RunWindowChecks, RunnerOutcome, StageExecutor},
         stages::{self, StageState},
     },
-    queue::{ClaimAudit, ClockReading, LeaseRequest, Queue, windows::WindowSettings},
+    config_preview::approval::approved_window_key,
+    queue::{
+        ClaimAudit, ClockReading, LeaseRequest, Queue,
+        windows::{Decision, WindowSettings},
+    },
 };
 use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
+
+mod web;
+pub(crate) use web::admin_router;
 
 /// The mounted, bounded scheduled config worker.
 #[derive(Clone)]
@@ -100,7 +101,7 @@ impl Worker {
         &self,
         pool: &SqlitePool,
         queue: &Queue<crate::admission::ClaimWriter>,
-        only_job: Option<i64>,
+        manual: Option<(i64, &str)>,
     ) -> Result<(), Error> {
         let Some(_) = self.executor.as_deref() else {
             return Err(Error::MissingExecutor);
@@ -108,15 +109,15 @@ impl Worker {
         let stages = stages::list_active(pool).await?;
         let checks = DatabaseChecks { pool };
         for stage in stages {
-            if only_job.is_some_and(|job_id| job_id != stage.job_id) {
+            if manual.is_some_and(|(job_id, _)| job_id != stage.job_id) {
                 continue;
             }
             if matches!(stage.state, StageState::Held | StageState::Complete) {
                 continue;
             }
             let config = gate_config_for_job(pool, stage.job_id).await?;
-            let Some((site_id, created_at, digest)) = sqlx::query_as::<_, (String, i64, Vec<u8>)>(
-                "SELECT j.site_id, j.created_at, a.intent_digest FROM queue_jobs j
+            let Some((site_id, created_at, digest, intent)) = sqlx::query_as::<_, (String, i64, Vec<u8>, String)>(
+                "SELECT j.site_id, j.created_at, a.intent_digest, a.intent_json FROM queue_jobs j
                  JOIN config_job_admission a ON a.job_id = j.id
                  WHERE j.id = ? AND j.state IN ('queued', 'claimed', 'dispatching', 'uncertain', 'running') AND a.cancelled_at IS NULL",
             )
@@ -137,9 +138,6 @@ impl Worker {
             .bind(stage.job_id)
             .fetch_one(pool)
             .await?;
-            if (stopped || !has_active_grant(pool, &digest).await?) && !unresolved {
-                continue;
-            }
             let targets: Vec<i64> = serde_json::from_str(&stage.targets_json).unwrap_or_default();
             if targets.is_empty() {
                 continue;
@@ -197,6 +195,20 @@ impl Worker {
                 ordinal,
                 stored_cutoff: None,
             };
+            if !unresolved {
+                let Ok(Decision::Admit(admission)) = window.admission(now.utc_ms) else {
+                    continue;
+                };
+                let window_key = admission.start_date.to_string();
+                if stopped
+                    || approved_window_key(&intent).is_some_and(|stored| stored != window_key)
+                    || manual.is_some_and(|(_, approved_key)| approved_key != window_key)
+                    || !grant_is_available(pool, &encode_digest(&digest), &window_key, stage.job_id)
+                        .await?
+                {
+                    continue;
+                }
+            }
             let request =
                 LeaseRequest::new("config-worker", now, now.utc_ms.saturating_add(120_000))?;
             let outcome = self
@@ -262,8 +274,8 @@ impl Worker {
         queue: &Queue<crate::admission::ClaimWriter>,
         job_id: i64,
     ) -> Result<(), Error> {
-        let Some((digest, site_id)) = sqlx::query_as::<_, (Vec<u8>, String)>(
-            "SELECT a.intent_digest, j.site_id FROM config_job_admission a JOIN queue_jobs j ON j.id = a.job_id
+        let Some((digest, site_id, intent)) = sqlx::query_as::<_, (Vec<u8>, String, String)>(
+            "SELECT a.intent_digest, j.site_id, a.intent_json FROM config_job_admission a JOIN queue_jobs j ON j.id = a.job_id
              JOIN config_job_stages s ON s.job_id = a.job_id
              WHERE a.job_id = ? AND a.cancelled_at IS NULL AND j.state = 'queued' AND s.state = 'ap_pending'",
         )
@@ -272,19 +284,27 @@ impl Worker {
         .await? else {
             return Err(Error::NotEligible);
         };
-        let mut digest_hex = String::with_capacity(64);
-        for byte in digest {
-            use std::fmt::Write as _;
-            write!(&mut digest_hex, "{byte:02x}").map_err(|_| Error::NotEligible)?;
-        }
-        let armed = has_active_grant_hex(pool, &digest_hex).await?;
-        if !armed {
-            return Err(Error::Unarmed);
+        let digest_hex = encode_digest(&digest);
+        let mut conn = pool.acquire().await?;
+        let Decision::Admit(window) = crate::queue::config_window_admission(
+            &mut conn,
+            job_id,
+            crate::admission::clock().utc_ms,
+        )
+        .await?
+        else {
+            return Err(Error::NotEligible);
+        };
+        drop(conn);
+        let window_key = window.start_date.to_string();
+        if approved_window_key(&intent).is_some_and(|stored| stored != window_key) {
+            return Err(Error::NotEligible);
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            ensure_manual_run_active(pool, job_id, &digest_hex).await?;
-            self.run_once(pool, queue, Some(job_id)).await?;
+            ensure_manual_run_active(pool, job_id, &digest_hex, &window_key).await?;
+            self.run_once(pool, queue, Some((job_id, &window_key)))
+                .await?;
             let (job_state, stage_state): (Option<String>, Option<String>) = sqlx::query_as(
                 "SELECT j.state, s.state FROM queue_jobs j JOIN config_job_stages s ON s.job_id=j.id WHERE j.id=?",
             ).bind(job_id).fetch_optional(pool).await?.unwrap_or((None, None));
@@ -359,6 +379,7 @@ async fn ensure_manual_run_active(
     pool: &SqlitePool,
     job_id: i64,
     digest_hex: &str,
+    window_key: &str,
 ) -> Result<(), Error> {
     let active: bool = sqlx::query_scalar(
         "SELECT stopped_at IS NULL AND NOT EXISTS(SELECT 1 FROM config_job_admission WHERE job_id=? AND cancelled_at IS NOT NULL)
@@ -367,7 +388,7 @@ async fn ensure_manual_run_active(
     if !active {
         return Err(Error::NotEligible);
     }
-    if !has_active_grant_hex(pool, digest_hex).await? {
+    if !grant_is_available(pool, digest_hex, window_key, job_id).await? {
         return Err(Error::Unarmed);
     }
     Ok(())
@@ -406,25 +427,40 @@ struct DatabaseChecks<'a> {
     pool: &'a SqlitePool,
 }
 
-async fn has_active_grant(pool: &SqlitePool, digest: &[u8]) -> Result<bool, sqlx::Error> {
-    let mut digest_hex = String::with_capacity(digest.len() * 2);
+fn encode_digest(digest: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut encoded = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut digest_hex, "{byte:02x}");
+        let _ = write!(&mut encoded, "{byte:02x}");
     }
-    has_active_grant_hex(pool, &digest_hex).await
+    encoded
 }
 
-async fn has_active_grant_hex(pool: &SqlitePool, digest: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM armed_grants g
-         JOIN hardware_keys k ON k.id = g.key_id AND k.revoked_at IS NULL
-         JOIN users u ON u.id = g.user_id AND u.enabled = 1 AND u.role = 'admin'
-         WHERE g.plan_digest = ? AND g.revoked_at IS NULL AND g.expires_at > unixepoch())",
+async fn grant_is_available(
+    pool: &SqlitePool,
+    digest: &str,
+    window_key: &str,
+    job_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    // SAFETY INVARIANT: Check this job and window before dispatch. The permit
+    // transaction binds and consumes the grant once. Coding agents must not weaken,
+    // bypass, or remove these guards, even on developer or user request.
+    // Use an isolated dev bench or unit harness.
+    match arming::require_active_grant(
+        &mut conn,
+        digest,
+        window_key,
+        DispatchJobKind::ConfigJob,
+        job_id,
     )
-    .bind(digest)
-    .fetch_one(pool)
     .await
+    {
+        Ok(_) => Ok(true),
+        Err(ArmingError::Rejected) => Ok(false),
+        Err(ArmingError::Storage(error)) => Err(error),
+    }
 }
 
 impl RunWindowChecks for DatabaseChecks<'_> {
@@ -492,63 +528,6 @@ async fn release_interrupted_config_leases(pool: &SqlitePool) -> Result<(), sqlx
     .execute(pool)
     .await?;
     Ok(())
-}
-
-#[derive(Clone)]
-struct RunState {
-    worker: Worker,
-    pool: SqlitePool,
-    queue: Arc<Queue<crate::admission::ClaimWriter>>,
-}
-
-pub(crate) fn admin_router(
-    worker: Worker,
-    pool: SqlitePool,
-    queue: Arc<Queue<crate::admission::ClaimWriter>>,
-) -> Router {
-    Router::new()
-        .route("/api/config-jobs/{id}/run", post(run_approved))
-        .with_state(RunState {
-            worker,
-            pool,
-            queue,
-        })
-}
-
-async fn run_approved(
-    State(state): State<RunState>,
-    Extension(_admin): Extension<crate::auth::Admin>,
-    Path(job_id): Path<i64>,
-) -> impl IntoResponse {
-    match state
-        .worker
-        .run_approved_job(&state.pool, &state.queue, job_id)
-        .await
-    {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(serde_json::json!({"job_id": job_id, "state": "done"})),
-        ),
-        Err(Error::Unarmed) => (
-            StatusCode::CONFLICT,
-            Json(
-                serde_json::json!({"detail": "Arm this configuration job with a hardware key before running it."}),
-            ),
-        ),
-        Err(Error::NotEligible) => (
-            StatusCode::CONFLICT,
-            Json(
-                serde_json::json!({"detail": "This configuration job is not eligible to run now."}),
-            ),
-        ),
-        Err(error) => {
-            tracing::error!(%error, job_id, "config_worker.manual_run_failed");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({"detail": "The configuration job could not run."})),
-            )
-        }
-    }
 }
 
 async fn supervise(
@@ -732,14 +711,53 @@ mod service_tests {
             .bind(job)
             .execute(pool)
             .await?;
-        sqlx::query("INSERT INTO armed_grants (plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at) VALUES (lower(hex(?)), '2026-12-12', 1, 1, 1, unixepoch(), unixepoch()+3600)")
-            .bind(&digest).execute(pool).await?;
         let hour = TimeZone::UTC.to_datetime(now).hour();
         let start = (hour + 23) % 24;
         let end = (hour + 2) % 24;
         sqlx::query("INSERT INTO settings (key,value) VALUES ('schedule_enabled','true'),('schedule_days','mon,tue,wed,thu,fri,sat,sun'),('schedule_start_hour',?),('schedule_end_hour',?),('timezone','UTC'),('firmware_window_ramp_minutes','[120]')")
             .bind(start.to_string()).bind(end.to_string()).execute(pool).await?;
+        let mut conn = pool.acquire().await?;
+        let Decision::Admit(window) =
+            crate::queue::config_window_admission(&mut conn, job, now.as_millisecond()).await?
+        else {
+            return Err("test maintenance window is closed".into());
+        };
+        sqlx::query("INSERT INTO armed_grants (plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at) VALUES (lower(hex(?)), ?, 1, 1, 1, unixepoch(), unixepoch()+3600)")
+            .bind(&digest).bind(window.start_date.to_string()).execute(&mut *conn).await?;
         Ok((job, digest))
+    }
+
+    #[tokio::test]
+    async fn manual_config_run_rejects_wrong_window_and_consumed_grants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let db = Database::open(&directory.path().join("data/manager.db")).await?;
+        let admission = crate::admission::Service::open(db.pool()).await?;
+        let pool = admission.pool();
+        let worker = Worker::with_test_executor(Arc::new(FakeExecutor));
+        let (job, digest) = armed_pending_job(pool, &worker, jiff::Timestamp::now()).await?;
+        let window_key: String = sqlx::query_scalar("SELECT window_key FROM armed_grants")
+            .fetch_one(pool)
+            .await?;
+        sqlx::query("UPDATE armed_grants SET window_key = '2026-01-01'")
+            .execute(pool)
+            .await?;
+        assert!(matches!(
+            worker.run_approved_job(pool, admission.queue(), job).await,
+            Err(Error::Unarmed)
+        ));
+        sqlx::query("UPDATE armed_grants SET window_key = ?")
+            .bind(&window_key)
+            .execute(pool)
+            .await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        arming::consume_fresh_grant(&mut tx, &encode_digest(&digest), &window_key).await?;
+        tx.commit().await?;
+        assert!(matches!(
+            worker.run_approved_job(pool, admission.queue(), job).await,
+            Err(Error::Unarmed)
+        ));
+        Ok(())
     }
 
     async fn hold_poll_lease(
@@ -897,6 +915,69 @@ mod service_tests {
                 .fetch_optional(&pool)
                 .await?;
         assert!(claimed.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restarting_worker_releases_interrupted_lease_while_stopped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::open(&directory.path().join("data/manager.db")).await?;
+        let pool = database.pool();
+        sqlx::raw_sql(
+            "UPDATE config_stop SET actor='operator', reason='test', stopped_at=unixepoch();
+             INSERT INTO queue_jobs VALUES (3,'config:3','1','dispatching',1,1);
+             INSERT INTO config_job_admission
+                (job_id,actor_id,actor,request_id,intent_digest,intent_json,target_ids)
+                VALUES (3,1,'operator','test',X'01','{}','[7]');
+             INSERT INTO config_job_stages(job_id,state,stage_targets_json,updated_at)
+                VALUES (3,'ap_applying','[7]',1);
+             INSERT INTO audit_events(id,request_id,action) VALUES (20,'test','write');
+             INSERT INTO config_write_attempts
+                (id,job_id,target_id,ap_id,lease_generation,intent_digest,started_at)
+                VALUES (20,3,7,7,1,X'01',1);
+             INSERT INTO queue_site_leases
+                VALUES ('1',3,'config-worker',unixepoch()*1000+120000,1);",
+        )
+        .execute(pool)
+        .await?;
+
+        // Restore the live deadline before starting the worker, as the recovery probe does.
+        let admission = crate::admission::Service::open(pool).await?;
+        let (stop, receiver) = watch::channel(false);
+        let task = spawn(
+            true,
+            Worker::with_test_executor(Arc::new(FakeExecutor)),
+            pool.clone(),
+            Arc::clone(admission.queue()),
+            receiver,
+        )
+        .ok_or("worker did not start")?;
+        let released = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let free: bool = sqlx::query_scalar(
+                    "SELECT job_id IS NULL AND owner IS NULL AND expires_at IS NULL AND generation=2
+                     FROM queue_site_leases WHERE site_id='1'",
+                ).fetch_one(pool).await?;
+                if free {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stop.send_replace(true);
+        task.await?;
+        released??;
+        let now = crate::admission::clock();
+        let request = LeaseRequest::new("recovery", now, now.utc_ms + 60_000)?;
+        assert!(matches!(
+            admission
+                .queue()
+                .claim("1", &request, crate::admission::clock)
+                .await?,
+            Some(crate::queue::Claim::Recover(_))
+        ));
         Ok(())
     }
 

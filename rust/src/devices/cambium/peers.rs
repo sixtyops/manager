@@ -33,25 +33,15 @@ pub(super) fn parse(props: &Json) -> Option<Vec<AssociatedPeer>> {
     }
     let mut macs = HashSet::new();
     let mut addresses = HashSet::new();
-    props
-        .get(name)?
-        .as_array()?
-        .iter()
+    let rows = props.get(name)?.as_array()?;
+    if rows.len() > crate::read_contract::MAX_PEERS {
+        return None;
+    }
+    rows.iter()
         .map(|row| {
             let row = row.as_object()?;
-            let mac = string(row, mac_key)?.to_ascii_lowercase();
-            let octets = mac
-                .split(':')
-                .map(|part| {
-                    (part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()))
-                        .then(|| u8::from_str_radix(part, 16).ok())?
-                })
-                .collect::<Option<Vec<_>>>()?;
-            if octets.len() != 6
-                || octets[0] & 1 != 0
-                || octets == [0; 6]
-                || !macs.insert(mac.clone())
-            {
+            let mac = unicast_mac(string(row, mac_key)?)?;
+            if !macs.insert(mac.clone()) {
                 return None;
             }
             let ipv4 = match row.get(ip_key) {
@@ -75,4 +65,22 @@ pub(super) fn parse(props: &Json) -> Option<Vec<AssociatedPeer>> {
             Some(AssociatedPeer { mac, ipv4, model })
         })
         .collect()
+}
+
+pub(super) fn wireless_mac(props: &Json) -> Option<String> {
+    unicast_mac(string(props, "cambiumWirelessMACAddress")?)
+}
+
+fn unicast_mac(raw: &str) -> Option<String> {
+    let mut octets = [0_u8; 6];
+    let mut parts = raw.split(':');
+    for octet in &mut octets {
+        let part = parts.next()?;
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *octet = u8::from_str_radix(part, 16).ok()?;
+    }
+    (parts.next().is_none() && octets[0] & 1 == 0 && octets != [0; 6])
+        .then(|| raw.to_ascii_lowercase())
 }

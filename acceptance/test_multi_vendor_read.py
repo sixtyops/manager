@@ -2,6 +2,7 @@
 
 import sqlite3
 import time
+from hashlib import sha256
 
 import pytest
 
@@ -39,7 +40,7 @@ def test_cambium_and_wave_discovery_poll_and_config_backup(target, admin_passwor
             assert site.status_code == 200
             site_id = site.json()["id"]
             devices = [
-                (epmp, "cambium", "ePMP 4600", "fixture", "fixture"),
+                (epmp, "cambium", "ePMP AX", "fixture", "fixture"),
                 (wave, "ubiquiti", "Wave-Nano", "admin", "fake"),
             ]
             ids = {}
@@ -100,5 +101,44 @@ def test_cambium_and_wave_discovery_poll_and_config_backup(target, admin_passwor
                     (ids[epmp.ip], ids[wave.ip]),
                 ).fetchone()[0]
             assert count == 2
+            for device, vendor, model, filename, running, target_version in [
+                (epmp, "cambium", "ePMP AX", "epmp-ax-5.11.1.img", "5.11.0", "5.11.1"),
+                (wave, "ubiquiti", "Wave-Nano", "02da-wave-2.4.0.bin", "2.3.4", "2.4.0"),
+            ]:
+                device_id = ids[device.ip]
+                image = f"offline {vendor} admission image".encode()
+                digest = sha256(image).hexdigest()
+                admin.post("/api/upload-firmware", files={
+                    "file": (filename, image),
+                    "sha256": (None, digest),
+                }).raise_for_status()
+                release = {
+                    "sha256": digest, "vendor": vendor, "model": model,
+                    "running_version": running, "target_version": target_version,
+                }
+                admin.post("/api/firmware/approve", json=release).raise_for_status()
+                if vendor == "cambium":
+                    pin = admin.post("/api/firmware/targets", json={
+                        "vendor": vendor, "family": "epmp-ax", "version": target_version,
+                    }).raise_for_status().json()
+                    assert pin["target"]["sha256"] == digest
+                    assert pin["target"]["pinned"] is True
+                eligibility = admin.get("/api/firmware/eligibility", params=release)
+                assert eligibility.raise_for_status().json() == {"eligible": False}
+                attempt = admin.post("/api/firmware/attempts", json={
+                    "device_id": device_id,
+                    "sha256": digest,
+                })
+                assert attempt.status_code == 409, attempt.text
+                assert attempt.json()["detail"] == "This firmware combination has no bench proof."
+                rollout = admin.post("/api/firmware/rollouts", json={
+                    "device_ids": [device_id],
+                    "sha256": digest,
+                    "window_key": "fake-radio-admission",
+                    "cutoff_utc_ms": int((time.time() + 600) * 1000),
+                    "ramp_ordinal": 1,
+                })
+                assert rollout.status_code == 400, rollout.text
+                assert rollout.json()["detail"] == "no eligible devices with bench evidence"
             assert epmp.write_requests == []
             assert wave.write_requests == []

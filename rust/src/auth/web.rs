@@ -49,24 +49,28 @@ struct Web {
     settings: SettingsService,
     origin: Origin,
     secure: bool,
+    allow_dev_bench_key: bool,
 }
 
 pub(crate) fn router(
     db: SqlitePool,
     public_origin: &Url,
+    allow_dev_bench_key: bool,
     admin_routes: Router,
     inventory_routes: Router,
 ) -> Router {
     let web = Web {
-        auth: AuthService::new(db.clone()),
-        settings: SettingsService::new(db),
+        auth: AuthService::new(db.clone(), allow_dev_bench_key),
+        settings: SettingsService::new(db, public_origin.clone(), allow_dev_bench_key),
         origin: public_origin.origin(),
         secure: public_origin.scheme() == "https",
+        allow_dev_bench_key,
     };
     Router::new()
         .route("/", get(home))
-        .route("/static/v2.css", get(ui_css))
-        .route("/static/v2.js", get(ui_js))
+        .route("/next", get(|| async { Redirect::permanent("/") }))
+        .route("/next/", get(|| async { Redirect::permanent("/") }))
+        .route("/static/{asset}", get(console_asset))
         .route("/static/favicon.svg", get(ui_favicon))
         .route("/setup", get(setup_page).post(setup))
         .route("/login", get(login_page).post(login))
@@ -92,7 +96,7 @@ async fn require_admin(
     next: Next,
 ) -> Result<Response, AuthError> {
     let mut conn = web.auth.db.acquire().await?;
-    let user = authenticate(&mut conn, session(req.headers()), true).await?;
+    let user = authenticate(&mut conn, session(req.headers(), web.secure), true).await?;
     drop(conn);
     req.extensions_mut().insert(Admin::new(user.username)?);
     Ok(next.run(req).await)
@@ -108,7 +112,7 @@ async fn require_session(
         {
             return Err(AuthError::Origin);
         }
-        let token = session(req.headers()).ok_or(AuthError::Forbidden)?;
+        let token = session(req.headers(), web.secure).ok_or(AuthError::Forbidden)?;
         let socket = web
             .auth
             .socket_session(token)
@@ -120,7 +124,7 @@ async fn require_session(
         req.extensions_mut().insert(socket);
         return Ok(next.run(req).await);
     }
-    let user = web.auth.me(session(req.headers())).await?;
+    let user = web.auth.me(session(req.headers(), web.secure)).await?;
     req.extensions_mut().insert(InventoryActor(user));
     Ok(next.run(req).await)
 }
@@ -151,6 +155,20 @@ async fn protect(State(web): State<Web>, req: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("same-origin"),
     );
+    if web.secure {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+        headers.insert(
+            "permissions-policy",
+            HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+        );
+        headers.insert(
+            "cross-origin-opener-policy",
+            HeaderValue::from_static("same-origin"),
+        );
+    }
     response
 }
 
@@ -164,13 +182,22 @@ fn matches_origin(headers: &HeaderMap, expected: &Origin) -> bool {
         .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.origin() == *expected)
 }
 
-fn session(headers: &HeaderMap) -> Option<&str> {
+fn cookie_name(secure: bool) -> &'static str {
+    if secure {
+        "__Host-session_id"
+    } else {
+        "session_id"
+    }
+}
+
+fn session(headers: &HeaderMap, secure: bool) -> Option<&str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
-        .find_map(|pair| pair.trim().strip_prefix("session_id="))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find_map(|(name, token)| (name == cookie_name(secure)).then_some(token))
         .filter(|token| token.len() == 43)
 }
 
@@ -198,8 +225,9 @@ impl Web {
         location: &'static str,
     ) -> Result<Response, AuthError> {
         let secure = if self.secure { "; Secure" } else { "" };
+        let name = cookie_name(self.secure);
         let cookie = HeaderValue::from_str(&format!(
-            "session_id={token}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}"
+            "{name}={token}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}"
         ))
         .map_err(|_| AuthError::Crypto)?;
         Ok(([(header::SET_COOKIE, cookie)], Redirect::to(location)).into_response())
@@ -250,28 +278,30 @@ async fn login_page(State(web): State<Web>) -> Result<Response, AuthError> {
 }
 
 async fn home(State(web): State<Web>, headers: HeaderMap) -> Result<Response, AuthError> {
-    match web.auth.me(session(&headers)).await {
-        Ok(_) => Ok(Html(include_str!("../ui/assets/index.html")).into_response()),
+    match web.auth.me(session(&headers, web.secure)).await {
+        Ok(_) => Ok(Html(include_str!("../../../web/build/index.html")).into_response()),
         Err(AuthError::Unauthenticated) => Ok(found("/login")),
         Err(error) => Err(error),
     }
 }
 
-async fn ui_css() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        include_str!("../ui/assets/v2.css"),
-    )
-}
-
-async fn ui_js() -> impl IntoResponse {
-    (
-        [(
-            header::CONTENT_TYPE,
+async fn console_asset(Path(asset): Path<String>) -> Response {
+    let (mime, content) = match asset.as_str() {
+        "start.js" => (
             "application/javascript; charset=utf-8",
-        )],
-        include_str!("../ui/assets/v2.js"),
-    )
+            include_str!("../../../web/build/start.js"),
+        ),
+        "app.js" => (
+            "application/javascript; charset=utf-8",
+            include_str!("../../../web/build/app.js"),
+        ),
+        "app.css" => (
+            "text/css; charset=utf-8",
+            include_str!("../../../web/build/app.css"),
+        ),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    ([(header::CONTENT_TYPE, mime)], content).into_response()
 }
 
 async fn ui_favicon() -> impl IntoResponse {
@@ -311,22 +341,25 @@ async fn login(
 }
 
 async fn logout(State(web): State<Web>, headers: HeaderMap) -> Result<Response, AuthError> {
-    web.auth.logout(session(&headers)).await?;
+    web.auth.logout(session(&headers, web.secure)).await?;
     web.cookie_response("", 0, "/login")
 }
 
 async fn me(State(web): State<Web>, headers: HeaderMap) -> Result<impl IntoResponse, AuthError> {
-    let user = web.auth.me(session(&headers)).await?;
-    Ok(Json(
-        json!({ "username": user.username, "role": user.role }),
-    ))
+    let user = web.auth.me(session(&headers, web.secure)).await?;
+    let mut response = json!({ "username": user.username, "role": user.role });
+    if web.allow_dev_bench_key {
+        response["dev_bench_key_enabled"] = json!(true);
+        response["dev_bench_build_commit"] = json!(option_env!("MANAGER_DEV_BENCH_BUILD_COMMIT"));
+    }
+    Ok(Json(response))
 }
 
 async fn list_users(
     State(web): State<Web>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, AuthError> {
-    let users = web.auth.list_users(session(&headers)).await?;
+    let users = web.auth.list_users(session(&headers, web.secure)).await?;
     Ok(Json(
         json!({ "users": users, "oidc_admin_group_configured": false }),
     ))
@@ -338,7 +371,10 @@ async fn create_user(
     input: Result<Json<NewUser>, axum::extract::rejection::JsonRejection>,
 ) -> Result<impl IntoResponse, AuthError> {
     let input = input.map(|Json(input)| input).map_err(|_| AuthError::Input);
-    let user = web.auth.create_user(session(&headers), input).await?;
+    let user = web
+        .auth
+        .create_user(session(&headers, web.secure), input)
+        .await?;
     Ok(Json(
         json!({ "id": user.id, "username": user.username, "role": user.role }),
     ))
@@ -351,7 +387,10 @@ async fn update_user(
     input: Result<Json<super::users::PatchUser>, axum::extract::rejection::JsonRejection>,
 ) -> Result<impl IntoResponse, AuthError> {
     let input = input.map(|Json(input)| input).map_err(|_| AuthError::Input);
-    let user = web.auth.update_user(session(&headers), id, input).await?;
+    let user = web
+        .auth
+        .update_user(session(&headers, web.secure), id, input)
+        .await?;
     Ok(Json(json!({
         "id": user.id,
         "username": user.username,
@@ -365,7 +404,9 @@ async fn read_settings(
     State(web): State<Web>,
     headers: HeaderMap,
 ) -> Result<Json<Settings>, AuthError> {
-    Ok(Json(web.settings.read(session(&headers)).await?))
+    Ok(Json(
+        web.settings.read(session(&headers, web.secure)).await?,
+    ))
 }
 
 async fn update_settings(
@@ -374,7 +415,9 @@ async fn update_settings(
     input: Result<Json<Patch>, axum::extract::rejection::JsonRejection>,
 ) -> Result<impl IntoResponse, AuthError> {
     let patch = input.map(|Json(patch)| patch).map_err(|_| AuthError::Input);
-    web.settings.update(session(&headers), patch).await?;
+    web.settings
+        .update(session(&headers, web.secure), patch)
+        .await?;
     Ok(Json(json!({ "success": true })))
 }
 
@@ -389,7 +432,7 @@ fn page(title: &str, form: &str, error: Option<&AuthError>) -> Html<String> {
     Html(format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}</title>
-<link rel="stylesheet" href="/static/v2.css">
+<link rel="stylesheet" href="/static/app.css">
 </head><body class="auth-page"><main class="auth-shell"><section class="auth-card" aria-label="{title}">
 <h1>{title}</h1>{error}{form}</section></main></body></html>"#
     ))
@@ -415,9 +458,10 @@ impl AuthError {
             }
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Unauthenticated | Self::BadCredentials => StatusCode::UNAUTHORIZED,
-            Self::Forbidden | Self::Origin | Self::AttestationRootsUnconfigured => {
-                StatusCode::FORBIDDEN
-            }
+            Self::Forbidden
+            | Self::Origin
+            | Self::AttestationRootsUnconfigured
+            | Self::ArmingKeyProofRequired => StatusCode::FORBIDDEN,
             Self::Limited(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Crypto | Self::Storage(_) => {
                 tracing::error!("auth.unavailable");
@@ -437,12 +481,11 @@ impl AuthError {
 
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
-        (
-            self.status(),
-            self.response_headers(),
-            Json(json!({ "detail": self.to_string() })),
-        )
-            .into_response()
+        let mut body = json!({ "detail": self.to_string() });
+        if matches!(self, Self::ArmingKeyProofRequired) {
+            body["code"] = json!("arming_key_proof_required");
+        }
+        (self.status(), self.response_headers(), Json(body)).into_response()
     }
 }
 
@@ -463,7 +506,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("data/manager.db");
         let database = Database::open(&path).await?;
-        let auth = AuthService::new(database.pool().clone());
+        let auth = AuthService::new(database.pool().clone(), false);
         let ip = IpAddr::from([127, 0, 0, 1]);
         let other_ip = IpAddr::from([127, 0, 0, 2]);
         let name = "alex.smith";
@@ -482,11 +525,13 @@ mod tests {
             let attempt = limits.reserve(ip, name.into())?;
             assert!(limits.reject(ip, name, attempt)?.is_none());
         }
+        let origin = Url::parse("http://127.0.0.1")?;
         let web = Web {
             auth: auth.clone(),
-            settings: SettingsService::new(database.pool().clone()),
-            origin: Url::parse("http://127.0.0.1")?.origin(),
+            settings: SettingsService::new(database.pool().clone(), origin.clone(), false),
+            origin: origin.origin(),
             secure: false,
+            allow_dev_bench_key: false,
         };
         {
             let mut request = std::pin::pin!(login(
@@ -507,7 +552,7 @@ mod tests {
                 poll_fn(|cx| {
                     assert!(request.as_mut().poll(cx).is_pending());
                     if matches!(
-                        auth.limits()?.reserve(other_ip, name.into()),
+                        auth.limits()?.reserve(ip, name.into()),
                         Err(AuthError::Limited(1))
                     ) {
                         Poll::Ready(Ok::<_, AuthError>(()))
@@ -520,15 +565,50 @@ mod tests {
         }
         tokio::time::timeout(Duration::from_secs(5), database.pool().close()).await?;
         assert!(matches!(
-            auth.login(Login { username: name.into(), password }, other_ip).await,
+            auth.login(Login { username: name.into(), password }, ip).await,
             Err(AuthError::Limited(seconds)) if seconds > 1
         ));
+        assert!(auth.limits()?.reserve(other_ip, name.into()).is_ok());
         let database = Database::open(&path).await?;
         let lockouts: i64 =
             sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'auth.lockout'")
                 .fetch_one(database.pool())
                 .await?;
         assert_eq!(lockouts, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn https_session_reads_sets_and_clears_only_host_cookie()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let database = Database::open(&directory.path().join("data/manager.db")).await?;
+        let origin = Url::parse("https://manager.example")?;
+        let web = Web {
+            auth: AuthService::new(database.pool().clone(), true),
+            settings: SettingsService::new(database.pool().clone(), origin.clone(), true),
+            origin: origin.origin(),
+            secure: true,
+            allow_dev_bench_key: true,
+        };
+        let token = password::random_id()?;
+        let login = web.cookie_response(&token, SESSION_TTL, "/")?;
+        let cookie = login.headers()[header::SET_COOKIE].to_str()?;
+        assert!(cookie.starts_with("__Host-session_id="));
+        assert!(cookie.ends_with("; HttpOnly; SameSite=Lax; Secure"));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("session_id={token}"))?,
+        );
+        assert!(session(&headers, true).is_none());
+        headers.append(header::COOKIE, HeaderValue::from_str(cookie)?);
+        assert_eq!(session(&headers, true), Some(token.as_str()));
+        let logout = logout(State(web), headers).await?;
+        assert_eq!(
+            logout.headers()[header::SET_COOKIE],
+            "__Host-session_id=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"
+        );
         Ok(())
     }
 

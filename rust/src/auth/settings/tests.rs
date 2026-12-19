@@ -1,4 +1,8 @@
-use std::fs::{self, File};
+use std::{
+    env,
+    fs::{self, File},
+    process::Command,
+};
 
 use tracing::instrument::WithSubscriber;
 
@@ -37,6 +41,51 @@ async fn session(db: &SqlitePool, role: &str) -> Result<String, AuthError> {
     Ok(token)
 }
 
+#[tokio::test]
+async fn linear_concurrency_settings_default_and_reject_malformed_updates() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(&dir.path().join("data/manager.db")).await?;
+    let admin = session(db.pool(), "admin").await?;
+    let token = Some(admin.as_str());
+    let service = SettingsService::new(
+        db.pool().clone(),
+        Url::parse("https://manager.example")?,
+        false,
+    );
+    assert_eq!(
+        service.read(token).await?.settings[LINEAR_CONCURRENCY_KEY],
+        "1"
+    );
+    let patch = |value| Ok(BTreeMap::from([(LINEAR_CONCURRENCY_KEY.into(), value)]));
+    for value in 1..=16 {
+        service
+            .update(token, patch(value.to_string().into()))
+            .await?;
+    }
+    for invalid in [
+        "0".into(),
+        "17".into(),
+        "".into(),
+        " 4".into(),
+        "+4".into(),
+        "04".into(),
+        "4.0".into(),
+        "x".into(),
+        4.into(),
+        true.into(),
+        Value::Null,
+    ] {
+        assert!(matches!(
+            service.update(token, patch(invalid)).await,
+            Err(AuthError::Input)
+        ));
+    }
+    let settings = service.read(token).await?.settings;
+    assert_eq!(settings[LINEAR_CONCURRENCY_KEY], "16");
+    assert_eq!(settings["poller_concurrency"], "48");
+    Ok(())
+}
+
 fn temperature() -> Patch {
     BTreeMap::from([("temperature_unit".into(), "c".into())])
 }
@@ -68,7 +117,11 @@ fn settings_accept_both_slack_hosts_and_empty_values() {
 async fn settings_reads_require_a_session_and_writes_require_admin() -> TestResult {
     let dir = tempfile::tempdir()?;
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
-    let service = SettingsService::new(db.pool().clone());
+    let service = SettingsService::new(
+        db.pool().clone(),
+        Url::parse("https://manager.example")?,
+        false,
+    );
 
     assert!(matches!(
         service.read(None).await,
@@ -97,9 +150,33 @@ async fn settings_reads_require_a_session_and_writes_require_admin() -> TestResu
 
 #[tokio::test]
 async fn settings_patch_preserves_other_rows_and_audits_each_change_once() -> TestResult {
+    const TRACE_CHILD: &str = "MANAGER_TEST_SETTINGS_AUDIT_TRACE_CHILD";
+    if env::var_os(TRACE_CHILD).is_none() {
+        // Other settings tests can register the trace callsite without a subscriber.
+        let child = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "auth::settings::tests::settings_patch_preserves_other_rows_and_audits_each_change_once",
+            ])
+            .env(TRACE_CHILD, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return Ok(());
+    }
+
     let dir = tempfile::tempdir()?;
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
-    let service = SettingsService::new(db.pool().clone());
+    let service = SettingsService::new(
+        db.pool().clone(),
+        Url::parse("https://manager.example")?,
+        false,
+    );
     let admin = session(db.pool(), "admin").await?;
     let token = Some(admin.as_str());
     sqlx::query(
@@ -178,7 +255,11 @@ async fn invalid_patch_and_audit_failure_leave_settings_unchanged() -> TestResul
     let db = Database::open(&dir.path().join("data/manager.db")).await?;
     let admin = session(db.pool(), "admin").await?;
     let token = Some(admin.as_str());
-    let service = SettingsService::new(db.pool().clone());
+    let service = SettingsService::new(
+        db.pool().clone(),
+        Url::parse("https://manager.example")?,
+        false,
+    );
     let mut patch = temperature();
     patch.insert("timezone".into(), "../invalid".into());
     assert!(matches!(

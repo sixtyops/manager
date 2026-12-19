@@ -2,7 +2,7 @@
 
 Run the offline refusal tests with `python -m pytest -v acceptance/hardware`.
 The Tachyon fake needs loopback port 443. See the
-[acceptance suite setup](../README.md#run-the-fake-device-tests). The offline suite
+[acceptance suite setup](../README.md#manager-acceptance-tests). The offline suite
 uses a local Manager process and records requests at the fake. The named hardware
 cases skip by default and in CI.
 
@@ -14,7 +14,8 @@ the live controller from the merged main archive. Set
 test dependencies installed outside the checkout. Use the private access
 files from the [dev hardware SOP](../../docs/dev-hardware-validation.md).
 
-The owner must reserve the AP in the private AP access file for the named run.
+The operator or peer authorized for the named run must reserve the AP in the
+private AP access file.
 Set `AP owner reservation: <AP IP> <AP serial> <run-name>` with one space
 between values. Use the values from `AP IP` and `AP serial` in that file.
 Confirm that all manual pushes and rollbacks on the AP are complete.
@@ -53,10 +54,8 @@ CPEs on the same AP and a fresh management read for each CPE. The restore
 read-back must also confirm the starting config hash, active bank, and both
 bank builds.
 
-The Python firmware case has a strict expected failure. Its update API lacks
-an AP-only dry run and a verified two-bank restore plan. The adapter refuses
-firmware dispatch. The named Rust run needs to prove an AP-only dry run, the
-exact build change, and restoration of both builds and the active bank.
+The adapter refuses firmware dispatch until it can prove an AP-only dry run,
+the exact build change, and restoration of both builds and the active bank.
 
 ## Deadlines and lock ownership
 
@@ -94,5 +93,5 @@ Both updated bench lanes refuse a replacement holder while the record exists.
 Use operator-led recovery to verify the writer and both firmware banks and
 restore the starting config before clearing the record and releasing the lock.
 
-Track the named Python and Rust live runs in
+Track the named live runs in
 [#1101](https://github.com/sixtyops/manager/issues/1101).

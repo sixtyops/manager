@@ -4,6 +4,7 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, edited]
+  merge_group:
 
 permissions:
   pull-requests: read
@@ -18,6 +19,10 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         with:
           script: |
+            if (context.eventName === "merge_group") {
+              core.info("Bench evidence checked on the PR head");
+              return;
+            }
             const { owner, repo } = context.repo;
             const pull = context.payload.pull_request;
             const paths = await github.paginate(
@@ -25,6 +30,7 @@ jobs:
               { owner, repo, pull_number: pull.number, per_page: 100 }
             );
             const targetPath = (path) =>
+              /^rust\/src\/(devices|admission|executor|firmware|queue|windows)\//.test(path) ||
               path.startsWith("updater/vendors/") ||
               ["updater/app.py", "updater/scheduler.py", "updater/rollout_gate.py"].includes(path);
             const changed = paths.map((file) => file.filename).filter(targetPath);

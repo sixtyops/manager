@@ -6,6 +6,8 @@
 //! mechanically, and the conformance tests below fail closed on drift.
 //! See `.claude/skills/vendor-driver/SKILL.md` before adding a model.
 
+use crate::read_contract::Role;
+
 /// One supported vendor model and the capabilities proven for it.
 ///
 /// Keep write and firmware flags `false` until live dev-hardware bench
@@ -16,9 +18,8 @@ pub struct ModelSpec {
     pub vendor: &'static str,
     pub model: &'static str,
     pub family: &'static str,
-    pub supports_ap: bool,
-    pub supports_cpe: bool,
-    pub supports_router: bool,
+    /// Roles this model can hold. Poll eligibility is generated from this list.
+    pub roles: &'static [Role],
     pub supports_backup: bool,
     pub supports_snmp_location: bool,
     pub supports_config_write: bool,
@@ -28,15 +29,29 @@ pub struct ModelSpec {
 /// Vendors with polling support. Each model declares its other capabilities.
 pub const SUPPORTED_VENDORS: &[&str] = &["tachyon", "cambium", "ubiquiti", "mikrotik"];
 
+// Download families include models that still need device write proof.
+pub(crate) const TNA_30X: &[&str] = &["TNA-301", "TNA-302", "TNA-303X"];
+pub(crate) const TNA_303L: &[&str] = &["TNA-303L", "TNA-303L-65", "TNA-303L-65-LIB"];
+pub(crate) const TNA_305: &[&str] = &["TNA-305A", "TNA-305X"];
+pub(crate) const TNS_100: &str = "TNS-100";
+
 /// Every supported `(vendor, model)` pair. Add new models here first.
 pub const SUPPORTED_MODELS: &[ModelSpec] = &[
     ModelSpec {
         vendor: "mikrotik",
         model: "CHR",
         family: "routeros",
-        supports_ap: false,
-        supports_cpe: false,
-        supports_router: true,
+        roles: &[Role::Router],
+        supports_backup: false,
+        supports_snmp_location: false,
+        supports_config_write: false,
+        supports_firmware: false,
+    },
+    ModelSpec {
+        vendor: "mikrotik",
+        model: "E60iUGS",
+        family: "routeros",
+        roles: &[Role::Router],
         supports_backup: false,
         supports_snmp_location: false,
         supports_config_write: false,
@@ -44,11 +59,19 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
     },
     ModelSpec {
         vendor: "tachyon",
+        model: TNS_100,
+        family: "tns-100",
+        roles: &[Role::Switch],
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: false,
+        supports_firmware: false,
+    },
+    ModelSpec {
+        vendor: "tachyon",
         model: "TNA-301",
         family: "tachyon",
-        supports_ap: true,
-        supports_cpe: true,
-        supports_router: false,
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: true,
@@ -58,9 +81,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         vendor: "tachyon",
         model: "TNA-303X",
         family: "tachyon",
-        supports_ap: true,
-        supports_cpe: true,
-        supports_router: false,
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: true,
@@ -70,21 +91,50 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         vendor: "tachyon",
         model: "TNA-303L-65",
         family: "tachyon",
-        supports_ap: true,
-        supports_cpe: true,
-        supports_router: false,
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: true,
         supports_firmware: false,
     },
+    // Preliminary: read-only until lab proof on this exact model.
+    ModelSpec {
+        vendor: "tachyon",
+        model: "TNA-303L-65-LIB",
+        family: "tachyon",
+        roles: &[Role::Ap, Role::Cpe],
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: false,
+        supports_firmware: false,
+    },
+    // Preliminary: read-only until lab proof on this exact model.
+    ModelSpec {
+        vendor: "tachyon",
+        model: "TNA-305A",
+        family: "tna-305",
+        roles: &[Role::Ap, Role::Cpe],
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: false,
+        supports_firmware: false,
+    },
+    // Preliminary: read-only until lab proof on this exact model.
+    ModelSpec {
+        vendor: "tachyon",
+        model: "TNA-305X",
+        family: "tna-305",
+        roles: &[Role::Ap, Role::Cpe],
+        supports_backup: true,
+        supports_snmp_location: true,
+        supports_config_write: false,
+        supports_firmware: false,
+    },
     ModelSpec {
         vendor: "cambium",
-        model: "ePMP 4600",
-        family: "epmp",
-        supports_ap: true,
-        supports_cpe: false,
-        supports_router: false,
+        model: "ePMP AC",
+        family: "epmp-ac",
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
@@ -92,51 +142,43 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
     },
     ModelSpec {
         vendor: "cambium",
-        model: "ePMP 4616",
-        family: "epmp",
-        supports_ap: false,
-        supports_cpe: true,
-        supports_router: false,
+        model: "ePMP AX",
+        family: "epmp-ax",
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: true,
+        supports_firmware: false,
     },
     ModelSpec {
         vendor: "ubiquiti",
         model: "Wave-Nano",
         family: "wave",
-        supports_ap: false,
-        supports_cpe: true,
-        supports_router: false,
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: true,
+        supports_firmware: false,
     },
     ModelSpec {
         vendor: "ubiquiti",
         model: "Wave-AP",
         family: "wave",
-        supports_ap: true,
-        supports_cpe: false,
-        supports_router: false,
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: true,
+        supports_firmware: false,
     },
     ModelSpec {
         vendor: "ubiquiti",
         model: "Wave-AP-Micro",
         family: "wave",
-        supports_ap: true,
-        supports_cpe: false,
-        supports_router: false,
+        roles: &[Role::Ap, Role::Cpe],
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: false,
+        supports_firmware: true,
     },
 ];
 
@@ -181,11 +223,12 @@ mod tests {
         SUPPORTED_MODELS, SUPPORTED_VENDORS, find_model, is_supported_tachyon_write_model,
         is_supported_vendor, models_for_vendor,
     };
-    use crate::queue::poll::tachyon_poll_sql;
+    use crate::queue::poll::poll_sql;
+    use crate::read_contract::Role;
 
     #[test]
     fn registry_has_no_duplicates_and_only_supported_vendors() {
-        assert_eq!(SUPPORTED_MODELS.len(), 9);
+        assert_eq!(SUPPORTED_MODELS.len(), 14);
         for (index, spec) in SUPPORTED_MODELS.iter().enumerate() {
             assert!(is_supported_vendor(spec.vendor), "{}", spec.vendor);
             assert!(
@@ -205,7 +248,7 @@ mod tests {
 
     #[test]
     fn poll_sql_accepts_every_registered_model_and_rejects_unregistered() {
-        let sql = tachyon_poll_sql!("SELECT id FROM devices WHERE ", " AND 1");
+        let sql = poll_sql("SELECT id FROM devices WHERE ", " AND 1").0;
         for spec in SUPPORTED_MODELS {
             assert!(
                 sql.contains(&format!("vendor = '{}'", spec.vendor)),
@@ -221,20 +264,61 @@ mod tests {
         }
         assert!(!sql.contains("TNA-999"));
         assert!(find_model("tachyon", "TNA-999").is_none());
-        assert!(find_model("tachyon", "ePMP 4600").is_none());
+        assert!(find_model("tachyon", "ePMP AX").is_none());
     }
 
     #[test]
-    fn chr_is_poll_only_and_cannot_be_a_radio() {
-        assert!(find_model("MikroTik", "chr").is_some_and(|spec| {
-            spec.supports_router
-                && !spec.supports_ap
-                && !spec.supports_cpe
-                && !spec.supports_config_write
-                && !spec.supports_firmware
-                && !spec.supports_backup
-                && !spec.supports_snmp_location
+    fn poll_sql_restricts_roles_per_model_group_and_globally() {
+        let sql = poll_sql("", "").0;
+        assert!(sql.contains("model COLLATE NOCASE IN ('CHR', 'E60iUGS') AND role IN ('router'))"));
+        assert!(sql.contains("AND role IN ('ap', 'cpe'))"));
+        assert!(sql.ends_with("AND role IN ('ap', 'cpe', 'router', 'switch')"));
+        assert!(sql.contains("vendor = 'unknown' COLLATE NOCASE AND model = 'unknown'"));
+        assert!(Role::ALL.iter().all(|role| {
+            SUPPORTED_MODELS
+                .iter()
+                .any(|spec| spec.roles.contains(role))
         }));
+    }
+
+    #[tokio::test]
+    async fn device_roles_table_matches_role_all_and_devices_reference_it() {
+        let database = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&database).await.unwrap();
+        let mut stored: Vec<String> = sqlx::query_scalar("SELECT role FROM device_roles")
+            .fetch_all(&database)
+            .await
+            .unwrap();
+        stored.sort();
+        let mut expected: Vec<String> =
+            Role::ALL.iter().map(|role| role.key().to_owned()).collect();
+        expected.sort();
+        assert_eq!(stored, expected);
+        let references: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pragma_foreign_key_list('devices')
+             WHERE \"table\" = 'device_roles' AND \"from\" = 'role' AND \"to\" = 'role'",
+        )
+        .fetch_one(&database)
+        .await
+        .unwrap();
+        assert_eq!(references, 1);
+    }
+
+    #[test]
+    fn mikrotik_models_are_poll_only_and_cannot_be_radios() {
+        for model in ["chr", "e60iugs"] {
+            assert!(find_model("MikroTik", model).is_some_and(|spec| {
+                spec.roles == [Role::Router]
+                    && !spec.supports_config_write
+                    && !spec.supports_firmware
+                    && !spec.supports_backup
+                    && !spec.supports_snmp_location
+            }));
+        }
     }
 
     #[test]
@@ -243,7 +327,7 @@ mod tests {
             ("tachyon", json!({"general": {"location": "Site A"}})),
             (
                 "cambium",
-                json!({"device_props": {"snmpSystemLocation": "Site A"}}),
+                json!({"native": {"snmpSystemLocation": "Site A"}}),
             ),
             (
                 "ubiquiti",
@@ -256,9 +340,10 @@ mod tests {
                 .find(|(case_vendor, _)| case_vendor == vendor)
                 .map(|(_, config)| config.clone());
             for spec in models_for_vendor(vendor) {
-                assert_eq!(
-                    spec.supports_snmp_location,
-                    config.is_some(),
+                // A model may claim SNMP location only if its vendor has an extractor.
+                // A model without proof (a switch) may stay `false` beside its vendor.
+                assert!(
+                    !spec.supports_snmp_location || config.is_some(),
                     "{vendor} {}",
                     spec.model
                 );
@@ -291,9 +376,51 @@ mod tests {
         assert!(is_supported_tachyon_write_model("TNA-301"));
         assert!(is_supported_tachyon_write_model("tna-303x"));
         assert!(is_supported_tachyon_write_model("TNA-303L-65"));
-        assert!(!is_supported_tachyon_write_model("ePMP 4600"));
+        assert!(!is_supported_tachyon_write_model("ePMP AX"));
+        assert!(!is_supported_tachyon_write_model("TNA-303L-65-LIB"));
+        assert!(!is_supported_tachyon_write_model("tna-305a"));
         assert!(!is_supported_tachyon_write_model("TNA-999"));
         assert!(!is_supported_tachyon_write_model(""));
+    }
+
+    #[test]
+    fn preliminary_tachyon_models_are_read_only_radios() {
+        for (model, family) in [
+            ("TNA-303L-65-LIB", "tachyon"),
+            ("TNA-305A", "tna-305"),
+            ("tna-305x", "tna-305"),
+        ] {
+            let spec = find_model("Tachyon", model).unwrap();
+            assert_eq!(spec.family, family, "{model}");
+            assert_eq!(spec.roles, [Role::Ap, Role::Cpe], "{model}");
+            assert!(
+                spec.supports_backup && spec.supports_snmp_location,
+                "{model}"
+            );
+            assert!(!spec.supports_config_write, "{model}");
+            assert!(!spec.supports_firmware, "{model}");
+        }
+        assert!(super::TNA_303L.contains(&"TNA-303L-65-LIB"));
+        assert_eq!(super::TNA_305, ["TNA-305A", "TNA-305X"]);
+    }
+
+    #[test]
+    fn firmware_support_is_limited_to_lab_proven_models() {
+        let mut proven: Vec<_> = SUPPORTED_MODELS
+            .iter()
+            .filter(|spec| spec.supports_firmware)
+            .map(|spec| (spec.vendor, spec.model))
+            .collect();
+        proven.sort_unstable();
+        assert_eq!(
+            proven,
+            [
+                ("cambium", "ePMP AC"),
+                ("tachyon", "TNA-301"),
+                ("tachyon", "TNA-303X"),
+                ("ubiquiti", "Wave-AP-Micro"),
+            ]
+        );
     }
 
     #[test]
@@ -301,10 +428,10 @@ mod tests {
         assert!(is_supported_vendor("Tachyon"));
         assert!(!is_supported_vendor("bogus-vendor"));
         assert_eq!(
-            find_model("CAMBium", "epmp 4600").map(|spec| spec.model),
-            Some("ePMP 4600")
+            find_model("CAMBium", "epmp ax").map(|spec| spec.model),
+            Some("ePMP AX")
         );
-        assert_eq!(models_for_vendor("tachyon").count(), 3);
+        assert_eq!(models_for_vendor("tachyon").count(), 7);
         assert_eq!(models_for_vendor("cambium").count(), 2);
         assert_eq!(models_for_vendor("ubiquiti").count(), 3);
         assert_eq!(models_for_vendor("bogus").count(), 0);

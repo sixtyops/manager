@@ -56,6 +56,8 @@ pub(crate) enum AuthError {
     BadCredentials,
     #[error("This action requires an administrator.")]
     Forbidden,
+    #[error("Verify with an existing arming key to continue.")]
+    ArmingKeyProofRequired,
     #[error("attestation_roots_unconfigured")]
     AttestationRootsUnconfigured,
     #[error("Send this request from the Manager origin.")]
@@ -114,12 +116,14 @@ struct AuthService {
     limits: Arc<Mutex<Limits>>,
     hash_slots: Arc<Semaphore>,
     revocations: broadcast::Sender<[u8; 32]>,
+    allow_dev_bench_key: bool,
 }
 
 impl AuthService {
-    fn new(db: SqlitePool) -> Self {
+    fn new(db: SqlitePool, allow_dev_bench_key: bool) -> Self {
         Self {
             db,
+            allow_dev_bench_key,
             limits: Arc::default(),
             hash_slots: Arc::new(Semaphore::new(2)),
             revocations: broadcast::channel(32).0,
@@ -149,7 +153,9 @@ impl AuthService {
                 String::new()
             }
         });
-        if !valid_username(&username) || (!harness && is_generic_username(&username)) {
+        if !valid_username(&username)
+            || reserved_username(&username, harness, self.allow_dev_bench_key)
+        {
             return Err(AuthError::Input);
         }
         validate_password(&input.new_password)?;
@@ -181,6 +187,11 @@ impl AuthService {
             return Err(AuthError::BadCredentials);
         }
         let name = input.username.to_ascii_lowercase();
+        // Sleep without the limits mutex or a hash slot, so the delay never blocks other logins.
+        let delay = self.limits()?.account_delay(&name);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let permit = self.hash_slot()?;
         let attempt = self.limits()?.reserve(ip, name.clone())?;
         let account = sqlx::query_as::<_, (i64, String, String)>(
@@ -208,7 +219,7 @@ impl AuthService {
                         .record(&mut conn, None, "auth.lockout", username.as_deref())
                         .await
                         .map_err(AuthError::from)
-                        .and_then(|()| auth.limits()?.lock_name(&name, lockout));
+                        .and_then(|()| auth.limits()?.lock_name(ip, &name, lockout));
                     if result.is_err() {
                         tracing::error!(request_id = %audit.0, "auth.lockout_failed");
                     }
@@ -294,7 +305,11 @@ impl AuthService {
         authenticate(&mut *self.db.acquire().await?, token, true).await?;
         let input = input?;
         if !valid_username(&input.username)
-            || (!allow_generic_admin_setup() && is_generic_username(&input.username))
+            || reserved_username(
+                &input.username,
+                allow_generic_admin_setup(),
+                self.allow_dev_bench_key,
+            )
         {
             return Err(AuthError::Input);
         }
@@ -324,6 +339,14 @@ impl AuthService {
 
 fn allow_generic_admin_setup() -> bool {
     std::env::var("MANAGER_ALLOW_GENERIC_ADMIN_SETUP").as_deref() == Ok("1")
+}
+
+/// `dev-bench` is reserved unless the lab instance sets `MANAGER_ALLOW_DEV_BENCH_KEY`.
+fn reserved_username(username: &str, allow_generic: bool, allow_dev_bench_key: bool) -> bool {
+    if username.eq_ignore_ascii_case(crate::arming::DEV_BENCH_USERNAME) {
+        return !allow_dev_bench_key;
+    }
+    !allow_generic && is_generic_username(username)
 }
 
 fn is_generic_username(username: &str) -> bool {
@@ -409,9 +432,14 @@ impl InventoryActor {
 
     #[cfg(test)]
     pub(crate) fn admin_for_test() -> Self {
+        Self::named_admin_for_test("test-admin")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn named_admin_for_test(username: &str) -> Self {
         Self(User {
             id: 2,
-            username: "test-admin".into(),
+            username: username.into(),
             role: Role::Admin,
             enabled: true,
         })
@@ -463,6 +491,57 @@ impl Admin {
         })
     }
 
+    pub(crate) async fn record_consumed_grant(
+        &self,
+        conn: &mut SqliteConnection,
+        grant_id: i64,
+    ) -> Result<(), sqlx::Error> {
+        if !crate::arming::dev_bench_grant(conn, grant_id).await? {
+            return self.record(conn, "arming.grant_consumed", grant_id).await;
+        }
+        sqlx::query(
+            "INSERT INTO audit_events(actor,request_id,action,target,detail_json)
+            VALUES (?,?,'arming.grant_consumed',?,json_object('dev_bench_key',json('true')))",
+        )
+        .bind(self.username())
+        .bind(self.request_id())
+        .bind(grant_id.to_string())
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Resolve the admin who armed this rollout plan, for worker audit.
+    ///
+    /// Returns `None` when no live grant from an enabled admin with a
+    /// non-revoked key matches the plan, window, and first-step rule.
+    pub(crate) async fn for_armed_rollout(
+        pool: &SqlitePool,
+        rollout_id: i64,
+        plan_digest: &str,
+        window_key: &str,
+        first_step: bool,
+    ) -> Result<Option<Self>, AuthError> {
+        let username: Option<String> = sqlx::query_scalar(
+            "SELECT u.username FROM armed_grants g \
+             JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL \
+             JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' \
+             LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id \
+             WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL \
+             AND g.expires_at>unixepoch() AND ((g.consumed_at IS NULL AND b.grant_id IS NULL) \
+                OR (b.job_kind=? AND b.job_id=?)) \
+             AND (?=0 OR g.consumed_at IS NULL) ORDER BY g.armed_at DESC LIMIT 1",
+        )
+        .bind(plan_digest)
+        .bind(window_key)
+        .bind(crate::arming::DispatchJobKind::FirmwareRollout.as_str())
+        .bind(rollout_id)
+        .bind(i64::from(first_step))
+        .fetch_optional(pool)
+        .await?;
+        username.map(Self::new).transpose()
+    }
+
     pub(crate) fn name(&self) -> &str {
         &self.actor
     }
@@ -480,7 +559,12 @@ impl Admin {
 
     #[cfg(test)]
     pub(crate) fn for_test() -> Self {
-        Self::new("test-admin".into()).unwrap()
+        Self::named_for_test("test-admin")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn named_for_test(username: &str) -> Self {
+        Self::new(username.into()).unwrap()
     }
 }
 

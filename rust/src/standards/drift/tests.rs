@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::Mutex;
 
+use serde_json::json;
+
 fn managed(field: &str, expected: Value, rev: i64) -> Managed {
     Managed {
         device_id: 7,
@@ -144,25 +146,6 @@ fn secret_compares_by_reference_only() {
         (diff.status, diff.action),
         (Status::Drift, Action::QueueSafe)
     );
-}
-
-#[test]
-fn pagination_and_response_shape() {
-    let v: Vec<_> = (0..3)
-        .map(|i| {
-            classify(
-                &managed("ntp", json!(format!("192.0.2.1{i}")), 1),
-                Some(&obs(json!("192.0.2.10"))),
-                ChangeClass::Safe,
-                2_000,
-            )
-        })
-        .collect();
-    let p = page(&v, 0, 2);
-    assert_eq!((p.items.len(), p.next_offset, p.total), (2, Some(2), 3));
-    let r = drift_response(&v, 0, 2);
-    assert_eq!(r["items"][0]["source_level"], "site");
-    assert_eq!(r["total"], 3);
 }
 
 struct FakeQueue {

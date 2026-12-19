@@ -16,6 +16,7 @@ pub(crate) mod backup;
 mod error;
 pub use error::QueueError;
 pub(crate) mod poll;
+mod site;
 pub(crate) mod yield_guard;
 
 use self::windows::{Admission, Decision, WindowSettings};
@@ -25,6 +26,7 @@ pub mod windows;
 #[path = "../executor/permit.rs"]
 mod permit;
 pub use crate::admission::ClaimWriter;
+pub(crate) use permit::schedule::admission as config_window_admission;
 pub use permit::{AttemptOutcome, DispatchFence, DispatchPermit};
 
 pub(crate) const MAX_QUEUED_JOBS: i64 = 10_000;
@@ -241,7 +243,8 @@ impl<A: ClaimAudit> Queue<A> {
             "SELECT lease.site_id, lease.generation, lease.expires_at,
                  CASE WHEN poll.job_id IS NOT NULL THEN job.operation_key END
              FROM queue_site_leases AS lease JOIN queue_jobs AS job ON job.id = lease.job_id
-             LEFT JOIN queue_poll_jobs AS poll ON poll.job_id = job.id",
+             LEFT JOIN queue_poll_jobs AS poll ON poll.job_id = job.id
+             WHERE lease.owner NOT GLOB 'firmware-attempt-*'",
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -408,31 +411,6 @@ impl<A: ClaimAudit> Queue<A> {
         .bind(site_id)
         .fetch_optional(connection)
         .await
-    }
-
-    async fn available_site(
-        &self,
-        conn: &mut SqliteConnection,
-        site_id: &str,
-        request: &LeaseRequest<'_>,
-        now: ClockReading,
-    ) -> Result<Option<Option<i64>>, QueueError> {
-        if now.monotonic >= request.deadline {
-            return Err(QueueError::InvalidLease);
-        }
-        let current = sqlx::query_scalar(
-            "SELECT generation FROM queue_site_leases
-             WHERE site_id = ? AND job_id IS NOT NULL",
-        )
-        .bind(site_id)
-        .fetch_optional(conn)
-        .await?;
-        if let Some(generation) = current
-            && now.monotonic < self.lease_deadline(site_id, generation).await?
-        {
-            return Ok(None);
-        }
-        Ok(Some(current))
     }
 
     async fn claim_inner(

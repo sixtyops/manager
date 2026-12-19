@@ -4,9 +4,8 @@
 //! - Canary / soak (`ramp_ordinal == 1`) is always strictly serial (`max_concurrent == 1`).
 //! - Post-soak (`ramp_ordinal >= 2`) permits `1..=MAX_WAVE_CONCURRENCY` concurrent targets
 //!   across distinct live sites, with at most ONE active target per live `site_id`.
-//! - Within every live site, only that site's lowest unfinished `position` is eligible,
-//!   except a CPE whose live parent AP is unfinished in this rollout, which defers
-//!   cleanly so the parent AP can proceed first.
+//! - Each live site runs CPEs, then APs, then switches in rollout position order
+//!   within each role. An AP waits for every unfinished live child in the rollout.
 //! - Any failure in a wave immediately holds the rollout while letting sibling in-flight
 //!   attempts record their verified terminal results cleanly.
 
@@ -18,17 +17,18 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use tokio::task::JoinSet;
 
-use super::{Rollout, RolloutError, Status, hold, load, not_yet_open};
+use super::{
+    Rollout, RolloutError, Status, hold, load, not_yet_open, persistence::release_weather_claim,
+};
 use crate::{
     auth::Admin,
     firmware::{
         Store,
         attempt::State as AttemptState,
+        concurrency::MAX_WAVE_CONCURRENCY,
         dispatch::{self, CreateAttempt, RolloutArm},
     },
 };
-
-pub(super) const MAX_WAVE_CONCURRENCY: usize = 16;
 
 mod live;
 
@@ -49,10 +49,11 @@ pub(super) async fn bind_wave_grant(
     rollout: &Rollout,
 ) -> Result<(), RolloutError> {
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    crate::arming::bind_rollout_grant(
+    crate::arming::bind_dispatch_grant(
         &mut tx,
         &rollout.plan_digest,
         &rollout.window_key,
+        crate::arming::DispatchJobKind::FirmwareRollout,
         rollout.id,
         rollout.status == Status::Queued,
     )
@@ -101,6 +102,7 @@ pub(super) async fn execute_wave(
     admin: &Admin,
     id: i64,
     max_concurrent: usize,
+    admission: &dispatch::Admission,
 ) -> Result<(), (StatusCode, Json<Value>)> {
     if max_concurrent == 0 || max_concurrent > MAX_WAVE_CONCURRENCY {
         return Err((
@@ -117,6 +119,12 @@ pub(super) async fn execute_wave(
         return Err((
             StatusCode::CONFLICT,
             Json(json!({"detail": "Parallel waves require post-soak ramp_ordinal >= 2."})),
+        ));
+    }
+    if rollout.scheduled {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"detail": "Scheduled firmware rollouts run one device at a time."})),
         ));
     }
     if matches!(
@@ -169,10 +177,26 @@ pub(super) async fn execute_wave(
         .map_err(|error| err_response(&error))?;
         return Ok(());
     }
+    if rollout.scheduled {
+        super::present::check_dispatch_weather(store).await?;
+    }
+    if rollout.status == Status::Queued && !super::web::plan_artifacts_ready(store, &rollout).await
+    {
+        hold(
+            &store.database,
+            id,
+            Some(first_candidate.device_id),
+            "ineligible",
+        )
+        .await
+        .map_err(|error| err_response(&error))?;
+        return Ok(());
+    }
     let mut eligible = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         if dispatch::head_is_eligible(
             store,
+            id,
             candidate.device_id,
             &candidate.sha256,
             &candidate.starting_version,
@@ -209,6 +233,7 @@ pub(super) async fn execute_wave(
         let window_key = rollout.window_key.clone();
         let plan_digest = rollout.plan_digest.clone();
         let device_id = member.device_id;
+        let admission = admission.clone();
         let handle = tasks.spawn(async move {
             let device_id = member.device_id;
             let result = dispatch::create_rollout_attempt(
@@ -225,9 +250,8 @@ pub(super) async fn execute_wave(
                     first_step: false,
                     starting_version: member.starting_version,
                     target_version: member.target_version,
-                    start_utc_ms: rollout.start_utc_ms,
-                    cutoff_utc_ms: rollout.cutoff_utc_ms,
                 },
+                &admission,
             )
             .await;
             (device_id, result)
@@ -235,60 +259,78 @@ pub(super) async fn execute_wave(
         task_devices.insert(handle.id(), device_id);
     }
 
-    let mut first_error = None;
-    while let Some(joined) = tasks.join_next().await {
-        match joined {
-            Ok((device_id, Ok(attempt))) => {
-                let succeeded = attempt.state == AttemptState::Succeeded;
-                let reason = attempt
-                    .outcome
-                    .as_deref()
-                    .or_else(|| Some(attempt.state.as_str()));
-                record_wave_result(
-                    &store.database,
-                    id,
-                    device_id,
-                    Some(attempt.id),
-                    succeeded,
-                    reason,
-                )
-                .await
-                .map_err(|error| err_response(&error))?;
-            }
-            Ok((device_id, Err((status, body)))) => {
-                let reason = body
-                    .0
-                    .get("detail")
-                    .and_then(Value::as_str)
-                    .unwrap_or("dispatch_failed");
-                record_wave_result(&store.database, id, device_id, None, false, Some(reason))
-                    .await
-                    .map_err(|error| err_response(&error))?;
-                hold(&store.database, id, Some(device_id), reason)
-                    .await
-                    .map_err(|error| err_response(&error))?;
-                if first_error.is_none() {
-                    first_error = Some((status, body));
-                }
-            }
-            Err(join_err) => {
-                let failed_device_id = task_devices.remove(&join_err.id());
-                if let Some(device_id) = failed_device_id {
-                    record_wave_join_error(&store.database, id, device_id)
+    finish_wave(&store.database, id, tasks, task_devices).await
+}
+
+type WaveResult = Result<crate::firmware::attempt::Attempt, (StatusCode, Json<Value>)>;
+
+async fn finish_wave(
+    db: &SqlitePool,
+    id: i64,
+    mut tasks: JoinSet<(i64, WaveResult)>,
+    mut task_devices: HashMap<tokio::task::Id, i64>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let mut first_error: Option<(StatusCode, Json<Value>)> = None;
+    while let Some(joined) = tasks.join_next_with_id().await {
+        let result = async {
+            match joined {
+                Ok((task_id, (device_id, Ok(attempt)))) => {
+                    task_devices.remove(&task_id);
+                    let succeeded = attempt.state == AttemptState::Succeeded;
+                    let reason = attempt
+                        .outcome
+                        .as_deref()
+                        .or_else(|| Some(attempt.state.as_str()));
+                    record_wave_result(db, id, device_id, Some(attempt.id), succeeded, reason)
                         .await
                         .map_err(|error| err_response(&error))?;
+                    Ok(())
                 }
-                if first_error.is_none() {
-                    first_error = Some((
+                Ok((task_id, (device_id, Err((status, body))))) => {
+                    task_devices.remove(&task_id);
+                    if body.0["weather_hold"].as_bool() == Some(true) {
+                        release_weather_claim(db, id, device_id, false)
+                            .await
+                            .map_err(|error| err_response(&error))?;
+                        return Err((status, body));
+                    }
+                    let reason = body
+                        .0
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .unwrap_or("dispatch_failed");
+                    record_wave_result(db, id, device_id, None, false, Some(reason))
+                        .await
+                        .map_err(|error| err_response(&error))?;
+                    hold(db, id, Some(device_id), reason)
+                        .await
+                        .map_err(|error| err_response(&error))?;
+                    Err((status, body))
+                }
+                Err(join_err) => {
+                    if let Some(device_id) = task_devices.remove(&join_err.id()) {
+                        record_wave_join_error(db, id, device_id)
+                            .await
+                            .map_err(|error| err_response(&error))?;
+                    }
+                    Err((
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(json!({"detail": "Firmware wave task failed."})),
-                    ));
+                    ))
                 }
             }
         }
+        .await;
+        if let Err(error) = result
+            && first_error
+                .as_ref()
+                .is_none_or(|(_, body)| body.0["weather_hold"].as_bool() == Some(true))
+        {
+            first_error = Some(error);
+        }
     }
     for device_id in task_devices.into_values() {
-        record_wave_join_error(&store.database, id, device_id)
+        record_wave_join_error(db, id, device_id)
             .await
             .map_err(|error| err_response(&error))?;
     }
@@ -401,6 +443,143 @@ mod tests {
             starting_version: "1.15.0.54000".into(),
             version: "1.15.2.55273".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn snooze_after_selection_blocks_wave_and_serial_claims_until_resume()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = test_db().await?;
+        seed_device(&db, 2, "10.0.1.1", 10, "ap", None).await?;
+        let id = create(
+            &db,
+            "snooze",
+            9_999_999_999_999,
+            2,
+            &roam_evidence(),
+            &HashSet::new(),
+            vec![target(2, 10, Kind::Ap, "10.0.1.1")],
+        )
+        .await?;
+        let wave = select_wave_candidates(&db, id, 2).await?;
+        assert_eq!(wave.len(), 1);
+        sqlx::query("UPDATE sites SET firmware_snooze_until=unixepoch()+604800 WHERE id=10")
+            .execute(&db)
+            .await?;
+        assert_eq!(
+            claim_wave(&db, id, 2, &wave).await?,
+            Vec::<WaveCandidate>::new()
+        );
+        assert_eq!(
+            super::super::next_dispatch(&db, id, 1, false, true).await?,
+            super::super::Decision::Snoozed
+        );
+        sqlx::query("UPDATE sites SET firmware_snooze_until=NULL WHERE id=10")
+            .execute(&db)
+            .await?;
+        assert_eq!(claim_wave(&db, id, 2, &wave).await?, wave);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finish_wave_releases_weather_held_claim() -> Result<(), Box<dyn std::error::Error>> {
+        let db = test_db().await?;
+        seed_device(&db, 2, "192.0.2.2", 10, "ap", None).await?;
+        let id = create(
+            &db,
+            "weather-hold",
+            9_999_999_999_999,
+            2,
+            &roam_evidence(),
+            &HashSet::new(),
+            vec![target(2, 10, Kind::Ap, "192.0.2.2")],
+        )
+        .await?;
+        let wave = select_wave_candidates(&db, id, 2).await?;
+        assert_eq!(claim_wave(&db, id, 2, &wave).await?.len(), 1);
+        let mut tasks = JoinSet::new();
+        let handle = tasks.spawn(async {
+            (
+                2,
+                Err(crate::weather::hold_response(crate::weather::UNAVAILABLE)),
+            )
+        });
+        let error = finish_wave(&db, id, tasks, HashMap::from([(handle.id(), 2)]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert_eq!(error.1.0["weather_hold"], true);
+        let rollout = load(&db, id).await?;
+        assert_eq!(rollout.status, Status::Running);
+        assert_eq!(rollout.held_reason, None);
+        assert_eq!(claim_wave(&db, id, 2, &wave).await?, wave);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn successful_wave_keeps_rollout_running_for_next_wave()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let db = test_db().await?;
+        seed_device(&db, 2, "10.0.1.1", 10, "ap", None).await?;
+        seed_device(&db, 3, "10.0.2.2", 20, "ap", None).await?;
+        seed_device(&db, 1, "10.0.2.1", 20, "cpe", Some(3)).await?;
+        let id = create(
+            &db,
+            "two-waves",
+            9_999_999_999_999,
+            2,
+            &roam_evidence(),
+            &HashSet::new(),
+            vec![
+                target(2, 10, Kind::Ap, "10.0.1.1"),
+                target(1, 20, Kind::Cpe, "10.0.2.1"),
+            ],
+        )
+        .await?;
+        let stale = select_wave_candidates(&db, id, 2).await?;
+        assert_eq!(stale[0].device_id, 2);
+        sqlx::query("UPDATE devices SET parent_device_id=2 WHERE id=1")
+            .execute(&db)
+            .await?;
+        assert_eq!(
+            claim_wave(&db, id, 2, &stale[..1]).await?,
+            Vec::<WaveCandidate>::new()
+        );
+        sqlx::query("UPDATE devices SET site_id=10 WHERE id=1")
+            .execute(&db)
+            .await?;
+        let first = select_wave_candidates(&db, id, 2).await?;
+        assert_eq!(first, vec![wave_candidate(1, 10)]);
+        assert_eq!(claim_wave(&db, id, 2, &first).await?, first);
+        sqlx::query(
+            "INSERT INTO firmware_artifacts (sha256,filename,size) VALUES (?, 'test.bin',1)",
+        )
+        .bind("a".repeat(64))
+        .execute(&db)
+        .await?;
+        let attempt_id = sqlx::query(
+            "INSERT INTO firmware_attempts
+             (device_id, artifact_sha256, model, starting_version, target_version, state)
+             VALUES (1, ?, 'TNA-301', '1.15.0.54000', '1.15.2.55273', 'succeeded')",
+        )
+        .bind("a".repeat(64))
+        .execute(&db)
+        .await?
+        .last_insert_rowid();
+        let attempt = crate::firmware::attempt::Attempt::load(&db, attempt_id).await?;
+        let mut tasks = JoinSet::new();
+        let handle = tasks.spawn(async move { (1, Ok(attempt)) });
+        assert!(
+            finish_wave(&db, id, tasks, HashMap::from([(handle.id(), 1)]))
+                .await
+                .is_ok()
+        );
+        let rollout = load(&db, id).await?;
+        assert_eq!(rollout.status, Status::Running);
+        assert_eq!(rollout.held_reason, None);
+        let second = select_wave_candidates(&db, id, 2).await?;
+        assert_eq!(second, vec![wave_candidate(2, 10)]);
+        assert_eq!(claim_wave(&db, id, 2, &second).await?, second);
+        Ok(())
     }
 
     #[tokio::test]
@@ -561,8 +740,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn roamed_cpe_defers_until_new_parent_ap_succeeds()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn new_parent_waits_for_all_children_after_roam() -> Result<(), Box<dyn std::error::Error>>
+    {
         let db = test_db().await?;
         seed_device(&db, 2, "10.0.1.1", 10, "ap", None).await?;
         seed_device(&db, 1, "10.0.1.2", 10, "cpe", Some(2)).await?;
@@ -593,12 +772,21 @@ mod tests {
             .await?;
         let wave = select_wave_candidates(&db, id, 4).await?;
         let picked: Vec<i64> = wave.iter().map(|c| c.device_id).collect();
-        assert_eq!(picked, vec![2, 6]);
+        assert_eq!(picked, vec![1, 2]);
+        assert_eq!(
+            claim_wave(&db, id, 4, &[wave_candidate(6, 20)]).await?,
+            Vec::<WaveCandidate>::new()
+        );
         assert_eq!(claim_wave(&db, id, 4, &wave).await?.len(), 2);
-        set_member_status(&db, id, 6, "succeeded").await?;
+        for child in [1, 3, 4, 5] {
+            assert_eq!(
+                claim_wave(&db, id, 4, &[wave_candidate(6, 20)]).await?,
+                Vec::<WaveCandidate>::new()
+            );
+            set_member_status(&db, id, child, "succeeded").await?;
+        }
         let next = select_wave_candidates(&db, id, 4).await?;
-        let picked: Vec<i64> = next.iter().map(|c| c.device_id).collect();
-        assert_eq!(picked, vec![1]);
+        assert_eq!(next, vec![wave_candidate(6, 20)]);
         Ok(())
     }
 
@@ -710,8 +898,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deferred_cpe_blocks_intervening_device_until_parent_ap_runs()
-    -> Result<(), Box<dyn std::error::Error>> {
+    async fn cpe_precedes_parent_and_other_site_aps() -> Result<(), Box<dyn std::error::Error>> {
         let db = test_db().await?;
         for device in [2, 3, 4, 5, 6] {
             let ip = format!("10.0.1.{}", device + 10);
@@ -737,7 +924,11 @@ mod tests {
         .await?;
         let wave = select_wave_candidates(&db, id, 4).await?;
         let picked: Vec<i64> = wave.iter().map(|c| c.device_id).collect();
-        assert_eq!(picked, vec![6]);
+        assert_eq!(picked, vec![1]);
+        assert_eq!(
+            claim_wave(&db, id, 4, &[wave_candidate(6, 10)]).await?,
+            Vec::<WaveCandidate>::new()
+        );
         assert_eq!(claim_wave(&db, id, 4, &wave).await?.len(), 1);
         Ok(())
     }

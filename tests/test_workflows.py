@@ -259,3 +259,26 @@ def test_workflow_guard_parses_yaml_extension_and_trigger_forms(tmp_path, monkey
     assert _workflow_files() == [workflow]
     with pytest.raises(AssertionError, match="hosted.yaml:bench"):
         _assert_no_pr_self_hosted_jobs()
+
+
+@pytest.mark.parametrize("result", ["success", "skipped", "failure", "cancelled", ""])
+def test_rust_summary_gate_requires_every_job_to_pass(result):
+    workflow = _workflow(WORKFLOWS / "ci-rust.yml")
+    gate = workflow["jobs"]["rust"]
+    assert gate["if"] == "always()"
+    assert set(gate["needs"]) == {"changes", "python-tests", "web-checks", "rust-test", "rust-acceptance"}
+    step = gate["steps"][0]
+    assert set(step["env"].values()) == {
+        "${{ needs." + job + ".result }}" for job in gate["needs"]
+    }
+    for name in step["env"]:
+        env = dict.fromkeys(step["env"], "success")
+        env[name] = result
+        completed = subprocess.run(["bash", "-e", "-c", step["run"]], env={**os.environ, **env},
+                                   capture_output=True, text=True, timeout=5)
+        assert (completed.returncode == 0) == (result in {"success", "skipped"})
+
+
+def test_merge_queue_triggers_required_checks():
+    for name in ("ci-rust", "lint", "ui-browser-gate", "real-target-bench"):
+        assert "merge_group" in _workflow(WORKFLOWS / f"{name}.yml")["on"]

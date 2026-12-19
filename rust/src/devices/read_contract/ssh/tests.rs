@@ -19,8 +19,10 @@ use crate::read_contract::{ExpectedIdentity, Role};
 #[derive(Clone, Default)]
 pub(crate) struct Fake {
     pub(crate) logins: Arc<AtomicUsize>,
+    pub(crate) key_logins: Arc<AtomicUsize>,
     commands: Arc<AtomicUsize>,
     reject: bool,
+    hex_s: bool,
     version: Option<&'static str>,
 }
 
@@ -30,6 +32,19 @@ impl server::Handler for Fake {
     fn auth_none(&mut self, _: &str) -> impl Future<Output = Result<Auth, Self::Error>> {
         self.logins.fetch_add(1, Ordering::Relaxed);
         ready(Ok(Auth::reject()))
+    }
+
+    fn auth_publickey(
+        &mut self,
+        user: &str,
+        _: server::VerifiedPublicKey<'_>,
+    ) -> impl Future<Output = Result<Auth, Self::Error>> {
+        self.key_logins.fetch_add(1, Ordering::Relaxed);
+        ready(Ok(if self.hex_s && user == "fixture-key" {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        }))
     }
 
     fn auth_password(
@@ -80,6 +95,13 @@ impl Fake {
         }
     }
 
+    pub(crate) fn hex_s() -> Self {
+        Self {
+            hex_s: true,
+            ..Self::routeros_v7()
+        }
+    }
+
     fn respond(
         &self,
         channel: ChannelId,
@@ -87,9 +109,22 @@ impl Fake {
         session: &mut server::Session,
     ) -> Result<(), russh::Error> {
         if let Some(version) = self.version {
+            if self.hex_s
+                && let Some(marker) = std::str::from_utf8(command)
+                    .ok()
+                    .and_then(|s| s.strip_prefix("/export terse; :put \""))
+                    .and_then(|s| s.strip_suffix('"'))
+            {
+                session.channel_success(channel)?;
+                session.data(channel, format!("# 2026-12-17 by RouterOS 7.20.8\r\n/interface vlan add vlan-id=12 comment=private-marker\r\n{marker}\r\n").into_bytes())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
             let response = std::str::from_utf8(command)
                 .ok()
-                .and_then(crate::mikrotik::ssh_fixture);
+                .and_then(|cmd| crate::mikrotik::ssh_fixture(cmd, self.hex_s));
             if let Some(body) = response {
                 session.channel_success(channel)?;
                 session.data(

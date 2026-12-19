@@ -16,6 +16,14 @@ const FAILED_POLL_INTERVAL_SECONDS: i64 = 120;
 /// resets `next_poll_at` to 0, so a credential rotation retries at once.
 const UNVERIFIED_AUTH_FAILED_POLL_BACKOFF_SECONDS: i64 = 86_400;
 
+const MAX_DEVICE_TEXT_CHARS: usize = 255;
+
+pub(crate) fn valid_device_text(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().take(MAX_DEVICE_TEXT_CHARS + 1).count() <= MAX_DEVICE_TEXT_CHARS
+        && !value.chars().any(|ch| ch.is_ascii_control())
+}
+
 fn verified_poll_due_at(observed_at: i64) -> i64 {
     observed_at + VERIFIED_POLL_INTERVAL_SECONDS
 }
@@ -75,6 +83,16 @@ struct CurrentDevice {
 
 impl CurrentDevice {
     fn verifies(&self, identity: &Identity, discovered: Option<&DiscoveredIdentity>) -> bool {
+        if ![
+            identity.model.as_str(),
+            &identity.serial,
+            &identity.firmware,
+        ]
+        .into_iter()
+        .all(valid_device_text)
+        {
+            return false;
+        }
         if self.vendor.eq_ignore_ascii_case("unknown") {
             // Pending-discovery placeholder: only a probe that identified a
             // real vendor may verify, and it replaces the placeholder once.
@@ -86,8 +104,6 @@ impl CurrentDevice {
                         && found.model.eq_ignore_ascii_case(&identity.model)
                         && found.role == identity.role
                 })
-                && !identity.serial.is_empty()
-                && !identity.firmware.is_empty()
                 && self
                     .verified_serial
                     .as_ref()
@@ -96,8 +112,6 @@ impl CurrentDevice {
         self.pinned
             && self.model.eq_ignore_ascii_case(&identity.model)
             && self.role == identity.role
-            && !identity.serial.is_empty()
-            && !identity.firmware.is_empty()
             && self
                 .verified_serial
                 .as_ref()
@@ -124,7 +138,7 @@ impl Inventory {
              UPDATE devices SET measured_status = NULL, observed_at = NULL, last_seen_at = NULL,
                  verified_serial = CASE WHEN ssh_move THEN verified_serial END,
                  pin_transport = CASE WHEN ssh_move THEN 'ssh' ELSE 'tls' END,
-                 firmware_version = NULL, last_error = NULL,
+                 firmware_version = NULL, hostname = NULL, last_error = NULL,
                  pinned_fingerprint = NULL, pending_fingerprint = NULL,
                  pin_approved_by = NULL, pin_approved_at = NULL, last_poll_operation_key = NULL
              FROM edited WHERE id = edited_id AND (ip != ?2 OR vendor != ?3 COLLATE NOCASE

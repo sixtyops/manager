@@ -35,6 +35,8 @@ pub(super) enum StageError {
     NotEligible,
     #[error("dispatch failed")]
     Dispatch,
+    #[error("{0}")]
+    Weather(&'static str),
     #[error("staging state could not be confirmed after a lost reply")]
     Held,
     #[error(transparent)]
@@ -62,6 +64,8 @@ pub(super) enum StagingState {
 /// Implementations must not stage anything for an attempt they were not
 /// handed after the `Staging` transition committed.
 pub(super) trait StageDispatch {
+    fn vendor(&self) -> &str;
+
     async fn dispatch_stage(
         &self,
         attempt: &Attempt,
@@ -89,12 +93,14 @@ pub(super) async fn stage_attempt<D: StageDispatch>(
     if attempt.state != State::Eligible {
         return Err(StageError::NotEligible);
     }
+    let vendor = dispatch.vendor();
     let approved = sqlx::query_scalar::<_, String>(
         "SELECT a.filename FROM firmware_artifacts a JOIN firmware_approvals p USING (sha256)
-         WHERE a.sha256 = ? AND p.vendor = 'tachyon' AND p.model = ?
+         WHERE a.sha256 = ? AND p.vendor = ? AND p.model = ?
            AND p.running_version = ? AND p.target_version = ?",
     )
     .bind(&attempt.artifact_sha256)
+    .bind(vendor)
     .bind(&attempt.model)
     .bind(&attempt.starting_version)
     .bind(&attempt.target_version)
@@ -109,7 +115,7 @@ pub(super) async fn stage_attempt<D: StageDispatch>(
     let filename = approved;
     let candidate_match = Match {
         sha256: attempt.artifact_sha256.clone(),
-        vendor: "tachyon".into(),
+        vendor: vendor.into(),
         model: attempt.model.clone(),
         running_version: attempt.starting_version.clone(),
         target_version: attempt.target_version.clone(),
@@ -122,14 +128,14 @@ pub(super) async fn stage_attempt<D: StageDispatch>(
         ));
     }
     let approval = Approval {
-        vendor: "tachyon".into(),
+        vendor: vendor.into(),
         model: attempt.model.clone(),
         sha256: attempt.artifact_sha256.clone(),
         target_version: attempt.target_version.clone(),
         starting_version: attempt.starting_version.clone(),
     };
     let candidate = Candidate {
-        vendor: "tachyon".into(),
+        vendor: vendor.into(),
         model: attempt.model.clone(),
         sha256: attempt.artifact_sha256.clone(),
         target_version: attempt.target_version.clone(),
@@ -174,12 +180,7 @@ pub(super) async fn stage_attempt<D: StageDispatch>(
                             .await?;
                         return Err(StageError::Held);
                     }
-                    Err(_) => {
-                        attempt
-                            .transition(db, State::Failed, Some("stage_failed"))
-                            .await?;
-                        return Err(StageError::Dispatch);
-                    }
+                    Err(error) => return Err(record_dispatch_failure(db, attempt, error).await?),
                 }
             }
             _ => {
@@ -189,14 +190,22 @@ pub(super) async fn stage_attempt<D: StageDispatch>(
                 return Err(StageError::Held);
             }
         },
-        Err(_) => {
-            attempt
-                .transition(db, State::Failed, Some("stage_failed"))
-                .await?;
-            return Err(StageError::Dispatch);
-        }
+        Err(error) => return Err(record_dispatch_failure(db, attempt, error).await?),
     }
     Ok(())
+}
+
+async fn record_dispatch_failure(
+    db: &SqlitePool,
+    attempt: &mut Attempt,
+    error: StageError,
+) -> Result<StageError, AttemptError> {
+    let (reason, error) = match error {
+        StageError::Weather(reason) => (reason, error),
+        _ => ("stage_failed", StageError::Dispatch),
+    };
+    attempt.transition(db, State::Failed, Some(reason)).await?;
+    Ok(error)
 }
 
 #[cfg(test)]
@@ -235,6 +244,10 @@ mod tests {
         }
     }
     impl StageDispatch for Fake {
+        fn vendor(&self) -> &'static str {
+            "tachyon"
+        }
+
         async fn dispatch_stage(
             &self,
             _a: &Attempt,
@@ -265,6 +278,10 @@ mod tests {
     }
 
     impl StageDispatch for Checking {
+        fn vendor(&self) -> &'static str {
+            "tachyon"
+        }
+
         async fn dispatch_stage(
             &self,
             attempt: &Attempt,
@@ -286,7 +303,14 @@ mod tests {
         }
     }
 
-    async fn setup(bytes: &[u8], model: &str) -> (SqlitePool, Attempt, PathBuf) {
+    struct Fixture {
+        db: SqlitePool,
+        attempt: Attempt,
+        path: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn setup(bytes: &[u8], model: &str) -> Fixture {
         let db = SqlitePool::connect("sqlite::memory:").await.expect("db");
         sqlx::query("CREATE TABLE firmware_artifacts (id INTEGER PRIMARY KEY, sha256 TEXT NOT NULL UNIQUE, filename TEXT NOT NULL, size INTEGER NOT NULL)")
             .execute(&db).await.expect("artifacts");
@@ -305,9 +329,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("image.bin");
         std::fs::write(&path, bytes).expect("write");
-        // Leak the tempdir handle intentionally: the path must outlive setup.
-        std::mem::forget(dir);
-        (db, attempt, path)
+        Fixture {
+            db,
+            attempt,
+            path,
+            _dir: dir,
+        }
     }
 
     fn fresh_read(model: &str) -> ReadOutcome {
@@ -326,7 +353,12 @@ mod tests {
 
     #[tokio::test]
     async fn checksum_mismatch_rejected_before_dispatch() {
-        let (db, mut attempt, path) = setup(b"image-bytes", "TNA-301").await;
+        let Fixture {
+            db,
+            mut attempt,
+            path,
+            _dir,
+        } = setup(b"image-bytes", "TNA-301").await;
         let fake = Fake::new(DispatchReply::Accepted, StagingState::Staged);
         // Corrupt the on-disk bytes after setup: stored digest no longer matches.
         std::fs::write(&path, b"tampered-bytes").expect("tamper");
@@ -350,7 +382,12 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_model_blocked_before_dispatch() {
-        let (db, mut attempt, path) = setup(b"image-bytes", "TNA-301").await;
+        let Fixture {
+            db,
+            mut attempt,
+            path,
+            _dir,
+        } = setup(b"image-bytes", "TNA-301").await;
         let fake = Fake::new(DispatchReply::Accepted, StagingState::Staged);
         let err = stage_attempt(
             &db,
@@ -372,7 +409,12 @@ mod tests {
 
     #[tokio::test]
     async fn intent_recorded_before_dispatch() {
-        let (db, mut attempt, path) = setup(b"image-bytes", "TNA-301").await;
+        let Fixture {
+            db,
+            mut attempt,
+            path,
+            _dir,
+        } = setup(b"image-bytes", "TNA-301").await;
         stage_attempt(
             &db,
             &mut attempt,
@@ -389,7 +431,12 @@ mod tests {
 
     #[tokio::test]
     async fn lost_reply_reads_staging_before_any_retry() {
-        let (db, mut attempt, path) = setup(b"image-bytes", "TNA-301").await;
+        let Fixture {
+            db,
+            mut attempt,
+            path,
+            _dir,
+        } = setup(b"image-bytes", "TNA-301").await;
         let fake = Fake::new(DispatchReply::LostReply, StagingState::Staged);
         stage_attempt(
             &db,

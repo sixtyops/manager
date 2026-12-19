@@ -13,24 +13,27 @@ from .rust_contracts import REQUIRED_TESTS
 from .target import REPO, configured_target
 
 
-def _is_rust_test_selected(nodeid, *, include_load, include_ui=False):
+def _is_rust_test_selected(nodeid, *, include_load, include_ui=False, include_hardware=False):
     return (
         nodeid in REQUIRED_TESTS
+        or (include_hardware and nodeid.startswith("acceptance/hardware/"))
         or (include_load and nodeid.startswith("acceptance/load/"))
         or (include_ui and nodeid.startswith("acceptance/ui/"))
     )
 
 
 def pytest_collection_modifyitems(config, items):
-    target_name = os.environ.get("ACCEPTANCE_TARGET", "python")
     include_load = os.environ.get("ACCEPTANCE_RUST_LOAD") == "1"
     include_ui = os.environ.get("ACCEPTANCE_RUST_UI") == "1"
+    hardware = Path(__file__).parent / "hardware"
+    include_hardware = any(Path(arg.split("::", 1)[0]).resolve().is_relative_to(hardware)
+                           for arg in config.args)
     deselected = []
     for item in items:
         if not item.path.is_relative_to(Path(__file__).parent):
             continue
-        if target_name == "rust" and not _is_rust_test_selected(
-            item.nodeid, include_load=include_load, include_ui=include_ui
+        if not _is_rust_test_selected(
+            item.nodeid, include_load=include_load, include_ui=include_ui, include_hardware=include_hardware
         ):
             deselected.append(item)
             continue
@@ -49,10 +52,6 @@ def pytest_collection_modifyitems(config, items):
             isinstance(issue, str) and re.fullmatch(r"https://github\.com/[^/]+/[^/]+/issues/\d+", issue)
         ):
             raise pytest.UsageError(f"{item.nodeid} needs a known_bug reason and a GitHub issue URL.")
-        if target_name == "python":
-            item.add_marker(pytest.mark.xfail(
-                reason=f"{reason} ({issue})", strict=True, raises=marker.kwargs.get("raises"),
-            ))
 
     if deselected:
         config.hook.pytest_deselected(items=deselected)
@@ -93,7 +92,7 @@ def admin_client(manager, admin_password):
 
 @pytest.fixture(params=[
     pytest.param(("127.0.0.1",), id="one-ap"),
-    pytest.param(("127.0.0.2", "127.0.0.3"), id="two-aps", marks=pytest.mark.skipif(
+    pytest.param(("127.1.0.2", "127.1.0.3"), id="two-aps", marks=pytest.mark.skipif(
         sys.platform == "darwin", reason="Additional loopback addresses need macOS routing setup.",
     )),
 ])

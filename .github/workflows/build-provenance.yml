@@ -63,7 +63,7 @@ jobs:
           TAG_OBJECT="$(git rev-parse --verify 'FETCH_HEAD^{tag}')"
           GNUPGHOME="$(mktemp -d)"
           export GNUPGHOME
-          git show HEAD:updater/trusted_keys/release-signing.pub.asc | gpg --batch --quiet --import
+          git show HEAD:release/keys/release-signing.pub.asc | gpg --batch --quiet --import
           FINGERPRINT="$(gpg --batch --with-colons --fingerprint --list-keys |
             awk -F: '$1 == "pub" { primary = 1 } $1 == "fpr" && primary { print $10; primary = 0 }')"
           if [[ "$FINGERPRINT" != E2C19E86B24A87283068AEFAF2D6F70883960DCE ]]; then

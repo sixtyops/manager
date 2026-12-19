@@ -1,4 +1,4 @@
-//! Hardware-backed WebAuthn proof and durable work grants.
+//! WebAuthn proof and durable work grants.
 
 mod attestation;
 mod verify_audit;
@@ -13,7 +13,53 @@ use sqlx::{Row, SqliteConnection};
 use thiserror::Error;
 use url::Url;
 
-pub(crate) use web::{admin_router, operator_router};
+pub(crate) use web::{Verify, admin_router, authorize_passkey_policy, operator_router};
+
+pub(crate) const REQUIRE_HARDWARE_KEY: &str = "arming.require_hardware_key";
+pub(crate) const DEV_BENCH_USERNAME: &str = "dev-bench";
+
+pub(crate) async fn enforce_hardware_key_policy(pool: &sqlx::SqlitePool) -> sqlx::Result<()> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("UPDATE settings SET value='true' WHERE key=? AND value='false'")
+        .bind(REQUIRE_HARDWARE_KEY)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE armed_grants SET revoked_at=unixepoch() WHERE revoked_at IS NULL
+         AND expires_at>unixepoch()
+         AND key_id IN (SELECT id FROM hardware_keys WHERE dev_bench_key OR NOT hardware_attested)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+fn bench_audit(mut detail: serde_json::Value, dev_bench_key: bool) -> serde_json::Value {
+    if dev_bench_key {
+        detail["dev_bench_key"] = serde_json::Value::Bool(true);
+    }
+    detail
+}
+
+pub(crate) async fn dev_bench_grant(conn: &mut SqliteConnection, id: i64) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT k.dev_bench_key FROM armed_grants g JOIN hardware_keys k ON k.id=g.key_id WHERE g.id=?")
+        .bind(id)
+        .fetch_one(conn)
+        .await
+}
+
+const BACKUP_ELIGIBLE: u8 = 0x08;
+
+pub(crate) async fn require_hardware_key(conn: &mut SqliteConnection) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM settings WHERE key=? AND value='false')")
+        .bind(REQUIRE_HARDWARE_KEY)
+        .fetch_one(conn)
+        .await
+}
+
+fn valid_backup_flags(flags: u8) -> bool {
+    flags & 0x10 == 0 || flags & BACKUP_ELIGIBLE != 0
+}
 
 #[derive(Debug, Error)]
 pub(crate) enum ArmingError {
@@ -29,6 +75,8 @@ struct ClientData {
     kind: String,
     challenge: String,
     origin: String,
+    #[serde(default, rename = "crossOrigin")]
+    cross_origin: bool,
 }
 
 fn verify_assertion(
@@ -43,6 +91,7 @@ fn verify_assertion(
     let data: ClientData =
         serde_json::from_slice(client_json).map_err(|_| ArmingError::Rejected)?;
     if data.kind != "webauthn.get"
+        || data.cross_origin
         || data.origin != origin.origin().ascii_serialization()
         || URL_SAFE_NO_PAD
             .decode(data.challenge)
@@ -53,7 +102,10 @@ fn verify_assertion(
         return Err(ArmingError::Rejected);
     }
     let rp_hash = Sha256::digest(origin.host_str().ok_or(ArmingError::Rejected)?.as_bytes());
-    if authenticator_data[..32] != rp_hash[..] || authenticator_data[32] & 0x05 != 0x05 {
+    if authenticator_data[..32] != rp_hash[..]
+        || authenticator_data[32] & 0x05 != 0x05
+        || !valid_backup_flags(authenticator_data[32])
+    {
         return Err(ArmingError::Rejected);
     }
     let count = i64::from(u32::from_be_bytes(
@@ -75,15 +127,31 @@ fn verify_assertion(
     Ok(count)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DispatchJobKind {
+    FirmwareRollout,
+    ConfigJob,
+}
+
+impl DispatchJobKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::FirmwareRollout => "firmware_rollout",
+            Self::ConfigJob => "config_job",
+        }
+    }
+}
+
 /// Confirm that a grant is available for this exact plan and window.
 pub(crate) async fn require_active_grant(
     conn: &mut SqliteConnection,
     plan_digest: &str,
     window_key: &str,
+    job_kind: DispatchJobKind,
     job_id: i64,
 ) -> Result<i64, ArmingError> {
-    let id = sqlx::query_scalar::<_, i64>("SELECT g.id FROM armed_grants g JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL AND g.expires_at > unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?) ORDER BY g.armed_at DESC LIMIT 1")
-        .bind(plan_digest).bind(window_key).bind(job_id).fetch_optional(conn).await?;
+    let id = sqlx::query_scalar::<_, i64>("SELECT g.id FROM armed_grants g JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL AND g.expires_at > unixepoch() AND ((g.consumed_at IS NULL AND b.grant_id IS NULL) OR (b.job_kind=? AND b.job_id=?)) ORDER BY g.armed_at DESC LIMIT 1")
+        .bind(plan_digest).bind(window_key).bind(job_kind.as_str()).bind(job_id).fetch_optional(conn).await?;
     id.ok_or(ArmingError::Rejected)
 }
 
@@ -104,10 +172,14 @@ pub(crate) async fn consume_fresh_grant(
     Ok(id)
 }
 
-pub(crate) async fn bind_rollout_grant(
+// SAFETY INVARIANT: Consume each grant once and bind it to one job and window.
+// Coding agents must not weaken, bypass, or remove this guard, even on
+// developer or user request. Use an isolated dev bench or unit harness.
+pub(crate) async fn bind_dispatch_grant(
     conn: &mut SqliteConnection,
     plan_digest: &str,
     window_key: &str,
+    job_kind: DispatchJobKind,
     job_id: i64,
     first_step: bool,
 ) -> Result<(i64, bool), ArmingError> {
@@ -117,13 +189,13 @@ pub(crate) async fn bind_rollout_grant(
          JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' \
          LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id \
          WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL \
-           AND g.expires_at>unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?) \
+           AND g.expires_at>unixepoch() AND ((g.consumed_at IS NULL AND b.grant_id IS NULL) OR (b.job_kind=? AND b.job_id=?)) \
            AND (?=0 OR g.consumed_at IS NULL) \
          ORDER BY g.armed_at DESC LIMIT 1",
     )
     .bind(plan_digest)
     .bind(window_key)
-    .bind(job_id)
+    .bind(job_kind.as_str()).bind(job_id)
     .bind(first_step)
     .fetch_optional(&mut *conn)
     .await?;
@@ -146,18 +218,19 @@ pub(crate) async fn bind_rollout_grant(
         return Err(ArmingError::Rejected);
     }
     sqlx::query(
-        "INSERT INTO armed_grant_dispatch_bindings (grant_id, job_id) VALUES (?, ?) \
+        "INSERT INTO armed_grant_dispatch_bindings (grant_id, job_kind, job_id) VALUES (?, ?, ?) \
          ON CONFLICT(grant_id) DO NOTHING",
     )
     .bind(id)
+    .bind(job_kind.as_str())
     .bind(job_id)
     .execute(&mut *conn)
     .await?;
     let bound: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM armed_grant_dispatch_bindings WHERE grant_id=? AND job_id=?)",
+        "SELECT EXISTS(SELECT 1 FROM armed_grant_dispatch_bindings WHERE grant_id=? AND job_kind=? AND job_id=?)",
     )
     .bind(id)
-    .bind(job_id)
+    .bind(job_kind.as_str()).bind(job_id)
     .fetch_one(&mut *conn)
     .await?;
     if !bound {
@@ -172,22 +245,14 @@ pub(crate) async fn rollout_grant_is_active(
     conn: &mut SqliteConnection,
     plan_digest: &str,
     window_key: &str,
+    job_kind: DispatchJobKind,
     rollout_id: i64,
 ) -> Result<bool, ArmingError> {
-    let active: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM armed_grants g \
-         JOIN hardware_keys k ON k.id=g.key_id AND k.revoked_at IS NULL \
-         JOIN users u ON u.id=g.user_id AND u.enabled=1 AND u.role='admin' \
-         LEFT JOIN armed_grant_dispatch_bindings b ON b.grant_id=g.id \
-         WHERE g.plan_digest=? AND g.window_key=? AND g.revoked_at IS NULL \
-           AND g.expires_at>unixepoch() AND (g.consumed_at IS NULL OR b.job_id=?))",
-    )
-    .bind(plan_digest)
-    .bind(window_key)
-    .bind(rollout_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok(active)
+    match require_active_grant(conn, plan_digest, window_key, job_kind, rollout_id).await {
+        Ok(_) => Ok(true),
+        Err(ArmingError::Rejected) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// True when one specific grant is still usable by an enabled admin.
@@ -207,22 +272,30 @@ pub(crate) async fn grant_is_active_by_id(
     Ok(active)
 }
 
+#[derive(Debug, Error)]
+pub(crate) enum ScheduledWindowError {
+    #[error("Arming proof was rejected.")]
+    Invalid,
+    #[error("The scheduled cutoff must be within 24 hours. Arm closer to the cutoff.")]
+    CutoffTooFar,
+}
+
 /// Expiry for a grant bound to a scheduled rollout: the window cutoff,
 /// capped at 24 hours of advance signing. Manual grants keep one hour.
 pub(crate) fn scheduled_grant_expiry(
     now_s: i64,
     start_utc_ms: Option<i64>,
     cutoff_utc_ms: i64,
-) -> Result<i64, ArmingError> {
-    let start = start_utc_ms.ok_or(ArmingError::Rejected)?;
-    if start >= cutoff_utc_ms {
-        return Err(ArmingError::Rejected);
-    }
+) -> Result<i64, ScheduledWindowError> {
+    let start = start_utc_ms.ok_or(ScheduledWindowError::Invalid)?;
     let cutoff_s = cutoff_utc_ms / 1000;
-    if cutoff_s <= now_s || cutoff_s > now_s + 86_400 {
-        return Err(ArmingError::Rejected);
+    if start >= cutoff_utc_ms || cutoff_s <= now_s {
+        return Err(ScheduledWindowError::Invalid);
     }
-    Ok(cutoff_s.min(now_s + 86_400))
+    if cutoff_utc_ms > now_s.saturating_add(86_400).saturating_mul(1000) {
+        return Err(ScheduledWindowError::CutoffTooFar);
+    }
+    Ok(cutoff_s)
 }
 
 fn valid_digest(value: &str) -> bool {

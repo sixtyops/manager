@@ -8,8 +8,6 @@ on:
       - 'docker-compose.yml'
       - 'docker-compose.standalone.yml'
       - 'Dockerfile'
-      - 'entrypoint.sh'
-      - 'nginx/**'
       - '.github/workflows/install-smoke.yml'
 
 concurrency:
@@ -24,6 +22,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Validate Rust compose overlays
+        run: docker compose -f docker-compose.yml -f docker-compose.standalone.yml config --quiet
 
       - name: Prepare local git remote for installer
         run: |
@@ -44,14 +45,9 @@ jobs:
         run: |
           sudo docker compose \
             -f /opt/sixtyops-ci/docker-compose.yml \
-            -f /opt/sixtyops-ci/docker-compose.standalone.yml \
             ps
 
-          code=$(curl -sk -o /dev/null -w "%{http_code}" https://localhost/login)
-          if [ "$code" != "200" ] && [ "$code" != "302" ]; then
-            echo "Unexpected /login status: $code"
-            exit 1
-          fi
+          curl --fail --silent --show-error http://127.0.0.1:8000/healthz
 
       - name: Re-run installer (upgrade/idempotency path)
         run: |
@@ -64,11 +60,7 @@ jobs:
 
       - name: Validate app is reachable after re-run
         run: |
-          code=$(curl -sk -o /dev/null -w "%{http_code}" https://localhost/login)
-          if [ "$code" != "200" ] && [ "$code" != "302" ]; then
-            echo "Unexpected /login status after re-run: $code"
-            exit 1
-          fi
+          curl --fail --silent --show-error http://127.0.0.1:8000/healthz
 
       - name: Teardown
         if: always()
@@ -76,7 +68,6 @@ jobs:
           if [ -d /opt/sixtyops-ci ]; then
             sudo docker compose \
               -f /opt/sixtyops-ci/docker-compose.yml \
-              -f /opt/sixtyops-ci/docker-compose.standalone.yml \
               down -v --remove-orphans || true
             sudo rm -rf /opt/sixtyops-ci
           fi

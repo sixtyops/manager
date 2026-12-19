@@ -2,7 +2,7 @@ use serde_json::{Map, json};
 
 use super::{
     APPROVED, BankSession, BankVerdict, Banks, BenchApproval, Capability, FreshBanks, HoldReason,
-    Path, Reply, StageVerdict, UncertainAction, Version, approved_path, bank_event, classify_stage,
+    Path, Reply, StageVerdict, UncertainAction, approved_path, bank_event, classify_stage,
     may_reboot, on_uncertain_activation, parse_banks, read_banks, select_path, trigger_decision,
     verify_banks,
 };
@@ -41,6 +41,37 @@ fn old_path_before_511() {
 }
 
 #[test]
+fn legacy_path_accepts_sta_suffix_but_approval_requires_exact_version() {
+    let approved = BenchApproval {
+        model: "ePMP AC",
+        running_version: "4.6.2STA",
+        target_version: "5.11.1",
+        path: Path::LegacyUpload,
+        second_pass: false,
+    };
+    assert_eq!(
+        approved_path(
+            std::slice::from_ref(&approved),
+            "ePMP AC",
+            "4.6.2STA",
+            "5.11.1",
+            Capability::Unverified
+        ),
+        Ok(Path::LegacyUpload)
+    );
+    assert_eq!(
+        approved_path(
+            &[approved],
+            "ePMP AC",
+            "4.6.2",
+            "5.11.1",
+            Capability::Unverified
+        ),
+        Err(HoldReason::NoBenchEvidence)
+    );
+}
+
+#[test]
 fn new_path_requires_verified_capability() {
     assert_eq!(
         select_path("5.11.1", Capability::Unverified),
@@ -54,7 +85,14 @@ fn new_path_requires_verified_capability() {
         select_path("unknown", Capability::ExplicitTriggerVerified),
         Err(HoldReason::UnknownRunningVersion)
     );
-    assert_eq!(Version::parse("5.11"), None);
+    assert_eq!(
+        select_path("5.11", Capability::Unverified),
+        Err(HoldReason::UnverifiedCapability)
+    );
+    assert_eq!(
+        select_path("5.11", Capability::ExplicitTriggerVerified),
+        Ok(Path::UploadThenTrigger)
+    );
 }
 
 #[test]

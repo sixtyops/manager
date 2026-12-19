@@ -100,13 +100,16 @@ impl SecretStore {
         let _slot = self.slot_readers.read().await;
         let mut tx = self.database.begin().await?;
         let mut device_query = sqlx::QueryBuilder::new(
-            "SELECT d.id, d.ip, d.vendor, d.model, d.site_id, d.parent_device_id, m.group_id FROM devices d LEFT JOIN ap_group_memberships m ON m.ap_id = coalesce(d.parent_device_id, d.id) WHERE 1=1",
+            "SELECT d.id, d.ip, d.vendor, d.model, d.site_id, d.parent_device_id, m.group_id FROM devices d LEFT JOIN ap_group_memberships m ON m.ap_id = coalesce(d.parent_device_id, d.id) WHERE d.role IN ('ap', 'cpe')",
         );
         if let Some(id) = filters.device_id {
             device_query.push(" AND d.id = ").push_bind(id);
         }
         if let Some(vendor) = filters.vendor.as_deref() {
-            device_query.push(" AND d.vendor = ").push_bind(vendor);
+            device_query
+                .push(" AND d.vendor = ")
+                .push_bind(vendor)
+                .push(" COLLATE NOCASE");
         }
         let devices: Vec<Device> = device_query.build_query_as().fetch_all(&mut *tx).await?;
         let assignments: Vec<Assignment> = sqlx::query_as(
@@ -297,7 +300,8 @@ fn extract(vendor: &str, field: &str, config: &Value) -> Option<Value> {
     } else {
         (config, config)
     };
-    let path = match (vendor, field) {
+    let vendor = vendor.to_ascii_lowercase();
+    let path = match (vendor.as_str(), field) {
         ("tachyon", "ntp") => "/services/ntp/servers/0",
         ("tachyon", "syslog")
             if value.pointer("/services/remote_syslog/enabled") != Some(&Value::Bool(false)) =>

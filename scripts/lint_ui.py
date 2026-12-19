@@ -1,7 +1,7 @@
 """Deterministic UI quality, design-token, contrast, and hygiene linter.
 
 Enforces SixtyOps Manager 2.0 operator-console invariants on
-``rust/src/ui/assets/`` without relying on subjective agentic review:
+``web/src/`` without relying on subjective agentic review:
 - CSS token lock: no raw hex colors outside ``:root``
 - WCAG 2.2 AA contrast lock on ``:root`` semantic color pairs
 - CSS baseline invariants (``:focus-visible``, ``prefers-reduced-motion``, ``tabular-nums``)
@@ -18,7 +18,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-UI_ASSETS_REL = Path("rust") / "src" / "ui" / "assets"
+UI_ASSETS_REL = Path("web") / "src"
 
 HEX_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
 CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
@@ -40,20 +40,44 @@ JS_ASYNC_EVENT_HANDLER_RE = re.compile(
 )
 HTML_INLINE_STYLE_RE = re.compile(r"""\sstyle\s*=\s*["']""", re.IGNORECASE)
 HTML_INLINE_EVENT_RE = re.compile(r"""\son[a-z]+\s*=\s*["']""", re.IGNORECASE)
+HTML_LABEL_INPUT_RE = re.compile(
+    r"<label\b[^>]*>(.*?)</label\s*>", re.IGNORECASE | re.DOTALL
+)
+HTML_INPUT_RE = re.compile(r"<input\b[^>]*>", re.IGNORECASE | re.DOTALL)
+HTML_ATTR_RE = re.compile(r"([\w:-]+)\s*=\s*([\"'])(.*?)\2", re.DOTALL)
+DISCOVERABLE_METADATA_RE = re.compile(
+    r"\b(?:radio\s+model|current\s+version(?:\s+on\s+radio)?|"
+    r"starting[_ -]version|firmware[_ -]version|model|vendor|manufacturer|"
+    r"sha[_ -]?256|checksum)\b",
+    re.IGNORECASE,
+)
+JS_METADATA_FIELD_RE = re.compile(
+    r"(?:<label\b[^>]*>[^<]*(?:radio\s+model|current\s+version|"
+    r"starting[_ -]version|firmware[_ -]version|model|vendor|manufacturer|"
+    r"sha[_ -]?256|checksum)[^<]*<input\b|"
+    r"(?:name|id)\s*:\s*['\"](?:model|vendor|manufacturer|"
+    r"(?:running|starting|firmware|current)_?version|sha256|checksum)['\"])",
+    re.IGNORECASE,
+)
+HTML_ADVANCED_BLOCK_RE = re.compile(
+    r"<(details|form)\b(?=[^>]*(?:id\s*=\s*['\"]firmware-advanced['\"]|"
+    r"data-allow-manual-entry\s*=\s*['\"]true['\"]))[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
 
 # UI-to-API contract patterns.
 ROUTE_LITERAL_RE = re.compile(r"""\.route\(\s*"([^"]+)"\s*,""")
 ROUTE_CONST_RE = re.compile(r"""\.route\(\s*([A-Z][A-Z0-9_]*)\s*,""")
 CONST_STR_RE = re.compile(r"""const\s+([A-Z][A-Z0-9_]*)\s*:\s*&str\s*=\s*"([^"]+)"\s*;""")
 JS_API_CALL_RE = re.compile(
-    r"""\b(?:api|fetch)\s*\(\s*(['"`])(/api/[^'"`]*?)\1""", re.DOTALL
+    r"""\b(?:api|fetch)\s*\(\s*(['"`])(/api/[^'"`]+?)\1""", re.DOTALL
 )
-JS_API_LITERAL_RE = re.compile(r"""(['"`])(/api/[^'"`]*?)\1""")
+JS_API_LITERAL_RE = re.compile(r"""(['"`])(/api/[^'"`]+?)\1""")
 LEGACY_STANDARD_KEY_RE = re.compile(r"\b(?:ntp_server|syslog_server)\b")
 TEMPLATE_EXPR_RE = re.compile(r"\$\{[^}]*\}")
 RUST_SRC_REL = Path("rust") / "src"
 
-# Required WCAG 2.2 AA pairs checked against `:root` CSS variables in v2.css:
+# Required WCAG 2.2 AA pairs checked against `:root` CSS variables in console.css:
 # (fg_var, bg_var, min_ratio, label)
 CONTRAST_CHECKS: tuple[tuple[str, str, float, str], ...] = (
     ("--text", "--card-bg", 4.5, "primary text on card"),
@@ -413,6 +437,10 @@ def extract_mounted_routes(root: Path) -> set[str]:
 
 def extract_js_api_paths(text: str) -> list[str]:
     seen: list[str] = []
+    for match in re.finditer(r"""\bapi\(\s*(['"`])([^/'"`][^'"`]*)\1""", text):
+        normalized = normalize_api_path("/api/" + match.group(2))
+        if normalized not in seen:
+            seen.append(normalized)
     for match in JS_API_CALL_RE.finditer(text):
         normalized = normalize_api_path(match.group(2))
         if normalized not in seen:
@@ -478,14 +506,12 @@ def extract_used_scope_levels(js_text: str, html_text: str) -> list[str]:
 def check_js_api_contract(root: Path) -> list[str]:
     errors: list[str] = []
     assets_dir = root / UI_ASSETS_REL
-    js_path = assets_dir / "v2.js"
-    html_path = assets_dir / "index.html"
-    js_text = js_path.read_text(encoding="utf-8") if js_path.is_file() else ""
-    html_text = html_path.read_text(encoding="utf-8") if html_path.is_file() else ""
-
-    for path, text in ((js_path, js_text), (html_path, html_text)):
-        if not text:
+    mounted = extract_mounted_routes(root)
+    allowed_levels = extract_scope_levels(root)
+    for path in sorted(assets_dir.rglob("*")):
+        if path.suffix not in {".js", ".html", ".svelte"}:
             continue
+        text = path.read_text(encoding="utf-8")
         rel_path = path.relative_to(root).as_posix()
         match = LEGACY_STANDARD_KEY_RE.search(text)
         if match:
@@ -494,31 +520,19 @@ def check_js_api_contract(root: Path) -> list[str]:
                 "send the canonical `standard.ntp` / `standard.syslog` keys"
             )
 
-    allowed_levels = extract_scope_levels(root)
-    if allowed_levels:
-        js_rel = js_path.relative_to(root).as_posix() if js_text else ""
-        html_rel = html_path.relative_to(root).as_posix() if html_text else ""
-        for value in extract_used_scope_levels(js_text, html_text):
-            if value not in allowed_levels:
-                where = js_rel or html_rel
+        for value in extract_used_scope_levels(text, text):
+            if allowed_levels and value not in allowed_levels:
                 errors.append(
-                    f"[ui-api-contract] {where}: scope level `{value}` is not a valid "
+                    f"[ui-api-contract] {rel_path}: scope level `{value}` is not a valid "
                     f"scope level; allowed levels are {', '.join(sorted(allowed_levels))} "
                     "(see rust/src/standards/scope/mod.rs)"
                 )
-
-    if not js_text:
-        return errors
-    rel_path = js_path.relative_to(root).as_posix()
-    mounted = extract_mounted_routes(root)
-    if not mounted:
-        return errors
-    for called in extract_js_api_paths(js_text):
-        if not any(api_path_matches_route(called, route) for route in mounted):
-            errors.append(
-                f"[ui-api-contract] {rel_path}: calls unmounted API path `{called}`; "
-                "mount a matching Rust `.route(...)` or remove the call"
-            )
+        for called in extract_js_api_paths(text):
+            if mounted and not any(api_path_matches_route(called, route) for route in mounted):
+                errors.append(
+                    f"[ui-api-contract] {rel_path}: calls unmounted API path `{called}`; "
+                    "mount a matching Rust `.route(...)` or remove the call"
+                )
     return errors
 
 
@@ -553,6 +567,43 @@ def check_html(path: Path, rel_path: str) -> list[str]:
         errors.append(
             f"[ui-html-hygiene] {rel_path}: forbidden inline `on*=` event handler attribute (violates strict CSP)"
         )
+    errors.extend(check_discoverable_metadata_fields(text, rel_path))
+    return errors
+
+
+def check_discoverable_metadata_fields(text: str, rel_path: str) -> list[str]:
+    """Reject free-text inputs for metadata Manager should discover itself."""
+    errors: list[str] = []
+    primary_html = HTML_ADVANCED_BLOCK_RE.sub("", text)
+    for label_match in HTML_LABEL_INPUT_RE.finditer(primary_html):
+        label_body = label_match.group(1)
+        label_text = re.sub(
+            r"<[^>]+>", " ", re.split(r"<input\b", label_body, maxsplit=1, flags=re.IGNORECASE)[0]
+        )
+        for input_match in HTML_INPUT_RE.finditer(label_body):
+            attrs = {name.lower(): value for name, _, value in HTML_ATTR_RE.findall(input_match.group(0))}
+            input_type = attrs.get("type", "text").lower()
+            if input_type not in {"text", "search", "email", "url", "tel", "password"}:
+                continue
+            metadata = " ".join((label_text, attrs.get("name", ""), attrs.get("id", "")))
+            match = DISCOVERABLE_METADATA_RE.search(metadata)
+            if match:
+                errors.append(
+                    f"[ui-north-star] {rel_path}: free-text input for discoverable metadata "
+                    f"`{match.group(0)}`; use Manager discovery or mark the manual escape hatch"
+                )
+    return errors
+
+
+def check_js_metadata_fields(path: Path, rel_path: str) -> list[str]:
+    """Catch source-defined free-text metadata controls in JavaScript templates."""
+    text = path.read_text(encoding="utf-8")
+    errors = check_discoverable_metadata_fields(text, rel_path)
+    if JS_METADATA_FIELD_RE.search(text):
+        errors.append(
+            f"[ui-north-star] {rel_path}: free-text input for discoverable metadata; "
+            "use Manager discovery or mark the manual escape hatch"
+        )
     return errors
 
 
@@ -568,8 +619,13 @@ def check_ui(root: Path) -> list[str]:
         suffix = path.suffix.lower()
         if suffix == ".css":
             errors.extend(check_css(path, rel_path))
-        elif suffix == ".js":
+        elif suffix in {".js", ".svelte"}:
+            if suffix == ".svelte":
+                text = path.read_text(encoding="utf-8")
+                if "{@html" in text or HTML_INLINE_EVENT_RE.search(text) or HTML_INLINE_STYLE_RE.search(text):
+                    errors.append(f"[ui-html-hygiene] {rel_path}: unsafe or inline markup")
             errors.extend(check_js(path, rel_path))
+            errors.extend(check_js_metadata_fields(path, rel_path))
         elif suffix == ".html":
             errors.extend(check_html(path, rel_path))
     errors.extend(check_js_api_contract(root))

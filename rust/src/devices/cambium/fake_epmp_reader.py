@@ -27,6 +27,11 @@ lockouts = {
     "locked_zero": "Account is locked, 0 minutes left",
     "locked_no_timer": "Account is locked",
 }
+hw_models = {
+    "msn_serial": "5 GHz ePMP 4616 (FCC)",
+    "hw_model_ac": "5 GHz ePMP3000L (FCC)",
+    "hw_model_legacy": "5 GHz ePMP 1000 GPS (FCC)",
+}
 password_changes = {
     "forced_msg": {"msg": "password_change_required"},
     "forced_error": {"error": "must change password"},
@@ -56,6 +61,7 @@ class ReaderDevice(FakeEPMP):
         payload, status, content_type, headers = result
         headers["Set-Cookie"] = headers["Set-Cookie"].replace("sysauth_fake", self.cookie_name)
         payload.update(password_changes.get(fault, {}))
+        payload["userRole"] = "admin"
         if fault == "forced_forbidden":
             status = 403
         if fault == "false_password_flags":
@@ -80,20 +86,34 @@ class ReaderDevice(FakeEPMP):
     def params(self, endpoint, form):
         if endpoint == "get_param":
             peers = json.loads(Path(__file__).with_name("connected_sta.json").read_text())
-            if form == {"act": "status", "debug": "true"} and role == "AP":
-                if fault == "peers_missing":
+            if form == {"act": "status", "debug": "true"}:
+                if fault == "peers_missing" or role != "AP":
                     peers = {}
                 if fault == "peers_invalid":
                     peers["cambiumAPConnectedSTATable"].append({})
+                if fault in {"status_serial", "status_mac"}:
+                    peers["cambiumWirelessMACAddress"] = "02:AA:00:00:00:01"
+                if fault == "status_serial":
+                    peers["cambiumESN"] = SERIAL
                 return {"success": "1", "device_props": peers}, 200
             if form != {"act": "config_regular", "debug": "true"}:
                 return {"success": 0}, 400
             payload, status = super().params(endpoint, form)
             props = payload["device_props"]
-            if role == "AP" and not fault:
+            if fault not in {"status_mac", "status_serial"}:
+                props["cambiumWirelessMACAddress"] = (
+                    "02:AA:00:00:00:10" if role == "AP" else "02:AA:00:00:00:01"
+                )
+            if fault == "moving_peer" and device.session >= 3:
+                peers["cambiumAPConnectedSTATable"][0]["connectedSTAIP"] = "192.0.2.20"
+            if role == "AP" and fault in {"", "moving_peer"}:
                 props.update(peers)
-            if fault != "missing_serial":
+            if fault == "msn_serial":
+                props["cambiumEPMPMSN"] = SERIAL
+            elif fault not in {"missing_serial", "status_serial"}:
                 props["cambiumDeviceSerialNumber"] = SERIAL
+            if fault in hw_models:
+                props["cambiumHWModel"] = hw_models[fault]
             if fault == "firmware_mismatch":
                 props[RUNNING] = "5.11.1"
             return payload, status
@@ -144,7 +164,15 @@ class Handler(device.handler()):
             return super().dispatch(form, image)
         endpoint = self.path.rpartition("/admin/")[2]
         cookie = self.headers.get("Cookie")
-        if cookie != f"{device.cookie_name}=session-{device.session}":
+        session_cookie = f"{device.cookie_name}=session-{device.session}"
+        if endpoint == "logout" and cookie and cookie.startswith(session_cookie):
+            # ePMP 4.6.2 keeps the session unless logout carries the web UI cookies.
+            port = device.cookie_name.rpartition("_")[2]
+            if f"; stok_{port}=stok-{device.session}" not in cookie:
+                traffic.append("logout")
+                return {"success": 0}, 200
+            cookie = session_cookie
+        if cookie != session_cookie:
             traffic.append("invalid-cookie")
             return {"success": 0}, 401
         self.headers.replace_header("Cookie", cookie.replace(device.cookie_name, "sysauth_fake"))
@@ -153,7 +181,13 @@ class Handler(device.handler()):
             fault == "expiry_twice" or (fault == "expiry_once" and device.session == 1)
         ):
             device.expires = None
+        if endpoint == "logout" and "Content-Length" not in self.headers:
+            return {"success": 0}, 411
         if endpoint == "logout" and fault == "logout_failed":
+            return {"success": 0}, 200
+        if endpoint == "logout" and fault == "logout_zero_released":
+            device.expires = None
+            release_reply.set()
             return {"success": 0}, 200
         if endpoint not in {"get_param", "config_export", "logout"}:
             return {"success": 0}, 404

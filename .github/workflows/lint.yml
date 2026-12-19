@@ -6,6 +6,7 @@ on:
     types: [opened, edited, synchronize, reopened]
   push:
     branches: [main]
+  merge_group:
 
 concurrency:
   group: lint-${{ github.event.pull_request.number || github.sha }}

@@ -10,7 +10,7 @@ use super::*;
 const SERIAL: &str = "fixture-serial";
 const VERIFIED_TRAFFIC: &[&str] = &["sku", "login", "get_param", "config_export", "logout"];
 
-struct Fake {
+pub(crate) struct Fake {
     process: FakeProcess,
     lines: Receiver<io::Result<String>>,
     address: std::net::SocketAddr,
@@ -27,7 +27,7 @@ impl Drop for FakeProcess {
 }
 
 impl Fake {
-    fn start(role: &str, fault: &str) -> Self {
+    pub(crate) fn start(role: &str, fault: &str) -> Self {
         let child = Command::new("python3")
             .args([
                 "-m",
@@ -64,7 +64,7 @@ impl Fake {
         }
     }
 
-    async fn poll(
+    pub(crate) async fn poll(
         &self,
         expected: &ExpectedIdentity,
         pin: Option<Fingerprint>,
@@ -92,7 +92,7 @@ impl Fake {
         poll(target, &credential).await
     }
 
-    async fn discover(&self, expected: &ExpectedIdentity) -> Fingerprint {
+    pub(crate) async fn discover(&self, expected: &ExpectedIdentity) -> Fingerprint {
         let discovered = self.poll(expected, None).await.expect("discover pin");
         assert!(discovered.native_export.is_none());
         let ReadOutcome::TrustPending(pin) = discovered.outcome else {
@@ -161,13 +161,12 @@ async fn logs_out_when_login_body_fails_after_session_headers() {
 }
 
 fn registered(role: Role) -> ExpectedIdentity {
-    let model = match role {
-        Role::Ap => "ePMP 4600",
-        Role::Cpe => "ePMP 4616",
-        Role::Router => unreachable!("ePMP fixtures cover AP and CPE only"),
-    };
+    assert!(
+        !matches!(role, Role::Router | Role::Switch),
+        "ePMP fixtures cover AP and CPE only"
+    );
     ExpectedIdentity {
-        model: model.to_owned(),
+        model: "ePMP AX".to_owned(),
         verified_serial: None,
         role,
     }
@@ -198,6 +197,7 @@ async fn reads_epmp_identity_and_returns_native_export() {
         assert_eq!(identity.model, expected.model);
         assert_eq!(identity.role, role);
         if role == Role::Ap {
+            assert_eq!(identity.interface_macs, ["02:aa:00:00:00:10"]);
             let peers = identity.peers.expect("connected SMs");
             assert_eq!(peers.len(), 2);
             assert_eq!(peers[0].mac, "02:aa:00:00:00:01");
@@ -205,6 +205,7 @@ async fn reads_epmp_identity_and_returns_native_export() {
             assert_eq!(peers[0].model.as_deref(), Some("ePMP 4616"));
             assert!(peers[1].ipv4.is_none() && peers[1].model.is_none());
         } else {
+            assert_eq!(identity.interface_macs, ["02:aa:00:00:00:01"]);
             assert!(identity.peers.is_none());
         }
         assert_eq!(identity.serial, SERIAL);
@@ -235,7 +236,7 @@ async fn rejects_wrong_identity_before_export() {
         let fake = Fake::start("SM", fault);
         let mut expected = registered(Role::Cpe);
         match fault {
-            "model" => expected.model = "ePMP 4600".to_owned(),
+            "model" => expected.model = "ePMP AC".to_owned(),
             "serial" => expected.verified_serial = Some("other-serial".to_owned()),
             "role" => expected.role = Role::Ap,
             "router" => expected.role = Role::Router,
@@ -249,10 +250,10 @@ async fn rejects_wrong_identity_before_export() {
             ),
             "{fault}"
         );
-        fake.assert_traffic(if fault == "model" {
-            &["sku"]
-        } else {
-            &["sku", "login", "get_param", "logout"]
+        fake.assert_traffic(match fault {
+            "model" => &["sku"],
+            "missing_serial" => &["sku", "login", "get_param", "get_param", "logout"],
+            _ => &["sku", "login", "get_param", "logout"],
         });
     }
 }
@@ -401,8 +402,23 @@ async fn discards_invalid_exports_and_releases_the_session() {
             .err()
             .expect("read fails");
         assert_eq!(actual.to_string(), error, "{fault}");
-        fake.assert_traffic(VERIFIED_TRAFFIC);
+        if fault == "logout_failed" {
+            fake.assert_traffic(&[VERIFIED_TRAFFIC, &["get_param"]].concat());
+        } else {
+            fake.assert_traffic(VERIFIED_TRAFFIC);
+        }
     }
+}
+
+#[tokio::test]
+async fn accepts_a_success_zero_logout_that_ends_the_session() {
+    let expected = registered(Role::Cpe);
+    let fake = Fake::start("SM", "logout_zero_released");
+    let pin = fake.discover(&expected).await;
+    fake.poll(&expected, Some(pin))
+        .await
+        .expect("read succeeds");
+    fake.assert_traffic(&[VERIFIED_TRAFFIC, &["get_param"]].concat());
 }
 
 #[tokio::test]
@@ -536,4 +552,234 @@ async fn rejected_status_logs_only_the_step_http_status_and_schema() {
         assert!(!event.contains(value), "unexpected response data");
     }
     fake.assert_traffic(&["sku", "login", "get_param", "logout"]);
+}
+
+#[test]
+fn any_sku_maps_to_its_generation() {
+    for (script, sku, generation, firmware) in [
+        (
+            "window.sku = 53264;\nwindow.cambiumFWVersion = 'Version 5.10.4';",
+            53_264,
+            Generation::Ax,
+            "5.10.4",
+        ),
+        (
+            "window.sku = 53999;window.cambiumFWVersion = \"Version 5.11.1\";",
+            53_999,
+            Generation::Ax,
+            "5.11.1",
+        ),
+        (
+            "window.sku = 43;\nwindow.systemConfigLanguage = 'en';\nwindow.cambiumFWVersion = 'Version 4.6.2STA';",
+            43,
+            Generation::Ac,
+            "4.6.2STA",
+        ),
+        (
+            "window.sku = 43;window.cambiumFWVersion = 'Version 4.8';",
+            43,
+            Generation::Ac,
+            "4.8",
+        ),
+        (
+            "window.sku = 35;window.cambiumFWVersion = 'Version 5.11.1';",
+            35,
+            Generation::Ac,
+            "5.11.1",
+        ),
+    ] {
+        assert_eq!(
+            fingerprint(script.as_bytes()).expect(script),
+            (sku, generation, firmware)
+        );
+    }
+    for script in [
+        "window.sku = ;window.cambiumFWVersion = 'Version 5.11.1';",
+        "window.sku = -1;window.cambiumFWVersion = 'Version 5.11.1';",
+        "window.sku = 43;window.cambiumFWVersion = 'Version 4';",
+        "window.sku = 43;window.cambiumFWVersion = 'Version 4.6.2 STA';",
+        "window.sku = 43;window.cambiumFWVersion = 'Version 4..2';",
+        "window.sku = 43;",
+    ] {
+        assert!(
+            matches!(
+                fingerprint(script.as_bytes()),
+                Err(ReadError::InvalidResponse)
+            ),
+            "{script}"
+        );
+    }
+    assert!(matches!(
+        fingerprint(b"window.cambiumFWVersion = 'Version 5.11.1';"),
+        Err(ReadError::IdentityMismatch)
+    ));
+}
+
+#[test]
+fn authenticated_firmware_keeps_the_beta_iteration() {
+    assert!(same_reported_firmware("5.12.0-beta2", "5.12.0BETA2"));
+    assert!(!same_reported_firmware("5.12.0-beta2", "5.12.0"));
+    assert!(!same_reported_firmware("5.12.0-beta2", "5.12.0-beta3"));
+    assert!(same_reported_firmware("4.6.2STA", "4.6.2"));
+    assert!(same_reported_firmware("4.8.0", "4.8"));
+}
+
+#[test]
+fn version_core_ignores_only_a_build_suffix() {
+    assert_eq!(version_core("4.6.2STA"), Some("4.6.2"));
+    assert_eq!(version_core("5.11.1"), Some("5.11.1"));
+    assert_eq!(version_core("5.11.1.2"), Some("5.11.1.2"));
+    assert_eq!(version_core("5.11"), Some("5.11"));
+    assert_eq!(version_core("5.11.1-rc"), Some("5.11.1"));
+    assert_eq!(version_core("STA"), None);
+}
+
+#[test]
+fn ac_exports_do_not_need_ax_only_settings() {
+    let mut export: Json = serde_json::from_str(
+        &include_str!("native_export.json")
+            .replace("AP_OR_SM", "1")
+            .replace("PTP_MODE", "0"),
+    )
+    .expect("fixture");
+    let props = export["device_props"].as_object().expect("props").clone();
+    for generation in [Generation::Ac, Generation::Ax] {
+        assert!(validate_export(&export, &props, Role::Ap, generation).is_ok());
+    }
+    export["device_props"]
+        .as_object_mut()
+        .expect("props")
+        .remove(AX_EXPORT_SETTINGS[0]);
+    assert!(validate_export(&export, &props, Role::Ap, Generation::Ac).is_ok());
+    assert!(matches!(
+        validate_export(&export, &props, Role::Ap, Generation::Ax),
+        Err(PollError::IncompleteExport)
+    ));
+}
+
+#[tokio::test]
+async fn reads_the_serial_from_runtime_status_when_config_lacks_it() {
+    let fake = Fake::start("SM", "status_serial");
+    let expected = registered(Role::Cpe);
+    let pin = fake.discover(&expected).await;
+    let result = fake
+        .poll(&expected, Some(pin))
+        .await
+        .expect("poll verified device");
+    let ReadOutcome::Verified { identity, .. } = result.outcome else {
+        unreachable!("approved pin must allow poll");
+    };
+    assert_eq!(identity.serial, SERIAL);
+    fake.assert_traffic(&[
+        "sku",
+        "login",
+        "get_param",
+        "get_param",
+        "config_export",
+        "logout",
+    ]);
+}
+
+#[tokio::test]
+async fn uses_the_epmp_msn_and_the_post_login_hardware_model() {
+    let fake = Fake::start("SM", "msn_serial");
+    let expected = registered(Role::Cpe);
+    let pin = fake.discover(&expected).await;
+    let result = fake.poll(&expected, Some(pin)).await.expect("verified");
+    let ReadOutcome::Verified { identity, .. } = result.outcome else {
+        unreachable!("approved pin must allow poll");
+    };
+    assert_eq!(
+        (identity.serial.as_str(), identity.model.as_str()),
+        (SERIAL, "ePMP AX")
+    );
+    fake.assert_traffic(VERIFIED_TRAFFIC);
+}
+
+#[tokio::test]
+async fn post_login_hardware_model_overrides_the_sku_hint() {
+    for (fault, traffic) in [
+        ("hw_model_ac", &["sku", "login", "get_param", "logout"][..]),
+        (
+            "hw_model_legacy",
+            &["sku", "login", "get_param", "logout"][..],
+        ),
+    ] {
+        let fake = Fake::start("SM", fault);
+        let expected = registered(Role::Cpe);
+        let pin = fake.discover(&expected).await;
+        assert!(
+            matches!(
+                fake.poll(&expected, Some(pin)).await,
+                Err(PollError::Read(ReadError::IdentityMismatch))
+            ),
+            "{fault}"
+        );
+        fake.assert_traffic(traffic);
+    }
+}
+
+#[test]
+fn hardware_model_names_map_to_generations() {
+    for (name, expected) in [
+        (
+            Some("5 GHz ePMP3000L (FCC)"),
+            HwModel::Generation(Generation::Ac),
+        ),
+        (Some("ePMP 3000 MP"), HwModel::Generation(Generation::Ac)),
+        (Some("Force 300-25"), HwModel::Generation(Generation::Ac)),
+        (Some("F300-13L"), HwModel::Generation(Generation::Ac)),
+        (
+            Some("5 GHz ePMP 4616 (FCC)"),
+            HwModel::Generation(Generation::Ax),
+        ),
+        (Some("ePMP4500C"), HwModel::Generation(Generation::Ax)),
+        (Some("Force 425"), HwModel::Generation(Generation::Ax)),
+        (Some("5 GHz ePMP 1000 GPS (FCC)"), HwModel::Legacy),
+        (Some("Force 180"), HwModel::Legacy),
+        (Some("Force 200"), HwModel::Legacy),
+        (Some("Force 130"), HwModel::Unknown),
+        (Some(""), HwModel::Unknown),
+        (None, HwModel::Unknown),
+    ] {
+        assert_eq!(HwModel::from_name(name), expected, "{name:?}");
+    }
+}
+
+#[test]
+fn logout_sends_the_web_ui_session_cookies() {
+    let mut session = Session {
+        stok: "abc123".to_owned(),
+        cookie: HeaderValue::from_static("sysauth_192.0.2.1_443=xyz"),
+        role: login::login_role(&serde_json::from_str(r#"{"userRole":"admin"}"#).unwrap()),
+    };
+    assert_eq!(
+        login::logout_cookies(&session, 443).unwrap(),
+        "sysauth_192.0.2.1_443=xyz; stok_443=abc123; usernameType_443=admin"
+    );
+    session.role = login::login_role(&serde_json::from_str(r#"{"userRole":"a;b"}"#).unwrap());
+    assert_eq!(
+        login::logout_cookies(&session, 8443).unwrap(),
+        "sysauth_192.0.2.1_443=xyz; stok_8443=abc123"
+    );
+}
+
+#[test]
+fn rejects_invalid_or_unrelated_radio_addresses() {
+    for value in [
+        "",
+        "02:00:00:00:00",
+        "01:00:00:00:00:01",
+        "00:00:00:00:00:00",
+        "ff:ff:ff:ff:ff:ff",
+        "02:aa:bb:cc:dd:gg",
+        "02:aa:bb:cc:dd:ee:ff",
+    ] {
+        let props = serde_json::json!({
+            "cambiumWirelessMACAddress": value,
+            "cambiumLANMACAddress": "02:11:22:33:44:55",
+            "connectedSTAMAC": "02:11:22:33:44:66"
+        });
+        assert_eq!(peers::wireless_mac(props.as_object().unwrap()), None);
+    }
 }

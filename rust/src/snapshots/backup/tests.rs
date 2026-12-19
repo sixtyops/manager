@@ -75,6 +75,44 @@ async fn router_role_blocks_manual_and_scheduled_radio_backups() {
 }
 
 #[tokio::test]
+async fn registry_backup_support_selects_manual_and_scheduled_targets() {
+    let (_directory, pool, backups) = fixture().await;
+    let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    for (vendor, model, role, selected) in [
+        ("Tachyon", "tns-100", "switch", true),
+        ("tachyon", "TNA-301", "ap", true),
+        ("tachyon", "TNS-100", "ap", false),
+        ("tachyon", "TNA-301", "switch", false),
+        ("mikrotik", "E60iUGS", "router", false),
+        ("tachyon", "TNA-999", "ap", false),
+    ] {
+        sqlx::query(
+            "UPDATE devices SET vendor = ?, model = ?, role = ?, pin_approved_at = 0 WHERE id = 1",
+        )
+        .bind(vendor)
+        .bind(model)
+        .bind(role)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let manual = target(&mut pool.acquire().await.unwrap(), ip)
+            .await
+            .unwrap()
+            .is_some();
+        let scheduled = !backups
+            .due_backups(0, clock().utc_ms)
+            .await
+            .unwrap()
+            .is_empty();
+        assert_eq!(
+            (manual, scheduled),
+            (selected, selected),
+            "{vendor} {model} {role}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn shutdown_refuses_a_backup_waiting_for_the_claim_transaction() {
     let (_directory, pool, backups) = fixture().await;
     let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
@@ -622,3 +660,6 @@ async fn result_expiring_between_claim_and_prune_survives_a_backward_clock_step(
             .is_some()
     );
 }
+
+#[cfg(feature = "bench")]
+mod hex;

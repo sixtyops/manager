@@ -57,11 +57,12 @@ def _write_ui(
     html: str = GOOD_HTML,
     rust_routes: tuple[str, ...] = ("/api/test",),
 ) -> Path:
-    assets = root / "rust" / "src" / "ui" / "assets"
+    assets = root / "web" / "src"
     assets.mkdir(parents=True, exist_ok=True)
-    (assets / "v2.css").write_text(css, encoding="utf-8")
-    (assets / "v2.js").write_text(js, encoding="utf-8")
+    (assets / "console.css").write_text(css, encoding="utf-8")
+    (assets / "api.js").write_text(js, encoding="utf-8")
     (assets / "index.html").write_text(html, encoding="utf-8")
+    (root / "rust/src").mkdir(parents=True, exist_ok=True)
     if rust_routes:
         routes_rs = root / "rust" / "src" / "stub_routes.rs"
         lines = ["pub fn router() -> Router {"]
@@ -73,10 +74,56 @@ def _write_ui(
 
 
 class LintUiTests(unittest.TestCase):
+    def test_svelte_components_check_api_and_markup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_ui(Path(tmp))
+            (root / "web/src/Panel.svelte").write_text(
+                "<script>api('missing')</script>{@html data}", encoding="utf-8"
+            )
+            errors = lint_ui.check_ui(root)
+            self.assertTrue(any("/api/missing" in err for err in errors))
+            self.assertTrue(any("unsafe or inline" in err for err in errors))
+
     def test_clean_ui_assets_pass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _write_ui(Path(tmp))
             self.assertEqual(lint_ui.check_ui(root), [])
+
+    def test_discoverable_metadata_inputs_fail_outside_advanced_form(self) -> None:
+        html = GOOD_HTML.replace(
+            "</body>",
+            '<form><label>Radio model<input name="model"></label>'
+            '<label>Current version on radio<input name="running_version"></label>'
+            "</form></body>",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            errors = lint_ui.check_ui(_write_ui(Path(tmp), html=html))
+            self.assertTrue(
+                any("[ui-north-star]" in error and "Radio model" in error for error in errors),
+                errors,
+            )
+            self.assertTrue(
+                any("[ui-north-star]" in error and "version" in error.lower() for error in errors),
+                errors,
+            )
+
+    def test_advanced_manual_metadata_and_clean_forms_pass(self) -> None:
+        html = GOOD_HTML.replace(
+            "</body>",
+            '<form><label>Radio IP address<input name="ip"></label></form>'
+            '<details id="firmware-advanced"><form>'
+            '<label>Radio model<input name="model"></label>'
+            '<label>Current version on radio<input name="running_version"></label>'
+            "</form></details></body>",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(lint_ui.check_ui(_write_ui(Path(tmp), html=html)), [])
+
+    def test_discoverable_metadata_inputs_in_javascript_fail(self) -> None:
+        js = "const form = `<label>Radio model<input name=\"model\"></label>`;\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            errors = lint_ui.check_ui(_write_ui(Path(tmp), js=js))
+            self.assertTrue(any("[ui-north-star]" in error for error in errors), errors)
 
     def test_raw_hex_outside_root_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -163,6 +210,12 @@ class LintUiTests(unittest.TestCase):
                 any("[ui-contrast]" in err and "(dark)" in err and "--muted" in err for err in errors),
                 errors,
             )
+
+    def test_svelte_api_paths_include_relative_calls(self) -> None:
+        paths = lint_ui.extract_js_api_paths(
+            "fetch('/api/' + path); api('arming/keys'); api('firmware/releases');"
+        )
+        self.assertEqual(paths, ["/api/arming/keys", "/api/firmware/releases"])
 
     def test_unmounted_api_route_call_fails_contract(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,7 +1,7 @@
 use axum::{
     Extension, Json,
     extract::{Path as UrlPath, State},
-    http::StatusCode,
+    http::{StatusCode, Uri},
 };
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -11,14 +11,20 @@ use crate::auth::Admin;
 
 use super::super::{
     Store,
-    attempt::State as AttemptState,
+    attempt::{Attempt, State as AttemptState},
     dispatch::{self, CreateAttempt},
+    eligibility::has_attempt_driver,
 };
 use super::present::{api_error, audit, grant_is_active, rollout_error, view};
 use super::{
-    Decision, Evidence, Kind, Status, Target, cancel, create_scheduled, load, next_dispatch,
-    not_yet_open, record_result, resume,
+    Decision, Evidence, Kind, Status, Target, cancel, load, next_dispatch, not_yet_open,
+    persistence, record_result, resume,
 };
+
+mod advance;
+mod artifacts;
+pub(crate) use advance::advance_rollout;
+pub(in crate::firmware) use artifacts::plan_artifacts_ready;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,7 +124,7 @@ pub(crate) async fn create_rollout(
     }
     let approvals = sqlx::query_as::<_, (String, String, String, String)>(
         "SELECT vendor, model, sha256, target_version FROM firmware_approvals \
-         WHERE vendor='tachyon' COLLATE NOCASE AND sha256=? ORDER BY model, target_version",
+         WHERE sha256=? ORDER BY model, target_version",
     )
     .bind(&input.sha256)
     .fetch_all(&store.database)
@@ -160,6 +166,7 @@ pub(crate) async fn create_rollout(
     }
     let evidence = approvals
         .into_iter()
+        .filter(|(vendor, _, _, _)| has_attempt_driver(vendor))
         .map(|(vendor, model, sha256, target_version)| Evidence {
             vendor,
             model,
@@ -176,28 +183,38 @@ pub(crate) async fn create_rollout(
                 String,
                 String,
                 String,
+                String,
                 Option<String>,
                 Option<String>,
                 Option<String>,
                 Option<Vec<u8>>,
+                Option<i64>, Option<String>,
             ),
         >(
-            "SELECT d.site_id, d.ip, d.role, d.model, d.firmware_version, d.verified_serial, \
-                    parent.ip, d.pinned_fingerprint \
+            "SELECT d.site_id, d.ip, d.role, d.model, lower(d.vendor), d.firmware_version, d.verified_serial, \
+                    parent.ip, d.pinned_fingerprint, z.snooze_until, z.snooze_reason \
              FROM devices d LEFT JOIN devices parent ON parent.id=d.parent_device_id \
-             WHERE d.id=? AND d.vendor='tachyon' COLLATE NOCASE",
+             LEFT JOIN active_firmware_snoozes z ON z.device_id=d.id WHERE d.id=?",
         )
         .bind(device_id)
         .fetch_optional(&store.database)
         .await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Device lookup failed."))?
-        .ok_or_else(|| {
-            api_error(
+        .ok_or_else(|| api_error(StatusCode::CONFLICT, "Rollout device not found."))?;
+        let (site_id, ip, role, model, vendor, running, serial, parent_ip, pin, until, reason) =
+            device;
+        if let Some(until) = until {
+            return Err(api_error(
                 StatusCode::CONFLICT,
-                "A rollout device is not an approved Tachyon device.",
-            )
-        })?;
-        let (site_id, ip, role, model, running, serial, parent_ip, pin) = device;
+                &super::snooze_label(until, reason.as_deref()),
+            ));
+        }
+        if !has_attempt_driver(&vendor) {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "A rollout device vendor has no enabled firmware driver.",
+            ));
+        }
         if serial.as_deref().is_none_or(str::is_empty)
             || pin.as_deref().is_none_or(|bytes| bytes.len() != 32)
         {
@@ -216,8 +233,9 @@ pub(crate) async fn create_rollout(
             })?;
         let target_versions = sqlx::query_scalar::<_, String>(
             "SELECT target_version FROM firmware_approvals \
-             WHERE vendor='tachyon' COLLATE NOCASE AND model=? AND sha256=? AND running_version=?",
+             WHERE vendor=? COLLATE NOCASE AND model=? AND sha256=? AND running_version=?",
         )
+        .bind(&vendor)
         .bind(&model)
         .bind(&input.sha256)
         .bind(&running)
@@ -265,16 +283,28 @@ pub(crate) async fn create_rollout(
                         "A rollout parent has an invalid address.",
                     )
                 })?,
-            family: "tachyon".into(),
-            vendor: "tachyon".into(),
+            family: dispatch::family_for(&vendor, &model).into(),
+            vendor,
             model,
             sha256: input.sha256.clone(),
             starting_version: running,
             version: target_versions[0].clone(),
         });
     }
-    let id = create_scheduled(
-        &store.database,
+    let mut tx = super::present::begin_admission(&store, input.scheduled).await?;
+    if input.scheduled
+        && let Some(reason) = super::cadence::explicit_plan(&mut tx, &targets)
+            .await
+            .map_err(|error| rollout_error(&error.into()))?
+    {
+        return Err(api_error(StatusCode::CONFLICT, &reason));
+    }
+    let bench = input.scheduled && store.dev_firmware_bench;
+    if bench {
+        super::auto::require_clear_failure(&mut tx, &window_key).await?;
+    }
+    let id = persistence::insert(
+        &mut tx,
         &window_key,
         cutoff_utc_ms,
         input.ramp_ordinal,
@@ -283,19 +313,10 @@ pub(crate) async fn create_rollout(
         &evidence,
         &HashSet::new(),
         targets,
+        bench,
     )
     .await
     .map_err(|error| rollout_error(&error))?;
-    let mut tx = store
-        .database
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|_| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Firmware rollout audit failed.",
-            )
-        })?;
     admin
         .record(&mut tx, "firmware.rollout.created", id)
         .await
@@ -324,58 +345,34 @@ pub(crate) async fn list_rollouts(
     State(store): State<Store>,
     Extension(_admin): Extension<Admin>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let rows = sqlx::query_as::<_, (i64, String, String, String, Option<String>, String, i64, Option<i64>, i64)>(
-        "SELECT id, status, plan_digest, window_key, held_reason, created_at, scheduled, start_utc_ms, cutoff_utc_ms \
-         FROM firmware_rollouts ORDER BY id DESC LIMIT 25",
-    )
-    .fetch_all(&store.database)
-    .await
-    .map_err(|_| {
+    let rollouts = super::present::recent(&store.database).await.map_err(|_| {
         api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Firmware rollout list failed.",
         )
     })?;
-    let rollouts: Vec<Value> = rows
-        .into_iter()
-        .map(
-            |(
-                id,
-                status,
-                plan_digest,
-                window_key,
-                held_reason,
-                created_at,
-                scheduled,
-                start_utc_ms,
-                cutoff_utc_ms,
-            )| {
-                json!({
-                    "id": id,
-                    "status": status,
-                    "plan_digest": plan_digest,
-                    "window_key": window_key,
-                    "held_reason": held_reason,
-                    "created_at": created_at,
-                    "scheduled": scheduled != 0,
-                    "start_utc_ms": start_utc_ms,
-                    "cutoff_utc_ms": cutoff_utc_ms,
-                })
-            },
-        )
-        .collect();
-    Ok(Json(json!({ "rollouts": rollouts })))
+    let now = Timestamp::now().as_millisecond();
+    let work = super::present::work(&store.database, now).await?;
+    Ok(Json(
+        json!({ "rollouts": rollouts, "work": work, "now_ms": now }),
+    ))
 }
 
 pub(crate) async fn get_rollout(
     State(store): State<Store>,
     Extension(_admin): Extension<Admin>,
     UrlPath(id): UrlPath<i64>,
+    uri: Uri,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let rollout = load(&store.database, id)
         .await
         .map_err(|error| rollout_error(&error))?;
-    Ok(Json(view(&store.database, &rollout).await?))
+    let evidence = uri
+        .query()
+        .is_some_and(|query| query.split('&').any(|pair| pair == "include_evidence=true"));
+    Ok(Json(
+        super::present::view_with_evidence(&store.database, &rollout, evidence).await?,
+    ))
 }
 
 pub(crate) async fn resume_rollout(
@@ -408,32 +405,32 @@ pub(crate) async fn step_rollout(
     Extension(admin): Extension<Admin>,
     UrlPath(id): UrlPath<i64>,
     input: Option<Json<StepRequest>>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let max_concurrent = input
         .and_then(|Json(value)| value.max_concurrent)
         .unwrap_or(1);
-    if max_concurrent == 0 || max_concurrent > super::batch::MAX_WAVE_CONCURRENCY {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "Invalid max_concurrent.",
-        ));
-    }
-    if max_concurrent > 1 {
-        super::batch::execute_wave(&store, &admin, id, max_concurrent).await?;
-    } else {
-        step(&store, &admin, id).await?;
-    }
+    advance_rollout(&store, &admin, id, max_concurrent).await?;
     let rollout = load(&store.database, id)
         .await
         .map_err(|error| rollout_error(&error))?;
-    Ok(Json(view(&store.database, &rollout).await?))
+    let status = if rollout.status == Status::Running {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(view(&store.database, &rollout).await?)))
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "Keep rollout admission, durable head selection and dispatch result handling together"
 )]
-async fn step(store: &Store, admin: &Admin, id: i64) -> Result<(), (StatusCode, Json<Value>)> {
+async fn step(
+    store: &Store,
+    admin: &Admin,
+    id: i64,
+    admission: &dispatch::Admission,
+) -> Result<(), (StatusCode, Json<Value>)> {
     let rollout = load(&store.database, id)
         .await
         .map_err(|error| rollout_error(&error))?;
@@ -477,7 +474,12 @@ async fn step(store: &Store, admin: &Admin, id: i64) -> Result<(), (StatusCode, 
             "A valid hardware YubiKey grant is required for this rollout and window.",
         ));
     }
-    let eligible = if stopped {
+    if !stopped && rollout.scheduled {
+        super::present::check_dispatch_weather(store).await?;
+    }
+    let eligible = if stopped
+        || (rollout.status == Status::Queued && !plan_artifacts_ready(store, &rollout).await)
+    {
         false
     } else if let Some((head_id, sha256, starting_version, target_version)) =
         sqlx::query_as::<_, (i64, String, String, String)>(
@@ -495,11 +497,19 @@ async fn step(store: &Store, admin: &Admin, id: i64) -> Result<(), (StatusCode, 
             )
         })?
     {
-        dispatch::head_is_eligible(store, head_id, &sha256, &starting_version, &target_version)
-            .await
+        dispatch::head_is_eligible(
+            store,
+            id,
+            head_id,
+            &sha256,
+            &starting_version,
+            &target_version,
+        )
+        .await
     } else {
         true
     };
+    let now_utc_ms = Timestamp::now().as_millisecond();
     let decision = next_dispatch(&store.database, id, now_utc_ms, stopped, eligible)
         .await
         .map_err(|error| rollout_error(&error))?;
@@ -528,45 +538,59 @@ async fn step(store: &Store, admin: &Admin, id: i64) -> Result<(), (StatusCode, 
                 first_step: rollout.status == Status::Queued,
                 starting_version,
                 target_version,
-                start_utc_ms: rollout.start_utc_ms,
-                cutoff_utc_ms: rollout.cutoff_utc_ms,
             },
+            admission,
         )
         .await;
-        match attempt {
-            Ok(attempt) => {
-                let succeeded = attempt.state == AttemptState::Succeeded;
-                let reason = attempt
-                    .outcome
-                    .as_deref()
-                    .or_else(|| Some(attempt.state.as_str()));
-                record_result(
-                    &store.database,
-                    id,
-                    device_id,
-                    Some(attempt.id),
-                    succeeded,
-                    reason,
-                )
+        finish_step(
+            &store.database,
+            admin,
+            id,
+            device_id,
+            rollout.status == Status::Queued,
+            attempt,
+        )
+        .await
+    } else {
+        audit(&store.database, admin, "firmware.rollout.step", id).await
+    }
+}
+
+async fn finish_step(
+    db: &sqlx::SqlitePool,
+    admin: &Admin,
+    id: i64,
+    device_id: i64,
+    first_step: bool,
+    result: Result<Attempt, (StatusCode, Json<Value>)>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    match result {
+        Ok(attempt) => {
+            let succeeded = attempt.state == AttemptState::Succeeded;
+            let reason = attempt
+                .outcome
+                .as_deref()
+                .or_else(|| Some(attempt.state.as_str()));
+            record_result(db, id, device_id, Some(attempt.id), succeeded, reason)
                 .await
                 .map_err(|error| rollout_error(&error))?;
-            }
-            Err((status, body)) => {
-                let reason = body
-                    .0
-                    .get("detail")
-                    .and_then(Value::as_str)
-                    .unwrap_or("dispatch_failed");
-                record_result(&store.database, id, device_id, None, false, Some(reason))
+        }
+        Err((status, body)) => {
+            if body.0["weather_hold"].as_bool() == Some(true) {
+                persistence::release_weather_claim(db, id, device_id, first_step)
                     .await
                     .map_err(|error| rollout_error(&error))?;
-                audit(&store.database, admin, "firmware.rollout.step", id).await?;
-                return Err((status, body));
+            } else {
+                let reason = body.0["detail"].as_str().unwrap_or("dispatch_failed");
+                record_result(db, id, device_id, None, false, Some(reason))
+                    .await
+                    .map_err(|error| rollout_error(&error))?;
             }
+            audit(db, admin, "firmware.rollout.step", id).await?;
+            return Err((status, body));
         }
     }
-    audit(&store.database, admin, "firmware.rollout.step", id).await?;
-    Ok(())
+    audit(db, admin, "firmware.rollout.step", id).await
 }
 
 use std::collections::HashSet;
@@ -584,6 +608,75 @@ mod tests {
         request: Request,
     ) -> axum::response::Response {
         app.call(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn step_weather_hold_requeues_the_first_serial_claim() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::bootstrap::storage::MIGRATIONS
+            .run(&db)
+            .await
+            .unwrap();
+        let id = create(
+            &db,
+            "weather-hold",
+            9_999_999_999_999,
+            1,
+            &[Evidence {
+                vendor: "tachyon".into(),
+                model: "TNA-301".into(),
+                sha256: "a".repeat(64),
+                target_version: "1.15.1.55177".into(),
+            }],
+            &HashSet::new(),
+            vec![Target {
+                device_id: 1,
+                site_id: 1,
+                kind: Kind::Cpe,
+                ip: [192, 0, 2, 10].into(),
+                parent_ip: None,
+                family: "tna-30x".into(),
+                vendor: "tachyon".into(),
+                model: "TNA-301".into(),
+                sha256: "a".repeat(64),
+                starting_version: "1.15.0.55170".into(),
+                version: "1.15.1.55177".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        let dispatch = Decision::Dispatch { device_id: 1 };
+        assert_eq!(
+            next_dispatch(&db, id, 1, false, true).await.unwrap(),
+            dispatch
+        );
+        let weather = {
+            let mut conn = db.acquire().await.unwrap();
+            sqlx::query("INSERT INTO settings VALUES ('weather_check_enabled','true'), ('zip_code','00501')")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            dispatch::require_weather(&crate::weather::Guard::default(), &mut conn).await
+        };
+        let error = finish_step(
+            &db,
+            &Admin::for_test(),
+            id,
+            1,
+            true,
+            Err(weather.unwrap_err()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert_eq!(error.1.0["weather_hold"], true);
+        let rollout = load(&db, id).await.unwrap();
+        assert_eq!(rollout.status, Status::Queued);
+        assert_eq!(rollout.held_reason, None);
+        assert_eq!(
+            next_dispatch(&db, id, 2, false, true).await.unwrap(),
+            dispatch
+        );
     }
 
     #[tokio::test]
@@ -655,7 +748,17 @@ mod tests {
         assert_eq!(rollouts[0]["status"].as_str().unwrap(), "queued");
         assert_eq!(rollouts[0]["window_key"].as_str().unwrap(), "2099-01-01");
         assert_eq!(rollouts[0]["plan_digest"].as_str().unwrap().len(), 64);
+        assert_eq!(rollouts[0]["total"], 1);
+        assert_eq!(rollouts[0]["verified"], 0);
+        assert_eq!(rollouts[0]["failed"], 0);
+        assert_eq!(rollouts[0]["family"], "tna-30x");
+        assert_eq!(rollouts[0]["target_version"], "1.15.1.55177");
+        assert!(rollouts[0]["first_attempt_at"].is_null());
         assert!(rollouts[0]["held_reason"].is_null());
         assert_ne!(rollouts[0]["created_at"].as_str().unwrap(), "");
     }
 }
+
+#[cfg(test)]
+#[path = "web/dev_bench_tests.rs"]
+mod dev_bench_tests;

@@ -5,7 +5,7 @@ The single source of truth for supported vendors and models is
 ``rust/src/devices/registry.rs``. This linter statically verifies that
 every other allowlist agrees with the registry, in both directions:
 
-- ``rust/src/queue/poll.rs`` poll SQL ``IN (...)`` lists (and vice versa)
+- ``rust/src/queue/poll.rs`` poll SQL, generated from the registry (no literal model lists)
 - ``rust/src/snapshots/backup.rs`` ``vendor IN (...)`` backup query
 - ``rust/src/snapshots/scrub.rs`` SNMP ``sysLocation`` extractor
 - ``rust/src/polling/vendors.rs`` poll/discovery dispatch
@@ -33,16 +33,29 @@ ROOT = Path(__file__).resolve().parent.parent
 REGISTRY_REL = Path("rust") / "src" / "devices" / "registry.rs"
 POLL_REL = Path("rust") / "src" / "queue" / "poll.rs"
 BACKUP_REL = Path("rust") / "src" / "snapshots" / "backup.rs"
+BACKUP_SCHEDULE_REL = Path("rust") / "src" / "snapshots" / "backup" / "schedule.rs"
 SCRUB_REL = Path("rust") / "src" / "snapshots" / "scrub.rs"
 POLLING_VENDORS_REL = Path("rust") / "src" / "polling" / "vendors.rs"
+CPE_ONBOARDING_REL = Path("rust") / "src" / "polling" / "cpe_onboarding.rs"
+UI_API_REL = Path("web") / "src" / "lib" / "api.js"
 SKILL_REL = Path(".claude") / "skills" / "vendor-driver" / "SKILL.md"
+ONBOARDING_DOC_REL = Path("docs") / "vendor-onboarding.md"
+VENDOR_TEMPLATE_REL = Path("docs") / "vendors" / "_template.md"
 RUST_SRC_REL = Path("rust") / "src"
+DEVICES_REL = Path("rust") / "src" / "devices"
 
 REQUIRED_SKILL_SECTIONS = ("Track A", "Track B", "Frictionless Human Setup")
 
 # Files allowed to hardcode model lists, plus directory prefixes.
-ALLOWED_MODEL_LIST_FILES = {REGISTRY_REL.as_posix(), POLL_REL.as_posix()}
+ALLOWED_MODEL_LIST_FILES = {REGISTRY_REL.as_posix()}
 ALLOWED_MODEL_LIST_PREFIXES = ("rust/src/standards/capability/",)
+
+# Grandfathered legacy debt: do not add new entries.
+LEGACY_DEVICE_DIRS = {"wave"}
+LEGACY_CUSTOM_CONTRACT_FILES = {
+    "rust/src/devices/cambium/read.rs",
+    "rust/src/devices/ubiquiti/read.rs",
+}
 
 VENDOR_CONST_RE = re.compile(r"SUPPORTED_VENDORS\s*:\s*&\[&str\]\s*=\s*&\[([^\]]*)\]", re.DOTALL)
 MODEL_BLOCK_RE = re.compile(r"ModelSpec\s*\{([^{}]*)\}", re.DOTALL)
@@ -66,6 +79,31 @@ BACKUP_VENDOR_IN_RE = re.compile(r"vendor\s+IN\s*\(([^)]*)\)", re.IGNORECASE | r
 EXTRACTOR_RE = re.compile(r"fn\s+extract_snmp_location\b")
 ARRAY_LITERAL_RE = re.compile(r"\[[^\[\]]*\]", re.DOTALL)
 CFG_TEST_RE = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+SCRUB_NATIVE_MATCH_RE = re.compile(
+    r'export\.get\("_manager_vendor"\).*?matches!\(\s*vendor\s*,\s*([^)]*)\)',
+    re.DOTALL,
+)
+SCRUB_FN_RE = re.compile(r"\bfn\s+scrub\s*\(")
+REGISTRY_LOOKUP_RE = re.compile(
+    r"\b(?:devices::registry::|SUPPORTED_MODELS|SUPPORTED_VENDORS)\b"
+)
+BACKUP_REGISTRY_REF_RE = re.compile(
+    r"\b(?:SUPPORTED_MODELS|supports_backup|backup_eligibility|backup_sql)\b"
+)
+CPE_KNOWN_VENDORS_RE = re.compile(
+    r"KNOWN_VENDORS\s*:\s*\[&str\s*;\s*\d+\]\s*=\s*\[([^\]]*)\]",
+    re.DOTALL,
+)
+UI_VENDOR_LABEL_RE = re.compile(r"const\s+VENDOR_LABEL\s*=\s*\{([^}]*)\}", re.DOTALL)
+UI_VENDOR_KEY_RE = re.compile(r"""(?:['"]([a-zA-Z0-9_-]+)['"]|\b([a-zA-Z0-9_-]+))\s*:""")
+TLS_BYPASS_RE = re.compile(
+    r"\b(?:Client::builder|ClientBuilder|danger_accept_invalid_certs"
+    r"|danger_accept_invalid_hostnames|ServerCertVerifier)\b"
+)
+DRIVER_BOUNDARY_RE = re.compile(r"\b(?:sqlx::query\w*|SqlitePool|armed_grants)\b")
+CUSTOM_CONTRACT_RE = re.compile(
+    r"\bpub(?:\s*\([^)]*\))?\s+enum\s+\w*(?:ReadOutcome|ReadError|PollError)\b"
+)
 
 
 def _read(root: Path, rel: Path) -> str | None:
@@ -102,7 +140,7 @@ def _disabled_vendors(text: str, capability: str) -> set[str]:
 
 
 def parse_poll_sql(text: str) -> set[tuple[str, str]]:
-    """Return lowercased (vendor, model) pairs from tachyon_poll_sql!."""
+    """Return lowercased (vendor, model) pairs from literal poll SQL."""
     pairs: set[tuple[str, str]] = set()
     for vendor, model_list in POLL_CLAUSE_RE.findall(text):
         if vendor.lower() == "unknown":
@@ -117,11 +155,23 @@ def _normalize(vendor: str, model: str) -> tuple[str, str]:
 
 
 def _production_prefix(text: str) -> str:
-    """Return file content before the first #[cfg(test)] block."""
+    """Return file content before a trailing `#[cfg(test)] mod ...` block."""
     lines = text.splitlines(keepends=True)
     for idx, line in enumerate(lines):
         if CFG_TEST_RE.match(line):
-            return "".join(lines[:idx])
+            j = idx + 1
+            while j < len(lines) and (
+                lines[j].strip() == ""
+                or lines[j].lstrip().startswith("#[")
+                or lines[j].lstrip().startswith("//")
+            ):
+                j += 1
+            if j < len(lines) and re.match(
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w*test\w*\s*[;{]",
+                lines[j],
+                re.IGNORECASE,
+            ):
+                return "".join(lines[:idx])
     return text
 
 
@@ -131,6 +181,182 @@ def _is_test_only_file(rel_posix: str) -> bool:
     if name == "tests.rs" or name.endswith("_tests.rs") or name.endswith("_test.rs"):
         return True
     return "tests" in parts
+
+
+def _check_scrub_native(
+    scrub_text: str, vendors: list[str], registry_text: str
+) -> list[str]:
+    prod = _production_prefix(scrub_text)
+    disabled = _disabled_vendors(registry_text, "supports_backup")
+    expected = {v.lower() for v in vendors if v.lower() != "tachyon"} - disabled
+    match = SCRUB_NATIVE_MATCH_RE.search(prod)
+    if not match:
+        if expected and (SCRUB_FN_RE.search(prod) or '"_manager_vendor"' in prod):
+            if REGISTRY_LOOKUP_RE.search(prod):
+                return []
+            return [
+                f"[vendor-scrub-native] {SCRUB_REL.as_posix()}: missing "
+                "_manager_vendor scrub allowlist or registry lookup in scrub()."
+            ]
+        return []
+    allowed = {v.lower() for v in QUOTED_RE.findall(match.group(1))}
+    errors: list[str] = []
+    for vendor in sorted(expected - allowed):
+        errors.append(
+            f"[vendor-scrub-native] {SCRUB_REL.as_posix()}: backup-enabled vendor "
+            f"{vendor!r} is missing from the _manager_vendor scrub allowlist."
+        )
+    for vendor in sorted(allowed - expected):
+        errors.append(
+            f"[vendor-scrub-native] {SCRUB_REL.as_posix()}: vendor {vendor!r} is "
+            "in the _manager_vendor scrub allowlist without backup support."
+        )
+    return errors
+
+
+def _check_backup_query(rel: Path, text: str, expected: set[str]) -> list[str]:
+    prod = _production_prefix(text)
+    literal_matches = BACKUP_VENDOR_IN_RE.findall(prod)
+    if BACKUP_REGISTRY_REF_RE.search(prod):
+        if literal_matches:
+            return [
+                f"[vendor-backup] {rel.as_posix()}: literal vendor IN (...) list "
+                "alongside registry-driven backup eligibility; remove the literal list."
+            ]
+        return []
+    if not literal_matches:
+        return [
+            f"[vendor-backup] {rel.as_posix()}: missing backup vendor filter or "
+            "registry-driven eligibility."
+        ]
+    backup_vendors: set[str] = set()
+    for vendor_list in literal_matches:
+        backup_vendors.update(v.lower() for v in SQL_QUOTED_RE.findall(vendor_list))
+    errors: list[str] = []
+    for vendor in sorted(expected - backup_vendors):
+        errors.append(
+            f"[vendor-backup] {rel.as_posix()}: vendor {vendor!r} "
+            "is missing from the backup query."
+        )
+    for vendor in sorted(backup_vendors - expected):
+        errors.append(
+            f"[vendor-backup] {rel.as_posix()}: vendor {vendor!r} "
+            "is in the backup query without registered backup support."
+        )
+    return errors
+
+
+def _check_cpe_onboarding(root: Path, vendors: list[str]) -> list[str]:
+    text = _read(root, CPE_ONBOARDING_REL)
+    if text is None:
+        return []
+    prod = _production_prefix(text)
+    known_match = CPE_KNOWN_VENDORS_RE.search(prod)
+    known_lower = {v.lower() for v in vendors}
+    quoted_vendors = sorted(
+        {hit.lower() for hit in QUOTED_RE.findall(prod) if hit.lower() in known_lower}
+    )
+    errors: list[str] = []
+    if not REGISTRY_LOOKUP_RE.search(prod):
+        errors.append(
+            f"[vendor-cpe-onboarding] {CPE_ONBOARDING_REL.as_posix()}: missing "
+            "devices::registry lookup for CPE-capable vendors; do not hardcode "
+            "vendor allowlists."
+        )
+    if known_match or quoted_vendors:
+        errors.append(
+            f"[vendor-cpe-onboarding] {CPE_ONBOARDING_REL.as_posix()}: hardcoded "
+            f"vendor allowlist {quoted_vendors}; derive CPE-capable vendors from "
+            "devices::registry instead."
+        )
+    return errors
+
+
+def _check_ui_labels(root: Path, vendors: list[str]) -> list[str]:
+    text = _read(root, UI_API_REL)
+    if text is None:
+        return []
+    match = UI_VENDOR_LABEL_RE.search(text)
+    if not match:
+        return [
+            f"[vendor-ui-label] {UI_API_REL.as_posix()}: missing VENDOR_LABEL map."
+        ]
+    labeled = {
+        (m.group(1) or m.group(2)).lower()
+        for m in UI_VENDOR_KEY_RE.finditer(match.group(1))
+    }
+    errors: list[str] = []
+    for vendor in vendors:
+        if vendor.lower() not in labeled:
+            errors.append(
+                f"[vendor-ui-label] {UI_API_REL.as_posix()}: vendor {vendor!r} "
+                "is missing from VENDOR_LABEL."
+            )
+    return errors
+
+
+def _check_device_dir_layout(root: Path, vendors: list[str]) -> list[str]:
+    devices_dir = root / DEVICES_REL
+    if not devices_dir.is_dir():
+        return []
+    allowed = {"read_contract"} | {v.lower() for v in vendors} | LEGACY_DEVICE_DIRS
+    errors: list[str] = []
+    for entry in sorted(devices_dir.iterdir()):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        if entry.name.lower() not in allowed:
+            errors.append(
+                f"[vendor-dir-layout] {DEVICES_REL.as_posix()}/{entry.name}: "
+                "device directory does not match a vendor in SUPPORTED_VENDORS; "
+                "keep each vendor inside rust/src/devices/<vendor>/."
+            )
+    return errors
+
+
+def _check_device_driver_hygiene(root: Path) -> list[str]:
+    devices_dir = root / DEVICES_REL
+    if not devices_dir.is_dir():
+        return []
+    errors: list[str] = []
+    for path in sorted(devices_dir.rglob("*.rs")):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith("rust/src/devices/read_contract/") or _is_test_only_file(rel):
+            continue
+        prod = _production_prefix(path.read_text(encoding="utf-8"))
+        tls_hit = TLS_BYPASS_RE.search(prod)
+        if tls_hit:
+            errors.append(
+                f"[vendor-tls-bypass] {rel}: forbidden {tls_hit.group(0)!r} in "
+                "vendor driver; reuse crate::read_contract::tls instead."
+            )
+        boundary_hit = DRIVER_BOUNDARY_RE.search(prod)
+        if boundary_hit:
+            errors.append(
+                f"[vendor-driver-boundary] {rel}: forbidden {boundary_hit.group(0)!r} "
+                "in vendor driver; keep drivers pure and use Manager's queue/executor."
+            )
+        if rel not in LEGACY_CUSTOM_CONTRACT_FILES:
+            contract_hit = CUSTOM_CONTRACT_RE.search(prod)
+            if contract_hit:
+                errors.append(
+                    f"[vendor-custom-contract] {rel}: bespoke outcome/error enum "
+                    f"({contract_hit.group(0)!r}); return Result<ReadOutcome, ReadError> "
+                    "from crate::read_contract instead."
+                )
+    return errors
+
+
+def _check_onboarding_docs(root: Path) -> list[str]:
+    if not (root / "docs").is_dir():
+        return []
+    errors: list[str] = []
+    for rel in (ONBOARDING_DOC_REL, VENDOR_TEMPLATE_REL):
+        if not (root / rel).is_file():
+            errors.append(
+                f"[vendor-onboarding-doc] {rel.as_posix()}: file missing; "
+                "keep the vendor onboarding guide and protocol sheet template present."
+            )
+    return errors
 
 
 def _check_stray_model_arrays(
@@ -226,22 +452,24 @@ def check_vendors(root: Path) -> list[str]:
             "verify poll SQL against the registry."
         )
     else:
-        poll_pairs = parse_poll_sql(poll_text)
-        registry_pairs = {_normalize(v, m) for v, m in models}
-        for vendor, model in sorted(registry_pairs - poll_pairs):
+        # Poll eligibility is generated from SUPPORTED_MODELS, so it cannot
+        # drift. Fail if someone reintroduces a literal model list or stops
+        # reading the registry.
+        if "SUPPORTED_MODELS" not in poll_text:
             errors.append(
-                f"[vendor-poll-sql] {POLL_REL.as_posix()}: registered model "
-                f"({vendor!r}, {model!r}) is missing from tachyon_poll_sql!; "
-                "the device would never be polled."
+                f"[vendor-poll-sql] {POLL_REL.as_posix()}: poll SQL must be "
+                "generated from SUPPORTED_MODELS."
             )
-        for vendor, model in sorted(poll_pairs - registry_pairs):
+        if parse_poll_sql(_production_prefix(poll_text)):
             errors.append(
-                f"[vendor-poll-sql] {POLL_REL.as_posix()}: poll SQL model "
-                f"({vendor!r}, {model!r}) is not in SUPPORTED_MODELS; "
-                "register it in rust/src/devices/registry.rs or remove it."
+                f"[vendor-poll-sql] {POLL_REL.as_posix()}: literal model list "
+                "in poll SQL; register models in rust/src/devices/registry.rs."
             )
 
-    # 2a. The backup query must select exactly the enabled vendors.
+    # 2a. The backup queries must select exactly the enabled vendors (or derive from SUPPORTED_MODELS).
+    expected_backup_vendors = {vendor.lower() for vendor in vendors} - _disabled_vendors(
+        registry_text, "supports_backup"
+    )
     backup_text = _read(root, BACKUP_REL)
     if backup_text is None:
         errors.append(
@@ -249,22 +477,12 @@ def check_vendors(root: Path) -> list[str]:
             "verify the backup vendor query."
         )
     else:
-        backup_vendors: set[str] = set()
-        for vendor_list in BACKUP_VENDOR_IN_RE.findall(backup_text):
-            backup_vendors.update(v.lower() for v in SQL_QUOTED_RE.findall(vendor_list))
-        expected = {vendor.lower() for vendor in vendors} - _disabled_vendors(
-            registry_text, "supports_backup"
+        errors.extend(_check_backup_query(BACKUP_REL, backup_text, expected_backup_vendors))
+    schedule_text = _read(root, BACKUP_SCHEDULE_REL)
+    if schedule_text is not None:
+        errors.extend(
+            _check_backup_query(BACKUP_SCHEDULE_REL, schedule_text, expected_backup_vendors)
         )
-        for vendor in sorted(expected - backup_vendors):
-            errors.append(
-                f"[vendor-backup] {BACKUP_REL.as_posix()}: vendor {vendor!r} "
-                "is missing from the backup query."
-            )
-        for vendor in sorted(backup_vendors - expected):
-            errors.append(
-                f"[vendor-backup] {BACKUP_REL.as_posix()}: vendor {vendor!r} "
-                "is in the backup query without registered backup support."
-            )
 
     # 2b. Explicit extractor paths must agree with each vendor's capability.
     scrub_text = _read(root, SCRUB_REL)
@@ -292,6 +510,7 @@ def check_vendors(root: Path) -> list[str]:
                     f"{vendor!r} handling in extract_snmp_location disagrees with "
                     "the registered SNMP location capability."
                 )
+        errors.extend(_check_scrub_native(scrub_text, vendors, registry_text))
 
     # 2c. Every vendor in polling/vendors.rs dispatch.
     polling_text = _read(root, POLLING_VENDORS_REL)
@@ -312,7 +531,13 @@ def check_vendors(root: Path) -> list[str]:
     # 3. No stray hardcoded model arrays outside the allowed files.
     errors.extend(_check_stray_model_arrays(root, models))
 
-    # 4. Vendor-driver skill exists with required sections.
+    # 3b. Anti-reinvention & cross-module consistency checks.
+    errors.extend(_check_cpe_onboarding(root, vendors))
+    errors.extend(_check_ui_labels(root, vendors))
+    errors.extend(_check_device_dir_layout(root, vendors))
+    errors.extend(_check_device_driver_hygiene(root))
+
+    # 4. Vendor-driver skill and onboarding docs exist with required sections.
     skill_text = _read(root, SKILL_REL)
     if skill_text is None:
         errors.append(
@@ -326,6 +551,7 @@ def check_vendors(root: Path) -> list[str]:
                     f"[vendor-skill] {SKILL_REL.as_posix()}: missing "
                     f"required section {section!r}."
                 )
+    errors.extend(_check_onboarding_docs(root))
 
     return errors
 

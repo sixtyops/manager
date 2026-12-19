@@ -3,6 +3,7 @@
 mod backup;
 pub(crate) mod backup_api;
 mod diff;
+pub(crate) mod export;
 mod history;
 mod retention;
 pub(crate) mod scrub;
@@ -96,6 +97,37 @@ fn config_hash(config: &Value) -> Result<String, StoreError> {
         .collect())
 }
 
+pub(crate) fn native_export(
+    vendor: &str,
+    bytes: &[u8],
+) -> Result<Map<String, Value>, SnapshotError> {
+    let vendor = vendor.to_ascii_lowercase();
+    let json = serde_json::from_slice::<Value>(bytes);
+    let native = match vendor.as_str() {
+        "ubiquiti" => match json {
+            Ok(Value::Object(native)) => native,
+            Ok(_) => return Err(SnapshotError::Unsupported),
+            Err(_) => {
+                crate::ubiquiti::export::system_cfg(bytes)
+                    .map_err(|_| SnapshotError::Unsupported)?
+                    .0
+            }
+        },
+        "cambium" => match json
+            .ok()
+            .and_then(|mut value| value.get_mut("device_props").map(Value::take))
+        {
+            Some(Value::Object(native)) => native,
+            _ => return Err(SnapshotError::Unsupported),
+        },
+        _ => return Err(SnapshotError::Unsupported),
+    };
+    Ok(Map::from_iter([
+        ("_manager_vendor".into(), Value::String(vendor)),
+        ("native".into(), Value::Object(native)),
+    ]))
+}
+
 impl SecretStore {
     pub(crate) async fn latest_configs_in_tx(
         &self,
@@ -127,6 +159,7 @@ impl SecretStore {
     }
 
     /// Save a scrubbed export or return the existing version if it matches the latest.
+    /// Normalize native vendor exports with `native_export` before saving.
     ///
     /// Hold the store write lock and use a `BEGIN IMMEDIATE` transaction. Check the
     /// device identity and fence the commit with the lease. Use Unix milliseconds
@@ -151,8 +184,58 @@ impl SecretStore {
                 .fetch_optional(&mut **tx)
                 .await?
         {
-            apply_snmp_location(tx, device_id, &vendor, &payload.config).await?;
+            apply_radio_identity(tx, device_id, &vendor, &payload.config).await?;
         }
+        let decision =
+            Self::store_payload(tx, device_id, captured_at, &payload, generation, &keys).await?;
+        sqlx::query(
+            "INSERT INTO config_backup_status (device_id, last_success_at) VALUES (?, ?)
+             ON CONFLICT(device_id) DO UPDATE SET last_success_at = max(last_success_at, excluded.last_success_at)",
+        )
+        .bind(device_id)
+        .bind(captured_at)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query("DELETE FROM config_backup_alerts WHERE device_id = ?")
+            .bind(device_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(decision)
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) async fn save_private_export(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        id: i64,
+        at: i64,
+        config: Value,
+        original: Zeroizing<String>,
+    ) -> Result<Decision, SnapshotError> {
+        let (generation, keys) = self.verified_keyring(tx).await?;
+        let payload = scrub::Payload {
+            config,
+            private_export: Some(original),
+            tags: std::collections::BTreeMap::new(),
+        };
+        let decision = SecretStore::store_payload(tx, id, at, &payload, generation, &keys).await?;
+        let row: crate::snapshots::Row = sqlx::query_as(
+        "SELECT id, device_id, captured_at, schema_version, config_hash, generation, ciphertext FROM config_snapshots WHERE id=? AND device_id=?"
+    ).bind(decision.id).bind(id).fetch_one(&mut **tx).await?;
+        if row.decrypt(generation, &keys)? != payload {
+            return Err(crate::recovery::StoreError::Authentication.into());
+        }
+        Ok(decision)
+    }
+
+    async fn store_payload(
+        tx: &mut Transaction<'_, Sqlite>,
+        device_id: i64,
+        captured_at: i64,
+        payload: &scrub::Payload,
+        generation: i64,
+        keys: &MultiFernet,
+    ) -> Result<Decision, SnapshotError> {
         let config_hash = config_hash(&payload.config)?;
         let latest: Option<Row> = sqlx::query_as(
             "SELECT id, device_id, captured_at, schema_version, config_hash, generation, ciphertext
@@ -163,7 +246,7 @@ impl SecretStore {
         .await?;
         let mut deduplicated = None;
         if let Some(latest) = latest
-            && latest.decrypt(generation, &keys)? == payload
+            && latest.decrypt(generation, keys)? == *payload
         {
             deduplicated = Some(latest.id);
         }
@@ -183,7 +266,7 @@ impl SecretStore {
             .fetch_one(&mut **tx)
             .await?;
             let mut plaintext = Zeroizing::new(row.context().into_bytes());
-            serde_json::to_writer(&mut *plaintext, &payload)
+            serde_json::to_writer(&mut *plaintext, payload)
                 .map_err(|_| StoreError::Authentication)?;
             row.ciphertext = keys.encrypt(&plaintext);
             sqlx::query("UPDATE config_snapshots SET ciphertext = ? WHERE id = ?")
@@ -193,18 +276,6 @@ impl SecretStore {
                 .await?;
             row.id
         };
-        sqlx::query(
-            "INSERT INTO config_backup_status (device_id, last_success_at) VALUES (?, ?)
-             ON CONFLICT(device_id) DO UPDATE SET last_success_at = max(last_success_at, excluded.last_success_at)",
-        )
-        .bind(device_id)
-        .bind(captured_at)
-        .execute(&mut **tx)
-        .await?;
-        sqlx::query("DELETE FROM config_backup_alerts WHERE device_id = ?")
-            .bind(device_id)
-            .execute(&mut **tx)
-            .await?;
         retention::prune(tx, device_id).await?;
         Ok(Decision {
             id,
@@ -214,17 +285,21 @@ impl SecretStore {
     }
 }
 
-/// Persist the observed SNMP location and sync an Unassigned device to the
+/// Save the hostname and SNMP location and sync an Unassigned device to the
 /// site the radio reports. An explicitly assigned site is never overwritten;
 /// a differing location surfaces as `snmp_location_mismatch` instead.
-pub(crate) async fn apply_snmp_location(
+pub(crate) async fn apply_radio_identity(
     tx: &mut Transaction<'_, Sqlite>,
     device_id: i64,
     vendor: &str,
     config: &Value,
 ) -> Result<(), SnapshotError> {
-    let observed = scrub::extract_snmp_location(vendor, config);
-    sqlx::query("UPDATE devices SET observed_snmp_location = ? WHERE id = ?")
+    use crate::bootstrap::inventory::observation::valid_device_text;
+
+    let observed =
+        scrub::extract_snmp_location(vendor, config).filter(|value| valid_device_text(value));
+    sqlx::query("UPDATE devices SET hostname = ?, observed_snmp_location = ? WHERE id = ?")
+        .bind(scrub::hostname(vendor, config).filter(|value| valid_device_text(value)))
         .bind(&observed)
         .bind(device_id)
         .execute(&mut **tx)
@@ -233,7 +308,7 @@ pub(crate) async fn apply_snmp_location(
         return Ok(());
     };
     let site: Option<(i64, String)> = sqlx::query_as(
-        "SELECT d.site_id, s.name FROM devices d JOIN sites s ON s.id = d.site_id WHERE d.id = ?",
+        "SELECT d.site_id, s.name FROM devices d JOIN sites s ON s.id = d.site_id WHERE d.id = ? AND d.parent_device_id IS NULL",
     )
     .bind(device_id)
     .fetch_optional(&mut **tx)
@@ -265,6 +340,7 @@ pub(crate) async fn apply_snmp_location(
         .bind(site_id)
         .execute(&mut **tx)
         .await?;
+    crate::bootstrap::inventory::sync_child_sites(tx, device_id, site_id, target).await?;
     Ok(())
 }
 

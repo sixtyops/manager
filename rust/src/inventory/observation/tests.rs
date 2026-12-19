@@ -20,6 +20,14 @@ fn verified_poll_is_due_88_seconds_after_observation() {
     assert_eq!(verified_poll_due_at(1_000), 1_088);
 }
 
+#[test]
+fn device_text_accepts_255_unicode_chars_and_rejects_ascii_controls() {
+    assert!(valid_device_text(&"é".repeat(255)));
+    assert!(!valid_device_text(&"é".repeat(256)));
+    assert!(!valid_device_text("radio\nserial"));
+    assert!(!valid_device_text("radio\u{7f}"));
+}
+
 fn device(site_id: i64) -> DeviceInput {
     DeviceInput {
         model: Some("tna-301".into()),
@@ -362,7 +370,7 @@ async fn assert_discovered_identity_saved(inventory: &Inventory, id: i64) {
     .unwrap();
     assert!(backup_eligible);
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    crate::snapshots::apply_snmp_location(
+    crate::snapshots::apply_radio_identity(
         &mut tx,
         id,
         "tachyon",
@@ -812,5 +820,56 @@ async fn router_discovery_preserves_role_without_radio_topology() {
     let router = &snapshot["sites"][0]["routers"][0];
     assert_eq!(router["role"], "router");
     assert_eq!(router["model"], "test-router");
+    assert!(router["parent_device_id"].is_null());
+}
+
+#[tokio::test]
+async fn switch_discovery_sets_role_and_lists_the_switch() {
+    let role = Role::Switch;
+    let root = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::with_input(&root, |site_id| DeviceInput {
+        role: None,
+        vendor: None,
+        model: None,
+        ..device(site_id)
+    })
+    .await;
+    fixture.approve_first_pin().await;
+    let (lease, now) = fixture.claim(1).await;
+    let result = PollResult::Verified {
+        identity: Identity {
+            model: "TNS-100".into(),
+            role,
+            serial: "synthetic-serial".into(),
+            firmware: "test".into(),
+            interface_macs: vec![],
+            peers: None,
+        },
+        discovered: Some(DiscoveredIdentity {
+            vendor: "test-vendor".into(),
+            model: "TNS-100".into(),
+            role,
+        }),
+    };
+    let commit = fixture
+        .inventory
+        .record_poll_status(
+            &fixture.queue,
+            &lease,
+            &fixture.fence,
+            fixture.at(1),
+            &result,
+            || now,
+        )
+        .await
+        .unwrap();
+    assert!(commit.verified);
+    let snapshot = fixture.inventory.topology().await.unwrap().snapshot();
+    assert_eq!(snapshot["total_switches"], 1);
+    assert_eq!(snapshot["total_aps"], 0);
+    assert_eq!(snapshot["total_cpes"], 0);
+    let router = &snapshot["sites"][0]["switches"][0];
+    assert_eq!(router["role"], "switch");
+    assert_eq!(router["model"], "TNS-100");
     assert!(router["parent_device_id"].is_null());
 }

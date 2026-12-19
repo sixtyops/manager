@@ -5,6 +5,12 @@ Sign in as an admin, operator, or viewer to read config snapshot history.
 - GET `/api/configs/{ip}` returns metadata in `history`, newest first. Use
   `limit` (default 20, maximum 500) and `offset` (default 0).
 - GET `/api/configs/{ip}/latest` returns the latest stored snapshot.
+- GET `/api/configs/{ip}/download` downloads the latest scrubbed config as
+  readable, deterministically sorted JSON named `<site>--<device>.json`.
+  Pass `?snapshot_id={id}` to download a specific version.
+- GET `/api/configs/export` downloads a `fleet-configs.zip` archive containing
+  the latest scrubbed config for every device with a backup, stored at
+  `<site>/<device>.json`.
 - GET `/api/configs/{ip}/snapshot/{id}` returns the specified stored snapshot.
 - GET `/api/configs/{ip}/diff?a={id}&b={id}` compares two stored versions of
   the device. It returns metadata in `config_a` and `config_b`, plus

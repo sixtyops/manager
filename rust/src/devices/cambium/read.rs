@@ -1,26 +1,29 @@
 //! Read ePMP identity and native configuration over pinned HTTPS.
 
-#[expect(
-    dead_code,
-    reason = "B7b vendor decisions connect to the B7a engine in part 3."
-)]
-#[cfg(test)]
 #[path = "firmware.rs"]
-mod firmware;
+pub(crate) mod firmware;
 #[cfg(test)]
 #[path = "read_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 use crate::read_contract::tls;
 
 #[path = "diagnostics.rs"]
 mod diagnostics;
+#[path = "export.rs"]
+mod export;
 #[path = "login.rs"]
 mod login;
 #[path = "peers.rs"]
 mod peers;
+#[path = "sku.rs"]
+mod sku;
 
-use diagnostics::rejected;
-use login::{login_body_token, login_refusal, redirect_token, session_cookie};
+use diagnostics::{discovered, rejected};
+use export::{AX_EXPORT_SETTINGS, REQUIRED_EXPORT_SETTINGS, validate_export};
+use login::{
+    login_body_token, login_refusal, login_role, logout_cookies, redirect_token, session_cookie,
+};
+use sku::{Generation, HwModel, fingerprint, same_reported_firmware, version_core};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -40,44 +43,6 @@ const LUCI: &str = "/cgi-bin/luci";
 const SESSION_PATH: &str = "/cgi-bin/luci/;stok=";
 const MAX_STATUS: usize = 256 * 1024;
 const MAX_EXPORT: usize = 1024 * 1024;
-// Require the shared settings from the 4600 5.10.4 and 4616 5.11.1 known-good values maps.
-const REQUIRED_EXPORT_SETTINGS: &[&str] = &[
-    "cambiumDeviceAgentCNSURL",
-    "cambiumDeviceAgentEnable",
-    "cambiumDeviceAgentMGMTRoutingEnable",
-    "cambiumDeviceAgentZeroTouchEnable",
-    "cambiumGPSConfigPrioritizeUSB",
-    "cambiumGPSConfigResetTimeout",
-    "cambiumSSHServerEnable",
-    "cambiumTelnetServerEnable",
-    "mgmtIFEnable",
-    "mgmtIFIPAddressMode",
-    "mgmtIFNetmask",
-    "mgmtIFVLAN",
-    "mgmtVLANEnable",
-    "mgmtVLANVID",
-    "networkBridgeIPAddressMode",
-    "networkBridgeNetmask",
-    "networkLanNetmask",
-    "networkMode",
-    "networkWanNetmask",
-    "snmpProtocolVersion",
-    "snmpRemoteAccess",
-    "syslogServerIPFirst",
-    "syslogServerLogCLISH",
-    "syslogServerLogDA",
-    "syslogServerLogMask",
-    "syslogServerLogToWeb",
-    "syslogServerPortFirst",
-    "syslogServerTypeFirst",
-    "systemConfigMinAntGain",
-    "systemConfigPreheatStopTemp",
-    "systemConfigPreheatStopTimeout",
-    "systemNtpServerIPMode",
-    "wirelessDeviceCountryCode",
-    "wirelessInterfaceScanFrequencyBandwidth",
-    "wirelessInterfaceTDDAntennaGain",
-];
 type Json = Map<String, Value>;
 
 pub struct Poll {
@@ -103,11 +68,14 @@ pub enum PollError {
 struct Session {
     stok: String,
     cookie: HeaderValue,
+    /// `userRole` from the login reply, for the logout cookies.
+    role: Option<String>,
 }
 
 struct Radio<'a> {
     client: Client,
     base: String,
+    port: u16,
     verifier: &'a PinVerifier,
 }
 
@@ -125,6 +93,7 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
         let radio = Radio {
             client,
             base: format!("https://{}", target.address),
+            port: target.address.port(),
             verifier: &verifier,
         };
         if target.approved_pin.is_none() {
@@ -138,14 +107,14 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
             };
         }
 
-        let sku = radio
-            .client
-            .get(format!("{}/js/cambium_sku.js", radio.base));
-        let sku = radio.reply("sku", sku, MAX_STATUS).await?;
-        let (model, firmware) =
-            fingerprint(&sku).inspect_err(|_| rejected("sku", Some(StatusCode::OK), None))?;
+        let sku = radio.sku().await?;
+        let (sku, generation, firmware) = sku.as_tuple();
         let discovery = target.expected.model.eq_ignore_ascii_case("unknown");
-        if !discovery && !model.eq_ignore_ascii_case(&target.expected.model) {
+        if !discovery
+            && !generation
+                .model()
+                .eq_ignore_ascii_case(&target.expected.model)
+        {
             rejected("model", Some(StatusCode::OK), None);
             return Err(ReadError::IdentityMismatch.into());
         }
@@ -158,7 +127,9 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
             let result = timeout_at(read_deadline, async {
                 radio.login(credential, &mut session).await?;
                 let session = session.as_ref().ok_or(ReadError::Authentication)?;
-                radio.read(session, &target, model, firmware).await
+                radio
+                    .read(session, &target, (sku, generation), firmware)
+                    .await
             })
             .await
             .unwrap_or(Err(ReadError::Deadline.into()));
@@ -182,7 +153,31 @@ pub async fn poll(target: Target<'_>, credential: &Credential<'_>) -> Result<Pol
     .map_err(|_| ReadError::Deadline)?
 }
 
+struct Sku {
+    id: u32,
+    generation: Generation,
+    firmware: String,
+}
+
+impl Sku {
+    fn as_tuple(&self) -> (u32, Generation, &str) {
+        (self.id, self.generation, &self.firmware)
+    }
+}
+
 impl Radio<'_> {
+    async fn sku(&self) -> Result<Sku, ReadError> {
+        let request = self.client.get(format!("{}/js/cambium_sku.js", self.base));
+        let bytes = self.reply("sku", request, MAX_STATUS).await?;
+        let (id, generation, firmware) =
+            fingerprint(&bytes).inspect_err(|_| rejected("sku", Some(StatusCode::OK), None))?;
+        Ok(Sku {
+            id,
+            generation,
+            firmware: firmware.to_owned(),
+        })
+    }
+
     async fn send(&self, request: RequestBuilder) -> Result<Response, ReadError> {
         request
             .send()
@@ -228,7 +223,11 @@ impl Radio<'_> {
                             .and_then(|bytes| serde_json::from_slice::<Json>(&bytes).ok())
                             .and_then(|json| login_body_token(&json).map(str::to_owned)),
                     };
-                    *session = stok.map(|stok| Session { stok, cookie });
+                    *session = stok.map(|stok| Session {
+                        stok,
+                        cookie,
+                        role: None,
+                    });
                 }
                 rejected("login", Some(status), None);
                 return Err(ReadError::Redirect.into());
@@ -236,6 +235,7 @@ impl Radio<'_> {
             *session = cookie.map(|cookie| Session {
                 stok: stok.to_owned(),
                 cookie,
+                role: None,
             });
             None
         } else {
@@ -250,6 +250,7 @@ impl Radio<'_> {
             *session = stok.zip(cookie).map(|(stok, cookie)| Session {
                 stok: stok.to_owned(),
                 cookie,
+                role: json.as_ref().and_then(login_role),
             });
         }
         if let Some(error) = login_refusal(&bytes, json.as_ref()) {
@@ -295,22 +296,52 @@ impl Radio<'_> {
 
     async fn logout(&self, session: &Session) -> Result<(), ReadError> {
         let bytes = self
-            .reply("logout", self.post(session, "logout").body(""), MAX_STATUS)
+            .reply(
+                "logout",
+                // Match the device web UI: a form POST with debug=0 and the
+                // UI's session cookies. ePMP 4.6.2 answers success 0 and keeps
+                // the session without them.
+                self.client
+                    .post(format!(
+                        "{}{SESSION_PATH}{}/admin/logout",
+                        self.base, session.stok
+                    ))
+                    .header(COOKIE, logout_cookies(session, self.port)?)
+                    .form(&[("debug", "0")]),
+                MAX_STATUS,
+            )
             .await?;
         let reply = json_reply("logout", &bytes)?;
         if flag(reply.get("success"), 1) {
-            Ok(())
-        } else {
-            rejected("logout", Some(StatusCode::OK), Some(&reply));
-            Err(ReadError::InvalidResponse)
+            return Ok(());
         }
+        // ePMP 4.x can answer success 0. Reuse the old token once to check
+        // that the session ended. Fail closed if the radio still serves data.
+        let request = self
+            .post(session, "get_param")
+            .form(&[("act", "status"), ("debug", "true")]);
+        let response = self.send(request).await?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED || status.is_redirection() {
+            return Ok(());
+        }
+        let bytes = body(response, MAX_STATUS).await?;
+        let leaked = status == StatusCode::OK
+            && serde_json::from_slice::<Json>(&bytes).is_ok_and(|json| {
+                flag(json.get("success"), 1) || property_map(&json, "device_props").is_some()
+            });
+        if leaked || status != StatusCode::OK {
+            rejected("logout", Some(status), Some(&reply));
+            return Err(ReadError::InvalidResponse);
+        }
+        Ok(())
     }
 
     async fn read(
         &self,
         session: &Session,
         target: &Target<'_>,
-        model: &str,
+        (sku, generation): (u32, Generation),
         firmware: &str,
     ) -> Result<Poll, PollError> {
         let request = self
@@ -318,28 +349,75 @@ impl Radio<'_> {
             .form(&[("act", "config_regular"), ("debug", "true")]);
         let bytes = self.reply("config_regular", request, MAX_STATUS).await?;
         let status = json_reply("config_regular", &bytes)?;
-        let (props, serial, role) = identity(&status, target, firmware)
+        let discovery = target.expected.model.eq_ignore_ascii_case("unknown");
+        let config_props = property_map(&status, "device_props");
+        let config_mac = config_props.and_then(peers::wireless_mac);
+        let runtime = if discovery
+            || config_mac.is_none()
+            || config_props.is_none_or(|props| serial(props).is_none())
+        {
+            let request = self
+                .post(session, "get_param")
+                .form(&[("act", "status"), ("debug", "true")]);
+            let bytes = self.reply("status", request, MAX_STATUS).await?;
+            Some(json_reply("status", &bytes)?)
+        } else {
+            None
+        };
+        let runtime_props = runtime
+            .as_ref()
+            .filter(|json| flag(json.get("success"), 1))
+            .and_then(|json| property_map(json, "device_props"));
+        let generation = match HwModel::from_name(
+            property_map(&status, "device_props").and_then(|props| string(props, "cambiumHWModel")),
+        ) {
+            HwModel::Generation(found) => found,
+            HwModel::Unknown => generation,
+            HwModel::Legacy => {
+                tracing::warn!(
+                    reason = "unsupported_generation",
+                    "cambium.identity_rejected"
+                );
+                rejected("identity", Some(StatusCode::OK), Some(&status));
+                return Err(ReadError::IdentityMismatch.into());
+            }
+        };
+        if discovery {
+            discovered(sku, generation.model(), firmware, &status, runtime_props);
+        } else if !generation
+            .model()
+            .eq_ignore_ascii_case(&target.expected.model)
+        {
+            tracing::warn!(reason = "generation_changed", "cambium.identity_rejected");
+            rejected("identity", Some(StatusCode::OK), Some(&status));
+            return Err(ReadError::IdentityMismatch.into());
+        }
+        let (props, serial, role) = identity(&status, runtime_props, target, firmware)
             .inspect_err(|_| rejected("identity", Some(StatusCode::OK), Some(&status)))?;
         let request = self
             .post(session, "config_export")
             .form(&[("opts", "json")]);
         let native_export = self.reply("config_export", request, MAX_EXPORT).await?;
         let export = json_reply("config_export", &native_export)?;
-        validate_export(&export, props, role)
+        validate_export(&export, props, role, generation)
             .inspect_err(|_| rejected("config_export", Some(StatusCode::OK), Some(&export)))?;
         let peers = if role == Role::Ap {
-            self.connected(session, &status, props).await?
+            self.connected(session, &status, props, runtime.as_ref())
+                .await?
         } else {
             None
         };
         Ok(Poll {
             outcome: ReadOutcome::Verified {
                 identity: Identity {
-                    model: model.to_owned(),
+                    model: generation.model().to_owned(),
                     serial: serial.to_owned(),
                     role,
                     firmware: firmware.to_owned(),
-                    interface_macs: Vec::new(),
+                    interface_macs: config_mac
+                        .or_else(|| runtime_props.and_then(peers::wireless_mac))
+                        .into_iter()
+                        .collect(),
                     peers,
                 },
                 observed_at: Timestamp::now(),
@@ -353,10 +431,13 @@ impl Radio<'_> {
         session: &Session,
         config: &Json,
         props: &Json,
+        runtime: Option<&Json>,
     ) -> Result<Option<Vec<AssociatedPeer>>, ReadError> {
         let status;
         let document = if peers::has_table(props) {
             config
+        } else if let Some(runtime) = runtime {
+            runtime
         } else {
             let request = self
                 .post(session, "get_param")
@@ -375,11 +456,22 @@ impl Radio<'_> {
     }
 }
 
+fn serial(props: &Json) -> Option<&str> {
+    string(props, "cambiumDeviceSerialNumber")
+        .or_else(|| string(props, "systemConfigSerialNumber"))
+        .or_else(|| string(props, "cambiumEPMPMSN"))
+}
+
 fn identity<'a>(
     status: &'a Json,
+    runtime: Option<&'a Json>,
     target: &Target<'_>,
     firmware: &str,
 ) -> Result<(&'a Json, &'a str, Role), PollError> {
+    let mismatch = |reason: &'static str| {
+        tracing::warn!(reason, "cambium.identity_rejected");
+        PollError::from(ReadError::IdentityMismatch)
+    };
     if !flag(status.get("success"), 1) {
         return Err(ReadError::InvalidResponse.into());
     }
@@ -388,43 +480,46 @@ fn identity<'a>(
     let system_serial = string(props, "systemConfigSerialNumber");
     let serial = serial
         .or(system_serial)
-        .ok_or(ReadError::IdentityMismatch)?;
-    let role = radio_role(props).ok_or(ReadError::IdentityMismatch)?;
-    if (!target.expected.model.eq_ignore_ascii_case("unknown") && role != target.expected.role)
-        || system_serial.is_some_and(|other| other != serial)
-        || target
-            .expected
-            .verified_serial
-            .as_deref()
-            .is_some_and(|verified| verified != serial)
-        || string(props, "cambiumCurrentuImageVersion") != Some(firmware)
+        .or_else(|| string(props, "cambiumEPMPMSN"))
+        .or_else(|| {
+            runtime.and_then(|props| {
+                string(props, "cambiumDeviceSerialNumber")
+                    .or_else(|| string(props, "cambiumEPMPMSN"))
+                    .or_else(|| string(props, "cambiumESN"))
+            })
+        })
+        .ok_or_else(|| {
+            mismatch(if runtime.is_some() {
+                "no_serial"
+            } else {
+                "no_serial_no_runtime"
+            })
+        })?;
+    let role = radio_role(props).ok_or_else(|| mismatch("role_unknown"))?;
+    if !target.expected.model.eq_ignore_ascii_case("unknown") && role != target.expected.role {
+        return Err(mismatch("role_changed"));
+    }
+    if system_serial.is_some_and(|other| other != serial) {
+        return Err(mismatch("serial_conflict"));
+    }
+    if target
+        .expected
+        .verified_serial
+        .as_deref()
+        .is_some_and(|verified| verified != serial)
     {
-        return Err(ReadError::IdentityMismatch.into());
+        return Err(mismatch("serial_changed"));
+    }
+    let running = string(props, "cambiumCurrentuImageVersion");
+    if !running.is_some_and(|running| same_reported_firmware(firmware, running)) {
+        return Err(mismatch(match running {
+            None => "firmware_missing",
+            Some(value) if version_core(value).is_none() => "firmware_unparsed",
+            Some(_) => "firmware_differs",
+        }));
     }
 
     Ok((props, serial, role))
-}
-
-fn validate_export(export: &Json, props: &Json, role: Role) -> Result<(), PollError> {
-    let exported = property_map(export, "device_props").ok_or(PollError::IncompleteExport)?;
-    if export
-        .get("success")
-        .is_some_and(|value| !flag(Some(value), 1))
-        || property_map(export, "template_props").is_none()
-        || REQUIRED_EXPORT_SETTINGS.iter().any(|key| {
-            !matches!(
-                exported.get(*key),
-                Some(Value::String(_) | Value::Number(_))
-            )
-        })
-        || radio_role(exported) != Some(role)
-        || props
-            .get("systemConfigDeviceName")
-            .is_some_and(|name| exported.get("systemConfigDeviceName") != Some(name))
-    {
-        return Err(PollError::IncompleteExport);
-    }
-    Ok(())
 }
 
 async fn body(mut response: Response, limit: usize) -> Result<Zeroizing<Vec<u8>>, ReadError> {
@@ -486,49 +581,4 @@ fn radio_role(props: &Json) -> Option<Role> {
         (false, true, false, true) => Some(Role::Cpe),
         _ => None,
     }
-}
-
-fn fingerprint(bytes: &[u8]) -> Result<(&str, &str), ReadError> {
-    let script = std::str::from_utf8(bytes).map_err(|_| ReadError::InvalidResponse)?;
-    let (mut model, mut firmware) = (None, None);
-    for statement in script.split(';') {
-        let Some((key, value)) = statement.split_once('=') else {
-            continue;
-        };
-        match key.trim() {
-            "window.sku" if model.is_none() => {
-                model = Some(match value.trim() {
-                    "53264" => "ePMP 4600",
-                    "53560" => "ePMP 4616",
-                    _ => return Err(ReadError::IdentityMismatch),
-                });
-            }
-            "window.cambiumFWVersion" if firmware.is_none() => {
-                let value = value.trim();
-                firmware = value
-                    .strip_prefix('\'')
-                    .and_then(|value| value.strip_suffix('\''))
-                    .or_else(|| {
-                        value
-                            .strip_prefix('"')
-                            .and_then(|value| value.strip_suffix('"'))
-                    })
-                    .and_then(|value| value.strip_prefix("Version "));
-                if firmware.is_none() {
-                    return Err(ReadError::InvalidResponse);
-                }
-            }
-            "window.sku" | "window.cambiumFWVersion" => return Err(ReadError::InvalidResponse),
-            _ => (),
-        }
-    }
-    let firmware = firmware.ok_or(ReadError::InvalidResponse)?;
-    if firmware.split('.').count() < 3
-        || !firmware
-            .split('.')
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-    {
-        return Err(ReadError::InvalidResponse);
-    }
-    Ok((model.ok_or(ReadError::IdentityMismatch)?, firmware))
 }

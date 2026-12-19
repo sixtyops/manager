@@ -28,6 +28,11 @@ pub(crate) type SharedWritePermit = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
 
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub(super) fn has_upload_deadline(request: &Request) -> bool {
+    crate::recovery::web::is_backup_upload(request)
+        || (request.method() == Method::POST && request.uri().path() == "/api/upload-firmware")
+}
+
 pub(super) async fn admit(
     State(gate): State<Arc<RwLock<()>>>,
     mut request: Request,
@@ -47,7 +52,7 @@ pub(super) async fn admit(
     };
 
     let expired = Arc::new(AtomicBool::new(false));
-    if !request.body().is_end_stream() && !crate::recovery::web::is_backup_upload(&request) {
+    if !request.body().is_end_stream() && !has_upload_deadline(&request) {
         let body = std::mem::take(request.body_mut());
         let reader = DeadlineBody {
             body,
@@ -118,5 +123,28 @@ impl AsyncRead for DeadlineBody {
         let length = buffer.remaining().min(self.remaining.len());
         buffer.put_slice(&self.remaining.split_to(length));
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn firmware_upload_uses_its_own_body_deadline() -> Result<(), axum::http::Error> {
+        for (method, path, exempt) in [
+            (Method::POST, "/api/upload-firmware", true),
+            (Method::POST, "/api/backups", true),
+            (Method::PUT, "/api/upload-firmware", false),
+            (Method::POST, "/api/upload-firmware/other", false),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "multipart/form-data")
+                .body(Body::from("data"))?;
+            assert_eq!(has_upload_deadline(&request), exempt);
+        }
+        Ok(())
     }
 }

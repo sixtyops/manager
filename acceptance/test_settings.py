@@ -35,6 +35,41 @@ def test_settings_survive_restart(target, admin_password):
         assert {key: settings[key] for key in updates} == updates
 
 
+def test_weather_status_requires_authentication_and_reports_missing_zip(target, admin_password):
+    with target.start() as manager, manager.client() as client:
+        complete_setup(client, admin_password)
+        route = "/api/weather/status"
+        assert client.get(route).status_code in (401, 403)
+
+        login(client, "admin", admin_password)
+        response = client.get(route)
+        assert response.status_code == 200
+        assert response.json() == {
+            "enabled": False,
+            "status": "disabled",
+            "temp_c": None,
+            "temp_f": None,
+            "min_temp_c": -4.0,
+            "min_temp_f": pytest.approx(24.8),
+            "zip_code": None,
+            "sampled_at": None,
+            "detail": "Weather Guard is disabled.",
+        }
+
+        assert client.put("/api/settings", json={
+            "weather_check_enabled": True,
+            "zip_code": "invalid",
+        }).status_code == 200
+        response = client.get(route)
+        assert response.status_code == 200
+        status = response.json()
+        assert status["status"] == "stale"
+        assert status["enabled"] is True
+        assert status["sampled_at"] is None
+        assert status["zip_code"] == "invalid"
+        assert "ZIP" in status["detail"]
+
+
 def test_settings_can_return_to_auto_timezone(admin_client):
     for patch in (
         {"timezone": "America/Chicago", "temperature_unit": "c"},

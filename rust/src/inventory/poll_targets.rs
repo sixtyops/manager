@@ -1,5 +1,5 @@
 use crate::{
-    queue::poll::tachyon_poll_sql,
+    queue::poll::poll_sql,
     read_contract::{ExpectedIdentity, Role},
     recovery::StoreError,
     transport::Transport,
@@ -13,6 +13,8 @@ pub(crate) struct PollDevice {
     pub(crate) id: i64,
     pub(crate) revision: i64,
     pub(crate) site_id: i64,
+    #[sqlx(default)]
+    pub(crate) site_unassigned: bool,
     pub ip: String,
     pub(crate) parent_device_id: Option<i64>,
     pub(crate) vendor: String,
@@ -46,6 +48,7 @@ impl PollDevice {
             id: 0,
             revision: 0,
             site_id,
+            site_unassigned: false,
             ip,
             parent_device_id: None,
             vendor: vendor.to_string(),
@@ -103,15 +106,17 @@ impl Inventory {
     pub(crate) async fn destination_is_available(
         &self,
         address: &str,
-        cpe_id: i64,
+        device_id: i64,
     ) -> sqlx::Result<bool> {
-        let owner: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM devices WHERE ip = ? AND id != ?")
-                .bind(address)
-                .bind(cpe_id)
-                .fetch_optional(&self.store.database)
-                .await?;
-        Ok(owner.is_none())
+        sqlx::query_scalar(concat!(
+            "SELECT NOT EXISTS (SELECT 1 FROM devices WHERE ip=?1 AND id!=?2)
+               AND NOT ",
+            crate::firmware::leases::pending_firmware_recovery!("?2")
+        ))
+        .bind(address)
+        .bind(device_id)
+        .fetch_one(&self.store.database)
+        .await
     }
 
     pub(crate) async fn cpe_candidates_by_radio_mac(
@@ -121,12 +126,15 @@ impl Inventory {
         sqlx::query_as(
             "SELECT d.id, d.ip, d.parent_device_id, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
                     d.secret_id, d.secret_version, 0 AS pending_secret,
-                    d.verified_serial, d.pinned_fingerprint, d.pin_transport
+                    d.verified_serial, d.pinned_fingerprint, d.pin_transport,
+                    trim(st.name) = ? COLLATE NOCASE AS site_unassigned
              FROM device_radio_macs m JOIN devices d ON d.id = m.device_id
+             JOIN sites st ON st.id = d.site_id
              JOIN secret_versions s ON s.secret_id = d.secret_id AND s.version = d.secret_version
-             WHERE m.mac = ? AND d.role = 'cpe' AND d.vendor = 'tachyon' COLLATE NOCASE
+             WHERE m.mac = ? AND d.role = 'cpe' AND d.vendor COLLATE NOCASE IN ('tachyon', 'cambium')
              ORDER BY d.id",
         )
+        .bind(super::UNASSIGNED_SITE)
         .bind(mac)
         .fetch_all(&self.store.database)
         .await
@@ -154,7 +162,7 @@ impl Inventory {
     }
 
     pub(crate) async fn due_polls(&self, after: i64) -> sqlx::Result<Vec<(i64, i64, i64, bool)>> {
-        let sql = tachyon_poll_sql!(
+        let sql = poll_sql(
             "WITH eligible AS (
                  SELECT id, poll_revision, site_id, pinned_fingerprint IS NULL AS first_contact,
                         row_number() OVER (PARTITION BY site_id ORDER BY next_poll_at, id) AS site_rank
@@ -173,12 +181,12 @@ impl Inventory {
     }
 
     pub(crate) async fn pollable_target_count(&self) -> sqlx::Result<i64> {
-        let sql = tachyon_poll_sql!(
+        let sql = poll_sql(
             "SELECT count(*) FROM devices d WHERE ",
             " AND pending_fingerprint IS NULL AND EXISTS (
                  SELECT 1 FROM secret_versions s
                  WHERE s.secret_id = d.secret_id AND s.version = d.secret_version
-                   AND s.state IN ('pending', 'verified'))"
+                   AND s.state IN ('pending', 'verified'))",
         );
         sqlx::query_scalar(sql)
             .fetch_one(&self.store.database)
@@ -190,7 +198,7 @@ impl Inventory {
         id: i64,
         revision: i64,
     ) -> sqlx::Result<Option<PollDevice>> {
-        let sql = tachyon_poll_sql!(
+        let sql = poll_sql(
             "SELECT d.id, d.ip, d.parent_device_id, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
                     d.secret_id, d.secret_version, s.state = 'pending' AS pending_secret,
                     d.verified_serial, d.pinned_fingerprint, d.pin_transport

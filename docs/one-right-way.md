@@ -9,7 +9,7 @@ require an outside system.
 
 ## Built-in behavior
 
-**Shipped behavior:** Auto-Update controls scheduled admission. Scheduled work uses a serial queue, one device at a time, ordered CPEs, APs, then switches. Each device reboots before its firmware write and completes recovery before the next device starts. The first used windows for each new firmware family or artifact use the configured 30-120 minute ramp. A persisted cutoff stops new starts and lets active recovery finish. A failure stops the queue; after resume, Manager checks that device first. Update Mode defaults to one bank; the operator can select both banks. Wave selection, saved membership, and predictions have been removed. See [gradual-rollout.md](gradual-rollout.md).
+Use [scheduled rollout logic](rollout-logic.md) for the current queue, admission, and recovery behavior.
 
 **Target behavior:** The rules below describe the intended contract. They are not all shipped.
 
@@ -59,15 +59,13 @@ results, notifications, and operator actions. Failure delivery must survive rest
 
 Every engine or driver change needs real Tachyon bench proof on the exact PR
 head before merge. Unit tests do not prove device behavior. Only the operator names
-bench devices. The epic owner agent may merge under the operator's 2026-10-02
-delegation after independent review, current-head CI and sign-off, and any
-required exact-head bench proof pass. Worker agents do not merge. This
-delegation does not grant authority to write production devices or publish
-stable releases. This work never touches the Treehouse production fleet.
-The owner assigns bounded implementation, investigation, testing, and detailed
-review work to subagents under the
-[repository delegation rules](owner-operations-sop.md#priority-and-delegation).
-Delegation does not grant workers merge or release authority.
+bench devices. Only the operator merges after independent and shared
+review, CI, sign-off and all other [merge gates](peer-operations-sop.md#review-merge-and-development-release-gates)
+pass on the current head. A merge grants no release or deployment authority.
+Keep the Treehouse production fleet out of scope.
+
+Each [peer](../AGENTS.md#octopus-peers) claims one outcome and does the work,
+including review fixes and delivery checks. The pickup loop is the only scheduler.
 
 ## Gaps, in priority order
 

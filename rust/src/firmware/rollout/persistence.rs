@@ -33,6 +33,7 @@ pub(crate) async fn create(
 
 /// Create a rollout with an explicit schedule binding. `start_utc_ms` must
 /// precede `cutoff_utc_ms` for scheduled rollouts.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "Keep the frozen rollout insert and digest in one transaction"
@@ -46,7 +47,41 @@ pub(crate) async fn create_scheduled(
     start_utc_ms: Option<i64>,
     evidence: &[Evidence],
     held_families: &HashSet<String>,
+    targets: Vec<Target>,
+) -> Result<i64, RolloutError> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let id = insert(
+        &mut tx,
+        window_key,
+        cutoff_utc_ms,
+        ramp_ordinal,
+        scheduled,
+        start_utc_ms,
+        evidence,
+        held_families,
+        targets,
+        false,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The caller can commit approvals and the scheduled plan together"
+)]
+pub(super) async fn insert(
+    tx: &mut sqlx::SqliteConnection,
+    window_key: &str,
+    cutoff_utc_ms: i64,
+    ramp_ordinal: i64,
+    scheduled: bool,
+    start_utc_ms: Option<i64>,
+    evidence: &[Evidence],
+    held_families: &HashSet<String>,
     mut targets: Vec<Target>,
+    bench: bool,
 ) -> Result<i64, RolloutError> {
     if window_key.trim().is_empty() || ramp_ordinal <= 0 {
         return Err(RolloutError::Invalid);
@@ -58,7 +93,7 @@ pub(crate) async fn create_scheduled(
         return Err(RolloutError::Invalid);
     }
     targets.retain(|target| {
-        family_proven(target)
+        family_proven(target, bench)
             && bench_proven(evidence, target)
             && !held_families.contains(&target.family)
     });
@@ -67,7 +102,7 @@ pub(crate) async fn create_scheduled(
     if targets.is_empty() {
         return Err(RolloutError::Empty);
     }
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+
     let mut seen = HashSet::with_capacity(targets.len());
     if targets.iter().any(|target| !seen.insert(target.device_id)) {
         return Err(RolloutError::Invalid);
@@ -111,6 +146,31 @@ pub(crate) async fn create_scheduled(
         .execute(&mut *tx)
         .await?;
     }
+    let plan_digest = digest(
+        id,
+        window_key,
+        start_utc_ms,
+        cutoff_utc_ms,
+        scheduled,
+        &targets,
+    );
+    sqlx::query("UPDATE firmware_rollouts SET plan_digest=? WHERE id=?")
+        .bind(plan_digest)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+    Ok(id)
+}
+
+pub(super) fn digest(
+    id: i64,
+    window_key: &str,
+    start_utc_ms: Option<i64>,
+    cutoff_utc_ms: i64,
+    scheduled: bool,
+    targets: &[Target],
+) -> String {
     let specification = targets
         .iter()
         .map(|target| {
@@ -137,20 +197,32 @@ pub(crate) async fn create_scheduled(
         use std::fmt::Write as _;
         let _ = write!(plan_digest, "{byte:02x}");
     }
-    sqlx::query("UPDATE firmware_rollouts SET plan_digest=? WHERE id=?")
-        .bind(plan_digest)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(id)
+    plan_digest
 }
 
-pub(crate) async fn members(db: &SqlitePool, id: i64) -> Result<Vec<MemberView>, RolloutError> {
+pub(crate) async fn members(
+    db: &SqlitePool,
+    id: i64,
+    evidence: bool,
+) -> Result<Vec<MemberView>, RolloutError> {
     let rows = sqlx::query_as::<_, MemberView>(
-        "SELECT position, device_id, kind, status FROM firmware_rollout_devices \
-         WHERE rollout_id=? ORDER BY position",
+        "SELECT d.position, d.device_id, d.kind, d.status,
+                CASE WHEN ?1 THEN d.attempt_id END AS attempt_id,
+                CASE WHEN ?1 THEN a.grant_id END AS grant_id,
+                CASE WHEN ?1 THEN d.vendor END AS vendor,
+                CASE WHEN ?1 THEN d.family END AS family,
+                CASE WHEN ?1 THEN d.model END AS model,
+                CASE WHEN ?1 THEN d.target_version END AS target_version,
+                CASE WHEN ?1 THEN d.starting_version END AS starting_version,
+                i.ip, i.hostname, a.created_at AS attempt_started_at,
+                CASE WHEN a.state IN ('succeeded','failed','held') THEN a.updated_at END AS attempt_ended_at,
+                a.outcome
+         FROM firmware_rollout_devices d
+         LEFT JOIN firmware_attempts a ON ?1 AND a.id=d.attempt_id AND a.device_id=d.device_id
+         LEFT JOIN devices i ON ?1 AND i.id=d.device_id
+         WHERE d.rollout_id=?2 ORDER BY d.position",
     )
+    .bind(evidence)
     .bind(id)
     .fetch_all(db)
     .await?;
@@ -163,4 +235,57 @@ pub(crate) struct MemberView {
     pub device_id: i64,
     pub kind: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starting_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_ended_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
+
+pub(super) async fn release_weather_claim(
+    db: &SqlitePool,
+    rollout_id: i64,
+    device_id: i64,
+    first_step: bool,
+) -> Result<(), RolloutError> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let released = sqlx::query(
+        "UPDATE firmware_rollout_devices SET status='pending'
+         WHERE rollout_id=? AND device_id=? AND status='in_flight'",
+    )
+    .bind(rollout_id)
+    .bind(device_id)
+    .execute(&mut *tx)
+    .await?;
+    if released.rows_affected() != 1 {
+        return Err(RolloutError::Stale);
+    }
+    if first_step {
+        // The weather check runs before the first grant is bound.
+        sqlx::query("UPDATE firmware_rollouts SET status='queued' WHERE id=? AND status='running'")
+            .bind(rollout_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }

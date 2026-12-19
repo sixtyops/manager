@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v1.2.0). Must already exist."
+        description: "Signed Rust Manager release tag (for example v2.0.0)."
         required: true
         type: string
       confirm:
-        description: "Type RELEASE to confirm stable release"
+        description: "Type RELEASE to confirm a stable release."
         required: false
         type: string
       bench_run_id:
@@ -25,10 +25,41 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  RELEASE_TAG: ${{ inputs.tag }}
   RELEASE_EVENT: ${{ github.event_name }}
 
 jobs:
+  validate-dispatch:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 5
+    steps:
+      - name: Validate release request
+        env:
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_CONFIRM: ${{ inputs.confirm }}
+          BENCH_RUN_ID: ${{ inputs.bench_run_id }}
+          BENCH_ATTEMPT: ${{ inputs.bench_attempt }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_REF" != "refs/heads/main" ]; then
+            echo "::error::Release runs only from main."
+            exit 1
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v2\.0\.0$ ]]; then
+            echo "::error::Use the signed v2.0.0 tag."
+            exit 1
+          fi
+          if [ "$RELEASE_CONFIRM" != "RELEASE" ]; then
+            echo "::error::Stable releases require confirmation."
+            exit 1
+          fi
+          if [ -z "$BENCH_RUN_ID" ] || [ -z "$BENCH_ATTEMPT" ]; then
+            echo "::error::Bench run ID and attempt are required."
+            exit 1
+          fi
+
   verify-release-bench:
     needs: [validate-dispatch]
     runs-on: ubuntu-latest
@@ -47,255 +78,130 @@ jobs:
             echo "::error::RELEASE_VERIFIER_SHA must be set to a 40-character commit SHA."
             exit 1
           fi
-
       - uses: actions/checkout@v4
         with:
           ref: ${{ vars.RELEASE_VERIFIER_SHA }}
-
       - name: Resolve candidate commit
         run: |
           git fetch --no-tags origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
-          RELEASE_COMMIT="$(git rev-parse "refs/tags/$RELEASE_TAG^{}")"
+          RELEASE_COMMIT="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
           echo "RELEASE_COMMIT=$RELEASE_COMMIT" >> "$GITHUB_ENV"
-
       - name: Verify dev-bench evidence
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
-          BENCH_RUN_ID: ${{ inputs.bench_run_id || '' }}
-          BENCH_ATTEMPT: ${{ inputs.bench_attempt || '' }}
-        run: |
-          set -euo pipefail
-          test -n "$BENCH_RUN_ID" && test -n "$BENCH_ATTEMPT"
-          python3 scripts/verify_release_bench.py --run-id "$BENCH_RUN_ID" --attempt "$BENCH_ATTEMPT" --candidate-sha "$RELEASE_COMMIT" --approved release/approved-bench.json
-
-  validate-dispatch:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 5
-    steps:
-      - name: Validate release request
-        env:
-          RELEASE_REF: ${{ github.ref }}
-          RELEASE_TAG: ${{ inputs.tag }}
           BENCH_RUN_ID: ${{ inputs.bench_run_id }}
           BENCH_ATTEMPT: ${{ inputs.bench_attempt }}
         run: |
-          if [ "$RELEASE_REF" != "refs/heads/main" ]; then
-            echo "::error::Release runs only from main."
-            exit 1
-          fi
-          if [[ "$RELEASE_TAG" =~ -dev[0-9]+$ ]]; then
-            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]+$ ]]; then
-              echo "::error::Dev releases require a vX.Y.Z-devN tag."
-              exit 1
-            fi
-          elif [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Stable releases are blocked until a supported source-binding path exists."
-            exit 1
-          else
-            echo "::error::Use a vX.Y.Z or vX.Y.Z-devN tag."
-            exit 1
-          fi
-          if [ -z "$BENCH_RUN_ID" ] || [ -z "$BENCH_ATTEMPT" ]; then
-            echo "::error::Bench run ID and attempt are required."
-            exit 1
-          fi
+          set -euo pipefail
+          python3 scripts/verify_release_bench.py --run-id "$BENCH_RUN_ID" --attempt "$BENCH_ATTEMPT" --candidate-sha "$RELEASE_COMMIT" --approved release/approved-bench.json
 
   test:
-    runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 90
-    if: always() && (needs.validate-dispatch.result == 'success' || needs.validate-dispatch.result == 'skipped')
     needs: [validate-dispatch]
-    steps:
-      - name: Validate release tag
-        run: |
-          if [ "$RELEASE_EVENT" != "workflow_dispatch" ]; then
-            echo "::error::Release publication requires workflow_dispatch."
-            exit 1
-          fi
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-dev[0-9]+)?$ ]]; then
-            echo "::error::Use a vX.Y.Z or vX.Y.Z-devN tag."
-            exit 1
-          fi
-
-      - uses: actions/checkout@v4
-        with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
-
-      - run: |
-          python3 -m venv .venv
-          . .venv/bin/activate
-          pip install -r requirements.txt
-          pytest -v --timeout=60
-
-      - name: Validate development instance
-        env:
-          SIXTYOPS_TEST_URL: ${{ secrets.SIXTYOPS_TEST_URL }}
-          SIXTYOPS_TEST_USER: ${{ secrets.SIXTYOPS_TEST_USER }}
-          SIXTYOPS_TEST_PASS: ${{ secrets.SIXTYOPS_TEST_PASS }}
-        run: |
-          set -euo pipefail
-          for name in \
-            SIXTYOPS_TEST_URL \
-            SIXTYOPS_TEST_USER \
-            SIXTYOPS_TEST_PASS
-          do
-            value="${!name}"
-            if [ -n "$value" ]; then
-              echo "::add-mask::$value"
-            fi
-          done
-          export RELEASE_TAG
-          RELEASE_COMMIT="$(git rev-parse HEAD)"
-          export RELEASE_COMMIT
-          .venv/bin/python scripts/check_release_instance.py
-
-      - name: Run read-only integration lane
-        env:
-          SIXTYOPS_TEST_URL: ${{ secrets.SIXTYOPS_TEST_URL }}
-          SIXTYOPS_TEST_USER: ${{ secrets.SIXTYOPS_TEST_USER }}
-          SIXTYOPS_TEST_PASS: ${{ secrets.SIXTYOPS_TEST_PASS }}
-          SIXTYOPS_TEST_AP_IP: ${{ secrets.SIXTYOPS_TEST_AP_IP }}
-          SIXTYOPS_TEST_CONFIG_AP_IP: ${{ secrets.SIXTYOPS_TEST_AP_IP }}
-          SIXTYOPS_TEST_SWITCH_IP: ${{ secrets.SIXTYOPS_TEST_SWITCH_IP }}
-        run: |
-          set -euo pipefail
-          for name in \
-            SIXTYOPS_TEST_URL \
-            SIXTYOPS_TEST_USER \
-            SIXTYOPS_TEST_PASS \
-            SIXTYOPS_TEST_AP_IP \
-            SIXTYOPS_TEST_CONFIG_AP_IP \
-            SIXTYOPS_TEST_SWITCH_IP
-          do
-            value="${!name}"
-            if [ -n "$value" ]; then
-              echo "::add-mask::$value"
-            fi
-          done
-          if [ -z "$SIXTYOPS_TEST_AP_IP" ] || [ -z "$SIXTYOPS_TEST_SWITCH_IP" ]; then
-            echo "AP or switch test IP is not configured; tests that need the missing device will skip."
-          fi
-          mapfile -t readonly_tests < scripts/bench/readonly-tests.txt
-          mapfile -t deselect_tests < scripts/bench/readonly-deselect.txt
-          deselect_args=()
-          for node in "${deselect_tests[@]}"; do
-            deselect_args+=(--deselect "$node")
-          done
-          . .venv/bin/activate
-          .venv/bin/python -m pytest \
-            -p no:cacheprovider -o addopts= \
-            -m "integration and dev_blocking and not slow" --timeout=900 \
-            -rfEs --tb=short --show-capture=no \
-            "${deselect_args[@]}" "${readonly_tests[@]}" 2>&1 \
-            | python3 scripts/bench/redact.py
-
-  release:
-    needs: [test, verify-release-bench]
-    if: always() && needs.test.result == 'success' && needs.verify-release-bench.result == 'success'
-    runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 10
+    if: always() && needs.validate-dispatch.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     permissions:
-      contents: write
+      contents: read
+    defaults:
+      run:
+        working-directory: rust
     steps:
       - name: Validate release tag
         run: |
-          if [ "$RELEASE_EVENT" != "workflow_dispatch" ]; then
-            echo "::error::Release publication requires workflow_dispatch."
+          if [ "$RELEASE_EVENT" != "workflow_dispatch" ] || [[ ! "$RELEASE_TAG" =~ ^v2\.0\.0$ ]]; then
+            echo "::error::Release publication requires workflow_dispatch for v2.0.0."
             exit 1
           fi
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-dev[0-9]+)?$ ]]; then
-            echo "::error::Use a vX.Y.Z or vX.Y.Z-devN tag."
-            exit 1
-          fi
-
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0
-
-      # Defense-in-depth gate (mirrors the client-side check in
-      # updater/release_checker.py): a release at/after the signing cutover MUST
-      # carry a valid GPG signature from a trusted key, or it is never published
-      # — no GitHub Release, no GHCR image. Older tags predate signing and pass
-      # through. Keep CUTOVER in sync with MIN_SIGNED_VERSION.
-      # See docs/self-update-signing.md.
-      - name: Verify release tag is signed by a trusted key
+      - name: Verify signed release tag
         run: |
           set -euo pipefail
-          TAG="$RELEASE_TAG"
-          VER="${TAG#v}"
-          CUTOVER="1.4.0"  # keep in sync with release_checker.py MIN_SIGNED_VERSION
-          # Version compare without pip (the runner's Python is externally
-          # managed, PEP 668): VER >= CUTOVER iff the lowest of the two under
-          # version sort is CUTOVER. sort -V differs from PEP 440 only for
-          # pre-releases of 1.4.0 itself, where it over-enforces — the safe
-          # direction (we never cut 1.4.0-dev tags).
-          if [ "$(printf '%s\n%s\n' "$CUTOVER" "$VER" | sort -V | head -1)" != "$CUTOVER" ]; then
-            echo "Tag $TAG predates the signing cutover $CUTOVER — skipping signature gate (legacy)."
-            exit 0
-          fi
-          # actions/checkout rewrites refs/tags/<tag> to point at the bare
-          # commit, which breaks verify-tag ("cannot verify a non-tag object").
-          # Re-fetch the real annotated tag object from origin first.
-          git fetch origin --force "refs/tags/${TAG}:refs/tags/${TAG}"
-          GNUPGHOME="$(mktemp -d)"
+          git fetch origin --force "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
           export GNUPGHOME
-          chmod 700 "$GNUPGHOME"
-          gpg --batch --quiet --import updater/trusted_keys/*.asc
-          if git -c gpg.format=openpgp verify-tag "$TAG"; then
-            echo "Tag $TAG carries a trusted release signature."
-          else
-            echo "::error::Release tag $TAG is not signed by a trusted release key. Refusing to publish. Sign it with 'git tag -s' using the release key (see docs/self-update-signing.md)."
+          gpg --batch --quiet --import ../release/keys/*.asc
+          git -c gpg.format=openpgp verify-tag "$RELEASE_TAG"
+      - name: Install Rust target and musl linker
+        run: |
+          rustup show active-toolchain
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Build the embedded console
+        working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          npm run check
+          npm test
+          npm run build
+      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1
+        with:
+          workspaces: rust
+      - run: cargo fmt --all -- --check
+      - run: >-
+          cargo clippy --workspace --all-targets --all-features --locked --
+          -D warnings -D clippy::pedantic
+          -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
+      - run: cargo test --workspace --all-features --locked
+      - name: Build static release binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C linker-flavor=ld.lld
+        run: |
+          cargo build --release --locked --bin sixtyops-manager --target x86_64-unknown-linux-musl
+          binary=target/x86_64-unknown-linux-musl/release/sixtyops-manager
+          readelf -lWd "$binary" > "$RUNNER_TEMP/manager-elf.txt"
+          if grep -Ew 'INTERP|NEEDED' "$RUNNER_TEMP/manager-elf.txt"; then exit 1; fi
+          install -D "$binary" "$RUNNER_TEMP/sixtyops-manager-linux-x86_64"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sixtyops-manager-linux-x86_64
+          path: ${{ runner.temp }}/sixtyops-manager-linux-x86_64
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: [test, verify-release-bench]
+    if: always() && needs.test.result == 'success' && needs.verify-release-bench.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Validate release tag
+        run: |
+          if [ "$RELEASE_EVENT" != "workflow_dispatch" ] || [[ ! "$RELEASE_TAG" =~ ^v2\.0\.0$ ]]; then
+            echo "::error::Release publication requires workflow_dispatch for v2.0.0."
             exit 1
           fi
-
-      - name: Determine release type
-        id: meta
-        run: |
-          TAG="$RELEASE_TAG"
-          if [[ "$TAG" == *-dev* ]]; then
-            {
-              echo "is_prerelease=true"
-              echo "tag=$TAG"
-              echo "name=$TAG (dev)"
-            } >> "$GITHUB_OUTPUT"
-          else
-            {
-              echo "is_prerelease=false"
-              echo "tag=$TAG"
-              echo "name=$TAG"
-            } >> "$GITHUB_OUTPUT"
-
-          fi
-
-      - name: Generate dev release notes
-        if: steps.meta.outputs.is_prerelease == 'true'
-        run: |
-          TAG="$RELEASE_TAG"
-          PREV_TAG=$(git tag --sort=-v:refname | grep -F -x -A1 -- "$TAG" | tail -1)
-          if [ -z "$PREV_TAG" ] || [ "$PREV_TAG" = "$TAG" ]; then
-            PREV_TAG=$(git tag --sort=-v:refname | head -2 | tail -1)
-          fi
-          COMMITS=$(git log --pretty=format:"- %s" "${PREV_TAG}..${TAG}" -- . ':!website' 2>/dev/null || echo "- No changes")
-          {
-            echo "## Changes since ${PREV_TAG}"
-            echo ""
-            echo "$COMMITS"
-            echo ""
-            echo "---"
-            echo "**Docker image:** \`ghcr.io/sixtyops/manager:${TAG}\`"
-          } > /tmp/release-notes.md
-
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: sixtyops-manager-linux-x86_64
+          path: dist
+      - name: Attest release binary
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/sixtyops-manager-linux-x86_64
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: ${{ steps.meta.outputs.name }}
-          prerelease: ${{ steps.meta.outputs.is_prerelease }}
-          generate_release_notes: ${{ steps.meta.outputs.is_prerelease == 'false' }}
-          body_path: ${{ steps.meta.outputs.is_prerelease == 'true' && '/tmp/release-notes.md' || '' }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          files: dist/sixtyops-manager-linux-x86_64
 
   docker-push:
     needs: [release, verify-release-bench]
@@ -308,45 +214,23 @@ jobs:
     steps:
       - name: Validate release tag
         run: |
-          if [ "$RELEASE_EVENT" != "workflow_dispatch" ]; then
-            echo "::error::Release publication requires workflow_dispatch."
+          if [ "$RELEASE_EVENT" != "workflow_dispatch" ] || [[ ! "$RELEASE_TAG" =~ ^v2\.0\.0$ ]]; then
+            echo "::error::Release publication requires workflow_dispatch for v2.0.0."
             exit 1
           fi
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-dev[0-9]+)?$ ]]; then
-            echo "::error::Use a vX.Y.Z or vX.Y.Z-devN tag."
-            exit 1
-          fi
-
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
-
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Determine image tags
-        id: tags
-        run: |
-          TAG="$RELEASE_TAG"
-          TAGS="ghcr.io/sixtyops/manager:${TAG}"
-          # Floating tags: :latest on stable cuts, :dev on every dev push.
-          if [[ "$TAG" == *-dev* ]]; then
-            TAGS="${TAGS},ghcr.io/sixtyops/manager:dev"
-          else
-            TAGS="${TAGS},ghcr.io/sixtyops/manager:latest"
-          fi
-          echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
-
-      - name: Promote verified image digest
+      - name: Publish verified Rust Manager image
         run: |
           set -euo pipefail
           SOURCE="ghcr.io/sixtyops/manager@${{ needs.verify-release-bench.outputs.digest }}"
-          IFS=, read -r -a IMAGE_TAGS <<< "${{ steps.tags.outputs.tags }}"
-          TAG_ARGS=()
-          for image_tag in "${IMAGE_TAGS[@]}"; do
-            TAG_ARGS+=(--tag "$image_tag")
-          done
-          docker buildx imagetools create "${TAG_ARGS[@]}" "$SOURCE"
+          docker buildx imagetools create \
+            --tag "ghcr.io/sixtyops/manager:${RELEASE_TAG}" \
+            --tag ghcr.io/sixtyops/manager:latest \
+            "$SOURCE"

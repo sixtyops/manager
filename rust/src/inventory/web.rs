@@ -17,6 +17,7 @@ use super::{Change, DeviceInput, Inventory, InventoryError, SiteFields};
 
 pub(crate) fn router(inventory: Inventory) -> Router {
     Router::new()
+        .merge(super::snooze::routes())
         .route("/api/topology", get(topology))
         .route("/ws", get(super::realtime::upgrade))
         .route("/api/sites", get(sites).post(create_site))
@@ -119,6 +120,9 @@ async fn create_ap(
     Extension(actor): Extension<InventoryActor>,
     body: Submission<DeviceInput>,
 ) -> Result<Json<Value>, InventoryError> {
+    if !actor.is_admin() {
+        return Err(InventoryError::Forbidden);
+    }
     if body.input.role.is_some_and(|role| role != super::Role::Ap)
         || body.input.inline_transport()? != super::Transport::Tls
     {

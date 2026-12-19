@@ -27,6 +27,7 @@ pub struct Session {
     base: String,
     cookie: HeaderValue,
     deadline: Instant,
+    pub(crate) uptime: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -55,7 +56,7 @@ impl Session {
         deadline: Instant,
     ) -> Result<(Self, crate::read_contract::Identity), ReadError> {
         timeout_at(deadline, async {
-            let (client, verifier) = tls::client(Some(pin))?;
+            let (client, verifier) = tls::firmware_client(Some(pin))?;
             let base = format!("https://{address}");
             let target = Target {
                 address,
@@ -63,7 +64,7 @@ impl Session {
                 expected,
                 deadline,
             };
-            let (identity, _, cookie) =
+            let (identity, _, cookie, uptime) =
                 read_session(&client, &base, credential, &verifier, &target, false).await?;
             Ok((
                 Self {
@@ -71,6 +72,7 @@ impl Session {
                     base,
                     cookie,
                     deadline,
+                    uptime,
                 },
                 identity,
             ))
@@ -117,7 +119,7 @@ impl Session {
         .map_err(|_| ReadError::Deadline)?
     }
 
-    /// Activate the image already staged on the device.
+    /// Flash the staged image and trigger the radio to reboot.
     ///
     /// # Errors
     ///
@@ -126,19 +128,6 @@ impl Session {
         let body = self
             .post_json("/cgi.lua/update", br#"{"reset":false,"force":false}"#)
             .await?;
-        if has_error(&body) {
-            return Err(ReadError::InvalidResponse);
-        }
-        Ok(())
-    }
-
-    /// Request reboot into the activated bank.
-    ///
-    /// # Errors
-    ///
-    /// Returns a safe read error if the request, response, or deadline fails.
-    pub async fn reboot(&self) -> Result<(), ReadError> {
-        let body = self.post_json("/cgi.lua/reboot", b"{}").await?;
         if has_error(&body) {
             return Err(ReadError::InvalidResponse);
         }

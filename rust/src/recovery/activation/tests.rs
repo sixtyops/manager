@@ -504,6 +504,7 @@ async fn restored_operator_can_reuse_a_retained_jobs_key() {
     let app = auth::router(
         store.database.clone(),
         &origin.parse().unwrap(),
+        false,
         crate::recovery::web::router(store.clone()),
         admission::router(service),
     );
@@ -541,6 +542,119 @@ async fn restore_exit_child() {
         .activate(11, 12, Some(key), &Admin::for_test())
         .await
         .unwrap();
+}
+
+/// Give a simulated pre-0049 backup the 0046 target table.
+async fn legacy_family_targets(backup: &mut SqliteConnection) {
+    let legacy = include_str!("../../../migrations/0046_firmware_family_cadence.sql");
+    let create = &legacy[..legacy.find(") STRICT;").unwrap() + ") STRICT;".len()];
+    for sql in ["DROP TABLE firmware_family_targets", create] {
+        sqlx::raw_sql(sql).execute(&mut *backup).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn restore_reads_hostnames_and_snoozes_only_from_backups_that_have_them() {
+    for version in [43, 44, 45, 46, 47] {
+        let root = tempfile::tempdir().unwrap();
+        let store = open(root.path()).await;
+        let admin = Admin::for_test();
+        let key = restore_fixture(&store, &admin).await;
+        sqlx::raw_sql("UPDATE devices SET hostname = 'west-ridge', firmware_snooze_until=1234, firmware_snooze_reason='AP' WHERE id=1;
+                UPDATE sites SET firmware_snooze_until=5678, firmware_snooze_reason='Site' WHERE id=1;")
+            .execute(&store.database)
+            .await
+            .unwrap();
+        store.export(11, admin.clone()).await.unwrap();
+        let path = store.export_path(11).await.unwrap();
+        let mut backup = SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(path),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(
+            "DROP VIEW firmware_success_times;
+             DROP TABLE restored_firmware_successes;",
+        )
+        .execute(&mut backup)
+        .await
+        .unwrap();
+        legacy_family_targets(&mut backup).await;
+        if version < 47 {
+            sqlx::raw_sql(
+                "DROP VIEW active_firmware_snoozes;
+                ALTER TABLE devices DROP COLUMN firmware_snooze_reason;
+                ALTER TABLE devices DROP COLUMN firmware_snooze_until;
+                ALTER TABLE sites DROP COLUMN firmware_snooze_reason;
+                ALTER TABLE sites DROP COLUMN firmware_snooze_until;",
+            )
+            .execute(&mut backup)
+            .await
+            .unwrap();
+            if version < 46 {
+                sqlx::raw_sql(
+                "DROP TABLE firmware_family_targets;
+                 DROP INDEX firmware_attempts_last_success;
+                 INSERT INTO settings VALUES ('firmware.target.tachyon.tna-30x',json_array(printf('%064x',1),json('true')));"
+            ).execute(&mut backup).await.unwrap();
+            }
+            if version < 45 {
+                sqlx::query("ALTER TABLE devices DROP COLUMN hostname")
+                    .execute(&mut backup)
+                    .await
+                    .unwrap();
+            }
+            if version == 43 {
+                sqlx::query("DELETE FROM device_roles WHERE role = 'switch'")
+                    .execute(&mut backup)
+                    .await
+                    .unwrap();
+            }
+        }
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version > ?")
+            .bind(version)
+            .execute(&mut backup)
+            .await
+            .unwrap();
+        backup.close().await.unwrap();
+        sqlx::query("DELETE FROM devices")
+            .execute(&store.database)
+            .await
+            .unwrap();
+        store.activate(11, 12, Some(key), &admin).await.unwrap();
+        let hostname: Option<String> =
+            sqlx::query_scalar("SELECT hostname FROM devices WHERE id = 1")
+                .fetch_one(&store.database)
+                .await
+                .unwrap();
+        assert_eq!(hostname.as_deref(), (version >= 45).then_some("west-ridge"));
+        let migrated: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM firmware_family_targets WHERE vendor='tachyon'
+             AND family='tna-30x' AND pin=printf('%064x',1) AND allow_downgrade=1
+             AND min_days_between_updates=0 AND security_override=0)",
+        )
+        .fetch_one(&store.database)
+        .await
+        .unwrap();
+        assert_eq!(migrated, version < 46);
+        let snoozes: (Option<i64>,Option<String>,Option<i64>,Option<String>) = sqlx::query_as(
+            "SELECT d.firmware_snooze_until,d.firmware_snooze_reason,s.firmware_snooze_until,s.firmware_snooze_reason
+             FROM devices d JOIN sites s ON d.site_id=s.id WHERE d.id=1")
+            .fetch_one(&store.database).await.unwrap();
+        assert_eq!(
+            snoozes,
+            if version >= 47 {
+                (
+                    Some(1234),
+                    Some("AP".into()),
+                    Some(5678),
+                    Some("Site".into()),
+                )
+            } else {
+                (None, None, None, None)
+            }
+        );
+    }
 }
 
 #[tokio::test]
@@ -661,6 +775,55 @@ async fn abrupt_restore_exit_reopens_the_committed_slot() {
 }
 
 #[tokio::test]
+async fn clean_host_restore_preserves_firmware_cadence_until_the_interval_elapses() {
+    let root = tempfile::tempdir().unwrap();
+    let source = open(&root.path().join("source")).await;
+    let admin = Admin::for_test();
+    let key = restore_fixture(&source, &admin).await;
+    sqlx::raw_sql(
+        "INSERT INTO firmware_family_targets (vendor, family, min_days_between_updates)
+         VALUES ('tachyon', 'tna-30x', 7);
+         INSERT INTO firmware_artifacts (sha256, filename, size)
+         VALUES (printf('%064x',1), 'test.bin', 1);
+         INSERT INTO firmware_attempts
+             (device_id, artifact_sha256, model, starting_version, target_version, state, updated_at)
+         VALUES (1, printf('%064x',1), 'TNA-301', '1.0', '2.0', 'succeeded', '2026-01-01T12:00:00.500Z'),
+                (1, printf('%064x',1), 'TNA-301', '2.0', '3.0', 'failed', '2026-01-02T12:00:00.500Z');",
+    )
+    .execute(&source.database)
+    .await
+    .unwrap();
+
+    let mut source = source;
+    for destination in ["restored", "restored-again"] {
+        source.export(11, admin.clone()).await.unwrap();
+        let restored = open(&root.path().join(destination)).await;
+        let upload = tempfile::NamedTempFile::new_in(&restored.backup_dir).unwrap();
+        fs::copy(source.export_path(11).await.unwrap(), upload.path()).unwrap();
+        *restored.upload.lock().await = Some((11, std::sync::Arc::new(upload.into_temp_path())));
+        restored
+            .activate(11, 12, Some(key.clone()), &admin)
+            .await
+            .unwrap();
+
+        let (days, last): (i64, Option<String>) = sqlx::query_as(
+            "SELECT min_days_between_updates,
+                (SELECT max(last_success_at) FROM firmware_success_times WHERE device_id = 1)
+             FROM firmware_family_targets WHERE vendor = 'tachyon' AND family = 'tna-30x'",
+        )
+        .fetch_one(&restored.database)
+        .await
+        .unwrap();
+        let reason = |now: &str| {
+            crate::firmware::cadence_reason(last.as_deref(), days, false, now.parse().unwrap())
+        };
+        assert!(reason("2026-01-08T12:00:00.499Z").is_some());
+        assert!(reason("2026-01-08T12:00:00.500Z").is_none());
+        source = restored;
+    }
+}
+
+#[tokio::test]
 async fn restore_keeps_firmware_checksums_and_clears_approvals_and_upload_markers() {
     let root = tempfile::tempdir().unwrap();
     let store = open(root.path()).await;
@@ -689,7 +852,25 @@ async fn restore_keeps_firmware_checksums_and_clears_approvals_and_upload_marker
         .execute(&store.database)
         .await
         .unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO firmware_family_targets(vendor,family,pin,min_days_between_updates,security_override)
+         VALUES ('tachyon','tna-30x',printf('%064x',1),90,1);
+         INSERT INTO firmware_family_targets(vendor,family,pending_version,pending_checksum,
+             pending_state,pending_error,pending_generation)
+         VALUES ('tachyon','tns-100','1.2.3.4','abc','verify_failed','The vendor checksum changed.',3);
+         INSERT INTO settings VALUES ('firmware.last_checked_at','100'),
+            ('firmware.sync_failure_started_at','200'), ('firmware.sync_stale_alerted_at','300')",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
     store.export(1, admin.clone()).await.unwrap();
+    sqlx::query(
+        "UPDATE firmware_family_targets SET min_days_between_updates=0,security_override=0",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO firmware_pending_uploads (sha256) VALUES (?)")
         .bind("c".repeat(64))
         .execute(&store.database)
@@ -712,7 +893,31 @@ async fn restore_keeps_firmware_checksums_and_clears_approvals_and_upload_marker
         .fetch_one(&store.database)
         .await
         .unwrap();
+    let sync_state: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM settings WHERE key IN ('firmware.last_checked_at',
+          'firmware.sync_failure_started_at','firmware.sync_stale_alerted_at')",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(sync_state, 0);
+    let policy: (i64,bool) = sqlx::query_as(
+        "SELECT min_days_between_updates,security_override FROM firmware_family_targets WHERE vendor='tachyon' AND family='tna-30x'"
+    ).fetch_one(&store.database).await.unwrap();
+    assert_eq!(policy, (90, true));
     assert_eq!(markers, 0);
+    // A restored pending pin downloads and verifies again under a new generation.
+    let pending: (Option<String>, String, String, Option<String>, i64) = sqlx::query_as(
+        "SELECT pin,pending_version,pending_state,pending_error,pending_generation
+         FROM firmware_family_targets WHERE family='tns-100'",
+    )
+    .fetch_one(&store.database)
+    .await
+    .unwrap();
+    assert_eq!(
+        pending,
+        (None, "1.2.3.4".into(), "downloading".into(), None, 4)
+    );
 }
 
 #[tokio::test]

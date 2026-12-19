@@ -3,9 +3,6 @@
 from dataclasses import replace
 from datetime import UTC, datetime
 import json
-import os
-from pathlib import Path
-import shlex
 import sqlite3
 import subprocess
 
@@ -16,8 +13,7 @@ from acceptance.cargo_target import example_command
 from acceptance.fakes.tachyon import FakeTachyonConfig, _capture
 from acceptance.fakes.server import serve_fake_devices
 from acceptance.safety.arming import arm_job
-from acceptance.safety.queue_claim import ConfigQueueUnavailable, create_site
-from acceptance.target import REPO
+from acceptance.safety.queue_claim import create_site
 from acceptance.test_inventory import verify_inventory_recovery
 
 
@@ -27,8 +23,6 @@ from acceptance.test_inventory import verify_inventory_recovery
     issue="https://github.com/sixtyops/manager/issues/1298",
 )
 def test_config_compliance_public_run_path(target, admin_password):
-    if target.name != "rust":
-        raise ConfigQueueUnavailable("Python v1 has no configuration compliance worker.")
     before = _capture("management_zone_dhcp") | {
         "system": {"users": [{"username": "fake-admin", "password_hash": "synthetic-marker"}]},
         "services": {

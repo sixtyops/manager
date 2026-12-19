@@ -20,13 +20,13 @@ dbg_macro = "deny"
 
 [package]
 name = "sixtyops-manager"
-version = "0.1.0"
+version = "2.0.0"
 edition.workspace = true
 license-file.workspace = true
 publish = false
 
 [features]
-bench = []
+bench = ["dep:russh-sftp"]
 
 [lints]
 workspace = true
@@ -34,19 +34,28 @@ workspace = true
 [dependencies]
 argon2 = "0.5"
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "multipart", "tokio", "ws"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 base64 = "0.22"
 p256 = { version = "0.14", features = ["ecdsa"] }
 fernet = { version = "=0.2.2", default-features = false, features = ["rustcrypto"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 getrandom = "0.4"
 jiff = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+memchr = "2"
+multer = "3"
 reqwest = { version = "0.12", default-features = false, features = ["multipart", "rustls-tls-manual-roots-no-provider", "stream"] }
 russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "key-rsa"] }
+russh-sftp = { version = "4.0.0", optional = true }
+ring = { version = "0.17", default-features = false }
+rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+md-5 = "0.11"
+regex = "1"
 sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "runtime-tokio", "sqlite-bundled"] }
 tempfile = "3"
 thiserror = "2"
@@ -62,3 +71,26 @@ x509-cert = { version = "0.2", features = ["pem"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util"] }
+
+[[example]]
+name = "mikrotik_read"
+test = true
+required-features = ["bench"]
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package.argon2]
+opt-level = 2
+
+[profile.dev.package.blake2]
+opt-level = 2
+
+[profile.dev.package.rsa]
+opt-level = 2
+
+[profile.dev.package.crypto-bigint]
+opt-level = 2
+
+[profile.dev.package.p256]
+opt-level = 2

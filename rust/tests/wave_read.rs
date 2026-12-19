@@ -5,8 +5,7 @@
 #[path = "../src/devices/read_contract/mod.rs"]
 #[expect(dead_code, reason = "The Tachyon outcome belongs to its probe.")]
 mod read_contract;
-#[path = "../src/devices/ubiquiti/read.rs"]
-mod wave;
+use sixtyops_manager::ubiquiti as wave;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -14,8 +13,8 @@ use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use read_contract::{Credential, ExpectedIdentity, Fingerprint, Role, Target};
 use reqwest::StatusCode;
+use sixtyops_manager::read_contract::{Credential, ExpectedIdentity, Fingerprint, Role, Target};
 use tempfile::{TempDir, tempdir};
 use tokio::time::Instant;
 use wave::{WaveReadError, WaveReadOutcome, poll};
@@ -145,11 +144,20 @@ async fn wave_reads_ap_and_cpe_and_returns_raw_export() {
         let WaveReadOutcome::Verified {
             identity,
             observed_at,
+            platform,
             native_export,
         } = result
         else {
             unreachable!("approved fake certificate must allow the poll");
         };
+        assert_eq!(
+            platform,
+            if role == Role::Ap {
+                Some("MGMP.ipq807x")
+            } else {
+                None
+            }
+        );
         assert_eq!(identity.model, model);
         assert_eq!(identity.serial, "FIXTURE-SERIAL");
         assert_eq!(identity.role, role);
@@ -353,7 +361,7 @@ async fn wave_refuses_login_redirect_and_logs_out() {
 #[tokio::test]
 async fn wave_fake_rejects_a_revoked_token() {
     let fake = Fake::start("normal").await;
-    let client = wave::test_client(fake.pin).unwrap();
+    let client = read_contract::tls::client(Some(fake.pin)).unwrap().0;
     let base = format!("https://{}/api/v1.0", fake.address);
     let login = client
         .post(format!("{base}/user/login"))
@@ -564,6 +572,33 @@ async fn wave_ap_peers_from_statistics_populate_identity() {
     assert_eq!(peers[0].ipv4.as_deref(), Some("192.0.2.50"));
     assert_eq!(peers[1].mac, "AC:8B:A9:BF:C7:97");
     assert_eq!(peers[1].ipv4.as_deref(), Some("192.0.2.51"));
+    fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, STATISTICS, LOGOUT]);
+}
+
+#[tokio::test]
+async fn wave_ap_micro_reads_peer_identity_and_management_ip_from_statistics() {
+    let fake = Fake::start("ap_peers_micro").await;
+    let result = fake
+        .poll(
+            &expected(
+                "Wave-AP-Micro",
+                Role::Ap,
+                Some("wave-mac:AC:8B:A9:BF:C7:95"),
+            ),
+            Some(fake.pin),
+            2000,
+        )
+        .await
+        .unwrap();
+    let WaveReadOutcome::Verified { identity, .. } = result else {
+        unreachable!("AP poll must verify");
+    };
+    let peers = identity
+        .peers
+        .expect("statistics must contain a peer table");
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].mac, "AC:8B:A9:BF:C7:98");
+    assert_eq!(peers[0].ipv4.as_deref(), Some("192.0.2.52"));
     fake.check_traffic(&[PUBLIC, LOGIN, DEVICE, EXPORT, STATISTICS, LOGOUT]);
 }
 

@@ -1,5 +1,6 @@
 """Resolve and build Rust acceptance example binaries using the shared Cargo target."""
 
+from functools import cache
 import os
 from pathlib import Path
 import shlex
@@ -80,6 +81,14 @@ def example_command(
             f"`CARGO_TARGET_DIR={target_dir} cargo build --locked --example {example}`{hint}."
         )
 
+    _build_example(example, repo_root, target_dir, capture_output)
+    return [str(executable)]
+
+
+@cache
+def _build_example(
+    example: str, repo_root: Path, target_dir: Path, capture_output: bool
+) -> None:
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(target_dir)
     subprocess.run(
@@ -90,4 +99,3 @@ def example_command(
         timeout=300,
         capture_output=capture_output,
     )
-    return [str(executable)]

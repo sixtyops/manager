@@ -18,14 +18,18 @@ use super::diag::json_key_summary;
 use super::identity::normalize_unicast_mac;
 use super::{Result, TOKEN};
 
-const MAX_PEERS: usize = 512;
+use crate::read_contract::MAX_PEERS;
 
 /// Parse a recognized wireless stations table from a Wave payload.
 ///
 /// Returns `Some(peers)` when a recognized stations array is present,
 /// even if every row is invalid or the array is empty. Returns `None`
 /// when no recognized stations table is present.
-pub(super) fn parse(bytes: &[u8], self_mac: Option<&str>) -> Option<Vec<AssociatedPeer>> {
+fn parse_table(
+    bytes: &[u8],
+    self_mac: Option<&str>,
+    endpoint: &'static str,
+) -> Option<Vec<AssociatedPeer>> {
     let value: Value = serde_json::from_slice(bytes).ok()?;
     let self_mac = self_mac.and_then(normalize_unicast_mac);
     let mut found = false;
@@ -34,13 +38,17 @@ pub(super) fn parse(bytes: &[u8], self_mac: Option<&str>) -> Option<Vec<Associat
     if !found {
         return None;
     }
+    let mut invalid_identity = 0_usize;
+    let mut self_rows = 0_usize;
     let mut peers: Vec<AssociatedPeer> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
-    for row in rows {
+    for row in &rows {
         let Some(peer) = station(row) else {
+            invalid_identity += 1;
             continue;
         };
         if self_mac.as_deref() == Some(peer.mac.as_str()) {
+            self_rows += 1;
             continue;
         }
         if let Some(&slot) = index.get(&peer.mac) {
@@ -55,6 +63,16 @@ pub(super) fn parse(bytes: &[u8], self_mac: Option<&str>) -> Option<Vec<Associat
             peers.push(peer);
         }
     }
+    if peers.is_empty() {
+        tracing::info!(
+            endpoint,
+            station_rows = rows.len(),
+            invalid_identity,
+            self_rows,
+            first_row = %super::diag::station_summary(rows.first().copied()),
+            "ubiquiti.no_valid_stations"
+        );
+    }
     Some(peers)
 }
 
@@ -67,11 +85,11 @@ pub(super) async fn fetch(
     device_bytes: &[u8],
     self_mac: Option<&str>,
 ) -> Result<Option<Vec<AssociatedPeer>>> {
-    if let Some(peers) = parse(device_bytes, self_mac) {
+    if let Some(peers) = parse_table(device_bytes, self_mac, "device") {
         return Ok(Some(peers));
     }
     for (endpoint, path) in [("statistics", "/statistics"), ("interfaces", "/interfaces")] {
-        match probe(reader, token, path, self_mac).await? {
+        match probe(reader, token, endpoint, path, self_mac).await? {
             Probe::Peers(peers) => {
                 tracing::info!(
                     endpoint = endpoint,
@@ -96,6 +114,7 @@ enum Probe {
 async fn probe(
     reader: &Reader<'_>,
     token: &HeaderValue,
+    endpoint: &'static str,
     path: &str,
     self_mac: Option<&str>,
 ) -> Result<Probe> {
@@ -114,7 +133,7 @@ async fn probe(
         .await
         .unwrap_or_default();
     if status == 200
-        && let Some(peers) = parse(&bytes, self_mac)
+        && let Some(peers) = parse_table(&bytes, self_mac, endpoint)
     {
         return Ok(Probe::Peers(peers));
     }
@@ -180,9 +199,28 @@ fn push_array<'a>(value: Option<&'a Value>, rows: &mut Vec<&'a Value>, found: &m
 }
 
 fn station(row: &Value) -> Option<AssociatedPeer> {
+    // Keep the management address paired with the identity that reported it.
+    let (mac, ipv4) = if let Some(raw) = row.pointer("/common/identification/mac") {
+        let mac = normalize_unicast_mac(raw.as_str()?)?;
+        if let Some(other) = station_mac(row)
+            && normalize_unicast_mac(&other)? != mac
+        {
+            return None;
+        }
+        let ip = row
+            .pointer("/common/mgmtIp")
+            .and_then(Value::as_str)
+            .and_then(parse_ipv4);
+        (mac, ip)
+    } else {
+        (
+            normalize_unicast_mac(&station_mac(row)?)?,
+            station_ipv4(row),
+        )
+    };
     Some(AssociatedPeer {
-        mac: normalize_unicast_mac(&station_mac(row)?)?,
-        ipv4: station_ipv4(row).map(|ip| ip.to_string()),
+        mac,
+        ipv4: ipv4.map(|ip| ip.to_string()),
         model: None,
     })
 }
@@ -253,7 +291,11 @@ fn parse_ipv4(raw: &str) -> Option<Ipv4Addr> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, parse_ipv4};
+    use super::{AssociatedPeer, parse_ipv4};
+
+    fn parse(bytes: &[u8], self_mac: Option<&str>) -> Option<Vec<AssociatedPeer>> {
+        super::parse_table(bytes, self_mac, "statistics")
+    }
 
     fn macs(bytes: &[u8]) -> Vec<(String, Option<String>)> {
         parse(bytes, None)
@@ -308,6 +350,17 @@ mod tests {
             macs(br#"{"interfaces":[{"stations":[{"remote":{"mac":"ac:8b:a9:bf:c7:96","ipAddresses":["192.0.2.50"]}}]}]}"#),
             vec![("AC:8B:A9:BF:C7:96".to_string(), Some("192.0.2.50".to_string()))]
         );
+    }
+
+    #[test]
+    fn common_identity_rejects_conflicts_and_never_borrows_an_address() {
+        let rows = br#"{"wireless":{"peers":[
+            {"mac":"02:00:00:00:00:01","common":{"identification":{"mac":"02:00:00:00:00:02"},"mgmtIp":"192.0.2.1"}},
+            {"common":{"identification":{"mac":"00:00:00:00:00:00"},"mgmtIp":"192.0.2.2"}},
+            {"common":{"mgmtIp":"192.0.2.3"}},
+            {"ip":"192.0.2.4","common":{"identification":{"mac":"02:00:00:00:00:04"},"mgmtIp":"bad"}}
+        ]}}"#;
+        assert_eq!(macs(rows), vec![("02:00:00:00:00:04".to_owned(), None)]);
     }
 
     #[test]

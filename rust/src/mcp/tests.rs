@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::client::{Auth, ManagerClient};
 use super::handle_request;
 
+mod readouts;
 mod tool_tests;
 
 const TOKEN: &str = "sk-TESTTOKENSECRET";
@@ -90,6 +91,9 @@ async fn mock_handler(State(state): State<MockState>, request: Request) -> Respo
             })),
         )
             .into_response();
+    }
+    if let Some(body) = readouts::fixture(parts.uri.path()) {
+        return json_response(body);
     }
     match parts.uri.path() {
         "/login" => (
@@ -245,7 +249,7 @@ async fn initialize_ping_and_notifications_follow_json_rpc() {
 }
 
 #[tokio::test]
-async fn tools_list_has_exactly_eight_read_only_tools_with_schemas() {
+async fn tools_list_has_only_read_and_planning_tools_with_schemas() {
     let (base, _records) = start_mock(false).await;
     let client = cookie_client(&base);
     let listed = rpc(
@@ -269,6 +273,15 @@ async fn tools_list_has_exactly_eight_read_only_tools_with_schemas() {
             "get_audit_verify",
             "preview_standard",
             "create_standard_draft",
+            "get_topology",
+            "get_firmware_targets",
+            "get_firmware_live",
+            "list_firmware_rollouts",
+            "get_firmware_rollout",
+            "get_next_window",
+            "get_system_status",
+            "list_device_backups",
+            "list_audit_events",
         ]
     );
     for tool in &tools {

@@ -144,6 +144,37 @@ impl SecretStore {
     }
 }
 
+async fn restore_device_fields(
+    conn: &mut SqliteConnection,
+    version: i64,
+) -> Result<(), sqlx::Error> {
+    restore_pending_trust(conn, version).await?;
+    if version >= 35 {
+        copy_observed_snmp_location(conn).await?;
+    }
+    if version >= 45 {
+        sqlx::query(
+            "UPDATE main.devices AS d SET hostname = b.hostname
+             FROM backup.devices AS b WHERE b.id = d.id",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    if version >= 47 {
+        sqlx::raw_sql(
+            "UPDATE main.devices AS d SET firmware_snooze_until = b.firmware_snooze_until,
+                 firmware_snooze_reason = b.firmware_snooze_reason
+             FROM backup.devices AS b WHERE b.id = d.id;
+             UPDATE main.sites AS s SET firmware_snooze_until = b.firmware_snooze_until,
+                 firmware_snooze_reason = b.firmware_snooze_reason
+             FROM backup.sites AS b WHERE b.id = s.id;",
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx::Error> {
     // Keep live Stop and failure holds. Keep the failed jobs that the holds reference.
     // Clear replay keys because restored users can reuse the same numeric IDs.
@@ -162,6 +193,8 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
          DELETE FROM main.hardware_keys;
          DELETE FROM main.firmware_pending_uploads;
          DELETE FROM main.firmware_approvals;
+         DELETE FROM main.firmware_releases;
+         DELETE FROM main.firmware_family_targets;
          DELETE FROM main.firmware_artifacts;
          DELETE FROM main.standard_assignments;
          DELETE FROM main.ap_group_memberships;
@@ -172,7 +205,9 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
          DELETE FROM main.settings;
          DELETE FROM main.secret_versions;
          DELETE FROM main.recovery_rotations;
-         INSERT INTO main.settings (key, value) SELECT key, value FROM backup.settings;
+         INSERT INTO main.settings (key, value) SELECT key, value FROM backup.settings
+             WHERE key NOT IN ('firmware.last_checked_at', 'firmware.sync_failure_started_at',
+                               'firmware.sync_stale_alerted_at');
          INSERT INTO main.users (id, username, password_hash, role, enabled)
              SELECT id, username, password_hash, role, enabled FROM backup.users;
          INSERT INTO main.secret_versions (secret_id, version, state, generation, ciphertext)
@@ -194,10 +229,8 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
                  FROM backup.devices;",
         ).execute(&mut *conn).await?;
     }
-    restore_pending_trust(conn, version).await?;
-    if version >= 35 {
-        copy_observed_snmp_location(conn).await?;
-    }
+    restore_targets(conn, version).await?;
+    restore_device_fields(conn, version).await?;
     crate::snapshots::restore_history(conn, version).await?;
     restore_backup_results(conn, now).await?;
     if version >= 13 {
@@ -224,6 +257,56 @@ async fn replace_rows(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx:
                  SELECT id, sha256, filename, size FROM backup.firmware_artifacts",
         )
         .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn restore_targets(conn: &mut SqliteConnection, version: i64) -> Result<(), sqlx::Error> {
+    let sql = if version >= 46 {
+        let targets = if version >= 49 {
+            // Restored releases are not trusted. Fetch and verify each pending image again.
+            "INSERT INTO main.firmware_family_targets
+                (vendor,family,pin,allow_downgrade,min_days_between_updates,security_override,
+                 pending_version,pending_checksum,pending_state,pending_generation)
+             SELECT vendor,family,pin,allow_downgrade,min_days_between_updates,security_override,
+                 pending_version,pending_checksum,
+                 CASE WHEN pending_version IS NOT NULL THEN 'downloading' END,pending_generation+1
+             FROM backup.firmware_family_targets;"
+        } else {
+            "INSERT INTO main.firmware_family_targets
+                (vendor,family,pin,allow_downgrade,min_days_between_updates,security_override)
+             SELECT vendor,family,pin,allow_downgrade,min_days_between_updates,security_override
+             FROM backup.firmware_family_targets;"
+        };
+        sqlx::raw_sql(targets).execute(&mut *conn).await?;
+        "INSERT INTO main.restored_firmware_successes (device_id, last_success_at)
+         SELECT a.device_id, max(a.updated_at)
+         FROM backup.firmware_attempts a JOIN main.devices d ON d.id = a.device_id
+         WHERE a.state = 'succeeded'
+         GROUP BY a.device_id;"
+    } else {
+        "WITH pins AS (
+             SELECT substr(key, length('firmware.target.') + 1) AS name, value
+             FROM main.settings WHERE key GLOB 'firmware.target.*.*'
+         )
+         INSERT INTO main.firmware_family_targets(vendor, family, pin, allow_downgrade)
+         SELECT substr(name, 1, instr(name, '.') - 1), substr(name, instr(name, '.') + 1),
+                json_extract(value, '$[0]'), json_extract(value, '$[1]')
+         FROM pins;
+         DELETE FROM main.settings WHERE key GLOB 'firmware.target.*.*';"
+    };
+    sqlx::raw_sql(sql).execute(&mut *conn).await?;
+    if version >= 48 {
+        sqlx::query(
+            "INSERT INTO main.restored_firmware_successes (device_id, last_success_at)
+             SELECT s.device_id, s.last_success_at
+             FROM backup.restored_firmware_successes s JOIN main.devices d ON d.id = s.device_id
+             WHERE true
+             ON CONFLICT(device_id) DO UPDATE
+             SET last_success_at = max(last_success_at, excluded.last_success_at)",
+        )
+        .execute(conn)
         .await?;
     }
     Ok(())

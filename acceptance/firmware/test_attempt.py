@@ -3,12 +3,14 @@
 from hashlib import sha256
 from datetime import datetime, timezone
 import sqlite3
+from threading import Event
 import time
 
 import pytest
 
 from acceptance.auth import login
 from acceptance.fakes import serve_fake_devices
+from acceptance.fakes.server import _tls_context
 from acceptance.fakes.tachyon_firmware import firmware_handler
 from acceptance.safety.arming import arm_firmware_attempt
 
@@ -54,11 +56,6 @@ def assert_eligibility(client, facts, expected):
 
 
 def register_fake(client, loopback, target_name, fingerprint=None, recovery_key=None):
-    if target_name == "python":
-        client.post("/api/aps", data={
-            "ip": loopback, "username": "test-radio", "password": "test-radio-password",
-        }).raise_for_status()
-        return None
 
     if recovery_key is None:
         recovery = client.post("/api/recovery/setup", json={}).raise_for_status().json()
@@ -119,11 +116,12 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
     client = admin_client
     writes = []
     requests = []
+    system_reads = []
     fail_config_read = [False]
     loopback = "127.0.0.1"
     fake = firmware_handler(
         loopback, requests, version=RUNNING, write_attempts=writes, strict_update=True,
-        fail_config_read=fail_config_read,
+        fail_config_read=fail_config_read, reboot_delay_reads=2, system_reads=system_reads,
     )
     with serve_fake_devices({loopback: fake}) as fingerprint:
         registration = register_fake(client, loopback, target.name, fingerprint)
@@ -206,27 +204,26 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
         assert audit["total"] == 2
         assert {item["actor"] for item in audit["items"]} == {"admin"}
         attempt_body = {"device_id": device_id, "sha256": digest}
-        if target.name == "rust":
-            window_key = datetime.now(timezone.utc).date().isoformat()
-            unarmed = client.post("/api/firmware/attempts", json=attempt_body, timeout=300)
-            assert unarmed.status_code == 409
-            assert writes == []
-            with sqlite3.connect(manager.db_path) as database:
-                assert database.execute("SELECT count(*) FROM firmware_attempts").fetchone()[0] == 0
+        window_key = datetime.now(timezone.utc).date().isoformat()
+        unarmed = client.post("/api/firmware/attempts", json=attempt_body, timeout=300)
+        assert unarmed.status_code == 409
+        assert writes == []
+        with sqlite3.connect(manager.db_path) as database:
+            assert database.execute("SELECT count(*) FROM firmware_attempts").fetchone()[0] == 0
 
-            plan = f"firmware_attempt:v1:{device_id}:{digest}:TNA-301:{RUNNING}:1.15.1.55177"
-            plan_digest = sha256(plan.encode()).hexdigest()
-            arm_firmware_attempt(client, plan_digest, window_key)
-            fail_config_read[0] = True
-            failed_snapshot = client.post("/api/firmware/attempts", json=attempt_body, timeout=300)
-            assert failed_snapshot.status_code == 409
-            assert failed_snapshot.json() == {"detail": "Pre-update config snapshot failed."}
-            assert writes == []
-            with sqlite3.connect(manager.db_path) as database:
-                assert database.execute(
-                    "SELECT consumed_at FROM armed_grants WHERE plan_digest=?", (plan_digest,),
-                ).fetchone()[0] is None
-            fail_config_read[0] = False
+        plan = f"firmware_attempt:v1:{device_id}:{digest}:TNA-301:{RUNNING}:1.15.1.55177"
+        plan_digest = sha256(plan.encode()).hexdigest()
+        arm_firmware_attempt(client, plan_digest, window_key)
+        fail_config_read[0] = True
+        failed_snapshot = client.post("/api/firmware/attempts", json=attempt_body, timeout=300)
+        assert failed_snapshot.status_code == 409
+        assert failed_snapshot.json() == {"detail": "Pre-update config snapshot failed."}
+        assert writes == []
+        with sqlite3.connect(manager.db_path) as database:
+            assert database.execute(
+                "SELECT consumed_at FROM armed_grants WHERE plan_digest=?", (plan_digest,),
+            ).fetchone()[0] is None
+        fail_config_read[0] = False
 
         response = client.post("/api/firmware/attempts", json=attempt_body, timeout=300)
         assert response.status_code == 200, f"{response.status_code}: {response.text} {response.headers}"
@@ -239,27 +236,96 @@ def test_tachyon_single_bank_requires_approved_image_and_running_version(
         assert [(method, path) for _ip, method, path in writes] == [
             ("PUT", "/cgi.lua/update"),
             ("POST", "/cgi.lua/update"),
-            ("POST", "/cgi.lua/reboot"),
         ]
         assert any(request[1:3] == ("GET", "/cgi.lua/status?type=system") for request in requests)
         assert any(request[1:3] == ("PUT", "/cgi.lua/update") and request[3] == IMAGE for request in requests)
-        if target.name == "rust":
-            config_read = next(index for index, item in enumerate(requests)
-                               if item[1:3] == ("GET", "/cgi.lua/config"))
-            firmware_write = next(index for index, item in enumerate(requests)
-                                  if item[1:3] == ("PUT", "/cgi.lua/update"))
-            assert config_read < firmware_write
-            with sqlite3.connect(manager.db_path) as database:
-                assert database.execute(
-                    "SELECT count(*) FROM config_snapshots WHERE device_id=? AND ciphertext!=''",
-                    (device_id,),
-                ).fetchone()[0] >= 1
-            writes_before_replay = len(writes)
-            replay = client.post("/api/firmware/attempts", json=attempt_body, timeout=300)
-            assert replay.status_code == 409
-            assert len(writes) == writes_before_replay
+        config_read = next(index for index, item in enumerate(requests)
+                           if item[1:3] == ("GET", "/cgi.lua/config"))
+        firmware_write = next(index for index, item in enumerate(requests)
+                              if item[1:3] == ("PUT", "/cgi.lua/update"))
+        assert config_read < firmware_write
+        update = next(i for i, row in enumerate(requests)
+                      if row[1:3] == ("POST", "/cgi.lua/update"))
+        post_update_reads = [(version, uptime) for index, version, uptime in system_reads
+                             if index > update]
+        assert post_update_reads[:4] == [
+            (RUNNING, 2**30), (RUNNING, 2**30),
+            ("1.15.1.55177", 2**29), ("1.15.1.55177", 2**29),
+        ]
+        with sqlite3.connect(manager.db_path) as database:
+            assert database.execute(
+                "SELECT count(*) FROM config_snapshots WHERE device_id=? AND ciphertext!=''",
+                (device_id,),
+            ).fetchone()[0] >= 1
+        writes_before_replay = len(writes)
+        replay = client.post("/api/firmware/attempts", json=attempt_body, timeout=300)
+        assert replay.status_code == 409
+        assert len(writes) == writes_before_replay
         writes_before_stop = len(writes)
         assert client.post("/api/config/stop", json={"stopped": True, "reason": "acceptance"}).status_code == 200
         refused = client.post("/api/firmware/attempts", json={"device_id": device_id, "sha256": digest}, timeout=300)
         assert refused.status_code == 409
         assert len(writes) == writes_before_stop
+
+
+@pytest.mark.parametrize("result", ["verified", "wrong-serial", "wrong-version"])
+def test_tachyon_rotates_pin_only_after_verified_firmware(target, manager, admin_client, result):
+    client = admin_client
+    ip = "127.0.0.1"
+    target_version = "1.15.1.55177"
+    rotated = Event()
+    new_context, new_pin = _tls_context()
+    fake = firmware_handler(
+        ip, [], version=RUNNING, strict_update=True, on_reboot=rotated.set,
+        rebooted_serial="other-radio" if result == "wrong-serial" else None,
+        installed_version=RUNNING if result == "wrong-version" else None,
+    )
+    with serve_fake_devices({ip: fake}, tls_rotation=(new_context, rotated)) as old_pin:
+        device_id, _ = register_fake(client, ip, target.name, old_pin)
+        content = b"firmware with a replacement certificate"
+        digest = sha256(content).hexdigest()
+        assert upload(client, IMAGE, content).status_code == 200
+        client.post(APPROVE, json={
+            "sha256": digest, "vendor": "tachyon", "model": "TNA-301",
+            "running_version": RUNNING, "target_version": target_version,
+        }).raise_for_status()
+        window = datetime.now(timezone.utc).date().isoformat()
+        plan = f"firmware_attempt:v1:{device_id}:{digest}:TNA-301:{RUNNING}:{target_version}"
+        arm_firmware_attempt(client, sha256(plan.encode()).hexdigest(), window)
+        with sqlite3.connect(manager.db_path) as database:
+            database.execute("UPDATE devices SET next_poll_at=unixepoch()+300 WHERE id=?", (device_id,))
+        attempt = client.post("/api/firmware/attempts", json={"device_id": device_id, "sha256": digest},
+                              timeout=45).raise_for_status().json()
+        assert rotated.is_set()
+        with sqlite3.connect(manager.db_path) as database:
+            pin, = database.execute(
+                "SELECT lower(hex(pinned_fingerprint)) FROM devices WHERE id=?", (device_id,),
+            ).fetchone()
+            rotations = database.execute(
+                "SELECT json_extract(detail_json,'$.old_fingerprint'), "
+                "json_extract(detail_json,'$.new_fingerprint') FROM audit_events "
+                "WHERE action='device.tls_pin.rotated_during_firmware' AND target=?",
+                (str(device_id),),
+            ).fetchall()
+        if result != "verified":
+            assert attempt["state"] == "held"
+            assert attempt["outcome"] == {
+                "wrong-serial": "reconnect_failed", "wrong-version": "version_mismatch",
+            }[result]
+            assert pin == old_pin
+            assert rotations == []
+            return
+        assert (attempt["state"], attempt["outcome"]) == ("succeeded", "verified")
+        assert pin == new_pin
+        assert rotations == [(old_pin, new_pin)]
+        deadline = time.monotonic() + 15
+        while True:
+            with sqlite3.connect(manager.db_path) as database:
+                observation = database.execute(
+                    "SELECT firmware_version, measured_status, last_error, pending_fingerprint "
+                    "FROM devices WHERE id=?", (device_id,),
+                ).fetchone()
+            if observation == (target_version, "online", None, None):
+                break
+            assert time.monotonic() < deadline, observation
+            time.sleep(0.1)

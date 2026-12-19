@@ -82,8 +82,6 @@ def test_connect_rejects_unauthenticated_client(manager):
 def test_rust_topology_changes_reach_viewer_and_operator(
     target, manager, admin_client, admin_password,
 ):
-    if target.name != "rust":
-        pytest.skip("This contract checks Rust topology events.")
 
     verify_inventory_recovery(admin_client)
     site = admin_client.post("/api/sites", json={"name": "WebSocket site"})
@@ -114,7 +112,8 @@ def test_rust_topology_changes_reach_viewer_and_operator(
             for ws in (view, edit):
                 assert json.loads(ws.recv(timeout=3))["type"] == "topology_update"
 
-            added = operator.post("/api/devices", json=fields)
+            assert operator.post("/api/devices", json=fields).status_code == 403
+            added = admin_client.post("/api/devices", json=fields)
             assert added.status_code == 200
             device_id = added.json()["id"]
             for ws in (view, edit):
@@ -146,8 +145,6 @@ def test_rust_topology_changes_reach_viewer_and_operator(
 
 
 def test_rust_ws_origin_and_logout(target, manager, admin_client):
-    if target.name != "rust":
-        pytest.skip("This contract checks Rust WebSocket session enforcement.")
 
     headers = {"Cookie": f"session_id={admin_client.cookies['session_id']}"}
     with pytest.raises(InvalidStatus) as error:

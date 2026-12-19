@@ -77,11 +77,19 @@ fn bench_proven(evidence: &[Evidence], target: &Target) -> bool {
     })
 }
 
-fn family_proven(target: &Target) -> bool {
-    !target.family.eq_ignore_ascii_case("epmp")
-        && !target.family.eq_ignore_ascii_case("wave")
-        && !target.vendor.eq_ignore_ascii_case("cambium")
-        && !target.vendor.eq_ignore_ascii_case("ubiquiti")
+/// SAFETY INVARIANT: use the dispatch proof for every vendor. Membership must
+/// match dispatch, or an unproven model stops the queue at dispatch.
+fn family_proven(target: &Target, bench: bool) -> bool {
+    super::dispatch::protocol_allowed(
+        &target.vendor,
+        super::protocol::Versions {
+            model: &target.model,
+            starting: &target.starting_version,
+            target: &target.version,
+            digest: &target.sha256,
+        },
+        bench,
+    )
 }
 
 /// Per-site serial order: site, then CPE/AP/switch, then IP, then parent AP.
@@ -174,6 +182,7 @@ pub(super) enum Decision {
     Dispatch {
         device_id: i64,
     },
+    Snoozed,
     BlockedPendingAttempt {
         device_id: i64,
     },
@@ -250,10 +259,25 @@ async fn hold(
     Ok(())
 }
 
+fn snooze_label(until: i64, reason: Option<&str>) -> String {
+    let mut label = jiff::Timestamp::from_second(until).map_or_else(
+        |_| "Snoozed".to_owned(),
+        |time| time.strftime("Snoozed until %b %-d").to_string(),
+    );
+    if let Some(reason) = reason {
+        label.push_str(" — ");
+        label.push_str(reason);
+    }
+    label
+}
+
+pub(super) mod overview;
 mod persistence;
 pub(super) mod present;
 mod schedule;
-pub(crate) use persistence::{create_scheduled, members};
+#[cfg(test)]
+pub(crate) use persistence::create_scheduled;
+pub(crate) use persistence::members;
 pub(crate) use schedule::next_window;
 
 /// True when a scheduled rollout must stay queued until `start_utc_ms`.
@@ -320,6 +344,16 @@ pub(super) async fn next_dispatch(
         }
     }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM active_firmware_snoozes WHERE device_id=?)",
+    )
+    .bind(head.device_id)
+    .fetch_one(&mut *tx)
+    .await?
+    {
+        tx.rollback().await?;
+        return Ok(Decision::Snoozed);
+    }
     let updated = sqlx::query(
         "UPDATE firmware_rollout_devices SET status='in_flight' WHERE rollout_id=? AND device_id=? AND status='pending'",
     )
@@ -488,6 +522,21 @@ pub(super) async fn resume(
         return Err(RolloutError::Transition);
     }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let awaiting_readback: bool = sqlx::query_scalar(concat!(
+        "SELECT EXISTS(SELECT 1 FROM firmware_rollout_devices d
+             WHERE d.rollout_id=? AND (",
+        super::leases::pending_firmware_recovery!("d.device_id"),
+        "
+               OR EXISTS (SELECT 1 FROM queue_site_leases l
+                 WHERE l.owner='firmware-attempt-' || d.attempt_id
+                    OR l.owner GLOB ('firmware-attempt-' || d.attempt_id || '-*'))))"
+    ))
+    .bind(rollout_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if awaiting_readback {
+        return Err(RolloutError::Transition);
+    }
     sqlx::query(
         "UPDATE firmware_rollout_devices SET status='pending' WHERE rollout_id=? AND status IN ('failed','held')",
     )
@@ -519,24 +568,33 @@ pub(super) async fn resume(
 }
 
 pub(super) async fn cancel(db: &SqlitePool, rollout_id: i64) -> Result<Rollout, RolloutError> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let updated = sqlx::query(
-        "UPDATE firmware_rollouts SET status='cancelled', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') \
-         WHERE id=? AND status IN ('queued','running','held')",
+        "UPDATE firmware_rollouts SET status='cancelled', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE id=? AND status IN ('queued','running','held','cancelled')",
     )
     .bind(rollout_id)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
     if updated.rows_affected() != 1 {
         return Err(RolloutError::Transition);
     }
+    super::leases::clear_cancelled_holds(&mut tx).await?;
+    tx.commit().await?;
     load(db, rollout_id).await
 }
 
+pub(super) mod auto;
 mod batch;
-mod web;
+mod cadence;
+#[cfg(test)]
+pub(crate) use cadence::reason as cadence_reason;
+pub(super) mod web;
+mod worker;
 pub(crate) use web::{
     cancel_rollout, create_rollout, get_rollout, list_rollouts, resume_rollout, step_rollout,
 };
+pub(crate) use worker::spawn;
 
 #[cfg(test)]
 mod tests {
@@ -627,6 +685,155 @@ mod tests {
             Decision::Dispatch { device_id: 4 }
         );
         id
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_version_mismatch_allows_the_next_attempt() {
+        for (linked, restart) in [(true, false), (false, false), (true, true), (false, true)] {
+            let db = pool().await;
+            let id = started_rollout(&db).await;
+            let held = attempt(&db, 4, "held").await;
+            let unrelated = attempt(&db, 1, "held").await;
+            let interrupted = attempt(&db, 2, "failed").await;
+            sqlx::query("UPDATE firmware_attempts SET outcome='interrupted_by_restart' WHERE id=?")
+                .bind(interrupted)
+                .execute(&db)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE firmware_attempts SET outcome='version_mismatch' WHERE id=?")
+                .bind(held)
+                .execute(&db)
+                .await
+                .unwrap();
+            record_result(
+                &db,
+                id,
+                4,
+                linked.then_some(held),
+                false,
+                Some("version_mismatch"),
+            )
+            .await
+            .unwrap();
+            if !linked {
+                sqlx::raw_sql(
+                    "INSERT INTO users(id,username,password_hash,role) VALUES (1,'operator','','admin');
+                     INSERT INTO hardware_keys(id,user_id,credential_id,public_key_sec1,label)
+                       VALUES (1,1,x'01',x'02','key');
+                     INSERT INTO armed_grants(id,plan_digest,window_key,key_id,user_id,sign_count,armed_at,expires_at)
+                       VALUES (1,'digest','verify',1,1,1,1,10);",
+                ).execute(&db).await.unwrap();
+                sqlx::query("INSERT INTO armed_grant_dispatch_bindings(grant_id,job_kind,job_id) VALUES (1,'firmware_rollout',?)")
+                    .bind(id).execute(&db).await.unwrap();
+                sqlx::query("UPDATE firmware_attempts SET grant_id=1 WHERE id=?")
+                    .bind(held)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+            let pending = || {
+                sqlx::query_scalar::<_, bool>(concat!(
+                    "SELECT ",
+                    super::super::leases::pending_firmware_recovery!("?1")
+                ))
+            };
+            assert!(pending().bind(4).fetch_one(&db).await.unwrap());
+            if restart {
+                sqlx::query("UPDATE firmware_rollouts SET status='cancelled' WHERE id=?")
+                    .bind(id)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                super::super::leases::reconcile(&db).await.unwrap();
+            } else {
+                assert_eq!(cancel(&db, id).await.unwrap().status, Status::Cancelled);
+            }
+            let cleared = Attempt::load(&db, held).await.unwrap();
+            assert_eq!(cleared.state, AttemptState::Failed);
+            assert_eq!(cleared.outcome.as_deref(), Some("held_cancelled"));
+            assert_eq!(
+                Attempt::load(&db, unrelated).await.unwrap().state,
+                AttemptState::Held
+            );
+            assert!(pending().bind(2).fetch_one(&db).await.unwrap());
+            let eligible = !pending().bind(4).fetch_one(&db).await.unwrap();
+            let next = create(
+                &db,
+                "verify",
+                9_999,
+                1,
+                &evidence(),
+                &HashSet::new(),
+                fleet(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                next_dispatch(&db, next, 100, false, eligible)
+                    .await
+                    .unwrap(),
+                Decision::Dispatch { device_id: 4 }
+            );
+            let new_attempt = attempt(&db, 4, "eligible").await;
+            assert_ne!(new_attempt, held);
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_fails_activation_and_holds_rollout_once() {
+        let db = pool().await;
+        let id = started_rollout(&db).await;
+        let active = attempt(&db, 4, "activating").await;
+        sqlx::query(
+            "UPDATE firmware_rollout_devices SET attempt_id=? WHERE rollout_id=? AND device_id=4",
+        )
+        .bind(active)
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO queue_jobs VALUES(1,'firmware-attempt-1','1','claimed',0,0);
+            INSERT INTO queue_site_leases VALUES('1',1,'firmware-attempt-1',1000,1);",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            crate::firmware::leases::reconcile(&db).await.unwrap();
+        }
+        let rollout = load(&db, id).await.unwrap();
+        assert_eq!(rollout.status, Status::Held);
+        assert_eq!(
+            rollout.held_reason.as_deref(),
+            Some("interrupted_by_restart")
+        );
+        assert_eq!(rollout.held_device_id, Some(4));
+        let failed = Attempt::load(&db, active).await.unwrap();
+        assert_eq!(failed.state, AttemptState::Failed);
+        assert_eq!(failed.outcome.as_deref(), Some("interrupted_by_restart"));
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT status FROM firmware_rollout_devices WHERE attempt_id=?"
+            )
+            .bind(active)
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            "held"
+        );
+        assert!(matches!(
+            resume(&db, id, "resume").await,
+            Err(RolloutError::Transition)
+        ));
+        assert!(
+            crate::firmware::leases::Recovery::pending(&db, active)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM audit_events WHERE action='firmware.attempt.interrupted_by_restart'").fetch_one(&db).await.unwrap(),1);
+        attempt(&db, 4, "eligible").await;
     }
 
     #[tokio::test]
@@ -737,6 +944,73 @@ mod tests {
         )
         .await;
         assert!(matches!(err, Err(RolloutError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn unproven_tachyon_models_are_not_members_and_do_not_stop_the_queue() {
+        let pool = pool().await;
+        let unproven = [
+            "TNA-303L-65",
+            "TNA-303L-65-LIB",
+            "TNA-305A",
+            "TNA-305X",
+            "TNS-100",
+        ];
+        let mut targets = vec![target(1, 1, Kind::Cpe, "192.0.2.10")];
+        let mut proof = evidence();
+        for (id, model) in (10..).zip(unproven) {
+            let mut gated = target(id, 1, Kind::Cpe, &format!("192.0.2.{id}"));
+            gated.model = model.into();
+            assert!(!family_proven(&gated, false), "{model}");
+            assert!(family_proven(&gated, true), "{model} in bench mode");
+            proof.push(Evidence {
+                model: model.into(),
+                ..evidence().remove(0)
+            });
+            targets.push(gated);
+        }
+        let id = create(&pool, "w", 9_999, 1, &proof, &HashSet::new(), targets)
+            .await
+            .unwrap();
+        let members: Vec<i64> = sqlx::query_scalar(
+            "SELECT device_id FROM firmware_rollout_devices WHERE rollout_id=? ORDER BY position",
+        )
+        .bind(id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(members, vec![1]);
+        assert_eq!(
+            next_dispatch(&pool, id, 100, false, true).await.unwrap(),
+            Decision::Dispatch { device_id: 1 }
+        );
+        let attempt_id = attempt(&pool, 1, "succeeded").await;
+        record_result(&pool, id, 1, Some(attempt_id), true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            next_dispatch(&pool, id, 100, false, true).await.unwrap(),
+            Decision::Complete
+        );
+
+        let only_unproven = {
+            let mut gated = target(20, 1, Kind::Cpe, "192.0.2.20");
+            gated.model = "TNA-303L-65".into();
+            vec![gated]
+        };
+        assert!(matches!(
+            create(
+                &pool,
+                "w2",
+                9_999,
+                1,
+                &proof,
+                &HashSet::new(),
+                only_unproven
+            )
+            .await,
+            Err(RolloutError::Empty)
+        ));
     }
 
     #[tokio::test]

@@ -1,100 +1,56 @@
 use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use axum::{Json, http::StatusCode};
 use jiff::Timestamp;
-use tokio::time::Instant;
+use sha2::{Digest, Sha256};
 
-use crate::read_contract::{ExpectedIdentity, Fingerprint, ReadOutcome, Role, Target};
+use crate::read_contract::{ExpectedIdentity, Fingerprint, ReadOutcome, Role};
 
 use super::super::{
     Store,
     attempt::Attempt,
-    eligibility::{Approval, Candidate, check_eligibility},
+    eligibility::{Approval, Candidate, check_eligibility, has_attempt_driver},
+    protocol::Step,
 };
 use super::{
-    Context, DEVICE_TIMEOUT, Device, DeviceSecret, Dispatch, STAGE_TIMEOUT, WriteGate,
+    Context, DEVICE_TIMEOUT, Device, DeviceSecret, Dispatch, STAGE_TIMEOUT,
     activate::{ActivateDispatch, ActivateError, RunningVersion},
     internal,
     reconnect::{ReconnectPolicy, wait_for_reconnect},
     stage::{DispatchReply, StageDispatch, StageError, StagingState},
-    stopped,
+    vendor::Protocol,
 };
 
-/// Revalidate Global Stop, the scheduled window bounds, and the bound
-/// admin grant immediately before a mutating write is sent. Callers must
-/// not use this for read-only reconciliation after `activate` was sent.
-pub(super) async fn write_gate_allows(
-    database: &sqlx::SqlitePool,
-    gate: &WriteGate,
-    now_utc_ms: i64,
-) -> bool {
-    if stopped(database).await.unwrap_or(true) {
-        return false;
+#[cfg(test)]
+use super::gate::WriteGate;
+pub(super) use super::gate::{WritePhase, write_gate_allows};
+
+pub(crate) fn plan_digest(
+    device_id: i64,
+    sha256: &str,
+    model: &str,
+    running_version: &str,
+    target_version: &str,
+) -> String {
+    let canonical = format!(
+        "firmware_attempt:v1:{device_id}:{sha256}:{model}:{running_version}:{target_version}"
+    );
+    let digest = Sha256::digest(canonical.as_bytes());
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(encoded, "{byte:02x}");
     }
-    if gate.start_utc_ms.is_some_and(|start| now_utc_ms < start) {
-        return false;
-    }
-    if gate
-        .cutoff_utc_ms
-        .is_some_and(|cutoff| now_utc_ms >= cutoff)
-    {
-        return false;
-    }
-    let Ok(mut conn) = database.acquire().await else {
-        return false;
-    };
-    if let Some(rollout_id) = gate.rollout_id {
-        let rollout_row: Option<(String, String, String, i64, Option<i64>, i64)> = sqlx::query_as(
-            "SELECT status, plan_digest, window_key, scheduled, start_utc_ms, cutoff_utc_ms \
-             FROM firmware_rollouts WHERE id=?",
-        )
-        .bind(rollout_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .unwrap_or(None);
-        let Some((
-            status,
-            db_plan_digest,
-            db_window_key,
-            scheduled,
-            db_start_utc_ms,
-            db_cutoff_utc_ms,
-        )) = rollout_row
-        else {
-            return false;
-        };
-        if status != "running"
-            || db_plan_digest != gate.plan_digest
-            || db_window_key != gate.window_key
-        {
-            return false;
-        }
-        if scheduled != 0
-            && !db_start_utc_ms
-                .is_some_and(|start| start <= now_utc_ms && now_utc_ms < db_cutoff_utc_ms)
-        {
-            return false;
-        }
-        crate::arming::rollout_grant_is_active(
-            &mut conn,
-            &gate.plan_digest,
-            &gate.window_key,
-            rollout_id,
-        )
-        .await
-        .unwrap_or(false)
-    } else {
-        crate::arming::grant_is_active_by_id(&mut conn, gate.grant_id)
-            .await
-            .unwrap_or(false)
-    }
+    encoded
 }
 
 pub(super) struct Preflighted {
     pub(super) context: Context,
+    pub(super) protocol: Protocol,
     pub(super) fresh: ReadOutcome,
     pub(super) model: String,
     pub(super) firmware: String,
@@ -104,19 +60,31 @@ pub(super) struct Preflighted {
     pub(super) path: PathBuf,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Keep pinned identity, live poll, approval, and artifact checks in one reviewable flow"
-)]
-pub(super) async fn preflight_device(
+pub(super) async fn device_context(
     store: &Store,
     device_id: i64,
-    sha256: &str,
-    frozen_versions: Option<(&str, &str)>,
-) -> Result<Preflighted, (StatusCode, Json<serde_json::Value>)> {
-    let device = sqlx::query_as::<_, Device>("SELECT ip, model, role, verified_serial, pinned_fingerprint, secret_id, secret_version FROM devices WHERE id=? AND vendor='tachyon' COLLATE NOCASE")
+) -> Result<Context, (StatusCode, Json<serde_json::Value>)> {
+    let device = sqlx::query_as::<_, Device>("SELECT ip, lower(vendor) AS vendor, model, role, verified_serial, pinned_fingerprint, secret_id, secret_version FROM devices WHERE id=?")
         .bind(device_id).fetch_optional(&store.database).await.map_err(internal)?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(serde_json::json!({"detail":"Tachyon device not found."}))))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(serde_json::json!({"detail":"Device not found."}))))?;
+    #[cfg(feature = "bench")]
+    let guest = if device.vendor == "mikrotik" && !store.dev_firmware_bench
+        && device.model == "CHR" && device.role == "router" && device.ip == "127.0.0.1"
+        && sqlx::query_scalar::<_,bool>(
+            "SELECT pin_transport='ssh' AND pin_approved_at IS NOT NULL AND pending_fingerprint IS NULL
+             AND parent_device_id IS NULL FROM devices WHERE id=? AND pinned_fingerprint=?")
+            .bind(device_id)
+            .bind(device.pinned_fingerprint.as_deref())
+            .fetch_optional(&store.database).await.map_err(internal)? == Some(true)
+    {crate::mikrotik::firmware::endpoint()} else {None};
+    #[cfg(not(feature = "bench"))]
+    let guest: Option<SocketAddr> = None;
+    if !has_attempt_driver(&device.vendor) && guest.is_none() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"This vendor has no enabled firmware driver."})),
+        ));
+    }
     let pin: Fingerprint = device
         .pinned_fingerprint
         .as_deref()
@@ -151,7 +119,10 @@ pub(super) async fn preflight_device(
         )
     })?;
     let address = SocketAddr::new(address_ip, 443);
+    #[cfg(feature = "bench")]
+    let address = guest.unwrap_or(address);
     let role = match device.role.as_str() {
+        "router" if guest.is_some() => Role::Router,
         "ap" => Role::Ap,
         "cpe" => Role::Cpe,
         _ => {
@@ -166,27 +137,87 @@ pub(super) async fn preflight_device(
         role,
         verified_serial: device.verified_serial.clone(),
     };
-    let context = Context {
+    Ok(Context {
         address,
+        vendor: device.vendor,
         pin,
         expected,
         secret,
-    };
-    let credential = context.credential();
-    let read_target = Target {
-        address,
-        approved_pin: Some(pin),
-        expected: &context.expected,
-        deadline: Instant::now() + DEVICE_TIMEOUT,
-    };
-    let fresh = crate::tachyon::poll(read_target, &credential)
+        secret_id: device.secret_id,
+        secret_version: device.secret_version,
+    })
+}
+
+pub(in crate::firmware) async fn head_is_eligible(
+    store: &Store,
+    rollout_id: i64,
+    device_id: i64,
+    sha256: &str,
+    starting_version: &str,
+    target_version: &str,
+) -> bool {
+    if let Err((status, Json(body))) = preflight_device(
+        store,
+        device_id,
+        sha256,
+        Some((starting_version, target_version)),
+    )
+    .await
+    {
+        let reason = body["detail"]
+            .as_str()
+            .unwrap_or("Firmware preflight failed.");
+        tracing::warn!(
+            rollout_id,
+            device_id,
+            status = status.as_u16(),
+            reason,
+            "firmware preflight rejected"
+        );
+        return false;
+    }
+    true
+}
+
+async fn exact_approval(
+    database: &sqlx::SqlitePool,
+    context: &Context,
+    identity: &crate::read_contract::Identity,
+    sha256: &str,
+) -> Result<(String, i64, String), (StatusCode, Json<serde_json::Value>)> {
+    sqlx::query_as::<_, (String, i64, String)>("SELECT a.filename, a.size, p.target_version FROM firmware_artifacts a JOIN firmware_approvals p USING(sha256) WHERE a.sha256=? AND p.vendor=? AND p.model=? AND p.running_version=?")
+        .bind(sha256).bind(&context.vendor).bind(&identity.model).bind(&identity.firmware).fetch_optional(database).await.map_err(internal)?
+        .ok_or_else(|| (StatusCode::CONFLICT, Json(serde_json::json!({"detail":"No exact firmware approval matches the fresh device identity."}))))
+}
+
+pub(super) async fn preflight_device(
+    store: &Store,
+    device_id: i64,
+    sha256: &str,
+    frozen_versions: Option<(&str, &str)>,
+) -> Result<Preflighted, (StatusCode, Json<serde_json::Value>)> {
+    if super::super::leases::blocks_firmware_preflight(&store.database, device_id)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({"detail":"Fresh authenticated device read failed."})),
-            )
-        })?;
+        .map_err(internal)?
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"Firmware work or recovery blocks this device."})),
+        ));
+    }
+    let context = device_context(store, device_id).await?;
+    if context.vendor == "mikrotik" && frozen_versions.is_some() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"RouterOS bench attempts are manual only."})),
+        ));
+    }
+    let (fresh, _) = context.read_vendor(DEVICE_TIMEOUT).await.map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"detail":"Fresh authenticated device read failed."})),
+        )
+    })?;
     let ReadOutcome::Verified {
         identity,
         observed_at,
@@ -197,9 +228,8 @@ pub(super) async fn preflight_device(
             Json(serde_json::json!({"detail":"Device identity is not verified."})),
         ));
     };
-    let (filename, size, target_version) = sqlx::query_as::<_, (String, i64, String)>("SELECT a.filename, a.size, p.target_version FROM firmware_artifacts a JOIN firmware_approvals p USING(sha256) WHERE a.sha256=? AND p.vendor='tachyon' AND p.model=? AND p.running_version=?")
-        .bind(sha256).bind(&identity.model).bind(&identity.firmware).fetch_optional(&store.database).await.map_err(internal)?
-        .ok_or_else(|| (StatusCode::CONFLICT, Json(serde_json::json!({"detail":"No exact firmware approval matches the fresh device identity."}))))?;
+    let (filename, size, target_version) =
+        exact_approval(&store.database, &context, identity, sha256).await?;
     if frozen_versions
         .is_some_and(|(starting, target)| starting != identity.firmware || target != target_version)
     {
@@ -210,8 +240,9 @@ pub(super) async fn preflight_device(
             ),
         ));
     }
+    let protocol = context.protocol(identity, &target_version, sha256, store.dev_firmware_bench)?;
     let approval = Approval {
-        vendor: "tachyon".into(),
+        vendor: context.vendor.clone(),
         model: identity.model.clone(),
         sha256: sha256.to_owned(),
         starting_version: identity.firmware.clone(),
@@ -241,11 +272,14 @@ pub(super) async fn preflight_device(
             Json(serde_json::json!({"detail":"Approved image is unavailable."})),
         ));
     }
-    let model = identity.model.clone();
-    let firmware = identity.firmware.clone();
-    let observed_at = *observed_at;
+    let (model, firmware, observed_at) = (
+        identity.model.clone(),
+        identity.firmware.clone(),
+        *observed_at,
+    );
     Ok(Preflighted {
         context,
+        protocol,
         fresh,
         model,
         firmware,
@@ -256,52 +290,95 @@ pub(super) async fn preflight_device(
     })
 }
 
+impl Dispatch {
+    fn stage_gate_error(&self) -> StageError {
+        self.gate
+            .weather_hold
+            .get()
+            .map_or(StageError::Dispatch, |reason| StageError::Weather(reason))
+    }
+
+    fn activate_gate_error(&self) -> ActivateError {
+        self.gate
+            .weather_hold
+            .get()
+            .map_or(ActivateError::Held, |reason| ActivateError::Weather(reason))
+    }
+}
+
 impl StageDispatch for Dispatch {
+    fn vendor(&self) -> &str {
+        &self.context.vendor
+    }
+
     async fn dispatch_stage(
         &self,
-        _attempt: &Attempt,
+        attempt: &Attempt,
         artifact: &Path,
     ) -> Result<DispatchReply, StageError> {
+        if !matches!(self.protocol, Protocol::Tachyon) {
+            let sent = AtomicBool::new(false);
+            return match self
+                .native_step(
+                    attempt,
+                    Step::Upload {
+                        artifact,
+                        filename: &self.filename,
+                    },
+                    WritePhase::Start,
+                    &sent,
+                )
+                .await
+            {
+                Ok(_) => Ok(DispatchReply::Accepted),
+                Err(_) if sent.load(Ordering::Relaxed) => Ok(DispatchReply::LostReply),
+                Err(_) => Err(self.stage_gate_error()),
+            };
+        }
         let (session, _) = self
             .context
             .connect_with_timeout(STAGE_TIMEOUT)
             .await
             .map_err(|_| StageError::Dispatch)?;
+        let phase = if self.stage_started.load(Ordering::Relaxed) {
+            WritePhase::Continue
+        } else {
+            WritePhase::Start
+        };
         if !write_gate_allows(
             &self.database,
             &self.gate,
             Timestamp::now().as_millisecond(),
+            phase,
         )
         .await
         {
-            return Err(StageError::Dispatch);
+            return Err(self.stage_gate_error());
         }
+        self.stage_started.store(true, Ordering::Relaxed);
         match session.stage(artifact, &self.filename).await {
             Ok(()) => Ok(DispatchReply::Accepted),
             Err(_) => Ok(DispatchReply::LostReply),
         }
     }
     async fn read_staging(&self, attempt: &Attempt) -> Result<StagingState, StageError> {
-        let Ok((session, _)) = self.context.connect().await else {
-            return Ok(StagingState::Unreadable);
-        };
-        let Ok(banks) = session.bootbank().await else {
-            return Ok(StagingState::Unreadable);
-        };
-        Ok(
-            if banks.active.firmux == attempt.target_version
-                || banks.backup.firmux == attempt.target_version
-            {
-                StagingState::Staged
-            } else {
-                StagingState::NotStaged
-            },
-        )
+        Ok(self.read_staging_state(&attempt.target_version).await)
     }
 }
 
 impl ActivateDispatch for Dispatch {
     async fn dispatch_activation(&self, attempt: &Attempt) -> Result<DispatchReply, ActivateError> {
+        if !matches!(self.protocol, Protocol::Tachyon) {
+            let sent = AtomicBool::new(false);
+            return match self
+                .native_step(attempt, Step::Activate, WritePhase::Continue, &sent)
+                .await
+            {
+                Ok(_) => Ok(DispatchReply::Accepted),
+                Err(_) if sent.load(Ordering::Relaxed) => Ok(DispatchReply::LostReply),
+                Err(_) => Err(self.activate_gate_error()),
+            };
+        }
         let (session, _) = self
             .context
             .connect()
@@ -314,90 +391,130 @@ impl ActivateDispatch for Dispatch {
             &self.database,
             &self.gate,
             Timestamp::now().as_millisecond(),
+            WritePhase::Continue,
         )
         .await
         {
-            return Err(ActivateError::Held);
+            return Err(self.activate_gate_error());
         }
-        let _ = attempt;
+        *self
+            .pre_update_uptime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = session.uptime;
         match session.activate().await {
             Ok(()) => Ok(DispatchReply::Accepted),
             Err(_) => Ok(DispatchReply::LostReply),
         }
     }
-    async fn dispatch_reboot(&self, _attempt: &Attempt) -> Result<DispatchReply, ActivateError> {
-        let (session, _) = self
-            .context
-            .connect()
-            .await
-            .map_err(|_| ActivateError::Dispatch)?;
-        // Revalidate immediately before the mutating reboot write. If
-        // refused, the staged activation stays ambiguous and cleanly
-        // held; read-only reconciliation elsewhere stays ungated.
-        if !write_gate_allows(
-            &self.database,
-            &self.gate,
-            Timestamp::now().as_millisecond(),
-        )
-        .await
-        {
-            return Err(ActivateError::Held);
+    async fn dispatch_reboot(&self, attempt: &Attempt) -> Result<DispatchReply, ActivateError> {
+        if matches!(self.protocol, Protocol::Tachyon) {
+            return Ok(DispatchReply::Accepted);
         }
-        match session.reboot().await {
-            Ok(()) => Ok(DispatchReply::Accepted),
-            Err(_) => Ok(DispatchReply::LostReply),
+        let sent = AtomicBool::new(false);
+        match self
+            .native_step(attempt, Step::Reboot, WritePhase::Recovery, &sent)
+            .await
+        {
+            Ok(_) => Ok(DispatchReply::Accepted),
+            Err(_) if sent.load(Ordering::Relaxed) => Ok(DispatchReply::Accepted),
+            Err(_) => Err(ActivateError::Held),
         }
     }
+
     async fn read_staging(&self, attempt: &Attempt) -> Result<StagingState, ActivateError> {
-        let Ok((session, _)) = self.context.connect().await else {
-            return Ok(StagingState::Unreadable);
-        };
-        let Ok(banks) = session.bootbank().await else {
-            return Ok(StagingState::Unreadable);
-        };
-        Ok(
-            if banks.active.firmux == attempt.target_version
-                || banks.backup.firmux == attempt.target_version
-            {
-                StagingState::Staged
-            } else {
-                StagingState::NotStaged
-            },
-        )
+        Ok(self.read_staging_state(&attempt.target_version).await)
     }
     async fn wait_reconnect(&self, attempt: &Attempt) -> Result<(), ActivateError> {
-        let policy = ReconnectPolicy::for_firmware(
+        let policy = ReconnectPolicy::for_vendor(
+            &self.context.vendor,
             &attempt.starting_version,
             self.context.address.ip().is_loopback(),
         );
-        wait_for_reconnect(self.context.address, policy, || async {
-            self.context.connect().await.is_ok()
+        let baseline = *self
+            .pre_update_uptime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        wait_for_reconnect(self.context.address, policy, baseline, || async {
+            if matches!(self.protocol, Protocol::Tachyon) {
+                self.connect_after_flash(attempt)
+                    .await
+                    .map(|(session, _, _)| super::reconnect::Observation::Uptime(session.uptime))
+            } else {
+                self.context
+                    .read_vendor_identity()
+                    .await
+                    .map(|identity| {
+                        super::reconnect::Observation::TargetRunning(
+                            super::super::protocol::version::matches(
+                                &self.context.vendor,
+                                &attempt.target_version,
+                                &identity.firmware,
+                            ),
+                        )
+                    })
+                    .map_err(|error| match error {
+                        crate::read_contract::ReadError::CertificateChanged => {
+                            crate::read_contract::ReadError::IdentityMismatch
+                        }
+                        error => error,
+                    })
+            }
         })
         .await
-        .map_err(|()| ActivateError::Held)
+        .map_err(|()| ActivateError::Held)?;
+        self.record_reboot_proof();
+        Ok(())
     }
     async fn read_running_version_fresh(
         &self,
-        _attempt: &Attempt,
+        attempt: &Attempt,
     ) -> Result<RunningVersion, ActivateError> {
-        match self.context.connect().await {
-            Ok((_, identity)) => Ok(RunningVersion::Verified {
-                model: identity.model,
-                version: identity.firmware,
-                observed_at: Timestamp::now(),
-            }),
+        let identity = if !matches!(self.protocol, Protocol::Tachyon) {
+            if attempt.state == super::super::attempt::State::Verifying {
+                self.native_step(
+                    attempt,
+                    Step::Verify,
+                    WritePhase::Recovery,
+                    &AtomicBool::new(false),
+                )
+                .await
+            } else {
+                self.context.read_vendor_identity().await
+            }
+        } else if attempt.state == super::super::attempt::State::Verifying {
+            self.verify_after_flash(attempt).await
+        } else {
+            self.context.connect().await.map(|(_, identity)| identity)
+        };
+        match identity {
+            Ok(mut identity) => {
+                if !matches!(self.protocol, Protocol::Tachyon)
+                    && super::super::protocol::version::matches(
+                        &self.context.vendor,
+                        &attempt.target_version,
+                        &identity.firmware,
+                    )
+                {
+                    identity.firmware.clone_from(&attempt.target_version);
+                }
+                Ok(RunningVersion::Verified {
+                    model: identity.model,
+                    version: identity.firmware,
+                    observed_at: Timestamp::now(),
+                })
+            }
             Err(_) => Ok(RunningVersion::Unreadable),
         }
     }
 }
 
 #[cfg(test)]
-mod gate_tests {
-    use super::write_gate_allows;
-    use crate::firmware::dispatch::WriteGate;
+pub(super) mod gate_tests {
+    use super::WriteGate;
+    use super::{WritePhase, write_gate_allows};
     use sqlx::SqlitePool;
 
-    async fn fixture() -> (SqlitePool, WriteGate, i64) {
+    pub(in crate::firmware::dispatch) async fn fixture() -> (SqlitePool, WriteGate, i64) {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         crate::bootstrap::storage::MIGRATIONS
             .run(&pool)
@@ -428,7 +545,7 @@ mod gate_tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id, job_id) VALUES (?, 7)")
+        sqlx::query("INSERT INTO armed_grant_dispatch_bindings (grant_id, job_kind, job_id) VALUES (?, 'firmware_rollout', 7)")
             .bind(grant_id)
             .execute(&pool)
             .await
@@ -442,6 +559,8 @@ mod gate_tests {
         .await
         .unwrap();
         let gate = WriteGate {
+            weather: crate::weather::Guard::default(),
+            weather_hold: std::sync::OnceLock::new(),
             plan_digest: digest,
             window_key: "sched:w".into(),
             rollout_id: Some(7),
@@ -453,34 +572,51 @@ mod gate_tests {
     }
 
     #[tokio::test]
+    async fn weather_blocks_new_writes_but_allows_active_recovery() {
+        let (pool, gate, _) = fixture().await;
+        sqlx::query("INSERT INTO settings VALUES ('weather_check_enabled', 'true')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await);
+        assert!(!write_gate_allows(&pool, &gate, 10_500, WritePhase::Continue).await);
+        assert!(
+            gate.weather_hold
+                .get()
+                .is_some_and(|reason| reason.contains("ZIP"))
+        );
+        assert!(write_gate_allows(&pool, &gate, 10_500, WritePhase::Recovery).await);
+    }
+
+    #[tokio::test]
     async fn gate_enforces_start_cutoff_demotion_revocation_and_stop() {
         let (pool, gate, user_id) = fixture().await;
         // 02:59 CT equivalent: before start refuses; exact start allows.
-        assert!(!write_gate_allows(&pool, &gate, 9_999).await);
-        assert!(write_gate_allows(&pool, &gate, 10_000).await);
+        assert!(!write_gate_allows(&pool, &gate, 9_999, WritePhase::Start).await);
+        assert!(write_gate_allows(&pool, &gate, 10_000, WritePhase::Start).await);
         // Effective cutoff (03:45 CT with the 15-minute reserve): refuses.
-        assert!(write_gate_allows(&pool, &gate, 12_699).await);
-        assert!(!write_gate_allows(&pool, &gate, 12_700).await);
+        assert!(write_gate_allows(&pool, &gate, 12_699, WritePhase::Start).await);
+        assert!(!write_gate_allows(&pool, &gate, 12_700, WritePhase::Start).await);
         // Demotion between stage and activate blocks the next write.
         sqlx::query("UPDATE users SET role='viewer' WHERE id=?")
             .bind(user_id)
             .execute(&pool)
             .await
             .unwrap();
-        assert!(!write_gate_allows(&pool, &gate, 10_500).await);
+        assert!(!write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await);
         sqlx::query("UPDATE users SET role='admin' WHERE id=?")
             .bind(user_id)
             .execute(&pool)
             .await
             .unwrap();
-        assert!(write_gate_allows(&pool, &gate, 10_500).await);
+        assert!(write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await);
         // Revocation blocks.
         sqlx::query("UPDATE armed_grants SET revoked_at=unixepoch() WHERE id=?")
             .bind(gate.grant_id)
             .execute(&pool)
             .await
             .unwrap();
-        assert!(!write_gate_allows(&pool, &gate, 10_500).await);
+        assert!(!write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await);
         // Global Stop blocks even an otherwise valid gate.
         sqlx::query("UPDATE armed_grants SET revoked_at=NULL WHERE id=?")
             .bind(gate.grant_id)
@@ -493,13 +629,31 @@ mod gate_tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(!write_gate_allows(&pool, &gate, 10_500).await);
+        assert!(!write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await);
+    }
+
+    #[tokio::test]
+    async fn started_flash_can_finish_after_cutoff_and_grant_expiry() {
+        let (pool, gate, _) = fixture().await;
+        assert!(write_gate_allows(&pool, &gate, 12_699, WritePhase::Start).await);
+        sqlx::query("UPDATE armed_grants SET armed_at=1, expires_at=2")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(!write_gate_allows(&pool, &gate, 12_700, WritePhase::Start).await);
+        assert!(write_gate_allows(&pool, &gate, 12_700, WritePhase::Continue).await);
+        sqlx::query("UPDATE armed_grants SET revoked_at=unixepoch()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!write_gate_allows(&pool, &gate, 12_700, WritePhase::Continue).await);
     }
 
     #[tokio::test]
     async fn cancelling_or_holding_rollout_blocks_gate_even_with_active_grant() {
         let (pool, gate, _user_id) = fixture().await;
-        assert!(write_gate_allows(&pool, &gate, 10_500).await);
+        assert!(write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await);
         for status in ["cancelled", "held"] {
             sqlx::query("UPDATE firmware_rollouts SET status=? WHERE id=7")
                 .bind(status)
@@ -507,7 +661,7 @@ mod gate_tests {
                 .await
                 .unwrap();
             assert!(
-                !write_gate_allows(&pool, &gate, 10_500).await,
+                !write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await,
                 "rollout status {status} must block the gate"
             );
         }
@@ -515,6 +669,6 @@ mod gate_tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(write_gate_allows(&pool, &gate, 10_500).await);
+        assert!(write_gate_allows(&pool, &gate, 10_500, WritePhase::Start).await);
     }
 }

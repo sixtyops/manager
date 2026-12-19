@@ -26,7 +26,7 @@ pub(super) async fn inventory(root: &TempDir) -> (Inventory, InventoryActor, i64
     store.verify(&key, &Admin::for_test()).await.unwrap();
 
     let inventory = Inventory::new(store, watch::channel(()).0);
-    let actor = InventoryActor::for_test();
+    let actor = InventoryActor::admin_for_test();
     let site = SiteFields {
         name: Some("Test site".into()),
         location: None,
@@ -102,7 +102,7 @@ async fn device_changes_commit_one_audit_event_each() {
     .await
     .unwrap();
     let expected = ["device.created", "device.updated", "device.deleted"]
-        .map(|action| ("test-operator".into(), action.into(), id.to_string()));
+        .map(|action| ("test-admin".into(), action.into(), id.to_string()));
     assert_eq!(audit, expected);
     database.close().await;
 }
@@ -129,11 +129,11 @@ async fn apply_location(inventory: &Inventory, device_id: i64, location: &str) {
         .begin_with("BEGIN IMMEDIATE")
         .await
         .unwrap();
-    crate::snapshots::apply_snmp_location(
+    crate::snapshots::apply_radio_identity(
         &mut tx,
         device_id,
         "tachyon",
-        &serde_json::json!({"services": {"snmp": {"location": location}}}),
+        &serde_json::json!({"system":{"name":"ridge-ap"}, "services": {"snmp": {"location": location}}}),
     )
     .await
     .unwrap();
@@ -253,6 +253,10 @@ async fn snmp_location_syncs_unassigned_device_and_flags_explicit_site_mismatch(
     assert_eq!(
         topology.devices[&explicit].observed_snmp_location,
         Some("Radio Tower TX".into())
+    );
+    assert_eq!(
+        topology.devices[&explicit].hostname.as_deref(),
+        Some("ridge-ap")
     );
     assert!(topology.devices[&explicit].snmp_location_mismatch);
     assert!(!topology.devices[&unassigned].snmp_location_mismatch);
@@ -382,22 +386,42 @@ async fn malformed_approved_fingerprint_is_rejected_without_create() {
 }
 
 #[tokio::test]
-async fn non_admin_operator_with_approved_fingerprint_on_create_is_forbidden() {
+async fn operator_can_edit_metadata_but_cannot_create_delete_or_rotate_credentials() {
     let root = tempfile::tempdir().unwrap();
-    let (inventory, actor, _site_id) = inventory(&root).await;
-    let database = &inventory.store.database;
-    let mut input = minimal_device([192, 0, 2, 75]);
-    input.approved_fingerprint = Some("ef".repeat(32));
-    let result = inventory
-        .change(&actor, Change::SaveDevice(None, input))
-        .await;
-    assert!(matches!(result, Err(InventoryError::Forbidden)));
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
-        .fetch_one(database)
+    let (inventory, admin, site_id) = inventory(&root).await;
+    let actor = InventoryActor::for_test();
+    let create = Change::SaveDevice(None, device(site_id));
+    assert!(matches!(
+        inventory.change(&actor, create).await,
+        Err(InventoryError::Forbidden)
+    ));
+
+    let id = inventory
+        .change(&admin, Change::SaveDevice(None, device(site_id)))
         .await
         .unwrap();
-    assert_eq!(count, 0);
-    database.close().await;
+    assert!(matches!(
+        inventory
+            .change(&actor, Change::SaveDevice(Some(id), device(site_id)))
+            .await,
+        Err(InventoryError::Forbidden)
+    ));
+    assert!(matches!(
+        inventory.change(&actor, Change::DeleteDevice(id)).await,
+        Err(InventoryError::Forbidden)
+    ));
+
+    let mut edit = device(site_id);
+    edit.model = Some("updated".into());
+    edit.username = None;
+    edit.password = None;
+    assert_eq!(
+        inventory
+            .change(&actor, Change::SaveDevice(Some(id), edit))
+            .await
+            .unwrap(),
+        id
+    );
 }
 
 #[tokio::test]
@@ -533,4 +557,60 @@ async fn router_parent_is_an_input_error() {
             .await,
         Err(InventoryError::Input)
     ));
+}
+
+#[tokio::test]
+async fn ap_site_edit_moves_inherited_and_unassigned_cpes_but_keeps_separate_sites() {
+    let root = tempfile::tempdir().unwrap();
+    let (inventory, actor, site) = inventory(&root).await;
+    let pool = &inventory.store.database;
+    let ap = inventory
+        .change(&actor, Change::SaveDevice(None, device(site)))
+        .await
+        .unwrap();
+    let mut sites = Vec::new();
+    for name in ["Separate", "Unassigned", "New AP site"] {
+        sites.push(
+            sqlx::query_scalar::<_, i64>("INSERT INTO sites (name) VALUES (?) RETURNING id")
+                .bind(name)
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+        );
+    }
+    let mut children = Vec::new();
+    for (octet, requested) in [(32, Some(sites[0])), (33, None), (34, Some(sites[1]))] {
+        let child = DeviceInput {
+            ip: IpAddr::from([192, 0, 2, octet]),
+            site_id: requested,
+            role: Some(Role::Cpe),
+            parent_device_id: Some(ap),
+            ..device(site)
+        };
+        children.push(
+            inventory
+                .change(&actor, Change::SaveDevice(None, child))
+                .await
+                .unwrap(),
+        );
+    }
+    let child_sites = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT site_id FROM devices WHERE parent_device_id = ? ORDER BY id",
+        )
+        .bind(ap)
+        .fetch_all(pool)
+    };
+    assert_eq!(child_sites().await.unwrap(), [sites[0], site, site]);
+    sqlx::query("UPDATE devices SET site_id = ? WHERE id = ?")
+        .bind(sites[1])
+        .bind(children[2])
+        .execute(pool)
+        .await
+        .unwrap();
+    inventory
+        .change(&actor, Change::SaveDevice(Some(ap), device(sites[2])))
+        .await
+        .unwrap();
+    assert_eq!(child_sites().await.unwrap(), [sites[0], sites[2], sites[2]]);
 }

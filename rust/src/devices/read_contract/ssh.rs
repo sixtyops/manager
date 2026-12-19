@@ -132,6 +132,19 @@ pub(crate) async fn connect(
     target: &Target<'_>,
     credential: &Credential<'_>,
 ) -> Result<Session, ReadError> {
+    connect_with(target, Login::Password(credential)).await
+}
+
+pub(crate) enum Login<'a> {
+    Password(&'a Credential<'a>),
+    #[cfg(feature = "bench")]
+    Key(&'a str, Arc<russh::keys::PrivateKey>),
+}
+
+pub(crate) async fn connect_with(
+    target: &Target<'_>,
+    login: Login<'_>,
+) -> Result<Session, ReadError> {
     let approved = target.approved_pin.ok_or(ReadError::IdentityMismatch)?;
     let deadline = target.deadline;
     timeout_at(deadline, async {
@@ -139,11 +152,23 @@ pub(crate) async fn connect(
         if Instant::now() >= deadline {
             return Err(ReadError::Deadline);
         }
-        if !handle
-            .authenticate_password(credential.username, credential.password)
-            .await?
-            .success()
-        {
+        let auth = match login {
+            Login::Password(credential) => {
+                handle
+                    .authenticate_password(credential.username, credential.password)
+                    .await?
+            }
+            #[cfg(feature = "bench")]
+            Login::Key(user, key) => {
+                handle
+                    .authenticate_publickey(
+                        user,
+                        russh::keys::PrivateKeyWithHashAlg::new(key, None),
+                    )
+                    .await?
+            }
+        };
+        if !auth.success() {
             return Err(ReadError::Authentication);
         }
         Ok(Session { handle, deadline })
@@ -152,11 +177,128 @@ pub(crate) async fn connect(
     .map_err(|_| ReadError::Deadline)?
 }
 
+#[cfg(feature = "bench")]
+pub(crate) fn distinct_users(reader: &str, candidate: &str) -> bool {
+    !candidate.eq_ignore_ascii_case(reader)
+        && [reader, candidate].iter().all(|name| {
+            !name.is_empty()
+                && name.len() <= 64
+                && !name.eq_ignore_ascii_case("admin")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+}
+
 impl Session {
     pub(crate) async fn read(&mut self, command: &'static str) -> Result<String, ReadError> {
         if !READ_COMMANDS.contains(&command) {
             return Err(ReadError::InvalidResponse);
         }
+        self.exec_read(command).await
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) async fn hex_baseline(&mut self) -> Result<[String; 4], ReadError> {
+        Ok([
+            self.exec_read("/system routerboard settings print").await?,
+            self.exec_read("/system package print count-only").await?,
+            self.exec_read("/system package print count-only where name=routeros")
+                .await?,
+            self.exec_read("/interface vlan print count-only where vlan-id=12 and running=yes")
+                .await?,
+        ])
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) async fn account_counts(
+        &mut self,
+        reader: &str,
+        candidate: &str,
+    ) -> Result<[String; 5], ReadError> {
+        if !distinct_users(reader, candidate) {
+            return Err(ReadError::InvalidResponse);
+        }
+        Ok([
+            self.exec_read("/user print count-only").await?,
+            self.exec_read("/user ssh-keys print count-only").await?,
+            self.exec_read(&format!(r#"/user print count-only where name="{reader}""#))
+                .await?,
+            self.exec_read(&format!(
+                r#"/user print count-only where name="{candidate}""#
+            ))
+            .await?,
+            self.exec_read(&format!(
+                r#"/user ssh-keys print count-only where user="{candidate}""#
+            ))
+            .await?,
+        ])
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) async fn running_config(
+        &mut self,
+        marker: &str,
+        interfaces: bool,
+    ) -> Result<String, ReadError> {
+        if !marker
+            .strip_prefix("manager-end-")
+            .is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(ReadError::InvalidResponse);
+        }
+        let command = if interfaces {
+            "/interface export terse"
+        } else {
+            "/export terse"
+        };
+        self.exec_read(&format!(r#"{command}; :put "{marker}""#))
+            .await
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) async fn chr_checks(
+        &mut self,
+        version: &str,
+        staged: bool,
+    ) -> Result<(), ReadError> {
+        let read=self.exec_read(r#":put [/system resource get architecture-name]; :put [/system resource get free-hdd-space]; /system package print count-only; :put [/system package get [find name="routeros"] version]; /file print count-only where name~"npk"; /file print count-only where name="routeros-7.21.5-arm64.npk""#).await?;
+        let lines = read
+            .lines()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>();
+        let count = if staged { "1" } else { "0" };
+        if lines.len() != 6
+            || lines[0] != "arm64"
+            || !lines[1]
+                .parse::<u64>()
+                .is_ok_and(|free| free > if staged { 13_446_249 } else { 26_892_498 })
+            || lines[2] != "1"
+            || lines[3] != version
+            || lines[4] != count
+            || lines[5] != count
+        {
+            return Err(ReadError::IdentityMismatch);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) async fn chr_sftp(&self) -> Result<russh_sftp::client::SftpSession, ReadError> {
+        let channel = self.handle.channel_open_session().await?;
+        channel.request_subsystem(true, "sftp").await?;
+        russh_sftp::client::SftpSession::new(channel.into_stream())
+            .await
+            .map_err(|_| ReadError::Transport)
+    }
+
+    #[cfg(feature = "bench")]
+    pub(crate) async fn chr_reboot(&mut self) -> Result<(), ReadError> {
+        self.exec_read("/system reboot").await.map(drop)
+    }
+
+    async fn exec_read(&mut self, command: &str) -> Result<String, ReadError> {
         timeout_at(self.deadline, async {
             let mut channel = self.handle.channel_open_session().await?;
             channel.exec(true, command).await?;

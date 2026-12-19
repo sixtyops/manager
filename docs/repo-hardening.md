@@ -1,17 +1,6 @@
 # Repository Hardening
 
-**Bottom line:** `main` and the `v*` release tags are protected by GitHub
-repository rulesets. Nobody can force-push or delete `main`, changes land via
-pull request, and **only admins can create or move release tags** — which is
-what the fleet's self-update trusts. This closes the "unprotected trust root"
-critical from the architecture review.
-
-The manager self-updates by checking out a release tag, so whoever can push a
-`v*` tag can ship code to every customer host. Previously `main` had no
-protection and anyone with write access could create a release tag. These
-rulesets, paired with signed-tag verification (`docs/self-update-signing.md`),
-make the release path tamper-resistant: a tag must be both admin-created and
-GPG-signed before any instance will install it.
+GitHub rulesets protect `main` and `v*` tags. Changes land by pull request. Release workflows verify the signed tag before building or publishing.
 
 ## What is enforced
 
@@ -20,8 +9,9 @@ GPG-signed before any instance will install it.
 | Protect main | default branch (`main`) | block deletion, block force-push (non-fast-forward), require pull request (0 approvals) |
 | Protect release tags | `refs/tags/v*` | restrict creation, update, deletion, and force-moves to admins |
 
-- **Require pull request (0 approvals)** enforces "no direct pushes to `main`"
-  without blocking a solo maintainer — you can still open and merge your own PR.
+- GitHub requires a PR but sets the approval count to zero. Only the operator
+  merges after independent review and all [Manager gates](peer-operations-sop.md#review-merge-and-development-release-gates)
+  pass.
 - **Admin bypass** is enabled on both rulesets so a maintainer is never locked
   out in an emergency. Uptime over rigidity; the rules still catch accidents and
   block non-admins by default.
@@ -45,7 +35,7 @@ Defense-in-depth that mirrors the client check: the `release` job in
 `.github/workflows/release.yml` (the source of truth — no copy here) verifies
 the tag is signed by a trusted key and **fails the release** otherwise, so an
 unsigned release at/after the cutover is never published. Keep its `CUTOVER`
-in sync with `MIN_SIGNED_VERSION` in `updater/release_checker.py`.
+in sync with the signed-tag checks in the release workflows.
 
 Two self-hosted-runner constraints shaped the step — don't "simplify" them away:
 

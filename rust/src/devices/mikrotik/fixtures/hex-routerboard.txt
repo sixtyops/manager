@@ -1,0 +1,5 @@
+routerboard: yes
+model: E60iUGS
+serial-number: FixtureHex01
+current-firmware: 7.20.8
+upgrade-firmware: 7.20.8

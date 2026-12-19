@@ -1,82 +1,101 @@
-# UI Principles
+# Operator console principles
 
-**Bottom line: minimize what the operator sees by default, never duplicate signals, never expose individual device management, and never block the dashboard on something we could've cached.** Component patterns (filters, popovers, density, performance) live in `docs/ui-components.md`.
+Manager keeps firmware current and detects config drift. Operators should
+be able to leave an armed plan unattended. Overview should answer three
+questions at a glance.
 
-The frontend is a single server-rendered template (`updater/templates/monitor.html`) — vanilla JS, CSS custom properties on `:root`, no framework, no build step. New UI must reuse existing tokens, helpers, and design language.
+- Is work on track?
+- What will happen in the next maintenance window?
+- Do I need to act?
 
-## Page structure
+See the [North Star](north-star.md) for product goals and
+[rollout logic](rollout-logic.md) for the rules that govern scheduled work.
 
-Three fixed layers, always in this order:
+## Current console
 
-1. **Dashboard** (permanent) — add-devices card, signal/rain-fade chart, fleet-status counts, config-status counts, active-rollout strip when a rollout is in flight. Never changes based on active tab.
-2. **Tabs** (below dashboard) — default open: **Updates**:
-   - **Updates** — current shipped UI has update policies and a safety-defaults
-     override panel. There is no Parallel setting. Weather availability and
-     sample time are shown. Saving or discarding edits must be confirmed before
-     the drawer closes. Live rollout status lives in the status bar.
-   - **Configuration** — configuration policies + drift resolution.
-   - **Devices** — conformity ledger only. Intentional afterthought; one click away, never in the way.
-3. **Persistent status bar** (fixed bottom) — always visible. It shows update status and config conformity. Unsaved Updates changes expose Save and Discard controls and save-result feedback. Paused states show the full reason in a separate notice row, with recovery instructions; manual updates remain available. The queue summary shows its count and next window.
+The [SvelteKit console](../web/src/routes/+page.svelte) opens on Overview.
+Keep the same navigation on phones and laptops. Show actions the signed-in
+role can take. Keep Global Stop accessible across tabs.
 
-## Information hierarchy
+| Tab | Operator task |
+| --- | --- |
+| Overview | Check the next window, firmware progress and config drift. |
+| Fleet | Add radios, verify trust, assign sites and inspect devices. |
+| Firmware | Set family targets, timing and safeguards. Review, arm and track a plan. |
+| Config | Define standards, inspect drift and review fixes. |
+| More | Manage accounts, keys, arming policy and backups. Check activity or sign out. |
 
-- **One canonical place per signal.** If the Name dot encodes health, the Status column shouldn't.
-- **Show contextual info only when it adds something.** Signal-margin badge only renders when AP-reported target exists.
-- **Aggregate at parent rows.** AP leading dot = worst-CPE health. Don't make the operator dig.
-- **Fleet scope, not device scope.** The Devices tab is a conformity ledger. Allowed columns: Name/IP, Model, Firmware (version + state merged), Config (Compliant/Drift), Signal (aggregate per AP), Last seen. Not allowed: per-CPE rows, serial numbers, per-device activity logs, SSH/reboot actions.
+Firmware → Timing uses an On/Off switch for scheduling. It selects the
+browser time zone when no zone is saved. Offer a list for overrides or
+when detection fails. Preserve the saved zone when the operator travels.
 
-## Disclosure progression: default → hover → click
+## Approved Overview design
 
-- **Default = minimum for scanning.** One dot, one number, one icon. No raw dB/mm/% values.
-- **Hover = the full story.** Single reusable `.cpop` popover (defined once, repositioned per trigger) used on chart dots, table cells, and any future hover surface.
-- **Click = navigation or action**, never disclosure. These must not compete — scope hover to the relevant cell, not the whole row.
-- **Touch parity.** `matchMedia('(hover: none)')` switches popovers to tap-to-toggle; `@media (max-width:720px)` snaps to a bottom sheet.
+Use these criteria to review [#1525](https://github.com/sixtyops/manager/pull/1525).
+Check the installed build before describing the forecast or AM/PM labels
+as available.
 
-## Status, color, and copy
+1. **Lead with the maintenance window.** Keep it at the top. When scheduling
+   is off, offer setup there. Otherwise show the date, start, end, zone and
+   cutoff. Default to 12-hour time with AM and PM.
+2. **Show one useful next action.** Guide a new operator to add a radio.
+   Offer plan review for eligible updates. Show armed status or link to
+   progress during a rollout. When work stops, show why and how to proceed.
+   If nothing needs attention, a status is enough.
+3. **Keep config drift visible.** Link the affected field count to the
+   differences. Distinguish unknown results from confirmed compliance.
+   Keep schedule and drift data usable if the fleet refresh fails.
+4. **Keep connectivity secondary.** Outside maintenance windows, show neutral
+   fleet counts. During a window, flag an offline AP, router or switch when
+   it needs attention. Give Global Stop, failed work and recovery priority.
+   An offline CPE alone is always informational. Link to Fleet for details.
 
-- **Three buckets, three colors, three labels** — `green/yellow/red` → **Survives local storms / Survives heavy rain / May drop in heavy rain**. Labels are climate-relative: green = survives the worst storm the auto-detected region sees (the 99.99% rain rate), yellow = survives heavy rain (99.9%) but not that storm, red = below the local heavy-rain line. When a link lacks the inputs for a rain estimate (missing distance/channel), the tier falls back to raw signal strength and **never claims rain resilience**: the popover badge, the Signal filter menu and chips, the AP/switch row-dot titles (worst-of-children), and the chart-legend tally all surface those links under a single **"Signal only — no rain estimate"** label instead of a rain word. The dot/color rule splits by surface: on the *category* surfaces (Signal filter menu, chart-legend row) the entry carries a neutral grey dot; on the *per-device* surfaces (popover badge, AP/switch row dots) the dot keeps its severity color and only the wording drops the rain claim. The label self-hides on the category surfaces when no such links exist, so a normal fleet never sees it. Tokens: `--success`, `--warning`, `--danger-bright` with `*-bg` and `*-text` variants.
-- **Info-blue (`--info*`) is the fourth semantic color, reserved for "scheduled or in progress"** — never for interactive controls. The accent for controls is teal (`--primary*`); see `UI_STYLE_GUIDE.md`.
-- **Color is never the sole signal.** Pair with glyph (`▲`/`▼`), label, or shape.
-- **Humans first, numbers as evidence.** Status pills carry English; numbers live in popovers.
+### Fleet on the desired version
 
-## Scheduled queue status
+Divide the number of devices on their family's desired version by **all
+managed devices**. Include devices without targets in the total and show
+their count. If no targets exist, say so.
 
-The scheduled queue processes CPEs, APs, then switches, one device at a time.
-Show queue progress and the current device status. The configured ramp applies
-to the first used windows for a new firmware family or artifact. The persisted
-cutoff stops new starts and allows active recovery to finish. A failed check
-stops the queue. After resume, Manager checks the failed device first. Do not
-show deleted wave selection, saved membership, predictions, or phase controls.
-The status bar and drawer show the reason for each paused state. The device
-table keeps values on one line, shortens long names, and scrolls horizontally
-when needed.
+Plot the current percentage as a solid point. Use a dashed, stepped line
+for the forecast. Label dates and percentages. Count only eligible updates.
+Each step assumes the operator approves that window and the updates succeed.
+Hide the projection when scheduling is off, work is paused or no starts are
+eligible. Mark unsaved pace changes as a draft.
 
+For example, 34 of 50 devices on target gives 68% now. If 14 more can update
+and two have no target, the forecast ends at 96%. Let operators expand the
+graph for counts and assumptions by window. Hide empty activity charts.
 
-## Don't ask the user for input
+## Minimize input and explanation
 
-- **"There are no power users."** Zero-config bias. Climate auto-detects from IP geolocation. Antenna kit reads from the AP.
-- **Never ask for discoverable information.** Adding a radio takes only IP, username, and password. Manager discovers vendor, model, role, firmware, serial, connected CPEs, and Site from the radio (SNMP `sysLocation` after TLS pin). Reserve human input for YubiKey touch, TLS trust, and fleet policy intent. When a radio SNMP location differs from its assigned Site, show a plain-English mismatch badge and offer a YubiKey-armed fix; never silently overwrite an assigned Site.
-- **Allow override, never require it.** Climate override dropdown marks the auto-detected zone ("YOUR AREA" with a location pin).
-- **Sensible defaults log once, never nag.** Missing antenna kit → assume AK-150, log it, move on.
-- **Shipped settings.** Operators can set the maintenance window and safety defaults. The current backend default for Weather Guard is −4 °C / 25 °F (`min_temperature_c`). Weather data availability and sample time appear in the Updates drawer. Each save changes only the settings the operator edited.
+Use what Manager can discover from the radio, browser or operating system.
+Ask for trust decisions and policy choices.
 
-## Target operator contract
+- Show each signal once. Lead with a short label, value and visual cue.
+  Pair color with a word, shape or icon. Make details accessible by touch,
+  mouse and keyboard. Keep failures and trust decisions visible.
+- Place an On/Off switch beside the setting it controls. Use checkboxes for
+  selection. Let operators review and discard changes. Save only the edits
+  and their required settings.
+- Ask for the radio IP, username and password. Discover device details and
+  suggest the site from SNMP `sysLocation` after TLS pin approval.
+  Show location mismatches. Never silently overwrite a site assignment.
 
-**Key points:** The target has no safety-gate override. A failed gate cannot be
-approved around. A failed rollout cannot resume in the same maintenance
-window. A pre-start block is a hold, not an outage. Only one device write and
-recovery sequence can run at a time.
+## Make consent explicit
 
-**Detail:** Operators can set timing and pacing within the exposure limits.
-They get a Stop action before and during a device sequence. Stop prevents new writes but
-does not interrupt a flash. Approval is required only for no rollback, the
-first run of a new firmware family, a sole path to other devices, or a policy
-exception such as a named Hold exception. Approval covers that plan only. It
-cannot bypass a failed gate. A queue shows its risk statement, gate
-inputs and results, device results, and operator actions. These are target
-requirements. The current override panel and controls above remain shipped
-behavior until implementation changes them.
+Scheduling defines when work can run. Arming authorizes a specific plan.
+Offer an explicit downgrade when the target is older, including a move from
+beta to an older stable release. Show versions and scope before confirmation.
+Use verified release data so operators never have to retype it.
 
----
+Keep arming beside the plan. Show affected devices, changes, window, cutoff
+and grant expiry. Require human WebAuthn proof under the configured key policy.
+A changed plan or another window needs fresh proof.
 
-**Doc check:** covers page structure (dashboard/tabs/status bar), fleet-scope rules, disclosure progression, color/copy, scheduled queue status, and the shipped settings pattern including the correct Weather Guard default.
+Show progress by site and device. Distinguish a hold before work starts
+from a failed update. Show the failed device and the reason for the stop.
+After resume, Manager checks that device first.
+
+Keep Global Stop and held work visible. Stop blocks new writes. Cutoff stops
+new starts. Both let active recovery finish. Never offer an action that
+bypasses a failed gate or reopens a failed window.

@@ -113,8 +113,8 @@ impl<A: ClaimAudit> Queue<A> {
             tx.rollback().await?;
             return Ok(None);
         };
-        // Yield the site to an armed queued config job while Global Stop is inactive.
-        if super::yield_guard::should_yield_to_armed_config_job(&mut tx, site).await? {
+        // Yield the site to armed work while Global Stop is inactive.
+        if super::yield_guard::should_yield_to_armed_write(&mut tx, site).await? {
             tx.rollback().await?;
             return Ok(None);
         }

@@ -5,6 +5,7 @@ pub(crate) mod probe;
 mod realtime;
 mod relocation;
 pub(crate) mod snmp_sync;
+mod snooze;
 mod status;
 mod topology;
 mod web;
@@ -76,6 +77,10 @@ struct SiteFields {
 
 #[derive(PartialEq, Serialize, sqlx::FromRow)]
 struct Site {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snooze_until: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snooze_reason: Option<String>,
     id: i64,
     #[serde(flatten)]
     #[sqlx(flatten)]
@@ -129,6 +134,10 @@ const AUTO_DISCOVERED: &str = "unknown";
 
 #[derive(Serialize, sqlx::FromRow)]
 struct Device {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snooze_until: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snooze_reason: Option<String>,
     id: i64,
     ip: String,
     site_id: i64,
@@ -145,6 +154,8 @@ struct Device {
     last_error: Option<String>,
     #[sqlx(default)]
     firmware_version: Option<String>,
+    #[sqlx(default)]
+    hostname: Option<String>,
     #[sqlx(default)]
     observed_snmp_location: Option<String>,
     #[sqlx(default)]
@@ -166,6 +177,7 @@ enum Change {
 #[derive(Clone)]
 pub(crate) struct Inventory {
     store: SecretStore,
+    pub(crate) manager_bind_ip: Option<std::net::IpAddr>,
     revision: watch::Sender<()>,
     job_revision: watch::Sender<()>,
     subscribers: std::sync::Arc<tokio::sync::Semaphore>,
@@ -175,6 +187,7 @@ impl Inventory {
     pub(crate) fn new(store: SecretStore, job_revision: watch::Sender<()>) -> Self {
         Self {
             store,
+            manager_bind_ip: None,
             revision: watch::channel(()).0,
             job_revision,
             subscribers: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SUBSCRIBERS as usize)),
@@ -186,7 +199,10 @@ impl Inventory {
     }
 
     async fn sites(&self, limit: i64, offset: i64) -> Result<Vec<Site>, InventoryError> {
-        Ok(sqlx::query_as("SELECT id, name, location, latitude, longitude FROM sites ORDER BY id LIMIT ? OFFSET ?")
+        Ok(sqlx::query_as("SELECT id, name, location, latitude, longitude,
+                CASE WHEN firmware_snooze_until > unixepoch() THEN firmware_snooze_until END AS snooze_until,
+                CASE WHEN firmware_snooze_until > unixepoch() THEN firmware_snooze_reason END AS snooze_reason
+                FROM sites ORDER BY id LIMIT ? OFFSET ?")
             .bind(limit)
             .bind(offset)
             .fetch_all(&self.store.database)
@@ -204,7 +220,9 @@ impl Inventory {
             "SELECT s.*, s.last_seen_at AS last_seen, d.firmware_version, d.last_error,
                     CASE WHEN d.pending_fingerprint IS NULL THEN NULL ELSE lower(hex(d.pending_fingerprint)) END AS pending_fingerprint,
                     (d.pinned_fingerprint IS NOT NULL) AS pinned, d.pin_transport,
-                    d.observed_snmp_location,
+                    d.hostname, d.observed_snmp_location,
+                    CASE WHEN d.firmware_snooze_until > unixepoch() THEN d.firmware_snooze_until END AS snooze_until,
+                    CASE WHEN d.firmware_snooze_until > unixepoch() THEN d.firmware_snooze_reason END AS snooze_reason,
                     CASE WHEN d.observed_snmp_location IS NOT NULL
                               AND trim(d.observed_snmp_location) <> ''
                               AND lower(trim(st.name)) <> 'unassigned'
@@ -238,6 +256,14 @@ impl Inventory {
                 },
             ),
             Change::SaveDevice(id, mut input) => {
+                if !actor.is_admin()
+                    && (id.is_none()
+                        || input.username.is_some()
+                        || input.password.is_some()
+                        || input.approved_fingerprint.is_some())
+                {
+                    return Err(InventoryError::Forbidden);
+                }
                 let approved_pin = match &input.approved_fingerprint {
                     Some(value) => {
                         Some(probe::parse_fingerprint(value).ok_or(InventoryError::Input)?)
@@ -248,9 +274,6 @@ impl Inventory {
                     // Inline trust is create-only and admin-only. Re-pinning
                     // an existing device must use pin-approval, which checks
                     // the recorded pending fingerprint.
-                    if !actor.is_admin() {
-                        return Err(InventoryError::Forbidden);
-                    }
                     if id.is_some() {
                         return Err(InventoryError::Input);
                     }
@@ -286,6 +309,9 @@ impl Inventory {
                 )
             }
             Change::DeleteSite(id) | Change::DeleteDevice(id) => {
+                if matches!(change, Change::DeleteDevice(_)) && !actor.is_admin() {
+                    return Err(InventoryError::Forbidden);
+                }
                 let (query, action) = if matches!(change, Change::DeleteSite(_)) {
                     ("DELETE FROM sites WHERE id = ?", "site.deleted")
                 } else {
@@ -359,11 +385,6 @@ impl Inventory {
                 .fetch_one(&mut **tx)
                 .await?
         };
-        let site_id = match (input.site_id, &existing) {
-            (Some(site_id), _) => site_id,
-            (None, Some((_, site_id, _, _, _))) => *site_id,
-            (None, None) => find_or_create_site(tx, UNASSIGNED_SITE).await?,
-        };
         let vendor = input
             .vendor
             .as_deref()
@@ -385,6 +406,7 @@ impl Inventory {
         if role == Role::Router && input.parent_device_id.is_some() {
             return Err(InventoryError::Input);
         }
+        let site_id = device_site(tx, id, input.parent_device_id, input.site_id).await?;
         let version = if let Some(value) = credentials {
             Some(self.store.stage_secret_in(tx, &secret_id, &value).await?)
         } else {
@@ -416,8 +438,71 @@ impl Inventory {
         } else {
             query.bind(secret_id)
         };
-        Ok(query.fetch_one(&mut **tx).await?)
+        let saved_id = query.fetch_one(&mut **tx).await?;
+        if let Some((_, previous_site, _, _, Role::Ap)) = existing {
+            sync_child_sites(tx, saved_id, previous_site, site_id).await?;
+        }
+        Ok(saved_id)
     }
+}
+
+async fn device_site(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: Option<i64>,
+    parent: Option<i64>,
+    requested: Option<i64>,
+) -> Result<i64, InventoryError> {
+    let site =
+        match (requested, id) {
+            (None, Some(id)) => sqlx::query_scalar(
+                "SELECT d.site_id FROM devices d LEFT JOIN devices ap ON ap.id = d.parent_device_id
+             WHERE d.id = ? AND d.site_id IS NOT ap.site_id",
+            )
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?,
+            _ => requested,
+        };
+    if let Some(parent) = parent {
+        return sqlx::query_scalar(
+            "SELECT CASE WHEN ?1 IS NULL OR ?1 IN (
+                 SELECT id FROM sites WHERE trim(name) = ?2 COLLATE NOCASE
+             ) THEN site_id ELSE ?1 END FROM devices WHERE id = ?3 AND role = 'ap'",
+        )
+        .bind(site)
+        .bind(UNASSIGNED_SITE)
+        .bind(parent)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(InventoryError::Conflict);
+    }
+    match site {
+        Some(id) => Ok(id),
+        None => find_or_create_site(tx, UNASSIGNED_SITE).await,
+    }
+}
+
+pub(crate) async fn sync_child_sites(
+    tx: &mut Transaction<'_, Sqlite>,
+    ap_id: i64,
+    previous_site: i64,
+    site_id: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE devices SET site_id = ?, poll_revision = poll_revision + 1
+         WHERE parent_device_id = ? AND role = 'cpe' AND site_id != ?
+           AND (site_id = ? OR site_id IN (
+               SELECT id FROM sites WHERE trim(name) = ? COLLATE NOCASE
+           ))",
+    )
+    .bind(site_id)
+    .bind(ap_id)
+    .bind(site_id)
+    .bind(previous_site)
+    .bind(UNASSIGNED_SITE)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Find a site by trimmed case-insensitive name, or create it. Runs inside

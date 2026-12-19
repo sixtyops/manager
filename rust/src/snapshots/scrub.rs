@@ -11,12 +11,14 @@ const MARKER: &str = "[redacted]";
 
 #[derive(Deserialize, Serialize, PartialEq)]
 pub(super) struct Payload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) private_export: Option<Zeroizing<String>>,
     pub(super) config: Value,
     pub(super) tags: BTreeMap<String, [u8; 32]>,
 }
 
-/// AP and CPE exports use the same structure. Require WAN management, a
-/// nonempty account list, and an SNMP block with an enable flag. SNMP version
+/// AP and CPE exports use the same structure. TNS-100 switch exports differ
+/// only in the WAN zone shape. Require WAN management, a nonempty account list, and an SNMP block with an enable flag. SNMP version
 /// and access blocks are optional objects.
 pub(super) fn scrub(
     export: Map<String, Value>,
@@ -31,6 +33,7 @@ pub(super) fn scrub(
         let mut tags = BTreeMap::new();
         let config = scrub_native(native, device, key, "", &mut tags)?;
         return Ok(Payload {
+            private_export: None,
             config: serde_json::json!({"vendor": vendor, "native": config}),
             tags,
         });
@@ -49,6 +52,11 @@ pub(super) fn scrub(
 
     let mut tags = BTreeMap::new();
     config["system"] = scrub_system(&source["system"], device, key, &mut tags)?;
+    for (section, field) in [("system", "hostname"), ("general", "name")] {
+        if let Some(name) = source[section][field].as_str() {
+            config[section][field] = Value::String(name.into());
+        }
+    }
     config["services"]["snmp"] = scrub_snmp(&source["services"]["snmp"])?;
     if let Some(server) = source.pointer(crate::tachyon::NTP_SERVER).filter(|value| {
         crate::auth::standards::capability::schema::Draft::standard(
@@ -57,6 +65,9 @@ pub(super) fn scrub(
         .is_ok()
     }) {
         config["services"]["ntp"] = serde_json::json!({"servers": [server]});
+    }
+    if let Some(syslog) = scrub_remote_syslog(&source["services"]["remote_syslog"]) {
+        config["services"]["remote_syslog"] = syslog;
     }
     for path in [
         "/services/snmp/community",
@@ -81,7 +92,25 @@ pub(super) fn scrub(
         }
     }
     config.sort_all_objects();
-    Ok(Payload { config, tags })
+    Ok(Payload {
+        config,
+        tags,
+        private_export: None,
+    })
+}
+
+pub(super) fn hostname(vendor: &str, config: &Value) -> Option<String> {
+    let paths: &[&str] = match vendor.to_ascii_lowercase().as_str() {
+        "tachyon" => &["/system/name", "/system/hostname", "/general/name"],
+        "cambium" => &["/native/systemConfigDeviceName", "/native/snmpSystemName"],
+        "ubiquiti" => &["/native/system/hostname", "/native/system.hostname"],
+        _ => return None,
+    };
+    paths.iter().find_map(|path| {
+        let name = config.pointer(path)?.as_str()?.trim();
+        (!name.is_empty() && name != MARKER && !name.chars().any(char::is_control))
+            .then(|| name.chars().take(253).collect())
+    })
 }
 
 /// Read the radio-reported SNMP `sysLocation` from a scrubbed config.
@@ -96,10 +125,8 @@ pub(crate) fn extract_snmp_location(vendor: &str, config: &Value) -> Option<Stri
         "/system/location",
         "/general/location",
     ];
-    const CAMBIUM: [&str; 2] = [
-        "/device_props/snmpSystemLocation",
-        "/device_props/sysLocation",
-    ];
+    // `native_export` stores the ePMP `device_props` object as `native`.
+    const CAMBIUM: [&str; 2] = ["/snmpSystemLocation", "/sysLocation"];
     const UBIQUITI: [&str; 2] = ["/services/snmpAgent/location", "/system/location"];
     let vendor = vendor.to_ascii_lowercase();
     let mut paths: Vec<&str> = Vec::new();
@@ -176,12 +203,18 @@ fn is_native_secret_field(path: &str, name: &str) -> bool {
     {
         return true;
     }
-    if normalized == "key" {
+    if normalized == "key"
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(_, leaf)| leaf.eq_ignore_ascii_case("key"))
+    {
         let lower_path = path.to_ascii_lowercase();
         return [
             "security",
             "wireless",
             "auth",
+            "aaa",
+            "users",
             "snmp",
             "ssh",
             "radius",
@@ -279,6 +312,23 @@ fn scrub_system(
     Ok(config)
 }
 
+fn scrub_remote_syslog(remote: &Value) -> Option<Value> {
+    let remote = remote.as_object()?;
+    let mut clean = Map::new();
+    if let Some(enabled) = remote.get("enabled").and_then(Value::as_bool) {
+        clean.insert("enabled".into(), Value::Bool(enabled));
+    }
+    if let Some(server) = remote.get("server").filter(|value| {
+        crate::auth::standards::capability::schema::Draft::standard(
+            &serde_json::json!({"syslog": value}),
+        )
+        .is_ok()
+    }) {
+        clean.insert("server".into(), server.clone());
+    }
+    (!clean.is_empty()).then_some(Value::Object(clean))
+}
+
 fn scrub_snmp(snmp: &Value) -> Result<Value, SnapshotError> {
     let enabled = snmp
         .get("enabled")
@@ -347,6 +397,9 @@ fn scrub_network(source: &Value) -> Result<Value, SnapshotError> {
         .pointer("/network/zones/wan")
         .and_then(Value::as_object)
         .ok_or(SnapshotError::Unsupported)?;
+    if source.pointer("/ethernet/ports").is_some() {
+        return scrub_switch_network(wan);
+    }
     let management = wan
         .get("management")
         .and_then(Value::as_object)
@@ -399,6 +452,57 @@ fn scrub_network(source: &Value) -> Result<Value, SnapshotError> {
     Ok(config)
 }
 
+/// TNS-100 switches keep the WAN address on the zone and the management VLAN
+/// without a tag protocol. Keep only those fields.
+fn scrub_switch_network(wan: &Map<String, Value>) -> Result<Value, SnapshotError> {
+    let management = wan
+        .get("management")
+        .and_then(Value::as_object)
+        .ok_or(SnapshotError::Unsupported)?;
+    let ip = wan
+        .get("ip")
+        .and_then(Value::as_object)
+        .ok_or(SnapshotError::Unsupported)?;
+    let enabled = ip.get("enabled").and_then(Value::as_bool);
+    if !matches!(
+        wan.get("mode").and_then(Value::as_str),
+        Some("dhcp" | "static")
+    ) || management.get("enabled").and_then(Value::as_bool).is_none()
+        || management
+            .get("use_zone_ip")
+            .and_then(Value::as_bool)
+            .is_none()
+        || management
+            .get("vlan")
+            .and_then(Value::as_u64)
+            .is_none_or(|vlan| vlan > 4094)
+        || enabled.is_none()
+    {
+        return Err(SnapshotError::Unsupported);
+    }
+    let mut clean_ip = serde_json::json!({"enabled": ip["enabled"]});
+    match ip.get("ipaddr").and_then(Value::as_str) {
+        Some(address) if address.parse::<IpAddr>().is_ok() => {
+            clean_ip["ipaddr"] = Value::String(address.into());
+        }
+        Some("") | None
+            if enabled == Some(false) && ip.get("ipaddr").is_none_or(Value::is_string) => {}
+        _ => return Err(SnapshotError::Unsupported),
+    }
+    if let Some(prefix) = ip.get("prefix") {
+        if prefix.as_u64().is_none_or(|prefix| prefix > 128) {
+            return Err(SnapshotError::Unsupported);
+        }
+        clean_ip["prefix"] = prefix.clone();
+    }
+    Ok(serde_json::json!({"network":{"zones":{"wan":{
+        "mode": wan["mode"], "ip": clean_ip, "management": {
+            "enabled": management["enabled"], "use_zone_ip": management["use_zone_ip"],
+            "vlan": management["vlan"],
+        }
+    }}}}))
+}
+
 fn redact(
     value: &Value,
     device: i64,
@@ -433,9 +537,21 @@ fn bind_tag(key: &[u8; 32], device: i64, path: &str, bytes: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_snmp_location;
-    use super::scrub;
+    use super::{extract_snmp_location, hostname, scrub};
     use serde_json::{Map, Value, json};
+
+    #[test]
+    fn hostname_uses_only_the_radio_name_for_the_reported_vendor() {
+        let config = json!({"native": {
+            "systemConfigDeviceName": " East AP ",
+            "snmpSystemName": "tower",
+            "system": {"hostname": "wave-ap"}
+        }});
+        assert_eq!(hostname("Cambium", &config).as_deref(), Some("East AP"));
+        assert_eq!(hostname("ubiquiti", &config).as_deref(), Some("wave-ap"));
+        assert_eq!(hostname("unknown", &config), None);
+        assert_eq!(hostname("tachyon", &json!({"system":{"name":"  "}})), None);
+    }
 
     #[test]
     fn extracts_snmp_location_per_vendor_with_fallbacks() {
@@ -460,14 +576,14 @@ mod tests {
         assert_eq!(
             extract_snmp_location(
                 "cambium",
-                &json!({"device_props": {"snmpSystemLocation": "Cambium Site"}})
+                &json!({"vendor": "cambium", "native": {"snmpSystemLocation": "Cambium Site"}})
             ),
             Some("Cambium Site".into())
         );
         assert_eq!(
             extract_snmp_location(
                 "Cambium ePMP",
-                &json!({"device_props": {"sysLocation": "EPMP Site"}})
+                &json!({"native": {"sysLocation": "EPMP Site"}})
             ),
             Some("EPMP Site".into())
         );
@@ -496,7 +612,7 @@ mod tests {
         assert_eq!(
             extract_snmp_location(
                 "tachyon",
-                &json!({"device_props": {"snmpSystemLocation": "Wrong Vendor Loc"}})
+                &json!({"native": {"snmpSystemLocation": "Wrong Vendor Loc"}})
             ),
             None
         );
@@ -504,7 +620,7 @@ mod tests {
         assert_eq!(
             extract_snmp_location(
                 "unknown",
-                &json!({"device_props": {"sysLocation": "Fallback Loc"}})
+                &json!({"native": {"sysLocation": "Fallback Loc"}})
             ),
             Some("Fallback Loc".into())
         );
@@ -610,16 +726,14 @@ mod tests {
 
     #[test]
     fn native_scrub_preserves_snmp_location_fields() {
-        let export = Map::from_iter([
-            ("_manager_vendor".into(), Value::String("cambium".into())),
-            (
-                "native".into(),
-                json!({"device_props": {"snmpSystemLocation": "Cambium Site", "password": "x"}}),
-            ),
-        ]);
+        let export = crate::snapshots::native_export(
+            "cambium",
+            br#"{"success":1,"device_props":{"snmpSystemLocation":"Cambium Site","password":"x"}}"#,
+        )
+        .unwrap();
         let payload = scrub(export, 1, &[7; 32]).unwrap();
         assert_eq!(
-            payload.config["native"]["device_props"]["snmpSystemLocation"],
+            payload.config["native"]["snmpSystemLocation"],
             "Cambium Site"
         );
         assert_eq!(
@@ -668,5 +782,132 @@ mod tests {
                 assert_eq!(payload.tags.len(), 6);
             }
         }
+    }
+
+    const SWITCH_CONFIG: &str = include_str!("../../../tests/fixtures/tachyon/switch_config.json");
+
+    fn switch_export() -> Map<String, Value> {
+        serde_json::from_str(SWITCH_CONFIG).unwrap()
+    }
+
+    #[test]
+    fn tns100_switch_config_scrubs_every_secret_and_keeps_location() {
+        // The fixture holds 15 synthetic secrets in users, auth, SNMP, traps,
+        // cloud, and SSH. None may survive.
+        assert_eq!(SWITCH_CONFIG.matches("SYNTHETIC-SECRET").count(), 15);
+        let payload = scrub(switch_export(), 1, &[7; 32]).unwrap();
+        let stored = serde_json::to_string(&payload.config).unwrap();
+        assert!(!stored.contains("SYNTHETIC-SECRET"), "{stored}");
+        let config = &payload.config;
+        for user in config["system"]["users"].as_array().unwrap() {
+            assert_eq!(user["password"], "[redacted]");
+        }
+        assert_eq!(config["system"]["users"].as_array().unwrap().len(), 5);
+        let snmp = &config["services"]["snmp"];
+        assert_eq!(snmp["v2"]["ro"]["community"], "[redacted]");
+        assert_eq!(snmp["v2"]["rw"]["community"], "[redacted]");
+        assert_eq!(snmp["v3"]["ro"]["password"], "[redacted]");
+        assert_eq!(snmp["v3"]["rw"]["password"], "[redacted]");
+        assert_eq!(payload.tags.len(), 9);
+        for dropped in ["auth", "time", "description"] {
+            assert!(config["system"].get(dropped).is_none(), "{dropped}");
+        }
+        for dropped in ["cloud", "snmp_traps", "ssh", "http", "prometheus"] {
+            assert!(config["services"].get(dropped).is_none(), "{dropped}");
+        }
+        assert!(config.get("ethernet").is_none());
+        assert_eq!(
+            config["network"]["zones"]["wan"],
+            json!({"mode": "static",
+                   "ip": {"enabled": true, "ipaddr": "192.0.2.3", "prefix": 24},
+                   "management": {"enabled": true, "use_zone_ip": true, "vlan": 12}})
+        );
+        assert_eq!(config["services"]["ntp"]["servers"], json!(["192.0.2.123"]));
+        assert_eq!(
+            config["services"]["remote_syslog"],
+            json!({"enabled": true, "server": "192.0.2.28"})
+        );
+        assert_eq!(
+            extract_snmp_location("tachyon", config).as_deref(),
+            Some("Fixture Tower")
+        );
+        assert_eq!(
+            hostname("tachyon", config).as_deref(),
+            Some("fixture-switch-name")
+        );
+    }
+
+    #[test]
+    fn tns100_switch_config_with_unknown_network_shape_fails_closed() {
+        for (path, value) in [
+            ("/network/zones/wan/management/vlan", json!(5000)),
+            ("/network/zones/wan/management/enabled", json!("yes")),
+            ("/network/zones/wan/ip/ipaddr", json!("not-an-ip")),
+            ("/network/zones/wan/ip/prefix", json!(200)),
+            ("/network/zones/wan/mode", json!("pppoe")),
+            ("/network/zones/wan/ip", json!(null)),
+        ] {
+            let mut export = Value::Object(switch_export());
+            *export.pointer_mut(path).unwrap() = value;
+            let Value::Object(export) = export else {
+                unreachable!()
+            };
+            assert!(
+                matches!(
+                    scrub(export, 1, &[7; 32]),
+                    Err(crate::snapshots::SnapshotError::Unsupported)
+                ),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn tachyon_remote_syslog_keeps_only_validated_enabled_and_server() {
+        let mut export = Value::Object(switch_export());
+        export["services"]["remote_syslog"] = json!({
+            "enabled": true,
+            "server": "log.example",
+            "prefix": "SYNTHETIC-SECRET-syslog-prefix",
+            "port": 514,
+            "proto": "udp",
+            "mode": "remote"
+        });
+        let Value::Object(map) = export else {
+            unreachable!()
+        };
+        let payload = scrub(map, 1, &[7; 32]).unwrap();
+        assert_eq!(
+            payload.config["services"]["remote_syslog"],
+            json!({"enabled": true, "server": "log.example"})
+        );
+        assert!(
+            !serde_json::to_string(&payload.config)
+                .unwrap()
+                .contains("SYNTHETIC-SECRET")
+        );
+
+        let mut blank = Value::Object(switch_export());
+        blank["services"]["remote_syslog"] = json!({"enabled": false, "server": ""});
+        let Value::Object(map) = blank else {
+            unreachable!()
+        };
+        let payload = scrub(map, 1, &[7; 32]).unwrap();
+        assert_eq!(
+            payload.config["services"]["remote_syslog"],
+            json!({"enabled": false})
+        );
+
+        let mut invalid = Value::Object(switch_export());
+        invalid["services"]["remote_syslog"] =
+            json!({"enabled": true, "server": "bad host! secret"});
+        let Value::Object(map) = invalid else {
+            unreachable!()
+        };
+        let payload = scrub(map, 1, &[7; 32]).unwrap();
+        assert_eq!(
+            payload.config["services"]["remote_syslog"],
+            json!({"enabled": true})
+        );
     }
 }

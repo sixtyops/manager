@@ -1,0 +1,414 @@
+{
+  "ethernet": {
+    "ports": {
+      "eth0": {
+        "autoneg": true,
+        "duplex": "full",
+        "enabled": true,
+        "isolation_rules": [],
+        "mtu": 9018,
+        "network": {
+          "management": true,
+          "rpa": {
+            "address": "2001::1",
+            "enabled": false,
+            "netmask": 64
+          },
+          "vlans": {
+            "access": [],
+            "mgmt_vlan_policy": "trunk",
+            "native_vlan_policy": "trunk",
+            "trunk": [
+              101
+            ]
+          },
+          "zone": "wan"
+        },
+        "note": "",
+        "poe": false
+      },
+      "eth1": {
+        "autoneg": true,
+        "duplex": "full",
+        "enabled": true,
+        "isolation_rules": [
+          {
+            "action": "block",
+            "port": "eth3"
+          },
+          {
+            "action": "block",
+            "port": "eth4"
+          }
+        ],
+        "mtu": 9018,
+        "network": {
+          "management": true,
+          "rpa": {
+            "address": "2001::1",
+            "enabled": false,
+            "netmask": 64
+          },
+          "vlans": {
+            "access": [
+              101
+            ],
+            "mgmt_vlan_policy": "trunk",
+            "native_vlan_policy": "trunk",
+            "trunk": []
+          },
+          "zone": "wan"
+        },
+        "note": "",
+        "poe": true
+      },
+      "eth2": {
+        "autoneg": true,
+        "duplex": "full",
+        "enabled": true,
+        "isolation_rules": [
+          {
+            "action": "block",
+            "port": "eth3"
+          },
+          {
+            "action": "block",
+            "port": "eth4"
+          }
+        ],
+        "mtu": 9018,
+        "network": {
+          "management": true,
+          "rpa": {
+            "address": "2001::1",
+            "enabled": false,
+            "netmask": 64
+          },
+          "vlans": {
+            "access": [
+              101
+            ],
+            "mgmt_vlan_policy": "trunk",
+            "native_vlan_policy": "trunk",
+            "trunk": []
+          },
+          "zone": "wan"
+        },
+        "note": "",
+        "poe": true
+      },
+      "eth3": {
+        "autoneg": true,
+        "duplex": "full",
+        "enabled": true,
+        "isolation_rules": [
+          {
+            "action": "block",
+            "port": "eth4"
+          }
+        ],
+        "mtu": 9018,
+        "network": {
+          "management": true,
+          "rpa": {
+            "address": "2001::1",
+            "enabled": false,
+            "netmask": 64
+          },
+          "vlans": {
+            "access": [
+              101
+            ],
+            "mgmt_vlan_policy": "trunk",
+            "native_vlan_policy": "trunk",
+            "trunk": []
+          },
+          "zone": "wan"
+        },
+        "note": "",
+        "poe": true
+      },
+      "eth4": {
+        "autoneg": true,
+        "duplex": "full",
+        "enabled": true,
+        "isolation_rules": [
+          {
+            "action": "block",
+            "port": "eth3"
+          }
+        ],
+        "mtu": 9018,
+        "network": {
+          "management": true,
+          "rpa": {
+            "address": "2001::1",
+            "enabled": false,
+            "netmask": 64
+          },
+          "vlans": {
+            "access": [
+              101
+            ],
+            "mgmt_vlan_policy": "trunk",
+            "native_vlan_policy": "trunk",
+            "trunk": []
+          },
+          "zone": "wan"
+        },
+        "note": "",
+        "poe": false
+      },
+      "eth5": {
+        "autoneg": true,
+        "duplex": "full",
+        "enabled": true,
+        "isolation_rules": [],
+        "mtu": 9018,
+        "network": {
+          "management": true,
+          "rpa": {
+            "address": "2001::1",
+            "enabled": false,
+            "netmask": 64
+          },
+          "vlans": {
+            "access": [],
+            "mgmt_vlan_policy": "trunk",
+            "native_vlan_policy": "trunk",
+            "trunk": [
+              101
+            ]
+          },
+          "zone": "wan"
+        },
+        "note": "",
+        "poe": false,
+        "sfp_1g": false
+      }
+    }
+  },
+  "network": {
+    "portforward": [],
+    "routes": [],
+    "zones": {
+      "wan": {
+        "alias": [],
+        "custom_mac": {
+          "address": "",
+          "enabled": false
+        },
+        "dhcp": {
+          "broadcast": false,
+          "custom_dns": false,
+          "enabled_options": {
+            "log_server": true,
+            "ntp_server": true,
+            "timezone_offset": true
+          }
+        },
+        "dns": [
+          "192.0.2.53",
+          "198.51.100.53"
+        ],
+        "dns6": [],
+        "enabled": true,
+        "gateway": "192.0.2.1",
+        "gateway_ipv6": "",
+        "insecure": true,
+        "ip": {
+          "enabled": true,
+          "ipaddr": "192.0.2.3",
+          "metric": 0,
+          "prefix": 24
+        },
+        "ipv6": {
+          "enabled": false,
+          "ipaddr": "2001::1",
+          "metric": 0,
+          "prefix": 64
+        },
+        "management": {
+          "enabled": true,
+          "use_zone_ip": true,
+          "vlan": 12
+        },
+        "mode": "static",
+        "mtu": 1500,
+        "name": "Main",
+        "stp": false,
+        "type": "wan",
+        "vlans": [
+          {
+            "id": 12,
+            "name": "Management"
+          },
+          {
+            "id": 101,
+            "name": "Last mile"
+          }
+        ]
+      }
+    }
+  },
+  "services": {
+    "cloud": {
+      "enabled": false,
+      "key": "SYNTHETIC-SECRET-cloud-key",
+      "url": "https://provisioning.firmux.cloud/v1"
+    },
+    "discovery": {
+      "cdp": true,
+      "enabled": true,
+      "lldp": true,
+      "lldp_server": true,
+      "mndp": true
+    },
+    "http": {
+      "enabled": true,
+      "port": 80,
+      "port_tls": 443
+    },
+    "ntp": {
+      "enabled": true,
+      "servers": [
+        "192.0.2.123",
+        "198.51.100.123"
+      ]
+    },
+    "ping_watchdog": {
+      "addresses": [
+        "192.0.2.8",
+        "198.51.100.8"
+      ],
+      "delay": 300,
+      "enabled": true,
+      "failure": 6,
+      "interval": 300
+    },
+    "prometheus": {
+      "enabled": false,
+      "port": 9100
+    },
+    "remote_syslog": {
+      "enabled": true,
+      "mode": "remote",
+      "period": 0,
+      "port": 514,
+      "prefix": "",
+      "proto": "udp",
+      "server": "192.0.2.28"
+    },
+    "snmp": {
+      "enabled": true,
+      "use_hw_uptime": false,
+      "v2": {
+        "ro": {
+          "community": "SYNTHETIC-SECRET-snmp-v2-ro-community",
+          "enabled": true
+        },
+        "rw": {
+          "community": "SYNTHETIC-SECRET-snmp-v2-rw-community",
+          "enabled": false
+        }
+      },
+      "v3": {
+        "ro": {
+          "enabled": false,
+          "password": "SYNTHETIC-SECRET-snmp-v3-ro-password",
+          "user": ""
+        },
+        "rw": {
+          "enabled": false,
+          "password": "SYNTHETIC-SECRET-snmp-v3-rw-password",
+          "user": ""
+        }
+      }
+    },
+    "snmp_traps": {
+      "community": "SYNTHETIC-SECRET-snmp-trap-community",
+      "enabled": false,
+      "oid_prefix": "",
+      "password": "SYNTHETIC-SECRET-snmp-trap-password",
+      "protocol": "2",
+      "server": "",
+      "user": ""
+    },
+    "ssh": {
+      "authorized_keys": [
+        "ssh-ed25519 SYNTHETIC-SECRET-ssh-authorized-key fixture"
+      ],
+      "enabled": true,
+      "first_login": true,
+      "password_login": true,
+      "port": 22
+    },
+    "updater": {
+      "address": "",
+      "autoupdate": false,
+      "enabled": false
+    }
+  },
+  "system": {
+    "auth": {
+      "method": "local",
+      "radius": {
+        "auth_port": 1812,
+        "auth_secret": "SYNTHETIC-SECRET-radius-auth-secret",
+        "auth_server1": "SYNTHETIC-SECRET-radius-auth-server"
+      }
+    },
+    "button": {
+      "reset": true
+    },
+    "description": "fixture-switch",
+    "hostname": "fixture-switch",
+    "location": "Fixture Tower",
+    "name": "fixture-switch-name",
+    "time": {
+      "adv_tz": "PST8PDT,M3.2.0,M11.1.0",
+      "time": "2025-01-01 00:00:00",
+      "timezone": "UTC-8",
+      "timezonename": "America/Los_Angeles",
+      "use_adv_tz": false
+    },
+    "users": [
+      {
+        "enabled": true,
+        "first_login": false,
+        "level": 0,
+        "password": "SYNTHETIC-SECRET-user-root-password",
+        "username": "root"
+      },
+      {
+        "enabled": true,
+        "first_login": false,
+        "level": 0,
+        "password": "SYNTHETIC-SECRET-user-admin-password",
+        "username": "admin"
+      },
+      {
+        "enabled": true,
+        "first_login": false,
+        "level": 0,
+        "password": "SYNTHETIC-SECRET-user-installer-password",
+        "username": "installer"
+      },
+      {
+        "enabled": true,
+        "first_login": false,
+        "level": 0,
+        "password": "SYNTHETIC-SECRET-user-rwapi-password",
+        "username": "rwapi"
+      },
+      {
+        "enabled": true,
+        "first_login": false,
+        "level": 0,
+        "password": "SYNTHETIC-SECRET-user-readonlyapi-password",
+        "username": "readonlyapi"
+      }
+    ]
+  },
+  "version": 3
+}

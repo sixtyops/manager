@@ -418,14 +418,11 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
     from dataclasses import replace
     from datetime import UTC, datetime
     import json
-    import os
-    import shlex
     import subprocess
 
     from acceptance.fakes.tachyon import FakeTachyonConfig, _capture
     from acceptance.safety.arming import arm_job
     from acceptance.safety.queue_claim import create_site
-    from acceptance.target import REPO
     from acceptance.test_inventory import verify_inventory_recovery
     from acceptance.test_vendor_reads import _device, _device_tls
 
@@ -458,7 +455,7 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
         probe = replace(target, start_command=command + ["--serve"])
         return probe, command
 
-    probe, command = ntp_probe() if target.name == "rust" else (target, None)
+    probe, command = ntp_probe()
     with probe.start() as manager, manager.client() as client:
         complete_setup(client, admin_password)
         login(client, "admin", admin_password)
@@ -583,7 +580,7 @@ def test_tachyon_ntp_write_uses_the_common_executor(target, admin_password, tmp_
     if scenario == "verified":
         from acceptance.cargo_target import example_command
 
-        command = example_command("tachyon_ntp_bench")
+        command = example_command("tachyon_ntp_bench", "ACCEPTANCE_TACHYON_NTP_BENCH_COMMAND")
         for interruption in (
             "lost-readback", "restore-claim", "recover-to",
             "refused-dry-run", "refused-dry-run-lost-readback",

@@ -8,7 +8,7 @@ use crate::queue::{
     windows::{Decision, ScheduleZone, WindowError, WindowSettings},
 };
 
-pub(super) async fn admission(
+pub(crate) async fn admission(
     conn: &mut SqliteConnection,
     job_id: i64,
     now_ms: i64,
