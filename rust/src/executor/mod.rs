@@ -16,6 +16,7 @@ use crate::{
 pub(crate) async fn status(pool: &SqlitePool, id: i64) -> sqlx::Result<Option<Json<Value>>> {
     let row: Option<JobStatus> = sqlx::query_as(
         "SELECT j.state, a.cancelled_at IS NOT NULL AS cancelled, a.dispatch_audit_id,
+                EXISTS(SELECT 1 FROM config_job_stages s WHERE s.job_id = j.id AND s.state = 'held') AS stage_held,
                 w.id AS attempt_id, w.outcome,
                 w.pre_push_id, w.pre_push_at, w.post_push_id, w.post_push_at
          FROM config_job_admission a JOIN queue_jobs j ON j.id = a.job_id
@@ -34,6 +35,7 @@ struct JobStatus {
     state: String,
     cancelled: bool,
     dispatch_audit_id: Option<i64>,
+    stage_held: bool,
     attempt_id: Option<i64>,
     outcome: Option<String>,
     pre_push_id: Option<i64>,
@@ -52,6 +54,10 @@ impl JobStatus {
         let mut job = json!({"job_id": job_id, "state": state});
         if let Some(id) = self.dispatch_audit_id {
             job["attempt"] = json!({"id": id, "state": "recovery_pending"});
+            if self.stage_held {
+                job["hold_reason"] =
+                    json!("Write outcome unconfirmed. Verify device state before retrying.");
+            }
         } else if let (Some(id), Some(outcome)) = (self.attempt_id, self.outcome) {
             job["attempt"] = json!({"id": id, "state": outcome});
         }

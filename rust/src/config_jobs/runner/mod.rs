@@ -870,6 +870,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unconfirmed_readback_holds_stage_and_reports_reason_without_reapplying()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (pool, _directory) = scheduled_db().await?;
+        sqlx::raw_sql(
+            "UPDATE queue_jobs SET state = 'uncertain' WHERE id = 1;
+             INSERT INTO audit_events (id,request_id,action) VALUES (107,'test','write');
+             UPDATE config_job_admission SET dispatch_audit_id = 107, dispatch_target_id = 11,
+                dispatch_window_start_date = '2026-01-12', dispatch_window_cutoff_at = 1768215600000 WHERE job_id = 1;
+             INSERT INTO config_write_attempts (id,job_id,target_id,ap_id,intent_digest,started_at)
+                VALUES (107,1,11,11,X'01',1);
+             UPDATE config_job_stages SET state = 'ap_verifying', apply_attempt_id = 107 WHERE job_id = 1;"
+        ).execute(&pool).await?;
+        let reading = ClockReading {
+            utc_ms: 1_768_212_060_000,
+            monotonic: Instant::now(),
+        };
+        let queue = Queue::new(pool.clone(), ClaimWriter, || reading).await?;
+        let request = LeaseRequest::new("recovery", reading, reading.utc_ms + 120_000)?;
+        let fake = Fake {
+            reconcile: Mutex::new(vec![ReconcileOutcome::StillUnknown { attempt_id: 107 }]),
+            ..Fake::default()
+        };
+        let result = run_window(
+            &pool,
+            &queue,
+            &fake,
+            &PassingChecks,
+            &config(),
+            1,
+            "1",
+            &request,
+            || reading,
+            &scheduled_window(),
+            &[11],
+            input(true),
+            input(true),
+        )
+        .await?;
+        assert_eq!(result, Some(RunnerOutcome::Held));
+        assert_eq!(state(&pool).await, StageState::Held);
+        let status = crate::executor::status(&pool, 1).await?.unwrap().0;
+        assert_eq!(status["state"], "uncertain");
+        assert_eq!(status["attempt"]["state"], "recovery_pending");
+        assert_eq!(
+            status["hold_reason"],
+            "Write outcome unconfirmed. Verify device state before retrying."
+        );
+        let retry = stage_request(None, StageKind::Ap, 1, &[11], input(true), input(true));
+        assert!(matches!(
+            apply_stage(&pool, &fake, &config(), retry).await,
+            Err(Error::NotReady)
+        ));
+        assert_eq!(fake.calls(), vec![("reconcile".into(), vec![], None)]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ready_reconciliation_hands_off_the_site_lease()
     -> Result<(), Box<dyn std::error::Error>> {
         const WINDOW_START: i64 = 1_768_212_000_000;
