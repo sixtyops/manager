@@ -18,7 +18,7 @@ use tokio::{
 
 use crate::{ConfigError, arming, auth, config::Config, health, recovery, snapshots};
 
-pub(crate) mod connectors;
+mod connectors;
 mod http;
 #[path = "../inventory/mod.rs"]
 pub(crate) mod inventory;

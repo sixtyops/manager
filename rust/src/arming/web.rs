@@ -24,8 +24,8 @@ use crate::{
         BACKUP_ELIGIBLE, DEV_BENCH_USERNAME, bench_audit, require_hardware_key, valid_digest,
         verify_assertion,
     },
+    audit::AuditSinkStatus,
     auth::{Admin, AuthError, InventoryActor},
-    bootstrap::connectors::AuditSinkStatus,
 };
 
 #[derive(Clone)]

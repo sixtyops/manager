@@ -22,7 +22,7 @@ use x509_cert::{
     time::{Time, Validity},
 };
 
-use crate::bootstrap::connectors::AuditSinkStatus;
+use crate::audit::AuditSinkStatus;
 
 use super::{
     ArmingError, ensure_challenge_live, ensure_key_active, valid_digest, verify_assertion,

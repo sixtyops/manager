@@ -7,6 +7,19 @@ use sqlx::SqlitePool;
 
 use crate::auth::AuthError;
 
+/// Whether an external audit sink has validated startup configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AuditSinkStatus {
+    Disabled,
+    Configured,
+}
+
+impl AuditSinkStatus {
+    pub(crate) fn is_configured(self) -> bool {
+        self == Self::Configured
+    }
+}
+
 #[derive(Deserialize)]
 struct Page {
     limit: Option<u32>,

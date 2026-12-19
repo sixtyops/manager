@@ -6,8 +6,8 @@ use url::Url;
 use super::web::Web;
 use crate::{
     arming::verify_assertion,
+    audit::AuditSinkStatus,
     auth::{Admin, AuthError},
-    bootstrap::connectors::AuditSinkStatus,
 };
 
 pub(super) async fn verify_audit(

@@ -134,7 +134,7 @@ impl Session {
                 origin,
                 roots,
                 false,
-                bootstrap::connectors::AuditSinkStatus::Disabled,
+                crate::audit::AuditSinkStatus::Disabled,
             )),
             bootstrap::example_inventory_router(inventory.clone())
                 .merge(crate::admission::router(admission))

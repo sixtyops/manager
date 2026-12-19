@@ -6,22 +6,10 @@ use sqlx::SqlitePool;
 use tokio::sync::{oneshot, watch};
 
 use super::StartupError;
+use crate::audit::AuditSinkStatus;
 
 #[path = "../auth/syslog.rs"]
 mod syslog;
-
-/// Whether an external audit sink has validated startup configuration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AuditSinkStatus {
-    Disabled,
-    Configured,
-}
-
-impl AuditSinkStatus {
-    pub(crate) fn is_configured(self) -> bool {
-        self == Self::Configured
-    }
-}
 
 pub(super) struct AuditSink(Option<(syslog::SyslogTarget, i64)>);
 
