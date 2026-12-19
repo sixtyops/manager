@@ -38,7 +38,7 @@ async fn check_plan_artifacts(store: &Store, rollout: &Rollout) -> Result<bool, 
                 return Ok(false);
             };
             let mut conn = store.database.acquire().await?;
-            let catalog = targets::catalog(&mut conn, source).await?;
+            let catalog = targets::catalog(&mut conn, source, store.feeds).await?;
             if catalog.target().is_none_or(|image| image.sha256 != sha256) {
                 return Ok(false);
             }

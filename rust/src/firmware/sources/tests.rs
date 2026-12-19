@@ -686,6 +686,43 @@ async fn corrupt_artifact_and_changed_membership_fail_closed() {
 }
 
 #[tokio::test]
+async fn disabled_feed_blocks_cached_auto_follow_but_keeps_local_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    seed(&store).await;
+    schedule(&store).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let (status, created) = call(app, "POST", AUTO, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let rollout = crate::firmware::rollout::load(&store.database, created["id"].as_i64().unwrap())
+        .await
+        .unwrap();
+    store.database.close().await;
+
+    let store = open_with_feeds(dir.path(), Feeds::new(&[Feed::WAVE_FEED])).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let (_, preview) = call(app.clone(), "GET", PREVIEW, None).await;
+    assert_eq!(preview["fleet"]["without_target"], 2);
+    assert_eq!(
+        preview["groups"][0]["blocked_reason"],
+        "Firmware feed is disabled. Pin a local image."
+    );
+    assert_eq!(
+        call(app.clone(), "POST", AUTO, Some(json!({}))).await.0,
+        StatusCode::CONFLICT
+    );
+    assert!(!crate::firmware::rollout::web::plan_artifacts_ready(&store, &rollout).await);
+
+    let pin = json!({"vendor":"tachyon","family":"tna-30x","version":"1.15.1.55177"});
+    let (status, pinned) = call(app.clone(), "POST", TARGETS, Some(pin)).await;
+    assert_eq!(status, StatusCode::OK, "{pinned}");
+    assert_eq!(pinned["target"]["pinned"], true);
+    let (_, preview) = call(app, "GET", PREVIEW, None).await;
+    assert_eq!(preview["fleet"]["without_target"], 0);
+    assert!(crate::firmware::rollout::web::plan_artifacts_ready(&store, &rollout).await);
+}
+
+#[tokio::test]
 async fn overview_reads_completed_attempts_without_creating_a_plan() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;

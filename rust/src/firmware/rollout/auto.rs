@@ -1,9 +1,8 @@
 use super::{Evidence, Kind, Rollout, Target, persistence, present, schedule, serial_order};
 use crate::firmware::concurrency::Estimate;
 use crate::firmware::{
-    Admin, Error, Match, Store,
-    catalog_types::{Empty, SourceFamily},
-    policy, record_approval, targets,
+    Admin, Error, Match, Store, catalog_types::Empty, policy, record_approval, sources::Feeds,
+    targets,
 };
 use axum::{
     Extension, Json,
@@ -178,11 +177,11 @@ async fn resolve(
     conn: &mut SqliteConnection,
     start: i64,
     bench: bool,
-    families: impl Iterator<Item = &'static SourceFamily>,
+    feeds: Feeds,
 ) -> Result<Plan, Error> {
     let mut catalogs = Vec::new();
-    for family in families {
-        catalogs.push(targets::catalog(conn, family).await?);
+    for family in feeds.families() {
+        catalogs.push(targets::catalog(conn, family, feeds).await?);
     }
     let now = Timestamp::now();
     let mut held_families = hold::held_families(conn, &catalogs, now.as_millisecond()).await?;
@@ -274,13 +273,7 @@ async fn plan_window(
 > {
     let mut window = curve::window(conn).await;
     let start = window.as_ref().map_or(i64::MIN, |w| w.start_utc_ms);
-    let plan = resolve(
-        conn,
-        start,
-        store.dev_firmware_bench,
-        store.feeds.families(),
-    )
-    .await?;
+    let plan = resolve(conn, start, store.dev_firmware_bench, store.feeds).await?;
     if let Ok(current) = &mut window {
         curve::ramp(conn, &plan, current).await?;
     }
@@ -575,7 +568,7 @@ mod tests {
         sqlx::raw_sql("UPDATE devices SET role='cpe', parent_device_id=1 WHERE id=2;
             UPDATE devices SET firmware_snooze_until=unixepoch()+604800, firmware_snooze_reason='Tower climb' WHERE id=2;")
             .execute(&mut *conn).await.unwrap();
-        let plan = resolve(&mut conn, 0, true, feeds.families()).await.unwrap();
+        let plan = resolve(&mut conn, 0, true, feeds).await.unwrap();
         assert_eq!(plan.members.len(), 1);
         assert_eq!(plan.members[0].device_id, 1);
         assert!(plan.groups.iter().any(|group| {
@@ -592,10 +585,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            resolve(&mut conn, 0, true, feeds.families())
-                .await
-                .unwrap()
-                .members,
+            resolve(&mut conn, 0, true, feeds).await.unwrap().members,
             Vec::<Target>::new()
         );
         sqlx::raw_sql(
@@ -606,10 +596,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            resolve(&mut conn, 0, true, feeds.families())
-                .await
-                .unwrap()
-                .members,
+            resolve(&mut conn, 0, true, feeds).await.unwrap().members,
             Vec::<Target>::new()
         );
         sqlx::query("UPDATE sites SET firmware_snooze_until=unixepoch()")
@@ -617,7 +604,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            resolve(&mut conn, 0, true, feeds.families())
+            resolve(&mut conn, 0, true, feeds)
                 .await
                 .unwrap()
                 .members
@@ -632,13 +619,10 @@ mod tests {
         let pool = bench_pool().await;
         let mut conn = pool.acquire().await.unwrap();
         assert_eq!(
-            resolve(&mut conn, 0, false, feeds.families())
-                .await
-                .unwrap()
-                .members,
+            resolve(&mut conn, 0, false, feeds).await.unwrap().members,
             Vec::<Target>::new()
         );
-        let plan = resolve(&mut conn, 0, true, feeds.families()).await.unwrap();
+        let plan = resolve(&mut conn, 0, true, feeds).await.unwrap();
         assert_eq!(
             plan.members
                 .iter()
