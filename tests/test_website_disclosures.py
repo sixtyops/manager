@@ -67,7 +67,7 @@ def test_vendor_table_matches_registry():
     registry = (ROOT / 'rust/src/devices/registry.rs').read_text()
     html = text_of('index.html')
     flags = {}
-    for block in re.findall(r'ModelSpec \{(.*?)\n    \},', registry, re.S):
+    for block in re.findall(r'ModelSpec \{([^{}]*)\},', registry):
         model = re.search(r'model: ("[^"]+"|\w+)', block).group(1).strip('"')
         flags[model] = dict(re.findall(r'supports_(\w+): (true|false)', block))
     assert flags['TNA-303L-65']['firmware'] == flags['TNS_100']['firmware'] == 'false'

@@ -15,7 +15,7 @@ use crate::read_contract::Role;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(clippy::struct_excessive_bools)] // One flag per proven capability.
 pub struct ModelSpec {
-    pub vendor: &'static str,
+    pub vendor: Vendor,
     pub model: &'static str,
     pub family: &'static str,
     /// Roles this model can hold. Poll eligibility is generated from this list.
@@ -50,8 +50,93 @@ impl PasswordProfile {
     }
 }
 
-/// Vendors with polling support. Each model declares its other capabilities.
-pub const SUPPORTED_VENDORS: &[&str] = &["tachyon", "cambium", "ubiquiti", "mikrotik"];
+/// The variant order matches VENDORS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Vendor {
+    Tachyon,
+    Cambium,
+    Ubiquiti,
+    Mikrotik,
+}
+
+pub(crate) struct VendorDescriptor {
+    pub vendor: Vendor,
+    pub id: &'static str,
+    pub aliases: &'static [&'static str],
+    pub label: &'static str,
+}
+
+pub(crate) static VENDORS: &[VendorDescriptor] = &[
+    VendorDescriptor {
+        vendor: Vendor::Tachyon,
+        id: "tachyon",
+        aliases: &["tachyon networks"],
+        label: "Tachyon",
+    },
+    VendorDescriptor {
+        vendor: Vendor::Cambium,
+        id: "cambium",
+        aliases: &[],
+        label: "Cambium",
+    },
+    VendorDescriptor {
+        vendor: Vendor::Ubiquiti,
+        id: "ubiquiti",
+        aliases: &[],
+        label: "Ubiquiti",
+    },
+    VendorDescriptor {
+        vendor: Vendor::Mikrotik,
+        id: "mikrotik",
+        aliases: &[],
+        label: "MikroTik",
+    },
+];
+
+impl Vendor {
+    /// Match a canonical ID or alias without changing stored vendor IDs.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        VENDORS
+            .iter()
+            .find(|entry| {
+                entry.id.eq_ignore_ascii_case(value)
+                    || entry
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(value))
+            })
+            .map(|entry| entry.vendor)
+    }
+
+    /// Only canonical IDs qualify for model capabilities.
+    fn canonical(value: &str) -> Option<Self> {
+        Self::parse(value).filter(|vendor| vendor.as_str().eq_ignore_ascii_case(value))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        VENDORS[*self as usize].id
+    }
+}
+
+impl std::fmt::Display for Vendor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(VENDORS[*self as usize].label)
+    }
+}
+
+/// Canonical IDs for callers that enumerate vendors as strings.
+pub const SUPPORTED_VENDORS: &[&str] = &{
+    let mut ids = [""; VENDORS.len()];
+    let mut i = 0;
+    while i < ids.len() {
+        assert!(VENDORS[i].vendor as usize == i);
+        ids[i] = VENDORS[i].id;
+        i += 1;
+    }
+    ids
+};
 
 // Download families include models that still need device write proof.
 pub(crate) const TNA_30X: &[&str] = &["TNA-301", "TNA-302", "TNA-303X"];
@@ -62,7 +147,7 @@ pub(crate) const TNS_100: &str = "TNS-100";
 /// Every supported `(vendor, model)` pair. Add new models here first.
 pub const SUPPORTED_MODELS: &[ModelSpec] = &[
     ModelSpec {
-        vendor: "mikrotik",
+        vendor: Vendor::Mikrotik,
         model: "CHR",
         family: "routeros",
         roles: &[Role::Router],
@@ -73,7 +158,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_password_rotation: false,
     },
     ModelSpec {
-        vendor: "mikrotik",
+        vendor: Vendor::Mikrotik,
         model: "E60iUGS",
         family: "routeros",
         roles: &[Role::Router],
@@ -84,7 +169,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_password_rotation: false,
     },
     ModelSpec {
-        vendor: "tachyon",
+        vendor: Vendor::Tachyon,
         model: TNS_100,
         family: "tns-100",
         roles: &[Role::Switch],
@@ -95,7 +180,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_password_rotation: false,
     },
     ModelSpec {
-        vendor: "tachyon",
+        vendor: Vendor::Tachyon,
         model: "TNA-301",
         family: "tachyon",
         roles: &[Role::Ap, Role::Cpe],
@@ -106,7 +191,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_password_rotation: false,
     },
     ModelSpec {
-        vendor: "tachyon",
+        vendor: Vendor::Tachyon,
         model: "TNA-303X",
         family: "tachyon",
         roles: &[Role::Ap, Role::Cpe],
@@ -117,7 +202,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_password_rotation: false,
     },
     ModelSpec {
-        vendor: "tachyon",
+        vendor: Vendor::Tachyon,
         model: "TNA-303L-65",
         family: "tachyon",
         roles: &[Role::Ap, Role::Cpe],
@@ -129,7 +214,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
     },
     // Preliminary: read-only until lab proof on this exact model.
     ModelSpec {
-        vendor: "tachyon",
+        vendor: Vendor::Tachyon,
         model: "TNA-303L-65-LIB",
         family: "tachyon",
         roles: &[Role::Ap, Role::Cpe],
@@ -141,7 +226,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
     },
     // Preliminary: read-only until lab proof on this exact model.
     ModelSpec {
-        vendor: "tachyon",
+        vendor: Vendor::Tachyon,
         model: "TNA-305A",
         family: "tna-305",
         roles: &[Role::Ap, Role::Cpe],
@@ -153,7 +238,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
     },
     // Preliminary: read-only until lab proof on this exact model.
     ModelSpec {
-        vendor: "tachyon",
+        vendor: Vendor::Tachyon,
         model: "TNA-305X",
         family: "tna-305",
         roles: &[Role::Ap, Role::Cpe],
@@ -164,7 +249,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_password_rotation: false,
     },
     ModelSpec {
-        vendor: "cambium",
+        vendor: Vendor::Cambium,
         model: "ePMP AC",
         family: "epmp-ac",
         roles: &[Role::Ap, Role::Cpe],
@@ -175,7 +260,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_password_rotation: false,
     },
     ModelSpec {
-        vendor: "cambium",
+        vendor: Vendor::Cambium,
         model: "ePMP AX",
         family: "epmp-ax",
         roles: &[Role::Ap, Role::Cpe],
@@ -186,7 +271,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_password_rotation: false,
     },
     ModelSpec {
-        vendor: "ubiquiti",
+        vendor: Vendor::Ubiquiti,
         model: "Wave-Nano",
         family: "wave",
         roles: &[Role::Ap, Role::Cpe],
@@ -197,7 +282,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_password_rotation: false,
     },
     ModelSpec {
-        vendor: "ubiquiti",
+        vendor: Vendor::Ubiquiti,
         model: "Wave-AP",
         family: "wave",
         roles: &[Role::Ap, Role::Cpe],
@@ -208,7 +293,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_password_rotation: false,
     },
     ModelSpec {
-        vendor: "ubiquiti",
+        vendor: Vendor::Ubiquiti,
         model: "Wave-AP-Micro",
         family: "wave",
         roles: &[Role::Ap, Role::Cpe],
@@ -223,24 +308,24 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
 /// Return true when `vendor` is a supported vendor. Matching ignores case.
 #[must_use]
 pub fn is_supported_vendor(vendor: &str) -> bool {
-    SUPPORTED_VENDORS
-        .iter()
-        .any(|supported| supported.eq_ignore_ascii_case(vendor))
+    Vendor::canonical(vendor).is_some()
 }
 
 /// Find the spec for one `(vendor, model)` pair. Matching ignores case.
 #[must_use]
 pub fn find_model(vendor: &str, model: &str) -> Option<&'static ModelSpec> {
-    SUPPORTED_MODELS.iter().find(|spec| {
-        spec.vendor.eq_ignore_ascii_case(vendor) && spec.model.eq_ignore_ascii_case(model)
-    })
+    let vendor = Vendor::canonical(vendor)?;
+    SUPPORTED_MODELS
+        .iter()
+        .find(|spec| spec.vendor == vendor && spec.model.eq_ignore_ascii_case(model))
 }
 
 /// Iterate every registered model for one vendor. Matching ignores case.
 pub fn models_for_vendor(vendor: &str) -> impl Iterator<Item = &'static ModelSpec> {
+    let vendor = Vendor::canonical(vendor);
     SUPPORTED_MODELS
         .iter()
-        .filter(move |spec| spec.vendor.eq_ignore_ascii_case(vendor))
+        .filter(move |spec| Some(spec.vendor) == vendor)
 }
 
 /// Return true when the Tachyon config write gate accepts `model`.
@@ -267,21 +352,46 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        DERIVED_PASSWORD_PROFILE, SUPPORTED_MODELS, SUPPORTED_VENDORS, find_model,
+        DERIVED_PASSWORD_PROFILE, SUPPORTED_MODELS, SUPPORTED_VENDORS, VENDORS, Vendor, find_model,
         is_supported_tachyon_write_model, is_supported_vendor, models_for_vendor, password_profile,
     };
     use crate::queue::poll::poll_sql;
     use crate::read_contract::Role;
 
     #[test]
+    fn vendor_parse_matches_ids_and_aliases_case_insensitively() {
+        assert_eq!(Vendor::parse("tachyon"), Some(Vendor::Tachyon));
+        assert_eq!(Vendor::parse("CaMbIuM"), Some(Vendor::Cambium));
+        assert_eq!(Vendor::parse("Tachyon Networks"), Some(Vendor::Tachyon));
+        assert_eq!(find_model("tachyon networks", "TNA-301"), None);
+        for value in ["", "  ", "unknown", " tachyon"] {
+            assert_eq!(Vendor::parse(value), None);
+        }
+    }
+
+    #[test]
+    fn vendor_ids_are_unique_and_round_trip() {
+        let mut ids = std::collections::HashSet::new();
+        for entry in VENDORS {
+            assert!(ids.insert(entry.id));
+            assert_eq!(entry.id, entry.id.to_ascii_lowercase());
+            assert_eq!(entry.vendor.as_str(), entry.id);
+            assert_eq!(Vendor::parse(entry.vendor.as_str()), Some(entry.vendor));
+            for alias in entry.aliases {
+                assert_eq!(Vendor::parse(alias), Some(entry.vendor));
+            }
+        }
+    }
+
+    #[test]
     fn registry_has_no_duplicates_and_only_supported_vendors() {
         assert_eq!(SUPPORTED_MODELS.len(), 14);
         for (index, spec) in SUPPORTED_MODELS.iter().enumerate() {
-            assert!(is_supported_vendor(spec.vendor), "{}", spec.vendor);
+            assert!(VENDORS.iter().any(|entry| entry.vendor == spec.vendor));
             assert!(
                 SUPPORTED_MODELS[index + 1..]
                     .iter()
-                    .all(|other| !(other.vendor.eq_ignore_ascii_case(spec.vendor)
+                    .all(|other| !(other.vendor == spec.vendor
                         && other.model.eq_ignore_ascii_case(spec.model))),
                 "duplicate registry entry for {} {}",
                 spec.vendor,
@@ -298,7 +408,7 @@ mod tests {
         let sql = poll_sql("SELECT id FROM devices WHERE ", " AND 1").0;
         for spec in SUPPORTED_MODELS {
             assert!(
-                sql.contains(&format!("vendor = '{}'", spec.vendor)),
+                sql.contains(&format!("vendor = '{}'", spec.vendor.as_str())),
                 "poll SQL missing vendor {}",
                 spec.vendor
             );
@@ -456,7 +566,7 @@ mod tests {
         let mut proven: Vec<_> = SUPPORTED_MODELS
             .iter()
             .filter(|spec| spec.supports_firmware)
-            .map(|spec| (spec.vendor, spec.model))
+            .map(|spec| (spec.vendor.as_str(), spec.model))
             .collect();
         proven.sort_unstable();
         assert_eq!(
