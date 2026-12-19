@@ -177,6 +177,17 @@ pub(crate) async fn connect_with(
     .map_err(|_| ReadError::Deadline)?
 }
 
+fn package_name(file: &str) -> bool {
+    file.len() <= 64
+        && file.starts_with("routeros-")
+        && file
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| extension == "npk")
+        && file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+}
+
 #[cfg(feature = "bench")]
 pub(crate) fn distinct_users(reader: &str, candidate: &str) -> bool {
     !candidate.eq_ignore_ascii_case(reader)
@@ -235,7 +246,6 @@ impl Session {
         ])
     }
 
-    #[cfg(feature = "bench")]
     pub(crate) async fn running_config(
         &mut self,
         marker: &str,
@@ -256,36 +266,18 @@ impl Session {
             .await
     }
 
-    #[cfg(feature = "bench")]
-    pub(crate) async fn chr_checks(
-        &mut self,
-        version: &str,
-        staged: bool,
-    ) -> Result<(), ReadError> {
-        let read=self.exec_read(r#":put [/system resource get architecture-name]; :put [/system resource get free-hdd-space]; /system package print count-only; :put [/system package get [find name="routeros"] version]; /file print count-only where name~"npk"; /file print count-only where name="routeros-7.21.5-arm64.npk""#).await?;
-        let lines = read
-            .lines()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .collect::<Vec<_>>();
-        let count = if staged { "1" } else { "0" };
-        if lines.len() != 6
-            || lines[0] != "arm64"
-            || !lines[1]
-                .parse::<u64>()
-                .is_ok_and(|free| free > if staged { 13_446_249 } else { 26_892_498 })
-            || lines[2] != "1"
-            || lines[3] != version
-            || lines[4] != count
-            || lines[5] != count
-        {
-            return Err(ReadError::IdentityMismatch);
+    /// Read architecture, free space, uptime, packages and staged files for one package name.
+    pub(crate) async fn package_facts(&mut self, file: &str) -> Result<String, ReadError> {
+        if !package_name(file) {
+            return Err(ReadError::InvalidResponse);
         }
-        Ok(())
+        self.exec_read(&format!(
+            r#":put [/system resource get architecture-name]; :put [/system resource get free-hdd-space]; :put [/system resource get uptime]; /system package print count-only; :put [/system package get [find name="routeros"] version]; /file print count-only where name~"npk"; /file print count-only where name="{file}""#
+        ))
+        .await
     }
 
-    #[cfg(feature = "bench")]
-    pub(crate) async fn chr_sftp(&self) -> Result<russh_sftp::client::SftpSession, ReadError> {
+    pub(crate) async fn sftp(&self) -> Result<russh_sftp::client::SftpSession, ReadError> {
         let channel = self.handle.channel_open_session().await?;
         channel.request_subsystem(true, "sftp").await?;
         russh_sftp::client::SftpSession::new(channel.into_stream())
@@ -293,8 +285,7 @@ impl Session {
             .map_err(|_| ReadError::Transport)
     }
 
-    #[cfg(feature = "bench")]
-    pub(crate) async fn chr_reboot(&mut self) -> Result<(), ReadError> {
+    pub(crate) async fn reboot(&mut self) -> Result<(), ReadError> {
         self.exec_read("/system reboot").await.map(drop)
     }
 

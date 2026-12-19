@@ -50,7 +50,11 @@ class Guest:
             body = ""
         elif cmd.startswith(":put [/system resource get architecture-name]"):
             count = int(image.exists())
-            body = f"arm64\n90000000\n1\n{self.running}\n{count}\n{count}"
+            uptime = "00:00:05" if self.reboots else "3d00:00:00"
+            body = f"arm64\n90000000\n{uptime}\n1\n{self.running}\n{count}\n{count}"
+        elif marker := re.fullmatch(r'/export terse; :put "(manager-end-[a-f0-9]{32})"', cmd):
+            body = (f"# 2026-12-17 by RouterOS {self.running}\n"
+                    f"/interface vlan add vlan-id=12 comment=fixture-private\n{marker[1]}")
         elif marker := re.fullmatch(r'/interface export terse; :put "(manager-end-[a-f0-9]{32})"', cmd):
             if image.exists() and not self.injected:
                 self.injected = True

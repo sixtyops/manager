@@ -54,7 +54,7 @@ pub(super) enum HoldReason {
 }
 
 pub(super) fn has_attempt_driver(vendor: &str) -> bool {
-    matches!(vendor, "tachyon" | "ubiquiti" | "cambium")
+    matches!(vendor, "tachyon" | "ubiquiti" | "cambium" | "mikrotik")
 }
 
 #[derive(Debug, Error)]
@@ -88,17 +88,7 @@ pub(super) fn check_eligibility(
     if approval.vendor != candidate.vendor {
         return Err(HoldReason::VendorMismatch);
     }
-    let supported = has_attempt_driver(&candidate.vendor);
-    #[cfg(feature = "bench")]
-    let supported = supported
-        || (candidate.vendor == "mikrotik"
-            && crate::mikrotik::firmware::supports(super::protocol::Versions {
-                model: &candidate.model,
-                starting: &candidate.starting_version,
-                target: &candidate.target_version,
-                digest: &candidate.sha256,
-            }));
-    if !supported {
+    if !has_attempt_driver(&candidate.vendor) {
         return Err(HoldReason::UnsupportedVendor);
     }
     let expected = Approval {
@@ -212,13 +202,7 @@ pub(super) async fn preview(
         target: &input.target_version,
         digest: &input.sha256,
     };
-    let allowed = dispatch::protocol_allowed(&input.vendor, approved, store.dev_firmware_bench);
-    #[cfg(feature = "bench")]
-    let allowed = allowed
-        || (input.vendor == "mikrotik"
-            && !store.dev_firmware_bench
-            && crate::mikrotik::firmware::endpoint().is_some()
-            && crate::mikrotik::firmware::supports(approved));
+    let allowed = dispatch::manual_allowed(&input.vendor, approved, store.dev_firmware_bench);
     let eligible = match image {
         // The approval row only exists after an explicit admin approval,
         // so an approved downgrade is eligible here.

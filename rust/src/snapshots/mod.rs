@@ -203,7 +203,6 @@ impl SecretStore {
         Ok(decision)
     }
 
-    #[cfg(feature = "bench")]
     pub(crate) async fn save_private_export(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
