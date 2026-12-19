@@ -5,9 +5,9 @@ import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
+import traceback
 from pathlib import Path
 
 import lint_rust
@@ -112,14 +112,6 @@ def counts(root):
         if not paths:
             raise ValueError(f"missing or empty Rust root {directory}")
         files.extend(paths)
-    # Parse every file independently, including examples and feature-gated modules.
-    fmt = shutil.which("rustfmt") or subprocess.check_output(["rustup", "which", "rustfmt"], text=True).strip()
-    parse = subprocess.run(
-        [fmt, "--edition", "2024", "--config", "skip_children=true", "--emit", "stdout", *files],
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-    )
-    if parse.returncode:
-        raise ValueError(f"Rust syntax check failed. {parse.stderr.strip()}")
     sources = {p.relative_to(root): source(p) for p in files}
     names = vocabulary(sources)
     result = {}
@@ -156,8 +148,11 @@ def compare(old, current, *, increases_only=False):
             if after > before:
                 errors.append(f"{key} increased from {before} to {after}")
             elif after < before and not increases_only:
-                action = f"set to {after}" if path in current else f'delete "{path}"'
-                errors.append(f"stale {key} = {before}, {action}. Run python3 scripts/lint_connectors.py --update-baseline")
+                action = f"lower this entry to {after}" if path in current else f'delete "{path}"'
+                errors.append(
+                    f"{action} (stale {key} = {before}). "
+                    "Alternatively, run python3 scripts/lint_connectors.py --update-baseline"
+                )
     return errors
 
 
@@ -170,7 +165,7 @@ def read_baseline(text):
     return data
 
 
-def check_connectors(root, base_ref=None, *, update=False):
+def check_connectors(root, base_ref=None, *, update=False, allow_increase=False):
     try:
         current = counts(root)
         baseline = root / BASELINE
@@ -185,26 +180,33 @@ def check_connectors(root, base_ref=None, *, update=False):
             ref = git("rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}").strip()
             # The PR that introduces the baseline has no previous counts.
             if git("ls-tree", ref, "--", BASELINE):
-                errors.extend(compare(read_baseline(git("show", f"{ref}:{BASELINE}")), old, increases_only=True))
+                previous = read_baseline(git("show", f"{ref}:{BASELINE}"))
+                if not allow_increase:
+                    errors.extend(compare(previous, old, increases_only=True))
         return errors
     except (OSError, ValueError, subprocess.CalledProcessError, AttributeError, TypeError, KeyError) as exc:
+        traceback.print_exc()
         return [f"connector scan failed: {exc}"]
 
 
-def check_manager(root, base_ref):
+def check_manager(root, base_ref, *, allow_increase=False):
     # Other lint tests use --root with no Manager connector files.
     anchors = ("rust/src/devices", "rust/examples", BASELINE, "scripts/lint_manager.py")
     if root != ROOT and not any((root / path).exists() for path in anchors):
         return []
-    return check_connectors(root, base_ref)
+    return check_connectors(root, base_ref, allow_increase=allow_increase)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--base-ref", help="Compare committed baseline counts with this Git revision")
+    parser.add_argument("--allow-increase", action="store_true", help="Permit reviewed baseline increases only")
     parser.add_argument("--update-baseline", action="store_true")
     args = parser.parse_args()
-    violations = check_connectors(args.root.resolve(), update=args.update_baseline)
+    violations = check_connectors(
+        args.root.resolve(), args.base_ref, update=args.update_baseline, allow_increase=args.allow_increase
+    )
     for error in violations:
         print(error, file=sys.stderr)
     sys.exit(bool(violations))

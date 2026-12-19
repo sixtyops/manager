@@ -406,6 +406,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pr-title", default=None, help="PR title to validate")
     parser.add_argument("--pr-body-file", type=Path, default=None, help="File with PR body")
     parser.add_argument("--base-ref", help="Reject debt added since this Git revision")
+    parser.add_argument("--allow-increase", action="store_true", help="Permit reviewed connector baseline increases only")
     parser.add_argument("--all", action="store_true", help="Also run Rust checks and linter tests")
     args = parser.parse_args(argv)
     if (args.init_baseline or args.shrink_baseline) and (args.all or args.base_ref):
@@ -448,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
     errors = check_cargo_lints(root)
     errors.extend(lint_ui.check_ui(root))
     errors.extend(lint_vendors.check_vendors(root))
-    errors.extend(lint_connectors.check_manager(root, args.base_ref))
+    errors.extend(lint_connectors.check_manager(root, args.base_ref, allow_increase=args.allow_increase))
     if args.base_ref is not None:
         errors.extend(lint_baseline.check_base(root, args.base_ref, baseline))
     ratchet_errors, shrink_notices = compare_against_baseline(metrics, baseline)

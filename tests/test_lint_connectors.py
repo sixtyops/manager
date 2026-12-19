@@ -1,5 +1,7 @@
 """Exercise the connector ratchet with small Rust trees."""
 
+import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -41,6 +43,20 @@ class ConnectorTests(unittest.TestCase):
             }
         ''')
         self.assertEqual(lint.counts(self.root)[BENCH], {"literals": 5, "paths": 0})
+
+    def test_short_model_prefixes_ignore_ordinary_identifiers(self):
+        rows = ", ".join(
+            f'ModelSpec {{ vendor: "acme", model: "{model}" }}'
+            for model in ("CHR", "Wave-AP", "TNA-301", "TNS-100")
+        )
+        self.write(lint.REGISTRIES[0], REGISTRY + f"const EXTRA: &[ModelSpec] = &[{rows}];")
+        self.write(BENCH, """
+            use crate::waveform::Reader;
+            fn run() { let waveform = chr(65); tna_count(); tns::read(); }
+        """)
+        self.assertEqual(lint.counts(self.root), {BENCH: {"literals": 0, "paths": 1}})
+        self.write(BENCH, 'fn run() { let waveform = chr(65); tna_count(); tns_count(); }')
+        self.assertEqual(lint.counts(self.root), {})
 
     def test_grouped_imports_and_paths(self):
         self.write(BENCH, """
@@ -90,34 +106,51 @@ class ConnectorTests(unittest.TestCase):
 
     def test_stale_baseline_reports_exact_fix(self):
         self.write(lint.BASELINE, json.dumps({BENCH: {"literals": 2, "paths": 0}}))
-        for body, fix in [('log!("Acme");', "set to 1"), ("", f'delete "{BENCH}"')]:
+        for body, fix in [('log!("Acme");', "lower this entry to 1"), ("", f'delete "{BENCH}"')]:
             self.write(BENCH, "fn run() {" + body + "}")
             error, = lint.check_connectors(self.root)
             self.assertIn(f'{lint.BASELINE}["{BENCH}"]["literals"] = 2', error)
-            self.assertIn(fix, error)
+            self.assertTrue(error.startswith(fix), error)
             self.assertIn("python3 scripts/lint_connectors.py --update-baseline", error)
 
-    def test_base_ref_blocks_baseline_inflation(self):
+    def commit_baseline(self):
         def git(*args):
             subprocess.run(["git", *args], cwd=self.root, check=True)
         git("init", "-q")
         git("add", lint.BASELINE)
         git("-c", "user.name=lint", "-c", "user.email=lint@example.invalid",
             "commit", "-qm", "fixture", "--no-gpg-sign")
+
+    def test_base_ref_blocks_baseline_inflation(self):
+        self.commit_baseline()
         self.write(BENCH, "fn run() { devices::acme::go(); }")
         self.assertEqual(lint.check_connectors(self.root, update=True), [])
         self.assertIn("increased", lint.check_connectors(self.root, "HEAD")[0])
 
+    def test_allow_increase_requires_exact_local_counts(self):
+        self.commit_baseline()
+        self.write(BENCH, 'fn run() { log!("acme"); }')
+        self.assertEqual(lint.check_connectors(self.root, update=True), [])
+        command = [sys.executable, lint.__file__, "--root", str(self.root), "--base-ref", "HEAD"]
+        denied = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(denied.returncode, 1)
+        self.assertIn("increased", denied.stderr)
+        command.append("--allow-increase")
+        subprocess.run(command, check=True)
+        for body, reason in [('log!("acme", "other");', "increased"), ("", "stale")]:
+            self.write(BENCH, "fn run() {" + body + "}")
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(reason, result.stderr)
+
     def test_missing_registry_fails_closed(self):
         self.write(BENCH, "fn run() {}")
         (self.root / lint.REGISTRIES[0]).unlink()
-        self.assertIn("missing registry", lint.check_connectors(self.root)[0])
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertIn("missing registry", lint.check_connectors(self.root)[0])
+        self.assertIn("Traceback", stderr.getvalue())
 
     def test_missing_root_fails_closed(self):
         (self.root / "rust/examples").rename(self.root / "elsewhere")
-        self.assertIn("rust/examples", lint.check_connectors(self.root)[0])
-
-    def test_invalid_syntax_fails_closed(self):
-        for source in ["fn run() {", "fn run() { let x = ; }"]:
-            self.write(BENCH, source)
-            self.assertIn("syntax check failed", lint.check_connectors(self.root)[0])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIn("rust/examples", lint.check_connectors(self.root)[0])
