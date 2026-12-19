@@ -2,6 +2,7 @@ use crate::{
     queue::poll::poll_sql,
     read_contract::{ExpectedIdentity, Role},
     recovery::StoreError,
+    secrets::rotation::password_rotation_unresolved,
     transport::Transport,
 };
 use zeroize::Zeroizing;
@@ -123,7 +124,7 @@ impl Inventory {
         &self,
         mac: &str,
     ) -> sqlx::Result<Vec<PollDevice>> {
-        sqlx::query_as(
+        sqlx::query_as(concat!(
             "SELECT d.id, d.ip, d.parent_device_id, d.vendor, d.site_id, d.poll_revision AS revision, d.model, d.role,
                     d.secret_id, d.secret_version, 0 AS pending_secret,
                     d.verified_serial, d.pinned_fingerprint, d.pin_transport,
@@ -132,8 +133,11 @@ impl Inventory {
              JOIN sites st ON st.id = d.site_id
              JOIN secret_versions s ON s.secret_id = d.secret_id AND s.version = d.secret_version
              WHERE m.mac = ? AND d.role = 'cpe' AND d.vendor COLLATE NOCASE IN ('tachyon', 'cambium')
-             ORDER BY d.id",
-        )
+               AND NOT ",
+            password_rotation_unresolved!("d.id"),
+            "
+             ORDER BY d.id"
+        ))
         .bind(super::UNASSIGNED_SITE)
         .bind(mac)
         .fetch_all(&self.store.database)
@@ -167,12 +171,16 @@ impl Inventory {
                  SELECT id, poll_revision, site_id, pinned_fingerprint IS NULL AS first_contact,
                         row_number() OVER (PARTITION BY site_id ORDER BY next_poll_at, id) AS site_rank
                  FROM devices WHERE ",
-            " AND pending_fingerprint IS NULL AND next_poll_at <= unixepoch()
+            concat!(
+                " AND pending_fingerprint IS NULL AND next_poll_at <= unixepoch() AND NOT ",
+                password_rotation_unresolved!("devices.id"),
+                "
              )
              SELECT id, poll_revision, site_id, first_contact FROM eligible
              WHERE site_rank = 1
              ORDER BY CASE WHEN site_id > ? THEN 0 ELSE 1 END, site_id
              LIMIT 128"
+            ),
         );
         sqlx::query_as(sql)
             .bind(after)
@@ -183,10 +191,14 @@ impl Inventory {
     pub(crate) async fn pollable_target_count(&self) -> sqlx::Result<i64> {
         let sql = poll_sql(
             "SELECT count(*) FROM devices d WHERE ",
-            " AND pending_fingerprint IS NULL AND EXISTS (
+            concat!(
+                " AND pending_fingerprint IS NULL AND NOT ",
+                password_rotation_unresolved!("d.id"),
+                " AND EXISTS (
                  SELECT 1 FROM secret_versions s
                  WHERE s.secret_id = d.secret_id AND s.version = d.secret_version
                    AND s.state IN ('pending', 'verified'))",
+            ),
         );
         sqlx::query_scalar(sql)
             .fetch_one(&self.store.database)
@@ -205,7 +217,10 @@ impl Inventory {
              FROM devices d JOIN secret_versions s
                ON s.secret_id = d.secret_id AND s.version = d.secret_version
              WHERE d.id = ? AND d.poll_revision = ? AND ",
-            " AND d.pending_fingerprint IS NULL AND s.state IN ('pending', 'verified')"
+            concat!(
+                " AND d.pending_fingerprint IS NULL AND s.state IN ('pending', 'verified') AND NOT ",
+                password_rotation_unresolved!("d.id"),
+            ),
         );
         sqlx::query_as(sql)
             .bind(id)

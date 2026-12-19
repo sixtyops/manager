@@ -28,6 +28,7 @@ use crate::{
     },
     read_contract::{Credential, ExpectedIdentity, ReadError, Role, Target},
     recovery::SecretStore,
+    secrets::rotation::password_rotation_unresolved,
     tachyon::read_config,
 };
 
@@ -522,9 +523,12 @@ async fn target(conn: &mut sqlx::SqliteConnection, ip: IpAddr) -> sqlx::Result<O
          FROM devices JOIN secret_versions USING (secret_id)
          WHERE ip = ? AND ",
         "",
-        " AND pending_fingerprint IS NULL
+        concat!(
+            " AND pending_fingerprint IS NULL
            AND pinned_fingerprint IS NOT NULL AND length(verified_serial) > 0
-           AND version = secret_version AND state = 'verified'",
+           AND version = secret_version AND state = 'verified' AND NOT ",
+            password_rotation_unresolved!("devices.id"),
+        ),
     ))
     .bind(ip.to_string())
     .fetch_optional(conn)
