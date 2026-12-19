@@ -4,7 +4,7 @@
 //! after the vendor metadata, checksum and local blob pass, and only when
 //! the pin generation is unchanged.
 
-use super::{SOURCES, ScheduledSync, local_permit, transport};
+use super::{ScheduledSync, local_permit, transport};
 use crate::firmware::{Error, Store, catalog_types::Release, check_blob};
 use serde_json::json;
 
@@ -52,16 +52,25 @@ pub(super) async fn load(store: &Store) -> Result<Vec<Intent>, Error> {
 }
 
 async fn fetch(store: &Store, scheduled: &ScheduledSync<'_>, intent: &Intent) -> Result<(), Error> {
-    let (source, family) = SOURCES
-        .iter()
+    let (source, family) = store
+        .feeds
+        .sources()
         .find_map(|source| {
             source
                 .families()
                 .iter()
                 .find(|f| f.vendor == intent.vendor && f.family == intent.family)
-                .map(|family| (*source, family))
+                .map(|family| (source, family))
         })
-        .ok_or(Error::Conflict(METADATA_MISSING))?;
+        .ok_or_else(|| {
+            if super::reserved_families()
+                .any(|f| f.vendor == intent.vendor && f.family == intent.family)
+            {
+                Error::Busy
+            } else {
+                Error::Conflict(METADATA_MISSING)
+            }
+        })?;
     let _fetch = store.fetch_permit.try_acquire().map_err(|_| Error::Busy)?;
     let html = transport::page(source, family).await?;
     let releases = tokio::task::spawn_blocking(move || source.parse(family, &html)).await??;

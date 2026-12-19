@@ -6,7 +6,7 @@ async fn restore_during_a_download_blocks_publication() {
     let store = open(dir.path()).await;
     let gate = RwLock::new(());
     let scheduled = ScheduledSync::capture(&gate, &store).await.unwrap();
-    let source = SOURCES[0];
+    let source = Feed::TACHYON_FEED.0;
     let mut rows = source.parse(&source.families()[0], TNA).unwrap();
     let row = &mut rows[0];
     row.checksum = hex_digest(Sha256::new_with_prefix(b"abc"));

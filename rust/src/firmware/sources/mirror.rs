@@ -1,4 +1,4 @@
-use super::{Admin, Error, MAX_IMAGE, Release, ScheduledSync, Store, target_families, transport};
+use super::{Admin, Error, MAX_IMAGE, Release, ScheduledSync, Store, reserved_families, transport};
 use crate::firmware::policy;
 use crate::outbound_http::public;
 use reqwest::{Client, Url};
@@ -135,7 +135,8 @@ fn parse(body: &str) -> Result<Vec<Release>, Error> {
         return Err(Error::Vendor);
     }
     for row in &manifest.releases {
-        let reserved = target_families().any(|f| f.vendor == row.vendor && f.family == row.family);
+        let reserved =
+            reserved_families().any(|f| f.vendor == row.vendor && f.family == row.family);
         let channel = match row.channel.as_str() {
             "stable" | "beta" | "rc" if reserved && row.vendor == "cambium" => {
                 use crate::firmware::protocol::version::Channel;

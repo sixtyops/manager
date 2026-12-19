@@ -9,34 +9,34 @@ use crate::firmware::{
 pub(super) struct Tachyon;
 
 const FAMILIES: &[SourceFamily] = &[
-    SourceFamily {
-        vendor: "tachyon",
-        family: "tna-30x",
-        label: "Tachyon TNA-30x",
-        models: crate::devices::registry::TNA_30X,
-        article: "67000710575-tna-300-series-firmware-releases",
-    },
-    SourceFamily {
-        vendor: "tachyon",
-        family: "tna-303l",
-        label: "Tachyon TNA-303L",
-        models: crate::devices::registry::TNA_303L,
-        article: "67000745898-tna-303l-firmware-releases",
-    },
-    SourceFamily {
-        vendor: "tachyon",
-        family: "tns-100",
-        label: "Tachyon TNS-100",
-        models: &[crate::devices::registry::TNS_100],
-        article: "67000719270-tns-100-firmware-releases",
-    },
-    SourceFamily {
-        vendor: "tachyon",
-        family: "tna-305",
-        label: "Tachyon TNA-305",
-        models: crate::devices::registry::TNA_305,
-        article: "67000753063-tna-305-firmware-releases",
-    },
+    SourceFamily::new(
+        "tachyon",
+        "tna-30x",
+        "Tachyon TNA-30x",
+        crate::devices::registry::TNA_30X,
+        "67000710575-tna-300-series-firmware-releases",
+    ),
+    SourceFamily::new(
+        "tachyon",
+        "tna-303l",
+        "Tachyon TNA-303L",
+        crate::devices::registry::TNA_303L,
+        "67000745898-tna-303l-firmware-releases",
+    ),
+    SourceFamily::new(
+        "tachyon",
+        "tns-100",
+        "Tachyon TNS-100",
+        &[crate::devices::registry::TNS_100],
+        "67000719270-tns-100-firmware-releases",
+    ),
+    SourceFamily::new(
+        "tachyon",
+        "tna-305",
+        "Tachyon TNA-305",
+        crate::devices::registry::TNA_305,
+        "67000753063-tna-305-firmware-releases",
+    ),
 ];
 
 impl FirmwareSource for Tachyon {

@@ -1,7 +1,4 @@
-use super::{
-    Admin, Error, Store,
-    catalog_types::{SourceFamily, target_families},
-};
+use super::{Admin, Error, Store, catalog_types::SourceFamily};
 use axum::{Extension, Json, extract::State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -256,9 +253,16 @@ pub(super) async fn releases(
     let radios: Vec<(String, String)> = sqlx::query_as("SELECT vendor,model FROM devices")
         .fetch_all(&mut *tx)
         .await?;
-    for family in target_families() {
+    for family in store.feeds.families() {
+        let mut catalog = catalog(&mut tx, family).await?;
+        if !store.feeds.contains(family) {
+            catalog.releases.retain(|r| r.downloaded);
+            if catalog.releases.is_empty() && catalog.pin.is_none() && catalog.pending.is_none() {
+                continue;
+            }
+        }
         let running = running_versions(&mut tx, family).await?;
-        let mut view = catalog(&mut tx, family).await?.view(&running);
+        let mut view = catalog.view(&running);
         view["device_count"] = json!(
             radios
                 .iter()
@@ -310,7 +314,9 @@ pub(super) async fn pin(
     Extension(admin): Extension<Admin>,
     Json(mut input): Json<Pin>,
 ) -> Result<Json<Value>, Error> {
-    let family = target_families()
+    let family = store
+        .feeds
+        .families()
         .find(|f| f.vendor == input.vendor && f.family == input.family)
         .ok_or(Error::Missing)?;
     let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
@@ -351,6 +357,12 @@ pub(super) async fn pin(
         VersionChange::Pin(version) => pin_version(&mut tx, &current, &input, version).await?,
         _ => return Err(Error::Conflict("Choose a version to pin.")),
     };
+    if row.pending.is_some()
+        && row.generation != current.generation
+        && !store.feeds.contains(family)
+    {
+        return Err(Error::Conflict("Firmware feeds are disabled."));
+    }
     write(&mut tx, family, days, &row).await?;
     let security = row.security;
     let updated = catalog(&mut tx, family).await?;

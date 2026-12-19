@@ -81,12 +81,14 @@ const PRODUCTS: [Product; 10] = [
 ];
 
 static FAMILIES: LazyLock<[SourceFamily; 10]> = LazyLock::new(|| {
-    PRODUCTS.map(|p| SourceFamily {
-        vendor: "cambium",
-        family: p.family,
-        label: p.label,
-        models: &[],
-        article: "device-software.manifest",
+    PRODUCTS.map(|p| {
+        SourceFamily::new(
+            "cambium",
+            p.family,
+            p.label,
+            &[],
+            "device-software.manifest",
+        )
     })
 });
 

@@ -1,18 +1,39 @@
 //! Shared firmware catalog data.
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, PartialEq, Eq)]
 pub(super) struct SourceFamily {
     pub(super) vendor: &'static str,
     pub(super) family: &'static str,
-    pub(super) label: &'static str,
-    pub(super) models: &'static [&'static str],
+    label: &'static str,
+    models: &'static [&'static str],
     #[serde(skip)]
-    pub(super) article: &'static str,
+    article: &'static str,
 }
 
-/// Enumerate the supported families in feed order.
-pub(super) fn target_families() -> impl Iterator<Item = &'static SourceFamily> {
-    super::sources::target_families()
+impl SourceFamily {
+    pub(super) const fn new(
+        vendor: &'static str,
+        family: &'static str,
+        label: &'static str,
+        models: &'static [&'static str],
+        article: &'static str,
+    ) -> Self {
+        Self {
+            vendor,
+            family,
+            label,
+            models,
+            article,
+        }
+    }
+
+    pub(super) fn models(&self) -> &'static [&'static str] {
+        self.models
+    }
+
+    pub(super) fn article(&self) -> &'static str {
+        self.article
+    }
 }
 
 pub(super) struct Release {

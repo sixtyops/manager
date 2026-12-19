@@ -20,20 +20,8 @@ static AP: LazyLock<Vec<&str>> = LazyLock::new(|| models("MGMP"));
 static NANO: LazyLock<Vec<&str>> = LazyLock::new(|| models("GMC"));
 static FAMILIES: LazyLock<[SourceFamily; 2]> = LazyLock::new(|| {
     [
-        SourceFamily {
-            vendor: "ubiquiti",
-            family: "wave",
-            label: "Ubiquiti Wave AP",
-            models: &AP,
-            article: "MGMP",
-        },
-        SourceFamily {
-            vendor: "ubiquiti",
-            family: "wave-gmc",
-            label: "Ubiquiti Wave Nano",
-            models: &NANO,
-            article: "GMC",
-        },
+        SourceFamily::new("ubiquiti", "wave", "Ubiquiti Wave AP", &AP, "MGMP"),
+        SourceFamily::new("ubiquiti", "wave-gmc", "Ubiquiti Wave Nano", &NANO, "GMC"),
     ]
 });
 
@@ -60,7 +48,7 @@ impl FirmwareSource for Wave {
         let mut checksums = HashSet::new();
         let mut releases = Vec::new();
         for row in rows {
-            if row["product"] != family.article || row["platform"] != "wave" {
+            if row["product"] != family.article() || row["platform"] != "wave" {
                 continue;
             }
             let channel = match row["channel"].as_str() {
@@ -90,7 +78,7 @@ impl FirmwareSource for Wave {
                 .and_then(|stem| stem.split_once("-wave-"))
                 .and_then(|(_, tail)| tail.strip_prefix(&format!("{version}-")))
                 .ok_or(Error::Vendor)?;
-            if url != format!("{}{}/{name}", self.binaries(), family.article)
+            if url != format!("{}{}/{name}", self.binaries(), family.article())
                 || !matches!(id.len(), 32 | 36)
                 || !id
                     .bytes()
