@@ -438,3 +438,82 @@ fn tachyon_ap_evidence_holds_a_cpe_with_the_same_model_and_firmware() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn core_baseline_fields_accept_only_bounded_values() {
+    for valid in [
+        json!({"timezone": "America/Los_Angeles"}),
+        json!({"timezone": "UTC"}),
+        json!({"timezone": "PST8PDT,M3.2.0,M11.1.0"}),
+        json!({"timezone": "<+0530>-5:30"}),
+        json!({"dns": ["192.0.2.53"]}),
+        json!({"dns": ["192.0.2.53", "2001:db8::53", "198.51.100.53", "203.0.113.53"]}),
+        json!({"client_isolation": true}),
+        json!({"https_only": false}),
+    ] {
+        assert!(Draft::standard(&valid).is_ok(), "{valid}");
+    }
+    for (invalid, field) in [
+        (json!({"timezone": ""}), Field::Timezone),
+        (json!({"timezone": "America/New York"}), Field::Timezone),
+        (json!({"timezone": "UTC\n"}), Field::Timezone),
+        (json!({"timezone": "A".repeat(65)}), Field::Timezone),
+        (json!({"timezone": 8}), Field::Timezone),
+        (json!({"dns": []}), Field::Dns),
+        (json!({"dns": "192.0.2.53"}), Field::Dns),
+        (json!({"dns": ["dns.example"]}), Field::Dns),
+        (json!({"dns": ["192.0.2.53", "192.0.2.53"]}), Field::Dns),
+        (
+            json!({"dns": ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.5"]}),
+            Field::Dns,
+        ),
+        (json!({"client_isolation": "1"}), Field::ClientIsolation),
+        (json!({"https_only": null}), Field::HttpsOnly),
+    ] {
+        assert_eq!(
+            Draft::standard(&invalid).err(),
+            Some(SchemaError::InvalidField(field)),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn tachyon_holds_core_baseline_fields_without_apply_evidence() -> Result<(), SchemaError> {
+    let key = Key {
+        vendor: "tachyon",
+        model: "TNA-303L-65",
+        role: "ap",
+        firmware: "bench-fixture",
+        apply_method: TACHYON_NTP_METHOD,
+    };
+    let profile = tachyon_ntp_profile(key, Some("bench-fixture"));
+    for (payload, gap) in [
+        (
+            json!({"timezone": "UTC"}),
+            Gap::UnknownField(Field::Timezone),
+        ),
+        (
+            json!({"dns": ["192.0.2.53"]}),
+            Gap::UnknownField(Field::Dns),
+        ),
+        (
+            json!({"client_isolation": true}),
+            Gap::UnsupportedField(Field::ClientIsolation),
+        ),
+        (
+            json!({"https_only": true}),
+            Gap::UnsupportedField(Field::HttpsOnly),
+        ),
+    ] {
+        let draft = Draft::standard(&payload)?;
+        assert_eq!(
+            assess_with_profiles(profile.as_slice(), key, &draft, &[], |_, _| None),
+            Assessment {
+                class: ChangeClass::Unknown,
+                gaps: vec![gap],
+            }
+        );
+    }
+    Ok(())
+}

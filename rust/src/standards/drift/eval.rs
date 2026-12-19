@@ -353,9 +353,86 @@ fn extract(vendor: &str, field: &str, config: &Value) -> Option<Value> {
         {
             "/services/snmpAgent/community"
         }
-        _ => return None,
+        _ => return extract_core(&vendor, field, root),
     };
     nonempty(value.pointer(path))
+}
+
+/// Read timezone, DNS, client isolation, and HTTPS-only. Fields without a
+/// proven export shape stay unknown.
+fn extract_core(vendor: &str, field: &str, root: &Value) -> Option<Value> {
+    match (vendor, field) {
+        ("cambium", "dns") => {
+            // Firmware 5.10.3+ exports bridge-mode DNS. Other ePMP timezone,
+            // isolation, and web-service keys have unproven value shapes.
+            ip_list(
+                [
+                    "networkBridgeDNSIPAddrPrimary",
+                    "networkBridgeDNSIPAddrSecondary",
+                ]
+                .iter()
+                .filter_map(|key| {
+                    root.get(*key)
+                        .or_else(|| root.pointer(&format!("/device_props/{key}")))
+                })
+                .filter(|server| server.as_str() != Some("")),
+            )
+        }
+        ("tachyon", "timezone") => {
+            let time = root.pointer("/system/time")?;
+            let path = if time.get("use_adv_tz") == Some(&Value::Bool(true)) {
+                "/adv_tz"
+            } else {
+                "/timezonename"
+            };
+            nonempty(time.pointer(path))
+        }
+        ("tachyon", "dns")
+            if root
+                .pointer("/network/zones/wan/mode")
+                .and_then(Value::as_str)
+                != Some("dhcp")
+                || root.pointer("/network/zones/wan/dhcp/custom_dns")
+                    == Some(&Value::Bool(true)) =>
+        {
+            ip_list(root.pointer("/network/zones/wan/dns")?.as_array()?.iter())
+        }
+        ("ubiquiti", "dns") => ip_list(root.pointer("/network/dnsServers")?.as_array()?.iter()),
+        ("ubiquiti", "client_isolation") => {
+            // Wave stores isolation per AP-mode interface; a mixed device never matches.
+            let flags = root
+                .pointer("/wireless/interfaces")?
+                .as_array()?
+                .iter()
+                .filter(|interface| interface.get("apMode") == Some(&Value::Bool(true)))
+                .map(|interface| {
+                    interface
+                        .get("clientIsolation")
+                        .filter(|flag| flag.is_boolean())
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let first = flags.first()?;
+            Some(if flags.iter().all(|flag| flag == first) {
+                (*first).clone()
+            } else {
+                Value::Array(flags.into_iter().cloned().collect())
+            })
+        }
+        _ => None,
+    }
+}
+
+/// A nonempty list of IP address strings, or nothing when any entry is not an IP.
+fn ip_list<'a>(servers: impl Iterator<Item = &'a Value>) -> Option<Value> {
+    let servers = servers
+        .map(|server| {
+            server
+                .as_str()
+                .filter(|server| server.trim().parse::<std::net::IpAddr>().is_ok())
+                .map(|server| Value::String(server.trim().to_owned()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!servers.is_empty()).then_some(Value::Array(servers))
 }
 
 fn nonempty(value: Option<&Value>) -> Option<Value> {
