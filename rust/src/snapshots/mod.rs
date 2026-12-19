@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Sqlite, SqliteConnection, Transaction};
 use zeroize::Zeroizing;
 
+pub(crate) use crate::devices::registry::extract_standard;
 use crate::recovery::{SecretStore, StoreError};
 
 #[doc(hidden)]
