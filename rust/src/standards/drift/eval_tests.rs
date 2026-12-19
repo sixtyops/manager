@@ -382,70 +382,147 @@ async fn evaluate_fleet_drift_matches_vendor_filter_case_insensitively() {
     assert_eq!((mixed.summary.total, ids), (2, vec![1, 2]));
 }
 
-fn vendor_round_trip_fixture(
-    vendor: &str,
-) -> Option<(serde_json::Map<String, Value>, &'static str, &'static str)> {
+type Expected = [(&'static str, Option<Value>); 7];
+
+/// Seed real export shapes with synthetic secrets and baseline values.
+/// `None` marks a field that the vendor export cannot prove.
+fn vendor_round_trip_fixture(vendor: &str) -> Option<(serde_json::Map<String, Value>, Expected)> {
     match vendor {
-        "tachyon" => {
-            let mut config = tachyon_config();
-            config["system"] = json!({"users": [{
+        "tachyon" => Some(tachyon_round_trip()),
+        "cambium" => Some(cambium_round_trip()),
+        "ubiquiti" => Some(ubiquiti_round_trip()),
+        _ => None,
+    }
+}
+
+fn tachyon_round_trip() -> (serde_json::Map<String, Value>, Expected) {
+    {
+        let mut config = tachyon_config();
+        config["system"] = json!({
+            "users": [{
                 "username": "operator",
                 "password": "SYNTHETIC-SECRET-tachyon-password"
-            }]});
-            config["services"] = json!({
-                "ntp": {"servers": ["192.0.2.10"]},
-                "remote_syslog": {
-                    "enabled": true,
-                    "server": "192.0.2.20",
-                    "prefix": "SYNTHETIC-SECRET-tachyon-syslog-prefix"
-                },
-                "snmp": {
-                    "enabled": true,
-                    "v2": {"ro": {"enabled": true, "community": "SYNTHETIC-SECRET-tachyon-snmp"}}
-                },
-                "cloud": {"enabled": false, "key": "SYNTHETIC-SECRET-tachyon-cloud"}
-            });
-            let Value::Object(map) = config else {
-                unreachable!()
-            };
-            Some((map, "192.0.2.10", "192.0.2.20"))
+            }],
+            "time": {
+                "adv_tz": "CST6CDT,M3.2.0,M11.1.0",
+                "time": "2025-01-01 00:00:00",
+                "timezonename": "America/Chicago",
+                "use_adv_tz": false
+            }
+        });
+        config["network"]["zones"]["wan"]["dhcp"] = json!({"custom_dns": true});
+        config["network"]["zones"]["wan"]["dns"] = json!(["192.0.2.53", "2001:db8::53"]);
+        config["services"] = json!({
+            "ntp": {"servers": ["192.0.2.10"]},
+            "remote_syslog": {
+                "enabled": true,
+                "server": "192.0.2.20",
+                "prefix": "SYNTHETIC-SECRET-tachyon-syslog-prefix"
+            },
+            "snmp": {
+                "enabled": true,
+                "v2": {"ro": {"enabled": true, "community": "SYNTHETIC-SECRET-tachyon-snmp"}}
+            },
+            "cloud": {"enabled": false, "key": "SYNTHETIC-SECRET-tachyon-cloud"}
+        });
+        let Value::Object(map) = config else {
+            unreachable!()
+        };
+        (
+            map,
+            [
+                ("ntp", Some(json!("192.0.2.10"))),
+                ("syslog", Some(json!("192.0.2.20"))),
+                ("snmp", Some(json!("[redacted]"))),
+                ("timezone", Some(json!("America/Chicago"))),
+                ("dns", Some(json!(["192.0.2.53", "2001:db8::53"]))),
+                ("client_isolation", None),
+                ("https_only", None),
+            ],
+        )
+    }
+}
+
+fn cambium_round_trip() -> (serde_json::Map<String, Value>, Expected) {
+    {
+        let mut props: Value = serde_json::from_str(include_str!(
+            "../../../../docs/vendors/fixtures/cambium/epmp-ac/cpe-5.12.0.json"
+        ))
+        .unwrap();
+        for (key, value) in [
+            ("systemNtpServerPrimaryIP", "192.0.2.11"),
+            ("syslogServerTypeFirst", "1"),
+            ("syslogServerIPFirst", "192.0.2.21"),
+            ("networkBridgeDNSIPAddrPrimary", "192.0.2.54"),
+            ("networkBridgeDNSIPAddrSecondary", ""),
+            ("systemConfigTimezone", "America/Chicago"),
+            ("wirelessStaIsolate", "1"),
+            ("webService", "1"),
+            ("snmpReadOnlyCommunity", "SYNTHETIC-SECRET-cambium-snmp"),
+            ("snmpReadWriteCommunity", "SYNTHETIC-SECRET-cambium-snmp-rw"),
+            (
+                "wirelessInterfaceEncryptionKey",
+                "SYNTHETIC-SECRET-cambium-psk",
+            ),
+            ("wirelessRadiusPassword", "SYNTHETIC-SECRET-cambium-radius"),
+            (
+                "cambiumCNSDeviceAgentPassword",
+                "SYNTHETIC-SECRET-cambium-cloud",
+            ),
+            ("cambiumTR069ACSPassword", "SYNTHETIC-SECRET-cambium-acs"),
+        ] {
+            assert!(props.get(key).is_some(), "fixture lacks {key}");
+            props[key] = json!(value);
         }
-        "cambium" => {
-            let raw = serde_json::to_vec(&json!({
-                "success": 1,
-                "device_props": {
-                    "systemNtpServerPrimaryIP": "192.0.2.11",
-                    "syslogServerTypeFirst": "1",
-                    "syslogServerIPFirst": "192.0.2.21",
-                    "snmpReadOnlyCommunity": "SYNTHETIC-SECRET-cambium-snmp",
-                    "wirelessInterfaceEncryptionKey": "SYNTHETIC-SECRET-cambium-psk",
-                    "systemUserPassword": "SYNTHETIC-SECRET-cambium-password"
-                }
-            }))
-            .unwrap();
-            let map = crate::snapshots::native_export("cambium", &raw).unwrap();
-            Some((map, "192.0.2.11", "192.0.2.21"))
+        let raw = serde_json::to_vec(&json!({"success": 1, "device_props": props})).unwrap();
+        let map = crate::snapshots::native_export("cambium", &raw).unwrap();
+        (
+            map,
+            [
+                ("ntp", Some(json!("192.0.2.11"))),
+                ("syslog", Some(json!("192.0.2.21"))),
+                ("snmp", Some(json!("[redacted]"))),
+                ("timezone", None),
+                ("dns", Some(json!(["192.0.2.54"]))),
+                ("client_isolation", None),
+                ("https_only", None),
+            ],
+        )
+    }
+}
+
+fn ubiquiti_round_trip() -> (serde_json::Map<String, Value>, Expected) {
+    {
+        let mut native: Value = serde_json::from_str(include_str!(
+            "../../../../docs/vendors/fixtures/ubiquiti/wave/ap-micro-4.1.2.json"
+        ))
+        .unwrap();
+        native["system"]["timezone"] = json!("America/Chicago");
+        native["system"]["password"] = json!("SYNTHETIC-SECRET-wave-password");
+        native["network"]["dnsServers"] = json!(["192.0.2.55", "2001:db8::55"]);
+        for interface in native["wireless"]["interfaces"].as_array_mut().unwrap() {
+            interface["clientIsolation"] = json!(true);
+            interface["encryption"]["passphrase"] = json!("SYNTHETIC-SECRET-wave-key");
         }
-        "ubiquiti" => {
-            let raw = serde_json::to_vec(&json!({
-                "system": {
-                    "hostname": "fixture-wave-ap",
-                    "password": "SYNTHETIC-SECRET-wave-password"
-                },
-                "wireless": {
-                    "interfaces": [{"security": {"key": "SYNTHETIC-SECRET-wave-key"}}]
-                },
-                "services": {
-                    "ntpClient": {"enabled": true, "server": "192.0.2.12"},
-                    "systemLog": {"enabled": true, "remoteIp": "192.0.2.22"},
-                    "snmpAgent": {"enabled": true, "community": "SYNTHETIC-SECRET-wave-snmp"}
-                }
-            }))
-            .unwrap();
-            let map = crate::snapshots::native_export("ubiquiti", &raw).unwrap();
-            Some((map, "192.0.2.12", "192.0.2.22"))
-        }
-        _ => None,
+        native["services"] = json!({
+            "ntpClient": {"enabled": true, "server": "192.0.2.12"},
+            "systemLog": {"enabled": true, "remoteIp": "192.0.2.22"},
+            "snmpAgent": {"enabled": true, "community": "SYNTHETIC-SECRET-wave-snmp"}
+        });
+        let raw = serde_json::to_vec(&native).unwrap();
+        let map = crate::snapshots::native_export("ubiquiti", &raw).unwrap();
+        (
+            map,
+            [
+                ("ntp", Some(json!("192.0.2.12"))),
+                ("syslog", Some(json!("192.0.2.22"))),
+                ("snmp", Some(json!("[redacted]"))),
+                ("timezone", None),
+                ("dns", Some(json!(["192.0.2.55", "2001:db8::55"]))),
+                ("client_isolation", Some(json!(true))),
+                ("https_only", None),
+            ],
+        )
     }
 }
 
@@ -491,7 +568,7 @@ async fn scrub_to_drift_round_trip_covers_every_backup_vendor_and_redacts_secret
             fixture.is_some(),
             "missing scrub-to-drift conformance fixture for {vendor}"
         );
-        let (export, expected_ntp, expected_syslog) = fixture.unwrap();
+        let (export, expected) = fixture.unwrap();
         let model = models_for_vendor(vendor)
             .find(|spec| spec.supports_backup)
             .unwrap()
@@ -534,21 +611,9 @@ async fn scrub_to_drift_round_trip_covers_every_backup_vendor_and_redacts_secret
             !encoded.contains("SYNTHETIC-SECRET"),
             "secret survived scrub for {vendor}: {encoded}"
         );
-        assert_eq!(
-            extract(vendor, "ntp", scrubbed),
-            Some(json!(expected_ntp)),
-            "{vendor} ntp"
-        );
-        assert_eq!(
-            extract(vendor, "syslog", scrubbed),
-            Some(json!(expected_syslog)),
-            "{vendor} syslog"
-        );
-        assert_eq!(
-            extract(vendor, "snmp", scrubbed),
-            Some(json!("[redacted]")),
-            "{vendor} snmp"
-        );
+        for (field, value) in expected {
+            assert_eq!(extract(vendor, field, scrubbed), value, "{vendor} {field}");
+        }
     }
 }
 
@@ -639,4 +704,284 @@ async fn evaluate_fleet_drift_tracks_tachyon_syslog_from_scrubbed_snapshots() {
             item.device_id
         );
     }
+}
+
+fn tachyon_core(time: Value, wan: Value) -> Value {
+    let mut config = json!({"system": {}, "network": {"zones": {}}});
+    config["system"]["time"] = time;
+    config["network"]["zones"]["wan"] = wan;
+    config
+}
+
+fn tachyon_static_dns() -> Value {
+    tachyon_core(
+        json!({}),
+        json!({"mode": "static", "dns": ["192.0.2.53", "2001:DB8::53"]}),
+    )
+}
+
+fn wave_core(dns: Value, isolation: [bool; 2]) -> Value {
+    let mut config = json!({"vendor": "ubiquiti", "native": {
+        "network": {},
+        "system": {"timezone": "America/Chicago"},
+        "wireless": {"interfaces": [
+            {"apMode": true, "clientIsolation": isolation[0]},
+            {"apMode": true, "clientIsolation": isolation[1]},
+            {"apMode": false, "clientIsolation": !isolation[0]}
+        ]}
+    }});
+    config["native"]["network"]["dnsServers"] = dns;
+    config
+}
+
+fn epmp_core(primary: &str) -> Value {
+    json!({"vendor": "cambium", "native": {
+        "networkBridgeDNSIPAddrPrimary": primary,
+        "networkBridgeDNSIPAddrSecondary": "192.0.2.54",
+        "systemConfigTimezone": "America/Chicago",
+        "wirelessStaIsolate": "1",
+        "webService": "1"
+    }})
+}
+
+fn assert_core_cases(field: &str, cases: Vec<(&str, Value, Value, Status)>) {
+    for (vendor, expected, config, status) in cases {
+        let device = Device {
+            id: 1,
+            ip: "192.0.2.1".into(),
+            vendor: vendor.into(),
+            model: "fixture".into(),
+            site_id: 1,
+            parent_device_id: None,
+            group_id: None,
+        };
+        let assignment = Assignment {
+            id: 1,
+            scope_level: "global".into(),
+            scope_id: "all".into(),
+            field: field.into(),
+            value_json: Some(expected.to_string()),
+            secret_id: None,
+            secret_version: None,
+            revision: 1,
+        };
+        let item = assess(&device, &assignment, Some(&(10, config)), 20, 60_000);
+        let source = if status == Status::Unknown {
+            "missing"
+        } else {
+            "device_readback"
+        };
+        assert_eq!(
+            (item.status, item.source.as_str()),
+            (status, source),
+            "{vendor} {field} {expected}"
+        );
+    }
+}
+
+#[test]
+fn timezone_reports_compliant_drift_and_unknown() {
+    let zone = json!("America/Chicago");
+    assert_core_cases(
+        "timezone",
+        vec![
+            (
+                "tachyon",
+                zone.clone(),
+                tachyon_core(
+                    json!({"timezonename": "America/Chicago", "use_adv_tz": false}),
+                    json!({}),
+                ),
+                Status::Compliant,
+            ),
+            (
+                "tachyon",
+                zone.clone(),
+                tachyon_core(
+                    json!({"timezonename": "America/Chicago", "adv_tz": "UTC0", "use_adv_tz": true}),
+                    json!({}),
+                ),
+                Status::Drift,
+            ),
+            (
+                "tachyon",
+                zone.clone(),
+                tachyon_core(json!({}), json!({})),
+                Status::Unknown,
+            ),
+            (
+                "ubiquiti",
+                zone.clone(),
+                wave_core(json!([]), [true, true]),
+                Status::Unknown,
+            ),
+            ("cambium", zone, epmp_core(""), Status::Unknown),
+        ],
+    );
+}
+
+#[test]
+fn timezone_requires_explicit_selector() {
+    let zone = json!("America/Chicago");
+    assert_core_cases(
+        "timezone",
+        [
+            json!({"timezonename": "America/Chicago", "adv_tz": "UTC0"}),
+            json!({"timezonename": "America/Chicago", "use_adv_tz": "false"}),
+            json!({"timezonename": "America/Chicago", "use_adv_tz": true}),
+            json!({"adv_tz": "America/Chicago", "use_adv_tz": false}),
+        ]
+        .into_iter()
+        .map(|time| {
+            (
+                "tachyon",
+                zone.clone(),
+                tachyon_core(time, json!({})),
+                Status::Unknown,
+            )
+        })
+        .collect(),
+    );
+}
+
+#[test]
+fn dns_requires_recognized_wan_mode() {
+    let expected = json!(["192.0.2.53"]);
+    assert_core_cases(
+        "dns",
+        [
+            json!({"dns": expected}),
+            json!({"mode": "pppoe", "dhcp": {"custom_dns": true}, "dns": expected}),
+            json!({"mode": true, "dns": expected}),
+            json!({"mode": "dhcp", "dns": expected}),
+            json!({"mode": "dhcp", "dhcp": {"custom_dns": "true"}, "dns": expected}),
+        ]
+        .into_iter()
+        .map(|wan| {
+            (
+                "tachyon",
+                expected.clone(),
+                tachyon_core(json!({}), wan),
+                Status::Unknown,
+            )
+        })
+        .collect(),
+    );
+}
+
+#[test]
+fn dns_reports_compliant_drift_and_unknown() {
+    let one = json!(["192.0.2.53"]);
+    let wave_one = json!(["192.0.2.55"]);
+    let dhcp = |custom: bool| {
+        tachyon_core(
+            json!({}),
+            json!({"mode": "dhcp", "dhcp": {"custom_dns": custom}, "dns": ["192.0.2.53"]}),
+        )
+    };
+    assert_core_cases(
+        "dns",
+        vec![
+            (
+                "tachyon",
+                json!(["192.0.2.53", "2001:db8::53"]),
+                tachyon_static_dns(),
+                Status::Compliant,
+            ),
+            (
+                "tachyon",
+                json!(["2001:db8::53", "192.0.2.53"]),
+                tachyon_static_dns(),
+                Status::Drift,
+            ),
+            ("tachyon", one.clone(), dhcp(false), Status::Unknown),
+            ("tachyon", one, dhcp(true), Status::Compliant),
+            (
+                "ubiquiti",
+                wave_one.clone(),
+                wave_core(wave_one.clone(), [true, true]),
+                Status::Compliant,
+            ),
+            (
+                "ubiquiti",
+                wave_one.clone(),
+                wave_core(json!([]), [true, true]),
+                Status::Unknown,
+            ),
+            (
+                "ubiquiti",
+                wave_one,
+                wave_core(json!(["dns.example"]), [true, true]),
+                Status::Unknown,
+            ),
+            (
+                "cambium",
+                json!(["192.0.2.53", "192.0.2.54"]),
+                epmp_core("192.0.2.53"),
+                Status::Compliant,
+            ),
+            (
+                "cambium",
+                json!(["192.0.2.53", "192.0.2.54"]),
+                epmp_core(""),
+                Status::Drift,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn client_isolation_reports_compliant_drift_and_unknown() {
+    assert_core_cases(
+        "client_isolation",
+        vec![
+            (
+                "ubiquiti",
+                json!(true),
+                wave_core(json!([]), [true, true]),
+                Status::Compliant,
+            ),
+            (
+                "ubiquiti",
+                json!(true),
+                wave_core(json!([]), [false, false]),
+                Status::Drift,
+            ),
+            (
+                "ubiquiti",
+                json!(true),
+                wave_core(json!([]), [true, false]),
+                Status::Drift,
+            ),
+            ("cambium", json!(true), epmp_core(""), Status::Unknown),
+            (
+                "tachyon",
+                json!(true),
+                tachyon_static_dns(),
+                Status::Unknown,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn https_only_stays_unknown_without_a_proven_export_key() {
+    assert_core_cases(
+        "https_only",
+        vec![
+            (
+                "ubiquiti",
+                json!(true),
+                wave_core(json!([]), [true, true]),
+                Status::Unknown,
+            ),
+            ("cambium", json!(true), epmp_core(""), Status::Unknown),
+            (
+                "tachyon",
+                json!(true),
+                tachyon_static_dns(),
+                Status::Unknown,
+            ),
+        ],
+    );
 }
