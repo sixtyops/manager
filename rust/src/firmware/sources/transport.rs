@@ -1,9 +1,8 @@
 use super::{Error, FirmwareSource};
 use crate::firmware::policy;
+use crate::outbound_http::public;
 use reqwest::{Client, Response, Url};
 use std::{net::SocketAddr, time::Duration};
-
-pub(crate) use crate::outbound_http::public;
 
 pub(super) const WAVE_API: &str = "https://fw-update.ui.com/api/firmware?filter=eq~~platform~~wave&limit=500&filter=eq~~product~~";
 pub(super) const WAVE_DOWNLOAD: &str = "https://fw-download.ubnt.com/data/";
