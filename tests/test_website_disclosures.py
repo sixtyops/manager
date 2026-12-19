@@ -94,8 +94,7 @@ def test_vendor_table_matches_registry():
     ):
         proven = flags[model]['firmware'] == 'true'
         assert (last_cell(row) == 'Yes (lab-verified)') == proven, model
-    for model in ('Cambium ePMP AX', 'Ubiquiti Wave-Nano'):
-        assert last_cell(model) == 'Lab only'
+    assert last_cell('Cambium ePMP AX') == 'Lab only'
 
 
 @pytest.mark.parametrize('width,height', [(390, 844), (1440, 900)])

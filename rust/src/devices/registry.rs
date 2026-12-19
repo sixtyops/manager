@@ -158,7 +158,7 @@ pub const SUPPORTED_MODELS: &[ModelSpec] = &[
         supports_backup: true,
         supports_snmp_location: true,
         supports_config_write: false,
-        supports_firmware: false,
+        supports_firmware: true,
     },
     ModelSpec {
         vendor: "ubiquiti",
@@ -419,6 +419,7 @@ mod tests {
                 ("tachyon", "TNA-301"),
                 ("tachyon", "TNA-303X"),
                 ("ubiquiti", "Wave-AP-Micro"),
+                ("ubiquiti", "Wave-Nano"),
             ]
         );
     }
