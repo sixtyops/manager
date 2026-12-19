@@ -11,6 +11,7 @@
       if (current === sequence) {
         data = value;
         error = '';
+        return value;
       }
     } catch (e) {
       if (current === sequence) error = e.message;

@@ -74,10 +74,10 @@ def test_config_compliance_public_run_path(target, admin_password):
                 "SELECT secret_id, secret_version FROM devices WHERE id=?", (device,),
             ).fetchone()
         draft = {
-            "scope": {"level": "ap", "id": str(device)},
+            "scope": {"level": "site", "id": str(site)},
             "apply_method": "read-modify-write",
             "standard": {
-                "ntp": "time.new.example",
+                "ntp": "time.broad.example",
                 "syslog": "192.0.2.44",
                 "snmp": {"secret": {"id": community_secret, "version": community_version}},
             },
@@ -106,6 +106,11 @@ def test_config_compliance_public_run_path(target, admin_password):
         probe = replace(target, start_command=command + ["--serve"])
         with probe.start() as manager, manager.client() as client:
             login(client, "admin", admin_password)
+            override = client.post("/api/standards", json={
+                "scope": {"level": "ap", "id": str(device)},
+                "fields": {"ntp": "time.new.example"},
+            })
+            assert override.status_code == 201, override.text
             preview = client.post("/api/config-jobs/preview", json=draft)
             assert preview.status_code == 200, preview.text
             assert preview.json()["change_class"] == "Safe", [
@@ -122,7 +127,7 @@ def test_config_compliance_public_run_path(target, admin_password):
             unarmed = client.post(f"/api/config-jobs/{job_id}/run")
             assert unarmed.status_code == 409
             assert not [event for event in events if event[0] in {"dry_run", "write"}]
-            arm_job(client, target.db_path, job_id, datetime.now(UTC).date().isoformat())
+            arm_job(client, target.db_path, job_id, accepted.json()["window_key"])
             run = client.post(f"/api/config-jobs/{job_id}/run")
             assert run.status_code == 200, run.text
             assert run.json() == {"job_id": job_id, "state": "done"}
@@ -154,7 +159,7 @@ def test_config_compliance_public_run_path(target, admin_password):
             )
             assert second_job.status_code == 202, second_job.text
             second_job_id = second_job.json()["job_id"]
-            arm_job(client, target.db_path, second_job_id, datetime.now(UTC).date().isoformat())
+            arm_job(client, target.db_path, second_job_id, second_job.json()["window_key"])
             stop = client.post("/api/config/stop", json={"reason": "acceptance safety check"})
             assert stop.status_code == 200
             blocked = client.post(f"/api/config-jobs/{second_job_id}/run")

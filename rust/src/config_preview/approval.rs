@@ -434,6 +434,23 @@ async fn create_ap_stage(
     Ok(())
 }
 
+/// Resolve the requested fields using the same scope precedence as preview.
+pub(crate) async fn effective_patch(
+    conn: &mut SqliteConnection,
+    intent: &str,
+    target_id: i64,
+) -> Result<Value, QueueError> {
+    let approved = ApprovalEnvelope::decode(intent)?;
+    let draft = &approved.draft;
+    let fields = draft.fields().map_err(|_| QueueError::TransitionRejected)?;
+    let assignments = scope::device_assignments(conn, target_id)
+        .await
+        .map_err(|_| QueueError::TransitionRejected)?;
+    let (effective, _) = super::plan::overlay(&assignments, &draft.scope, fields)
+        .map_err(|_| QueueError::TransitionRejected)?;
+    Ok(super::plan::requested_patch(fields, &effective))
+}
+
 /// Recompute the current scope and class in the permit transaction.
 /// Return the exclusive firmware freshness deadline in UTC milliseconds.
 /// Hold when approval is missing, stale, or ineligible.

@@ -170,12 +170,7 @@ pub(super) async fn read(
                     revisions,
                     // Only requested keys may be written. A narrower override must
                     // never let the original draft value through the permit.
-                    patch_digest: super::approval::digest(&Value::Object(
-                        fields
-                            .keys()
-                            .map(|key| (key.clone(), effective[key].clone()))
-                            .collect(),
-                    )),
+                    patch_digest: super::approval::digest(&requested_patch(fields, &effective)),
                 };
                 if !reasons.is_empty() {
                     gaps.push(json!({
@@ -195,7 +190,16 @@ pub(super) async fn read(
     })
 }
 
-fn overlay(
+pub(super) fn requested_patch(fields: &Map<String, Value>, effective: &Value) -> Value {
+    Value::Object(
+        fields
+            .keys()
+            .map(|key| (key.clone(), effective[key].clone()))
+            .collect(),
+    )
+}
+
+pub(super) fn overlay(
     assignments: &[Assignment],
     scope: &Scope,
     fields: &Map<String, Value>,

@@ -410,16 +410,33 @@ def manager(target, request):
 
 
 @pytest.fixture
-def console_page(request, manager, chromium_browser):
+def expected_conflicts():
+    return set()
+
+
+@pytest.fixture
+def console_page(request, manager, chromium_browser, expected_conflicts):
     width, height = request.param
     context = chromium_browser.new_context(viewport={"width": width, "height": height})
     try:
         page = context.new_page()
         page.set_default_timeout(6500)
         errors = []
+
+        def console_error(msg):
+            if msg.type != "error":
+                return
+            if msg.location["url"] in expected_conflicts and "409" in msg.text:
+                return
+            errors.append(msg.text)
+
+        def response_error(res):
+            if res.status >= 400 and not (res.status == 409 and res.url in expected_conflicts):
+                errors.append(res.url)
+
         page.on("pageerror", lambda error: errors.append(str(error)))
-        page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
-        page.on("response", lambda res: errors.append(res.url) if res.status >= 400 else None)
+        page.on("console", console_error)
+        page.on("response", response_error)
         yield page
         assert not errors, errors
     finally:
@@ -614,7 +631,7 @@ def _virtual_authenticator(page, manager, key):
     issue="https://github.com/sixtyops/manager/issues/1499",
 )
 @pytest.mark.parametrize("console_page", BROWSER_SIZES, indirect=True)
-def test_first_update(manager, admin_client, console_page):
+def test_first_update(manager, admin_client, console_page, expected_conflicts):
     import base64
     import hashlib
     import re
@@ -898,7 +915,17 @@ def test_first_update(manager, admin_client, console_page):
         "targets": [{"vendor": "tachyon", "model": "TNA-301", "class": "Safe", "held": False}],
     }))
     page.route("**/api/config-jobs/approve", approve_config)
-    page.route("**/api/config-jobs/12/run", lambda route: route.fulfill(json={"state": "done"}))
+    job_status = {"state": "queued"}
+
+    def run_config(route):
+        job_status.update(
+            state="uncertain",
+            hold_reason="Write outcome unconfirmed. Verify device state before retrying.",
+        )
+        route.fulfill(status=409, json={"detail": "This configuration job is not eligible to run now."})
+
+    page.route("**/api/config-jobs/12", lambda route: route.fulfill(json=job_status))
+    page.route("**/api/config-jobs/12/run", run_config)
     _button(page, "Preview changes").click()
     _button(page, "Approve preview").click()
     _button(page, "Arm config job").click()
@@ -908,8 +935,12 @@ def test_first_update(manager, admin_client, console_page):
     assert any(g["plan_digest"] == job["plan_digest"] and g["window_key"] == job["window_key"] for g in grants)
     _check(page, "Armed config job")
     _button(page, "Run approved job").click()
+    expected_conflicts.add(manager.url + "/api/config-jobs/12/run")
     _button(dialog, "Apply changes").click()
-    expect(page.get_by_text("Job status · done")).to_be_visible()
+    expect(dialog).not_to_be_visible()
+    expect(page.get_by_text("Job status · uncertain")).to_be_visible()
+    expect(page.get_by_text(job_status["hold_reason"])).to_be_visible()
+    expect(_button(page, "Run approved job")).to_have_count(0)
     cdp.detach()
 
 

@@ -384,16 +384,15 @@ impl TachyonExecutor {
         ) else {
             return false;
         };
-        let Ok(envelope) = serde_json::from_str::<Value>(&intent) else {
+        let Ok(mut conn) = self.pool.acquire().await else {
             return false;
         };
-        let Some(values) = envelope
-            .pointer("/draft/standard")
-            .or_else(|| envelope.pointer("/draft/template/fields"))
-            .and_then(Value::as_object)
+        let Ok(values) =
+            crate::config_preview::approval::effective_patch(&mut conn, &intent, target_id).await
         else {
             return false;
         };
+        drop(conn);
         let snmp = values
             .get("snmp")
             .and_then(|field| field.get("secret"))
@@ -424,7 +423,7 @@ impl TachyonExecutor {
             community = Some(value);
         }
         let fields = SafeFields {
-            changes: Value::Object(values.clone()),
+            changes: values,
             snmp_community: community,
         };
         let expected = ExpectedIdentity {

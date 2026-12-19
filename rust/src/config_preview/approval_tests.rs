@@ -262,10 +262,17 @@ async fn approval_proof_stores_versioned_revision_and_one_audit_row() {
     let admin = Admin::for_test();
     let now = Timestamp::now();
     seed_applicable_target(&store, &admin, now).await;
+    sqlx::query(
+        "INSERT INTO standard_assignments (scope_level, scope_id, field, value_json, actor)
+         VALUES ('ap', '1', 'channel', '6', 'fixture')",
+    )
+    .execute(&store.database)
+    .await
+    .unwrap();
     let service = admission::Service::open(&store.database).await.unwrap();
     let state = Service::new(store.clone()).unwrap();
     let draft_json = json!({
-        "scope": {"level": "ap", "id": "1"}, "apply_method": "live", "standard": {"channel": 11},
+        "scope": {"level": "site", "id": "1"}, "apply_method": "live", "standard": {"channel": 11},
     });
     let draft: Request = serde_json::from_value(draft_json.clone()).unwrap();
     let mut conn = store.database.acquire().await.unwrap();
@@ -356,6 +363,11 @@ async fn approval_proof_stores_versioned_revision_and_one_audit_row() {
             .fetch_one(&store.database)
             .await
             .unwrap();
+    let patch = effective_patch(&mut store.database.acquire().await.unwrap(), &intent, 1)
+        .await
+        .unwrap();
+    assert_eq!(patch, json!({"channel": 6}));
+    assert_eq!(plan.targets[0].patch_digest, digest(&patch));
     let envelope = ApprovalEnvelope::decode(&intent).unwrap();
     assert_eq!(envelope.v, APPROVAL_VERSION);
     assert_eq!(serde_json::to_value(envelope.draft).unwrap(), draft_json);

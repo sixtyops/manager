@@ -72,12 +72,19 @@ pub(super) async fn read(
         .await?);
     }
 
+    device_assignments(conn, numeric_id(id)?).await
+}
+
+pub(crate) async fn device_assignments(
+    conn: &mut SqliteConnection,
+    id: i64,
+) -> Result<Vec<Assignment>, Error> {
     let device: Device = sqlx::query_as(
         "SELECT d.id, d.vendor, d.model, d.site_id, d.parent_device_id, m.group_id
          FROM devices d LEFT JOIN ap_group_memberships m
          ON m.ap_id = coalesce(d.parent_device_id, d.id) WHERE d.id = ?",
     )
-    .bind(numeric_id(id)?)
+    .bind(id)
     .fetch_optional(&mut *conn)
     .await?
     .ok_or(Error::Missing)?;
