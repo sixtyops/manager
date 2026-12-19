@@ -189,11 +189,13 @@ by proximity, so records need no extra borders.
   Scroll an expanded record above the bottom navigation. Hover shows the
   same values through `title`. Never make hover the only path
   (WCAG 1.4.13).
-- Put a row action such as Trust in the line 2 value slot, right-aligned on
-  the value keyline, in place of the data it unlocks (firmware is unknown
-  until the pin is trusted). The record stays two lines. Never add a third
-  line for a button, never place a button between two text columns, and
-  never add a glyph to the row for the state the button resolves.
+- Rows carry no buttons at any width. Show a row action such as Trust as a
+  13px `--iris` text link in the line 2 value slot, right-aligned on the
+  value keyline, in place of the data it unlocks (firmware is unknown until
+  the pin is trusted). The link opens the dialog that holds the button. The
+  record stays two lines. Never add a third line, never place a control
+  between two text columns, and never add a glyph for the state the link
+  resolves.
 - Targets are 44 × 44px (WCAG 2.5.5). Normal text contrast is 4.5:1;
   boundaries and icons 3:1. Text at 200% keeps every function. The focus
   ring is 3px `--iris`, inset.
