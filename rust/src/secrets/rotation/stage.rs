@@ -68,8 +68,7 @@ impl SecretStore {
         &self,
         request: &RotationRequest<'_>,
     ) -> Result<RotationFence, RotationError> {
-        self.stage_with_profile(request, registry::password_profile)
-            .await
+        crate::bootstrap::stage_password_rotation(self, request, registry::password_profile).await
     }
 
     /// Stage with an explicit profile lookup. Production passes the registry.

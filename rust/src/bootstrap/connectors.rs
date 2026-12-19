@@ -8,6 +8,72 @@ use tokio::sync::{oneshot, watch};
 use super::StartupError;
 use crate::audit::AuditSinkStatus;
 use crate::firmware::sources::{Feed, Feeds};
+use crate::{
+    recovery::SecretStore,
+    secrets::{
+        openbao::OpenBaoTransitSource,
+        password::PasswordError,
+        rotation::{ProfileFor, RotationError, RotationFence, RotationRequest},
+    },
+};
+
+pub(crate) async fn stage_password_rotation(
+    store: &SecretStore,
+    request: &RotationRequest<'_>,
+    profile_for: ProfileFor,
+) -> Result<RotationFence, RotationError> {
+    stage_selected_password_source(store, request, profile_for, |name| {
+        match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err(PasswordError::InvalidInput),
+        }
+    })
+    .await
+}
+
+async fn stage_selected_password_source(
+    store: &SecretStore,
+    request: &RotationRequest<'_>,
+    profile_for: ProfileFor,
+    setting: impl Fn(&str) -> Result<Option<String>, PasswordError>,
+) -> Result<RotationFence, RotationError> {
+    match password_source(store, setting)? {
+        Some(source) => store.stage_with_source(request, profile_for, &source).await,
+        None => store.stage_with_profile(request, profile_for).await,
+    }
+}
+
+fn password_source(
+    store: &SecretStore,
+    setting: impl Fn(&str) -> Result<Option<String>, PasswordError>,
+) -> Result<Option<OpenBaoTransitSource<'_>>, PasswordError> {
+    let base_url = setting("MANAGER_OPENBAO_URL")?;
+    let key_name = setting("MANAGER_OPENBAO_KEY_NAME")?;
+    let key_version = setting("MANAGER_OPENBAO_KEY_VERSION")?;
+    let pin = setting("MANAGER_OPENBAO_TLS_SHA256")?;
+    match (base_url, key_name, key_version, pin) {
+        (None, None, None, None) => Ok(None),
+        (Some(url), Some(key), Some(version), Some(pin)) => {
+            let version = version.parse().map_err(|_| PasswordError::InvalidInput)?;
+            let pin = parse_pin(&pin)?;
+            OpenBaoTransitSource::new(store, &url, &key, version, pin).map(Some)
+        }
+        _ => Err(PasswordError::InvalidInput),
+    }
+}
+
+fn parse_pin(value: &str) -> Result<[u8; 32], PasswordError> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(PasswordError::InvalidInput);
+    }
+    let mut pin = [0; 32];
+    for (byte, pair) in pin.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
+        let pair = std::str::from_utf8(pair).map_err(|_| PasswordError::InvalidInput)?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|_| PasswordError::InvalidInput)?;
+    }
+    Ok(pin)
+}
 
 pub(crate) fn firmware_feeds() -> Feeds {
     Feeds::new(&[Feed::TACHYON_FEED, Feed::WAVE_FEED, Feed::CAMBIUM_FEED])
@@ -96,6 +162,72 @@ mod tests {
             .await
             .unwrap();
         (dir, database)
+    }
+
+    #[tokio::test]
+    async fn unconfigured_password_source_uses_standalone_local() {
+        use crate::secrets::rotation::tests as rotation;
+        let (_root, store) = rotation::fixture().await;
+        assert!(password_source(&store, |_| Ok(None)).unwrap().is_none());
+        stage_selected_password_source(&store, &rotation::request(2), rotation::PROVEN, |_| {
+            Ok(None)
+        })
+        .await
+        .unwrap();
+        let source: String = sqlx::query_scalar("SELECT source FROM password_rotations")
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+        assert_eq!(source, "local");
+    }
+
+    #[tokio::test]
+    async fn configured_password_source_selects_transit_and_rejects_partial_config() {
+        use crate::secrets::{
+            password::{PasswordSource, SourceKind},
+            rotation::tests as rotation,
+        };
+        let (_root, store) = rotation::fixture().await;
+        let pin = "ab".repeat(32);
+        let settings = |name: &str| {
+            Ok(Some(
+                match name {
+                    "MANAGER_OPENBAO_URL" => "https://127.0.0.1:8200",
+                    "MANAGER_OPENBAO_KEY_NAME" => "kdf-admin",
+                    "MANAGER_OPENBAO_KEY_VERSION" => "3",
+                    "MANAGER_OPENBAO_TLS_SHA256" => &pin,
+                    _ => unreachable!(),
+                }
+                .to_owned(),
+            ))
+        };
+        let source = password_source(&store, settings).unwrap().unwrap();
+        let key = source.key();
+        assert_eq!(key.kind, SourceKind::OpenBaoTransit);
+        assert_eq!(key.seed_id, Some("kdf-admin"));
+        assert_eq!(key.key_version, 3);
+        // A missing verified token fails after allocation and before any network call.
+        assert!(matches!(
+            stage_selected_password_source(
+                &store,
+                &rotation::request(2),
+                rotation::PROVEN,
+                settings
+            )
+            .await,
+            Err(RotationError::Password(PasswordError::Unavailable))
+        ));
+        let source: String = sqlx::query_scalar("SELECT source FROM password_kdf_versions")
+            .fetch_one(&store.database)
+            .await
+            .unwrap();
+        assert_eq!(source, "openbao_transit");
+        assert!(matches!(
+            password_source(&store, |name| Ok(
+                (name == "MANAGER_OPENBAO_URL").then(|| "https://127.0.0.1:8200".to_owned())
+            )),
+            Err(PasswordError::InvalidInput)
+        ));
     }
 
     #[tokio::test]

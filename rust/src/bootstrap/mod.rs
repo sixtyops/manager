@@ -21,6 +21,7 @@ use crate::{ConfigError, arming, auth, config::Config, health, recovery, snapsho
 mod connectors;
 #[cfg(test)]
 pub(crate) use connectors::firmware_feeds;
+pub(crate) use connectors::stage_password_rotation;
 mod http;
 #[path = "../inventory/mod.rs"]
 pub(crate) mod inventory;
