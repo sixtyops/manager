@@ -1,6 +1,6 @@
 use super::{
     Admin, Error, Store,
-    sources::{self, SourceFamily},
+    catalog_types::{SourceFamily, target_families},
 };
 use axum::{Extension, Json, extract::State};
 use serde::{Deserialize, Serialize};
@@ -256,7 +256,7 @@ pub(super) async fn releases(
     let radios: Vec<(String, String)> = sqlx::query_as("SELECT vendor,model FROM devices")
         .fetch_all(&mut *tx)
         .await?;
-    for family in sources::target_families() {
+    for family in target_families() {
         let running = running_versions(&mut tx, family).await?;
         let mut view = catalog(&mut tx, family).await?.view(&running);
         view["device_count"] = json!(
@@ -310,7 +310,7 @@ pub(super) async fn pin(
     Extension(admin): Extension<Admin>,
     Json(mut input): Json<Pin>,
 ) -> Result<Json<Value>, Error> {
-    let family = sources::target_families()
+    let family = target_families()
         .find(|f| f.vendor == input.vendor && f.family == input.family)
         .ok_or(Error::Missing)?;
     let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;

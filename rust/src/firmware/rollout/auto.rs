@@ -1,6 +1,10 @@
 use super::{Evidence, Kind, Rollout, Target, persistence, present, schedule, serial_order};
 use crate::firmware::concurrency::Estimate;
-use crate::firmware::{Admin, Error, Match, Store, policy, record_approval, sources, targets};
+use crate::firmware::{
+    Admin, Error, Match, Store,
+    catalog_types::{Empty, target_families},
+    policy, record_approval, targets,
+};
 use axum::{
     Extension, Json,
     extract::State,
@@ -172,7 +176,7 @@ impl Plan {
 
 async fn resolve(conn: &mut SqliteConnection, start: i64, bench: bool) -> Result<Plan, Error> {
     let mut catalogs = Vec::new();
-    for family in sources::target_families() {
+    for family in target_families() {
         catalogs.push(targets::catalog(conn, family).await?);
     }
     let now = Timestamp::now();
@@ -429,7 +433,7 @@ pub(crate) async fn preview(
 pub(crate) async fn create(
     State(store): State<Store>,
     Extension(admin): Extension<Admin>,
-    Json(_): Json<sources::Empty>,
+    Json(_): Json<Empty>,
 ) -> Result<Response, Error> {
     let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
     let mut read = store.database.begin().await?;

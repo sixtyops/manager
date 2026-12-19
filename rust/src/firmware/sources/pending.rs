@@ -4,8 +4,8 @@
 //! after the vendor metadata, checksum and local blob pass, and only when
 //! the pin generation is unchanged.
 
-use super::{Release, SOURCES, ScheduledSync, local_permit, transport};
-use crate::firmware::{Error, Store, check_blob};
+use super::{SOURCES, ScheduledSync, local_permit, transport};
+use crate::firmware::{Error, Store, catalog_types::Release, check_blob};
 use serde_json::json;
 
 pub(super) const METADATA_MISSING: &str = "The vendor no longer lists this release.";
