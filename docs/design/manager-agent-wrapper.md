@@ -1,0 +1,215 @@
+# Manager 2.0 agent-supervised wrapper architecture
+
+> **Status:** Target design, recorded under operator direction in [#1646](https://github.com/sixtyops/manager/issues/1646) (2026-12-18).
+> **Scope:** Optional firmware notice intake, advisory pre-rollout vetting, live maintenance-window supervision, and fail-closed narrowing of same-window resume for Manager 2.0.
+
+---
+
+## Summary
+
+**Key points.** This architecture is additive-only and removes no existing Manager capability. Keep `sixtyops-manager` as the standalone deterministic safety core, live config backup authority, and web arming console. Add an optional external agent wrapper that watches firmware lifecycle events over `sixtyops-manager mcp`. Preserve physical hardware YubiKey arming, server-resolved maintenance windows, cutoffs, Global Stop, Manager's own authoritative alerts, and full operator merge, bench, and release gates.
+
+**Detail.** Manager 2.0 stays the single source of truth for device state, encrypted config backups, firmware artifacts, admission gates, YubiKey grants, and audit logs. Treehouse Ops relies on Manager's config backup pipeline and read APIs (`rust/src/snapshots/`, `GET /api/configs/{ip}`, `GET /api/configs/{ip}/latest`, and MCP `get_device_backup_latest` / `list_device_backups`) for its `live = source of truth` system. Every wrapper slice must preserve that backup pipeline and its read contracts.
+
+The external agent wrapper is an **optional integration** (matching the Standalone principle in [north-star.md](../north-star.md)). A missing, offline, or crashed watcher never gates, unblocks, or delays Manager dispatch. Manager's own alert delivery ([one-right-way.md](../one-right-way.md) and off-box RFC 5424 audit syslog) stays authoritative; wrapper Signal notifications are additive. The wrapper runs two loops outside Manager:
+
+1. **Release intake watcher:** triggers on newly discovered vendor firmware notices, reviews release notes for security and performance changes, checks vendor and WISP forums for version-specific issues, stores an advisory triage summary, and notifies the operator on Signal.
+2. **Maintenance window watcher:** wakes at maintenance window start (`start_utc_ms`), monitors the rollout through completion or cutoff, escalates Class A failures immediately on Signal, and opens a tested PR plus Signal notice for verified Class B tooling faults.
+
+---
+
+## Shipped vs. target
+
+| Capability | Status | Location |
+|---|---|---|
+| Encrypted config backups and readouts (`live = source of truth` for Treehouse Ops) | Shipped (preserved) | `rust/src/snapshots/`, `rust/src/mcp/` |
+| Vendor firmware discovery (`tachyon`, `cambium`, `wave`) | Shipped | `rust/src/firmware/sources/` |
+| Scheduled rollout engine, YubiKey arming, and window cutoff | Shipped | `rust/src/firmware/rollout/`, `rust/src/arming/`, `rust/src/windows/` |
+| Global Stop | Shipped | `rust/src/stop/` |
+| Same-window rollout resume (`POST /api/firmware/rollouts/{id}/resume`) | Shipped (unbounded except `cutoff` and pending recovery) | `rust/src/firmware/rollout/mod.rs`, `rust/src/firmware/rollout/web.rs` |
+| Thin read-only/planning stdio MCP server (`sixtyops-manager mcp`) | Shipped | `rust/src/mcp/` |
+| Durable firmware-notice cursor and advisory triage readouts | Target | Slice W2 ([#1648](https://github.com/sixtyops/manager/issues/1648)) |
+| Optional external release intake watcher and Signal notifications | Target | Slice W3 ([#1649](https://github.com/sixtyops/manager/issues/1649)) |
+| Structured halt-evidence persistence and MCP readouts | Target | Slice W4a ([#1650](https://github.com/sixtyops/manager/issues/1650)) |
+| Verified late-recovery readback reconciliation | Target | Slice W4b ([#1651](https://github.com/sixtyops/manager/issues/1651)) |
+| Fail-closed narrowing of `/resume` (Class B gate + fresh YubiKey touch) | Target | Slice W4c ([#1652](https://github.com/sixtyops/manager/issues/1652)) |
+| Optional external maintenance window watcher and Class B PR workflow | Target | Slice W5 ([#1653](https://github.com/sixtyops/manager/issues/1653)) |
+| End-to-end authorized dev bench validation drill | Target | Slice W6 ([#1654](https://github.com/sixtyops/manager/issues/1654)) |
+
+---
+
+## System boundaries
+
+```mermaid
+flowchart LR
+    Vendor["Vendor Firmware Sources & Forums"] --> Sources["Manager Firmware Sync"]
+    Sources --> Notice["Durable Notice Feed (MCP)"]
+    Notice --> Intake["Release Intake Watcher (Optional External Runtime)"]
+    Vendor --> Intake
+    Intake --> Signal["Signal Operator Alerts (Additive)"]
+    Signal --> Human["Human Operator + Hardware YubiKey"]
+    Human --> UI["Manager Web UI (Pin, Preview, Arm, Resume)"]
+    UI --> Core["Manager Rust Safety Core (Window, Cutoff, Executor, Audit)"]
+    Core --> Live["Live Rollout & Audit Readouts (MCP)"]
+    Live --> Watcher["Maintenance Window Watcher (Optional External Runtime)"]
+    Watcher --> Signal
+    Watcher --> PR["Tested PR (CI + Independent Review + Bench + Release)"]
+    PR --> Human
+```
+
+### Ownership split and strict boundaries
+
+| Component | Owns | Must never do |
+|---|---|---|
+| **Manager Rust core + web UI** | Device polling, encrypted config backups, vendor firmware discovery, artifact verification, Firmware Hold, Weather/NTP guards, topology ordering, YubiKey arming, window/cutoff enforcement, intent-before-dispatch, readback recovery, hash-chained audit log, authoritative alerts, MCP readouts. | Spawn autonomous code-editing agents; depend on an external watcher to dispatch or enforce safety gates; bypass YubiKey arming, window cutoffs, or Global Stop. |
+| **External agent wrapper (optional)** | Watching firmware notices; reading security and performance release notes; checking forums for version-specific issues; recording advisory triage notes; sending additive Signal alerts; waking at `start_utc_ms`; monitoring rollout progress; diagnosing halts; opening peer-compliant PRs for verified Class B bugs. | Access raw SQLite, `SecretStore`, or radio IPs directly; hold Admin or Operator credentials; call any write/control route listed below; trigger concurrent writes alongside Manager v1 or an active rollout/config job (single-writer invariant); weaken `SAFETY INVARIANT` code; merge, tag, release, or deploy to any install (`sixtyops manager dev` or `treehouse prod sixtyops manager`). |
+| **Human operator** | Pinning targets; reviewing triage and blast radius; touching hardware YubiKey to arm each rollout plan and authorize any bounded Class B resume; reviewing, merging, tagging, and deploying fixes through release gates; operating Global Stop. | N/A |
+
+### Wrapper credential and API boundary
+
+- **Strict MCP boundary:** The wrapper communicates with Manager only through `sixtyops-manager mcp` over the public HTTP API. It never opens SQLite, reads `SecretStore`, or contacts radio IPs.
+- **Least-privilege account:** The wrapper authenticates with a dedicated least-privilege Viewer account for readouts. Manager currently ships only Viewer, Operator, and Admin roles; Slice W2 ([#1648](https://github.com/sixtyops/manager/issues/1648)) adds a separate scoped permission solely for advisory triage-note writes. The wrapper never holds Admin or Operator roles.
+- **Forbidden endpoints:** The wrapper must never call `/api/firmware/rollouts/{id}/resume`, `/api/firmware/rollouts/{id}/step`, `/api/firmware/rollouts/{id}/cancel`, `/api/firmware/rollouts`, `/api/firmware/rollouts/auto`, `/api/firmware/approve`, `/api/firmware/targets`, `/api/firmware/fetch`, `/api/firmware/attempts`, `/api/firmware/attempts/{id}/readback`, `/api/upload-firmware`, `/api/config-jobs/*`, `/api/arming/*`, or `/api/config/stop`.
+- **Single-writer invariant:** The wrapper never triggers concurrent writes alongside Manager v1 or any active rollout or config job.
+
+### Runtime authority vs. repository peer pickup loop
+
+`AGENTS.md` designates the pickup loop as the sole scheduler for repository development work and prohibits loop jobs from accessing production or lab hardware. The external wrapper does **not** run inside the repository pickup loop and does not create pickup-loop wake jobs:
+
+- The wrapper runs as an **operator-deployed product runtime** configured explicitly by the operator with least-privilege Viewer read access to a target Manager URL (`sixtyops manager dev` or `treehouse prod sixtyops manager`).
+- When the maintenance window watcher opens a Class B code-fix PR in `sixtyops/manager`, it acts as a standard repository peer for that PR: it files or links a tracking issue, works in a Paseo worktree off `origin/main`, commits as `loop-codebot`, follows `.github/pull_request_template.md` (`## Prompt`), adds a `changelog.d/` fragment when user-facing, runs `python3 scripts/lint_manager.py` and Cargo checks, and submits to the designated independent reviewer and exact-head bench gates.
+
+---
+
+## Loop 1: Firmware notice intake and vetting
+
+**Key points.** Each newly discovered firmware version triggers one advisory vetting run. Triage is strictly advisory and never modifies firmware admission or approvals.
+
+**Detail.**
+
+1. **Trigger:** Manager's vendor sync (`rust/src/firmware/sources/`) records newly discovered `(vendor, family, version, channel)` rows and advances a durable notice cursor exposed via `sixtyops-manager mcp` (Slice W2). The external intake watcher consumes new cursor entries and deduplicates by `(vendor, family, version)`.
+2. **Release-note check:** The watcher fetches vendor release notes for that exact version and extracts:
+   - Security fixes (CVEs, authentication, TLS, or management-plane fixes).
+   - Performance and stability fixes (throughput, RF link stability, watchdog, reboot, or memory fixes).
+   - Known issues, upgrade-path prerequisites, or model exclusions.
+3. **Forum check:** The watcher searches vendor and WISP forums for field reports on that exact version and family, flagging bricking, boot loops, management lockouts, RF regressions, or pulled builds.
+4. **Advisory triage packet:** The watcher records a structured summary (`ready`, `hold`, or `investigate`) with source links and key findings. `ready` is strictly advisory; Manager never treats it as an admission input or release approval.
+5. **Signal notification:** When triage finishes, the watcher sends one concise Signal message with vendor, family, version, security and performance highlights, forum risk summary, Firmware Hold status, and a link to Manager to pin and preview.
+6. **Fail-closed rules:**
+   - Missing or unreachable release notes or forum sources record `investigate`, never `ready`.
+   - The intake watcher never pins a target, never downloads images or calls `POST /api/firmware/fetch`, never clears Firmware Hold, and never creates or arms a rollout.
+
+---
+
+## Loop 2: Maintenance window live watcher
+
+**Key points.** When enabled by the operator, the external watcher observes an armed rollout from `start_utc_ms` through completion or cutoff. A missing watcher never blocks Manager dispatch.
+
+**Detail.**
+
+1. **Wakeup:** Before `start_utc_ms`, the operator-configured wrapper runtime reads `get_next_window` and `list_firmware_rollouts` via MCP. When an armed rollout is queued for the upcoming window, the runtime wakes a watcher session at `start_utc_ms`.
+2. **Full-run observation:** While the rollout is `queued` or `running`, the watcher monitors `get_firmware_live`, `get_firmware_rollout`, `get_topology`, `get_system_status`, and `list_audit_events`.
+3. **Normal completion, cutoff, or operator stop:**
+   - When the rollout reaches `complete` or halts cleanly on `held_reason='cutoff'` with no failed device, the watcher sends one concise additive Signal summary and exits.
+   - When the rollout halts on `held_reason='stop'` (Global Stop), the watcher treats it as an operator control action—never a fault—sends a brief acknowledgement on Signal, and exits.
+4. **Halt triage:** When the rollout enters `held` with any other reason, or when a pre-dispatch gate stalls progress unexpectedly, the watcher inspects structured halt evidence (Slice W4a) and classifies the fault as Class A or Class B.
+
+---
+
+## Failure classification and non-impacting code fixes
+
+**Key points.** Class A failures stay halted and escalate immediately. Only verified Class B tooling faults qualify for a PR fix, and fixes touching safety guards or thresholds never resume the same window.
+
+### Class A — Impacting, switch/router health, or uncertain failure (hard stop)
+
+Any of the following is Class A:
+- Device offline or unreachable on fresh authenticated readback.
+- Firmware version mismatch after flash/reboot, a pending firmware recovery row in `firmware_attempts` (`pending_firmware_recovery!`: `state='held'` or interrupted `failed` outcome), or an active firmware site lease in `queue_site_leases`.
+- Degraded RSSI, missing expected peer return, or CPE `eth0` link down when it was up before reboot.
+- **Any switch or router health hold (pending PR [#1644](https://github.com/sixtyops/manager/pull/1644)):** `switch_baseline_unavailable`, `switch_port_link_failed`, `switch_traffic_failed`, or `switch_downstream_health_failed`. These holds must escalate immediately on Signal and are never Class B.
+- Corrupted backup, failed pre-update snapshot on a degraded device, or unexplained RF/link regression.
+- Ambiguous evidence where current healthy target state cannot be proven.
+
+**Required action:** Leave the rollout `held`. Manager's own failure alert fires; the watcher sends an immediate additive Signal escalation with device identity, structured halt evidence, and recovery steps. Never resume in the same window.
+
+### Class B — Verified non-impacting tooling fault
+
+A halt is Class B only when fresh authenticated readback proves **current healthy target state** (online, exact target version, healthy RSSI, peer return, and `eth0` link-up when previously up) and the root cause is a non-safety Manager tooling bug. Note that readback proves current healthy state, not zero outage duration (a late CPE return did experience a longer reboot outage). Examples:
+- A CPE rebooted cleanly and returned healthy on the target firmware after the recovery poll timed out (late healthy return, reconciled via Slice W4b).
+- A pre-dispatch presentation, parser, or non-safety tooling bug failed closed before touching any radio.
+
+**Safety-guard exclusion:** Any code fix that modifies `SAFETY INVARIANT` guards, admission gates, recovery timeouts, or health thresholds **never qualifies for same-window resume**. Such fixes must complete full review, bench proof, and release gates and take effect in a later maintenance window.
+
+**Required action and full release path:**
+1. Confirm Class B from fresh authenticated device readback and structured halt evidence.
+2. Open a peer-compliant PR (claimed issue, Paseo worktree off `origin/main`, minimal fix + deterministic regression test, `python3 scripts/lint_manager.py`, Cargo checks, `.github/pull_request_template.md`, and `changelog.d/` fragment when user-facing).
+3. Send a Signal notice to the operator with exact readback metrics/timestamps, root cause, PR link, and time remaining before `cutoff_utc_ms`.
+4. **Full delivery gates (no out-of-band deploy):** Any code change reaches an install only after designated independent reviewer `APPROVED` on the exact head SHA, green CI and acceptance checks, exact-head real-device bench proof for engine/driver paths ([peer-operations-sop.md](../peer-operations-sop.md)), operator merge, GPG-signed release tag, build provenance, dev bench verification, and the Release workflow ([release-sop.md](../release-sop.md)). Because maintenance windows are 30–120 minutes, code fixes normally land for a **later window**; same-window resume applies only when a verified non-safety fix or late-recovery reconciliation clears full gates before `cutoff_utc_ms`.
+5. The wrapper never merges, tags, releases, or deploys to any install (`sixtyops manager dev` or `treehouse prod sixtyops manager`).
+
+---
+
+## Bounded same-window resume contract
+
+**Key points.** `POST /api/firmware/rollouts/{id}/resume` already ships (`rust/src/firmware/rollout/mod.rs:506-568`) and today accepts any held rollout except `cutoff` or pending recovery, resetting failed members to `pending`. Slice W4c narrows this endpoint **fail-closed** so Class A holds are rejected and only verified Class B holds may resume inside the original window with a fresh hardware YubiKey touch.
+
+**Preconditions (all mandatory — canonical list linked from North Star and Rollout Logic):**
+1. **Verified Class B hold:** Rollout status is `held`; `held_reason` is neither `cutoff` nor `stop`; and W4a structured halt evidence (`firmware_rollout_halt_evidence`) classifies the hold as verified Class B. Classification uses structured halt evidence—not generic `held_reason` strings like `ineligible` or `failed`, which can occur on Class B pre-dispatch holds or late returns. Always reject unconditionally Class A holds: the four switch/router health holds (pending PR [#1644](https://github.com/sixtyops/manager/pull/1644)), `unverified_attempt`, and readback failures.
+2. **Per-window resume cap:** At most **one** bounded same-window resume is allowed per rollout per maintenance window (`resume_count == 0` before resume). Any second hold in the same window closes the window; remaining devices wait for a later window.
+3. **Inside original window:** `start_utc_ms <= now_utc_ms < cutoff_utc_ms`. Cutoff is immutable; resume never extends a window (reuses `next_dispatch` cutoff enforcement).
+4. **Unchanged armed plan:** The rollout's `plan_digest`, frozen member list, device order, and target image hashes are unchanged.
+5. **Active original hardware grant:** The original hardware YubiKey grant for `(plan_digest, window_key)` is still active, unrevoked, and unexpired (reuses `dispatch/gate.rs`).
+6. **Global Stop clear:** Global Stop is inactive (reuses `worker.rs` and `dispatch/gate.rs`).
+7. **No pending recovery or active attempt lease:** No rollout member has a pending firmware recovery row in `firmware_attempts` (`pending_firmware_recovery!`: `state='held'` or interrupted `failed` outcome), a non-terminal firmware attempt, or an active firmware site lease in `queue_site_leases`.
+8. **Fresh verified healthy readback:**
+   - For a pre-dispatch fault, the head device has no pending write and passes live eligibility rechecks.
+   - For a post-dispatch late CPE return, Slice W4b (`POST /api/firmware/attempts/{id}/readback` reconciliation path) has recorded fresh authenticated proof of online status, exact target version, healthy RSSI, peer return, and `eth0` link-up (when previously up), setting `firmware_rollout_devices.status = 'succeeded'` backed by its `firmware_attempt_reconciliations` row rather than re-flashing it.
+9. **Fresh hardware YubiKey touch for resume:** An authenticated human administrator completes a fresh FIDO2/WebAuthn hardware-key assertion bound to `(rollout_id, plan_digest, resume_key)` on `POST /api/firmware/rollouts/{id}/resume`. Manager records actor, hardware key ID, fault class, and `resume_key` in `firmware.rollout.resumed`.
+10. **Safety gates intact:** Every always-on gate (backup freshness, Weather Guard, NTP drift, topology order, halt-on-first-failure, cutoff, Global Stop) remains enforced for every remaining device (reuses existing dispatch checks).
+
+If any precondition fails—or if release gates do not complete before `cutoff_utc_ms`—the rollout stays held and remaining devices join the next window's derived plan.
+
+---
+
+## Write boundaries, states, and fail-closed rules
+
+| Boundary | Status | Actor / Role | Storage & State Transition | Audit Event | Fail-Closed Rule |
+|---|---|---|---|---|---|
+| Vendor release sync | Shipped | Manager sync worker | `firmware_releases` / `firmware_artifacts` | `firmware.fetched` | Checksum or metadata mismatch rejects artifact; never auto-pins. |
+| Durable notice cursor | Target (W2) | Manager sync worker | `firmware_notices` monotonic cursor row on new `(vendor, family, version, channel)` | `firmware.notice.created` | Deduplicated by `(vendor, family, version)`; never triggers download or pin. |
+| Notice ack & advisory triage | Target (W2) | Dedicated triage account (new W2 scoped non-Admin/Operator permission) | `firmware_release_triage`: `pending -> ready \| hold \| investigate` (idempotent by `(vendor, family, version, source_hash)`) | `firmware.triage.recorded` (Target W2) | Unreachable release notes or forums record `investigate`; strictly advisory (never admission or approval). |
+| Target pin & plan preview | Shipped | Human Admin (web UI) | Pinned family target + frozen `plan_digest` | `firmware.target.<vendor>.<family>` | Inventory or target drift invalidates preview digest; requires fresh preview. |
+| Rollout arming | Shipped | Human Admin + YubiKey | Active `armed_grants` row bound to `(plan_digest, window_key)` | `arming.grant.issued` | Missing hardware attestation, wrong `plan_digest`, or Global Stop blocks arming. |
+| Rollout dispatch | Shipped | Manager worker (`advance_rollout`) | `firmware_rollouts`: `queued -> running -> held \| complete \| cancelled` | `firmware.worker.*` | Any failed gate, device error, Stop, or cutoff halts new starts immediately. |
+| Structured halt evidence | Target (W4a) | Manager rollout worker / step | `firmware_rollout_halt_evidence` written atomically on transition to `held` (retained with rollout history) | `firmware.rollout.held` (Target W4a) | Missing or ambiguous evidence defaults fault classification to Class A (hard stop). |
+| Late-recovery reconciliation | Target (W4b) | Authenticated Admin via extended `POST /api/firmware/attempts/{id}/readback` (note: current route returns `409` once recovery is no longer pending) | Immutable terminal `Failed` attempt preserved; appends `firmware_attempt_reconciliations` row and sets `firmware_rollout_devices.status = 'succeeded'` | `firmware.attempt.reconciled` (Target W4b) | Preserves `record_result` (`in_flight + Succeeded`) and `head()` (`status != 'succeeded'`) invariants. Any missing check (version, RSSI, peer, `eth0`) keeps member failed and rollout held. **Never clears Firmware Hold early**; counts toward failed-device resolution only after full fresh verified checks. |
+| Class B code-fix PR | Target (W5) | External window watcher (as peer) | Branch + PR + additive Signal alert | GitHub PR / CI / review record | Never weakens `SAFETY INVARIANT`, admission gates, timeouts, or thresholds for same-window resume; never merges, tags, releases, or deploys. |
+| Bounded same-window resume | Target (W4c, narrows Shipped `/resume`) | Human Admin + fresh YubiKey touch | `firmware_rollouts`: `held -> running` (increments per-window `resume_count`; reconciled member stays `succeeded`; pre-dispatch head stays `pending`) | `firmware.rollout.resumed` (Shipped; W4c adds key ID and fault class) | Rejects Class A, `cutoff`, `stop`, second hold in same window (`resume_count >= 1`), expired/revoked grant, changed `plan_digest`, Global Stop, pending recovery row or site lease, missing fresh YubiKey assertion, or unverified device. |
+
+---
+
+## Ordered vertical-slice delivery plan
+
+Deliver in dependency order under sub-epic [#1646](https://github.com/sixtyops/manager/issues/1646). Keep engine slices under ~300 lines, wire real end-to-end behavior with zero new `dead_code` debt, and pass `python3 scripts/lint_manager.py`.
+
+1. **Slice W1 ([#1647](https://github.com/sixtyops/manager/issues/1647)) — Architecture and contract alignment:**
+   - Publish `docs/design/manager-agent-wrapper.md`.
+   - Align `docs/north-star.md`, `docs/rollout-logic.md`, `docs/one-right-way.md`, and `AGENTS.md` with [#1646](https://github.com/sixtyops/manager/issues/1646) while keeping Shipped vs. Target exact.
+2. **Slice W2 ([#1648](https://github.com/sixtyops/manager/issues/1648)) — Durable firmware-notice feed and advisory triage readouts in Manager + MCP:**
+   - Persist `firmware_notices` cursor rows when `rust/src/firmware/sources/` discovers a new release and emit `firmware.notice.created`.
+   - Add scoped read/record routes and MCP tools for notices and advisory triage packets (`firmware.triage.recorded`) under least-privilege non-Admin credentials.
+   - Update `docs/mcp-setup.md` to document the advisory triage tool boundary alongside read-only tools.
+3. **Slice W3 ([#1649](https://github.com/sixtyops/manager/issues/1649)) — Optional external release intake watcher and Signal notifications:**
+   - Build the external intake watcher runtime consuming `sixtyops-manager mcp`.
+   - Fetch vendor release notes (security and performance focus), search vendor/WISP forums, record advisory triage packets, and send additive Signal notices.
+4. **Slice W4a ([#1650](https://github.com/sixtyops/manager/issues/1650)) — Structured halt-evidence persistence and MCP readouts:**
+   - Persist `firmware_rollout_halt_evidence` atomically on transition to `held` (`firmware.rollout.held`) and expose it on `GET /api/firmware/rollouts/{id}` and `GET /api/firmware/live`.
+5. **Slice W4b ([#1651](https://github.com/sixtyops/manager/issues/1651)) — Verified late-recovery readback reconciliation:**
+   - Extend `POST /api/firmware/attempts/{id}/readback` (or companion reconciliation endpoint) to append `firmware_attempt_reconciliations` (`firmware.attempt.reconciled`) without mutating terminal `Failed` attempt rows or breaking `record_result`.
+   - Enforce that reconciled late recovery never clears Firmware Hold early.
+6. **Slice W4c ([#1652](https://github.com/sixtyops/manager/issues/1652)) — Fail-closed narrowing of same-window resume:**
+   - Narrow `POST /api/firmware/rollouts/{id}/resume` to enforce all ten preconditions (Class B evidence check, one-resume-per-window cap, fresh hardware YubiKey assertion bound to `(rollout_id, plan_digest, resume_key)`, rejection of Class A / switch holds / `cutoff` / `stop`, and reuse of existing dispatch checks) with Rust acceptance tests.
+7. **Slice W5 ([#1653](https://github.com/sixtyops/manager/issues/1653)) — Optional external maintenance window watcher:**
+   - Build the external product runtime that wakes at `start_utc_ms`, monitors armed rollouts via `sixtyops-manager mcp` using Viewer credentials, escalates Class A holds on Signal, and opens peer-compliant PRs + Signal notices for verified Class B faults.
+8. **Slice W6 ([#1654](https://github.com/sixtyops/manager/issues/1654)) — Authorized dev bench validation drill:**
+   - Run an end-to-end drill on `sixtyops manager dev` under [dev-hardware-validation.md](../dev-hardware-validation.md) with a named run brief and real bench hardware, confirming backup continuity for Treehouse Ops before enabling the optional wrapper against `treehouse prod sixtyops manager`.

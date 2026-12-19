@@ -44,9 +44,18 @@ Update children before parents. A management path waits for required downstream
 devices to pass. Unknown, stale, or conflicting topology blocks an automatic
 parent update.
 Stop the entire window on the first failed safety gate or device check.
-Do not resume in that window. A gate block before a write is a hold, not an
-outage. Never start another device write until the prior device passes every
-recovery check. This limits a window to one update-induced device failure.
+Do not resume an impacting or uncertain failure (Class A) in that window.
+A gate block before a write is a hold, not an outage. Never start another
+device write until the prior device passes every recovery check. This limits
+a window to one update-induced device failure, plus at most one verified
+Class B late return. Under Target Slice W4c
+([#1652](https://github.com/sixtyops/manager/issues/1652), recorded in
+[#1646](https://github.com/sixtyops/manager/issues/1646)), only a verified
+non-impacting tooling fault (Class B) may resume the existing held rollout
+inside the original cutoff—at most once per rollout per window, with any
+later hold closing the window so remaining devices wait for a later window—when
+every precondition passes
+([bounded same-window resume contract](design/manager-agent-wrapper.md#bounded-same-window-resume-contract)).
 "How fast" changes pacing within these limits, not concurrent exposure.
 Manual proof uses the same gates and records an explicit Hold exception.
 

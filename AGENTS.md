@@ -263,10 +263,16 @@ minute ramp; later windows use the normal schedule. Persist the cutoff across
 restarts. Stop starting devices at cutoff and finish active recovery. Continue
 remaining work next window. New and returning devices join the derived queue.
 Persist the first failure and stop the whole queue until the operator resolves
-it for a later window. Never reopen the failed window. Use single-bank scheduled
-updates. Keep one update engine and shared admission checks. Test cutoff,
-restart, Firmware Hold, recovery, and stop-on-first-failure in
-the Rust acceptance suite.
+it for a later window. Never reopen a failed window to new automatic plans.
+Never resume an impacting or uncertain failure (Class A) in the same window.
+Under Target Slice W4c ([#1652](https://github.com/sixtyops/manager/issues/1652),
+recorded in [#1646](https://github.com/sixtyops/manager/issues/1646)), only a
+verified non-impacting tooling fault (Class B) may resume the existing held
+rollout inside the original cutoff, at most once per rollout per window, when
+all preconditions pass ([design note](docs/design/manager-agent-wrapper.md#bounded-same-window-resume-contract)).
+Use single-bank scheduled updates. Keep one update engine and shared admission
+checks. Test cutoff, restart, Firmware Hold, recovery, and stop-on-first-failure
+in the Rust acceptance suite.
 
 The serial queue shipped in [#715](https://github.com/sixtyops/manager/pull/715).
 Keep scheduled admission closed until required proof passes.
