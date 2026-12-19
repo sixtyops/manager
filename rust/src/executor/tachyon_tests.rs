@@ -471,6 +471,8 @@ async fn lost_session_after_apply_keeps_each_field_pending() {
 
 #[tokio::test]
 async fn production_inventory_rejects_loopback_switch_and_unproven_models() {
+    // The device rows match exactly, so only the registry rejects the
+    // models without config write support.
     use crate::read_contract::ExpectedIdentity;
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(&directory.path().join("data/manager.db"))
@@ -487,7 +489,12 @@ async fn production_inventory_rejects_loopback_switch_and_unproven_models() {
         ("192.0.2.3:443", "TNS-100", Role::Switch, TACHYON, false),
         ("192.0.2.4:443", "TNS-100", Role::Ap, TACHYON, false),
         ("127.0.0.2:8443", "TNA-301", Role::Ap, LOOPBACK, true),
+        ("192.0.2.6:443", "TNA-303L-65-LIB", Role::Ap, TACHYON, false),
+        ("192.0.2.7:443", "TNA-305A", Role::Ap, TACHYON, false),
+        ("192.0.2.8:443", "TNA-305X", Role::Ap, TACHYON, false),
     ];
+    let [ntp, _] = field_cases();
+    let (before, desired) = (fixture(), desired(&ntp));
     for (id, (address, model, role, inventory, allowed)) in (1_i64..).zip(cases) {
         let address: SocketAddr = address.parse().unwrap();
         let serial = format!("{SERIAL}-{id}");
@@ -523,16 +530,18 @@ async fn production_inventory_rejects_loopback_switch_and_unproven_models() {
             role,
             verified_serial: Some(serial),
         };
-        let mut tx = database.pool().begin().await.unwrap();
-        let matched = driver::matches_inventory(
-            &mut tx,
-            id,
+        let target = target(address, &expected);
+        // The NTP permit checks inventory through its pre-push capture.
+        let pre = driver::PrePush {
             inventory,
-            &target(address, &expected),
-            FIRMWARE,
-        )
-        .await
-        .unwrap();
+            target: &target,
+            firmware: FIRMWARE,
+            server: ntp.ntp.as_deref().unwrap(),
+            before: &before,
+            desired: &desired,
+        };
+        let mut tx = database.pool().begin().await.unwrap();
+        let matched = pre.matches_inventory(&mut tx, id).await.unwrap();
         assert_eq!(matched, allowed, "{address} {model} {role:?}");
     }
 }
