@@ -8,13 +8,16 @@ from threading import Lock
 
 from .epmp import FakeEPMP
 from .server import _tls_context
+from .tns100 import FakeSwitch
 from .wave import FakeWave
 
 
 def main():
     vendor, version, target, fault, directory = sys.argv[1:]
     directory = Path(directory)
-    if vendor == "ubiquiti":
+    if vendor == "tachyon":
+        device = FakeSwitch(version, target, fault)
+    elif vendor == "ubiquiti":
         reported = {
             "wrong_target": "4.1.3-RC3",
             "rc_spelling": "4.1.3rc.2",
@@ -45,7 +48,8 @@ def main():
         def persist_state(self):
             temporary = directory / "state.tmp"
             with device.lock, self.server.state_lock:
-                state = [device.write_requests, getattr(device, "logout_count", 0)]
+                state = [device.write_requests, getattr(device, "logout_count", 0),
+                         list(getattr(device, "reads", []))]
                 temporary.write_text(json.dumps(state))
                 temporary.replace(directory / "state")
 

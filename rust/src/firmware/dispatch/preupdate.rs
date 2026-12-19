@@ -34,7 +34,7 @@ impl Snapshot {
                 store
                     .recovery
                     .save_config_snapshot(tx, id, at, export.clone())
-                    .await?
+                    .await?;
             }
             #[cfg(feature = "bench")]
             Self::Interfaces(export) => {
@@ -42,9 +42,9 @@ impl Snapshot {
                 store
                     .recovery
                     .save_private_export(tx, id, at, metadata, export.original.clone())
-                    .await?
+                    .await?;
             }
-        };
+        }
         Ok(())
     }
 }

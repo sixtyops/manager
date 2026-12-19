@@ -504,3 +504,57 @@ pub(super) async fn snapshot(
         .map(|saved| saved.id)
         .map_err(|_| QueueError::TransitionRejected)
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::read_contract::{ExpectedIdentity, Role, Target};
+
+    use super::matches_inventory;
+
+    #[tokio::test]
+    async fn config_fence_rejects_a_switch_that_otherwise_matches() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::bootstrap::storage::MIGRATIONS
+            .run(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO sites (id, name) VALUES (1, 'test');
+             INSERT INTO secret_versions VALUES ('fixture', 1, 'verified', 1, 'fixture');
+             INSERT INTO secret_versions VALUES ('switch', 1, 'verified', 1, 'switch');
+             INSERT INTO devices (id, ip, site_id, vendor, model, role, secret_id, secret_version,
+                                  verified_serial, firmware_version, pinned_fingerprint)
+             VALUES (1, '192.0.2.1', 1, 'tachyon', 'TNA-301', 'ap', 'fixture', 1,
+                     'serial-1', '1.12.9.54736', zeroblob(32)),
+                    (2, '192.0.2.2', 1, 'tachyon', 'TNS-100', 'switch', 'switch', 1,
+                     'serial-2', '1.12.9.54736', zeroblob(32));",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        for (id, ip, model, role, serial, expected) in [
+            (1, "192.0.2.1", "TNA-301", Role::Ap, "serial-1", true),
+            (2, "192.0.2.2", "TNS-100", Role::Switch, "serial-2", false),
+        ] {
+            let identity = ExpectedIdentity {
+                model: model.into(),
+                role,
+                verified_serial: Some(serial.into()),
+            };
+            let target = Target {
+                address: format!("{ip}:443").parse().unwrap(),
+                approved_pin: Some([0; 32]),
+                expected: &identity,
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            };
+            assert_eq!(
+                matches_inventory(&mut tx, id, &target, "1.12.9.54736")
+                    .await
+                    .unwrap(),
+                expected,
+                "{model}"
+            );
+        }
+    }
+}
