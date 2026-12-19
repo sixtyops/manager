@@ -333,7 +333,7 @@ mod tests {
     fn model_proof_matches_the_registry_for_every_model() {
         for spec in crate::devices::registry::SUPPORTED_MODELS {
             assert_eq!(
-                model_proven(spec.vendor, spec.model),
+                model_proven(spec.vendor.as_str(), spec.model),
                 spec.supports_firmware,
                 "{} {}",
                 spec.vendor,

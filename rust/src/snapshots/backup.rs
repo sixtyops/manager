@@ -497,7 +497,7 @@ fn backup_eligibility(column: &str) -> String {
                 .collect();
             format!(
                 "({column}vendor = '{}' COLLATE NOCASE AND {column}model = '{}' COLLATE NOCASE AND {column}role IN ({}))",
-                spec.vendor,
+                spec.vendor.as_str(),
                 spec.model,
                 roles.join(", "),
             )

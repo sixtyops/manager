@@ -35,6 +35,20 @@ class ConnectorTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
+    def test_typed_registry_counts_ids_aliases_families_and_models(self):
+        registry = """
+            static VENDORS: &[VendorDescriptor] = &[
+                VendorDescriptor { vendor: Vendor::Acme, id: "acme", aliases: &["radiox"] },
+            ];
+            const SUPPORTED_MODELS: &[ModelSpec] = &[
+                ModelSpec { vendor: Vendor::Acme, model: "ZX-30", family: "wave" },
+            ];
+        """
+        self.assertEqual(lint.lint_vendors.parse_registry(registry), (["acme"], [("acme", "ZX-30")]))
+        self.write(lint.REGISTRIES[0], registry)
+        self.write(BENCH, 'fn run() { log!("Acme RadioX Wave ZX-55"); }')
+        self.assertEqual(lint.counts(self.root)[BENCH], {"literals": 4, "paths": 0})
+
     def test_case_folded_literals(self):
         self.write(BENCH, '''
             fn run() {
