@@ -6,14 +6,14 @@ use zeroize::Zeroizing;
 
 use super::{
     ADMIN_PURPOSE, ProfileFor, RotationError, RotationFence, RotationRequest, UNRESOLVED, audit,
-    restore_epoch,
+    local::LocalSeed, restore_epoch,
 };
 use crate::{
     devices::registry::{self, PasswordProfile},
     recovery::{SecretStore, StoreError},
     secrets::{
         decrypt_secret,
-        password::{DevicePassword, LocalSeed, PasswordError, PasswordSource, SourceKey},
+        password::{DevicePassword, PasswordError, PasswordSource, SourceKey, SourceKind},
     },
 };
 
@@ -46,7 +46,7 @@ struct Identity {
 struct Allocation {
     identity: Identity,
     profile: PasswordProfile,
-    source: &'static str,
+    source: SourceKind,
     seed_id: String,
     key_version: i64,
     new_version: i64,
@@ -123,8 +123,10 @@ impl SecretStore {
             .ok_or(PasswordError::UnsupportedProfile)?;
         self.verified_keyring(&mut tx).await?;
         let seed_id = match key.seed_id {
-            None if key.kind == "local" && key.key_version == 1 => self.seed_id_in(&mut tx).await?,
-            Some(id) if key.kind != "local" => id.to_owned(),
+            None if key.kind == SourceKind::Local && key.key_version == 1 => {
+                self.seed_id_in(&mut tx).await?
+            }
+            Some(id) if key.kind == SourceKind::OpenBaoTransit => id.to_owned(),
             _ => return Err(PasswordError::InvalidInput.into()),
         };
         let new_version: i64 = sqlx::query_scalar(
@@ -135,7 +137,7 @@ impl SecretStore {
              ON CONFLICT DO UPDATE SET last_version = excluded.last_version
              RETURNING last_version",
         )
-        .bind(key.kind)
+        .bind(key.kind.as_str())
         .bind(&seed_id)
         .bind(key.key_version)
         .bind(&identity.verified_serial)
@@ -205,7 +207,7 @@ impl SecretStore {
         .bind(&identity.secret_id)
         .bind(identity.secret_version)
         .bind(new_secret_version)
-        .bind(allocation.source)
+        .bind(allocation.source.as_str())
         .bind(&allocation.seed_id)
         .bind(allocation.key_version)
         .bind(&identity.verified_serial)

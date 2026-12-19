@@ -4,14 +4,14 @@ use sqlx::{SqlitePool, migrate::Migrator, sqlite::SqliteConnectOptions};
 use tempfile::TempDir;
 use tokio::sync::watch;
 
-use super::*;
+use super::{local::LocalSeed, *};
 use crate::{
     auth::Admin,
     bootstrap::{inventory::Inventory, storage::MIGRATIONS},
 };
 use crate::{
     devices::registry,
-    secrets::password::{DevicePassword, LocalSeed, PasswordSource, SourceKey},
+    secrets::password::{DevicePassword, PasswordSource, SourceKey, SourceKind},
 };
 
 pub(crate) const ROTATION_TEST_MODEL: &str = "rotation-fixture";
@@ -182,7 +182,7 @@ pub(crate) struct TestTransit<'a> {
 impl PasswordSource for TestTransit<'_> {
     fn key(&self) -> SourceKey<'_> {
         SourceKey {
-            kind: "openbao_transit",
+            kind: SourceKind::OpenBaoTransit,
             seed_id: Some("kdf-admin"),
             key_version: self.key_version,
         }

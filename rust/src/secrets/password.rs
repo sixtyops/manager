@@ -6,12 +6,7 @@
 use std::fmt;
 
 use ring::hmac;
-use sqlx::{Sqlite, Transaction};
 use zeroize::Zeroizing;
-
-use crate::recovery::SecretStore;
-
-use super::rotation::{ADMIN_PURPOSE, RotationError};
 
 const CONTEXT_LABEL: &str = "treehouse-config-kdf";
 /// 24 base32 characters keep 120 bits of the HMAC output.
@@ -58,11 +53,27 @@ impl fmt::Display for DevicePassword {
     }
 }
 
+/// Source kinds supported by the password rotation schema.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SourceKind {
+    Local,
+    OpenBaoTransit,
+}
+
+impl SourceKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::OpenBaoTransit => "openbao_transit",
+        }
+    }
+}
+
 /// Source identity fixed before allocation. A missing seed ID selects the
 /// standalone seed for the purpose. External sources supply a pinned key ID
 /// and key version, never an alias that can select a different key on derive.
 pub(crate) struct SourceKey<'a> {
-    pub(crate) kind: &'static str,
+    pub(crate) kind: SourceKind,
     pub(crate) seed_id: Option<&'a str>,
     pub(crate) key_version: i64,
 }
@@ -80,89 +91,6 @@ pub(crate) trait PasswordSource: Sync {
         purpose: &str,
         version: i64,
     ) -> impl Future<Output = Result<DevicePassword, PasswordError>> + Send;
-}
-
-/// Local seed held encrypted in `SecretStore`. Needs no external service.
-pub(crate) struct LocalSeed<'a> {
-    pub(crate) store: &'a SecretStore,
-}
-
-impl PasswordSource for LocalSeed<'_> {
-    fn key(&self) -> SourceKey<'_> {
-        SourceKey {
-            kind: "local",
-            seed_id: None,
-            key_version: 1,
-        }
-    }
-
-    async fn derive(
-        &self,
-        seed_id: &str,
-        key_version: i64,
-        slot: &str,
-        purpose: &str,
-        version: i64,
-    ) -> Result<DevicePassword, PasswordError> {
-        if key_version != 1 {
-            return Err(PasswordError::InvalidInput);
-        }
-        let seed = self
-            .store
-            .read_device_secret(&seed_secret_id(seed_id), None, Some(key_version), false)
-            .await
-            .map_err(|_| PasswordError::Unavailable)?;
-        derive(&seed, slot, purpose, version)
-    }
-}
-
-impl SecretStore {
-    /// Resolve the standalone seed inside the allocation transaction.
-    pub(crate) async fn seed_id_in(
-        &self,
-        tx: &mut Transaction<'_, Sqlite>,
-    ) -> Result<String, RotationError> {
-        if let Some(seed_id) =
-            sqlx::query_scalar("SELECT seed_id FROM password_kdf_seeds WHERE purpose = ?")
-                .bind(ADMIN_PURPOSE)
-                .fetch_optional(&mut **tx)
-                .await?
-        {
-            return Ok(seed_id);
-        }
-        let seed_id = format!(
-            "local-{}",
-            crate::auth::request_id().map_err(|_| PasswordError::Random)?
-        );
-        let seed = new_seed()?;
-        let secret_id = seed_secret_id(&seed_id);
-        let version = self.stage_secret_in(tx, &secret_id, &seed).await?;
-        self.verify_secret_in(tx, &secret_id, version).await?;
-        sqlx::query("INSERT INTO password_kdf_seeds (purpose, seed_id) VALUES (?, ?)")
-            .bind(ADMIN_PURPOSE)
-            .bind(&seed_id)
-            .execute(&mut **tx)
-            .await?;
-        Ok(seed_id)
-    }
-}
-
-fn seed_secret_id(seed_id: &str) -> String {
-    format!("kdf-seed:{seed_id}")
-}
-
-/// New local seed: 32 OS-CSPRNG bytes as 64 lowercase hex characters. The HMAC
-/// key is the UTF-8 text, as in `secret_kdf.derive(seed: str, ...)`.
-pub(crate) fn new_seed() -> Result<Zeroizing<Vec<u8>>, PasswordError> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut bytes = Zeroizing::new([0_u8; 32]);
-    getrandom::fill(bytes.as_mut_slice()).map_err(|_| PasswordError::Random)?;
-    let mut seed = Zeroizing::new(Vec::with_capacity(64));
-    for byte in bytes.iter() {
-        seed.push(HEX[usize::from(byte >> 4)]);
-        seed.push(HEX[usize::from(byte & 0x0f)]);
-    }
-    Ok(seed)
 }
 
 pub(crate) fn encode_message(
@@ -183,7 +111,7 @@ pub(crate) fn encode_message(
     Ok(message)
 }
 
-fn derive(
+pub(super) fn derive(
     seed: &[u8],
     slot: &str,
     purpose: &str,
@@ -273,19 +201,6 @@ mod tests {
                 Some(PasswordError::InvalidInput)
             );
         }
-    }
-
-    #[test]
-    fn new_seeds_are_256_bit_hex_and_distinct() {
-        let first = new_seed().unwrap();
-        let second = new_seed().unwrap();
-        assert_eq!(first.len(), 64);
-        assert!(
-            first
-                .iter()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        );
-        assert_ne!(*first, *second);
     }
 
     #[test]
