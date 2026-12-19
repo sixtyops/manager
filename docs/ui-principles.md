@@ -148,7 +148,8 @@ Desktop (761px and wider), Fleet:
 name, model, IP, firmware, signals, Trust, Snooze and chevron. Column gap 8px.
 
 - Hostname and model share a left edge. IP and firmware share a right edge.
-- Leading icons share a centerline. The chevron stays vertically centered.
+- Leading icons share a centerline and show connectivity only (connected,
+  offline, warning, unknown). The chevron stays vertically centered.
 - Roles, warnings, Trust buttons, missing values and nested CPE indents
   never shift other columns. Put a long warning on a third line that spans
   the grid.
@@ -189,9 +190,9 @@ by proximity, so records need no extra borders.
   same values through `title`. Never make hover the only path
   (WCAG 1.4.13).
 - Give a record with a primary action such as Trust a third line on every
-  phone width. The line spans columns 2 to 4. Right-align the button and
-  pair it with a 16px lock icon that matches the leading open lock. Never
-  place the button between two text columns. Lines 1 and 2 stay on the grid.
+  phone width. The line spans columns 2 to 4. Right-align the text button.
+  Never place a button between two text columns, and never add a glyph to
+  the row for the state the button resolves. Lines 1 and 2 stay on the grid.
 - Targets are 44 × 44px (WCAG 2.5.5). Normal text contrast is 4.5:1;
   boundaries and icons 3:1. Text at 200% keeps every function. The focus
   ring is 3px `--iris`, inset.
