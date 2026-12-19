@@ -3,7 +3,7 @@ name: Opinionated Lint
 on:
   pull_request:
     branches: [main]
-    types: [opened, edited, synchronize, reopened]
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
   merge_group:
@@ -30,7 +30,15 @@ jobs:
         run: python3 scripts/lint_manager.py
       - name: Reject new baseline debt
         if: github.event_name == 'pull_request'
-        run: python3 scripts/lint_manager.py --base-ref origin/main
+        env:
+          HAS_ACCEPTANCE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'connector-breadth:accepted') }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          args=()
+          if [[ "$HAS_ACCEPTANCE_LABEL" == true ]] && grep -Eq '^Connector-breadth:[[:blank:]]*[^[:space:]]' <<< "$PR_BODY"; then
+            args+=(--allow-increase)
+          fi
+          python3 scripts/lint_manager.py --base-ref origin/main "${args[@]}"
       - name: Run linter self-tests
         run: python3 -m unittest discover -s tests -p "test_lint_*.py" -v
       - name: Verify PR subject and description carry the agent prompt
