@@ -518,7 +518,10 @@ def assert_live_state(client, manager):
     assert client.get("/api/users/me").json() == {"username": "admin", "role": "admin"}
     assert client.get("/api/settings").json()["settings"]["temperature_unit"] == "f"
     assert client.get("/api/aps").json() == {"aps": []}
-    assert client.get("/api/recovery/status").json() == {"status": "unconfigured"}
+    assert client.get("/api/recovery/status").json() == {
+        "status": "unconfigured",
+        "rotated_since_last_backup": 0,
+    }
     standards = client.get("/api/standards", params={"scope": "global:all"})
     assert standards.json()["fields"] == {"ntp": "192.0.2.99"}
     with closing(sqlite3.connect(manager.db_path)) as db:
@@ -545,7 +548,7 @@ def version_four_backup(workspace, backup):
             f"""
             SELECT printf('DROP %s "%w"', type, name)
             FROM sqlite_schema
-            WHERE type IN ('view', 'table')
+            WHERE type IN ('view', 'trigger', 'table')
               AND name NOT GLOB 'sqlite_*'
               AND name NOT IN ({placeholders})
             ORDER BY type DESC
@@ -752,7 +755,10 @@ def test_restore_activates_backup_and_drains_writers(target, admin_password, rec
 
         assert client.get("/api/users/me").json() == {"username": "admin", "role": "admin"}
         assert viewer.get("/api/users/me").json() == {"username": "live-viewer", "role": "viewer"}
-        assert client.get("/api/recovery/status").json() == {"status": "verified"}
+        assert client.get("/api/recovery/status").json() == {
+            "status": "verified",
+            "rotated_since_last_backup": 0,
+        }
         assert client.get("/api/settings").json()["settings"]["temperature_unit"] == "f"
         assert client.get(GROUPS).json()[0]["name"] == "Live group"
         assert list(slots.glob("key-*")) == [old_slot]

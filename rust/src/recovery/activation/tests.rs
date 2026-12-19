@@ -1012,7 +1012,7 @@ async fn old_poll_cannot_complete_restored_claim_with_reused_ids() {
 async fn key_rotation_keeps_staged_new_and_retired_old() {
     let (_root, store) = rotation::fixture().await;
     let fence = store
-        .stage_password_rotation(&rotation::request(2))
+        .stage_with_profile(&rotation::request(2), rotation::PROVEN)
         .await
         .unwrap();
     let password = rotation::staged_password(&store, 2).await;
@@ -1050,7 +1050,7 @@ async fn restore_refuses_password_rotations_that_would_lose_a_candidate() {
     seed_admin(&store).await;
     store.export(11, admin.clone()).await.unwrap();
     let fence = store
-        .stage_password_rotation(&rotation::request(2))
+        .stage_with_profile(&rotation::request(2), rotation::PROVEN)
         .await
         .unwrap();
     store.export(12, admin.clone()).await.unwrap();
@@ -1097,10 +1097,13 @@ async fn restore_refuses_password_rotations_that_would_lose_a_candidate() {
     .await
     .unwrap();
     let next = store
-        .stage_password_rotation(&crate::secrets::rotation::RotationRequest {
-            restore_epoch: 1,
-            ..rotation::request(2)
-        })
+        .stage_with_profile(
+            &crate::secrets::rotation::RotationRequest {
+                restore_epoch: 1,
+                ..rotation::request(2)
+            },
+            rotation::PROVEN,
+        )
         .await
         .unwrap();
     let versions: (Option<i64>, i64) =
