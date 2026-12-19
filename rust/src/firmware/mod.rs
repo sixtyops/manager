@@ -139,6 +139,7 @@ impl IntoResponse for Error {
 
 #[derive(Clone)]
 pub(crate) struct Store {
+    feeds: sources::Feeds,
     database: SqlitePool,
     dev_firmware_bench: bool,
     weather: crate::weather::Guard,
@@ -152,14 +153,21 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    pub(crate) async fn open(
+    #[cfg(test)]
+    async fn open(recovery: SecretStore, path: &Path) -> Result<Self, StoreError> {
+        Self::open_with_feeds(recovery, path, crate::bootstrap::firmware_feeds()).await
+    }
+
+    pub(crate) async fn open_with_feeds(
         recovery: SecretStore,
         database_path: &Path,
+        feeds: sources::Feeds,
     ) -> Result<Self, StoreError> {
         let mut directory = database_path.as_os_str().to_owned();
         directory.push(".firmware");
         let directory = spawn_blocking(move || prepare(Path::new(&directory))).await??;
         let store = Self {
+            feeds,
             database: recovery.database.clone(),
             dev_firmware_bench: false,
             weather: crate::weather::Guard::default(),

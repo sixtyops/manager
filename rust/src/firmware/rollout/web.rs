@@ -293,7 +293,7 @@ pub(crate) async fn create_rollout(
     }
     let mut tx = super::present::begin_admission(&store, input.scheduled).await?;
     if input.scheduled
-        && let Some(reason) = super::cadence::explicit_plan(&mut tx, &targets)
+        && let Some(reason) = super::cadence::explicit_plan(&mut tx, &targets, &store)
             .await
             .map_err(|error| rollout_error(&error.into()))?
     {

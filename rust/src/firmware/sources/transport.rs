@@ -66,7 +66,7 @@ pub(super) async fn page(
     source: &dyn FirmwareSource,
     family: &super::SourceFamily,
 ) -> Result<String, Error> {
-    let url = format!("{}{}", source.pages(), family.article);
+    let url = format!("{}{}", source.pages(), family.article());
     read_page(get(&url, MAX_PAGE).await?).await
 }
 

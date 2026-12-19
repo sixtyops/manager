@@ -1,9 +1,8 @@
 use super::{Evidence, Kind, Rollout, Target, persistence, present, schedule, serial_order};
 use crate::firmware::concurrency::Estimate;
 use crate::firmware::{
-    Admin, Error, Match, Store,
-    catalog_types::{Empty, target_families},
-    policy, record_approval, targets,
+    Admin, Error, Match, Store, catalog_types::Empty, policy, record_approval, sources::Feeds,
+    targets,
 };
 use axum::{
     Extension, Json,
@@ -174,10 +173,15 @@ impl Plan {
     }
 }
 
-async fn resolve(conn: &mut SqliteConnection, start: i64, bench: bool) -> Result<Plan, Error> {
+async fn resolve(
+    conn: &mut SqliteConnection,
+    start: i64,
+    bench: bool,
+    feeds: Feeds,
+) -> Result<Plan, Error> {
     let mut catalogs = Vec::new();
-    for family in target_families() {
-        catalogs.push(targets::catalog(conn, family).await?);
+    for family in feeds.families() {
+        catalogs.push(targets::catalog(conn, family, feeds).await?);
     }
     let now = Timestamp::now();
     let mut held_families = hold::held_families(conn, &catalogs, now.as_millisecond()).await?;
@@ -259,7 +263,7 @@ async fn resolve(conn: &mut SqliteConnection, start: i64, bench: bool) -> Result
 /// Resolve the window and plan together. The least-tested selected artifact sets the minute ramp.
 async fn plan_window(
     conn: &mut SqliteConnection,
-    bench: bool,
+    store: &Store,
 ) -> Result<
     (
         Result<schedule::ScheduledWindow, schedule::ScheduleError>,
@@ -269,7 +273,7 @@ async fn plan_window(
 > {
     let mut window = curve::window(conn).await;
     let start = window.as_ref().map_or(i64::MIN, |w| w.start_utc_ms);
-    let plan = resolve(conn, start, bench).await?;
+    let plan = resolve(conn, start, store.dev_firmware_bench, store.feeds).await?;
     if let Ok(current) = &mut window {
         curve::ramp(conn, &plan, current).await?;
     }
@@ -356,7 +360,7 @@ pub(crate) async fn preview(
 ) -> Result<Json<Value>, Error> {
     store.weather.refresh(&store.database).await?;
     let mut tx = store.database.begin().await?;
-    let (window, mut plan) = plan_window(&mut tx, store.dev_firmware_bench).await?;
+    let (window, mut plan) = plan_window(&mut tx, &store).await?;
     let requested = plan.curve.requested_concurrency(&mut tx).await?;
     let window = match window {
         Ok(w) => w,
@@ -437,7 +441,7 @@ pub(crate) async fn create(
 ) -> Result<Response, Error> {
     let _permit = store.io_permit.try_acquire().map_err(|_| Error::Busy)?;
     let mut read = store.database.begin().await?;
-    let (initial_window, initial) = plan_window(&mut read, store.dev_firmware_bench).await?;
+    let (initial_window, initial) = plan_window(&mut read, &store).await?;
     let initial_window = initial_window.map_err(|e| Error::Conflict(e.message()))?;
     let images = initial.images;
     read.commit().await?;
@@ -459,7 +463,7 @@ pub(crate) async fn create(
     if let Some(reason) = store.weather.cached(&mut tx).await?.hold_reason() {
         return Err(Error::Conflict(reason));
     }
-    let (window, plan) = plan_window(&mut tx, store.dev_firmware_bench).await?;
+    let (window, plan) = plan_window(&mut tx, &store).await?;
     let window = window.map_err(|e| Error::Conflict(e.message()))?;
     if initial_window != window {
         return Err(Error::Conflict("The window changed. Refresh the plan."));
@@ -558,12 +562,13 @@ mod tests {
 
     #[tokio::test]
     async fn snooze_skips_device_parent_and_site_until_expiry() {
+        let feeds = crate::bootstrap::firmware_feeds();
         let pool = bench_pool().await;
         let mut conn = pool.acquire().await.unwrap();
         sqlx::raw_sql("UPDATE devices SET role='cpe', parent_device_id=1 WHERE id=2;
             UPDATE devices SET firmware_snooze_until=unixepoch()+604800, firmware_snooze_reason='Tower climb' WHERE id=2;")
             .execute(&mut *conn).await.unwrap();
-        let plan = resolve(&mut conn, 0, true).await.unwrap();
+        let plan = resolve(&mut conn, 0, true, feeds).await.unwrap();
         assert_eq!(plan.members.len(), 1);
         assert_eq!(plan.members[0].device_id, 1);
         assert!(plan.groups.iter().any(|group| {
@@ -580,7 +585,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            resolve(&mut conn, 0, true).await.unwrap().members,
+            resolve(&mut conn, 0, true, feeds).await.unwrap().members,
             Vec::<Target>::new()
         );
         sqlx::raw_sql(
@@ -591,25 +596,33 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            resolve(&mut conn, 0, true).await.unwrap().members,
+            resolve(&mut conn, 0, true, feeds).await.unwrap().members,
             Vec::<Target>::new()
         );
         sqlx::query("UPDATE sites SET firmware_snooze_until=unixepoch()")
             .execute(&mut *conn)
             .await
             .unwrap();
-        assert_eq!(resolve(&mut conn, 0, true).await.unwrap().members.len(), 2);
+        assert_eq!(
+            resolve(&mut conn, 0, true, feeds)
+                .await
+                .unwrap()
+                .members
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]
     async fn dev_bench_plans_use_pinned_cambium_upload_and_wave_release() {
+        let feeds = crate::bootstrap::firmware_feeds();
         let pool = bench_pool().await;
         let mut conn = pool.acquire().await.unwrap();
         assert_eq!(
-            resolve(&mut conn, 0, false).await.unwrap().members,
+            resolve(&mut conn, 0, false, feeds).await.unwrap().members,
             Vec::<Target>::new()
         );
-        let plan = resolve(&mut conn, 0, true).await.unwrap();
+        let plan = resolve(&mut conn, 0, true, feeds).await.unwrap();
         assert_eq!(
             plan.members
                 .iter()

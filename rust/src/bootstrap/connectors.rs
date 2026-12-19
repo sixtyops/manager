@@ -7,6 +7,11 @@ use tokio::sync::{oneshot, watch};
 
 use super::StartupError;
 use crate::audit::AuditSinkStatus;
+use crate::firmware::sources::{Feed, Feeds};
+
+pub(crate) fn firmware_feeds() -> Feeds {
+    Feeds::new(&[Feed::TACHYON_FEED, Feed::WAVE_FEED, Feed::CAMBIUM_FEED])
+}
 
 #[path = "../auth/syslog.rs"]
 mod syslog;

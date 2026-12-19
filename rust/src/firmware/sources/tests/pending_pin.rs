@@ -37,7 +37,7 @@ async fn target(app: &axum::Router) -> Value {
 
 async fn download(store: &Store, intent: &Intent, bytes: &'static str) -> Result<(), Error> {
     let release = matching(intent, seed_rows())?;
-    let name = binary_name(SOURCES[0], &release.url)?;
+    let name = binary_name(Feed::TACHYON_FEED.0, &release.url)?;
     release
         .install(store, None, name, response(bytes), None)
         .await

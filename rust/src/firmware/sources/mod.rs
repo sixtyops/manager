@@ -58,7 +58,7 @@ async fn local_permit<'a>(
 
 impl SourceFamily {
     pub(super) fn matches_model(&self, model: &str) -> bool {
-        self.models.contains(&model)
+        self.models().contains(&model)
             || (self.vendor == "cambium"
                 && crate::devices::registry::find_model(self.vendor, model)
                     .is_some_and(|spec| spec.family == self.family))
@@ -90,10 +90,46 @@ trait FirmwareSource: Sync {
     fn binaries(&self) -> &'static str;
     fn parse(&self, family: &'static SourceFamily, html: &str) -> Result<Vec<Release>, Error>;
 }
-static SOURCES: &[&dyn FirmwareSource] = &[&tachyon::Tachyon, &wave::Wave, &cambium::Cambium];
 
-pub(super) fn target_families() -> impl Iterator<Item = &'static SourceFamily> {
-    SOURCES.iter().flat_map(|s| s.families())
+pub(crate) struct Feed(&'static dyn FirmwareSource);
+
+impl Feed {
+    pub(crate) const TACHYON_FEED: Self = Self(&tachyon::Tachyon);
+    pub(crate) const WAVE_FEED: Self = Self(&wave::Wave);
+    pub(crate) const CAMBIUM_FEED: Self = Self(&cambium::Cambium);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Feeds(&'static [Feed]);
+
+impl Feeds {
+    pub(crate) const fn new(feeds: &'static [Feed]) -> Self {
+        Self(feeds)
+    }
+
+    fn sources(self) -> impl Iterator<Item = &'static dyn FirmwareSource> {
+        self.0.iter().map(|feed| feed.0)
+    }
+
+    pub(super) fn registered(self) -> impl Iterator<Item = &'static SourceFamily> {
+        self.sources().flat_map(FirmwareSource::families)
+    }
+
+    pub(super) fn contains(self, family: &SourceFamily) -> bool {
+        self.registered()
+            .any(|f| f.vendor == family.vendor && f.family == family.family)
+    }
+
+    // Keep local pins and cadence checks available when a feed is disabled.
+    pub(super) fn families(self) -> impl Iterator<Item = &'static SourceFamily> {
+        self.registered()
+            .chain(reserved_families().filter(move |family| !self.contains(family)))
+    }
+}
+
+// Mirrors must never take over a built-in identity, even when its feed is disabled.
+fn reserved_families() -> impl Iterator<Item = &'static SourceFamily> {
+    Feeds::new(&[Feed::TACHYON_FEED, Feed::WAVE_FEED, Feed::CAMBIUM_FEED]).registered()
 }
 
 impl Release {
@@ -278,13 +314,16 @@ async fn sync(
     admin: Option<&Admin>,
     scheduled: Option<&ScheduledSync<'_>>,
 ) -> Result<Value, Error> {
+    if store.feeds.0.is_empty() {
+        return Err(Error::Conflict("Firmware feeds are disabled."));
+    }
     let _permit = store.fetch_permit.try_acquire().map_err(|_| Error::Busy)?;
     let mut count = 0;
     let mut failed = false;
-    for &source in SOURCES {
+    for source in store.feeds.sources() {
         let mut articles = std::collections::HashSet::new();
         for family in source.families() {
-            if !articles.insert(family.article) {
+            if !articles.insert(family.article()) {
                 continue;
             }
             let releases = match transport::page(source, family).await {
@@ -294,7 +333,7 @@ async fn sync(
                 Err(error) => Err(error),
             };
             let Ok(releases) = releases else {
-                tracing::warn!(article = family.article, "firmware.discovery_failed");
+                tracing::warn!(article = family.article(), "firmware.discovery_failed");
                 failed = true;
                 continue;
             };
@@ -432,6 +471,9 @@ impl Store {
         gate: Arc<RwLock<()>>,
         mut stop: watch::Receiver<bool>,
     ) {
+        if self.feeds.0.is_empty() {
+            return;
+        }
         let mut interval = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(60),
             Duration::from_hours(24),

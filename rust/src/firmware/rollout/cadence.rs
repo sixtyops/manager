@@ -1,5 +1,5 @@
 use super::Target;
-use crate::firmware::catalog_types::target_families;
+use crate::firmware::Store;
 use jiff::Timestamp;
 use sqlx::SqliteConnection;
 
@@ -25,11 +25,14 @@ pub(crate) fn reason(
 pub(super) async fn explicit_plan(
     conn: &mut SqliteConnection,
     targets: &[Target],
+    store: &Store,
 ) -> Result<Option<String>, sqlx::Error> {
     let now = Timestamp::now();
     for target in targets {
-        let Some(family) =
-            target_families().find(|f| f.vendor == target.vendor && f.matches_model(&target.model))
+        let Some(family) = store
+            .feeds
+            .families()
+            .find(|f| f.vendor == target.vendor && f.matches_model(&target.model))
         else {
             continue;
         };

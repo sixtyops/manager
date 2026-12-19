@@ -1,7 +1,4 @@
-use super::{
-    Admin, Error, Store,
-    catalog_types::{SourceFamily, target_families},
-};
+use super::{Admin, Error, Store, catalog_types::SourceFamily, sources::Feeds};
 use axum::{Extension, Json, extract::State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,6 +43,8 @@ pub(super) struct Catalog {
     #[serde(skip)]
     pin: Option<String>,
     #[serde(skip)]
+    feed_registered: bool,
+    #[serde(skip)]
     pub downgrade: bool,
     pub min_days_between_updates: i64,
     #[serde(skip)]
@@ -63,7 +62,8 @@ impl Catalog {
             return None;
         }
         match &self.pin {
-            None => self.latest(),
+            None if self.feed_registered => self.latest(),
+            None => None,
             Some(sha) => self
                 .releases
                 .iter()
@@ -71,13 +71,19 @@ impl Catalog {
         }
     }
     pub fn unverified_reason(&self) -> Option<&'static str> {
-        self.pending.as_ref().map(|pending| {
-            if pending.state == VERIFY_FAILED {
-                "The pinned image failed verification. Retry the download."
-            } else {
-                "The pinned image is downloading. Wait for verification."
-            }
-        })
+        self.pending
+            .as_ref()
+            .map(|pending| {
+                if pending.state == VERIFY_FAILED {
+                    "The pinned image failed verification. Retry the download."
+                } else {
+                    "The pinned image is downloading. Wait for verification."
+                }
+            })
+            .or_else(|| {
+                (!self.feed_registered && self.pin.is_none())
+                    .then_some("Firmware feed is disabled. Pin a local image.")
+            })
     }
 
     fn latest(&self) -> Option<&Image> {
@@ -151,6 +157,7 @@ fn key(family: &SourceFamily) -> String {
 pub(super) async fn catalog(
     conn: &mut SqliteConnection,
     family: &'static SourceFamily,
+    feeds: Feeds,
 ) -> Result<Catalog, Error> {
     let mut releases = sqlx::query_as::<_, Image>(
         "SELECT version,coalesce(sha256,'') AS sha256,channel,
@@ -211,6 +218,7 @@ pub(super) async fn catalog(
         family,
         releases,
         pin: row.pin,
+        feed_registered: feeds.contains(family),
         downgrade: row.allow_downgrade,
         min_days_between_updates: row.min_days_between_updates,
         security_override: row.security_override,
@@ -256,9 +264,16 @@ pub(super) async fn releases(
     let radios: Vec<(String, String)> = sqlx::query_as("SELECT vendor,model FROM devices")
         .fetch_all(&mut *tx)
         .await?;
-    for family in target_families() {
+    for family in store.feeds.families() {
+        let mut catalog = catalog(&mut tx, family, store.feeds).await?;
+        if !store.feeds.contains(family) {
+            catalog.releases.retain(|r| r.downloaded);
+            if catalog.releases.is_empty() && catalog.pin.is_none() && catalog.pending.is_none() {
+                continue;
+            }
+        }
         let running = running_versions(&mut tx, family).await?;
-        let mut view = catalog(&mut tx, family).await?.view(&running);
+        let mut view = catalog.view(&running);
         view["device_count"] = json!(
             radios
                 .iter()
@@ -310,11 +325,13 @@ pub(super) async fn pin(
     Extension(admin): Extension<Admin>,
     Json(mut input): Json<Pin>,
 ) -> Result<Json<Value>, Error> {
-    let family = target_families()
+    let family = store
+        .feeds
+        .families()
         .find(|f| f.vendor == input.vendor && f.family == input.family)
         .ok_or(Error::Missing)?;
     let mut tx = store.database.begin_with("BEGIN IMMEDIATE").await?;
-    let current = catalog(&mut tx, family).await?;
+    let current = catalog(&mut tx, family, store.feeds).await?;
     let days = input
         .min_days_between_updates
         .map_or(current.min_days_between_updates, i64::from);
@@ -351,9 +368,15 @@ pub(super) async fn pin(
         VersionChange::Pin(version) => pin_version(&mut tx, &current, &input, version).await?,
         _ => return Err(Error::Conflict("Choose a version to pin.")),
     };
+    if row.pending.is_some()
+        && row.generation != current.generation
+        && !store.feeds.contains(family)
+    {
+        return Err(Error::Conflict("Firmware feeds are disabled."));
+    }
     write(&mut tx, family, days, &row).await?;
     let security = row.security;
-    let updated = catalog(&mut tx, family).await?;
+    let updated = catalog(&mut tx, family, store.feeds).await?;
     sqlx::query(
         "INSERT INTO audit_events(actor,request_id,action,target,detail_json)
          VALUES(?,?,'firmware.target',?,?)",

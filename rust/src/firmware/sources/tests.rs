@@ -18,7 +18,7 @@ const TARGETS: &str = "/api/firmware/targets";
 
 #[test]
 fn vendor_rows_bind_channel_family_build_and_checksum() {
-    let source = SOURCES[0];
+    let source = Feed::TACHYON_FEED.0;
     let rows = source.parse(&source.families()[0], TNA).unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].version, "1.15.1.55177");
@@ -44,10 +44,10 @@ fn vendor_rows_bind_channel_family_build_and_checksum() {
 
 #[test]
 fn tna_305_family_parses_live_page_and_maps_models() {
-    let source = SOURCES[0];
+    let source = Feed::TACHYON_FEED.0;
     let family = &source.families()[3];
     assert_eq!(family.family, "tna-305");
-    assert_eq!(family.article, "67000753063-tna-305-firmware-releases");
+    assert_eq!(family.article(), "67000753063-tna-305-firmware-releases");
     assert!(family.matches_model("TNA-305A") && family.matches_model("TNA-305X"));
     assert!(source.families()[1].matches_model("TNA-303L-65-LIB"));
     let rows = source
@@ -70,7 +70,7 @@ fn tna_305_family_parses_live_page_and_maps_models() {
 
 #[test]
 fn reject_ambiguous_missing_or_foreign_images() {
-    let source = SOURCES[0];
+    let source = Feed::TACHYON_FEED.0;
     for page in [
         TNA.repeat(2),
         TNA.replace("c96334184446ac1289d24d97494a9dff", ""),
@@ -93,6 +93,10 @@ fn reject_ambiguous_missing_or_foreign_images() {
 }
 
 pub(super) async fn open(root: &std::path::Path) -> Store {
+    open_with_feeds(root, crate::bootstrap::firmware_feeds()).await
+}
+
+async fn open_with_feeds(root: &std::path::Path, feeds: Feeds) -> Store {
     let path = root.join("data/manager.db");
     let database = Database::open(&path).await.unwrap();
     let recovery = SecretStore::open(
@@ -102,7 +106,99 @@ pub(super) async fn open(root: &std::path::Path) -> Store {
     )
     .await
     .unwrap();
-    Store::open(recovery, &path).await.unwrap()
+    Store::open_with_feeds(recovery, &path, feeds)
+        .await
+        .unwrap()
+}
+
+#[test]
+fn bootstrap_registers_all_feed_families_in_order() {
+    let feeds = crate::bootstrap::firmware_feeds();
+    assert_eq!(feeds.sources().count(), 3);
+    let expected = tachyon::Tachyon
+        .families()
+        .iter()
+        .chain(wave::Wave.families())
+        .chain(cambium::Cambium.families());
+    assert!(feeds.registered().eq(expected));
+}
+
+#[tokio::test]
+async fn empty_feeds_disable_refresh_without_clearing_stale_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_with_feeds(dir.path(), Feeds::new(&[])).await;
+    sqlx::query("INSERT INTO settings VALUES ('firmware.sync_stale_alerted_at','11'),('firmware.sync_failure_started_at','10')")
+        .execute(&store.database).await.unwrap();
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let (status, body) = call(app.clone(), "GET", "/api/firmware/releases", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["families"], json!([]));
+    assert_eq!(
+        call(app, "POST", "/api/firmware/fetch", Some(json!({})))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let (_stop, receiver) = watch::channel(false);
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        store.sync_releases(Arc::new(RwLock::new(())), receiver),
+    )
+    .await
+    .unwrap();
+    let values: Vec<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key IN ('firmware.last_checked_at','firmware.sync_stale_alerted_at','firmware.sync_failure_started_at') ORDER BY key")
+        .fetch_all(&store.database).await.unwrap();
+    assert_eq!(values, ["10", "11"]);
+}
+
+#[tokio::test]
+async fn empty_feeds_preserve_upload_and_verified_pin_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    seed(&store).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let pin = json!({"vendor":"tachyon","family":"tna-30x","version":"1.15.2.55273"});
+    let (status, pinned) = call(app, "POST", TARGETS, Some(pin)).await;
+    assert_eq!(status, StatusCode::OK, "{pinned}");
+    assert_eq!(pinned["target"]["pinned"], true);
+    store.database.close().await;
+    let store = open_with_feeds(dir.path(), Feeds::new(&[])).await;
+    let (mut file, path) = staging(&store.directory).await.unwrap();
+    file.write_all(b"local").await.unwrap();
+    file.flush().await.unwrap();
+    let digest = hex_digest(Sha256::new_with_prefix(b"local"));
+    let actor = crate::auth::InventoryActor::for_test();
+    publish(
+        &store,
+        Publication::Upload(&actor),
+        path,
+        "local.bin",
+        &digest,
+        5,
+    )
+    .await
+    .unwrap();
+    store.database.close().await;
+    let store = open_with_feeds(dir.path(), Feeds::new(&[])).await;
+    assert!(
+        crate::firmware::check_blob(&store, &digest, 5)
+            .await
+            .unwrap()
+    );
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let (status, body) = call(app, "GET", "/api/firmware/releases", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["families"][0]["target"], pinned["target"]);
+    let app = crate::firmware::upload_router(store).layer(Extension(actor));
+    let (status, body) = call(app, "GET", "/api/firmware/artifacts", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["sha256"] == digest)
+    );
 }
 
 fn response(bytes: &'static str) -> reqwest::Response {
@@ -111,7 +207,7 @@ fn response(bytes: &'static str) -> reqwest::Response {
 
 /// Stable 1.15.1 (image `abc`) and beta 1.15.2 (image `beta`) as the vendor lists them.
 fn seed_rows() -> Vec<Release> {
-    let source = SOURCES[0];
+    let source = Feed::TACHYON_FEED.0;
     let fixture = TNA
         .replace("20260728", "20000101")
         .replace("20261202", "20000102");
@@ -122,7 +218,7 @@ fn seed_rows() -> Vec<Release> {
 }
 
 async fn seed(store: &Store) {
-    let source = SOURCES[0];
+    let source = Feed::TACHYON_FEED.0;
     let rows = seed_rows();
     for (row, bytes) in rows.iter().zip(["abc", "beta"]) {
         row.discover(store).await.unwrap();
@@ -587,6 +683,43 @@ async fn corrupt_artifact_and_changed_membership_fail_closed() {
         call(app, "POST", AUTO, Some(json!({}))).await.0,
         StatusCode::CONFLICT
     );
+}
+
+#[tokio::test]
+async fn disabled_feed_blocks_cached_auto_follow_but_keeps_local_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    seed(&store).await;
+    schedule(&store).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let (status, created) = call(app, "POST", AUTO, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let rollout = crate::firmware::rollout::load(&store.database, created["id"].as_i64().unwrap())
+        .await
+        .unwrap();
+    store.database.close().await;
+
+    let store = open_with_feeds(dir.path(), Feeds::new(&[Feed::WAVE_FEED])).await;
+    let app = router(store.clone()).layer(Extension(Admin::for_test()));
+    let (_, preview) = call(app.clone(), "GET", PREVIEW, None).await;
+    assert_eq!(preview["fleet"]["without_target"], 2);
+    assert_eq!(
+        preview["groups"][0]["blocked_reason"],
+        "Firmware feed is disabled. Pin a local image."
+    );
+    assert_eq!(
+        call(app.clone(), "POST", AUTO, Some(json!({}))).await.0,
+        StatusCode::CONFLICT
+    );
+    assert!(!crate::firmware::rollout::web::plan_artifacts_ready(&store, &rollout).await);
+
+    let pin = json!({"vendor":"tachyon","family":"tna-30x","version":"1.15.1.55177"});
+    let (status, pinned) = call(app.clone(), "POST", TARGETS, Some(pin)).await;
+    assert_eq!(status, StatusCode::OK, "{pinned}");
+    assert_eq!(pinned["target"]["pinned"], true);
+    let (_, preview) = call(app, "GET", PREVIEW, None).await;
+    assert_eq!(preview["fleet"]["without_target"], 0);
+    assert!(crate::firmware::rollout::web::plan_artifacts_ready(&store, &rollout).await);
 }
 
 #[tokio::test]

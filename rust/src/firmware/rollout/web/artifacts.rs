@@ -1,7 +1,7 @@
 //! Pre-start artifact gate shared by the serial step and manual waves.
 
 use super::super::Rollout;
-use crate::firmware::{Error, Store, catalog_types::target_families, check_blob, targets};
+use crate::firmware::{Error, Store, check_blob, targets};
 
 /// SAFETY INVARIANT: before the first claim, every queued digest is stored and intact.
 /// A scheduled plan also needs each family's current verified target. A grant does not bypass this.
@@ -30,12 +30,15 @@ async fn check_plan_artifacts(store: &Store, rollout: &Rollout) -> Result<bool, 
             return Ok(false);
         }
         if rollout.scheduled {
-            let Some(source) = target_families().find(|f| f.vendor == vendor && f.family == family)
+            let Some(source) = store
+                .feeds
+                .families()
+                .find(|f| f.vendor == vendor && f.family == family)
             else {
                 return Ok(false);
             };
             let mut conn = store.database.acquire().await?;
-            let catalog = targets::catalog(&mut conn, source).await?;
+            let catalog = targets::catalog(&mut conn, source, store.feeds).await?;
             if catalog.target().is_none_or(|image| image.sha256 != sha256) {
                 return Ok(false);
             }
