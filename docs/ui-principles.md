@@ -141,7 +141,7 @@ least 44px, line height 20px.
 | Leading icon, 28px | `--device-icon` | Health or vendor mark on one centerline |
 | Primary, flexible | — | Line 1 hostname, line 2 model; one left edge |
 | Value | `--device-value` | Line 1 IP, line 2 firmware; right-aligned, one right edge |
-| Trailing, 44px | `--device-action` | Chevron centered across both lines; Snooze on line 2 |
+| Trailing, 44px | `--device-action` | Chevron centered across both lines. No other control on phones |
 
 Desktop (761px and wider), Fleet:
 `minmax(0, 1fr) 134px var(--ip-width, 134px) 160px 44px 66px 44px 44px` for
@@ -188,8 +188,10 @@ by proximity, so records need no extra borders.
   Scroll an expanded record above the bottom navigation. Hover shows the
   same values through `title`. Never make hover the only path
   (WCAG 1.4.13).
-- Move a primary action such as Trust to its own full-width third line at
-  430px and narrower.
+- Give a record with a primary action such as Trust a third line on every
+  phone width. The line spans columns 2 to 4. Right-align the button and
+  pair it with a 16px lock icon that matches the leading open lock. Never
+  place the button between two text columns. Lines 1 and 2 stay on the grid.
 - Targets are 44 × 44px (WCAG 2.5.5). Normal text contrast is 4.5:1;
   boundaries and icons 3:1. Text at 200% keeps every function. The focus
   ring is 3px `--iris`, inset.
@@ -202,9 +204,11 @@ by proximity, so records need no extra borders.
 - One meaning per icon on every screen: `verified` success, `warning`
   failed, `hold` held, `timing` waiting or cutoff, `lock` armed, `target`
   target version, `chev` details.
-- Hide secondary row actions such as Snooze until row hover or
-  focus-within. Show them on touch devices (`hover: none`) and while
-  active. Give them a fixed 44px column so they never shift content.
+- Desktop: hide secondary row actions such as Snooze until row hover or
+  focus-within. Give them a fixed 44px column so they never shift content.
+- Phones: keep the trailing column for the chevron only. Show an active
+  snooze as a `Snoozed` badge in the signals area on line 2. Put the Snooze
+  and Resume actions in the device details panel that opens on tap.
 - Popovers such as Filters are nonmodal. Anchor them under the trigger.
   Close on pointer down outside, Escape and focus leaving. Set
   `aria-expanded` on the trigger. Keep confirmations in a named modal
