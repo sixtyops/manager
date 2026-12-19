@@ -380,22 +380,21 @@ fn extract_core(vendor: &str, field: &str, root: &Value) -> Option<Value> {
         }
         ("tachyon", "timezone") => {
             let time = root.pointer("/system/time")?;
-            let path = if time.get("use_adv_tz") == Some(&Value::Bool(true)) {
+            let path = if time.get("use_adv_tz")?.as_bool()? {
                 "/adv_tz"
             } else {
                 "/timezonename"
             };
             nonempty(time.pointer(path))
         }
-        ("tachyon", "dns")
-            if root
-                .pointer("/network/zones/wan/mode")
-                .and_then(Value::as_str)
-                != Some("dhcp")
-                || root.pointer("/network/zones/wan/dhcp/custom_dns")
-                    == Some(&Value::Bool(true)) =>
-        {
-            ip_list(root.pointer("/network/zones/wan/dns")?.as_array()?.iter())
+        ("tachyon", "dns") => {
+            let wan = root.pointer("/network/zones/wan")?;
+            match wan.get("mode")?.as_str()? {
+                "static" => {}
+                "dhcp" if wan.pointer("/dhcp/custom_dns") == Some(&Value::Bool(true)) => {}
+                _ => return None,
+            }
+            ip_list(wan.get("dns")?.as_array()?.iter())
         }
         ("ubiquiti", "dns") => ip_list(root.pointer("/network/dnsServers")?.as_array()?.iter()),
         ("ubiquiti", "client_isolation") => {

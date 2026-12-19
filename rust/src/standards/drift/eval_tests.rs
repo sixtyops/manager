@@ -821,6 +821,55 @@ fn timezone_reports_compliant_drift_and_unknown() {
 }
 
 #[test]
+fn timezone_requires_explicit_selector() {
+    let zone = json!("America/Chicago");
+    assert_core_cases(
+        "timezone",
+        [
+            json!({"timezonename": "America/Chicago", "adv_tz": "UTC0"}),
+            json!({"timezonename": "America/Chicago", "use_adv_tz": "false"}),
+            json!({"timezonename": "America/Chicago", "use_adv_tz": true}),
+            json!({"adv_tz": "America/Chicago", "use_adv_tz": false}),
+        ]
+        .into_iter()
+        .map(|time| {
+            (
+                "tachyon",
+                zone.clone(),
+                tachyon_core(time, json!({})),
+                Status::Unknown,
+            )
+        })
+        .collect(),
+    );
+}
+
+#[test]
+fn dns_requires_recognized_wan_mode() {
+    let expected = json!(["192.0.2.53"]);
+    assert_core_cases(
+        "dns",
+        [
+            json!({"dns": expected}),
+            json!({"mode": "pppoe", "dhcp": {"custom_dns": true}, "dns": expected}),
+            json!({"mode": true, "dns": expected}),
+            json!({"mode": "dhcp", "dns": expected}),
+            json!({"mode": "dhcp", "dhcp": {"custom_dns": "true"}, "dns": expected}),
+        ]
+        .into_iter()
+        .map(|wan| {
+            (
+                "tachyon",
+                expected.clone(),
+                tachyon_core(json!({}), wan),
+                Status::Unknown,
+            )
+        })
+        .collect(),
+    );
+}
+
+#[test]
 fn dns_reports_compliant_drift_and_unknown() {
     let one = json!(["192.0.2.53"]);
     let wave_one = json!(["192.0.2.55"]);
