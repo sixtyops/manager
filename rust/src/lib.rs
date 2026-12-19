@@ -14,6 +14,7 @@ mod executor;
 mod firmware;
 mod health;
 pub mod mcp;
+mod outbound_http;
 pub mod queue;
 #[path = "devices/read_contract/mod.rs"]
 pub mod read_contract;

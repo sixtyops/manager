@@ -44,6 +44,8 @@ mod executor;
 mod firmware;
 #[path = "../../src/health/mod.rs"]
 mod health;
+#[path = "../../src/outbound_http.rs"]
+mod outbound_http;
 #[allow(unfulfilled_lint_expectations, reason = "The examples call the poll services before a release worker does")]
 #[path = "../../src/queue/mod.rs"]
 pub mod queue;
